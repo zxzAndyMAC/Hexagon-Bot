@@ -1329,8 +1329,8 @@ fn browser_selection_discard(
     })
 }
 
-/// 票 03：粘贴/拖拽图片暂存 .hexagon/inbox/——魔数嗅探+尺寸闸在核内，
-/// 壳层只传字节。返回引用供 send_message 落行。
+/// 票 03：粘贴图片暂存 .hexagon/inbox/——魔数嗅探在核内，壳层只传字节
+/// （ADR 0103 起不限体量）。返回引用供 send_message 落行。
 #[tauri::command]
 fn stage_attachment(
     state: ProjectState<'_>,
@@ -1340,6 +1340,18 @@ fn stage_attachment(
     with_project_conn(&state, |db, root| {
         hexagon_core::commands::stage_attachment(db, root, &name, &bytes)
             .map_err(|e| CmdError::internal(e.to_string()))
+    })
+}
+
+/// ADR 0103：「+」菜单与外部拖入给的绝对路径 → 图片附件 / 路径块 / 拒绝原因，
+/// 分流在核内（composer_paths），与入参同序返回。
+#[tauri::command]
+fn composer_add_paths(
+    state: ProjectState<'_>,
+    paths: Vec<String>,
+) -> Result<Vec<hexagon_core::composer_paths::ComposerAddition>, CmdError> {
+    with_project_conn(&state, |db, root| {
+        Ok::<_, CmdError>(hexagon_core::composer_paths::add_paths(db, root, &paths))
     })
 }
 
@@ -2233,6 +2245,17 @@ fn open_mcp_market() -> Result<(), CmdError> {
 fn set_skill_muted(name: String, enabled: bool) -> Result<(), CmdError> {
     hexagon_core::skills::set_globally_muted(&name, enabled)
         .map_err(|e| CmdError::internal(e.to_string()))
+}
+
+/// 项目外读取开关（ADR 0103）：应用级 ~/.hexagon/outside-read.json，不触工作台。
+#[tauri::command]
+fn outside_read_get() -> bool {
+    hexagon_core::outside_read::enabled()
+}
+
+#[tauri::command]
+fn outside_read_set(enabled: bool) -> Result<(), CmdError> {
+    hexagon_core::outside_read::set_enabled(enabled).map_err(|e| CmdError::internal(e.to_string()))
 }
 
 /// 设置「提示词」页目录（prompt-engineering 票 11）：纯常量，不触工作台。
@@ -4155,6 +4178,7 @@ pub fn run() {
             browser_selection_poll,
             browser_selection_discard,
             stage_attachment,
+            composer_add_paths,
             discard_attachments,
             answer_permission,
             allow_project_permission,
@@ -4192,6 +4216,8 @@ pub fn run() {
             revoke_permission_rule,
             list_skills,
             set_skill_muted,
+            outside_read_get,
+            outside_read_set,
             set_ui_language,
             prompt_catalog,
             translate_prompts,

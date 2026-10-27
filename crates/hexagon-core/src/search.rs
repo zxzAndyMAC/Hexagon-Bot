@@ -155,7 +155,52 @@ pub fn search(
     glob: Option<&str>,
     checkpoint: impl Fn() -> Result<(), crate::tools::ToolError> + Send + Sync + 'static,
 ) -> Result<Value, crate::tools::ToolError> {
+    search_in(root, query, scope, glob, false, checkpoint)
+}
+
+/// ADR 0103 项目外搜索：`dir` 是已过 `agent_read_path` 的仓外目录（规范化绝对路径）。
+/// 同一遍历与上限；另在遍历期剪掉全盘黑名单子树（不进 `~/Library/Keychains` 等），
+/// 结果路径以绝对路径返回，模型可直接交给 fs_read。
+/// `scope` 是 `dir` 下的相对范围：目录搜 `"."`；单文件搜传文件名——2026-10-26 评审：
+/// 曾用「父目录 + 文件名 glob」实现，等于把整个父目录（可能是 `~`）走一遍。
+pub(crate) fn search_outside(
+    dir: &Path,
+    scope: &str,
+    query: Query<'_>,
+    glob: Option<&str>,
+    checkpoint: impl Fn() -> Result<(), crate::tools::ToolError> + Send + Sync + 'static,
+) -> Result<Value, crate::tools::ToolError> {
+    let dir = dir.canonicalize()?;
+    let mut out = search_in(&dir, query, scope, glob, true, checkpoint)?;
+    let abs = |v: &mut Value| {
+        if let Some(rel) = v.as_str() {
+            *v = json!(dir.join(rel).to_string_lossy());
+        }
+    };
+    if let Some(paths) = out["paths"].as_array_mut() {
+        paths.iter_mut().for_each(abs);
+    }
+    if let Some(hits) = out["hits"].as_array_mut() {
+        hits.iter_mut().for_each(|h| abs(&mut h["path"]));
+    }
+    if let Some(sample) = out["coverage"]["skipped_large_paths_sample"].as_array_mut() {
+        sample.iter_mut().for_each(abs);
+    }
+    out["coverage"]["scope"] = json!(dir.to_string_lossy());
+    out["coverage"]["outside_project"] = json!(true);
+    Ok(out)
+}
+
+fn search_in(
+    root: &Path,
+    query: Query<'_>,
+    scope: &str,
+    glob: Option<&str>,
+    outside: bool,
+    checkpoint: impl Fn() -> Result<(), crate::tools::ToolError> + Send + Sync + 'static,
+) -> Result<Value, crate::tools::ToolError> {
     use crate::tools::ToolError;
+    let home = outside.then(crate::outside_read::home).flatten();
     use std::io::Read;
     checkpoint()?;
     // 2026-09-29 regression: macOS /var aliases /private/var. Compare the
@@ -205,6 +250,7 @@ pub fn search(
     };
     let filter_glob = glob.map(search_glob).transpose()?;
     let within = scoped.clone();
+    let filter_home = home.clone();
     let checkpoint = std::sync::Arc::new(checkpoint);
     let filter_check = checkpoint.clone();
     let traversal = std::sync::Arc::new(std::sync::Mutex::new(Traversal {
@@ -232,6 +278,7 @@ pub fn search(
             let p = entry.path();
             !(entry.file_type().is_some_and(|t| t.is_dir()) && entry.file_name() == ".git")
                 && (p.starts_with(&within) || within.starts_with(p))
+                && !(outside && crate::outside_read::denied(p, filter_home.as_deref()))
         })
         .build();
     let mut paths = Vec::new();
@@ -283,8 +330,8 @@ pub fn search(
             continue;
         }
         let path = match crate::tools::agent_readable_repo_path(root, &rel) {
-            Ok(p) => p,
-            Err(_) => {
+            Ok(p) if !(outside && crate::outside_read::denied(&p, home.as_deref())) => p,
+            _ => {
                 excluded += 1;
                 continue;
             }

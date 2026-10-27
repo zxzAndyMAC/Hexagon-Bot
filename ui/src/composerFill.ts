@@ -32,6 +32,16 @@ export function insertComposerPath(path: string) {
   window.dispatchEvent(new CustomEvent<string>(COMPOSER_PATH_EVENT, { detail: path }))
 }
 
+/**
+ * ADR 0103：外部拖入（宿主 onDragDropEvent，落点为整个对话主区，D1a）给的绝对路径交给 Composer 分流——
+ * 图片成附件、其余成路径块。与「+」菜单的系统选择框走同一条 composer_add_paths。
+ */
+export const COMPOSER_ADD_PATHS_EVENT = 'hexagon:composer-add-paths'
+
+export function addComposerPaths(paths: string[]) {
+  window.dispatchEvent(new CustomEvent<string[]>(COMPOSER_ADD_PATHS_EVENT, { detail: paths }))
+}
+
 /** 已有草稿时追加到新一行，不覆盖负责人写了一半的话。 */
 export function mergeFill(draft: string, fill: string): string {
   return draft.trim() ? `${draft.replace(/\s+$/, '')}\n${fill}` : fill

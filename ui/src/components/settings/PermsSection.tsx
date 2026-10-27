@@ -20,6 +20,7 @@ import { DesktopPermissions } from '../DesktopPermissions'
 import { PermissionScope } from '../PermissionActions'
 import { ProjectDelegation } from '../ProjectDelegation'
 import { ReviewerModeRow } from './ReviewerModeRow'
+import { OutsideReadRow } from './OutsideReadRow'
 import { Empty, Group, InlineError, NeedsProject, SetHead, SetWrap, SkeletonRows, SRow } from './kit'
 import { tableCls } from './styles'
 
@@ -157,6 +158,7 @@ export function PermsSection({ projectless, onOpenProject }: { projectless: bool
       {projectless ? (
         <>
           <Group><SRow icon="computer" label={t('settingsUi.computerRow')} body={<DesktopPermissions />} /></Group>
+          <OutsideReadRow />
           <NeedsProject onOpen={onOpenProject} />
         </>
       ) : (
@@ -166,6 +168,8 @@ export function PermsSection({ projectless, onOpenProject }: { projectless: bool
             <div data-srow className="px-4 py-[13px]"><DesktopControlPanel inline /></div>
             <div data-srow className="border-t border-line-soft px-4 py-[13px]"><BrowserControlPanel inline /></div>
           </Group>
+          {/* ADR 0103：电脑 / 浏览器两行之后（components E5「项目外读取」）。 */}
+          <OutsideReadRow />
           <ProjectDelegation />
           {/* 原「自治」分区并入（2026-10-26 负责人裁决，见 ReviewerModeRow 头注释） */}
           <ReviewerModeRow />

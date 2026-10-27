@@ -9,16 +9,19 @@ import { IconButton } from '@/components/ui/icon-button'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { Spinner } from '@/components/ui/spinner'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
-import { bindingFor, formatBinding } from '../keymap'
+import { bindingFor, matches } from '../keymap'
+import { ShortcutKbd } from '@/components/ui/kbd'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import './composer.css'
 import { useTranslation } from 'react-i18next'
 import { useUiStore } from '../store'
-import { api, errText } from '../api'
+import { api, errText, isTauri } from '../api'
 import { Icon } from './Icon'
 import { ContextMeter } from './ContextMeter'
-import { COMPOSER_FILL_EVENT, COMPOSER_MENTION_EVENT, COMPOSER_PATH_EVENT, mergeFill, useFreshStartShown } from '../composerFill'
+import { COMPOSER_ADD_PATHS_EVENT, COMPOSER_FILL_EVENT, COMPOSER_MENTION_EVENT, COMPOSER_PATH_EVENT, mergeFill, useFreshStartShown } from '../composerFill'
 import { visiblePending } from '../decisions'
 import type { AttachRef } from '../gen/AttachRef'
+import type { ComposerAddition } from '../gen/ComposerAddition'
 import { ProjectFileMenu } from './FileMenu'
 import {
   atomicDeletion,
@@ -35,9 +38,10 @@ import {
 
 // 票 03：图片附件——粘贴/拖拽进 Composer → stage_attachment 落
 // .hexagon/inbox/ → chip 条可移除 → send/dispatch 带引用。
-// 前端拦截口径与核内一致：单图 ≤5MB、单条 ≤4 图、只收图片。
-const ATTACH_IMG_CAP = 5 * 1024 * 1024
-const ATTACH_MAX = 4
+// ADR 0103（2026-10-26 负责人裁决「图片不限额」）：不再拦张数与体量，发送时核内按请求预算
+// 降采样或降级为路径文本（attach_fit）。被否决：旧票 03 的 5MB / 4 张前端闸。粘贴只收图片。
+// 路径块每条消息最多 20 个（components D1「加入分流」）：草稿里已有几块只有界面看得见。
+const PATH_MAX = 20
 const IMG_EXT: Record<string, string> = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp',
 }
@@ -241,16 +245,8 @@ export function Composer() {
   const addFiles = async (files: File[]) => {
     if (submittingRef.current) return
     for (const f of files) {
-      if (attachments.length >= ATTACH_MAX) {
-        pushToast(t('composer.attachTooMany', { max: ATTACH_MAX }), 'err')
-        return
-      }
       if (!IMG_EXT[f.type]) {
         pushToast(t('composer.attachNotImage', { name: f.name }), 'err')
-        continue
-      }
-      if (f.size > ATTACH_IMG_CAP) {
-        pushToast(t('composer.attachTooBig', { name: f.name }), 'err')
         continue
       }
       try {
@@ -371,10 +367,102 @@ export function Composer() {
     return () => window.removeEventListener(COMPOSER_PATH_EVENT, onPath)
   }, [])
 
+  // ADR 0103（components D1「加入分流」）：系统选择框 / 外部拖入的绝对路径交核内分流——
+  // 图片进 inbox 成附件；其余成路径块（仓内相对、项目外绝对），整条消息最多 PATH_MAX 块；
+  // 敏感 / 开关已关 / 不存在逐类合并成一条 toast，不让一批拖入刷屏。
+  const applyAdditions = (adds: ComposerAddition[]) => {
+    const images: Staged[] = []
+    const paths: string[] = []
+    const refused = new Map<string, string[]>()
+    for (const { source, outcome } of adds) {
+      if (outcome.kind === 'image') images.push({ ...outcome.attach, preview: outcome.preview })
+      else if (outcome.kind === 'path') paths.push(outcome.path)
+      else refused.set(outcome.kind, [...(refused.get(outcome.kind) ?? []), source.split(/[\\/]/).filter(Boolean).pop() ?? source])
+    }
+    if (images.length) setAttachments((a) => [...a, ...images])
+    const room = Math.max(0, PATH_MAX - atoms.filter((a) => a.kind === 'path').length)
+    const ta = inputRef.current
+    let draft = text
+    let caret = ta && document.activeElement === ta ? (ta.selectionStart ?? draft.length) : draft.length
+    for (const path of paths.slice(0, room)) {
+      const next = insertPathToken(draft, caret, path)
+      if (!next) continue
+      draft = next.text
+      caret = next.caret
+    }
+    if (draft !== text) commitText(draft, caret)
+    if (paths.length > room) pushToast(t('composer.pathTooMany', { max: PATH_MAX }), 'err')
+    const keyOf: Record<string, string> = {
+      sensitive: 'composer.addSensitive', outside: 'composer.addOutside', missing: 'composer.addMissing', failed: 'composer.addFailed',
+    }
+    for (const [kind, names] of refused) {
+      const name = names.length > 1 ? `${names[0]} +${names.length - 1}` : names[0]
+      pushToast(t(keyOf[kind], { name }), 'err')
+    }
+    ta?.focus()
+  }
+  // 经 ref 读最新草稿：IPC 回来时闭包里的 text 可能已旧。
+  const applyRef = useRef(applyAdditions)
+  useEffect(() => { applyRef.current = applyAdditions })
+  const addPaths = async (paths: string[]) => {
+    if (submittingRef.current || paths.length === 0) return
+    try {
+      applyRef.current(await api.composerAddPaths(paths))
+    } catch (e) {
+      pushToast(errText(e), 'err')
+    }
+  }
+  const addPathsRef = useRef(addPaths)
+  useEffect(() => { addPathsRef.current = addPaths })
+  useEffect(() => {
+    const onAdd = (e: Event) => {
+      const paths = (e as CustomEvent<unknown>).detail
+      if (Array.isArray(paths)) void addPathsRef.current(paths.filter((p): p is string => typeof p === 'string'))
+    }
+    window.addEventListener(COMPOSER_ADD_PATHS_EVENT, onAdd)
+    return () => window.removeEventListener(COMPOSER_ADD_PATHS_EVENT, onAdd)
+  }, [])
+
+  // 「+」菜单两项都开系统原生选择框（宿主给绝对路径）；浏览器 dev 无路径，文件退回隐藏 input、文件夹不可用。
+  const openPicker = async (kind: 'files' | 'folder') => {
+    if (!isTauri) {
+      if (kind === 'files') fileInput.current?.click()
+      return
+    }
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog')
+      const picked = await open(kind === 'folder' ? { directory: true, multiple: false } : { multiple: true })
+      const list = picked == null ? [] : Array.isArray(picked) ? picked : [picked]
+      if (list.length) await addPathsRef.current(list)
+      else inputRef.current?.focus()
+    } catch (e) {
+      pushToast(errText(e), 'err')
+    }
+  }
+  const attachDisabled = submitting || mcpPending
+  const [menuOpen, setMenuOpen] = useState(false)
+  // interaction §7：composerAttach（默认 mod+U）/ composerAttachFolder 直接开选择框，不经菜单；只在工作台层生效。
+  const pickerRef = useRef({ openPicker, attachDisabled })
+  useEffect(() => { pickerRef.current = { openPicker, attachDisabled } })
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || useUiStore.getState().modalScope !== 'workbench') return
+      const kind = matches(e, bindingFor('composerAttach')) && bindingFor('composerAttach') ? 'files'
+        : bindingFor('composerAttachFolder') && matches(e, bindingFor('composerAttachFolder')) ? 'folder' : null
+      if (!kind) return
+      // 2026-10-26 评审：输入框被收起/隐藏时仍会弹选择框，选完的东西进了看不见的草稿。
+      const input = inputRef.current
+      if (!input?.isConnected || input.closest('[hidden],[inert],[aria-hidden="true"]')) return
+      e.preventDefault()
+      if (!pickerRef.current.attachDisabled) void pickerRef.current.openPicker(kind)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
   const mentionIds = team.filter((member) => atoms.some((atom) => atom.kind === 'mention'
     && (atom.value === member.role || atom.value === `${member.role}[${member.id}]`))).map((member) => member.id)
   const empty = !text.trim() && attachments.length === 0 && elements.length === 0
-  const attachBinding = formatBinding(bindingFor('composerAttach'))
 
   // ui-redesign 票 07（components D1，composer#mention/path/attach/mode）：
   // composer-wrap → 预检卡（D19，输入条正上方）→ 工具行 → 输入条（引用区 D3 → 输入 → 底栏）→ 引用说明。
@@ -424,7 +512,8 @@ export function Composer() {
               <ProjectFileMenu key={a.path} path={a.path} noInsert>
               <div data-attach-path={a.path} className="attach-chip">
                 <button type="button" className="attach-thumb" aria-label={t('composer.imageZoom', { name: a.name })} onClick={() => setZoom(a)}>
-                  <img src={a.preview} alt={a.name} />
+                  {/* 宿主解不开的大图不回传预览（attach_fit::preview_data_url），给占位图标 */}
+                  {a.preview ? <img src={a.preview} alt={a.name} /> : <Icon name="image" size={16} />}
                 </button>
                 <button type="button" className="attach-remove" aria-label={t('composer.attachRemove')} onClick={() => void removeAttachment(a)}>
                   <Icon name="close" size={12} />
@@ -522,10 +611,26 @@ export function Composer() {
             />
           </div>
         <div className="composer-bar">
-          <IconButton label={t('composer.attach')} action={attachBinding ? 'composerAttach' : undefined}
-            disabled={submitting || mcpPending || attachments.length >= ATTACH_MAX}
-            disabledReason={attachments.length >= ATTACH_MAX ? t('composer.attachTooMany', { max: ATTACH_MAX }) : undefined}
-            onClick={() => fileInput.current?.click()}><Icon name="plus" size={16} /></IconButton>
+          <DropdownMenu open={menuOpen} onOpenChange={(o) => setMenuOpen(o && !attachDisabled)}>
+            <DropdownMenuTrigger asChild>
+              <IconButton label={t('composer.attach')} action="composerAttach" disabled={attachDisabled} data-composer-add>
+                <Icon name="plus" size={16} />
+              </IconButton>
+            </DropdownMenuTrigger>
+            {/* components D1「+」添加菜单：向上弹、左对齐「+」；关闭后焦点回输入框（interaction §3）。 */}
+            <DropdownMenuContent side="top" align="start" data-composer-add-menu
+              onCloseAutoFocus={(e) => { e.preventDefault(); inputRef.current?.focus() }}>
+              <DropdownMenuItem icon={<Icon name="clip" size={16} />} onSelect={() => void openPicker('files')}
+                description={bindingFor('composerAttach') ? <ShortcutKbd binding={bindingFor('composerAttach')} /> : undefined}>
+                {t('composer.attachFiles')}
+              </DropdownMenuItem>
+              <DropdownMenuItem icon={<Icon name="folder" size={16} />} onSelect={() => void openPicker('folder')}
+                disabled={!isTauri}
+                description={bindingFor('composerAttachFolder') ? <ShortcutKbd binding={bindingFor('composerAttachFolder')} /> : undefined}>
+                {t('composer.attachFolder')}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <ProjectApprovalMode />
           <span className="sp" />
           <ContextMeter agentIds={mentionIds} />
@@ -547,7 +652,9 @@ export function Composer() {
         {zoom && <DialogContent className="attach-zoom w-auto max-w-[90vw] p-3" aria-describedby={undefined}
           onCloseAutoFocus={(e) => { e.preventDefault(); inputRef.current?.focus() }}>
           <DialogTitle className="sr-only">{t('composer.imageZoom', { name: zoom.name })}</DialogTitle>
-          <img src={zoom.preview} alt={zoom.name} className="block max-h-[80vh] max-w-[86vw] rounded-[var(--r-card)]" />
+          {zoom.preview
+            ? <img src={zoom.preview} alt={zoom.name} className="block max-h-[80vh] max-w-[86vw] rounded-[var(--r-card)]" />
+            : <div className="p-6 text-sm text-ink-3">{zoom.name}</div>}
           <IconButton ref={zoomCloseRef} className="attach-zoom-close absolute top-2 right-2 bg-surface" label={t('composer.previewClose')}
             onClick={() => setZoom(null)}><Icon name="close" size={14} /></IconButton>
         </DialogContent>}

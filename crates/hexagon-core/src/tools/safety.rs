@@ -124,6 +124,93 @@ pub(crate) fn agent_readable_repo_path(root: &Path, rel: &str) -> Result<PathBuf
     Ok(path)
 }
 
+/// Agent 读路径的判定结果：仓内路径沿用全部仓内规则；`outside` 标记仓根外的读取，
+/// 调用方据此留痕（ADR 0103）。
+pub(crate) struct AgentRead {
+    pub path: PathBuf,
+    pub outside: bool,
+}
+
+/// Agent 文件工具（读、找、搜）的读路径判定（ADR 0103，2026-10-26 负责人裁决放开全盘读）。
+/// 相对路径与落在仓内的绝对路径走 [`agent_readable_repo_path`] 原规则不变；仓根外的绝对
+/// 路径（含 `~/`）仅在应用级开关打开时放行，且须存在、过仓内凭据名规则与全盘黑名单。
+/// 评测工作区一律不放行——评测隔离（ADR 0007 余下部分）不随本开关变化。
+/// 代价模型：误拦花一次人工，漏拦是一次未审泄露——拿不准一律拒。
+pub(crate) fn agent_read_path(root: &Path, raw: &str) -> Result<AgentRead, ToolError> {
+    let started = std::time::Instant::now();
+    let expanded = crate::outside_read::expand_tilde(raw);
+    if !expanded.is_absolute() {
+        return agent_readable_repo_path(root, raw).map(|path| AgentRead {
+            path,
+            outside: false,
+        });
+    }
+    let root_c = root.canonicalize()?;
+    let resolved = match expanded.canonicalize() {
+        Ok(p) => p,
+        // 不存在的仓外路径无可读字节；仓内的交原规则给出同样的报错口径。
+        Err(e) if !expanded.starts_with(&root_c) && !expanded.starts_with(root) => {
+            return Err(e.into())
+        }
+        Err(_) => {
+            return agent_readable_repo_path(root, raw).map(|path| AgentRead {
+                path,
+                outside: false,
+            })
+        }
+    };
+    if resolved.starts_with(&root_c) {
+        let rel = resolved.strip_prefix(&root_c).unwrap_or(&resolved);
+        return agent_readable_repo_path(root, &rel.to_string_lossy()).map(|path| AgentRead {
+            path,
+            outside: false,
+        });
+    }
+    if !crate::outside_read::enabled() {
+        return Err(ToolError::PathEscape(format!(
+            "{raw} (reading outside the project is turned off in Hexagon settings)"
+        )));
+    }
+    let deny = |code: &'static str| {
+        crate::diag::note(
+            crate::diag::CLASS_REJECT,
+            true,
+            None,
+            None,
+            None,
+            None,
+            "outside_read",
+            code,
+            started,
+        );
+        ToolError::BadInput("sensitive content is not readable by agents".into())
+    };
+    if root.join(".hexagon/evaluation-worker").is_file() {
+        return Err(deny("evaluation_isolated"));
+    }
+    if sensitive_file_path(&resolved)
+        || crate::outside_read::denied(&resolved, crate::outside_read::home().as_deref())
+    {
+        return Err(deny("sensitive_outside"));
+    }
+    Ok(AgentRead {
+        path: resolved,
+        outside: true,
+    })
+}
+
+/// 项目外读取留痕（ADR 0103）：每次读仓根外路径记一条 System 事件，时间线以工具行显示，
+/// 不出待决卡。只记路径与工具名，不记内容。
+pub(crate) fn record_outside_read(db: &Db, ctx: &ToolContext, tool: &str, path: &Path) {
+    let _ = db.append_event(
+        &ctx.project_id,
+        crate::trace::EventKind::System,
+        json!({"kind":"outside_read","tool":tool,"path":path,"action_id":ctx.action_key}),
+        Some(&ctx.agent_id),
+        ctx.stage_run_id.as_deref(),
+    );
+}
+
 /// 权限规则文件：Agent 不得自改规则（内置 deny）。
 pub(crate) fn is_permission_rule_path(p: &str) -> bool {
     let lower = p.to_lowercase();

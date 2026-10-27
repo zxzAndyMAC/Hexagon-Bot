@@ -38,10 +38,6 @@ fn image_media_type(path: &std::path::Path, bytes: &[u8]) -> Option<&'static str
     (sniff_image(bytes) == Some(wanted)).then_some(wanted)
 }
 
-/// 票 03 附件上限：单图 ≤5MB、单条消息 ≤4 图（与 UI 拦截同一口径）。
-pub(crate) const ATTACH_IMG_CAP: usize = FS_IMAGE_CAP;
-pub(crate) const ATTACH_MAX_COUNT: usize = 4;
-
 pub struct FsRead;
 impl Tool for FsRead {
     fn name(&self) -> &str {
@@ -52,11 +48,12 @@ impl Tool for FsRead {
 - Use when: you need a file's contents, including before any edit — fs_patch and fs_write reject edits to files you have not read in this activation.
 - Do not use: to find files (fs_find), to search contents (fs_grep, sem_search), or for delivered artifacts under .hexagon/ (artifact_read).
 - `offset` / `limit` select a 1-based line range; the result reports `total_lines` and the `lines` you got. Use them for large files and for the spill files that trimmed results point to.
-- Errors: a missing path returns an I/O error; credential files are always denied; an offset past the end reports the file's line count."#
+- Paths outside the project: pass an absolute path (or `~/…`) the owner gave you; reading is allowed unless the owner turned it off in settings. Writes stay inside the project.
+- Errors: a missing path returns an I/O error; credential files and personal secret stores (SSH/cloud keys, keychains, browser profiles, mail) are always denied; an offset past the end reports the file's line count."#
     }
     fn input_schema(&self) -> Value {
         json!({"type":"object","properties":{
-            "path":{"type":"string","description":"repo-relative file path"},
+            "path":{"type":"string","description":"repo-relative file path, or an absolute path outside the project (read-only)"},
             "offset":{"type":"integer","minimum":1,"description":"first line to read, 1-based"},
             "limit":{"type":"integer","minimum":1,"description":"number of lines to read"}},
             "required":["path"]})
@@ -66,12 +63,16 @@ impl Tool for FsRead {
     }
     fn builtin_deny(&self, input: &Value, ctx: &ToolContext) -> Option<String> {
         let p = input["path"].as_str().unwrap_or("");
-        agent_readable_repo_path(&ctx.repo_root, p)
+        agent_read_path(&ctx.repo_root, p)
             .err()
             .map(|_| "content read policy denied this path".into())
     }
-    fn exec(&self, _db: &Db, input: &Value, ctx: &ToolContext) -> Result<Value, ToolError> {
-        let p = agent_readable_repo_path(&ctx.repo_root, str_arg(input, "path")?)?;
+    fn exec(&self, db: &Db, input: &Value, ctx: &ToolContext) -> Result<Value, ToolError> {
+        let read = agent_read_path(&ctx.repo_root, str_arg(input, "path")?)?;
+        let p = read.path;
+        if read.outside {
+            record_outside_read(db, ctx, "fs_read", &p);
+        }
         // 指纹取在读之前：读与取指纹之间若有人改文件，指纹是旧的，下次编辑
         // 判「读后已变」——偏差落在误判一侧（readstate 代价模型）。
         let before = readstate::stamp(&p);
@@ -404,15 +405,17 @@ impl Tool for FsFind {
     fn input_schema(&self) -> Value {
         json!({"type":"object","properties":{
             "pattern":{"type":"string","description":"glob like 'src/**/*.rs' or plain substring"},
-            "path":{"type":"string","description":"repo-relative directory or file scope; default ."}},
+            "path":{"type":"string","description":"repo-relative directory or file scope (default .), or an absolute directory outside the project"}},
             "required":["pattern"]})
     }
     fn risk(&self) -> RiskClass {
         RiskClass::Read
     }
-    fn exec(&self, _db: &Db, input: &Value, ctx: &ToolContext) -> Result<Value, ToolError> {
+    fn exec(&self, db: &Db, input: &Value, ctx: &ToolContext) -> Result<Value, ToolError> {
         let root = ctx.repo_root.canonicalize()?;
         let result = repo_search(
+            db,
+            "fs_find",
             &root,
             input,
             ctx,
@@ -439,16 +442,18 @@ impl Tool for FsGrep {
     fn input_schema(&self) -> Value {
         json!({"type":"object","properties":{
             "query":{"type":"string","description":"literal text to search for"},
-            "path":{"type":"string","description":"repo-relative directory or file scope; default ."},
+            "path":{"type":"string","description":"repo-relative directory or file scope (default .), or an absolute directory or file outside the project"},
             "glob":{"type":"string","description":"optional repo-relative path or basename glob; filters before reads"}},
             "required":["query"]})
     }
     fn risk(&self) -> RiskClass {
         RiskClass::Read
     }
-    fn exec(&self, _db: &Db, input: &Value, ctx: &ToolContext) -> Result<Value, ToolError> {
+    fn exec(&self, db: &Db, input: &Value, ctx: &ToolContext) -> Result<Value, ToolError> {
         let root = ctx.repo_root.canonicalize()?;
         let mut result = repo_search(
+            db,
+            "fs_grep",
             &root,
             input,
             ctx,
@@ -467,6 +472,8 @@ impl Tool for FsGrep {
 
 // 2026-09-29 scoped exploration: parent/child use one bounded search path.
 fn repo_search(
+    db: &Db,
+    tool: &str,
     root: &Path,
     input: &Value,
     ctx: &ToolContext,
@@ -483,7 +490,7 @@ fn repo_search(
     let deadline = ctx.deadline.map_or(deadline, |d| d.min(deadline));
     let started = std::time::Instant::now();
     let search_ctx = ctx.clone();
-    let result = crate::search::search(root, query, scope, glob, move || {
+    let check = move || {
         if std::time::Instant::now() >= deadline
             || search_ctx
                 .subagent
@@ -496,7 +503,28 @@ fn repo_search(
         }
         crate::evaluation::control::checkpoint(&search_ctx.repo_root)
             .map_err(|e| ToolError::Exec(e.to_string()))
-    });
+    };
+    // ADR 0103：绝对/`~/` 范围落在仓外时改走项目外搜索（同上限、剪黑名单、留痕）。
+    let outside = if Path::new(scope).is_absolute() || scope.starts_with('~') {
+        Some(agent_read_path(root, scope)?).filter(|r| r.outside)
+    } else {
+        None
+    };
+    let result = match outside {
+        Some(read) if read.path.is_dir() => {
+            record_outside_read(db, ctx, tool, &read.path);
+            crate::search::search_outside(&read.path, ".", query, glob, check)
+        }
+        Some(read) => {
+            // 单文件范围：只读这一个文件，不走父目录（见 search_outside 出处）。
+            record_outside_read(db, ctx, tool, &read.path);
+            let (Some(parent), Some(name)) = (read.path.parent(), read.path.file_name()) else {
+                return Err(ToolError::BadInput("invalid outside search path".into()));
+            };
+            crate::search::search_outside(parent, &name.to_string_lossy(), query, glob, check)
+        }
+        None => crate::search::search(root, query, scope, glob, check),
+    };
     if result.is_err() {
         crate::diag::note(
             crate::diag::CLASS_REJECT,

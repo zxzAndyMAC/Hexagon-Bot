@@ -40,6 +40,7 @@ export type ActionId =
   | 'computerModelSettings'
   | 'computerModelServices'
   | 'composerAttach'
+  | 'composerAttachFolder'
   | 'sessionPause'
   | 'sessionReconnect'
   | 'sessionResume'
@@ -179,7 +180,9 @@ const DEFAULTS: Record<ActionId, string> = {
   // ui-redesign 票 07：预检卡「打开模型服务」（control#readiness）与输入条「+ 附件」（D1）。
   // 默认无绑定，负责人可在设置·键盘指定；tooltip 跟随当前绑定。
   computerModelServices: '',
-  composerAttach: '',
+  // ADR 0103（2026-10-26 负责人裁决）：「添加文件或照片」默认 mod+U，直接开系统选择框；「添加文件夹」默认无绑定。
+  composerAttach: 'mod+u',
+  composerAttachFolder: '',
   sessionPause: 'alt+mod+shift+9',
   sessionReconnect: 'alt+mod+shift+0',
   sessionResume: 'alt+mod+shift+8',
@@ -368,7 +371,8 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'desktopPrepareCapture', labelKey: 'computer.prepare_capture' },
   { id: 'computerModelSettings', labelKey: 'computer.modelSettings' },
   { id: 'computerModelServices', labelKey: 'computer.modelServices' },
-  { id: 'composerAttach', labelKey: 'composer.attach' },
+  { id: 'composerAttach', labelKey: 'composer.attachFiles' },
+  { id: 'composerAttachFolder', labelKey: 'composer.attachFolder' },
   { id: 'sessionPause', labelKey: 'session.pause' },
   { id: 'sessionReconnect', labelKey: 'session.reconnect' },
   { id: 'sessionResume', labelKey: 'session.resume' },

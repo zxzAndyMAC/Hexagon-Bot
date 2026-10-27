@@ -18,6 +18,7 @@ import { FlowDialog } from './components/shell/FlowDialog'
 import { CapBanner } from './components/shell/UsageEntry'
 import { TooltipProvider } from './components/ui/tooltip'
 import { Composer } from './components/Composer'
+import { DropOverlay } from './components/DropOverlay'
 import { SettingsPage, type Section } from './components/SettingsPage'
 import { Launcher } from './components/Launcher'
 import { CommandPalette, type PaletteScope } from './components/CommandPalette'
@@ -44,6 +45,7 @@ export default function App() {
   const refreshFast = useUiStore((s) => s.refreshFast)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const settingsOpenRef = useRef(false)
+  const conversationRef = useRef<HTMLElement>(null)
   useEffect(() => { settingsOpenRef.current = settingsOpen }, [settingsOpen])
   const [computerSettings, setComputerSettings] = useState<Section>('general')
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -431,8 +433,8 @@ export default function App() {
         {!settingsOpen && <DesktopPermissions compact />}
         <div style={{ flex: 1, minHeight: 0, display: 'flex', position: 'relative' }}>
           {/* 主区对话（B6）：画布全宽 / 用量详情时随输入条一起收起——隐藏不卸载，草稿、附件、网页引用都保留（ADR 0090）。 */}
-          <main hidden={view !== 'chat'} data-conversation
-            style={{ flex: 1, minWidth: 0, display: view === 'chat' ? 'flex' : 'none', flexDirection: 'column',
+          <main ref={conversationRef} hidden={view !== 'chat'} data-conversation data-drop-zone
+            style={{ flex: 1, minWidth: 0, display: view === 'chat' ? 'flex' : 'none', flexDirection: 'column', position: 'relative',
               // 画布并排时对话列 560，否则 720（interaction §6）；时间线（票 05）读 --col-w
               ['--col-w' as string]: shell.canvas === 'side' ? '560px' : '720px' }}>
             <Header side={shell.side} />
@@ -453,6 +455,8 @@ export default function App() {
               <PendingDock />
               <Composer />
             </div>
+            {/* ADR 0103（components D1a）：外部拖入落点 = 整个对话主区 */}
+            <DropOverlay zone={conversationRef} />
           </main>
           {view === 'usage' && <UsageView narrowLead={narrowLead} />}
           {shell.canvas === 'side' && <CanvasHandle width={shell.canvasWidth} max={shell.canvasMax} />}

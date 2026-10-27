@@ -278,6 +278,11 @@ function SystemRow({ item }: { item: TimelineItem }) {
   const savedPermission = item.event.kind === 'permission_allowed' && item.event.payload.execution === 'queued'
   const label = sub === 'delegation_changed' && delegationLabel(t, item) ? delegationLabel(t, item)! : sub === 'tool_execution_started' ? t('ev.permission_executing', { tool: String(item.event.payload.tool ?? '') }) : savedPermission ? t('ev.permission_saved', { tool: String(item.event.payload.tool ?? '') }) : stopped ? t('ev.turn_interrupted') : autoStamp
     ? t('ev.stamped_auto', { stage: String(item.event.payload?.stage ?? '') })
+    : sub === 'outside_read'
+      // ADR 0103：项目外读取只留痕、不出卡；行内写工具与绝对路径（components C4）。
+      ? t('sys.outside_read', { tool: String(item.event.payload?.tool ?? ''), path: String(item.event.payload?.path ?? '') })
+      : sub === 'attachments_degraded' && item.event.payload?.reason === 'request_limit'
+        ? t('sys.attachments_degraded_request_limit', { count: Number(item.event.payload?.count ?? 0) })
     : sub
       ? trKey(t, `sys.${sub}`, sub)
       : trKey(t, `ev.${item.event.kind}`, item.event.kind)

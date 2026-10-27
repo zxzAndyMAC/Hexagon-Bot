@@ -48,12 +48,17 @@ afterEach(async () => {
 })
 
 describe('D1 输入条', () => {
-  it('+ 附件打开图片选择器，选中的图片走同一条附件通道', async () => {
+  // ADR 0103：「+」改为两行菜单；浏览器（非宿主）下「添加文件或照片」退回隐藏 file input。
+  it('+ 菜单「添加文件或照片」打开选择器，选中的图片走同一条附件通道', async () => {
     const stage = vi.spyOn(api, 'stageAttachment').mockResolvedValue({ media_type: 'image/png', path: '.hexagon/inbox/p.png', bytes: 3, name: 'p.png' })
     await mount(<Composer />)
     const picker = el.querySelector<HTMLInputElement>('input[type=file]')!
     const click = vi.spyOn(picker, 'click')
-    await act(async () => el.querySelector<HTMLButtonElement>('[aria-label="Attach images"]')!.click())
+    await act(async () => {
+      el.querySelector<HTMLElement>('[data-composer-add]')!.dispatchEvent(
+        new PointerEvent('pointerdown', { bubbles: true, button: 0, ctrlKey: false, pointerType: 'mouse' }))
+    })
+    await act(async () => document.querySelector<HTMLElement>('[data-composer-add-menu] [role=menuitem]')!.click())
     expect(click).toHaveBeenCalledOnce()
     expect(picker.accept).toContain('image/png')
     const file = new File([new Uint8Array([1, 2, 3])], 'p.png', { type: 'image/png' })

@@ -26,7 +26,8 @@ export type Atom = {
 
 export function findAtoms(text: string, roles: ReadonlySet<string>): Atom[] {
   const out: Atom[] = []
-  const re = /(^|\s)([@#]\S+)/g
+  // ADR 0103：带空白的路径写成 #"…"（同 commands::parse_tokens），引号段整块算一个路径块。
+  const re = /(^|\s)(#"[^"\n]+"|[@#]\S+)/g
   let m: RegExpExecArray | null
   while ((m = re.exec(text))) {
     const raw = m[2]
@@ -39,7 +40,7 @@ export function findAtoms(text: string, roles: ReadonlySet<string>): Atom[] {
       if (!role || !roles.has(role)) continue
       out.push({ kind: 'mention', value: role, start, end })
     } else {
-      const path = raw.slice(1)
+      const path = raw.startsWith('#"') ? raw.slice(2, -1) : raw.slice(1)
       if (!path) continue
       out.push({ kind: 'path', value: path, start, end })
     }
@@ -96,7 +97,9 @@ export function atomicDeletion(
 
 /** 票 12 拖入与手打 / # 弹层共用。只返回这一条路径，不拼接子文件。 */
 export function pathTokenText(path: string): string {
-  return `#${path.trim().replace(/^#+/, '')}`
+  const p = path.trim().replace(/^#+/, '')
+  // ADR 0103：项目外路径常带空格（「~/My Docs/」），裸 #路径 会在空格处断开；加引号，core 分词认 #"…"。
+  return /\s/.test(p) ? `#"${p}"` : `#${p}`
 }
 
 /** 文件树 → 输入框。见文件头：不走 Files / text/plain。 */

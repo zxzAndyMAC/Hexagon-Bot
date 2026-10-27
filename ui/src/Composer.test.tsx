@@ -1,12 +1,14 @@
 import { describe, expect, it, beforeEach, vi, afterEach } from 'vitest'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import './i18n'
 import { ComputerTaskReadiness } from './components/ComputerTaskReadiness'
 import { Composer } from './components/Composer'
 import { FileTree } from './components/FileTree'
 import { TooltipProvider } from './components/ui/tooltip'
-import { atomicDeletion, findAtoms } from './composerAtoms'
+import { atomicDeletion, findAtoms, pathTokenText } from './composerAtoms'
+import { addComposerPaths } from './composerFill'
+import { hitsZone } from './components/DropOverlay'
+import i18n from './i18n'
 import { useUiStore } from './store'
 import { api } from './api'
 import type { TeamRow } from './gen/TeamRow'
@@ -179,27 +181,102 @@ describe('Composer 图片附件（票 03）', () => {
     root.unmount()
   })
 
-  it('超限前端拦截：>5MB / 非图片 / 超 4 图 不触 IPC', async () => {
+  // ADR 0103（2026-10-26 负责人裁决「图片不限额」）：暂存不再拦 >5MB / 第 5 张；
+  // 发送时由 core attach_fit 降采样或降级为路径。前端只剩「不是图片」这一闸。
+  it('前端只拦非图片；大图与第 5 张照常暂存', async () => {
     const stageSpy = vi.spyOn(api, 'stageAttachment').mockResolvedValue({
       media_type: 'image/png', path: '.hexagon/inbox/a.png', bytes: 11, name: 'x.png',
     })
     const toastSpy = vi.fn()
     useUiStore.setState({ pushToast: toastSpy })
     const { el, root } = await render(<Composer />)
-    // 非图片
-    const txt = new File(['hi'], 'a.txt', { type: 'text/plain' })
-    await pasteEvent(el, [txt])
+    await pasteEvent(el, [new File(['hi'], 'a.txt', { type: 'text/plain' })])
     expect(stageSpy).not.toHaveBeenCalled()
     expect(toastSpy).toHaveBeenCalled()
-    // >5MB
     await pasteEvent(el, [imgFile('big.png', 5 * 1024 * 1024 + 1)])
-    expect(stageSpy).not.toHaveBeenCalled()
-    // 满 4 图后再来一张
     for (let i = 0; i < 4; i++) await pasteEvent(el, [imgFile(`s${i}.png`)])
-    expect(stageSpy).toHaveBeenCalledTimes(4)
-    await pasteEvent(el, [imgFile('one-more.png')])
-    expect(stageSpy).toHaveBeenCalledTimes(4)
+    expect(stageSpy).toHaveBeenCalledTimes(5)
     root.unmount()
+  })
+})
+
+// ADR 0103：「+」菜单 / 原生选择框 / 外部拖入同走 addPaths（components D1「加入分流」）。
+describe('Composer 加入分流（ADR 0103）', () => {
+  beforeEach(() => {
+    useUiStore.setState({ mode: 'pack', fastRole: null, team: [], pending: [], timeline: [] })
+  })
+  afterEach(() => vi.restoreAllMocks())
+
+  const add = (paths: string[]) => act(async () => {
+    addComposerPaths(paths)
+    await new Promise((r) => setTimeout(r, 0))
+  })
+
+  it('「+」打开两行菜单：添加文件或照片 / 添加文件夹', async () => {
+    const { el, root } = await render(<Composer />)
+    const trigger = el.querySelector<HTMLElement>('[data-composer-add]')!
+    await act(async () => {
+      trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, ctrlKey: false, pointerType: 'mouse' }))
+    })
+    const menu = document.querySelector('[data-composer-add-menu]')!
+    const items = [...menu.querySelectorAll('[role=menuitem]')].map((n) => n.textContent)
+    expect(items).toHaveLength(2)
+    expect(items[0]).toContain(i18n.t('composer.attachFiles'))
+    expect(items[1]).toContain(i18n.t('composer.attachFolder'))
+    root.unmount()
+  })
+
+  it('图片成附件、路径成路径块，敏感路径只 toast', async () => {
+    vi.spyOn(api, 'composerAddPaths').mockResolvedValue([
+      { source: '/x/shot.png', outcome: { kind: 'image', preview: 'data:image/png;base64,AA',
+        attach: { media_type: 'image/png', path: '.hexagon/inbox/shot.png', bytes: 2, name: 'shot.png' } } },
+      { source: '/Users/me/My Docs', outcome: { kind: 'path', path: '~/My Docs/' } },
+      { source: '/Users/me/.ssh', outcome: { kind: 'sensitive' } },
+    ])
+    const toastSpy = vi.fn()
+    useUiStore.setState({ pushToast: toastSpy })
+    const { el, root } = await render(<Composer />)
+    await add(['/x/shot.png', '/Users/me/My Docs', '/Users/me/.ssh'])
+    expect(el.querySelectorAll('.attach-chip')).toHaveLength(1)
+    expect(el.querySelector('textarea')!.value).toContain('#"~/My Docs/"')
+    expect(toastSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(toastSpy.mock.calls[0])).toContain('.ssh')
+    root.unmount()
+  })
+
+  it('每条消息最多 20 个路径块，超出跳过并 toast', async () => {
+    const paths = Array.from({ length: 22 }, (_, i) => `/p/f${i}.txt`)
+    vi.spyOn(api, 'composerAddPaths').mockResolvedValue(
+      paths.map((p) => ({ source: p, outcome: { kind: 'path' as const, path: p } })))
+    const toastSpy = vi.fn()
+    useUiStore.setState({ pushToast: toastSpy })
+    const { el, root } = await render(<Composer />)
+    await add(paths)
+    const text = el.querySelector('textarea')!.value
+    expect(findAtoms(text, new Set()).filter((a) => a.kind === 'path')).toHaveLength(20)
+    expect(toastSpy).toHaveBeenCalled()
+    root.unmount()
+  })
+})
+
+describe('带空白的路径块（ADR 0103）', () => {
+  it('pathTokenText 给含空白的路径加引号，findAtoms 认回去', () => {
+    expect(pathTokenText('src/main.rs')).toBe('#src/main.rs')
+    const tok = pathTokenText('~/My Docs/a b.pdf')
+    expect(tok).toBe('#"~/My Docs/a b.pdf"')
+    expect(findAtoms(`看 ${tok} `, new Set())).toEqual([
+      { kind: 'path', value: '~/My Docs/a b.pdf', start: 2, end: 2 + tok.length },
+    ])
+  })
+})
+
+describe('拖放落点（ADR 0103 D1a）', () => {
+  it('hitsZone 按物理像素换算后判落点', () => {
+    const zone = document.createElement('main')
+    zone.getBoundingClientRect = () => ({ left: 100, top: 50, right: 500, bottom: 450, width: 400, height: 400, x: 100, y: 50, toJSON: () => ({}) })
+    expect(hitsZone(zone, { x: 400, y: 200 }, 2)).toBe(true)
+    expect(hitsZone(zone, { x: 100, y: 200 }, 2)).toBe(false)
+    expect(hitsZone(null, { x: 400, y: 200 }, 2)).toBe(false)
   })
 })
 

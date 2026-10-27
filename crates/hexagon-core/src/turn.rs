@@ -1084,49 +1084,70 @@ fn run_turn_impl(
     // 票 03：负责人附件注入。vision 槽 → Image 块进首条 user 消息；
     // 非 vision 槽 → [image: name](path) 降级文本 + attachments_degraded
     // 事件（时间线提示行）。字节嗅探复核——行内 media_type 不可信。
+    // ADR 0103：附件不限张数/体量；单图超限先降采样，超单次请求预算
+    // （张数/总字节）的转路径文本，事件 reason 区分 no_vision / request_limit。
     if !attachments.is_empty() {
         let vision = ctx.caps.contains("vision");
-        let mut degraded = 0usize;
-        for r in attachments.iter().take(crate::tools::ATTACH_MAX_COUNT) {
+        let (mut degraded, mut over_budget) = (0usize, 0usize);
+        let (mut sent, mut sent_bytes) = (0usize, 0usize);
+        for r in attachments {
+            if !r.path.starts_with(".hexagon/inbox/") {
+                continue;
+            }
             let Ok(p) = crate::tools::readable_repo_path(&ctx.repo_root, &r.path) else {
                 continue;
             };
-            let blk = if r.path.starts_with(".hexagon/inbox/") {
-                std::fs::read(&p).ok().and_then(|b| {
-                    (b.len() <= crate::tools::ATTACH_IMG_CAP
-                        && crate::tools::sniff_image(&b) == Some(r.media_type.as_str()))
-                    .then(|| {
-                        if vision {
-                            use base64::Engine;
-                            ContentBlock::Image {
-                                media_type: r.media_type.clone(),
-                                data: base64::engine::general_purpose::STANDARD.encode(&b),
-                            }
-                        } else {
-                            degraded += 1;
-                            ContentBlock::Text {
-                                text: format!("[image: {}]({})", r.name, r.path),
-                            }
-                        }
-                    })
-                })
-            } else {
-                None
+            let Some(b) = std::fs::read(&p)
+                .ok()
+                .filter(|b| crate::tools::sniff_image(b) == Some(r.media_type.as_str()))
+            else {
+                continue;
             };
-            if let Some(blk) = blk {
-                if let Some(m) = messages.get_mut(1) {
-                    m.content.push(blk);
+            let path_text = || ContentBlock::Text {
+                text: format!("[image: {}]({})", r.name, r.path),
+            };
+            let blk = if !vision {
+                degraded += 1;
+                path_text()
+            } else {
+                let fitted = (sent < crate::attach_fit::REQUEST_MAX_IMAGES)
+                    .then(|| {
+                        crate::attach_fit::fit(&b, &r.media_type, crate::attach_fit::IMG_SEND_CAP)
+                    })
+                    .flatten()
+                    .filter(|(out, _)| {
+                        sent_bytes + out.len() <= crate::attach_fit::REQUEST_IMAGE_BYTES
+                    });
+                match fitted {
+                    Some((out, media_type)) => {
+                        use base64::Engine;
+                        sent += 1;
+                        sent_bytes += out.len();
+                        ContentBlock::Image {
+                            media_type,
+                            data: base64::engine::general_purpose::STANDARD.encode(&out),
+                        }
+                    }
+                    None => {
+                        over_budget += 1;
+                        path_text()
+                    }
                 }
+            };
+            if let Some(m) = messages.get_mut(1) {
+                m.content.push(blk);
             }
         }
-        if degraded > 0 {
-            db.append_event(
-                &ctx.project_id,
-                EventKind::System,
-                json!({"kind": "attachments_degraded", "count": degraded}),
-                Some(&ctx.agent_id),
-                ctx.stage_run_id.as_deref(),
-            )?;
+        for (count, reason) in [(degraded, "no_vision"), (over_budget, "request_limit")] {
+            if count > 0 {
+                db.append_event(
+                    &ctx.project_id,
+                    EventKind::System,
+                    json!({"kind": "attachments_degraded", "count": count, "reason": reason}),
+                    Some(&ctx.agent_id),
+                    ctx.stage_run_id.as_deref(),
+                )?;
+            }
         }
     }
 

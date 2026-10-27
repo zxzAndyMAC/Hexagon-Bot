@@ -65,6 +65,7 @@ import type { RepoFileSnapshot } from './gen/RepoFileSnapshot'
 import type { ProjectIdentity } from './gen/ProjectIdentity'
 import type { CmdError } from './gen/CmdError'
 import type { AttachRef } from './gen/AttachRef'
+import type { ComposerAddition } from './gen/ComposerAddition'
 import type { SandboxStatus } from './gen/SandboxStatus'
 import type { QueuedCard } from './gen/QueuedCard'
 import type { TurnDelta } from './gen/TurnDelta'
@@ -378,6 +379,8 @@ export const api = {
   // 票 03：粘贴/拖拽图片先暂存 .hexagon/inbox/，发送时带引用
   stageAttachment: (name: string, bytes: Uint8Array) =>
     call<AttachRef>('stage_attachment', { name, bytes: Array.from(bytes) }),
+  /** ADR 0103：「+」菜单系统选择框 / 外部拖入给的绝对路径 → 图片入 inbox，其余成路径块正文（与入参同序）。 */
+  composerAddPaths: (paths: string[]) => call<ComposerAddition[]>('composer_add_paths', { paths }),
   discardAttachments: (refs: AttachRef[]) =>
     call<void>('discard_attachments', { refs }),
   // ui-audit-2 票 09：composer # 路径补全（仓根有界遍历，≤60 条）
@@ -493,6 +496,9 @@ export const api = {
   installSkillPath: (path: string) => call<string>('install_skill_path', { path }),
   setSkillMuted: (name: string, enabled: boolean) =>
     call<void>('set_skill_muted', { name, enabled }),
+  // ADR 0103：项目外读取（应用级开关，缺省开）
+  outsideReadGet: () => call<boolean>('outside_read_get'),
+  outsideReadSet: (enabled: boolean) => call<void>('outside_read_set', { enabled }),
   setUiLanguage: (code: string) => call<void>('set_ui_language', { code }),
   promptCatalog: () => call<PromptEntry[]>('prompt_catalog'),
   translatePrompts: (lang: string, force: boolean) =>
@@ -1626,6 +1632,11 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
       return { media_type: media, path: `.hexagon/inbox/mock-${Date.now()}.${ext}`, bytes: (args?.bytes as unknown[] | undefined)?.length ?? 0, name } as T
     }
     case 'discard_attachments': return null as T
+    // ADR 0103：dev 下拖入 / 选择框给的路径一律回路径块（mock 不读盘，分不出图片）。
+    case 'composer_add_paths':
+      return ((args?.paths as string[] | undefined) ?? []).map((source) => ({
+        source, outcome: { kind: 'path', path: source.replace(/^\/mock\//, '') },
+      })) as T
     case 'project_skill_document': return { project_root: '/mock', skill: String(args?.skill), digest: 'mock', content: '# Project skill' } as T
     case 'save_project_skill_document': return args?.document as T
     case 'experience_limits': return { entry_chars: 2000, load_count: 10, load_chars: 8000 } as T
@@ -1803,6 +1814,10 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
       throw new Error('Desktop app required')
     case 'sandbox_status':
       return { mode: 'seatbelt', available: true, note: 'mock sandboxed' } as T
+    case 'outside_read_get':
+      return true as T
+    case 'outside_read_set':
+      return undefined as T
     case 'list_skills':
       return [
         { name: 'spec-writing', description: '规格书写规范', origin: 'builtin', enabled: true },

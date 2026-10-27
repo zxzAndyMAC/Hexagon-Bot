@@ -1658,3 +1658,160 @@ proptest::proptest! {
         proptest::prop_assert!(!effect_uncertain(RiskClass::Read, &error));
     }
 }
+
+// ---- ADR 0103 项目外读取 ----
+
+fn outside_fixture() -> tempfile::TempDir {
+    let ext = tempfile::tempdir().unwrap();
+    fs::write(ext.path().join("notes.md"), "outside marker line\n").unwrap();
+    fs::create_dir_all(ext.path().join("sub")).unwrap();
+    fs::write(ext.path().join("sub/deep.txt"), "outside marker deep\n").unwrap();
+    // 其他 Hexagon 项目的宿主状态与凭据名：读放开后仍不可读。
+    fs::create_dir_all(ext.path().join(".hexagon")).unwrap();
+    fs::write(
+        ext.path().join(".hexagon/trace.txt"),
+        "outside marker hidden\n",
+    )
+    .unwrap();
+    fs::write(ext.path().join("id_rsa"), "outside marker key\n").unwrap();
+    ext
+}
+
+#[test]
+fn outside_read_follows_setting_and_leaves_a_trace() {
+    let (db, reg, ctx, _dir) = setup();
+    let ext = outside_fixture();
+    let file = ext.path().join("notes.md");
+    let file = file.to_string_lossy().into_owned();
+    {
+        let _off = crate::outside_read::test_override(false);
+        let out = reg
+            .call(&db, &ctx, "fs_read", json!({"path": file}))
+            .unwrap();
+        assert!(
+            matches!(out, CallOutcome::Denied(_)),
+            "关闭时仓外读必须被拒"
+        );
+    }
+    let _on = crate::outside_read::test_override(true);
+    let out = reg
+        .call(&db, &ctx, "fs_read", json!({"path": file}))
+        .unwrap();
+    let CallOutcome::Done(v) = out else {
+        panic!("开启时仓外读放行: {out:?}")
+    };
+    assert_eq!(v["content"], "outside marker line\n");
+    let traces = db
+        .timeline("p1", None, 50, Some(&[EventKind::System]))
+        .unwrap();
+    assert!(traces
+        .iter()
+        .any(|t| t.event.payload["kind"] == "outside_read"
+            && t.event.payload["tool"] == "fs_read"
+            && t.event.payload["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("notes.md"))));
+    // 写仍限项目：开关不放开写。
+    let out = reg.call(&db, &ctx, "fs_write", json!({"path": file, "content": "x"}));
+    assert!(matches!(out, Err(ToolError::PathEscape(_))), "{out:?}");
+}
+
+#[test]
+fn outside_read_still_denies_secrets_and_other_projects_state() {
+    let (db, reg, ctx, _dir) = setup();
+    let ext = outside_fixture();
+    let _on = crate::outside_read::test_override(true);
+    for p in [".hexagon/trace.txt", "id_rsa"] {
+        let path = ext.path().join(p).to_string_lossy().into_owned();
+        let out = reg
+            .call(&db, &ctx, "fs_read", json!({"path": path}))
+            .unwrap();
+        assert!(matches!(out, CallOutcome::Denied(_)), "{p}: {out:?}");
+    }
+}
+
+#[test]
+fn outside_read_is_refused_in_evaluation_workers() {
+    // 判定面直测：真评测工作区还要控制文件，与本条无关。
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".hexagon")).unwrap();
+    fs::write(dir.path().join(".hexagon/evaluation-worker"), "").unwrap();
+    let ext = outside_fixture();
+    let _on = crate::outside_read::test_override(true);
+    let path = ext.path().join("notes.md").to_string_lossy().into_owned();
+    assert!(agent_read_path(dir.path(), &path).is_err());
+    fs::remove_file(dir.path().join(".hexagon/evaluation-worker")).unwrap();
+    assert!(agent_read_path(dir.path(), &path).is_ok_and(|r| r.outside));
+}
+
+#[test]
+fn outside_search_returns_absolute_paths_and_prunes_protected_state() {
+    let (db, reg, ctx, _dir) = setup();
+    let ext = outside_fixture();
+    let _on = crate::outside_read::test_override(true);
+    let scope = ext.path().to_string_lossy().into_owned();
+    let out = reg
+        .call(
+            &db,
+            &ctx,
+            "fs_grep",
+            json!({"query": "outside marker", "path": scope}),
+        )
+        .unwrap();
+    let CallOutcome::Done(v) = out else {
+        panic!("{out:?}")
+    };
+    let paths: Vec<String> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["path"].as_str().unwrap().to_string())
+        .collect();
+    let canon = ext.path().canonicalize().unwrap();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(
+        paths.iter().all(|p| Path::new(p).starts_with(&canon)),
+        "{paths:?}"
+    );
+    assert!(paths
+        .iter()
+        .all(|p| !p.contains(".hexagon") && !p.ends_with("id_rsa")));
+    assert_eq!(v["coverage"]["outside_project"], true);
+    let out = reg
+        .call(
+            &db,
+            &ctx,
+            "fs_find",
+            json!({"pattern": "*.txt", "path": scope}),
+        )
+        .unwrap();
+    let CallOutcome::Done(v) = out else {
+        panic!("{out:?}")
+    };
+    let found: Vec<&str> = v["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.as_str())
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].ends_with("sub/deep.txt"));
+    // 单文件范围
+    let one = ext.path().join("notes.md").to_string_lossy().into_owned();
+    let out = reg
+        .call(
+            &db,
+            &ctx,
+            "fs_grep",
+            json!({"query": "marker", "path": one}),
+        )
+        .unwrap();
+    let CallOutcome::Done(v) = out else {
+        panic!("{out:?}")
+    };
+    assert_eq!(v["count"], 1);
+    // 2026-10-26 评审：单文件曾按「父目录 + 文件名 glob」整树遍历（父目录是 `~` 就是全家目录）。
+    // 现在只看父目录的直接子项（根 + 4 项），不下钻 `sub/`。
+    assert_eq!(v["coverage"]["files_searched"], 1, "{}", v["coverage"]);
+    assert_eq!(v["coverage"]["entries_visited"], 5, "{}", v["coverage"]);
+}

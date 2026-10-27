@@ -8,9 +8,29 @@ use crate::db::Db;
 use crate::trace::{MessageToken, TraceError};
 
 /// composer 的 @/# 解析：[@名字]→mention，[#路径]→path 指针。
+/// ADR 0103：项目外路径常含空格（`Application Support`），路径块另有引号形
+/// `#"~/My Docs/a.pdf"`——引号内到下一个 `"` 为止，不跨行。
 pub fn parse_tokens(body: &str) -> Vec<MessageToken> {
     let mut out = Vec::new();
-    for word in body.split_whitespace() {
+    let mut rest = body;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(q) = rest.strip_prefix("#\"") {
+            let close = q.find(['"', '\n']).filter(|&i| q.as_bytes()[i] == b'"');
+            if let Some(i) = close.filter(|&i| i > 0) {
+                out.push(MessageToken::PathRef {
+                    path: q[..i].to_string(),
+                });
+                rest = &q[i + 1..];
+                continue;
+            }
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
         if let Some(name) = word.strip_prefix('@') {
             if !name.is_empty() {
                 out.push(MessageToken::Mention {
@@ -166,7 +186,7 @@ pub fn send_via_control_with_elements(
 // ---------- 票 03：图片附件暂存（.hexagon/inbox/） ----------
 
 /// 附件落盘（Composer 粘贴/拖拽 → 发送前）：魔数嗅探（不信声明的
-/// MIME/扩展名）→ 限尺寸 → `.hexagon/inbox/att-<ulid>.<ext>` 写文件，
+/// MIME/扩展名）→ `.hexagon/inbox/att-<ulid>.<ext>` 写文件，
 /// 返回 AttachRef 供 send_message 落行引用。
 /// 防撞：ulid 由 db.next_id 供给（内容哈希在文件名里防同内容重写）。
 pub fn stage_attachment(
@@ -176,12 +196,8 @@ pub fn stage_attachment(
     bytes: &[u8],
 ) -> Result<crate::trace::AttachRef, AttachError> {
     let mt = crate::tools::sniff_image(bytes).ok_or_else(|| AttachError::NotImage(name.into()))?;
-    if bytes.len() > crate::tools::ATTACH_IMG_CAP {
-        return Err(AttachError::TooBig {
-            name: name.into(),
-            bytes: bytes.len() as i64,
-        });
-    }
+    // ADR 0103：暂存不限体量与张数（旧票 03 的 5MB 闸已撤）；送模型前由
+    // attach_fit 降采样 / 按请求预算降级。
     let dir = repo_root.join(".hexagon/inbox");
     std::fs::create_dir_all(&dir)?;
     let _ = std::fs::write(dir.join(".gitignore"), "*\n");
@@ -223,8 +239,6 @@ pub fn discard_attachments(repo_root: &std::path::Path, refs: &[crate::trace::At
 pub enum AttachError {
     #[error("not an image: {0}")]
     NotImage(String),
-    #[error("image too large: {name} ({bytes}B)")]
-    TooBig { name: String, bytes: i64 },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -483,6 +497,25 @@ mod tests {
         std::fs::write(root.join("ok.rs"), "").unwrap();
         let got = repo_paths(root, "", 60);
         assert_eq!(got, vec!["ok.rs".to_string()]); // 逃逸链接既不列也不穿透
+    }
+
+    #[test]
+    fn quoted_path_tokens_keep_spaces() {
+        let t = parse_tokens("看 #\"~/My Docs/a.pdf\" 和 #src/x.rs 以及 #\"未闭合");
+        assert_eq!(
+            t,
+            vec![
+                MessageToken::PathRef {
+                    path: "~/My Docs/a.pdf".into()
+                },
+                MessageToken::PathRef {
+                    path: "src/x.rs".into()
+                },
+                MessageToken::PathRef {
+                    path: "\"未闭合".into()
+                },
+            ]
+        );
     }
 
     #[test]

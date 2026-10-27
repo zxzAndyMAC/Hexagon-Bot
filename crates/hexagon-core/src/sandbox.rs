@@ -313,7 +313,7 @@ pub(crate) fn runtime_version_spec(root: &Path) -> SandboxSpec {
     let Ok(rules) = hardlink_rules(&aliases) else {
         return SandboxSpec::Unavailable;
     };
-    let mut profile = seatbelt_profile_with_roots(root, &canon, &[], false, true, &roots);
+    let mut profile = seatbelt_profile_with_roots(root, &canon, &[], false, true, &roots, false);
     profile.push_str(&rules);
     if profile.len() > 64 * 1024 {
         return SandboxSpec::Unavailable;
@@ -787,6 +787,80 @@ fn sbq(p: &Path) -> String {
         .replace('"', "\\\"")
 }
 
+/// 不分大小写的路径前缀正则（macOS 默认卷不分大小写；与文件工具的小写比较同口径）。
+fn ci_prefix_regex(path: &str) -> String {
+    format!("^{}(/|$)", ci_body(path))
+}
+
+/// 不锚定的段序列正则：`/{rel}` 出现在任意位置（与 `outside_read::denied` 同判，
+/// 2026-10-26 评审：firmlink `/System/Volumes/Data$HOME`、快照挂载绕过前缀锚定）。
+fn ci_segment_regex(rel: &str) -> String {
+    format!("/{}(/|$)", ci_body(rel.trim_start_matches('/')))
+}
+
+fn ci_body(path: &str) -> String {
+    let mut out = String::new();
+    for c in path.chars() {
+        if c.is_ascii_alphabetic() {
+            out.push_str(&format!(
+                "[{}{}]",
+                c.to_ascii_lowercase(),
+                c.to_ascii_uppercase()
+            ));
+        } else if !c.is_ascii()
+            || c.is_ascii_alphanumeric()
+            || c == '/'
+            || c == '_'
+            || c == '-'
+            || c == ' '
+        {
+            out.push(c);
+        } else if c == '"' {
+            out.push_str("\\\"");
+        } else {
+            out.push_str(&format!("\\{c}"));
+        }
+    }
+    out
+}
+
+/// 项目外读取的 Seatbelt 段：全盘可读，黑名单拒（与 `outside_read::denied` 同一份名单），
+/// 仓库自身再放行（最后匹配者胜）。
+fn outside_read_rules(repo: &Path, canon: &Path) -> String {
+    use crate::outside_read::{DATA_VOLUME, HOME_DENY, SYSTEM_DENY};
+    let mut rules = String::from("(allow file-read-data (subpath \"/\"))\n");
+    let mut deny = |re: String| {
+        rules.push_str(&format!("(deny file-read-data (regex #\"{re}\"))\n"));
+    };
+    for sys in SYSTEM_DENY {
+        if sys.trim_start_matches('/').contains('/') {
+            deny(ci_segment_regex(sys));
+        } else {
+            deny(ci_prefix_regex(sys));
+            deny(ci_prefix_regex(&format!("{DATA_VOLUME}{sys}")));
+        }
+    }
+    for rel in HOME_DENY {
+        deny(ci_segment_regex(rel));
+    }
+    deny("/\\.[hH][eE][xX][aA][gG][oO][nN](/|$)".to_string());
+    // 文件名规则同 `outside_read::denied_name`。
+    let exts = crate::outside_read::CRED_EXTS
+        .iter()
+        .map(|e| ci_body(e))
+        .collect::<Vec<_>>()
+        .join("|");
+    deny(format!("/\\.?{}(\\.({exts}))?$", ci_body("credentials")));
+    deny(format!("/\\.[^/]*{}$", ci_body("_history")));
+    for root in [repo, canon] {
+        rules.push_str(&format!(
+            "(allow file-read-data (subpath \"{}\"))\n",
+            sbq(root)
+        ));
+    }
+    rules
+}
+
 /// Exact literal or directory/** scope only; unsupported patterns must fail closed.
 fn glob_write_prefix(repo: &Path, glob: &str) -> Option<PathBuf> {
     let literal = glob.strip_suffix("/**").unwrap_or(glob);
@@ -811,7 +885,18 @@ fn seatbelt_profile(
     net: bool,
     read_only: bool,
 ) -> String {
-    seatbelt_profile_with_roots(repo, canon, globs, net, read_only, &read_roots(canon))
+    // ADR 0103：应用级开关开且非评测工作区时放开全盘读；评测隔离不随开关变化。
+    let outside =
+        crate::outside_read::enabled() && !canon.join(".hexagon/evaluation-worker").is_file();
+    seatbelt_profile_with_roots(
+        repo,
+        canon,
+        globs,
+        net,
+        read_only,
+        &read_roots(canon),
+        outside,
+    )
 }
 
 fn seatbelt_profile_with_roots(
@@ -821,6 +906,7 @@ fn seatbelt_profile_with_roots(
     net: bool,
     read_only: bool,
     roots: &[PathBuf],
+    outside: bool,
 ) -> String {
     // reliability 05: unrestricted signals let a claimed read-only MCP kill
     // host/parent processes. Only processes in the same sandbox may be signalled.
@@ -843,6 +929,9 @@ fn seatbelt_profile_with_roots(
             "(allow file-read-data (subpath \"{}\"))\n",
             sbq(root)
         ));
+    }
+    if outside {
+        prof.push_str(&outside_read_rules(repo, canon));
     }
     // reliability 03: inventory covers existing aliases; prohibit creating new
     // hardlinks after that inventory instead of relying on filename filtering.
@@ -1043,7 +1132,7 @@ mod tests {
                     prop_assert!(!roots.contains(&Path::new(&home).join(rel)));
                 }
             }
-            let profile = seatbelt_profile_with_roots(&repo, &repo, &[], false, true, &roots);
+            let profile = seatbelt_profile_with_roots(&repo, &repo, &[], false, true, &roots, false);
             prop_assert!(subs_of(&profile).is_empty());
             prop_assert!(!profile.contains("(allow network"));
             prop_assert!(profile.contains("(deny file-link)"));
@@ -1082,6 +1171,26 @@ mod tests {
                         .any(|w| s.starts_with(w));
                 prop_assert!(ok, "grant outside repo: {s}\n{p}");
             }
+        }
+
+        /// D12（ADR 0103）：放开读不放开写——outside=true 的 profile 里写授权仍只落在
+        /// repo 内或固定白名单，且全盘黑名单的拒读规则一条不少。
+        #[test]
+        fn outside_read_profile_never_widens_writes(
+            globs in proptest::collection::vec("[a-zA-Z0-9._/*?-]{0,40}", 0..6),
+            net in any::<bool>(),
+        ) {
+            let repo = Path::new("/repo/proj");
+            let p = seatbelt_profile_with_roots(repo, repo, &globs, net, false, &read_roots(repo), true);
+            for line in p.lines().filter(|l| l.starts_with("(allow file-write*")) {
+                let ok = line.contains("\"/repo/proj")
+                    || ["/dev/null", "/tmp", "/private/tmp", "/private/var/folders"]
+                        .iter()
+                        .any(|w| line.contains(&format!("\"{w}")));
+                prop_assert!(ok, "write grant outside repo: {line}");
+            }
+            let denies = p.matches("(deny file-read-data (regex").count();
+            prop_assert!(denies > crate::outside_read::SYSTEM_DENY.len());
         }
 
         /// D12 不变量二：net=false 时 profile 不含 network 放行；
@@ -1153,6 +1262,67 @@ print('runtime isolated')
             std::fs::read_to_string(outside.path().join("private.txt")).unwrap(),
             "synthetic"
         );
+    }
+
+    /// ADR 0103：开关开时终端可读仓外普通文件，仍不可写仓外、不可读其他项目的
+    /// `.hexagon/` 与凭据名；本项目自己的 `.hexagon/` 照旧可读。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn outside_read_lets_terminal_read_but_not_write_or_reach_protected_state() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("doc.txt"), "outside-doc").unwrap();
+        std::fs::create_dir_all(outside.path().join(".hexagon")).unwrap();
+        std::fs::write(outside.path().join(".hexagon/state.txt"), "host-state").unwrap();
+        std::fs::write(outside.path().join("id_rsa"), "key").unwrap();
+        std::fs::create_dir_all(outside.path().join(".ssh")).unwrap();
+        std::fs::write(outside.path().join(".ssh/k"), "key").unwrap();
+        std::fs::write(outside.path().join(".zsh_history"), "tok").unwrap();
+        std::fs::write(outside.path().join("credentials.json"), "tok").unwrap();
+        std::fs::write(outside.path().join("credentials.py"), "src").unwrap();
+        std::fs::create_dir_all(repo.path().join(".hexagon")).unwrap();
+        std::fs::write(repo.path().join(".hexagon/own.txt"), "own").unwrap();
+        let run = |on: bool, script: String| {
+            let _guard = crate::outside_read::test_override(on);
+            let spec = spec_for(repo.path(), &[], false);
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &script]).current_dir(repo.path());
+            wrap_command(&mut command, &spec).unwrap().output().unwrap()
+        };
+        let ext = outside.path().canonicalize().unwrap();
+        let ext = ext.to_string_lossy();
+        let out = run(true, format!("cat '{ext}/doc.txt' .hexagon/own.txt"));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"outside-docown");
+        // 2026-10-26 评审：firmlink 别名曾绕过 `$HOME` 前缀锚定，库源码 credentials.py 须可读。
+        let alias = format!("{}{ext}", crate::outside_read::DATA_VOLUME);
+        let out = run(
+            true,
+            format!("cat '{alias}/doc.txt' '{ext}/credentials.py'"),
+        );
+        assert_eq!(
+            out.stdout,
+            b"outside-docsrc",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for denied in [
+            format!("cat '{ext}/.hexagon/state.txt'"),
+            format!("cat '{ext}/id_rsa'"),
+            format!("cat '{ext}/.ssh/k'"),
+            format!("cat '{alias}/.ssh/k'"),
+            format!("cat '{ext}/.zsh_history'"),
+            format!("cat '{ext}/credentials.json'"),
+            format!("echo x > '{ext}/new.txt'"),
+        ] {
+            assert!(!run(true, denied.clone()).status.success(), "{denied}");
+        }
+        assert!(!run(false, format!("cat '{ext}/doc.txt'")).status.success());
+        assert!(!outside.path().join("new.txt").exists());
     }
 
     #[test]

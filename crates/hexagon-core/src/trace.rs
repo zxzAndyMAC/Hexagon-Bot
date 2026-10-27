@@ -752,6 +752,8 @@ pub(crate) const SYSTEM_SUBKINDS: &[&str] = &[
     "managed_decision",
     // managed-followups 票 02：host_fs_trash 移入系统废纸篓的事实
     "host_trashed",
+    // ADR 0103：Agent 读仓根外的路径（载荷 tool/path/action_id），时间线以工具行显示
+    "outside_read",
     "tool_execution_started",
     "approval_mode_changed",
     "design_direction_requested",

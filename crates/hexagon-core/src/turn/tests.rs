@@ -2004,6 +2004,45 @@ fn attachment_reaches_model_as_image_on_vision_slot() {
     assert!(has_img, "vision 槽应注入 Image 块");
 }
 
+/// ADR 0103：附件不限张数；超单次请求预算的图转路径文本，事件带 reason=request_limit。
+#[test]
+fn attachments_over_request_budget_degrade_to_path_text() {
+    let (db, _reg, mut ctx, dir) = setup();
+    ctx.caps.insert("vision".into());
+    let n = crate::attach_fit::REQUEST_MAX_IMAGES + 1;
+    let atts: Vec<_> = (0..n)
+        .map(|i| stage_png(&db, dir.path(), &format!("s{i}.png")))
+        .collect();
+    let provider = ScriptedProvider::new(vec![crate::turn::text_response("ok")]);
+    let reg = Registry::builtin();
+    run_turn_streaming(
+        &db,
+        &provider,
+        &reg,
+        &ctx,
+        vec![],
+        "看图",
+        &atts,
+        false,
+        None,
+    )
+    .unwrap();
+    let req = &provider.recorded()[0];
+    let blocks: Vec<_> = req.messages.iter().flat_map(|m| m.content.iter()).collect();
+    let imgs = blocks
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::Image { .. }))
+        .count();
+    assert_eq!(imgs, crate::attach_fit::REQUEST_MAX_IMAGES);
+    assert!(blocks.iter().any(
+        |b| matches!(b, ContentBlock::Text { text } if text.contains(&format!("[image: s{}.png]", n - 1)))
+    ));
+    let reason: String = db.conn().query_row(
+        "SELECT json_extract(payload,'$.reason') FROM events WHERE kind='system' AND json_extract(payload,'$.kind')='attachments_degraded'",
+        [], |r| r.get(0)).unwrap();
+    assert_eq!(reason, "request_limit");
+}
+
 #[test]
 fn attachment_degrades_to_text_without_vision() {
     let (db, _reg, ctx, dir) = setup(); // caps 空集
@@ -2054,7 +2093,7 @@ fn attachment_degrades_to_text_without_vision() {
 }
 
 #[test]
-fn stage_attachment_rejects_non_image_and_huge() {
+fn stage_attachment_rejects_non_image_but_not_huge() {
     let db = Db::open_in_memory().unwrap();
     let dir = tempfile::tempdir().unwrap();
     // 非图片字节
@@ -2062,13 +2101,10 @@ fn stage_attachment_rejects_non_image_and_huge() {
         crate::commands::stage_attachment(&db, dir.path(), "a.txt", b"hello"),
         Err(crate::commands::AttachError::NotImage(_))
     ));
-    // 超 5MB（伪造 PNG 头）
+    // ADR 0103：超 5MB 不再拒（暂存不限体量，送模型前才降采样）
     let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
     big.resize(5 * 1024 * 1024 + 1, 0);
-    assert!(matches!(
-        crate::commands::stage_attachment(&db, dir.path(), "big.png", &big),
-        Err(crate::commands::AttachError::TooBig { .. })
-    ));
+    assert!(crate::commands::stage_attachment(&db, dir.path(), "big.png", &big).is_ok());
     // 合法图落盘 + 路径前缀正确
     let r = stage_png(&db, dir.path(), "ok.png");
     assert!(r.path.starts_with(".hexagon/inbox/"));
