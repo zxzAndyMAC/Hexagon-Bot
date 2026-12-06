@@ -46,6 +46,37 @@ export function stayInProject() {
   useSwitchWait.setState({ wait: null })
 }
 
+/**
+ * SPEC-18 §7.1 #4：已打开项目时进入导入流程，复用同一项目离开保护：
+ * ① D17 未保存文件编辑确认；② §13 电脑操控暂停与排空等待（可点「留在此项目」撤回）；
+ * ③ close_project（推进 IPC generation/epoch，阻止旧项目迟到响应污染新流程）。
+ */
+export async function leaveProjectToImport(onLeft: () => void): Promise<boolean> {
+  const s = useUiStore.getState()
+  if (Object.values(s.fileEdits).some((edit) => edit.dirty) && !(await s.confirmFileEdits())) {
+    return false
+  }
+  try {
+    if (await pauseForLeave()) {
+      const ticket = ++seq
+      useSwitchWait.setState({ wait: { ticket, dir: '', project: useUiStore.getState().projectName } })
+      for (;;) {
+        await sleep(SWITCH_POLL_MS)
+        if (useSwitchWait.getState().wait?.ticket !== ticket) return false
+        if (!(await busy())) break
+      }
+      useSwitchWait.setState({ wait: null })
+    }
+    await api.closeProject()
+    onLeft()
+    return true
+  } catch (e) {
+    useSwitchWait.setState({ wait: null })
+    toastError(e)
+    return false
+  }
+}
+
 /** 切到最近项目；有未排空的电脑动作时先等。返回是否真正发起了切换。 */
 export async function switchProject(dir: string): Promise<boolean> {
   try {

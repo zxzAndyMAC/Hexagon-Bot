@@ -120,6 +120,9 @@ export type ActionId =
   | 'stopWizardGeneration'
   | 'moveStageUp'
   | 'moveStageDown'
+  | 'importProject'
+  | 'cancelImportPreflight'
+  | 'cancelImportInit'
   | 'requestException'
   | 'reviewPerformanceBaseline'
   | 'reviewQualityCommands'
@@ -294,6 +297,11 @@ const DEFAULTS: Record<ActionId, string> = {
   // （accessibility §3）。只在焦点落在阶段行内时生效，裸 alt+↑↓ 不占全局。
   moveStageUp: 'alt+ArrowUp',
   moveStageDown: 'alt+ArrowDown',
+  // SPEC-18（interaction §12）：启动页 / 命令面板发起导入既有项目（避开 WebKit DevTools alt+mod+I / mod+shift+I）；
+  // 慢预检 / 初始化放弃等待默认空绑定（可自设），不用裸 Escape 防误触（accessibility §5）。
+  importProject: 'mod+shift+O',
+  cancelImportPreflight: '',
+  cancelImportInit: '',
   requestException: 'alt+mod+e',
   acceptException: 'alt+mod+shift+Enter',
   openPolicyReport: 'alt+mod+p',
@@ -441,6 +449,9 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'stopWizardGeneration', labelKey: 'wizard.stopGeneration' },
   { id: 'moveStageUp', labelKey: 'wizard.moveUp' },
   { id: 'moveStageDown', labelKey: 'wizard.moveDown' },
+  { id: 'importProject', labelKey: 'keys.importProject' },
+  { id: 'cancelImportPreflight', labelKey: 'keys.cancelImportPreflight' },
+  { id: 'cancelImportInit', labelKey: 'keys.cancelImportInit' },
   { id: 'requestException', labelKey: 'exceptions.request' },
   { id: 'acceptException', labelKey: 'exceptions.accept' },
   { id: 'curateLegacyExperience', labelKey: 'experience.curate' },

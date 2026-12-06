@@ -131,8 +131,15 @@ import type { SlotBinding } from './gen/SlotBinding'
 import type { DiagRecord } from './gen/DiagRecord'
 import type { PromptEntry } from './gen/PromptEntry'
 import type { TranslateOutcome } from './gen/TranslateOutcome'
+import type { CreateMode } from './gen/CreateMode'
 import type { CreateProjectOpts } from './gen/CreateProjectOpts'
 import type { CreateStep as CreateStepDto } from './gen/CreateStep'
+import type { HexagonDirState } from './gen/HexagonDirState'
+import type { ImportBlocker } from './gen/ImportBlocker'
+import type { ImportPathKind } from './gen/ImportPathKind'
+import type { ImportStatus } from './gen/ImportStatus'
+import type { ImportWarning } from './gen/ImportWarning'
+import type { WriteAccess } from './gen/WriteAccess'
 import type { Event } from './gen/Event'
 import type { EventKind } from './gen/EventKind'
 import type { MessageRow } from './gen/MessageRow'
@@ -163,7 +170,8 @@ export type {
   RecentProject, TurnOutcome, DirReport, RoleDef, PackDef, StageDef, AgentPatch,
   PermissionRuleRow, SkillRow, McpServiceRow,
   AgentDetail, ModelEntry, ProviderDef, ProviderView, ProvidersView, SlotBinding, ProviderPreset,
-  CreateProjectOpts, CreateStepDto, Event, EventKind, MessageRow, MessageToken, ExportFilter,
+  CreateMode, CreateProjectOpts, CreateStepDto, Event, EventKind, MessageRow, MessageToken, ExportFilter,
+  HexagonDirState, ImportBlocker, ImportPathKind, ImportStatus, ImportWarning, WriteAccess,
   RoleTemplate, ExtSkillRow, ImportReport, McpEntryRow, McpSpec, ExtMcpRow,
   RepoEntry, DiagRecord, PromptEntry, TranslateOutcome,
   BriefQA, BriefQuestion, RoleSeedDraft,
@@ -740,9 +748,13 @@ export const api = {
       autonomy?: string | null
       /// 票 17：向导角色详情换的头像（data URL），建项目时按角色写入。
       roleAvatars?: { role: string; data_url: string }[]
+      /// SPEC-18 §7.3：入口模式；Import 时绝不提交 agentsMd，初始化 git 需显式传 gitBranch。
+      mode?: CreateMode
+      gitBranch?: string | null
     },
     onStep?: (step: CreateStep) => void,
   ) => {
+    const isImport = opts.mode === 'import'
     const args = {
       opts: {
         dir: opts.dir,
@@ -753,9 +765,12 @@ export const api = {
         pack: opts.pack ?? null,
         fastpathRole: opts.fastpathRole ?? null,
         initGit: opts.initGit,
-        agentsMd: opts.agentsMd ?? null,
+        // SPEC-18 §7.3/§8 硬约束：导入模式严禁传 agentsMd，避免触发 core ImportWritesInstructions 整单拒。
+        agentsMd: isImport ? null : (opts.agentsMd ?? null),
         autonomy: opts.autonomy ?? null,
         roleAvatars: opts.roleAvatars ?? null,
+        ...(opts.mode ? { mode: opts.mode } : {}),
+        ...(isImport && opts.initGit && opts.gitBranch ? { gitBranch: opts.gitBranch } : {}),
       },
     }
     if (!isTauri) {
@@ -1878,12 +1893,26 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
         }],
         knobs: { judge: null, flag_patience: null, auto_backfill: null, consult_auto_wake: null },
       } as T
-    case 'inspect_dir':
+    case 'inspect_dir': {
+      const dir = String(args?.dir ?? '')
       // 目录名含 empty 时按空目录体检：浏览器 dev 可走到项目说明步的答问卡（票 10 截图比对）
-      if (String(args?.dir ?? '').includes('empty')) {
-        return { exists: true, empty: true, is_git: true, dirty: false, has_workbench: false, instructions: null } as T
+      if (dir.includes('empty')) {
+        return {
+          exists: true, empty: true, is_git: true, dirty: false, git_status_known: true,
+          has_workbench: false, instructions: null, canonical_dir: dir || '/mock/empty',
+          path_kind: 'directory', readable: true, write_access: 'unknown', hexagon_state: 'absent',
+          git_root: dir || '/mock/empty', import_status: 'ready', import_blocker: null,
+          import_warnings: ['missing_instructions'],
+        } as T
       }
-      return { exists: true, empty: false, is_git: true, dirty: false, has_workbench: false, instructions: 'AGENTS.md' } as T
+      return {
+        exists: true, empty: false, is_git: true, dirty: false, git_status_known: true,
+        has_workbench: false, instructions: 'AGENTS.md', canonical_dir: dir || '/mock/project',
+        path_kind: 'directory', readable: true, write_access: 'unknown', hexagon_state: 'absent',
+        git_root: dir || '/mock/project', import_status: 'ready', import_blocker: null,
+        import_warnings: [],
+      } as T
+    }
     case 'preset_roles':
       return [
         { name: '产品策划', duty: '需求与规格', reviewer: null, model_slot: 'chat', globs: [], skills: ['spec-writing'] },
