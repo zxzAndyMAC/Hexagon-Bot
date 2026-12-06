@@ -6405,6 +6405,82 @@ fn failed_opening_analysis_is_an_item_and_retry_runs_it_once() {
     assert_eq!(chat.recorded().len(), 1);
 }
 
+/// SPEC-18 §11/§13.1-13：导入链路本身也要接上 opening intake——
+/// 非空导入首次 pending，完成后重开跳过；崩溃留下的 running 不是重跑许可证。
+#[test]
+fn imported_nonempty_project_intake_runs_once_and_running_crash_state_is_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_nonempty(dir.path());
+    let pack = intake_pack(&["项目经理"]);
+    let mut wb = crate::setup::import_project_reporting(
+        dir.path(),
+        "导入项目",
+        &["项目经理".into()],
+        &[],
+        Some(&pack),
+        None,
+        true,
+        Some("trunk"),
+        &intake_store(),
+        &intake_doc(),
+        None,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    wb.open_stage(0).unwrap();
+    let status: String = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT opening_intake FROM projects WHERE id='p1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, crate::intake::STATUS_PENDING);
+
+    let chat = std::sync::Arc::new(ScriptedProvider::new(vec![text_response(
+        "这是导入进来的现成项目。\n",
+    )]));
+    wb.register_provider("chat", chat.clone());
+    assert!(matches!(
+        wb.run_opening_intake().unwrap(),
+        IntakeRun::Posted { draft: true, .. }
+    ));
+    assert_eq!(chat.recorded().len(), 1);
+    assert!(
+        chat.recorded()[0].tools.is_empty(),
+        "opening intake stays read-only"
+    );
+    assert!(!dir.path().join("AGENTS.md").exists());
+    drop(wb);
+
+    let mut again = crate::setup::open_existing(dir.path()).unwrap();
+    again.register_provider("chat", chat.clone());
+    assert_eq!(again.run_opening_intake().unwrap(), IntakeRun::Skipped);
+    assert_eq!(
+        chat.recorded().len(),
+        1,
+        "reopen must not repeat a finished intake"
+    );
+
+    again
+        .db
+        .conn()
+        .execute(
+            "UPDATE projects SET opening_intake=?1 WHERE id='p1'",
+            [crate::intake::STATUS_RUNNING],
+        )
+        .unwrap();
+    assert_eq!(again.run_opening_intake().unwrap(), IntakeRun::Skipped);
+    assert_eq!(
+        chat.recorded().len(),
+        1,
+        "a crash-interrupted running marker must not authorize another model call"
+    );
+}
+
 #[test]
 fn nonempty_repo_gets_one_readonly_intake_and_l4_does_not_write_the_draft() {
     let dir = tempfile::tempdir().unwrap();

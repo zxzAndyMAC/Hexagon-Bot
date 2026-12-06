@@ -3230,7 +3230,9 @@ fn read_recents(app: &tauri::AppHandle) -> Vec<RecentStored> {
 
 fn remember_recent(app: &tauri::AppHandle, dir: &str, name: &str, mode: &str) {
     let mut rs = read_recents(app);
-    rs.retain(|r| r.dir != dir);
+    // SPEC-18 §10.7：identity 是 canonical path，展示才保留用户最后选择的别名。
+    // 先放最新条目再做 canonical 去重，保证 symlink/真实路径不会形成两个可同时打开的入口。
+    rs.retain(|r| !hexagon_core::setup::same_project_path(&r.dir, dir));
     rs.insert(
         0,
         RecentStored {
@@ -3243,6 +3245,7 @@ fn remember_recent(app: &tauri::AppHandle, dir: &str, name: &str, mode: &str) {
                 .unwrap_or(0),
         },
     );
+    rs = hexagon_core::setup::dedupe_canonical_paths(rs, |r| r.dir.as_str());
     rs.truncate(10);
     if let Some(p) = recents_path(app) {
         if let Some(parent) = p.parent() {
@@ -3256,7 +3259,7 @@ fn remember_recent(app: &tauri::AppHandle, dir: &str, name: &str, mode: &str) {
 fn recent_projects(app: tauri::AppHandle) -> Vec<RecentProject> {
     // 不再 is_dir 过滤：已删目录也返回（exists=false），启动页标红 + 移除钮
     // 由人清理。过滤掉是隐形丢条目——目录没了之后点开报错且无入口删除。
-    read_recents(&app)
+    hexagon_core::setup::dedupe_canonical_paths(read_recents(&app), |r| r.dir.as_str())
         .into_iter()
         .map(|r| RecentProject {
             exists: std::path::Path::new(&r.dir).is_dir(),
@@ -3272,7 +3275,7 @@ fn recent_projects(app: tauri::AppHandle) -> Vec<RecentProject> {
 #[tauri::command]
 fn remove_recent(app: tauri::AppHandle, dir: String) {
     let mut rs = read_recents(&app);
-    rs.retain(|r| r.dir != dir);
+    rs.retain(|r| !hexagon_core::setup::same_project_path(&r.dir, &dir));
     if let Some(p) = recents_path(&app) {
         let _ = std::fs::write(&p, serde_json::to_string(&rs).unwrap_or_default());
     }
@@ -3397,7 +3400,9 @@ fn diagnostic_records(
 
 // ---------- 项目向导（票 24）：开项目前的检查/选择/建项目，不需要 wb ----------
 
-#[tauri::command]
+// SPEC-18 §9 超大/慢 git 仓库：status 可能昂贵，预检不钉住主线程；
+// 取消语义由 UI/后续取消命令表达，核不假装检查已完成。
+#[tauri::command(async)]
 fn inspect_dir(dir: String) -> hexagon_core::setup::DirReport {
     hexagon_core::setup::inspect_dir(&dir)
 }
@@ -3692,22 +3697,44 @@ fn create_project(
             .map_err(cmd_err)?;
     // 壳层唯一保留的 provider_config:: 直调：create_project 建档校验要文档现状
     let pdoc = hexagon_core::provider_config::load().unwrap_or_default();
-    let mut wb = setup::create_project_reporting(
-        &opts.dir,
-        &opts.name,
-        &opts.roles,
-        opts.role_overrides.as_deref().unwrap_or(&[]),
-        pack.as_ref(),
-        opts.fastpath_role.as_deref(),
-        opts.init_git,
-        &*hexagon_core::credentials::active(),
-        &pdoc,
-        opts.autonomy.as_deref(),
-        opts.agents_md.as_deref(),
-        |step| {
-            let _ = on_progress.send(step);
-        },
-    )
+    let role_overrides = opts.role_overrides.as_deref().unwrap_or(&[]);
+    let credentials = &*hexagon_core::credentials::active();
+    let report_step = |step| {
+        let _ = on_progress.send(step);
+    };
+    // SPEC-18 §7.3：同一 IPC/核心创建接缝；mode 只切换初始化承诺，不创建第二种项目。
+    let create_mode = opts.mode.unwrap_or(hexagon_core::setup::CreateMode::New);
+    let mut wb = match create_mode {
+        hexagon_core::setup::CreateMode::New => setup::create_project_reporting(
+            &opts.dir,
+            &opts.name,
+            &opts.roles,
+            role_overrides,
+            pack.as_ref(),
+            opts.fastpath_role.as_deref(),
+            opts.init_git,
+            credentials,
+            &pdoc,
+            opts.autonomy.as_deref(),
+            opts.agents_md.as_deref(),
+            report_step,
+        ),
+        hexagon_core::setup::CreateMode::Import => setup::import_project_reporting(
+            &opts.dir,
+            &opts.name,
+            &opts.roles,
+            role_overrides,
+            pack.as_ref(),
+            opts.fastpath_role.as_deref(),
+            opts.init_git,
+            opts.git_branch.as_deref(),
+            credentials,
+            &pdoc,
+            opts.autonomy.as_deref(),
+            opts.agents_md.as_deref(),
+            report_step,
+        ),
+    }
     .map_err(cmd_err)?;
     for (role, img) in &role_avatars {
         hexagon_core::avatars::write_role(&wb.repo_root, role, img).map_err(cmd_err)?;
@@ -3717,10 +3744,16 @@ fn create_project(
     let control = open_control(&opts.dir, &wb)?;
     attach_delta_hook(&app, &wb, &control.identity());
     replace_project(&state, Some(wb), Some(control), &state.identity)?;
+    let recent_name =
+        if create_mode == hexagon_core::setup::CreateMode::Import && opts.name.trim().is_empty() {
+            hexagon_core::setup::default_import_name(&opts.dir)
+        } else {
+            opts.name.clone()
+        };
     remember_recent(
         &app,
         &opts.dir,
-        &opts.name,
+        &recent_name,
         if opts.pack.is_some() || opts.pack_name.is_some() {
             "pack"
         } else {

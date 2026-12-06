@@ -56,12 +56,22 @@ pub fn is_repo(repo: &Path) -> bool {
 
 /// 初始化仓库（项目向导「无 git 确认初始化」的核侧入口）。
 pub fn init(repo: &Path, baseline: &str) -> Result<(), GitError> {
-    run(repo, &["init", "-b", baseline])?;
+    init_metadata(repo, baseline)?;
     // 空树首提交，让工作分支/合并有基点
     run(
         repo,
         &["commit", "--allow-empty", "-m", "chore: hexagon init"],
     )?;
+    Ok(())
+}
+
+/// SPEC-18 §8/§13.1-3：导入路径的显式 git init 只建 `.git` 元数据与初始分支，
+/// 不 add、不 commit、不清理。新建项目仍走 `init` 的空树首提交；导入不能借用它，
+/// 否则一次未经确认的 commit 会改写用户仓库历史。分支名先交给 git 自己的
+/// check-ref-format 判定，失败则不开始 init（半初始化比显式拒绝更难解释）。
+pub fn init_metadata(repo: &Path, baseline: &str) -> Result<(), GitError> {
+    run(repo, &["check-ref-format", "--branch", baseline])?;
+    run(repo, &["init", "-b", baseline])?;
     Ok(())
 }
 
