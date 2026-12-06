@@ -11,11 +11,15 @@
 // 本文件只留状态与流程编排，草稿规则在 wizard/draft.ts。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { api, asCmdError, errText, isTauri, type BriefQA, type BriefQuestion, type DirReport, type ProviderView, type ProvidersView, type RoleDef, type RoleTemplate } from '../api'
+import { api, asCmdError, errText, type BriefQA, type BriefQuestion, type CreateMode, type DirReport, type ProviderView, type ProvidersView, type RoleDef, type RoleTemplate } from '../api'
 import { applyCreateFailure, type CreateStep } from '../createProgress'
+import { dirPicker } from '../dirPicker'
+import { bindingFor, matches } from '../keymap'
 import { useUiStore } from '../store'
 import { providerKeyReady, providerStepReady } from '../providerGate'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Icon } from './Icon'
 import { GenerationRetry, StopGeneration, type GenerationFailure } from './WizardGeneration'
 import type { QualityCategory } from '../gen/QualityCategory'
@@ -30,22 +34,40 @@ import { RolesStep } from './wizard/RolesStep'
 import { FlowDraft, QualityCommandsForm } from './wizard/FlowStep'
 import { ConfirmSummary, DirStep, KeysStep } from './wizard/SetupSteps'
 import { CreateProgress } from './wizard/CreateProgress'
+import { ImportErrorRecovery } from './wizard/ImportErrorRecovery'
+import { ImportPreflight, type PreflightState } from './wizard/ImportPreflight'
 
 export function Wizard({ onDone, onCancel, seed }: {
   onDone: () => void
   /** 第一步的「取消」：回启动页，草稿保留（entry#wz-provider 底栏）。不传则不显示。 */
   onCancel?: () => void
-  /** 启动页一句话开局带入的种子（票 10）。 */
+  /** 启动页一句话开局或导入入口带入的种子（票 10 / SPEC-18）。 */
   seed?: DraftSeed
 }) {
   const { t } = useTranslation()
   const [step, setStep] = useState<Step>('providers')
   // 切过步才把焦点交给新步骤标题；打开向导时不抢焦点
   const [moved, setMoved] = useState(false)
+  const [headingFocusTick, setHeadingFocusTick] = useState(0)
   // 全新草稿 = localStorage 无存档；「默认全选」只盖新草稿，不盖存档勾选
   const [freshDraft] = useState(() => localStorage.getItem(DRAFT_KEY) === null)
   const [draft, setDraft] = useState<Draft>(() => loadDraft(seed))
+  const wizardMode: CreateMode = draft.createMode
+  const isImport = wizardMode === 'import'
   const [report, setReport] = useState<DirReport | null>(null)
+  // R5 竞态保护：inspect_dir 无硬取消 IPC，每次预检/放弃等待/切换目录/卸载都推进单调 epoch，
+  // 迟到旧响应一律丢弃，绝不污染当前界面。
+  const preflightEpochRef = useRef(0)
+  const [preflightState, setPreflightState] = useState<PreflightState>('idle')
+  const [preflightError, setPreflightError] = useState<{ code: string; message: string } | null>(null)
+  const [preflightTick, setPreflightTick] = useState(0)
+  const [gitRetainedNotice, setGitRetainedNotice] = useState(false)
+  const nameEditedRef = useRef(false)
+  const autoEnteredImportDirRef = useRef(false)
+  // R5 初始化放弃等待竞态保护：create_project 无硬取消 IPC，推进 epoch 丢弃迟到步骤与最终完成回调。
+  const launchEpochRef = useRef(0)
+  const [importAbandoned, setImportAbandoned] = useState(false)
+  const abandonReturnBtnRef = useRef<HTMLButtonElement>(null)
   const [tpls, setTpls] = useState<RoleTemplate[]>([])
   const [makingRole, setMakingRole] = useState(false)
   // 角色步详情区当前选中的角色（点整行定制；勾选框只决定要不要）
@@ -105,7 +127,13 @@ export function Wizard({ onDone, onCancel, seed }: {
   const locked = aiBusy || qaActive
   // 票 14：创建步骤随核的回报点亮。失败停在该步，不进入工作台。
   const [createDone, setCreateDone] = useState<CreateStep[]>([])
-  const [createFail, setCreateFail] = useState<{ step: CreateStep; reason: string } | null>(null)
+  const [createFail, setCreateFail] = useState<{
+    step: CreateStep
+    code: string
+    reason: string
+    rawMessage: string
+    gitRetained: boolean
+  } | null>(null)
   const [createMs, setCreateMs] = useState<Partial<Record<CreateStep, number>>>({})
 
   // MR-07: a late draft for an older one-line brief never overwrites newer input.
@@ -128,29 +156,72 @@ export function Wizard({ onDone, onCancel, seed }: {
     }).catch(() => {})
   }, [freshDraft, set])
 
-  // 目录变化 → 重新体检（setTimeout 内统一处理，避免 effect 内同步 setState）
+  // 目录变化或主动重检 → 重新体检（R5：单调 epoch 保护，放弃等待/切目录/卸载后迟到结果严格丢弃）
   useEffect(() => {
+    const epoch = ++preflightEpochRef.current
+    if (!draft.dir) {
+      const id = setTimeout(() => {
+        if (preflightEpochRef.current !== epoch) return
+        setReport(null)
+        setPreflightState('idle')
+        setPreflightError(null)
+      }, 0)
+      return () => {
+        clearTimeout(id)
+        preflightEpochRef.current += 1
+      }
+    }
     const id = setTimeout(() => {
-      if (!draft.dir) { setReport(null); return }
+      if (preflightEpochRef.current !== epoch) return
+      if (isImport) {
+        setPreflightState('loading')
+        setPreflightError(null)
+      }
       api.inspectDir(draft.dir).then(async (r) => {
+        if (preflightEpochRef.current !== epoch) return
         setReport(r)
+        setPreflightState('ready')
+        setPreflightError(null)
+        const patch: Partial<Draft> = {}
+        // SPEC-18 §7.3 #5：导入默认显示名取 canonical path 末段（未人工改名时同步）。
+        if (isImport && r.canonical_dir && !nameEditedRef.current) {
+          const fallbackName = dirName(r.canonical_dir)
+          if (fallbackName) patch.name = fallbackName
+        }
         const text = r.instructions
           ? await api.readInstructionFile(draft.dir).catch(() => '')
           : ''
-        set({ instructionText: text })
-      }).catch(() => setReport(null))
-    }, 200)
-    return () => clearTimeout(id)
-  }, [draft.dir, set])
+        if (preflightEpochRef.current !== epoch) return
+        patch.instructionText = text
+        set(patch)
+      }).catch((e) => {
+        if (preflightEpochRef.current !== epoch) return
+        setReport(null)
+        setPreflightState('error')
+        setPreflightError(asCmdError(e))
+      })
+    }, isImport ? 0 : 200)
+    return () => {
+      clearTimeout(id)
+      // 离开/切目录即递增 epoch，确保在途的旧 inspectDir 结果不会覆盖新状态
+      preflightEpochRef.current += 1
+    }
+  }, [draft.dir, isImport, preflightTick, set])
 
-  // 说明文件草稿：非空目录勾了生成且还没内容时拉骨架。
+  // 组件卸载时推进 launchEpochRef，确保在途初始化的迟到回调不会误调 onDone()
+  useEffect(() => () => {
+    launchEpochRef.current += 1
+  }, [])
+
+  // 说明文件草稿：非空目录勾了生成且还没内容时拉骨架（导入模式永不生成 AGENTS.md）。
   // 票 16：空目录走一句话优化，不用无模型时代的骨架冒充草稿。
   useEffect(() => {
+    if (isImport) return
     if (!report || report.empty || report.instructions) return
     if (draft.genAgents && !draft.agentsMd && draft.name) {
       api.agentsMdDraft(draft.name).then((md) => set({ agentsMd: md })).catch(() => {})
     }
-  }, [draft.genAgents, draft.agentsMd, draft.name, report, set])
+  }, [draft.genAgents, draft.agentsMd, draft.name, isImport, report, set])
 
   // 说明/目录/名称和上次起草不一致 → AI 职责失效，卡片回到模板，按钮回到「起草」。
   // 人手定制（roleHandTuned）不受影响。不在 set() 里删状态，避免说明骨架
@@ -186,8 +257,16 @@ export function Wizard({ onDone, onCancel, seed }: {
     api.listProviders().then((d) => {
       setDoc(d)
       setProvidersLoaded(true)
+      // SPEC-18 interaction §11：点击「导入既有项目…」带入目录后，若服务商已就绪则直达 ② 目录与预检步；
+      // 未就绪仍先停 ① 服务商步守门，绝不绕过 providerStepReady。
+      if (isImport && draft.dir && !autoEnteredImportDirRef.current) {
+        autoEnteredImportDirRef.current = true
+        if (providerStepReady(d)) {
+          setStep((cur) => (cur === 'providers' ? 'dir' : cur))
+        }
+      }
     }).catch(() => setProvidersLoaded(true))
-  }, [])
+  }, [isImport, draft.dir])
   useEffect(() => {
     if (step !== 'keys' && step !== 'providers') return
     const id = setInterval(recheckKeys, 2000)
@@ -211,28 +290,80 @@ export function Wizard({ onDone, onCancel, seed }: {
   const unready = slots.filter((s) => !slotReady(s))
 
   // ADR 0060：脏树不停步（改动保留）。已有工作台状态不能再建，只能打开。
-  const dirBlocked =
+  // SPEC-18：导入模式严格消费 core DirReport.import_status，前端不另造裁决。
+  const importDirBlocked =
+    preflightState !== 'ready'
+    || !report
+    || report.import_status === 'blocked'
+    || report.import_status === 'open_existing'
+    || (report.import_status === 'needs_git_init'
+      && (draft.gitChoice !== 'init' || !draft.initGit || !draft.gitBranch.trim()))
+  const newDirBlocked =
     !report || !report.exists || report.has_workbench || (!report.is_git && !draft.initGit)
+  const dirBlocked = isImport ? importDirBlocked : newDirBlocked
   const canNext = useMemo(() => {
     switch (step) {
       case 'providers': return providerStepReady(doc)
-      case 'dir': return !!draft.dir && !!draft.name && !dirBlocked
+      case 'dir': return !!draft.dir && !!draft.name.trim() && !dirBlocked
       case 'roles': return draft.roles.length > 0
-      case 'brief': return !!report?.instructions || !!draft.agentsMd.trim() || !!draft.brief.trim()
+      // SPEC-18 §7.3 #2：导入模式下简报为可选，无说明文件且未填简报不得阻断下一步。
+      case 'brief': return isImport ? true : (!!report?.instructions || !!draft.agentsMd.trim() || !!draft.brief.trim())
       case 'flow': return !flowStale && !!draft.flowPack && draft.flowPack.stages.length > 0
       case 'confirm': return !draft.fastPath || !!draft.fastRole
       case 'keys': return unready.length === 0 && slots.length > 0
     }
-  }, [step, draft, dirBlocked, unready, slots, doc, report, flowStale])
+  }, [step, draft, dirBlocked, unready, slots, doc, report, flowStale, isImport])
+
+  const nextDisabledReason = useMemo(() => {
+    if (!isImport || step !== 'dir' || canNext) return undefined
+    if (preflightState === 'loading') return t('wizard.import.nextLoading')
+    if (preflightState === 'abandoned') return t('wizard.import.nextAbandoned')
+    if (report?.import_status === 'needs_git_init') return t('wizard.import.nextNeedGitChoice')
+    if (report?.import_status === 'open_existing') return t('wizard.import.nextExistingProject')
+    if (report?.import_status === 'blocked' || preflightState === 'error') return t('wizard.import.nextBlocked')
+    if (!draft.name.trim()) return t('wizard.import.nextNeedName')
+    return undefined
+  }, [isImport, step, canNext, preflightState, report, draft.name, t])
 
   const existingRepoAlign =
     !!report?.is_git && !report?.empty && draft.roles.includes('产品策划')
 
+  const abandonPreflight = useCallback(() => {
+    // R5：放弃等待不假装已杀后台进程，立即递增 epoch 丢弃迟到响应。
+    preflightEpochRef.current += 1
+    setReport(null)
+    setPreflightError(null)
+    setPreflightState('abandoned')
+  }, [])
+
+  const recheckPreflight = useCallback(() => {
+    setPreflightError(null)
+    setPreflightTick((n) => n + 1)
+  }, [])
+
   async function browse() {
-    if (!isTauri) return
-    const { open } = await import('@tauri-apps/plugin-dialog')
-    const picked = await open({ directory: true })
-    if (typeof picked === 'string') set({ dir: picked, name: draft.name || dirName(picked) })
+    const picked = await dirPicker.pick()
+    if (!picked) return
+    nameEditedRef.current = false
+    setGitRetainedNotice(false)
+    setImportAbandoned(false)
+    setCreateFail(null)
+    setCreateDone([])
+    if (isImport) {
+      set({
+        dir: picked,
+        name: dirName(picked),
+        initGit: false,
+        gitChoice: 'unset',
+        gitBranch: 'main',
+      })
+      if (step !== 'dir') {
+        setMoved(true)
+        setStep('dir')
+      }
+    } else {
+      set({ dir: picked, name: draft.name || dirName(picked) })
+    }
   }
 
   /// 给已绑定供应商补 key：saveProvider 传 secret 只换 key，不改配置。
@@ -268,7 +399,9 @@ export function Wizard({ onDone, onCancel, seed }: {
   }
 
   /// 确认前不写盘。已有 AGENTS.md / CLAUDE.md 时连草稿也不提交（不覆盖）。
+  /// SPEC-18 §7.3/§8 + ImportWritesInstructions 硬约束：导入模式初始化阶段绝不传 agentsMd。
   function agentsToWrite(): string | null {
+    if (isImport) return null
     if (report?.instructions || !draft.agentsMd.trim()) return null
     if (report?.empty || draft.genAgents) return draft.agentsMd
     return null
@@ -429,8 +562,47 @@ export function Wizard({ onDone, onCancel, seed }: {
     }
   }
 
+  const canAbandonInit = isImport && busy && !createDone.includes('recheck_keys')
+
+  const abandonImportInit = useCallback(() => {
+    if (!canAbandonInit) return
+    // R5：初始化阶段无硬取消 IPC；推进 epoch 严格忽略迟到进度、错误与完成回调，不把用户切进工作台。
+    launchEpochRef.current += 1
+    if (draft.initGit && createDone.includes('git')) {
+      setGitRetainedNotice(true)
+    }
+    setBusy(false)
+    setImportAbandoned(true)
+    requestAnimationFrame(() => {
+      abandonReturnBtnRef.current?.focus({ preventScroll: true })
+    })
+  }, [canAbandonInit, draft.initGit, createDone])
+
+  // accessibility §5 / interaction §12：支持用户自定义绑定 cancelImportPreflight / cancelImportInit（默认空，不绑裸 Esc）。
+  useEffect(() => {
+    if (!isImport) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+      const preflightKey = bindingFor('cancelImportPreflight')
+      if (preflightKey && step === 'dir' && preflightState === 'loading' && matches(e, preflightKey)) {
+        e.preventDefault()
+        abandonPreflight()
+        return
+      }
+      const initKey = bindingFor('cancelImportInit')
+      if (initKey && step === 'confirm' && canAbandonInit && matches(e, initKey)) {
+        e.preventDefault()
+        abandonImportInit()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [isImport, step, preflightState, canAbandonInit, abandonPreflight, abandonImportInit])
+
   async function launch() {
+    const epoch = ++launchEpochRef.current
     setBusy(true)
+    setImportAbandoned(false)
     setCreateDone([])
     setCreateFail(null)
     setCreateMs({})
@@ -438,7 +610,7 @@ export function Wizard({ onDone, onCancel, seed }: {
     let failed = false
     let last = Date.now()
     const markStep = (s: CreateStep) => {
-      if (failed || seen.includes(s)) return
+      if (launchEpochRef.current !== epoch || failed || seen.includes(s)) return
       seen.push(s)
       const now = Date.now()
       setCreateMs((m) => ({ ...m, [s]: now - last }))
@@ -464,20 +636,35 @@ export function Wizard({ onDone, onCancel, seed }: {
         },
         fastpathRole: draft.fastPath ? draft.fastRole : null,
         initGit: draft.initGit,
-        agentsMd: agentsToWrite(),
+        // SPEC-18 硬约束：导入模式严禁传 agentsMd。
+        agentsMd: isImport ? null : agentsToWrite(),
         roleAvatars: pickedRoles.filter((tp) => roleAvatars[tp.def.name])
           .map((tp) => ({ role: tp.def.name, data_url: roleAvatars[tp.def.name] })),
+        ...(isImport ? { mode: 'import' as const } : {}),
+        ...(isImport && draft.initGit ? { gitBranch: draft.gitBranch.trim() } : {}),
       }, markStep)
+      // R5：若负责人已放弃等待或卸载，严格忽略迟到的成功返回，绝不切入工作台或删草稿。
+      if (launchEpochRef.current !== epoch) return
       localStorage.removeItem(DRAFT_KEY)
       onDone()
     } catch (e) {
+      if (launchEpochRef.current !== epoch) return
       // 命令拒绝 = 没打开。已报告的「打开项目」也撤掉，避免假成功。
       failed = true
-      const applied = applyCreateFailure(seen, asCmdError(e).code)
+      const cmdErr = asCmdError(e)
+      const applied = applyCreateFailure(seen, cmdErr.code)
+      const gitRetained = isImport && draft.initGit && seen.includes('git')
+      if (gitRetained) setGitRetainedNotice(true)
       setCreateDone(applied.done)
-      setCreateFail({ step: applied.failed, reason: errText(e) })
+      setCreateFail({
+        step: applied.failed,
+        code: cmdErr.code,
+        reason: errText(e),
+        rawMessage: cmdErr.message,
+        gitRetained,
+      })
     } finally {
-      setBusy(false)
+      if (launchEpochRef.current === epoch) setBusy(false)
     }
   }
 
@@ -537,11 +724,21 @@ export function Wizard({ onDone, onCancel, seed }: {
     </>
   )
 
-  const heading = (key: Step, lead?: React.ReactNode) => (
-    <StepHeading focus={moved} title={t(`wizard.heading.${key}`)} lead={lead} />
-  )
+  const heading = (key: Step, lead?: React.ReactNode) => {
+    const title = isImport && (key === 'dir' || key === 'confirm')
+      ? t(`wizard.import.heading.${key}`)
+      : t(`wizard.heading.${key}`)
+    return <StepHeading focus={moved} focusTick={key === 'dir' ? headingFocusTick : undefined} title={title} lead={lead} />
+  }
   const padded = (node: React.ReactNode) => <div className="px-8 py-7">{node}</div>
   const hasBriefDraft = !!report?.empty && !!draft.agentsMd.trim() && !questions
+  const importBackToPreflight = () => {
+    setImportAbandoned(false)
+    setCreateFail(null)
+    setCreateDone([])
+    go('dir')
+    recheckPreflight()
+  }
 
   const body: Record<Step, React.ReactNode> = {
     providers: padded(<>
@@ -549,16 +746,37 @@ export function Wizard({ onDone, onCancel, seed }: {
       <ProviderFirstStep doc={doc} loaded={providersLoaded} onRefresh={recheckKeys} />
     </>),
     dir: padded(<>
-      {heading('dir', t('wizard.lead.dir'))}
-      <DirStep draft={draft} set={set} report={report} busy={busy} err={err} onBrowse={browse} onOpenExisting={openExisting} />
+      {heading('dir', isImport ? t('wizard.import.lead.dir') : t('wizard.lead.dir'))}
+      {isImport ? (
+        <ImportPreflight
+          draft={draft}
+          set={set}
+          report={report}
+          preflightState={preflightState}
+          preflightError={preflightError}
+          gitRetainedNotice={gitRetainedNotice}
+          busy={busy}
+          onBrowse={() => { void browse() }}
+          onRecheck={recheckPreflight}
+          onAbandonWait={abandonPreflight}
+          onOpenExisting={() => { void openExisting() }}
+          onNameManualEdit={() => { nameEditedRef.current = true }}
+          onFocusHeading={() => setHeadingFocusTick((n) => n + 1)}
+        />
+      ) : (
+        <DirStep draft={draft} set={set} report={report} busy={busy} err={err} onBrowse={() => { void browse() }} onOpenExisting={() => { void openExisting() }} />
+      )}
     </>),
     brief: padded(<>
-      {heading('brief', report?.empty
-        ? t(questions ? 'wizard.lead.briefAsk' : hasBriefDraft ? 'wizard.lead.briefDraft' : 'wizard.briefHint')
-        : undefined)}
+      {heading('brief', isImport
+        ? t('wizard.import.lead.brief')
+        : report?.empty
+          ? t(questions ? 'wizard.lead.briefAsk' : hasBriefDraft ? 'wizard.lead.briefDraft' : 'wizard.briefHint')
+          : undefined)}
       <BriefStep
         draft={draft}
         report={report}
+        mode={wizardMode}
         set={set}
         phase={briefPhase}
         questions={questions}
@@ -668,10 +886,76 @@ export function Wizard({ onDone, onCancel, seed }: {
       <KeysStep slots={slots} doc={doc} pickedRoles={pickedRoles} effDef={effDef} busy={busy} onSaveKey={saveKey} />
     </>),
     confirm: padded(<>
-      {heading('confirm', t('wizard.lead.confirm'))}
-      <ConfirmSummary draft={draft} set={set} pickedRoles={pickedRoles} approvedQuality={approvedQuality} report={report} existingRepoAlign={existingRepoAlign} />
-      {(busy || createDone.length > 0 || createFail) && (
-        <CreateProgress name={draft.name} busy={busy} done={createDone} fail={createFail} durations={createMs} roleCount={draft.roles.length} />
+      {heading('confirm', isImport ? t('wizard.import.lead.confirm') : t('wizard.lead.confirm'))}
+      <ConfirmSummary
+        draft={draft}
+        set={set}
+        pickedRoles={pickedRoles}
+        approvedQuality={approvedQuality}
+        report={report}
+        existingRepoAlign={existingRepoAlign}
+        mode={wizardMode}
+      />
+      {importAbandoned && (
+        <div
+          data-import-abandoned
+          role="status"
+          aria-live="polite"
+          className="mt-4 max-w-[560px] rounded-[var(--r-card)] bg-inset px-3.5 py-3 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <Icon name="info" size={16} className="shrink-0 text-ink-2" />
+            <span className="flex-1 text-[13px] font-semibold text-ink">{t('wizard.import.initAbandonedTitle')}</span>
+            <Badge variant="neutral">{t('wizard.import.badgeStoppedWaiting')}</Badge>
+          </div>
+          <p className="mt-1.5 text-[12.5px] leading-[1.55] text-ink-2">{t('wizard.import.initAbandonedDesc')}</p>
+          {gitRetainedNotice && (
+            <p data-git-retained-note className="mt-1.5 text-[12px] text-orange-ink">{t('wizard.import.gitRetainedNote')}</p>
+          )}
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            <Button ref={abandonReturnBtnRef} size="sm" variant="primary" onClick={importBackToPreflight}>
+              <Icon name="refresh" size={14} />
+              {t('wizard.import.backAndRecheck')}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setImportAbandoned(false)}>
+              {t('wizard.import.stayOnConfirm')}
+            </Button>
+          </div>
+        </div>
+      )}
+      {(busy || createDone.length > 0 || createFail) && !importAbandoned && (
+        <CreateProgress
+          name={draft.name}
+          busy={busy}
+          done={createDone}
+          fail={createFail}
+          durations={createMs}
+          roleCount={draft.roles.length}
+          mode={wizardMode}
+          canAbandon={canAbandonInit}
+          onAbandon={abandonImportInit}
+          abandonDisabledReason={t('wizard.import.abandonFinalStep')}
+          errorRecovery={isImport && createFail ? (
+            <ImportErrorRecovery
+              code={createFail.code}
+              dir={draft.dir}
+              source="init"
+              rawMessage={createFail.rawMessage}
+              gitRetained={createFail.gitRetained}
+              busy={busy}
+              autoFocusPrimary
+              onOpenExisting={() => { void openExisting() }}
+              onBackToPreflight={importBackToPreflight}
+              onRecheck={importBackToPreflight}
+              onGoProviders={() => {
+                setCreateFail(null)
+                setCreateDone([])
+                go('keys')
+              }}
+              onRepick={dirPicker.available() ? () => { void browse() } : undefined}
+            />
+          ) : undefined}
+        />
       )}
     </>),
   }
@@ -684,10 +968,16 @@ export function Wizard({ onDone, onCancel, seed }: {
         ? t('wizard.shell.picked', { count: draft.roles.length })
         : t('wizard.shell.autosave')
 
+  const nextButton = (
+    <Button size="sm" variant="primary" disabled={!canNext || locked} onClick={() => go(STEPS[idx + 1])}>
+      {t('wizard.next')}<Icon name="arrow-right" size={14} />
+    </Button>
+  )
+
   const foot = (
     <>
       {idx > 0 ? (
-        <Button size="sm" variant="ghost" disabled={locked} onClick={() => go(STEPS[idx - 1])}>
+        <Button size="sm" variant="ghost" disabled={locked || (isImport && busy)} onClick={() => go(STEPS[idx - 1])}>
           <Icon name="arrow-left" size={14} />{t('wizard.back')}
         </Button>
       ) : onCancel ? (
@@ -697,19 +987,26 @@ export function Wizard({ onDone, onCancel, seed }: {
       <span data-wizard-status className="text-[12px] text-ink-3">{status}</span>
       <StopGeneration busy={aiBusy} />
       {step === 'confirm' ? (
-        <Button size="sm" variant="primary" disabled={busy} onClick={launch}>
-          {t('wizard.launch')}
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={busy || !canNext}
+          aria-describedby={isImport ? 'import-commitment-summary' : undefined}
+          onClick={launch}
+        >
+          {isImport ? t('wizard.import.confirmBtn') : t('wizard.launch')}
         </Button>
-      ) : (
-        <Button size="sm" variant="primary" disabled={!canNext || locked} onClick={() => go(STEPS[idx + 1])}>
-          {t('wizard.next')}<Icon name="arrow-right" size={14} />
-        </Button>
-      )}
+      ) : nextDisabledReason ? (
+        <Tooltip>
+          <TooltipTrigger asChild>{nextButton}</TooltipTrigger>
+          <TooltipContent>{nextDisabledReason}</TooltipContent>
+        </Tooltip>
+      ) : nextButton}
     </>
   )
 
   return (
-    <WizardShell steps={STEPS} step={step} locked={locked} onJump={go} foot={foot}>
+    <WizardShell steps={STEPS} step={step} locked={locked || (isImport && busy)} mode={wizardMode} onJump={go} foot={foot}>
       {body[step]}
     </WizardShell>
   )

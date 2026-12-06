@@ -5,6 +5,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useUiStore } from '../../store'
 import { api } from '../../api'
+import { bindingFor, formatBinding } from '../../keymap'
 import { switchProject } from '../../projectSwitch'
 import { toastError } from '../../toast'
 import type { RecentProject } from '../../gen/RecentProject'
@@ -23,7 +24,7 @@ export function Hexmark() {
   )
 }
 
-export function ProjectBlock({ onProjectClosed }: { onProjectClosed: () => void }) {
+export function ProjectBlock({ onProjectClosed, onImportProject }: { onProjectClosed: () => void; onImportProject?: () => void }) {
   const { t } = useTranslation()
   const projectName = useUiStore((s) => s.projectName)
   const packName = useUiStore((s) => s.packName)
@@ -78,6 +79,15 @@ export function ProjectBlock({ onProjectClosed }: { onProjectClosed: () => void 
             ))}
             <DropdownMenuSeparator />
           </>
+        )}
+        {onImportProject && (
+          <DropdownMenuItem
+            icon={<Icon name="folder" size={14} />}
+            description={<span className="font-mono text-[11px]">{formatBinding(bindingFor('importProject'))}</span>}
+            onSelect={onImportProject}
+          >
+            {t('launch.importExisting')}
+          </DropdownMenuItem>
         )}
         <DropdownMenuItem icon={<Icon name="arrow-left" size={14} />} onSelect={() => void backToLauncher()}>
           {t('sidebar.backToLauncher')}

@@ -2,7 +2,7 @@
 // 行为不变：ADR 0060 脏树不停步；已有工作台状态只能打开；密钥步全槽就绪才放行；确认才写盘。
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { api, isTauri, type DirReport, type ProviderView, type ProvidersView, type RoleDef, type RoleTemplate } from '../../api'
+import { api, isTauri, type CreateMode, type DirReport, type ProviderView, type ProvidersView, type RoleDef, type RoleTemplate } from '../../api'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -12,6 +12,7 @@ import { NativeSelect } from '@/components/ui/native-select'
 import { Icon } from '../Icon'
 import { providerKeyReady } from '../../providerGate'
 import type { Draft } from './draft'
+import { WriteCommitmentList } from './WriteCommitmentList'
 
 export function DirStep({ draft, set, report, busy, err, onBrowse, onOpenExisting }: {
   draft: Draft
@@ -150,15 +151,17 @@ function KeyRow({ provider, busy, onSave }: {
   )
 }
 
-export function ConfirmSummary({ draft, set, pickedRoles, approvedQuality, report, existingRepoAlign }: {
+export function ConfirmSummary({ draft, set, pickedRoles, approvedQuality, report, existingRepoAlign, mode = 'new' }: {
   draft: Draft
   set: (patch: Partial<Draft>) => void
   pickedRoles: RoleTemplate[]
   approvedQuality: Record<string, string>
   report: DirReport | null
   existingRepoAlign: boolean
+  mode?: CreateMode
 }) {
   const { t } = useTranslation()
+  const isImport = mode === 'import'
   const row = (label: string, value: React.ReactNode) => (
     <div className="grid grid-cols-[96px_1fr] gap-3 py-1.5 text-[13px]">
       <span className="text-ink-3">{label}</span>
@@ -180,9 +183,14 @@ export function ConfirmSummary({ draft, set, pickedRoles, approvedQuality, repor
         ))}
         {row(t('wizard.sumMode'), draft.fastPath ? `${t('wizard.fastMode')} · ${draft.fastRole}` : (draft.flowPack?.name || t('wizard.flowDraft')))}
         {row(t('wizard.sumAgents'), report?.instructions
-          ? report.instructions
-          : draft.agentsMd.trim() && (report?.empty || draft.genAgents) ? t('wizard.sumAgentsGen') : t('wizard.sumAgentsNone'))}
+          ? (isImport ? t('wizard.import.sumAgentsExisting', { file: report.instructions }) : report.instructions)
+          : isImport
+            ? t('wizard.import.sumAgentsNotWritten')
+            : draft.agentsMd.trim() && (report?.empty || draft.genAgents) ? t('wizard.sumAgentsGen') : t('wizard.sumAgentsNone'))}
       </div>
+      {isImport && (
+        <WriteCommitmentList dir={draft.dir} initGit={draft.initGit} gitBranch={draft.gitBranch} />
+      )}
       <label className="mt-3 flex items-center gap-2 text-[13px]">
         <Checkbox
           data-fast-path

@@ -1,6 +1,6 @@
 // 向导草稿（localStorage `hexagon.wizard`）：形状、读档迁移、项目身份键、角色定制规则。
 // 从 Wizard.tsx 拆出（ui-redesign 票 10）：草稿规则是纯逻辑，组件只负责渲染与调用。
-import type { PackDef, RoleDef } from '../../api'
+import type { CreateMode, PackDef, RoleDef } from '../../api'
 import type { QualityCategory } from '../../gen/QualityCategory'
 
 export const DRAFT_KEY = 'hexagon.wizard'
@@ -40,12 +40,19 @@ export interface Draft {
   /// 起草这份流程时的项目身份。和当前不一致就重写，避免换项目后确认页还挂着上一个流程名。
   flowDraftKey: string | null
   fastPath: boolean
+  /** SPEC-18 §7.3：入口编排模式（只在向导期内生效，不写入永久项目 origin 字段）。 */
+  createMode: CreateMode
+  /** SPEC-18 §8/§13.1-3：导入非 Git 目录时由负责人显式选择的初始分支。 */
+  gitBranch: string
+  /** E10b 档位 B：非 Git 目录的显式单选态，未选前禁下一步。 */
+  gitChoice: 'unset' | 'init' | 'repick'
 }
 
-/// 启动页一句话开局带进向导的种子（interaction §11，WCAG 2.2 redundant-entry）。
+/// 启动页一句话开局或导入入口带进向导的种子（interaction §11，WCAG 2.2 redundant-entry）。
 export interface DraftSeed {
-  brief: string
+  brief?: string
   dir?: string
+  mode?: CreateMode
 }
 
 // roles 步默认全选（owner 裁决 2026-09-25，取代票 08 的「只勾项目经理」）：
@@ -55,6 +62,7 @@ export const EMPTY: Draft = {
   dir: '', name: '', roles: ['项目经理'], roleOverrides: {}, roleDrafted: [], roleHandTuned: [], instructionText: '', mode: 'pack',
   packName: '', fastRole: '', initGit: false, genAgents: false, agentsMd: '', brief: '',
   flowPack: null, flowDraftKey: null, fastPath: false,
+  createMode: 'new', gitBranch: 'main', gitChoice: 'unset',
 }
 
 export const dirName = (dir: string) => dir.split('/').filter(Boolean).pop() ?? ''
@@ -78,12 +86,32 @@ export function loadDraft(seed?: DraftSeed): Draft {
   } catch {
     merged = { ...EMPTY }
   }
-  if (!seed) return merged
-  // 启动页带入：一句话覆盖 brief；选过目录才覆盖 dir，并用目录名补空的项目名。
-  const brief = seed.brief.trim()
+  if (!seed) {
+    return { ...merged, createMode: 'new' }
+  }
+  const mode: CreateMode = seed.mode ?? 'new'
+  const brief = (seed.brief ?? '').trim()
   const dir = seed.dir?.trim()
+  if (mode === 'import') {
+    // 导入既有项目：每次以所选文件夹初始化目录、默认显示名与显式 Git 选择，绝不沿用旧项目的 AGENTS.md 草稿。
+    const sameDir = !!dir && dir === merged.dir && merged.createMode === 'import'
+    return {
+      ...merged,
+      createMode: 'import',
+      dir: dir ?? merged.dir,
+      name: dir ? (sameDir && merged.name ? merged.name : dirName(dir)) : merged.name,
+      brief: brief || (sameDir ? merged.brief : ''),
+      genAgents: false,
+      agentsMd: '',
+      initGit: sameDir ? merged.initGit : false,
+      gitChoice: sameDir ? merged.gitChoice : 'unset',
+      gitBranch: sameDir && merged.gitBranch ? merged.gitBranch : 'main',
+    }
+  }
+  // 启动页带入：一句话覆盖 brief；选过目录才覆盖 dir，并用目录名补空的项目名。
   return {
     ...merged,
+    createMode: 'new',
     brief: brief || merged.brief,
     ...(dir ? { dir, name: merged.name || dirName(dir) } : {}),
   }

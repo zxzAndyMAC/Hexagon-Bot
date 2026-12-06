@@ -5,28 +5,36 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
+import type { CreateMode } from '../../api'
 import { Icon } from '../Icon'
 import type { Step } from './draft'
 
-export function WizardShell({ steps, step, locked, onJump, children, foot }: {
+export function WizardShell({ steps, step, locked, mode = 'new', onJump, children, foot }: {
   steps: readonly Step[]
   step: Step
   locked: boolean
+  mode?: CreateMode
   onJump: (s: Step) => void
   children: ReactNode
   foot: ReactNode
 }) {
   const { t } = useTranslation()
   const idx = steps.indexOf(step)
+  const shellTitle = mode === 'import' ? t('wizard.import.shellTitle') : t('wizard.shell.title')
+  const railLabel = (s: Step) => {
+    if (mode === 'import' && (s === 'dir' || s === 'confirm')) return t(`wizard.import.rail.${s}`)
+    return t(`wizard.rail.${s}`)
+  }
   return (
     <div
       data-wizard
+      data-wizard-mode={mode}
       data-tauri-drag-region
       className="fixed inset-0 z-[16] flex justify-center overflow-auto bg-[var(--app-main)] px-4 pt-14 pb-6 text-ink dark:bg-page"
     >
       <div className="flex h-fit max-h-[calc(100vh-80px)] min-h-[560px] w-[880px] max-w-full overflow-hidden rounded-[16px] bg-surface shadow-[var(--shadow-overlay)]">
-        <nav aria-label={t('wizard.shell.title')} className="w-[210px] flex-none border-r border-line-soft bg-inset px-4 py-[22px]">
-          <div className="mb-3 text-[13px] font-semibold">{t('wizard.shell.title')}</div>
+        <nav aria-label={shellTitle} className="w-[210px] flex-none border-r border-line-soft bg-inset px-4 py-[22px]">
+          <div className="mb-3 text-[13px] font-semibold">{shellTitle}</div>
           <ol className="m-0 list-none p-0">
             {steps.map((s, i) => {
               const done = i < idx
@@ -44,7 +52,7 @@ export function WizardShell({ steps, step, locked, onJump, children, foot }: {
                   >
                     {done ? <Icon name="check" size={12} /> : i + 1}
                   </span>
-                  {t(`wizard.rail.${s}`)}
+                  {railLabel(s)}
                 </>
               )
               const row = cn(
@@ -76,11 +84,16 @@ export function WizardShell({ steps, step, locked, onJump, children, foot }: {
 
 /// 内容区标题（18/600）+ 说明（13 ink-2）。切步后焦点到标题（E9 聚焦），读屏先读到新步骤名；
 /// 打开向导时不抢焦点（focus=false）。
-export function StepHeading({ title, lead, focus }: { title: string; lead?: ReactNode; focus: boolean }) {
+export function StepHeading({ title, lead, focus, focusTick }: {
+  title: string
+  lead?: ReactNode
+  focus: boolean
+  focusTick?: number
+}) {
   const ref = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
-    if (focus) ref.current?.focus({ preventScroll: true })
-  }, [focus])
+    if (focus || (focusTick ?? 0) > 0) ref.current?.focus({ preventScroll: true })
+  }, [focus, focusTick])
   return (
     <>
       <h3 ref={ref} tabIndex={-1} className="mb-1 text-[18px] font-semibold tracking-[-.01em] outline-none">{title}</h3>

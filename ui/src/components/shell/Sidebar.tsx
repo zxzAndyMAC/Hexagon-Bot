@@ -27,6 +27,7 @@ export type SidebarProps = {
   onSearch: () => void
   onSettings: () => void
   onProjectClosed: () => void
+  onImportProject?: () => void
   /** 窗口过窄被逼成图标列（票 03，interaction §1 让位顺序第二步）；不改 `hexagon.layout.side`。 */
   forceCollapsed?: boolean
 }
@@ -114,7 +115,7 @@ function StatusError() {
   )
 }
 
-export function Sidebar({ onSearch, onSettings, onProjectClosed, forceCollapsed = false }: SidebarProps) {
+export function Sidebar({ onSearch, onSettings, onProjectClosed, onImportProject, forceCollapsed = false }: SidebarProps) {
   const { t } = useTranslation()
   const width = useUiStore((s) => s.sideLayout.width)
   const collapsed = useUiStore((s) => s.sideLayout.collapsed) || forceCollapsed
@@ -142,7 +143,7 @@ export function Sidebar({ onSearch, onSettings, onProjectClosed, forceCollapsed 
       {/* 侧栏开关已移到头部左端（2026-10-14 负责人裁决，修原型 bug：按钮在侧栏里时，收起为图标列 /
           专注模式后随侧栏消失，只能靠键盘恢复）。拖拽栏只留 macOS 红绿灯位。 */}
       <WinBar />
-      <ProjectBlock onProjectClosed={onProjectClosed} />
+      <ProjectBlock onProjectClosed={onProjectClosed} onImportProject={onImportProject} />
       <div className="flex flex-col gap-px px-2.5">
         <NavItem icon="search" label={t('sidebar.search')} onClick={onSearch} data="search"
           trailing={<ShortcutKbd binding={bindingFor('commandPalette')} />} />

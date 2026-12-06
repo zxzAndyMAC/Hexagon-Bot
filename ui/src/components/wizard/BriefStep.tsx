@@ -4,7 +4,7 @@
 // 非空且无说明文件：勾选生成骨架后核对（Owner QA 2026-10-06 / issue 06）。
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { BriefQA, BriefQuestion, DirReport } from '../../api'
+import type { BriefQA, BriefQuestion, CreateMode, DirReport } from '../../api'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -19,6 +19,7 @@ export type BriefPhase = 'idle' | 'asking' | 'drafting'
 export function BriefStep(p: {
   draft: Draft
   report: DirReport | null
+  mode?: CreateMode
   set: (patch: Partial<Draft>) => void
   phase: BriefPhase
   questions: BriefQuestion[] | null
@@ -45,7 +46,34 @@ export function BriefStep(p: {
     return (
       <div className="flex flex-col gap-2 text-[13px]">
         <Badge variant="ok" className="self-start"><Icon name="check" size={14} />{report.instructions}</Badge>
-        <div className="text-ink-2">{t('wizard.instructionsFound', { file: report.instructions })}</div>
+        <div className="text-ink-2">
+          {p.mode === 'import'
+            ? t('wizard.import.briefHasInstructions', { file: report.instructions })
+            : t('wizard.instructionsFound', { file: report.instructions })}
+        </div>
+      </div>
+    )
+  }
+
+  // SPEC-18 §7.3 #2-#3 + ImportWritesInstructions 硬约束：
+  // 导入模式下简报为可选，绝不显示「生成 AGENTS.md」复选框，也绝不把简报落成 AGENTS.md；
+  // 简报仅用于本次团队与流程起草。
+  if (p.mode === 'import') {
+    return (
+      <div data-import-brief className="flex max-w-[560px] flex-col gap-3 text-[13px]">
+        <div className="flex items-start gap-2 rounded-[var(--r-card)] bg-inset px-3.5 py-2.5 text-[12.5px] text-ink-2 shadow-[inset_0_0_0_1px_var(--line-soft)]">
+          <Icon name="info" size={15} className="mt-0.5 shrink-0 text-ink-2" />
+          <span>{t('wizard.import.briefOptionalLead')}</span>
+        </div>
+        <Textarea
+          data-import-brief-input
+          aria-label={t('wizard.import.briefOptionalLabel')}
+          placeholder={t('wizard.import.briefOptionalPlaceholder')}
+          value={draft.brief}
+          onChange={(e) => p.onBriefChange(e.target.value)}
+        />
+        <p className="text-[12px] text-ink-3">{t('wizard.import.briefNeverWrittenNote')}</p>
+        {p.footer}
       </div>
     )
   }
