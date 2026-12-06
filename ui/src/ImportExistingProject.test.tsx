@@ -1,0 +1,599 @@
+// SPEC-18 导入既有项目 UI 自动化测试：
+// 覆盖 Launcher 入口与 NotAProject 互转、三档预检与特例已有项目、R3 CreateInterrupted 手动指引、
+// R5 inspect_dir / createProject 无硬取消「放弃等待」与 generation/epoch 竞态丢弃、
+// 向导导入模式分化（简报可选 + ImportWritesInstructions 永不传 agentsMd）、写盘承诺三问、
+// 已开项目离开守卫、快捷键与无障碍属性、以及导入后第一屏衔接（C13）。
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import i18n from './i18n'
+import { api } from './api'
+import { dirPicker } from './dirPicker'
+import { ACTIONS, bindingFor, resetBinding, setBinding } from './keymap'
+import { leaveProjectToImport } from './projectSwitch'
+import { useUiStore } from './store'
+import { Launcher } from './components/Launcher'
+import { IntakeCard } from './components/IntakeCard'
+import { TooltipProvider } from './components/ui/tooltip'
+import type { DirReport } from './gen/DirReport'
+import type { PackDef } from './gen/PackDef'
+import {
+  advance, button, click, currentStep, isOff, nextBtn, readyDoc, renderWizard, report,
+  setInput, setTextArea, settle, unmount,
+} from './wizardTestUtils'
+
+;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+
+const SAMPLE_PACK: PackDef = {
+  name: 'Spec Flow',
+  version: 1,
+  stages: [{
+    name: 'Implement',
+    roles: ['项目经理'],
+    due: ['Code'],
+    checks: [],
+    reviews: [],
+    stamp_point: true,
+    backfill_edges: [],
+    consult_wake: [],
+    quality_checks: {},
+  }],
+  knobs: { judge: null, flag_patience: null, auto_backfill: null, consult_auto_wake: null },
+}
+
+const SAMPLE_ROLES = [
+  { def: { name: '项目经理', duty: '协调', reviewer: null, model_slot: 'default', globs: [], skills: [] }, origin: 'builtin' as const },
+]
+
+function deferred<T>() {
+  let resolve!: (v: T) => void
+  let reject!: (e: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function renderNode(node: React.ReactNode) {
+  const el = document.createElement('div')
+  document.body.appendChild(el)
+  const root = createRoot(el)
+  await act(async () => {
+    root.render(<TooltipProvider>{node}</TooltipProvider>)
+    await Promise.resolve()
+  })
+  return { el, root }
+}
+
+describe('Launcher 导入入口、防复制说明、互转引导与快捷键（E11 / SPEC-18 §7.1）', () => {
+  let root: Root | undefined
+  let el: HTMLElement | undefined
+
+  beforeEach(async () => {
+    localStorage.clear()
+    await i18n.changeLanguage('zh-CN')
+    vi.spyOn(api, 'recentProjects').mockResolvedValue([])
+    vi.spyOn(api, 'listRoleTemplates').mockResolvedValue(SAMPLE_ROLES)
+    vi.spyOn(api, 'presetPacks').mockResolvedValue([])
+    vi.spyOn(api, 'listProviders').mockResolvedValue(readyDoc)
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({ canonical_dir: '/repo/existing', git_root: '/repo/existing' }))
+  })
+
+  afterEach(async () => {
+    if (root) await act(async () => { root!.unmount() })
+    el?.remove()
+    root = undefined
+    el = undefined
+    localStorage.clear()
+    resetBinding('importProject')
+    resetBinding('cancelImportPreflight')
+    resetBinding('cancelImportInit')
+    vi.restoreAllMocks()
+  })
+
+  it('操作条呈现一等入口「导入既有项目…」「打开项目…」「空白新建」及防复制副说明，Tab 序与无障碍绑定正确', async () => {
+    vi.spyOn(dirPicker, 'available').mockReturnValue(true)
+    ;({ el, root } = await renderNode(<Launcher onOpen={() => {}} />))
+    const importBtn = el!.querySelector('[data-import-existing]') as HTMLButtonElement
+    const openBtn = el!.querySelector('[data-open-project]') as HTMLButtonElement
+    const blankBtn = el!.querySelector('[data-blank-new]') as HTMLButtonElement
+    const note = el!.querySelector('#launch-import-note') as HTMLElement
+
+    expect(importBtn.textContent).toContain('导入既有项目…')
+    expect(importBtn.dataset.variant).toBe('default')
+    expect(importBtn.dataset.size).toBe('md')
+    expect(importBtn.getAttribute('aria-describedby')).toBe('launch-import-note')
+    expect(openBtn.textContent).toContain('打开项目…')
+    expect(openBtn.dataset.variant).toBe('default')
+    expect(blankBtn.textContent).toContain('空白新建')
+    expect(blankBtn.dataset.variant).toBe('ghost')
+    expect(note.textContent).toContain('不复制或移动文件')
+
+    // 确认 Tab 顺序：导入既有项目 → 打开项目 → 空白新建
+    const order = [...el!.querySelectorAll('button')].filter((b) => [importBtn, openBtn, blankBtn].includes(b))
+    expect(order).toEqual([importBtn, openBtn, blankBtn])
+  })
+
+  it('非桌面端无原生目录选择器时，导入与打开按钮禁用（aria-disabled）但仍保留在 DOM 中可聚焦', async () => {
+    vi.spyOn(dirPicker, 'available').mockReturnValue(false)
+    ;({ el, root } = await renderNode(<Launcher onOpen={() => {}} />))
+    const importBtn = el!.querySelector('[data-import-existing]') as HTMLButtonElement
+    const openBtn = el!.querySelector('[data-open-project]') as HTMLButtonElement
+    expect(isOff(importBtn)).toBe(true)
+    expect(isOff(openBtn)).toBe(true)
+    expect(importBtn.disabled).toBe(false) // A1: aria-disabled 而非原生 disabled
+  })
+
+  it('点击「导入既有项目…」选文件夹后：服务商就绪直达 ② 目录与预检；未就绪停 ① 服务商步守门', async () => {
+    vi.spyOn(dirPicker, 'available').mockReturnValue(true)
+    vi.spyOn(dirPicker, 'pick').mockResolvedValue('/repo/existing')
+    ;({ el, root } = await renderNode(<Launcher onOpen={() => {}} />))
+    await click(el!.querySelector('[data-import-existing]'))
+    await settle(150)
+
+    expect(el!.querySelector('[data-wizard]')?.getAttribute('data-wizard-mode')).toBe('import')
+    expect(currentStep(el!)).toBe('dir')
+    expect(el!.textContent).toContain('目录与预检')
+
+    // 未就绪服务商场景：绝不绕过 providerStepReady
+    await act(async () => { root!.unmount() })
+    el!.remove()
+    localStorage.clear()
+    vi.spyOn(api, 'listProviders').mockResolvedValue({ providers: [], slots: {} })
+    ;({ el, root } = await renderNode(<Launcher onOpen={() => {}} />))
+    await click(el!.querySelector('[data-import-existing]'))
+    await settle(150)
+    expect(currentStep(el!)).toBe('providers')
+  })
+
+  it('从「打开项目…」选到普通文件夹（not_a_project）就地引导「作为既有项目导入」并带入预检，不弹冷冰冰错误 toast', async () => {
+    vi.spyOn(dirPicker, 'available').mockReturnValue(true)
+    vi.spyOn(dirPicker, 'pick').mockResolvedValue('/repo/plain-folder')
+    vi.spyOn(api, 'openRecent').mockRejectedValue({ code: 'not_a_project', message: 'not a project' })
+    const toastSpy = vi.spyOn(useUiStore.getState(), 'pushToast')
+    ;({ el, root } = await renderNode(<Launcher onOpen={() => {}} />))
+
+    await click(el!.querySelector('[data-open-project]'))
+    await settle(50)
+
+    expect(toastSpy).not.toHaveBeenCalled()
+    const route = el!.querySelector('[data-not-a-project-route]') as HTMLElement
+    expect(route).not.toBeNull()
+    expect(route.textContent).toContain('这个文件夹还不是 Hexagon 项目')
+    const importAction = button(route, '作为既有项目导入')!
+    expect(document.activeElement).toBe(importAction)
+
+    await click(importAction)
+    await settle(150)
+    expect(el!.querySelector('[data-wizard]')?.getAttribute('data-wizard-mode')).toBe('import')
+    expect(currentStep(el!)).toBe('dir')
+    expect(el!.textContent).toContain('/repo/plain-folder')
+  })
+
+  it('keymap 注册 importProject（mod+shift+O）与两个无默认绑定的放弃等待动作，不绑裸 Escape', () => {
+    expect(bindingFor('importProject')).toBe('mod+shift+O')
+    expect(bindingFor('cancelImportPreflight')).toBe('')
+    expect(bindingFor('cancelImportInit')).toBe('')
+    expect(ACTIONS.some((a) => a.id === 'importProject')).toBe(true)
+    expect(ACTIONS.some((a) => a.id === 'cancelImportPreflight')).toBe(true)
+    expect(ACTIONS.some((a) => a.id === 'cancelImportInit')).toBe(true)
+  })
+})
+
+describe('导入预检三档呈现、R3 CreateInterrupted 与 R5 竞态丢弃（E10b §1 / §4）', () => {
+  beforeEach(async () => {
+    localStorage.clear()
+    await i18n.changeLanguage('en')
+    vi.spyOn(dirPicker, 'available').mockReturnValue(true)
+    vi.spyOn(api, 'listRoleTemplates').mockResolvedValue(SAMPLE_ROLES)
+    vi.spyOn(api, 'presetPacks').mockResolvedValue([])
+    vi.spyOn(api, 'listProviders').mockResolvedValue(readyDoc)
+    vi.spyOn(api, 'draftFlow').mockResolvedValue(SAMPLE_PACK)
+  })
+
+  afterEach(async () => {
+    await unmount()
+    document.body.replaceChildren()
+    localStorage.clear()
+    resetBinding('cancelImportPreflight')
+    resetBinding('cancelImportInit')
+    vi.restoreAllMocks()
+  })
+
+  it('档位 A 可继续警告（symlink 别名 / 外层 Git 根 / 空 .hexagon / 未提交改动保留）不阻断下一步，默认名取 canonical path 末段', async () => {
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      canonical_dir: '/real/workspace/actual-name',
+      git_root: '/real/workspace',
+      dirty: true,
+      hexagon_state: 'empty',
+      instructions: null,
+      import_status: 'ready',
+      import_warnings: ['dirty_git', 'missing_instructions', 'alias_path', 'git_root_outside_selection'],
+    }))
+    const el = await renderWizard({ mode: 'import', dir: '/links/alias-link' })
+
+    expect(currentStep(el)).toBe('dir')
+    expect(el.querySelector('[data-import-alias]')?.textContent).toContain('/real/workspace/actual-name')
+    expect(el.querySelector('[data-import-outer-git]')?.textContent).toContain('/real/workspace')
+    expect(el.querySelector('[data-import-tier="warning"]')).not.toBeNull()
+    expect(el.textContent).toContain('Uncommitted changes detected')
+    expect(el.textContent).not.toMatch(/\bdirty repo\b/i)
+    const nameInput = el.querySelector('input[aria-label="Project name"]') as HTMLInputElement
+    expect(nameInput.value).toBe('actual-name')
+    expect(isOff(nextBtn(el))).toBe(false)
+  })
+
+  it('档位 B 非 Git 目录必须显式选择：未选禁下一步；选初始化需非空分支名；选暂不初始化禁下一步', async () => {
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      is_git: false,
+      git_root: null,
+      canonical_dir: '/repo/nogit',
+      import_status: 'needs_git_init',
+      import_warnings: ['missing_instructions'],
+    }))
+    const el = await renderWizard({ mode: 'import', dir: '/repo/nogit' })
+
+    expect(currentStep(el)).toBe('dir')
+    const choiceCard = el.querySelector('[data-import-tier="choice"]')!
+    expect(choiceCard).not.toBeNull()
+    expect(choiceCard.querySelector('[role="radiogroup"]')).not.toBeNull()
+    expect(isOff(nextBtn(el))).toBe(true)
+
+    // 选择「暂不初始化」：仍不可继续
+    await click(choiceCard.querySelector('[data-git-choice="repick"] [role="radio"]'))
+    expect(isOff(nextBtn(el))).toBe(true)
+
+    // 选择「初始化 Git 后导入」：默认分支 main，允许继续
+    await click(choiceCard.querySelector('[data-git-choice="init"] [role="radio"]'))
+    const branchInput = el.querySelector('[data-import-git-branch]') as HTMLInputElement
+    expect(branchInput.value).toBe('main')
+    expect(isOff(nextBtn(el))).toBe(false)
+
+    // 清空分支名：阻断下一步，防止触发后端 MissingGitBranch
+    await act(async () => { setInput(branchInput, '   ') })
+    expect(isOff(nextBtn(el))).toBe(true)
+
+    await act(async () => { setInput(branchInput, 'develop') })
+    expect(isOff(nextBtn(el))).toBe(false)
+  })
+
+  it('特例：已有 .hexagon/state.db 渲染强调色路由卡而非红错，禁下一步并可直接打开', async () => {
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      has_workbench: true,
+      hexagon_state: 'ready',
+      canonical_dir: '/repo/already',
+      import_status: 'open_existing',
+    }))
+    const openSpy = vi.spyOn(api, 'openRecent').mockResolvedValue(undefined)
+    const el = await renderWizard({ mode: 'import', dir: '/repo/already' })
+
+    const card = el.querySelector('[data-import-tier="open_existing"]')!
+    expect(card).not.toBeNull()
+    expect(card.getAttribute('role')).not.toBe('alert')
+    expect(isOff(nextBtn(el))).toBe(true)
+
+    await click(button(card, 'Open this project'))
+    expect(openSpy).toHaveBeenCalledWith('/repo/already')
+  })
+
+  it('档位 C 阻断与 R3 硬约束：CreateInterrupted 展示通俗说明与 .hexagon/create.lock 手动处理步骤，绝不提供覆盖导入', async () => {
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      hexagon_state: 'interrupted',
+      canonical_dir: '/repo/locked-proj',
+      import_status: 'blocked',
+      import_blocker: 'create_interrupted',
+    }))
+    const el = await renderWizard({ mode: 'import', dir: '/repo/locked-proj' })
+
+    expect(isOff(nextBtn(el))).toBe(true)
+    const recovery = el.querySelector('[data-import-recovery="create_interrupted"]')!
+    expect(recovery).not.toBeNull()
+    expect(recovery.getAttribute('role')).toBe('alert')
+    expect(recovery.textContent).toContain('Previous import was interrupted')
+    const guide = recovery.querySelector('[data-interrupted-guide]')!
+    expect(guide).not.toBeNull()
+    expect(guide.textContent).toContain('/repo/locked-proj/.hexagon/create.lock')
+    expect(recovery.textContent).not.toMatch(/overwrite/i)
+    expect(button(recovery, 'Check again')).toBeTruthy()
+    expect(button(recovery, 'Copy lock file path')).toBeTruthy()
+  })
+
+  it('档位 C 阻断：hexagon_conflict / hexagon_corrupt 严禁提供覆盖导入按钮', async () => {
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      hexagon_state: 'corrupt',
+      canonical_dir: '/repo/corrupt-proj',
+      import_status: 'blocked',
+      import_blocker: 'hexagon_corrupt',
+    }))
+    const el = await renderWizard({ mode: 'import', dir: '/repo/corrupt-proj' })
+
+    expect(isOff(nextBtn(el))).toBe(true)
+    const recovery = el.querySelector('[data-import-recovery="hexagon_corrupt"]')!
+    expect(recovery).not.toBeNull()
+    expect(recovery.textContent).toContain('/repo/corrupt-proj/.hexagon')
+    const buttons = [...recovery.querySelectorAll('button')].map((b) => b.textContent ?? '')
+    expect(buttons.some((label) => /overwrite/i.test(label))).toBe(false)
+  })
+
+  it('R5 硬约束：inspect_dir 慢请求点击「放弃等待」后展示诚实文案；迟到旧响应返回被严格丢弃', async () => {
+    const slow = deferred<DirReport>()
+    vi.spyOn(api, 'inspectDir').mockReturnValue(slow.promise)
+    const el = await renderWizard({ mode: 'import', dir: '/repo/huge-git' })
+
+    expect(el.querySelector('[data-preflight-loading]')?.getAttribute('aria-busy')).toBe('true')
+    expect(isOff(nextBtn(el))).toBe(true)
+
+    // 裸 Escape 绝不触发放弃等待（accessibility §5）
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    expect(el.querySelector('[data-preflight-loading]')).not.toBeNull()
+
+    // 自定义键位（cancelImportPreflight）可以触发放弃等待；测试前先验证未绑定前不会误触
+    setBinding('cancelImportPreflight', 'alt+mod+k')
+    await act(async () => {
+      const mac = /Mac|iPhone|iPad/.test(navigator.userAgent)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, metaKey: mac, ctrlKey: !mac, bubbles: true }))
+    })
+    const abandoned = el.querySelector('[data-preflight-abandoned]')!
+    expect(abandoned).not.toBeNull()
+    expect(abandoned.textContent).toContain('Stopped waiting')
+    expect(abandoned.textContent).not.toMatch(/killed|terminated/i)
+    expect(isOff(nextBtn(el))).toBe(true)
+
+    // 迟到的旧 inspect_dir 响应返回：必须被 epoch 严格丢弃，绝不污染界面
+    await act(async () => {
+      slow.resolve(report({ canonical_dir: '/repo/huge-git', import_status: 'ready' }))
+      await Promise.resolve()
+    })
+    await settle(50)
+    expect(el.querySelector('[data-preflight-abandoned]')).not.toBeNull()
+    expect(el.querySelector('[data-import-checklist]')).toBeNull()
+    expect(isOff(nextBtn(el))).toBe(true)
+  })
+
+  it('R5 硬约束：切换目录时，前一个目录迟到的 inspect_dir 响应被严格丢弃，不覆盖新目录预检结果', async () => {
+    const first = deferred<DirReport>()
+    const second = deferred<DirReport>()
+    const inspectSpy = vi.spyOn(api, 'inspectDir').mockImplementation((dir) =>
+      dir === '/repo/first' ? first.promise : second.promise,
+    )
+    vi.spyOn(dirPicker, 'pick').mockResolvedValue('/repo/second')
+
+    const el = await renderWizard({ mode: 'import', dir: '/repo/first' })
+    expect(inspectSpy).toHaveBeenCalledWith('/repo/first')
+
+    // 重选为第二个目录（未等第一个返回）
+    await click(el.querySelector('[data-import-repick]'))
+    await settle(50)
+    expect(inspectSpy).toHaveBeenCalledWith('/repo/second')
+
+    // 第二个目录先完成（阻断态）
+    await act(async () => {
+      second.resolve(report({
+        exists: false,
+        path_kind: 'missing',
+        canonical_dir: null,
+        import_status: 'blocked',
+        import_blocker: 'missing',
+      }))
+      await Promise.resolve()
+    })
+    await settle(50)
+    expect(el.querySelector('[data-import-recovery="missing"]')).not.toBeNull()
+
+    // 第一个目录的旧响应此时才迟到返回（ready）——绝不能覆盖第二个目录的阻断态！
+    await act(async () => {
+      first.resolve(report({ canonical_dir: '/repo/first', import_status: 'ready' }))
+      await Promise.resolve()
+    })
+    await settle(50)
+    expect(el.querySelector('[data-import-recovery="missing"]')).not.toBeNull()
+    expect(isOff(nextBtn(el))).toBe(true)
+  })
+})
+
+describe('向导导入模式分化、写盘承诺清单、ImportWritesInstructions 硬约束与初始化放弃等待', () => {
+  beforeEach(async () => {
+    localStorage.clear()
+    await i18n.changeLanguage('en')
+    vi.spyOn(dirPicker, 'available').mockReturnValue(true)
+    vi.spyOn(api, 'listRoleTemplates').mockResolvedValue(SAMPLE_ROLES)
+    vi.spyOn(api, 'presetPacks').mockResolvedValue([])
+    vi.spyOn(api, 'listProviders').mockResolvedValue(readyDoc)
+    vi.spyOn(api, 'draftFlow').mockResolvedValue(SAMPLE_PACK)
+  })
+
+  afterEach(async () => {
+    await unmount()
+    document.body.replaceChildren()
+    localStorage.clear()
+    vi.restoreAllMocks()
+  })
+
+  it('导入模式简报可选；即使填写了简报，调用 createProject 时 agentsMd 仍恒为 null，并携带 mode=import 与显式 gitBranch', async () => {
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      is_git: false,
+      git_root: null,
+      instructions: null,
+      canonical_dir: '/repo/no-instructions',
+      import_status: 'needs_git_init',
+      import_warnings: ['missing_instructions'],
+    }))
+    const createSpy = vi.spyOn(api, 'createProject').mockResolvedValue(undefined)
+    const el = await renderWizard({ mode: 'import', dir: '/repo/no-instructions' })
+
+    // 显式选择初始化 Git 并设定分支名 release-1
+    await click(el.querySelector('[data-git-choice="init"] [role="radio"]'))
+    const branchInput = el.querySelector('[data-import-git-branch]') as HTMLInputElement
+    await act(async () => { setInput(branchInput, 'release-1') })
+
+    // 进 ③ 项目说明步：简报留空也允许下一步，绝不出「生成 AGENTS.md」复选框
+    await click(nextBtn(el))
+    expect(currentStep(el)).toBe('brief')
+    expect(el.querySelector('[data-gen-agents]')).toBeNull()
+    expect(isOff(nextBtn(el))).toBe(false)
+
+    // 即使填写了可选简报，也绝不能传为 agentsMd
+    const briefBox = el.querySelector('[data-import-brief-input]') as HTMLTextAreaElement
+    await act(async () => { setTextArea(briefBox, 'Focus on API reliability first') })
+
+    await advance(el, 'confirm')
+
+    // 核对写盘承诺清单三问（E10b §2）
+    const commitment = el.querySelector('[data-write-commitment]')!
+    expect(commitment).not.toBeNull()
+    expect(commitment.querySelector('[data-commitment-section="write"]')?.textContent).toContain('/repo/no-instructions/.hexagon/')
+    expect(commitment.querySelector('[data-commitment-git-init]')?.textContent).toContain('release-1')
+    expect(commitment.querySelector('[data-commitment-section="untouched"]')?.textContent).toContain('Zero user-content writes')
+    expect(commitment.querySelector('[data-commitment-section="commands"]')?.textContent).toContain('No automatic commands')
+
+    const confirmBtn = button(el, 'Confirm import')!
+    expect(confirmBtn.getAttribute('aria-describedby')).toBe('import-commitment-summary')
+    await click(confirmBtn)
+    await settle(50)
+
+    expect(createSpy).toHaveBeenCalledOnce()
+    const sentOpts = createSpy.mock.calls[0][0]
+    expect(sentOpts.mode).toBe('import')
+    expect(sentOpts.initGit).toBe(true)
+    expect(sentOpts.gitBranch).toBe('release-1')
+    expect(sentOpts.agentsMd).toBeNull()
+  })
+
+  it('初始化期间「放弃等待」后即使迟到 createProject 解析成功，也不误调 onDone 或清空草稿', async () => {
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      canonical_dir: '/repo/slow-init',
+      import_status: 'ready',
+    }))
+    const pendingCreate = deferred<void>()
+    vi.spyOn(api, 'createProject').mockImplementation((_opts, onStep) => {
+      onStep?.('check_dir')
+      return pendingCreate.promise
+    })
+    const onDone = vi.fn()
+    const el = document.createElement('div')
+    document.body.appendChild(el)
+    const root = createRoot(el)
+    const { Wizard } = await import('./components/Wizard')
+    await act(async () => {
+      root.render(<TooltipProvider><Wizard onDone={onDone} seed={{ mode: 'import', dir: '/repo/slow-init' }} /></TooltipProvider>)
+      await new Promise((r) => setTimeout(r, 250))
+    })
+
+    await advance(el, 'confirm')
+    await click(button(el, 'Confirm import'))
+    await settle(50)
+
+    const abandonBtn = el.querySelector('[data-abandon-import]') as HTMLButtonElement
+    expect(abandonBtn).not.toBeNull()
+    expect(isOff(abandonBtn)).toBe(false)
+
+    await click(abandonBtn)
+    expect(el.querySelector('[data-import-abandoned]')).not.toBeNull()
+    expect(el.querySelector('[data-import-abandoned]')?.textContent).not.toMatch(/killed|terminated/i)
+
+    // 迟到成功返回：严禁调用 onDone()
+    await act(async () => {
+      pendingCreate.resolve(undefined)
+      await Promise.resolve()
+    })
+    await settle(50)
+    expect(onDone).not.toHaveBeenCalled()
+    expect(localStorage.getItem('hexagon.wizard')).not.toBeNull()
+
+    await act(async () => { root.unmount() })
+    el.remove()
+  })
+
+  it('初始化失败（rollback_incomplete 且 .git 已建）展示残留路径与 .git 保留提示，不透出裸 Rust Debug 文本', async () => {
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      is_git: false,
+      git_root: null,
+      canonical_dir: '/repo/fail-rollback',
+      import_status: 'needs_git_init',
+    }))
+    vi.spyOn(api, 'createProject').mockImplementation((_opts, onStep) => {
+      onStep?.('check_dir')
+      onStep?.('git')
+      return Promise.reject({
+        code: 'rollback_incomplete',
+        message: '初始化失败且回滚不完整: Os { code: 13 }; 残留: /repo/fail-rollback/.hexagon/state.db',
+      })
+    })
+    const el = await renderWizard({ mode: 'import', dir: '/repo/fail-rollback' })
+    await click(el.querySelector('[data-git-choice="init"] [role="radio"]'))
+    await advance(el, 'confirm')
+    await click(button(el, 'Confirm import'))
+    await settle(50)
+
+    const recovery = el.querySelector('[data-import-recovery="rollback_incomplete"]')!
+    expect(recovery).not.toBeNull()
+    expect(recovery.querySelector('[data-rollback-residue]')?.textContent).toContain('/repo/fail-rollback/.hexagon/state.db')
+    expect(recovery.querySelector('[data-git-retained-note]')).not.toBeNull()
+    // 主视图严禁透出裸 Rust Debug
+    expect(recovery.textContent).not.toContain('Os { code: 13 }')
+  })
+})
+
+describe('已打开项目进入导入离开守卫 & 导入后第一屏开场分析状态（SPEC-18 §7.1 #4 / §11 / C13）', () => {
+  afterEach(() => {
+    document.body.innerHTML = ''
+    useUiStore.setState({ intakeDraft: false, intakeRunning: false, fileEdits: {}, projectRoot: null })
+    vi.restoreAllMocks()
+  })
+
+  it('leaveProjectToImport：存在未保存编辑且用户取消时，不关闭当前项目也不触发回调', async () => {
+    const closeSpy = vi.spyOn(api, 'closeProject').mockResolvedValue(undefined)
+    const confirmMock = vi.fn().mockResolvedValue(false)
+    useUiStore.setState({
+      fileEdits: { 'a.ts': { dirty: true, content: 'x', base: 'y', rev: '1' } as never },
+      confirmFileEdits: confirmMock,
+    })
+    const onLeft = vi.fn()
+    const left = await leaveProjectToImport(onLeft)
+    expect(left).toBe(false)
+    expect(confirmMock).toHaveBeenCalledOnce()
+    expect(closeSpy).not.toHaveBeenCalled()
+    expect(onLeft).not.toHaveBeenCalled()
+  })
+
+  it('leaveProjectToImport：确认离开且无阻塞电脑动作时调用 closeProject 并触发回调', async () => {
+    const closeSpy = vi.spyOn(api, 'closeProject').mockResolvedValue(undefined)
+    vi.spyOn(api, 'desktopStatus').mockResolvedValue({ busy: false, active_project: null, project_root: '/p' } as never)
+    useUiStore.setState({ fileEdits: {} })
+    const onLeft = vi.fn()
+    const left = await leaveProjectToImport(onLeft)
+    expect(left).toBe(true)
+    expect(closeSpy).toHaveBeenCalledOnce()
+    expect(onLeft).toHaveBeenCalledOnce()
+  })
+
+  it('导入后第一屏：开场分析进行中显示像素格加载态；结束后若无草案不占位；有草案带未落盘标记', async () => {
+    await i18n.changeLanguage('zh-CN')
+    useUiStore.setState({ intakeDraft: false, intakeRunning: true, projectRoot: '/repo/imported' })
+    const { el, root } = await renderNode(<IntakeCard />)
+    const loading = el.querySelector('[data-testid="intake-loading"]')!
+    expect(loading).not.toBeNull()
+    expect(loading.getAttribute('role')).toBe('status')
+    expect(loading.getAttribute('aria-busy')).toBe('true')
+    expect(loading.textContent).toContain('正在分析仓库')
+
+    // 已有 AGENTS.md 时分析结束无草案：不出草案卡
+    await act(async () => { useUiStore.setState({ intakeRunning: false, intakeDraft: false }) })
+    expect(el.querySelector('[data-testid="intake-loading"]')).toBeNull()
+    expect(el.querySelector('[data-testid="intake-card"]')).toBeNull()
+
+    // 无说明文件生成待确认草案：头部明确标注「未落盘」
+    vi.spyOn(api, 'intakeDraft').mockResolvedValue('# Imported Repo\n')
+    await act(async () => { useUiStore.setState({ intakeDraft: true }) })
+    await settle(50)
+    const card = el.querySelector('[data-testid="intake-card"]')!
+    expect(card).not.toBeNull()
+    expect(card.textContent).toContain('未落盘')
+
+    await act(async () => { root.unmount() })
+    el.remove()
+  })
+})
