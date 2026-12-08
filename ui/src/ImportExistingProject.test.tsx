@@ -523,6 +523,83 @@ describe('向导导入模式分化、写盘承诺清单、ImportWritesInstructio
     expect(sentOpts.agentsMd).toBeNull()
   })
 
+  it('P2-2：已有说明文件时可选简报补充默认折叠 → 展开显示仅用于团队/流程起草、不起草 AGENTS.md 提示 → 填写后衔接至角色/流程草稿且 createProject 绝不传 agentsMd', async () => {
+    await i18n.changeLanguage('zh-CN')
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      is_git: true,
+      instructions: 'AGENTS.md',
+      canonical_dir: '/repo/with-agents',
+      import_status: 'ready',
+      import_warnings: [],
+    }))
+    vi.spyOn(api, 'readInstructionFile').mockResolvedValue('# Existing AGENTS\nKeep core contracts stable.')
+    const draftRolesSpy = vi.spyOn(api, 'draftRoleDefs').mockResolvedValue([
+      { name: '项目经理', duty: '统筹计费结算重构', globs: [] },
+    ])
+    const draftFlowSpy = vi.spyOn(api, 'draftFlow').mockResolvedValue(SAMPLE_PACK)
+    const createSpy = vi.spyOn(api, 'createProject').mockResolvedValue(undefined)
+
+    const el = await renderWizard({ mode: 'import', dir: '/repo/with-agents' })
+    await click(button(el, '下一步'))
+    await settle(50)
+    expect(currentStep(el)).toBe('brief')
+
+    // 1. 保留已有说明文件检测展示（零写入承诺不变）
+    expect(el.textContent).toContain('AGENTS.md')
+    expect(el.textContent).toContain('原样保留并只读引用')
+
+    // 2. 可选简报补充默认折叠（含 aria-expanded / aria-controls）
+    const toggle = el.querySelector('[data-import-brief-supplement-toggle]') as HTMLButtonElement
+    expect(toggle).not.toBeNull()
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(toggle.getAttribute('aria-controls')).toBe('import-brief-supplement-panel')
+    expect(el.querySelector('[data-import-brief-supplement-panel]')).toBeNull()
+    expect(el.querySelector('[data-import-brief-input]')).toBeNull()
+
+    // 3. 展开后可见明确说明（仅用于团队/流程起草，不会修改或起草 AGENTS.md 本体）
+    await click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    const panel = el.querySelector('#import-brief-supplement-panel') as HTMLElement
+    expect(panel).not.toBeNull()
+    expect(panel.textContent).toContain('仅用于起草团队与流程')
+    expect(panel.textContent).toContain('不会修改 AGENTS.md，也不会起草 AGENTS.md 本体')
+
+    // 4. 填写补充内容，并在角色起草、流程起草与最终创建中核对数据衔接与零写入边界
+    const input = panel.querySelector('[data-import-brief-input]') as HTMLTextAreaElement
+    expect(input).not.toBeNull()
+    await act(async () => { setTextArea(input, '本次重点重构计费结算模块') })
+
+    // 进 ④ 角色步并触发 AI 起草职责：断言合并传入已有说明文件与补充内容
+    await click(button(el, '下一步'))
+    await settle(50)
+    expect(currentStep(el)).toBe('roles')
+    const aiDraftBtn = button(el, 'AI 起草职责')
+    expect(aiDraftBtn).toBeTruthy()
+    await click(aiDraftBtn)
+    await settle(50)
+    expect(draftRolesSpy).toHaveBeenCalledOnce()
+    expect(draftRolesSpy.mock.calls[0][0]).toContain('Keep core contracts stable.')
+    expect(draftRolesSpy.mock.calls[0][0]).toContain('本次重点重构计费结算模块')
+
+    // 进 ⑤ 流程步 → ⑦ 确认导入步：断言 draftFlow 收到补充内容
+    for (let i = 0; i < 10 && currentStep(el) !== 'confirm'; i++) {
+      await click(button(el, '下一步'))
+      await settle(50)
+    }
+    expect(currentStep(el)).toBe('confirm')
+    expect(draftFlowSpy).toHaveBeenCalled()
+    const flowPrompt = draftFlowSpy.mock.calls[0][0]
+    expect(flowPrompt).toContain('Keep core contracts stable.')
+    expect(flowPrompt).toContain('本次重点重构计费结算模块')
+
+    // 确认导入：严格守住 ImportWritesInstructions，绝不传 agentsMd
+    await click(button(el, '确认导入'))
+    await settle(50)
+    expect(createSpy).toHaveBeenCalledOnce()
+    expect(createSpy.mock.calls[0][0].mode).toBe('import')
+    expect(createSpy.mock.calls[0][0].agentsMd).toBeNull()
+  })
+
   it('创建=提交点（P1-2/P1-3 & DSPEC-18-FU2 #2-#4）：无放弃等待/取消出口、Esc 不中断、role="status"+aria-busy="true" 播报、步骤轨与上一步全程锁定、成功直入工作台', async () => {
     await i18n.changeLanguage('zh-CN')
     vi.spyOn(api, 'inspectDir').mockResolvedValue(report({

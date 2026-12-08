@@ -495,9 +495,9 @@ export function Wizard({ onDone, onCancel, seed }: {
     try {
       let instructionText = draft.instructionText
       let source = draftSource(draft)
-      if (!source && report?.instructions && draft.dir) {
-        source = await api.readInstructionFile(draft.dir).catch(() => '')
-        instructionText = source
+      if (!instructionText.trim() && report?.instructions && draft.dir) {
+        instructionText = await api.readInstructionFile(draft.dir).catch(() => '')
+        source = draftSource({ ...draft, instructionText })
       }
       if (!source.trim()) {
         setErr(t('wizard.aiDraftNoBrief'))
@@ -652,13 +652,16 @@ export function Wizard({ onDone, onCancel, seed }: {
     }
     // 一句话换了项目、生成稿还是上一个时，以一句话为准。否则模型按旧稿
     // 起草，确认页流程名仍是上一个项目（owner 2026-09-25：魂斗罗确认页写着计算器）。
+    // REVIEW-18-UI P2-2：导入模式已有说明文件且有可选补充简报时，确保两者合并送入流程起草。
     const sentence = draftSource(draft)
-    if (sentence) apply(sentence)
-    else if (report?.instructions && draft.dir) {
+    if (draft.instructionText.trim() || !report?.instructions || !draft.dir) {
+      if (sentence) apply(sentence)
+      else apply(draft.name)
+    } else {
       api.readInstructionFile(draft.dir).then((text) => {
-        if (!cancelled) apply(text)
-      }).catch(() => { if (!cancelled) apply(draft.name) })
-    } else apply(draft.name)
+        if (!cancelled) apply(draftSource({ ...draft, instructionText: text }) || draft.name)
+      }).catch(() => { if (!cancelled) apply(sentence || draft.name) })
+    }
     return () => { cancelled = true }
     // flowAttempt: an explicit owner retry after a failed draft_flow.
   }, [step, draft, report, set, flowAttempt])

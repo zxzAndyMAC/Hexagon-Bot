@@ -117,9 +117,14 @@ export function loadDraft(seed?: DraftSeed): Draft {
   }
 }
 
-export function projectKey(d: Pick<Draft, 'dir' | 'name' | 'instructionText' | 'agentsMd' | 'brief'>) {
+export function projectKey(d: Pick<Draft, 'dir' | 'name' | 'instructionText' | 'agentsMd' | 'brief'> & { createMode?: CreateMode }) {
   // 一句话和生成稿都算项目身份。只盯其中一份时，改了另一份不会让旧职责过期。
-  const text = d.instructionText.trim() || `${d.agentsMd.trim()}\0${d.brief.trim()}`
+  // REVIEW-18-UI P2-2：导入模式已有说明文件时支持可选简报补充，补充内容变化也须使角色与流程草稿失效。
+  const file = d.instructionText.trim()
+  const brief = d.brief.trim()
+  const text = file
+    ? (d.createMode === 'import' && brief ? `${file}\0${brief}` : file)
+    : `${d.agentsMd.trim()}\0${brief}`
   return `${d.dir}\0${d.name}\0${text}`
 }
 
@@ -130,11 +135,15 @@ export function flowKey(d: Draft) {
 
 /// 起草用的说明。一句话改了而生成稿还是上一个项目时，以一句话为准，
 /// 生成稿标成过期，避免模型只改第一个角色、其余照抄旧项目。
-export function draftSource(d: Pick<Draft, 'instructionText' | 'agentsMd' | 'brief'>): string {
+export function draftSource(d: Pick<Draft, 'instructionText' | 'agentsMd' | 'brief'> & { createMode?: CreateMode }): string {
   const file = d.instructionText.trim()
-  if (file) return file
-  const md = d.agentsMd.trim()
   const brief = d.brief.trim()
+  if (file) {
+    // REVIEW-18-UI P2-2：导入模式已有说明文件且负责人填写了可选补充简报时，
+    // 合并传入团队角色与流程起草，但严禁把补充内容写回 AGENTS.md。
+    return d.createMode === 'import' && brief ? `${file}\n\n${brief}` : file
+  }
+  const md = d.agentsMd.trim()
   if (md && brief && !md.includes(brief)) {
     return `The owner's latest instruction replaces any older description:\n${brief}`
   }

@@ -40,17 +40,60 @@ export function BriefStep(p: {
   const { t } = useTranslation()
   const { draft, report, set, phase } = p
   const [showAnswered, setShowAnswered] = useState(false)
+  // REVIEW-18-UI P2-2：导入模式已有说明文件时，可选补充简报默认折叠，仅用于团队与流程起草。
+  const [showSupplement, setShowSupplement] = useState(false)
   const busy = phase !== 'idle'
+  const supplementPanelId = 'import-brief-supplement-panel'
 
   if (report?.instructions) {
     return (
-      <div className="flex flex-col gap-2 text-[13px]">
-        <Badge variant="ok" className="self-start"><Icon name="check" size={14} />{report.instructions}</Badge>
-        <div className="text-ink-2">
-          {p.mode === 'import'
-            ? t('wizard.import.briefHasInstructions', { file: report.instructions })
-            : t('wizard.instructionsFound', { file: report.instructions })}
+      <div className="flex max-w-[560px] flex-col gap-3 text-[13px]">
+        <div className="flex flex-col gap-2">
+          <Badge variant="ok" className="self-start"><Icon name="check" size={14} />{report.instructions}</Badge>
+          <div className="text-ink-2">
+            {p.mode === 'import'
+              ? t('wizard.import.briefHasInstructions', { file: report.instructions })
+              : t('wizard.instructionsFound', { file: report.instructions })}
+          </div>
         </div>
+        {p.mode === 'import' && (
+          <div data-import-brief-supplement className="flex flex-col gap-2">
+            <Button
+              size="xs"
+              variant="ghost"
+              data-import-brief-supplement-toggle
+              aria-expanded={showSupplement}
+              aria-controls={supplementPanelId}
+              onClick={() => setShowSupplement((v) => !v)}
+              className="self-start"
+            >
+              <Icon name={showSupplement ? 'chevron-down' : 'chevron-right'} size={14} />
+              {t('wizard.import.briefSupplementToggle')}
+            </Button>
+            {showSupplement && (
+              <div
+                id={supplementPanelId}
+                data-import-brief-supplement-panel
+                className="flex flex-col gap-2 rounded-[var(--r-card)] bg-inset px-3.5 py-3 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+              >
+                <p className="text-[12.5px] leading-[1.5] text-ink-2">
+                  {t('wizard.import.briefSupplementLead', { file: report.instructions })}
+                </p>
+                <Textarea
+                  data-import-brief-input
+                  aria-label={t('wizard.import.briefSupplementLabel')}
+                  placeholder={t('wizard.import.briefSupplementPlaceholder')}
+                  value={draft.brief}
+                  onChange={(e) => p.onBriefChange(e.target.value)}
+                />
+                <p className="text-[12px] text-ink-3">
+                  {t('wizard.import.briefSupplementNote', { file: report.instructions })}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+        {p.footer}
       </div>
     )
   }
