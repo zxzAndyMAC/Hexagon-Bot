@@ -588,6 +588,19 @@ impl SessionTable {
         spec
     }
 
+    // GATE-18-R2: the orchestra unit-test seam reuses one already generated
+    // confinement profile inside one check batch. Production keeps this builder
+    // private so every real invocation still inventories mutable runtime roots.
+    #[cfg(test)]
+    pub(crate) fn spec_for_test(
+        &self,
+        db: &Db,
+        ctx: &ToolContext,
+        net: bool,
+    ) -> crate::sandbox::SandboxSpec {
+        self.spec_for(db, ctx, net)
+    }
+
     fn note_spec(
         db: &Db,
         ctx: &ToolContext,
