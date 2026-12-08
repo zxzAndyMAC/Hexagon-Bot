@@ -1,7 +1,7 @@
 // SPEC-18 导入既有项目 UI 自动化测试：
-// 覆盖 Launcher 入口与 NotAProject 互转、三档预检与特例已有项目、R3 CreateInterrupted 手动指引、
-// R5 inspect_dir / createProject 无硬取消「放弃等待」与 generation/epoch 竞态丢弃、
-// 向导导入模式分化（简报可选 + ImportWritesInstructions 永不传 agentsMd）、写盘承诺三问、
+// 覆盖 Launcher 入口与 NotAProject 互转、三档预检与特例已有项目、R3 CreateInterrupted 手动指引（E10b）、
+// R5 inspect_dir 慢预检「放弃等待」与 generation/epoch 竞态丢弃、DSPEC-18-FU2 创建=提交点与回滚边界、
+// 向导导入模式分化（简报可选 / 已有说明文件可选补充 + ImportWritesInstructions 永不传 agentsMd）、写盘承诺三问、
 // 已开项目离开守卫、快捷键与无障碍属性、以及导入后第一屏衔接（C13）。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
@@ -88,7 +88,6 @@ describe('Launcher 导入入口、防复制说明、互转引导与快捷键（E
     localStorage.clear()
     resetBinding('importProject')
     resetBinding('cancelImportPreflight')
-    resetBinding('cancelImportInit')
     vi.restoreAllMocks()
   })
 
@@ -171,13 +170,12 @@ describe('Launcher 导入入口、防复制说明、互转引导与快捷键（E
     expect(el!.textContent).toContain('/repo/plain-folder')
   })
 
-  it('keymap 注册 importProject（mod+shift+O）与两个无默认绑定的放弃等待动作，不绑裸 Escape', () => {
+  it('keymap 注册 importProject（mod+shift+O）与预检放弃等待 cancelImportPreflight，撤除 cancelImportInit 且不绑裸 Escape（DSPEC-18-FU2 #1）', () => {
     expect(bindingFor('importProject')).toBe('mod+shift+O')
     expect(bindingFor('cancelImportPreflight')).toBe('')
-    expect(bindingFor('cancelImportInit')).toBe('')
     expect(ACTIONS.some((a) => a.id === 'importProject')).toBe(true)
     expect(ACTIONS.some((a) => a.id === 'cancelImportPreflight')).toBe(true)
-    expect(ACTIONS.some((a) => a.id === 'cancelImportInit')).toBe(true)
+    expect(ACTIONS.some((a) => (a.id as string) === 'cancelImportInit')).toBe(false)
   })
 })
 
@@ -197,7 +195,6 @@ describe('导入预检三档呈现、R3 CreateInterrupted 与 R5 竞态丢弃（
     document.body.replaceChildren()
     localStorage.clear()
     resetBinding('cancelImportPreflight')
-    resetBinding('cancelImportInit')
     vi.restoreAllMocks()
   })
 
@@ -394,7 +391,7 @@ describe('导入预检三档呈现、R3 CreateInterrupted 与 R5 竞态丢弃（
   })
 })
 
-describe('向导导入模式分化、写盘承诺清单、ImportWritesInstructions 硬约束与初始化放弃等待', () => {
+describe('向导导入模式分化、写盘承诺清单、ImportWritesInstructions 硬约束与创建=提交点（DSPEC-18-FU2）', () => {
   beforeEach(async () => {
     localStorage.clear()
     await i18n.changeLanguage('en')
@@ -462,9 +459,10 @@ describe('向导导入模式分化、写盘承诺清单、ImportWritesInstructio
     expect(sentOpts.agentsMd).toBeNull()
   })
 
-  it('初始化期间「放弃等待」后即使迟到 createProject 解析成功，也不误调 onDone 或清空草稿', async () => {
+  it('创建=提交点（P1-2/P1-3 & DSPEC-18-FU2 #2-#4）：无放弃等待/取消出口、Esc 不中断、role="status"+aria-busy="true" 播报、步骤轨与上一步全程锁定、成功直入工作台', async () => {
+    await i18n.changeLanguage('zh-CN')
     vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
-      canonical_dir: '/repo/slow-init',
+      canonical_dir: '/repo/commit-point',
       import_status: 'ready',
     }))
     const pendingCreate = deferred<void>()
@@ -472,42 +470,71 @@ describe('向导导入模式分化、写盘承诺清单、ImportWritesInstructio
       onStep?.('check_dir')
       return pendingCreate.promise
     })
+    setBinding('cancelImportPreflight', 'alt+mod+k')
     const onDone = vi.fn()
     const el = document.createElement('div')
     document.body.appendChild(el)
     const root = createRoot(el)
     const { Wizard } = await import('./components/Wizard')
     await act(async () => {
-      root.render(<TooltipProvider><Wizard onDone={onDone} seed={{ mode: 'import', dir: '/repo/slow-init' }} /></TooltipProvider>)
+      root.render(<TooltipProvider><Wizard onDone={onDone} seed={{ mode: 'import', dir: '/repo/commit-point' }} /></TooltipProvider>)
       await new Promise((r) => setTimeout(r, 250))
     })
 
-    await advance(el, 'confirm')
-    await click(button(el, 'Confirm import'))
+    // 逐步推进至确认导入步（zh-CN 按钮文案）
+    for (let i = 0; i < 10 && currentStep(el) !== 'confirm'; i++) {
+      await click(button(el, '下一步'))
+      await settle(50)
+    }
+    expect(currentStep(el)).toBe('confirm')
+    await click(button(el, '确认导入'))
     await settle(50)
 
-    const abandonBtn = el.querySelector('[data-abandon-import]') as HTMLButtonElement
-    expect(abandonBtn).not.toBeNull()
-    expect(isOff(abandonBtn)).toBe(false)
+    // 1. 创建期无放弃等待/取消按钮出口
+    const progress = el.querySelector('[data-create-progress]') as HTMLElement
+    expect(progress).not.toBeNull()
+    expect(el.querySelector('[data-abandon-import]')).toBeNull()
+    expect([...progress.querySelectorAll('button')]).toHaveLength(0)
 
-    await click(abandonBtn)
-    expect(el.querySelector('[data-import-abandoned]')).not.toBeNull()
-    expect(el.querySelector('[data-import-abandoned]')?.textContent).not.toMatch(/killed|terminated/i)
+    // 2. 无障碍属性与诚实文案播报（DSPEC-18-FU2 #3）
+    expect(progress.getAttribute('role')).toBe('status')
+    expect(progress.getAttribute('aria-busy')).toBe('true')
+    expect(progress.textContent).toContain('正在创建项目，通常只需几秒')
 
-    // 迟到成功返回：严禁调用 onDone()
+    // 3. 步骤轨与「上一步」全程锁定不可交互（DSPEC-18-FU2 #4）
+    expect(el.querySelectorAll('nav ol button')).toHaveLength(0)
+    const back = button(el, '上一步')!
+    expect(back).not.toBeNull()
+    expect(isOff(back)).toBe(true)
+    await act(async () => { back.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    expect(currentStep(el)).toBe('confirm')
+
+    // 4. Esc 与预检快捷键在创建期均不中断提交点（DSPEC-18-FU2 #2）
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      const mac = /Mac|iPhone|iPad/.test(navigator.userAgent)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, metaKey: mac, ctrlKey: !mac, bubbles: true }))
+    })
+    expect(el.querySelector('[data-create-progress]')?.getAttribute('aria-busy')).toBe('true')
+    expect(currentStep(el)).toBe('confirm')
+    expect(onDone).not.toHaveBeenCalled()
+
+    // 5. 成功返回后直接进入工作台并清除草稿
     await act(async () => {
       pendingCreate.resolve(undefined)
       await Promise.resolve()
     })
     await settle(50)
-    expect(onDone).not.toHaveBeenCalled()
-    expect(localStorage.getItem('hexagon.wizard')).not.toBeNull()
+    expect(onDone).toHaveBeenCalledOnce()
+    expect(localStorage.getItem('hexagon.wizard')).toBeNull()
 
+    resetBinding('cancelImportPreflight')
     await act(async () => { root.unmount() })
     el.remove()
   })
 
-  it('初始化失败（rollback_incomplete 且 .git 已建）展示残留路径与 .git 保留提示，不透出裸 Rust Debug 文本', async () => {
+  it('初始化失败（rollback_incomplete 且 .git 已建）展示残留路径、.git 保留提示与如实回滚边界说明，不透出裸 Rust Debug 文本（DSPEC-18-FU2 #5）', async () => {
+    await i18n.changeLanguage('zh-CN')
     vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
       is_git: false,
       git_root: null,
@@ -524,14 +551,23 @@ describe('向导导入模式分化、写盘承诺清单、ImportWritesInstructio
     })
     const el = await renderWizard({ mode: 'import', dir: '/repo/fail-rollback' })
     await click(el.querySelector('[data-git-choice="init"] [role="radio"]'))
-    await advance(el, 'confirm')
-    await click(button(el, 'Confirm import'))
+    for (let i = 0; i < 10 && currentStep(el) !== 'confirm'; i++) {
+      await click(button(el, '下一步'))
+      await settle(50)
+    }
+    await click(button(el, '确认导入'))
     await settle(50)
 
     const recovery = el.querySelector('[data-import-recovery="rollback_incomplete"]')!
     expect(recovery).not.toBeNull()
     expect(recovery.querySelector('[data-rollback-residue]')?.textContent).toContain('/repo/fail-rollback/.hexagon/state.db')
     expect(recovery.querySelector('[data-git-retained-note]')).not.toBeNull()
+    // DSPEC-18-FU2 #5：如实描述回滚边界（既不夸大也不隐瞒）
+    const boundary = recovery.querySelector('[data-rollback-boundary-note]')!
+    expect(boundary).not.toBeNull()
+    expect(boundary.textContent).toContain('后端会尽可能回滚本次新建的 .hexagon（不会删除既有的 .hexagon 与用户显式选择创建的 .git）')
+    // 失败后不再显示「正在创建项目」状态行
+    expect(el.querySelector('[data-create-progress-note]')).toBeNull()
     // 主视图严禁透出裸 Rust Debug
     expect(recovery.textContent).not.toContain('Os { code: 13 }')
   })

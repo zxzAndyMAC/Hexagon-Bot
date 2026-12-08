@@ -17,7 +17,6 @@ import { dirPicker } from '../dirPicker'
 import { bindingFor, matches } from '../keymap'
 import { useUiStore } from '../store'
 import { providerKeyReady, providerStepReady } from '../providerGate'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Icon } from './Icon'
@@ -64,10 +63,6 @@ export function Wizard({ onDone, onCancel, seed }: {
   const [gitRetainedNotice, setGitRetainedNotice] = useState(false)
   const nameEditedRef = useRef(false)
   const autoEnteredImportDirRef = useRef(false)
-  // R5 初始化放弃等待竞态保护：create_project 无硬取消 IPC，推进 epoch 丢弃迟到步骤与最终完成回调。
-  const launchEpochRef = useRef(0)
-  const [importAbandoned, setImportAbandoned] = useState(false)
-  const abandonReturnBtnRef = useRef<HTMLButtonElement>(null)
   const [tpls, setTpls] = useState<RoleTemplate[]>([])
   const [makingRole, setMakingRole] = useState(false)
   // 角色步详情区当前选中的角色（点整行定制；勾选框只决定要不要）
@@ -208,11 +203,6 @@ export function Wizard({ onDone, onCancel, seed }: {
     }
   }, [draft.dir, isImport, preflightTick, set])
 
-  // 组件卸载时推进 launchEpochRef，确保在途初始化的迟到回调不会误调 onDone()
-  useEffect(() => () => {
-    launchEpochRef.current += 1
-  }, [])
-
   // 说明文件草稿：非空目录勾了生成且还没内容时拉骨架（导入模式永不生成 AGENTS.md）。
   // 票 16：空目录走一句话优化，不用无模型时代的骨架冒充草稿。
   useEffect(() => {
@@ -346,7 +336,6 @@ export function Wizard({ onDone, onCancel, seed }: {
     if (!picked) return
     nameEditedRef.current = false
     setGitRetainedNotice(false)
-    setImportAbandoned(false)
     setCreateFail(null)
     setCreateDone([])
     if (isImport) {
@@ -562,23 +551,9 @@ export function Wizard({ onDone, onCancel, seed }: {
     }
   }
 
-  const canAbandonInit = isImport && busy && !createDone.includes('recheck_keys')
-
-  const abandonImportInit = useCallback(() => {
-    if (!canAbandonInit) return
-    // R5：初始化阶段无硬取消 IPC；推进 epoch 严格忽略迟到进度、错误与完成回调，不把用户切进工作台。
-    launchEpochRef.current += 1
-    if (draft.initGit && createDone.includes('git')) {
-      setGitRetainedNotice(true)
-    }
-    setBusy(false)
-    setImportAbandoned(true)
-    requestAnimationFrame(() => {
-      abandonReturnBtnRef.current?.focus({ preventScroll: true })
-    })
-  }, [canAbandonInit, draft.initGit, createDone])
-
-  // accessibility §5 / interaction §12：支持用户自定义绑定 cancelImportPreflight / cancelImportInit（默认空，不绑裸 Esc）。
+  // accessibility §5 / interaction §12 / DSPEC-18-FU2：
+  // 仅预检期支持用户自定义绑定 cancelImportPreflight（默认空，不绑裸 Esc）；
+  // 创建 = 提交点（REVIEW-18-UI P1-2/P1-3 + PM 裁决），创建进行中无取消快捷键，Esc 也不中断创建。
   useEffect(() => {
     if (!isImport) return
     const onKey = (e: KeyboardEvent) => {
@@ -587,22 +562,14 @@ export function Wizard({ onDone, onCancel, seed }: {
       if (preflightKey && step === 'dir' && preflightState === 'loading' && matches(e, preflightKey)) {
         e.preventDefault()
         abandonPreflight()
-        return
-      }
-      const initKey = bindingFor('cancelImportInit')
-      if (initKey && step === 'confirm' && canAbandonInit && matches(e, initKey)) {
-        e.preventDefault()
-        abandonImportInit()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [isImport, step, preflightState, canAbandonInit, abandonPreflight, abandonImportInit])
+  }, [isImport, step, preflightState, abandonPreflight])
 
   async function launch() {
-    const epoch = ++launchEpochRef.current
     setBusy(true)
-    setImportAbandoned(false)
     setCreateDone([])
     setCreateFail(null)
     setCreateMs({})
@@ -610,7 +577,7 @@ export function Wizard({ onDone, onCancel, seed }: {
     let failed = false
     let last = Date.now()
     const markStep = (s: CreateStep) => {
-      if (launchEpochRef.current !== epoch || failed || seen.includes(s)) return
+      if (failed || seen.includes(s)) return
       seen.push(s)
       const now = Date.now()
       setCreateMs((m) => ({ ...m, [s]: now - last }))
@@ -643,12 +610,9 @@ export function Wizard({ onDone, onCancel, seed }: {
         ...(isImport ? { mode: 'import' as const } : {}),
         ...(isImport && draft.initGit ? { gitBranch: draft.gitBranch.trim() } : {}),
       }, markStep)
-      // R5：若负责人已放弃等待或卸载，严格忽略迟到的成功返回，绝不切入工作台或删草稿。
-      if (launchEpochRef.current !== epoch) return
       localStorage.removeItem(DRAFT_KEY)
       onDone()
     } catch (e) {
-      if (launchEpochRef.current !== epoch) return
       // 命令拒绝 = 没打开。已报告的「打开项目」也撤掉，避免假成功。
       failed = true
       const cmdErr = asCmdError(e)
@@ -664,7 +628,7 @@ export function Wizard({ onDone, onCancel, seed }: {
         gitRetained,
       })
     } finally {
-      if (launchEpochRef.current === epoch) setBusy(false)
+      setBusy(false)
     }
   }
 
@@ -733,7 +697,6 @@ export function Wizard({ onDone, onCancel, seed }: {
   const padded = (node: React.ReactNode) => <div className="px-8 py-7">{node}</div>
   const hasBriefDraft = !!report?.empty && !!draft.agentsMd.trim() && !questions
   const importBackToPreflight = () => {
-    setImportAbandoned(false)
     setCreateFail(null)
     setCreateDone([])
     go('dir')
@@ -896,34 +859,7 @@ export function Wizard({ onDone, onCancel, seed }: {
         existingRepoAlign={existingRepoAlign}
         mode={wizardMode}
       />
-      {importAbandoned && (
-        <div
-          data-import-abandoned
-          role="status"
-          aria-live="polite"
-          className="mt-4 max-w-[560px] rounded-[var(--r-card)] bg-inset px-3.5 py-3 shadow-[inset_0_0_0_1px_var(--line-soft)]"
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <Icon name="info" size={16} className="shrink-0 text-ink-2" />
-            <span className="flex-1 text-[13px] font-semibold text-ink">{t('wizard.import.initAbandonedTitle')}</span>
-            <Badge variant="neutral">{t('wizard.import.badgeStoppedWaiting')}</Badge>
-          </div>
-          <p className="mt-1.5 text-[12.5px] leading-[1.55] text-ink-2">{t('wizard.import.initAbandonedDesc')}</p>
-          {gitRetainedNotice && (
-            <p data-git-retained-note className="mt-1.5 text-[12px] text-orange-ink">{t('wizard.import.gitRetainedNote')}</p>
-          )}
-          <div className="mt-2.5 flex flex-wrap gap-2">
-            <Button ref={abandonReturnBtnRef} size="sm" variant="primary" onClick={importBackToPreflight}>
-              <Icon name="refresh" size={14} />
-              {t('wizard.import.backAndRecheck')}
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setImportAbandoned(false)}>
-              {t('wizard.import.stayOnConfirm')}
-            </Button>
-          </div>
-        </div>
-      )}
-      {(busy || createDone.length > 0 || createFail) && !importAbandoned && (
+      {(busy || createDone.length > 0 || createFail) && (
         <CreateProgress
           name={draft.name}
           busy={busy}
@@ -932,9 +868,6 @@ export function Wizard({ onDone, onCancel, seed }: {
           durations={createMs}
           roleCount={draft.roles.length}
           mode={wizardMode}
-          canAbandon={canAbandonInit}
-          onAbandon={abandonImportInit}
-          abandonDisabledReason={t('wizard.import.abandonFinalStep')}
           errorRecovery={isImport && createFail ? (
             <ImportErrorRecovery
               code={createFail.code}

@@ -928,8 +928,6 @@ export default {
       preflightLoadingHint: 'El estado de Git en repositorios grandes puede tardar unos segundos. Solo lectura: no modifica archivos.',
       abandonWait: 'Dejar de esperar',
       abandonWaitHint: 'Deja de esperar esta comprobación; si termina en segundo plano, los resultados tardíos se ignoran',
-      abandonInitHint: 'Deja de esperar la importación; las respuestas tardías se ignoran y no te cambiarán al banco de trabajo',
-      abandonFinalStep: 'Terminando el último paso — ya no se puede dejar de esperar',
       preflightAbandonedTitle: 'Se dejó de esperar la comprobación',
       preflightAbandonedDesc: 'Esta comprobación ya no afecta a la pantalla actual. Si sigue terminando en segundo plano, su resultado tardío se ignorará automáticamente sin modificar la carpeta ni tus opciones.',
       badgeStoppedWaiting: 'Espera detenida',
@@ -1016,11 +1014,8 @@ export default {
       },
       confirmBtn: 'Confirmar importación',
       progressTitle: 'Importando {{name}}',
-      progressNote: 'Si falla, no entrarás en un proyecto a medias y se revertirá lo creado en .hexagon/ cuando sea posible.',
-      initAbandonedTitle: 'Se dejó de esperar la importación',
-      initAbandonedDesc: 'Esta pantalla ya no espera la solicitud. Cualquier resultado tardío se ignorará y no te cambiará al banco de trabajo. La operación en segundo plano podría seguir terminando; vuelve a la comprobación para verificar el estado de la carpeta.',
-      backAndRecheck: 'Volver a comprobar la carpeta',
-      stayOnConfirm: 'Seguir en confirmación',
+      progressNote: 'Creando el proyecto; suele tardar unos segundos',
+      initRollbackBoundary: 'El backend revierte en la medida de lo posible la carpeta .hexagon recién creada (sin eliminar una .hexagon existente ni el repositorio .git que elegiste crear explícitamente).',
       gitRetainedNote: 'El directorio .git que elegiste inicializar se conservó y al volver a comprobar se tratará como repositorio Git existente.',
       backToGitChoice: 'Volver a elegir opción de Git',
       backToPreflight: 'Volver a la comprobación',
@@ -1095,7 +1090,7 @@ export default {
         },
         missing_keys: {
           title: 'Faltan claves de modelo necesarias',
-          status: 'Se canceló la escritura y se limpió el estado nuevo; tus archivos existentes siguen intactos. Añade las claves que faltan y vuelve a intentarlo.',
+          status: 'No se creó el proyecto y tus archivos existentes siguen intactos. Añade las claves que faltan y vuelve a intentarlo.',
         },
         rollback_incomplete: {
           title: 'La importación falló y la limpieza automática quedó incompleta',
@@ -1475,7 +1470,6 @@ export default {
     confirmIntake: 'Confirmar el borrador de apertura',
     importProject: 'Importar proyecto existente…',
     cancelImportPreflight: 'Dejar de esperar la comprobación de importación',
-    cancelImportInit: 'Dejar de esperar la inicialización de importación',
   },
   // 票 17：头像按角色存 + 实例覆盖（规范 components E4「头像」）
   avatar: {

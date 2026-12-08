@@ -928,8 +928,6 @@ export default {
       preflightLoadingHint: '大型倉庫的 Git 狀態檢查可能需要幾秒，唯讀不改檔案。',
       abandonWait: '放棄等待',
       abandonWaitHint: '停止等待本次目錄檢查；背景檢查如仍在收尾，遲到結果會自動忽略',
-      abandonInitHint: '停止等待本次匯入返回；遲到結果會被忽略，不會把你切進工作台',
-      abandonFinalStep: '正在完成最後一步，暫不可放棄等待',
       preflightAbandonedTitle: '已停止等待目錄檢查',
       preflightAbandonedDesc: '本次檢查已不再影響目前畫面；如果剛才的背景檢查仍在收尾，稍後返回的結果會自動忽略，不會改寫目錄或你的選擇。',
       badgeStoppedWaiting: '已停止等待',
@@ -1016,11 +1014,8 @@ export default {
       },
       confirmBtn: '確認匯入',
       progressTitle: '正在匯入 {{name}}',
-      progressNote: '失敗不會進入半成品專案，並會盡量回滾本次新建的 .hexagon/。',
-      initAbandonedTitle: '已停止等待匯入完成',
-      initAbandonedDesc: '畫面已不再等待剛才的請求，遲到的返回結果會自動忽略、不會把你切進工作台。背景作業可能仍在收尾；返回目錄與預檢重新檢查即可確認目錄現況。',
-      backAndRecheck: '返回預檢並重新檢查',
-      stayOnConfirm: '留在確認頁',
+      progressNote: '正在建立專案，通常只需幾秒',
+      initRollbackBoundary: '後端會盡可能回滾本次新建的 .hexagon（不會刪除既有的 .hexagon 與使用者明確選擇建立的 .git）。',
       gitRetainedNote: '先前顯式選擇的 .git 未被自動刪除，重試或重新檢查後會按已有 Git 倉庫處理。',
       backToGitChoice: '返回預檢選擇 Git 選項',
       backToPreflight: '返回預檢',
@@ -1095,7 +1090,7 @@ export default {
         },
         missing_keys: {
           title: '所選角色的模型金鑰尚未配齊',
-          status: '已取消本次寫入並清理新建狀態，你的既有檔案未被改動。請補齊模型金鑰後再試。',
+          status: '本次匯入未建立專案，你的既有檔案未被改動。請補齊模型金鑰後再試。',
         },
         rollback_incomplete: {
           title: '匯入失敗，且自動清理未完全完成',
@@ -1475,7 +1470,6 @@ export default {
     confirmIntake: '確認開場草案',
     importProject: '匯入既有專案…',
     cancelImportPreflight: '放棄等待目錄預檢',
-    cancelImportInit: '放棄等待匯入初始化',
   },
   // 票 17：头像按角色存 + 实例覆盖（规范 components E4「头像」）
   avatar: {

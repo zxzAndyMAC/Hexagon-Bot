@@ -928,8 +928,6 @@ export default {
       preflightLoadingHint: 'Git status on a large repository may take a few seconds. Read-only — no files are changed.',
       abandonWait: 'Stop waiting',
       abandonWaitHint: 'Stop waiting for this folder check; if it finishes in the background, late results are ignored',
-      abandonInitHint: 'Stop waiting for import to finish; late responses are ignored and will not switch you into the workbench',
-      abandonFinalStep: 'Finishing the final step — cannot stop waiting now',
       preflightAbandonedTitle: 'Stopped waiting for folder check',
       preflightAbandonedDesc: 'This check no longer affects the current screen. If the background check is still finishing, its late result will be ignored automatically without changing your folder or selections.',
       badgeStoppedWaiting: 'Stopped waiting',
@@ -1016,11 +1014,8 @@ export default {
       },
       confirmBtn: 'Confirm import',
       progressTitle: 'Importing {{name}}',
-      progressNote: 'On failure you never enter a half-made project, and newly created .hexagon/ files are rolled back when possible.',
-      initAbandonedTitle: 'Stopped waiting for import',
-      initAbandonedDesc: 'This screen is no longer waiting on the request. Any late result will be ignored and will not switch you into the workbench. The background operation may still be finishing — return to preflight and check again to verify the folder state.',
-      backAndRecheck: 'Back to preflight and recheck',
-      stayOnConfirm: 'Stay on confirmation',
+      progressNote: 'Creating project, usually takes a few seconds',
+      initRollbackBoundary: 'The backend rolls back any newly created .hexagon as far as possible (without deleting an existing .hexagon or a .git repository you explicitly chose to create).',
       gitRetainedNote: 'Your explicitly initialized .git directory was kept; rechecking will treat it as an existing Git repository.',
       backToGitChoice: 'Back to preflight Git choice',
       backToPreflight: 'Back to preflight',
@@ -1095,7 +1090,7 @@ export default {
         },
         missing_keys: {
           title: 'Required model keys are missing',
-          status: 'Setup was cancelled and newly created state was cleaned up. Your existing files were untouched. Add the missing model keys and try again.',
+          status: 'No project was created and your existing files were untouched. Add the missing model keys and try again.',
         },
         rollback_incomplete: {
           title: 'Import failed and cleanup was incomplete',
@@ -1475,7 +1470,6 @@ export default {
     confirmIntake: 'Confirm opening draft',
     importProject: 'Import existing project…',
     cancelImportPreflight: 'Stop waiting for import preflight',
-    cancelImportInit: 'Stop waiting for import initialization',
   },
   // 票 17：头像按角色存 + 实例覆盖（规范 components E4「头像」）
   avatar: {

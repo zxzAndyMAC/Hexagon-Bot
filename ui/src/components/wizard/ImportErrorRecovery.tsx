@@ -318,6 +318,13 @@ export function ImportErrorRecovery({
 
       <p className="mt-1.5 text-[12.5px] leading-[1.55] text-ink-2">{statusText}</p>
 
+      {/* DSPEC-18-FU2 #5：初始化失败恢复文案如实描述回滚边界（不夸大也不隐瞒）。 */}
+      {source === 'init' && !isRoute && (
+        <p data-rollback-boundary-note className="mt-1.5 text-[12px] leading-[1.55] text-ink-2">
+          {t('wizard.import.initRollbackBoundary')}
+        </p>
+      )}
+
       {/* R3 硬约束：CreateInterrupted 必须提供通俗、可执行的手动处理指引与精确锁路径，禁止只露错误码。 */}
       {kind === 'create_interrupted' && (
         <div data-interrupted-guide className="mt-2 rounded-[var(--r-sm)] bg-surface/70 px-3 py-2 text-[12px] text-ink-2">

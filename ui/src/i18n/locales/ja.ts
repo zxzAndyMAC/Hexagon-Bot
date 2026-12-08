@@ -928,8 +928,6 @@ export default {
       preflightLoadingHint: '大規模リポジトリの Git 状態確認には数秒かかることがあります。読み取り専用でファイルは変更しません。',
       abandonWait: '待機をやめる',
       abandonWaitHint: 'このフォルダー確認の待機を終了します。バックグラウンド処理が遅れて完了しても結果は破棄されます',
-      abandonInitHint: 'インポート完了の待機を終了します。遅れて届いた結果は破棄され、ワークベンチへ移動しません',
-      abandonFinalStep: '最終処理を実行中のため待機を中止できません',
       preflightAbandonedTitle: 'フォルダー確認の待機を終了しました',
       preflightAbandonedDesc: 'この確認は現在の画面に影響しなくなりました。バックグラウンドで処理が続いていても、後から届く結果は自動的に無視され、フォルダーや選択内容は変わりません。',
       badgeStoppedWaiting: '待機終了',
@@ -1016,11 +1014,8 @@ export default {
       },
       confirmBtn: 'インポートを確定',
       progressTitle: '{{name}} をインポート中',
-      progressNote: '失敗時に中途半端なワークベンチへ入ることはなく、新規作成した .hexagon/ は可能な限りロールバックします。',
-      initAbandonedTitle: 'インポートの待機を終了しました',
-      initAbandonedDesc: 'この画面は先ほどのリクエストを待機していません。遅れて届いた結果は自動的に無視され、ワークベンチへ切り替わりません。バックグラウンド処理が終了途中の可能性があるため、事前チェックへ戻って再確認してください。',
-      backAndRecheck: '事前チェックへ戻って再確認',
-      stayOnConfirm: '確認画面に留まる',
+      progressNote: 'プロジェクトを作成しています（通常は数秒で完了します）',
+      initRollbackBoundary: 'バックエンドは今回新しく作成した .hexagon を可能な範囲でロールバックします（既存の .hexagon や明示的に作成を選択した .git は削除しません）。',
       gitRetainedNote: '明示的に初期化した .git は削除せず保持しました。再確認後は既存 Git リポジトリとして扱われます。',
       backToGitChoice: '事前チェックに戻り Git を選択',
       backToPreflight: '事前チェックへ戻る',
@@ -1095,7 +1090,7 @@ export default {
         },
         missing_keys: {
           title: '選択したロールのモデルキーが不足しています',
-          status: '今回の書き込みは取り消され、既存ファイルは変更されていません。モデルキーを追加して再試行してください。',
+          status: 'プロジェクトは作成されておらず、既存ファイルは変更されていません。モデルキーを追加して再試行してください。',
         },
         rollback_incomplete: {
           title: 'インポートに失敗し、自動クリーンアップが完了しませんでした',
@@ -1475,7 +1470,6 @@ export default {
     confirmIntake: '開始草案を確認',
     importProject: '既存プロジェクトをインポート…',
     cancelImportPreflight: 'インポート事前チェックの待機をやめる',
-    cancelImportInit: 'インポート初期化の待機をやめる',
   },
   // 票 17：头像按角色存 + 实例覆盖（规范 components E4「头像」）
   avatar: {

@@ -928,8 +928,6 @@ export default {
       preflightLoadingHint: 'L’état Git d’un grand dépôt peut prendre quelques secondes. Lecture seule — aucun fichier n’est modifié.',
       abandonWait: 'Arrêter d’attendre',
       abandonWaitHint: 'Arrête d’attendre cette vérification ; si elle se termine en arrière-plan, le résultat tardif est ignoré',
-      abandonInitHint: 'Arrête d’attendre l’importation ; les réponses tardives sont ignorées et ne vous basculent pas dans l’atelier',
-      abandonFinalStep: 'Finalisation de la dernière étape — impossible d’arrêter l’attente maintenant',
       preflightAbandonedTitle: 'Attente de la vérification arrêtée',
       preflightAbandonedDesc: 'Cette vérification n’affecte plus l’écran actuel. Si l’opération en arrière-plan se termine plus tard, son résultat sera ignoré automatiquement sans modifier votre dossier ni vos choix.',
       badgeStoppedWaiting: 'Attente arrêtée',
@@ -1016,11 +1014,8 @@ export default {
       },
       confirmBtn: 'Confirmer l’importation',
       progressTitle: 'Importation de {{name}}',
-      progressNote: 'En cas d’échec, vous n’entrez pas dans un projet incomplet et les fichiers nouvellement créés dans .hexagon/ sont annulés autant que possible.',
-      initAbandonedTitle: 'Attente de l’importation arrêtée',
-      initAbandonedDesc: 'Cet écran n’attend plus la requête. Tout résultat tardif sera ignoré et ne vous fera pas basculer dans l’atelier. L’opération en arrière-plan peut encore se terminer ; revenez à la vérification pour contrôler l’état du dossier.',
-      backAndRecheck: 'Revenir vérifier le dossier',
-      stayOnConfirm: 'Rester sur la confirmation',
+      progressNote: 'Création du projet en cours, cela prend généralement quelques secondes',
+      initRollbackBoundary: 'Le backend annule autant que possible le dossier .hexagon nouvellement créé (sans supprimer un .hexagon déjà présent ni le dépôt .git que vous avez explicitement choisi de créer).',
       gitRetainedNote: 'Le dossier .git initialisé explicitement a été conservé ; une nouvelle vérification le traitera comme un dépôt Git existant.',
       backToGitChoice: 'Revenir au choix Git',
       backToPreflight: 'Revenir à la vérification',
@@ -1095,7 +1090,7 @@ export default {
         },
         missing_keys: {
           title: 'Clés de modèle requises manquantes',
-          status: 'L’écriture a été annulée et l’état créé a été nettoyé ; vos fichiers existants sont intacts. Ajoutez les clés manquantes puis réessayez.',
+          status: 'Aucun projet n’a été créé et vos fichiers existants sont intacts. Ajoutez les clés manquantes puis réessayez.',
         },
         rollback_incomplete: {
           title: 'L’importation a échoué et le nettoyage automatique est incomplet',
@@ -1475,7 +1470,6 @@ export default {
     confirmIntake: 'Confirmer le brouillon d’ouverture',
     importProject: 'Importer un projet existant…',
     cancelImportPreflight: 'Arrêter d’attendre la vérification d’importation',
-    cancelImportInit: 'Arrêter d’attendre l’initialisation d’importation',
   },
   // 票 17：头像按角色存 + 实例覆盖（规范 components E4「头像」）
   avatar: {
