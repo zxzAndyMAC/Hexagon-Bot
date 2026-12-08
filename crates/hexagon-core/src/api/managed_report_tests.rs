@@ -146,7 +146,7 @@ fn a_delegated_trash_is_listed_as_recoverable_with_its_trash_location() {
     let dir = tempfile::tempdir().unwrap();
     let mut wb = Workbench::for_test(dir.path(), &["worker"], None).unwrap();
     orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = crate::test_support::system_volume_tempdir();
     let file = outside
         .path()
         .join(format!("report-{}.txt", std::process::id()));
@@ -186,7 +186,7 @@ fn a_delegated_trash_is_listed_as_recoverable_with_its_trash_location() {
 fn a_refused_trash_says_nothing_was_moved() {
     let dir = tempfile::tempdir().unwrap();
     let mut wb = Workbench::for_test(dir.path(), &["worker"], None).unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = crate::test_support::system_volume_tempdir();
     let file = outside.path().join("keep.txt");
     std::fs::write(&file, "x").unwrap();
     crate::delegation::enable(&wb.db, crate::PROJECT_ID).unwrap();

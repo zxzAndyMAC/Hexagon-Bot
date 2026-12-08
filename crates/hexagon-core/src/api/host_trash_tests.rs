@@ -4,6 +4,7 @@
 //! delegated host shell still cannot delete and says which tool to use.
 use super::*;
 use crate::approval_mode::ApprovalMode;
+use crate::test_support::system_volume_tempdir;
 use crate::tools::CallOutcome;
 use proptest::prelude::*;
 use serde_json::json;
@@ -51,7 +52,7 @@ fn refused(outcome: Result<CallOutcome, crate::tools::ToolError>) -> bool {
 fn an_approved_trash_moves_the_item_to_the_system_trash_and_it_can_be_put_back() {
     let project = tempfile::tempdir().unwrap();
     let wb = broad(project.path());
-    let outside = tempfile::tempdir().unwrap();
+    let outside = system_volume_tempdir();
     let file = outside
         .path()
         .join(format!("hexagon-trash-{}.txt", std::process::id()));
@@ -83,7 +84,7 @@ fn a_delegated_trash_is_decided_by_the_grant_and_recorded_under_it() {
     use crate::provider::ScriptedProvider;
     let project = tempfile::tempdir().unwrap();
     let mut wb = Workbench::for_test(project.path(), &["后端"], None).unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = system_volume_tempdir();
     let dir = outside.path().join("old-renders");
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("frame.png"), "x").unwrap();
@@ -130,7 +131,7 @@ fn without_broad_access_or_delegation_the_tool_is_refused() {
     let project = tempfile::tempdir().unwrap();
     let wb = Workbench::for_test(project.path(), &["后端"], None).unwrap();
     wb.set_approval_mode(ApprovalMode::Assisted).unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = system_volume_tempdir();
     let file = outside.path().join("a.txt");
     std::fs::write(&file, "x").unwrap();
     assert!(refused(trash(&wb, &file)));
@@ -141,7 +142,7 @@ fn without_broad_access_or_delegation_the_tool_is_refused() {
 fn protected_or_missing_targets_are_refused_and_nothing_moves() {
     let project = tempfile::tempdir().unwrap();
     let wb = broad(project.path());
-    let outside = tempfile::tempdir().unwrap();
+    let outside = system_volume_tempdir();
     let base = outside.path();
     std::fs::write(base.join(".env"), "SECRET=1").unwrap();
     std::fs::create_dir_all(base.join("other/.hexagon")).unwrap();
@@ -186,7 +187,7 @@ fn cards_queued(wb: &Workbench) -> usize {
 fn other_platforms_report_the_tool_as_unavailable() {
     let project = tempfile::tempdir().unwrap();
     let wb = broad(project.path());
-    let outside = tempfile::tempdir().unwrap();
+    let outside = system_volume_tempdir();
     let file = outside.path().join("a.txt");
     std::fs::write(&file, "x").unwrap();
     let Ok(CallOutcome::Asked(question)) = trash(&wb, &file) else {
@@ -247,7 +248,7 @@ proptest! {
     ) {
         let project = tempfile::tempdir().unwrap();
         let wb = broad(project.path());
-        let outside = tempfile::tempdir().unwrap();
+        let outside = system_volume_tempdir();
         let holder = outside.path().join(&prefix);
         std::fs::create_dir_all(&holder).unwrap();
         let item = holder.join(protected);
