@@ -931,7 +931,7 @@ export default {
       preflightAbandonedTitle: '已停止等待目錄檢查',
       preflightAbandonedDesc: '本次檢查已不再影響目前畫面；如果剛才的背景檢查仍在收尾，稍後返回的結果會自動忽略，不會改寫目錄或你的選擇。',
       badgeStoppedWaiting: '已停止等待',
-      recheckDir: '重新檢查',
+      recheckDir: '重新預檢',
       badgeContinuable: '可繼續',
       badgeChoiceRequired: '需要選擇',
       badgeBlocked: '無法匯入',
@@ -1082,7 +1082,7 @@ export default {
           guideTitle: '如何解除鎖定並繼續',
           step1: '先確認沒有其他 Hexagon 視窗正在匯入或建立這個資料夾。',
           step2: '在檔案管理員或終端機中檢查並刪除殘留鎖檔：',
-          step3: '若 .hexagon/ 裡沒有可用的 state.db 且只剩殘留檔案，可移走後再點下方「重新檢查」。',
+          step3: '若 .hexagon/ 裡沒有可用的 state.db 且只剩殘留檔案，可移走後再點下方「重新預檢」。',
         },
         import_writes_instructions: {
           title: '匯入模式禁止寫入 AGENTS.md',

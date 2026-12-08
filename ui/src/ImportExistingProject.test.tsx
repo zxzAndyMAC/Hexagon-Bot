@@ -274,7 +274,13 @@ describe('导入预检三档呈现、R3 CreateInterrupted 与 R5 竞态丢弃（
     expect(openSpy).toHaveBeenCalledWith('/repo/already')
   })
 
-  it('档位 C 阻断与 R3 硬约束：CreateInterrupted 展示通俗说明与 .hexagon/create.lock 手动处理步骤，绝不提供覆盖导入', async () => {
+  it('档位 C 阻断与 R3/P2-1 硬约束（E10b）：CreateInterrupted 行动栏仅 2 按钮（primary 重新预检 + ghost 重选），复制锁路径为 A1 default xs 与 CodeChip 同行于手动指引内且可复制', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const toastSpy = vi.spyOn(useUiStore.getState(), 'pushToast')
     vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
       hexagon_state: 'interrupted',
       canonical_dir: '/repo/locked-proj',
@@ -288,12 +294,70 @@ describe('导入预检三档呈现、R3 CreateInterrupted 与 R5 竞态丢弃（
     expect(recovery).not.toBeNull()
     expect(recovery.getAttribute('role')).toBe('alert')
     expect(recovery.textContent).toContain('Previous import was interrupted')
+    expect(recovery.textContent).not.toMatch(/overwrite/i)
+
+    // 底部行动栏严格只保留 2 个动作：primary 重新预检 + ghost 重新选择文件夹
+    const actionBar = recovery.querySelector('[data-import-recovery-actions]')!
+    const actionBtns = [...actionBar.querySelectorAll('button')]
+    expect(actionBtns).toHaveLength(2)
+    expect(actionBtns[0].dataset.variant).toBe('primary')
+    expect(actionBtns[0].textContent).toContain('Check again')
+    expect(actionBtns[1].dataset.variant).toBe('ghost')
+    expect(actionBtns[1].textContent).toContain('Choose another folder')
+    expect(actionBar.querySelector('[data-copy-lock-path]')).toBeNull()
+
+    // 手动指引区（A8 inset）内：锁路径 CodeChip 与 A1 default xs 复制锁路径按钮同行排布
     const guide = recovery.querySelector('[data-interrupted-guide]')!
     expect(guide).not.toBeNull()
-    expect(guide.textContent).toContain('/repo/locked-proj/.hexagon/create.lock')
-    expect(recovery.textContent).not.toMatch(/overwrite/i)
-    expect(button(recovery, 'Check again')).toBeTruthy()
-    expect(button(recovery, 'Copy lock file path')).toBeTruthy()
+    const lockRow = guide.querySelector('[data-lock-path-row]')!
+    expect(lockRow).not.toBeNull()
+    const chip = lockRow.querySelector('[data-slot="code-chip"]')!
+    expect(chip).not.toBeNull()
+    expect(chip.textContent).toBe('/repo/locked-proj/.hexagon/create.lock')
+    const copyBtn = lockRow.querySelector('[data-copy-lock-path]') as HTMLButtonElement
+    expect(copyBtn).not.toBeNull()
+    expect(copyBtn.dataset.variant).toBe('default')
+    expect(copyBtn.dataset.size).toBe('xs')
+    expect(copyBtn.textContent).toContain('Copy lock file path')
+
+    await click(copyBtn)
+    expect(writeText).toHaveBeenCalledWith('/repo/locked-proj/.hexagon/create.lock')
+    expect(toastSpy).toHaveBeenCalledWith('Lock file path copied to clipboard', 'ok')
+  })
+
+  it('初始化失败返回 create_interrupted 时，错误恢复页同样按 E10b 渲染 2 按钮行动栏 + 指引内 A1 default xs 同行复制按钮（P2-1）', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    vi.spyOn(api, 'inspectDir').mockResolvedValue(report({
+      canonical_dir: '/repo/race-locked',
+      import_status: 'ready',
+    }))
+    vi.spyOn(api, 'createProject').mockRejectedValue({
+      code: 'create_interrupted',
+      message: 'create lock held',
+    })
+    const el = await renderWizard({ mode: 'import', dir: '/repo/race-locked' })
+    await advance(el, 'confirm')
+    await click(button(el, 'Confirm import'))
+    await settle(50)
+
+    const recovery = el.querySelector('[data-import-recovery="create_interrupted"]')!
+    expect(recovery).not.toBeNull()
+    const actionBtns = [...recovery.querySelectorAll<HTMLButtonElement>('[data-import-recovery-actions] button')]
+    expect(actionBtns).toHaveLength(2)
+    expect(actionBtns[0].dataset.variant).toBe('primary')
+    expect(actionBtns[1].dataset.variant).toBe('ghost')
+
+    const lockRow = recovery.querySelector('[data-interrupted-guide] [data-lock-path-row]')!
+    expect(lockRow.querySelector('[data-slot="code-chip"]')?.textContent).toBe('/repo/race-locked/.hexagon/create.lock')
+    const copyBtn = lockRow.querySelector('[data-copy-lock-path]') as HTMLButtonElement
+    expect(copyBtn.dataset.variant).toBe('default')
+    expect(copyBtn.dataset.size).toBe('xs')
+    await click(copyBtn)
+    expect(writeText).toHaveBeenCalledWith('/repo/race-locked/.hexagon/create.lock')
   })
 
   it('档位 C 阻断：hexagon_conflict / hexagon_corrupt 严禁提供覆盖导入按钮', async () => {

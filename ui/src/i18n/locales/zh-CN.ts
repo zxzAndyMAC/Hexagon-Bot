@@ -931,7 +931,7 @@ export default {
       preflightAbandonedTitle: '已停止等待目录检查',
       preflightAbandonedDesc: '本次检查已不再影响当前界面；如果刚才的后台检查仍在收尾，稍后返回的结果会被自动忽略，不会改写目录或你的选择。',
       badgeStoppedWaiting: '已停止等待',
-      recheckDir: '重新检查',
+      recheckDir: '重新预检',
       badgeContinuable: '可继续',
       badgeChoiceRequired: '需要选择',
       badgeBlocked: '无法导入',
@@ -1082,7 +1082,7 @@ export default {
           guideTitle: '如何解除锁定并继续',
           step1: '先确认没有其他 Hexagon 窗口正在导入或创建这个文件夹。',
           step2: '在文件管理器或终端中检查并删除残留锁文件：',
-          step3: '若 .hexagon/ 里没有可用的 state.db 且只剩残留文件，可移走后再点下方「重新检查」。',
+          step3: '若 .hexagon/ 里没有可用的 state.db 且只剩残留文件，可移走后再点下方「重新预检」。',
         },
         import_writes_instructions: {
           title: '导入模式禁止写入 AGENTS.md',

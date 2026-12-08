@@ -226,6 +226,8 @@ export function ImportErrorRecovery({
       )
     }
     if (kind === 'create_interrupted') {
+      // REVIEW-18-UI P2-1（components E10b §4）：底栏严格只保留 2 个动作（重新预检 primary + 重新选择文件夹 ghost）；
+      // 复制锁路径按规范收进手动指引区 A8 inset 内，与锁路径 CodeChip 同行排布为 A1 default xs。
       return (
         <>
           {onRecheck && (
@@ -234,15 +236,6 @@ export function ImportErrorRecovery({
               {t('wizard.import.recheckDir')}
             </Button>
           )}
-          <Button
-            size="sm"
-            variant="default"
-            disabled={busy}
-            onClick={() => handleCopyPath(lockPath, 'wizard.import.lockPathCopied')}
-          >
-            <Icon name="copy" size={14} />
-            {copied ? t('wizard.import.copied') : t('wizard.import.copyLockPath')}
-          </Button>
           {onRepick && (
             <Button size="sm" variant="ghost" disabled={busy} onClick={onRepick}>
               {t('wizard.import.repickFolder')}
@@ -325,15 +318,33 @@ export function ImportErrorRecovery({
         </p>
       )}
 
-      {/* R3 硬约束：CreateInterrupted 必须提供通俗、可执行的手动处理指引与精确锁路径，禁止只露错误码。 */}
+      {/* R3 / REVIEW-18-UI P2-1 硬约束（components E10b §4）：CreateInterrupted 呈现 A8 inset 三步手动清理指引，
+          锁路径 A5 CodeChip（等宽 break-all）与「复制锁路径」A1 default xs 同行排布，禁止提供强删/覆盖按钮。 */}
       {kind === 'create_interrupted' && (
-        <div data-interrupted-guide className="mt-2 rounded-[var(--r-sm)] bg-surface/70 px-3 py-2 text-[12px] text-ink-2">
+        <div
+          data-interrupted-guide
+          className="mt-2 rounded-[var(--r-sm)] bg-inset px-3 py-2.5 text-[12px] text-ink-2 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+        >
           <div className="font-medium text-ink">{t('wizard.import.err.create_interrupted.guideTitle')}</div>
-          <ol className="mt-1 list-decimal space-y-1 pl-4">
+          <ol className="mt-1 list-decimal space-y-1.5 pl-4">
             <li>{t('wizard.import.err.create_interrupted.step1')}</li>
             <li>
-              {t('wizard.import.err.create_interrupted.step2')}{' '}
-              <CodeChip>{lockPath}</CodeChip>
+              <div>{t('wizard.import.err.create_interrupted.step2')}</div>
+              <div data-lock-path-row className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <CodeChip className="h-auto min-h-[22px] max-w-full py-0.5 whitespace-normal break-all [&>span]:overflow-visible [&>span]:whitespace-normal [&>span]:break-all">
+                  {lockPath}
+                </CodeChip>
+                <Button
+                  size="xs"
+                  variant="default"
+                  data-copy-lock-path
+                  disabled={busy}
+                  onClick={() => handleCopyPath(lockPath, 'wizard.import.lockPathCopied')}
+                >
+                  <Icon name="copy" size={12} />
+                  {copied ? t('wizard.import.copied') : t('wizard.import.copyLockPath')}
+                </Button>
+              </div>
             </li>
             <li>{t('wizard.import.err.create_interrupted.step3')}</li>
           </ol>
@@ -364,7 +375,7 @@ export function ImportErrorRecovery({
         </p>
       )}
 
-      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+      <div data-import-recovery-actions className="mt-2.5 flex flex-wrap items-center gap-2">
         {renderActions()}
       </div>
 
