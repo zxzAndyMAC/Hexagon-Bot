@@ -883,16 +883,20 @@ fn declared_quality_runners_produce_real_evidence_and_retest_regressions() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("tests.sh"), "exit 0\n").unwrap();
     std::fs::write(dir.path().join("accessibility.sh"), "exit 0\n").unwrap();
-    std::fs::write(
-        dir.path().join("performance.sh"),
-        "sleep \"$(cat duration)\"\n",
-    )
-    .unwrap();
-    // test3 batch A (2026-10-10): a 10 ms baseline let process-spawn noise
-    // dominate. Under the full parallel suite the 1 ms "repair" measured 70 ms
-    // against a 54 ms baseline and was judged regressed. Keep the real sleep,
-    // but make the baseline large enough that spawn jitter cannot flip it.
-    std::fs::write(dir.path().join("duration"), "0.5").unwrap();
+    std::fs::write(dir.path().join("performance.sh"), "exit 0\n").unwrap();
+    // GATE-18-R2 (evidence gate18-r2-evidence-20261208T063709Z): the old sleep
+    // workload was institutionally flaky under owner-reniced resource control
+    // (150ms baseline vs 609ms repair in the frozen full gate). Keep real runner
+    // execution, but feed the verdict boundary controlled three-sample series:
+    // baseline, regression, repair, changed measurement and confirmation rerun.
+    // The assertion is evidence correctness, never how fast this host happens to be.
+    let mut samples = Vec::new();
+    samples.extend([100.0; 3]);
+    samples.extend([1000.0; 3]);
+    samples.extend([100.0; 3]);
+    samples.extend([100.0; 3]);
+    samples.extend([100.0; 3]);
+    crate::orchestra::set_performance_samples_for_test(dir.path(), "sh performance.sh", &samples);
     let pack: PackDef = serde_json::from_value(json!({"name":"quality fixture","version":1,"stages":[{"name":"delivery","roles":["dev"],"due":[],"checks":["sh tests.sh","sh accessibility.sh","sh performance.sh"],"quality_checks":{"tests":"sh tests.sh","accessibility":"sh accessibility.sh","performance":"sh performance.sh"},"stamp_point":true}]})).unwrap();
     let wb = Workbench::for_test(dir.path(), &["dev"], Some(pack)).unwrap();
     wb.open_stage(0).unwrap();
@@ -914,6 +918,10 @@ fn declared_quality_runners_produce_real_evidence_and_retest_regressions() {
         performance.quality.as_ref().unwrap().reason,
         "baseline_established"
     );
+    assert_eq!(
+        performance.quality.as_ref().unwrap().measured_ms,
+        Some(100.0)
+    );
     assert!(performance
         .quality
         .as_ref()
@@ -924,7 +932,6 @@ fn declared_quality_runners_produce_real_evidence_and_retest_regressions() {
     let baseline_event = performance.event_id;
 
     std::fs::write(&page, "export const Page = () => <button>Slow</button>").unwrap();
-    std::fs::write(dir.path().join("duration"), "3.0").unwrap();
     wb.run_checks().unwrap();
     let evidence = wb.stage_evidence().unwrap().unwrap();
     let performance = evidence
@@ -938,6 +945,10 @@ fn declared_quality_runners_produce_real_evidence_and_retest_regressions() {
         "{evidence:?}"
     );
     assert_eq!(performance.quality.as_ref().unwrap().reason, "regressed");
+    assert_eq!(
+        performance.quality.as_ref().unwrap().measured_ms,
+        Some(1000.0)
+    );
     eprintln!("quality regression evidence: {:?}", performance.quality);
     assert_eq!(
         performance.quality.as_ref().unwrap().baseline_event_id,
@@ -948,7 +959,6 @@ fn declared_quality_runners_produce_real_evidence_and_retest_regressions() {
         .contains(&"check:quality:performance".into()));
 
     std::fs::write(&page, "export const Page = () => <button>Fixed</button>").unwrap();
-    std::fs::write(dir.path().join("duration"), "0.05").unwrap();
     wb.run_checks().unwrap();
     let evidence = wb.stage_evidence().unwrap().unwrap();
     let performance = evidence
@@ -962,13 +972,17 @@ fn declared_quality_runners_produce_real_evidence_and_retest_regressions() {
         "{evidence:?}"
     );
     assert_eq!(performance.quality.as_ref().unwrap().reason, "passed");
+    assert_eq!(
+        performance.quality.as_ref().unwrap().measured_ms,
+        Some(100.0)
+    );
     eprintln!("quality repair evidence: {:?}", performance.quality);
     assert!(evidence.missing.is_empty(), "{evidence:?}");
 
     // A changed benchmark definition cannot inherit the old comparison pass.
     std::fs::write(
         dir.path().join("performance.sh"),
-        "sleep \"$(cat duration)\"\n# changed workload definition\n",
+        "exit 0\n# changed workload definition\n",
     )
     .unwrap();
     wb.run_checks().unwrap();
@@ -1016,6 +1030,7 @@ fn declared_quality_runners_produce_real_evidence_and_retest_regressions() {
         .find(|c| c.cmd == "quality:performance")
         .unwrap();
     assert_eq!(measured.state, orchestra::CheckState::Passed, "{current:?}");
+    assert_eq!(measured.quality.as_ref().unwrap().measured_ms, Some(100.0));
     assert_eq!(
         measured.quality.as_ref().unwrap().baseline_event_id,
         Some(changed_id)
