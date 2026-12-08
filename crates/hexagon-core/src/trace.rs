@@ -4,6 +4,7 @@
 //! 群聊时间线、归来摘要、审计回放都是它的投影——结构化事件是权威，
 //! 聊天文本只是其中一类。
 
+pub mod execution;
 pub mod window;
 
 use crate::db::{Db, DbError};
@@ -157,6 +158,9 @@ pub struct MessageRow {
     pub id: i64,
     pub author: String, // "owner" 或 agent_id
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sources: Option<Vec<crate::provider::SearchSource>>,
     pub tokens: Vec<MessageToken>,
     /// 票 03：图片附件引用（无附件为 []）。
     pub attachments: Vec<AttachRef>,
@@ -242,28 +246,79 @@ impl Db {
         agent_id: Option<&str>,
         stage_run_id: Option<&str>,
     ) -> Result<i64, TraceError> {
-        let mut text = serde_json::to_string(&payload)?;
-        if text.len() > Self::EVENT_PAYLOAD_CAP {
-            text = self.spill_payload(project_id, &text, payload["kind"].as_str());
-        }
+        let serialized = serde_json::to_string(&payload)?;
+        let (text, truncated) = if serialized.len() > Self::EVENT_PAYLOAD_CAP {
+            self.spill_payload(project_id, &serialized, payload["kind"].as_str())
+        } else {
+            (serialized, false)
+        };
+        let kind = kind_str(kind);
+        let links = execution::index::derive(
+            self,
+            execution::index::Scope {
+                project: project_id,
+                agent: agent_id,
+                stage: stage_run_id,
+                before: i64::MAX,
+            },
+            &kind,
+            &payload,
+        )?;
         self.conn().execute(
-            "INSERT INTO events (project_id, stage_run_id, agent_id, kind, payload, schema_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO events(project_id,stage_run_id,agent_id,kind,payload,schema_version,
+                root_turn_id,turn_id,request_event_id,action_id,execution_facts)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,
+                CASE WHEN ?12 AND ?11 IS NOT NULL THEN json_set(?11,'$.missing_payload',1) ELSE ?11 END)",
             rusqlite::params![
                 project_id,
                 stage_run_id,
                 agent_id,
-                kind_str(kind),
+                kind,
                 text,
                 Self::EVENT_SCHEMA_VERSION,
+                links.root,
+                links.turn,
+                links.request,
+                links.action,
+                links.facts,
+                truncated
             ],
         )?;
         Ok(self.conn().last_insert_rowid())
     }
 
+    /// R04: index and display the event envelope, while keeping native source refs
+    /// and encrypted result bodies in the local DB. A spill pointer would expose
+    /// the recovery material to regular project file tools.
+    pub(crate) fn append_replay_event(
+        &self,
+        project: &str,
+        mut payload: Value,
+        agent: &str,
+        stage: Option<&str>,
+        private_field: Option<&str>,
+    ) -> Result<i64, TraceError> {
+        let Some(field) = private_field else {
+            return self.append_event(project, EventKind::System, payload, Some(agent), stage);
+        };
+        let material = serde_json::to_string(&payload)?;
+        payload
+            .as_object_mut()
+            .expect("host event object")
+            .remove(field);
+        let tx = self.conn().unchecked_transaction()?;
+        let id = self.append_event(project, EventKind::System, payload, Some(agent), stage)?;
+        tx.execute(
+            "INSERT INTO native_search_replay(event_id,payload) VALUES (?1,?2)",
+            rusqlite::params![id, material],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// 超限载荷落 .hexagon/spill/event-<hash>.json，返回指针 JSON 文本。
     /// 项目目录不可得 → 截断保指针信息（fail toward 留痕不丢事件）。
-    fn spill_payload(&self, project_id: &str, text: &str, kind: Option<&str>) -> String {
+    fn spill_payload(&self, project_id: &str, text: &str, kind: Option<&str>) -> (String, bool) {
         let dir: Option<String> = self
             .conn()
             .query_row("SELECT dir FROM projects WHERE id=?1", [project_id], |r| {
@@ -288,12 +343,15 @@ impl Db {
                     // test3 batch C: keep the System subkind on the pointer.
                     // A spilled model-request checkpoint lost its kind and
                     // recovery could no longer find it ("checkpoint_missing").
-                    return serde_json::to_string(&serde_json::json!({
-                        "kind": kind,
-                        "spilled": file.to_string_lossy(),
-                        "bytes": text.len(),
-                    }))
-                    .unwrap_or_default();
+                    return (
+                        serde_json::to_string(&serde_json::json!({
+                            "kind": kind,
+                            "spilled": file.to_string_lossy(),
+                            "bytes": text.len(),
+                        }))
+                        .unwrap_or_default(),
+                        false,
+                    );
                 }
             }
         }
@@ -302,10 +360,9 @@ impl Db {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        format!(
-            "{{\"truncated_payload\":{:?},\"bytes\":{}}}",
-            &text[..end],
-            text.len()
+        (
+            serde_json::json!({"truncated_payload": &text[..end], "bytes": text.len()}).to_string(),
+            true,
         )
     }
 
@@ -416,6 +473,8 @@ impl Db {
             thinking,
             element_refs,
             None,
+            None,
+            &[],
         )
     }
 
@@ -431,6 +490,30 @@ impl Db {
         thinking: Option<&str>,
         model: Option<&str>,
     ) -> Result<i64, TraceError> {
+        self.append_turn_reply(
+            project_id,
+            agent_id,
+            body,
+            stage_run_id,
+            thinking,
+            model,
+            None,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_turn_reply(
+        &self,
+        project_id: &str,
+        agent_id: &str,
+        body: &str,
+        stage_run_id: Option<&str>,
+        thinking: Option<&str>,
+        model: Option<&str>,
+        turn_id: Option<i64>,
+        sources: &[crate::provider::SearchSource],
+    ) -> Result<i64, TraceError> {
         self.insert_message(
             project_id,
             agent_id,
@@ -442,6 +525,8 @@ impl Db {
             thinking,
             &[],
             model.filter(|m| !m.trim().is_empty()),
+            turn_id,
+            sources,
         )
     }
 
@@ -458,12 +543,14 @@ impl Db {
         thinking: Option<&str>,
         element_refs: &[crate::browser_elements::ElementRef],
         model: Option<&str>,
+        turn_id: Option<i64>,
+        sources: &[crate::provider::SearchSource],
     ) -> Result<i64, TraceError> {
         let thinking = thinking.filter(|t| !t.is_empty());
         let tx = self.conn().unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO messages (project_id, author, body, tokens, attachments, thinking, element_refs, model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO messages (project_id, author, body, tokens, attachments, thinking, element_refs, model, sources)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             rusqlite::params![
                 project_id,
                 author,
@@ -473,6 +560,7 @@ impl Db {
                 thinking,
                 serde_json::to_string(element_refs)?,
                 model,
+                (!sources.is_empty()).then(|| serde_json::to_string(sources)).transpose()?,
             ],
         )?;
         let msg_id = tx.last_insert_rowid();
@@ -482,6 +570,9 @@ impl Db {
             EventKind::AgentMessage
         };
         let mut payload = serde_json::json!({ "message_id": msg_id });
+        if let Some(turn) = turn_id {
+            payload["turn_id"] = serde_json::json!(turn);
+        }
         // 票 10 taint：外部内容（research/mcp:* 结果）回喂过该 agent 后，
         // 其产出的消息事件打 after_external——下游看得出「读了外部内容后写的」。
         if author != "owner"
@@ -527,6 +618,28 @@ impl Db {
         Ok(())
     }
 
+    /// Resolve the stored source at activation time. The desktop opener accepts
+    /// message identity and ordinal only; R04 does not grant an arbitrary URL IPC.
+    pub fn search_source_url(
+        &self,
+        project: &str,
+        message_id: i64,
+        ordinal: usize,
+    ) -> Result<Option<String>, TraceError> {
+        use rusqlite::OptionalExtension;
+        let stored: Option<String> = self.conn().query_row(
+            "SELECT sources FROM messages WHERE project_id=?1 AND id=?2 AND sources IS NOT NULL",
+            rusqlite::params![project,message_id], |row| row.get(0)).optional()?;
+        let sources: Vec<crate::provider::SearchSource> = stored
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(sources
+            .get(ordinal)
+            .and_then(crate::provider::SearchSource::browser_url))
+    }
+
     /// 时间线投影：按 events.id 归并事件与消息。`after_id` 分页，`kinds` 过滤。
     pub fn timeline(
         &self,
@@ -543,10 +656,12 @@ impl Db {
         });
         let sql = format!(
             "SELECT e.id, e.project_id, e.stage_run_id, e.agent_id, e.kind, e.payload, e.created_at,
-                    m.id, m.author, m.body, m.tokens, m.created_at, m.attachments, m.thinking, m.element_refs, m.model
+                    m.id, m.author, m.body, m.tokens, m.created_at, m.attachments, m.thinking, m.element_refs, m.model, m.sources
              FROM events e
              LEFT JOIN messages m
-               ON m.id = json_extract(e.payload, '$.message_id')
+              ON m.project_id = e.project_id
+             AND e.kind IN ('owner_message', 'agent_message')
+             AND m.id = json_extract(e.payload, '$.message_id')
              WHERE e.project_id = ?1
                AND (?2 IS NULL OR e.id > ?2)
                {}
@@ -586,6 +701,7 @@ impl Db {
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, Option<String>>(14)?,
                 r.get::<_, Option<String>>(15)?,
+                r.get::<_, Option<String>>(16)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -607,6 +723,7 @@ impl Db {
                 thinking,
                 element_refs,
                 model,
+                sources,
             ) = row?;
             out.push(TimelineItem {
                 event: Event {
@@ -631,6 +748,7 @@ impl Db {
                             &element_refs.unwrap_or_else(|| "[]".into()),
                         )?,
                         model,
+                        sources: sources.as_deref().map(serde_json::from_str).transpose()?,
                     }),
                     _ => None,
                 },
@@ -679,10 +797,12 @@ impl Db {
         });
         let sql = format!(
             "SELECT e.id, e.stage_run_id, e.agent_id, e.kind, e.payload, e.created_at,
-                    m.id, m.author, m.body, m.tokens, m.attachments, m.thinking
+                    m.id, m.author, m.body, m.tokens, m.attachments, m.thinking, m.sources
              FROM events e
              LEFT JOIN messages m
-               ON m.id = json_extract(e.payload, '$.message_id')
+               ON m.project_id = e.project_id
+              AND e.kind IN ('owner_message', 'agent_message')
+              AND m.id = json_extract(e.payload, '$.message_id')
              WHERE e.project_id = ?1
                AND (?2 IS NULL OR e.stage_run_id = ?2)
                AND (?3 IS NULL OR e.agent_id = ?3)
@@ -696,13 +816,17 @@ impl Db {
         let rows = st.query_map(
             rusqlite::params![project_id, filter.stage_run_id, filter.agent_id],
             |r| {
+                let kind = r.get::<_, String>(3)?;
+                let raw_payload = serde_json::from_str::<Value>(&r.get::<_, String>(4)?)
+                    .unwrap_or(Value::Null);
+                let (payload, omitted) = export_payload(&kind, &raw_payload);
                 Ok(serde_json::json!({
                     "id": r.get::<_, i64>(0)?,
                     "stage_run_id": r.get::<_, Option<String>>(1)?,
                     "agent_id": r.get::<_, Option<String>>(2)?,
-                    "kind": r.get::<_, String>(3)?,
-                    "payload": serde_json::from_str::<Value>(&r.get::<_, String>(4)?)
-                        .unwrap_or(Value::Null),
+                    "kind": kind,
+                    "payload": payload,
+                    "omitted": omitted,
                     "created_at": r.get::<_, String>(5)?,
                     "message": match (r.get::<_, Option<i64>>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(8)?) {
                         (Some(mid), Some(author), Some(body)) => serde_json::json!({
@@ -714,6 +838,8 @@ impl Db {
                                 &r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "[]".into())
                             ).unwrap_or(Value::Null),
                             "thinking": r.get::<_, Option<String>>(11)?,
+                            "sources": r.get::<_, Option<String>>(12)?.as_deref()
+                                .and_then(|v|serde_json::from_str::<Vec<crate::provider::SearchSource>>(v).ok()),
                         }),
                         _ => Value::Null,
                     },
@@ -723,7 +849,9 @@ impl Db {
         let events: Vec<Value> = rows.collect::<Result<_, _>>()?;
         let doc = serde_json::json!({
             "format": "hexagon-trace-export",
-            "version": 1,
+            "version": 2,
+            "payload_policy": "versioned_safe_metadata_v1",
+            "content_scope": "messages_and_safe_metadata; internal_requests_and_recovery_material_omitted",
             "project_id": project_id,
             "exported_at": self.conn().query_row(
                 "SELECT datetime('now')", [], |r| r.get::<_, String>(0)
@@ -731,9 +859,96 @@ impl Db {
             "count": events.len(),
             "events": events,
         });
-        std::fs::write(dest, serde_json::to_string_pretty(&doc)?)?;
+        // Export is a user-facing artifact: a failed write must not leave a
+        // partial file that the UI can mistake for a successful export.
+        // Write beside the destination and atomically replace only after the
+        // complete document reaches disk (I02 AC2).
+        stage_export(dest, &doc)?
+            .persist(dest)
+            .map_err(|e| e.error)?;
         Ok(doc["count"].as_u64().unwrap() as usize)
     }
+}
+
+/// Stage the complete JSON beside its destination. Dropping the returned
+/// file cancels publication. Both ordinary and support exports use this boundary.
+pub(crate) fn stage_export(
+    dest: &std::path::Path,
+    doc: &impl Serialize,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let parent = dest.parent().filter(|p| p.is_dir()).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "export directory missing")
+    })?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut tmp, doc)?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+/// Ordinary exports are user-readable history, not a recovery/support bundle.
+/// Keep this allowlist deliberately narrow: false negatives cost one omitted
+/// metadata field; false positives expose an internal request or side effect.
+/// In particular, never hydrate a spill pointer here: spill files can contain
+/// model requests, checkpoints, image prompts, credentials, or screen data.
+fn export_payload(kind: &str, payload: &Value) -> (Value, Vec<&'static str>) {
+    const SAFE_KEYS: &[&str] = &[
+        "action_id",
+        "agent_id",
+        "bytes",
+        "card_id",
+        "checkpoint_id",
+        "count",
+        "exit_code",
+        "executed",
+        "kind",
+        "message_id",
+        "outcome",
+        "reason",
+        "request_id",
+        "stage_id",
+        "state",
+        "status",
+        "success",
+        "target",
+        "turn_id",
+        "unfinished",
+    ];
+    let mut out = serde_json::Map::new();
+    let mut omitted = Vec::new();
+    let Some(object) = payload.as_object() else {
+        return (serde_json::json!({}), vec!["non_object_payload"]);
+    };
+    for (key, value) in object {
+        if key == "spilled" {
+            omitted.push("spill_payload");
+            continue;
+        }
+        if !SAFE_KEYS.contains(&key.as_str()) {
+            // `kind` is safe even for an unknown system subkind; all other
+            // unknown event payload keys stay omitted by default.
+            omitted.push(
+                if key == "checkpoint" || key == "request" || key == "prompt" {
+                    "internal_request"
+                } else if key == "partial_text" || key == "messages" || key == "content" {
+                    "user_content"
+                } else {
+                    "non_whitelisted_field"
+                },
+            );
+            continue;
+        }
+        if value.is_object() || value.is_array() {
+            omitted.push("nested_payload");
+            continue;
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    if kind == "system" && object.get("kind").is_none() {
+        omitted.push("unknown_event_metadata");
+    }
+    omitted.sort_unstable();
+    omitted.dedup();
+    (Value::Object(out), omitted)
 }
 
 /// D10 登记表落地前的 de-facto 词表钉死：System 事件 payload.kind
@@ -741,8 +956,9 @@ impl Db {
 /// 入点」——漏登会让 `system_subkinds_stay_registered` 在生产路径上
 /// 观测到词表外 kind 时变红。模块级 `pub(crate)`：其它模块的测试
 /// （如失速监视的门面测试）写入 System 事件后也要对账这一张表。
-#[cfg(test)]
 pub(crate) const SYSTEM_SUBKINDS: &[&str] = &[
+    "child_dispatch",
+    "child_dispatch_outcome",
     "model_request_checkpoint",
     "model_request_failed",
     "model_request_retrying",
@@ -755,6 +971,7 @@ pub(crate) const SYSTEM_SUBKINDS: &[&str] = &[
     // ADR 0103：Agent 读仓根外的路径（载荷 tool/path/action_id），时间线以工具行显示
     "outside_read",
     "tool_execution_started",
+    crate::action_timing::KIND,
     "approval_mode_changed",
     "design_direction_requested",
     "design_options_proposed",
@@ -847,6 +1064,49 @@ pub(crate) const SYSTEM_SUBKINDS: &[&str] = &[
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn r04_0073_inline_native_payloads_move_out_of_the_public_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let db = Db::create_migrated_until(&path, "0073_mcp_generation");
+        db.execute(
+            "INSERT INTO projects(id,dir,name,mode) VALUES('p1',?1,'test','pack')",
+            [dir.path().to_str().unwrap()],
+        )
+        .unwrap();
+        let block = serde_json::json!({"type":"opaque","raw":{"type":"web_search_tool_result","content":[{"encrypted_content":"old-private"}]}});
+        let evidence = [
+            serde_json::json!({"kind":"activation_observation","turn_id":2,"content":[block]}),
+            serde_json::json!({"kind":"model_request_checkpoint","turn_id":2,"checkpoint":{"messages":[{"role":"assistant","content":[block]}]}}),
+        ];
+        for event in &evidence {
+            db.execute(
+                "INSERT INTO events(project_id,kind,payload) VALUES('p1','system',?1)",
+                [event.to_string()],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let visible = db.timeline("p1", None, 20, None).unwrap();
+        assert_eq!(visible.len(), 2);
+        assert!(!serde_json::to_string(&visible)
+            .unwrap()
+            .contains("old-private"));
+        for (view, original) in visible.iter().zip(&evidence) {
+            let raw: String = db
+                .conn()
+                .query_row(
+                    "SELECT payload FROM native_search_replay WHERE event_id=?1",
+                    [view.event.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), *original);
+            assert_eq!(view.event.payload["turn_id"], 2);
+        }
+    }
 
     #[test]
     fn event_ids_are_monotonic() {
@@ -1057,6 +1317,101 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn ordinary_export_omits_nested_recovery_and_spill_material() {
+        let db = Db::open_in_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO projects (id, dir, name, mode) VALUES ('p1','/tmp/x','x','pack')",
+                [],
+            )
+            .unwrap();
+        let message_id = db
+            .append_message("p1", "owner", "EXPLICIT_USER_MESSAGE", &[], &[], None, None)
+            .unwrap();
+        db.append_event(
+            "p1",
+            EventKind::System,
+            serde_json::json!({
+                "kind": "model_request_checkpoint",
+                "request_id": "req-1",
+                "checkpoint": {"prompt": "INTERNAL_PROMPT_MARKER"},
+                "nested": {"prompt": "NESTED_MARKER"},
+                "prompt": "IMAGE_PROMPT_MARKER",
+                "message_id": message_id,
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        let before = db.events("p1", None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("export.json");
+        db.export_events("p1", &dest, &ExportFilter::default())
+            .unwrap();
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(dest).unwrap()).unwrap();
+        assert_eq!(doc["version"], 2);
+        let event = doc["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "system")
+            .unwrap();
+        assert_eq!(event["payload"]["request_id"], "req-1");
+        let text = event.to_string();
+        assert!(!text.contains("INTERNAL_PROMPT_MARKER"));
+        assert!(!text.contains("NESTED_MARKER"));
+        assert!(!text.contains("IMAGE_PROMPT_MARKER"));
+        assert!(event["omitted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "internal_request"));
+        assert!(
+            event["message"].is_null(),
+            "unknown/system event must not borrow message content"
+        );
+        assert!(doc["events"].to_string().contains("EXPLICIT_USER_MESSAGE"));
+        let after = db.events("p1", None).unwrap();
+        assert_eq!(
+            serde_json::to_value(&before).unwrap(),
+            serde_json::to_value(&after).unwrap(),
+            "ordinary export must not mutate recovery events"
+        );
+    }
+
+    #[test]
+    fn ordinary_export_write_failure_leaves_no_partial_artifact() {
+        let db = Db::open_in_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO projects (id, dir, name, mode) VALUES ('p1','/tmp/x','x','pack')",
+                [],
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing").join("trace.json");
+        assert!(db
+            .export_events("p1", &missing, &ExportFilter::default())
+            .is_err());
+        assert!(
+            !missing.exists(),
+            "failed export must not leave a partial file"
+        );
+    }
+
+    #[test]
+    fn ordinary_export_unknown_payload_is_metadata_only() {
+        let payload = serde_json::json!({
+            "kind": "future_event",
+            "safe": "not-whitelisted",
+            "deep": {"body": "SHOULD_NOT_ESCAPE"},
+        });
+        let (filtered, omitted) = export_payload("future_event", &payload);
+        assert_eq!(filtered, serde_json::json!({"kind": "future_event"}));
+        assert!(omitted.contains(&"non_whitelisted_field"));
     }
 
     // ---------- timeline 属性测试 + System 子 kind 词表（arch 票 08）----------

@@ -154,6 +154,7 @@ mod tests {
             model_slot: "default".into(),
             messages: vec![],
             tools: vec![],
+            search_route: None,
         }
     }
 

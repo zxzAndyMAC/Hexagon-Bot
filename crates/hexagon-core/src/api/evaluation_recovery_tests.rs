@@ -195,6 +195,7 @@ fn evaluation_recovery_crash_child() {
             }
             Ok(crate::provider::ChatResponse {
                 content: vec![crate::provider::ContentBlock::Text {
+                    citations: None,
                     text: "response".into(),
                 }],
                 stop: crate::provider::StopReason::EndTurn,

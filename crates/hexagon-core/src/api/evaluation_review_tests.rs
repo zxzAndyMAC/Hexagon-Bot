@@ -33,6 +33,7 @@ impl ModelProvider for ReviewProvider {
             call("bash", json!({"cmd":"/bin/echo review-context"}))
         } else if self.pause && n == 5 {
             ContentBlock::Text {
+                citations: None,
                 text: r#"{"verdict":"unsure","reason":"fixture permission"}"#.into(),
             }
         } else {
@@ -75,6 +76,7 @@ impl ModelProvider for ReviewProvider {
                     )
                 }
                 _ => ContentBlock::Text {
+                    citations: None,
                     text: "Complete current assigned role.".into(),
                 },
             }
@@ -245,6 +247,7 @@ fn evaluation_full_flow_assigns_each_review_kind_once_after_production() {
         .unwrap();
     let empty = || ChatResponse {
         content: vec![ContentBlock::Text {
+            citations: None,
             text: "No delivery or review submitted.".into(),
         }],
         stop: StopReason::EndTurn,
@@ -281,7 +284,7 @@ fn evaluation_full_flow_assigns_each_review_kind_once_after_production() {
                 .filter(|m| m.role == crate::provider::Role::User)
                 .flat_map(|m| &m.content)
                 .find_map(|b| match b {
-                    ContentBlock::Text { text } => serde_json::from_str::<Value>(text)
+                    ContentBlock::Text { text, .. } => serde_json::from_str::<Value>(text)
                         .ok()?
                         .get("instruction")?
                         .as_str()

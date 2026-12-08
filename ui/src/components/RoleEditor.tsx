@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { api, errText, type AgentDetail, type ProvidersView, type RoleDef } from '../api'
+import { api, currentProjectIdentity, errText, isTauri, sameProjectIdentity, type AgentDetail, type ProvidersView, type RoleDef } from '../api'
 import { useUiStore } from '../store'
 import { dedicatedSlot, isDedicatedSlot, resolveBinding, sharedSlots, slotLabel } from '../modelpick'
 import { EntityChips } from './EntityPicker'
@@ -22,9 +22,26 @@ const btnSize = (density: Density) => (density === 'md' ? 'sm' : 'xs') as 'sm' |
 /** 角色编辑器（票 30）：项目覆盖行 + 实例字段 + 授权名单。
  *  编辑后下次激活生效；globs/grants 即时按新值判。 */
 /** footStart：保存行最左的附加动作（gap D2：设置团队详情把「移出团队」放在这里，原型 settings#team）。 */
-export function RoleEditor({ agentId, onClose, density = 'sm', footStart }: { agentId: string; onClose: () => void; density?: Density; footStart?: React.ReactNode }) {
+type RoleEditorProps = { agentId: string; onClose: () => void; onRefresh?: () => void; density?: Density; footStart?: React.ReactNode }
+export function RoleEditor(props: RoleEditorProps) {
+  const epoch = useUiStore(s => s.projectEpoch)
+  const identityKey = useUiStore(s => JSON.stringify([s.projectRoot, s.projectGeneration, props.agentId]))
+  return <RoleEditorForm key={epoch + ':' + identityKey} {...props} epoch={epoch} />
+}
+
+function RoleEditorForm({ agentId, onClose, onRefresh, epoch, density = 'sm', footStart }: RoleEditorProps & { epoch: number }) {
   const { t } = useTranslation()
   const { team, invalidate } = useUiStore()
+  // I07: this identity owns the initial detail and every write in this form.
+  const [project] = useState(currentProjectIdentity)
+  const isCurrent = () => {
+    const current = currentProjectIdentity()
+    return useUiStore.getState().projectEpoch === epoch &&
+      (sameProjectIdentity(project, current) || (!isTauri && !project && !current))
+  }
+  const assertProject = () => {
+    if (!isCurrent()) throw new Error(t('errors.project_changed'))
+  }
   const [d, setD] = useState<AgentDetail | null>(null)
   const [duty, setDuty] = useState('')
   const [reviewer, setReviewer] = useState('')
@@ -44,8 +61,10 @@ export function RoleEditor({ agentId, onClose, density = 'sm', footStart }: { ag
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    Promise.all([api.agentDetail(agentId), api.listProviders().catch(() => null)])
+    let mounted = true
+    Promise.all([api.agentDetail(agentId, project), api.listProviders().catch(() => null)])
       .then(([v, doc]) => {
+        if (!mounted) return
         setD(v)
         setPv(doc)
         setDuty(v.def.duty)
@@ -63,13 +82,16 @@ export function RoleEditor({ agentId, onClose, density = 'sm', footStart }: { ag
         setSkills(v.def.skills.join(', '))
         setMcpG(v.grants.filter((g) => g.kind === 'mcp').map((g) => g.name).join(', '))
         setSkillG(v.grants.filter((g) => g.kind === 'skill').map((g) => g.name).join(', '))
-      }).catch((e) => setErr(errText(e)))
-  }, [agentId])
+      }).catch((e) => { if (mounted) setErr(errText(e)) })
+    return () => { mounted = false }
+  }, [agentId, project])
 
   const draft = async () => {
     setBusy(true); setErr(null)
     try {
-      const text = await api.draftRoleDef(agentId, duty || ' ')
+      assertProject()
+      const text = await api.draftRoleDef(agentId, duty || ' ', project)
+      assertProject()
       if (text) setDuty(text)
     } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
   }
@@ -77,6 +99,7 @@ export function RoleEditor({ agentId, onClose, density = 'sm', footStart }: { ag
   const save = async () => {
     setBusy(true); setErr(null)
     try {
+      assertProject()
       let modelSlot = slot
       if (mode === 'dedicated') {
         // 顺序有讲究：先绑 agent:<id> 槽（setSlotBinding 会热刷新 providers），
@@ -87,25 +110,33 @@ export function RoleEditor({ agentId, onClose, density = 'sm', footStart }: { ag
           return
         }
         const ds = dedicatedSlot(agentId)
-        await api.setSlotBinding(ds, dPid, dModel.trim())
+        await api.setSlotBinding(ds, dPid, dModel.trim(), project)
         modelSlot = ds
       } else if (isDedicatedSlot(d?.model_slot ?? '')) {
         // 从专属切回跟随：清掉孤儿 agent: 绑定，槽位表不留死条目。
-        await api.removeSlotBinding(dedicatedSlot(agentId)).catch(() => {})
+        await api.removeSlotBinding(dedicatedSlot(agentId), project)
       }
+      assertProject()
       await api.updateAgent(agentId, {
         duty,
         reviewer, // "" = 直达负责人
         model_slot: modelSlot,
         skills: skills.split(',').map((s) => s.trim()).filter(Boolean),
         globs: globs.split('\n').map((s) => s.trim()).filter(Boolean),
-      })
-      await api.setAgentGrants(agentId, 'mcp', mcpG.split(',').map((s) => s.trim()).filter(Boolean))
-      await api.setAgentGrants(agentId, 'skill', skillG.split(',').map((s) => s.trim()).filter(Boolean))
+      }, project)
+      assertProject()
+      await api.setAgentGrants(agentId, 'mcp', csv(mcpG), project)
+      assertProject()
+      await api.setAgentGrants(agentId, 'skill', csv(skillG), project)
+      assertProject()
       await invalidate('team')
       setMsg(t('agent.saved'))
       setTimeout(() => setMsg(null), 2500)
-    } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
+    } catch (e) { setErr(errText(e)) } finally {
+      setBusy(false)
+      // A failed later step can follow an earlier successful write.
+      if (isCurrent()) onRefresh?.()
+    }
   }
 
   if (!d && !err) return <div className="p-3 text-[12px] text-ink-3">…</div>
@@ -174,10 +205,10 @@ export function RoleEditor({ agentId, onClose, density = 'sm', footStart }: { ag
       <RoleChips label={t('agent.grantsSkill')}><EntityChips value={csv(skillG)} onChange={(ids) => setSkillG(ids.join(', '))} source="skills" /></RoleChips>
       <div className="flex items-center gap-2">
         {footStart}
-        <Button size={bs} variant="ghost" disabled={busy} onClick={draft}>{t('agent.draftAi')}</Button>
+        <Button size={bs} variant="ghost" disabled={busy || !d} onClick={draft}>{t('agent.draftAi')}</Button>
         <span className="flex-1" />
         <Button size={bs} variant="quiet" onClick={onClose}>{t('agent.cancel')}</Button>
-        <Button size={bs} variant="primary" disabled={busy} loading={busy} onClick={save}>{t('agent.saveRole')}</Button>
+        <Button size={bs} variant="primary" disabled={busy || !d} loading={busy} onClick={save}>{t('agent.saveRole')}</Button>
       </div>
       <div className="text-[12px] text-ink-3">{t('agent.editHint')}</div>
     </div>

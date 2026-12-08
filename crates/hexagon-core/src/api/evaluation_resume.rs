@@ -371,7 +371,7 @@ impl Workbench {
         let mut edit_receipts = Vec::new();
         let mut observed_requests = std::collections::HashSet::new();
         let mut st = self.db.conn().prepare(
-            "SELECT id,payload FROM events WHERE project_id=?1 AND agent_id=?2
+            "SELECT id,COALESCE((SELECT payload FROM native_search_replay WHERE event_id=events.id),payload) FROM events WHERE project_id=?1 AND agent_id=?2
              AND stage_run_id IS ?3 AND id>?4 AND id<?5 AND kind='system'
              AND json_extract(payload,'$.kind')='activation_observation'
              AND COALESCE(json_extract(payload,'$.subagent'),0)=0 ORDER BY id",
@@ -595,6 +595,7 @@ impl Workbench {
                     vec![Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
+                            citations: None,
                             text: json!({"steering":body}).to_string(),
                         }],
                     }],

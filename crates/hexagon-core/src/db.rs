@@ -327,6 +327,34 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0067_release_target_card",
         include_str!("../migrations/0067_release_target_card.sql"),
     ),
+    (
+        "0068_execution_index",
+        include_str!("../migrations/0068_execution_index.sql"),
+    ),
+    (
+        "0069_execution_evidence",
+        include_str!("../migrations/0069_execution_evidence.sql"),
+    ),
+    (
+        "0070_request_attempts",
+        include_str!("../migrations/0070_request_attempts.sql"),
+    ),
+    (
+        "0071_child_dispatch",
+        include_str!("../migrations/0071_child_dispatch.sql"),
+    ),
+    (
+        "0072_request_timing",
+        include_str!("../migrations/0072_request_timing.sql"),
+    ),
+    (
+        "0073_mcp_generation",
+        include_str!("../migrations/0073_mcp_generation.sql"),
+    ),
+    (
+        "0074_search_citations",
+        include_str!("../migrations/0074_search_citations.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -337,6 +365,8 @@ pub enum DbError {
 
 pub struct Db {
     conn: Connection,
+    pub(crate) incarnation: std::sync::Arc<()>,
+    pub(crate) action_clock: std::sync::Arc<crate::action_timing::Clock>,
 }
 
 impl Db {
@@ -360,7 +390,11 @@ impl Db {
         if !current {
             return Err(DbError::Sqlite(rusqlite::Error::InvalidQuery));
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            incarnation: Default::default(),
+            action_clock: Default::default(),
+        })
     }
 
     /// 测试用：在 `path` 建一份只迁移到 `last`（含）的旧版本库，供「旧库升级读回」
@@ -393,6 +427,16 @@ impl Db {
         conn
     }
 
+    /// I07: the control connection must belong to this particular opening.
+    /// A path or p1 also matches a later reopening and independent memory DBs.
+    pub fn open_control_peer(&self) -> Result<Self, DbError> {
+        let path = self.path().ok_or(rusqlite::Error::InvalidQuery)?;
+        let mut peer = Self::open(path)?;
+        peer.incarnation = self.incarnation.clone();
+        peer.action_clock = self.action_clock.clone();
+        Ok(peer)
+    }
+
     /// 内存库，测试用。
     pub fn open_in_memory() -> Result<Self, DbError> {
         Self::init(Connection::open_in_memory()?)
@@ -404,7 +448,11 @@ impl Db {
         // 票 04/05：壳层在回合进行中用第二条连接写 owner 消息/暂停事件，
         // WAL 单写者瞬间撞车 → busy_timeout 兜底，不然偶发 SQLITE_BUSY。
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            incarnation: Default::default(),
+            action_clock: Default::default(),
+        };
         db.migrate()?;
         Ok(db)
     }

@@ -1,0 +1,28 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "ui-prototype",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "4790",
+        "--directory",
+        "docs/design/beautiful-ui"
+      ],
+      "port": 4790
+    },
+    {
+      "name": "ui-vite",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "ui",
+        "run",
+        "dev"
+      ],
+      "port": 1420
+    }
+  ]
+}

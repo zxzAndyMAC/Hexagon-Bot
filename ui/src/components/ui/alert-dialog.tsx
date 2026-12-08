@@ -4,11 +4,10 @@
 // busy（提交中）：所有按钮禁用、Esc 无效、主按钮环形加载（aria-busy）。
 import * as React from "react"
 import { AlertDialog as AlertPrimitive } from "radix-ui"
-import { InModalLayer } from "@/components/ui/layer"
 import { cn } from "@/lib/utils"
 import { Button, type ButtonProps } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
-import { modalClass, overlayClass, useBackgroundDecisionGuard } from "@/components/ui/dialog"
+import { modalClass, overlayClass, GuardedModalLayer } from "@/components/ui/dialog"
 import { guardBusy } from "@/lib/inert"
 
 // 提交中：所有按钮禁用（A17），主按钮另行由调用方给 loading
@@ -24,7 +23,6 @@ function AlertDialogContent({
   children,
   ...props
 }: React.ComponentProps<typeof AlertPrimitive.Content> & { busy?: boolean }) {
-  useBackgroundDecisionGuard()
   return (
     <AlertPrimitive.Portal>
       <AlertPrimitive.Overlay data-slot="alert-dialog-overlay" className={overlayClass} />
@@ -35,7 +33,7 @@ function AlertDialogContent({
         onEscapeKeyDown={guardBusy(busy, onEscapeKeyDown)}
         {...props}
       >
-        <Busy.Provider value={busy}><InModalLayer>{children}</InModalLayer></Busy.Provider>
+        <Busy.Provider value={busy}><GuardedModalLayer>{children}</GuardedModalLayer></Busy.Provider>
       </AlertPrimitive.Content>
     </AlertPrimitive.Portal>
   )

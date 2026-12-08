@@ -251,6 +251,7 @@ impl_error_code!(crate::files::RepoFsError, Io);
 impl_error_code!(crate::reveal::RevealError);
 // owner-followups-1015 #31：「打开方式」拒绝 / 失败码（open_with_outside_project / _missing / _unsupported / _launch）。
 impl_error_code!(crate::open_with::OpenWithError);
+impl_error_code!(crate::diag::ReadError, Io);
 impl_error_code!(crate::trace::TraceError, Db, Sqlite, Json, Io, Cards,);
 impl_error_code!(
     crate::turn::TurnError,

@@ -20,6 +20,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
+mod effective_capabilities;
+#[cfg(test)]
+mod effective_capabilities_tests;
+#[cfg(test)]
+mod mcp_apply_tests;
 mod permission_control;
 mod release;
 #[cfg(test)]
@@ -32,6 +37,7 @@ mod release_tests;
 mod session_resume;
 mod session_schedule;
 mod session_worktree;
+pub use effective_capabilities::{AgentCapabilities, CapabilityObservation, CapabilityReader};
 pub use permission_control::PermissionControl;
 pub use session_worktree::{WorktreeError, WorktreeRequest};
 
@@ -385,6 +391,7 @@ pub struct Workbench {
     /// 票 05：槽位表不外泄——壳层热刷新走 reload_providers()，
     /// 测试注入走 register_provider()，直改本字段的路已断（ADR 0053）。
     pub(crate) providers: HashMap<String, Arc<dyn ModelProvider>>,
+    inspection_models: effective_capabilities::PublishedModels,
     permission_slots: Arc<std::sync::RwLock<HashMap<String, ()>>>,
     /// 配置文档拥有的运行槽；register_provider 的显式注入不属于文档。
     managed_provider_slots: HashSet<String>,
@@ -422,6 +429,9 @@ pub struct Workbench {
     /// web 搜索摘要槽（票 03）：attach/reload 时按 providers 文档重建；
     /// 测试注入替身直接写本字段。
     pub websearch: Option<Arc<dyn crate::websearch::SearchBackend>>,
+    /// 最近一次 `reload_providers` 托管构造的本地搜索后端，用于 `Arc::ptr_eq`
+    /// 区分托管配置与测试显式覆盖的 `wb.websearch`。
+    managed_websearch: Option<Arc<dyn crate::websearch::SearchBackend>>,
     /// 语义索引嵌入器（票 02）：None = 默认本地哈希嵌入器；测试注替身。
     pub embedder: Option<Arc<dyn crate::semsearch::Embedder>>,
     /// 失速监视预算（stall-watch 票 01）：生产 60 秒；测试直接改写。
@@ -1058,20 +1068,18 @@ impl Workbench {
         // grants 表 mcp 授权闸门在 evaluate L0）。
         let registry = Arc::new(Registry::builtin());
         let specs = if external_services {
-            crate::mcp::load_specs(&dir)
+            crate::mcp::configured_specs(&dir)
         } else {
             Vec::new()
         };
         // 2026-09-22：握手不挡进入工作台。工具在后台就绪后由 poll / 回合入口装上。
-        let mcp_host = if specs.is_empty() {
-            None
-        } else {
-            Some(crate::mcp::McpHost::begin(specs))
-        };
+        let mcp_host =
+            external_services.then(|| crate::mcp::McpHost::attached(specs, &registry, None));
         let wb = Self {
             db,
             registry,
             providers: HashMap::new(),
+            inspection_models: Default::default(),
             permission_slots: Default::default(),
             managed_provider_slots: HashSet::new(),
             creds: if external_services {
@@ -1092,6 +1100,7 @@ impl Workbench {
             call_deadline: None,
             mcp_timeout: std::time::Duration::from_secs(120),
             websearch: None,
+            managed_websearch: None,
             embedder: None,
             stall_policy: Default::default(),
             stall_clock: Arc::new(crate::stallwatch::SystemClock),
@@ -1171,9 +1180,12 @@ impl Workbench {
             .map(|slot| (slot.clone(), ()))
             .collect();
         drop(permission_slots);
+        self.publish_model_facts(&doc);
         // 票 03：web 搜索槽随 providers 文档热刷——配置变了即重建，
         // 未配置即 None（工具回报槽未配置而不是隐式失败）。
-        self.websearch = crate::websearch::configured(self.creds.clone());
+        let configured_search = crate::websearch::configured(self.creds.clone());
+        self.websearch = configured_search.clone();
+        self.managed_websearch = configured_search;
         // 决策槽绑上了就交给项目经理。槽名固定 decision，不和主对话槽合成一个。
         // 没这个角色（测试夹具）就略过。卸掉绑定且当前正指着 decision 时清空。
         let points_at_decision = self
@@ -1217,16 +1229,13 @@ impl Workbench {
         // for_test 同样接 MCP（票 06）——测试仓写 .hexagon/mcp.json
         // 即得端到端覆盖；无配置则 None。
         let registry = Arc::new(Registry::builtin());
-        let specs = crate::mcp::load_specs(dir);
-        let mcp_host = if specs.is_empty() {
-            None
-        } else {
-            Some(crate::mcp::McpHost::start(specs, &registry))
-        };
+        let specs = crate::mcp::configured_specs(dir);
+        let mcp_host = Some(crate::mcp::McpHost::start(specs, &registry));
         Ok(Self {
             db,
             registry,
             providers: HashMap::new(),
+            inspection_models: Default::default(),
             permission_slots: Default::default(),
             managed_provider_slots: HashSet::new(),
             creds: Arc::new(crate::credentials::MemoryStore::default()),
@@ -1243,6 +1252,7 @@ impl Workbench {
             call_deadline: None,
             mcp_timeout: std::time::Duration::from_secs(120),
             websearch: None,
+            managed_websearch: None,
             // Deterministic default for synthetic Workbench fixtures; real-model
             // tests opt back into production selection explicitly.
             embedder: Some(Arc::new(crate::semsearch::HashEmbedder)),
@@ -1272,6 +1282,7 @@ impl Workbench {
     pub fn register_provider(&mut self, slot: &str, p: Arc<dyn ModelProvider>) {
         let mut permission_slots = self.permission_slots.write().unwrap();
         self.managed_provider_slots.remove(slot);
+        self.publish_explicit_model(slot, p.as_ref());
         self.providers.insert(slot.into(), p);
         permission_slots.insert(slot.into(), ());
     }
@@ -1294,30 +1305,32 @@ impl Workbench {
     /// MCP 服务实况（ui-audit-2 票 06）：每配置服务一行（含失败原因）。
     /// 无 `.hexagon/mcp.json` → 空表。
     pub fn mcp_services(&self) -> Vec<crate::mcp::McpServiceRow> {
-        self.install_ready_mcp_tools();
         self.mcp_host
             .as_ref()
             .map(|h| h.status())
             .unwrap_or_default()
     }
 
-    /// 把已经握手成功的 MCP 工具装进注册表。不等人。
-    fn install_ready_mcp_tools(&self) {
-        let Some(host) = self.mcp_host.as_ref() else {
-            return;
-        };
-        for tool in host.take_ready() {
-            self.registry.register(tool);
+    pub fn mcp_control(&self) -> Option<crate::mcp::McpControl> {
+        self.mcp_host
+            .as_ref()
+            .map(|host| host.control(&self.repo_root))
+    }
+
+    /// I10: fence checked-out control/tool handles before the shell swaps projects.
+    /// Drop can then reap this project's processes after releasing both shell locks.
+    pub fn close_mcp_admission(&self) {
+        if let Some(host) = &self.mcp_host {
+            host.close_admission();
         }
     }
 
-    /// 回合要工具清单之前：握手还没完就等到结束（或 8 秒）。
+    /// 回合要工具清单之前只等首次握手，最多 8 秒。
     /// 失败的服务保持 down，不在这里抛——调用时由工具缺失或状态行提示。
     pub fn ensure_mcp_for_turn(&self) {
         if let Some(host) = self.mcp_host.as_ref() {
-            host.wait_settled(std::time::Duration::from_secs(8));
+            host.wait_initial(std::time::Duration::from_secs(8));
         }
-        self.install_ready_mcp_tools();
     }
 
     /// 测试/桌面端注入凭据实现（默认内存库；生产壳换成 OsKeychain）。
@@ -1883,11 +1896,21 @@ impl Workbench {
             deadline: self.call_deadline,
             mcp_timeout: self.mcp_timeout,
             action_key: None,
+            action_timing: None,
+            mcp_bindings: None,
+            request_origin: None,
             write_lease: None,
             native_effect: None,
             tasks: self.tasks.clone(),
             subagent: None,
             websearch: self.websearch.clone(),
+            search_route: None,
+            search_access: Some(crate::websearch::SearchAccess::new(self.creds.clone())),
+            websearch_override: match (&self.websearch, &self.managed_websearch) {
+                (Some(cur), Some(managed)) => !Arc::ptr_eq(cur, managed),
+                (Some(_), None) => true,
+                _ => false,
+            },
             // 票 28：画师写提示词的主对话模型 = 画师模型槽经 resolve_slot 解析（与回合同一回退链）。
             images: Some(
                 crate::image_gen::ImageAccess::new(self.creds.clone()).with_prompt_model({
@@ -1913,10 +1936,35 @@ impl Workbench {
             source_review_phase: false,
             saved_permission_admission: None,
             trigger_turn_id: None,
+            child_origin: None,
             exec_scratch: None,
             install_cache: None,
             browser_runtime: None,
             model_recovery: None,
+        }
+    }
+
+    /// R01 / ADR 0095：工具审批恢复路径填充当前实时搜索路由与后端，
+    /// 供 `resume_action` 核对冻结绑定是否漂移，绝不静默切换后端。
+    pub(in crate::api) fn attach_live_search_route(&self, ctx: &mut ToolContext, agent_id: &str) {
+        let slot: Option<String> = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT model_slot FROM agents WHERE project_id=?1 AND id=?2",
+                rusqlite::params![self.project_id, agent_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let slot_name = slot.as_deref().unwrap_or("default");
+        let provider =
+            crate::provider_config::resolve_slot(&self.providers, slot_name).map(|p| p.as_ref());
+        let (route, local_backend) =
+            crate::search_route::resolve_for_action_resume(&self.db, ctx, provider, slot_name);
+        ctx.search_route = Some(route);
+        if let Some(backend) = local_backend {
+            ctx.websearch = Some(backend);
         }
     }
 
@@ -2027,6 +2075,10 @@ impl Workbench {
             reason,
             accepts_duplicate,
             &self.decider(),
+            self.registry
+                .get(&original.tool)
+                .as_ref()
+                .and_then(|t| t.mcp_generation()),
         )?;
         let result = self.registry.call_with_seq(
             &self.db,
@@ -2108,7 +2160,8 @@ impl Workbench {
                 .ok_or_else(|| ApiError::BadInput("saved action has no result".into()));
             }
         }
-        let ctx = self.ctx_for(&action.agent_id, action.stage_run_id.clone());
+        let mut ctx = self.ctx_for(&action.agent_id, action.stage_run_id.clone());
+        self.attach_live_search_route(&mut ctx, &action.agent_id);
         Ok(self.registry.resume_action(&self.db, &ctx, action_id)?)
     }
 
@@ -2135,8 +2188,9 @@ impl Workbench {
         let agent_id = crate::cards::get(&self.db, question_id)?
             .agent_id
             .ok_or_else(|| ApiError::BadInput(format!("question {question_id} has no agent")))?;
-        let ctx = self.ctx_for(&agent_id, None);
-        self.registry.resolve(
+        let mut ctx = self.ctx_for(&agent_id, None);
+        self.attach_live_search_route(&mut ctx, &agent_id);
+        let resolution = self.registry.resolve(
             &self.db,
             &ctx,
             question_id,
@@ -2145,7 +2199,30 @@ impl Workbench {
             scope,
             self.pack.as_ref(),
             "owner",
-        )?;
+        );
+        let is_deepseek_search =
+            crate::cards::get(&self.db, question_id)
+                .ok()
+                .is_some_and(|card| {
+                    card.payload["tool"] == "web_search"
+                        && ctx
+                            .websearch
+                            .as_ref()
+                            .is_some_and(|backend| backend.name() == "deepseek")
+                });
+        // The ordinary turn loop records DeepSeek search outcomes around its
+        // tool dispatch, but an owner-approved card resumes directly through
+        // this Workbench facade. Keep that path on the same local usage ledger:
+        // a lost post-send response is unknown, while an explicit supplier
+        // refusal is known non-chargeable. This does not create a model bill or
+        // add a provider price table.
+        match resolution {
+            Ok(crate::tools::CallOutcome::Done(_result)) if is_deepseek_search => {}
+            Ok(_) => {}
+            Err(error) => {
+                return Err(error.into());
+            }
+        }
         if let Some(session) = crate::session_host::current(&self.db, &self.project_id)? {
             if session.status == crate::session_host::SessionStatus::WaitingUser {
                 let action = if allow {
@@ -2203,7 +2280,8 @@ impl Workbench {
             let Some(aid) = card.agent_id.as_deref() else {
                 continue;
             };
-            let ctx = self.ctx_for(aid, None);
+            let mut ctx = self.ctx_for(aid, None);
+            self.attach_live_search_route(&mut ctx, aid);
             // I2 admission / ADR0079: a shared grant does not make a peer's
             // combined continuation enterable. Keep a matching unavailable
             // peer queued; independent/nonmatching cards retain their contract.
@@ -4030,35 +4108,34 @@ impl Workbench {
             messages: vec![crate::provider::Message {
                 role: crate::provider::Role::User,
                 content: vec![crate::provider::ContentBlock::Text {
-                    text: format!(
+                    citations: None, text: format!(
                         "为虚拟团队角色「{role}」起草一段中文职责描述（≤80字，只输出职责正文）。补充要求：{hint}"
                     ),
                 }],
             }],
             tools: vec![],
+            search_route: None,
         };
         let ctx = self.ctx_for(agent_id, None);
         // MR-08: owner-started auxiliary draft — bounded transient retry only.
         // The error keeps its provider type (errcode recurses to e.g.
         // `missing_credential`), which also proves which supplier resolved;
         // nothing is written until the owner confirms the draft.
-        let resp = crate::model_failure::bounded_call(&self.db, &ctx, || {
-            crate::usage::request(
-                &self.db,
-                &ctx,
-                &req.model_slot,
-                "role_draft",
-                provider.as_ref(),
-                Some(&req),
-                || provider.complete(&req),
-            )
-        })
+        let resp = crate::usage::bounded_request(
+            &self.db,
+            &ctx,
+            &req.model_slot,
+            "role_draft",
+            provider.as_ref(),
+            Some(&req),
+            || provider.complete(&req),
+        )
         .map_err(turn::TurnError::from)?;
         let text = resp
             .content
             .iter()
             .filter_map(|b| match b {
-                crate::provider::ContentBlock::Text { text } => Some(text.as_str()),
+                crate::provider::ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -4083,17 +4160,15 @@ impl Workbench {
                 provider,
                 context,
             } => {
-                let resp = match crate::model_failure::bounded_call(&self.db, &context, || {
-                    crate::usage::request(
-                        &self.db,
-                        &context,
-                        &request.model_slot,
-                        "opening_intake",
-                        provider.as_ref(),
-                        Some(&request),
-                        || provider.complete(&request),
-                    )
-                }) {
+                let resp = match crate::usage::bounded_request(
+                    &self.db,
+                    &context,
+                    &request.model_slot,
+                    "opening_intake",
+                    provider.as_ref(),
+                    Some(&request),
+                    || provider.complete(&request),
+                ) {
                     Ok(resp) => resp,
                     Err(e) => {
                         // MR-08: a persistent item, not a silent reset.
@@ -4185,17 +4260,20 @@ impl Workbench {
                 crate::provider::Message {
                     role: crate::provider::Role::System,
                     content: vec![crate::provider::ContentBlock::Text {
+                        citations: None,
                         text: crate::intake::intake_prompt(),
                     }],
                 },
                 crate::provider::Message {
                     role: crate::provider::Role::User,
                     content: vec![crate::provider::ContentBlock::Text {
+                        citations: None,
                         text: crate::intake::user_prompt(&self.repo_root, &name, &cmds),
                     }],
                 },
             ],
             tools: vec![],
+            search_route: None,
         };
         if !self.claim_intake(crate::intake::STATUS_RUNNING)? {
             return Ok(IntakePrepared::Finished(IntakeRun::Skipped));
@@ -5682,6 +5760,14 @@ pub fn browser_close_project(root: &Path) {
     crate::browser::close_project(root)
 }
 
+// I03: both commands use the project control connection; only the explicit
+// maintenance command may advance the historical projection.
+pub use crate::trace::execution::attempts::list as request_attempts;
+pub use crate::trace::execution::evidence::{
+    detached_action_timing, detail as execution_node, graph as execution_graph,
+};
+pub use crate::trace::execution::{advance as advance_execution_index, list as execution_list};
+
 // Issue 15, owner Q1–Q6 (2026-10-02): all workspaces use p1. The root must
 // be checked under the read connection lock before labeling any history response.
 fn check_timeline_project(root: &Path, expected: &str) -> Result<(), String> {
@@ -5727,6 +5813,9 @@ pub fn timeline_nodes(
     crate::trace::window::nodes(db, crate::PROJECT_ID, request)
 }
 
+#[cfg(test)]
+#[path = "api/search_route_tests.rs"]
+mod search_route_tests;
 #[cfg(test)]
 #[path = "api/timeline_nodes_tests.rs"]
 mod timeline_nodes_tests;

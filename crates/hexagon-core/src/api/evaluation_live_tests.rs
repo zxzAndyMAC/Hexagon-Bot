@@ -123,7 +123,10 @@ impl ModelProvider for ProbeProvider {
                 })
                 .unwrap();
             Ok(ChatResponse {
-                content: vec![ContentBlock::Text { text: nonce }],
+                content: vec![ContentBlock::Text {
+                    citations: None,
+                    text: nonce,
+                }],
                 stop: StopReason::EndTurn,
                 usage,
             })
@@ -300,7 +303,10 @@ fn evaluation_live_driver_uses_metered_transport_and_waits_for_real_owner_decisi
         .unwrap()
         .task;
     let text = |s: &str| ChatResponse {
-        content: vec![ContentBlock::Text { text: s.into() }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: s.into(),
+        }],
         stop: StopReason::EndTurn,
         usage: Default::default(),
     };
@@ -434,7 +440,10 @@ fn evaluation_preflight_lost_activity_is_reconciled_without_redispatch() {
 
 pub(super) fn task_provider(task: &eval::EvaluationTask) -> Arc<dyn ModelProvider> {
     let text = |s: &str| ChatResponse {
-        content: vec![ContentBlock::Text { text: s.into() }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: s.into(),
+        }],
         stop: StopReason::EndTurn,
         usage: Default::default(),
     };
@@ -506,7 +515,10 @@ fn assert_evaluation_permission_resume(allow: bool) {
         .task
         .requirements;
     let text = |s: &str| ChatResponse {
-        content: vec![ContentBlock::Text { text: s.into() }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: s.into(),
+        }],
         stop: StopReason::EndTurn,
         usage: Default::default(),
     };
@@ -608,7 +620,7 @@ fn assert_evaluation_permission_resume(allow: bool) {
         .filter(|m| matches!(m.role, Role::User))
         .flat_map(|m| &m.content)
         .find_map(|c| match c {
-            ContentBlock::Text { text } => serde_json::from_str::<serde_json::Value>(text)
+            ContentBlock::Text { text, .. } => serde_json::from_str::<serde_json::Value>(text)
                 .ok()?
                 .get("instruction")?
                 .as_str()
@@ -697,7 +709,10 @@ fn evaluation_permission_resume_excludes_previous_activation_and_other_instance(
         .plan_evaluation(&batch.id, eval::PlanKind::Pilot)
         .unwrap();
     let text = |s: &str| ChatResponse {
-        content: vec![ContentBlock::Text { text: s.into() }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: s.into(),
+        }],
         stop: StopReason::EndTurn,
         usage: Default::default(),
     };

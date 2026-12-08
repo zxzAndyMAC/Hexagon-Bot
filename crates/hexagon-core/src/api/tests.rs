@@ -239,6 +239,27 @@ fn role_model_recovery_preserves_successful_tool_results() {
         .into_iter()
         .find(|card| card.payload["purpose"] == "turn")
         .unwrap();
+    // I03 review: the model failure item arrives after the terminal. Its
+    // immutable role-turn packet must make it findable on the same root.
+    let mut req = crate::trace::execution::ExecutionListRequest::default();
+    req.filter.search = Some(card.id.clone());
+    let rows = crate::trace::execution::list(&wb.db, "p1", "/", 1, &req)
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].question_id.as_deref(), Some(card.id.as_str()));
+    assert_eq!(rows[0].question_queued, Some(true));
+    assert_eq!(rows[0].status, "failed");
+    wb.db.conn().execute("UPDATE events SET payload=json_remove(payload,'$.turn_id','$.code'),
+        root_turn_id=NULL,turn_id=NULL,execution_facts=NULL WHERE project_id='p1' AND kind='system'
+        AND json_extract(payload,'$.kind')='model_request_failed' AND json_extract(payload,'$.recovery_id')=?1", [&card.id]).unwrap();
+    while super::advance_execution_index(&wb.db, "p1", dir.path()).unwrap() > 0 {}
+    let old = super::execution_list(&wb.db, "p1", "/", 1, &req)
+        .unwrap()
+        .rows;
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].root_turn_id, rows[0].root_turn_id);
+    assert_eq!(old[0].question_id, rows[0].question_id);
     let next = Arc::new(ScriptedProvider::new(vec![text_response(
         "The write succeeded.",
     )]));
@@ -507,6 +528,7 @@ fn abandon_offers_continuation_but_an_unfinished_new_attempt_does_not() {
         "retry",
         true,
         "owner",
+        None,
     )
     .unwrap();
     assert!(
@@ -1578,7 +1600,7 @@ fn activation_resume_context_overflow_retains_its_exact_original_instruction() {
     let requests = provider.recorded();
     assert_eq!(requests.len(), 1);
     let first_user: Value = serde_json::from_str(match &requests[0].messages[1].content[0] {
-        crate::provider::ContentBlock::Text { text } => text,
+        crate::provider::ContentBlock::Text { text, .. } => text,
         _ => panic!("the original owner instruction must stay a user message"),
     })
     .unwrap();
@@ -1708,7 +1730,7 @@ fn activation_resume_reopen_retains_consumed_instruction_and_confirmed_observati
     assert_eq!(requests.len(), 1);
     let messages = serde_json::to_string(&requests[0].messages).unwrap();
     let first_user: Value = serde_json::from_str(match &requests[0].messages[1].content[0] {
-        crate::provider::ContentBlock::Text { text } => text,
+        crate::provider::ContentBlock::Text { text, .. } => text,
         _ => panic!("the original owner instruction must stay a user message"),
     })
     .unwrap();
@@ -4230,7 +4252,7 @@ fn planned_dispatch_reenters_execution_with_actual_tool_inventory() {
         .iter()
         .flat_map(|m| &m.content)
         .find_map(|b| {
-            if let crate::provider::ContentBlock::Text { text } = b {
+            if let crate::provider::ContentBlock::Text { text, .. } = b {
                 serde_json::from_str::<Value>(text)
                     .ok()
                     .filter(|v| v.get("task").is_some())
@@ -4251,7 +4273,7 @@ fn planned_dispatch_reenters_execution_with_actual_tool_inventory() {
         .unwrap();
     assert!(execution[plan_index + 1..].iter().any(|m| {
         m.role == crate::provider::Role::User && m.content.iter().any(|b| {
-            matches!(b, crate::provider::ContentBlock::Text { text }
+            matches!(b, crate::provider::ContentBlock::Text { text, .. }
                 if text.contains("Execute the original task now") && text.contains("not a completed task"))
         })
     }), "execution must receive a task continuation after the internal plan");
@@ -5124,7 +5146,7 @@ fn req_text(req: &crate::provider::ChatRequest) -> String {
         .iter()
         .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
-            crate::provider::ContentBlock::Text { text } => Some(text.as_str()),
+            crate::provider::ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -6337,7 +6359,7 @@ fn req_system_user(req: &crate::provider::ChatRequest) -> (String, String) {
             .content
             .iter()
             .filter_map(|b| match b {
-                crate::provider::ContentBlock::Text { text } => Some(text.as_str()),
+                crate::provider::ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<String>()
@@ -7006,6 +7028,10 @@ fn diag_facade_refusal_lands_as_reject_record() {
             "level",
             "ms",
             "project",
+            "project_generation",
+            "project_root",
+            "reference",
+            "session_id",
             "trace",
             "ts"
         ]
@@ -10477,6 +10503,7 @@ fn request_usage_unknown_prices_continue_with_or_without_budget() {
             orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
             let mut response = text_response("done");
             response.usage = crate::provider::Usage {
+                model_conflict: false,
                 observed_model: None,
                 prompt_tokens: 1000,
                 completion_tokens: 1000,
@@ -11050,6 +11077,7 @@ fn request_budget_rechecks_after_first_response_even_when_next_price_unknown() {
     crate::usage::set_limit(&wb.db, "p1", Some(1)).unwrap();
     let mut first = tool_response(vec![("r1", "fs_read", json!({"path":"a.txt"}))]);
     first.usage = crate::provider::Usage {
+        model_conflict: false,
         observed_model: None,
         prompt_tokens: 1000,
         completion_tokens: 0,
@@ -14199,6 +14227,43 @@ fn data_boundary_discloses_backend_and_only_non_secret_recipients() {
 }
 
 #[test]
+fn data_boundary_search_origins_follow_backend_and_hide_unknown_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let _path = crate::provider_config::fixture_path(dir.path().join("providers.json"));
+    let store = crate::credentials::MemoryStore::default();
+    let cases = [
+        ("deepseek", None, Some("https://api.deepseek.com")),
+        ("brave", None, Some("https://api.search.brave.com")),
+        (
+            "custom",
+            Some("https://user:SECRET@custom.example/private?token=SECRET"),
+            Some("https://custom.example"),
+        ),
+        ("future-backend", Some("https://SECRET.example/path"), None),
+    ];
+    for (backend, endpoint, expected) in cases {
+        let doc = serde_json::json!({
+            "providers": [],
+            "slots": {},
+            "search": {"backend": backend, "endpoint": endpoint},
+        });
+        std::fs::write(
+            dir.path().join("providers.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+        let boundary = data_boundary(None, &store).unwrap();
+        let recipient = boundary
+            .recipients
+            .iter()
+            .find(|recipient| recipient.kind == "search")
+            .expect("search recipient");
+        assert_eq!(recipient.endpoint.as_deref(), expected, "backend={backend}");
+        assert!(!serde_json::to_string(&boundary).unwrap().contains("SECRET"));
+    }
+}
+
+#[test]
 fn data_boundary_mcp_import_keeps_secrets_on_host_and_rejects_changed_sources() {
     let home = tempfile::tempdir().unwrap();
     let source = home.path().join(".cursor/mcp.json");
@@ -14284,6 +14349,73 @@ fn legacy_reliability_database(root: &std::path::Path, through: &str) -> rusqlit
         .unwrap();
     }
     conn
+}
+
+#[test]
+fn recover_accepts_missing_or_null_search_backend_receipts_without_search_fee() {
+    for (action_id, tool, payload) in [
+        (
+            "legacy-no-search-backend",
+            "web_search",
+            json!({"kind":"tool_execution_started","action_id":"legacy-no-search-backend","tool":"web_search"}),
+        ),
+        (
+            "new-non-search-null-backend",
+            "fs_read",
+            json!({"kind":"tool_execution_started","action_id":"new-non-search-null-backend","tool":"fs_read","search_backend":null}),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let wb = Workbench::open(
+                dir.path(),
+                "recover-receipt",
+                &[("a0".into(), "worker".into())],
+                None,
+            )
+            .unwrap();
+            wb.db
+                .conn()
+                .execute(
+                    "INSERT INTO tool_actions(id,identity,project_id,agent_id,stage_run_id,tool_call_id,tool,input_json,input_digest,state) VALUES (?1,?1,'p1','a0',NULL,'call',?2,'{}','digest','executing')",
+                    rusqlite::params![action_id, tool],
+                )
+                .unwrap();
+            wb.db
+                .append_event("p1", EventKind::System, payload, Some("a0"), None)
+                .unwrap();
+        }
+        let wb = Workbench::open(
+            dir.path(),
+            "recover-receipt",
+            &[("a0".into(), "worker".into())],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            wb.db
+                .conn()
+                .query_row(
+                    "SELECT state FROM tool_actions WHERE id=?1",
+                    [action_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "unknown"
+        );
+        assert_eq!(
+            wb.db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM usage WHERE project_id='p1' AND purpose='web_search'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0,
+            "missing/null backend receipt must not invent a DeepSeek fee fact"
+        );
+    }
 }
 
 #[test]
@@ -14754,6 +14886,7 @@ fn isolated_live_candidate_needs_all_original_attempts_and_never_claims_real_ben
         "default",
         Arc::new(TaskProvider(ScriptedProvider::new(vec![ChatResponse {
             content: vec![ContentBlock::Text {
+                citations: None,
                 text: json!({"edits":[{"kind":"flag_patience","value":9}]}).to_string(),
             }],
             stop: StopReason::EndTurn,
@@ -17764,7 +17897,7 @@ fn repository_evidence_comes_from_successful_tools_not_model_claims() {
     .unwrap();
     let requests = provider.recorded();
     let evidence = |index: usize| {
-        let crate::provider::ContentBlock::Text { text } =
+        let crate::provider::ContentBlock::Text { text, .. } =
             &requests[index].messages.last().unwrap().content[0]
         else {
             panic!()
@@ -17835,7 +17968,7 @@ fn repository_evidence_is_bounded_and_keeps_partial_coverage_honest() {
     wb.run_instance("a0", "/source 查找 absent，核查 large.rs")
         .unwrap();
     let requests = provider.recorded();
-    let crate::provider::ContentBlock::Text { text } =
+    let crate::provider::ContentBlock::Text { text, .. } =
         &requests[2].messages.last().unwrap().content[0]
     else {
         panic!()
@@ -17860,7 +17993,7 @@ fn repository_evidence_is_bounded_and_keeps_partial_coverage_honest() {
         1,
         "ordinary chat needs neither reads nor extra calls"
     );
-    let crate::provider::ContentBlock::Text { text } =
+    let crate::provider::ContentBlock::Text { text, .. } =
         &requests[0].messages.last().unwrap().content[0]
     else {
         panic!()
@@ -18259,12 +18392,12 @@ fn source_mode_reviews_a_cited_draft_before_persisting_the_answer() {
         1
     );
     let policy = requests[2].messages.iter().find(|m| m.content.iter().any(|block|
-        matches!(block, crate::provider::ContentBlock::Text { text } if text.contains("The cited draft has NOT been delivered."))
+        matches!(block, crate::provider::ContentBlock::Text { text, .. } if text.contains("The cited draft has NOT been delivered."))
     )).expect("host review policy");
     assert_eq!(policy.role, crate::provider::Role::System);
     for m in &requests[2].messages {
         for block in &m.content {
-            if let crate::provider::ContentBlock::Text { text } = block {
+            if let crate::provider::ContentBlock::Text { text, .. } = block {
                 if text.contains("source_question") {
                     assert_eq!(m.role, crate::provider::Role::User);
                 }
@@ -18502,7 +18635,7 @@ fn source_mode_repair_names_the_unread_extra_reference() {
         .iter()
         .flat_map(|m| &m.content)
         .find_map(|b| match b {
-            crate::provider::ContentBlock::Text { text }
+            crate::provider::ContentBlock::Text { text, .. }
                 if text.starts_with("The draft was not accepted:") =>
             {
                 Some(text)

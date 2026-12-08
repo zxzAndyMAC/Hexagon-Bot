@@ -18,7 +18,7 @@ function view(
   providers: ProviderView[],
   slots: ProvidersView['slots'],
 ): ProvidersView {
-  return { providers, slots }
+  return { providers, slots, search: undefined }
 }
 
 describe('向导第一步放行（票 13）', () => {

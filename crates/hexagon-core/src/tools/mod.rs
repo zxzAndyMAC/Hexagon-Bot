@@ -4,6 +4,7 @@
 //! 默认 ask，完整五层在票 11）→ 执行。调用与结果全部落轨迹事件。
 //! MCP 工具在票 13 汇入同一管线。
 
+use crate::action_timing::{self, Boundary, Invocation, Stamp};
 use crate::db::Db;
 use crate::trace::{EventKind, TraceError};
 use serde_json::{json, Value};
@@ -32,6 +33,10 @@ pub enum ToolError {
     RepairableInput { code: &'static str, message: String },
     #[error("exec: {0}")]
     Exec(String),
+    /// A supplier answered with a definitive HTTP refusal. This is a known
+    /// failed request, unlike a transport/deadline error after dispatch.
+    #[error("supplier rejected HTTP {status}: {message}")]
+    SupplierRejected { status: u16, message: String },
     #[error(transparent)]
     Trace(#[from] TraceError),
     #[error(transparent)]
@@ -87,6 +92,11 @@ pub struct ToolContext {
     /// Host-supplied durable key; only tools declaring a real idempotency
     /// contract may rely on it. Never supplied by the model or provider call ID.
     pub action_key: Option<String>,
+    pub(crate) action_timing: Option<Arc<Invocation>>,
+    /// I10: a provider reply and every queued use in it belong to the advertised instances.
+    pub(crate) mcp_bindings: Option<Arc<HashMap<String, String>>>,
+    /// I05: only the dispatch caller supplies the cause. Never serialized in model input.
+    pub(crate) request_origin: Option<crate::usage::RequestOrigin>,
     /// Host-owned execution lease, reused by nested local materialization.
     pub(crate) write_lease: Option<Arc<std::fs::File>>,
     /// Fresh for each execution; remote tools cannot populate this host channel.
@@ -99,6 +109,12 @@ pub struct ToolContext {
     pub subagent: Option<crate::subagent::Scope>,
     /// web 搜索摘要槽（票 03）：None = 未配置（工具回报「槽未配置」）。
     pub websearch: Option<Arc<dyn crate::websearch::SearchBackend>>,
+    /// R01 / ADR 0095：本轮冻结的搜索路由（展示/注入/执行/恢复共用）。
+    pub search_route: Option<crate::search_route::SearchRoute>,
+    /// R01 / ADR 0095：窄搜索凭据句柄（仅读 `search/<backend>`），用于实时探测/复核本地搜索槽。
+    pub(crate) search_access: Option<crate::websearch::SearchAccess>,
+    /// 仅用于识别测试显式覆盖的 `wb.websearch` 替身（与 `reload_providers` 管理的后端区分）。
+    pub(crate) websearch_override: bool,
     /// 出图通道（owner-followups-1015 票 20）：Workbench 注入（封装钥匙仓，工具拿不到钥匙）；
     /// None = 本 ctx 不能出图（临时构造的 ctx、子代理）。
     pub images: Option<crate::image_gen::ImageAccess>,
@@ -126,6 +142,8 @@ pub struct ToolContext {
     /// MR-03: this activation step's TurnStarted id, bound into a model
     /// failure checkpoint so recovery resumes the exact chain position.
     pub(crate) trigger_turn_id: Option<i64>,
+    /// I06: immutable reservation event written by the dispatching host.
+    pub(crate) child_origin: Option<crate::subagent::ChildOrigin>,
     /// Test3/14: host scratch for a broad-access fenced execution. Its
     /// presence selects the deletion-fenced profile and sets TMPDIR.
     pub(crate) exec_scratch: Option<std::path::PathBuf>,
@@ -157,11 +175,17 @@ impl Default for ToolContext {
             deadline: None,
             mcp_timeout: std::time::Duration::from_secs(120),
             action_key: None,
+            action_timing: None,
+            mcp_bindings: None,
+            request_origin: None,
             write_lease: None,
             native_effect: None,
             tasks: Default::default(),
             subagent: None,
             websearch: None,
+            search_route: None,
+            search_access: None,
+            websearch_override: false,
             images: None,
             embedder: None,
             subagent_provider: None,
@@ -172,6 +196,7 @@ impl Default for ToolContext {
             source_review_phase: false,
             saved_permission_admission: None,
             trigger_turn_id: None,
+            child_origin: None,
             exec_scratch: None,
             install_cache: None,
             browser_runtime: None,
@@ -181,6 +206,11 @@ impl Default for ToolContext {
 }
 
 impl ToolContext {
+    pub(crate) fn begin_tool_execution(&self) {
+        if let Some(timing) = &self.action_timing {
+            timing.enter();
+        }
+    }
     /// 负责人上下文（ADR 0052 控制通道）：壳层裁决类命令经第二连接
     /// 操作时构造——与 `Workbench::ctx_for("owner", None)` 同一配方。
     pub fn owner(db: &Db, repo_root: &Path) -> Self {
@@ -262,6 +292,14 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Native adapters with an internal admission queue stamp their own dispatch.
+    fn measures_dispatch(&self) -> bool {
+        false
+    }
+    /// I10: only host-owned MCP registrations carry a process generation.
+    fn mcp_generation(&self) -> Option<&str> {
+        None
+    }
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     /// 参数命名约定（票 14 备忘）：参数名别撞宿主模板/语言方法名——
@@ -321,11 +359,12 @@ fn deny_source(layer: &str) -> &'static str {
     }
 }
 
+#[derive(Clone)]
 pub struct Registry {
     /// Arc 共享：只读视图（研究助手嵌套回合）按名拷 mcp:* 而不起新进程。
     /// Mutex：MCP 握手在后台完成后再注册，回合进行中也能加工具（2026-09-22）。
-    tools: std::sync::Mutex<HashMap<String, Arc<dyn Tool>>>,
-    schemas: schema::SchemaCache,
+    tools: Arc<std::sync::Mutex<HashMap<String, Arc<dyn Tool>>>>,
+    schemas: Arc<schema::SchemaCache>,
 }
 
 impl Default for Registry {
@@ -337,7 +376,7 @@ impl Default for Registry {
 impl Registry {
     pub fn builtin() -> Self {
         let r = Self {
-            tools: std::sync::Mutex::new(HashMap::new()),
+            tools: Default::default(),
             schemas: Default::default(),
         };
         r.register(host::HostRead);
@@ -390,6 +429,28 @@ impl Registry {
             .insert(tool.name().to_string(), Arc::new(tool));
     }
 
+    pub(crate) fn register_mcp(&self, tools: Vec<crate::mcp::McpTool>) -> Result<(), ToolError> {
+        let mut map = self.tools.lock().unwrap();
+        if tools.iter().any(|tool| map.contains_key(tool.name())) {
+            return Err(ToolError::NotExecuted("mcp: registration conflict".into()));
+        }
+        for tool in tools {
+            map.insert(tool.name().to_owned(), Arc::new(tool));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire_mcp(&self, generation: &str) {
+        self.tools.lock().unwrap().retain(|name, tool| {
+            if tool.mcp_generation() == Some(generation) {
+                self.schemas.invalidate(name);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// 工具是否在场（子代理勾选的合法性闸看注册表不看权限——
     /// 不在场的名字连「这次勾选」都谈不上）。
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
@@ -403,7 +464,7 @@ impl Registry {
     /// 授权闸门是第二道，第一道是注册表本身。
     pub fn subagent_scope(&self, isolated: &[Arc<dyn Tool>]) -> Self {
         let r = Self {
-            tools: std::sync::Mutex::new(HashMap::new()),
+            tools: Default::default(),
             schemas: Default::default(),
         };
         r.register(FsRead);
@@ -430,23 +491,80 @@ impl Registry {
         self.defs_for_ctx(None)
     }
 
-    /// ctx 相关的工具清单（票 03）：模型槽 caps 含 `web` 时本地
-    /// web_search 不上清单——供应商原生 web_search 在场（Anthropic
-    /// server tool 与本工具同名，并存会撞名；规格本就要求二选一）。
+    /// ctx 相关的工具清单（R01 / ADR 0095）：消费冻结的 `ctx.search_route`——
+    /// 仅 Local 路由列出本地 `web_search`，Native 与 Unavailable 均不列出；
+    /// 未绑定路由的直测 ctx 仅在注入了 `ctx.websearch` 时列出，`defs()`（None）列全量注册表。
     pub fn defs_for_ctx(&self, ctx: Option<&ToolContext>) -> Vec<crate::provider::ToolDef> {
+        self.request_definitions(ctx).0
+    }
+
+    pub(crate) fn request_definitions(
+        &self,
+        ctx: Option<&ToolContext>,
+    ) -> (Vec<crate::provider::ToolDef>, HashMap<String, String>) {
         let guard = self.tools.lock().unwrap();
-        let native_web = ctx.is_some_and(|c| c.caps.contains("web"));
+        let generations = guard
+            .values()
+            .filter_map(|t| {
+                t.mcp_generation()
+                    .map(|id| (t.name().to_owned(), id.to_owned()))
+            })
+            .collect();
+        let allow_local_web = match ctx {
+            None => true,
+            Some(c) => match &c.search_route {
+                Some(route) => route.exposes_local_tool(),
+                None => c.websearch.is_some(),
+            },
+        };
         let mut v: Vec<_> = guard
             .values()
-            .filter(|t| !(native_web && t.name() == "web_search"))
+            .filter(|t| allow_local_web || !Self::route_dependent(t.name()))
             .map(|t| crate::provider::ToolDef {
                 name: t.name().into(),
                 description: t.description().into(),
                 input_schema: t.input_schema(),
             })
             .collect();
+        // R02 / ADR 0095: the model-facing query contract follows the frozen
+        // Local backend.  The static tool schema remains the legacy 300-char
+        // default for Brave/custom, but advertising that bound for DeepSeek
+        // causes a model to repeatedly propose a request the precondition must
+        // reject.  Keep this adjustment at the Registry seam so execution and
+        // the presented schema cannot drift.
+        if ctx
+            .and_then(|c| c.websearch.as_ref())
+            .is_some_and(|backend| backend.name() == "deepseek")
+        {
+            if let Some(web_search) = v.iter_mut().find(|tool| tool.name == "web_search") {
+                if let Some(query) = web_search
+                    .input_schema
+                    .get_mut("properties")
+                    .and_then(|properties| properties.get_mut("query"))
+                {
+                    query["maxLength"] = serde_json::json!(128);
+                    query["description"] =
+                        serde_json::json!("search query (1–128 Unicode characters after trimming)");
+                }
+            }
+        }
         v.sort_by(|a, b| a.name.cmp(&b.name));
-        v
+        (v, generations)
+    }
+
+    /// I07: the only activation-dependent membership filter in defs_for_ctx
+    /// is the local search route. Share the registry projection, sending only
+    /// names, never schemas or MCP descriptions, across the read boundary.
+    pub(crate) fn inspection_names(&self) -> (Vec<String>, Vec<String>) {
+        let mut names: Vec<_> = self.tools.lock().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+            .into_iter()
+            .partition(|name| !Self::route_dependent(name))
+    }
+
+    fn route_dependent(name: &str) -> bool {
+        name == "web_search"
     }
 
     /// 入参按工具 schema 校验（票 03）。`call_with_seq` 与回合层截获的
@@ -503,15 +621,17 @@ impl Registry {
     ) -> Result<CallOutcome, ToolError> {
         crate::evaluation::control::checkpoint(&ctx.repo_root)
             .map_err(|e| ToolError::NotExecuted(e.to_string()))?;
-        let tool = self
-            .tools
-            .lock()
-            .unwrap()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| ToolError::BadInput(format!("unknown tool: {name}")))?;
-
-        let action = crate::actions::prepare(db, ctx, name, &input, call_seq)?;
+        let registered = self.get(name);
+        if registered.is_none() && !name.starts_with("mcp:") {
+            return Err(ToolError::BadInput(format!("unknown tool: {name}")));
+        }
+        // I10: replay a settled/unknown old invocation even after its service
+        // has disappeared. The action ledger owns outcomes independently of registration.
+        let generation = match &ctx.mcp_bindings {
+            Some(advertised) => advertised.get(name).map(String::as_str),
+            None => registered.as_ref().and_then(|tool| tool.mcp_generation()),
+        };
+        let action = crate::actions::prepare_bound(db, ctx, name, &input, call_seq, generation)?;
         if let Err(error) = crate::actions::ensure_clear_except(db, ctx, &action.id) {
             // Evaluation 27: a different unresolved action can reject this fresh
             // call before validation. Close only its still-unstarted CAS row;
@@ -545,6 +665,8 @@ impl Registry {
         // Reuse the CAS finalizer: authorized/dispatched/queued actions must keep
         // their evidence, never turn an uncertain effect into "not executed".
         let result = (|| {
+            let tool = registered
+                .ok_or_else(|| ToolError::NotExecuted("mcp: service is not running".into()))?;
             // 调用事件：敏感入参（fs_write 的 content 等）只记元信息。
             // seq 入载荷（票 11）：中断重放时同一调用可被指认。
             db.append_event(
@@ -563,6 +685,11 @@ impl Registry {
             );
             // 票 03（prompt-engineering）：入参校验早于权限——坏参数不弹卡、
             // 不落权限事件，以 BadInput 回喂模型并计入同错熔断。
+            if action.mcp_generation.as_deref() != tool.mcp_generation() {
+                return Err(ToolError::NotExecuted(
+                    "mcp: configuration changed; request a fresh action".into(),
+                ));
+            }
             self.validate_input(ctx, tool.as_ref(), &input)?;
             tool.precondition(&input, ctx)?;
             match crate::permissions::evaluate_logged(db, ctx, tool.as_ref(), name, &input)? {
@@ -576,7 +703,7 @@ impl Registry {
                     db.append_event(
                         &ctx.project_id,
                         EventKind::PermissionDenied,
-                        json!({ "tool": name, "layer": layer, "reason": reason }),
+                        json!({ "tool": name, "action_id":action.id, "layer": layer, "reason": reason }),
                         Some(&ctx.agent_id),
                         ctx.stage_run_id.as_deref(),
                     )?;
@@ -614,6 +741,8 @@ impl Registry {
                             "write_targets": tool.write_targets(&input)?,
                             "provenance": prov, "known_world": world,
                             "remote_delta": delta, "screenshot": screenshot, "app": app,
+                            // R01 / ADR 0095：冻结 web_search 发起时的搜索路由，审批恢复时校验未漂移
+                            "search_route": if name == "web_search" { serde_json::to_value(&ctx.search_route).ok() } else { None },
                             // owner-followups-1015 #13：推送卡形的展示事实（判定不读它）
                             "push": crate::push_class::card_facts(name, &input, Some(&ctx.repo_root)) }),
                         idem_key.as_deref(),
@@ -626,6 +755,7 @@ impl Registry {
                     Some(&ctx.agent_id),
                     ctx.stage_run_id.as_deref(),
                 )?;
+                    action_timing::boundary(db, ctx, &action.id, Boundary::Asked);
                     tx.commit()?;
                     Ok(CallOutcome::Asked(qid))
                 }
@@ -899,6 +1029,124 @@ impl Registry {
         if action.state != "authorized" {
             return Err(ToolError::BadInput("action is not authorized".into()));
         }
+        // R01 / ADR 0095：未完成的 web_search 恢复必须核对原冻结路由与当前实时配置，
+        // 避免审批等待期间切换搜索后端或模型协议后静默换后端执行；旧数据缺绑定时拒绝猜测。
+        // 已完成的 succeeded 动作已在上方 `actions::replay` 直接回放，不会走到这里也不联网。
+        if action.tool == "web_search" {
+            let started = std::time::Instant::now();
+            if let Some(tool) = self.get(&action.tool) {
+                if let crate::permissions::Decision::Deny { reason, .. } =
+                    crate::permissions::evaluate(
+                        db,
+                        &origin_ctx,
+                        tool.as_ref(),
+                        &action.tool,
+                        &action.input,
+                    )?
+                {
+                    crate::diag::note(
+                        crate::diag::CLASS_REJECT,
+                        true,
+                        Some(&origin_ctx.project_id),
+                        Some(&origin_ctx.agent_id),
+                        origin_ctx.stage_run_id.as_deref(),
+                        Some(id),
+                        "search_route",
+                        "search_route_revoked",
+                        started,
+                    );
+                    return Err(ToolError::NotExecuted(format!(
+                        "search_route_revoked: {reason}"
+                    )));
+                }
+            }
+            let frozen_from_card: Option<crate::search_route::SearchRoute> = action
+                .question_id
+                .as_deref()
+                .and_then(|qid| crate::cards::get(db, qid).ok())
+                .and_then(|card| serde_json::from_value(card.payload["search_route"].clone()).ok());
+            let frozen_from_envelope: Option<crate::search_route::SearchRoute> = action
+                .request_id
+                .and_then(|eid| {
+                    db.conn()
+                        .query_row(
+                            "SELECT payload FROM events WHERE id=?1 AND project_id=?2 AND kind='system' AND json_extract(payload,'$.kind')='request_envelope'",
+                            rusqlite::params![eid, &ctx.project_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                })
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|payload| {
+                    serde_json::from_value(payload["params"]["search_route"].clone()).ok()
+                });
+            let frozen = frozen_from_card.or(frozen_from_envelope);
+            match frozen {
+                Some(frozen_route) => {
+                    if let Some(current_route) = &origin_ctx.search_route {
+                        if matches!(
+                            current_route,
+                            crate::search_route::SearchRoute::Unavailable(u)
+                                if u.reason
+                                    == crate::search_route::SearchUnavailableReason::AdmissionDenied
+                        ) {
+                            crate::diag::note(
+                                crate::diag::CLASS_REJECT,
+                                true,
+                                Some(&origin_ctx.project_id),
+                                Some(&origin_ctx.agent_id),
+                                origin_ctx.stage_run_id.as_deref(),
+                                Some(id),
+                                "search_route",
+                                "search_route_revoked",
+                                started,
+                            );
+                            return Err(ToolError::NotExecuted(
+                                "search_route_revoked: web_search denied by active project deny rule"
+                                    .into(),
+                            ));
+                        }
+                        if !frozen_route.matches_current(current_route) {
+                            crate::diag::note(
+                                crate::diag::CLASS_REJECT,
+                                true,
+                                Some(&origin_ctx.project_id),
+                                Some(&origin_ctx.agent_id),
+                                origin_ctx.stage_run_id.as_deref(),
+                                Some(id),
+                                "search_route",
+                                "search_route_stale",
+                                started,
+                            );
+                            return Err(ToolError::NotExecuted(
+                                "stale search route binding: search backend or provider changed; prepare a fresh request"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    origin_ctx.search_route = Some(frozen_route);
+                }
+                None if action.request_id.is_some() => {
+                    crate::diag::note(
+                        crate::diag::CLASS_REJECT,
+                        true,
+                        Some(&origin_ctx.project_id),
+                        Some(&origin_ctx.agent_id),
+                        origin_ctx.stage_run_id.as_deref(),
+                        Some(id),
+                        "search_route",
+                        "search_route_binding_missing",
+                        started,
+                    );
+                    return Err(ToolError::NotExecuted(
+                        "search_route_binding_missing: legacy pending web_search has no frozen route; prepare a fresh request"
+                            .into(),
+                    ));
+                }
+                None => {}
+            }
+        }
+        let ctx = &origin_ctx;
         self.exec_and_log(db, ctx, &action.tool, action.input, None, id, true)
             .map(CallOutcome::Done)
     }
@@ -909,7 +1157,7 @@ impl Registry {
         ctx: &ToolContext,
         input: &Value,
         seq: Option<&str>,
-        execute: impl FnOnce() -> Result<CallOutcome, ToolError>,
+        execute: impl FnOnce(&str, i64, &ToolContext) -> Result<CallOutcome, ToolError>,
     ) -> Result<CallOutcome, ToolError> {
         // D09: nested dispatch bypasses exec_and_log; gate both its intent
         // and the actual dispatch after authorization/lease waits.
@@ -920,16 +1168,18 @@ impl Registry {
         if let Some(outcome) = crate::actions::replay(&action)? {
             return Ok(outcome);
         }
-        db.append_event(&ctx.project_id,EventKind::ToolCalled,
+        let call = db.append_event(&ctx.project_id,EventKind::ToolCalled,
             json!({"tool":"subagent","input":scrub_input("subagent",input),"seq":seq,"action_id":action.id}),
             Some(&ctx.agent_id),ctx.stage_run_id.as_deref())?;
         crate::actions::authorize(db, ctx, &action.id)?;
         #[cfg(test)]
         crate::actions::checkpoint(crate::actions::CrashPoint::Authorization);
+        let timing = Invocation::prepare(db, ctx, &action.id);
+        let mut nested = ctx.clone();
+        nested.action_timing = Some(timing.clone());
         crate::actions::start(db, ctx, &action.id)?;
-        let outcome = crate::evaluation::control::checkpoint(&ctx.repo_root)
-            .map_err(|e| ToolError::NotExecuted(e.to_string()))
-            .and_then(|()| execute());
+        let outcome = execute(&action.id, call, &nested);
+        let returned = Stamp::now(db);
         let result = match outcome {
             Ok(CallOutcome::Done(value)) => Ok(value),
             Ok(_) => Err(ToolError::Exec(
@@ -941,7 +1191,9 @@ impl Registry {
             .as_ref()
             .err()
             .is_some_and(|e| effect_uncertain(RiskClass::Exec, e));
-        crate::actions::finish(db, ctx, &action.id, &result, uncertain)?;
+        let mark = timing.returned(returned, return_boundary(&result, uncertain));
+        crate::actions::finish(db, ctx, &action.id, &result, uncertain, &mark)?;
+        timing.settled(db, ctx, &mark);
         if uncertain {
             self.note_unknown_capability(db, ctx, &action.id)?;
             return Err(ToolError::OutcomeUnknown(action.id));
@@ -964,13 +1216,21 @@ impl Registry {
         // permission resumes; a late model response cannot authorize new work.
         let _evaluation_work = crate::evaluation::control::work_lease(&ctx.repo_root)
             .map_err(|e| ToolError::NotExecuted(e.to_string()))?;
-        let tool = self
-            .tools
-            .lock()
-            .unwrap()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| ToolError::BadInput(format!("unknown tool: {name}")))?;
+        let tool = self.get(name);
+        if name.starts_with("mcp:") {
+            let frozen = crate::actions::get(db, &ctx.project_id, action_id)?.mcp_generation;
+            if tool
+                .as_ref()
+                .is_none_or(|t| t.mcp_generation() != frozen.as_deref())
+            {
+                let error = ToolError::NotExecuted(
+                    "mcp: configuration changed; request a fresh action".into(),
+                );
+                crate::actions::fail_authorized(db, ctx, action_id, &error.to_string())?;
+                return Err(error);
+            }
+        }
+        let tool = tool.ok_or_else(|| ToolError::BadInput(format!("unknown tool: {name}")))?;
         let retry = crate::actions::is_retry(db, action_id)?;
         let allow_recovery = allow_recovery && !retry;
         let permission = crate::permissions::evaluate_logged(db, ctx, tool.as_ref(), name, &input)?;
@@ -996,6 +1256,7 @@ impl Registry {
                 return Err(ToolError::Exec(reason));
             }
         }
+        let timing = Invocation::prepare(db, ctx, action_id);
         if retry {
             if !crate::actions::start_retry(
                 db,
@@ -1013,7 +1274,7 @@ impl Registry {
         // Benchmark I3 / 2026-10-06: shared set/clear attributed concurrent
         // terminal output to another parent. Freeze this call's metadata while
         // retaining the existing shared process owner and output tap.
-        execution_ctx.sessions = ctx.sessions.for_call(&ctx.agent_id, call_seq);
+        execution_ctx.sessions = ctx.sessions.for_action(db, ctx, action_id, call_seq);
         execution_ctx.action_key = Some(action_id.into());
         // Test3/03: ordinary native file calls also need successful host
         // receipts. Do not turn receipt recording into a host-worker grant.
@@ -1023,15 +1284,23 @@ impl Registry {
         // Reliability 15: approval is bound to the original target snapshot.
         // Keep the host locks until execution returns; an empty fresh read ledger
         // on the control connection cannot waive the persisted precondition.
+        execution_ctx.action_timing = Some(timing.clone());
+        let adapter_measures = tool.measures_dispatch();
         let result = match verified {
             Ok(mut locks) => {
                 execution_ctx.write_lease = locks.pop().map(Arc::new);
                 crate::evaluation::control::checkpoint(&ctx.repo_root)
                     .map_err(|e| ToolError::NotExecuted(e.to_string()))
-                    .and_then(|()| tool.exec(db, &input, &execution_ctx))
+                    .and_then(|()| {
+                        if !adapter_measures {
+                            timing.enter();
+                        }
+                        tool.exec(db, &input, &execution_ctx)
+                    })
             }
             Err(error) => Err(error),
         };
+        let returned = Stamp::now(db);
         execution_ctx.write_lease.take();
         let uncertain = result
             .as_ref()
@@ -1044,7 +1313,9 @@ impl Registry {
         // A failed retry proves nothing about the first uncertain attempt.
         // In particular NotExecuted here must not erase the original unknown.
         let uncertain = uncertain || (!allow_recovery && result.is_err());
-        crate::actions::finish(db, &execution_ctx, action_id, &result, uncertain)?;
+        let mark = timing.returned(returned, return_boundary(&result, uncertain));
+        crate::actions::finish(db, &execution_ctx, action_id, &result, uncertain, &mark)?;
+        timing.settled(db, &execution_ctx, &mark);
         if uncertain {
             self.note_unknown_capability(db, &execution_ctx, action_id)?;
         }
@@ -1121,7 +1392,9 @@ impl Registry {
         else {
             return Ok(());
         };
-        let tool = self.get(&action.tool);
+        let tool = self
+            .get(&action.tool)
+            .filter(|t| t.mcp_generation() == action.mcp_generation.as_deref());
         let targets = tool
             .as_ref()
             .and_then(|tool| tool.write_targets(&action.input).ok())
@@ -1165,9 +1438,16 @@ impl Registry {
             return crate::actions::replay(&action)?
                 .ok_or_else(|| ToolError::BadInput("action is not unknown".into()));
         }
-        let tool = self
-            .get(&action.tool)
-            .ok_or_else(|| ToolError::BadInput("reconciliation tool unavailable".into()))?;
+        let tool = self.get(&action.tool);
+        if action.tool.starts_with("mcp:")
+            && tool
+                .as_ref()
+                .is_none_or(|t| t.mcp_generation() != action.mcp_generation.as_deref())
+        {
+            return Err(ToolError::OutcomeUnknown(action_id.into()));
+        }
+        let tool =
+            tool.ok_or_else(|| ToolError::BadInput("reconciliation tool unavailable".into()))?;
         // Revocation also prevents querying an external service through an old
         // grant. False refusal costs owner intervention, not unauthorized IO.
         if !matches!(
@@ -1206,7 +1486,27 @@ impl Registry {
 
 // reliability 08: only structured validation errors prove no side effect;
 // transport/IO/opaque execution failures after intent are conservatively unknown.
-fn effect_uncertain(risk: RiskClass, error: &ToolError) -> bool {
+fn return_boundary(result: &Result<Value, ToolError>, uncertain: bool) -> Boundary {
+    if matches!(
+        result,
+        Err(ToolError::NotExecuted(_)
+            | ToolError::BadInput(_)
+            | ToolError::RepairableInput { .. }
+            | ToolError::PathEscape(_)
+            | ToolError::WriteConflict { .. })
+    ) {
+        Boundary::Skipped
+    } else if matches!(result, Err(ToolError::OutcomeUnknown(_)))
+        || result.as_ref().is_ok_and(|v| v["timed_out"] == true)
+        || (uncertain && result.is_err())
+    {
+        Boundary::Uncertain
+    } else {
+        Boundary::Returned
+    }
+}
+
+pub(crate) fn effect_uncertain(risk: RiskClass, error: &ToolError) -> bool {
     if risk == RiskClass::Read {
         return false;
     }
@@ -1215,6 +1515,7 @@ fn effect_uncertain(risk: RiskClass, error: &ToolError) -> bool {
         | ToolError::RepairableInput { .. }
         | ToolError::PathEscape(_)
         | ToolError::NotExecuted(_)
+        | ToolError::SupplierRejected { .. }
         | ToolError::WriteConflict { .. } => false,
         ToolError::Artifact(e) => !matches!(
             e.as_ref(),

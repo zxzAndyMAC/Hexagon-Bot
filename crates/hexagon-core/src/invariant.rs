@@ -384,9 +384,13 @@ mod tests {
                 model_slot: "default".into(),
                 messages: vec![Message {
                     role: Role::User,
-                    content: vec![ContentBlock::Text { text: "hi".into() }],
+                    content: vec![ContentBlock::Text {
+                        citations: None,
+                        text: "hi".into(),
+                    }],
                 }],
                 tools: vec![],
+                search_route: None,
             };
             crate::turn::prompt::request_envelope(call, &req, &req.messages, &[])
         }

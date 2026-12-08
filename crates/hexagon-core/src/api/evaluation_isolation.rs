@@ -111,7 +111,10 @@ impl Workbench {
         let terminal_denied = check_command(&direct, "READ_BLOCKED\nWRITE_BLOCKED");
         let child_process_denied = check_command(&child, "CHILD_BLOCKED");
         let text = |body: &str| ChatResponse {
-            content: vec![ContentBlock::Text { text: body.into() }],
+            content: vec![ContentBlock::Text {
+                citations: None,
+                text: body.into(),
+            }],
             stop: StopReason::EndTurn,
             usage: Default::default(),
         };

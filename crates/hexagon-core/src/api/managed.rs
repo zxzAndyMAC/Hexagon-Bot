@@ -463,6 +463,7 @@ pub(crate) fn managed_decide_on(
     let ctx = crate::tools::ToolContext {
         project_id: project_id.into(),
         agent_id: candidate.agent_id.clone(),
+        request_origin: Some(crate::usage::RequestOrigin::Card(candidate.card_id.clone())),
         repo_root: root.to_path_buf(),
         ..Default::default()
     };
@@ -476,29 +477,28 @@ pub(crate) fn managed_decide_on(
         messages: vec![crate::provider::Message {
             role: crate::provider::Role::User,
             content: vec![crate::provider::ContentBlock::Text {
+                citations: None,
                 text: candidate.state.clone(),
             }],
         }],
         tools: vec![],
+        search_route: None,
     };
-    let response = crate::model_failure::bounded_call(db, &ctx, || {
-        let chat = (!provider.uses_decision_api()).then_some(&request);
-        crate::usage::request(
-            db,
-            &ctx,
-            &slot,
-            "managed_decision",
-            provider.as_ref(),
-            chat,
-            || {
-                if provider.uses_decision_api() {
-                    provider.decide(&candidate.state, &options)
-                } else {
-                    provider.complete(&request)
-                }
-            },
-        )
-    });
+    let response = crate::usage::bounded_request(
+        db,
+        &ctx,
+        &slot,
+        "managed_decision",
+        provider.as_ref(),
+        (!provider.uses_decision_api()).then_some(&request),
+        || {
+            if provider.uses_decision_api() {
+                provider.decide(&candidate.state, &options)
+            } else {
+                provider.complete(&request)
+            }
+        },
+    );
     match response {
         Ok(resp) => match parse_choice(&crate::pm_route::choice_text(&resp), &candidate.options) {
             Some(action) => ManagedDecision {

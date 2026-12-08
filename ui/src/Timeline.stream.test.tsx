@@ -203,6 +203,26 @@ describe('时间线增量与思考（hands-free 票 06）', () => {
     root.unmount()
   })
 
+  it('R04 renders stored sources after the actual answer and exposes only HTTP(S) anchors', async () => {
+    const row = await render(<TooltipProvider><EventRow item={{
+      event: { id: 7, project_id: 'p1', kind: 'agent_message', agent_id: 'a1', stage_run_id: null, payload: {}, created_at: '' },
+      message: { id: 3, author: 'a1', body: '合成回答', tokens: [], attachments: [], element_refs: [], thinking: '', model: null, created_at: '',
+        sources: [
+          { block_index: 2, title: null, url: 'https://source.example.test/a', unmapped: false },
+          { block_index: 3, title: 'Blocked', url: 'javascript:alert(1)', unmapped: false },
+          { block_index: 3, title: null, url: 'file:///private', unmapped: false },
+          { block_index: 5, title: 'Second', url: 'http://source.example.test/b', unmapped: false },
+        ] },
+    }} /></TooltipProvider>)
+    const list = row.el.querySelector('ul[aria-label="搜索来源"]')!
+    expect(row.el.querySelector('.msg-body')!.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect([...list.querySelectorAll('a')].map(a => a.textContent)).toEqual(['https://source.example.test/a', 'Second'])
+    expect(list.querySelectorAll('a[rel~="noreferrer"]')).toHaveLength(2)
+    expect(list.textContent).toContain('无法映射来源')
+    expect(list.querySelectorAll('img, iframe')).toHaveLength(0)
+    await act(async () => row.root.unmount())
+  })
+
   // gap B2（ui-redesign 2026-10-15）：消息头显示模型名（原先团队行只有槽位 id，头行不显示模型）
   it('消息头与进行中回复的头行显示成员当前模型', async () => {
     useUiStore.setState({

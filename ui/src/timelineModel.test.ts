@@ -542,3 +542,17 @@ it('history prefixes never claim live work, but current streamed output remains 
   src.streams = {}
   expect(deriveWorkbenchStatus(src).role).toBeNull()
 })
+
+it('locates the original recovery or receipt even after the same item acquired a later outcome', () => {
+  const timeline = [
+    ev(1, 'tool_called', { action_id:'a' }), ev(2, 'tool_result', { action_id:'a', state:'unknown' }),
+    ev(3, 'tool_result', { action_id:'a', state:'failed' }),
+    ev(4, 'system', {kind:'model_request_failed', recovery_id:'r'}),
+    ev(5, 'system', {kind:'model_request_recovered', recovery_id:'r'}),
+  ]
+  for(const exact of [2,4]){
+    const rows=buildRows(timeline,'all',undefined,exact)
+    expect(rows.some(r=>r.type==='item' && r.item.event.id===exact)).toBe(true)
+  }
+  expect(buildRows(timeline,'all').some(r=>r.type==='item' && r.idx===4)).toBe(false)
+})

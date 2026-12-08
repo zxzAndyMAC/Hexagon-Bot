@@ -51,7 +51,7 @@ function emptyModel(): ModelEntry {
 
 export function ProviderManager() {
   const { t, i18n } = useTranslation()
-  const [doc, setDoc] = useState<ProvidersView>({ providers: [], slots: {} })
+  const [doc, setDoc] = useState<ProvidersView>({ providers: [], slots: {}, search: undefined })
   const [presets, setPresets] = useState<ProviderPreset[]>([])
   const [sel, setSel] = useState<string>('') // provider id / 'preset:<name>' / 'new'
   const [draft, setDraft] = useState<ProviderView | null>(null)

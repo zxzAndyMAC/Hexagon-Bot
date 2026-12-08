@@ -306,15 +306,20 @@ pub fn build_request(
             Message {
                 role: Role::System,
                 content: vec![ContentBlock::Text {
+                    citations: None,
                     text: prefix.join("\n\n"),
                 }],
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text { text: suffix }],
+                content: vec![ContentBlock::Text {
+                    citations: None,
+                    text: suffix,
+                }],
             },
         ],
         tools: vec![],
+        search_route: None,
     }
 }
 
@@ -454,7 +459,13 @@ pub fn adjudicate(
             arguments: &input,
             provenance: provenance.as_deref(),
         },
-        Some((db, ctx)),
+        Some((
+            db,
+            &ToolContext {
+                request_origin: Some(crate::usage::RequestOrigin::Permission(question_id.into())),
+                ..ctx.clone()
+            },
+        )),
     );
 
     if let Err(e) = db.append_event(
@@ -565,17 +576,15 @@ fn review_with_usage(
         model_slot,
     );
     let response = match ledger {
-        Some((db, ctx)) => crate::model_failure::bounded_call(db, ctx, || {
-            crate::usage::request(
-                db,
-                ctx,
-                model_slot,
-                "action_review",
-                provider,
-                Some(&req),
-                || provider.complete(&req),
-            )
-        }),
+        Some((db, ctx)) => crate::usage::bounded_request(
+            db,
+            ctx,
+            model_slot,
+            "action_review",
+            provider,
+            Some(&req),
+            || provider.complete(&req),
+        ),
         None => provider.complete(&req),
     };
     match response {
@@ -584,7 +593,7 @@ fn review_with_usage(
                 .content
                 .iter()
                 .filter_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.as_str()),
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
                     _ => None,
                 })
                 .collect();
@@ -697,7 +706,7 @@ mod tests {
         );
         assert_eq!(req.model_slot, "slot1");
         let sys = match &req.messages[0].content[0] {
-            ContentBlock::Text { text } => text,
+            ContentBlock::Text { text, .. } => text,
             _ => panic!(),
         };
         // prompt-engineering 票 10：指令译回英文（ADR 0071）。
@@ -709,7 +718,7 @@ mod tests {
         assert!(sys.contains("origin"));
         assert!(sys.contains("先跑测试"));
         let user = match &req.messages[1].content[0] {
-            ContentBlock::Text { text } => text,
+            ContentBlock::Text { text, .. } => text,
             _ => panic!(),
         };
         assert!(user.contains("跑测试套件"));
@@ -739,6 +748,7 @@ mod tests {
         .unwrap();
         let provider = ScriptedProvider::new(vec![crate::provider::ChatResponse {
             content: vec![ContentBlock::Text {
+                citations: None,
                 text: "{\"verdict\":\"allow\",\"reason\":\"在范围内\"}".into(),
             }],
             stop: crate::provider::StopReason::EndTurn,
@@ -849,6 +859,7 @@ mod tests {
     fn verdict_provider(verdict: &str) -> ScriptedProvider {
         ScriptedProvider::new(vec![crate::provider::ChatResponse {
             content: vec![ContentBlock::Text {
+                citations: None,
                 text: format!("{{\"verdict\":\"{verdict}\",\"reason\":\"理由\"}}"),
             }],
             stop: crate::provider::StopReason::EndTurn,

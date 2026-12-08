@@ -118,7 +118,24 @@ fn path(ctx: &ToolContext, raw: &str, directory: bool) -> Result<PathBuf, ToolEr
     result
 }
 
+pub(crate) fn open_readonly(path: &Path) -> Result<std::fs::File, ToolError> {
+    open_regular(path, false, false)
+}
+
 fn open(path: &Path, write: bool, new: bool) -> Result<std::fs::File, ToolError> {
+    let file = open_regular(path, write, new)?;
+    if file.metadata()?.len() > CONTENT_CAP as u64 {
+        return Err(reject(
+            "host file must be a regular file no larger than 8 MiB",
+        ));
+    }
+    Ok(file)
+}
+
+// I03 review: the host tool's content cap applies to model reads/edits.
+// Trace maintenance uses the same pinned regular-file isolation and streams
+// its own content-addressed payload, including older events above that cap.
+fn open_regular(path: &Path, write: bool, new: bool) -> Result<std::fs::File, ToolError> {
     // Open every canonical path component relative to a pinned directory fd.
     // O_NOFOLLOW on just the final file left a parent-directory swap window.
     #[cfg(unix)]
@@ -137,7 +154,9 @@ fn open(path: &Path, write: bool, new: bool) -> Result<std::fs::File, ToolError>
             let name = std::ffi::CString::new(name.as_bytes())
                 .map_err(|_| reject("invalid host filename"))?;
             let last = index + 1 == components.len();
-            let flags = libc::O_CLOEXEC
+            // I03: a FIFO at a historical spill path must not block before fstat.
+            let flags = libc::O_NONBLOCK
+                | libc::O_CLOEXEC
                 | libc::O_NOFOLLOW
                 | if last {
                     if write {
@@ -175,7 +194,7 @@ fn open(path: &Path, write: bool, new: bool) -> Result<std::fs::File, ToolError>
             return Err(reject("host hardlink aliases are protected"));
         }
     }
-    if !metadata.is_file() || metadata.len() > CONTENT_CAP as u64 {
+    if !metadata.is_file() {
         return Err(reject(
             "host file must be a regular file no larger than 8 MiB",
         ));
@@ -542,6 +561,9 @@ impl Tool for HostTrash {
 
 pub struct HostBash;
 impl Tool for HostBash {
+    fn measures_dispatch(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "host_bash"
     }

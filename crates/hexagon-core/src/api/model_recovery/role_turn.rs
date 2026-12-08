@@ -95,7 +95,8 @@ pub(in crate::api) fn origin_turn_id(
     agent_id: &str,
 ) -> Result<i64, ApiError> {
     Ok(db.conn().query_row(
-        "SELECT COALESCE(MAX(id),0) FROM events WHERE project_id=?1 AND agent_id=?2 AND kind='turn_started' AND COALESCE(json_extract(payload,'$.subagent'),0)=0",
+        "SELECT COALESCE(MAX(id),0) FROM events WHERE project_id=?1 AND agent_id=?2 AND kind='turn_started' AND COALESCE(json_extract(execution_facts,'$.subagent'),json_extract(payload,'$.subagent'),
+                    CASE WHEN json_extract(payload,'$.spilled') IS NULL AND json_extract(payload,'$.truncated_payload') IS NULL THEN 0 END)=0",
         rusqlite::params![project_id, agent_id],
         |row| row.get(0),
     )?)
@@ -279,12 +280,13 @@ impl Workbench {
             .db
             .conn()
             .query_row(
-                "SELECT id,payload FROM events WHERE project_id=?1 AND agent_id=?2
+                "SELECT id,COALESCE((SELECT payload FROM native_search_replay WHERE event_id=events.id),payload) FROM events WHERE project_id=?1 AND agent_id=?2
                  AND stage_run_id IS ?3 AND kind='system'
                  AND json_extract(payload,'$.kind')='model_request_checkpoint'
                  AND id>(SELECT COALESCE(MAX(id),0) FROM events WHERE project_id=?1
                    AND agent_id=?2 AND kind='turn_started'
-                   AND COALESCE(json_extract(payload,'$.subagent'),0)=0)
+                   AND COALESCE(json_extract(execution_facts,'$.subagent'),json_extract(payload,'$.subagent'),
+                    CASE WHEN json_extract(payload,'$.spilled') IS NULL AND json_extract(payload,'$.truncated_payload') IS NULL THEN 0 END)=0)
                  ORDER BY id DESC LIMIT 1",
                 rusqlite::params![self.project_id, agent_id, run_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -385,8 +387,36 @@ impl Workbench {
         let (Some(saved), Some(mut resume)) = (saved, resume) else {
             return Err(reject("checkpoint_missing"));
         };
-        self.turn_provider(&packet.agent_id)
+        let (slot, provider) = self
+            .turn_provider(&packet.agent_id)
             .map_err(|_| reject("provider_unavailable"))?;
+        // R01 / ADR 0095: verify frozen search route on non-planning continuations
+        // before taking lock or starting a turn. Legacy checkpoints missing a binding
+        // must be freshly prepared (never guess); config drift or permission revocation
+        // refuses stale/revoked with zero provider sends.
+        if saved.purpose != "planning" {
+            let check_ctx = self.ctx_for(&packet.agent_id, packet.run_id.clone());
+            let (current_route, _) = crate::search_route::resolve_for_turn(
+                &self.db,
+                &check_ctx,
+                provider.as_ref(),
+                slot.as_deref().unwrap_or("default"),
+            );
+            match saved.request.search_route.as_deref() {
+                None => return Err(reject("search_route_binding_missing")),
+                Some(frozen) if !frozen.matches_current(&current_route) => {
+                    let revoked = matches!(frozen, crate::search_route::SearchRoute::Native(_))
+                        && crate::permissions::native_web_search_denied(&self.db, &check_ctx)
+                            .unwrap_or(true);
+                    return Err(reject(if revoked {
+                        "search_route_revoked"
+                    } else {
+                        "search_route_stale"
+                    }));
+                }
+                Some(_) => {}
+            }
+        }
         let _lock = self.lock_request(
             &format!("turn-{}", packet.origin_turn_id),
             &packet.agent_id,
@@ -474,7 +504,7 @@ impl Workbench {
             .db
             .conn()
             .query_row(
-                "SELECT payload FROM events WHERE id=?1 AND project_id=?2 AND agent_id=?3
+                "SELECT COALESCE((SELECT payload FROM native_search_replay WHERE event_id=events.id),payload) FROM events WHERE id=?1 AND project_id=?2 AND agent_id=?3
                  AND stage_run_id IS ?4 AND kind='system'
                  AND json_extract(payload,'$.kind')='model_request_checkpoint'",
                 rusqlite::params![id, self.project_id, packet.agent_id, packet.run_id],
@@ -533,7 +563,8 @@ impl Workbench {
         Ok(self.db.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE project_id=?1 AND agent_id=?2
              AND kind='turn_started' AND id>?3
-             AND COALESCE(json_extract(payload,'$.subagent'),0)=0)",
+             AND COALESCE(json_extract(execution_facts,'$.subagent'),json_extract(payload,'$.subagent'),
+                    CASE WHEN json_extract(payload,'$.spilled') IS NULL AND json_extract(payload,'$.truncated_payload') IS NULL THEN 0 END)=0)",
             rusqlite::params![self.project_id, agent_id, turn],
             |row| row.get(0),
         )?)

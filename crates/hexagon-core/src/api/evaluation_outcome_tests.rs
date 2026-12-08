@@ -120,6 +120,7 @@ fn evaluation_outcome_unknown_action_is_not_erased_by_unchanged_files() {
     };
     let done = || ChatResponse {
         content: vec![ContentBlock::Text {
+            citations: None,
             text: "done".into(),
         }],
         stop: StopReason::EndTurn,
@@ -643,7 +644,7 @@ fn evaluation_advertises_a_usable_isolated_python() {
     worker.run_instance("a0", "Check Python.").unwrap();
     let requests = provider.recorded();
     let tail = requests[0].messages.last().unwrap();
-    let crate::provider::ContentBlock::Text { text } = &tail.content[0] else {
+    let crate::provider::ContentBlock::Text { text, .. } = &tail.content[0] else {
         panic!("missing environment")
     };
     let env: serde_json::Value = serde_json::from_str(text).unwrap();

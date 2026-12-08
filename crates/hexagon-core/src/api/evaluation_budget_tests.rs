@@ -356,6 +356,7 @@ pub(super) fn fixture_price() -> crate::evaluation::DebugPrice {
 fn fixture_reply() -> crate::provider::ChatResponse {
     crate::provider::ChatResponse {
         content: vec![crate::provider::ContentBlock::Text {
+            citations: None,
             text: "fixture reply".into(),
         }],
         stop: crate::provider::StopReason::EndTurn,
@@ -462,6 +463,7 @@ fn evaluation_budget_overflow_receipt_freezes_further_dispatch() {
     let mut worker = Workbench::open_evaluation_host(Path::new(&run.workspace)).unwrap();
     let mut reply = fixture_reply();
     reply.usage = crate::provider::Usage {
+        model_conflict: false,
         observed_model: None,
         prompt_tokens: u64::MAX,
         completion_tokens: u64::MAX,
@@ -542,6 +544,7 @@ fn evaluation_budget_duplicate_receipt_is_idempotent_and_conflict_keeps_exposure
         serde_json::to_value(&before).unwrap()
     );
     let usage = crate::provider::Usage {
+        model_conflict: false,
         observed_model: None,
         prompt_tokens: 600000,
         completion_tokens: 400000,

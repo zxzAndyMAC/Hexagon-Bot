@@ -116,10 +116,21 @@ pub fn bounded_call<T>(
     ctx: &ToolContext,
     mut call: impl FnMut() -> Result<T, ProviderError>,
 ) -> Result<T, ProviderError> {
+    bounded_attempt(db, ctx, |_, _| call())
+}
+
+pub(crate) fn bounded_attempt<T>(
+    db: &Db,
+    ctx: &ToolContext,
+    mut call: impl FnMut(Option<&str>, &mut Option<String>) -> Result<T, ProviderError>,
+) -> Result<T, ProviderError> {
+    let mut previous = None;
     let window = ctx.wait.budget.min(std::time::Duration::from_secs(60));
     let started = std::time::Instant::now();
     loop {
-        let error = match call() {
+        let mut id = None;
+        let result = call(previous.as_deref(), &mut id);
+        let error = match result {
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
@@ -127,6 +138,8 @@ pub fn bounded_call<T>(
         if !error.retryable() || next.saturating_duration_since(started) >= window {
             return Err(error);
         }
+        let mut wait =
+            crate::request_timing::Wait::begin(db, &ctx.project_id, id.as_deref(), "network");
         while std::time::Instant::now() < next {
             // Judges run for sleeping proposal authors too, so the turn
             // kernel's halt (which counts a sleeping agent) would cancel every
@@ -134,6 +147,9 @@ pub fn bounded_call<T>(
             // unreadable pause state counts as paused (a false stop costs one
             // manual re-judge, a false go keeps sending after a stop).
             if crate::orchestra::is_paused(db, &ctx.project_id).unwrap_or(true) {
+                if let Some(w) = wait.take() {
+                    w.end("paused");
+                }
                 return Err(error);
             }
             let slice = ctx.wait.tick.max(std::time::Duration::from_millis(1));
@@ -141,5 +157,9 @@ pub fn bounded_call<T>(
                 slice.min(next.saturating_duration_since(std::time::Instant::now())),
             );
         }
+        if let Some(w) = wait {
+            w.end("retry");
+        }
+        previous = id.clone();
     }
 }

@@ -1,3 +1,4 @@
+import { liveTurnOwner } from '../liveTurn'
 // Agent 详情 AgentDetail（components D16，canvas#agent；interaction §6「Agent」）。ui-redesign 票 09 换皮。
 // 头卡：40 头像（点击换图）+ 名 15/600 + 「职责 · 上级」12.5 ink-2 + 右侧「休眠」default / 休眠时「唤醒」primary；
 // 第二行 cpu 胶囊模型 + 状态胶囊（工作中 / 休眠 / 空闲）。→ A7「活动 / 职责 / 用量」。
@@ -91,12 +92,10 @@ export function AgentTab({ agentId }: { agentId: string }) {
 
   // 忙碌 = 该 agent 有未收束回合（beautiful-ui 票 04）。openTurns per-agent——
   // 并发回合交错时别家的开窗不能遮本家的忙碌态。
-  const streams = useUiStore((s) => s.streams[agentId])
-  const thinking = useUiStore((s) => s.thinkings[agentId])
-  const done = useUiStore((s) => s.streamDone[agentId])
+  const streaming = useUiStore(s => [s.streams,s.thinkings].some(buffers =>
+    Object.entries(buffers).some(([key,parts]) => liveTurnOwner(key)===agentId && !s.streamDone[key] && Object.values(parts).some(Boolean))))
   const turns = useMemo(() => factOpenTurns(timelineFacts), [timelineFacts])
-  const busy = turns.has(agentId) || (done == null &&
-    [streams, thinking].some((buffer) => buffer && Object.values(buffer).some(Boolean)))
+  const busy = turns.has(agentId) || streaming
 
   if (!member) return <div className="p-3.5 text-[12.5px] text-ink-3">{agentId}</div>
 
@@ -332,6 +331,8 @@ function Duty({ agentId, detail, reviewerName }: { agentId: string; detail: Agen
       <Button size="xs" className="mt-3" onClick={() => setEditing((v) => !v)} aria-expanded={editing}>
         <Icon name="edit" size={12} />{t('agent.editRole')}
       </Button>
+      <Button size="xs" className="ml-2 mt-3" title={[t('capability.title'), formatBinding(bindingFor('agentCapabilities'))].filter(Boolean).join(' · ')}
+        onClick={() => useUiStore.getState().openAgentCapabilities(agentId)}>{t('capability.title')}</Button>
       {editing && <div className="mt-2"><RoleEditor agentId={agentId} onClose={() => setEditing(false)} /></div>}
     </div>
   )

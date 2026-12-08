@@ -51,6 +51,134 @@ fn setup() -> (Db, Registry, ToolContext, tempfile::TempDir) {
     )
 }
 
+struct SlowDeepSeekSearch(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl crate::websearch::SearchBackend for SlowDeepSeekSearch {
+    fn name(&self) -> &str {
+        "deepseek"
+    }
+
+    fn search(
+        &self,
+        _query: &str,
+        _count: usize,
+    ) -> Result<Vec<crate::websearch::SearchHit>, crate::tools::ToolError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        Ok(vec![])
+    }
+}
+
+struct RejectingDeepSeekSearch(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl crate::websearch::SearchBackend for RejectingDeepSeekSearch {
+    fn name(&self) -> &str {
+        "deepseek"
+    }
+
+    fn search(
+        &self,
+        _query: &str,
+        _count: usize,
+    ) -> Result<Vec<crate::websearch::SearchHit>, crate::tools::ToolError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::tools::ToolError::SupplierRejected {
+            status: 403,
+            message: "fixture refusal".into(),
+        })
+    }
+}
+
+#[test]
+fn deepseek_unknown_search_persists_usage_unknown_without_model_call_count() {
+    let (db, reg, mut ctx, _dir) = setup();
+    db.conn()
+        .execute(
+            "INSERT INTO permission_rules (id, project_id, tool, shape, effect, scope)
+             VALUES ('search-allow','p1','web_search','*','allow','project')",
+            [],
+        )
+        .unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    ctx.websearch = Some(std::sync::Arc::new(SlowDeepSeekSearch(calls.clone())));
+    ctx.websearch_override = true;
+    // Keep enough budget for the deterministic fixture setup; the adapter
+    // still sleeps 1500ms, so the dispatched search remains outcome-unknown.
+    ctx.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(1200));
+    let provider = ScriptedProvider::new(vec![tool_response(vec![(
+        "search-1",
+        "web_search",
+        json!({"query": "fixture"}),
+    )])]);
+    let result = run_turn(&db, &provider, &reg, &ctx, vec![], "search");
+    assert!(
+        matches!(
+            result,
+            Err(TurnError::Tool(crate::tools::ToolError::OutcomeUnknown(_)))
+        ),
+        "{result:?}; calls={}",
+        calls.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let state: String = db
+        .conn()
+        .query_row(
+            "SELECT state FROM tool_actions WHERE tool='web_search'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "unknown");
+    let summary = crate::usage::project_summary(&db, "p1").unwrap();
+    let search_row = summary
+        .rows
+        .iter()
+        .find(|row| row.model.is_none())
+        .expect("search outcome row");
+    assert_eq!(search_row.unknown_requests, 1, "rows={:?}", summary.rows);
+    assert_eq!(search_row.calls, 0);
+    assert_eq!(summary.total.unknown_requests, 2); // model request + search outcome
+    assert_eq!(summary.total.spent_mc, 0);
+    assert_eq!(summary.total.tokens, 0);
+}
+
+#[test]
+fn deepseek_known_refusal_persists_known_zero_cost_without_unknown_usage() {
+    let (db, reg, mut ctx, _dir) = setup();
+    db.conn()
+        .execute(
+            "INSERT INTO permission_rules (id, project_id, tool, shape, effect, scope)
+             VALUES ('search-allow','p1','web_search','*','allow','project')",
+            [],
+        )
+        .unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    ctx.websearch = Some(std::sync::Arc::new(RejectingDeepSeekSearch(calls.clone())));
+    ctx.websearch_override = true;
+    let provider = ScriptedProvider::new(vec![tool_response(vec![(
+        "search-1",
+        "web_search",
+        json!({"query": "fixture"}),
+    )])]);
+    let result = run_turn(&db, &provider, &reg, &ctx, vec![], "search");
+    assert!(matches!(
+        result,
+        Err(TurnError::Tool(crate::tools::ToolError::SupplierRejected {
+            status: 403,
+            ..
+        }))
+    ));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let search_row = crate::usage::project_summary(&db, "p1")
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|row| row.model.is_none())
+        .expect("search outcome row");
+    assert_eq!(search_row.unknown_requests, 0);
+    assert_eq!(search_row.cost_mc, 0);
+}
+
 // ---------- 票 03：turn→UI delta ----------
 
 /// 分块脚本回合：delta 有序到达且带归属，收束时补一发 done。
@@ -106,6 +234,7 @@ fn thinking_streams_then_stays_on_one_message() {
                     replay_as_reasoning_content: false,
                 },
                 ContentBlock::Text {
+                    citations: None,
                     text: "可以写".into(),
                 },
             ],
@@ -289,6 +418,11 @@ fn pause_mid_stream_interrupts() {
     assert!(matches!(out, TurnOutcome::Interrupted));
     // 只流出第一块就被叫停
     assert_eq!(got[0].text, "一");
+    let (state,timing):(String,String)=db.conn().query_row("SELECT request_state,request_timing FROM usage WHERE request_id=?1 AND origin_event_id=?2 AND origin_root=?3",rusqlite::params![got[0].attempt_id,got[0].envelope_id,got[0].root_turn_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(state, "interrupted");
+    let t: crate::request_timing::RequestTiming = serde_json::from_str(&timing).unwrap();
+    assert!(t.first_ms.unwrap() <= t.elapsed_ms.unwrap());
+    assert_eq!(got.last().unwrap().turn_id, got[0].turn_id);
     assert!(got.last().unwrap().done);
     // 未落假完成消息
     let msgs: i64 = db
@@ -384,7 +518,7 @@ fn internal_plan_never_flashes_as_a_public_reply() {
     assert!(calls[1].messages.iter().any(|m| m
         .content
         .iter()
-        .any(|b| matches!(b, ContentBlock::Text { text } if text == "内部计划"))));
+        .any(|b| matches!(b, ContentBlock::Text { text, .. } if text == "内部计划"))));
 }
 
 // ---------- 票 05：steering 回灌 ----------
@@ -423,7 +557,7 @@ fn steering_envelopes(req: &ChatRequest) -> usize {
         .filter(|m| {
             matches!(m.role, Role::User)
                 && m.content.iter().any(
-                    |b| matches!(b, ContentBlock::Text { text } if text.contains("\"steering\"")),
+                    |b| matches!(b, ContentBlock::Text { text, .. } if text.contains("\"steering\"")),
                 )
         })
         .count()
@@ -457,7 +591,7 @@ fn steering_message_mid_turn_reaches_next_call() {
     assert_eq!(env, 1, "call 2 must carry exactly one steering envelope");
     let has_body = reqs[1].messages.iter().any(|m| {
         m.content.iter().any(|b| {
-            matches!(b, ContentBlock::Text { text }
+            matches!(b, ContentBlock::Text { text, .. }
                 if text.contains("\"steering\"") && text.contains("改方向：先做 B"))
         })
     });
@@ -645,6 +779,7 @@ fn usage_cap_blocks_scheduling() {
         &ctx,
         "chat",
         &crate::provider::Usage {
+            model_conflict: false,
             observed_model: None,
             unpriced: false,
             prompt_reported: true,
@@ -750,7 +885,7 @@ fn narrow_context_carries_pointers_not_bodies() {
     run_turn(&db, &provider, &reg, &ctx, vec![], "继续").unwrap();
     let req = &provider.recorded()[0];
     let ctx_text = match &req.messages[1].content[0] {
-        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Text { text, .. } => text.clone(),
         _ => panic!(),
     };
     // 有产物指针，无产物全文
@@ -798,7 +933,7 @@ fn us72_agents_md_enters_first_message() {
     let provider = ScriptedProvider::new(vec![text_response("ok")]);
     run_turn(&db, &provider, &reg, &ctx, vec![], "go").unwrap();
     let sys = match &provider.recorded()[0].messages[0].content[0] {
-        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Text { text, .. } => text.clone(),
         _ => panic!(),
     };
     // prompt-engineering 票 07：段标题从内部标签 `## agents.md` 改为模型可读的英文。
@@ -821,7 +956,7 @@ fn us72_oversized_instructions_degrade_and_remind() {
     let provider = ScriptedProvider::new(vec![text_response("ok")]);
     run_turn(&db, &provider, &reg, &ctx, vec![], "go").unwrap();
     let sys = match &provider.recorded()[0].messages[0].content[0] {
-        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Text { text, .. } => text.clone(),
         _ => panic!(),
     };
     // prompt-engineering 票 07：降级注记英文化（ADR 0071）。
@@ -850,7 +985,7 @@ fn us72_no_instructions_no_empty_layer() {
     let provider = ScriptedProvider::new(vec![text_response("ok")]);
     run_turn(&db, &provider, &reg, &ctx, vec![], "go").unwrap();
     let sys = match &provider.recorded()[0].messages[0].content[0] {
-        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Text { text, .. } => text.clone(),
         _ => panic!(),
     };
     // 行为变更（skills.rs rescan 修复后）：内置技能目录是 AgentsMd 层，
@@ -908,11 +1043,15 @@ fn mechanical_compact_spills_and_keeps_boundaries() {
     let mut msgs = vec![
         Message {
             role: Role::System,
-            content: vec![ContentBlock::Text { text: "sys".into() }],
+            content: vec![ContentBlock::Text {
+                citations: None,
+                text: "sys".into(),
+            }],
         },
         Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
+                citations: None,
                 text: "首条指令".into(),
             }],
         },
@@ -939,12 +1078,13 @@ fn mechanical_compact_spills_and_keeps_boundaries() {
     msgs.push(Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text {
+            citations: None,
             text: "latest".into(),
         }],
     });
-    let out = mechanical_compact(&db, &ctx, msgs, context::CONTEXT_CAP_TOKENS);
+    let out = mechanical_compact(&db, &ctx, msgs, context::CONTEXT_CAP_TOKENS, None);
     assert_eq!(out[1].role, Role::User);
-    let ContentBlock::Text { text } = &out[1].content[0] else {
+    let ContentBlock::Text { text, .. } = &out[1].content[0] else {
         panic!()
     };
     assert_eq!(text, "首条指令");
@@ -952,6 +1092,290 @@ fn mechanical_compact_spills_and_keeps_boundaries() {
     assert!(flat.contains("latest"));
     assert!(!flat.contains("机械降级"), "未超限不应换成摘要");
     assert!(!dir.path().join(".hexagon/spill/transcript-1.md").exists());
+    let has_any_transcript = std::fs::read_dir(dir.path().join(".hexagon/spill"))
+        .ok()
+        .is_some_and(|rd| {
+            rd.filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with("transcript-"))
+        });
+    assert!(!has_any_transcript, "未超限不应生成任何 transcript 文件");
+}
+
+/// H16：已有编号缺口（transcript-2.md 存在而 transcript-1.md 不存在）时，
+/// 经公开 run_turn 触发压缩必须分配新唯一归档而不覆盖既有文件，且新归档可通过 fs_read 原样回读。
+#[test]
+fn h16_compaction_with_numbering_gap_never_overwrites_and_remains_readable() {
+    let (db, reg, ctx, dir) = setup();
+    let spill_dir = dir.path().join(".hexagon/spill");
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let pre_existing = spill_dir.join("transcript-2.md");
+    std::fs::write(&pre_existing, "EXISTING_SENTINEL_V2").unwrap();
+
+    let oldest = format!("GAP_OLDEST_PAYLOAD_{}", "o".repeat(280_000));
+    let newest = format!("GAP_NEWEST_PAYLOAD_{}", "n".repeat(280_000));
+    let step = |id: &str, blob: &str| ChatResponse {
+        content: vec![ContentBlock::ToolUse {
+            id: id.into(),
+            name: "not_a_tool".into(),
+            input: json!({ "blob": blob }),
+        }],
+        stop: StopReason::ToolUse,
+        usage: Default::default(),
+    };
+    let provider = ScriptedProvider::new(vec![
+        step("t0", &oldest),
+        step("t1", &newest),
+        text_response("done"),
+    ]);
+    let out = run_turn(
+        &db,
+        &SmallWindow(&provider),
+        &reg,
+        &ctx,
+        vec![],
+        "check gap",
+    )
+    .unwrap();
+    assert_eq!(out, TurnOutcome::Finished);
+    assert_eq!(
+        std::fs::read_to_string(&pre_existing).unwrap(),
+        "EXISTING_SENTINEL_V2",
+        "numbering gap must not overwrite existing transcript-2.md"
+    );
+
+    let compacted = sys_events(&db, "context_compacted");
+    assert_eq!(compacted.len(), 1);
+    let transcript_rel = compacted[0]["transcript"].as_str().unwrap().to_string();
+    assert_ne!(transcript_rel, ".hexagon/spill/transcript-2.md");
+    assert!(transcript_rel.starts_with(".hexagon/spill/transcript-"));
+    assert!(transcript_rel.ends_with(".md"));
+
+    // Outbound compaction note references the exact created archive path.
+    let calls = provider.recorded();
+    let sent_json = serde_json::to_string(&calls[2].messages).unwrap();
+    assert!(
+        sent_json.contains(&transcript_rel),
+        "outbound compaction note must reference {transcript_rel}"
+    );
+
+    // ADR 0066 + spill read rule: verbatim archived tool record is readable via fs_read.
+    let read_out = reg
+        .call(
+            &db,
+            &ctx,
+            "fs_read",
+            json!({"path": transcript_rel, "limit": 200}),
+        )
+        .unwrap();
+    let CallOutcome::Done(val) = read_out else {
+        panic!("expected fs_read Done, got {read_out:?}");
+    };
+    assert!(
+        val["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("GAP_OLDEST_PAYLOAD_"),
+        "archived transcript must preserve verbatim tool payload"
+    );
+}
+
+/// H16：同一仓库的两个并发压缩（经公开 run_turn 接缝）必须生成不同归档路径，
+/// 双方内容均能原样回读、互不覆盖。
+#[test]
+fn h16_concurrent_compactions_in_same_repo_produce_distinct_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_root = dir.path().to_path_buf();
+    std::fs::create_dir_all(repo_root.join(".hexagon")).unwrap();
+    let db_path = repo_root.join(".hexagon/state.db");
+    {
+        let init_db = Db::open(&db_path).unwrap();
+        init_db
+            .conn()
+            .execute(
+                "INSERT INTO projects (id, dir, name, mode, autonomy) VALUES ('p1', ?1, 't', 'pack', 'L1')",
+                [repo_root.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        for aid in ["a1", "a2"] {
+            init_db
+                .conn()
+                .execute(
+                    "INSERT INTO agents (id, project_id, role, status) VALUES (?1, 'p1', 'dev', 'active')",
+                    [aid],
+                )
+                .unwrap();
+        }
+    }
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+    let handles: Vec<_> = [("a1", "CONCURRENT_PAYLOAD_A"), ("a2", "CONCURRENT_PAYLOAD_B")]
+        .into_iter()
+        .map(|(aid, marker)| {
+            let root = repo_root.clone();
+            let db_path = db_path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let db = Db::open(&db_path).unwrap();
+                let reg = Registry::builtin();
+                let ctx = ToolContext {
+                    project_id: "p1".into(),
+                    agent_id: aid.into(),
+                    repo_root: root.clone(),
+                    stage_run_id: None,
+                    owned_globs: vec![],
+                    tiers: crate::artifacts::TierMap::new(),
+                    sessions: Default::default(),
+                    ..Default::default()
+                };
+                let oldest = format!("{marker}_OLDEST_{}", "o".repeat(280_000));
+                let newest = format!("{marker}_NEWEST_{}", "n".repeat(280_000));
+                let step = |id: &str, blob: &str| ChatResponse {
+                    content: vec![ContentBlock::ToolUse {
+                        id: id.into(),
+                        name: "not_a_tool".into(),
+                        input: json!({ "blob": blob }),
+                    }],
+                    stop: StopReason::ToolUse,
+                    usage: Default::default(),
+                };
+                let provider = ScriptedProvider::new(vec![
+                    step("t0", &oldest),
+                    step("t1", &newest),
+                    text_response("done"),
+                ]);
+                barrier.wait();
+                let out = run_turn(&db, &SmallWindow(&provider), &reg, &ctx, vec![], "concurrent")
+                    .unwrap();
+                assert_eq!(out, TurnOutcome::Finished);
+                let mut st = db
+                    .conn()
+                    .prepare(
+                        "SELECT payload FROM events WHERE project_id='p1' AND agent_id=?1 AND kind='system' AND json_extract(payload,'$.kind')='context_compacted' ORDER BY id",
+                    )
+                    .unwrap();
+                let compacted: Vec<Value> = st
+                    .query_map([aid], |r| {
+                        Ok(serde_json::from_str::<Value>(&r.get::<_, String>(0)?).unwrap())
+                    })
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                assert_eq!(compacted.len(), 1);
+                let path = compacted[0]["transcript"].as_str().unwrap().to_string();
+                let content = std::fs::read_to_string(root.join(&path)).unwrap();
+                (path, content, marker)
+            })
+        })
+        .collect();
+
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_ne!(
+        results[0].0, results[1].0,
+        "concurrent compactions must receive distinct archive paths"
+    );
+    for (path, content, marker) in &results {
+        assert!(
+            content.contains(&format!("{marker}_OLDEST_")),
+            "archive {path} lost verbatim content for {marker}"
+        );
+        // Re-read from disk after both threads finished to prove neither clobbered the other.
+        let disk = std::fs::read_to_string(repo_root.join(path)).unwrap();
+        assert!(disk.contains(&format!("{marker}_OLDEST_")));
+    }
+}
+
+/// H16：归档写入失败或回合取消时不得从上下文删除工具记录，也不得提交 context_compacted 引用。
+#[test]
+fn h16_archive_failure_and_cancellation_keep_tool_records_without_committing_ref() {
+    // 1. Archive write failure: regular file at .hexagon/spill blocks create_dir_all.
+    let (db, reg, ctx, dir) = setup();
+    std::fs::create_dir_all(dir.path().join(".hexagon")).unwrap();
+    std::fs::write(dir.path().join(".hexagon/spill"), "blocking file").unwrap();
+
+    let oldest = format!("FAIL_KEEP_OLDEST_{}", "q".repeat(280_000));
+    let newest = format!("FAIL_KEEP_NEWEST_{}", "w".repeat(280_000));
+    let over_cap_msgs = vec![
+        Message {
+            role: Role::System,
+            content: vec![ContentBlock::Text {
+                citations: None,
+                text: "sys".into(),
+            }],
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                citations: None,
+                text: "u".into(),
+            }],
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "t0".into(),
+                name: "not_a_tool".into(),
+                input: json!({ "blob": oldest }),
+            }],
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "not_a_tool".into(),
+                input: json!({ "blob": newest }),
+            }],
+        },
+    ];
+    let out = mechanical_compact(&db, &ctx, over_cap_msgs.clone(), 120_000, None);
+    let out_json = serde_json::to_string(&out).unwrap();
+    assert!(
+        out_json.contains("FAIL_KEEP_OLDEST_"),
+        "archive failure must preserve original tool records in context"
+    );
+    assert!(
+        sys_events(&db, "context_compacted").is_empty(),
+        "archive failure must not emit context_compacted"
+    );
+
+    // Through run_turn: instead of silently dropping tool records, escalates context_overflow.
+    let step = |id: &str, blob: &str| ChatResponse {
+        content: vec![ContentBlock::ToolUse {
+            id: id.into(),
+            name: "not_a_tool".into(),
+            input: json!({ "blob": blob }),
+        }],
+        stop: StopReason::ToolUse,
+        usage: Default::default(),
+    };
+    let provider = ScriptedProvider::new(vec![
+        step("t0", &oldest),
+        step("t1", &newest),
+        text_response("should not reach"),
+    ]);
+    let outcome = run_turn(
+        &db,
+        &SmallWindow(&provider),
+        &reg,
+        &ctx,
+        vec![],
+        "fail spill",
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::AwaitingPermission(_)),
+        "failed compaction must escalate context_overflow instead of dropping tool records, got {outcome:?}"
+    );
+    assert!(sys_events(&db, "context_compacted").is_empty());
+
+    // 2. Cancelled / halted turn: mechanical_compact refuses to drop records or create files.
+    let (db2, _reg2, ctx2, dir2) = setup();
+    crate::orchestra::pause(&db2, &ctx2.project_id).unwrap();
+    let out2 = mechanical_compact(&db2, &ctx2, over_cap_msgs, 120_000, None);
+    assert!(serde_json::to_string(&out2)
+        .unwrap()
+        .contains("FAIL_KEEP_OLDEST_"));
+    assert!(sys_events(&db2, "context_compacted").is_empty());
+    assert!(!dir2.path().join(".hexagon/spill").exists());
 }
 
 /// 票 07 / ADR 0066：过长历史只删工具调用和工具结果。负责人和角色原文
@@ -969,6 +1393,7 @@ fn ticket07_long_history_drops_tools_keeps_speech_verbatim() {
     let big = |marker: &str| ChatResponse {
         content: vec![
             ContentBlock::Text {
+                citations: None,
                 text: if marker.starts_with("OLDEST") {
                     role_a
                 } else {
@@ -1000,7 +1425,7 @@ fn ticket07_long_history_drops_tools_keeps_speech_verbatim() {
         .iter()
         .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -1034,15 +1459,21 @@ fn mechanical_compact_noop_when_nothing_to_cut() {
     let msgs = vec![
         Message {
             role: Role::System,
-            content: vec![ContentBlock::Text { text: "s".into() }],
+            content: vec![ContentBlock::Text {
+                citations: None,
+                text: "s".into(),
+            }],
         },
         Message {
             role: Role::User,
-            content: vec![ContentBlock::Text { text: "u".into() }],
+            content: vec![ContentBlock::Text {
+                citations: None,
+                text: "u".into(),
+            }],
         },
     ];
     assert_eq!(
-        mechanical_compact(&db, &ctx, msgs, context::CONTEXT_CAP_TOKENS).len(),
+        mechanical_compact(&db, &ctx, msgs, context::CONTEXT_CAP_TOKENS, None).len(),
         2
     );
 }
@@ -1060,10 +1491,11 @@ fn estimate_tokens_counts_cjk_at_real_density() {
     let msgs = vec![Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
+            citations: None,
             text: para.repeat(14),
         }],
     }];
-    let est = estimate_tokens(&msgs);
+    let est = estimate_tokens(&msgs, None);
     assert!(
         est >= 1_000,
         "CJK 仍按 4 字节/tok 低估（{est} tok）——撞限闸对中文项目是假安全"
@@ -1084,8 +1516,8 @@ fn estimate_tokens_image_is_flat_allowance_not_bytes() {
             }],
         }]
     };
-    let small = estimate_tokens(&msg("QUJD".into()));
-    let large = estimate_tokens(&msg("a".repeat(2_000_000)));
+    let small = estimate_tokens(&msg("QUJD".into()), None);
+    let large = estimate_tokens(&msg("a".repeat(2_000_000)), None);
     assert_eq!(small, large, "图片仍按 base64 字符数计");
     assert!(
         (1_000..=2_000).contains(&small),
@@ -1112,8 +1544,8 @@ fn estimate_tokens_tool_result_images_are_flat_allowance() {
         }]
     };
     assert_eq!(
-        estimate_tokens(&msg("QUJD")),
-        estimate_tokens(&msg(&"a".repeat(2_000_000))),
+        estimate_tokens(&msg("QUJD"), None),
+        estimate_tokens(&msg(&"a".repeat(2_000_000)), None),
         "tool_result 内嵌图仍按 base64 字符数计"
     );
 }
@@ -1123,7 +1555,10 @@ fn estimate_tokens_tool_result_images_are_flat_allowance() {
 #[test]
 fn estimate_tokens_covers_every_block_variant() {
     let cases: Vec<ContentBlock> = vec![
-        ContentBlock::Text { text: "hi".into() },
+        ContentBlock::Text {
+            citations: None,
+            text: "hi".into(),
+        },
         ContentBlock::Thinking {
             text: "hmm".into(),
             replay_as_reasoning_content: true,
@@ -1144,6 +1579,7 @@ fn estimate_tokens_covers_every_block_variant() {
             data: "QUJD".into(),
         },
         ContentBlock::Opaque {
+            origin: None,
             raw: json!({"type": "server_tool_use", "id": "s1"}),
         },
     ];
@@ -1153,7 +1589,7 @@ fn estimate_tokens_covers_every_block_variant() {
             content: vec![block],
         }];
         assert!(
-            estimate_tokens(&msgs) > 0,
+            estimate_tokens(&msgs, None) > 0,
             "块变体未计入估算: {:?}",
             msgs[0].content[0]
         );
@@ -1339,6 +1775,7 @@ fn t13_max_tokens_continuation_finishes() {
     let provider = ScriptedProvider::new(vec![
         ChatResponse {
             content: vec![ContentBlock::Text {
+                citations: None,
                 text: "半句话".into(),
             }],
             stop: StopReason::MaxTokens,
@@ -1359,7 +1796,7 @@ fn t13_max_tokens_continuation_finishes() {
     let nudge = msgs.get(msgs.len().saturating_sub(2)).expect("nudge msg");
     assert!(
         // prompt-engineering 票 04：nudge 改英文（ADR 0071），断言随之改。
-        matches!(&nudge.content[0], ContentBlock::Text { text } if text.contains("Output limit hit")),
+        matches!(&nudge.content[0], ContentBlock::Text { text, .. } if text.contains("Output limit hit")),
         "续推应带 nudge"
     );
 }
@@ -1371,7 +1808,10 @@ fn t13_max_tokens_continuation_finishes() {
 fn t13_still_truncated_terminal() {
     let (db, reg, ctx, _dir) = setup();
     let cut = |t: &str| ChatResponse {
-        content: vec![ContentBlock::Text { text: t.into() }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: t.into(),
+        }],
         stop: StopReason::MaxTokens,
         usage: Default::default(),
     };
@@ -1401,7 +1841,7 @@ fn t14_dynamic_tail_keeps_prefix_stable() {
     let c2 = provider2.recorded();
     let tail = c1[0].messages.last().expect("dynamic tail");
     assert!(
-        matches!(&tail.content[0], ContentBlock::Text { text } if text.contains("\"env\"")),
+        matches!(&tail.content[0], ContentBlock::Text { text, .. } if text.contains("\"env\"")),
         "末条应是动态块"
     );
     // 前缀逐字节稳定：系统提示与首条指令跨回合相同
@@ -1507,6 +1947,7 @@ fn us37_trim_truncates_tool_results() {
         Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
+                citations: None,
                 text: "short".into(),
             }],
         },
@@ -1522,7 +1963,7 @@ fn us37_trim_truncates_tool_results() {
         _ => panic!(),
     }
     match &out[1].content[0] {
-        ContentBlock::Text { text } => assert_eq!(text, "short"),
+        ContentBlock::Text { text, .. } => assert_eq!(text, "short"),
         _ => panic!(),
     }
 }
@@ -1695,7 +2136,7 @@ fn assert_dispatched_definition_change(schema_change: bool) {
         let envs = envelopes(&db);
         assert_eq!(envs.len(), 1);
         let mut semantic = req.messages.clone();
-        let ContentBlock::Text { text } = &mut semantic.last_mut().unwrap().content[0] else {
+        let ContentBlock::Text { text, .. } = &mut semantic.last_mut().unwrap().content[0] else {
             panic!("expected the actual dynamic tail")
         };
         let mut tail: Value = serde_json::from_str(text).unwrap();
@@ -1797,7 +2238,7 @@ proptest::proptest! {
         };
         let mut second = first.clone();
         second.name = "second".into();
-        let req = ChatRequest { model_slot:"default".into(), messages:vec![], tools:vec![first, second] };
+        let req = ChatRequest { model_slot:"default".into(), messages:vec![], tools:vec![first, second], search_route: None };
         let envelope = |request: &ChatRequest| request_envelope(0, request, &[], &[]);
         let original = envelope(&req);
         proptest::prop_assert_eq!(&original, &envelope(&req.clone()));
@@ -1879,11 +2320,15 @@ fn envelope_fingerprint_is_deterministic_and_sensitive() {
         model_slot: "default".into(),
         messages: vec![],
         tools: vec![],
+        search_route: None,
     };
     let lm = layer_meta(&[PromptLayer::new(LayerLevel::Workbench, "wb")]);
     let msgs = vec![Message {
         role: Role::User,
-        content: vec![ContentBlock::Text { text: "m".into() }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: "m".into(),
+        }],
     }];
     let e1 = request_envelope(0, &req, &msgs, &lm);
     let e2 = request_envelope(0, &req, &msgs, &lm);
@@ -1891,7 +2336,10 @@ fn envelope_fingerprint_is_deterministic_and_sensitive() {
     // 消息内容变 → 指纹变
     let msgs2 = vec![Message {
         role: Role::User,
-        content: vec![ContentBlock::Text { text: "m2".into() }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: "m2".into(),
+        }],
     }];
     assert_ne!(
         e1["fingerprint"],
@@ -1941,7 +2389,10 @@ fn trim_context_elides_old_images_keeps_latest() {
     let msgs = vec![
         Message {
             role: Role::System,
-            content: vec![ContentBlock::Text { text: "s".into() }],
+            content: vec![ContentBlock::Text {
+                citations: None,
+                text: "s".into(),
+            }],
         },
         tr("t1", img.clone()),
         tr("t2", img.clone()),
@@ -1976,6 +2427,7 @@ fn attachment_reaches_model_as_image_on_vision_slot() {
     let att = stage_png(&db, dir.path(), "shot.png");
     let provider = ScriptedProvider::new(vec![ChatResponse {
         content: vec![ContentBlock::Text {
+            citations: None,
             text: "看到了".into(),
         }],
         stop: StopReason::EndTurn,
@@ -2035,7 +2487,7 @@ fn attachments_over_request_budget_degrade_to_path_text() {
         .count();
     assert_eq!(imgs, crate::attach_fit::REQUEST_MAX_IMAGES);
     assert!(blocks.iter().any(
-        |b| matches!(b, ContentBlock::Text { text } if text.contains(&format!("[image: s{}.png]", n - 1)))
+        |b| matches!(b, ContentBlock::Text { text, .. } if text.contains(&format!("[image: s{}.png]", n - 1)))
     ));
     let reason: String = db.conn().query_row(
         "SELECT json_extract(payload,'$.reason') FROM events WHERE kind='system' AND json_extract(payload,'$.kind')='attachments_degraded'",
@@ -2048,7 +2500,10 @@ fn attachment_degrades_to_text_without_vision() {
     let (db, _reg, ctx, dir) = setup(); // caps 空集
     let att = stage_png(&db, dir.path(), "shot.png");
     let provider = ScriptedProvider::new(vec![ChatResponse {
-        content: vec![ContentBlock::Text { text: "ok".into() }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: "ok".into(),
+        }],
         stop: StopReason::EndTurn,
         usage: Default::default(),
     }]);
@@ -2071,7 +2526,7 @@ fn attachment_degrades_to_text_without_vision() {
             .iter()
             .flat_map(|m| m.content.iter())
             .fold(String::new(), |mut s, b| {
-                if let ContentBlock::Text { text } = b {
+                if let ContentBlock::Text { text, .. } = b {
                     s += text
                 }
                 s
@@ -2135,7 +2590,7 @@ fn speech_texts(messages: &[Message]) -> Vec<String> {
         .iter()
         .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.clone()),
+            ContentBlock::Text { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -2176,7 +2631,10 @@ use proptest::prelude::*;
 
 fn arb_block() -> impl Strategy<Value = ContentBlock> {
     prop_oneof![
-        "[ -~]{0,40}".prop_map(|text| ContentBlock::Text { text }),
+        "[ -~]{0,40}".prop_map(|text| ContentBlock::Text {
+            citations: None,
+            text
+        }),
         ("[ -~]{0,40}", any::<bool>()).prop_map(|(text, replay_as_reasoning_content)| {
             ContentBlock::Thinking {
                 text,
@@ -2199,6 +2657,7 @@ fn arb_block() -> impl Strategy<Value = ContentBlock> {
             images: vec![],
         }),
         "[a-z]{0,12}".prop_map(|k| ContentBlock::Opaque {
+            origin: None,
             raw: json!({ "type": "server_tool_use", "k": k }),
         }),
     ]
@@ -2236,7 +2695,7 @@ proptest! {
         let thinking = |ms: &[Message]| ms.iter().flat_map(|m| &m.content)
             .filter(|b| matches!(b, ContentBlock::Thinking { .. })).cloned().collect::<Vec<_>>();
         let before_thinking = thinking(&messages);
-        let (out, removed) = context::shrink_tool_records(messages, cap);
+        let (out, removed) = context::shrink_tool_records(messages, cap, None);
         prop_assert_eq!(thinking(&out), before_thinking);
         prop_assert_eq!(speech_texts(&out), before_text);
         prop_assert_eq!(inline_images(&out), before_img);
@@ -2252,7 +2711,7 @@ proptest! {
         text in "[ -~]{0,80}",
         data in "[a-z0-9]{0,24}",
     ) {
-        let text_block = ContentBlock::Text { text };
+        let text_block = ContentBlock::Text { citations: None, text };
         let image_block = ContentBlock::Image {
             media_type: "image/png".into(),
             data,
@@ -2272,11 +2731,11 @@ proptest! {
         let wrap = |text: String| {
             vec![Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text { text }],
+                content: vec![ContentBlock::Text { citations: None, text }],
             }]
         };
         let noise: String = noise.into_iter().collect();
-        let noise_est = estimate_tokens(&wrap(noise.clone()));
+        let noise_est = estimate_tokens(&wrap(noise.clone()), None);
         prop_assert_eq!(noise_est == 0, noise.is_empty());
 
         // 同长度对比用各自有变化的字符：ASCII 轮 26 字母，CJK 轮 200 个
@@ -2286,7 +2745,7 @@ proptest! {
             .map(|i| char::from_u32(0x4e00 + (i % 200) as u32).unwrap())
             .collect();
         prop_assert!(
-            estimate_tokens(&wrap(cjk)) >= estimate_tokens(&wrap(ascii)),
+            estimate_tokens(&wrap(cjk), None) >= estimate_tokens(&wrap(ascii), None),
             "同字符数中文估算低于英文"
         );
     }
@@ -2396,6 +2855,23 @@ fn outage_enters_wait_then_resumes() {
     let exits = sys_events(&db, "net_wait_exit");
     assert_eq!(exits.len(), 1);
     assert_eq!(exits[0]["reason"], "resumed");
+    // I05: the entry belongs to the failed send, the exit to the successful
+    // probe. Both use the same envelope even when call numbers recur.
+    assert_eq!(enters[0]["request_id"], exits[0]["request_id"]);
+    for (event, expected) in [(&enters[0], "failed"), (&exits[0], "succeeded")] {
+        let state: String = db
+            .conn()
+            .query_row(
+                "SELECT request_state FROM usage WHERE request_id=?1 AND origin_event_id=?2",
+                rusqlite::params![
+                    event["attempt_id"].as_str().unwrap(),
+                    event["request_id"].as_i64().unwrap()
+                ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, expected);
+    }
     // UI 侧可观测面：等网帧出现且最终清旗
     assert!(got.iter().any(|d| d.waiting));
     assert!(!got.last().unwrap().waiting);
@@ -2500,6 +2976,10 @@ fn wait_is_interruptible_mid_sleep() {
     let exits = sys_events(&db, "net_wait_exit");
     assert_eq!(exits.len(), 1);
     assert_eq!(exits[0]["reason"], "paused");
+    let (reason,elapsed,before):(String,i64,Option<String>)=db.conn().query_row("SELECT reason,elapsed_ms,next_candidate FROM request_waits WHERE kind='network' AND after_request=?1",[exits[0]["attempt_id"].as_str().unwrap()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(reason, "paused");
+    assert!(elapsed >= 0);
+    assert!(before.is_none());
 }
 
 // ---- prompt-engineering 票 01：工具结果可见性 ----
@@ -2613,7 +3093,7 @@ fn pe04_dynamic_tail_announces_round_budget() {
     let provider = ScriptedProvider::new(vec![text_response("done")]);
     run_turn(&db, &provider, &reg, &ctx, vec![], "go").unwrap();
     let tail = provider.recorded()[0].messages.last().cloned().unwrap();
-    let ContentBlock::Text { text } = &tail.content[0] else {
+    let ContentBlock::Text { text, .. } = &tail.content[0] else {
         panic!()
     };
     let v: Value = serde_json::from_str(text).unwrap();
@@ -2626,6 +3106,7 @@ fn pe04_three_truncations_then_finish() {
     let (db, reg, ctx, _dir) = setup();
     let cut = || ChatResponse {
         content: vec![ContentBlock::Text {
+            citations: None,
             text: "part".into(),
         }],
         stop: StopReason::MaxTokens,
@@ -2665,7 +3146,7 @@ fn has_reminder(req: &ChatRequest) -> bool {
     req.messages.iter().any(|m| {
         m.role == Role::User
             && m.content.iter().any(
-                |b| matches!(b, ContentBlock::Text { text } if text.contains("Task list reminder")),
+                |b| matches!(b, ContentBlock::Text { text, .. } if text.contains("Task list reminder")),
             )
     })
 }
@@ -2745,7 +3226,7 @@ fn pe05_touching_tasks_resets_the_countdown() {
 
 fn system_text(req: &ChatRequest) -> String {
     match &req.messages[0].content[0] {
-        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Text { text, .. } => text.clone(),
         _ => panic!("system message"),
     }
 }
@@ -2858,4 +3339,50 @@ fn pe05_subagent_turn_is_never_reminded() {
 fn an_unreadable_recovery_item_reads_as_stopped() {
     let db = Db::open_in_memory().unwrap();
     assert!(super::item_stopped(&db, "q-missing"));
+}
+
+#[test]
+fn r04_compacted_search_keeps_affordable_readable_sources() {
+    let id = crate::provider::ReplayOrigin::from_http(
+        None,
+        crate::provider::ProviderKind::Anthropic,
+        "https://provider.example.test",
+        "m",
+    );
+    let mut result = crate::provider::anthropic_shape::from_response(&json!({"content":[
+        {"type":"server_tool_use","id":"srv","name":"web_search","input":{}},
+        {"type":"web_search_tool_result","tool_use_id":"srv","content":[]},
+        {"type":"text","text":"short","citations":[{"type":"web_search_result_location","url":"https://source.example.test/a","title":"Source","encrypted_index":"private","cited_text":"source excerpt ".repeat(1400)}]}
+    ]})).unwrap();
+    for b in &mut result.content {
+        match b {
+            ContentBlock::Text {
+                citations: Some(c), ..
+            } => c.origin = Some(id.clone()),
+            ContentBlock::Opaque { origin, .. } => *origin = Some(id.clone()),
+            _ => {}
+        }
+    }
+    let messages = vec![Message {
+        role: Role::Assistant,
+        content: result.content,
+    }];
+    let cap = 90;
+    assert!(estimate_tokens(&messages, Some(&id)) > cap);
+    let mut other = id.clone();
+    other.endpoint_digest.push('x');
+    assert!(
+        estimate_tokens(&messages, Some(&other)) <= cap,
+        "a different endpoint only receives readable sources"
+    );
+    let (kept, removed) = context::shrink_tool_records(messages, cap, Some(&id));
+    assert_eq!(removed.len(), 2);
+    assert!(estimate_tokens(&kept, Some(&id)) <= cap);
+    assert_eq!(
+        crate::provider::NativeCitations::message_sources(&kept[0].content)[0]
+            .title
+            .as_deref(),
+        Some("Source")
+    );
+    assert_eq!(super::visible_text(&kept[0].content), "short");
 }

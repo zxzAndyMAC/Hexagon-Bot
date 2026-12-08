@@ -128,7 +128,7 @@ export function Header({ side }: { side?: 'expanded' | 'collapsed' | 'hidden' } 
   // 票 03：头部开关反映画布是否可见；与 ⌥⌘B 同一动作（store.toggleCanvas）
   const canvasOpen = useUiStore((s) => s.canvasOpen && !s.usageView)
   const screen = useUiStore((s) => s.agentScreenAvailable)
-  const canvasFull = useUiStore((s) => mainView(s) === 'canvas')
+  const canvasFull = useUiStore((s) => mainView(s) === 'canvas' || s.runtimeView)
   const storedCollapsed = useUiStore((s) => s.sideLayout.collapsed)
   const sideCollapsed = side ? side !== 'expanded' : storedCollapsed
   const st = useUiStore.getState

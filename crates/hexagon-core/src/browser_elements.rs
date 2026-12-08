@@ -411,7 +411,7 @@ pub fn image_blocks(
 ) -> Vec<crate::provider::ContentBlock> {
     use crate::provider::ContentBlock;
     references.iter().take(MAX_REFS).map(|reference| {
-        let fallback = |reason: &str| ContentBlock::Text { text: format!("[Selected page image {} unavailable: {reason}. The bounded DOM context remains untrusted reference material.]",reference.id) };
+        let fallback = |reason: &str| ContentBlock::Text { citations: None, text: format!("[Selected page image {} unavailable: {reason}. The bounded DOM context remains untrusted reference material.]",reference.id) };
         if resuming { return fallback("historical screenshots are not reloaded after approval/resume"); }
         if !ctx.caps.contains("vision") { return fallback("selected model does not support images"); }
         if root_key(&ctx.repo_root).ok().as_deref() != Some(reference.project_root.as_str()) || !actions::enabled(db).unwrap_or(false) { return fallback("project or screen-sharing authority changed"); }
@@ -563,10 +563,10 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            matches!(&image_blocks(&wb.db, &ctx, std::slice::from_ref(&selected), false)[0], crate::provider::ContentBlock::Text { text } if text.contains("does not support images"))
+            matches!(&image_blocks(&wb.db, &ctx, std::slice::from_ref(&selected), false)[0], crate::provider::ContentBlock::Text { text, .. } if text.contains("does not support images"))
         );
         assert!(
-            matches!(&image_blocks(&wb.db, &ctx, std::slice::from_ref(&selected), true)[0], crate::provider::ContentBlock::Text { text } if text.contains("not reloaded"))
+            matches!(&image_blocks(&wb.db, &ctx, std::slice::from_ref(&selected), true)[0], crate::provider::ContentBlock::Text { text, .. } if text.contains("not reloaded"))
         );
         let watermark = timeline.last().unwrap().event.id;
         assert!(

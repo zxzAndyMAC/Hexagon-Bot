@@ -90,7 +90,8 @@ export function mockTimelineFacts(all: TimelineItem[], request: TimelineFactsReq
     }
   }
   const pairs = pairToolCalls(all)
-  facts.settled_tool_streams = request.watched_tool_streams.filter(key => pairs.some(call => call.result && call.called.event.agent_id === key.agent_id && String(call.called.event.payload.seq) === key.seq))
+  facts.settled_tool_streams = request.watched_tool_streams.filter(key => pairs.some(call => call.result && call.called.event.agent_id === key.agent_id &&
+    (key.call_event != null ? call.called.event.id === key.call_event && call.called.event.payload.action_id === key.action_id : String(call.called.event.payload.seq) === key.seq)))
   return facts
 }
 export function mockTimelineNodes(all: TimelineItem[], request: TimelineNodesRequest): TimelineNodesPage {

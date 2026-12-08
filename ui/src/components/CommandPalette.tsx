@@ -67,6 +67,7 @@ function usePushReleaseTargets() {
 export function CommandPalette({ onClose, onSettings, scope: initialScope = 'all' }: { onClose: () => void; onSettings?: () => void; scope?: PaletteScope }) {
   const { t } = useTranslation()
   const { team, artifacts, openTab, toggleSidebar, toggleCanvas, toggleCanvasFull, showConversation, toggleFocusMode, activeTab, tabs, closeTab, invalidate, pushToast, setFlowDialogOpen, setSessionLaterOpen, sessionSummary } = useUiStore()
+  const runtime = useUiStore(s => s.runtimeView)
   const laterBlocked = laterBlockedReason(sessionSummary)
   const [q, setQ] = useState('')
   // owner-followups-1015 #08（A16b「定位」）：成员行 / 消息动作作用于打开面板前焦点所在的对象——
@@ -80,6 +81,7 @@ export function CommandPalette({ onClose, onSettings, scope: initialScope = 'all
   const [openTarget] = useState(() => {
     const row = treeRowTarget()
     if (row) return row.kind === 'link' ? null : row.path
+    if (runtime) return null
     return tabPath(tabs.find((x) => x.id === activeTab))
   })
   const targetApps = useOpenWithCandidates(scope === 'openWith' ? openTarget : null).state
@@ -122,20 +124,21 @@ export function CommandPalette({ onClose, onSettings, scope: initialScope = 'all
       { id: 'n-canvas', group: 'nav', label: t('palette.canvas'), icon: 'panel-right', hint: bind('toggleCanvas'), run: () => toggleCanvas() },
       { id: 'n-canvas-full', group: 'nav', label: t('palette.canvasFull'), icon: 'expand', hint: bind('canvasFullWidth'), run: () => toggleCanvasFull() },
       { id: 'n-focus', group: 'nav', label: t('palette.focusMode'), icon: 'focus', hint: bind('focusMode'), run: () => toggleFocusMode() },
+      { id: 'n-runtime', group: 'nav', label: t('runtime.title'), icon: 'clock', hint: bind('runtimeOverview'), run: () => { useUiStore.getState().openRuntimeOverview(); window.dispatchEvent(new Event('hexagon:show-workbench')) } },
       { id: 'n-conversation', group: 'nav', label: t('palette.conversation'), icon: 'message', hint: bind('focusComposer'), run: () => showConversation() },
       { id: 'n-flow', group: 'nav', label: t('palette.flow'), icon: 'flow', keywords: ['flow', 'quality', '流程', '质量'], run: () => setFlowDialogOpen(true) },
       ...(onSettings ? [{ id: 'n-settings', group: 'nav' as const, label: t('palette.settings'), icon: 'settings' as const, hint: bind('settings'), keywords: ['settings', 'preferences'], run: onSettings }] : []),
-      ...tabItems(t, bind, tabs, activeTab, closeTab),
+      ...tabItems(t, bind, tabs, runtime ? null : activeTab, closeTab),
       ...memberItems(t, bind, memberTarget),
       ...messageItems(t, bind, msgHost),
-      ...pathItems(t, bind, tabs, activeTab),
+      ...pathItems(t, bind, tabs, runtime ? null : activeTab),
       // #31：「打开方式…」切到只列编辑器的视图（同 openWith 键位），不关面板。
       { id: 'n-open-with', group: 'nav', label: t('palette.openWith'), icon: 'external', hint: bind('openWith'), keepOpen: true,
         keywords: ['open with', 'ide', 'editor', 'vscode', 'xcode', '编辑器'], run: () => { setScope('openWith'); setQ('') } },
       ...quickOpenItems(t, artifacts, team, openTab),
     ]
     return list
-  }, [t, scope, openTarget, targetApps, projectApps, memberTarget, msgHost, team, artifacts, openTab, toggleSidebar, toggleCanvas, toggleCanvasFull, showConversation, toggleFocusMode, closeTab, activeTab, tabs, pushToast, setFlowDialogOpen, setSessionLaterOpen, laterBlocked, onSettings, pushTargets, startPush, invalidate, releases, picking])
+  }, [t, runtime, scope, openTarget, targetApps, projectApps, memberTarget, msgHost, team, artifacts, openTab, toggleSidebar, toggleCanvas, toggleCanvasFull, showConversation, toggleFocusMode, closeTab, activeTab, tabs, pushToast, setFlowDialogOpen, setSessionLaterOpen, laterBlocked, onSettings, pushTargets, startPush, invalidate, releases, picking])
 
   // ui-audit 票 09（P3-19）：keywords 参与匹配（英文动词/缩写），
   // 最近使用项置顶（localStorage hexagon.palette.recents）。

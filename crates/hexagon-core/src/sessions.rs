@@ -80,13 +80,24 @@ impl Ring {
 /// bash 输出瞬时增量，壳层 emit 到 webview。与 TurnDelta 同纪律：
 /// **不落库、只增不重放**——持久层照旧是 tool_result 事件全量。
 /// `seq` 对 tool_called 载荷的调用序（"r{round}:i{index}"），UI 据此
-/// 把流挂到在途调用卡；None=非回合路径（owner resolve 等不经重放的
-/// 调用），UI 回退按该 agent 最新在途 bash 匹配。
+/// 与旧调用序对照；I09 展示只按持久动作及发起事件绑定。
 #[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct ToolOutputDelta {
     pub agent_id: String,
     pub seq: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub action_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub call_event: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub turn_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub root_turn_id: Option<i64>,
     /// "stdout" | "stderr"
     pub stream: String,
     pub text: String,
@@ -100,7 +111,16 @@ pub type OutputTap = Arc<Mutex<OutputTapCb>>;
 /// 绑定到某次调用的口子：归属元数据 + 回调。后台任务的 Shared 活得
 /// 比调用久——其输出终身记到 spawn 时那个 seq 名下（票 04 裁决：
 /// 后台进程就是那 call 的子嗣，归属随进程不随时间窗）。
+#[derive(Clone, Default)]
+struct OutputOrigin {
+    action: Option<String>,
+    event: Option<i64>,
+    turn: Option<i64>,
+    root: Option<i64>,
+}
+
 struct BoundTap {
+    origin: OutputOrigin,
     agent_id: String,
     seq: Option<String>,
     cb: OutputTap,
@@ -112,7 +132,7 @@ struct Shared {
     st: Mutex<SharedState>,
     cond: Condvar,
     /// 输出口子（票 04）：reader 线程每段字节顺手推 UI。
-    tap: Mutex<Option<BoundTap>>,
+    tap: Option<BoundTap>,
 }
 
 #[derive(Default)]
@@ -144,7 +164,7 @@ impl Shared {
         Arc::new(Self {
             st: Mutex::new(SharedState::default()),
             cond: Condvar::new(),
-            tap: Mutex::new(tap),
+            tap,
         })
     }
 }
@@ -270,10 +290,14 @@ fn reader_to_ring<R: Read>(mut r: R, shared: Arc<Shared>, is_out: bool, eof_done
                 shared.cond.notify_all();
                 // 票 04：瞬时口子——字节原样推 UI 展示层，utf8 有损可接受。
                 // 锁序：st 已放，tap 锁独立；回调只做 emit 不回探会话表。
-                if let Some(t) = shared.tap.lock().unwrap().as_ref() {
+                if let Some(t) = shared.tap.as_ref() {
                     let d = ToolOutputDelta {
                         agent_id: t.agent_id.clone(),
                         seq: t.seq.clone(),
+                        action_id: t.origin.action.clone(),
+                        call_event: t.origin.event,
+                        turn_id: t.origin.turn,
+                        root_turn_id: t.origin.root,
                         stream: if is_out { "stdout" } else { "stderr" }.into(),
                         text: String::from_utf8_lossy(&buf[..n]).into_owned(),
                     };
@@ -385,8 +409,8 @@ impl Session {
         crate::evaluation::control::checkpoint(&ctx.repo_root)?;
         let mut child = sh_command(&ctx.repo_root, &spec)?.spawn()?;
         let stdin = child.stdin.take().unwrap();
-        // 会话 Shared 跨命令复用——口子不随 spawn 绑死，exec_on
-        // 每条命令换绑（票 04）。
+        // Named shells share both pipes across commands. Their bytes have
+        // session provenance only; a command result remains available after return.
         let shared = Shared::new(None);
         let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         std::thread::spawn({
@@ -448,6 +472,7 @@ impl Drop for Session {
 pub struct SessionTable {
     inner: Arc<Mutex<TableState>>,
     call_meta: Option<(String, Option<String>)>,
+    origin: OutputOrigin,
 }
 
 impl std::fmt::Debug for SessionTable {
@@ -521,12 +546,30 @@ impl SessionTable {
         Self {
             inner: self.inner.clone(),
             call_meta: Some((agent_id.into(), seq.map(Into::into))),
+            origin: OutputOrigin::default(),
         }
+    }
+    pub(crate) fn for_action(
+        &self,
+        db: &crate::db::Db,
+        ctx: &crate::tools::ToolContext,
+        action: &str,
+        seq: Option<&str>,
+    ) -> Self {
+        let mut bound = self.for_call(&ctx.agent_id, seq);
+        // The persisted invocation, including a saved permission's original turn,
+        // owns background output. A delivery-time agent/seq can name a different call.
+        if let Ok(origin)=db.conn().query_row("SELECT min(id),min(turn_id),min(root_turn_id) FROM (SELECT id,turn_id,root_turn_id FROM events WHERE project_id=?1 AND action_id=?2 AND kind='tool_called' AND agent_id=?3 AND stage_run_id IS ?4 LIMIT 2) HAVING count(*)=1",
+            rusqlite::params![ctx.project_id,action,ctx.agent_id,ctx.stage_run_id],|r|Ok(OutputOrigin{action:Some(action.into()),event:Some(r.get(0)?),turn:r.get(1)?,root:r.get(2)?})){
+            bound.origin=origin;
+        }
+        bound
     }
     fn bound_tap(&self) -> Option<BoundTap> {
         let t = self.inner.lock().unwrap();
         match (&t.tap, self.call_meta.as_ref()) {
             (Some(cb), Some((a, s))) => Some(BoundTap {
+                origin: self.origin.clone(),
                 agent_id: a.clone(),
                 seq: s.clone(),
                 cb: cb.clone(),
@@ -840,10 +883,11 @@ impl SessionTable {
         }
         // nonce 先于命令落 shared——读线程从命令第一个字节起就在剥哨兵
         let script = format!("{cmd}\necho \"__HX_DONE_{nonce}_$?__\"\n");
-        // Bind before writing: a short command can emit before write_all returns.
-        *sess.shared.tap.lock().unwrap() = self.bound_tap();
+        // I09: a persistent shell can retain writers from an earlier command
+        // after its stdout sentinel. Its shared pipes prove no per-action
+        // ownership. Per-process oneshot and background taps remain immutable.
+        ctx.begin_tool_execution();
         if let Err(e) = sess.stdin.lock().unwrap().write_all(script.as_bytes()) {
-            *sess.shared.tap.lock().unwrap() = None;
             let mut st = sess.shared.st.lock().unwrap();
             st.nonce = None;
             return Err(ToolError::Exec(format!("write to session {name}: {e}")));
@@ -851,13 +895,11 @@ impl SessionTable {
         let deadline = Instant::now() + timeout;
         let waiting = wait_controlled(&sess.shared, deadline, &ctx.repo_root);
         if let Err(e) = waiting {
-            *sess.shared.tap.lock().unwrap() = None;
             sess.kill();
             self.inner.lock().unwrap().sessions.remove(name);
             return Err(ToolError::Exec(format!("evaluation interrupted: {e}")));
         }
         let timed_out = waiting.unwrap();
-        *sess.shared.tap.lock().unwrap() = None;
         if let Err(error) = Self::read_result(&sess.shared, ctx) {
             sess.kill();
             self.inner.lock().unwrap().sessions.remove(name);
@@ -1168,6 +1210,7 @@ fn spawn_task_handle(
     // D09: acquiring the repository lease can wait across a stop.
     crate::evaluation::control::checkpoint(&ctx.repo_root)?;
     let command_started = Instant::now();
+    ctx.begin_tool_execution();
     let mut child = c.spawn()?;
     let pid = child.id();
     // 任务的 Shared 就是这条进程的——口子随 spawn 绑死，进程终身

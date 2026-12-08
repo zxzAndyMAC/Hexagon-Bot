@@ -33,6 +33,35 @@ pub enum ProvidersError {
     Http(String),
 }
 
+/// 供应商原生服务端 web_search 能力声明状态（R01 / ADR 0095）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub enum NativeWebSearchSupport {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+/// 拉取模型目录时记录的服务端 web_search 证据（R01 / ADR 0095）。
+/// 与按模型名推断的 `caps` 分开：明确 false 覆盖推断；旧条目缺该字段或
+/// 端点/协议变化时按未知处理，不得在加载时将推断升级为支持事实。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub struct NativeWebSearchMeta {
+    pub support: NativeWebSearchSupport,
+    pub protocol: ProviderKind,
+    /// 拉取时的规范请求端点（`provider_url::request_url(&def.kind, &def.base_url)`）；
+    /// 对外 IPC 视图经 `data_boundary::hidden_url` 遮蔽，不暴露路径/查询令牌。
+    pub endpoint: String,
+    #[ts(type = "number")]
+    pub fetched_at_ms: i64,
+    /// 目录声明且适配器认可的服务端工具契约版本（如 `web_search_20250305`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tool_version: Option<String>,
+}
+
 /// 模型目录条目：拉取/手添的模型 + 能力标记。
 /// caps 词表见 docs/glossary.html：对话能力、输入/输出模态、嵌入/重排等目录标记。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ts_rs::TS)]
@@ -59,6 +88,10 @@ pub struct ModelEntry {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub max_output: Option<u64>,
+    /// 服务端原生 web_search 目录证据（R01 / ADR 0095）；旧配置缺省为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub native_web_search: Option<NativeWebSearchMeta>,
 }
 
 /// 一个供应商实例。
@@ -323,6 +356,20 @@ pub fn slot_ready(doc: &ProviderDoc, store: &dyn CredentialStore, slot: &str) ->
     )
 }
 
+/// I07 uses the request owner's loopback/key rule at registration. Only the
+/// classification leaves the owner; neither configuration URLs nor keys enter
+/// the inspector's published snapshot.
+pub(crate) fn credential_state(def: &ProviderDef, store: &dyn CredentialStore) -> &'static str {
+    match store.get(&crate::credentials::provider_key_name(&def.id)) {
+        Err(_) => "unknown",
+        Ok(key) => match crate::provider_loopback::decide(key, &def.base_url) {
+            crate::provider_loopback::Auth::Missing => "missing",
+            crate::provider_loopback::Auth::Keyless => "keyless",
+            crate::provider_loopback::Auth::Key(_) => "present",
+        },
+    }
+}
+
 /// 从配置造一个真实供应商；key 在调用时才从 creds 取（轮换不用重启）。
 /// 票 02：模型元数据（窗口/输出上限）随实例带上——撞限闸和 max_tokens
 /// 都以「实际服务的那个模型」为准，不回去重读配置（槽位回退已由
@@ -332,17 +379,20 @@ pub fn make_provider(
     model: &str,
     creds: Arc<dyn CredentialStore>,
 ) -> Arc<dyn ModelProvider> {
-    Arc::new(HttpProvider::new(
-        def.kind.clone(),
-        def.base_url.clone(),
-        model.to_string(),
-        crate::credentials::provider_key_name(&def.id),
-        creds,
-        crate::provider::ModelMeta {
-            context_window: window_of(def, model),
-            max_output: max_output_of(def, model),
-        },
-    ))
+    Arc::new(
+        HttpProvider::new(
+            def.kind.clone(),
+            def.base_url.clone(),
+            model.to_string(),
+            crate::credentials::provider_key_name(&def.id),
+            creds,
+            crate::provider::ModelMeta {
+                context_window: window_of(def, model),
+                max_output: max_output_of(def, model),
+            },
+        )
+        .with_provider_id(def.id.clone()),
+    )
 }
 
 /// 按槽位绑定注册进 Workbench（壳层 open 后调用）：
@@ -506,6 +556,15 @@ pub(crate) fn fetch_catalog(
         .timeout_global(Some(std::time::Duration::from_secs(30)))
         .build()
         .into();
+    let fetched_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let catalog_ctx = CatalogFetchContext {
+        protocol: def.kind.clone(),
+        endpoint: crate::provider_url::request_url(&def.kind, &def.base_url),
+        fetched_at_ms,
+    };
     let mut models = Vec::new();
     let mut after: Option<String> = None;
     let mut seen = std::collections::HashSet::new();
@@ -549,7 +608,10 @@ pub(crate) fn fetch_catalog(
             .unwrap_or(&v)
             .as_array()
             .ok_or_else(|| CatalogFailure::invalid("invalid model catalog"))?;
-        models.extend(page.iter().filter_map(catalog_model));
+        models.extend(
+            page.iter()
+                .filter_map(|item| catalog_model_with_context(item, Some(&catalog_ctx))),
+        );
         let next = if google {
             match v["nextPageToken"].as_str().filter(|s| !s.is_empty()) {
                 Some(next) => next,
@@ -577,13 +639,27 @@ pub(crate) fn fetch_catalog(
     Ok(models)
 }
 
+pub(crate) struct CatalogFetchContext {
+    pub protocol: ProviderKind,
+    pub endpoint: String,
+    pub fetched_at_ms: i64,
+}
+
 // Owner 2026-10-01: /models formerly discarded every field except id, incorrectly
 // granting tools to embedding/rerank models. Read documented Anthropic/OpenRouter
 // metadata first. A false negative needs manual correction; a false positive can
 // expose unsupported tools. Explicit false/empty metadata therefore beats guesses.
 // Sources: platform.claude.com/docs/en/api/models/list;
 // openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties.
+#[cfg(test)]
 fn catalog_model(v: &Value) -> Option<ModelEntry> {
+    catalog_model_with_context(v, None)
+}
+
+pub(crate) fn catalog_model_with_context(
+    v: &Value,
+    ctx: Option<&CatalogFetchContext>,
+) -> Option<ModelEntry> {
     let id = v["id"]
         .as_str()
         .or_else(|| {
@@ -744,6 +820,39 @@ fn catalog_model(v: &Value) -> Option<ModelEntry> {
             set("tools", false);
         }
     }
+    // R01 / ADR 0095: read capabilities.server_tools.web_search.supported during
+    // catalog fetch and record support/endpoint/protocol/timestamp without extra
+    // network probes per turn. Explicit false overrides name guesses.
+    let ws = &v["capabilities"]["server_tools"]["web_search"];
+    let ws_supported = ws["supported"].as_bool();
+    let ws_tool_version = ws["tool_version"]
+        .as_str()
+        .or_else(|| ws["type"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            ws["versions"].as_array().and_then(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .find(|s| *s == crate::search_route::ANTHROPIC_WEB_SEARCH_TOOL_VERSION)
+                    .map(str::to_string)
+            })
+        });
+    if let Some(supported) = ws_supported {
+        set("web", supported);
+    }
+    let native_web_search = ctx.map(|c| NativeWebSearchMeta {
+        support: match ws_supported {
+            Some(true) => NativeWebSearchSupport::Supported,
+            Some(false) => NativeWebSearchSupport::Unsupported,
+            None => NativeWebSearchSupport::Unknown,
+        },
+        protocol: c.protocol.clone(),
+        endpoint: c.endpoint.clone(),
+        fetched_at_ms: c.fetched_at_ms,
+        tool_version: ws_tool_version,
+    });
+
     let positive = |v: &Value| v.as_u64().filter(|n| *n > 0);
     Some(ModelEntry {
         id: id.into(),
@@ -766,6 +875,7 @@ fn catalog_model(v: &Value) -> Option<ModelEntry> {
             .or_else(|| positive(&v["max_tokens"]))
             .or_else(|| positive(&v["top_provider"]["max_completion_tokens"]))
             .or_else(|| infer_max_output(id)),
+        native_web_search,
     })
 }
 

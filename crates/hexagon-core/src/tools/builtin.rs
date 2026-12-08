@@ -548,6 +548,9 @@ fn repo_search(
 /// timeout_ms 不参与匹配（票 05-④，sessions.rs 头注）。
 pub struct Bash;
 impl Tool for Bash {
+    fn measures_dispatch(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "bash"
     }

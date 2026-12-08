@@ -21,7 +21,7 @@ pub enum DelegationError {
 /// The correction rounds one business decision may spend (spec: 三轮).
 pub const MAX_ROUNDS: i64 = 3;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct DelegationStatus {
     pub enabled: bool,
@@ -46,6 +46,12 @@ impl Grant {
 }
 
 pub fn status(db: &Db, project_id: &str) -> DelegationStatus {
+    // Execution keeps fail-closed semantics. The I07 read surface must tell a
+    // failed read apart from an owner who switched delegation off.
+    read_status(db, project_id).unwrap_or_default()
+}
+
+pub(crate) fn read_status(db: &Db, project_id: &str) -> Result<DelegationStatus, rusqlite::Error> {
     let row: Option<(String, i64, i64, i64)> = db
         .conn()
         .query_row(
@@ -53,10 +59,8 @@ pub fn status(db: &Db, project_id: &str) -> DelegationStatus {
             [project_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .optional()
-        .ok()
-        .flatten();
-    match row {
+        .optional()?;
+    Ok(match row {
         Some((id, generation, 1, paused)) => DelegationStatus {
             enabled: true,
             paused: paused == 1,
@@ -69,19 +73,20 @@ pub fn status(db: &Db, project_id: &str) -> DelegationStatus {
             generation,
             delegation_id: None,
         },
-        None => DelegationStatus {
-            enabled: false,
-            paused: false,
-            generation: 0,
-            delegation_id: None,
-        },
+        None => DelegationStatus::default(),
+    })
+}
+
+impl DelegationStatus {
+    pub(crate) fn active(&self) -> bool {
+        self.enabled && !self.paused && self.delegation_id.is_some()
     }
 }
 
 /// The active grant, if delegation is on.
 pub fn current(db: &Db, project_id: &str) -> Option<Grant> {
     let s = status(db, project_id);
-    (s.enabled && !s.paused).then_some(())?;
+    s.active().then_some(())?;
     Some(Grant {
         delegation_id: s.delegation_id?,
         generation: s.generation,

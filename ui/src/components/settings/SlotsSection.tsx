@@ -1,9 +1,7 @@
 // 设置「槽位绑定」分区：角色模型槽 → 供应商 + 模型（Cherry「默认模型」位）。
-// 2026-10-26 负责人裁决：原先挂在「模型服务」详情栏底部，跟着所选供应商一起出现、要往下翻才看得到；
-// 拆成独立分区、导航紧跟「模型服务」之下。被否决：在模型服务页内另起一块——列表 | 详情布局里没有
-// 不随所选供应商滚动的位置，槽位表仍会埋在详情下面。
+// E14a（2026-12-02 UX 决议）：搜索后端是全局设置，置于槽位表下方的 E1 Group/Card；不新增导航。
 // 数据同源：读写都走 providers.json 的 slots（api.listProviders / setSlotBinding）。
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, errText, type ProviderPreset, type ProviderView, type ProvidersView, type RoleDef } from '../../api'
 import { providerKeyReady } from '../../providerGate'
@@ -18,6 +16,10 @@ import { NativeSelect } from '@/components/ui/native-select'
 import { ProviderIcon } from '../ProviderIcon'
 import { SetHead, SetWrap } from './kit'
 
+function visibleSearchEndpoint(endpoint: string | null | undefined) {
+  return endpoint?.split(' [stored:')[0]?.trim() ?? ''
+}
+
 export function SlotsSection() {
   const { t } = useTranslation()
   const [doc, setDoc] = useState<ProvidersView>({ providers: [], slots: {} })
@@ -26,10 +28,72 @@ export function SlotsSection() {
   const [err, setErr] = useState('')
   // 票 19：配置读回前槽位行会随绑定重挂（SlotRow 的 key 含绑定），聚焦要等首次读回之后。
   const [loaded, setLoaded] = useState(false)
+  const loadedRef = useRef(false)
+  const [searchSecret, setSearchSecret] = useState('')
+  const [searchBackend, setSearchBackend] = useState('')
+  const [searchBusy, setSearchBusy] = useState(false)
+  const [searchErr, setSearchErr] = useState('')
+  const [searchErrorField, setSearchErrorField] = useState<'key' | 'endpoint' | null>(null)
+  const [searchRemoved, setSearchRemoved] = useState(false)
+  const [searchEndpoint, setSearchEndpoint] = useState('')
+  const [focusSearchBackend, setFocusSearchBackend] = useState(false)
+  const searchBackendRef = useRef('')
+  const searchEndpointRef = useRef<string | undefined>(undefined)
+
+  const saveSearch = async () => {
+    setSearchBusy(true); setSearchErr(''); setSearchErrorField(null); setSearchRemoved(false)
+    try {
+      const sameBackend = doc.search?.backend === searchBackend
+      const retainedEndpoint = sameBackend && searchBackend === 'custom'
+        ? doc.search?.endpoint ?? undefined
+        : undefined
+      const enteredEndpoint = searchEndpoint.trim()
+      const endpoint = searchBackend === 'custom'
+        ? (enteredEndpoint && enteredEndpoint !== visibleSearchEndpoint(retainedEndpoint)
+          ? enteredEndpoint
+          : retainedEndpoint)
+        : undefined
+      await api.saveSearchBackend(searchBackend, endpoint, searchSecret.trim() || undefined)
+      setSearchSecret(''); await reload()
+    } catch (e) {
+      setSearchErr(errText(e))
+      setSearchErrorField(searchBackend === 'custom' ? 'endpoint' : 'key')
+    } finally { setSearchBusy(false) }
+  }
+
+  const removeSearch = async () => {
+    setSearchBusy(true); setSearchErr(''); setSearchErrorField(null)
+    try {
+      await api.removeSearchBackend()
+      setSearchSecret(''); setSearchBackend(''); setSearchEndpoint(''); setSearchRemoved(true); await reload()
+      setFocusSearchBackend(true); setSearchBusy(false)
+    } catch (e) { setSearchErr(errText(e)); setSearchErrorField(null); setSearchBusy(false) }
+  }
 
   const reload = useCallback(async () => {
     try {
-      setDoc(await api.listProviders())
+      const next = await api.listProviders()
+      setDoc(next)
+      const nextBackend = next.search?.backend ?? ''
+      const nextEndpoint = next.search?.endpoint ?? undefined
+      const backendChanged = searchBackendRef.current !== nextBackend
+      const endpointChanged = loadedRef.current
+        && searchBackendRef.current === nextBackend
+        && searchEndpointRef.current !== nextEndpoint
+      if (!loadedRef.current || backendChanged || endpointChanged) {
+        // A first asynchronous read may complete after a draft was typed; it
+        // must invalidate that draft even when both snapshots say custom.
+        // Endpoint changes also invalidate a key draft because the old secret
+        // must never be submitted to a new destination.
+        setSearchSecret('')
+        setSearchEndpoint('')
+        setSearchErr(''); setSearchErrorField(null)
+      }
+      searchBackendRef.current = nextBackend
+      searchEndpointRef.current = nextEndpoint
+      loadedRef.current = true
+      setSearchBackend(nextBackend)
+      setSearchEndpoint(next.search?.backend === 'custom' ? visibleSearchEndpoint(next.search.endpoint) : '')
       setLoaded(true)
     } catch { /* 忽略：空档/读档失败按空表 */ }
   }, [])
@@ -50,6 +114,12 @@ export function SlotsSection() {
     row?.scrollIntoView?.({ block: 'center' })
     row?.querySelector('select')?.focus()
   }, [loaded])
+
+  useEffect(() => {
+    if (!focusSearchBackend || searchBusy) return
+    setFocusSearchBackend(false)
+    document.getElementById('search-backend-select')?.focus()
+  }, [focusSearchBackend, searchBusy])
 
   // 槽位集合：预置角色的 model_slot ∪ 产品固定槽 ∪ 已绑定键
   const slotNames = useMemo(() => {
@@ -80,6 +150,37 @@ export function SlotsSection() {
     const missingKey = doc.providers.filter((p) => p.enabled && !providerKeyReady(p)).length
     return { total: slotNames.length, bound, blocked, missingKey }
   }, [slotNames, doc])
+
+  const sameBackendKey = doc.search_key_set_by_backend?.[searchBackend] === true
+    || (doc.search?.backend === searchBackend && doc.search_key_set === true)
+  const keyRequired = searchBackend !== '' && searchBackend !== 'custom'
+  const customEndpointMissing = searchBackend === 'custom' && !searchEndpoint.trim() && !(doc.search?.backend === 'custom' && doc.search.endpoint)
+  const persistedBackend = doc.search?.backend === searchBackend
+  const persistedEndpoint = persistedBackend && !!doc.search?.endpoint
+  const persistedReady = persistedBackend && (!keyRequired || sameBackendKey) && (searchBackend !== 'custom' || persistedEndpoint)
+  const searchState = searchBusy
+    ? 'saving'
+    : searchErr
+      ? 'failed'
+      : searchRemoved
+        ? 'removed'
+        : !searchBackend
+          ? 'unconfigured'
+          : customEndpointMissing
+            ? 'missing'
+            : !persistedReady
+            ? 'missing'
+            : 'configured'
+  const searchStatusText = searchBusy || searchErr || searchRemoved
+    ? t(`providers.searchState_${searchState}`)
+    : customEndpointMissing
+      ? t('providers.searchEndpoint')
+      : !persistedReady && (sameBackendKey || searchSecret.trim().length > 0 || (searchBackend === 'custom' && searchEndpoint.trim().length > 0))
+        ? t('providers.searchState_unsaved')
+        : t(`providers.searchState_${searchState}`)
+  const searchSaveDisabled = searchBusy || !searchBackend || (searchBackend === 'custom'
+    ? !searchEndpoint.trim() && !(doc.search?.backend === 'custom' && doc.search.endpoint)
+    : keyRequired && !sameBackendKey && !searchSecret.trim())
 
   return (
     <SetWrap wide>
@@ -123,6 +224,32 @@ export function SlotsSection() {
           )
         })}
       </div>
+      <section className="mt-4 rounded-[var(--r-card)] bg-[var(--app-card)] p-3 shadow-[var(--shadow-card)]" aria-labelledby="search-backend-heading" aria-busy={searchBusy}>
+        <h3 id="search-backend-heading" className="text-[13px] font-semibold text-ink">{t('providers.searchTitle')}</h3>
+        <p className="mt-1 text-[12px] text-ink-3">{t('providers.searchHint')}</p>
+        <div id="search-backend-status" role="status" aria-live="polite" className="mt-2 text-[12px] text-ink-3">{searchStatusText}</div>
+        {searchErr && <div id="search-backend-error" role="alert" className="mt-2 text-[12.5px] text-red-ink">{searchErr}</div>}
+        <label className="mt-2 block text-[12px] text-ink-2" htmlFor="search-backend-select">{t('providers.searchBackend')}</label>
+        <NativeSelect id="search-backend-select" aria-label={t('providers.searchBackend')} value={searchBackend} disabled={searchBusy} onChange={(e) => { searchBackendRef.current = e.target.value; setSearchBackend(e.target.value); setSearchSecret(''); setSearchEndpoint(''); setSearchRemoved(false); setSearchErr('') }}>
+          <option value="">{t('providers.searchUnconfigured')}</option>
+          <option value="deepseek">{t('providers.searchDeepSeek')}</option>
+          <option value="brave">Brave</option>
+          <option value="custom">{t('providers.searchCustom')}</option>
+        </NativeSelect>
+        {searchBackend === 'deepseek' && <p className="mt-2 text-[12px] text-ink-3">{t('providers.searchFixedEndpoint')}</p>}
+        {searchBackend === 'custom' && <>
+          <label className="mt-2 block text-[12px] text-ink-2" htmlFor="search-backend-endpoint">{t('providers.searchEndpoint')}</label>
+          <Input id="search-backend-endpoint" type="url" value={searchEndpoint} onChange={(e) => setSearchEndpoint(e.target.value)} placeholder={t('providers.searchEndpoint')} aria-invalid={searchErrorField === 'endpoint'} aria-describedby={searchErrorField === 'endpoint' ? 'search-backend-error' : undefined} disabled={searchBusy} />
+        </>}
+        {searchBackend && <>
+          <label className="mt-2 block text-[12px] text-ink-2" htmlFor="search-backend-key">{t('providers.searchKey')}</label>
+          <Input id="search-backend-key" name="search-backend-key" type="password" autoComplete="new-password" value={searchSecret} onChange={(e) => setSearchSecret(e.target.value)} placeholder={sameBackendKey ? t('providers.keyKeep') : t('providers.searchKey')} aria-busy={searchBusy} aria-invalid={searchErrorField === 'key'} aria-describedby={searchErrorField === 'key' ? 'search-backend-error' : undefined} disabled={searchBusy} />
+        </>}
+        <div className="mt-2 flex gap-2">
+          <Button size="xs" loading={searchBusy} disabled={searchSaveDisabled} aria-disabled={searchSaveDisabled} aria-describedby={searchSaveDisabled ? 'search-backend-status' : undefined} title={searchSaveDisabled ? searchStatusText : undefined} onClick={saveSearch}>{t('providers.searchSave')}</Button>
+          {doc.search && <Button size="xs" variant="ghost" disabled={searchBusy} onClick={removeSearch}>{t('providers.searchRemove')}</Button>}
+        </div>
+      </section>
     </SetWrap>
   )
 }

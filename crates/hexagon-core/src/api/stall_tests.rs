@@ -176,7 +176,7 @@ fn last_request_text(p: &ScriptedProvider) -> String {
         .iter()
         .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
-            crate::provider::ContentBlock::Text { text } => Some(text.clone()),
+            crate::provider::ContentBlock::Text { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect::<Vec<_>>()

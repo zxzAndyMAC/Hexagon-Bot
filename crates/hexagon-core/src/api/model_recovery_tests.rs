@@ -184,6 +184,73 @@ fn first_token_auth_failure_is_immediate_and_retry_resends_the_exact_request() {
 }
 
 #[test]
+fn mcp_saved_request_retry_keeps_the_original_service_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join(".hexagon/mcp.json");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    let peer = dir.path().join("fixture.cjs");
+    std::fs::write(&peer, crate::mcp::TEST_PEER).unwrap();
+    let save = |version| {
+        std::fs::write(
+            &manifest,
+            serde_json::json!([{
+                "name":"A","command":"node","args":[peer],"env":{"V":version}
+            }])
+            .to_string(),
+        )
+        .unwrap()
+    };
+    save("first");
+    let mut wb = worker_wb(dir.path());
+    crate::roles::set_grants(&wb.db, "a0", "mcp", &["A".into()]).unwrap();
+    let old = wb
+        .registry
+        .get("mcp:A:echo")
+        .unwrap()
+        .mcp_generation()
+        .unwrap()
+        .to_owned();
+    wb.register_provider(
+        "default",
+        Arc::new(Faulty::new(vec![Step::Fail(http(401))])),
+    );
+    assert!(wb.run_instance("a0", "Invoke the local fixture.").is_err());
+    let card = turn_card(&wb);
+    save("second");
+    let ctrl = wb.mcp_control().unwrap();
+    assert_eq!(
+        ctrl.apply("A", Some(&ctrl.configuration().saved[0].version)),
+        crate::mcp::McpApplyOutcome::Applying
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while wb.registry.get("mcp:A:echo").is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let retry = Arc::new(Faulty::new(vec![
+        Step::Reply(tool_response(vec![(
+            "saved",
+            "mcp:A:echo",
+            serde_json::json!({}),
+        )])),
+        Step::Reply(text_response("Finished")),
+    ]));
+    wb.register_provider("default", retry.clone());
+    wb.retry_model_request(&card.id).unwrap();
+    assert!(request_text(&retry.sent()[1]).contains("configuration changed"));
+    let ledger: (String, String, Option<String>) = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT mcp_generation,state,question_id FROM tool_actions WHERE tool='mcp:A:echo'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(ledger, (old, "failed".into(), None));
+}
+
+#[test]
 fn planning_failure_resumes_the_saved_planning_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut wb = worker_wb(dir.path());
@@ -191,6 +258,30 @@ fn planning_failure_resumes_the_saved_planning_request() {
     wb.register_provider("default", first.clone());
     assert!(wb.dispatch("worker", "Write the spec.", &[]).is_err());
     let card = turn_card(&wb);
+    // I02: ordinary export must not become a recovery bundle.  Export the
+    // synthetic failed checkpoint, then continue through the same Workbench
+    // recovery façade; the original event remains available to recovery.
+    let export_path = dir.path().join("ordinary-export.json");
+    wb.db
+        .export_events(
+            &wb.project_id,
+            &export_path,
+            &crate::trace::ExportFilter::default(),
+        )
+        .unwrap();
+    let exported = std::fs::read_to_string(&export_path).unwrap();
+    let exported_json: Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(exported_json["format"], "hexagon-trace-export");
+    assert!(exported_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["omitted"].to_string().contains("internal_request")));
+    assert!(!exported_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["payload"].to_string().contains("Write the spec.")));
     let next = Arc::new(Faulty::new(vec![
         Step::Reply(text_response("Plan: outline then write.")),
         Step::Reply(text_response("Spec written.")),
@@ -254,6 +345,42 @@ fn partial_reply_is_unfinished_and_never_joins_the_new_answer() {
         1,
         "the failed attempt stays in history"
     );
+}
+
+#[test]
+fn r04_private_native_checkpoint_resumes_without_public_replay_material() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(dir.path());
+    let response = crate::provider::anthropic_shape::from_response(&json!({
+        "stop_reason":"tool_use", "content":[
+            {"type":"text","text":"A sourced answer.","citations":[{"type":"unknown_fixture","private":"checkpoint-fixture-secret"}]},
+            {"type":"tool_use","name":"fs_read","id":"read1","input":{"path":"a.txt"}}
+        ]
+    })).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "fixture").unwrap();
+    let first = Arc::new(Faulty::new(vec![
+        Step::Reply(response),
+        Step::Fail(http(401)),
+    ]));
+    wb.register_provider("default", first.clone());
+    assert!(wb.run_instance("a0", "Read a.txt.").is_err());
+    let card = turn_card(&wb);
+    let public = wb.db.timeline("p1", None, 200, None).unwrap();
+    assert!(!serde_json::to_string(&public)
+        .unwrap()
+        .contains("checkpoint-fixture-secret"));
+    assert!(public
+        .iter()
+        .any(|item| item.event.payload["kind"] == "model_request_checkpoint"));
+    let next = Arc::new(Faulty::new(vec![Step::Reply(text_response("done"))]));
+    wb.register_provider("default", next.clone());
+    wb.retry_model_request(&card.id).unwrap();
+    let saved = request_text(&first.sent()[1]);
+    assert!(saved.contains("checkpoint-fixture-secret"));
+    assert_eq!(request_text(&next.sent()[0]), saved);
+    assert!(!crate::provider::openai_shape::to_request(&next.sent()[0])
+        .to_string()
+        .contains("checkpoint-fixture-secret"));
 }
 
 #[test]

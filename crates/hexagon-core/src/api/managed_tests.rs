@@ -304,9 +304,10 @@ fn a_new_attempt_that_is_unknown_again_is_abandoned_without_a_second_try() {
     // The same state the product reaches when a dispatched attempt's effect
     // becomes uncertain: linked pending attempt -> unknown, origin card closed.
     let ctx = wb.ctx_for("a0", None);
-    let next = crate::actions::new_owner_attempt(&wb.db, &ctx, &action, "retry", true, "owner")
-        .unwrap()
-        .id;
+    let next =
+        crate::actions::new_owner_attempt(&wb.db, &ctx, &action, "retry", true, "owner", None)
+            .unwrap()
+            .id;
     wb.db
         .conn()
         .execute(

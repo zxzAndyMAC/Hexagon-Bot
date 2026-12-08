@@ -64,7 +64,10 @@ impl ScriptedStep {
     fn to_response(&self, i: usize) -> ChatResponse {
         match self {
             Self::Text { text } => ChatResponse {
-                content: vec![ContentBlock::Text { text: text.clone() }],
+                content: vec![ContentBlock::Text {
+                    citations: None,
+                    text: text.clone(),
+                }],
                 stop: StopReason::EndTurn,
                 usage: Default::default(),
             },
@@ -84,7 +87,10 @@ impl ScriptedStep {
             Self::Resp { response } => {
                 let mut content = Vec::new();
                 if let Some(t) = &response.text {
-                    content.push(ContentBlock::Text { text: t.clone() });
+                    content.push(ContentBlock::Text {
+                        citations: None,
+                        text: t.clone(),
+                    });
                 }
                 for (j, c) in response.tool_calls.iter().enumerate() {
                     content.push(ContentBlock::ToolUse {

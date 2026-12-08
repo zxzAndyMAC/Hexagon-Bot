@@ -235,7 +235,7 @@ impl Workbench {
                 .content
                 .iter()
                 .filter_map(|b| {
-                    if let ContentBlock::Text { text } = b {
+                    if let ContentBlock::Text { text, .. } = b {
                         Some(text.as_str())
                     } else {
                         None

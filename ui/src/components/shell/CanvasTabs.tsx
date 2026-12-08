@@ -205,7 +205,7 @@ function useRevealActive(active: string | null, count: number) {
 /** 票 09（协调裁决：票 03 偏差 4）：全宽时头部随对话收起，电脑控制状态与托管胶囊挪到页签栏右侧，
  *  Agent 操控电脑、托管开着时负责人在任何主区视图都看得见。Header 在全宽时不渲染这两件，免得双挂
  *  （ManagedPill 注册全局暂停 / 关闭键，挂两份会一键执行两次）。 */
-function FullWidthStatus() {
+export function FullWidthStatus() {
   return (
     <div data-canvas-status className="flex flex-none items-center gap-1.5 pr-1">
       <ComputerControlStatus />

@@ -27,7 +27,7 @@ const MAX_REPORTED: usize = 5;
 /// 惰性编译：子代理注册表按名直拷 mcp 工具不经 `register`，惰性才不漏。
 #[derive(Default)]
 pub(crate) struct SchemaCache {
-    compiled: Mutex<HashMap<String, Compiled>>,
+    compiled: Mutex<HashMap<String, (Value, Compiled)>>,
 }
 
 impl SchemaCache {
@@ -40,9 +40,13 @@ impl SchemaCache {
     pub(crate) fn validate(&self, name: &str, schema: &Value, input: &Value) -> Result<(), String> {
         let compiled = {
             let mut map = self.compiled.lock().unwrap();
-            map.entry(name.to_string())
-                .or_insert_with(|| compile(name, schema))
-                .clone()
+            let entry = map
+                .entry(name.to_owned())
+                .or_insert_with(|| (schema.clone(), compile(name, schema)));
+            if &entry.0 != schema {
+                *entry = (schema.clone(), compile(name, schema));
+            }
+            entry.1.clone()
         };
         match compiled {
             Some(v) => describe(&v, input),

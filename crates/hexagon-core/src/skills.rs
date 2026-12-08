@@ -111,15 +111,23 @@ pub fn validate_name(name: &str) -> Result<String, String> {
 /// presets/skills 嵌二进制却不在 loader 里，角色默认技能名全 404；
 /// global-config 票 03 修）。
 pub struct SkillLoader {
+    inspect: bool,
     dirs: Vec<PathBuf>,
     skills: BTreeMap<String, Skill>,
+    origins: BTreeMap<String, Vec<PathBuf>>,
 }
 
 impl SkillLoader {
     pub fn new(dirs: Vec<PathBuf>) -> Self {
+        Self::scan(dirs, false)
+    }
+
+    fn scan(dirs: Vec<PathBuf>, inspect: bool) -> Self {
         let mut l = Self {
+            inspect,
             dirs,
             skills: BTreeMap::new(),
+            origins: BTreeMap::new(),
         };
         l.rescan();
         l
@@ -127,12 +135,13 @@ impl SkillLoader {
 
     pub fn rescan(&mut self) {
         self.skills.clear();
+        self.origins.clear();
         // 内置层垫底——必须在 rescan 里重插（曾在 new() 插入后被这里的
         // clear() 清掉：catalog 永远空、角色默认技能名全 404，e2e_live
         // 活测实证）。path 为空路径作标记（listing 判 origin="builtin"）。
         for (name, text) in crate::presets::SKILL_FILES {
-            if let Some(s) = parse_skill_text(text, name, PathBuf::new()) {
-                self.skills.insert(s.name.clone(), s);
+            if let Some(s) = parse_text(text, name, PathBuf::new(), !self.inspect) {
+                self.insert(s);
             }
         }
         // 顺序即优先级：先扫的被后扫的覆盖（内置 < 全局 → 项目）。
@@ -154,11 +163,53 @@ impl SkillLoader {
         for sub in subs {
             let md = sub.join("SKILL.md");
             if md.is_file() {
-                if let Some(s) = parse_skill(&md) {
-                    self.skills.insert(s.name.clone(), s);
+                if let Some(s) = parse_skill_source(&md, false, !self.inspect) {
+                    self.insert(s);
                 }
             }
         }
+    }
+
+    fn insert(&mut self, skill: Skill) {
+        if self.inspect {
+            self.origins
+                .entry(skill.name.clone())
+                .or_default()
+                .push(skill.path.clone());
+        }
+        self.skills.insert(skill.name.clone(), skill);
+    }
+
+    pub(crate) fn inspect(root: &Path, preferred: &[String]) -> Vec<SkillFact> {
+        let loader = Self::scan(skill_dirs(root), true);
+        // No stage/activation was supplied. Only the unconditional mute layers
+        // apply here. The turn adds its own session row and explicit invocations.
+        let muted = effective_muted(root, GLOBAL_MUTE_SESSION);
+        loader
+            .skills
+            .values()
+            .map(|skill| SkillFact {
+                name: skill.name.clone(),
+                sources: loader.origins[&skill.name]
+                    .iter()
+                    .map(|p| SkillSource {
+                        directory: p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                        scope: if p.as_os_str().is_empty() {
+                            "builtin"
+                        } else if p.starts_with(root.join(".hexagon/skills")) {
+                            "project"
+                        } else {
+                            "global"
+                        }
+                        .into(),
+                    })
+                    .collect(),
+                manual_only: skill.disable_model_invocation,
+                muted: muted.contains(&skill.name),
+                preferred: preferred.contains(&skill.name),
+                version: skill.source_digest.clone(),
+            })
+            .collect()
     }
 
     pub fn get(&self, name: &str) -> Option<&Skill> {
@@ -325,15 +376,17 @@ fn excerpt(text: &str, max: usize) -> String {
 /// frontmatter 解析：只认 `---` 头块里的 name/description，
 /// 缺 name 用目录名兜底（与 OpenWorker `_parse_skill` 同语义）。
 fn parse_skill(md: &Path) -> Option<Skill> {
-    parse_skill_source(md, false)
+    parse_skill_source(md, false, true)
 }
 
-fn parse_skill_source(md: &Path, header_only: bool) -> Option<Skill> {
+fn parse_skill_source(md: &Path, header_only: bool, report: bool) -> Option<Skill> {
     // reliability 03: metadata and instructions are content reads too. An
     // innocent SKILL.md alias must not import credential bytes into the prompt.
     let started = std::time::Instant::now();
     if crate::tools::sensitive_file_path(md) {
-        crate::tools::record_sensitive_read_rejection(started);
+        if report {
+            crate::tools::record_sensitive_read_rejection(started);
+        }
         return None;
     }
     // Ticket 25: a project SKILL.md alias must not turn private worker state
@@ -341,7 +394,9 @@ fn parse_skill_source(md: &Path, header_only: bool) -> Option<Skill> {
     if let Some(root) = md.ancestors().nth(4).filter(|r| is_evaluation_worker(r)) {
         let expected = root.canonicalize().ok()?.join(md.strip_prefix(root).ok()?);
         if md.canonicalize().ok()? != expected {
-            crate::tools::record_sensitive_read_rejection(started);
+            if report {
+                crate::tools::record_sensitive_read_rejection(started);
+            }
             return None;
         }
     }
@@ -371,7 +426,7 @@ fn parse_skill_source(md: &Path, header_only: bool) -> Option<Skill> {
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    parse_skill_text(&text, fallback, md.parent()?.to_path_buf())
+    parse_text(&text, fallback, md.parent()?.to_path_buf(), report)
 }
 
 /// 隐藏内置技能（[`crate::presets::hidden_skill_doc`]）的正文：与加载器同一个解析器，
@@ -383,6 +438,10 @@ pub(crate) fn hidden_skill_instructions(name: &str) -> Option<String> {
 
 /// 正文解析（内置技能从常量字符串来，`path` 传空路径作 builtin 标记）。
 fn parse_skill_text(text: &str, fallback_name: &str, path: PathBuf) -> Option<Skill> {
+    parse_text(text, fallback_name, path, true)
+}
+
+fn parse_text(text: &str, fallback_name: &str, path: PathBuf, report: bool) -> Option<Skill> {
     let mut name = fallback_name.to_string();
     let mut disable_model_invocation = false;
     let (mut description, mut body) = (String::new(), text);
@@ -392,17 +451,19 @@ fn parse_skill_text(text: &str, fallback_name: &str, path: PathBuf) -> Option<Sk
         // explicitly manual-only skill. False negatives cost a repaired file;
         // false positives execute owner-disabled instructions. Reject the file.
         let Some(end) = rest.find("\n---") else {
-            crate::diag::note(
-                crate::diag::CLASS_REJECT,
-                true,
-                None,
-                None,
-                None,
-                None,
-                "skill_metadata",
-                "unclosed_frontmatter",
-                std::time::Instant::now(),
-            );
+            if report {
+                crate::diag::note(
+                    crate::diag::CLASS_REJECT,
+                    true,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "skill_metadata",
+                    "unclosed_frontmatter",
+                    std::time::Instant::now(),
+                );
+            }
             return None;
         };
         let fm = &rest[..end];
@@ -598,7 +659,7 @@ fn skill_of_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<Skill> {
         paths.sort();
         for path in paths.into_iter().rev() {
             let md = path.join("SKILL.md");
-            if parse_skill_source(&md, true).is_some_and(|s| s.name == name) {
+            if parse_skill_source(&md, true, true).is_some_and(|s| s.name == name) {
                 if let Some(skill) = parse_skill(&md).filter(|s| s.name == name) {
                     return Some(skill);
                 }
@@ -698,6 +759,24 @@ pub fn read_skill_file(
     let bytes = std::fs::read(&canon_p)?;
     let cap = bytes.len().min(256 * 1024);
     Ok(String::from_utf8_lossy(&bytes[..cap]).to_string())
+}
+
+#[derive(Debug, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub struct SkillSource {
+    pub scope: String,
+    pub directory: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub struct SkillFact {
+    pub name: String,
+    pub sources: Vec<SkillSource>,
+    pub manual_only: bool,
+    pub muted: bool,
+    pub preferred: bool,
+    pub version: String,
 }
 
 /// 设置-技能分区行：发现结果 + 全局静音态。

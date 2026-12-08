@@ -2,9 +2,9 @@ import { act, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import './i18n'
-import { Timeline } from './components/Timeline'
+import { EventRow, Timeline } from './components/Timeline'
 import { useUiStore } from './store'
-import type { TimelineItem } from './api'
+import { api, type TimelineItem } from './api'
 
 vi.mock('react-virtuoso', () => ({
   Virtuoso: ({ data, itemContent }: { data: unknown[]; itemContent: (i: number, row: unknown) => ReactNode }) =>
@@ -119,8 +119,11 @@ it('owner interruption displays a neutral stop while a provider failure remains 
   try {
     await act(async () => root.render(<Timeline />))
     const labels = Array.from(el.querySelectorAll<HTMLElement>('.syslabel'))
-    const stopped = labels.find(label => label.textContent === 'turn stopped')
-    expect(stopped).toBeTruthy()
+    // I04 adds the original-event link inside the status label. Check the
+    // saved stop text and its link independently, retaining the neutral tone.
+    const stopped = el.querySelector<HTMLElement>('[data-timeline-event="201"] .syslabel')
+    expect(stopped?.firstChild?.textContent).toBe('turn stopped')
+    expect(stopped?.querySelector('button')?.textContent).toMatch(/#201$/)
     expect(stopped!.style.color).toBe('')
     expect(el.textContent).not.toContain('Ok(Interrupted)')
     // ui-redesign 票 05（components C4「高风险系统行红字」）：旧 token --err 按 foundations §10 迁到 --red
@@ -128,4 +131,38 @@ it('owner interruption displays a neutral stop while a provider failure remains 
     // owner-followups-1015 票 09：红字改吃文字档 --red-ink（基色 --red 在浅色卡面上只有 4.0:1），语义不变。
     expect(labels.find(label => label.textContent?.includes('HTTP 400'))?.style.color).toBe('var(--red-ink)')
   } finally { await act(async () => root.unmount()) }
+})
+
+it('opens a detached action at the original event and shows its measured execution', async () => {
+  const lookup=vi.spyOn(api,'detachedActionTiming').mockResolvedValue({action:'direct',state:'succeeded',truncated:false,intervals:[
+    {phase:'execution',event:313,started_ms:100,ended_ms:107,elapsed_ms:7,live:false},
+  ]})
+  useUiStore.setState({timeline:[{event:{id:310,kind:'tool_called',project_id:'p1',agent_id:'a1',stage_run_id:null,
+    created_at:'2026-12-01 00:00:00',payload:{tool:'counter',action_id:'direct',input:{}}},message:null},
+    {event:{id:314,kind:'tool_result',project_id:'p1',agent_id:'a1',stage_run_id:null,created_at:'2026-12-01 01:00:00',
+    payload:{tool:'counter',action_id:'direct',ok:true,state:'succeeded',execution_ms:7,result:{output:'ok'}}},message:null}],
+    pending:[],team:[],streams:{},thinkings:{},streamDone:{}})
+  const el=document.createElement('div')
+  const root=createRoot(el)
+  try {
+    await act(async()=>root.render(<Timeline/>))
+    await act(async()=>el.querySelector<HTMLElement>('.sysrow')!.click())
+    await act(async()=>el.querySelector<HTMLButtonElement>('.tchip-row')!.click())
+    await act(async()=>Array.from(el.querySelectorAll('button')).find(b=>b.textContent?.endsWith('#310'))!.click())
+    expect(lookup).toHaveBeenCalledWith(310)
+    expect(el.querySelector('[data-action-phase="execution"]')?.textContent).toContain('7 ms')
+    expect(el.textContent).not.toContain('3600')
+  } finally {await act(async()=>root.unmount()); lookup.mockRestore()}
+})
+
+it.each(['release_confirmed','release_failed'] as const)('keeps %s preflight time on the original project event', async kind => {
+  const rootEl=document.createElement('div')
+  const root=createRoot(rootEl)
+  const item: TimelineItem={event:{id:42,kind,project_id:'p1',agent_id:null,stage_run_id:null,
+    created_at:'2026-12-01 00:00:00',payload:{duration_ms:235}},message:null}
+  try {
+    await act(async()=>root.render(<EventRow item={item}/>))
+    expect(rootEl.textContent).toContain('Release including preflight · 235 ms')
+    expect(rootEl.querySelector('button')).toBeNull()
+  } finally {await act(async()=>root.unmount())}
 })

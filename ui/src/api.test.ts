@@ -66,3 +66,18 @@ it('explains experience eligibility failures in Chinese without exposing backend
     expect(errText({ code: 'stale_experience', message: 'internal detail' })).toContain('重新复审')
   } finally { await i18n.changeLanguage('en') }
 })
+
+it('preserves request and child-turn identity when adjacent frames share the agent and call', () => {
+  vi.useFakeTimers()
+  try {
+    const observed: TurnDelta[] = []
+    const batch = batchTurnDeltas(d => observed.push(d))
+    const frame: TurnDelta = {agent_id:'a',stage_run_id:null,call:1,root_turn_id:1,turn_id:2,envelope_id:3,attempt_id:'request1',text:'a',thinking:'',reset:false,done:false,waiting:false}
+    batch.push(frame)
+    batch.push({...frame,turn_id:4,envelope_id:5,attempt_id:'request2',text:'b'})
+    batch.push({...frame,attempt_id:'request3',text:'c'})
+    batch.push({...frame,attempt_id:'request4',text:'d'})
+    vi.runAllTimers()
+    expect(observed.map(d=>[d.turn_id,d.attempt_id,d.text])).toEqual([[2,'request1','a'],[4,'request2','b'],[2,'request3','c'],[2,'request4','d']])
+  } finally {vi.useRealTimers()}
+})

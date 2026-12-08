@@ -618,6 +618,7 @@ pub(super) fn with_dynamic_tail(
     out.push(Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
+            citations: None,
             text: tail.to_string(),
         }],
     });
@@ -911,10 +912,15 @@ pub(crate) fn request_envelope(
     let definitions = serde_json::to_string(&req.tools)
         .expect("ToolDef contains only strings and JSON values; never silently omit definitions");
     params["tool_definitions_sha"] = json!(format!("{:016x}", crate::tools::fnv64(&definitions)));
+    if let Some(route) = &req.search_route {
+        params["search_route"] = route.envelope_summary();
+    }
     // 2026-09-30: the old dynamic tail contained only environment metadata.
     // Evidence now changes answer semantics: fingerprint it, still excluding
     // wall-clock time and keeping raw paths/queries out of this hash-only envelope.
-    if let Some(ContentBlock::Text { text }) = req.messages.last().and_then(|m| m.content.first()) {
+    if let Some(ContentBlock::Text { text, .. }) =
+        req.messages.last().and_then(|m| m.content.first())
+    {
         if let Ok(tail) = serde_json::from_str::<Value>(text) {
             if tail["env"].is_object() && tail["repository_evidence"].is_object() {
                 for key in ["repository_evidence", "evidence_contract"] {

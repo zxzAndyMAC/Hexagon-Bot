@@ -146,9 +146,10 @@ export function writeTreeWidth(storage: KV, width: number) {
 }
 
 /** 主区视图三态（interaction §3）：对话 / 画布全宽 / 用量详情。后两种时对话与输入条一起让出主区。 */
-export type MainView = 'chat' | 'canvas' | 'usage'
+export type MainView = 'chat' | 'canvas' | 'usage' | 'runtime'
 
-export function mainView(s: { canvasOpen: boolean; canvasLayout: CanvasLayout; usageView: boolean }): MainView {
+export function mainView(s: { canvasOpen: boolean; canvasLayout: CanvasLayout; usageView: boolean; runtimeView?: boolean }): MainView {
+  if (s.runtimeView) return 'runtime'
   if (s.usageView) return 'usage'
   return s.canvasOpen && s.canvasLayout.full ? 'canvas' : 'chat'
 }

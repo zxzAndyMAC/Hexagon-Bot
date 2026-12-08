@@ -58,6 +58,8 @@ where
     }
 }
 
+mod support_export;
+
 struct AppState {
     wb: Mutex<Option<Workbench>>,
     /// 控制通道（ADR 0052）：与 wb 内连接并存的第二条 Db 连接。
@@ -66,10 +68,13 @@ struct AppState {
 }
 
 struct ControlConn {
+    support: support_export::Drafts,
     db: hexagon_core::db::Db,
     root: std::path::PathBuf,
     generation: u64,
     permission: Option<hexagon_core::api::PermissionControl>,
+    capabilities: Option<hexagon_core::api::CapabilityReader>,
+    mcp: Option<hexagon_core::mcp::McpControl>,
 }
 
 static CONTROL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -102,10 +107,22 @@ struct ProjectToolOutputDelta {
 }
 
 impl ControlConn {
+    fn matches_identity(&self, id: &ProjectIdentity) -> bool {
+        self.generation == id.generation && self.root.to_string_lossy() == id.project_root
+    }
+
     fn identity(&self) -> ProjectIdentity {
         ProjectIdentity {
             project_root: self.root.to_string_lossy().into_owned(),
             generation: self.generation,
+        }
+    }
+
+    fn diagnostic_scope(&self) -> hexagon_core::diag::Scope {
+        let scope = hexagon_core::diag::Scope::new(self.root.to_string_lossy(), self.generation);
+        match hexagon_core::session_host::current(&self.db, PROJECT_ID) {
+            Ok(Some(session)) => scope.session(session.session_id),
+            _ => scope,
         }
     }
 }
@@ -187,7 +204,9 @@ where
 {
     with_control(state, |connection| {
         check_project_identity(Some(connection), state.identity.as_ref(), false)?;
-        f(&connection.db, &connection.root).map_err(cmd_err)
+        let scope = connection.diagnostic_scope();
+        hexagon_core::diag::with_scope(scope, || f(&connection.db, &connection.root))
+            .map_err(cmd_err)
     })
 }
 
@@ -200,7 +219,17 @@ where
 {
     with_unscoped_wb(state, |wb| {
         check_project_state(state, false)?;
-        f(wb).map_err(cmd_err)
+        let identity = state
+            .identity
+            .as_ref()
+            .ok_or_else(|| CmdError::internal("project identity required"))?;
+        let scope = hexagon_core::diag::Scope::new(&identity.project_root, identity.generation);
+        let scope = match hexagon_core::session_host::current(&wb.db, PROJECT_ID) {
+            Ok(Some(session)) => scope.session(session.session_id),
+            _ => scope,
+        };
+        wb.tasks.set_diag_scope(scope.clone());
+        hexagon_core::diag::with_scope(scope, || f(wb)).map_err(cmd_err)
     })
 }
 
@@ -212,6 +241,18 @@ fn check_project_state(state: &ProjectState<'_>, allow_absent: bool) -> Result<(
     check_project_identity(connection.as_ref(), state.identity.as_ref(), allow_absent)
 }
 
+// Successful reads of the diagnostic ledger must not append another entry
+// to the file being read. Rejections use the common classified audit path.
+fn check_read_identity(
+    c: &ControlConn,
+    expected: Option<&ProjectIdentity>,
+) -> Result<(), CmdError> {
+    if expected.is_some_and(|i| c.matches_identity(i)) {
+        return Ok(());
+    }
+    check_project_identity(Some(c), expected, false)
+}
+
 fn check_project_identity(
     connection: Option<&ControlConn>,
     expected: Option<&ProjectIdentity>,
@@ -219,12 +260,7 @@ fn check_project_identity(
 ) -> Result<(), CmdError> {
     let started = std::time::Instant::now();
     let reason = match (connection, expected) {
-        (Some(current), Some(expected))
-            if current.root.to_string_lossy() == expected.project_root
-                && current.generation == expected.generation =>
-        {
-            "matched"
-        }
+        (Some(current), Some(expected)) if current.matches_identity(expected) => "matched",
         (None, None) if allow_absent => "no_previous_project",
         (Some(current), Some(expected))
             if current.root.to_string_lossy() == expected.project_root =>
@@ -237,7 +273,11 @@ fn check_project_identity(
     let accepted = matches!(reason, "matched" | "no_previous_project");
     // False rejection costs one retry; false acceptance can approve a new
     // project's local q1. Never canonicalize/open a client-provided root here.
-    hexagon_core::diag::note(
+    let scope = connection.map(|current| {
+        hexagon_core::diag::Scope::new(current.root.to_string_lossy(), current.generation)
+    });
+    hexagon_core::diag::note_scoped(
+        scope.as_ref(),
         if accepted {
             hexagon_core::diag::CLASS_JUDGE
         } else {
@@ -295,14 +335,34 @@ fn attach_delta_hook(app: &tauri::AppHandle, wb: &Workbench, identity: &ProjectI
 
 /// 打开控制通道：项目库的第二连接。与 wb 内连接同参数（WAL+busy_timeout）。
 fn open_control(dir: &str, wb: &Workbench) -> Result<ControlConn, CmdError> {
-    Ok(ControlConn {
-        db: hexagon_core::db::Db::open(std::path::Path::new(dir).join(".hexagon/state.db"))
-            .map_err(cmd_err)?,
-        root: std::path::Path::new(dir)
+    let generation = CONTROL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    open_control_at_generation(dir, wb, generation)
+}
+
+fn open_control_at_generation(
+    dir: &str,
+    wb: &Workbench,
+    generation: u64,
+) -> Result<ControlConn, CmdError> {
+    let root = std::path::Path::new(dir)
+        .canonicalize()
+        .map_err(|e| CmdError::internal(e.to_string()))?;
+    if root
+        != wb
+            .repo_root
             .canonicalize()
-            .map_err(|error| CmdError::internal(error.to_string()))?,
-        generation: CONTROL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            .map_err(|e| CmdError::internal(e.to_string()))?
+    {
+        return Err(CmdError::internal("control project mismatch"));
+    }
+    Ok(ControlConn {
+        support: Default::default(),
+        db: wb.db.open_control_peer().map_err(cmd_err)?,
+        root,
+        generation,
         permission: Some(wb.permission_control()),
+        capabilities: Some(wb.capability_reader()),
+        mcp: wb.mcp_control(),
     })
 }
 
@@ -514,11 +574,17 @@ fn replace_project(
         // is excluded by wb and its children are halted before restoring pause.
         hexagon_core::orchestra::resume(&old.db, PROJECT_ID).map_err(cmd_err)?;
     }
-    *connection = next;
-    // Drop sends halt and closes model-owned processes. This is not proof of
-    // remote billing cancellation, nor of a noncooperative child thread joining.
-    drop(workbench.take());
-    *workbench = next_wb;
+    if let Some(old) = workbench.as_ref() {
+        old.close_mcp_admission();
+    }
+    let retired = std::mem::replace(&mut *workbench, next_wb);
+    let old_control = std::mem::replace(&mut *connection, next);
+    drop(connection);
+    drop(workbench);
+    // I10: both new handles are published and old MCP admission is fenced.
+    // Reaping the retired project's process groups cannot block new controls.
+    drop(retired);
+    drop(old_control);
     Ok(())
 }
 
@@ -549,7 +615,8 @@ where
     let c = g
         .as_ref()
         .ok_or_else(|| CmdError::internal("no project open"))?;
-    f(c).map_err(cmd_err)
+    let scope = c.diagnostic_scope();
+    hexagon_core::diag::with_scope(scope, || f(c)).map_err(cmd_err)
 }
 
 fn with_unscoped_wb<R, E>(
@@ -584,7 +651,17 @@ where
         .as_mut()
         .ok_or_else(|| CmdError::internal("no project open"))?;
     check_project_state(state, false)?;
-    f(wb).map_err(cmd_err)
+    let identity = state
+        .identity
+        .as_ref()
+        .ok_or_else(|| CmdError::internal("project identity required"))?;
+    let scope = hexagon_core::diag::Scope::new(&identity.project_root, identity.generation);
+    let scope = match hexagon_core::session_host::current(&wb.db, PROJECT_ID) {
+        Ok(Some(session)) => scope.session(session.session_id),
+        _ => scope,
+    };
+    wb.tasks.set_diag_scope(scope.clone());
+    hexagon_core::diag::with_scope(scope, || f(wb)).map_err(cmd_err)
 }
 
 /// Read-only capability projection for the recovery surface. Adapter health
@@ -1141,16 +1218,24 @@ fn open_project(
         .map(|s| serde_json::from_str(&s))
         .transpose()
         .map_err(cmd_err)?;
+    let root = std::path::Path::new(&dir)
+        .canonicalize()
+        .map_err(|error| CmdError::internal(error.to_string()))?;
+    let generation = CONTROL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scope = hexagon_core::diag::Scope::new(root.to_string_lossy(), generation);
     // open_with（票 05）：open → 凭据库 → 供应商注册，三处 open 序列同一入口
-    let wb = Workbench::open_with(
-        &dir,
-        &name,
-        &roles,
-        pack,
-        hexagon_core::credentials::active(),
-    )
+    let wb = hexagon_core::diag::with_scope(scope, || {
+        Workbench::open_with(
+            &dir,
+            &name,
+            &roles,
+            pack,
+            hexagon_core::credentials::active(),
+        )
+    })
     .map_err(cmd_err)?;
-    let control = open_control(&dir, &wb)?;
+    let control = open_control_at_generation(&dir, &wb, generation)?;
+    wb.tasks.set_diag_scope(control.diagnostic_scope());
     attach_delta_hook(&app, &wb, &control.identity());
     replace_project(&state, Some(wb), Some(control), &state.identity)?;
     remember_recent(&app, &dir, &name, "pack");
@@ -1165,6 +1250,118 @@ fn timeline(
 ) -> Result<Vec<hexagon_core::trace::TimelineItem>, CmdError> {
     with_conn(&state, |db, _| {
         db.timeline(PROJECT_ID, after, limit, None).map_err(cmd_err)
+    })
+}
+
+#[tauri::command(async)]
+fn agent_capabilities(
+    state: ProjectState<'_>,
+    agent_id: String,
+) -> Result<hexagon_core::api::AgentCapabilities, CmdError> {
+    let facts = capability_observation(&state, &agent_id)?
+        .observe()
+        .map_err(cmd_err)?;
+    // A borrowed registry can outlive its project during a slow disk read (I10).
+    with_control(&state, |c| check_read_identity(c, state.identity.as_ref()))?;
+    Ok(facts)
+}
+
+fn capability_observation(
+    state: &ProjectState<'_>,
+    agent_id: &str,
+) -> Result<hexagon_core::api::CapabilityObservation, CmdError> {
+    with_control(state, |c| {
+        check_read_identity(c, state.identity.as_ref())?;
+        c.capabilities
+            .as_ref()
+            .ok_or_else(|| CmdError::internal("capability snapshot unavailable"))?
+            .prepare(&c.db, agent_id)
+            .map_err(cmd_err)
+    })
+}
+
+#[tauri::command(async)]
+fn execution_list(
+    state: ProjectState<'_>,
+    request: hexagon_core::trace::execution::ExecutionListRequest,
+) -> Result<hexagon_core::trace::execution::ExecutionListPage, CmdError> {
+    with_control(&state, |c| {
+        check_read_identity(c, state.identity.as_ref())?;
+        hexagon_core::api::execution_list(
+            &c.db,
+            PROJECT_ID,
+            &c.root.to_string_lossy(),
+            c.generation,
+            &request,
+        )
+        .map_err(CmdError::internal)
+    })
+}
+
+#[tauri::command(async)]
+fn execution_graph(
+    state: ProjectState<'_>,
+    request: hexagon_core::trace::execution::evidence::EvidenceQuery,
+) -> Result<hexagon_core::trace::execution::evidence::EvidencePage, CmdError> {
+    with_control(&state, |c| {
+        check_read_identity(c, state.identity.as_ref())?;
+        hexagon_core::api::execution_graph(&c.db, PROJECT_ID, &c.root, c.generation, &request)
+            .map_err(CmdError::internal)
+    })
+}
+
+#[tauri::command(async)]
+fn request_attempts(
+    state: ProjectState<'_>,
+    request: hexagon_core::trace::execution::attempts::AttemptQuery,
+) -> Result<hexagon_core::trace::execution::attempts::AttemptPage, CmdError> {
+    with_control(&state, |c| {
+        check_read_identity(c, state.identity.as_ref())?;
+        hexagon_core::api::request_attempts(
+            &c.db,
+            PROJECT_ID,
+            &c.root.to_string_lossy(),
+            c.generation,
+            &request,
+        )
+        .map_err(CmdError::internal)
+    })
+}
+
+#[tauri::command(async)]
+fn detached_action_timing(
+    state: ProjectState<'_>,
+    event: i64,
+) -> Result<Option<hexagon_core::trace::execution::evidence::DetachedActionTiming>, CmdError> {
+    with_control(&state, |c| {
+        check_read_identity(c, state.identity.as_ref())?;
+        hexagon_core::api::detached_action_timing(&c.db, PROJECT_ID, event)
+            .map_err(CmdError::internal)
+    })
+}
+
+#[tauri::command(async)]
+fn execution_node(
+    state: ProjectState<'_>,
+    root: i64,
+    event: i64,
+    water: i64,
+) -> Result<hexagon_core::trace::execution::evidence::EvidenceDetail, CmdError> {
+    with_control(&state, |c| {
+        check_read_identity(c, state.identity.as_ref())?;
+        hexagon_core::api::execution_node(&c.db, PROJECT_ID, &c.root, root, event, water)
+            .map_err(CmdError::internal)
+    })
+}
+
+// I03 maintenance has its own bounded write transaction. Reading a page
+// never advances this queue or locks the executing Workbench.
+#[tauri::command(async)]
+fn advance_execution_index(state: ProjectState<'_>) -> Result<usize, CmdError> {
+    with_control(&state, |c| {
+        check_read_identity(c, state.identity.as_ref())?;
+        hexagon_core::api::advance_execution_index(&c.db, PROJECT_ID, &c.root)
+            .map_err(|e| CmdError::internal(e.to_string()))
     })
 }
 
@@ -2158,13 +2355,45 @@ fn write_repo_file_for_state(
     })
 }
 
+#[tauri::command(async)]
+fn mcp_configuration(
+    state: ProjectState<'_>,
+) -> Result<hexagon_core::mcp::McpConfiguration, CmdError> {
+    let facts = project_mcp_control(&state)?.configuration();
+    with_control(&state, |c| check_read_identity(c, state.identity.as_ref()))?;
+    Ok(facts)
+}
+
+#[tauri::command(async)]
+fn apply_mcp_service(
+    state: ProjectState<'_>,
+    name: String,
+    version: Option<String>,
+) -> Result<hexagon_core::mcp::McpApplyOutcome, CmdError> {
+    Ok(project_mcp_control(&state)?.apply(&name, version.as_deref()))
+}
+
+fn project_mcp_control(
+    state: &ProjectState<'_>,
+) -> Result<hexagon_core::mcp::McpControl, CmdError> {
+    // I10: the weak owner is fenced on close; manifest I/O and retirement never hold the shell lock.
+    with_control(state, |c| {
+        check_project_identity(Some(c), state.identity.as_ref(), false)?;
+        c.mcp
+            .clone()
+            .ok_or_else(|| CmdError::internal("MCP unavailable"))
+    })
+}
+
 /// MCP 服务实况（ui-audit-2 票 06）：需读运行中宿主的状态，走 wb 通道。
-/// 2026-09-22：顺手把后台握手完成的工具装进注册表，调用方不用等打开。
+/// I10: read the owner publication without waiting for an active model or tool.
 #[tauri::command(async)]
 fn mcp_services(
     state: tauri::State<AppState>,
 ) -> Result<Vec<hexagon_core::mcp::McpServiceRow>, CmdError> {
-    with_unscoped_wb(&state, |wb| Ok::<_, CmdError>(wb.mcp_services()))
+    with_control(&state, |c| {
+        Ok::<_, CmdError>(c.mcp.as_ref().map(|m| m.status()).unwrap_or_default())
+    })
 }
 
 // ---------- MCP 全局清单（global-config 票 05，ADR 0057） ----------
@@ -2230,6 +2459,25 @@ const PLAYWRIGHT_EXTENSION_URL: &str = "https://chromewebstore.google.com/detail
 #[tauri::command]
 fn open_browser_extension_store() -> Result<(), CmdError> {
     open::that(PLAYWRIGHT_EXTENSION_URL).map_err(|e| CmdError::internal(e.to_string()))
+}
+
+// R04: explicit activation of a persisted source in the currently bound project.
+#[tauri::command(async)]
+fn open_search_source(
+    state: ProjectState<'_>,
+    message_id: i64,
+    ordinal: usize,
+) -> Result<(), CmdError> {
+    with_project_conn(&state, |db, _| {
+        let url = db
+            .search_source_url(PROJECT_ID, message_id, ordinal)
+            .map_err(cmd_err)?
+            .ok_or_else(|| CmdError {
+                code: "not_found".into(),
+                message: "Search source unavailable".into(),
+            })?;
+        open::that(url).map_err(|e| CmdError::internal(e.to_string()))
+    })
 }
 
 const MCP_MARKET_URL: &str = "https://mcp.higress.ai/";
@@ -2410,11 +2658,13 @@ fn override_checks(
 
 #[tauri::command]
 fn agent_detail(
-    state: tauri::State<AppState>,
+    state: ProjectState<'_>,
     agent_id: String,
 ) -> Result<hexagon_core::roles::AgentDetail, CmdError> {
-    with_conn(&state, |db, _| {
-        hexagon_core::roles::agent_detail(db, PROJECT_ID, &agent_id).map_err(cmd_err)
+    with_control(&state, |c| {
+        // I07: role edits and their initial grant read share the same project opening.
+        check_read_identity(c, state.identity.as_ref())?;
+        hexagon_core::roles::agent_detail(&c.db, PROJECT_ID, &agent_id).map_err(cmd_err)
     })
 }
 
@@ -3355,6 +3605,8 @@ fn load_log_enabled(app: &tauri::AppHandle) -> bool {
 
 #[tauri::command]
 fn set_log_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), CmdError> {
+    let p = log_enabled_path(&app).ok_or_else(|| CmdError::internal("no config dir"))?;
+    let previous = log::max_level();
     let level = if enabled {
         log::LevelFilter::Debug
     } else {
@@ -3370,11 +3622,31 @@ fn set_log_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), CmdError>
     if enabled {
         hexagon_core::diag::host("log_toggle", "on", t);
     }
-    let p = log_enabled_path(&app).ok_or_else(|| CmdError::internal("no config dir"))?;
     if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent).map_err(cmd_err)?;
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            log::set_max_level(previous);
+            return Err(cmd_err(error));
+        }
     }
-    std::fs::write(&p, serde_json::json!({"log_enabled": enabled}).to_string()).map_err(cmd_err)?;
+    if let Err(error) = std::fs::write(&p, serde_json::json!({"log_enabled": enabled}).to_string())
+    {
+        // The file is the source of truth across restart. Roll the process
+        // logger back when persistence fails; the switch must never claim a
+        // value that the next read cannot reproduce.
+        log::set_max_level(previous);
+        hexagon_core::diag::note(
+            hexagon_core::diag::CLASS_HOST,
+            true,
+            None,
+            None,
+            None,
+            None,
+            "log_toggle",
+            "write_failed",
+            std::time::Instant::now(),
+        );
+        return Err(cmd_err(error));
+    }
     log::info!("log level set to {level}");
     Ok(())
 }
@@ -3389,10 +3661,27 @@ fn log_enabled(app: tauri::AppHandle) -> bool {
 /// 开关的 Debug 过滤在 core 读回侧收口，壳层不重复过滤。
 #[tauri::command]
 fn diagnostic_records(
+    state: ProjectState<'_>,
     project: Option<String>,
     class: Option<String>,
-) -> Vec<hexagon_core::diag::DiagRecord> {
-    hexagon_core::diag::records(project.as_deref(), class.as_deref())
+) -> Result<hexagon_core::diag::DiagRead, CmdError> {
+    // I01 AC4/6: Tauri camel-cases a regular "_project" parameter to
+    // "project", decoding the routing string p1 as ProjectIdentity. The
+    // shared CommandArg explicitly extracts the host's original wire key.
+    let result = match (state.identity.as_ref(), project.as_deref()) {
+        (Some(identity), Some(project)) => {
+            with_control(&state, |c| check_read_identity(c, Some(identity)))?;
+            hexagon_core::diag::read_diagnostic_for_identity(
+                project,
+                &identity.project_root,
+                identity.generation,
+                class.as_deref(),
+            )
+        }
+        (_, None) => hexagon_core::diag::read_diagnostic(None, class.as_deref()),
+        (None, Some(_)) => return Err(CmdError::internal("project identity unavailable")),
+    };
+    result.map_err(cmd_err)
 }
 
 // ---------- 项目向导（票 24）：开项目前的检查/选择/建项目，不需要 wb ----------
@@ -3476,6 +3765,24 @@ fn delete_provider(state: tauri::State<AppState>, id: String) -> Result<(), CmdE
     Ok(())
 }
 
+// I07: role saves can outlive a project switch. Fence their global dedicated
+// slot write under the same generation lock as grants. Settings also works
+// before a project opens. Release the control lock before refreshing providers.
+fn write_slot(
+    state: &AppState,
+    expected: Option<&ProjectIdentity>,
+    write: impl FnOnce() -> Result<(), CmdError>,
+) -> Result<(), CmdError> {
+    if let Some(identity) = expected {
+        with_control(state, |c| {
+            check_read_identity(c, Some(identity))?;
+            write()
+        })
+    } else {
+        write()
+    }
+}
+
 /// 槽位绑定（供应商必须存在）+ 热刷新。
 #[tauri::command]
 fn set_slot_binding(
@@ -3483,16 +3790,25 @@ fn set_slot_binding(
     slot: String,
     provider_id: String,
     model: String,
+    expected_project: Option<ProjectIdentity>,
 ) -> Result<(), CmdError> {
-    hexagon_core::provider_admin::set_binding(&slot, &provider_id, &model).map_err(cmd_err)?;
+    write_slot(&state, expected_project.as_ref(), || {
+        hexagon_core::provider_admin::set_binding(&slot, &provider_id, &model).map_err(cmd_err)
+    })?;
     refresh_providers(&state);
     Ok(())
 }
 
 /// 解绑槽位 + 热刷新。
 #[tauri::command]
-fn remove_slot_binding(state: tauri::State<AppState>, slot: String) -> Result<(), CmdError> {
-    hexagon_core::provider_admin::remove_binding(&slot).map_err(cmd_err)?;
+fn remove_slot_binding(
+    state: tauri::State<AppState>,
+    slot: String,
+    expected_project: Option<ProjectIdentity>,
+) -> Result<(), CmdError> {
+    write_slot(&state, expected_project.as_ref(), || {
+        hexagon_core::provider_admin::remove_binding(&slot).map_err(cmd_err)
+    })?;
     refresh_providers(&state);
     Ok(())
 }
@@ -4171,6 +4487,16 @@ pub fn run() {
             timeline,
             timeline_window,
             timeline_window_metadata,
+            agent_capabilities,
+            execution_list,
+            execution_graph,
+            support_export::preview_support_bundle,
+            support_export::cancel_support_bundle,
+            support_export::save_support_bundle,
+            request_attempts,
+            execution_node,
+            detached_action_timing,
+            advance_execution_index,
             timeline_facts,
             timeline_nodes,
             send_message,
@@ -4228,6 +4554,8 @@ pub fn run() {
             import_skills,
             install_skill_path,
             mcp_services,
+            mcp_configuration,
+            apply_mcp_service,
             list_mcp_entries,
             save_mcp_service,
             delete_mcp_service,
@@ -4235,6 +4563,7 @@ pub fn run() {
             import_mcp,
             open_mcp_market,
             open_browser_extension_store,
+            open_search_source,
             repo_paths,
             list_repo_dir,
             read_repo_file,
@@ -4745,10 +5074,13 @@ mod session_host_command_tests {
         )
         .unwrap();
         let control = ControlConn {
+            support: Default::default(),
             db: hexagon_core::db::Db::open(root.join(".hexagon/state.db")).unwrap(),
             root: root.canonicalize().unwrap(),
             generation: 1,
             permission: None,
+            capabilities: None,
+            mcp: None,
         };
         let state = AppState {
             wb: Mutex::new(Some(wb)),
@@ -4986,6 +5318,7 @@ mod project_identity_tests {
                 },
                 ChatResponse {
                     content: vec![ContentBlock::Text {
+                        citations: None,
                         text: "original task complete".into(),
                     }],
                     stop: StopReason::EndTurn,
@@ -5009,6 +5342,247 @@ mod project_identity_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn slow_capability_discovery_leaves_the_project_control_lane_available() {
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let wb = Workbench::open_evaluation_host(dir.path()).unwrap();
+        std::fs::write(dir.path().join(".hexagon/evaluation-worker"), "fixture").unwrap();
+        wb.db
+            .conn()
+            .execute(
+                "INSERT INTO agents(id,project_id,role) VALUES('a0','p1','QA')",
+                [],
+            )
+            .unwrap();
+        // A long-running caller can keep the old registry alive after close.
+        let _borrowed = wb.permission_control();
+        let control = open_control_at_generation(dir.path().to_str().unwrap(), &wb, 42).unwrap();
+        let id = control.identity();
+        let state = Arc::new(AppState {
+            wb: Mutex::new(Some(wb)),
+            conn: Mutex::new(Some(control)),
+        });
+        let path = dir.path().join(".hexagon/local/skill-mutes.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let slow_state = state.clone();
+        let slow_id = id.clone();
+        let read = std::thread::spawn(move || {
+            agent_capabilities(
+                ProjectState {
+                    state: &slow_state,
+                    identity: Some(slow_id),
+                },
+                "a0".into(),
+            )
+        });
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let _file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            entered.send(()).unwrap();
+            // Always release the reader, even on a control-lane regression.
+            let _ = resume.recv_timeout(Duration::from_secs(5));
+        });
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        let started = Instant::now();
+        with_project_conn(
+            &ProjectState {
+                state: &state,
+                identity: Some(id.clone()),
+            },
+            |db, _| hexagon_core::commands::send_via_control(db, PROJECT_ID, "local fixture", &[]),
+        )
+        .unwrap();
+        replace_project(&state, None, None, &Some(id)).unwrap();
+        let elapsed = started.elapsed();
+        drop(release);
+        writer.join().unwrap();
+        assert!(
+            read.join().unwrap().is_err(),
+            "observation crossed project closure"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "control waited for skill discovery"
+        );
+    }
+
+    #[test]
+    fn capabilities_read_while_turn_is_locked_and_reject_prior_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let wb = Workbench::open_evaluation_host(dir.path()).unwrap();
+        std::fs::write(dir.path().join(".hexagon/evaluation-worker"), "fixture").unwrap();
+        wb.db
+            .conn()
+            .execute(
+                "INSERT INTO agents(id,project_id,role) VALUES('a0','p1','QA')",
+                [],
+            )
+            .unwrap();
+        let control = open_control_at_generation(dir.path().to_str().unwrap(), &wb, 42).unwrap();
+        let id = control.identity();
+        let state = AppState {
+            wb: Mutex::new(Some(wb)),
+            conn: Mutex::new(Some(control)),
+        };
+        let _busy = state.wb.lock().unwrap(); // D01-exempt: prove reads use the independent control connection
+        let read = |id| {
+            agent_capabilities(
+                ProjectState {
+                    state: &state,
+                    identity: Some(id),
+                },
+                "a0".into(),
+            )
+        };
+        assert_eq!(read(id.clone()).unwrap().agent, "a0");
+        let stale = ProjectIdentity {
+            generation: 41,
+            ..id.clone()
+        };
+        let detail = |expected| {
+            agent_detail(
+                ProjectState {
+                    state: &state,
+                    identity: expected,
+                },
+                "a0".into(),
+            )
+        };
+        assert_eq!(detail(Some(id.clone())).unwrap().agent_id, "a0");
+        assert_eq!(
+            detail(Some(stale.clone())).unwrap_err().code,
+            "project_changed"
+        );
+        assert!(detail(None).is_err());
+        let invoked = std::cell::Cell::new(false);
+        assert_eq!(
+            write_slot(&state, Some(&stale), || {
+                invoked.set(true);
+                Ok(())
+            })
+            .unwrap_err()
+            .code,
+            "project_changed"
+        );
+        assert!(!invoked.get());
+        write_slot(&state, Some(&id), || {
+            invoked.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(invoked.get());
+        let reopened = Workbench::open_evaluation_host(dir.path()).unwrap();
+        let peer = reopened.db.open_control_peer().unwrap();
+        let locked = state.conn.lock().unwrap();
+        assert!(locked
+            .as_ref()
+            .unwrap()
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .read(&peer, "a0")
+            .is_err());
+        drop(locked);
+        assert_eq!(
+            read(ProjectIdentity {
+                generation: 41,
+                ..id
+            })
+            .unwrap_err()
+            .code,
+            "project_changed"
+        );
+    }
+
+    #[test]
+    fn request_attempts_reject_missing_foreign_and_reopened_projects() {
+        use hexagon_core::trace::execution::attempts::{AttemptQuery, AttemptScope};
+        let here = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let wb = Workbench::open_evaluation_host(here.path()).unwrap();
+        let control = open_control_at_generation(here.path().to_str().unwrap(), &wb, 42).unwrap();
+        let state = AppState {
+            wb: Mutex::new(Some(wb)),
+            conn: Mutex::new(Some(control)),
+        };
+        let _busy = state.wb.lock().unwrap(); // D01-exempt: exercise the read command during an active turn
+        let read = |identity| {
+            request_attempts(
+                ProjectState {
+                    state: &state,
+                    identity,
+                },
+                AttemptQuery {
+                    scope: AttemptScope::Detached,
+                    cursor: None,
+                    limit: Some(1),
+                },
+            )
+        };
+        assert!(read(Some(identity(here.path(), 42)))
+            .unwrap()
+            .attempts
+            .is_empty());
+        assert!(read(None).is_err());
+        for invalid in [identity(other.path(), 42), identity(here.path(), 41)] {
+            assert_eq!(read(Some(invalid)).unwrap_err().code, "project_changed");
+        }
+    }
+
+    #[test]
+    fn execution_overview_reads_real_wait_and_resumed_activation_without_the_turn_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = Arc::new(AtomicUsize::new(0));
+        let (wb, question) = waiting_project(dir.path(), effects.clone());
+        let control = open_control_at_generation(dir.path().to_str().unwrap(), &wb, 42).unwrap();
+        let identity = control.identity();
+        let state = AppState {
+            wb: Mutex::new(Some(wb)),
+            conn: Mutex::new(Some(control)),
+        };
+        let bound = || ProjectState {
+            state: &state,
+            identity: Some(identity.clone()),
+        };
+        let read = || execution_list(bound(), Default::default()).unwrap().rows;
+        let waiting = {
+            let _busy = state.wb.lock().unwrap(); // D01-exempt: prove observational reads do not acquire a turn lock
+            read()
+        };
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].status, "waiting");
+        assert_eq!(waiting[0].question_id.as_deref(), Some(question.as_str()));
+        assert_eq!(waiting[0].question_queued, Some(true));
+        save_permission_decision(&bound(), &question, true, None, "activation").unwrap();
+        with_wb(&bound(), |wb| wb.continue_saved_permission(&question)).unwrap();
+        let resumed = read();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].root_turn_id, waiting[0].root_turn_id);
+        assert_eq!(resumed[0].resumes, 1);
+        assert_eq!(resumed[0].status, "ended");
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+        let stale = ProjectState {
+            state: &state,
+            identity: Some(ProjectIdentity {
+                generation: 41,
+                ..identity
+            }),
+        };
+        assert_eq!(
+            execution_list(stale, Default::default()).unwrap_err().code,
+            "project_changed"
+        );
+    }
+
     #[test]
     fn delayed_permission_cannot_approve_another_projects_same_local_question() {
         let a = tempfile::tempdir().unwrap();
@@ -5022,10 +5596,13 @@ mod project_identity_tests {
         let state = AppState {
             wb: Mutex::new(Some(wb)),
             conn: Mutex::new(Some(ControlConn {
+                support: Default::default(),
                 db: hexagon_core::db::Db::open(b.path().join(".hexagon/state.db")).unwrap(),
                 root: b.path().canonicalize().unwrap(),
                 generation: 42,
                 permission: Some(permission),
+                capabilities: None,
+                mcp: None,
             })),
         };
         // A's previously captured invocation is released only after B is current.
@@ -5068,8 +5645,10 @@ mod project_identity_tests {
             let a=tempfile::tempdir().unwrap();
             let b=tempfile::tempdir().unwrap();
             let wb=Workbench::open_evaluation_host(b.path()).unwrap();
-            let state=AppState { wb:Mutex::new(Some(wb)),conn:Mutex::new(Some(ControlConn { db:hexagon_core::db::Db::open(b.path().join(".hexagon/state.db")).unwrap(),root:b.path().canonicalize().unwrap(),generation,permission:None })) };
+            let state=AppState { wb:Mutex::new(Some(wb)),conn:Mutex::new(Some(ControlConn { support: Default::default(), db:hexagon_core::db::Db::open(b.path().join(".hexagon/state.db")).unwrap(),root:b.path().canonicalize().unwrap(),generation,capabilities:None,permission:None,mcp:None })) };
             let scope=ProjectState { state:&state,identity:match case {0=>None,1=>Some(identity(a.path(),generation)),_=>Some(identity(b.path(),generation+1))} };
+            // I10: a delayed Apply from the replaced root/epoch cannot obtain the new service owner.
+            proptest::prop_assert!(matches!(project_mcp_control(&scope),Err(CmdError{ref code,..}) if code=="project_changed"), "invalid scope obtained MCP control");
             let result=with_project_conn(&scope,|db,_|hexagon_core::orchestra::pause(db,PROJECT_ID));
             proptest::prop_assert!(matches!(result,Err(CmdError{ref code,..}) if code=="project_changed"), "invalid scope must reject before pause");
             proptest::prop_assert!(!hexagon_core::orchestra::is_paused(&state.conn.lock().unwrap().as_ref().unwrap().db,PROJECT_ID).unwrap());
@@ -5102,10 +5681,13 @@ mod project_identity_tests {
             let state = AppState {
                 wb: Mutex::new(Some(wb)),
                 conn: Mutex::new(Some(ControlConn {
+                    support: Default::default(),
                     db: hexagon_core::db::Db::open(current_root.join(".hexagon/state.db")).unwrap(),
                     root: current_root.canonicalize().unwrap(),
                     generation: 22,
                     permission: None,
+                    capabilities: None,
+                    mcp: None,
                 })),
             };
             let stale = Some(identity(a.path(), 21));
@@ -5167,10 +5749,13 @@ mod preview_project_lifecycle_tests {
             [PROJECT_ID, root.to_str().unwrap()],
         ).unwrap();
         ControlConn {
+            support: Default::default(),
             db,
             root,
             generation,
             permission: None,
+            capabilities: None,
+            mcp: None,
         }
     }
 
@@ -5302,10 +5887,13 @@ mod preview_project_lifecycle_tests {
         let state = AppState {
             wb: Mutex::new(None),
             conn: Mutex::new(Some(ControlConn {
+                support: Default::default(),
                 db: hexagon_core::db::Db::open_in_memory().unwrap(),
                 root: source_root.clone(),
                 generation: 7,
                 permission: None,
+                capabilities: None,
+                mcp: None,
             })),
         };
         let snapshot = read_repo_file_snapshot_for_state(
@@ -5319,10 +5907,13 @@ mod preview_project_lifecycle_tests {
             replace_control(
                 &state,
                 Some(ControlConn {
+                    support: Default::default(),
                     db: hexagon_core::db::Db::open_in_memory().unwrap(),
                     root,
                     generation: 8,
                     permission: None,
+                    capabilities: None,
+                    mcp: None,
                 }),
             )
             .unwrap();
@@ -5353,10 +5944,13 @@ mod preview_project_lifecycle_tests {
             let state = AppState {
                 wb: Mutex::new(None),
                 conn: Mutex::new(Some(ControlConn {
+                    support: Default::default(),
                     db,
                     root: root.clone(),
                     generation: 1,
                     permission: None,
+                    capabilities: None,
+                    mcp: None,
                 })),
             };
             // I1 scoped host migration: this existing native fixture obtains
@@ -5379,10 +5973,13 @@ mod preview_project_lifecycle_tests {
                 None
             } else {
                 Some(ControlConn {
+                    support: Default::default(),
                     db: hexagon_core::db::Db::open_in_memory().unwrap(),
                     root,
                     generation: 2,
                     permission: None,
+                    capabilities: None,
+                    mcp: None,
                 })
             };
             replace_control(&state, replacement).unwrap();
@@ -5396,3 +5993,6 @@ mod preview_project_lifecycle_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod diagnostic_read_tests;

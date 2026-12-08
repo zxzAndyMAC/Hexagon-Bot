@@ -7,6 +7,9 @@
 //! trait 是同步的：模型调用是叶子级阻塞 IO，回合内核（票 06）用
 //! `spawn_blocking` 包装即可，本层不引入运行时依赖。
 
+pub(crate) mod citations;
+pub use citations::{NativeCitations, ReplayOrigin, SearchSource};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -39,6 +42,8 @@ pub struct ImageData {
 pub enum ContentBlock {
     Text {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        citations: Option<Box<NativeCitations>>,
     },
     ToolUse {
         id: String,
@@ -56,10 +61,7 @@ pub enum ContentBlock {
         images: Vec<ImageData>,
     },
     /// 消息内联图（用户贴图等；票 03  Composer 附件产它）。
-    Image {
-        media_type: String,
-        data: String,
-    },
+    Image { media_type: String, data: String },
     /// Host-created selected browser pixels (issue13). Persist only the marker:
     /// permission resumes must not rehydrate old screenshots from message history.
     ComputerImage {
@@ -77,6 +79,8 @@ pub enum ContentBlock {
     Opaque {
         /// 供应商原始块 JSON（含 type 字段）。
         raw: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ReplayOrigin>,
     },
     /// Provider thinking stays separate from the visible reply. Unsigned
     /// Anthropic/generic thinking cannot be replayed. Native OpenAI-compatible
@@ -108,6 +112,11 @@ pub struct ChatRequest {
     pub model_slot: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDef>,
+    /// Frozen search route for this request (R01 / ADR 0095).
+    /// `None` means search tools are not enabled (planning, closed-choice judgment,
+    /// drafting, probes, or legacy checkpoints missing a frozen binding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_route: Option<Box<crate::search_route::SearchRoute>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +131,8 @@ pub enum StopReason {
 pub struct Usage {
     /// Supplier-reported identity; the requested logical slot is not evidence.
     pub observed_model: Option<String>,
+    /// Conflicting identities cannot confirm a single model for this receipt.
+    pub model_conflict: bool,
     /// Additional billing dimensions outside the local two-rate table.
     pub unpriced: bool,
     /// Missing counters remain explicitly unknown; zero defaults are not
@@ -143,6 +154,7 @@ impl Usage {
                 // Evaluation 17: conflicting stream model identities cannot be
                 // priced as the initially requested model. Keep an unknown hold.
                 self.unpriced = true;
+                self.model_conflict = true;
             } else {
                 self.observed_model = Some(model.into());
             }
@@ -369,7 +381,9 @@ impl ProviderError {
 
     fn with_usage(self, usage: &Usage) -> Self {
         if matches!(self, Self::WithUsage(..))
-            || !(usage.prompt_reported || usage.completion_reported)
+            || !(usage.prompt_reported
+                || usage.completion_reported
+                || usage.observed_model.is_some())
         {
             self
         } else {
@@ -438,6 +452,11 @@ pub struct ModelMeta {
 }
 
 pub trait ModelProvider: Send + Sync {
+    /// HTTP can reject credentials/routes before transport. Other providers
+    /// measure the invocation of their implementation.
+    fn measures_transport(&self) -> bool {
+        false
+    }
     /// Evaluation debug accounting must never admit a network provider.
     fn is_scripted(&self) -> bool {
         false
@@ -493,12 +512,25 @@ pub trait ModelProvider: Send + Sync {
         ModelMeta::default()
     }
 
-    /// 供应商原生 server tools（agent-senses 票 04）：返回请求组装时
+    /// 供应商原生 server tools（agent-senses 票 04 / R01）：返回请求组装时
     /// 并入 tools 数组的原始 JSON 定义（如 Anthropic web_search_20250305）。
-    /// 默认空集——无此能力的供应商（OpenAI 形状）缺席是预期（ADR 0058-1：
-    /// 不自建爬虫顶替；caps 过滤在调用方做，这里只给形状）。
+    /// 默认空集——无此能力的供应商（OpenAI 形状）缺席是预期。
     fn server_tools(&self, _model: &str) -> Vec<Value> {
         vec![]
+    }
+
+    /// R01 / ADR 0095：物理 HTTP 供应商身份，供 `search_route` 解析与恢复时判 stale。
+    fn route_identity(&self) -> Option<crate::search_route::ProviderRouteIdentity> {
+        None
+    }
+
+    /// R01 / ADR 0095：按冻结 `ChatRequest.search_route` 返回本请求实际注入的 server tools。
+    /// 规划/判定/Local/Unavailable 或未绑定路由的请求一律返回空集。
+    fn server_tools_for_request(&self, req: &ChatRequest) -> Vec<Value> {
+        match req.search_route.as_deref() {
+            Some(crate::search_route::SearchRoute::Native(_)) => self.server_tools(&req.model_slot),
+            Some(_) | None => vec![],
+        }
     }
 
     /// 流式完成（票 01）。默认实现 = complete + 一次性发全文 delta——
@@ -510,6 +542,7 @@ pub trait ModelProvider: Send + Sync {
         req: &ChatRequest,
         sink: &mut StreamSink<'_>,
     ) -> Result<ChatResponse, ProviderError> {
+        crate::request_timing::non_streaming();
         let resp = self.complete(req)?;
         if !emit_content_deltas(&resp.content, usize::MAX, sink) {
             return Err(ProviderError::Interrupted.with_usage(&resp.usage));
@@ -540,7 +573,7 @@ pub trait ModelProvider: Send + Sync {
 fn emit_content_deltas(blocks: &[ContentBlock], n: usize, sink: &mut StreamSink<'_>) -> bool {
     for b in blocks {
         let (text, thinking) = match b {
-            ContentBlock::Text { text } => (text.as_str(), false),
+            ContentBlock::Text { text, .. } => (text.as_str(), false),
             ContentBlock::Thinking { text, .. } => (text.as_str(), true),
             _ => continue,
         };
@@ -741,6 +774,7 @@ impl ModelProvider for ScriptedProvider {
     ) -> Result<ChatResponse, ProviderError> {
         let resp = self.complete(req)?;
         let n = if self.chunk_chars == 0 {
+            crate::request_timing::non_streaming();
             usize::MAX
         } else {
             self.chunk_chars
@@ -800,8 +834,8 @@ pub mod openai_shape {
             let mut tool_msgs = Vec::new();
             for b in &m.content {
                 match b {
-                    ContentBlock::Text { text } => {
-                        content_parts.push(serde_json::json!({"type":"text","text":text}))
+                    ContentBlock::Text { text, citations } => {
+                        content_parts.extend(citations::outbound_text(text,citations.as_deref(),None))
                     }
                     ContentBlock::ComputerImage { data, .. } if data.is_empty() => {
                         content_parts.push(serde_json::json!({"type":"text","text":"[Historical selected screenshot omitted; request a fresh observation if needed.]"}));
@@ -840,7 +874,7 @@ pub mod openai_shape {
                     ContentBlock::Thinking { .. } => {}
                     // 票 04：OpenAI 形状无 server tool 概念——折成文本占位
                     // 保史（跨供应商回放时语义不断片，而非整块蒸发）。
-                    ContentBlock::Opaque { raw } => {
+                    ContentBlock::Opaque { raw, .. } => {
                         let t = raw["type"].as_str().unwrap_or("server_tool");
                         content_parts.push(serde_json::json!({
                             "type":"text","text":format!("[{t}]")
@@ -928,6 +962,7 @@ pub mod openai_shape {
         }
         if let Some(text) = msg["content"].as_str() {
             content.push(ContentBlock::Text {
+                citations: None,
                 text: text.to_string(),
             });
         }
@@ -1065,7 +1100,10 @@ pub mod openai_shape {
                 });
             }
             if !self.text.is_empty() {
-                content.push(ContentBlock::Text { text: self.text });
+                content.push(ContentBlock::Text {
+                    citations: None,
+                    text: self.text,
+                });
             }
             for (_i, (id, name, args)) in self.tools {
                 // 同非流式：截断工具从未执行，交回 MaxTokens 恢复分支。
@@ -1107,15 +1145,28 @@ pub mod anthropic_shape {
         max_tokens: u64,
         server_tools: &[Value],
     ) -> Value {
+        to_request_at(req, model, max_tokens, server_tools, None)
+    }
+
+    pub(crate) fn to_request_at(
+        req: &ChatRequest,
+        model: &str,
+        max_tokens: u64,
+        server_tools: &[Value],
+        target: Option<&ReplayOrigin>,
+    ) -> Value {
         let mut system_parts = Vec::new();
         let mut messages = Vec::new();
         for m in &req.messages {
+            let target = target.filter(|_| m.role == Role::Assistant);
+            let confirmed = citations::confirmed_server_blocks(m, target);
             let blocks: Vec<Value> = m
                 .content
                 .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => {
-                        Some(serde_json::json!({"type":"text","text":text}))
+                .enumerate()
+                .filter_map(|(index,b)| match b {
+                    ContentBlock::Text { text, citations } => {
+                        citations::outbound_text(text,citations.as_deref(),target)
                     }
                     ContentBlock::ComputerImage { data, .. } if data.is_empty() => Some(serde_json::json!({"type":"text","text":"[Historical selected screenshot omitted; request a fresh observation if needed.]"})),
                     ContentBlock::Image { media_type, data } | ContentBlock::ComputerImage { media_type, data, .. } => Some(serde_json::json!({
@@ -1149,7 +1200,7 @@ pub mod anthropic_shape {
                     }
                     // 票 04：server 工具块原样回显——Anthropic 要求它们
                     // 以原块类型留在历史里，否则下一轮 400。
-                    ContentBlock::Opaque { raw } => Some(raw.clone()),
+                    ContentBlock::Opaque { raw, .. } => confirmed.contains(&index).then(|| raw.clone()),
                     // hands-free 票 06：思考不回灌（无 signature，见 ContentBlock::Thinking）。
                     ContentBlock::Thinking { .. } => None,
                 })
@@ -1157,7 +1208,7 @@ pub mod anthropic_shape {
             match m.role {
                 Role::System => {
                     for b in &m.content {
-                        if let ContentBlock::Text { text } = b {
+                        if let ContentBlock::Text { text, .. } = b {
                             system_parts.push(text.clone());
                         }
                     }
@@ -1201,11 +1252,13 @@ pub mod anthropic_shape {
             Usage::from_value(&v["usage"], "input_tokens", "output_tokens").with_model(v);
         let mut content = Vec::new();
         if let Some(blocks) = v["content"].as_array() {
-            for b in blocks {
+            for (index, b) in blocks.iter().enumerate() {
                 match b["type"].as_str() {
-                    Some("text") => content.push(ContentBlock::Text {
-                        text: b["text"].as_str().unwrap_or_default().to_string(),
-                    }),
+                    Some("text") => content.push(NativeCitations::text(
+                        b["text"].as_str().unwrap_or_default().to_string(),
+                        index as u32,
+                        NativeCitations::entries(&b["citations"]),
+                    )),
                     // 明文 thinking 才收。redacted_thinking 是密文，不解码、不编一段可见推理。
                     Some("thinking") => {
                         if let Some(t) = b["thinking"].as_str().filter(|s| !s.is_empty()) {
@@ -1228,7 +1281,10 @@ pub mod anthropic_shape {
                         // Reliability 13: keep billing uncertainty even if the
                         // consumer cancels after this complete response arrives.
                         usage.unpriced = true;
-                        content.push(ContentBlock::Opaque { raw: b.clone() })
+                        content.push(ContentBlock::Opaque {
+                            origin: None,
+                            raw: b.clone(),
+                        })
                     }
                     _ => {}
                 }
@@ -1249,7 +1305,11 @@ pub mod anthropic_shape {
     /// content_block 生命周期中的一块：text 累积文本；tool_use 的
     /// partial_json 片段持续拼接，stop 时才解析成 Value。
     enum ABlock {
-        Text(String),
+        Text {
+            text: String,
+            entries: Vec<Value>,
+        },
+        Unknown,
         Thinking(String),
         ToolUse {
             id: String,
@@ -1270,7 +1330,10 @@ pub mod anthropic_shape {
     /// 事件名优先取 SSE `event:` 行，缺省回落 data 里的 type 字段。
     #[derive(Default)]
     pub struct SseFold {
-        blocks: Vec<ABlock>,
+        blocks: std::collections::BTreeMap<u32, ABlock>,
+        closed: std::collections::BTreeSet<u32>,
+        unattached: Vec<Value>,
+        complete: bool,
         stop: Option<String>,
         pub(super) usage: Usage,
     }
@@ -1294,6 +1357,7 @@ pub mod anthropic_shape {
             } else {
                 event
             };
+            let index = v["index"].as_u64().and_then(|n| u32::try_from(n).ok());
             match kind {
                 "message_start" => {
                     self.usage.observe_model(&v["message"]);
@@ -1308,35 +1372,78 @@ pub mod anthropic_shape {
                         b["type"].as_str(),
                         Some("server_tool_use" | "web_search_tool_result")
                     );
-                    self.blocks.push(match b["type"].as_str() {
-                        Some("thinking") => {
-                            let initial = b["thinking"].as_str().unwrap_or("").to_string();
-                            if !initial.is_empty() && !sink(&StreamDelta::Thinking(initial.clone()))
-                            {
-                                return Err(ProviderError::Interrupted);
+                    let idx = index.ok_or_else(|| {
+                        ProviderError::Transport("content block start without a valid index".into())
+                    })?;
+                    if self.closed.contains(&idx) {
+                        return Ok(false);
+                    }
+                    // R04: two starts for one open index make subsequent deltas ambiguous.
+                    if self.blocks.contains_key(&idx) {
+                        return Err(ProviderError::Transport(
+                            "duplicate open content block".into(),
+                        ));
+                    }
+                    self.blocks.insert(
+                        idx,
+                        match b["type"].as_str() {
+                            Some("thinking") => {
+                                let initial = b["thinking"].as_str().unwrap_or("").to_string();
+                                if !initial.is_empty()
+                                    && !sink(&StreamDelta::Thinking(initial.clone()))
+                                {
+                                    return Err(ProviderError::Interrupted);
+                                }
+                                ABlock::Thinking(initial)
                             }
-                            ABlock::Thinking(initial)
-                        }
-                        Some("tool_use") => ABlock::ToolUse {
-                            id: b["id"].as_str().unwrap_or_default().into(),
-                            name: b["name"].as_str().unwrap_or_default().into(),
-                            args: String::new(),
-                        },
-                        // 票 04：server 工具块整块保史（input 后续 delta 回填）
-                        Some("server_tool_use") | Some("web_search_tool_result") => {
-                            ABlock::ServerTool {
-                                raw: b.clone(),
+                            Some("tool_use") => ABlock::ToolUse {
+                                id: b["id"].as_str().unwrap_or_default().into(),
+                                name: b["name"].as_str().unwrap_or_default().into(),
                                 args: String::new(),
+                            },
+                            // 票 04：server 工具块整块保史（input 后续 delta 回填）
+                            Some("server_tool_use") | Some("web_search_tool_result") => {
+                                ABlock::ServerTool {
+                                    raw: b.clone(),
+                                    args: String::new(),
+                                }
                             }
-                        }
-                        _ => ABlock::Text(String::new()),
-                    });
+                            Some("text") => {
+                                let text = b["text"].as_str().unwrap_or_default().to_owned();
+                                if !text.is_empty() && !sink(&StreamDelta::Text(text.clone())) {
+                                    return Err(ProviderError::Interrupted);
+                                }
+                                ABlock::Text {
+                                    text,
+                                    entries: NativeCitations::entries(&b["citations"]),
+                                }
+                            }
+                            _ => ABlock::Unknown,
+                        },
+                    );
                 }
                 "content_block_delta" => {
-                    let idx = v["index"].as_u64().unwrap_or(0) as usize;
                     let d = &v["delta"];
-                    match (self.blocks.get_mut(idx), d["type"].as_str()) {
-                        (Some(ABlock::Text(t)), Some("text_delta")) => {
+                    // Never guess a recipient for an orphan citation. Preserve its
+                    // evidence separately; a body delta needs a real open block.
+                    if index.is_none_or(|i| !self.blocks.contains_key(&i)) {
+                        if d["type"] == "citations_delta" {
+                            self.unattached.push(d["citation"].clone());
+                            return Ok(false);
+                        }
+                        return Err(ProviderError::Transport(
+                            "content delta without an open block".into(),
+                        ));
+                    }
+                    let idx = index.expect("validated above");
+                    if self.closed.contains(&idx) {
+                        return Ok(false);
+                    }
+                    match (self.blocks.get_mut(&idx), d["type"].as_str()) {
+                        (Some(ABlock::Text { entries, .. }), Some("citations_delta")) => {
+                            entries.push(d["citation"].clone());
+                        }
+                        (Some(ABlock::Text { text: t, .. }), Some("text_delta")) => {
                             if let Some(s) = d["text"].as_str() {
                                 if !s.is_empty() {
                                     t.push_str(s);
@@ -1363,6 +1470,7 @@ pub mod anthropic_shape {
                                 args.push_str(p);
                             }
                         }
+                        (_, Some("citations_delta")) => self.unattached.push(d["citation"].clone()),
                         _ => {}
                     }
                 }
@@ -1373,7 +1481,15 @@ pub mod anthropic_shape {
                     self.usage
                         .observe(&v["usage"], "input_tokens", "output_tokens");
                 }
-                "message_stop" => return Ok(true),
+                "content_block_stop" => {
+                    if let Some(i) = index {
+                        self.closed.insert(i);
+                    }
+                }
+                "message_stop" => {
+                    self.complete = true;
+                    return Ok(true);
+                }
                 // Anthropic 流内 error 事件（如 overloaded_error）：完整性优先直传
                 "error" => {
                     return Err(ProviderError::Transport(format!(
@@ -1381,7 +1497,7 @@ pub mod anthropic_shape {
                         v["error"]["message"].as_str().unwrap_or("unknown")
                     )))
                 }
-                // ping / content_block_stop / message_start 余项 / 未知事件：跳过
+                // Heartbeats and unrecognized events carry no content.
                 _ => {}
             }
             Ok(false)
@@ -1389,11 +1505,34 @@ pub mod anthropic_shape {
 
         /// 流终折叠：tool_use 的 args 缓冲 parse 成 input（空={}，坏 JSON=Transport）。
         pub fn finish(self) -> Result<ChatResponse, ProviderError> {
+            self.finish_at(None)
+        }
+
+        pub(super) fn finish_at(
+            mut self,
+            target: Option<ReplayOrigin>,
+        ) -> Result<ChatResponse, ProviderError> {
             let mut content = Vec::new();
-            for b in self.blocks {
+            for (index, b) in self.blocks {
                 match b {
-                    ABlock::Text(t) if !t.is_empty() => {
-                        content.push(ContentBlock::Text { text: t })
+                    ABlock::Text { text, entries } => {
+                        // R04: EOF or a missing block stop is not a confirmed citation.
+                        let entries = if self.complete && self.closed.contains(&index) {
+                            entries
+                        } else {
+                            if self.complete {
+                                self.unattached.extend(entries);
+                            }
+                            vec![]
+                        };
+                        let mut block = NativeCitations::text(text, index, entries);
+                        if let ContentBlock::Text {
+                            citations: Some(c), ..
+                        } = &mut block
+                        {
+                            c.origin.clone_from(&target);
+                        }
+                        content.push(block);
                     }
                     ABlock::Thinking(t) if !t.is_empty() => content.push(ContentBlock::Thinking {
                         text: t,
@@ -1412,15 +1551,23 @@ pub mod anthropic_shape {
                     }
                     // 票 04：server 工具块——delta 累积的 input 回填 raw 再透传
                     ABlock::ServerTool { mut raw, args } => {
+                        let mut confirmed = self.complete && self.closed.contains(&index);
                         if !args.is_empty() {
                             if let Ok(input) = serde_json::from_str::<Value>(&args) {
                                 raw["input"] = input;
+                            } else {
+                                confirmed = false;
                             }
                         }
-                        content.push(ContentBlock::Opaque { raw });
+                        // Keep an incomplete block as private evidence, never as native replay input.
+                        let origin = if confirmed { target.clone() } else { None };
+                        content.push(ContentBlock::Opaque { origin, raw });
                     }
                     _ => {}
                 }
+            }
+            if self.complete && !self.unattached.is_empty() {
+                content.push(NativeCitations::unattached(self.unattached));
             }
             let stop = match self.stop.as_deref() {
                 Some("tool_use") => StopReason::ToolUse,
@@ -1437,7 +1584,7 @@ pub mod anthropic_shape {
 }
 
 /// 供应商类型：决定请求路径、鉴权头与消息形状。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 #[derive(ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
@@ -1454,6 +1601,7 @@ pub enum ProviderKind {
 /// 真实 HTTP 供应商：同步 ureq 叶子调用，key 在每次调用时从 creds 现取。
 #[derive(Clone)]
 pub struct HttpProvider {
+    provider_id: Option<String>,
     kind: ProviderKind,
     base_url: String,
     model: String,
@@ -1464,6 +1612,20 @@ pub struct HttpProvider {
 }
 
 impl HttpProvider {
+    fn bind_anthropic(&self, req: &ChatRequest, mut reply: ChatResponse) -> ChatResponse {
+        let target = self.route_identity();
+        for block in &mut reply.content {
+            match block {
+                ContentBlock::Text {
+                    citations: Some(c), ..
+                } => c.origin.clone_from(&target),
+                ContentBlock::Opaque { origin, .. } => origin.clone_from(&target),
+                _ => {}
+            }
+        }
+        restore_tool_names(req, reply)
+    }
+
     pub fn new(
         kind: ProviderKind,
         base_url: String,
@@ -1477,7 +1639,9 @@ impl HttpProvider {
             .timeout_global(Some(std::time::Duration::from_secs(180)))
             .build()
             .into();
+        let provider_id = key_name.strip_prefix("provider/").map(str::to_string);
         Self {
+            provider_id,
             kind,
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
@@ -1485,6 +1649,51 @@ impl HttpProvider {
             creds,
             agent,
             meta,
+        }
+    }
+
+    pub fn with_provider_id(mut self, id: String) -> Self {
+        self.provider_id = Some(id);
+        self
+    }
+
+    /// R01 / ADR 0095：传输层复核冻结 `search_route` 与当前物理供应商身份一致，
+    /// 并仅在 `Native` 且匹配时返回服务端工具定义；规划/判定/Local/Unavailable 一律不注入。
+    fn validate_request_route(&self, req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
+        let Some(route) = req.search_route.as_deref() else {
+            return Ok(vec![]);
+        };
+        let self_id = crate::search_route::ProviderRouteIdentity::from_http(
+            self.provider_id.clone(),
+            self.kind.clone(),
+            &self.base_url,
+            &self.model,
+        );
+        if !route.matches_provider_identity(&self_id) {
+            return Err(ProviderError::Refused(
+                "stale search route binding: provider/model/endpoint changed; prepare a fresh request"
+                    .into(),
+            ));
+        }
+        match route {
+            crate::search_route::SearchRoute::Native(binding) => {
+                if self.kind != ProviderKind::Anthropic
+                    || binding.tool_version
+                        != crate::search_route::ANTHROPIC_WEB_SEARCH_TOOL_VERSION
+                {
+                    return Err(ProviderError::Refused(
+                        "stale search route binding: native web search contract unsupported by transport"
+                            .into(),
+                    ));
+                }
+                Ok(vec![serde_json::json!({
+                    "type": binding.tool_version,
+                    "name": "web_search",
+                    "max_uses": crate::search_route::ANTHROPIC_WEB_SEARCH_MAX_USES,
+                })])
+            }
+            crate::search_route::SearchRoute::Local(_)
+            | crate::search_route::SearchRoute::Unavailable(_) => Ok(vec![]),
         }
     }
 
@@ -1617,6 +1826,7 @@ fn emit_fallback(
     resp: ChatResponse,
     sink: &mut StreamSink<'_>,
 ) -> Result<ChatResponse, ProviderError> {
+    crate::request_timing::non_streaming();
     if !emit_content_deltas(&resp.content, usize::MAX, sink) {
         return Err(ProviderError::Interrupted.with_usage(&resp.usage));
     }
@@ -1624,6 +1834,9 @@ fn emit_fallback(
 }
 
 impl ModelProvider for HttpProvider {
+    fn measures_transport(&self) -> bool {
+        true
+    }
     fn complete_with_timeout(
         &self,
         req: &ChatRequest,
@@ -1657,43 +1870,53 @@ impl ModelProvider for HttpProvider {
         self.meta.clone()
     }
 
-    /// 票 04：槽 caps 含 `web` 才给 Anthropic 挂 web_search_20250305
-    /// （max_uses 有界防搜索循环烧额度）。OpenAI 形状返回空——能力
-    /// 缺席是 ADR 0058-1 的预期不对称，不自建爬虫顶替。
+    fn route_identity(&self) -> Option<crate::search_route::ProviderRouteIdentity> {
+        Some(crate::search_route::ProviderRouteIdentity::from_http(
+            self.provider_id.clone(),
+            self.kind.clone(),
+            &self.base_url,
+            &self.model,
+        ))
+    }
+
+    /// R01 / ADR 0095：统一委托 `search_route` 判定原生服务端搜索，不再盲读 `caps_for_slot("web")`。
     fn server_tools(&self, model_slot: &str) -> Vec<Value> {
-        if self.kind != ProviderKind::Anthropic {
-            return vec![];
-        }
-        if !crate::provider_config::caps_for_slot(model_slot).contains("web") {
-            return vec![];
-        }
-        vec![serde_json::json!({
-            "type": "web_search_20250305",
-            "name": "web_search",
-            "max_uses": 5,
-        })]
+        crate::search_route::native_server_tools_for_provider(
+            self.route_identity().as_ref(),
+            model_slot,
+        )
+    }
+
+    fn server_tools_for_request(&self, req: &ChatRequest) -> Vec<Value> {
+        self.validate_request_route(req).unwrap_or_default()
     }
 
     fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+        let server_tools = self.validate_request_route(req)?;
         let key = self.api_key()?;
         match self.kind {
             ProviderKind::Anthropic => {
                 let url = crate::provider_url::request_url(&self.kind, &self.base_url);
                 // 票 02：max_tokens 收编进模型元数据，8192 只是缺省旧值。
-                let body = anthropic_shape::to_request(
+                let body = anthropic_shape::to_request_at(
                     req,
                     &self.model,
                     self.output_token_limit().unwrap_or(8_192),
-                    &self.server_tools(&req.model_slot),
+                    &server_tools,
+                    self.route_identity().as_ref(),
                 );
                 let post = self.agent.post(&url);
+                crate::request_timing::dispatched(
+                    crate::request_timing::TimingSource::Transport,
+                    false,
+                );
                 let mut resp = crate::provider_loopback::header(post, "x-api-key", key.as_deref())
                     .header("anthropic-version", "2023-06-01")
                     .send_json(&body)
                     .map_err(Self::map_err)
                     .and_then(Self::check_response)?;
                 let v: Value = resp.body_mut().read_json().map_err(Self::map_err)?;
-                anthropic_shape::from_response(&v).map(|r| restore_tool_names(req, r))
+                anthropic_shape::from_response(&v).map(|r| self.bind_anthropic(req, r))
             }
             ProviderKind::OpenAi => {
                 let url = crate::provider_url::request_url(&self.kind, &self.base_url);
@@ -1704,6 +1927,10 @@ impl ModelProvider for HttpProvider {
                 self.apply_openai_output_limit(&mut body);
                 let bearer = key.as_deref().map(|k| format!("Bearer {k}"));
                 let post = self.agent.post(&url);
+                crate::request_timing::dispatched(
+                    crate::request_timing::TimingSource::Transport,
+                    false,
+                );
                 let mut resp =
                     crate::provider_loopback::header(post, "Authorization", bearer.as_deref())
                         .send_json(&body)
@@ -1725,28 +1952,35 @@ impl ModelProvider for HttpProvider {
         req: &ChatRequest,
         sink: &mut StreamSink<'_>,
     ) -> Result<ChatResponse, ProviderError> {
+        let server_tools = self.validate_request_route(req)?;
         let key = self.api_key()?;
         match self.kind {
             ProviderKind::Anthropic => {
                 let url = crate::provider_url::request_url(&self.kind, &self.base_url);
                 // 票 02：max_tokens 收编进模型元数据，8192 只是缺省旧值。
-                let mut body = anthropic_shape::to_request(
+                let mut body = anthropic_shape::to_request_at(
                     req,
                     &self.model,
                     self.output_token_limit().unwrap_or(8_192),
-                    &self.server_tools(&req.model_slot),
+                    &server_tools,
+                    self.route_identity().as_ref(),
                 );
                 body["stream"] = serde_json::json!(true);
                 let post = self.agent.post(&url);
+                crate::request_timing::dispatched(
+                    crate::request_timing::TimingSource::Transport,
+                    true,
+                );
                 let mut resp = crate::provider_loopback::header(post, "x-api-key", key.as_deref())
                     .header("anthropic-version", "2023-06-01")
                     .send_json(&body)
                     .map_err(Self::map_err)
                     .and_then(Self::check_response)?;
                 if !Self::is_sse(&resp) {
+                    crate::request_timing::non_streaming();
                     let v: Value = resp.body_mut().read_json().map_err(Self::map_err)?;
                     return emit_fallback(
-                        restore_tool_names(req, anthropic_shape::from_response(&v)?),
+                        self.bind_anthropic(req, anthropic_shape::from_response(&v)?),
                         sink,
                     );
                 }
@@ -1764,7 +1998,7 @@ impl ModelProvider for HttpProvider {
                     }
                 }
                 let usage = fold.usage.clone();
-                fold.finish()
+                fold.finish_at(self.route_identity())
                     .map(|r| restore_tool_names(req, r))
                     .map_err(|e| e.with_usage(&usage))
             }
@@ -1779,12 +2013,17 @@ impl ModelProvider for HttpProvider {
                 body["stream_options"] = serde_json::json!({"include_usage": true});
                 let bearer = key.as_deref().map(|k| format!("Bearer {k}"));
                 let post = self.agent.post(&url);
+                crate::request_timing::dispatched(
+                    crate::request_timing::TimingSource::Transport,
+                    true,
+                );
                 let mut resp =
                     crate::provider_loopback::header(post, "Authorization", bearer.as_deref())
                         .send_json(&body)
                         .map_err(Self::map_err)
                         .and_then(Self::check_response)?;
                 if !Self::is_sse(&resp) {
+                    crate::request_timing::non_streaming();
                     let v: Value = resp.body_mut().read_json().map_err(Self::map_err)?;
                     return emit_fallback(
                         restore_tool_names(req, openai_shape::from_response(&v)?),
@@ -1884,6 +2123,7 @@ fn jev_choice(
     });
     let url = systemone_url(base);
     let bearer = key.map(|k| format!("Bearer {k}"));
+    crate::request_timing::dispatched(crate::request_timing::TimingSource::Transport, false);
     let mut resp =
         crate::provider_loopback::header(agent.post(&url), "Authorization", bearer.as_deref())
             .send_json(&body)
@@ -1896,7 +2136,10 @@ fn jev_choice(
         .to_string();
     let usage = Usage::from_value(&v["usage"], "input_tokens", "output_tokens").with_model(&v);
     Ok(ChatResponse {
-        content: vec![ContentBlock::Text { text: choice }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: choice,
+        }],
         stop: StopReason::EndTurn,
         usage,
     })
@@ -1937,6 +2180,7 @@ mod tests {
                     model_slot: "default".into(),
                     messages: vec![],
                     tools: vec![],
+                    search_route: None,
                 })
                 .unwrap_err();
             assert_eq!(error.http_status(), Some(429));
@@ -1950,7 +2194,10 @@ mod tests {
 
     fn text(s: &str) -> ChatResponse {
         ChatResponse {
-            content: vec![ContentBlock::Text { text: s.into() }],
+            content: vec![ContentBlock::Text {
+                citations: None,
+                text: s.into(),
+            }],
             stop: StopReason::EndTurn,
             usage: Usage::default(),
         }
@@ -1961,6 +2208,7 @@ mod tests {
             model_slot: "claude-sonnet".into(),
             messages: vec![],
             tools: vec![],
+            search_route: None,
         }
     }
 
@@ -1973,12 +2221,14 @@ mod tests {
         assert_eq!(
             r1.content[0],
             ContentBlock::Text {
+                citations: None,
                 text: "第一".into()
             }
         );
         assert_eq!(
             r2.content[0],
             ContentBlock::Text {
+                citations: None,
                 text: "第二".into()
             }
         );
@@ -2131,6 +2381,7 @@ mod tests {
                 description: "read a file".into(),
                 input_schema: json!({"type":"object"}),
             }],
+            search_route: None,
         };
         // 输入不变断言（aisuite 教训：anthropic provider 曾 pop(0) 原地删
         // 调用方 system 消息——converter 吃 &ChatRequest，这条钉死契约）。
@@ -2174,11 +2425,17 @@ mod tests {
             messages: vec![
                 Message {
                     role: Role::System,
-                    content: vec![ContentBlock::Text { text: "sys".into() }],
+                    content: vec![ContentBlock::Text {
+                        citations: None,
+                        text: "sys".into(),
+                    }],
                 },
                 Message {
                     role: Role::User,
-                    content: vec![ContentBlock::Text { text: "hi".into() }],
+                    content: vec![ContentBlock::Text {
+                        citations: None,
+                        text: "hi".into(),
+                    }],
                 },
                 Message {
                     role: Role::Tool,
@@ -2195,6 +2452,7 @@ mod tests {
                 description: "read".into(),
                 input_schema: json!({"type":"object"}),
             }],
+            search_route: None,
         };
         let before = (
             serde_json::to_value(&req.messages).unwrap(),
@@ -2250,7 +2508,7 @@ mod tests {
     /// 票 25：回环 + 无 key → 对话请求照发、不带 Authorization（本机 Ollama / LM Studio）。
     #[test]
     fn http_provider_loopback_without_key_sends_no_auth_header() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -2258,8 +2516,10 @@ mod tests {
             socket
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
-            let mut bytes = [0; 8192];
-            let n = socket.read(&mut bytes).unwrap();
+            // I07 validation (2026-12-03): a single TCP read sometimes contained
+            // only headers. Closing with unread POST bytes interrupted the client
+            // before it could check the response and the absence of credentials.
+            let headers = read_test_post(&socket);
             let body = r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
             write!(
                 socket,
@@ -2267,7 +2527,7 @@ mod tests {
                 body.len()
             )
             .unwrap();
-            String::from_utf8_lossy(&bytes[..n]).into_owned()
+            headers
         });
         let p = HttpProvider::new(
             ProviderKind::OpenAi,
@@ -2284,7 +2544,7 @@ mod tests {
             "{request}"
         );
         assert!(!request.contains("authorization"), "{request}");
-        assert!(matches!(&r.content[0], ContentBlock::Text { text } if text == "hi"));
+        assert!(matches!(&r.content[0], ContentBlock::Text { text, .. } if text == "hi"));
     }
 
     // ---------- 票 02：SSE ----------
@@ -2413,7 +2673,7 @@ mod tests {
         assert_eq!(text, vec!["再答"]);
         let resp = fold.finish().unwrap();
         assert!(matches!(&resp.content[0], ContentBlock::Thinking { text, .. } if text == "先想"));
-        assert!(matches!(&resp.content[1], ContentBlock::Text { text } if text == "再答"));
+        assert!(matches!(&resp.content[1], ContentBlock::Text { text, .. } if text == "再答"));
     }
 
     // DeepSeek thinking-mode protocol, 2026-09-30: native continuation must be
@@ -2448,6 +2708,7 @@ mod tests {
                         content,
                     }],
                     tools: vec![],
+                    search_route: None,
                 };
                 let wire = openai_shape::to_request(&request);
                 assert_eq!(wire["messages"][0]["reasoning_content"], text);
@@ -2477,6 +2738,7 @@ mod tests {
                     content,
                 }],
                 tools: vec![],
+                search_route: None,
             };
             let wire = openai_shape::to_request(&request);
             assert!(wire["messages"][0].get("reasoning_content").is_none());
@@ -2521,6 +2783,7 @@ mod tests {
                         content,
                     }],
                     tools: vec![],
+                    search_route: None,
                 });
                 assert_eq!(wire["messages"][0]["reasoning_content"], native);
                 assert!(!wire.to_string().contains("generic"));
@@ -2566,7 +2829,7 @@ mod tests {
         let resp = fold.finish().unwrap();
         assert_eq!(resp.content.len(), 2, "密文思考不得变成一块可见推理");
         assert!(matches!(&resp.content[0], ContentBlock::Thinking { text, .. } if text == "因为"));
-        assert!(matches!(&resp.content[1], ContentBlock::Text { text } if text == "答"));
+        assert!(matches!(&resp.content[1], ContentBlock::Text { text, .. } if text == "答"));
         let dumped = format!("{resp:?}");
         assert!(!dumped.contains("cipher"));
     }
@@ -2601,6 +2864,43 @@ mod tests {
         }
         assert!(aborted);
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn transport_timing_distinguishes_json_fallback_and_real_sse_output() {
+        use crate::request_timing::{Capture, OutputKind};
+        let db = crate::db::Db::open_in_memory().unwrap();
+        for (mime,body,expected) in [
+            ("application/json",r#"{"choices":[{"message":{"content":"buffered"},"finish_reason":"stop"}]}"#,OutputKind::NonStreaming),
+            ("text/event-stream","data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",OutputKind::Thinking),
+        ] {
+            let base=serve_once(200,mime,body);let provider=http_provider(ProviderKind::OpenAi,&base);
+            let capture=Capture::new(&db,None,None);
+            provider.stream(&empty_req(),&mut |d|{crate::request_timing::delta(d);true}).unwrap();
+            let t=capture.finish("succeeded").unwrap();assert_eq!(t.output,expected);
+            assert_eq!(t.first_ms.is_some(),expected==OutputKind::Thinking);
+            assert!(t.elapsed_ms.is_some());
+        }
+    }
+
+    #[test]
+    fn interrupted_stream_keeps_model_only_evidence_without_prices_or_tokens() {
+        for conflict in [false, true] {
+            let first = "data: {\"model\":\"observed-v1\",\"choices\":[]}\n\n";
+            let second = if conflict {
+                "data: {\"model\":\"observed-v2\",\"choices\":[]}\n\n"
+            } else {
+                ""
+            };
+            let body = format!("{first}{second}data: invalid-json\n\n");
+            let base = serve_once(200, "text/event-stream", &body);
+            let provider = http_provider(ProviderKind::OpenAi, &base);
+            let error = provider.stream(&empty_req(), &mut |_| true).unwrap_err();
+            let usage = error.usage().unwrap();
+            assert_eq!(usage.observed_model.as_deref(), Some("observed-v1"));
+            assert_eq!(usage.model_conflict, conflict);
+            assert!(!usage.prompt_reported && !usage.completion_reported);
+        }
     }
 
     #[test]
@@ -2693,28 +2993,39 @@ mod tests {
         }
     }
 
+    fn read_test_post(socket: &std::net::TcpStream) -> String {
+        use std::io::{BufRead, Read};
+        let mut reader = std::io::BufReader::new(socket);
+        let mut headers = String::new();
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(
+                reader.read_line(&mut line).unwrap() > 0,
+                "incomplete request headers"
+            );
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap();
+            }
+            headers.push_str(&line);
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).unwrap();
+        headers
+    }
+
     /// 一次性 canned HTTP 端点：读完整请求后回固定响应，返回 base_url。
-    fn serve_once(status: u16, content_type: &'static str, body: &'static str) -> String {
+    fn serve_once(status: u16, content_type: &'static str, body: &str) -> String {
+        let body = body.to_owned();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
-            use std::io::{BufRead, Read, Write};
+            use std::io::Write;
             let (mut s, _) = l.accept().unwrap();
-            let mut br = std::io::BufReader::new(s.try_clone().unwrap());
-            let mut line = String::new();
-            let mut clen = 0usize;
-            loop {
-                line.clear();
-                br.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    clen = v.trim().parse().unwrap_or(0);
-                }
-                if line.trim().is_empty() {
-                    break;
-                }
-            }
-            let mut req = vec![0u8; clen];
-            br.read_exact(&mut req).unwrap();
+            read_test_post(&s);
             let head = format!(
                 "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -2754,6 +3065,7 @@ mod tests {
                 model_slot: "default".into(),
                 messages: vec![],
                 tools: vec![],
+                search_route: None,
             })
             .unwrap_err();
         assert_eq!(error.http_status(), Some(503));
@@ -2792,7 +3104,7 @@ mod tests {
         resp.content
             .iter()
             .filter_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.clone()),
+                ContentBlock::Text { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -2915,6 +3227,7 @@ mod tests {
         let req = ChatRequest {
             model_slot: "m".into(),
             tools: vec![],
+            search_route: None,
             messages: vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::ComputerImage {
@@ -2952,6 +3265,7 @@ mod tests {
                 content: vec![img_result()],
             }],
             tools: vec![],
+            search_route: None,
         };
         let out = openai_shape::to_request(&req);
         let msgs = out["messages"].as_array().unwrap();
@@ -2973,6 +3287,7 @@ mod tests {
                 content: vec![img_result()],
             }],
             tools: vec![],
+            search_route: None,
         };
         let out = anthropic_shape::to_request(&req, "claude", 8192, &[]);
         let msgs = out["messages"].as_array().unwrap();
@@ -2991,6 +3306,7 @@ mod tests {
                 role: Role::User,
                 content: vec![
                     ContentBlock::Text {
+                        citations: None,
                         text: "看图".into(),
                     },
                     ContentBlock::Image {
@@ -3000,6 +3316,7 @@ mod tests {
                 ],
             }],
             tools: vec![],
+            search_route: None,
         };
         let o = openai_shape::to_request(&req);
         assert_eq!(o["messages"][0]["content"][1]["type"], "image_url");
@@ -3056,16 +3373,19 @@ mod server_tool_tests {
         assert!(!crate::provider_config::infer_caps("gpt-4o").contains(&"web".to_string()));
     }
 
+    /// 行为变更说明（R01 / ADR 0095）：旧测试用 `http://x` + 空目录 + `claude-sonnet-4`
+    /// 凭 `infer_caps("claude")` 注入 `web_search_20250305`。现在目录提示与执行器能力分离：
+    /// 自定义端点或缺少目录元数据证明的条目不得启用原生搜索；仅官方 Anthropic 或带认可契约
+    /// 元数据的 Anthropic 端点在 `supported: true` 时启用，明确 `false` 与 OpenAI 恒空。
     #[test]
     fn server_tools_gated_by_slot_caps() {
-        // Evaluation22: no process environment mutation while other tests
-        // freeze provider identities. This scope still exercises real file reads.
         let dir = tempfile::tempdir().unwrap();
         let _path = crate::provider_config::fixture_path(dir.path().join("providers.json"));
-        let p = anthropic_provider();
-        assert!(p.server_tools("default").is_empty());
-        // 绑一个 claude 模型 → infer_caps 给 web
-        let doc = crate::provider_config::ProviderDoc {
+        let p_custom = anthropic_provider();
+        assert!(p_custom.server_tools("default").is_empty());
+
+        // 1. Custom endpoint + name-only inference (no NativeWebSearchMeta) -> MUST stay empty.
+        let doc_unproven = crate::provider_config::ProviderDoc {
             providers: vec![crate::provider_config::ProviderDef {
                 id: "anth".into(),
                 name: "anth".into(),
@@ -3087,15 +3407,80 @@ mod server_tool_tests {
         };
         std::fs::write(
             dir.path().join("providers.json"),
-            serde_json::to_string(&doc).unwrap(),
+            serde_json::to_string(&doc_unproven).unwrap(),
         )
         .unwrap();
-        let defs = p.server_tools("default");
+        assert!(
+            p_custom.server_tools("default").is_empty(),
+            "custom endpoint name-only inference must not enable native server tools"
+        );
+
+        // 2. Official Anthropic with explicit supported: true metadata -> enables web_search_20250305.
+        let official_provider = HttpProvider::new(
+            ProviderKind::Anthropic,
+            "https://api.anthropic.com".into(),
+            "claude-sonnet-4".into(),
+            "provider/anth".into(),
+            std::sync::Arc::new(crate::credentials::MemoryStore::default()),
+            ModelMeta::default(),
+        );
+        let doc_supported = crate::provider_config::ProviderDoc {
+            providers: vec![crate::provider_config::ProviderDef {
+                id: "anth".into(),
+                name: "anth".into(),
+                kind: ProviderKind::Anthropic,
+                base_url: "https://api.anthropic.com".into(),
+                models: vec![crate::provider_config::ModelEntry {
+                    id: "claude-sonnet-4".into(),
+                    caps: vec!["tools".into(), "web".into()],
+                    native_web_search: Some(crate::provider_config::NativeWebSearchMeta {
+                        support: crate::provider_config::NativeWebSearchSupport::Supported,
+                        protocol: ProviderKind::Anthropic,
+                        endpoint: "https://api.anthropic.com/v1/messages".into(),
+                        fetched_at_ms: 1_700_000_000_000,
+                        tool_version: None,
+                    }),
+                    ..Default::default()
+                }],
+                enabled: true,
+            }],
+            slots: [(
+                "default".to_string(),
+                crate::provider_config::SlotBinding {
+                    provider_id: "anth".into(),
+                    model: "claude-sonnet-4".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            search: None,
+        };
+        std::fs::write(
+            dir.path().join("providers.json"),
+            serde_json::to_string(&doc_supported).unwrap(),
+        )
+        .unwrap();
+        let defs = official_provider.server_tools("default");
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0]["type"], "web_search_20250305");
         assert_eq!(defs[0]["name"], "web_search");
         assert!(defs[0]["max_uses"].as_u64().unwrap() <= 10);
-        // OpenAI 形状恒缺席（ADR 0058-1 不对称）
+
+        // 3. Explicit supported: false overrides claude name -> empty.
+        let mut doc_denied = doc_supported;
+        doc_denied.providers[0].models[0]
+            .native_web_search
+            .as_mut()
+            .unwrap()
+            .support = crate::provider_config::NativeWebSearchSupport::Unsupported;
+        std::fs::write(
+            dir.path().join("providers.json"),
+            serde_json::to_string(&doc_denied).unwrap(),
+        )
+        .unwrap();
+        assert!(official_provider.server_tools("default").is_empty());
+
+        // 4. OpenAI shape always empty.
         let openai = HttpProvider::new(
             ProviderKind::OpenAi,
             "http://unused".into(),
@@ -3113,13 +3498,17 @@ mod server_tool_tests {
             model_slot: "default".into(),
             messages: vec![Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text { text: "hi".into() }],
+                content: vec![ContentBlock::Text {
+                    citations: None,
+                    text: "hi".into(),
+                }],
             }],
             tools: vec![ToolDef {
                 name: "fs_read".into(),
                 description: "d".into(),
                 input_schema: serde_json::json!({"type":"object"}),
             }],
+            search_route: None,
         };
         let st = vec![
             serde_json::json!({"type":"web_search_20250305","name":"web_search","max_uses":5}),
@@ -3147,12 +3536,12 @@ mod server_tool_tests {
         let r = anthropic_shape::from_response(&resp).unwrap();
         assert_eq!(r.content.len(), 3);
         assert!(
-            matches!(&r.content[0], ContentBlock::Opaque { raw } if raw["type"] == "server_tool_use")
+            matches!(&r.content[0], ContentBlock::Opaque { raw, .. } if raw["type"] == "server_tool_use")
         );
         assert!(
-            matches!(&r.content[1], ContentBlock::Opaque { raw } if raw["type"] == "web_search_tool_result")
+            matches!(&r.content[1], ContentBlock::Opaque { raw, .. } if raw["type"] == "web_search_tool_result")
         );
-        assert!(matches!(&r.content[2], ContentBlock::Text { text } if text == "found it"));
+        assert!(matches!(&r.content[2], ContentBlock::Text { text, .. } if text == "found it"));
         assert_eq!(r.usage.completion_tokens, 2);
     }
 
@@ -3166,7 +3555,7 @@ mod server_tool_tests {
         f.event("message_stop", "{}", &mut sink).unwrap();
         let r = f.finish().unwrap();
         assert_eq!(r.content.len(), 2);
-        if let ContentBlock::Opaque { raw } = &r.content[0] {
+        if let ContentBlock::Opaque { raw, .. } = &r.content[0] {
             assert_eq!(raw["input"]["query"], "rust", "delta 累积的 input 应回填");
         } else {
             panic!()
@@ -3180,10 +3569,12 @@ mod server_tool_tests {
             messages: vec![Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Opaque {
+                    origin: None,
                     raw: serde_json::json!({"type":"server_tool_use","name":"web_search"}),
                 }],
             }],
             tools: vec![],
+            search_route: None,
         };
         let out = openai_shape::to_request(&req);
         assert_eq!(
@@ -3192,36 +3583,95 @@ mod server_tool_tests {
         );
     }
 
-    /// 手写 web_search 调用不撞供应商原生通道。行为变更说明（code-search
-    /// 票 03）：web_search 起是真实本地工具，防碰撞的实现从「不进注册表」
-    /// 改为「web 能力槽在场时 defs 不列出 + exec 拒绝」——断言跟着改：
-    /// 无 web caps 的 ctx 照常列出（本地槽是合法路径），web caps 的 ctx
-    /// 里清单与执行双不见。
+    /// 手写 web_search 调用不撞供应商原生通道。行为变更说明（R01 / ADR 0095）：
+    /// 工具清单与执行侧不再按 `ctx.caps.contains("web")` 猜测，而是共同消费冻结的
+    /// `ctx.search_route`——Local（即使 `caps` 含 `web`，如非 Anthropic 槽）照常列出并执行；
+    /// Native 不列出且执行报 `native web search`；Unavailable 不列出且执行报原因码。
     #[test]
     fn handwritten_web_search_is_unknown_tool() {
+        use crate::search_route::{
+            evaluate_route, LocalSearchStatus, ModelTargetBinding, NativeSearchStatus,
+            SearchUnavailableReason,
+        };
         let reg = crate::tools::Registry::builtin();
         assert!(reg.get("web_search").is_some(), "本地搜索槽在册");
-        let plain = crate::tools::ToolContext::default();
-        assert!(reg
-            .defs_for_ctx(Some(&plain))
-            .iter()
-            .any(|d| d.name == "web_search"));
-        let native = crate::tools::ToolContext {
+        let target = ModelTargetBinding {
+            requested_slot: "default".into(),
+            resolved_slot: Some("default".into()),
+            fell_back_to_default: false,
+            provider_id: Some("p".into()),
+            protocol: Some(ProviderKind::OpenAi),
+            endpoint_origin: None,
+            endpoint_digest: None,
+            model: Some("claude-sonnet-4".into()),
+            slot_config_digest: None,
+        };
+        let local_route = evaluate_route(
+            target.clone(),
+            NativeSearchStatus::ProtocolUnsupported,
+            LocalSearchStatus::Ready {
+                backend: "brave".into(),
+                endpoint_origin: Some("https://api.search.brave.com".into()),
+                endpoint_digest: "d".into(),
+            },
+        );
+        let local_ctx = crate::tools::ToolContext {
             caps: ["web".to_string()].into_iter().collect(),
+            search_route: Some(local_route),
+            ..Default::default()
+        };
+        assert!(
+            reg.defs_for_ctx(Some(&local_ctx))
+                .iter()
+                .any(|d| d.name == "web_search"),
+            "Local route must expose web_search even when caps contains legacy 'web'"
+        );
+
+        let native_route = evaluate_route(
+            target.clone(),
+            NativeSearchStatus::Supported,
+            LocalSearchStatus::Unconfigured,
+        );
+        let native_ctx = crate::tools::ToolContext {
+            search_route: Some(native_route),
             ..Default::default()
         };
         assert!(!reg
-            .defs_for_ctx(Some(&native))
+            .defs_for_ctx(Some(&native_ctx))
             .iter()
             .any(|d| d.name == "web_search"));
         let err = crate::tools::Tool::exec(
             &crate::websearch::WebSearch,
             &crate::db::Db::open_in_memory().unwrap(),
             &serde_json::json!({"query":"x"}),
-            &native,
+            &native_ctx,
         )
         .unwrap_err();
         assert!(err.to_string().contains("native web search"));
+
+        let unavail_route = evaluate_route(
+            target,
+            NativeSearchStatus::ProtocolUnsupported,
+            LocalSearchStatus::Unconfigured,
+        );
+        let unavail_ctx = crate::tools::ToolContext {
+            search_route: Some(unavail_route),
+            ..Default::default()
+        };
+        assert!(!reg
+            .defs_for_ctx(Some(&unavail_ctx))
+            .iter()
+            .any(|d| d.name == "web_search"));
+        let err_u = crate::tools::Tool::exec(
+            &crate::websearch::WebSearch,
+            &crate::db::Db::open_in_memory().unwrap(),
+            &serde_json::json!({"query":"x"}),
+            &unavail_ctx,
+        )
+        .unwrap_err();
+        assert!(err_u
+            .to_string()
+            .contains(SearchUnavailableReason::ProtocolUnsupported.as_str()));
     }
     proptest::proptest! {
         #[test]

@@ -13,7 +13,7 @@ pub use nodes::*;
 
 const SELECT: &str =
     "SELECT e.id,e.project_id,e.stage_run_id,e.agent_id,e.kind,e.payload,e.created_at,
- m.id,m.author,m.body,m.tokens,m.created_at,m.attachments,m.thinking,m.element_refs,m.model
+ m.id,m.author,m.body,m.tokens,m.created_at,m.attachments,m.thinking,m.element_refs,m.model,m.sources
  FROM events e LEFT JOIN messages m ON m.id=json_extract(e.payload,'$.message_id')";
 const DECISIONS: &str = "e.kind IN ('permission_asked','permission_allowed','permission_denied','permission_shape_remembered',
  'stamped','stamp_rejected','flag_submitted','flag_adjudicated','escalated',
@@ -126,6 +126,12 @@ pub struct TimelineTurnWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct TimelineToolStreamKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub call_event: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub action_id: Option<String>,
     pub agent_id: String,
     pub seq: String,
 }
@@ -176,6 +182,9 @@ pub struct TimelineLatestContext {
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct TimelineAgentMessageReceipt {
+    #[ts(optional, type = "number")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<i64>,
     pub agent_id: String,
     #[ts(type = "number")]
     pub event_id: i64,
@@ -183,6 +192,9 @@ pub struct TimelineAgentMessageReceipt {
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct TimelineLatestPlan {
+    #[ts(optional, type = "number")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<i64>,
     pub agent_id: String,
     #[ts(type = "number")]
     pub event_id: i64,
@@ -568,19 +580,24 @@ fn facts_inner(
             })
         })
         .collect();
-    let mut statement = db.conn().prepare("SELECT m.author,MAX(e.id) FROM events e JOIN messages m ON m.id=json_extract(e.payload,'$.message_id') WHERE e.project_id=?1 AND e.id<=?2 GROUP BY m.author")?;
+    let mut statement = db.conn().prepare("SELECT m.author,MAX(e.id),json_extract(e.payload,'$.turn_id') FROM events e JOIN messages m ON m.id=json_extract(e.payload,'$.message_id') WHERE e.project_id=?1 AND e.id<=?2 GROUP BY m.author")?;
     let latest_agent_messages = statement
         .query_map(params![project, mark], |r| {
             Ok(TimelineAgentMessageReceipt {
+                turn_id: r.get(2)?,
                 agent_id: r.get(0)?,
                 event_id: r.get(1)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let latest_plans = items(db, project, "e.id IN (SELECT MAX(id) FROM events WHERE project_id=?1 AND id<=?2 AND agent_id IS NOT NULL AND kind='system' AND json_extract(payload,'$.kind')='agent_plan' GROUP BY agent_id) ORDER BY e.id", &[&mark])?.into_iter().filter_map(|it| Some(TimelineLatestPlan {agent_id:it.event.agent_id?,event_id:it.event.id,text:it.event.payload.get("text")?.as_str()?.to_owned()})).collect();
+    let latest_plans = items(db, project, "e.id IN (SELECT MAX(id) FROM events WHERE project_id=?1 AND id<=?2 AND agent_id IS NOT NULL AND kind='system' AND json_extract(payload,'$.kind')='agent_plan' GROUP BY agent_id) ORDER BY e.id", &[&mark])?.into_iter().filter_map(|it| Some(TimelineLatestPlan {turn_id: it.event.payload.get("turn_id").and_then(|v|v.as_i64()),agent_id:it.event.agent_id?,event_id:it.event.id,text:it.event.payload.get("text")?.as_str()?.to_owned()})).collect();
     let mut settled_tool_streams = Vec::new();
     for key in &request.watched_tool_streams {
-        let called = items(db, project, "e.id<=?2 AND e.agent_id=?3 AND e.kind='tool_called' AND CAST(json_extract(e.payload,'$.seq') AS TEXT)=?4 ORDER BY e.id DESC LIMIT 1", &[&mark,&key.agent_id,&key.seq])?.pop();
+        let called = match (&key.action_id,key.call_event) {
+            (Some(action),Some(event)) => items(db,project,"e.id=?3 AND e.id<=?2 AND e.action_id=?4 AND e.agent_id=?5 AND e.kind='tool_called'", &[&mark,&event,action,&key.agent_id])?.pop(),
+            (None,None) => items(db, project, "e.id<=?2 AND e.agent_id=?3 AND e.kind='tool_called' AND CAST(json_extract(e.payload,'$.seq') AS TEXT)=?4 ORDER BY e.id DESC LIMIT 1", &[&mark,&key.agent_id,&key.seq])?.pop(),
+            _=>None,
+        };
         if let Some(called) = called {
             if paired(db, project, &called, mark)?.is_some() {
                 settled_tool_streams.push(key.clone());

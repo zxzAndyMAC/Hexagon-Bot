@@ -238,17 +238,20 @@ fn translate_group(
             Message {
                 role: Role::System,
                 content: vec![ContentBlock::Text {
+                    citations: None,
                     text: TRANSLATE_PROMPT.replace("{language}", language),
                 }],
             },
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
+                    citations: None,
                     text: serde_json::to_string(&payload).unwrap_or_default(),
                 }],
             },
         ],
         tools: vec![],
+        search_route: None,
     };
     // MR-08 (test3 12): same host contract as the wizard (bounded transient
     // retry, typed failure). The code reaches the settings page as
@@ -446,7 +449,7 @@ mod tests {
     }
 
     fn echo_translation(req: &ChatRequest, prefix: &str) -> String {
-        let ContentBlock::Text { text } = &req.messages[1].content[0] else {
+        let ContentBlock::Text { text, .. } = &req.messages[1].content[0] else {
             panic!()
         };
         let v: BTreeMap<String, String> = serde_json::from_str(text).unwrap();
@@ -503,7 +506,7 @@ mod tests {
         assert_eq!(first.recorded().len(), 2, "两组两次请求");
         assert!(out.iter().all(|t| t.text.is_some() && t.error.is_none()));
         let sys = match &first.recorded()[0].messages[0].content[0] {
-            ContentBlock::Text { text } => text.clone(),
+            ContentBlock::Text { text, .. } => text.clone(),
             _ => panic!(),
         };
         assert!(sys.contains("into Japanese"));

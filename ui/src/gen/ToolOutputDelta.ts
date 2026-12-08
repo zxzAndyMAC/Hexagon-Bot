@@ -4,10 +4,9 @@
  * bash 输出瞬时增量，壳层 emit 到 webview。与 TurnDelta 同纪律：
  * **不落库、只增不重放**——持久层照旧是 tool_result 事件全量。
  * `seq` 对 tool_called 载荷的调用序（"r{round}:i{index}"），UI 据此
- * 把流挂到在途调用卡；None=非回合路径（owner resolve 等不经重放的
- * 调用），UI 回退按该 agent 最新在途 bash 匹配。
+ * 与旧调用序对照；I09 展示只按持久动作及发起事件绑定。
  */
-export type ToolOutputDelta = { agent_id: string, seq: string | null, 
+export type ToolOutputDelta = { agent_id: string, seq: string | null, action_id?: string, call_event?: number, turn_id?: number, root_turn_id?: number, 
 /**
  * "stdout" | "stderr"
  */

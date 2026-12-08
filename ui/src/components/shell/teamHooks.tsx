@@ -1,3 +1,4 @@
+import { liveTurnOwner } from '../../liveTurn'
 // 侧栏团队的两个 hook（票 02）：工作中成员集合、「+ 添加角色」内联表单。与组件分文件，保 Fast Refresh。
 import { useMemo, useState } from 'react'
 import { useUiStore } from '../../store'
@@ -20,13 +21,13 @@ export function useWorkingAgents(): ReadonlySet<string> {
   return useMemo(() => {
     const ids = new Set<string>()
     const open = facts || projectRoot ? factOpenTurns(facts) : openTurns(timeline, caughtUp)
-    for (const id of open.keys()) if (id) ids.add(id)
+    for (const id of open.keys()) if (id) ids.add(liveTurnOwner(id))
     const speaking = (m: Record<string, Record<number, string>>) => {
-      for (const [id, parts] of Object.entries(m)) if (Object.values(parts).some((x) => x.length > 0)) ids.add(id)
+      for (const [id, parts] of Object.entries(m)) if (Object.values(parts).some((x) => x.length > 0)) ids.add(liveTurnOwner(id))
     }
     speaking(streams)
     speaking(thinkings)
-    for (const [id, plan] of Object.entries(plans)) if (plan) ids.add(id)
+    for (const [id, plan] of Object.entries(plans)) if (plan) ids.add(liveTurnOwner(id))
     return ids
   }, [facts, projectRoot, timeline, caughtUp, streams, thinkings, plans])
 }

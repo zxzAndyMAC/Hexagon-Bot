@@ -66,9 +66,43 @@ fn request_lock_path(root: &std::path::Path, id: &str) -> std::path::PathBuf {
         .join(format!("{id}.lock"))
 }
 
+fn acquire_request_lock(
+    root: &std::path::Path,
+    id: &str,
+) -> std::io::Result<(std::fs::File, bool)> {
+    let lock_path = request_lock_path(root, id);
+    let lock_dir = lock_path.parent().expect("request lock has a parent");
+    if lock_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+        || lock_path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(std::io::Error::other("request lock path is a symlink"));
+    }
+    std::fs::create_dir_all(lock_dir)?;
+    // I08: old lock paths were opened without writing. Only a newly
+    // created inode may receive timing milestones, never a pre-existing
+    // lock or an alias supplied by the project.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    let (lock, fresh) = match opts.create_new(true).open(&lock_path) {
+        Ok(lock) => (lock, true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            crate::db::validate_generic_file_access(&lock_path)?;
+            (opts.create_new(false).open(&lock_path)?, false)
+        }
+        Err(e) => return Err(e),
+    };
+    lock.try_lock()?;
+    Ok((lock, fresh))
+}
+
 fn mark_request_unknown(db: &Db, project: &str, id: &str) -> Result<(), rusqlite::Error> {
     let started = std::time::Instant::now();
     let changed = db.conn().execute("UPDATE usage SET request_state='outcome_unknown',reserved_mc=0,cost_known=0 WHERE project_id=?1 AND request_id=?2 AND request_state='pending'",params![project,id])?;
+    db.conn().execute("UPDATE image_dispatches SET timing_key=NULL WHERE project_id=?1 AND request_id=?2 AND timing_key IS NOT NULL",params![project,id])?;
     if changed > 0 {
         let (agent, activation): (Option<String>, Option<String>) = db.conn().query_row(
             "SELECT agent_id,stage_run_id FROM usage WHERE project_id=?1 AND request_id=?2",
@@ -97,6 +131,7 @@ struct PendingRequest<'a> {
     project: &'a str,
     id: &'a str,
     _lock: std::fs::File,
+    settled: bool,
 }
 
 impl Drop for PendingRequest<'_> {
@@ -104,7 +139,12 @@ impl Drop for PendingRequest<'_> {
         // Reliability 13: unwinding after dispatch is not evidence of a free
         // request. Release only the estimate and retain an unknown charge.
         // Successful settlement already changed state, so this CAS is a no-op.
-        let _ = mark_request_unknown(self.db, self.project, self.id);
+        if self.settled {
+            return;
+        }
+        if crate::request_timing::recover(self.db, self.project, self.id, &self._lock).is_ok() {
+            let _ = mark_request_unknown(self.db, self.project, self.id);
+        }
     }
 }
 
@@ -116,7 +156,7 @@ pub fn recover_requests(
     project: &str,
 ) -> Result<(), rusqlite::Error> {
     let rows = {
-        let mut st = db.conn().prepare("SELECT request_id,reserved_mc FROM usage WHERE project_id=?1 AND record_kind='request' AND request_state='pending'")?;
+        let mut st = db.conn().prepare("SELECT request_id,reserved_mc FROM usage WHERE project_id=?1 AND record_kind='request' AND request_state='pending' UNION ALL SELECT request_id,0 FROM image_dispatches WHERE project_id=?1 AND timing_key IS NOT NULL")?;
         let rows = st
             .query_map([project], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -133,13 +173,21 @@ pub fn recover_requests(
             continue;
         }
         let path = request_lock_path(root, &id);
+        if crate::db::validate_generic_file_access(&path).is_err()
+            || path.symlink_metadata().is_ok_and(|m| !m.is_file())
+        {
+            continue;
+        }
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
         {
             Ok(file) => match file.try_lock() {
-                Ok(()) => mark_request_unknown(db, project, &id)?,
+                Ok(()) => {
+                    crate::request_timing::recover(db, project, &id, &file)?;
+                    mark_request_unknown(db, project, &id)?;
+                }
                 Err(std::fs::TryLockError::WouldBlock) => (),
                 Err(std::fs::TryLockError::Error(_)) => (), // Cannot prove abandonment: retain the reservation.
             },
@@ -151,6 +199,72 @@ pub fn recover_requests(
         }
     }
     Ok(())
+}
+
+/// I05: a billing actor can differ from the caller (artist, reviewer). The
+/// host identifies the originating event or object before dispatch. An absent
+/// proof costs a visible gap; an inferred one can bill the wrong activation.
+#[derive(Clone, Debug)]
+pub(crate) enum RequestOrigin {
+    Envelope(i64),
+    Action { id: String, caller: String },
+    Permission(String),
+    Proposal(String),
+    Card(String),
+}
+
+impl RequestOrigin {
+    fn resolve(
+        &self,
+        db: &Db,
+        ctx: &ToolContext,
+    ) -> rusqlite::Result<(&'static str, Option<i64>, Option<&str>)> {
+        use rusqlite::OptionalExtension;
+        let agent = (!ctx.agent_id.is_empty()).then_some(ctx.agent_id.as_str());
+        let project = &ctx.project_id;
+        let stage = &ctx.stage_run_id;
+        match self {
+            Self::Envelope(id) => {
+                let event = db.conn().query_row("SELECT id FROM events WHERE id=?1 AND project_id=?2 AND agent_id IS ?3 AND stage_run_id IS ?4 AND json_extract(execution_facts,'$.envelope')=1",params![id,project,agent,stage],|r|r.get(0)).optional()?;
+                Ok(("request_envelope", event, None))
+            }
+            Self::Action { id, caller } => {
+                // The ledger stays attributed to the artist. Only its host
+                // call context knows which business agent invoked this action.
+                let event = db.conn().query_row(
+                    "SELECT CASE WHEN count(*)=1 THEN min(id) END FROM (
+                       SELECT e.id FROM events e JOIN tool_actions a ON a.project_id=e.project_id AND a.id=e.action_id
+                       WHERE e.project_id=?1 AND e.action_id=?2 AND e.kind='tool_called'
+                       AND e.agent_id=?3 AND a.agent_id=?3 AND e.stage_run_id IS ?4 AND a.stage_run_id IS ?4 LIMIT 2)",
+                    params![project,id,caller,stage],|r|r.get::<_,Option<i64>>(0))?;
+                Ok(("tool_action", event, event.map(|_| id.as_str())))
+            }
+            Self::Permission(id) => {
+                let event = db.conn().query_row(
+                    "SELECT CASE WHEN count(*)=1 THEN min(id) END FROM (
+                       SELECT id FROM events INDEXED BY permission_question_event WHERE project_id=?1 AND kind='permission_asked'
+                       AND agent_id IS ?2 AND stage_run_id IS ?3 AND json_extract(execution_facts,'$.question')=?4 LIMIT 2)",
+                    params![project,agent,stage,id],|r|r.get(0))?;
+                let verified =
+                    crate::cards::question_queued_for_agent(db, project, agent, id)?.is_some();
+                Ok(("permission", event, verified.then_some(id.as_str())))
+            }
+            Self::Proposal(id) => {
+                let exists: bool = db.conn().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM proposals WHERE id=?1 AND project_id=?2)",
+                    params![id, project],
+                    |r| r.get(0),
+                )?;
+                Ok(("proposal", None, exists.then_some(id.as_str())))
+            }
+            Self::Card(id) => Ok((
+                "card",
+                None,
+                crate::cards::question_queued_for_agent(db, project, agent, id)?
+                    .map(|_| id.as_str()),
+            )),
+        }
+    }
 }
 
 /// One row per dispatch attempt, before provider IO. Repeated tool-output rows
@@ -166,17 +280,15 @@ pub fn complete_project_request(
     let db = Db::open(ctx.repo_root.join(".hexagon/state.db"))
         .map_err(|e| crate::provider::ProviderError::Refused(format!("request ledger: {e}")))?;
     // MR-08: bounded transient retry; each send keeps its own ledger row.
-    crate::model_failure::bounded_call(&db, ctx, || {
-        request(
-            &db,
-            ctx,
-            &req.model_slot,
-            purpose,
-            provider,
-            Some(req),
-            || provider.complete(req),
-        )
-    })
+    bounded_request(
+        &db,
+        ctx,
+        &req.model_slot,
+        purpose,
+        provider,
+        Some(req),
+        || provider.complete(req),
+    )
 }
 
 /// Owner revocation governs every outgoing request carrying computer pixels,
@@ -233,7 +345,7 @@ fn authorize_desktop_dispatch(
             .cancel_before_send()
             .map_err(|e| crate::provider::ProviderError::Refused(format!("request ledger: {e}")))?;
     }
-    db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1,prompt_known=1,completion_known=1 WHERE request_id=?1 AND request_state='pending'",[id])
+    db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1,prompt_known=1,completion_known=1,error_code='desktop_screenshot_consent_revoked' WHERE request_id=?1 AND request_state='pending'",[id])
         .map_err(|e| crate::provider::ProviderError::Refused(format!("request ledger: {e}")))?;
     crate::diag::note(
         crate::diag::CLASS_REJECT,
@@ -258,11 +370,76 @@ pub fn request(
     chat: Option<&crate::provider::ChatRequest>,
     send: impl FnOnce() -> Result<crate::provider::ChatResponse, crate::provider::ProviderError>,
 ) -> Result<crate::provider::ChatResponse, crate::provider::ProviderError> {
-    request_with_id(db, ctx, model_slot, purpose, provider, chat, |_| send())
+    request_with_id(db, ctx, model_slot, purpose, provider, chat, None, |_| {
+        crate::request_timing::provider_call(provider, false);
+        send()
+    })
+}
+
+pub(crate) fn bounded_request(
+    db: &Db,
+    ctx: &ToolContext,
+    model_slot: &str,
+    purpose: &str,
+    provider: &dyn crate::provider::ModelProvider,
+    chat: Option<&crate::provider::ChatRequest>,
+    mut send: impl FnMut() -> Result<crate::provider::ChatResponse, crate::provider::ProviderError>,
+) -> Result<crate::provider::ChatResponse, crate::provider::ProviderError> {
+    crate::model_failure::bounded_attempt(db, ctx, |previous, attempt| {
+        request_with_id(
+            db,
+            ctx,
+            model_slot,
+            purpose,
+            provider,
+            chat,
+            previous,
+            |id| {
+                *attempt = Some(id.to_owned());
+                crate::request_timing::provider_call(provider, false);
+                send()
+            },
+        )
+    })
+}
+
+// R04: budget the protocol projection when search evidence is present. The
+// private checkpoint may retain long excerpts and results withheld from this host.
+fn reservation_input(
+    req: &crate::provider::ChatRequest,
+    provider: &dyn crate::provider::ModelProvider,
+    output: u64,
+) -> serde_json::Result<String> {
+    use crate::provider::{anthropic_shape, citations, openai_shape, ProviderKind};
+    if req
+        .messages
+        .iter()
+        .any(|message| citations::has_replay(&message.content))
+    {
+        if let Some(id) = provider.route_identity() {
+            match id.protocol {
+                ProviderKind::Anthropic => {
+                    return serde_json::to_string(&anthropic_shape::to_request_at(
+                        req,
+                        &id.model,
+                        output,
+                        &provider.server_tools_for_request(req),
+                        Some(&id),
+                    ))
+                }
+                ProviderKind::OpenAi => {
+                    return serde_json::to_string(&openai_shape::to_request(req))
+                }
+                ProviderKind::Jev => {}
+            }
+        }
+    }
+    serde_json::to_string(&(&req.messages, &req.tools))
 }
 
 // MR-01: bind transport failures to this actual send, never the most recent
 // shared ledger row, which may belong to another concurrent agent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_with_id(
     db: &Db,
     ctx: &ToolContext,
@@ -270,6 +447,7 @@ pub(crate) fn request_with_id(
     purpose: &str,
     provider: &dyn crate::provider::ModelProvider,
     chat: Option<&crate::provider::ChatRequest>,
+    previous: Option<&str>,
     send: impl FnOnce(&str) -> Result<crate::provider::ChatResponse, crate::provider::ProviderError>,
 ) -> Result<crate::provider::ChatResponse, crate::provider::ProviderError> {
     use crate::provider::ProviderError;
@@ -310,8 +488,8 @@ pub(crate) fn request_with_id(
     let mut estimated_prompt = None;
     let mut output_limit = None;
     if let (Some(price), Some(req), Some(output)) = (price, chat, provider.output_token_limit()) {
-        let input = serde_json::to_string(&(&req.messages, &req.tools))
-            .map_err(|e| ledger_error(e.to_string()))?;
+        let input =
+            reservation_input(req, provider, output).map_err(|e| ledger_error(e.to_string()))?;
         let estimate = crate::provider::Usage {
             prompt_tokens: tiktoken_rs::cl100k_base_singleton()
                 .encode_ordinary(&input)
@@ -367,32 +545,40 @@ pub(crate) fn request_with_id(
         started,
     );
     let basis = price.map(|p|json!({"model_slot":model_slot,"prompt_per_1k_mc":p.prompt_per_1k_mc,"completion_per_1k_mc":p.completion_per_1k_mc}).to_string());
-    let lock_path = request_lock_path(&ctx.repo_root, &id);
-    let lock_dir = lock_path.parent().expect("request lock has a parent");
-    if lock_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-        || lock_path
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err(ledger_error("request lock path is a symlink".into()));
-    }
-    std::fs::create_dir_all(lock_dir).map_err(|e| ledger_error(e.to_string()))?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
-        .map_err(|e| ledger_error(e.to_string()))?;
-    lock.try_lock().map_err(|e| ledger_error(e.to_string()))?;
+    let (lock, fresh) =
+        acquire_request_lock(&ctx.repo_root, &id).map_err(|e| ledger_error(e.to_string()))?;
     // Test3/21: a project-level request (a delegated decision on a card no
     // role owns) books NULL, not "", which the agents foreign key rejects.
-    db.conn().execute("INSERT INTO usage(project_id,agent_id,model,prompt_tokens,completion_tokens,tool_output_tokens,cost_millicents,stage_run_id,record_kind,request_id,purpose,request_state,price_basis,cost_known,actual_model) VALUES (?1,?2,?3,0,0,0,0,?4,'request',?5,?6,'pending',?7,0,?8)",params![ctx.project_id,(!ctx.agent_id.is_empty()).then_some(&ctx.agent_id),model_slot,ctx.stage_run_id,id,purpose,basis,provider.billing_model()]).map_err(|e|ledger_error(e.to_string()))?;
-    db.conn().execute("UPDATE usage SET reserved_mc=?2,estimated_prompt_tokens=?3,output_limit=?4 WHERE request_id=?1",params![id,reserved_mc,estimated_prompt,output_limit]).map_err(|e|ledger_error(e.to_string()))?;
+    let (origin_kind, origin_event, origin_ref) = ctx
+        .request_origin
+        .as_ref()
+        .map(|origin| origin.resolve(db, ctx))
+        .transpose()
+        .map_err(|e| ledger_error(e.to_string()))?
+        .unwrap_or(("project", None, None));
+    let timing_key = crate::request_timing::key();
+    db.conn().execute(
+        "INSERT INTO usage(project_id,agent_id,model,prompt_tokens,completion_tokens,tool_output_tokens,cost_millicents,
+          stage_run_id,record_kind,request_id,purpose,request_state,price_basis,cost_known,actual_model,
+          reserved_mc,estimated_prompt_tokens,output_limit,origin_kind,origin_event_id,origin_ref,origin_root,timing_key)
+         VALUES (?1,?2,?3,0,0,0,0,?4,'request',?5,?6,'pending',?7,0,?8,?9,?10,?11,?12,?13,?14,
+                 (SELECT root_turn_id FROM events WHERE project_id=?1 AND id=?13),?15)",
+        params![ctx.project_id,(!ctx.agent_id.is_empty()).then_some(&ctx.agent_id),model_slot,ctx.stage_run_id,
+            id,purpose,basis,provider.billing_model(),reserved_mc,estimated_prompt,output_limit,origin_kind,origin_event,origin_ref,timing_key]
+    ).map_err(|e|ledger_error(e.to_string()))?;
+    if let Some(previous) = previous {
+        // I08 review: bind the candidate in the reservation transaction. The reader
+        // exposes it only when that exact candidate has a dispatch witness.
+        tx.execute(
+            "UPDATE request_waits SET next_candidate=?1 WHERE project_id=?2 AND after_request=?3",
+            params![id, ctx.project_id, previous],
+        )
+        .map_err(|e| ledger_error(e.to_string()))?;
+    }
     tx.commit().map_err(|e| ledger_error(e.to_string()))?;
-    let _pending = PendingRequest {
+    let journal = fresh.then(|| lock.try_clone().ok()).flatten();
+    let mut pending = PendingRequest {
+        settled: false,
         db,
         project: &ctx.project_id,
         id: &id,
@@ -415,14 +601,14 @@ pub(crate) fn request_with_id(
                 &format!("admission_refused:{id}"),
                 started,
             );
-            db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1 WHERE request_id=?1 AND request_state='pending'", [&id]).map_err(|e| ledger_error(e.to_string()))?;
+            db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1,error_code='budget_unavailable' WHERE request_id=?1 AND request_state='pending'", [&id]).map_err(|e| ledger_error(e.to_string()))?;
             return Err(ledger_error(error.to_string()));
         }
     };
     // D09: the ledger writer can wait behind another connection. Recheck
     // after that wait, before marking this request dispatched.
     if crate::evaluation::control::checkpoint(&ctx.repo_root).is_err() {
-        db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1 WHERE request_id=?1 AND request_state='pending'",[&id]).map_err(|e|ledger_error(e.to_string()))?;
+        db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1,error_code='interrupted' WHERE request_id=?1 AND request_state='pending'",[&id]).map_err(|e|ledger_error(e.to_string()))?;
         return Err(ProviderError::Interrupted);
     }
     // Ticket07 review P1: consent may have changed while either ledger/admission
@@ -436,25 +622,10 @@ pub(crate) fn request_with_id(
     let _watch =
         crate::evaluation::control::watch(&ctx.repo_root, ctx.sessions.clone(), ctx.tasks.clone())
             .map_err(|e| ledger_error(e.to_string()))?;
+    let capture = crate::request_timing::Capture::new(db, timing_key, journal);
     // No blocking host preparation remains between this check and transport.
     authorize_desktop_dispatch(db, ctx, &id, chat, &mut evaluation, started)?;
     let result = send(&id);
-    #[cfg(test)]
-    crate::evaluation::recovery::crash_at(crate::evaluation::recovery::CrashPoint::Returned);
-    let usage = match &result {
-        Ok(response) => Some(&response.usage),
-        Err(error) => error.usage(),
-    };
-    let cost = usage
-        .filter(|u| u.prompt_reported || u.completion_reported)
-        .and_then(|u| price.and_then(|p| cost_for(p, u)));
-    // Native service tools can be billed separately even when their usage
-    // counters are missing. Preserve the priced portion, flag the remainder.
-    let extra_unpriced = usage.is_some_and(|u| u.unpriced) || result.as_ref().is_ok_and(|r| r.content.iter().any(|b| matches!(b,
-        crate::provider::ContentBlock::Opaque { raw } if matches!(raw["type"].as_str(), Some("server_tool_use" | "web_search_tool_result"))
-    )));
-    let unpriced =
-        extra_unpriced || usage.is_some_and(|u| !u.prompt_reported || !u.completion_reported);
     let state = match &result {
         Ok(_) => "succeeded",
         Err(error) if matches!(error.cause(), ProviderError::Interrupted) => "interrupted",
@@ -468,14 +639,29 @@ pub(crate) fn request_with_id(
         }
         Err(_) => "failed",
     };
-    db.conn().execute("UPDATE usage SET reserved_mc=0,prompt_tokens=?1,completion_tokens=?2,cost_millicents=?3,cost_known=?4,request_state=?5,prompt_known=?7,completion_known=?8 WHERE request_id=?6 AND request_state='pending'",params![usage.map(|u|u.prompt_tokens.min(i64::MAX as u64) as i64).unwrap_or(0),usage.map(|u|u.completion_tokens.min(i64::MAX as u64) as i64).unwrap_or(0),cost.unwrap_or(0),cost.is_some() && !unpriced,state,id,usage.is_some_and(|u|u.prompt_reported),usage.is_some_and(|u|u.completion_reported)]).map_err(|e|ledger_error(e.to_string()))?;
-    let status = result.as_ref().err().and_then(|e| e.http_status());
-    db.conn()
-        .execute(
-            "UPDATE usage SET http_status=?2 WHERE request_id=?1",
-            params![id, status],
-        )
-        .map_err(|e| ledger_error(e.to_string()))?;
+    let timing = (state != "not_sent").then(|| capture.finish(state));
+    let timing = timing.flatten();
+    #[cfg(test)]
+    crate::evaluation::recovery::crash_at(crate::evaluation::recovery::CrashPoint::Returned);
+    let usage = match &result {
+        Ok(response) => Some(&response.usage),
+        Err(error) => error.usage(),
+    };
+    let cost = usage
+        .filter(|u| u.prompt_reported || u.completion_reported)
+        .and_then(|u| price.and_then(|p| cost_for(p, u)));
+    // Native service tools can be billed separately even when their usage
+    // counters are missing. Preserve the priced portion, flag the remainder.
+    let extra_unpriced = usage.is_some_and(|u| u.unpriced) || result.as_ref().is_ok_and(|r| r.content.iter().any(|b| matches!(b,
+        crate::provider::ContentBlock::Opaque { raw, .. } if matches!(raw["type"].as_str(), Some("server_tool_use" | "web_search_tool_result"))
+    )));
+    let unpriced =
+        extra_unpriced || usage.is_some_and(|u| !u.prompt_reported || !u.completion_reported);
+    db.conn().execute("UPDATE usage SET reserved_mc=0,prompt_tokens=?1,completion_tokens=?2,cost_millicents=?3,cost_known=?4,request_state=?5,prompt_known=?7,completion_known=?8,observed_model=?9,error_code=?10,http_status=?11,request_timing=?12 WHERE request_id=?6 AND request_state='pending'",params![usage.map(|u|u.prompt_tokens.min(i64::MAX as u64) as i64).unwrap_or(0),usage.map(|u|u.completion_tokens.min(i64::MAX as u64) as i64).unwrap_or(0),cost.unwrap_or(0),cost.is_some() && !unpriced,state,id,usage.is_some_and(|u|u.prompt_reported),usage.is_some_and(|u|u.completion_reported),usage.filter(|u|!u.model_conflict).and_then(|u|u.observed_model.as_deref()),result.as_ref().err().map(crate::model_failure::failure_code),result.as_ref().err().and_then(|e|e.http_status()),timing.and_then(|t|serde_json::to_string(&t).ok())]).map_err(|e|ledger_error(e.to_string()))?;
+    pending.settled = true;
+    if fresh {
+        let _ = pending._lock.set_len(0);
+    }
     if let Some(guard) = &evaluation {
         guard
             .settle(usage, result.is_ok(), state == "not_sent", extra_unpriced)
@@ -541,6 +727,75 @@ pub fn record_tools(
     Ok(())
 }
 
+/// DeepSeek local search has no local price basis, but a dispatched call still
+/// needs a durable public fact: a definitive refusal is known non-chargeable,
+/// while a lost response remains cost-unknown. Keep this as a tool row so it
+/// cannot inflate model request counts or token totals.
+pub fn record_search_outcome(
+    db: &Db,
+    ctx: &ToolContext,
+    unknown_cost: bool,
+) -> Result<(), rusqlite::Error> {
+    record_search_outcome_for_action(db, ctx, None, unknown_cost)
+}
+
+/// Persist a search fee fact under the durable tool-action identity. Recovery
+/// can insert the single unknown row after a rolled-back finish, while exact
+/// reopen/replay remains an INSERT OR IGNORE no-op.
+pub fn record_search_outcome_for_action(
+    db: &Db,
+    ctx: &ToolContext,
+    action_id: Option<&str>,
+    unknown_cost: bool,
+) -> Result<(), rusqlite::Error> {
+    db.conn().execute(
+        "INSERT OR IGNORE INTO usage(project_id,agent_id,model,prompt_tokens,completion_tokens,tool_output_tokens,cost_millicents,stage_run_id,record_kind,request_id,purpose,request_state,cost_known) VALUES (?1,?2,?3,0,0,0,0,?4,'tool',?5,'web_search',?6,?7)",
+        params![
+            ctx.project_id,
+            ctx.agent_id,
+            Option::<String>::None,
+            ctx.stage_run_id,
+            action_id,
+            if unknown_cost { "outcome_unknown" } else { "failed" },
+            !unknown_cost,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Persist a completed DeepSeek search without inventing a model bill. Empty
+/// results are definitively zero-cost; non-empty results have no local price
+/// basis and therefore remain visibly unknown. All three dispatch entrypoints
+/// call this same owner so approved resumes cannot silently use a different
+/// accounting rule.
+pub fn record_search_success(
+    db: &Db,
+    ctx: &ToolContext,
+    has_results: bool,
+) -> Result<(), rusqlite::Error> {
+    record_search_success_for_action(db, ctx, None, has_results)
+}
+
+pub fn record_search_success_for_action(
+    db: &Db,
+    ctx: &ToolContext,
+    action_id: Option<&str>,
+    has_results: bool,
+) -> Result<(), rusqlite::Error> {
+    db.conn().execute(
+        "INSERT OR IGNORE INTO usage(project_id,agent_id,model,prompt_tokens,completion_tokens,tool_output_tokens,cost_millicents,stage_run_id,record_kind,request_id,purpose,request_state,cost_known) VALUES (?1,?2,?3,0,0,0,0,?4,'tool',?5,'web_search','succeeded',?6)",
+        params![
+            ctx.project_id,
+            ctx.agent_id,
+            Option::<String>::None,
+            ctx.stage_run_id,
+            action_id,
+            !has_results,
+        ],
+    )?;
+    Ok(())
+}
+
 /// 画师出图的账（owner-followups-1015 票 20，规格用户故事 72「用量记在画师名下」）。
 /// 画师不是 agents 表成员（票 19：团队读面结构上看不到它），`usage.agent_id` 外键指 agents，
 /// 所以行上 agent_id 为 NULL、`purpose` 标 [`ARTIST_PURPOSE`]；汇总读面把它归到
@@ -553,18 +808,66 @@ pub const ARTIST_ACTOR: &str = "artist";
 /// `artist_prompt::PROMPT_PURPOSE`，主对话槽）归 `artist`。
 const ACTOR_SQL: &str = "COALESCE(u.agent_id, CASE WHEN u.purpose IN ('artist_image','artist_prompt') THEN 'artist' END)";
 
+/// A generated image has a dispatch identity before its first IO. Its usage
+/// remains booked only on return (I05/I08). Restarting never turns the intent
+/// or the time of discovery into a fake generate duration.
+pub(crate) struct ImageDispatch {
+    pub id: String,
+    pub capture: crate::request_timing::Capture,
+    pub lock: std::fs::File,
+    pub fresh: bool,
+}
+pub(crate) fn begin_image(
+    db: &Db,
+    root: &std::path::Path,
+    project: &str,
+    event: i64,
+    proposal: &str,
+    model: &str,
+) -> Result<Option<ImageDispatch>, crate::artist_proposal::ArtistError> {
+    let tx =
+        rusqlite::Transaction::new_unchecked(db.conn(), rusqlite::TransactionBehavior::Immediate)?;
+    if enforce_cap(db, project)? {
+        // I08: budget refusal includes durable team sleep and cap events.
+        tx.commit()?;
+        return Ok(None);
+    }
+    let id = format!("request{}", db.next_id("model_request")?);
+    let (lock, fresh) = acquire_request_lock(root, &id)?;
+    let key = crate::request_timing::key();
+    tx.execute("INSERT INTO image_dispatches(project_id,event,request_id,timing_key,proposal,model) VALUES(?1,?2,?3,?4,?5,?6)",params![project,event,id,key,proposal,model])?;
+    tx.commit()?;
+    let capture = crate::request_timing::Capture::new(
+        db,
+        key,
+        fresh.then(|| lock.try_clone().ok()).flatten(),
+    );
+    Ok(Some(ImageDispatch {
+        id,
+        capture,
+        lock,
+        fresh,
+    }))
+}
+
 /// 记一次出图请求。价格按 `image` 槽查 `.hexagon/prices.json`；供应商不报 token
 /// （dall-e 系）或没定价 → 未知费用，不当免费（Reliability 12 同口径）。
-pub fn record_artist_image(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_artist_image(
     db: &Db,
     repo_root: &std::path::Path,
     project_id: &str,
     stage_run_id: Option<&str>,
     actual_model: &str,
-    ok: bool,
-    tokens: Option<(u64, u64)>,
+    event: i64,
+    proposal: &str,
+    id: &str,
+    timing: Option<crate::request_timing::RequestTiming>,
+    result: &Result<crate::image_gen::Generated, crate::image_gen::ImageFailure>,
 ) -> Result<(), rusqlite::Error> {
     let slot = crate::provider_config::IMAGE_SLOT;
+    let tokens = result.as_ref().ok().and_then(|g| g.usage);
+    let price = price_for(repo_root, slot);
     let usage = tokens.map(|(p, c)| Usage {
         prompt_tokens: p,
         completion_tokens: c,
@@ -574,17 +877,13 @@ pub fn record_artist_image(
     });
     let cost = usage
         .as_ref()
-        .and_then(|u| price_for(repo_root, slot).and_then(|p| cost_for(p, u)));
-    let id = format!(
-        "request{}",
-        db.next_id("model_request")
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
-    );
-    db.conn().execute(
+        .and_then(|u| price.and_then(|p| cost_for(p, u)));
+    let tx = db.conn().unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO usage(project_id,agent_id,model,prompt_tokens,completion_tokens,tool_output_tokens,
             cost_millicents,stage_run_id,record_kind,request_id,purpose,request_state,cost_known,
-            actual_model,prompt_known,completion_known)
-         VALUES (?1,NULL,?2,?3,?4,0,?5,?6,'request',?7,?8,?9,?10,?11,?12,?12)",
+            actual_model,prompt_known,completion_known,origin_event_id,origin_kind,origin_ref,observed_model,error_code,http_status,price_basis,request_timing)
+         VALUES (?1,NULL,?2,?3,?4,0,?5,?6,'request',?7,?8,?9,?10,?11,?12,?12,?13,'artist_image_request',?14,?15,?16,?17,?18,?19)",
         params![
             project_id,
             slot,
@@ -594,13 +893,20 @@ pub fn record_artist_image(
             stage_run_id,
             id,
             ARTIST_PURPOSE,
-            if ok { "succeeded" } else { "failed" },
+            if result.is_ok() { "succeeded" } else { "failed" },
             cost.is_some(),
             actual_model,
-            tokens.is_some(),
+            tokens.is_some(), event, proposal, result.as_ref().ok().and_then(|g|g.observed_model.as_deref()),
+            result.as_ref().err().map(|e|e.code), result.as_ref().err().and_then(|e|e.status),
+            price.map(|p| json!({"model_slot":slot,"prompt_per_1k_mc":p.prompt_per_1k_mc,"completion_per_1k_mc":p.completion_per_1k_mc}).to_string()),
+            timing.and_then(|t| serde_json::to_string(&t).ok()),
         ],
     )?;
-    Ok(())
+    tx.execute(
+        "DELETE FROM image_dispatches WHERE project_id=?1 AND event=?2 AND request_id=?3",
+        params![project_id, event, id],
+    )?;
+    tx.commit()
 }
 
 /// 项目已花费（毫分）。
@@ -746,10 +1052,10 @@ pub fn summarize_range(
         &format!("SELECT {ACTOR_SQL}, u.model, sr.stage_name,
                 SUM(u.prompt_tokens), SUM(u.completion_tokens),
                 SUM(u.tool_output_tokens), SUM(u.cost_millicents),
-                SUM(u.record_kind='request' AND u.request_state!='not_sent'),
-                SUM(u.record_kind='request' AND u.cost_known=0 AND u.request_state!='not_sent'),
-                SUM(u.record_kind='legacy'),
-                SUM(u.record_kind='legacy' OR (u.record_kind='request' AND u.request_state!='not_sent' AND (u.prompt_known=0 OR u.completion_known=0)))
+                COALESCE(SUM(u.record_kind='request' AND u.request_state!='not_sent'),0),
+                COALESCE(SUM((u.record_kind='request' OR u.purpose='web_search') AND u.cost_known=0 AND COALESCE(u.request_state,'')!='not_sent'),0),
+                COALESCE(SUM(u.record_kind='legacy'),0),
+                COALESCE(SUM(u.record_kind='legacy' OR (u.record_kind='request' AND u.request_state!='not_sent' AND (u.prompt_known=0 OR u.completion_known=0))),0)
          FROM usage u LEFT JOIN stage_runs sr ON sr.id = u.stage_run_id
          WHERE u.project_id=?1
            AND (?2 IS NULL OR u.created_at >= ?2)
@@ -909,6 +1215,7 @@ mod tests {
         crate::provider::ChatRequest {
             model_slot: "chat".into(),
             tools: vec![],
+            search_route: None,
             messages: vec![crate::provider::Message {
                 role: crate::provider::Role::User,
                 content: vec![crate::provider::ContentBlock::ComputerImage {
@@ -985,6 +1292,190 @@ mod tests {
     }
 
     #[test]
+    fn r04_fee_reservation_counts_only_the_transmitted_search_material() {
+        use crate::provider::{
+            anthropic_shape, ChatRequest, ContentBlock, HttpProvider, Message, ModelMeta,
+            ModelProvider, ProviderError, ProviderKind, Role,
+        };
+        let (db, ctx, dir) = setup(Some(1));
+        std::fs::create_dir_all(dir.path().join(".hexagon")).unwrap();
+        std::fs::write(
+            dir.path().join(".hexagon/prices.json"),
+            r#"{"default":{"prompt_per_1k_mc":1000,"completion_per_1k_mc":1000}}"#,
+        )
+        .unwrap();
+        let provider = HttpProvider::new(
+            ProviderKind::Anthropic,
+            "https://billing.example.test".into(),
+            "m".into(),
+            "fixture".into(),
+            std::sync::Arc::new(crate::credentials::MemoryStore::default()),
+            ModelMeta {
+                max_output: Some(64),
+                ..Default::default()
+            },
+        );
+        let result = anthropic_shape::from_response(&json!({"content":[
+            {"type":"text","text":"short","citations":[{"type":"web_search_result_location",
+             "url":"https://source.example.test/", "title":"Source", "encrypted_index":"private",
+             "cited_text":"long private excerpt ".repeat(1400)}]}]}))
+        .unwrap();
+        let mut req = ChatRequest {
+            messages: vec![Message {
+                role: Role::Assistant,
+                content: result.content,
+            }],
+            model_slot: "m".into(),
+            tools: vec![],
+            search_route: None,
+        };
+        let id = provider.route_identity().unwrap();
+        for mode in ["matching", "other_endpoint", "compacted"] {
+            let ContentBlock::Text {
+                citations: Some(c), ..
+            } = &mut req.messages[0].content[0]
+            else {
+                panic!("missing fixture citation")
+            };
+            c.origin = match mode {
+                "matching" => Some(id.clone()),
+                "other_endpoint" => {
+                    let mut other = id.clone();
+                    other.endpoint_digest.push('x');
+                    Some(other)
+                }
+                _ => None,
+            };
+            let receipt = request(&db, &ctx, "m", "r04-billing", &provider, Some(&req), || {
+                assert_ne!(
+                    mode, "matching",
+                    "large retained excerpt exceeds the balance"
+                );
+                anthropic_shape::from_response(
+                    &json!({"content":[],"usage":{"input_tokens":1,"output_tokens":1}}),
+                )
+            });
+            if mode == "matching" {
+                assert!(matches!(receipt, Err(ProviderError::BudgetUnavailable)));
+            } else {
+                receipt.unwrap();
+            }
+        }
+        let small: u32 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM usage WHERE estimated_prompt_tokens BETWEEN 1 AND 900",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(small, 2);
+    }
+
+    #[test]
+    fn image_at_cap_commits_team_sleep_without_dispatch() {
+        let (db, _, dir) = setup(Some(0));
+        for _ in 0..2 {
+            assert!(begin_image(&db, dir.path(), "p", 1, "ap1", "local")
+                .unwrap()
+                .is_none());
+        }
+        let count = |sql| {
+            db.conn()
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count("SELECT count(*) FROM agents WHERE status='sleeping'"),
+            2
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM events WHERE kind='usage_cap_hit'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM events WHERE kind='team_slept'"),
+            1
+        );
+        assert_eq!(count("SELECT count(*) FROM image_dispatches"), 0);
+        assert_eq!(count("SELECT count(*) FROM usage"), 0);
+    }
+
+    #[test]
+    fn request_attempts_keep_unsent_and_abandoned_receipts_distinct() {
+        let (db, mut ctx, dir) = setup(None);
+        let id = db
+            .append_event(
+                "p",
+                EventKind::System,
+                json!({"kind":"request_envelope"}),
+                Some("a0"),
+                None,
+            )
+            .unwrap();
+        ctx.request_origin = Some(RequestOrigin::Envelope(id));
+        let p = crate::provider::ScriptedProvider::new(vec![]);
+        let first = request(&db, &ctx, "default", "turn", &p, None, || {
+            Err(crate::provider::ProviderError::MissingCredential(
+                "fixture".into(),
+            ))
+        });
+        assert!(matches!(
+            first,
+            Err(crate::provider::ProviderError::MissingCredential(_))
+        ));
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            request(&db, &ctx, "default", "turn", &p, None, || {
+                panic!("synthetic interruption during dispatch")
+            })
+        }));
+        assert!(crash.is_err());
+        let rows = crate::trace::execution::attempts::list(
+            &db,
+            "p",
+            dir.path().to_str().unwrap(),
+            1,
+            &crate::trace::execution::attempts::AttemptQuery {
+                scope: crate::trace::execution::attempts::AttemptScope::Event { event: id },
+                cursor: None,
+                limit: None,
+            },
+        )
+        .unwrap()
+        .attempts;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].state.as_deref(), Some("not_sent"));
+        assert_eq!(rows[0].error_code.as_deref(), Some("missing_credential"));
+        assert_eq!(rows[1].state.as_deref(), Some("outcome_unknown"));
+        assert!(!rows[1].cost_known);
+        assert!(rows[0].timing.is_none());
+        let open = rows[1].timing.as_ref().unwrap();
+        assert!(
+            open.ended_ms.is_none()
+                && open.elapsed_ms.is_none()
+                && rows[1].live_elapsed_ms.is_none()
+        );
+        let usage = project_summary(&db, "p").unwrap();
+        assert_eq!(usage.rows.iter().map(|row| row.calls).sum::<i64>(), 1);
+        assert_eq!(usage.total.unknown_requests, 1);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+        #[test]
+        fn request_origin_requires_same_project_agent_stage_and_envelope(bits in proptest::array::uniform4(proptest::bool::ANY)) {
+            let (db, mut ctx, _dir)=setup(None);
+            let event=db.append_event("p",EventKind::System,json!({"kind": if bits[3] {"request_envelope"}else{"steering_injected"}}),Some("a0"),None).unwrap();
+            if bits[0]{ctx.project_id="other".into();}
+            if bits[1]{ctx.agent_id="a1".into();}
+            if bits[2]{ctx.stage_run_id=Some("other-stage".into());}
+            let origin=RequestOrigin::Envelope(event);
+            let (_, actual, _)=origin.resolve(&db,&ctx).unwrap();
+            proptest::prop_assert_eq!(actual, (!bits[0]&&!bits[1]&&!bits[2]&&bits[3]).then_some(event));
+        }
+    }
+
+    #[test]
     fn context_pressure_counts_overflow_cards_and_compactions() {
         let (db, _ctx, _d) = setup(None);
         // 无关事件不计入：别的升级卡、别的 system subkind
@@ -1048,6 +1539,7 @@ mod tests {
     fn records_and_summarizes() {
         let (db, ctx, _d) = setup(None);
         let u = Usage {
+            model_conflict: false,
             observed_model: None,
             unpriced: false,
             prompt_reported: true,
@@ -1072,9 +1564,47 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_search_unknown_cost_is_visible_without_model_call_pollution() {
+        let (db, ctx, _d) = setup(None);
+        record_search_outcome(&db, &ctx, true).unwrap();
+        record_search_outcome(&db, &ctx, false).unwrap();
+        let rows = summarize(&db, "p").unwrap();
+        let search = rows.iter().find(|row| row.model.is_none()).unwrap();
+        assert_eq!(search.unknown_requests, 1);
+        assert_eq!(search.calls, 0);
+        assert_eq!(search.cost_mc, 0);
+        assert_eq!(project_summary(&db, "p").unwrap().total.unknown_requests, 1);
+    }
+
+    #[test]
+    fn deepseek_search_empty_success_is_known_zero_and_not_sent_has_no_row() {
+        let (db, ctx, _d) = setup(None);
+        record_search_success(&db, &ctx, false).unwrap();
+        let rows = summarize(&db, "p").unwrap();
+        let search = rows.iter().find(|row| row.model.is_none()).unwrap();
+        assert_eq!(search.unknown_requests, 0);
+        assert_eq!(search.cost_mc, 0);
+        assert_eq!(search.calls, 0);
+        assert_eq!(rows.iter().filter(|row| row.model.is_none()).count(), 1);
+        // A pre-dispatch rejection does not call either success or failure
+        // recorder, so no search fee row is created for an unsent action.
+        let (db2, _ctx2, _d2) = setup(None);
+        let count: i64 = db2
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM usage WHERE purpose='web_search'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn summarize_range_filters_by_utc_day() {
         let (db, ctx, _d) = setup(None);
         let u = Usage {
+            model_conflict: false,
             observed_model: None,
             unpriced: false,
             prompt_reported: true,
@@ -1115,6 +1645,7 @@ mod tests {
             )
             .unwrap();
         let u = Usage {
+            model_conflict: false,
             observed_model: None,
             unpriced: false,
             prompt_reported: true,
@@ -1160,6 +1691,7 @@ mod tests {
             &ctx,
             "chat",
             &Usage {
+                model_conflict: false,
                 observed_model: None,
                 unpriced: false,
                 prompt_reported: true,
@@ -1187,6 +1719,7 @@ mod tests {
             &ctx,
             "chat",
             &Usage {
+                model_conflict: false,
                 observed_model: None,
                 unpriced: false,
                 prompt_reported: true,
@@ -1238,6 +1771,7 @@ mod tests {
             &ctx,
             "chat",
             &Usage {
+                model_conflict: false,
                 observed_model: None,
                 unpriced: false,
                 prompt_reported: true,
@@ -1289,7 +1823,7 @@ mod tests {
             prompt in (u64::MAX - 1024)..=u64::MAX,
             completion in (u64::MAX - 1024)..=u64::MAX,
         ) {
-            let usage = Usage { observed_model: None, unpriced: false, prompt_reported: true, completion_reported: true, prompt_tokens: prompt, completion_tokens: completion };
+            let usage = Usage { model_conflict: false, observed_model: None, unpriced: false, prompt_reported: true, completion_reported: true, prompt_tokens: prompt, completion_tokens: completion };
             let price = Price { prompt_per_1k_mc: i64::MAX, completion_per_1k_mc: i64::MAX };
             // Both terms far exceed the ledger range. Unknown is required;
             // wrapping into a small or negative amount would bypass the cap.

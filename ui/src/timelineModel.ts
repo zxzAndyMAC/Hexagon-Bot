@@ -1,3 +1,4 @@
+import { liveTurnOwner } from './liveTurn'
 // 时间线密度变换与语义节点的纯函数层（ADR 0051）：过滤、tool call 折叠、节点刻度。
 import type { TimelineItem } from './api'
 import type { TimelineWindowPage } from './gen/TimelineWindowPage'
@@ -72,7 +73,7 @@ function liveAgent(src: StatusSources): string | null {
   const ids = new Set([...Object.keys(src.streams), ...Object.keys(src.thinkings)])
   for (const id of ids) {
     if (src.streamDone[id] != null) continue
-    if (bufOpen(src.streams[id]) || bufOpen(src.thinkings[id])) return id
+    if (bufOpen(src.streams[id]) || bufOpen(src.thinkings[id])) return liveTurnOwner(id)
   }
   return null
 }
@@ -242,14 +243,17 @@ function settledTurns(timeline: TimelineItem[]): TurnWindow[] {
   return wins
 }
 
-export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<TimelineWindowPage, 'boundary_pairs' | 'turn_windows' | 'chapter_base'>): Row[] {
+export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<TimelineWindowPage, 'boundary_pairs' | 'turn_windows' | 'chapter_base'>, exact?: number | null): Row[] {
   // MR-01: status events are immutable history; show the latest state of
   // each recovery once, retaining every attempt in its folded details.
+  // I09: inspection milestones belong to the action inspector. Keeping each
+  // one between call/result would split the normal conversation tool group.
+  timeline = timeline.filter(it => it.event.id === exact || it.event.kind !== 'system' || it.event.payload.kind !== 'action_timing')
   const latestRecovery = new Map<string, number>()
   for (const it of timeline) if (it.event.kind === 'system' &&
     MODEL_RECOVERY_KINDS.includes(String(it.event.payload.kind)) &&
     typeof it.event.payload.recovery_id === 'string') latestRecovery.set(it.event.payload.recovery_id, it.event.id)
-  timeline = timeline.filter(it => it.event.kind !== 'system' ||
+  timeline = timeline.filter(it => it.event.id === exact || it.event.kind !== 'system' ||
     !MODEL_RECOVERY_KINDS.includes(String(it.event.payload.kind)) ||
     latestRecovery.get(String(it.event.payload.recovery_id)) === it.event.id)
   // Owner Q6 / 2026-10-02: pagination is a projection, not a new fold policy.
@@ -302,7 +306,10 @@ export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<
   const rows: Row[] = []
   for (const it of vis) {
     const last = rows[rows.length - 1]
-    if (TOOL_KINDS.has(it.event.kind) && last?.type === 'toolgroup') {
+    // Exact evidence navigation retains historical receipts even when the call card shows a later result.
+    if (it.event.id === exact && it.event.kind === 'tool_result') {
+      rows.push({type:'item',item:it,idx:it.event.id})
+    } else if (TOOL_KINDS.has(it.event.kind) && last?.type === 'toolgroup') {
       last.items.push(it)
     } else if (TOOL_KINDS.has(it.event.kind)) {
       rows.push({ type: 'toolgroup', items: [it], idx: it.event.id })
@@ -317,11 +324,11 @@ export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<
     // result. Results are attached through the full call index; a result-only
     // group renders null and breaks Virtuoso's nonzero-height requirement.
     if (r.type === 'toolgroup' && !r.items.some((it) => it.event.kind === 'tool_called')) continue
-    if (r.type === 'item' && isSysItem(r.item)) {
+    if (r.type === 'item' && r.idx !== exact && isSysItem(r.item)) {
       let j = i
       while (j < rows.length) {
         const x = rows[j]
-        if (x.type !== 'item' || !isSysItem(x.item)) break
+        if (x.type !== 'item' || x.idx === exact || !isSysItem(x.item)) break
         j++
       }
       if (j - i >= SYS_GROUP_MIN) {

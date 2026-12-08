@@ -83,7 +83,9 @@ describe('ExecCard（exec-cards 票 02）', () => {
 
   it('bash：在途渲 toolStreams 实时缓冲，落定定格 result.output', async () => {
     const live = callOf('bash', { cmd: 'cargo test' }) // 无 result=在途
-    useUiStore.setState({ toolStreams: { 'a1:r1:i0': 'compiling…\ntest 1 ok\n' } })
+    // I09: output is scoped to the saved invocation even if agent and seq repeat.
+    live.called.event.payload.action_id = 'action1'
+    useUiStore.setState({ toolStreams: { '[1,"action1"]': 'compiling…\ntest 1 ok\n' } })
     const { el, root } = await render(<ToolExecCard call={live} />)
     expect(el.querySelector('.spinner-ring, [class*=spinner], svg')).not.toBeNull()
     await open(el)

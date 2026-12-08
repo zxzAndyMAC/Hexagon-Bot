@@ -2144,42 +2144,123 @@ pub fn set_agent_sleeping(
 
 // ---------- 崩溃恢复（票 37） ----------
 
-/// 重开检出中断回合：每个 (run, agent) 看最后一条回合边界事件——
-/// 若是 turn_started 即进程被杀时的盘上痕迹。闭环轨迹（补 turn_failed）、
-/// run 标 interrupted、恢复卡入队。幂等：边界已闭，再开零检出。
+/// On restart, find the newest main start per stage and agent. I03 review:
+/// a spilled child previously looked like a main start because its pointer
+/// had no subagent flag. Prefer captured boundary facts. For pre-migration
+/// spills verify and stream the original only until this group's main start.
+fn interrupted_turns(
+    db: &Db,
+    project: &str,
+) -> rusqlite::Result<Vec<(String, Option<String>, i64)>> {
+    use std::collections::HashSet;
+    let root: String =
+        db.conn()
+            .query_row("SELECT dir FROM projects WHERE id=?1", [project], |r| {
+                r.get(0)
+            })?;
+    let mut stmt = db.conn().prepare("SELECT stage_run_id,agent_id,id,kind,
+        coalesce(json_extract(execution_facts,'$.subagent'), json_extract(payload,'$.subagent')),
+        coalesce(turn_id,json_extract(payload,'$.turn_id')),
+        CASE WHEN json_extract(execution_facts,'$.subagent') IS NULL AND
+            (json_extract(payload,'$.spilled') IS NOT NULL OR json_extract(payload,'$.truncated_payload') IS NOT NULL)
+            THEN payload END
+        FROM events WHERE project_id=?1 AND stage_run_id IS NOT NULL
+        AND kind IN ('turn_started','turn_finished','turn_failed') ORDER BY stage_run_id,agent_id,id DESC")?;
+    let mut rows = stmt.query([project])?;
+    let mut group = None;
+    let mut done = false;
+    let mut legacy_terminal = false;
+    let mut explicit = HashSet::new();
+    let mut dangling = Vec::new();
+    while let Some(row) = rows.next()? {
+        let key = (row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?);
+        if group.as_ref() != Some(&key) {
+            group = Some(key.clone());
+            explicit.clear();
+            legacy_terminal = false;
+            done = false;
+        }
+        if done {
+            continue;
+        }
+        let start = row.get::<_, String>(3)? == "turn_started";
+        let mut child = row.get::<_, Option<bool>>(4)?.unwrap_or(false);
+        let mut turn: Option<i64> = row.get(5)?;
+        if let Some(pointer) = row.get::<_, Option<String>>(6)? {
+            let p = crate::trace::execution::index::hydrate(
+                Path::new(&root),
+                serde_json::from_str(&pointer).unwrap_or(Value::Null),
+            );
+            if !p.is_object() || p.get("spilled").is_some() || p.get("truncated_payload").is_some()
+            {
+                // An unreadable boundary cannot prove the preceding parent closed.
+                if start {
+                    legacy_terminal = false
+                }
+                continue;
+            }
+            child = p["subagent"] == true;
+            turn = p["turn_id"].as_i64();
+        }
+        if start {
+            if !child {
+                let id = row.get::<_, i64>(2)?;
+                if !legacy_terminal && !explicit.contains(&id) {
+                    dangling.push((key.0, key.1, id));
+                }
+                done = true;
+            }
+            // Legacy unkeyed terminals close only the immediately prior start.
+            legacy_terminal = false;
+        } else if !child {
+            if let Some(id) = turn {
+                explicit.insert(id);
+            } else {
+                legacy_terminal = true;
+            }
+        }
+    }
+    Ok(dangling)
+}
+
+/// 重开检出中断回合并闭环轨迹；已收束阶段不重启，只有 active 阶段需恢复卡。
 pub fn detect_interrupted(db: &Db, project_id: &str) -> Result<u32, OrchError> {
-    // I2 / V05 (2026-10-06): a child finish used to mask its still-running
-    // parent because MAX(boundary) conflated instances of turns. Legacy terminal
-    // rows only close the immediately preceding non-child start; ambiguous child
-    // completion costs an owner recovery, not silent loss of the parent task.
-    let mut st = db.conn().prepare(
-        "SELECT e.stage_run_id,e.agent_id,e.id FROM events e
-         WHERE e.project_id=?1 AND e.stage_run_id IS NOT NULL AND e.kind='turn_started'
-         AND COALESCE(json_extract(e.payload,'$.subagent'),0)=0
-         AND e.id=(SELECT MAX(t.id) FROM events t WHERE t.project_id=e.project_id
-             AND t.stage_run_id IS e.stage_run_id AND t.agent_id IS e.agent_id
-             AND t.kind='turn_started' AND COALESCE(json_extract(t.payload,'$.subagent'),0)=0)
-         AND NOT EXISTS(SELECT 1 FROM events t WHERE t.project_id=e.project_id
-             AND t.stage_run_id IS e.stage_run_id AND t.agent_id IS e.agent_id AND t.id>e.id
-             AND t.kind IN ('turn_finished','turn_failed')
-             AND COALESCE(json_extract(t.payload,'$.subagent'),0)=0
-             AND (json_extract(t.payload,'$.turn_id')=e.id OR
-               (json_extract(t.payload,'$.turn_id') IS NULL AND e.id=(SELECT MAX(s.id)
-                FROM events s WHERE s.project_id=e.project_id AND s.stage_run_id IS e.stage_run_id
-                AND s.agent_id IS e.agent_id AND s.kind='turn_started' AND s.id<t.id))))",
-    )?;
-    let dangling: Vec<(String, Option<String>, i64)> = st
-        .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(db.conn(), rusqlite::TransactionBehavior::Immediate)?;
+    let dangling = interrupted_turns(db, project_id)?;
     let mut n = 0;
     for (run_id, agent_id, turn_id) in dangling {
         // 2026-10-01 live acceptance #17: an extra turn can crash while its
         // stage is waiting for a stamp. Close that dead turn as well; only an
         // active stage needs a recovery card. Never reopen a completed stage.
+        let active = db.conn().execute(
+            "UPDATE stage_runs SET state='interrupted' WHERE id=?1 AND project_id=?2 AND state='active'",
+            rusqlite::params![run_id,project_id],
+        )? == 1;
+        // I03 review: publish a crash card and its explicit terminal reference
+        // in one transaction. A partial write used to strand the owner item.
+        let question = if active {
+            let stage: String = db.conn().query_row(
+                "SELECT stage_name FROM stage_runs WHERE id=?1",
+                [&run_id],
+                |r| r.get(0),
+            )?;
+            n += 1;
+            Some(crate::cards::enqueue(
+                db,
+                project_id,
+                agent_id.as_deref(),
+                crate::cards::CardKind::Recovery,
+                json!({"run_id":run_id, "stage":stage, "reason":"interrupted_shutdown", "turn_id":turn_id}),
+                None,
+            )?)
+        } else {
+            None
+        };
         db.append_event(
             project_id,
             EventKind::TurnFailed,
-            json!({"reason": "interrupted_shutdown", "turn_id":turn_id, "subagent":false}),
+            json!({"reason": "interrupted_shutdown", "outcome_code":"interrupted_shutdown", "turn_id":turn_id, "subagent":false,"question_id":question}),
             agent_id.as_deref(),
             Some(&run_id),
         )?;
@@ -2194,39 +2275,8 @@ pub fn detect_interrupted(db: &Db, project_id: &str) -> Result<u32, OrchError> {
             "interrupted_parent_turn",
             std::time::Instant::now(),
         );
-        // 只收编仍 active 的 run；waiting_stamp/done 等已收束态不动
-        let state: Option<String> = db
-            .conn()
-            .query_row(
-                "SELECT state FROM stage_runs WHERE id=?1 AND project_id=?2",
-                rusqlite::params![run_id, project_id],
-                |r| r.get(0),
-            )
-            .ok();
-        if state.as_deref() != Some("active") {
-            continue;
-        }
-        let stage: String = db.conn().query_row(
-            "SELECT stage_name FROM stage_runs WHERE id=?1",
-            [&run_id],
-            |r| r.get(0),
-        )?;
-        db.conn().execute(
-            "UPDATE stage_runs SET state='interrupted' WHERE id=?1",
-            [&run_id],
-        )?;
-        // 票 NR-03：卡载荷带 reason——「进程被杀」与「断网超时」的恢复卡
-        // 在 UI/重触发路径上要能区分。
-        let _qid = crate::cards::enqueue(
-            db,
-            project_id,
-            agent_id.as_deref(),
-            crate::cards::CardKind::Recovery,
-            json!({"run_id": run_id, "stage": stage, "reason": "interrupted_shutdown"}),
-            None,
-        )?;
-        n += 1;
     }
+    tx.commit()?;
     Ok(n)
 }
 
@@ -2899,6 +2949,56 @@ mod tests {
     }
 
     // ---- rsi-research 票 05：延续机制默认 disarmed ----
+
+    #[test]
+    fn reopen_recovers_the_unfinished_parent_of_a_completed_spilled_child() {
+        for old in [false, true] {
+            let (db, dir) = setup(&["产品策划"]);
+            let (stage, _) = open_stage(&db, "p1", &pack(), 0).unwrap();
+            let add = |kind, payload| {
+                db.append_event("p1", kind, payload, Some("a0"), Some(&stage))
+                    .unwrap()
+            };
+            let parent = add(
+                EventKind::TurnStarted,
+                json!({"subagent":false,"activation_root_turn_id":null}),
+            );
+            let child = add(
+                EventKind::TurnStarted,
+                json!({"subagent":true,"activation_root_turn_id":parent,"body":"x".repeat(70_000)}),
+            );
+            add(
+                EventKind::TurnFinished,
+                json!({"subagent":true,"turn_id":child,"outcome_code":"finished","body":"y".repeat(70_000)}),
+            );
+            if old {
+                db.conn().execute("UPDATE events SET execution_facts=NULL,root_turn_id=NULL,turn_id=NULL WHERE id>=?1",[parent]).unwrap();
+            }
+            assert_eq!(detect_interrupted(&db, "p1").unwrap(), 1);
+            assert_eq!(detect_interrupted(&db, "p1").unwrap(), 0);
+            while crate::trace::execution::advance(&db, "p1", dir.path()).unwrap() > 0 {}
+            let q = crate::cards::queued(&db, "p1")
+                .unwrap()
+                .into_iter()
+                .find(|q| q.payload["reason"] == "interrupted_shutdown")
+                .unwrap();
+            assert_eq!(q.payload["turn_id"], parent);
+            for search in [q.id.clone(), "interrupted_shutdown".into()] {
+                let mut req = crate::trace::execution::ExecutionListRequest::default();
+                req.filter.search = Some(search);
+                let rows = crate::trace::execution::list(&db, "p1", "/", 1, &req)
+                    .unwrap()
+                    .rows;
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                assert_eq!(row.root_turn_id, parent);
+                assert_eq!(row.children, 1);
+                assert_eq!(row.status, "stopped");
+                assert_eq!(row.question_id.as_deref(), Some(q.id.as_str()));
+                assert_eq!(row.question_queued, Some(true));
+            }
+        }
+    }
 
     #[test]
     fn crash_recovery_does_not_rearm_turns() {

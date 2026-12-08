@@ -258,6 +258,20 @@ pub(super) fn publish_view(
     let view = model_request_recovery(db, project_id, qid)?;
     crate::cards::annotate(db, qid, &[("view", serde_json::to_value(&view)?)])?;
     let mut event = serde_json::to_value(view)?;
+    if event["purpose"] == "turn" {
+        event["turn_id"] = json!(crate::cards::recovery_origin(
+            db,
+            project_id,
+            Some(agent_id),
+            run_id,
+            qid
+        )?);
+        event["code"] = event["history"]
+            .as_array()
+            .and_then(|entries| entries.last())
+            .map(|last| last["code"].clone())
+            .unwrap_or(Value::Null);
+    }
     event["kind"] = json!(kind);
     db.append_event(project_id, EventKind::System, event, Some(agent_id), run_id)?;
     Ok(())

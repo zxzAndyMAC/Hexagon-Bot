@@ -76,6 +76,7 @@ impl Workbench {
             return Err(ApiError::BadInput("permission action mismatch".into()));
         }
         let mut ctx = self.ctx_for(aid, action.stage_run_id.clone());
+        self.attach_live_search_route(&mut ctx, aid);
         let stopped = orchestra::is_paused(&self.db, &self.project_id)?
             || self.db.conn().query_row(
                 "SELECT status='sleeping' FROM agents WHERE project_id=?1 AND id=?2",

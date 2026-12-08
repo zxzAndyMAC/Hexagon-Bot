@@ -1,3 +1,4 @@
+import i18n from './i18n'
 import { pairToolCalls, toolOutcome } from './agentSteps'
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import { api, errText } from './api'
@@ -69,6 +70,7 @@ async function request(entry: Entry, cursor: TimelineWindowCursor) {
     const page = await api.timelineWindow({ expected_project_root: entry.root, filter: entry.filter,
       agent_id: entry.agentId ?? null, cursor, limit: PAGE_SIZE })
     if (!current(entry, generation) || page.project_root !== entry.root) return
+    if (cursor.kind === 'around' && !page.items.some(it => it.event.id === cursor.event_id)) throw new Error(i18n.t('executionEvidence.unavailable') + ' #' + cursor.event_id)
     const previous = entry.value.page
     if (!replacing && previous && edge !== (before ? previous.items[0]?.event.id : previous.items.at(-1)?.event.id)) return
     const next = replacing || !previous ? page : merge(previous, page, before)

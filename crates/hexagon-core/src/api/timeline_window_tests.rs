@@ -279,10 +279,14 @@ fn timeline_facts_are_complete_without_loading_history_and_settle_only_exact_str
     let mut req = facts_request(&wb);
     req.watched_tool_streams = vec![
         TimelineToolStreamKey {
+            call_event: None,
+            action_id: None,
             agent_id: "a0".into(),
             seq: "r0:i0".into(),
         },
         TimelineToolStreamKey {
+            call_event: None,
+            action_id: None,
             agent_id: "a0".into(),
             seq: "[\"r0\",\"i1\"]".into(),
         },

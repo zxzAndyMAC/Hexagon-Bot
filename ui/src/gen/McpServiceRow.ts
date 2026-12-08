@@ -4,7 +4,7 @@
  * 设置-MCP 分区行（ui-audit-2 票 06）：每个配置服务的实况——
  * 起不来不连坐但必须可见（此前失败只进 log，UI 永远"空"）。
  */
-export type McpServiceRow = { name: string, command: string, 
+export type McpServiceRow = { blocks_startup: boolean, name: string, command: string, 
 /**
  * up = 握手成功且工具已注册；down = spawn/握手失败
  */

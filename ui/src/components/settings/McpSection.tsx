@@ -2,13 +2,14 @@
 // 全局清单 ~/.hexagon/mcp.json ∪ 项目 .hexagon/mcp.json（同名项目覆盖），无项目可增删改全局层——配置清单 ≠ 授权
 // （ADR 0010，授权仍按 Agent 走团队区 grants）。远程（url）条目可见但一期不 spawn。实况块只在有项目时渲染
 // （宿主生命周期是项目级的）。删除暂用现有直删（票 13 统一换 AlertDialog）。
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { api, errText, type ExtMcpRow, type McpEntryRow, type McpServiceRow } from '../../api'
+import { api, currentProjectIdentity, errText, sameProjectIdentity, type ExtMcpRow, type McpEntryRow } from '../../api'
 import { useUiStore } from '../../store'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { CodeChip } from '@/components/ui/code-chip'
+import { McpApplication, McpSavedVersions } from '../McpApplication'
+import type { McpConfiguration } from '../../gen/McpConfiguration'
 import { Dot } from '@/components/ui/dot'
 import { Field, Input, Textarea } from '@/components/ui/input'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
@@ -111,7 +112,7 @@ function McpServiceForm({ entry, readOnly = false, onDone, onCancel, onDelete }:
         )}
       </fieldset>
       {readOnly ? (
-        <div className="text-[12px] text-ink-3">{t('mcp.projectHint')}</div>
+        entry?.origin === 'project' && <div className="text-[12px] text-ink-3">{t('mcp.projectHint')}</div>
       ) : (
         <div className="flex items-center gap-2">
           {onDelete && (
@@ -128,38 +129,23 @@ function McpServiceForm({ entry, readOnly = false, onDone, onCancel, onDelete }:
   )
 }
 
-/** 实况块（settings#mcp）：inset 内状态点 + 「运行中 · N 个工具」+ 工具 code chip + 说明。 */
-function LiveBlock({ live }: { live: McpServiceRow }) {
-  const { t } = useTranslation()
-  const tone = live.status === 'up' ? 'on' : live.status === 'starting' ? 'warn' : 'err'
-  return (
-    <div data-mcp-live className="mt-4 rounded-[var(--r-card)] bg-inset p-3 shadow-[inset_0_0_0_1px_var(--line-soft)]">
-      <div className="flex items-center gap-2 text-[12px]">
-        <Dot tone={tone} pulse={live.status === 'starting'} />
-        <b className="min-w-0 flex-1 font-medium text-ink">
-          {live.status === 'up' ? t('mcp.up', { count: live.tools.length }) : live.status === 'starting' ? t('mcp.starting') : t('mcp.down')}
-        </b>
-        <span className="text-ink-3">{t('mcp.live')}</span>
-      </div>
-      {live.status === 'up' && live.tools.length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-1.5">
-          {live.tools.map((n) => <CodeChip key={n}>{n}</CodeChip>)}
-        </div>
-      )}
-      {live.error && <div role="alert" className="mt-2 text-[12px] text-red-ink">{live.error}</div>}
-      <div className="mt-2 text-[12px] text-ink-3">{t('settingsUi.mcpToolsNote', { name: live.name })}</div>
-    </div>
-  )
+/** Bind saved-service controls to the project incarnation that rendered them. */
+export function McpSection({ projectless }: { projectless: boolean }) {
+  const key = useUiStore(s => JSON.stringify([s.projectEpoch, s.projectRoot, s.projectGeneration, projectless]))
+  return <McpSettings key={key} projectless={projectless} />
 }
 
-export function McpSection({ projectless }: { projectless: boolean }) {
+function McpSettings({ projectless }: { projectless: boolean }) {
   const { t } = useTranslation()
   const pushToast = useUiStore((s) => s.pushToast)
-  const [rows, setRows] = useState<McpServiceRow[] | null>(null)
+  const [project] = useState(currentProjectIdentity)
+  const [facts, setFacts] = useState<McpConfiguration | null>(null)
+  const revision = useRef(0)
   const [entries, setEntries] = useState<McpEntryRow[] | null>(null)
   const [error, setError] = useState('')
   const [sel, setSel] = useState<string | null>(null) // `${origin}:${name}`
   const [creating, setCreating] = useState(false)
+  const [formRevision, setFormRevision] = useState(0)
   // 票 06：本机 MCP 扫描导入
   const [scanRows, setScanRows] = useState<ExtMcpRow[] | null>(null)
   const [picked, setPicked] = useState<Set<number>>(new Set())
@@ -167,14 +153,29 @@ export function McpSection({ projectless }: { projectless: boolean }) {
   const { busy, run } = useBusyAction()
 
   const load = useCallback(async () => {
+    const rev = ++revision.current
+    const current = () => rev === revision.current && (projectless || !project && !currentProjectIdentity() || sameProjectIdentity(project, currentProjectIdentity()))
     setError('')
-    try { setEntries(await api.mcpEntries()) } catch (e) { setEntries([]); setError(errText(e)) }
-  }, [])
+    try {
+      const [entries, configuration] = await Promise.all([api.mcpEntries(), projectless ? null : api.mcpConfiguration(project)])
+      if (current()) { setEntries(entries); setFacts(configuration) }
+    } catch (e) { if (current()) setError(errText(e)) }
+  }, [project, projectless])
 
   useEffect(() => {
     void load()
-    if (!projectless) api.mcpServices().then(setRows).catch((e) => pushToast(errText(e), 'err'))
-  }, [projectless, load, pushToast])
+    return () => { revision.current++ }
+  }, [load])
+
+  useEffect(() => {
+    if (!facts || error) return
+    const starting = facts.running.some(s => s.status === 'starting')
+    if (!starting && !facts.running.some(s => s.status === 'up')) return
+    // I10: an idle process can exit without an invocation. Schedule from the last
+    // completed observation so a slow read can still publish down and enable retry.
+    const timer = setTimeout(() => void load(), starting ? 450 : 2500)
+    return () => clearTimeout(timer)
+  }, [facts, error, load])
 
   const del = async (name: string) => {
     try {
@@ -207,9 +208,31 @@ export function McpSection({ projectless }: { projectless: boolean }) {
     try { await api.openMcpMarket() } catch (e) { pushToast(errText(e), 'err') }
   }
 
-  const liveOf = (e: McpEntryRow) => rows?.find((r) => r.name === e.name)
-  const selEntry = entries?.find((e) => `${e.origin}:${e.name}` === sel) ?? null
-  const selLive = selEntry ? liveOf(selEntry) : undefined
+  const liveOf = (e: McpEntryRow) => facts?.running.find((r) => r.name === e.name)
+  const candidates = entries?.filter((e) => `${e.origin}:${e.name}` === sel) ?? []
+  const selEntry = candidates[0]
+  const conflict = candidates.length > 1
+  // Saving and deleting address a service by source and name. A malformed
+  // same-source duplicate shares that row; show each candidate in its details.
+  const byName = new Map<string, McpEntryRow>()
+  for (const entry of entries ?? []) {
+    const key = entry.origin + ':' + entry.name
+    if (!byName.has(key)) byName.set(key, entry)
+  }
+  const application = (name: string) => {
+    if (!facts) return null
+    const saved = facts.saved.filter(s => s.name === name)
+    const running = facts.running.filter(s => s.name === name)
+    const complete = !error && !facts.unreadable.length
+    return <section data-mcp-live className="mt-3 space-y-1 text-[12px]">
+      <McpSavedVersions saved={saved} complete={complete} />
+      {facts.unreadable.map(s => <p key={s}>{t('mcp.origin_' + s)} · {t('capability.readError')}</p>)}
+      <McpApplication key={name} name={name} saved={saved} running={running} project={project}
+        complete={complete} active reload={load} />
+      {running.some(s => s.announced_tools.length > 0) && <p>{t('capability.registered')} · {running.flatMap(s => s.announced_tools).join(', ')}</p>}
+    </section>
+  }
+  const removed = [...new Set(facts?.running.map(s => s.name))].filter(n => !entries?.some(e => e.name === n))
   const sub = (e: McpEntryRow) => {
     const n = Object.keys(e.headers ?? {}).length
     const transport = e.transport === 'remote' ? t('settingsUi.transportRemote') : 'stdio'
@@ -220,7 +243,7 @@ export function McpSection({ projectless }: { projectless: boolean }) {
   return (
     <ListDetail<McpEntryRow>
       label={t('settings.nav_mcp')}
-      items={entries ?? []}
+      items={[...byName.values()]}
       loading={entries === null}
       error={error ? { text: error, onRetry: () => void load() } : undefined}
       itemKey={(e) => `${e.origin}:${e.name}`}
@@ -242,7 +265,7 @@ export function McpSection({ projectless }: { projectless: boolean }) {
         const live = liveOf(s)
         return (
           <>
-            <Dot tone={s.disabled ? 'off' : live?.status === 'up' ? 'on' : live?.status === 'down' ? 'err' : 'neutral'} />
+            <Dot tone={live?.status === 'up' ? 'on' : live?.status === 'down' ? 'err' : s.disabled ? 'off' : 'neutral'} />
             <div className="min-w-0 flex-1">
               <div className="truncate">{s.name}</div>
               <div className="truncate text-[12px] text-ink-3">{sub(s)}</div>
@@ -306,19 +329,23 @@ export function McpSection({ projectless }: { projectless: boolean }) {
               </Badge>
             </div>
             {/* key=sel：表单字段是 useState(entry…) 首挂载初始化——不挂 key 换行不换内容（ui-polish-2 ②） */}
-            <McpServiceForm
-              key={sel}
-              entry={selEntry}
-              readOnly={selEntry.origin !== 'global'}
-              onDone={async () => { setSel(null); await load() }}
+            {conflict && <p role="status">{t('mcpApply.editDuplicates')}</p>}
+            {candidates.map((entry, i) => <McpServiceForm
+              key={conflict || entry.origin !== 'global'
+                ? JSON.stringify([sel, i, entry])
+                : sel + ':' + formRevision}
+              entry={entry}
+              readOnly={conflict || entry.origin !== 'global'}
+              onDone={async () => { await load(); setFormRevision(n => n + 1) }}
               onCancel={() => setSel(null)}
-              onDelete={selEntry.origin === 'global' ? async () => { await del(selEntry.name); setSel(null) } : undefined}
-            />
-            {!projectless && selLive && <LiveBlock live={selLive} />}
+              onDelete={!conflict && entry.origin === 'global' ? async () => { await del(entry.name); setSel(null) } : undefined}
+            />)}
+            {application(selEntry.name)}
           </>
         ) : (
           <Empty icon="plug" title={t('settings.nav_mcp')} desc={t('mcp.intro')} />
         )}
+        {removed.map(name => <div key={name}><h3>{name}</h3>{application(name)}</div>)}
         <div className="mt-5 flex flex-col gap-1.5 text-[12px] leading-[1.6] text-ink-3">
           <p>{t('mcp.grantsHint')}</p>
           <p>{t('dataBoundary.edit')}</p>
