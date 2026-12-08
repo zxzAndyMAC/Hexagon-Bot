@@ -398,6 +398,19 @@ pub(crate) fn checkpoint(root: &Path) -> io::Result<()> {
     }
     result
 }
+#[cfg(test)]
+thread_local! {static RECEIVER_READING:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+#[cfg(test)]
+pub(crate) fn with_fenced_authority<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RECEIVER_READING.set(self.0);
+        }
+    }
+    let _reset = Reset(RECEIVER_READING.replace(true));
+    f()
+}
 fn checkpoint_inner(root: &Path) -> io::Result<()> {
     if is_probe(root) {
         return Ok(());
@@ -420,6 +433,12 @@ fn checkpoint_inner(root: &Path) -> io::Result<()> {
         super::budget::stop_reason(root)?
     };
     if let Some(reason) = reason {
+        // A controlled local receiver already owns a read fence on this writer.
+        // Report the refusal immediately; the normal stop owner persists it outside the fence.
+        #[cfg(test)]
+        if RECEIVER_READING.get() {
+            return Err(err(reason));
+        }
         halt(&db, &binding.run_id, reason)?;
         return Err(err(reason));
     }

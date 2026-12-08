@@ -3,6 +3,8 @@
 //! withheld from default loading until they have governed entry receipts.
 //! ADR 0069 / experience-governance Q1–Q18 supersede read-every-skill copying.
 
+pub(crate) mod audit;
+pub use audit::{ExperienceLoadAudit, LastRepositoryLoad, LoadCandidate, Materialization};
 mod controls;
 mod curation;
 pub use curation::{propose as curate_legacy, ExperienceCuration, LegacyRange};
@@ -23,9 +25,10 @@ pub use limits::{read as loading_limits, set as set_loading_limits, ExperienceLi
 mod storage;
 pub use governance::{
     proposal_view, ExperienceChange, ExperienceChangeKind, ExperienceConditions,
-    ExperienceProposalView, ExperienceRequest, ExperienceSource, ExperienceSubmission,
-    ExperienceTarget,
+    ExperiencePathBasis, ExperienceProposalView, ExperienceRequest, ExperienceSource,
+    ExperienceSubmission, ExperienceTarget,
 };
+pub(crate) use storage::prepare_loading_view;
 pub use storage::{
     entries_view as entries, recover, rollback_contribution, ExperienceEntry, ExperienceEntryView,
     ExperienceRecovery,
@@ -472,7 +475,7 @@ pub fn loading_view(
     skill: &str,
     text: &str,
 ) -> Result<String, PropError> {
-    storage::loading_view(db, ctx, skill, text)
+    Ok(prepare_loading_view(db, ctx, skill, text)?.instructions)
 }
 
 /// Governance 01: restoring a legacy snapshot used to erase later experience

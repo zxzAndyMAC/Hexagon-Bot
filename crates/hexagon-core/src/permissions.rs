@@ -258,9 +258,17 @@ pub fn shape_matches_with(shape: &str, tool: &str, input: &Value, push: &PushCla
     let target = match tool {
         "bash" => input["cmd"].as_str().unwrap_or(""),
         "web_fetch" => input["url"].as_str().unwrap_or(""),
+        "web_search" => input["query"].as_str().unwrap_or(""),
         "fs_read" | "fs_write" | "fs_patch" | "artifact_write" | "artifact_read" => {
             input["path"].as_str().unwrap_or("")
         }
+        // R11 round-3 review: load_skill joins the shape grammar on its only
+        // input key. Until this arm existed every stored rule silently matched
+        // nothing — a project deny could never stop a protected handoff and a
+        // remembered allow could never be cited. Only shapes that provably
+        // match the skill name take effect; anything else leaves the decision
+        // to the ordinary layers, so an inapplicable rule enlarges nothing.
+        "load_skill" => input["name"].as_str().unwrap_or(""),
         _ => return false,
     };
     // owner-followups-1015 #13: a push is remembered only by its (remote,
@@ -286,6 +294,10 @@ pub fn shape_matches_with(shape: &str, tool: &str, input: &Value, push: &PushCla
     match tool {
         "bash" => bash_shape_matches(shape, target),
         "web_fetch" => web_fetch_shape_matches(shape, target),
+        // R01 / ADR 0095: web_search queries are free text (may contain '/');
+        // glob_match's single '*' stops at '/', so an explicit "*" rule must match
+        // any query instead of silently missing project deny rules on slash-bearing queries.
+        "web_search" => shape == "*" || glob_match(shape, target),
         _ => glob_match(shape, target),
     }
 }
@@ -1193,6 +1205,38 @@ pub(crate) fn matches_project_permission(
 ) -> Result<bool, crate::tools::ToolError> {
     let push = push_class_of(tool, input, Some(&ctx.repo_root));
     Ok(matching_rule_scoped(db, ctx, tool, input, "allow", Some(rule_id), &push)?.is_some())
+}
+
+/// R01 / ADR 0095: whether any active deny rule restricts `web_search` for this
+/// project/agent/stage scope. Because server-side native search executes inside
+/// the provider and the host cannot inspect individual queries against per-query
+/// deny shapes, ANY active deny rule for `web_search` blocks native search.
+/// Cost model: false negative falls back to local/unavailable; false positive
+/// would bypass an explicit owner deny rule. Bias toward refusal (fail-closed).
+pub(crate) fn native_web_search_denied(
+    db: &Db,
+    ctx: &ToolContext,
+) -> Result<bool, crate::tools::ToolError> {
+    let mut st = db.conn().prepare(
+        "SELECT scope, stage_run_id FROM permission_rules
+         WHERE project_id=?1 AND tool='web_search' AND effect='deny'
+           AND (agent_id IS NULL OR agent_id=?2)",
+    )?;
+    let rows = st.query_map(rusqlite::params![ctx.project_id, ctx.agent_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    for row in rows {
+        let (scope, srid) = row?;
+        let scope_ok = match scope.as_str() {
+            "project" => true,
+            "activation" => srid.as_deref() == ctx.stage_run_id.as_deref(),
+            _ => false,
+        };
+        if scope_ok {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn matching_rule_scoped(

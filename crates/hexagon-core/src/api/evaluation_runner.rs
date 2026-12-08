@@ -10,7 +10,10 @@ enum DriverMode {
 
 fn scripted_responses(activation: &eval::DebugActivation) -> Vec<ChatResponse> {
     let text = |value: &str| ChatResponse {
-        content: vec![ContentBlock::Text { text: value.into() }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: value.into(),
+        }],
         stop: StopReason::EndTurn,
         usage: Default::default(),
     };

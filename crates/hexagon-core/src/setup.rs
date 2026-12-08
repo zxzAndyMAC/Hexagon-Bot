@@ -229,22 +229,27 @@ pub fn optimize_agents_md(
             Message {
                 role: Role::System,
                 content: vec![ContentBlock::Text {
+                    citations: None,
                     text: optimize_system_prompt(project_name),
                 }],
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text { text: user }],
+                content: vec![ContentBlock::Text {
+                    citations: None,
+                    text: user,
+                }],
             },
         ],
         tools: vec![],
+        search_route: None,
     };
     let resp = generation::generate("optimize_agents_md", provider, &req)?;
     let text: String = resp
         .content
         .iter()
         .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -287,17 +292,20 @@ pub fn brief_questions(
             Message {
                 role: Role::System,
                 content: vec![ContentBlock::Text {
+                    citations: None,
                     text: brief_questions_prompt(project_name),
                 }],
             },
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
+                    citations: None,
                     text: sentence.to_string(),
                 }],
             },
         ],
         tools: vec![],
+        search_route: None,
     };
     let resp = generation::generate("brief_questions", provider, &req)?;
     parse_brief_questions(&crate::intake::response_text(&resp))
@@ -483,17 +491,20 @@ fn draft_seeds_once(
             crate::provider::Message {
                 role: crate::provider::Role::System,
                 content: vec![crate::provider::ContentBlock::Text {
+                    citations: None,
                     text: ROLE_SEEDS_PROMPT.replace("{language}", crate::uilang::reply_language()),
                 }],
             },
             crate::provider::Message {
                 role: crate::provider::Role::User,
                 content: vec![crate::provider::ContentBlock::Text {
+                    citations: None,
                     text: input.to_string(),
                 }],
             },
         ],
         tools: vec![],
+        search_route: None,
     };
     let resp = generation::generate("draft_role_defs", provider, &req)?;
     parse_role_seeds(&crate::intake::response_text(&resp), roles)
@@ -607,10 +618,12 @@ pub fn draft_flow(
         messages: vec![crate::provider::Message {
             role: crate::provider::Role::User,
             content: vec![crate::provider::ContentBlock::Text {
+                citations: None,
                 text: flow_prompt(sentence, roles),
             }],
         }],
         tools: vec![],
+        search_route: None,
     };
     let t0 = std::time::Instant::now();
     let resp = generation::generate("draft_flow", provider, &req)?;
@@ -733,10 +746,12 @@ pub fn draft_role_duty(
         messages: vec![crate::provider::Message {
             role: crate::provider::Role::User,
             content: vec![crate::provider::ContentBlock::Text {
+                citations: None,
                 text: duty_prompt(name, hint),
             }],
         }],
         tools: vec![],
+        search_route: None,
     };
     let resp = generation::generate("draft_role_duty", provider, &req)?;
     let text = crate::intake::response_text(&resp);
@@ -2348,7 +2363,7 @@ mod tests {
         msg.content
             .iter()
             .filter_map(|b| match b {
-                crate::provider::ContentBlock::Text { text } => Some(text.as_str()),
+                crate::provider::ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect()

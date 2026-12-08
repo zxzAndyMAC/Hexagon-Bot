@@ -914,6 +914,11 @@ pub fn screenshot(root: &Path, name: &str) -> Result<DesktopScreenshot, String> 
 }
 
 pub fn control(db: &Db, root: &Path, action: DesktopControl) -> Result<DesktopStatus, String> {
+    // The synthetic controller's consent and generation writes share its receiver's lease.
+    #[cfg(test)]
+    let _lease = crate::hooks::activation::FIXTURE_AUTHORITY
+        .lock()
+        .map_err(|_| "fixture authority unavailable".to_string())?;
     let started = Instant::now();
     let result = control_inner(db, root, action);
     let label = serde_json::to_value(action).unwrap_or(Value::Null);

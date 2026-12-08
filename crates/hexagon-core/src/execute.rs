@@ -168,26 +168,27 @@ pub fn judge_passed(
     let mut model_failure = None;
     let (parsed, slot_failure) = match jev {
         Some(p) if p.uses_decision_api() => {
-            match crate::model_failure::bounded_call(db, ctx, || {
-                crate::usage::request(
-                    db,
-                    ctx,
-                    crate::provider_config::JEV_SLOT,
-                    "execute_judgment",
-                    p,
-                    None,
-                    || {
-                        p.decide(
-                            &state,
-                            &[
-                                (EXECUTE_TOKEN, "write the proposal to disk"),
-                                (REJECT_TOKEN, "leave the project unchanged"),
-                                (OWNER_TOKEN, "hand the decision to the owner"),
-                            ],
-                        )
-                    },
-                )
-            }) {
+            match crate::usage::bounded_request(
+                db,
+                &ToolContext {
+                    request_origin: Some(crate::usage::RequestOrigin::Proposal(proposal_id.into())),
+                    ..ctx.clone()
+                },
+                crate::provider_config::JEV_SLOT,
+                "execute_judgment",
+                p,
+                None,
+                || {
+                    p.decide(
+                        &state,
+                        &[
+                            (EXECUTE_TOKEN, "write the proposal to disk"),
+                            (REJECT_TOKEN, "leave the project unchanged"),
+                            (OWNER_TOKEN, "hand the decision to the owner"),
+                        ],
+                    )
+                },
+            ) {
                 Ok(resp) => {
                     let text = crate::pm_route::choice_text(&resp);
                     (choice_of(&text), false)

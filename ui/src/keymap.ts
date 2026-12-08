@@ -3,7 +3,9 @@
 
 export type ActionId =
   | 'timelineLoadOlder'
+  | 'taskPlanToggle' | 'taskPlanRefresh'
   | 'timelineRetry'
+  | 'openSearchSource'
   | 'timelineLatest'
   | 'timelineExport'
   | 'returnSummaryToggle'
@@ -27,6 +29,8 @@ export type ActionId =
   | 'closeDesignPreview'
   | 'chooseDesignDirection'
   | 'closeDesktopScreenshot'
+  | 'exportSupportBundle'
+  | 'applyMcpService'
   | 'retrySkillsLoad'
   | 'viewDesktopScreenshot'
   | 'desktopPanel'
@@ -72,6 +76,8 @@ export type ActionId =
   | 'toggleSidebar'
   | 'toggleCanvas'
   | 'canvasFullWidth'
+  | 'runtimeOverview'
+  | 'agentCapabilities'
   | 'focusMode'
   | 'closeTab'
   | 'closeOtherTabs'
@@ -149,7 +155,8 @@ const DEFAULTS: Record<ActionId, string> = {
   runQualityChecks: '',
   confirmQualityRevalidation: '', cancelQualityRevalidation: '',
   reviewPerformanceBaseline: '', confirmPerformanceBaseline: '', cancelPerformanceBaseline: '',
-  timelineLoadOlder: '', timelineRetry: '', timelineLatest: '',
+  taskPlanToggle: '', taskPlanRefresh: '',
+  timelineLoadOlder: '', timelineRetry: '', timelineLatest: '', openSearchSource: 'Enter',
   // 票 05：导出轨迹、收起/展开归来摘要——默认无绑定，负责人可在设置·键盘指定
   timelineExport: '', returnSummaryToggle: '',
   selectBrowserElement: 'alt+mod+shift+l',
@@ -166,6 +173,8 @@ const DEFAULTS: Record<ActionId, string> = {
   closeDesignPreview: 'Escape',
   chooseDesignDirection: '',
   closeDesktopScreenshot: 'Escape',
+  exportSupportBundle: '',
+  applyMcpService: '',
   retrySkillsLoad: '',
   viewDesktopScreenshot: '',
   desktopPanel: 'alt+mod+shift+u',
@@ -231,6 +240,8 @@ const DEFAULTS: Record<ActionId, string> = {
   // 票 03（R-04）：分屏随中栏 Tab 容器撤掉，⌘\ 改给画布全宽 ↔ 并排；旧 splitEditor 的重映射丢弃（DROPPED）。
   canvasFullWidth: 'mod+\\',
   // 票 03（R-06）：专注模式只留对话与输入条，再按恢复。
+  runtimeOverview: '',
+  agentCapabilities: '',
   focusMode: 'mod+.',
   // 票 03（ADR 0088）：⌘W 关画布当前页签（时间线不再是页签）。
   closeTab: 'mod+W',
@@ -315,6 +326,8 @@ export const isMac = uaData ? uaData.platform === 'macOS' : /Mac|iPhone|iPad/.te
 /** 设置页「键盘」分区的全量动作表（顺序 = 展示顺序） */
 export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'timelineLoadOlder', labelKey: 'timeline.loadOlder' },
+  { id: 'taskPlanToggle', labelKey: 'taskPlan.toggle' },
+  { id: 'taskPlanRefresh', labelKey: 'taskPlan.retry' },
   { id: 'timelineRetry', labelKey: 'timeline.retry' },
   { id: 'timelineLatest', labelKey: 'timeline.toBottom' },
   { id: 'timelineExport', labelKey: 'timeline.export' },
@@ -333,6 +346,8 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'closeDesignPreview', labelKey: 'design.closePreview' },
   { id: 'chooseDesignDirection', labelKey: 'design.choose' },
   { id: 'closeDesktopScreenshot', labelKey: 'computer.closeScreenshot' },
+  { id: 'exportSupportBundle', labelKey: 'supportBundle.open' },
+  { id: 'applyMcpService', labelKey: 'mcpApply.apply' },
   { id: 'retrySkillsLoad', labelKey: 'skills.retryLoad' },
   { id: 'viewDesktopScreenshot', labelKey: 'computer.viewScreenshot' },
   { id: 'confirmBroadAccess', labelKey: 'approvalMode.confirmAction' },
@@ -390,6 +405,8 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'toggleSidebar', labelKey: 'keys.sidebar' },
   { id: 'toggleCanvas', labelKey: 'keys.canvas' },
   { id: 'canvasFullWidth', labelKey: 'keys.canvasFullWidth' },
+  { id: 'agentCapabilities', labelKey: 'capability.title' },
+  { id: 'runtimeOverview', labelKey: 'runtime.title' },
   { id: 'focusMode', labelKey: 'keys.focusMode' },
   { id: 'closeTab', labelKey: 'keys.closeTab' },
   { id: 'closeOtherTabs', labelKey: 'keys.closeOtherTabs' },
@@ -455,6 +472,7 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'openRelatedExperience', labelKey: 'experience.openRelated' },
   { id: 'recoverExperience', labelKey: 'experience.recover' },
   { id: 'openPolicyReport', labelKey: 'policy.report' },
+  { id: 'openSearchSource', labelKey: 'timeline.openSource' },
 ]
 
 /** 改名动作的旧 id → 新 id（ADR 0088：toggleRail → toggleSidebar）。 */

@@ -1,5 +1,25 @@
 use super::*;
 use std::fs;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+struct CountingDeepSeek(Arc<AtomicUsize>);
+impl crate::websearch::SearchBackend for CountingDeepSeek {
+    fn name(&self) -> &str {
+        "deepseek"
+    }
+
+    fn search(
+        &self,
+        _query: &str,
+        _count: usize,
+    ) -> Result<Vec<crate::websearch::SearchHit>, ToolError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![])
+    }
+}
 
 fn setup() -> (Db, Registry, ToolContext, tempfile::TempDir) {
     let db = Db::open_in_memory().unwrap();
@@ -29,6 +49,38 @@ fn setup() -> (Db, Registry, ToolContext, tempfile::TempDir) {
         ..Default::default()
     };
     (db, Registry::builtin(), ctx, dir)
+}
+
+#[test]
+fn deepseek_invalid_query_is_repairable_before_egress_approval_and_dispatch() {
+    let (db, reg, mut ctx, _dir) = setup();
+    let calls = Arc::new(AtomicUsize::new(0));
+    ctx.websearch = Some(Arc::new(CountingDeepSeek(calls.clone())));
+
+    for (query, code) in [
+        (" ".to_string(), "empty_search_query"),
+        ("界".repeat(129), "search_query_too_long"),
+    ] {
+        let error = reg
+            .call(&db, &ctx, "web_search", json!({"query": query}))
+            .unwrap_err();
+        assert!(matches!(error, ToolError::RepairableInput { code: actual, .. } if actual == code));
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "invalid input must not dispatch"
+    );
+    let queued_permissions = crate::cards::count_queued(
+        &db,
+        &ctx.project_id,
+        Some(crate::cards::CardKind::Permission),
+    )
+    .unwrap();
+    assert_eq!(
+        queued_permissions, 0,
+        "repairable input must not create approval card"
+    );
 }
 
 // Owner 2026-10-01 Q3/Q10 removed the L4 bypass. These execution fixtures

@@ -198,3 +198,23 @@ describe('全宽画布露出控制状态与托管胶囊（B7 补设计，票 03 
     expect(el.querySelector('[data-header] [data-managed-state]')).toBeTruthy()
   })
 })
+
+it('preserves the dirty file buffer and conversation draft across the run history view', async () => {
+  await act(async () => useUiStore.setState({ projectGeneration: 1 }))
+  await openFile()
+  const ta = editor()
+  await type(ta, 'unsaved work')
+  const composer = el.querySelector<HTMLTextAreaElement>('#composer-input')!
+  await type(composer, 'unsent draft')
+  const timeline = el.querySelector('.tl')
+  expect(timeline).toBeTruthy()
+  await act(async () => el.querySelector<HTMLButtonElement>('[data-nav="runtime"]')!.click())
+  expect(el.querySelector('[data-leave-guard]')).toBeNull()
+  expect(conversation().hidden).toBe(true)
+  await key('n', mod)
+  expect(editor()).toBe(ta)
+  expect(editor().value).toBe('unsaved work')
+  expect(composer.value).toBe('unsent draft')
+  expect(el.querySelector('.tl')).toBe(timeline)
+  expect(Object.values(useUiStore.getState().fileEdits).some(e => e.dirty)).toBe(true)
+})

@@ -33,11 +33,19 @@ pub enum RoleError {
 
 /// 解析某角色的有效定义：项目覆盖行 → 预置底稿 → 无名（Err）。
 pub fn role_def(db: &Db, project_id: &str, role: &str) -> Result<RoleDef, RoleError> {
+    role_def_source(db, project_id, role).map(|(def, _)| def)
+}
+
+pub(crate) fn role_def_source(
+    db: &Db,
+    project_id: &str,
+    role: &str,
+) -> Result<(RoleDef, &'static str), RoleError> {
     if let Some(def) = project_def(db, project_id, role)? {
-        return Ok(def);
+        return Ok((def, "project"));
     }
     if let Some(def) = preset_roles()?.into_iter().find(|r| r.name == role) {
-        return Ok(def);
+        return Ok((def, "builtin"));
     }
     Err(RoleError::UnknownRole(role.into()))
 }

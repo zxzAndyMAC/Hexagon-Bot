@@ -7,7 +7,7 @@ use serde_json::Value;
 type RestoredObservations = (
     Vec<Message>,
     bool,
-    Vec<(Value, Value)>,
+    crate::subagent::receipts::ConfirmedSnapshot,
     Vec<crate::tools::effects::EffectReceipt>,
 );
 
@@ -18,7 +18,7 @@ pub(super) struct ActivationResume {
     pub instruction: String,
     pub history: Vec<Message>,
     pub source_reviewed: bool,
-    pub task_operations: Vec<(Value, Value)>,
+    pub task_snapshot: crate::subagent::receipts::ConfirmedSnapshot,
     pub edit_receipts: Vec<crate::tools::effects::EffectReceipt>,
 }
 
@@ -298,7 +298,7 @@ impl Workbench {
         if superseded {
             return Err(reject("dispatch_superseded"));
         }
-        let (history, source_reviewed, task_operations, edit_receipts) = self
+        let (history, source_reviewed, task_snapshot, edit_receipts) = self
             .exact_activation_history(aid, root, run, &turns)
             .inspect_err(|_| {
                 crate::diag::note(
@@ -331,7 +331,7 @@ impl Workbench {
             instruction,
             history,
             source_reviewed,
-            task_operations,
+            task_snapshot,
             edit_receipts,
         })
     }
@@ -367,11 +367,11 @@ impl Workbench {
         };
         let mut timeline: Vec<(i64, Vec<Message>)> = Vec::new();
         let mut source_reviewed = false;
-        let mut task_operations = Vec::new();
+
         let mut edit_receipts = Vec::new();
         let mut observed_requests = std::collections::HashSet::new();
         let mut st = self.db.conn().prepare(
-            "SELECT id,payload FROM events WHERE project_id=?1 AND agent_id=?2
+            "SELECT id,COALESCE((SELECT payload FROM native_search_replay WHERE event_id=events.id),payload) FROM events WHERE project_id=?1 AND agent_id=?2
              AND stage_run_id IS ?3 AND id>?4 AND id<?5 AND kind='system'
              AND json_extract(payload,'$.kind')='activation_observation'
              AND COALESCE(json_extract(payload,'$.subagent'),0)=0 ORDER BY id",
@@ -397,9 +397,9 @@ impl Workbench {
                 "SELECT EXISTS(SELECT 1 FROM events WHERE id=?1 AND project_id=?2
                  AND agent_id=?3 AND stage_run_id IS ?4 AND kind='system'
                  AND json_extract(payload,'$.kind')='request_envelope'
-                 AND json_extract(payload,'$.turn_id')=?5
+                 AND (json_extract(payload,'$.turn_id')=?5 OR (coalesce(json_extract(payload,'$.task_closeout_check_id'),json_extract(payload,'$.task_closeout_continuation_of')) IS NOT NULL AND json_extract(payload,'$.activation_root_turn_id')=?6))
                  AND COALESCE(json_extract(payload,'$.subagent'),0)=0)",
-                rusqlite::params![request_id, self.project_id, aid, run, turn],
+                rusqlite::params![request_id, self.project_id, aid, run, turn, root],
                 |r| r.get(0),
             )?;
             if !valid {
@@ -453,9 +453,6 @@ impl Workbench {
                                 ));
                             }
                             let result = self.activation_action_result(&action, call_id)?;
-                            if let Some(operation) = confirmed_task_operation(&action) {
-                                task_operations.push(operation);
-                            }
                             if let Some(receipt) = self.confirmed_edit_receipt(&action)? {
                                 edit_receipts.push(receipt);
                             }
@@ -498,6 +495,37 @@ impl Workbench {
             }
             timeline.push((id, messages));
             observed_requests.insert(request_id);
+        }
+        // R11: only envelopes which actually incorporated the reserved user input
+        // restore it to history. A crash before dispatch burns the slot alone.
+        let mut checks=self.db.conn().prepare("SELECT c.id,c.payload FROM events c
+            WHERE c.project_id=?1 AND c.agent_id=?2 AND c.stage_run_id IS ?3 AND c.id>?4 AND c.id<?5
+            AND json_extract(c.payload,'$.kind')='task_closeout_check' AND json_extract(c.payload,'$.activation_root_turn_id')=?4
+            AND EXISTS(SELECT 1 FROM events e WHERE e.project_id=c.project_id AND e.agent_id=c.agent_id
+             AND e.stage_run_id IS c.stage_run_id AND e.id<?5 AND json_extract(e.payload,'$.kind')='request_envelope'
+             AND json_extract(e.payload,'$.activation_root_turn_id')=?4 AND json_extract(e.payload,'$.task_closeout_check_id')=c.id
+             AND EXISTS(SELECT 1 FROM events d WHERE d.project_id=c.project_id AND d.agent_id=c.agent_id AND d.stage_run_id IS c.stage_run_id
+                AND d.id<?5 AND json_extract(d.payload,'$.kind')='task_closeout_check' AND json_extract(d.payload,'$.phase')='dispatch'
+                AND json_extract(d.payload,'$.check_event_id')=c.id AND json_extract(d.payload,'$.request_id')=e.id))")?;
+        for row in checks.query_map(
+            rusqlite::params![self.project_id, aid, run, root, end],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )? {
+            let (id, raw) = row?;
+            let value: Value = serde_json::from_str(&raw)?;
+            let body = value["input"]
+                .as_str()
+                .ok_or_else(|| ApiError::BadInput("missing closeout input".into()))?;
+            timeline.push((
+                id,
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: body.into(),
+                        citations: None,
+                    }],
+                }],
+            ));
         }
         // Upgrade path: old request envelopes contain hashes, not native blocks.
         // Restore only their durable tool receipts, with an exact parent boundary.
@@ -555,9 +583,6 @@ impl Workbench {
             }
             let action = crate::actions::get(&self.db, &self.project_id, &id)?;
             let result = self.activation_action_result(&action, &id)?;
-            if let Some(operation) = confirmed_task_operation(&action) {
-                task_operations.push(operation);
-            }
             if let Some(receipt) = self.confirmed_edit_receipt(&action)? {
                 edit_receipts.push(receipt);
             }
@@ -595,6 +620,7 @@ impl Workbench {
                     vec![Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
+                            citations: None,
                             text: json!({"steering":body}).to_string(),
                         }],
                     }],
@@ -603,17 +629,47 @@ impl Workbench {
         }
         // I3: validate before a recovery unlock or card answer. This is a pure
         // projection of confirmed receipts, not a guessed todo list or tool run.
-        crate::subagent::TaskBoard::validate_operations(&task_operations)?;
+        let task_snapshot = crate::subagent::receipts::for_resume(
+            &self.db,
+            crate::subagent::receipts::Activation {
+                project: &self.project_id,
+                agent: aid,
+                stage: run,
+                root,
+            },
+            &self.tasks,
+        )?;
         timeline.sort_by_key(|(id, _)| *id);
-        Ok((
-            timeline
-                .into_iter()
-                .flat_map(|(_, messages)| messages)
-                .collect(),
-            source_reviewed,
-            task_operations,
-            edit_receipts,
-        ))
+        let mut history: Vec<Message> = timeline
+            .into_iter()
+            .flat_map(|(_, messages)| messages)
+            .collect();
+        if !task_snapshot.entries.is_empty() || !task_snapshot.uncertain_action_ids.is_empty() {
+            let steps = task_snapshot
+                .entries
+                .iter()
+                .take(12)
+                .map(|item| {
+                    json!({
+                        "id":item["id"],"title":item["title"],"status":item["status"],
+                        "note":item["note"],"kind":item["kind"],"in_flight":item["in_flight"]
+                    })
+                })
+                .collect::<Vec<_>>();
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    citations: None,
+                    text: turn::task_resume_text(
+                        task_snapshot.entries.len(),
+                        &steps,
+                        task_snapshot.confirmed_event_id,
+                        &task_snapshot.uncertain_action_ids,
+                    ),
+                }],
+            });
+        }
+        Ok((history, source_reviewed, task_snapshot, edit_receipts))
     }
 
     // Test3/03: only exact successful native actions in this validated history
@@ -622,7 +678,7 @@ impl Workbench {
         &self,
         action: &crate::actions::Action,
     ) -> Result<Option<crate::tools::effects::EffectReceipt>, ApiError> {
-        use crate::tools::effects::{EffectReceipt, NativeEffect};
+        use crate::tools::effects::EffectReceipt;
         if action.state != "succeeded"
             || !matches!(action.tool.as_str(), "fs_read" | "fs_write" | "fs_patch")
         {
@@ -642,9 +698,6 @@ impl Workbench {
                 started,
             );
             Ok(None)
-        };
-        let Ok(Some(CallOutcome::Done(output))) = crate::actions::replay(action) else {
-            return reject("action_output_invalid");
         };
         let mut query = self.db.conn().prepare(
             "SELECT payload FROM events WHERE project_id=?1 AND agent_id=?2
@@ -666,52 +719,10 @@ impl Workbench {
             return reject("receipt_event_missing_or_duplicate");
         }
         let event: Value = serde_json::from_str(&results[0])?;
-        let Ok(receipt) = serde_json::from_value::<EffectReceipt>(event["native_effect"].clone())
-        else {
-            return reject("receipt_missing_or_malformed");
-        };
-        if event["ok"] != true
-            || event["state"] != "succeeded"
-            || event["tool"] != action.tool
-            || event["result"]["output"] != output
-            || !receipt.binds(
-                &self.repo_root,
-                &action.id,
-                &action.tool,
-                &action.input,
-                &output,
-            )
-        {
-            return reject("receipt_binding_mismatch");
+        match EffectReceipt::from_file_result(&self.repo_root, action, &event) {
+            Ok(receipt) => Ok(Some(receipt)),
+            Err(reason) => reject(reason),
         }
-        let path = match &receipt.effect {
-            NativeEffect::FileRead { path, .. } if action.tool == "fs_read" => path,
-            NativeEffect::FileWrite { path, .. }
-                if matches!(action.tool.as_str(), "fs_write" | "fs_patch") =>
-            {
-                path
-            }
-            _ => return reject("receipt_effect_mismatch"),
-        };
-        let expected = action.input["path"]
-            .as_str()
-            .and_then(|raw| crate::tools::agent_readable_repo_path(&self.repo_root, raw).ok());
-        let actual = crate::tools::agent_readable_repo_path(&self.repo_root, path).ok();
-        // Test3/03 alias regression: equal bytes at a retargeted symlink are
-        // not the original canonical file that produced this host receipt.
-        let original = self
-            .repo_root
-            .canonicalize()
-            .ok()
-            .map(|root| root.join(path));
-        if std::path::Path::new(path).is_absolute()
-            || expected.is_none()
-            || expected != actual
-            || original != actual
-        {
-            return reject("receipt_path_or_alias_changed");
-        }
-        Ok(Some(receipt))
     }
 
     fn activation_action_result(
@@ -720,7 +731,10 @@ impl Workbench {
         id: &str,
     ) -> Result<ContentBlock, ApiError> {
         Ok(match crate::actions::replay(action) {
-            Ok(Some(CallOutcome::Done(value)))=>turn::tool_result_block(id.to_string(),&action.tool,&value),
+            Ok(Some(CallOutcome::Done(value))) => turn::tool_result_block(
+                id.to_owned(), &action.tool, &value,
+                (action.tool == "load_skill").then(|| action.id.clone()),
+            ),
             Ok(Some(CallOutcome::Denied(reason)))=>resume_error(id,format!("denied: {reason}")),
             Err(crate::tools::ToolError::Exec(reason)) if action.state=="failed"=>resume_error(id,format!("error: {reason}")),
             Err(crate::tools::ToolError::OutcomeUnknown(_)) if crate::actions::has_resolution(&self.db,&action.id)?=>
@@ -807,23 +821,9 @@ impl Workbench {
     }
 }
 
-// Host provenance is separate from model input: overwrite the marker rather
-// than trusting a tool parameter. Completed subagent receipts restore metadata,
-// never worker execution. Unknown/unprepared actions never reach this collector.
-fn confirmed_task_operation(action: &crate::actions::Action) -> Option<(Value, Value)> {
-    if action.state != "succeeded" || !matches!(action.tool.as_str(), "tasks" | "subagent") {
-        return None;
-    }
-    let Ok(Some(CallOutcome::Done(output))) = crate::actions::replay(action) else {
-        return None;
-    };
-    let mut input = action.input.clone();
-    input["host_tool"] = json!(action.tool);
-    Some((input, output))
-}
-
 fn resume_error(id: &str, content: String) -> ContentBlock {
     ContentBlock::ToolResult {
+        load_action: None,
         tool_use_id: id.into(),
         content,
         is_error: true,

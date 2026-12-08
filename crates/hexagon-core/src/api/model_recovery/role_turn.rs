@@ -95,7 +95,8 @@ pub(in crate::api) fn origin_turn_id(
     agent_id: &str,
 ) -> Result<i64, ApiError> {
     Ok(db.conn().query_row(
-        "SELECT COALESCE(MAX(id),0) FROM events WHERE project_id=?1 AND agent_id=?2 AND kind='turn_started' AND COALESCE(json_extract(payload,'$.subagent'),0)=0",
+        "SELECT COALESCE(MAX(id),0) FROM events WHERE project_id=?1 AND agent_id=?2 AND kind='turn_started' AND COALESCE(json_extract(execution_facts,'$.subagent'),json_extract(payload,'$.subagent'),
+                    CASE WHEN json_extract(payload,'$.spilled') IS NULL AND json_extract(payload,'$.truncated_payload') IS NULL THEN 0 END)=0",
         rusqlite::params![project_id, agent_id],
         |row| row.get(0),
     )?)
@@ -169,6 +170,9 @@ impl TurnWaitItem {
 }
 
 impl crate::turn::RecoveryItem for TurnWaitItem {
+    fn existing(&self) -> Option<&str> {
+        self.existing.as_deref()
+    }
     fn locate_or_publish(
         &self,
         db: &Db,
@@ -229,6 +233,48 @@ impl Workbench {
         model: Option<&str>,
     ) -> Result<String, ApiError> {
         let checkpoint = self.latest_turn_checkpoint(&packet.agent_id, packet.run_id.as_deref())?;
+        // R11 round-2 review: any provably-unsent failure class (not only a
+        // missing credential) may keep the original failure card, pointer and
+        // partial. The `proven` query below is the authority — it requires the
+        // held failure event's recorded unsent attempt to be a 'not_sent'
+        // request row on the same envelope and turn, so unknown or actually
+        // handed-off failures can never satisfy it.
+        if checkpoint.is_none() {
+            if let Some(qid) = recovery_id {
+                let card = crate::cards::get(&self.db, qid)?;
+                let prior = card.payload["history"]
+                    .as_array()
+                    .and_then(|h| h.last())
+                    .and_then(|v| v["request_id"].as_str());
+                let proven:bool=self.db.conn().query_row("SELECT EXISTS(SELECT 1 FROM events held
+                    JOIN usage u ON u.request_id=json_extract(held.payload,'$.unsent_attempt_id')
+                    JOIN usage old ON old.request_id=?5 AND old.origin_event_id=u.origin_event_id
+                    WHERE held.project_id=?1 AND held.agent_id=?2 AND held.stage_run_id IS ?3 AND held.kind='turn_failed'
+                      AND u.project_id=held.project_id AND u.agent_id=held.agent_id AND u.stage_run_id IS held.stage_run_id
+                      AND old.project_id=u.project_id AND old.agent_id=u.agent_id AND old.stage_run_id IS u.stage_run_id
+                      AND held.root_turn_id=u.origin_root AND old.origin_root=u.origin_root
+                      AND u.origin_event_id=json_extract(held.payload,'$.retry_without_dispatch')
+                      AND u.record_kind='request' AND u.origin_kind='request_envelope' AND u.request_state='not_sent'
+                      AND u.error_code=?4 AND held.id>?6 AND json_extract(held.payload,'$.turn_id')=(SELECT MAX(id) FROM events
+                         WHERE project_id=?1 AND agent_id=?2 AND stage_run_id IS ?3 AND kind='turn_started'))",
+                    rusqlite::params![self.project_id,packet.agent_id,packet.run_id,failure_code(error),prior,card.payload["checkpoint_event_id"].as_i64()],|r|r.get(0))?;
+                if proven {
+                    crate::cards::annotate(
+                        &self.db,
+                        qid,
+                        &[("last_refusal", json!(failure_code(error)))],
+                    )?;
+                    self.publish_recovery_state(
+                        qid,
+                        &packet.agent_id,
+                        packet.run_id.as_deref(),
+                        "failed",
+                        None,
+                    )?;
+                    return Ok(qid.into());
+                }
+            }
+        }
         let mut packet: TurnRecoveryPacket = match recovery_id {
             Some(qid) => {
                 serde_json::from_value(crate::cards::get(&self.db, qid)?.payload["packet"].clone())?
@@ -237,7 +283,13 @@ impl Workbench {
         };
         packet.partial_text = checkpoint
             .as_ref()
-            .and_then(|(_, payload)| payload["partial_text"].as_str())
+            .and_then(|(_, payload)| {
+                // R11 round-2 review: protected attempts keep the raw partial
+                // inside the private checkpoint object, not the public key.
+                payload["partial_text"]
+                    .as_str()
+                    .or_else(|| payload["checkpoint"]["partial_text"].as_str())
+            })
             .filter(|text| !text.is_empty())
             .map(str::to_string);
         let request_id = checkpoint
@@ -279,12 +331,13 @@ impl Workbench {
             .db
             .conn()
             .query_row(
-                "SELECT id,payload FROM events WHERE project_id=?1 AND agent_id=?2
+                "SELECT id,COALESCE((SELECT payload FROM native_search_replay WHERE event_id=events.id),payload) FROM events WHERE project_id=?1 AND agent_id=?2
                  AND stage_run_id IS ?3 AND kind='system'
                  AND json_extract(payload,'$.kind')='model_request_checkpoint'
                  AND id>(SELECT COALESCE(MAX(id),0) FROM events WHERE project_id=?1
                    AND agent_id=?2 AND kind='turn_started'
-                   AND COALESCE(json_extract(payload,'$.subagent'),0)=0)
+                   AND COALESCE(json_extract(execution_facts,'$.subagent'),json_extract(payload,'$.subagent'),
+                    CASE WHEN json_extract(payload,'$.spilled') IS NULL AND json_extract(payload,'$.truncated_payload') IS NULL THEN 0 END)=0)
                  ORDER BY id DESC LIMIT 1",
                 rusqlite::params![self.project_id, agent_id, run_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -385,8 +438,36 @@ impl Workbench {
         let (Some(saved), Some(mut resume)) = (saved, resume) else {
             return Err(reject("checkpoint_missing"));
         };
-        self.turn_provider(&packet.agent_id)
+        let (slot, provider) = self
+            .turn_provider(&packet.agent_id)
             .map_err(|_| reject("provider_unavailable"))?;
+        // R01 / ADR 0095: verify frozen search route on non-planning continuations
+        // before taking lock or starting a turn. Legacy checkpoints missing a binding
+        // must be freshly prepared (never guess); config drift or permission revocation
+        // refuses stale/revoked with zero provider sends.
+        if saved.purpose != "planning" {
+            let check_ctx = self.ctx_for(&packet.agent_id, packet.run_id.clone());
+            let (current_route, _) = crate::search_route::resolve_for_turn(
+                &self.db,
+                &check_ctx,
+                provider.as_ref(),
+                slot.as_deref().unwrap_or("default"),
+            );
+            match saved.request.search_route.as_deref() {
+                None => return Err(reject("search_route_binding_missing")),
+                Some(frozen) if !frozen.matches_current(&current_route) => {
+                    let revoked = matches!(frozen, crate::search_route::SearchRoute::Native(_))
+                        && crate::permissions::native_web_search_denied(&self.db, &check_ctx)
+                            .unwrap_or(true);
+                    return Err(reject(if revoked {
+                        "search_route_revoked"
+                    } else {
+                        "search_route_stale"
+                    }));
+                }
+                Some(_) => {}
+            }
+        }
         let _lock = self.lock_request(
             &format!("turn-{}", packet.origin_turn_id),
             &packet.agent_id,
@@ -474,7 +555,7 @@ impl Workbench {
             .db
             .conn()
             .query_row(
-                "SELECT payload FROM events WHERE id=?1 AND project_id=?2 AND agent_id=?3
+                "SELECT COALESCE((SELECT payload FROM native_search_replay WHERE event_id=events.id),payload) FROM events WHERE id=?1 AND project_id=?2 AND agent_id=?3
                  AND stage_run_id IS ?4 AND kind='system'
                  AND json_extract(payload,'$.kind')='model_request_checkpoint'",
                 rusqlite::params![id, self.project_id, packet.agent_id, packet.run_id],
@@ -482,9 +563,101 @@ impl Workbench {
             )
             .optional()?;
         // A corrupt payload is missing material, not an error to surface raw.
-        Ok(payload
+        let Some(checkpoint) = payload
             .and_then(|text| serde_json::from_str(&text).ok())
-            .map(|payload| self.db.hydrate_payload(&self.project_id, payload)))
+            .map(|p| self.db.hydrate_payload(&self.project_id, p))
+        else {
+            return Ok(None);
+        };
+        let claimed = checkpoint["checkpoint"]["closeout_request_id"].as_i64();
+        let attempt = checkpoint["request_id"].as_str();
+        let history_attempt = card.payload["history"]
+            .as_array()
+            .and_then(|h| h.last())
+            .and_then(|h| h["request_id"].as_str());
+        // A damaged public/private checkpoint cannot demote a witnessed Skill request
+        // to an ordinary retry by deleting its optional references.
+        let original = &checkpoint["checkpoint"]["hook_original"];
+        let attempt_with_skill: Option<(String,i64)> = self.db.conn().query_row(
+            "SELECT u.request_id,u.origin_event_id FROM usage u
+             WHERE u.project_id=?1 AND u.agent_id=?2 AND u.stage_run_id IS ?3
+               AND u.request_id IN (?4,?5) AND u.record_kind='request' AND u.origin_kind='request_envelope'
+               AND (EXISTS(SELECT 1 FROM hook_skill_delivery_attempts a WHERE a.usage_row_id=u.id)
+                 OR CASE WHEN json_valid(u.origin_ref) THEN json_array_length(u.origin_ref,'$.intent.views')>0 ELSE 0 END)
+             ORDER BY u.id DESC LIMIT 1",
+            rusqlite::params![self.project_id,packet.agent_id,packet.run_id,attempt,history_attempt],
+            |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((id, envelope)) = attempt_with_skill {
+            if Some(id.as_str()) != attempt
+                || history_attempt.is_some_and(|h| h != id)
+                || original["attempt"].as_str() != attempt
+                || original["envelope"].as_i64() != Some(envelope)
+            {
+                return Ok(None);
+            }
+        } else if !original.is_null() {
+            return Ok(None);
+        }
+        let root = checkpoint["activation_root_turn_id"].as_i64();
+        // R11: an optional native field cannot erase the actual failed dispatch.
+        // Compare the recovery item's independent receipt, usage origin, and
+        // dispatch event before entering a new turn. A damaged identity costs a
+        // manual review; accepting it would send a different model request.
+        let (ledger_event,marked): (Option<i64>,bool)=self.db.conn().query_row(
+            "SELECT u.origin_event_id,coalesce(json_type(e.payload,'$.task_closeout_check_id') IS NOT NULL OR json_type(e.payload,'$.task_closeout_continuation_of') IS NOT NULL,0)
+             FROM usage u LEFT JOIN events e ON e.id=u.origin_event_id AND e.project_id=u.project_id AND e.agent_id=u.agent_id
+               AND e.stage_run_id IS u.stage_run_id AND e.root_turn_id IS ?5
+             WHERE u.project_id=?1 AND u.agent_id=?2 AND u.stage_run_id IS ?3 AND u.request_id=?4 AND u.record_kind='request' AND u.origin_kind='request_envelope'",
+            rusqlite::params![self.project_id,packet.agent_id,packet.run_id,attempt,root],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.unwrap_or((None,false));
+        let witness:Option<i64>=self.db.conn().query_row(
+            "SELECT json_extract(payload,'$.request_id') FROM events WHERE project_id=?1 AND agent_id=?2 AND stage_run_id IS ?3
+             AND kind='system' AND json_extract(payload,'$.kind')='task_closeout_check' AND json_extract(payload,'$.phase') IN ('dispatch','continuation_dispatch')
+             AND (json_extract(payload,'$.attempt_id')=?4 OR json_extract(payload,'$.attempt_id')=?5) AND id<?6 ORDER BY id DESC LIMIT 1",
+            rusqlite::params![self.project_id,packet.agent_id,packet.run_id,attempt,history_attempt,id],|r|r.get(0)).optional()?;
+        let purpose = checkpoint["checkpoint"]["purpose"].as_str();
+        let purpose_matches:bool=self.db.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage u JOIN events e ON e.id=u.origin_event_id
+             WHERE u.project_id=?1 AND u.agent_id=?2 AND u.stage_run_id IS ?3 AND u.request_id=?4
+               AND u.origin_kind='request_envelope' AND u.record_kind='request' AND e.project_id=u.project_id
+               AND e.agent_id=u.agent_id AND e.stage_run_id IS u.stage_run_id AND e.root_turn_id=?5
+               AND json_extract(e.payload,'$.kind')='request_envelope' AND u.purpose=?6
+               AND coalesce(json_extract(e.payload,'$.outbound_purpose'),u.purpose)=?6)",
+            rusqlite::params![self.project_id,packet.agent_id,packet.run_id,attempt,root,purpose],|r|r.get(0))?;
+        if !purpose_matches
+            || history_attempt.is_some_and(|h| Some(h) != attempt)
+            || (marked && purpose != Some("turn"))
+        {
+            return Ok(None);
+        }
+        let has_draft = !checkpoint["checkpoint"]["closeout_draft"].is_null();
+        let was_closeout = claimed.is_some() || marked || witness.is_some() || has_draft;
+        // R11 round-2 review: even with a public dispatch event present, the
+        // local takeover witness (the bound origin_ref record), the original
+        // attempt and the complete input must verify. A damaged local witness
+        // can never be substituted by the public record alone.
+        let local_witness = match attempt {
+            Some(attempt) => crate::hooks::activation::delivery::verify_local_witness(
+                &self.db,
+                &self.project_id,
+                &packet.agent_id,
+                packet.run_id.as_deref(),
+                attempt,
+                claimed.unwrap_or_default(),
+            )?,
+            None => false,
+        };
+        let complete = marked
+            && claimed.is_some()
+            && claimed == ledger_event
+            && witness == claimed
+            && attempt.is_some()
+            && history_attempt.is_none_or(|a| Some(a) == attempt)
+            && has_draft
+            && local_witness;
+        if was_closeout && !complete {
+            return Ok(None);
+        }
+        Ok(Some(checkpoint))
     }
 
     fn turn_recovery_same_task(
@@ -531,10 +704,26 @@ impl Workbench {
             return Ok(true);
         }
         Ok(self.db.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE project_id=?1 AND agent_id=?2
-             AND kind='turn_started' AND id>?3
-             AND COALESCE(json_extract(payload,'$.subagent'),0)=0)",
-            rusqlite::params![self.project_id, agent_id, turn],
+            "SELECT EXISTS(SELECT 1 FROM events t WHERE t.project_id=?1 AND t.agent_id=?2
+             AND t.kind='turn_started' AND t.id>?3
+             AND COALESCE(json_extract(t.execution_facts,'$.subagent'),json_extract(t.payload,'$.subagent'),
+                    CASE WHEN json_extract(t.payload,'$.spilled') IS NULL AND json_extract(t.payload,'$.truncated_payload') IS NULL THEN 0 END)=0
+             AND NOT EXISTS (
+               SELECT 1 FROM events held WHERE t.root_turn_id=?4 AND (
+                 coalesce(json_extract(t.execution_facts,'$.closeout_retry_of'),json_extract(t.payload,'$.closeout_retry_of'))=?5
+                 OR (json_extract(t.payload,'$.hook_retry_of')=?6 AND EXISTS(SELECT 1 FROM usage u
+                    WHERE u.request_id=json_extract(held.payload,'$.unsent_attempt_id') AND u.origin_event_id=?6
+                      AND u.origin_kind='request_envelope' AND u.project_id=t.project_id AND u.agent_id=t.agent_id
+                      AND u.stage_run_id IS t.stage_run_id AND u.origin_root=?4 AND u.request_state='not_sent'
+                      AND u.error_code IN ('missing_credential','credential_store'))))
+                 AND json_extract(held.payload,'$.turn_id')=t.id AND json_extract(held.payload,'$.activation_root_turn_id')=?4
+                 AND held.project_id=t.project_id AND held.agent_id=t.agent_id
+                 AND held.stage_run_id IS t.stage_run_id AND held.kind='turn_failed'
+                 AND json_extract(held.payload,'$.retry_without_dispatch')=coalesce(?5,?6)
+                 AND NOT EXISTS (SELECT 1 FROM events sent WHERE json_extract(sent.payload,'$.turn_id')=t.id AND sent.project_id=t.project_id AND sent.agent_id=t.agent_id AND sent.kind='system'
+                      AND json_extract(sent.payload,'$.kind')='task_closeout_check'
+                      AND json_extract(sent.payload,'$.phase') IN ('dispatch','continuation_dispatch'))))",
+            rusqlite::params![self.project_id, agent_id, turn,root,checkpoint["checkpoint"]["closeout_request_id"].as_i64(),checkpoint["checkpoint"]["hook_original"]["envelope"].as_i64()],
             |row| row.get(0),
         )?)
     }

@@ -28,6 +28,17 @@ it('requires a selected original range and verified review reference before subm
   expect(host.querySelector('button')?.disabled).toBe(false)
   await act(async () => host.querySelector('button')?.click())
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({ project_root: '/p', review_event: 12, legacy: expect.objectContaining({ skill: 'alpha' }), request: expect.objectContaining({ body: 'Legacy line' }) }))
+  const select = host.querySelector('select')!
+  expect(select.value).toBe('delivered_artifacts')
+  await act(async () => { select.value = 'repository_observed'; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(host.querySelector('button')?.disabled).toBe(true)
+  expect(host.querySelector('[role="alert"]')).not.toBeNull()
+  const paths = host.querySelector<HTMLInputElement>('input[id$="-paths"]')!
+  await act(async () => { setter.call(paths, 'src/parser'); paths.dispatchEvent(new Event('input', { bubbles: true })) })
+  await act(async () => host.querySelector('button')?.click())
+  expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ request: expect.objectContaining({
+    conditions: { roles: [], stages: [], paths: ['src/parser'], path_basis: 'repository_observed' },
+  }) }))
   await act(async () => root.unmount())
   host.remove()
   vi.restoreAllMocks()

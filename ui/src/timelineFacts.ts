@@ -1,3 +1,4 @@
+import { liveTurnOwner } from './liveTurn'
 import type { TimelineFacts } from './gen/TimelineFacts'
 import type { WorkbenchStatus } from './timelineModel'
 import { parseTime } from './usage'
@@ -21,7 +22,7 @@ export function deriveWorkbenchStatusFromFacts(src: {
   const stage = src.stages.filter(value => value.state === 'active').sort((a, b) => b.seq - a.seq)[0]?.stage ?? null
   const live = [...new Set([...Object.keys(src.streams), ...Object.keys(src.thinkings)])].find(id =>
     src.streamDone[id] == null && [src.streams[id], src.thinkings[id]].some(buffer => buffer && Object.keys(buffer).length > 0))
-  const agentId = live ?? factOpenTurn(src.facts).agentId
+  const agentId = live ? liveTurnOwner(live) : factOpenTurn(src.facts).agentId
   return {
     stage,
     role: agentId ? src.team.find(member => member.id === agentId)?.role ?? agentId : null,

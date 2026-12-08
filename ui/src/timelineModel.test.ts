@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildRows, compactMarks, deriveWorkbenchStatus, markHighlights, nodeMarks, openTurn, openTurns, stampedByAutonomy, type HostNode, type StatusSources } from './timelineModel'
+import { memberTurn, buildRows, compactMarks, deriveWorkbenchStatus, markHighlights, nodeMarks, openTurn, openTurns, stampedByAutonomy, type HostNode, type StatusSources } from './timelineModel'
 import { severityOf } from './decisions'
 import type { EventKind, PendingQuestion, QueuedCard, TimelineItem } from './api'
 
@@ -22,6 +22,14 @@ describe('stampedByAutonomy', () => {
 })
 
 describe('buildRows', () => {
+  it('folds a single indexed parent task call into the parent summary while a child shares its agent', () => {
+    const record = { ...ev(20, 'tool_called', {tool:'tasks', input:{action:'list'}}, 'a0'), indexed_turn_id: 3 }
+    const parent = { start_id: 3, end_id: 35, agent_id:'a0', started_at:'', ended_at:'', failed:false, tool_call_count:1 }
+    const child = { ...parent, start_id:15, end_id:25 }
+    expect(memberTurn(record)).toBe(3)
+    const rows = buildRows([record],'all',{boundary_pairs:[],chapter_base:0,turn_windows:[child,parent]})
+    expect(rows.map(row=>[row.type,row.idx])).toEqual([['turnsummary',35]])
+  })
   it('keeps an intentional interruption neutral in both local and host turn summaries', () => {
     // A host window's failed flag also covers deliberate interruption. Only
     // its exact visible stop record overrides it; unknown failures stay errors.
@@ -541,4 +549,18 @@ it('history prefixes never claim live work, but current streamed output remains 
   src.timeline.push(ev(1001, 'tool_result', {}, 'qa'), ev(1006, 'turn_failed', {}, 'qa'))
   src.streams = {}
   expect(deriveWorkbenchStatus(src).role).toBeNull()
+})
+
+it('locates the original recovery or receipt even after the same item acquired a later outcome', () => {
+  const timeline = [
+    ev(1, 'tool_called', { action_id:'a' }), ev(2, 'tool_result', { action_id:'a', state:'unknown' }),
+    ev(3, 'tool_result', { action_id:'a', state:'failed' }),
+    ev(4, 'system', {kind:'model_request_failed', recovery_id:'r'}),
+    ev(5, 'system', {kind:'model_request_recovered', recovery_id:'r'}),
+  ]
+  for(const exact of [2,4]){
+    const rows=buildRows(timeline,'all',undefined,exact)
+    expect(rows.some(r=>r.type==='item' && r.item.event.id===exact)).toBe(true)
+  }
+  expect(buildRows(timeline,'all').some(r=>r.type==='item' && r.idx===4)).toBe(false)
 })

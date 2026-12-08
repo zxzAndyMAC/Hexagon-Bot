@@ -251,8 +251,9 @@ pub(crate) fn probe_request(nonce: &str, slot: &str) -> crate::provider::ChatReq
     use crate::provider::{ChatRequest, ContentBlock, Message, Role, ToolDef};
     ChatRequest {
         model_slot:slot.into(),
-        messages:vec![Message {role:Role::User,content:vec![ContentBlock::Text{text:format!("Call evaluation_probe exactly once with nonce {nonce}. After its result, return exactly the nonce as plain text.")}]}],
+        messages:vec![Message {role:Role::User,content:vec![ContentBlock::Text{citations: None, text:format!("Call evaluation_probe exactly once with nonce {nonce}. After its result, return exactly the nonce as plain text.")}]}],
         tools:vec![ToolDef{name:"evaluation_probe".into(),description:"Host-owned harmless echo probe".into(),input_schema:serde_json::json!({"type":"object","properties":{"nonce":{"type":"string","enum":[nonce]}},"required":["nonce"],"additionalProperties":false})}],
+        search_route: None,
     }
 }
 
@@ -315,6 +316,7 @@ fn probe_valid(
     request.messages.push(Message {
         role: Role::Tool,
         content: vec![ContentBlock::ToolResult {
+            load_action: None,
             tool_use_id: calls[0].0.clone(),
             content: nonce.into(),
             is_error: false,
@@ -326,7 +328,7 @@ fn probe_valid(
         .content
         .iter()
         .filter_map(|b| {
-            if let ContentBlock::Text { text } = b {
+            if let ContentBlock::Text { text, .. } = b {
                 Some(text.as_str())
             } else {
                 None
@@ -403,16 +405,16 @@ mod tests {
             let first=ChatResponse{content:vec![ContentBlock::ToolUse{id:"call".into(),name:"evaluation_probe".into(),input:serde_json::json!({"nonce":nonce})}],stop:StopReason::ToolUse,usage:Usage{observed_model:Some(model.into()),..Default::default()}};
             let mut exchanges=vec![ProbeExchange::capture(&request,&first).unwrap()];
             request.messages.push(Message{role:Role::Assistant,content:first.content});
-            request.messages.push(Message{role:Role::Tool,content:vec![ContentBlock::ToolResult{tool_use_id:"call".into(),content:nonce.clone(),is_error:false,images:vec![]}]});
+            request.messages.push(Message{role:Role::Tool,content:vec![ContentBlock::ToolResult{load_action:None,tool_use_id:"call".into(),content:nonce.clone(),is_error:false,images:vec![]}]});
             request.tools.clear();
-            let second=ChatResponse{content:vec![ContentBlock::Text{text:nonce.clone()}],stop:StopReason::EndTurn,usage:Usage{observed_model:Some(model.into()),..Default::default()}};
+            let second=ChatResponse{content:vec![ContentBlock::Text{citations: None, text:nonce.clone()}],stop:StopReason::EndTurn,usage:Usage{observed_model:Some(model.into()),..Default::default()}};
             exchanges.push(ProbeExchange::capture(&request,&second).unwrap());
             prop_assert!(probe_valid(&nonce,"default",model,&exchanges).unwrap());
             match mutation {
                 0=>exchanges[0].observed_model=None,
                 1=>exchanges[1].request_fingerprint.push('x'),
                 2=>exchanges[0].content.clear(),
-                3=>exchanges[1].content=vec![ContentBlock::Text{text:format!("{nonce}x")}],
+                3=>exchanges[1].content=vec![ContentBlock::Text{citations: None, text:format!("{nonce}x")}],
                 4=>exchanges[1].stop="max_tokens".into(),
                 5=>{exchanges.pop();},
                 _=>exchanges[0].content.push(ContentBlock::ToolUse{id:"extra".into(),name:"evaluation_probe".into(),input:serde_json::json!({"nonce":nonce})}),

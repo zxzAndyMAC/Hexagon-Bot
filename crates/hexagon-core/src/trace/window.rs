@@ -13,7 +13,7 @@ pub use nodes::*;
 
 const SELECT: &str =
     "SELECT e.id,e.project_id,e.stage_run_id,e.agent_id,e.kind,e.payload,e.created_at,
- m.id,m.author,m.body,m.tokens,m.created_at,m.attachments,m.thinking,m.element_refs,m.model
+ m.id,m.author,m.body,m.tokens,m.created_at,m.attachments,m.thinking,m.element_refs,m.model,m.sources,e.turn_id
  FROM events e LEFT JOIN messages m ON m.id=json_extract(e.payload,'$.message_id')";
 const DECISIONS: &str = "e.kind IN ('permission_asked','permission_allowed','permission_denied','permission_shape_remembered',
  'stamped','stamp_rejected','flag_submitted','flag_adjudicated','escalated',
@@ -34,12 +34,13 @@ pub enum TimelineFilter {
 }
 impl TimelineFilter {
     fn sql(self) -> String {
+        let closeout = "(e.kind='system' AND json_extract(e.payload,'$.kind')='task_closeout' AND json_extract(e.payload,'$.visible')=1)";
         match self {
             Self::All => "1".into(),
-            Self::Messages => "m.id IS NOT NULL".into(),
+            Self::Messages => format!("(m.id IS NOT NULL OR {closeout})"),
             Self::Decisions => DECISIONS.into(),
             Self::Story => format!(
-                "(m.id IS NOT NULL OR {DECISIONS} OR e.kind IN ('turn_started','turn_failed') OR (e.kind='system' AND json_extract(e.payload,'$.kind') IN ('invariant_violation','tool_breaker','context_denied')))"
+                "(m.id IS NOT NULL OR {closeout} OR {DECISIONS} OR e.kind IN ('turn_started','turn_failed') OR (e.kind='system' AND json_extract(e.payload,'$.kind') IN ('invariant_violation','tool_breaker','context_denied')))"
             ),
         }
     }
@@ -114,6 +115,10 @@ pub struct TimelineWindowMetadata {
 pub struct TimelineTurnWindow {
     #[ts(type = "number")]
     pub start_id: i64,
+    /// R10: host root for a parent segment with board activity, independent of the visible page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub task_root_id: Option<i64>,
     #[ts(type = "number | null")]
     pub end_id: Option<i64>,
     pub agent_id: Option<String>,
@@ -126,6 +131,12 @@ pub struct TimelineTurnWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct TimelineToolStreamKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub call_event: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub action_id: Option<String>,
     pub agent_id: String,
     pub seq: String,
 }
@@ -176,6 +187,9 @@ pub struct TimelineLatestContext {
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct TimelineAgentMessageReceipt {
+    #[ts(optional, type = "number")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<i64>,
     pub agent_id: String,
     #[ts(type = "number")]
     pub event_id: i64,
@@ -183,6 +197,9 @@ pub struct TimelineAgentMessageReceipt {
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct TimelineLatestPlan {
+    #[ts(optional, type = "number")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<i64>,
     pub agent_id: String,
     #[ts(type = "number")]
     pub event_id: i64,
@@ -438,45 +455,66 @@ fn turns(
         return Ok(Vec::new());
     }
     // Read only compact lifecycle boundaries; a 50,000-tool turn never expands the page.
-    let mut stmt = db.conn().prepare("SELECT id,agent_id,kind,created_at FROM events WHERE project_id=?1 AND id<=?2 AND kind IN ('turn_started','turn_finished','turn_failed') ORDER BY id")?;
-    let rows = stmt.query_map(params![project, mark], |r| {
+    let mut stmt = db.conn().prepare(
+        "SELECT id,agent_id,kind,created_at,coalesce(json_extract(payload,'$.turn_id'),turn_id),
+                coalesce(json_extract(execution_facts,'$.subagent'),json_extract(payload,'$.subagent'),0)
+         FROM events WHERE project_id=?1 AND id<=?2 AND kind IN ('turn_started','turn_finished','turn_failed') ORDER BY id")?;
+    let rows = stmt.query_map(params![project, mark], |row| {
         Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+            row.get::<_, bool>(5)?,
         ))
     })?;
-    let mut open: BTreeMap<Option<String>, (i64, String)> = BTreeMap::new();
+    // R10: a parent and its child share the same agent id. Pair by the
+    // persisted turn, never let a child start overwrite the parent's boundary.
+    let mut open = BTreeMap::<i64, (TimelineTurnWindow, bool)>::new();
     let mut spans = Vec::new();
     for row in rows {
-        let (id, agent, kind, at) = row?;
+        let (id, agent, kind, at, turn_id, child) = row?;
         if kind == "turn_started" {
-            open.insert(agent, (id, at));
-        } else if let Some((start, started_at)) = open.remove(&agent) {
-            spans.push(TimelineTurnWindow {
-                start_id: start,
-                end_id: Some(id),
-                agent_id: agent,
-                started_at,
-                ended_at: Some(at),
-                failed: kind == "turn_failed",
-                tool_call_count: 0,
-            });
+            open.insert(
+                id,
+                (
+                    TimelineTurnWindow {
+                        start_id: id,
+                        task_root_id: None,
+                        end_id: None,
+                        agent_id: agent,
+                        started_at: at,
+                        ended_at: None,
+                        failed: false,
+                        tool_call_count: 0,
+                    },
+                    child,
+                ),
+            );
+            continue;
+        }
+        // Legacy boundaries without a turn id can close a unique matching
+        // lifecycle. An ambiguous end is left unknown.
+        let start = turn_id.or_else(|| {
+            let mut candidates = open
+                .iter()
+                .filter(|(_, (span, is_child))| span.agent_id == agent && *is_child == child)
+                .map(|(id, _)| *id);
+            let one = candidates.next()?;
+            candidates.next().is_none().then_some(one)
+        });
+        if let Some(start) =
+            start.filter(|id| open.get(id).is_some_and(|(span, _)| span.agent_id == agent))
+        {
+            let (mut span, _) = open.remove(&start).unwrap();
+            span.end_id = Some(id);
+            span.ended_at = Some(at);
+            span.failed = kind == "turn_failed";
+            spans.push(span);
         }
     }
-    spans.extend(
-        open.into_iter()
-            .map(|(agent, (id, at))| TimelineTurnWindow {
-                start_id: id,
-                end_id: None,
-                agent_id: agent,
-                started_at: at,
-                ended_at: None,
-                failed: false,
-                tool_call_count: 0,
-            }),
-    );
+    spans.extend(open.into_values().map(|(span, _)| span));
     spans.retain(|span| {
         page.iter().any(|it| {
             it.event.id >= span.start_id
@@ -485,7 +523,15 @@ fn turns(
         })
     });
     for span in &mut spans {
-        span.tool_call_count = db.conn().query_row("SELECT COUNT(*) FROM events WHERE project_id=?1 AND id>=?2 AND id<=?3 AND agent_id IS ?4 AND kind='tool_called'", params![project, span.start_id, span.end_id.unwrap_or(mark), span.agent_id], read_count)?;
+        span.task_root_id = db.conn().query_row(
+            "SELECT COALESCE(t.root_turn_id,t.id) FROM events t WHERE t.project_id=?1 AND t.id=?2
+             AND t.kind='turn_started' AND coalesce(json_extract(t.execution_facts,'$.subagent'),json_extract(t.payload,'$.subagent'),0)=0
+             AND EXISTS(SELECT 1 FROM events e WHERE e.id<=?3 AND e.project_id=t.project_id AND e.agent_id=t.agent_id
+               AND e.stage_run_id IS t.stage_run_id AND e.root_turn_id=COALESCE(t.root_turn_id,t.id)
+               AND ((e.kind IN ('tool_called','tool_result') AND json_extract(e.payload,'$.tool') IN ('tasks','subagent'))
+                 OR (e.kind='system' AND json_extract(e.payload,'$.kind')='task_closeout' AND json_extract(e.payload,'$.visible')=1)))",
+            params![project,span.start_id,mark],|r|r.get(0)).optional()?;
+        span.tool_call_count = db.conn().query_row("SELECT COUNT(*) FROM events WHERE project_id=?1 AND id>=?2 AND id<=?3 AND agent_id IS ?4 AND kind='tool_called' AND (turn_id IS NULL OR turn_id=?2)", params![project, span.start_id, span.end_id.unwrap_or(mark), span.agent_id], read_count)?;
     }
     spans.sort_by_key(|s| s.end_id.unwrap_or(i64::MAX));
     Ok(spans)
@@ -568,19 +614,24 @@ fn facts_inner(
             })
         })
         .collect();
-    let mut statement = db.conn().prepare("SELECT m.author,MAX(e.id) FROM events e JOIN messages m ON m.id=json_extract(e.payload,'$.message_id') WHERE e.project_id=?1 AND e.id<=?2 GROUP BY m.author")?;
+    let mut statement = db.conn().prepare("SELECT m.author,MAX(e.id),json_extract(e.payload,'$.turn_id') FROM events e JOIN messages m ON m.id=json_extract(e.payload,'$.message_id') WHERE e.project_id=?1 AND e.id<=?2 GROUP BY m.author")?;
     let latest_agent_messages = statement
         .query_map(params![project, mark], |r| {
             Ok(TimelineAgentMessageReceipt {
+                turn_id: r.get(2)?,
                 agent_id: r.get(0)?,
                 event_id: r.get(1)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let latest_plans = items(db, project, "e.id IN (SELECT MAX(id) FROM events WHERE project_id=?1 AND id<=?2 AND agent_id IS NOT NULL AND kind='system' AND json_extract(payload,'$.kind')='agent_plan' GROUP BY agent_id) ORDER BY e.id", &[&mark])?.into_iter().filter_map(|it| Some(TimelineLatestPlan {agent_id:it.event.agent_id?,event_id:it.event.id,text:it.event.payload.get("text")?.as_str()?.to_owned()})).collect();
+    let latest_plans = items(db, project, "e.id IN (SELECT MAX(id) FROM events WHERE project_id=?1 AND id<=?2 AND agent_id IS NOT NULL AND kind='system' AND json_extract(payload,'$.kind')='agent_plan' GROUP BY agent_id) ORDER BY e.id", &[&mark])?.into_iter().filter_map(|it| Some(TimelineLatestPlan {turn_id: it.event.payload.get("turn_id").and_then(|v|v.as_i64()),agent_id:it.event.agent_id?,event_id:it.event.id,text:it.event.payload.get("text")?.as_str()?.to_owned()})).collect();
     let mut settled_tool_streams = Vec::new();
     for key in &request.watched_tool_streams {
-        let called = items(db, project, "e.id<=?2 AND e.agent_id=?3 AND e.kind='tool_called' AND CAST(json_extract(e.payload,'$.seq') AS TEXT)=?4 ORDER BY e.id DESC LIMIT 1", &[&mark,&key.agent_id,&key.seq])?.pop();
+        let called = match (&key.action_id,key.call_event) {
+            (Some(action),Some(event)) => items(db,project,"e.id=?3 AND e.id<=?2 AND e.action_id=?4 AND e.agent_id=?5 AND e.kind='tool_called'", &[&mark,&event,action,&key.agent_id])?.pop(),
+            (None,None) => items(db, project, "e.id<=?2 AND e.agent_id=?3 AND e.kind='tool_called' AND CAST(json_extract(e.payload,'$.seq') AS TEXT)=?4 ORDER BY e.id DESC LIMIT 1", &[&mark,&key.agent_id,&key.seq])?.pop(),
+            _=>None,
+        };
         if let Some(called) = called {
             if paired(db, project, &called, mark)?.is_some() {
                 settled_tool_streams.push(key.clone());

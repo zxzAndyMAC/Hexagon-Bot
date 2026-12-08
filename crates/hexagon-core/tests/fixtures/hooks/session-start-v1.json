@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "hooks": [
+    { "id": "starter-suggestion", "scope": "session", "once": true,
+      "matcher": {"events": ["SessionStart", "SessionResume"], "agent_types": ["sample-role"]},
+      "handler": {"type": "skill", "mode": "suggest", "skill": "sample-guide"} },
+    { "id": "starter-activation", "scope": "activation",
+      "matcher": {"events": ["SessionStart"], "agent_types": ["sample-role"]},
+      "handler": {"type": "skill", "mode": "activate", "skill": "sample-guide"} }
+  ]
+}

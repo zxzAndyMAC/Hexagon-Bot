@@ -76,8 +76,19 @@ impl Tool for FsRead {
         // 指纹取在读之前：读与取指纹之间若有人改文件，指纹是旧的，下次编辑
         // 判「读后已变」——偏差落在误判一侧（readstate 代价模型）。
         let before = readstate::stamp(&p);
-        let bytes = std::fs::read(&p)?;
-        ctx.observe_file(&p, &bytes, false);
+        // R06: stamp the descriptor that supplied the bytes. Two pathname
+        // lookups alone cannot identify the read across an intervening rename.
+        let mut file = std::fs::File::open(&p)?;
+        let stamp = |file: &std::fs::File| {
+            file.metadata()
+                .ok()
+                .and_then(|m| effects::file_revision(&m))
+        };
+        let revision = stamp(&file);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        let revision = revision.filter(|r| stamp(&file).as_ref() == Some(r));
+        ctx.observe_file(&p, &bytes, false, revision);
         // 票 02（prompt-engineering）：父代理读过才可改。子代理不能写盘，
         // 它的读不代父记账——父 ctx 与子代理共享 Arc，记了就等于代读。
         if ctx.subagent.is_none() {
@@ -283,7 +294,7 @@ impl Tool for FsWrite {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&p, str_arg(input, "content")?)?;
-        ctx.observe_file(&p, str_arg(input, "content")?.as_bytes(), true);
+        ctx.observe_file(&p, str_arg(input, "content")?.as_bytes(), true, None);
         ctx.reads.record(&p);
         Ok(
             json!({"written": p.strip_prefix(ctx.repo_root.canonicalize().unwrap_or_else(|_| ctx.repo_root.clone())).unwrap_or(&p)}),
@@ -368,7 +379,7 @@ impl Tool for FsPatch {
             content.replacen(old, new, 1)
         };
         std::fs::write(&p, &patched)?;
-        ctx.observe_file(&p, patched.as_bytes(), true);
+        ctx.observe_file(&p, patched.as_bytes(), true, None);
         ctx.reads.record(&p);
         let n = if replace_all { matches } else { 1 };
         // exec-cards 票 01（spec D6）：old/new 行数即替换区间的增删行——
@@ -548,6 +559,9 @@ fn repo_search(
 /// timeout_ms 不参与匹配（票 05-④，sessions.rs 头注）。
 pub struct Bash;
 impl Tool for Bash {
+    fn measures_dispatch(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "bash"
     }
@@ -1362,18 +1376,34 @@ impl Tool for LoadSkill {
                 if !allowed {
                     return Err(ToolError::BadInput(format!("skill {name} is manual-only; the owner must explicitly invoke ${name} for this task")));
                 }
-                let output = json!({
+                let view =
+                    crate::experience::prepare_loading_view(_db, ctx, &name, &s.instructions)
+                        .map_err(|e| ToolError::BadInput(e.to_string()))?;
+                let mut output = json!({
                 "name": s.name,
                 "source": if s.path.as_os_str().is_empty() { format!("builtin:{}", s.name) } else { s.path.to_string_lossy().into_owned() },
                 "status": "loaded",
                 "invocation": if manual_allowed { "owner_explicit" } else { "automatic" },
-                "instructions": crate::experience::loading_view(_db, ctx, &name, &s.instructions)
-                    .map_err(|e| ToolError::BadInput(e.to_string()))?,
+                "instructions": view.instructions,
                 "resources_path": s.path,
                 "digest": if s.path.as_os_str().is_empty() { None } else {
                     crate::tools::writeguard::digest(&s.path.join("SKILL.md"))?
                 },
                 });
+                for entry in &view.entries {
+                    if entry.entry.conditions.path_basis
+                        == crate::experience::ExperiencePathBasis::RepositoryObserved
+                    {
+                        let hint = match entry.match_reason.as_str() {
+                            "missing_paths" => "No complete, current repository read evidence. Read the relevant file with fs_read and load this skill again.",
+                            "path_mismatch" => "The verified repository work includes a path outside this entry's reviewed prefixes.",
+                            _ => continue,
+                        };
+                        output["experience_path_feedback"] = json!(hint);
+                        break;
+                    }
+                }
+                crate::experience::audit::materialized(_db, ctx, s, &view, &output);
                 ctx.observe_native_effect(effects::NativeEffect::SkillLoad {
                     name: s.name.clone(),
                     source: if s.path.as_os_str().is_empty() {
@@ -1411,7 +1441,8 @@ impl Tool for ProposeExperience {
                 "conditions":{"type":"object","description":"Optional host-matched role, stable stage-run, and relative work-path conditions.","additionalProperties":false,"properties":{
                     "roles":{"type":"array","items":{"type":"string"}},
                     "stages":{"type":"array","items":{"type":"string"}},
-                    "paths":{"type":"array","items":{"type":"string"}}
+                    "paths":{"type":"array","items":{"type":"string"}},
+                    "path_basis":{"enum":["delivered_artifacts","repository_observed"],"description":"Defaults to delivered artifact paths. Propose repository_observed with nonempty repository-relative prefixes to match verified file reads before delivery."}
                 },"required":["roles","stages","paths"]},
                 "targets":{"type":"array","description":"Explicit project skills with observed digest and relevance; empty means an unresolved draft.","items":{"type":"object","additionalProperties":false,"properties":{
                     "skill":{"type":"string"},"expected_digest":{"type":"string"},"reason":{"type":"string"},

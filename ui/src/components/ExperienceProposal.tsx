@@ -45,7 +45,9 @@ export function ExperienceProposal({ proposalId }: { proposalId: string }) {
       {request.create_role_skill && <p>{t('experience.roleCreation', { author: source.author })}</p>}
       {view.legacy && <p>{t('experience.historicalSource')} · {view.legacy.skill} · {view.legacy.start_byte}–{view.legacy.end_byte}</p>}
       {request.targets.length === 0 && <p role="status">{t('experience.targetRequired')}</p>}
-      {view.previous_entries.map((entry) => <details key={`${entry.skill}:${entry.entry_id}`}><summary>{t('experience.previousVersion')} · {entry.entry_id} · {entry.revision}</summary><p>{entry.body}</p><p>{entry.notes}</p></details>)}
+      {view.previous_entries.map((entry) => <details key={`${entry.skill}:${entry.entry_id}`}><summary>{t('experience.previousVersion')} · {entry.entry_id} · {entry.revision}</summary><p>{entry.body}</p><p>{entry.notes}</p>
+        {entry.conditions.paths.length > 0 && <p>{t(`experience.${entry.conditions.path_basis ?? 'delivered_artifacts'}`)} · {entry.conditions.paths.join(', ')}</p>}
+      </details>)}
       <p style={{ whiteSpace: 'pre-wrap' }}>{request.body}</p>
       {request.notes && <p>{request.notes}</p>}
       <dl>
@@ -54,6 +56,7 @@ export function ExperienceProposal({ proposalId }: { proposalId: string }) {
         <dt>{t('experience.review')}</dt><dd>{source.review_event}</dd>
         <dt>{t('experience.roles')}</dt><dd>{request.conditions.roles.join(', ') || t('experience.unrestricted')}</dd>
         <dt>{t('experience.stages')}</dt><dd>{request.conditions.stages.join(', ') || t('experience.unrestricted')}</dd>
+        {request.conditions.paths.length > 0 && <><dt>{t('experience.pathBasis')}</dt><dd>{t(`experience.${request.conditions.path_basis ?? 'delivered_artifacts'}`)}</dd></>}
         <dt>{t('experience.paths')}</dt><dd>{request.conditions.paths.join(', ') || t('experience.unrestricted')}</dd>
       </dl>
       <ul>{request.targets.map((target) => (

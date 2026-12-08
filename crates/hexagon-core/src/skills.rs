@@ -75,6 +75,7 @@ pub struct Skill {
     pub instructions: String,
     /// Digest of the exact source bytes parsed, before governed loading filters.
     pub(crate) source_digest: String,
+    pub(crate) canonical_source: String,
     /// 技能目录（资源/脚本所在），agent 可按需 fs_read。
     pub path: PathBuf,
 }
@@ -111,15 +112,46 @@ pub fn validate_name(name: &str) -> Result<String, String> {
 /// presets/skills 嵌二进制却不在 loader 里，角色默认技能名全 404；
 /// global-config 票 03 修）。
 pub struct SkillLoader {
+    inspect: bool,
     dirs: Vec<PathBuf>,
     skills: BTreeMap<String, Skill>,
+    origins: BTreeMap<String, Vec<PathBuf>>,
+}
+
+/// Local regular-file reads yield to their caller's deadline between chunks.
+pub(crate) struct CheckedRead<'a, R>(pub R, pub &'a dyn Fn() -> bool);
+impl<R: std::io::Read> std::io::Read for CheckedRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !(self.1)() {
+            return Err(std::io::Error::other("host read cancelled"));
+        }
+        let limit = buf.len().min(64 * 1024);
+        self.0.read(&mut buf[..limit])
+    }
 }
 
 impl SkillLoader {
+    /// Resolve one selected source at the catalog's existing precedence.
+    /// Suggestions and the live manual gate need only the selected metadata.
+    pub(crate) fn resolve(
+        root: &Path,
+        name: &str,
+        metadata_only: bool,
+        active: &dyn Fn() -> bool,
+    ) -> Option<Skill> {
+        resolve_skill(name, &skill_dirs(root), metadata_only, true, active)
+    }
+
     pub fn new(dirs: Vec<PathBuf>) -> Self {
+        Self::scan(dirs, false)
+    }
+
+    fn scan(dirs: Vec<PathBuf>, inspect: bool) -> Self {
         let mut l = Self {
+            inspect,
             dirs,
             skills: BTreeMap::new(),
+            origins: BTreeMap::new(),
         };
         l.rescan();
         l
@@ -127,12 +159,13 @@ impl SkillLoader {
 
     pub fn rescan(&mut self) {
         self.skills.clear();
+        self.origins.clear();
         // 内置层垫底——必须在 rescan 里重插（曾在 new() 插入后被这里的
         // clear() 清掉：catalog 永远空、角色默认技能名全 404，e2e_live
         // 活测实证）。path 为空路径作标记（listing 判 origin="builtin"）。
         for (name, text) in crate::presets::SKILL_FILES {
-            if let Some(s) = parse_skill_text(text, name, PathBuf::new()) {
-                self.skills.insert(s.name.clone(), s);
+            if let Some(s) = parse_text(text, name, PathBuf::new(), !self.inspect) {
+                self.insert(s);
             }
         }
         // 顺序即优先级：先扫的被后扫的覆盖（内置 < 全局 → 项目）。
@@ -154,11 +187,53 @@ impl SkillLoader {
         for sub in subs {
             let md = sub.join("SKILL.md");
             if md.is_file() {
-                if let Some(s) = parse_skill(&md) {
-                    self.skills.insert(s.name.clone(), s);
+                if let Some(s) = parse_skill_source(&md, false, !self.inspect) {
+                    self.insert(s);
                 }
             }
         }
+    }
+
+    fn insert(&mut self, skill: Skill) {
+        if self.inspect {
+            self.origins
+                .entry(skill.name.clone())
+                .or_default()
+                .push(skill.path.clone());
+        }
+        self.skills.insert(skill.name.clone(), skill);
+    }
+
+    pub(crate) fn inspect(root: &Path, preferred: &[String]) -> Vec<SkillFact> {
+        let loader = Self::scan(skill_dirs(root), true);
+        // No stage/activation was supplied. Only the unconditional mute layers
+        // apply here. The turn adds its own session row and explicit invocations.
+        let muted = effective_muted(root, GLOBAL_MUTE_SESSION);
+        loader
+            .skills
+            .values()
+            .map(|skill| SkillFact {
+                name: skill.name.clone(),
+                sources: loader.origins[&skill.name]
+                    .iter()
+                    .map(|p| SkillSource {
+                        directory: p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                        scope: if p.as_os_str().is_empty() {
+                            "builtin"
+                        } else if p.starts_with(root.join(".hexagon/skills")) {
+                            "project"
+                        } else {
+                            "global"
+                        }
+                        .into(),
+                    })
+                    .collect(),
+                manual_only: skill.disable_model_invocation,
+                muted: muted.contains(&skill.name),
+                preferred: preferred.contains(&skill.name),
+                version: skill.source_digest.clone(),
+            })
+            .collect()
     }
 
     pub fn get(&self, name: &str) -> Option<&Skill> {
@@ -325,15 +400,27 @@ fn excerpt(text: &str, max: usize) -> String {
 /// frontmatter 解析：只认 `---` 头块里的 name/description，
 /// 缺 name 用目录名兜底（与 OpenWorker `_parse_skill` 同语义）。
 fn parse_skill(md: &Path) -> Option<Skill> {
-    parse_skill_source(md, false)
+    parse_skill_source(md, false, true)
 }
 
-fn parse_skill_source(md: &Path, header_only: bool) -> Option<Skill> {
+fn parse_skill_source(md: &Path, header_only: bool, report: bool) -> Option<Skill> {
+    parse_confined(md, header_only, report, None, &|| true)
+}
+
+fn parse_confined(
+    md: &Path,
+    header_only: bool,
+    report: bool,
+    layer: Option<&Path>,
+    active: &dyn Fn() -> bool,
+) -> Option<Skill> {
     // reliability 03: metadata and instructions are content reads too. An
     // innocent SKILL.md alias must not import credential bytes into the prompt.
     let started = std::time::Instant::now();
     if crate::tools::sensitive_file_path(md) {
-        crate::tools::record_sensitive_read_rejection(started);
+        if report {
+            crate::tools::record_sensitive_read_rejection(started);
+        }
         return None;
     }
     // Ticket 25: a project SKILL.md alias must not turn private worker state
@@ -341,7 +428,9 @@ fn parse_skill_source(md: &Path, header_only: bool) -> Option<Skill> {
     if let Some(root) = md.ancestors().nth(4).filter(|r| is_evaluation_worker(r)) {
         let expected = root.canonicalize().ok()?.join(md.strip_prefix(root).ok()?);
         if md.canonicalize().ok()? != expected {
-            crate::tools::record_sensitive_read_rejection(started);
+            if report {
+                crate::tools::record_sensitive_read_rejection(started);
+            }
             return None;
         }
     }
@@ -349,8 +438,31 @@ fn parse_skill_source(md: &Path, header_only: bool) -> Option<Skill> {
     // skill body through SkillLoader. Read only fresh headers while resolving
     // aliases; the selected source is then fully parsed with the same read guards.
     // No authorization or manual-only metadata is cached between calls.
+    let canonical = md.canonicalize().ok()?;
+    if let Some(root) = layer {
+        // H4: automatic selection must stay inside its discovered Skill layer.
+        // Resolve the repository/home anchor independently of the writable layer.
+        let anchor = root.parent()?.parent()?;
+        let expected = anchor
+            .canonicalize()
+            .ok()?
+            .join(root.strip_prefix(anchor).ok()?);
+        if !canonical.starts_with(expected) {
+            return None;
+        }
+    }
+    // H02: keep identity, body, manual gate and digest bound to one open
+    // file. Unix uses the existing component-pinned regular-file reader.
+    if crate::tools::sensitive_file_path(&canonical) {
+        return None;
+    }
+    #[cfg(unix)]
+    let file = crate::tools::host::open_readonly(&canonical).ok()?;
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&canonical).ok()?;
+    let mut file = CheckedRead(file, active);
     let text = if header_only {
-        let mut reader = std::io::BufReader::new(std::fs::File::open(md).ok()?);
+        let mut reader = std::io::BufReader::new(file);
         let mut header = String::new();
         reader.read_line(&mut header).ok()?;
         if !header.trim_start_matches('\u{feff}').starts_with("---") {
@@ -364,14 +476,18 @@ fn parse_skill_source(md: &Path, header_only: bool) -> Option<Skill> {
         }
         header
     } else {
-        std::fs::read_to_string(md).ok()?
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).ok()?;
+        text
     };
     let fallback = md
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    parse_skill_text(&text, fallback, md.parent()?.to_path_buf())
+    let mut skill = parse_text(&text, fallback, md.parent()?.to_path_buf(), report)?;
+    skill.canonical_source = canonical.to_str()?.to_owned();
+    Some(skill)
 }
 
 /// 隐藏内置技能（[`crate::presets::hidden_skill_doc`]）的正文：与加载器同一个解析器，
@@ -383,6 +499,10 @@ pub(crate) fn hidden_skill_instructions(name: &str) -> Option<String> {
 
 /// 正文解析（内置技能从常量字符串来，`path` 传空路径作 builtin 标记）。
 fn parse_skill_text(text: &str, fallback_name: &str, path: PathBuf) -> Option<Skill> {
+    parse_text(text, fallback_name, path, true)
+}
+
+fn parse_text(text: &str, fallback_name: &str, path: PathBuf, report: bool) -> Option<Skill> {
     let mut name = fallback_name.to_string();
     let mut disable_model_invocation = false;
     let (mut description, mut body) = (String::new(), text);
@@ -392,17 +512,19 @@ fn parse_skill_text(text: &str, fallback_name: &str, path: PathBuf) -> Option<Sk
         // explicitly manual-only skill. False negatives cost a repaired file;
         // false positives execute owner-disabled instructions. Reject the file.
         let Some(end) = rest.find("\n---") else {
-            crate::diag::note(
-                crate::diag::CLASS_REJECT,
-                true,
-                None,
-                None,
-                None,
-                None,
-                "skill_metadata",
-                "unclosed_frontmatter",
-                std::time::Instant::now(),
-            );
+            if report {
+                crate::diag::note(
+                    crate::diag::CLASS_REJECT,
+                    true,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "skill_metadata",
+                    "unclosed_frontmatter",
+                    std::time::Instant::now(),
+                );
+            }
             return None;
         };
         let fm = &rest[..end];
@@ -429,6 +551,7 @@ fn parse_skill_text(text: &str, fallback_name: &str, path: PathBuf) -> Option<Sk
         return None;
     }
     Some(Skill {
+        canonical_source: format!("builtin:{name}"),
         name,
         description,
         disable_model_invocation,
@@ -446,7 +569,7 @@ pub const GLOBAL_MUTE_SESSION: &str = "*";
 
 /// 全局静音集文件：`~/.hexagon/skill-mutes.json`（`{"muted":[name]}` 平表——
 /// 无会话维度，就是 owner 的持久开关）。
-fn global_mutes_path() -> Option<PathBuf> {
+pub(crate) fn global_mutes_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("HEXAGON_SKILL_MUTES_PATH") {
         return Some(PathBuf::from(p));
     }
@@ -471,7 +594,54 @@ fn global_muted_set_at(path: &Path) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+fn protected_mute_file<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_file() => return Err(std::io::Error::other("invalid Skill mute file")),
+        Ok(_) => {}
+    }
+    Ok(Some(serde_json::from_slice(&std::fs::read(path)?)?))
+}
+pub(crate) fn protected_muted(root: &Path, session: &str, name: &str) -> std::io::Result<bool> {
+    let global = global_mutes_path();
+    protected_muted_at(root, session, name, global.as_deref())
+}
+fn protected_muted_at(
+    root: &Path,
+    session: &str,
+    name: &str,
+    global: Option<&Path>,
+) -> std::io::Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Local {
+        sessions: BTreeMap<String, BTreeMap<String, bool>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Global {
+        muted: Vec<String>,
+    }
+    let local = protected_mute_file::<Local>(&root.join(".hexagon/local/skill-mutes.json"))?;
+    let local = local.is_some_and(|l| {
+        [session, GLOBAL_MUTE_SESSION]
+            .iter()
+            .any(|s| l.sessions.get(*s).and_then(|m| m.get(name)) == Some(&false))
+    });
+    let global = if !is_evaluation_worker(root) {
+        let path =
+            global.ok_or_else(|| std::io::Error::other("global Skill mute scope unavailable"))?;
+        protected_mute_file::<Global>(path)?
+    } else {
+        None
+    };
+    Ok(local || global.is_some_and(|g| g.muted.iter().any(|n| n == name)))
+}
+
 fn set_muted_at(path: &Path, skill: &str, enabled: bool) -> std::io::Result<()> {
+    #[cfg(test)]
+    let _lease = crate::hooks::activation::FIXTURE_AUTHORITY
+        .lock()
+        .map_err(|_| std::io::Error::other("fixture authority unavailable"))?;
     let mut set = global_muted_set_at(path);
     if enabled {
         set.remove(skill);
@@ -557,6 +727,14 @@ pub fn save_skill_at(
     description: &str,
     body: &str,
 ) -> Result<(), std::io::Error> {
+    // R11 round-2 review: skill saves are an authorization write side. In the
+    // isolated regression harness they must serialize under the same fixture
+    // authority the controlled receiver holds during handoff; production
+    // receivers are unaffected (the lease compiles out there).
+    #[cfg(test)]
+    let _lease = crate::hooks::activation::FIXTURE_AUTHORITY
+        .lock()
+        .map_err(|_| std::io::Error::other("fixture authority unavailable"))?;
     let name = validate_name(name).map_err(std::io::Error::other)?;
     let dir = skills_dir.join(&name);
     std::fs::create_dir_all(&dir)?;
@@ -584,6 +762,16 @@ fn skill_of(name: &str, repo_root: Option<&Path>) -> Option<Skill> {
 }
 
 fn skill_of_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<Skill> {
+    resolve_skill(name, dirs, false, false, &|| true)
+}
+
+fn resolve_skill(
+    name: &str,
+    dirs: &[PathBuf],
+    metadata_only: bool,
+    confined: bool,
+    active: &dyn Fn() -> bool,
+) -> Option<Skill> {
     // Match the loader's precedence exactly, including frontmatter names which
     // differ from directory names and duplicate aliases within one layer.
     for dir in dirs.iter().rev() {
@@ -591,15 +779,31 @@ fn skill_of_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<Skill> {
             continue;
         };
         let mut paths: Vec<_> = entries
+            .take_while(|_| active())
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.is_dir())
             .collect();
+        if !active() {
+            return None;
+        }
         paths.sort();
         for path in paths.into_iter().rev() {
+            if !active() {
+                return None;
+            }
             let md = path.join("SKILL.md");
-            if parse_skill_source(&md, true).is_some_and(|s| s.name == name) {
-                if let Some(skill) = parse_skill(&md).filter(|s| s.name == name) {
+            if let Some(header) =
+                parse_confined(&md, true, true, confined.then_some(dir.as_path()), active)
+                    .filter(|s| s.name == name)
+            {
+                if metadata_only {
+                    return Some(header);
+                }
+                if let Some(skill) =
+                    parse_confined(&md, false, true, confined.then_some(dir.as_path()), active)
+                        .filter(|s| s.name == name)
+                {
                     return Some(skill);
                 }
             }
@@ -698,6 +902,24 @@ pub fn read_skill_file(
     let bytes = std::fs::read(&canon_p)?;
     let cap = bytes.len().min(256 * 1024);
     Ok(String::from_utf8_lossy(&bytes[..cap]).to_string())
+}
+
+#[derive(Debug, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub struct SkillSource {
+    pub scope: String,
+    pub directory: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub struct SkillFact {
+    pub name: String,
+    pub sources: Vec<SkillSource>,
+    pub manual_only: bool,
+    pub muted: bool,
+    pub preferred: bool,
+    pub version: String,
 }
 
 /// 设置-技能分区行：发现结果 + 全局静音态。
@@ -827,6 +1049,10 @@ impl SkillMutes {
     }
 
     pub fn set(&mut self, session: &str, skill: &str, enabled: bool) -> std::io::Result<()> {
+        #[cfg(test)]
+        let _lease = crate::hooks::activation::FIXTURE_AUTHORITY
+            .lock()
+            .map_err(|_| std::io::Error::other("fixture authority unavailable"))?;
         self.rows
             .entry(session.to_string())
             .or_default()
@@ -856,6 +1082,30 @@ mod tests {
             format!("---\nname: {name}\ndescription: {desc}\n---\n{body}"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn revision_protected_global_mutes_require_readable_valid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.json");
+        let check = || protected_muted_at(dir.path(), "a0", "sample", Some(&global));
+        assert!(!check().unwrap());
+        std::fs::write(&global, br#"{"muted":["sample"]}"#).unwrap();
+        assert!(check().unwrap());
+        for invalid in ["bad", r#"{"muted":[false]}"#] {
+            std::fs::write(&global, invalid).unwrap();
+            assert!(check().is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&global, br#"{"muted":[]}"#).unwrap();
+            std::fs::set_permissions(&global, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&global).is_err() {
+                assert!(check().is_err());
+            }
+            std::fs::set_permissions(&global, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 
     #[test]
@@ -1272,6 +1522,12 @@ fn copy_skill_dir(src: &Path, dst: &Path) -> Result<u32, std::io::Error> {
 
 /// 批量导入外部技能目录 → 全局技能库。单条失败记入 skipped 不炸整批。
 pub fn import_skills_at(dest_dir: &Path, paths: &[String]) -> ImportReport {
+    // R11 round-2 review: skill imports are an authorization write side; in
+    // the regression harness they serialize under the fixture authority.
+    #[cfg(test)]
+    let _lease = crate::hooks::activation::FIXTURE_AUTHORITY
+        .lock()
+        .expect("fixture authority");
     let mut rep = ImportReport {
         imported: 0,
         skipped: vec![],
@@ -1303,6 +1559,12 @@ pub fn import_skills(paths: &[String]) -> Result<ImportReport, std::io::Error> {
 /// 从路径安装技能包：文件夹 = 复制；ZIP = 解包（找含 SKILL.md 的顶层目录，
 /// 防 zip-slip 逃逸走成员名校验）。同为导入语义：同名冲突拒绝。
 pub fn install_skill_from_path_at(dest_root: &Path, path: &str) -> Result<String, std::io::Error> {
+    // R11 round-2 review: see copy_skill_dir — skill installs serialize under
+    // the fixture authority in the regression harness.
+    #[cfg(test)]
+    let _lease = crate::hooks::activation::FIXTURE_AUTHORITY
+        .lock()
+        .map_err(|_| std::io::Error::other("fixture authority unavailable"))?;
     let src = Path::new(path);
     std::fs::create_dir_all(dest_root)?;
     if src.is_dir() {

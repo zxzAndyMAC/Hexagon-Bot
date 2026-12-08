@@ -39,7 +39,10 @@ impl Workbench {
         let output = serde_json::to_string(&json!({"edits":edits}))?;
         let provider = Arc::new(crate::provider::ScriptedProvider::new(vec![
             crate::provider::ChatResponse {
-                content: vec![crate::provider::ContentBlock::Text { text: output }],
+                content: vec![crate::provider::ContentBlock::Text {
+                    citations: None,
+                    text: output,
+                }],
                 stop: crate::provider::StopReason::EndTurn,
                 usage: crate::provider::Usage {
                     prompt_tokens: 100,

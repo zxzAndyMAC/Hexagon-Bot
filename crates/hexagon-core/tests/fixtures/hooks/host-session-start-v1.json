@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "host": {"project_id":"p1","session_id":"fixture-session","agent_id":"fixture-agent","activation_id":31,"turn_id":31,"child_dispatch_id":null},
+  "instance": {"event":"SessionStart"},
+  "agent_type":"sample-role",
+  "skill_scope":"project"
+}

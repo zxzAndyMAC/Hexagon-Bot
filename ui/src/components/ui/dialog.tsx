@@ -14,12 +14,16 @@ const Dialog = DialogPrimitive.Root
 const DialogTrigger = DialogPrimitive.Trigger
 const DialogClose = DialogPrimitive.Close
 
-/** 模态打开期间吞掉背景裁决快捷键（AGENTS.md 裁决回路：modalScope 拦截）。 */
-function useBackgroundDecisionGuard() {
-  React.useEffect(() => {
-    window.addEventListener("keydown", blockBackgroundDecision, true)
-    return () => window.removeEventListener("keydown", blockBackgroundDecision, true)
+// W5/I03 golden journey: a closed command palette kept its wrapper mounted
+// and silently intercepted every workbench approval. Bind to portal content;
+// each nested dialog owns its listener until its own content unmounts.
+function GuardedModalLayer({ children }: { children: React.ReactNode }) {
+  React.useLayoutEffect(() => {
+    const guard = (e: KeyboardEvent) => { blockBackgroundDecision(e) }
+    window.addEventListener("keydown", guard, true)
+    return () => window.removeEventListener("keydown", guard, true)
   }, [])
+  return <InModalLayer>{children}</InModalLayer>
 }
 
 const overlayClass = "fixed inset-0 z-[15] bg-scrim data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0"
@@ -39,7 +43,6 @@ function DialogContent({
   /** Portal 挂载点（默认 body）；标本页把模态钉在格子里做静态比对时用。 */
   container?: HTMLElement | null
 }) {
-  useBackgroundDecisionGuard()
   return (
     <DialogPrimitive.Portal container={container}>
       <DialogPrimitive.Overlay data-slot="dialog-overlay" className={overlayClass} />
@@ -51,7 +54,7 @@ function DialogContent({
         onPointerDownOutside={guardBusy(busy, onPointerDownOutside)}
         {...props}
       >
-        <InModalLayer>{children}</InModalLayer>
+        <GuardedModalLayer>{children}</GuardedModalLayer>
       </DialogPrimitive.Content>
     </DialogPrimitive.Portal>
   )
@@ -113,5 +116,5 @@ export {
   DialogTrigger,
   modalClass,
   overlayClass,
-  useBackgroundDecisionGuard,
+  GuardedModalLayer,
 }

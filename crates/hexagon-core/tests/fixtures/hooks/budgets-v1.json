@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "command_timeout_seconds": {"default":10,"min":1,"max":30},
+  "event_wait_seconds": 30,
+  "matches": 16,
+  "stdin_bytes": 262144,
+  "stdout_stderr_bytes": 65536,
+  "candidates": 12,
+  "context_message_description_bytes": 8192,
+  "dispatch_depth": 1
+}

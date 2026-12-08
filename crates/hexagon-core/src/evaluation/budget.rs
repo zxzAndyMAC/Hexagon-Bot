@@ -715,10 +715,13 @@ impl RequestGuard {
     }
     /// Ticket07 review P1: only the host caller before invoking its transport
     /// can prove an already reserved dispatch intent never sent any bytes.
+    pub(crate) fn cancellation_id(&self) -> &str {
+        &self.id
+    }
     pub(crate) fn cancel_before_send(&mut self) -> io::Result<()> {
-        self.db.conn().execute("UPDATE evaluation_budget_requests SET dispatch_started=0 WHERE id=?1 AND state='pending'", [&self.id]).map_err(err)?;
+        complete_unsent(&self.db, &self.id)?;
         self.dispatched = false;
-        self.settle(None, false, true, false)
+        Ok(())
     }
 
     pub(crate) fn settle(
@@ -820,6 +823,45 @@ impl RequestGuard {
         tx.commit().map_err(err)?;
         Ok(())
     }
+}
+
+// R11/H02: a persisted pre-handoff refusal is positive evidence. The
+// same attempt can finish either side of a split local/authority cleanup.
+fn complete_unsent(db: &Db, id: &str) -> io::Result<()> {
+    let facts = (Option::<()>::None, false, true, false);
+    let digest = config::digest(&facts)?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(db.conn(), rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+    let changed=tx.execute("UPDATE evaluation_budget_requests SET state='not_sent',held_mc=0,known_mc=0,confirmed=0,dispatch_started=0,receipt_digest=?2
+        WHERE id=?1 AND confirmed=0 AND known_mc=0 AND ((state IN ('pending','unknown','not_sent') AND receipt_digest IS NULL) OR (state='not_sent' AND receipt_digest=?2))
+        AND NOT EXISTS(SELECT 1 FROM evaluation_budget_receipts WHERE request_id=?1 AND digest!=?2)",params![id,digest]).map_err(err)?;
+    if changed != 1 {
+        return Err(rejected("unsent_receipt_conflict"));
+    }
+    tx.execute("INSERT INTO evaluation_budget_receipts(request_id,digest,receipt_json,cost_text,conflict) VALUES(?1,?2,?3,NULL,0) ON CONFLICT(request_id,digest) DO NOTHING",params![id,digest,serde_json::to_string(&facts)?]).map_err(err)?;
+    tx.commit().map_err(err)
+}
+
+pub(crate) fn recover_unsent(root: &Path, id: &str, authority_id: &str) -> io::Result<()> {
+    let path = root.join(".hexagon/evaluation-budget.json");
+    if !path.symlink_metadata()?.is_file() {
+        return Err(rejected("unverified_recovery_authority"));
+    }
+    let binding: Binding = serde_json::from_slice(&std::fs::read(path)?)?;
+    if config::digest(&(&binding.run_key, id))? != authority_id
+        || canonical(Path::new(&binding.host))? != binding.host
+    {
+        return Err(rejected("budget_recovery_identity_mismatch"));
+    }
+    let db = live::authority(&binding)?;
+    let same:bool=db.conn().query_row("SELECT EXISTS(SELECT 1 FROM evaluation_budget_requests q JOIN evaluation_budget_runs r ON q.run_key=r.id JOIN evaluation_budget_pairs p ON p.id=r.pair_id
+        WHERE q.id=?1 AND q.local_request_id=?2 AND r.id=?3 AND r.workspace=?4 AND p.host=?5 AND p.round_id=?6)",
+        params![authority_id,id,binding.run_key,canonical(root)?,binding.host,binding.scope],|r|r.get(0)).map_err(err)?;
+    if !same {
+        return Err(rejected("budget_recovery_identity_mismatch"));
+    }
+    complete_unsent(&db, authority_id)
 }
 
 pub(crate) fn admit(
@@ -949,6 +991,25 @@ pub(crate) fn redeliver_fixture(root: &Path, run_key: &str, usage: &Usage) -> io
     guard.settle(Some(usage), true, false, false)
 }
 
+// Every observer of the same run shares live protected admissions, including
+// the evaluation's outer stop watcher. Only an actual row in that run matches.
+static PROTECTED_ATTEMPTS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+pub(crate) struct AttemptScope(Option<String>);
+pub(crate) fn attempt_scope(id: Option<String>) -> AttemptScope {
+    if let Some(id) = &id {
+        PROTECTED_ATTEMPTS.lock().unwrap().insert(id.clone());
+    }
+    AttemptScope(id)
+}
+impl Drop for AttemptScope {
+    fn drop(&mut self) {
+        if let Some(id) = &self.0 {
+            PROTECTED_ATTEMPTS.lock().unwrap().remove(id);
+        }
+    }
+}
+
 pub(crate) fn stop_reason(root: &Path) -> io::Result<Option<&'static str>> {
     let path = root.join(".hexagon/evaluation-budget.json");
     if !path.exists() {
@@ -970,7 +1031,27 @@ pub(crate) fn stop_reason(root: &Path) -> io::Result<Option<&'static str>> {
     // D09: a reservation already owns admission, but is not yet a dispatch.
     // Counting it here used to cancel the legal last request before send.
     // admit still counts ALL reservations atomically to forbid request 81.
-    let (count,exposure):(u64,u64)=db.conn().query_row("SELECT COUNT(*),COALESCE(SUM(known_mc+held_mc),0) FROM evaluation_budget_requests WHERE run_key=?1 AND state!='not_sent' AND dispatch_started=1",[&binding.run_key],|r|Ok((money(r,0)?,money(r,1)?))).map_err(err)?;
+    let active = serde_json::to_string(
+        &*PROTECTED_ATTEMPTS
+            .lock()
+            .map_err(|_| err("budget admission scope unavailable"))?,
+    )?;
+    let (count,exposure,owns):(u64,u64,bool)=db.conn().query_row(
+        "SELECT COUNT(*),COALESCE(SUM(known_mc+held_mc),0),COALESCE(MAX(id IN (SELECT value FROM json_each(?2))),0)
+         FROM evaluation_budget_requests WHERE run_key=?1 AND state!='not_sent' AND dispatch_started=1",
+        params![binding.run_key,active],|r|Ok((money(r,0)?,money(r,1)?,r.get(2)?))).map_err(err)?;
+    // Equality is legal for an already admitted request. Overshoot, closure,
+    // and authority conflicts still stop it. Admission always counts all rows.
+    let count = if owns && count == limit && limit > 0 {
+        count - 1
+    } else {
+        count
+    };
+    let exposure = if owns && exposure == allowance && allowance > 0 {
+        exposure - 1
+    } else {
+        exposure
+    };
     Ok(stop_at_boundary(
         closed,
         summary(&db, &binding.scope)?.blocked,

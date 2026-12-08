@@ -238,31 +238,45 @@ impl JudgeBackend for LlmJudge<'_> {
             messages: vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
+                    citations: None,
                     text: Self::prompt(input),
                 }],
             }],
             tools: vec![],
+            search_route: None,
         };
         // 票 03/08：judge 的模型调用也是派发——信封+用量照常落库,
         // 记提案作者头上（判定成本由提案方承担）。信封无 layer 层
         // （judge 不经过 PromptLayer 装配）,messages/指纹照常可重算。
-        if let Some(obs) = &self.obs {
+        let origin = self.obs.as_ref().and_then(|obs| {
             let env = crate::turn::prompt::request_envelope(0, &req, &req.messages, &[]);
-            let _ = obs.db.append_event(
-                obs.project_id,
-                EventKind::System,
-                env,
-                Some(&input.author_agent_id),
-                None,
-            );
-        }
+            obs.db
+                .append_event(
+                    obs.project_id,
+                    EventKind::System,
+                    env,
+                    Some(&input.author_agent_id),
+                    None,
+                )
+                .ok()
+        });
         // 超时由 provider 层 timeout_global 兜底（provider.rs:767，180s）——
         // 同步调用不另起超时机制,超了走 Err → needs-human。
-        let mut sink = |_d: &crate::provider::StreamDelta| true;
+        let mut sink = |d: &crate::provider::StreamDelta| {
+            crate::request_timing::delta(d);
+            true
+        };
         let response = if let Some(obs) = &self.obs {
             let ctx = crate::tools::ToolContext {
                 project_id: obs.project_id.into(),
                 agent_id: input.author_agent_id.clone(),
+                request_origin: Some(
+                    origin
+                        .map(crate::usage::RequestOrigin::Envelope)
+                        .unwrap_or_else(|| {
+                            crate::usage::RequestOrigin::Proposal(input.proposal_id.clone())
+                        }),
+                ),
                 repo_root: obs.repo_root.to_path_buf(),
                 stage_run_id: None,
                 owned_globs: vec![],
@@ -271,14 +285,18 @@ impl JudgeBackend for LlmJudge<'_> {
                 caps: Default::default(),
                 ..Default::default()
             };
-            crate::usage::request(
+            crate::usage::request_with_id(
                 obs.db,
                 &ctx,
                 self.slot,
                 "proposal_advice",
                 self.provider,
                 Some(&req),
-                || self.provider.stream(&req, &mut sink),
+                None,
+                |_| {
+                    crate::request_timing::provider_call(self.provider, true);
+                    self.provider.stream(&req, &mut sink)
+                },
             )
         } else {
             self.provider.stream(&req, &mut sink)
@@ -299,7 +317,7 @@ impl JudgeBackend for LlmJudge<'_> {
             .content
             .iter()
             .filter_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();

@@ -77,6 +77,9 @@ pub struct ExperienceEntryView {
     pub match_reason: String,
     pub recovery_pending: bool,
     pub source_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_repository_load: Option<super::audit::LastRepositoryLoad>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -591,11 +594,10 @@ fn stale_observation(ctx: &ToolContext) -> PropError {
     PropError::StaleExperience
 }
 
-pub fn entries(
-    db: &Db,
-    ctx: &ToolContext,
-    skill: &str,
-) -> Result<Vec<ExperienceEntryView>, PropError> {
+#[cfg(test)]
+thread_local! { static BEFORE_FINAL_LIMITS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) }; }
+
+fn candidates(db: &Db, ctx: &ToolContext, skill: &str) -> Result<LoadingView, PropError> {
     // 2026-10-06 / competitor-improvements ticket 07: file-first observation
     // paired old bytes with a newly approved receipt and permanently invalidated
     // that new revision. Snapshot the receipt before reading, then CAS only that
@@ -618,7 +620,8 @@ pub fn entries(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let candidate = super::role_skill::prospective(ctx, skill)?;
-    let text = if !candidate.exists() {
+    let source_exists = candidate.exists();
+    let text = if !source_exists {
         // Governance 16/P1: missing bytes are an observed integrity change,
         // not a reason to discard the host receipt or refuse an owner stop.
         // An absent never-governed skill simply has no entries.
@@ -683,6 +686,9 @@ pub fn entries(
             state
         };
         let match_reason: String = if state == "active" {
+            if entry.conditions.path_basis == super::ExperiencePathBasis::RepositoryObserved {
+                context.collect_observed(db, ctx);
+            }
             super::matching::reason(&entry.conditions, &context)
         } else {
             "inactive"
@@ -700,6 +706,7 @@ pub fn entries(
             std::time::Instant::now(),
         );
         result.push(ExperienceEntryView {
+            last_repository_load: None,
             source_count: entry.sources.len() as u32,
             entry,
             state,
@@ -720,6 +727,7 @@ pub fn entries(
                     .any(|r| r.entry.entry_id == intent.entry.entry_id)
             {
                 result.push(ExperienceEntryView {
+                    last_repository_load: None,
                     source_count: intent.entry.sources.len() as u32,
                     entry: intent.entry.clone(),
                     state: "pending_recovery".into(),
@@ -729,16 +737,45 @@ pub fn entries(
             }
         }
     }
-    let limits = super::limits::read(db, &ctx.project_id)?;
-    let eligible = result
-        .iter()
-        .filter(|v| v.match_reason == "matched")
-        .map(|v| v.entry.clone())
-        .collect();
-    let (_, selected) = super::limits::plan(eligible, &limits);
-    for view in &mut result {
-        if view.match_reason == "matched" && !selected.contains(&view.entry.entry_id) {
-            view.match_reason = if super::limits::entry_size(
+    Ok(LoadingView {
+        entries: result,
+        observed_paths: context.observed_paths().map(<[_]>::len),
+        matched_stage: context.stage,
+        delivered_paths: Some(context.paths.len()),
+        // Same version encoding as SkillLoader, calculated from the receipt-check read.
+        entry_source_revision: source_exists
+            .then(|| crate::evaluation::config::digest(&text).ok())
+            .flatten(),
+        ..Default::default()
+    })
+}
+
+fn evaluate(db: &Db, ctx: &ToolContext, skill: &str) -> Result<LoadingView, PropError> {
+    let mut view = candidates(db, ctx, skill)?;
+    view.apply_limits(super::limits::read(db, &ctx.project_id)?);
+    Ok(view)
+}
+
+impl LoadingView {
+    fn apply_limits(&mut self, limits: super::ExperienceLimits) {
+        let eligible = |v: &ExperienceEntryView| {
+            v.state == "active"
+                && matches!(
+                    v.match_reason.as_str(),
+                    "matched" | "entry_limit" | "load_limit"
+                )
+        };
+        let entries = self
+            .entries
+            .iter()
+            .filter(|v| eligible(v))
+            .map(|v| v.entry.clone())
+            .collect();
+        let (rendered, selected) = super::limits::plan(entries, &limits);
+        for view in self.entries.iter_mut().filter(|v| eligible(v)) {
+            view.match_reason = if selected.contains(&view.entry.entry_id) {
+                "matched"
+            } else if super::limits::entry_size(
                 &view.entry.body,
                 &view.entry.notes,
                 &view.entry.conditions,
@@ -750,8 +787,17 @@ pub fn entries(
             }
             .into();
         }
+        self.instructions = rendered;
+        self.limits = Some(limits);
     }
-    Ok(result)
+}
+
+pub fn entries(
+    db: &Db,
+    ctx: &ToolContext,
+    skill: &str,
+) -> Result<Vec<ExperienceEntryView>, PropError> {
+    Ok(evaluate(db, ctx, skill)?.entries)
 }
 
 pub fn entries_view(
@@ -761,6 +807,17 @@ pub fn entries_view(
 ) -> Result<Vec<ExperienceEntryView>, PropError> {
     let mut views = entries(db, ctx, skill)?;
     for view in &mut views {
+        if ctx.agent_id == "owner"
+            && view.entry.conditions.path_basis == super::ExperiencePathBasis::RepositoryObserved
+        {
+            view.last_repository_load = super::audit::last_repository_load(
+                db,
+                &ctx.project_id,
+                skill,
+                &view.entry.entry_id,
+                view.entry.revision,
+            )?;
+        }
         view.entry.sources.truncate(20);
     }
     Ok(views)
@@ -782,40 +839,71 @@ pub(super) fn without_blocks(text: &str) -> String {
     clean
 }
 
-pub(super) fn loading_view(
+#[derive(Default)]
+pub(crate) struct LoadingView {
+    pub entry_source_revision: Option<String>,
+    pub matched_stage: Option<String>,
+    pub delivered_paths: Option<usize>,
+    pub observed_paths: Option<usize>,
+    pub instructions: String,
+    pub entries: Vec<ExperienceEntryView>,
+    pub limits: Option<super::ExperienceLimits>,
+    pub legacy_sections: u32,
+}
+
+pub(crate) fn prepare_loading_view(
     db: &Db,
     ctx: &ToolContext,
     skill: &str,
     text: &str,
-) -> Result<String, PropError> {
-    let mut result = super::legacy_loading_view(&without_blocks(text)).0;
-    // Builtin/global skills have no project receipt and still get legacy
-    // filtering; do not require their project path to exist merely to read.
-    if !ctx
+) -> Result<LoadingView, PropError> {
+    let (instructions, _, legacy_sections) = super::legacy_view(&without_blocks(text));
+    let mut view = if ctx
         .repo_root
         .join(".hexagon/skills")
         .join(skill)
         .join("SKILL.md")
         .is_file()
     {
-        return Ok(result);
-    }
-    let entries = entries(db, ctx, skill)?
-        .into_iter()
-        .filter(|view| {
-            view.state == "active"
-                && matches!(
-                    view.match_reason.as_str(),
-                    "matched" | "entry_limit" | "load_limit"
-                )
-        })
-        .map(|view| view.entry)
-        .collect();
-    result.push_str(&super::limits::render(
-        entries,
-        &super::limits::read(db, &ctx.project_id)?,
-    ));
-    Ok(result)
+        let version = || {
+            db.conn()
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+        };
+        let mut retried = false;
+        loop {
+            let before = version()?;
+            let mut evaluated = evaluate(db, ctx, skill)?;
+            #[cfg(test)]
+            BEFORE_FINAL_LIMITS.with(|hook| {
+                if let Some(change) = hook.borrow_mut().take() {
+                    change();
+                }
+            });
+            // R05: always honor the last budget read on the actual render.
+            let final_limits = super::limits::read(db, &ctx.project_id)?;
+            if evaluated.limits.as_ref() != Some(&final_limits) {
+                evaluated.apply_limits(final_limits);
+            }
+            // R06 review: hashing a work file opens a window for another
+            // connection to revoke the entry, change a permission or pause
+            // the activation. Re-evaluate once and fail closed under churn.
+            let observed = evaluated.entries.iter().any(|v| {
+                v.entry.conditions.path_basis == super::ExperiencePathBasis::RepositoryObserved
+            });
+            if !observed || version()? == before {
+                break evaluated;
+            }
+            if retried {
+                return Err(stale_observation(ctx));
+            }
+            retried = true;
+        }
+    } else {
+        LoadingView::default()
+    };
+    view.instructions.insert_str(0, &instructions);
+    view.legacy_sections = legacy_sections;
+    Ok(view)
 }
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
@@ -1187,6 +1275,243 @@ mod tests {
         (dir, wb, proposal)
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(6))]
+        #[test]
+        fn r06_basis_revision_aba_never_reactivates_an_old_version(path in "[a-z]{1,12}") {
+            use crate::experience::{ExperienceChange, ExperienceChangeKind, ExperiencePathBasis};
+            let (dir, mut wb, seed) = approved_fixture();
+            let mut request = wb.experience_proposal(&seed).unwrap().unwrap().request;
+            let skill = dir.path().join(".hexagon/skills/alpha/SKILL.md");
+            request.conditions.path_basis = ExperiencePathBasis::RepositoryObserved;
+            proptest::prop_assert!(wb.propose_experience_entry("a0", &request).is_err());
+            request.conditions.paths = vec![path];
+            request.conditions.path_basis = ExperiencePathBasis::DeliveredArtifacts;
+            request.targets[0].expected_digest = hash(&std::fs::read_to_string(&skill).unwrap());
+            approve(&mut wb, &request);
+            let first = wb
+                .experience_entries("alpha")
+                .unwrap()
+                .into_iter()
+                .find(|e| !e.entry.conditions.paths.is_empty())
+                .unwrap()
+                .entry;
+            let original_key = content_key(&first.body, &first.notes, &first.conditions);
+            for (basis, revision) in [
+                (ExperiencePathBasis::RepositoryObserved, first.revision),
+                (ExperiencePathBasis::DeliveredArtifacts, first.revision + 1),
+            ] {
+                request.conditions.path_basis = basis;
+                request.targets[0].change = Some(ExperienceChange {
+                    kind: ExperienceChangeKind::Revise,
+                    entry_id: first.entry_id.clone(),
+                    expected_revision: revision,
+                    reason: "Review basis".into(),
+                });
+                request.targets[0].expected_digest = hash(&std::fs::read_to_string(&skill).unwrap());
+                let key = content_key(&request.body, &request.notes, &request.conditions);
+                proptest::prop_assert_eq!(
+                    key == original_key,
+                    basis == ExperiencePathBasis::DeliveredArtifacts
+                );
+                approve(&mut wb, &request);
+                let current = wb
+                    .experience_entries("alpha")
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.entry.entry_id == first.entry_id)
+                    .unwrap()
+                    .entry;
+                proptest::prop_assert_eq!(current.conditions.path_basis, basis);
+                proptest::prop_assert_eq!(current.revision, revision + 1);
+            }
+            request.conditions.path_basis = ExperiencePathBasis::RepositoryObserved;
+            request.targets[0]
+                .change
+                .as_mut()
+                .unwrap()
+                .expected_revision = first.revision;
+            request.targets[0].expected_digest = hash(&std::fs::read_to_string(&skill).unwrap());
+            proptest::prop_assert!(wb.propose_experience_entry("a0", &request).is_err());
+        }
+    }
+
+    #[test]
+    fn r06_concurrent_control_changes_win_before_observed_guidance_is_rendered() {
+        use crate::experience::{ExperiencePathBasis, ExperienceRevocation};
+        use crate::trace::EventKind;
+        use serde_json::json;
+
+        for change in ["revoke", "permission", "pause"] {
+            let (dir, mut writer, proposal) = approved_fixture();
+            let skill = dir.path().join(".hexagon/skills/alpha/SKILL.md");
+            let mut request = writer
+                .experience_proposal(&proposal)
+                .unwrap()
+                .unwrap()
+                .request;
+            request.body = "OBSERVED_ONLY".into();
+            request.conditions.path_basis = ExperiencePathBasis::RepositoryObserved;
+            request.conditions.paths = vec!["guide".into()];
+            request.targets[0].expected_digest = hash(&std::fs::read_to_string(&skill).unwrap());
+            approve(&mut writer, &request);
+            let entry = writer
+                .experience_entries("alpha")
+                .unwrap()
+                .into_iter()
+                .find(|view| view.entry.body == "OBSERVED_ONLY")
+                .unwrap()
+                .entry;
+            let reader = Db::open(dir.path().join(".hexagon/state.db")).unwrap();
+            std::fs::write(dir.path().join("guide"), "synthetic").unwrap();
+            crate::orchestra::write_agent_status(&reader, "p1", "a0", false).unwrap();
+            let root = reader
+                .append_event(
+                    "p1",
+                    EventKind::TurnStarted,
+                    json!({"subagent":false,"activation_root_turn_id":null}),
+                    Some("a0"),
+                    None,
+                )
+                .unwrap();
+            let envelope = reader
+                .append_event(
+                    "p1",
+                    EventKind::System,
+                    json!({"kind":"request_envelope","turn_id":root,"subagent":false}),
+                    Some("a0"),
+                    None,
+                )
+                .unwrap();
+            let mut ctx = ToolContext::for_agent(&reader, dir.path(), "a0");
+            ctx.activation_root_turn_id = Some(root);
+            ctx.trigger_turn_id = Some(root);
+            writer
+                .registry
+                .call_with_seq(
+                    &reader,
+                    &ctx,
+                    "fs_read",
+                    json!({"path":"guide"}),
+                    Some(&json!([envelope, "read"]).to_string()),
+                )
+                .unwrap();
+            let plain = std::fs::read_to_string(&skill).unwrap();
+            assert!(prepare_loading_view(&reader, &ctx, "alpha", &plain)
+                .unwrap()
+                .instructions
+                .contains("OBSERVED_ONLY"));
+            BEFORE_FINAL_LIMITS.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || match change {
+                    "revoke" => { writer.revoke_experience(&ExperienceRevocation {
+                        project_root: writer.project_skill_document("alpha").unwrap().project_root, skill: "alpha".into(),
+                        entry_id: entry.entry_id, expected_revision: entry.revision, reason: "fixture".into(),
+                    }).unwrap(); }
+                    "permission" => { writer.db.conn().execute("INSERT INTO permission_rules(id,project_id,tool,shape,effect,scope) VALUES('r06','p1','fs_read','guide','deny','project')", []).unwrap(); }
+                    _ => crate::orchestra::write_agent_status(&writer.db, "p1", "a0", true).unwrap(),
+                }));
+            });
+            let actual = prepare_loading_view(&reader, &ctx, "alpha", &plain).unwrap();
+            assert!(!actual.instructions.contains("OBSERVED_ONLY"), "{change}");
+            let candidate = actual
+                .entries
+                .iter()
+                .find(|view| view.entry.body == "OBSERVED_ONLY")
+                .unwrap();
+            assert_eq!(
+                candidate.match_reason,
+                if change == "revoke" {
+                    "inactive"
+                } else {
+                    "missing_paths"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn r05_final_render_uses_current_budget_and_records_both_file_revisions() {
+        use crate::experience::{audit, ExperienceLimits};
+        use crate::skills::{skill_dirs, SkillLoader};
+
+        for (initial_count, final_count) in [(2, 1), (1, 2)] {
+            let (dir, mut writer, proposal) = approved_fixture();
+            let loader = SkillLoader::new(skill_dirs(dir.path()));
+            let parsed = loader.get("alpha").unwrap();
+            let file = dir.path().join(".hexagon/skills/alpha/SKILL.md");
+            let mut second = writer
+                .experience_proposal(&proposal)
+                .unwrap()
+                .unwrap()
+                .request;
+            second.targets[0].expected_digest = hash(&std::fs::read_to_string(&file).unwrap());
+            second.body = "APPROVED_SECOND_VERSION".into();
+            approve(&mut writer, &second);
+            let governed =
+                crate::evaluation::config::digest(&std::fs::read_to_string(file).unwrap()).unwrap();
+            assert_ne!(parsed.source_digest, governed);
+
+            let budget = |load_count| ExperienceLimits {
+                entry_chars: 2000,
+                load_count,
+                load_chars: 8000,
+            };
+            writer
+                .set_experience_limits(&budget(initial_count))
+                .unwrap();
+            let reader = Db::open(dir.path().join(".hexagon/state.db")).unwrap();
+            let mut ctx = ToolContext::for_agent(&reader, dir.path(), "a0");
+            let action = crate::actions::prepare(
+                &reader,
+                &ctx,
+                "load_skill",
+                &serde_json::json!({"name":"alpha"}),
+                None,
+            )
+            .unwrap();
+            ctx.action_key = Some(action.id.clone());
+            BEFORE_FINAL_LIMITS.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    writer.set_experience_limits(&budget(final_count)).unwrap();
+                }));
+            });
+            let view = prepare_loading_view(&reader, &ctx, "alpha", &parsed.instructions).unwrap();
+            assert_eq!(
+                view.instructions.matches("APPROVED_").count(),
+                final_count as usize
+            );
+            audit::materialized(
+                &reader,
+                &ctx,
+                parsed,
+                &view,
+                &serde_json::json!({"instructions":view.instructions}),
+            );
+            let audit::ExperienceLoadAudit::Observed {
+                materialization,
+                candidates,
+                ..
+            } = audit::read(&reader, &ctx.project_id, &action.id).unwrap()
+            else {
+                panic!("missing receipt")
+            };
+            assert_eq!(materialization.limits.unwrap().load_count, final_count);
+            assert_eq!(materialization.loaded_count, final_count as usize);
+            assert_eq!(materialization.skill_revision, parsed.source_digest);
+            assert_eq!(
+                materialization.entry_source_revision.as_deref(),
+                Some(governed.as_str())
+            );
+            assert_eq!(
+                candidates
+                    .iter()
+                    .filter(|c| c.match_reason == "load_limit")
+                    .count(),
+                2 - final_count as usize
+            );
+        }
+    }
+
     #[test]
     fn experience_old_file_observation_cannot_invalidate_new_approved_revision() {
         use std::sync::mpsc;
@@ -1489,7 +1814,7 @@ mod tests {
     proptest! {
         #[test]
         fn exact_key_is_idempotent_and_conditions_are_sets(body in "[a-zA-Z \n]{1,80}", note in "[a-zA-Z ]{0,30}") {
-            let conditions = ExperienceConditions { roles: vec!["b".into(), "a".into(), "b".into()], stages: vec![], paths: vec![] };
+            let conditions = ExperienceConditions { roles: vec!["b".into(), "a".into(), "b".into()], stages: vec![], paths: vec![], ..Default::default() };
             let key = content_key(&body, &note, &conditions);
             prop_assert_eq!(&key, &content_key(&key.0, &key.1, &key.2));
             let mut reordered = conditions;

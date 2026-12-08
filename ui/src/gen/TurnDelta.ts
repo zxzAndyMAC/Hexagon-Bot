@@ -5,7 +5,7 @@
  * emit 到 webview，UI 按 agent 挂流式气泡。**不落库、不回放**——
  * 持久层仍只收最终拼装文本（spec「持久层只存成品」）。
  */
-export type TurnDelta = { agent_id: string, stage_run_id: string | null, 
+export type TurnDelta = { root_turn_id?: number, turn_id?: number, envelope_id?: number, attempt_id?: string, agent_id: string, stage_run_id: string | null, 
 /**
  * 本回合第几次模型调用（plan_first 的方案调用=0，工具循环轮 1..）。
  * UI 用 (agent_id, call) 分段：新一轮调用另起一段。

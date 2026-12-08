@@ -20,6 +20,6 @@ export function useShellLayout(): ShellLayout {
   const sideHidden = useUiStore((s) => s.focusSnapshot != null)
   const canvasOpen = useUiStore((s) => s.canvasOpen)
   const canvas = useUiStore((s) => s.canvasLayout)
-  const usage = useUiStore((s) => s.usageView)
+  const usage = useUiStore((s) => s.usageView || s.runtimeView)
   return resolveShell({ windowWidth, side, sideHidden, canvasOpen, canvas, usage })
 }

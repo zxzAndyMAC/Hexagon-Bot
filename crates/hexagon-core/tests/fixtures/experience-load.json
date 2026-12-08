@@ -1,0 +1,275 @@
+{
+  "loads": [
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "active",
+          "matched"
+        ]
+      ],
+      "case": "initial",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n"
+    },
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "active",
+          "matched"
+        ]
+      ],
+      "case": "repeat",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n"
+    },
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "active",
+          "matched"
+        ]
+      ],
+      "case": "legacy",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n"
+    },
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "active",
+          "matched"
+        ],
+        [
+          "exp2",
+          1,
+          "active",
+          "matched"
+        ]
+      ],
+      "case": "delivered_artifact",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp2]\nBEFORE_EDIT\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[\"work-a0.md\"]}\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n"
+    },
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "active",
+          "matched"
+        ],
+        [
+          "exp2",
+          1,
+          "active",
+          "missing_paths"
+        ],
+        [
+          "exp3",
+          1,
+          "active",
+          "matched"
+        ],
+        [
+          "exp4",
+          1,
+          "active",
+          "role_mismatch"
+        ],
+        [
+          "exp5",
+          1,
+          "active",
+          "matched"
+        ]
+      ],
+      "case": "same_stage_no_artifacts",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp3]\nSTAGE_ONLY\n\nConditions: {\"roles\":[],\"stages\":[\"fixture-run-1\"],\"paths\":[]}\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n\n[Experience exp5]\n😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n"
+    },
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "active",
+          "matched"
+        ],
+        [
+          "exp2",
+          1,
+          "active",
+          "missing_paths"
+        ],
+        [
+          "exp3",
+          1,
+          "active",
+          "stage_mismatch"
+        ],
+        [
+          "exp4",
+          1,
+          "active",
+          "role_mismatch"
+        ],
+        [
+          "exp5",
+          1,
+          "active",
+          "matched"
+        ]
+      ],
+      "case": "same_name_new_run",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n\n[Experience exp5]\n😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n"
+    },
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "active",
+          "matched"
+        ],
+        [
+          "exp2",
+          1,
+          "active",
+          "missing_paths"
+        ],
+        [
+          "exp3",
+          1,
+          "active",
+          "stage_mismatch"
+        ],
+        [
+          "exp4",
+          1,
+          "active",
+          "role_mismatch"
+        ],
+        [
+          "exp5",
+          1,
+          "active",
+          "entry_limit"
+        ]
+      ],
+      "case": "entry_budget",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n\n[Experience omitted by limits: 1]\n"
+    },
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "active",
+          "matched"
+        ],
+        [
+          "exp2",
+          1,
+          "active",
+          "missing_paths"
+        ],
+        [
+          "exp3",
+          1,
+          "active",
+          "stage_mismatch"
+        ],
+        [
+          "exp4",
+          1,
+          "active",
+          "role_mismatch"
+        ],
+        [
+          "exp5",
+          1,
+          "active",
+          "load_limit"
+        ]
+      ],
+      "case": "load_budget",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n\n[Experience omitted by limits: 1]\n"
+    },
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "revoked",
+          "inactive"
+        ],
+        [
+          "exp2",
+          1,
+          "active",
+          "missing_paths"
+        ],
+        [
+          "exp3",
+          1,
+          "active",
+          "stage_mismatch"
+        ],
+        [
+          "exp4",
+          1,
+          "active",
+          "role_mismatch"
+        ],
+        [
+          "exp5",
+          1,
+          "active",
+          "matched"
+        ]
+      ],
+      "case": "revoked",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp5]\n😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n"
+    },
+    {
+      "candidates": [
+        [
+          "exp1",
+          1,
+          "revoked",
+          "inactive"
+        ],
+        [
+          "exp2",
+          1,
+          "active",
+          "missing_paths"
+        ],
+        [
+          "exp3",
+          1,
+          "changed",
+          "inactive"
+        ],
+        [
+          "exp4",
+          1,
+          "active",
+          "role_mismatch"
+        ],
+        [
+          "exp5",
+          1,
+          "active",
+          "matched"
+        ]
+      ],
+      "case": "changed",
+      "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp5]\n😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n"
+    }
+  ],
+  "wire_instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n"
+}

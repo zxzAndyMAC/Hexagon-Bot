@@ -1,3 +1,4 @@
+import { liveTurnKey } from './liveTurn'
 import type { TimelineFacts } from './gen/TimelineFacts'
 import type { ProjectIdentity } from './gen/ProjectIdentity'
 import type { TimelineToolStreamKey } from './gen/TimelineToolStreamKey'
@@ -43,7 +44,7 @@ export type FileTreeAction = 'new-file' | 'new-folder' | 'refresh'
 /// 界面作用域（ui-audit 票 01）：全局快捷键分发按它裁决。
 /// 非 workbench 时裁决类快捷键不得触发——设置页/命令面板打开期间，
 /// 键盘批准会作用于看不见的待决卡（P0-1）。
-export type ModalScope = 'workbench' | 'settings' | 'palette' | 'flow'
+export type ModalScope = 'workbench' | 'settings' | 'palette' | 'flow' | 'runtime'
 
 /// toast 通知（ui-audit 票 01/04）：用户发起变更的失败出口。
 /// 轮询类错误不得走这里刷屏（调用方节流）。
@@ -201,6 +202,12 @@ interface UiState extends ThemeSlice {
   /// 画布宽度与全宽（`hexagon.layout.canvas`，interaction §1）。
   canvasLayout: CanvasLayout
   /// 用量详情占满主区（interaction §10）；与画布全宽一起构成主区视图三态（layout.ts mainView）。
+  runtimePage: 'runs' | 'capabilities'
+  capabilityAgent: string | null
+  openAgentCapabilities: (id?: string) => void
+  runtimeView: boolean
+  runtimeEvidenceTarget: { event: number; epoch: number } | null
+  openRuntimeOverview: (event?: number) => void
   usageView: boolean
   /// 专注模式（⌘.，R-06）：非 null 即开启——侧栏隐藏、画布关闭、节点轨隐藏。
   focusSnapshot: FocusSnapshot | null
@@ -249,7 +256,7 @@ interface UiState extends ThemeSlice {
   /// 拉到同 agent 的持久 agent_message（id > afterEventId）才清缓冲，
   /// 消除 done→持久化之间的内容空窗与排版跳变。超 STREAM_HANDOFF_MS
   /// 未等到（turn_failed 无消息等路径）兜底清除，防泄漏。
-  streamDone: Record<string, { afterEventId: number; at: number; hydrating?: boolean }>
+  streamDone: Record<string, { afterEventId: number; at: number; turnId?:number; agentId?:string; hydrating?: boolean }>
   /// bash 输出瞬时缓冲（exec-cards 票 04）：`${agentId}:${seq}` → 追加文本
   /// （stdout/stderr 按到达序混排）。瞬时态——tool_result 落地后卡体改渲
   /// result.output，缓冲即清。seq 缺席（resolve 等非回合路径）落 `·` 键。
@@ -353,7 +360,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       team: [], artifacts: [], avatars: {}, avatarHashes: {}, providers: null,
       usageTotal: null, usageRows: [], usageSeries7d: [], contextPressure: null,
       projectName: '', autonomy: 'L0', mode: 'pack', fastRole: null, packName: null, mcpPending: false,
-      tabs: [], activeTab: null, canvasOpen: false, usageView: false, flowDialogOpen: false, sessionLaterOpen: false,
+      tabs: [], activeTab: null, canvasOpen: false, runtimeView: false, runtimePage: 'runs', capabilityAgent: null, runtimeEvidenceTarget: null, usageView: false, flowDialogOpen: false, sessionLaterOpen: false,
       fileEdits: {}, fileTreeReq: null, confirmReq: null, intakeDraft: false, away: false,
       evidenceRevision: s.evidenceRevision + 1,
       timelineFacts: null, factsError: null, sessionSummary: null, sessionError: null, timeline: [], timelineCaughtUp: false,
@@ -386,7 +393,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   sideLayout: readSideLayout(localStorage),
   canvasOpen: false,
   canvasLayout: readCanvasLayout(localStorage),
-  usageView: false,
+  runtimeView: false, runtimePage: 'runs', capabilityAgent: null, usageView: false, runtimeEvidenceTarget: null,
   focusSnapshot: null,
   agentScreenAvailable: false,
   agentScreenReq: 0,
@@ -485,7 +492,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       tabs: withTab(s.tabs, t),
       activeTab: t.id,
       canvasOpen: true,
-      usageView: false,
+      runtimeView: false, usageView: false,
     })),
   // 最后一个页签关闭时画布关闭（interaction §6）。未保存的文件先过离开确认（canvas#leave）。
   closeTab: (id) => get().closeTabs([id]),
@@ -515,38 +522,40 @@ export const useUiStore = create<UiState>((set, get) => ({
   streamDone: {},
   toolStreams: {},
   waitingSince: {},
-  applyToolOutput: (d) =>
-    set((s) => ({
-      toolStreamKeys: d.seq == null ? s.toolStreamKeys : { ...s.toolStreamKeys,
-        [`${d.agent_id}:${d.seq}`]: { agent_id: d.agent_id, seq: d.seq } },
-      toolStreams: {
-        ...s.toolStreams,
-        [`${d.agent_id}:${d.seq ?? '·'}`]:
-          ((s.toolStreams[`${d.agent_id}:${d.seq ?? '·'}`] ?? '') + d.text).slice(-TOOL_STREAM_CAP),
-      },
-    })),
+  applyToolOutput: (d) => {
+    // I09: a reused agent/seq, including direct calls with null seq, cannot
+    // identify the producer after a saved approval or a parallel child call.
+    if (!d.action_id || d.call_event == null) return
+    const key = { agent_id: d.agent_id, seq: d.seq ?? '', action_id: d.action_id, call_event: d.call_event }
+    const id = JSON.stringify([key.call_event, key.action_id])
+    set(s => ({
+      toolStreamKeys: { ...s.toolStreamKeys, [id]: key },
+      toolStreams: { ...s.toolStreams, [id]: ((s.toolStreams[id] ?? '') + d.text).slice(-TOOL_STREAM_CAP) },
+    }))
+  },
   applyDelta: (d) =>
     set((s) => {
+      const key = liveTurnKey(d.agent_id,d.turn_id)
       if (d.done) {
         // 票 08：done 只标完结不清缓冲——气泡原地转为落位样式，
         // 持久化确认（refreshFast 拉到同 agent 消息）后才交接。
         const waitingSince = { ...s.waitingSince }
-        delete waitingSince[d.agent_id] // 等网旗随回合收口兜底清除（票 NR-02）
+        delete waitingSince[key] // 等网旗随回合收口兜底清除（票 NR-02）
         return {
           streamDone: {
             ...s.streamDone,
-            [d.agent_id]: { afterEventId: s.timelineFacts?.latest_event_id ?? 0, at: Date.now(), hydrating: s.timelineFacts == null },
+            [key]: { turnId:d.turn_id, agentId:d.agent_id, afterEventId: s.timelineFacts?.latest_event_id ?? 0, at: Date.now(), hydrating: s.timelineFacts == null },
           },
           waitingSince,
         }
       }
       const plans = { ...s.plans }
-      if (d.plan != null) plans[d.agent_id] = d.reset ? '' : (plans[d.agent_id] ?? '') + d.plan
+      if (d.plan != null) plans[key] = d.reset ? '' : (plans[key] ?? '') + d.plan
       const streams = { ...s.streams }
       const thinkings = { ...s.thinkings }
       const waitingSince = { ...s.waitingSince }
-      const cur = { ...(streams[d.agent_id] ?? {}) }
-      const curT = { ...(thinkings[d.agent_id] ?? {}) }
+      const cur = { ...(streams[key] ?? {}) }
+      const curT = { ...(thinkings[key] ?? {}) }
       // reset=瞬时重试：本次调用的已收文本和思考作废（重试会重吐全文）
       if (d.reset) {
         cur[d.call] = ''
@@ -555,12 +564,12 @@ export const useUiStore = create<UiState>((set, get) => ({
         cur[d.call] = (cur[d.call] ?? '') + d.text
         if (d.thinking) curT[d.call] = (curT[d.call] ?? '') + d.thinking
       }
-      streams[d.agent_id] = cur
-      if (d.reset || Object.values(curT).some((x) => x.length > 0)) thinkings[d.agent_id] = curT
+      streams[key] = cur
+      if (d.reset || Object.values(curT).some((x) => x.length > 0)) thinkings[key] = curT
       // 票 NR-02：等网旗——true 帧记进入时刻（幂等：重进不重置起点），
       // 其余帧一律清除（正常增量/显式清旗帧都是「网回来了」的信号）。
-      if (d.waiting) waitingSince[d.agent_id] = waitingSince[d.agent_id] ?? Date.now()
-      else delete waitingSince[d.agent_id]
+      if (d.waiting) waitingSince[key] = waitingSince[key] ?? Date.now()
+      else delete waitingSince[key]
       return { streams, thinkings, plans, waitingSince }
     }),
   setSideLayout: (next) => {
@@ -580,10 +589,10 @@ export const useUiStore = create<UiState>((set, get) => ({
     if (cur.full !== full) get().setCanvasLayout({ ...cur, full })
   },
   // ⌥⌘B：开画布不新增页签（无页签时显示空态，interaction §6）；从用量详情打开时先回对话。
-  setCanvasOpen: (v) => set(v ? { canvasOpen: true, usageView: false } : { canvasOpen: false }),
+  setCanvasOpen: (v) => set(v ? { canvasOpen: true, runtimeView: false, usageView: false } : { canvasOpen: false }),
   toggleCanvas: () => {
     const s = get()
-    s.setCanvasOpen(!(s.canvasOpen && !s.usageView))
+    s.setCanvasOpen(!(s.canvasOpen && !s.usageView && !s.runtimeView))
   },
   setCanvasLayout: (next) => {
     writeCanvasLayout(localStorage, next)
@@ -591,8 +600,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
   toggleCanvasFull: () => {
     const s = get()
-    if (!s.canvasOpen || s.usageView) {
-      set({ canvasOpen: true, usageView: false })
+    if (!s.canvasOpen || s.usageView || s.runtimeView) {
+      set({ canvasOpen: true, runtimeView: false, usageView: false })
       if (!s.canvasLayout.full) get().setCanvasLayout({ ...s.canvasLayout, full: true })
       return
     }
@@ -600,20 +609,30 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
   showConversation: () => {
     const s = get()
-    if (s.usageView) set({ usageView: false })
+    if (s.runtimeView || s.usageView) set({ runtimeView: false, usageView: false })
     if (s.canvasOpen && s.canvasLayout.full) get().setCanvasLayout({ ...s.canvasLayout, full: false })
   },
-  openUsageDetail: () => set({ usageView: true }),
+  openRuntimeOverview: (event) => {
+    const s = get()
+    if (s.focusSnapshot) s.toggleFocusMode()
+    set({ runtimeView: true, runtimePage: 'runs', usageView: false, runtimeEvidenceTarget: event === undefined ? null : { event, epoch: s.projectEpoch } })
+  },
+  openAgentCapabilities: id => {
+    const s = get()
+    if (s.focusSnapshot) s.toggleFocusMode()
+    set({ runtimeView: true, usageView: false, runtimePage: 'capabilities', capabilityAgent: id ?? s.capabilityAgent, runtimeEvidenceTarget: null })
+  },
+  openUsageDetail: () => set({ runtimeView: false, usageView: true }),
   // 只关画布、藏侧栏与节点轨，不动侧栏 / 画布的布局记忆：恢复时原样回来（R-06：纯界面态）。
   toggleFocusMode: () => {
     const s = get()
     if (s.focusSnapshot) set({ focusSnapshot: null, canvasOpen: s.focusSnapshot.canvasOpen })
-    else set({ focusSnapshot: { canvasOpen: s.canvasOpen }, canvasOpen: false, usageView: false })
+    else set({ focusSnapshot: { canvasOpen: s.canvasOpen }, canvasOpen: false, runtimeView: false, usageView: false })
   },
   setFlowDialogOpen: (v) => set({ flowDialogOpen: v }),
   setSessionLaterOpen: (v) => set({ sessionLaterOpen: v }),
   requestAgentScreen: () => set((s) => ({ agentScreenReq: s.agentScreenReq + 1 })),
-  openPendingDialog: () => set({ pendingDialogOpen: true }),
+  openPendingDialog: () => { if (get().runtimeView) get().showConversation(); set({ pendingDialogOpen: true }) },
   closePendingDialog: () => {
     const s = get()
     set({ pendingDialogOpen: false, dismissedPendingKeys: humanKeys(s.pending, s.reviewRows) })
@@ -761,22 +780,25 @@ export const useUiStore = create<UiState>((set, get) => ({
       if ((get().timelineFacts?.latest_event_id ?? -1) > facts.latest_event_id) return
       set(s => {
         const plans = { ...s.plans }
-        for (const plan of facts.latest_plans) if (plans[plan.agent_id]?.trim() === plan.text.trim()) delete plans[plan.agent_id]
+        for (const plan of facts.latest_plans) {
+          const key = liveTurnKey(plan.agent_id,plan.turn_id)
+          if (plans[key]?.trim() === plan.text.trim()) delete plans[key]
+        }
         const streamDone = { ...s.streamDone }, streams = { ...s.streams }, thinkings = { ...s.thinkings }
         const now = Date.now()
         for (const [agent, mark] of Object.entries(streamDone)) {
           if (mark.hydrating) {
-            streamDone[agent] = { afterEventId: facts.latest_event_id, at: now }
+            streamDone[agent] = { ...mark, hydrating:false, afterEventId: facts.latest_event_id, at: now }
             continue
           }
-          const receipt = facts.latest_agent_messages.find(item => item.agent_id === agent)
+          const receipt = facts.latest_agent_messages.find(item => item.agent_id === (mark.agentId ?? agent) && (mark.turnId == null || item.turn_id === mark.turnId))
           if ((receipt && receipt.event_id > mark.afterEventId) || now - mark.at > STREAM_HANDOFF_MS) {
             delete streamDone[agent]; delete streams[agent]; delete thinkings[agent]; delete plans[agent]
           }
         }
         const toolStreams = { ...s.toolStreams }, toolStreamKeys = { ...s.toolStreamKeys }
         for (const key of facts.settled_tool_streams) {
-          const id = `${key.agent_id}:${key.seq}`
+          const id = JSON.stringify([key.call_event,key.action_id])
           delete toolStreams[id]; delete toolStreamKeys[id]
         }
         return { timelineFacts: facts, factsError: null, plans, streams, thinkings, streamDone, toolStreams, toolStreamKeys }

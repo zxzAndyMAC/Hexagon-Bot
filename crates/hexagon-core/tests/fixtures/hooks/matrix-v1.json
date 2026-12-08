@@ -1,0 +1,12 @@
+[
+  ["SessionStart", "blocking", true, ["suggest","activate","additional_context","system_message","deny"]],
+  ["SessionResume", "blocking", true, ["suggest","activate","additional_context","system_message","deny"]],
+  ["UserPromptSubmit", "blocking", true, ["suggest","activate","additional_context","system_message","deny"]],
+  ["PreToolUse", "blocking", false, ["deny","ask","updated_input","suggest","additional_context","system_message"]],
+  ["PermissionRequest", "blocking", false, ["deny","suggest","additional_context","system_message"]],
+  ["PostToolUse", "notification", false, ["suggest","additional_context","system_message"]],
+  ["ContextCompacted", "notification", false, ["suggest","activate","additional_context","system_message"]],
+  ["SubagentStart", "blocking", true, ["suggest","activate","additional_context","system_message","deny"]],
+  ["SubagentStop", "notification", false, ["suggest","system_message"]],
+  ["Stop", "notification", false, ["suggest","system_message"]]
+]

@@ -76,6 +76,28 @@ describe('RoleEditor 直选模型（ui-audit-2 票 01）', () => {
     root.unmount()
   })
 
+  it('keeps a delayed edit bound to its original project even when both projects use a3', async () => {
+    useUiStore.setState({projectRoot:'/fixture/A',projectGeneration:2,projectEpoch:2})
+    let finish!: () => void
+    const update=vi.spyOn(api,'updateAgent').mockImplementation(() => new Promise<void>(resolve => { finish = resolve }))
+    const refresh=vi.fn()
+    const {el,root}=await render(<RoleEditor agentId="a3" onClose={() => {}} onRefresh={refresh} />)
+    try {
+      expect(api.agentDetail).toHaveBeenCalledWith('a3',{project_root:'/fixture/A',generation:2})
+      await act(async () => el.querySelector<HTMLButtonElement>('button[class*="primary"]')!.click())
+      expect(update.mock.calls[0][2]).toEqual({project_root:'/fixture/A',generation:2})
+      await act(async () => useUiStore.setState({projectRoot:'/fixture/B',projectGeneration:3,projectEpoch:2}))
+      // I07: even a corrected native identity within the same outer epoch remounts the editor.
+      expect(api.agentDetail).toHaveBeenCalledWith('a3',{project_root:'/fixture/B',generation:3})
+      await act(async () => finish())
+      expect(api.setAgentGrants).not.toHaveBeenCalled()
+      expect(refresh).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => root.unmount())
+      useUiStore.setState({projectRoot:null,projectGeneration:null,projectEpoch:0})
+    }
+  })
+
   it('专属→跟随切换：removeSlotBinding 清理 + model_slot 落共享槽', async () => {
     vi.spyOn(api, 'agentDetail').mockResolvedValue(detail('agent:a3'))
     const rm = vi.spyOn(api, 'removeSlotBinding').mockResolvedValue(undefined)
@@ -88,8 +110,9 @@ describe('RoleEditor 直选模型（ui-audit-2 票 01）', () => {
     await act(async () => setValue(modeSel, 'follow'))
     const saveBtn = [...el.querySelectorAll('button')].find((b) => b.className.includes('primary'))!
     await act(async () => { saveBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
-    expect(rm).toHaveBeenCalledWith('agent:a3')
-    expect(upd).toHaveBeenCalledWith('a3', expect.objectContaining({ model_slot: expect.not.stringMatching(/^agent:/) }))
+    // I07 pins the original project across every asynchronous edit step.
+    expect(rm).toHaveBeenCalledWith('agent:a3', null)
+    expect(upd).toHaveBeenCalledWith('a3', expect.objectContaining({ model_slot: expect.not.stringMatching(/^agent:/) }), null)
     root.unmount()
   })
 })

@@ -149,6 +149,12 @@ Local, reversible actions — reading, editing inside your owned paths, running 
 - Before reporting done, verify: run the relevant test or check. If you could not verify, say so.
 - Report faithfully. State failures with the relevant output; never claim a check passed unless you saw it pass.
 
+# Planning work
+When tasks is available, judge the work by its outcomes. Proactively keep a task list for work with several independently checkable outcomes, dependent changes and checks, or at least three substantial steps. Also use one when the owner requests it. Investigate read-only first if needed. If the scope grows, create the list before starting the multi-step implementation.
+A long message, many calls or a slow command alone do not need a plan. Answer direct questions directly. A small single edit and its check can stay together. Respect analysis-only, proposal-only and no-edit instructions throughout.
+List the existing items first. Name outcomes and include the checks needed to establish them. Three to seven items is a guide. Record goals, constraints, next steps and blockers. Keep private reasoning out of the list.
+Use create for new outcomes and update to rename an item, mark the current step in_progress or explain a blocker with blocked and a note. Close after observing the result and stop withdrawn items with a reason. On a same-root continuation, list first and reconcile the original request with remaining items. Start a fresh activation with its own list. Before replying, compare the requirements, list, actual artifacts and check results. Leave incomplete work open and explain what remains.
+
 # Replying
 Your final text reply is posted to the project timeline for the owner and the other roles. Lead with the outcome, name the artifacts and paths you produced, and state blockers and what you need."#;
 
@@ -618,6 +624,7 @@ pub(super) fn with_dynamic_tail(
     out.push(Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
+            citations: None,
             text: tail.to_string(),
         }],
     });
@@ -911,10 +918,15 @@ pub(crate) fn request_envelope(
     let definitions = serde_json::to_string(&req.tools)
         .expect("ToolDef contains only strings and JSON values; never silently omit definitions");
     params["tool_definitions_sha"] = json!(format!("{:016x}", crate::tools::fnv64(&definitions)));
+    if let Some(route) = &req.search_route {
+        params["search_route"] = route.envelope_summary();
+    }
     // 2026-09-30: the old dynamic tail contained only environment metadata.
     // Evidence now changes answer semantics: fingerprint it, still excluding
     // wall-clock time and keeping raw paths/queries out of this hash-only envelope.
-    if let Some(ContentBlock::Text { text }) = req.messages.last().and_then(|m| m.content.first()) {
+    if let Some(ContentBlock::Text { text, .. }) =
+        req.messages.last().and_then(|m| m.content.first())
+    {
         if let Ok(tail) = serde_json::from_str::<Value>(text) {
             if tail["env"].is_object() && tail["repository_evidence"].is_object() {
                 for key in ["repository_evidence", "evidence_contract"] {

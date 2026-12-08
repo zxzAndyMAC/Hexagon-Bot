@@ -18,10 +18,11 @@ function steered(all: TimelineItem[], wanted: number[]) {
     .map(item => Number(item.event.payload.msg_id)).filter(id => wanted.includes(id))
 }
 export function mockTimelineWindow(all: TimelineItem[], request: TimelineWindowRequest): TimelineWindowPage {
+  const isCloseout=(item:TimelineItem)=>item.event.kind==='system' && item.event.payload.kind==='task_closeout' && item.event.payload.visible===true
   const filtered = all.filter(item => (!request.agent_id || item.event.agent_id === request.agent_id) && (
-    request.filter === 'all' || request.filter === 'messages' && !!item.message ||
+    request.filter === 'all' || request.filter === 'messages' && (!!item.message || isCloseout(item)) ||
     request.filter === 'decisions' && DECISION_KINDS.has(item.event.kind) || request.filter === 'story' && (
-      !!item.message || DECISION_KINDS.has(item.event.kind) || ['turn_started', 'turn_failed'].includes(item.event.kind) ||
+      !!item.message || isCloseout(item) || DECISION_KINDS.has(item.event.kind) || ['turn_started', 'turn_failed'].includes(item.event.kind) ||
       item.event.kind === 'system' && SYS_HIGH_RISK.has(String(item.event.payload.kind)))))
   const n = Math.max(1, Math.min(500, request.limit))
   const cursor = request.cursor
@@ -46,7 +47,7 @@ export function mockTimelineWindow(all: TimelineItem[], request: TimelineWindowR
   for (const item of all) {
     const event = item.event
     if (event.kind === 'turn_started') {
-      const turn = { start_id: event.id, end_id: null, agent_id: event.agent_id, started_at: event.created_at, ended_at: null, failed: false, tool_call_count: 0 }
+      const turn = { ...(event.payload.task_plan_fixture ? {task_root_id:event.id}:{}), start_id: event.id, end_id: null, agent_id: event.agent_id, started_at: event.created_at, ended_at: null, failed: false, tool_call_count: 0 }
       open.set(event.agent_id, turn); turns.push(turn)
     } else {
       const turn = open.get(event.agent_id)
@@ -90,7 +91,8 @@ export function mockTimelineFacts(all: TimelineItem[], request: TimelineFactsReq
     }
   }
   const pairs = pairToolCalls(all)
-  facts.settled_tool_streams = request.watched_tool_streams.filter(key => pairs.some(call => call.result && call.called.event.agent_id === key.agent_id && String(call.called.event.payload.seq) === key.seq))
+  facts.settled_tool_streams = request.watched_tool_streams.filter(key => pairs.some(call => call.result && call.called.event.agent_id === key.agent_id &&
+    (key.call_event != null ? call.called.event.id === key.call_event && call.called.event.payload.action_id === key.action_id : String(call.called.event.payload.seq) === key.seq)))
   return facts
 }
 export function mockTimelineNodes(all: TimelineItem[], request: TimelineNodesRequest): TimelineNodesPage {

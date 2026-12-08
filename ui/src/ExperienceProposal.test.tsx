@@ -2,6 +2,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import './i18n'
+import i18n from 'i18next'
 import { api } from './api'
 import { ExperienceProposal } from './components/ExperienceProposal'
 
@@ -25,6 +26,7 @@ it('shows the host source and explicit target alongside conditions without grant
   expect(host.textContent).toContain('author-1')
   expect(host.textContent).toContain('artifact-1')
   expect(host.textContent).toContain('src/parser')
+  expect(host.textContent).toContain(i18n.t('experience.delivered_artifacts'))
   expect(host.querySelector('button')).toBeNull()
   await act(async () => root.unmount())
 })

@@ -176,7 +176,7 @@ fn last_request_text(p: &ScriptedProvider) -> String {
         .iter()
         .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
-            crate::provider::ContentBlock::Text { text } => Some(text.clone()),
+            crate::provider::ContentBlock::Text { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -1034,9 +1034,13 @@ fn unstarted_supplemental_open_todo_keeps_rescue() {
                 json!({"action":"create", "title":"unfinished verification"}),
             )]),
             text_response("observed"),
+            // R11: the root's open item earns one real closeout request.
+            text_response("Verification is still outstanding."),
         ])),
     );
     owner_says(&wb, "@后端 inspect once");
+    let remaining:i64=wb.db.conn().query_row("SELECT json_extract(payload,'$.counts.open') FROM events WHERE json_extract(payload,'$.kind')='task_closeout' AND json_extract(payload,'$.visible')=1",[],|r|r.get(0)).unwrap();
+    assert_eq!(remaining, 1);
     clock.advance(PAST);
     assert_ne!(wb.stall_tick().unwrap(), StallTick::Wait("closed"));
 }

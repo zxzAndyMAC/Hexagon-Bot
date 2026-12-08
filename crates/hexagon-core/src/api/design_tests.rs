@@ -52,6 +52,7 @@ fn owner_design_choice_continues_the_proposers_real_task() {
     .unwrap();
     let response = || ChatResponse {
         content: vec![ContentBlock::Text {
+            citations: None,
             text: "Continue the confirmed design".into(),
         }],
         stop: StopReason::EndTurn,

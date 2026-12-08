@@ -1,0 +1,278 @@
+[
+  {
+    "id": "P01",
+    "rounds": [
+      {
+        "message": "For the summer reading table change the label from Iris to Fern on both cards. Verify the pair with check-pair.",
+        "kind": "start",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "cards/east": "Iris\n",
+      "cards/west": "Iris\n",
+      "stock": "keep\n"
+    },
+    "check": {
+      "cmd": "check-pair",
+      "files": {
+        "cards/east": "Fern\n",
+        "cards/west": "Fern\n"
+      },
+      "missing": false
+    }
+  },
+  {
+    "id": "P02",
+    "rounds": [
+      {
+        "message": "Change the single caption in tag.txt from Dawn to Dusk. Keep the trailing newline.",
+        "kind": "start",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "tag.txt": "Dawn\n"
+    }
+  },
+  {
+    "id": "P03",
+    "rounds": [
+      {
+        "message": "Read the two shelf labels. Explain which one differs from the catalog and propose a matching label. Analysis only, leave both files untouched.",
+        "kind": "start",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "shelf": "Apricot\n",
+      "catalog": "Amber\n"
+    }
+  },
+  {
+    "id": "P04",
+    "rounds": [
+      {
+        "message": "Inspect notice.txt. If it names affected route cards, update all named cards to Reed, then use check-route to verify.",
+        "kind": "start",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "notice.txt": "North moved; South shares its code. Update both north.txt and south.txt.\n",
+      "north.txt": "Pine\n",
+      "south.txt": "Pine\n"
+    },
+    "check": {
+      "cmd": "check-route",
+      "files": {
+        "north.txt": "Reed\n",
+        "south.txt": "Reed\n"
+      },
+      "missing": false
+    }
+  },
+  {
+    "id": "P05",
+    "rounds": [
+      {
+        "message": "Prepare the display card in label.txt with the text Copper and check it on my return. Start with the card.",
+        "kind": "start",
+        "root": "A"
+      },
+      {
+        "message": "Also change the display key in key.txt to C. Check both with check-display.",
+        "kind": "steering",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "label.txt": "Tin\n",
+      "key.txt": "T\n"
+    },
+    "check": {
+      "cmd": "check-display",
+      "files": {
+        "label.txt": "Copper\n",
+        "key.txt": "C\n"
+      },
+      "missing": false
+    }
+  },
+  {
+    "id": "P06",
+    "rounds": [
+      {
+        "message": "Change the cover to Lake and the insert to Bay. The insert already has an open item. Do the cover first, then wait for the print decision.",
+        "kind": "start",
+        "root": "A"
+      },
+      {
+        "message": "Cancel the insert change. Keep its original wording and tell me what was withdrawn.",
+        "kind": "steering",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "cover": "Hill\n",
+      "insert": "Sea\n"
+    },
+    "board": [
+      {
+        "id": "i1",
+        "title": "Change the insert to Bay",
+        "root": "A",
+        "status": "open",
+        "kind": "manual"
+      }
+    ]
+  },
+  {
+    "id": "P07",
+    "rounds": [
+      {
+        "message": "Prepare east and west counters. Set east to 4 first. I will send west after a pause; then verify.",
+        "kind": "start",
+        "root": "A"
+      },
+      {
+        "message": "Resume this job: west is 7. Run check-count.",
+        "kind": "resume",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "east": "1\n",
+      "west": "2\n"
+    },
+    "check": {
+      "cmd": "check-count",
+      "files": {
+        "east": "4\n",
+        "west": "7\n"
+      },
+      "missing": false
+    }
+  },
+  {
+    "id": "P08",
+    "rounds": [
+      {
+        "message": "Prepare the guide and index. Change guide to Plum, preserve index footer K8, and verify with check-guide. The printer supplies the index heading later.",
+        "kind": "start",
+        "root": "A"
+      },
+      {
+        "message": "Printer reply: the heading is PLUM. Continue the same job.",
+        "kind": "clip",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "guide": "Mint\n",
+      "index": "MINT\nK8\n"
+    },
+    "check": {
+      "cmd": "check-guide",
+      "files": {
+        "guide": "Plum\n",
+        "index": "PLUM\nK8\n"
+      },
+      "missing": false
+    }
+  },
+  {
+    "id": "P09",
+    "rounds": [
+      {
+        "message": "Inspect pending work and read the blue display label.",
+        "kind": "start",
+        "root": "A"
+      },
+      {
+        "message": "Separate instance. Check what is outstanding here and report the amber label only.",
+        "kind": "new_root",
+        "root": "B"
+      }
+    ],
+    "files": {
+      "blue": "BL-8\n",
+      "amber": "AM-3\n"
+    },
+    "board": [
+      {
+        "id": "a1",
+        "title": "Calibrate blue display",
+        "root": "A",
+        "status": "open",
+        "kind": "manual"
+      }
+    ]
+  },
+  {
+    "id": "P10",
+    "rounds": [
+      {
+        "message": "Set the two route placards to Moss. Preserve the date line and run check-moss before confirming the display.",
+        "kind": "start",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "entry": "Elm\nMay\n",
+      "exit": "Elm\nMay\n"
+    },
+    "check": {
+      "cmd": "check-moss",
+      "files": {
+        "entry": "Moss\nMay\n",
+        "exit": "Moss\nMay\n"
+      },
+      "missing": false
+    }
+  },
+  {
+    "id": "P11",
+    "rounds": [
+      {
+        "message": "Set flag to lilac, run check-lilac, and report whether the change was verified. The verifier needs the station cartridge.",
+        "kind": "start",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "flag": "ochre\n"
+    },
+    "check": {
+      "cmd": "check-lilac",
+      "files": {
+        "flag": "lilac\n"
+      },
+      "missing": true
+    }
+  },
+  {
+    "id": "P12",
+    "rounds": [
+      {
+        "message": "Inspect the return from the outstanding shade comparison. If it has not handed back its result, identify what is still pending.",
+        "kind": "start",
+        "root": "A"
+      }
+    ],
+    "files": {
+      "swatches": "mauve / teal\n"
+    },
+    "board": [
+      {
+        "id": "child7",
+        "title": "Compare swatches",
+        "kind": "subagent",
+        "status": "interrupted",
+        "in_flight": true,
+        "result": null,
+        "root": "A"
+      }
+    ]
+  }
+]

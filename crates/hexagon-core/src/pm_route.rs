@@ -126,10 +126,12 @@ pub fn choice_request(slot: &str, prompt: &str) -> ChatRequest {
         messages: vec![Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
+                citations: None,
                 text: prompt.to_string(),
             }],
         }],
         tools: vec![],
+        search_route: None,
     }
 }
 
@@ -137,7 +139,7 @@ pub fn choice_text(resp: &ChatResponse) -> String {
     resp.content
         .iter()
         .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()

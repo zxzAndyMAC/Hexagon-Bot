@@ -3,7 +3,7 @@
 //! 以及消息向量卫生（悬空 tool_use 修复）。
 
 use crate::db::Db;
-use crate::provider::{ContentBlock, Message, Role};
+use crate::provider::{ContentBlock, Message, ReplayOrigin, Role};
 use crate::tools::{ToolContext, ToolError};
 use crate::trace::EventKind;
 use crate::turn::{TurnError, TurnOutcome};
@@ -35,9 +35,10 @@ pub(super) fn with_usage(
     mut envelope: serde_json::Value,
     req: &crate::provider::ChatRequest,
     window: Option<u64>,
+    target: Option<&ReplayOrigin>,
 ) -> serde_json::Value {
     // Estimate the actual outbound messages and tool schemas, not cumulative billing.
-    let used_tokens = estimate_tokens(&req.messages) + tool_tokens(req);
+    let used_tokens = estimate_tokens(&req.messages, target) + tool_tokens(req);
     envelope["context"] = serde_json::to_value(ContextSnapshot {
         used_tokens,
         window_tokens: window.unwrap_or(CONTEXT_CAP_TOKENS as u64),
@@ -96,6 +97,7 @@ pub fn repair_dangling_tool_uses(messages: &mut Vec<Message>) -> usize {
                     content: "{\"error\":\"tool call interrupted — no result recorded; \
                               re-issue the call if it is still needed\"}"
                         .into(),
+                    load_action: None,
                     is_error: true,
                     images: vec![],
                 })
@@ -154,27 +156,42 @@ fn encoded_len(bpe: &tiktoken_rs::CoreBPE, text: &str) -> usize {
 /// 各家模型的统一代理——对 qwen/glm 不是精确值，只用于撞限判断，不用于
 /// 计费（真实账在 usage.rs）。旧 4 字符/tok 粗算两头出错：短文本整段
 /// 舍入成 0（"hi"→0 tok），内联图按 base64 字节估出几十万 tok 假撞限。
-pub(super) fn estimate_tokens(messages: &[Message]) -> usize {
+pub(super) fn estimate_tokens(messages: &[Message], target: Option<&ReplayOrigin>) -> usize {
     let bpe = tiktoken_rs::cl100k_base_singleton();
     messages
         .iter()
-        .flat_map(|m| m.content.iter())
-        .map(|b| match b {
-            // 票 06：思考若还在出站副本里也要计入，漏算会绕过撞限。
-            ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => {
-                encoded_len(bpe, text)
-            }
-            ContentBlock::ToolUse { input, .. } => encoded_len(bpe, &input.to_string()),
-            // 票 02：tool_result 内嵌图也要计入——漏算的话图字节绕过
-            // 撞限检测；票 01：图不再按 base64 尺寸而按定额计。
-            ContentBlock::ToolResult {
-                content, images, ..
-            } => encoded_len(bpe, content) + images.len() * IMAGE_TOKEN_ALLOWANCE,
-            ContentBlock::Image { .. } | ContentBlock::ComputerImage { .. } => {
-                IMAGE_TOKEN_ALLOWANCE
-            }
-            // 票 04：server 工具块按序列化文本计
-            ContentBlock::Opaque { raw } => encoded_len(bpe, &raw.to_string()),
+        .map(|m| {
+            let replay = target.filter(|_| m.role == Role::Assistant);
+            let confirmed = crate::provider::citations::confirmed_server_blocks(m, replay);
+            m.content
+                .iter()
+                .enumerate()
+                .map(|(index, b)| match b {
+                    // 票 06：思考若还在出站副本里也要计入，漏算会绕过撞限。
+                    ContentBlock::Text { text, citations } => match citations {
+                        Some(c) => encoded_len(bpe, &c.budget_material(text, replay)),
+                        None => encoded_len(bpe, text),
+                    },
+                    ContentBlock::Thinking { text, .. } => encoded_len(bpe, text),
+                    ContentBlock::ToolUse { input, .. } => encoded_len(bpe, &input.to_string()),
+                    // 票 02：tool_result 内嵌图也要计入——漏算的话图字节绕过
+                    // 撞限检测；票 01：图不再按 base64 尺寸而按定额计。
+                    ContentBlock::ToolResult {
+                        content, images, ..
+                    } => encoded_len(bpe, content) + images.len() * IMAGE_TOKEN_ALLOWANCE,
+                    ContentBlock::Image { .. } | ContentBlock::ComputerImage { .. } => {
+                        IMAGE_TOKEN_ALLOWANCE
+                    }
+                    // 票 04：server 工具块按序列化文本计
+                    ContentBlock::Opaque { raw, .. } => match target {
+                        Some(id) if id.protocol == crate::provider::ProviderKind::OpenAi => {
+                            encoded_len(bpe, raw["type"].as_str().unwrap_or("server_tool")) + 2
+                        }
+                        Some(_) if !confirmed.contains(&index) => 0,
+                        _ => encoded_len(bpe, &raw.to_string()),
+                    },
+                })
+                .sum::<usize>()
         })
         .sum()
 }
@@ -241,27 +258,41 @@ pub(super) fn tool_record_may_drop(block: &ContentBlock) -> bool {
 }
 
 /// 从最旧的工具记录组开始删，直到估算不超过 `cap_tokens` 或已经没有可删组。
-/// 一组 = 同一个 tool_use id 的调用和结果，或单独一条服务端工具块。
+/// 一组 = 同一个 tool_use id 的调用和结果，或同一回答中的服务端搜索块。
 /// 调用和结果一起删，避免留下孤儿 tool_result（Anthropic 形状会 400）。
 /// 不插入摘要，不改写文本。返回 (留下的消息, 删掉的块)。
 pub(super) fn shrink_tool_records(
     mut messages: Vec<Message>,
     cap_tokens: usize,
+    target: Option<&ReplayOrigin>,
 ) -> (Vec<Message>, Vec<ContentBlock>) {
     let mut removed = Vec::new();
-    while estimate_tokens(&messages) > cap_tokens {
+    while estimate_tokens(&messages, target) > cap_tokens {
         let Some(locs) = oldest_tool_group(&messages) else {
             break;
         };
         let kill: std::collections::HashSet<(usize, usize)> = locs.into_iter().collect();
         let mut next = Vec::with_capacity(messages.len());
         for (mi, mut m) in messages.into_iter().enumerate() {
+            // R04: a compacted server result cannot back an encrypted source ref.
+            // Preserve the readable citations in the same text, without native replay.
+            let dropped_native = m.content.iter().enumerate().any(|(bi, b)| {
+                kill.contains(&(mi, bi)) && matches!(b, ContentBlock::Opaque { .. })
+            });
             let mut kept = Vec::with_capacity(m.content.len());
-            for (bi, block) in m.content.into_iter().enumerate() {
+            for (bi, mut block) in m.content.into_iter().enumerate() {
                 if kill.contains(&(mi, bi)) {
                     debug_assert!(tool_record_may_drop(&block));
                     removed.push(block);
                 } else {
+                    if dropped_native {
+                        if let ContentBlock::Text {
+                            citations: Some(c), ..
+                        } = &mut block
+                        {
+                            c.origin = None;
+                        }
+                    }
                     kept.push(block);
                 }
             }
@@ -291,6 +322,7 @@ fn oldest_tool_group(messages: &[Message]) -> Option<Vec<(usize, usize)>> {
         }
     };
     for (mi, m) in messages.iter().enumerate() {
+        let mut native_group = None;
         for (bi, block) in m.content.iter().enumerate() {
             match block {
                 ContentBlock::ToolUse { id, .. } => {
@@ -315,10 +347,16 @@ fn oldest_tool_group(messages: &[Message]) -> Option<Vec<(usize, usize)>> {
                         });
                     }
                 }
-                ContentBlock::Opaque { .. } => groups.push(Group {
-                    ord: (mi, bi),
-                    locs: vec![(mi, bi)],
-                }),
+                ContentBlock::Opaque { .. } => {
+                    let gi = *native_group.get_or_insert_with(|| {
+                        groups.push(Group {
+                            ord: (mi, bi),
+                            locs: Vec::new(),
+                        });
+                        groups.len() - 1
+                    });
+                    touch(&mut groups, gi, mi, bi);
+                }
                 ContentBlock::Text { .. }
                 | ContentBlock::Image { .. }
                 | ContentBlock::ComputerImage { .. }
@@ -338,43 +376,63 @@ fn oldest_tool_group(messages: &[Message]) -> Option<Vec<(usize, usize)>> {
 /// 删掉的工具记录逐字进 transcript；给模型的只是文件指针，不复述原文。
 /// transcript 落不了盘就不删——悄悄丢工具输出比升级问人更差。
 /// 零模型参与。不接入 fast-jev-compaction。
+#[cfg(test)]
 pub(super) fn mechanical_compact(
     db: &Db,
     ctx: &ToolContext,
     messages: Vec<Message>,
     cap_tokens: usize,
+    target: Option<&ReplayOrigin>,
 ) -> Vec<Message> {
+    compact_with_event(db, ctx, messages, cap_tokens, target).0
+}
+
+pub(super) fn compact_with_event(
+    db: &Db,
+    ctx: &ToolContext,
+    messages: Vec<Message>,
+    cap_tokens: usize,
+    target: Option<&ReplayOrigin>,
+) -> (Vec<Message>, Option<i64>) {
     // 给指针行留一点预算，避免删完刚好贴着上限、加上指针又超。
     const NOTE_TOKENS: usize = 128;
-    if estimate_tokens(&messages) <= cap_tokens {
-        return messages;
+    if estimate_tokens(&messages, target) <= cap_tokens {
+        return (messages, None);
+    }
+    // H16 (2026-10-22 review): cancelled/halted turns must not drop tool records
+    // or commit a new transcript reference mid-cancellation.
+    if super::halted(db, ctx) {
+        return (messages, None);
     }
     let budget = cap_tokens.saturating_sub(NOTE_TOKENS);
     let original = messages.clone();
-    let (mut messages, removed) = shrink_tool_records(messages, budget);
+    let (mut messages, removed) = shrink_tool_records(messages, budget, target);
     if removed.is_empty() {
-        return original;
+        return (original, None);
     }
     let archived = vec![Message {
         role: Role::Tool,
         content: removed.clone(),
     }];
     let Some(transcript) = write_transcript(ctx, &archived) else {
-        return original;
+        return (original, None);
     };
     let note = compaction_note(removed.len(), &transcript);
     messages.push(Message {
         role: Role::User,
-        content: vec![ContentBlock::Text { text: note }],
+        content: vec![ContentBlock::Text {
+            citations: None,
+            text: note,
+        }],
     });
-    let _ = db.append_event(
+    let event = db.append_event(
         &ctx.project_id,
         EventKind::System,
         json!({"kind": "context_compacted", "removed": removed.len(), "transcript": transcript}),
         Some(&ctx.agent_id),
         ctx.stage_run_id.as_deref(),
     );
-    messages
+    (messages, event.ok())
 }
 
 /// 工具记录移出上下文后留给模型的注记；提示词页目录与运行时共用。
@@ -386,22 +444,21 @@ pub(crate) fn compaction_note(removed: impl std::fmt::Display, transcript: &str)
 }
 
 /// 逐字 transcript：消息与块原样落盘（tool_use/tool_result 含全部字段）。
+///
+/// 出处（H16 / 2026-10-22 评审）：原实现按 `read_dir().count() + 1` 推导
+/// `transcript-{n}.md` 并用 `std::fs::write` 覆盖写；删掉旧编号留出缺口
+/// 或同一仓库并发压缩（父/子代理）时会静默覆盖已有逐字证据。否决只扫最大
+/// 编号再写的替代方案——并发下仍会竞态覆盖；统一改用唯一身份 + 排他创建
+/// （`O_CREAT | O_EXCL`），碰撞重试绝不覆盖，写入失败清理半成品并返回 None。
 fn write_transcript(ctx: &ToolContext, removed: &[Message]) -> Option<String> {
     let dir = ctx.repo_root.join(crate::tools::SPILL_DIR);
     std::fs::create_dir_all(&dir).ok()?;
-    let n = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with("transcript-"))
-        .count()
-        + 1;
-    let rel = format!("{}/transcript-{n}.md", crate::tools::SPILL_DIR);
     let mut s = String::new();
     for m in removed {
         s.push_str(&format!("## {:?}\n", m.role));
         for b in &m.content {
             match b {
-                ContentBlock::Text { text } => {
+                ContentBlock::Text { text, .. } => {
                     s.push_str(text);
                     s.push('\n');
                 }
@@ -419,6 +476,7 @@ fn write_transcript(ctx: &ToolContext, removed: &[Message]) -> Option<String> {
                     content,
                     is_error,
                     images,
+                    ..
                 } => {
                     s.push_str(&format!(
                         "[tool_result #{tool_use_id} err={is_error} images={}] {content}\n",
@@ -430,7 +488,7 @@ fn write_transcript(ctx: &ToolContext, removed: &[Message]) -> Option<String> {
                     // transcript 记图元信息不落字节——transcript 是文本档案
                     s.push_str(&format!("[image {media_type}]\n"));
                 }
-                ContentBlock::Opaque { raw } => {
+                ContentBlock::Opaque { raw, .. } => {
                     // 票 04：server 工具块记类型不记体（结果体可能很大）
                     let t = raw["type"].as_str().unwrap_or("opaque");
                     s.push_str(&format!("[server_tool {t}]\n"));
@@ -439,8 +497,55 @@ fn write_transcript(ctx: &ToolContext, removed: &[Message]) -> Option<String> {
         }
         s.push('\n');
     }
-    std::fs::write(ctx.repo_root.join(&rel), s).ok()?;
-    Some(rel)
+    let filename = create_unique_transcript(&dir, &s)?;
+    Some(format!("{}/{filename}", crate::tools::SPILL_DIR))
+}
+
+fn create_unique_transcript(dir: &std::path::Path, body: &str) -> Option<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let pid = std::process::id();
+    create_transcript_with_names(dir, body, |_| {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut rand_bytes = [0u8; 8];
+        if getrandom::fill(&mut rand_bytes).is_err() {
+            // Fail-closed: cannot mint unpredictable unique suffix safely.
+            return None;
+        }
+        let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!("transcript-{pid}-{seq}-{rand_hex}.md"))
+    })
+}
+
+fn create_transcript_with_names(
+    dir: &std::path::Path,
+    body: &str,
+    mut next_name: impl FnMut(usize) -> Option<String>,
+) -> Option<String> {
+    use std::io::Write;
+    const MAX_ATTEMPTS: usize = 32;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let filename = next_name(attempt)?;
+        let path = dir.join(&filename);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if file.write_all(body.as_bytes()).is_err() || file.flush().is_err() {
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+                return Some(filename);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// 撞限升级（US37）：escalation 待决卡（sub=context_overflow）问负责人。
@@ -490,4 +595,43 @@ pub(super) fn context_overflow(
         ctx.stage_run_id.as_deref(),
     )?;
     Ok(TurnOutcome::AwaitingPermission(qid))
+}
+
+#[cfg(test)]
+mod h16_tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_create_retries_on_collision_without_overwriting_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("transcript-collision.md");
+        std::fs::write(&existing, "ORIGINAL_EVIDENCE").unwrap();
+
+        let created =
+            create_transcript_with_names(dir.path(), "NEW_EVIDENCE", |attempt| match attempt {
+                0 => Some("transcript-collision.md".into()),
+                1 => Some("transcript-fresh.md".into()),
+                _ => None,
+            });
+        assert_eq!(created.as_deref(), Some("transcript-fresh.md"));
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "ORIGINAL_EVIDENCE",
+            "colliding existing transcript must never be overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("transcript-fresh.md")).unwrap(),
+            "NEW_EVIDENCE"
+        );
+
+        // Exhausted collisions fail closed without touching the existing file.
+        let exhausted = create_transcript_with_names(dir.path(), "SHOULD_NOT_WRITE", |_| {
+            Some("transcript-collision.md".into())
+        });
+        assert!(exhausted.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "ORIGINAL_EVIDENCE"
+        );
+    }
 }

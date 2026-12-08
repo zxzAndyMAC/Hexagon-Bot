@@ -152,10 +152,8 @@ function BashBody({ call }: { call: ToolCall }) {
   const p = call.called.event.payload as Record<string, unknown>
   const inp = (p.input ?? {}) as Record<string, unknown>
   const cmd = String(inp.cmd ?? '')
-  const agentId = call.called.event.agent_id ?? ''
-  const seq = p.seq != null ? String(p.seq) : '·'
-  // 票 04 通道：在途渲实时缓冲；落定定格 result.output（持久层为准）。
-  const live = useUiStore((s) => s.toolStreams[`${agentId}:${seq}`])
+  const id = JSON.stringify([call.called.event.id,p.action_id])
+  const live = useUiStore(s => typeof p.action_id === 'string' ? s.toolStreams[id] : undefined)
   const out = resultOutput(call)
   const settled = call.result != null
   const text = settled

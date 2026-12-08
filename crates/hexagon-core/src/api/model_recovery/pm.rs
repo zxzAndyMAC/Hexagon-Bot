@@ -18,13 +18,16 @@ impl Workbench {
         let lock = Arc::new(self.lock_pm_request(packet)?);
         let model = provider.billing_model().map(str::to_string);
         let mut recovery = recovery_id.map(str::to_string);
+        let mut previous = None;
         loop {
             let (request_id, result) = self.pm_request_attempt(
                 packet,
                 provider.clone(),
                 window.io_deadline(),
                 lock.clone(),
+                previous.take(),
             );
+            previous = request_id.clone();
             let error = match result {
                 Ok(response) => {
                     return self.accept_pm_response(
@@ -52,7 +55,7 @@ impl Workbench {
             if !error.retryable() || !window.allows() {
                 return Err(ApiError::Decision(error.to_string()));
             }
-            if !self.wait_before_pm_retry(&qid, packet, &window)? {
+            if !self.wait_before_pm_retry(&qid, packet, &window, previous.as_deref())? {
                 return Err(ApiError::Decision("interrupted".into()));
             }
             if !window.allows() {
@@ -115,7 +118,8 @@ impl Workbench {
     ) -> Result<UnnamedRoute, ApiError> {
         let window = RetryWindow::start(self.stall_clock.clone(), self.request_budget(true));
         let lock = Arc::new(self.lock_pm_request(packet)?);
-        let (_, result) = self.pm_request_attempt(packet, provider, window.io_deadline(), lock);
+        let (_, result) =
+            self.pm_request_attempt(packet, provider, window.io_deadline(), lock, None);
         let response = result.map_err(|error| ApiError::Decision(error.to_string()))?;
         self.deliver_pm_choice(packet, crate::pm_route::choice_text(&response), None, None)
     }
@@ -157,6 +161,7 @@ impl Workbench {
         qid: &str,
         packet: &ChoicePacket,
         window: &RetryWindow,
+        request: Option<&str>,
     ) -> Result<bool, ApiError> {
         let run_id = packet.run_id.as_deref();
         let deadline_ms = Some(retry_deadline_ms(window.remaining()));
@@ -169,6 +174,8 @@ impl Workbench {
         self.publish_recovery_state(qid, &packet.pm_id, run_id, "retrying", deadline_ms)?;
         let next =
             std::time::Instant::now() + self.wait_policy.probe_interval.min(window.remaining());
+        let mut wait =
+            crate::request_timing::Wait::begin(&self.db, &self.project_id, request, "network");
         while std::time::Instant::now() < next {
             // 2026-10-11 UI alignment: the owner's per-item stop ends the
             // automatic retries too; an unreadable card counts as stopped.
@@ -176,6 +183,9 @@ impl Workbench {
                 .map(|card| card.payload["stop_requested"] == true)
                 .unwrap_or(true);
             if item_stopped || self.pm_choice_stopped(packet)? {
+                if let Some(w) = wait.take() {
+                    w.end("stopped");
+                }
                 self.publish_pm_wait_state(qid, packet, "stopped")?;
                 return Ok(false);
             }
@@ -186,6 +196,9 @@ impl Workbench {
             std::thread::sleep(
                 slice.min(next.saturating_duration_since(std::time::Instant::now())),
             );
+        }
+        if let Some(w) = wait {
+            w.end(if window.allows() { "retry" } else { "timeout" });
         }
         Ok(true)
     }
@@ -313,6 +326,7 @@ impl Workbench {
         provider: Arc<dyn ModelProvider>,
         deadline: std::time::Instant,
         lock: Arc<std::fs::File>,
+        previous: Option<String>,
     ) -> (
         Option<String>,
         Result<crate::provider::ChatResponse, crate::provider::ProviderError>,
@@ -323,6 +337,9 @@ impl Workbench {
             agent_id: packet.pm_id.clone(),
             repo_root: self.repo_root.clone(),
             stage_run_id: packet.run_id.clone(),
+            request_origin: Some(crate::usage::RequestOrigin::Envelope(
+                packet.origin_trace_id,
+            )),
             ..Default::default()
         };
         // Existing synthetic in-memory seams stay inline. Real workbenches
@@ -336,6 +353,7 @@ impl Workbench {
                 "pm_route",
                 provider.as_ref(),
                 (!packet.use_jev).then_some(&packet.request),
+                previous.as_deref(),
                 |request| {
                     id = Some(request.to_string());
                     // MR-02: an unreadable stop state counts as stopped — a
@@ -344,6 +362,7 @@ impl Workbench {
                     if self.pm_choice_stopped(packet).unwrap_or(true) {
                         return Err(ProviderError::Interrupted);
                     }
+                    crate::request_timing::provider_call(provider.as_ref(), false);
                     send_pm_choice(provider.as_ref(), packet, deadline)
                 },
             );
@@ -365,6 +384,7 @@ impl Workbench {
                         "pm_route",
                         provider.as_ref(),
                         (!saved.use_jev).then_some(&saved.request),
+                        previous.as_deref(),
                         |request| {
                             let _ = sent.send(PmAttemptEvent::Admitted(request.to_string()));
                             if halt.load(Ordering::SeqCst)
@@ -373,6 +393,7 @@ impl Workbench {
                             {
                                 return Err(ProviderError::Interrupted);
                             }
+                            crate::request_timing::provider_call(provider.as_ref(), false);
                             send_pm_choice(provider.as_ref(), &saved, deadline)
                         },
                     )

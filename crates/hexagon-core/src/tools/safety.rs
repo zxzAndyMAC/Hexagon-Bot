@@ -238,6 +238,7 @@ pub fn is_agent_policy_path(p: &str) -> bool {
             | "prices.json"
             | "request-locks"
             | "write-locks"
+            | "hooks.json"
             | "skill-mutes.json"
             | "ui.json"
             | "computer-use"

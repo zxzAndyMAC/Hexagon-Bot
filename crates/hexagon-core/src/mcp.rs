@@ -26,7 +26,7 @@ use crate::tools::{Tool, ToolContext, ToolError};
 /// 向后兼容：旧格式只有 name/command/args，其余字段 serde default。
 /// `url` 非空 = 远程传输（sse/http）——一期不 spawn（传输层只有 stdio），
 /// 但清单行照常显示（ticket 06 裁决：可见置灰 > 静默隐藏）。
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[derive(Debug, Clone, Default, Hash, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct McpSpec {
     pub name: String,
@@ -96,10 +96,25 @@ fn runtime_global_path() -> std::path::PathBuf {
 
 /// 容忍式解析：缺席/损坏/非数组 = 空清单（MCP 是可选项）。
 fn read_specs_at(path: &std::path::Path) -> Vec<McpSpec> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return vec![];
-    };
-    serde_json::from_str::<Vec<McpSpec>>(&text).unwrap_or_default()
+    read_manifest(path).unwrap_or_default()
+}
+
+fn read_manifest(path: &std::path::Path) -> Result<Vec<McpSpec>, ()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    match options.open(path) {
+        Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => {
+            serde_json::from_reader(BufReader::new(file)).map_err(|_| ())
+        }
+        Ok(_) => Err(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(_) => Err(()),
+    }
 }
 
 fn write_specs_at(path: &std::path::Path, specs: &[McpSpec]) -> Result<(), String> {
@@ -198,7 +213,7 @@ fn save_global_mcp_at(spec: &McpSpec, path: &std::path::Path) -> Result<(), Stri
         _ => {}
     }
     let mut specs = read_specs_at(path);
-    let spec = restore_spec(spec, specs.iter().find(|s| s.name == spec.name))?;
+    let spec = restore_spec(spec, unique_global_entry(&specs, &spec.name)?)?;
     specs.retain(|s| s.name != spec.name);
     specs.push(spec);
     write_specs_at(path, &specs)
@@ -211,8 +226,27 @@ pub fn delete_global_mcp(name: &str) -> Result<(), String> {
 
 fn delete_global_mcp_at(name: &str, path: &std::path::Path) -> Result<(), String> {
     let mut specs = read_specs_at(path);
+    unique_global_entry(&specs, name)?;
     specs.retain(|s| s.name != name);
     write_specs_at(path, &specs)
+}
+
+// I10: writes address services by name. Editing a duplicate used to restore one
+// entry's masked fields and silently remove all its siblings.
+fn unique_global_entry<'a>(
+    specs: &'a [McpSpec],
+    name: &str,
+) -> Result<Option<&'a McpSpec>, String> {
+    let mut candidates = specs.iter().filter(|s| s.name == name);
+    let first = candidates.next();
+    if candidates.next().is_some() {
+        return Err("duplicate MCP service name: correct the source manifest".into());
+    }
+    Ok(first)
+}
+
+pub(crate) fn configured_specs(root: &std::path::Path) -> Vec<McpSpec> {
+    merged_specs_at(&runtime_global_path(), Some(root))
 }
 
 /// 运行时装载：全局 ∪ 项目（同名项目胜），只回可 spawn 的 stdio 服务。
@@ -229,14 +263,118 @@ fn merged_specs_at(
     global_path: &std::path::Path,
     repo_root: Option<&std::path::Path>,
 ) -> Vec<McpSpec> {
-    let mut merged: Vec<McpSpec> = read_specs_at(global_path);
-    if let Some(root) = repo_root {
-        for spec in read_specs_at(&root.join(".hexagon/mcp.json")) {
-            merged.retain(|s| s.name != spec.name);
-            merged.push(spec);
+    saved_candidates(global_path, repo_root)
+        .0
+        .into_iter()
+        .filter(|c| c.winner)
+        .map(|c| c.spec)
+        .collect()
+}
+
+struct Candidate {
+    spec: McpSpec,
+    source: &'static str,
+    winner: bool,
+}
+
+fn saved_candidates(
+    global: &std::path::Path,
+    root: Option<&std::path::Path>,
+) -> (Vec<Candidate>, Vec<String>) {
+    let mut unreadable = vec![];
+    let mut load = |path: &std::path::Path, source: &str| {
+        read_manifest(path).unwrap_or_else(|()| {
+            unreadable.push(source.to_owned());
+            vec![]
+        })
+    };
+    let mut rows: Vec<_> = load(global, "global")
+        .into_iter()
+        .map(|spec| Candidate {
+            spec,
+            source: "global",
+            winner: true,
+        })
+        .collect();
+    if let Some(root) = root {
+        for spec in load(&root.join(".hexagon/mcp.json"), "project") {
+            for row in &mut rows {
+                if row.source == "global" && row.spec.name == spec.name {
+                    row.winner = false;
+                }
+            }
+            rows.push(Candidate {
+                spec,
+                source: "project",
+                winner: true,
+            });
         }
     }
-    merged
+    (rows, unreadable)
+}
+
+// I07: launch arguments and credentials affect whether a saved service is the
+// running version. A process-keyed tag allows comparison without exposing an
+// offline digest of a password or copying the spec into a read-side DTO.
+fn version(spec: &McpSpec) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    format!("{:016x}", KEY.get_or_init(RandomState::new).hash_one(spec))
+}
+
+#[derive(Debug, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub struct SavedService {
+    pub name: String,
+    pub source: String,
+    pub winner: bool,
+    pub transport: String,
+    pub disabled: bool,
+    pub spawnable: bool,
+    pub version: String,
+}
+
+pub(crate) fn saved_services(root: &std::path::Path) -> (Vec<SavedService>, Vec<String>) {
+    let (rows, unreadable) = saved_candidates(&runtime_global_path(), Some(root));
+    let saved = rows
+        .into_iter()
+        .map(|c| SavedService {
+            version: version(&c.spec),
+            source: c.source.into(),
+            winner: c.winner,
+            transport: c.spec.transport().into(),
+            disabled: c.spec.disabled,
+            spawnable: c.spec.spawnable(),
+            name: c.spec.name,
+        })
+        .collect();
+    (saved, unreadable)
+}
+
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub struct RunningService {
+    pub name: String,
+    /// I07 configuration tag of the attempted handshake.
+    pub version: String,
+    /// Present only while the owner observes the registered generation running.
+    pub running_version: Option<String>,
+    pub status: String,
+    pub captured_at: String,
+    pub reason: Option<String>,
+    pub announced_tools: Vec<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ServiceObserver(std::sync::Weak<Mutex<HostInner>>);
+impl ServiceObserver {
+    pub(crate) fn snapshot(&self) -> Vec<RunningService> {
+        let Some(inner) = self.0.upgrade() else {
+            return vec![];
+        };
+        let state = inner.lock().unwrap();
+        state.services.iter().map(|s| s.fact.clone()).collect()
+    }
 }
 
 /// 设置页清单行（global-config 票 05）：全量条目含禁用/远程，带来源标。
@@ -861,16 +999,29 @@ impl Conn {
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value, ToolError> {
+        self.timed_rpc(method, params, None)
+    }
+    fn timed_rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+        timing: Option<&crate::action_timing::Invocation>,
+    ) -> Result<Value, ToolError> {
         if self.broken {
             return Err(ToolError::NotExecuted("mcp: session unavailable".into()));
         }
         self.next_id += 1;
         let msg = json!({"jsonrpc":"2.0","id":self.next_id,"method":method,"params":params});
-        let result = write_frame(&mut self.stdin, &msg)
-            .and_then(|_| read_response(&mut self.stdout, &mut self.stdin, self.next_id))
+        let result = write_frame_observed(&mut self.stdin, &msg, timing)
+            .and_then(|_| {
+                read_response_observed(&mut self.stdout, &mut self.stdin, self.next_id, timing)
+            })
             .and_then(|result| {
                 if method == "tools/call" && !valid_tool_result(&result) {
                     return Err(ToolError::Exec("mcp: malformed tool result".into()));
+                }
+                if let Some(timing) = timing {
+                    timing.response_received();
                 }
                 Ok(result)
             });
@@ -935,9 +1086,19 @@ fn validate_initialize(init: &Value) -> Result<(), &'static str> {
 }
 
 fn write_frame(w: &mut impl Write, msg: &Value) -> Result<(), ToolError> {
+    write_frame_observed(w, msg, None)
+}
+fn write_frame_observed(
+    w: &mut impl Write,
+    msg: &Value,
+    timing: Option<&crate::action_timing::Invocation>,
+) -> Result<(), ToolError> {
     let body = serde_json::to_vec(msg).map_err(|e| ToolError::Exec(format!("mcp encode: {e}")))?;
     if body.len() as u64 >= MAX_FRAME_BYTES {
         return Err(ToolError::NotExecuted("mcp: frame too large".into()));
+    }
+    if let Some(timing) = timing {
+        timing.enter();
     }
     w.write_all(&body)
         .and_then(|_| w.write_all(b"\n"))
@@ -945,10 +1106,19 @@ fn write_frame(w: &mut impl Write, msg: &Value) -> Result<(), ToolError> {
         .map_err(|e| ToolError::Exec(format!("mcp write: {e}")))
 }
 
+#[cfg(test)]
 fn read_response(
     r: &mut BufReader<impl Read>,
     w: &mut impl Write,
     want_id: i64,
+) -> Result<Value, ToolError> {
+    read_response_observed(r, w, want_id, None)
+}
+fn read_response_observed(
+    r: &mut BufReader<impl Read>,
+    w: &mut impl Write,
+    want_id: i64,
+    timing: Option<&crate::action_timing::Invocation>,
 ) -> Result<Value, ToolError> {
     for _ in 0..64 {
         let mut buf = Vec::new();
@@ -1002,6 +1172,9 @@ fn read_response(
             let code = error["code"]
                 .as_i64()
                 .ok_or_else(|| ToolError::Exec("mcp: invalid error code".into()))?;
+            if let Some(timing) = timing {
+                timing.response_received();
+            }
             return Err(ToolError::Exec(format!("mcp: remote error {code}")));
         }
         return Ok(v["result"].clone());
@@ -1026,6 +1199,14 @@ impl Server {
             conn: Mutex::new(Some(conn)),
             failed: AtomicBool::new(false),
         })
+    }
+
+    // I10: stale tool handles may outlive a service. Close the pipes even when
+    // an old Arc remains, without waiting for a checked-out connection's I/O.
+    fn disconnect(&self) {
+        let mut slot = self.conn.lock().unwrap();
+        self.failed.store(true, Ordering::Release);
+        slot.take();
     }
 
     fn run<T: Send + 'static>(
@@ -1059,8 +1240,11 @@ impl Server {
             if result.is_err() {
                 worker.failed.store(true, Ordering::Release);
                 worker.process.terminate();
-            } else if !worker.failed.load(Ordering::Acquire) {
-                *worker.conn.lock().unwrap() = Some(conn);
+            } else {
+                let mut slot = worker.conn.lock().unwrap();
+                if !worker.failed.load(Ordering::Acquire) {
+                    *slot = Some(conn);
+                }
             }
             let _ = tx.send(result);
         });
@@ -1101,17 +1285,25 @@ impl Server {
         ctx: &ToolContext,
     ) -> Result<Value, ToolError> {
         let tool = tool.to_owned();
+        let timing = ctx.action_timing.clone();
         self.run(
             ctx.mcp_timeout.min(Duration::from_secs(120)),
             ctx.deadline,
             || crate::turn::halted(db, ctx),
-            move |conn| conn.rpc("tools/call", json!({"name":tool,"arguments":args})),
+            move |conn| {
+                conn.timed_rpc(
+                    "tools/call",
+                    json!({"name":tool,"arguments":args}),
+                    timing.as_deref(),
+                )
+            },
         )
     }
 }
 
 /// 注册进工具管线的单个 MCP 工具。
 pub struct McpTool {
+    binding: Binding,
     full_name: String,
     desc: String,
     schema: Value,
@@ -1121,6 +1313,12 @@ pub struct McpTool {
 }
 
 impl Tool for McpTool {
+    fn mcp_generation(&self) -> Option<&str> {
+        Some(&self.binding.generation)
+    }
+    fn measures_dispatch(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         &self.full_name
     }
@@ -1138,9 +1336,13 @@ impl Tool for McpTool {
     }
     fn exec(&self, db: &Db, input: &Value, ctx: &ToolContext) -> Result<Value, ToolError> {
         let started = std::time::Instant::now();
+        let _admission = self.binding.admit()?;
         let result = self
             .server
             .call_tool(&self.tool_name, input.clone(), db, ctx);
+        if self.server.failed.load(Ordering::Acquire) {
+            self.binding.observe_failure(&self.server);
+        }
         crate::diag::note(
             if result.is_ok() {
                 crate::diag::CLASS_HOST
@@ -1195,6 +1397,7 @@ impl Tool for McpTool {
         }
         spec.cwd = Some(cwd.to_string_lossy().into());
         Ok(Arc::new(ReadOnlyMcpTool {
+            binding: self.binding.clone(),
             definition: crate::provider::ToolDef {
                 name: self.full_name.clone(),
                 description: self.desc.clone(),
@@ -1210,6 +1413,7 @@ impl Tool for McpTool {
 /// A child never receives the parent's Server/Conn Arc. Each invocation gets
 /// an isolated local session; this deliberately favors confinement over reuse.
 struct ReadOnlyMcpTool {
+    binding: Binding,
     definition: crate::provider::ToolDef,
     spec: McpSpec,
     tool_name: String,
@@ -1217,6 +1421,12 @@ struct ReadOnlyMcpTool {
 }
 
 impl Tool for ReadOnlyMcpTool {
+    fn mcp_generation(&self) -> Option<&str> {
+        Some(&self.binding.generation)
+    }
+    fn measures_dispatch(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         &self.definition.name
     }
@@ -1260,7 +1470,8 @@ impl Tool for ReadOnlyMcpTool {
                 "read-only service isolation unavailable".into(),
             ));
         }
-        let conn = Conn::spawn_with(&self.spec, Some(&isolation))?;
+        let admission = self.binding.admit()?;
+        let conn = admission.spawn_isolated(&self.spec, &isolation)?;
         let server = Server::new(self.spec.clone(), conn);
         let tools = server
             .run(
@@ -1294,6 +1505,7 @@ impl Tool for ReadOnlyMcpTool {
 #[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct McpServiceRow {
+    pub blocks_startup: bool,
     pub name: String,
     pub command: String,
     /// up = 握手成功且工具已注册；down = spawn/握手失败
@@ -1304,222 +1516,11 @@ pub struct McpServiceRow {
     pub error: Option<String>,
 }
 
-struct HostInner {
-    closed: bool,
-    servers: Vec<Arc<Server>>,
-    statuses: Vec<McpServiceRow>,
-    /// 握手完成、尚未装进 Registry 的工具。
-    ready: Vec<McpTool>,
-}
-
-/// MCP 宿主：持全部服务进程，Drop 时全停。
-/// `begin` 立刻返回，握手在后台进行，不挡住进入工作台（2026-09-22）。
-pub struct McpHost {
-    inner: Arc<std::sync::Mutex<HostInner>>,
-}
-
-impl McpHost {
-    /// 立刻返回。每个服务先记 `starting`，握手在后台跑。
-    /// 调用方用 [`Self::take_ready`] 把成功的工具装进 Registry。
-    pub fn begin(specs: Vec<McpSpec>) -> Self {
-        Self::begin_with_deadline(specs, None)
-    }
-
-    /// Upper caller deadline only shortens the fixed eight-second handshake.
-    pub fn begin_with_deadline(specs: Vec<McpSpec>, deadline: Option<Instant>) -> Self {
-        let statuses = specs
-            .iter()
-            .map(|s| McpServiceRow {
-                name: s.name.clone(),
-                command: crate::data_boundary::hidden(&s.command),
-                status: "starting".into(),
-                tools: vec![],
-                error: None,
-            })
-            .collect();
-        let inner = Arc::new(std::sync::Mutex::new(HostInner {
-            closed: false,
-            servers: vec![],
-            statuses,
-            ready: vec![],
-        }));
-        if !specs.is_empty() {
-            let shared = inner.clone();
-            std::thread::spawn(move || drive_handshakes(shared, specs, deadline));
-        }
-        Self { inner }
-    }
-
-    /// 测试和需要「打开时工具已经在」的路径：等握手结束再注册。
-    pub fn start(specs: Vec<McpSpec>, registry: &crate::tools::Registry) -> Self {
-        let host = Self::begin(specs);
-        // 握手超时是 8 秒。这里多等一点，让状态从 starting 写成 up/down。
-        host.wait_settled(std::time::Duration::from_secs(10));
-        for tool in host.take_ready() {
-            registry.register(tool);
-        }
-        host
-    }
-
-    pub fn pending(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .statuses
-            .iter()
-            .any(|s| s.status == "starting")
-    }
-
-    pub fn wait_settled(&self, limit: std::time::Duration) {
-        let start = std::time::Instant::now();
-        while self.pending() && start.elapsed() < limit {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-        }
-    }
-
-    pub fn take_ready(&self) -> Vec<McpTool> {
-        std::mem::take(&mut self.inner.lock().unwrap().ready)
-    }
-
-    /// 每配置服务一行实况（设置页列表用）。
-    pub fn status(&self) -> Vec<McpServiceRow> {
-        let inner = self.inner.lock().unwrap();
-        let mut statuses = inner.statuses.clone();
-        for row in &mut statuses {
-            if row.status != "up" {
-                continue;
-            }
-            let alive = inner
-                .servers
-                .iter()
-                .find(|server| server.spec.name == row.name)
-                .and_then(|server| {
-                    if server.failed.load(Ordering::Acquire) {
-                        return Some(false);
-                    }
-                    let alive = server.process.alive();
-                    if alive == Some(false) {
-                        server.failed.store(true, Ordering::Release);
-                    }
-                    alive
-                });
-            match alive {
-                Some(true) => {}
-                Some(false) => {
-                    row.status = "down".into();
-                    row.error = Some(
-                        "mcp: session interrupted; check action outcome before retrying".into(),
-                    );
-                }
-                None => {
-                    row.status = "unknown".into();
-                    row.error = Some("mcp: process status unavailable".into());
-                }
-            }
-        }
-        statuses
-    }
-}
-
-/// 后台握手。不挡住 `begin` 的调用方。
-fn drive_handshakes(inner: Arc<Mutex<HostInner>>, specs: Vec<McpSpec>, deadline: Option<Instant>) {
-    for spec in specs {
-        if inner.lock().unwrap().closed {
-            break;
-        }
-        let conn = match Conn::spawn(&spec) {
-            Ok(conn) => conn,
-            Err(error) => {
-                set_mcp_status(&inner, &spec.name, "down", vec![], Some(error.to_string()));
-                continue;
-            }
-        };
-        let server = Server::new(spec.clone(), conn);
-        {
-            let mut state = inner.lock().unwrap();
-            if state.closed {
-                drop(state);
-                server.process.terminate();
-                break;
-            }
-            state.servers.push(server.clone());
-        }
-        let shared = inner.clone();
-        std::thread::spawn(move || match server.handshake(deadline) {
-            Ok(tools) => {
-                let names = tools
-                    .iter()
-                    .map(|tool| tool["name"].as_str().unwrap().to_owned())
-                    .collect::<Vec<_>>();
-                {
-                    let mut state = shared.lock().unwrap();
-                    if state.closed {
-                        return;
-                    }
-                    for (tool, name) in tools.iter().zip(&names) {
-                        state.ready.push(McpTool {
-                            full_name: format!("mcp:{}:{}", spec.name, name),
-                            desc: tool["description"].as_str().unwrap_or("").into(),
-                            schema: tool["inputSchema"].clone(),
-                            server: server.clone(),
-                            tool_name: name.clone(),
-                            read_only_hint: tool["annotations"]["readOnlyHint"]
-                                .as_bool()
-                                .unwrap_or(false),
-                        });
-                    }
-                }
-                set_mcp_status(&shared, &spec.name, "up", names, None);
-            }
-            Err(error) => {
-                set_mcp_status(&shared, &spec.name, "down", vec![], Some(error.to_string()))
-            }
-        });
-    }
-}
-
-fn set_mcp_status(
-    inner: &Arc<std::sync::Mutex<HostInner>>,
-    name: &str,
-    status: &str,
-    tools: Vec<String>,
-    error: Option<String>,
-) {
-    let mut g = inner.lock().unwrap();
-    if let Some(row) = g.statuses.iter_mut().find(|r| r.name == name) {
-        row.status = status.into();
-        row.tools = tools;
-        // Peer error bodies can echo credentials; detailed protocol facts remain host-side.
-        row.error = error.map(|e| {
-            if e.contains("deadline") {
-                "mcp: initialization deadline exceeded"
-            } else if e.contains("unsupported protocol version") {
-                "mcp: unsupported protocol version"
-            } else if e.contains("incompatible server capabilities") {
-                "mcp: incompatible server capabilities"
-            } else {
-                "mcp: initialization failed; check local configuration"
-            }
-            .into()
-        });
-    }
-}
-
-impl Drop for McpHost {
-    fn drop(&mut self) {
-        // reliability 10 / 2026-09-23 deadlock: never wait for a pipe or conn
-        // while holding HostInner. closed also fences spawn racing with close.
-        let servers = {
-            let mut inner = self.inner.lock().unwrap();
-            inner.closed = true;
-            inner.servers.clone()
-        };
-        for server in servers {
-            server.failed.store(true, Ordering::Release);
-            server.process.terminate();
-        }
-    }
-}
+mod lifecycle;
+#[cfg(test)]
+use lifecycle::observation_reason;
+use lifecycle::{Binding, HostInner};
+pub use lifecycle::{McpApplyOutcome, McpConfiguration, McpControl, McpHost};
 
 #[cfg(test)]
 mod tests {
@@ -1528,11 +1529,71 @@ mod tests {
 
     proptest::proptest! {
         #[test]
+        fn capability_candidates_match_loader_and_versions_follow_exact_spec(
+            global in proptest::bool::ANY, project in proptest::bool::ANY, remote in proptest::bool::ANY,
+            disabled in proptest::bool::ANY, secret in "[a-z]{1,8}"
+        ) {
+            let dir=tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(".hexagon")).unwrap();
+            let path=dir.path().join("global.json");
+            let g=McpSpec{name:"svc".into(),command:"global".into(),..Default::default()};
+            let p=McpSpec{name:"svc".into(),command:"selected".into(),url:remote.then(||"https://fixture.invalid".into()),disabled,
+                env:std::collections::BTreeMap::from([("K".into(),secret.clone())]),..Default::default()};
+            if global {write_specs_at(&path,std::slice::from_ref(&g)).unwrap();}
+            if project {write_specs_at(&dir.path().join(".hexagon/mcp.json"),std::slice::from_ref(&p)).unwrap();}
+            let (candidates,errors)=saved_candidates(&path,Some(dir.path()));
+            proptest::prop_assert!(errors.is_empty());
+            let expected=if project {Some(&p)} else if global {Some(&g)} else {None};
+            let selected:Vec<_>=candidates.iter().filter(|c|c.winner).collect();
+            proptest::prop_assert_eq!(selected.len(), usize::from(expected.is_some()));
+            proptest::prop_assert_eq!(selected.first().map(|c|version(&c.spec)),expected.map(version));
+            let actual=merged_specs_at(&path,Some(dir.path()));
+            proptest::prop_assert_eq!(actual.first().map(version),expected.map(version));
+            let mut changed=p.clone(); changed.env.insert("K".into(),format!("{secret}x"));
+            proptest::prop_assert_ne!(version(&changed),version(&p));
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
         fn standard_stdio_tool_result_requires_typed_content(text in ".{0,80}") {
             proptest::prop_assert!(valid_tool_result(&json!({"content":[{"type":"text","text":text}]})), "valid text");
             proptest::prop_assert!(!valid_tool_result(&json!({"content":[],"isError":text})), "error flag must be boolean");
             proptest::prop_assert!(!valid_tool_result(&json!({"content":[{"type":"text","text":false}]})), "text must be string");
         }
+    }
+
+    #[test]
+    fn capability_duplicate_services_keep_versions_without_attributing_health() {
+        let a = McpSpec {
+            name: "shared".into(),
+            command: "/no-such-hexagon-i07-first".into(),
+            ..Default::default()
+        };
+        let b = McpSpec {
+            name: "shared".into(),
+            command: "/no-such-hexagon-i07-second".into(),
+            ..Default::default()
+        };
+        let global = tempfile::NamedTempFile::new().unwrap();
+        let specs = vec![a.clone(), b.clone()];
+        write_specs_at(global.path(), &specs).unwrap();
+        let (saved, errors) = saved_candidates(global.path(), None);
+        assert!(errors.is_empty());
+        assert_eq!(saved.iter().filter(|c| c.winner).count(), 2);
+        let host = McpHost::begin(specs);
+        let rows = host.observer().snapshot();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].version, rows[1].version);
+        assert!(rows.iter().all(
+            |s| s.status == "down" // I10 rejects duplicate owners before spawning either service.
+            && s.reason.as_deref() == Some("duplicate")
+            && s.announced_tools.is_empty()
+        ));
+        assert_eq!(
+            observation_reason(Some("private peer error")),
+            Some("initFailed")
+        );
     }
 
     #[test]
@@ -1623,12 +1684,31 @@ mod tests {
         assert_eq!(host.status()[0].status, "down");
         assert!(started.elapsed() < Duration::from_millis(700));
         // Boundary probe: the unique Child owner has reaped/retired its handle.
-        assert!(host.inner.lock().unwrap().servers[0]
+        assert!(host.inner.lock().unwrap().services[0]
+            .server
+            .as_ref()
+            .unwrap()
             .process
             .child
             .lock()
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn ambiguous_global_service_cannot_be_overwritten_or_deleted_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let original = r#"[{"name":"A","command":"first"},{"name":"A","command":"second"}]"#;
+        std::fs::write(&path, original).unwrap();
+        let edit = McpSpec {
+            name: "A".into(),
+            command: "new".into(),
+            ..Default::default()
+        };
+        assert!(save_global_mcp_at(&edit, &path).is_err());
+        assert!(delete_global_mcp_at("A", &path).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]
@@ -2077,7 +2157,7 @@ else if(r.method==='tools/list'){send(r.id,{tools:[]});setTimeout(()=>process.ex
         // 等 drive_handshakes 把 server 注册进 inner.servers（spawn 后即推入，
         // 早于握手）。真空泡会直接拿空表 drop——用例就废了。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while host.inner.lock().unwrap().servers.is_empty() {
+        while host.inner.lock().unwrap().services[0].server.is_none() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "mcp sleeper never spawned"

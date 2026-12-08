@@ -1,3 +1,16 @@
+import type { TaskProgressSnapshot } from './gen/TaskProgressSnapshot'
+import type { TaskProgressRequest } from './gen/TaskProgressRequest'
+import { mockTaskProgress } from './taskProgressFixture'
+import type { ExecutionListRequest } from './gen/ExecutionListRequest'
+import type { AgentCapabilities } from './gen/AgentCapabilities'
+import type { ExecutionListPage } from './gen/ExecutionListPage'
+import type { AttemptQuery } from './gen/AttemptQuery'
+import type { AttemptPage } from './gen/AttemptPage'
+import type { EvidenceQuery } from './gen/EvidenceQuery'
+import type { EvidencePage } from './gen/EvidencePage'
+import type { DetachedActionTiming } from './gen/DetachedActionTiming'
+import type { EvidenceDetail } from './gen/EvidenceDetail'
+
 import type { ReconcileReport } from './gen/ReconcileReport'
 import type { OpenWithApp } from './gen/OpenWithApp'
 import type { ArtistProposal } from './gen/ArtistProposal'
@@ -62,6 +75,7 @@ import i18n from './i18n'
 // 手改禁地——字段要改改 Rust 侧，`cargo test` 重出声明，字段漂移由 tsc 抓。
 // 词表字段（status/state/kind/mode）在 Rust 侧按 schema CHECK 钉了字面量联合。
 import type { RepoFileSnapshot } from './gen/RepoFileSnapshot'
+import type { SupportPreview } from './gen/SupportPreview'
 import type { ProjectIdentity } from './gen/ProjectIdentity'
 import type { CmdError } from './gen/CmdError'
 import type { AttachRef } from './gen/AttachRef'
@@ -104,6 +118,8 @@ import type { AdjudicateOutcome } from './gen/AdjudicateOutcome'
 import type { ReturnSummary } from './gen/ReturnSummary'
 import type { PermissionRuleRow } from './gen/PermissionRuleRow'
 import type { SkillRow } from './gen/SkillRow'
+import type { McpConfiguration } from './gen/McpConfiguration'
+import type { McpApplyOutcome } from './gen/McpApplyOutcome'
 import type { McpServiceRow } from './gen/McpServiceRow'
 import type { ProposalRow } from './gen/ProposalRow'
 import type { ProjectInfo } from './gen/ProjectInfo'
@@ -129,6 +145,8 @@ import type { ProviderView } from './gen/ProviderView'
 import type { ProvidersView } from './gen/ProvidersView'
 import type { SlotBinding } from './gen/SlotBinding'
 import type { DiagRecord } from './gen/DiagRecord'
+import type { DiagRead } from './gen/DiagRead'
+import type { DiagReference } from './gen/DiagReference'
 import type { PromptEntry } from './gen/PromptEntry'
 import type { TranslateOutcome } from './gen/TranslateOutcome'
 import type { CreateProjectOpts } from './gen/CreateProjectOpts'
@@ -165,7 +183,7 @@ export type {
   AgentDetail, ModelEntry, ProviderDef, ProviderView, ProvidersView, SlotBinding, ProviderPreset,
   CreateProjectOpts, CreateStepDto, Event, EventKind, MessageRow, MessageToken, ExportFilter,
   RoleTemplate, ExtSkillRow, ImportReport, McpEntryRow, McpSpec, ExtMcpRow,
-  RepoEntry, DiagRecord, PromptEntry, TranslateOutcome,
+  RepoEntry, DiagRecord, DiagRead, DiagReference, PromptEntry, TranslateOutcome,
   BriefQA, BriefQuestion, RoleSeedDraft,
   SessionSummary, CapabilityStatus,
   OneTimeTrigger,
@@ -188,7 +206,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   throw new Error('non-Tauri production build has no backend')
 }
 
-function currentProjectIdentity(): ProjectIdentity | null {
+export function currentProjectIdentity(): ProjectIdentity | null {
   const { projectRoot, projectGeneration } = useUiStore.getState()
   return projectRoot !== null && projectGeneration !== null
     ? { project_root: projectRoot, generation: projectGeneration } : null
@@ -256,7 +274,7 @@ export async function onTurnDelta(cb: (d: TurnDelta) => void): Promise<() => voi
   return () => { unlisten(); batch.cancel() }
 }
 
-function sameProjectIdentity(left: ProjectIdentity | null | undefined, right: ProjectIdentity | null | undefined): boolean {
+export function sameProjectIdentity(left: ProjectIdentity | null | undefined, right: ProjectIdentity | null | undefined): boolean {
   return !!left && !!right && left.project_root === right.project_root && left.generation === right.generation
 }
 
@@ -275,7 +293,7 @@ export function batchTurnDeltas(cb: (d: TurnDelta) => void) {
   return {
     push(d: TurnDelta) {
       if (d.reset || d.done || d.waiting) { flush(); cb(d); return }
-      if (pending && (pending.agent_id !== d.agent_id || pending.stage_run_id !== d.stage_run_id || pending.call !== d.call)) flush()
+      if (pending && (pending.agent_id !== d.agent_id || pending.stage_run_id !== d.stage_run_id || pending.call !== d.call || pending.turn_id !== d.turn_id || pending.root_turn_id !== d.root_turn_id || pending.envelope_id !== d.envelope_id || pending.attempt_id !== d.attempt_id)) flush()
       pending = pending ? { ...d, text: pending.text + d.text,
         thinking: pending.thinking + d.thinking,
         plan: pending.plan == null && d.plan == null ? undefined : (pending.plan ?? '') + (d.plan ?? ''),
@@ -338,6 +356,20 @@ export const api = {
   confirmWorktree: (qid: string) => call<SessionRecord>('confirm_worktree', { qid }),
   rejectWorktree: (qid: string) => call<void>('reject_worktree', { qid }),
   sessionVerifyWorktree: () => call<SessionRecord>('session_verify_worktree'),
+  agentCapabilities: (agentId: string) => call<AgentCapabilities>('agent_capabilities', { agentId }),
+  executionList: (request: ExecutionListRequest) => call<ExecutionListPage>('execution_list', { request }),
+  requestAttempts: (request: AttemptQuery) => call<AttemptPage>('request_attempts', { request }),
+  previewSupportBundle: (root: number, water: number, project: ProjectIdentity) =>
+    call<SupportPreview>('preview_support_bundle', { root, water, _project: project }),
+  saveSupportBundle: (ticket: string, path: string, project: ProjectIdentity) =>
+    call<void>('save_support_bundle', { ticket, path, _project: project }),
+  cancelSupportBundle: (ticket: string, project: ProjectIdentity) =>
+    call<boolean>('cancel_support_bundle', { ticket, _project: project }),
+  executionGraph: (request: EvidenceQuery) => call<EvidencePage>('execution_graph', { request }),
+  detachedActionTiming: (event: number) => call<DetachedActionTiming | null>('detached_action_timing', { event }),
+  executionNode: (root: number,event: number,water: number) => call<EvidenceDetail>('execution_node', { root,event,water }),
+  advanceExecutionIndex: () => call<number>('advance_execution_index'),
+  taskProgress: (request: TaskProgressRequest) => call<TaskProgressSnapshot>('task_progress', { request }),
   timelineWindowMetadata: (request: TimelineWindowMetadataRequest) => call<TimelineWindowMetadata>('timeline_window_metadata', { request }),
   timelineWindow: (request: TimelineWindowRequest) => call<TimelineWindowPage>('timeline_window', { request }),
   timelineFacts: (request: TimelineFactsRequest) => call<TimelineFacts>('timeline_facts', { request }),
@@ -504,6 +536,9 @@ export const api = {
   translatePrompts: (lang: string, force: boolean) =>
     call<TranslateOutcome>('translate_prompts', { lang, force }),
   // ui-audit-2 票 06：MCP 服务实况（.hexagon/mcp.json 配置 → 宿主状态）
+  mcpConfiguration: (project = currentProjectIdentity()) => call<McpConfiguration>('mcp_configuration', { _project: project }),
+  applyMcpService: (name: string, version: string | null, project: ProjectIdentity | null) =>
+    call<McpApplyOutcome>('apply_mcp_service', { name, version, _project: project }),
   mcpServices: () => call<McpServiceRow[]>('mcp_services'),
   // 票 05：MCP 全局清单（无项目可用；配置清单≠授权）
   mcpEntries: () => call<McpEntryRow[]>('list_mcp_entries'),
@@ -513,6 +548,7 @@ export const api = {
   scanExternalMcp: () => call<ExtMcpRow[]>('scan_external_mcp'),
   importMcp: (references: string[]) => call<ImportReport>('import_mcp', { references }),
   openMcpMarket: () => call<void>('open_mcp_market'),
+  openSearchSource: (messageId: number, ordinal: number, project: ProjectIdentity | null) => call<void>('open_search_source', { messageId, ordinal, _project: project }),
   openBrowserExtensionStore: () => call<void>('open_browser_extension_store'),
   usage: () => call<UsageSummary>('usage'),
   usageContextPressure: () => call<ContextPressure>('usage_context_pressure'),
@@ -528,7 +564,7 @@ export const api = {
   // diagnostic-records 票 01：设置「日志」页读回。project=null → 只回
   // 宿主记录；cls=null → 全部四类。Debug 过滤在 core 读回侧收口。
   diagnosticRecords: (project: string | null, cls: string | null) =>
-    call<DiagRecord[]>('diagnostic_records', { project, class: cls }),
+    call<DiagRead>('diagnostic_records', { project, class: cls }),
   autonomy: () => call<string>('autonomy'),
   setAutonomy: (level: string) => call<void>('set_autonomy', { level }),
   // ui-audit-2 票 07：审查者档位（live 仅在 ≥L1 生效）
@@ -609,19 +645,19 @@ export const api = {
   resolveInstall: (qid: string, allow: boolean) =>
     call<InstallOutcome>('resolve_install', { qid, allow }),
   // ---- 角色编辑（票 30）：项目覆盖行 + 实例字段 + 授权名单（人手编辑面，非提案）----
-  agentDetail: (agentId: string) => call<AgentDetail>('agent_detail', { agentId }),
-  updateAgent: (agentId: string, patch: AgentPatch) =>
-    call<void>('update_agent', { agentId, patch }),
+  agentDetail: (agentId: string, project = currentProjectIdentity()) => call<AgentDetail>('agent_detail', { agentId, _project: project }),
+  updateAgent: (agentId: string, patch: AgentPatch, project = currentProjectIdentity()) =>
+    call<void>('update_agent', { agentId, patch, _project: project }),
   createRole: (def: RoleDef) => call<string>('create_role', { def }),
-  setAgentGrants: (agentId: string, kind: string, names: string[]) =>
-    call<void>('set_agent_grants', { agentId, kind, names }),
+  setAgentGrants: (agentId: string, kind: string, names: string[], project = currentProjectIdentity()) =>
+    call<void>('set_agent_grants', { agentId, kind, names, _project: project }),
   // 票 04：授权确认。L4 由核自动写入当前项目；L0–L3 出卡后 confirmGrant。
   requestGrant: (agentId: string, kind: string, name: string) =>
     call<GrantOutcome>('request_grant', { agentId, kind, name }),
   confirmGrant: (qid: string, allow: boolean) =>
     call<GrantOutcome>('confirm_grant', { qid, allow }),
-  draftRoleDef: (agentId: string, hint: string) =>
-    call<string>('draft_role_def', { agentId, hint }),
+  draftRoleDef: (agentId: string, hint: string, project = currentProjectIdentity()) =>
+    call<string>('draft_role_def', { agentId, hint, _project: project }),
   // ---- 流程包编辑（票 31）：draft=pack.json / active=钉住副本，编辑只碰 draft ----
   packDraft: () => call<PackDef>('pack_draft'),
   currentProcessPack: () => call<PackDef>('current_process_pack'),
@@ -683,10 +719,13 @@ export const api = {
   listProviders: () => call<ProvidersView>('list_providers'),
   saveProvider: (provider: Partial<ProviderDef>, secret?: string) =>
     call<void>('save_provider', { provider, secret: secret ?? null }),
+  saveSearchBackend: (backend: string, endpoint: string | undefined, secret?: string) =>
+    call<void>('save_search_backend', { backend, endpoint: endpoint ?? null, secret: secret ?? null }),
+  removeSearchBackend: () => call<void>('remove_search_backend'),
   deleteProvider: (id: string) => call<void>('delete_provider', { id }),
-  setSlotBinding: (slot: string, providerId: string, model: string) =>
-    call<void>('set_slot_binding', { slot, providerId, model }),
-  removeSlotBinding: (slot: string) => call<void>('remove_slot_binding', { slot }),
+  setSlotBinding: (slot: string, providerId: string, model: string, expectedProject?: ProjectIdentity | null) =>
+    call<void>('set_slot_binding', { slot, providerId, model, expectedProject }),
+  removeSlotBinding: (slot: string, expectedProject?: ProjectIdentity | null) => call<void>('remove_slot_binding', { slot, expectedProject }),
   fetchProviderModels: (id: string) => call<ModelEntry[]>('fetch_provider_models', { id }),
   // gap B4：向导服务商步实时密钥检测（请求一次模型目录；secret 空 = 用已存钥匙）
   probeProviderKey: (provider: ProviderDef, secret: string | undefined, model: string) =>
@@ -804,6 +843,12 @@ const MOCK_SESSION = {
   card: null as null | { id: string; path: string },
   triggers: [] as SessionSummary['triggers'],
 }
+// R02 E14a dev fixture: keep search save/remove state in-memory so the SlotsSection
+// six-state flow is observable in browser previews without writing credentials.
+let MOCK_SEARCH: ProvidersView['search'] = { backend: 'deepseek', endpoint: null }
+let MOCK_SEARCH_KEY_SET = true
+let MOCK_SEARCH_KEY_REQUIRED = true
+let MOCK_SEARCH_KEYS: Record<string, boolean> = { deepseek: true, brave: false, custom: false }
 const mockSessionSummary = (): SessionSummary => ({
   ...MOCK_SESSION_SUMMARY,
   session: { ...(MOCK_SESSION_SUMMARY.session as SessionRecord), status: MOCK_SESSION.status, last_reason_code: MOCK_SESSION.reason, worktree: MOCK_SESSION.worktree },
@@ -1251,6 +1296,7 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
         { id: 'art15', path: 'docs/markdown-demo.md', kind: '结构说明', tier: 'freeform', stage_run_id: 'r1', author: 'a1', version: 1, status: 'valid', upstream_id: null },
         { id: 'art16', path: 'docs/impl-notes.md', kind: '结构说明', tier: 'freeform', stage_run_id: 'r3', author: 'a3', version: 1, status: 'valid', upstream_id: null },
       ] as T
+    case 'task_progress': return mockTaskProgress(args!.request as TaskProgressRequest) as T
     case 'timeline_window_metadata': {
       const request = args!.request as TimelineWindowMetadataRequest
       const all = mock<TimelineItem[]>('timeline', {limit: Number.MAX_SAFE_INTEGER})
@@ -1406,6 +1452,18 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
         mkEv(119, 'tool_result', 'a4', 'r3', { tool: 'fs_read', ok: true, result: { output: { content: '# 接口说明 v2\n…' } } }, '11:55'),
         mkEv(120, 'tool_called', 'a4', 'r3', { tool: 'bash', input: { cmd: 'cargo test --workspace' }, seq: 'r5:i1' }, '11:56'),
       ]
+      if(new URLSearchParams(location.search).has('mockevidence')){
+        // A coherent offline project with the source action outside the tail page.
+        all.splice(0,all.length,
+          mkEv(24,'turn_started','a0','r0',{},'09:00'),
+          mkEv(81,'turn_started','a5','r3',{subagent:false},'10:25'),
+          mkEv(82,'system','a5','r3',{kind:'request_envelope',turn_id:81},'10:25'),
+          mkEv(83,'tool_called','a5','r3',{tool:'fs_write',action_id:'action7',input:{path:'docs/verification.md',bytes:48}},'10:25'),
+          mkEv(84,'permission_asked','a5','r3',{tool:'fs_write',question_id:'q12'},'10:25'),
+          mkEv(85,'permission_denied','a5','r3',{tool:'fs_write',question_id:'q12'},'10:25'),
+          mkEv(86,'turn_finished','a5','r3',{turn_id:81,outcome_code:'finished'},'10:25'))
+        for(let id=87;id<437;id++)all.push(mkMsg(id,'owner_message',null,'r3','owner','Fixture '+id,'10:28'))
+      }
       // gap B1/B3 截图比对（workbench#fresh）：`?mockintake` 时只留开场三条——负责人还没开口，出首屏 + 草案卡
       if (mockIntakeDraft() !== null) all.splice(3)
       // 票 08 截图比对（managed#running）：`?mockmanaged` 时追加托管开启事实与托管决定行
@@ -1428,6 +1486,23 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
       }
       const after = args?.after == null ? null : Number(args.after)
       const limit = Number(args?.limit ?? 500)
+      if (new URLSearchParams(location.search).has('mockcitations')) {
+        const reply = mkMsg(301, 'agent_message', 'a0', null, 'a0', 'Synthetic answer.', '11:00')
+        reply.message!.sources = [
+          { block_index: 2, title: 'Fixture A', url: 'https://source.example.test/first', unmapped: false },
+          { block_index: 3, title: null, url: null, unmapped: true },
+          { block_index: 3, title: 'Fixture B', url: 'http://source.example.test/second', unmapped: false },
+        ]
+        all.push(reply)
+      }
+      const planCase=new URLSearchParams(location.search).get('mocktaskplan')
+      if(planCase){
+        all.push(mkEv(301,'turn_started','a0',null,{task_plan_fixture:true},'09:40'),
+          mkEv(302,'system','a0',null,{kind:'agent_plan',turn_id:301,text:'Compare the printed proof with the original label.'},'09:40'))
+        if(planCase==='history' || planCase==='done' || planCase==='child')all.push(mkEv(303,'turn_finished','a0',null,{},'09:41'))
+        if(planCase==='unverified' || planCase==='child')all.push(mkEv(304,'system','a0',null,{kind:'task_closeout',visible:true,
+          availability:planCase==='unverified'?'unverified':'ready',counts:planCase==='unverified'?null:{open:0,in_progress:0,blocked:0,child_unfinished:1}},'09:41'))
+      }
       return all.filter((i) => after == null || i.event.id > after).slice(0, limit) as T
     }
     case 'data_boundary':
@@ -1523,6 +1598,96 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
       } satisfies ReturnSummary as T
     case 'log_enabled':
       return true as T
+    case 'advance_execution_index': return 0 as T
+    case 'agent_capabilities': {
+      const captured = '2026-09-23T10:25:00Z'
+      return {
+        agent: String(args?.agentId), read_at: captured, instance_slot:'review', role_source:'project', unreadable_service_sources:[], missing_preferences:[],
+        model: { requested:'review', saved:{provider_id:'demo',model:'reviewer'}, saved_source:'default', saved_status:'configured',
+          running:{slot:'default',source:'global',provider:'demo',model:'reviewer',credential:'missing',captured_at:captured},fallback:true },
+        decision:null, decision_uses_chat:false, tools:['fs_read','mcp:docs:lookup'],route_dependent_tools:['web_search'],
+        saved_services:[
+          {name:'archive',source:'global',winner:false,transport:'stdio',disabled:false,spawnable:true,version:'31a7'},
+          {name:'archive',source:'project',winner:true,transport:'remote',disabled:false,spawnable:false,version:'8c22'},
+          {name:'docs',source:'project',winner:true,transport:'stdio',disabled:false,spawnable:true,version:'cb19'},
+        ],
+        running_services:[{name:'docs',version:'cb19',running_version:'cb19',status:'up',reason:null,captured_at:captured,announced_tools:['lookup']}],
+        skills:[{name:'review-notes',sources:[{scope:'builtin',directory:null},{scope:'project',directory:'review-notes'}],preferred:false,manual_only:false,muted:false,version:'97ae23'},
+          {name:'release-check',sources:[{scope:'global',directory:'release-check'}],preferred:true,manual_only:true,muted:false,version:'187afe'}],
+        grants:[],delegation:{enabled:false,paused:false,generation:0,delegation_id:null},delegated:[],
+      } satisfies AgentCapabilities as T
+    }
+    case 'request_attempts': {
+      const { scope } = (args?.request as AttemptQuery)
+      const start = Date.UTC(2026,8,23,10,25,2)
+      const first: AttemptPage['attempts'][number] = {
+        root_turn_id:81,turn_id:81,
+        timing:{end_state:'failed',source:'transport',started_ms:start,ended_ms:start+120,elapsed_ms:120,first_ms:null,output:'no_output'},
+        live_elapsed_ms:null,following_wait:{next_started_ms:start+240,before_request:'request12',live_elapsed_ms:null,after_request:'request11',kind:'retry',started_ms:start+130,ended_ms:start+230,elapsed_ms:100,reason:'retry'},
+        request:'request11', state:'failed', purpose:'turn', slot:'review', configured_model:'review-v2',
+        observed_model:null, error_code:'transport', http_status:null, origin_kind:'request_envelope',
+        origin_ref:null, origin_event:82, input_tokens:null, output_tokens:null, booked_mc:0, cost_known:false,
+        input_per_1k_mc:200, output_per_1k_mc:400,
+      }
+      let attempts: AttemptPage['attempts'] = []
+      if ((scope.kind === 'event' && scope.event === 82) || (scope.kind === 'activation' && scope.root===81 && scope.water>=82)) {
+        attempts = [first,
+          {...first,request:'request12',timing:{end_state:'failed',source:'transport',started_ms:start+240,ended_ms:start+570,elapsed_ms:330,first_ms:null,output:'no_output'},following_wait:{next_started_ms:start+920,before_request:'request13',live_elapsed_ms:null,after_request:'request12',kind:'network',started_ms:start+580,ended_ms:start+900,elapsed_ms:320,reason:'probe'},observed_model:'review-v2.1',input_tokens:2000,output_tokens:0,booked_mc:400,cost_known:true},
+          {...first,request:'request13',timing:{end_state:'succeeded',source:'transport',started_ms:start+920,ended_ms:start+1750,elapsed_ms:830,first_ms:110,output:'thinking'},following_wait:null,state:'succeeded',observed_model:'review-v2.1',error_code:null,input_tokens:6000,output_tokens:4000,booked_mc:2800,cost_known:true}]
+      } else if (scope.kind === 'detached') {
+        attempts = [{...first,request:'request14',root_turn_id:null,turn_id:null,timing:{end_state:'failed',source:'image',started_ms:start,ended_ms:start+1300,elapsed_ms:1300,first_ms:null,output:'non_streaming'},following_wait:null,purpose:'artist_image',slot:'image',configured_model:'image-v1',origin_kind:'artist_image_request',origin_event:93,origin_ref:'ap4',http_status:503,error_code:'provider_unavailable',input_per_1k_mc:null,output_per_1k_mc:null}]
+      }
+      return {attempts, missing_image_events:scope.kind==='image_gaps'?[90]:[], next:null,read_at:'2026-09-23 10:28:00'} satisfies AttemptPage as T
+    }
+    case 'preview_support_bundle':
+      throw new Error('support preview requires a local host')
+    case 'execution_graph': {
+      const q=args?.request as EvidenceQuery
+      const root=q.event>=81?81:24
+      const at=(seconds:number)=>'2026-09-23 10:25:'+String(seconds).padStart(2,'0')
+      const nodes:EvidencePage['nodes']=(root===24?[{id:24,kind:'root'}]:[
+        {id:81,kind:'root'},{id:82,kind:'request_envelope'},{id:83,kind:'tool_called'},
+        {id:84,kind:'permission_asked'},{id:85,kind:'permission_denied'},{id:86,kind:'turn_finished'},
+      ]).map((n,i)=>({...n,turn:root,at:at(i*2),tool:n.id>=83&&n.id<=85?'fs_write':null,
+        action:n.id>=83&&n.id<=85?'action7':null,status:n.id===86?'ended':null,gap:root===24?'legacy':null}))
+      if(!nodes.some(n=>n.id===q.event))throw new Error('No verified activation for this event')
+      const edges:EvidencePage['edges']=root===24?[]:[
+        {from:81,to:82,relation:'turn',source:'turn_id',from_at:at(0)},
+        {from:82,to:83,relation:'request',source:'action7 · request_id',from_at:at(2)},
+        {from:83,to:84,relation:'action',source:'q12 · question_id ↔ action7 · action_id',from_at:at(4)},
+        {from:83,to:85,relation:'action',source:'q12 · question_id ↔ action7 · action_id',from_at:at(4)},
+        {from:84,to:85,relation:'approval_wait',source:'q12 · question_id ↔ action7 · action_id',from_at:at(6)},
+        {from:81,to:86,relation:'turn',source:'turn_id',from_at:at(0)},
+      ]
+      const visible=nodes.filter(n=>n.id>=q.event)
+      return {root,action_timings:root===24?{}:{action7:[{phase:'approval',event:84,started_ms:Date.parse(at(6).replace(' ','T')+'Z'),ended_ms:Date.parse(at(8).replace(' ','T')+'Z'),elapsed_ms:2000,live:false}]},started_at:at(0),water:q.water??100,nodes:visible,edges:edges.filter(e=>e.to>=q.event),
+        boundary:[...new Set(edges.filter(e=>e.to>=q.event && e.from<q.event).map(e=>e.from))],earlier:q.event!==root,partial:null,next:null} satisfies EvidencePage as T
+    }
+    case 'detached_action_timing': return null as T
+    case 'execution_node': {
+      const event=Number(args?.event)
+      const action=event>=83 && event<=85
+      const fields:EvidenceDetail['fields']=event===82?[{name:'fingerprint',value:'bf102aa5189a80e1'}]:
+        action?[{name:'input_digest',value:'faf00cda0ae72801'},{name:'action_error',value:'owner denied'},
+          ...(event===83?[{name:'path',value:'docs/verification.md'},{name:'bytes',value:'48'}]:[])]:[]
+      return {event,action_timings:action?[{phase:'approval',event:84,started_ms:Date.parse('2026-09-23T10:25:06Z'),ended_ms:Date.parse('2026-09-23T10:25:08Z'),elapsed_ms:2000,live:false}]:[],action:action?'action7':null,fields,current_state:action?'denied':null,ledger_state:null,known_cost_mc:null,read_at:'2026-09-23 10:28:00',
+        question:action?'q12':null,queued:action?false:null,gap:null,truncated:false,can_locate:new URLSearchParams(location.search).has('mockevidence'),
+        child_dispatch:[],related_events:action?[83,84,85].filter(id=>id!==event):[],outside_water:false,screenshot_path:null} satisfies EvidenceDetail as T
+    }
+    case 'execution_list': {
+      const request = args?.request as ExecutionListRequest
+      const readAt = '2026-09-23 10:28:00'
+      const rows: ExecutionListPage['rows'] = [
+        { root_turn_id: 81, agent: 'QA', stage: 'Verification', started_at: '2026-09-23 10:25:00', status: 'waiting', question_queued: true, question_id: 'q12', state_read_at: readAt, gap: null, resumes: 1, children: 2, known_cost_mc: 3200, unknown_costs: 1, needs_review: 0 },
+        { root_turn_id: 24, agent: 'PM', stage: 'Planning', started_at: '2026-09-23 09:00:00', status: 'unknown', question_queued: null, question_id: null, state_read_at: readAt, gap: 'legacy', resumes: 0, children: 0, known_cost_mc: null, unknown_costs: 0, needs_review: 0 },
+      ]
+      const f = request.filter
+      const water = Math.max(100, useUiStore.getState().timelineFacts?.latest_event_id ?? 0)
+      return { rows: rows.filter(r => (!f.status || r.status === f.status) && (!f.agent || r.agent === f.agent) &&
+        (!f.stage || r.stage === f.stage) && (!f.from || r.started_at >= f.from) && (!f.until || r.started_at < f.until) &&
+        (!f.search || [r.agent, r.stage, String(r.root_turn_id)].some(v => v?.toLowerCase().includes(f.search!.toLowerCase())))),
+        next_cursor: null, watermark: water, latest_event: water, indexing: false, missing_spill: false, read_at: readAt } satisfies ExecutionListPage as T
+    }
     case 'diagnostic_records': {
       // diagnostic-records 票 01：浏览器预览同一份账本形状——过滤口径
       // 与 core records() 对齐（project=null → 只剩宿主类；选中项目 →
@@ -1539,10 +1704,10 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
         { ts: '2026-09-18T11:09:33Z', class: '槽位', level: 'warn', project: 'p1', agent: 'a2', activation: 'sr1', trace: null, branch: 'execute_judgment', code: 'jev_unbound', ms: 0 },
         { ts: '2026-09-18T11:10:01Z', class: '槽位', level: 'debug', project: 'p1', agent: 'a0', activation: 'sr1', trace: null, branch: 'turn_dispatch', code: 'fallback_default:chat', ms: 0 },
       ]
-      return all
-        .filter((r) => (cls ? r.class === cls : true))
-        .filter((r) => (proj ? r.project === proj || r.class === '宿主' : r.class === '宿主'))
-        .reverse() as T
+      const records=all.filter(r=>!cls || r.class===cls)
+        .filter(r=>proj ? r.project===proj || r.class==='宿主' : r.class==='宿主')
+        .reverse().map(r=>({...r,project_root:null,project_generation:null,reference:null,session_id:null}))
+      return {records,state:records.length?'records':'empty',truncated:false,dropped_lines:0,unknown_count:0} satisfies DiagRead as T
     }
     case 'set_agent_avatar':
       mockAvatars[String(args?.agentId)] = String(args?.dataUrl)
@@ -1660,6 +1825,9 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
         // 票 08：in_review 待负责人裁决（复审 agent 无工具面）
         { id: 'p3', artifact_path: 'proposals/p3.md', surface: 'agents_md', target: 'AGENTS.md', status: 'in_review', author: 'a2' },
       ] as T
+    case 'mcp_configuration':
+      return { saved: [], running: [], unreadable: [] } satisfies McpConfiguration as T
+    case 'apply_mcp_service': return 'unchanged' as T
     case 'mcp_services':
       return [] as T
     // owner-followups-1015 #14：设置·发布页预览——两条目标，npm 的令牌已存、OTP 未设置（只回名字与「已存入」）。
@@ -1970,7 +2138,27 @@ function mockReply<T>(cmd: string, args?: Record<string, unknown>): T {
           // `?launcher`（票 10 截图比对）下 default 槽就绪，向导能走过模型服务商步
           ...(new URLSearchParams(location.search).has('launcher') ? { default: { provider_id: 'openrouter', model: 'deepseek/deepseek-chat' } } : {}),
         },
+        search: MOCK_SEARCH,
+        search_key_set: MOCK_SEARCH_KEY_SET,
+        search_key_required: MOCK_SEARCH_KEY_REQUIRED,
+        search_key_set_by_backend: MOCK_SEARCH_KEYS,
       } as T
+    case 'save_search_backend': {
+      const backend = String(args?.backend ?? '')
+      const current = MOCK_SEARCH?.backend === backend
+      MOCK_SEARCH = { backend, endpoint: backend === 'custom' ? (String(args?.endpoint ?? '').trim() || (current ? MOCK_SEARCH?.endpoint ?? null : null)) : null }
+      // Retained credentials belong to the selected backend, never to the
+      // previously selected slot (R02 E14a: avoid cross-slot draft/key reuse).
+      MOCK_SEARCH_KEY_SET = Boolean(String(args?.secret ?? '').trim()) || MOCK_SEARCH_KEYS[backend] === true
+      MOCK_SEARCH_KEYS = { ...MOCK_SEARCH_KEYS, [backend]: MOCK_SEARCH_KEY_SET }
+      MOCK_SEARCH_KEY_REQUIRED = backend !== 'custom'
+      return null as T
+    }
+    case 'remove_search_backend':
+      MOCK_SEARCH = undefined
+      MOCK_SEARCH_KEY_SET = false
+      MOCK_SEARCH_KEY_REQUIRED = true
+      return null as T
     case 'save_provider':
     case 'delete_provider':
     case 'set_slot_binding':

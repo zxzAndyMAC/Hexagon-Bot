@@ -126,8 +126,13 @@ export function ExperienceEntries({ skill, onRecovered, selectedEntry, documentR
         <Empty size="sm" icon="book" title={t('experience.emptyEntries')} desc={t('experience.emptyEntriesBody')} />
       ) : (
         <div data-experience-card className="rounded-[var(--r-card)] bg-[var(--app-card)] shadow-[var(--shadow-card)]">
-          {visible.map(({ entry, state, match_reason, source_count }) => {
+          {visible.map(({ entry, state, match_reason, source_count, last_repository_load }) => {
             const expanded = open === entry.entry_id
+            const observed = entry.conditions.path_basis === 'repository_observed'
+            const reason = observed ? last_repository_load?.match_reason : match_reason
+            const reasonLabel = observed && last_repository_load
+              ? t('experience.lastRepositoryLoad', { agent: last_repository_load.agent_id, root: last_repository_load.root_turn_id, reason: t(`experience.${reason}`) })
+              : t(observed ? 'experience.noRepositoryLoad' : `experience.${match_reason}`)
             return (
               <article key={entry.entry_id} data-experience-entry={entry.entry_id}
                 className="border-t border-line-soft text-[13px] text-ink-2 first:border-t-0" onKeyDown={(e) => {
@@ -140,12 +145,17 @@ export function ExperienceEntries({ skill, onRecovered, selectedEntry, documentR
                     <span className="block truncate text-[12px] text-ink-3">{entrySourceLine(entry, source_count, t)}</span>
                   </span>
                   <Badge variant={STATE_TONE[state]}>{t(`experience.${state}`)}</Badge>
-                  <Badge>{t(`experience.${match_reason}`)}</Badge>
+                  {observed
+                    ? <Badge className="max-w-[45%]" title={reasonLabel}><span className="truncate">{reasonLabel}</span></Badge>
+                    : <Badge>{reasonLabel}</Badge>}
                 </button>
                 {expanded && (
                   <div data-experience-body className="px-4 pb-3">
                     {/* 单行经验的正文就是行标题——展开时不再重复一遍（截图核对 2026-10-17 发现标题与正文上下两行同文）。 */}
                     {entry.body.trim() !== entryTitle(entry) && <p className="whitespace-pre-wrap text-ink">{entry.body}</p>}
+                    {entry.conditions.paths.length > 0 && <p className="mt-1 text-[12px] text-ink-3">{t(`experience.${entry.conditions.path_basis ?? 'delivered_artifacts'}`)} · {entry.conditions.paths.join(', ')}</p>}
+                    {observed && reason === 'missing_paths' && <p>{t('experience.observedMissingHelp')}</p>}
+                    {observed && reason === 'path_mismatch' && <p>{t('experience.observedMismatchHelp')}</p>}
                     {entry.notes && <p className="mt-1 text-[12px] text-ink-3">{entry.notes}</p>}
                     {(state === 'active' || state === 'changed') && <div className="mt-2 flex items-center gap-2">
                       <label className="flex min-w-0 flex-1 items-center gap-2 text-[12px] text-ink-3">{t('experience.revokeReason')}<input

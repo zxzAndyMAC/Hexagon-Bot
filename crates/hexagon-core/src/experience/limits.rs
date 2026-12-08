@@ -93,6 +93,7 @@ pub(super) fn entry_size(
             .chars()
             .count()
 }
+#[cfg(test)]
 pub(super) fn render(entries: Vec<ExperienceEntry>, limits: &ExperienceLimits) -> String {
     plan(entries, limits).0
 }

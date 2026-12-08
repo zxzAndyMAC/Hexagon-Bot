@@ -178,6 +178,7 @@ pub(crate) fn validate_request(
             .output_token_limit()
             .is_none_or(|n| n > price.tariff.output_bound)
         || !provider.server_tools(&chat.model_slot).is_empty()
+        || !provider.server_tools_for_request(chat).is_empty()
     {
         return Err(rejected("paid_model_or_bound_mismatch"));
     }
@@ -281,7 +282,7 @@ mod tests {
         #[test]
         fn paid_admission_requires_exact_model_and_supported_bounded_envelope(text in "[a-z]{0,120}", limit in 1u64..10000, mutation in 0u8..7) {
             let mut provider=Transport{scripted:false,model:"model".into(),output:Some(limit),hidden:false};
-            let mut request=ChatRequest{model_slot:"default".into(),messages:vec![Message{role:Role::User,content:vec![ContentBlock::Text{text}]}],tools:vec![]};
+            let mut request=ChatRequest{model_slot:"default".into(),messages:vec![Message{role:Role::User,content:vec![ContentBlock::Text{citations: None, text}]}],tools:vec![],search_route:None};
             let exact=serde_json::to_vec(&(&request.messages,&request.tools)).unwrap().len() as u64+4096;
             let mut price=LivePrice{model:"model".into(),provider_id:"provider".into(),source_fingerprint:"price".into(),tariff:DebugPrice{prompt_per_1k_mc:1,completion_per_1k_mc:1,prompt_bound:exact,output_bound:limit}};
             prop_assert!(validate_request(&provider,Some(&request),&price).is_ok());
@@ -293,7 +294,7 @@ mod tests {
                 3=>provider.output=Some(limit+1),
                 4=>provider.hidden=true,
                 5=>price.tariff.prompt_bound=exact-1,
-                _=>request.messages[0].content.push(ContentBlock::Opaque{raw:serde_json::json!({})}),
+                _=>request.messages[0].content.push(ContentBlock::Opaque{origin: None, raw:serde_json::json!({})}),
             }
             prop_assert!(validate_request(&provider,Some(&request),&price).is_err());
         }

@@ -1,3 +1,4 @@
+import { liveTurnOwner } from './liveTurn'
 // 时间线密度变换与语义节点的纯函数层（ADR 0051）：过滤、tool call 折叠、节点刻度。
 import type { TimelineItem } from './api'
 import type { TimelineWindowPage } from './gen/TimelineWindowPage'
@@ -72,7 +73,7 @@ function liveAgent(src: StatusSources): string | null {
   const ids = new Set([...Object.keys(src.streams), ...Object.keys(src.thinkings)])
   for (const id of ids) {
     if (src.streamDone[id] != null) continue
-    if (bufOpen(src.streams[id]) || bufOpen(src.thinkings[id])) return id
+    if (bufOpen(src.streams[id]) || bufOpen(src.thinkings[id])) return liveTurnOwner(id)
   }
   return null
 }
@@ -185,7 +186,7 @@ const isSysItem = (it: TimelineItem) =>
   // folding it hid the only acknowledgement during a peer's long model call.
   !(it.event.kind === 'permission_allowed' && it.event.payload.execution === 'queued') &&
   it.event.payload.kind !== 'tool_execution_started' &&
-  it.event.payload.kind !== 'agent_plan' &&
+  it.event.payload.kind !== 'agent_plan' && it.event.payload.kind !== 'task_closeout' &&
   it.event.payload.kind !== 'managed_decision' &&
   // 票 19 / 28 / 20：画师的提示是画师在发言（带名字、头像和按钮），不是可折的系统注记。
   !isArtistSpeech(it) &&
@@ -214,6 +215,12 @@ export type Row =
 // exec-cards 票 03：回合窗口表——turn_started 开窗、turn_finished/failed 关窗
 // （openTurn 同族逻辑，但这里要的是全部已收束窗口而非当前开着的那个）。
 // 未收束窗口不进表 = 执行中过程永不折叠。
+export function memberTurn(item: TimelineItem): number | undefined {
+  if (item.indexed_turn_id !== undefined) return item.indexed_turn_id
+  if (item.event.kind === 'turn_started') return item.event.id
+  const explicit = item.event.payload.turn_id
+  return typeof explicit === 'number' ? explicit : undefined
+}
 type TurnWindow = { startId: number; endId: number; agentId: string | null; failed: boolean; secs: number | null; calls?: number }
 
 function settledTurns(timeline: TimelineItem[]): TurnWindow[] {
@@ -242,14 +249,19 @@ function settledTurns(timeline: TimelineItem[]): TurnWindow[] {
   return wins
 }
 
-export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<TimelineWindowPage, 'boundary_pairs' | 'turn_windows' | 'chapter_base'>): Row[] {
+export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<TimelineWindowPage, 'boundary_pairs' | 'turn_windows' | 'chapter_base'>, exact?: number | null): Row[] {
+  const closeout=(it:TimelineItem)=>it.event.kind==='system' && it.event.payload.kind==='task_closeout' && it.event.payload.visible===true
+  timeline=timeline.filter(it=>it.event.id===exact || it.event.kind!=='system' || (it.event.payload.kind!=='task_closeout_check' && (it.event.payload.kind!=='task_closeout' || closeout(it))))
   // MR-01: status events are immutable history; show the latest state of
   // each recovery once, retaining every attempt in its folded details.
+  // I09: inspection milestones belong to the action inspector. Keeping each
+  // one between call/result would split the normal conversation tool group.
+  timeline = timeline.filter(it => it.event.id === exact || it.event.kind !== 'system' || it.event.payload.kind !== 'action_timing')
   const latestRecovery = new Map<string, number>()
   for (const it of timeline) if (it.event.kind === 'system' &&
     MODEL_RECOVERY_KINDS.includes(String(it.event.payload.kind)) &&
     typeof it.event.payload.recovery_id === 'string') latestRecovery.set(it.event.payload.recovery_id, it.event.id)
-  timeline = timeline.filter(it => it.event.kind !== 'system' ||
+  timeline = timeline.filter(it => it.event.id === exact || it.event.kind !== 'system' ||
     !MODEL_RECOVERY_KINDS.includes(String(it.event.payload.kind)) ||
     latestRecovery.get(String(it.event.payload.recovery_id)) === it.event.id)
   // Owner Q6 / 2026-10-02: pagination is a projection, not a new fold policy.
@@ -288,7 +300,7 @@ export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<
         })
         continue
       }
-      if (it.message != null || isHighRiskSys(it) || DECISION_KINDS.has(it.event.kind) || isManagedDecision(it) || isArtistSpeech(it)) {
+      if (it.message != null || closeout(it) || isHighRiskSys(it) || DECISION_KINDS.has(it.event.kind) || isManagedDecision(it) || isArtistSpeech(it)) {
         rows.push({ type: 'item', item: it, idx: it.event.id })
       }
     }
@@ -296,13 +308,16 @@ export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<
   }
   const vis = timeline.filter((it) =>
     filter === 'all' ? true
-    : filter === 'messages' ? it.message != null || isArtistSpeech(it)
+    : filter === 'messages' ? it.message != null || closeout(it) || isArtistSpeech(it)
     : DECISION_KINDS.has(it.event.kind) || isManagedDecision(it) || isArtistSpeech(it),
   )
   const rows: Row[] = []
   for (const it of vis) {
     const last = rows[rows.length - 1]
-    if (TOOL_KINDS.has(it.event.kind) && last?.type === 'toolgroup') {
+    // Exact evidence navigation retains historical receipts even when the call card shows a later result.
+    if (it.event.id === exact && it.event.kind === 'tool_result') {
+      rows.push({type:'item',item:it,idx:it.event.id})
+    } else if (TOOL_KINDS.has(it.event.kind) && last?.type === 'toolgroup' && memberTurn(it) === memberTurn(last.items[0])) {
       last.items.push(it)
     } else if (TOOL_KINDS.has(it.event.kind)) {
       rows.push({ type: 'toolgroup', items: [it], idx: it.event.id })
@@ -317,11 +332,11 @@ export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<
     // result. Results are attached through the full call index; a result-only
     // group renders null and breaks Virtuoso's nonzero-height requirement.
     if (r.type === 'toolgroup' && !r.items.some((it) => it.event.kind === 'tool_called')) continue
-    if (r.type === 'item' && isSysItem(r.item)) {
+    if (r.type === 'item' && r.idx !== exact && isSysItem(r.item)) {
       let j = i
       while (j < rows.length) {
         const x = rows[j]
-        if (x.type !== 'item' || !isSysItem(x.item)) break
+        if (x.type !== 'item' || x.idx === exact || !isSysItem(x.item) || memberTurn(x.item) !== memberTurn(r.item)) break
         j++
       }
       if (j - i >= SYS_GROUP_MIN) {
@@ -352,12 +367,14 @@ export function buildRows(timeline: TimelineItem[], filter: Filter, page?: Pick<
     // sysgroup 时该组跨界，保持原位不动。且不得带别家 agent 的事件
     // （并发回合 id 交错，否则把别家调用折进本窗摘要）；无归属的
     // ambient 系统行不排他。
-    return wins.find(
+    const matches = wins.filter(
       (w) => r.items.every(
         (x) => x.event.id > w.startId && x.event.id < w.endId
-          && (x.event.agent_id == null || x.event.agent_id === w.agentId),
+          && (x.event.agent_id == null || x.event.agent_id === w.agentId)
+          && (memberTurn(x) === undefined || memberTurn(x) === w.startId),
       ),
-    ) ?? null
+    )
+    return matches.length === 1 ? matches[0] : null
   }
   const final: Row[] = []
   const buckets = new Map<TurnWindow, { folded: Row[]; pos: number }>()

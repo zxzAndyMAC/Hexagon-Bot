@@ -1,3 +1,8 @@
+import { memberTurn } from '../timelineModel'
+import { TaskPlan } from './TaskPlan'
+import { planAnchors } from '../taskProgress'
+import { taskCloseoutNote } from '../taskCloseout'
+import { liveTurnOwner } from '../liveTurn'
 // Agent 详情 AgentDetail（components D16，canvas#agent；interaction §6「Agent」）。ui-redesign 票 09 换皮。
 // 头卡：40 头像（点击换图）+ 名 15/600 + 「职责 · 上级」12.5 ink-2 + 右侧「休眠」default / 休眠时「唤醒」primary；
 // 第二行 cpu 胶囊模型 + 状态胶囊（工作中 / 休眠 / 空闲）。→ A7「活动 / 职责 / 用量」。
@@ -34,6 +39,7 @@ import { FileContextMenu } from './FileMenu'
 import { useProjectFileTarget } from '../fileMenuTarget'
 
 type Step = {
+  turnId?: number
   id: number
   kind: string
   icon: IconName
@@ -91,12 +97,10 @@ export function AgentTab({ agentId }: { agentId: string }) {
 
   // 忙碌 = 该 agent 有未收束回合（beautiful-ui 票 04）。openTurns per-agent——
   // 并发回合交错时别家的开窗不能遮本家的忙碌态。
-  const streams = useUiStore((s) => s.streams[agentId])
-  const thinking = useUiStore((s) => s.thinkings[agentId])
-  const done = useUiStore((s) => s.streamDone[agentId])
+  const streaming = useUiStore(s => [s.streams,s.thinkings].some(buffers =>
+    Object.entries(buffers).some(([key,parts]) => liveTurnOwner(key)===agentId && !s.streamDone[key] && Object.values(parts).some(Boolean))))
   const turns = useMemo(() => factOpenTurns(timelineFacts), [timelineFacts])
-  const busy = turns.has(agentId) || (done == null &&
-    [streams, thinking].some((buffer) => buffer && Object.values(buffer).some(Boolean)))
+  const busy = turns.has(agentId) || streaming
 
   if (!member) return <div className="p-3.5 text-[12.5px] text-ink-3">{agentId}</div>
 
@@ -158,6 +162,8 @@ export function AgentTab({ agentId }: { agentId: string }) {
 function Activity({ agentId, busy }: { agentId: string; busy: boolean }) {
   const { t } = useTranslation()
   const openTab = useUiStore((s) => s.openTab)
+  const project=useUiStore(s=>s.projectRoot)
+  const epoch=useUiStore(s=>s.projectEpoch)
   const window = useTimelineWindow('all', agentId)
   const timeline = useMemo(() => window.page?.items ?? [], [window.page?.items])
   const scroll = useRef<HTMLDivElement>(null)
@@ -189,7 +195,9 @@ function Activity({ agentId, busy }: { agentId: string; busy: boolean }) {
     for (const it of items) {
       const ev = it.event
       const p = ev.payload as Record<string, unknown>
-      const base = { id: ev.id, kind: ev.kind, time: fmtTime(ev.created_at) }
+      const base = { id: ev.id, turnId: memberTurn(it), kind: ev.kind, time: fmtTime(ev.created_at) }
+      if (p.kind==='task_closeout_check' || (p.kind==='task_closeout' && p.visible!==true))continue
+      if (p.kind==='task_closeout'){out.push({...base,icon:'info',label:taskCloseoutNote(t,p)});continue}
       if (it.message) { out.push({ ...base, kind: 'agent_message', icon: 'agent', label: evLabel('agent_message'), message: it.message.body }); continue }
       if (ev.kind === 'turn_started') { out.push({ ...base, icon: 'bolt', label: `${evLabel('turn_started')} · ${String(p.stage ?? '')}`, divider: true }); continue }
       if (ev.kind === 'tool_called') {
@@ -226,6 +234,7 @@ function Activity({ agentId, busy }: { agentId: string; busy: boolean }) {
   const isOpen = (g: TaskGroup<Step>) => open[g.id] ?? g.state === 'running'
   const openPath = (path: string) => openTab({ id: `art:${path}`, kind: 'artifact', title: path, path })
 
+  const anchors=planAnchors(window.page?.turn_windows??[],groups.map(g=>({id:g.id,agent:agentId,turn:g.turn ? g.id : g.step?.turnId})))
   return (
     <div ref={scroll} data-agent-activity className="min-h-0 flex-1 overflow-y-auto px-[18px] pt-3 pb-3"
       onScroll={(e) => { if (e.currentTarget.scrollTop < 80) loadOlder() }}
@@ -246,11 +255,14 @@ function Activity({ agentId, busy }: { agentId: string; busy: boolean }) {
       {!window.loading && !window.error && groups.length === 0 && <div className="py-2 text-[12.5px] text-ink-3">{t('agent.noEvents')}</div>}
       <div className="flex flex-col gap-1.5">
         {groups.map((g) => {
+          const plan=anchors.get(g.id)
           const expanded = isOpen(g)
           const expandable = g.steps.length > 0
           const meta = g.calls > 0 ? t('agentDetail.calls', { count: g.calls }) : g.steps.length > 0 ? t('agentDetail.steps', { count: g.steps.length }) : g.time
           return (
-            <div key={g.id} data-task={g.state} className="rounded-[12px] bg-surface shadow-[var(--shadow-card)]">
+            <div key={g.id}>
+              {plan && project && <TaskPlan scope={{project,epoch,agent:agentId,root:plan.root}} mark={window.page?.watermark??0} active={plan.active} turn={plan.turn}/>}
+              <div data-task={g.state} className="rounded-[12px] bg-surface shadow-[var(--shadow-card)]">
               <button type="button" aria-expanded={expandable ? expanded : undefined} disabled={!expandable}
                 onClick={() => setOpen((o) => ({ ...o, [g.id]: !expanded }))}
                 className={cn('hx-focus flex h-11 w-full items-center gap-2.5 rounded-[12px] px-3 text-left', expandable && 'cursor-pointer live:hover:bg-hover')}>
@@ -295,6 +307,7 @@ function Activity({ agentId, busy }: { agentId: string; busy: boolean }) {
                   })}
                 </div>
               )}
+              </div>
             </div>
           )
         })}
@@ -332,6 +345,8 @@ function Duty({ agentId, detail, reviewerName }: { agentId: string; detail: Agen
       <Button size="xs" className="mt-3" onClick={() => setEditing((v) => !v)} aria-expanded={editing}>
         <Icon name="edit" size={12} />{t('agent.editRole')}
       </Button>
+      <Button size="xs" className="ml-2 mt-3" title={[t('capability.title'), formatBinding(bindingFor('agentCapabilities'))].filter(Boolean).join(' · ')}
+        onClick={() => useUiStore.getState().openAgentCapabilities(agentId)}>{t('capability.title')}</Button>
       {editing && <div className="mt-2"><RoleEditor agentId={agentId} onClose={() => setEditing(false)} /></div>}
     </div>
   )

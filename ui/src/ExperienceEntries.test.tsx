@@ -114,3 +114,32 @@ it('explains the empty list instead of rendering nothing (gap D3)', async () => 
   expect(historyBtn.title).toBe(i18n.t('experience.historyNone'))
   await act(async () => root.unmount())
 })
+
+it.each(['missing_paths', 'path_mismatch'] as const)('explains %s for reviewed repository paths', async (reason) => {
+  vi.spyOn(api, 'experienceEntries').mockResolvedValue([{ source_count: 0, state: 'active', match_reason: 'missing_paths', recovery_pending: false, last_repository_load: { agent_id: 'a7', root_turn_id: 42, match_reason: reason },
+    entry: { schema_version: 1, entry_id: 'guide', revision: 1, project_id: 'p', skill: 'alpha', body: 'Advice', notes: '',
+      conditions: { roles: [], stages: [], paths: ['guide.txt'], path_basis: 'repository_observed' }, sources: [] } }])
+  vi.spyOn(api, 'projectSkillDocument').mockResolvedValue({ project_root: '/p', skill: 'alpha', digest: 'v1', content: 'guide' })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  await act(async () => { root.render(<ExperienceEntries skill="alpha" selectedEntry="guide" />) })
+  const detail = host.querySelector('[data-experience-body]')!.textContent
+  expect(host.textContent).toContain(i18n.t('experience.lastRepositoryLoad', { agent: 'a7', root: 42, reason: i18n.t(`experience.${reason}`) }))
+  expect(detail).toContain(i18n.t('experience.repository_observed'))
+  expect(detail).toContain('guide.txt')
+  expect(detail).toContain(i18n.t(reason === 'missing_paths' ? 'experience.observedMissingHelp' : 'experience.observedMismatchHelp'))
+  await act(async () => root.unmount())
+})
+
+it('distinguishes an unobserved revision in settings from a measured empty working set', async () => {
+  vi.spyOn(api, 'experienceEntries').mockResolvedValue([{ source_count: 0, state: 'active', match_reason: 'missing_paths', recovery_pending: false,
+    entry: { schema_version: 1, entry_id: 'guide', revision: 2, project_id: 'p', skill: 'alpha', body: 'Advice', notes: '',
+      conditions: { roles: [], stages: [], paths: ['guide.txt'], path_basis: 'repository_observed' }, sources: [] } }])
+  vi.spyOn(api, 'projectSkillDocument').mockResolvedValue({ project_root: '/p', skill: 'alpha', digest: 'v2', content: 'guide' })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  await act(async () => { root.render(<ExperienceEntries skill="alpha" selectedEntry="guide" />) })
+  expect(host.textContent).toContain(i18n.t('experience.noRepositoryLoad'))
+  expect(host.textContent).not.toContain(i18n.t('experience.observedMissingHelp'))
+  await act(async () => root.unmount())
+})

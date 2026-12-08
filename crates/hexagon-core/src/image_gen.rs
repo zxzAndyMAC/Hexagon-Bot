@@ -61,6 +61,7 @@ pub struct Generated {
     pub data_url: String,
     /// (输入 token, 输出 token)；供应商不报（dall-e 系）为 None → 账上记未知费用。
     pub usage: Option<(u64, u64)>,
+    pub observed_model: Option<String>,
 }
 
 /// 工具上下文里的出图通道：只封装钥匙仓，工具拿不到钥匙本身。另带画师的主对话模型
@@ -187,6 +188,7 @@ pub fn generate(ep: &ImageEndpoint, prompt: &str) -> Result<Generated, ImageFail
     }
     Ok(Generated {
         data_url: square_png(&raw)?,
+        observed_model: v["model"].as_str().map(str::to_owned),
         usage,
     })
 }

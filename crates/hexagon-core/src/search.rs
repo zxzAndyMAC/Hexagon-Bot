@@ -433,7 +433,7 @@ struct Traversal {
 
 // Reuse ignore's existing globset dependency instead of the recursive permission
 // glob matcher: model-supplied search patterns must not cause exponential work.
-fn search_glob(pattern: &str) -> Result<globset::GlobMatcher, crate::tools::ToolError> {
+pub(crate) fn search_glob(pattern: &str) -> Result<globset::GlobMatcher, crate::tools::ToolError> {
     if pattern.len() > 1024 {
         return Err(crate::tools::ToolError::BadInput(
             "search glob exceeds 1024 bytes".into(),

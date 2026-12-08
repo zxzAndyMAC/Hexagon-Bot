@@ -1,3 +1,7 @@
+import { TaskPlan } from './TaskPlan'
+import { timelinePlanAnchors, useTaskProgress, type PlanScope } from '../taskProgress'
+import { taskCloseoutNote } from '../taskCloseout'
+import { liveTurnKey, liveTurnOwner } from '../liveTurn'
 import { ModelRecoveryStatus } from './ModelRecoveryStatus'
 import { ElementReference } from './ElementReferences'
 import { DesktopToolDetails } from './DesktopToolDetails'
@@ -9,12 +13,13 @@ import { useTimelineViewport } from '../useTimelineViewport'
 import { deriveWorkbenchStatusFromFacts, factOpenTurn } from '../timelineFacts'
 import { useTranslation } from 'react-i18next'
 import type { TimelineItem } from '../api'
-import { api, errText, isTauri } from '../api'
+import { api, currentProjectIdentity, errText, isTauri } from '../api'
+import { sanitizeTraceEvent } from '../traceExport'
 import { Md, CodeBlock, ReasoningMarkdown } from './Md'
-import { TIMELINE_JUMP_EVENT } from '../timelineJump'
+import { EVIDENCE_TIMELINE_JUMP_EVENT, TIMELINE_JUMP_EVENT } from '../timelineJump'
 import { useUiStore } from '../store'
 import { useCopyFlash } from '../useCopyFlash'
-import { buildRows, compactMarks, expandedAfterPrepend, markHighlights, nodeMarks, rowContainsEvent, rowKey, deriveWorkbenchStatus, stampedByAutonomy, isInterruptedTurn, openTurn, DECISION_KINDS, SYS_HIGH_RISK, MODEL_RECOVERY_KINDS, isManagedDecision, type Filter, type NodeMark, type Row as ModelRow } from '../timelineModel'
+import { memberTurn, buildRows, compactMarks, expandedAfterPrepend, markHighlights, nodeMarks, rowContainsEvent, rowKey, deriveWorkbenchStatus, stampedByAutonomy, isInterruptedTurn, openTurn, DECISION_KINDS, SYS_HIGH_RISK, MODEL_RECOVERY_KINDS, isManagedDecision, type Filter, type NodeMark, type Row as ModelRow } from '../timelineModel'
 import { Icon } from './Icon'
 import { LoadingState } from './LoadingState'
 import { bindingFor, formatBinding, matches } from '../keymap'
@@ -49,8 +54,8 @@ import { isFreshProject, pinnedSummary } from '../returnSummaryModel'
 import { useDelegation } from '../useDelegation'
 import { ManagedRow } from './ManagedRow'
 import { ManagedReport } from './ManagedReport'
-import { parseTime } from '../usage'
 import { SkeletonRows } from '@/components/ui/skeleton'
+import { ToolEvidenceLink } from './ToolEvidenceLink'
 import { InlineError } from '@/components/ui/inline-error'
 import { keepTimelineFocus } from '../timelineFocus'
 
@@ -73,7 +78,7 @@ function trKey(t: TFunction, key: string, raw: string): string {
 // Thinking 升级（beautiful-ui 票 03）：live 态 shimmer 走秒，
 // live→settled 翻转成「思考用时 Ns」；历史消息无计时源，回退原标签。
 // 「思考」只承载推理文本（CONTEXT.md 定名）——工具调用归 ToolChips，不混排。
-export function ThinkingRow({ text, live, plan = false }: { text: string; live?: boolean; plan?: boolean }) {
+export function ThinkingRow({ text, live, plan = false, explanation = false }: { text: string; live?: boolean; plan?: boolean; explanation?: boolean }) {
   const { t } = useTranslation()
   // 2026-10-01 用户验收：生成时可读，结束默认收起；手动选择不被增量覆盖。
   const [choice, setChoice] = useState<boolean | null>(null)
@@ -109,7 +114,7 @@ export function ThinkingRow({ text, live, plan = false }: { text: string; live?:
   if (!hasText) return null
   const endAt = end ?? (now > 0 ? now : null)
   const secs = start != null && endAt != null ? Math.max(0, (endAt - start) / 1000) : null
-  const label = plan ? t(live ? 'timeline.planning' : 'timeline.plan') : live
+  const label = explanation ? t('taskPlan.explanation') : plan ? t(live ? 'timeline.planning' : 'timeline.plan') : live
     ? `${t('timeline.thinking')} · ${Math.floor(secs ?? 0)}s`
     : timed && secs != null
       ? t('timeline.thought', { s: secs < 1 ? '<1' : String(Math.round(secs)) })
@@ -260,6 +265,15 @@ function CollapsibleBody({ text, unclamped, live, atoms }: { text: string; uncla
   )
 }
 
+function EvidenceLink({id}:{id:number}) {
+  const {t}=useTranslation()
+  return <button type="button" className="hx-focus text-[12px] text-ink-2 underline" onClick={()=>useUiStore.getState().openRuntimeOverview(id)}>{t('executionEvidence.open')} #{id}</button>
+}
+
+function ScopedPlanPreview({scope,mark,text}:{scope:PlanScope;mark:number;text:string}){
+  const {view}=useTaskProgress(scope,mark)
+  return <div className="plan-row"><ThinkingRow text={text} plan explanation={!!view.last?.entries.some(e=>e.kind==='manual')}/></div>
+}
 function SystemRow({ item }: { item: TimelineItem }) {
   const { t } = useTranslation()
   // ui-audit 票 05（P1-4）：system 事件按 payload.kind 子类定名——
@@ -269,6 +283,9 @@ function SystemRow({ item }: { item: TimelineItem }) {
   if (MODEL_RECOVERY_KINDS.includes(sub)) return <ModelRecoveryRow item={item} />
   if (sub === ARTIST_NOTICE_KIND || sub === ARTIST_PROMPT_FAILED_KIND) return <ArtistNotice item={item} />
   if (sub === ARTIST_PROPOSAL_KIND) return <ArtistProposalCard item={item} />
+  if (sub === 'task_closeout' && item.event.payload.visible === true) {
+    return <p className="py-1 text-sm text-ink-2">{taskCloseoutNote(t,item.event.payload)}</p>
+  }
   if (sub === 'agent_plan' && typeof item.event.payload.text === 'string') {
     return <div className="plan-row"><ThinkingRow text={item.event.payload.text} plan /></div>
   }
@@ -276,7 +293,7 @@ function SystemRow({ item }: { item: TimelineItem }) {
   const highRisk = (item.event.kind === 'turn_failed' && !stopped) || SYS_HIGH_RISK.has(sub)
   const autoStamp = item.event.kind === 'stamped' && stampedByAutonomy(item.event.payload)
   const savedPermission = item.event.kind === 'permission_allowed' && item.event.payload.execution === 'queued'
-  const label = sub === 'delegation_changed' && delegationLabel(t, item) ? delegationLabel(t, item)! : sub === 'tool_execution_started' ? t('ev.permission_executing', { tool: String(item.event.payload.tool ?? '') }) : savedPermission ? t('ev.permission_saved', { tool: String(item.event.payload.tool ?? '') }) : stopped ? t('ev.turn_interrupted') : autoStamp
+  const label = sub === 'action_timing' ? t('actionTiming.title') : sub === 'delegation_changed' && delegationLabel(t, item) ? delegationLabel(t, item)! : sub === 'tool_execution_started' ? t('ev.permission_executing', { tool: String(item.event.payload.tool ?? '') }) : savedPermission ? t('ev.permission_saved', { tool: String(item.event.payload.tool ?? '') }) : stopped ? t('ev.turn_interrupted') : autoStamp
     ? t('ev.stamped_auto', { stage: String(item.event.payload?.stage ?? '') })
     : sub === 'outside_read'
       // ADR 0103：项目外读取只留痕、不出卡；行内写工具与绝对路径（components C4）。
@@ -293,7 +310,10 @@ function SystemRow({ item }: { item: TimelineItem }) {
     <div className={`sysrow tl-sys${highRisk ? ' risk' : ''}`}>
       <span className="syslabel tl-sys-l" style={highRisk ? { color: 'var(--red-ink)' } : undefined} title={note ? `${label} · ${note}` : label}>
         {label}
+        {['release_confirmed','release_failed'].includes(item.event.kind) && typeof item.event.payload.duration_ms === 'number' &&
+          <span> · {t('actionTiming.release')} · {item.event.payload.duration_ms} ms</span>}
         {note && <span className="dim3"> · {note}</span>}
+        {item.event.kind==='turn_failed' && <EvidenceLink id={item.event.id}/>}
       </span>
     </div>
   )
@@ -317,6 +337,7 @@ function ModelRecoveryRow({ item }: { item: TimelineItem }) {
           {purpose && <span className="t">{t(`modelRecovery.purpose.${purpose}`, { defaultValue: purpose })}</span>}
         </div>
         <ModelRecoveryStatus id={String(p.recovery_id)} payload={p} top />
+        {p.kind==='model_request_failed' && purpose==='turn' && <EvidenceLink id={item.event.id}/>}
       </div>
     </div>
   )
@@ -443,6 +464,41 @@ function OwnerMessage({ item, steered, turnBoundary, turnActive, story }: {
   )
 }
 
+function SourceList({ message }: { message: NonNullable<TimelineItem['message']> }) {
+  const { t } = useTranslation()
+  const [error, setError] = useState('')
+  if (!message.sources?.length) return null
+  const project = currentProjectIdentity()
+  const heading = t('timeline.searchSources')
+  return <div className="mt-2 text-[12px] text-ink-2">
+    <p>{heading}</p>
+    <ul aria-label={heading} className="list-disc pl-4">
+      {message.sources.map((source, ordinal) => {
+        const url = source.url && URL.canParse(source.url) ? new URL(source.url) : null
+        const href = !source.unmapped && url && ['https:', 'http:'].includes(url.protocol) ? url.href : null
+        return <li key={ordinal} data-source-block={source.block_index}>
+          {href
+            ? <a className="hx-focus break-all underline" href={href} target="_blank" rel="noopener noreferrer"
+                title={[t('timeline.openSource'), formatBinding(bindingFor('openSearchSource'))].filter(Boolean).join(' · ')}
+                onKeyDown={(event) => {
+                  if (!matches(event, bindingFor('openSearchSource'))) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  if (!event.repeat) event.currentTarget.click()
+                }}
+                onClick={isTauri ? (event) => {
+                  event.preventDefault()
+                  setError('')
+                  void api.openSearchSource(message.id, ordinal, project).catch((e) => setError(errText(e)))
+                } : undefined}>{source.title || href}</a>
+            : <span>{source.title && <>{source.title} · </>}{t('timeline.unmappedSource')}</span>}
+        </li>
+      })}
+    </ul>
+    {error && <InlineError variant="row" title={error} />}
+  </div>
+}
+
 function AgentMessage({ item, story }: { item: TimelineItem; story?: boolean }) {
   const { t } = useTranslation()
   const team = useUiStore((s) => s.team)
@@ -484,6 +540,7 @@ function AgentMessage({ item, story }: { item: TimelineItem; story?: boolean }) 
         </div>
         <ThinkingRow text={m.thinking} />
         <CollapsibleBody text={m.body} unclamped={story} atoms={atoms} />
+        <SourceList message={m} />
       </div>
     </MessageContextMenu>
   )
@@ -569,9 +626,10 @@ export const EventRow = memo(function EventRow({
 // content scrub 成 bytes（safety.rs），事件里没有增删行数据，不做假预览。
 function callSecs(call: ToolCall): string | null {
   if (!call.result) return null
-  const ms = parseTime(call.result.event.created_at) - parseTime(call.called.event.created_at)
-  if (!Number.isFinite(ms) || ms < 0) return null
-  return ms < 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`
+  // I09: call-to-result wall time includes approval and may even be a later
+  // verification receipt. Only display the original invocation's measurement.
+  const ms=call.result.event.payload.execution_ms
+  return typeof ms==='number' && Number.isFinite(ms) && ms>=0 ? ms+' ms' : null
 }
 
 /** C7 工具行右侧状态：在途 .ring；落定 ✓ + 耗时；失败 circleX 红「失败」；被拒 neutral「已拒绝」；
@@ -670,6 +728,8 @@ export const ToolGroupRow = memo(function ToolGroupRow({ items, callIndex, expan
               {EXEC_CARD_TOOLS.has(tool)
                 ? <ToolExecCard call={c} delay={Math.min(i, 12) * 45} animate={fresh} />
                 : <ToolChipRow call={c} delay={Math.min(i, 12) * 45} animate={fresh} />}
+              {typeof c.called.event.payload.action_id==='string' && <ToolEvidenceLink id={c.called.event.id}/>}
+              {c.result && typeof c.result.event.payload.action_id==='string' && c.result.event.id!==c.called.event.id && <ToolEvidenceLink id={c.result.event.id}/>}
             </div>
           })}
           {files.length > 0 && (
@@ -825,7 +885,8 @@ function StreamFooter() {
   const facts = useUiStore(s => s.timelineFacts)
   const projectRoot = useUiStore(s => s.projectRoot)
   const turn = facts || projectRoot ? factOpenTurn(facts) : openTurn(timeline, timelineCaughtUp)
-  const waitingId = turn.agentId && !ids.includes(turn.agentId) ? turn.agentId : null
+  const waitingKey = turn.agentId ? liveTurnKey(turn.agentId, facts?.active_turns.at(-1)?.start_event_id) : null
+  const waitingId = turn.agentId && !ids.includes(waitingKey ?? '') && !ids.includes(turn.agentId) ? turn.agentId : null
   const waitingMember = waitingId ? team.find((x) => x.id === waitingId) : undefined
   // 底部留白带恒在内容总高里。贴底写的是 scrollHeight，不是最后一行的底边。
   const tail = <div data-timeline-tail="" style={{ height: TIMELINE_TAIL_PX }} />
@@ -839,25 +900,26 @@ function StreamFooter() {
         <WaitingReply
           role={waitingMember?.role ?? waitingId}
           startedAt={turn.at}
-          netWaiting={waitingSince[waitingId]}
+          netWaiting={waitingSince[waitingKey ?? waitingId] ?? waitingSince[waitingId]}
           avatar={waitingMember ? <AgentFace agentId={waitingId} role={waitingMember.role} /> : undefined}
         />
       )}
       {ids.map((id) => {
-        const member = team.find((x) => x.id === id)
+        const actor = liveTurnOwner(id)
+        const member = team.find((x) => x.id === actor)
         const done = streamDone[id] != null
         return (
           <div key={id}>
           {plans[id] && <div className="plan-row tl-indent"><ThinkingRow plan text={plans[id]}
             live={!done && !Object.keys(streams[id] ?? {}).some((call) => Number(call) > 0)} /></div>}
           <LiveReply
-            role={member?.role ?? id}
+            role={member?.role ?? actor}
             model={member?.model}
             text={joinCalls(streams[id])}
             thinking={joinCalls(thinkings[id])}
             generating={!done}
             netWaiting={waitingSince[id]}
-            avatar={member ? <AgentFace agentId={id} role={member.role} /> : undefined}
+            avatar={member ? <AgentFace agentId={actor} role={member.role} /> : undefined}
           />
           </div>
         )
@@ -902,7 +964,15 @@ export function Timeline() {
   const [jumpTarget, setJumpTarget] = useState<number | null>(null)
   const expandAt = useRef(new Map<number, number>())
   const ANIM_MS = 1000
-  const rows = useMemo(() => buildRows(timeline, filter, projectRoot ? page ?? undefined : undefined), [timeline, filter, page, projectRoot])
+  const [exactEvidence, setExactEvidence] = useState<number|null>(null)
+  const exact = page?.target_event_id === exactEvidence ? exactEvidence : null
+  const rows = useMemo(() => buildRows(timeline, filter, projectRoot ? page ?? undefined : undefined, exact), [timeline, filter, page, projectRoot, exact])
+  const planMark=Math.max(page?.watermark??0,timelineFacts?.latest_event_id??0)
+  const anchors = useMemo(() => timelinePlanAnchors(page?.turn_windows ?? [], rows), [page, rows])
+  const planFor=(id:number)=>{
+    const anchor=anchors.get(id)
+    return projectRoot && anchor && filter!=='decisions' ? <TaskPlan scope={{project:projectRoot,epoch:projectEpoch,agent:anchor.agent,root:anchor.root}} active={anchor.active} turn={anchor.turn} mark={planMark}/> : null
+  }
   const [previousRows, setPreviousRows] = useState({ rows, epoch: projectEpoch })
   if (previousRows.rows !== rows || previousRows.epoch !== projectEpoch) {
     setPreviousRows({ rows, epoch: projectEpoch })
@@ -964,7 +1034,8 @@ export function Timeline() {
   useEffect(() => { setSeenWatermark(watermark) }, [windowState.generation])
   // 票 06（C14）：计数只算消息 / 决策 / 交付（freshTally）；有流式输出时「某某 正在回复」优先。
   const streamDone = useUiStore(s => s.streamDone)
-  const replying = Object.keys(streams).filter(agent => !streamDone[agent]).at(-1) ?? null
+  const latestReply = Object.keys(streams).filter(key => !streamDone[key]).at(-1)
+  const replying = latestReply ? liveTurnOwner(latestReply) : null
   const face = useMemo(() => jumpFace(freshTally(timeline, seenWatermark), replying), [timeline, seenWatermark, replying])
   useEffect(() => { viewport.writeTail() }, [streams, viewport.writeTail])
   useEffect(() => {
@@ -1028,9 +1099,18 @@ export function Timeline() {
       const id = (event as CustomEvent<unknown>).detail
       if (typeof id === 'number') jumpToEvent(id)
     }
+    const evidence = (event: Event) => {
+      const id = (event as CustomEvent<unknown>).detail
+      if(typeof id !== 'number') return
+      viewport.releasePin()
+      setFilter('all')
+      setExactEvidence(id)
+      setJumpTarget(id)
+    }
+    window.addEventListener(EVIDENCE_TIMELINE_JUMP_EVENT, evidence)
     window.addEventListener(TIMELINE_JUMP_EVENT, handler)
-    return () => window.removeEventListener(TIMELINE_JUMP_EVENT, handler)
-  }, [jumpToEvent])
+    return () => { window.removeEventListener(TIMELINE_JUMP_EVENT, handler);window.removeEventListener(EVIDENCE_TIMELINE_JUMP_EVENT,evidence) }
+  }, [jumpToEvent,viewport.releasePin])
   const jump = useCallback((mark: NodeMark) => {
     // 票 06：待决刻度代表「现在」，待决在坞里——点它展开坞，而不是跳到时间线顶。
     if (mark.pending) useUiStore.getState().openPendingDialog()
@@ -1045,16 +1125,26 @@ export function Timeline() {
     try {
       let count: number
       if (isTauri) {
+        const exportEpoch = useUiStore.getState().projectEpoch
+        const exportRoot = useUiStore.getState().projectRoot
         const { save } = await import('@tauri-apps/plugin-dialog')
         const path = await save({
           defaultPath: 'hexagon-trace.json',
           filters: [{ name: 'JSON', extensions: ['json'] }],
         })
         if (!path) return
+        if (useUiStore.getState().projectEpoch !== exportEpoch || useUiStore.getState().projectRoot !== exportRoot) {
+          throw new Error('Project changed during trace export')
+        }
         count = await api.exportEvents({ path, kinds })
       } else {
         const items = await api.exportTimelineItems(kinds)
-        const doc = { format: 'hexagon-trace-export', version: 1, count: items.length, events: items.map((i) => i.event) }
+        const doc = {
+          format: 'hexagon-trace-export', version: 2,
+          payload_policy: 'versioned_safe_metadata_v1',
+          content_scope: 'messages_and_safe_metadata; internal_requests_and_recovery_material_omitted',
+          count: items.length, events: items.map((i) => ({ ...sanitizeTraceEvent(i.event), message: ['owner_message', 'agent_message'].includes(i.event.kind) ? i.message : null })),
+        }
         const a = document.createElement('a')
         a.href = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' }))
         a.download = 'hexagon-trace.json'
@@ -1117,6 +1207,20 @@ export function Timeline() {
         </TurnSummaryRow>
       )
     }
+    if(row.item.event.payload.kind==='agent_plan' && projectRoot && row.item.event.agent_id && typeof row.item.event.payload.text==='string'){
+      const candidates=page?.turn_windows.filter(w=>w.agent_id===row.item.event.agent_id && row.idx>=w.start_id && (w.end_id==null || row.idx<=w.end_id))??[]
+      const savedTurn=memberTurn(row.item)
+      const turn=typeof savedTurn==='number'?candidates.find(w=>w.start_id===savedTurn):candidates.length===1?candidates[0]:undefined
+      if(turn?.task_root_id)return <ScopedPlanPreview scope={{project:projectRoot,epoch:projectEpoch,agent:row.item.event.agent_id,root:turn.task_root_id}} mark={planMark} text={row.item.event.payload.text}/>
+    }
+    if(row.idx === exact && (row.item.event.kind === 'tool_result' || MODEL_RECOVERY_KINDS.includes(String(row.item.event.payload.kind)))) {
+      const ev=row.item.event
+      const kind=ev.kind==='system'?String(ev.payload.kind):ev.kind
+      const state=typeof ev.payload.state==='string'?ev.payload.state:undefined
+      return <Marker>{t(['executionEvidence.'+kind,'sys.'+kind,'ev.'+kind],{defaultValue:kind})}
+        {state && ' · '+t(['runtime.'+state,'executionEvidence.'+state],{defaultValue:state})}
+        {' · '}{fmtTime(ev.created_at,true)} <EvidenceLink id={ev.id}/></Marker>
+    }
     return (
       <div className={flash === `item:${row.item.event.id}` ? 'flash-row' : ''}>
         <EventRow item={row.item} steered={steered} turnBoundary={turnBoundary} turnActive={turnActive} onJumpEvent={jumpToEvent} story={filter === 'story'} />
@@ -1147,7 +1251,7 @@ export function Timeline() {
         <span className="tl-sp" />
         <StatusLine />
         {exported != null && <span className="chip ok" role="status">{t('timeline.exported', { count: exported })}</span>}
-        <IconButton size="sm" label={t('timeline.export')} action="timelineExport" onClick={() => void doExport()}>
+        <IconButton size="sm" label={`${t('timeline.export')} · ${t('timeline.exportScope')}`} action="timelineExport" onClick={() => void doExport()}>
           <Icon name="export" size={14} />
         </IconButton>
       </div>
@@ -1177,13 +1281,13 @@ export function Timeline() {
           followOutput={false}
           // 票 06（C15 视口内提亮）：可见行范围换算回 rows 下标（firstItemIndex 是前插补偿的偏移）。
           rangeChanged={({ startIndex, endIndex }) => setRange({ start: startIndex - viewport.firstItemIndex, end: endIndex - viewport.firstItemIndex })}
-          itemContent={(_i, row) => <div data-timeline-row={rowKey(row)} data-timeline-event={row.type === 'item' || row.type === 'chapter' ? row.idx : undefined} className={`tl-col${flash === rowKey(row) ? ' flash-row' : ''}`}>{rowContent(row)}</div>}
+          itemContent={(_i, row) => <div data-timeline-row={rowKey(row)} data-timeline-event={row.type === 'item' || row.type === 'chapter' ? row.idx : undefined} className={`tl-col${flash === rowKey(row) ? ' flash-row' : ''}`}>{planFor(row.idx)}{rowContent(row)}</div>}
         />
         </div>
         {/* A20：首屏用骨架；读取失败是 C5 行内错误 + 重试，不伪装成空时间线 */}
         {!viewport.ready && <div role={windowState.error ? undefined : 'status'} aria-label={windowState.error ? undefined : t('timeline.loadingRecent')} style={{ position: 'absolute', inset: 0, background: 'var(--app-main)' }}>
           {windowState.error
-            ? <div className="tl-col pt-3"><InlineError title={t('timeline.loadFailed')} onRetry={() => void windowState.retry()} retryLabel={t('timeline.retry')} retryTitle={`${t('timeline.retry')} ${formatBinding(bindingFor('timelineRetry'))}`} /></div>
+            ? <div className="tl-col pt-3"><InlineError title={t('timeline.loadFailed')} desc={windowState.error} onRetry={() => void windowState.retry()} retryLabel={t('timeline.retry')} retryTitle={`${t('timeline.retry')} ${formatBinding(bindingFor('timelineRetry'))}`} /></div>
             : <div className="tl-col" aria-busy="true"><SkeletonRows /></div>}
         </div>}
         {/* Owner 2026-10-02: upward intent loads history; only progress or recovery needs a floating surface. */}

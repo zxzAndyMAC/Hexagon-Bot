@@ -48,10 +48,10 @@ function arrowNav(e: React.KeyboardEvent<HTMLElement>) {
   items[Math.min(items.length - 1, Math.max(0, i + (e.key === 'ArrowDown' ? 1 : -1)))]?.focus()
 }
 
-function NavItem({ icon, label, on, onClick, trailing, data }: {
-  icon: IconName; label: string; on?: boolean; onClick: () => void; trailing?: React.ReactNode; data?: string
+function NavItem({ icon, label, on, onClick, trailing, data, action }: {
+  icon: IconName; label: string; on?: boolean; onClick: () => void; trailing?: React.ReactNode; data?: string; action?: ActionId
 }) {
-  return (
+  const button = (
     <button
       type="button"
       data-nav={data}
@@ -67,6 +67,8 @@ function NavItem({ icon, label, on, onClick, trailing, data }: {
       {trailing}
     </button>
   )
+  return action ? <Tooltip><TooltipTrigger asChild>{button}</TooltipTrigger>
+    <TooltipContent>{label} <ShortcutKbd binding={bindingFor(action)} /></TooltipContent></Tooltip> : button
 }
 
 function PendingBadge({ count }: { count: number }) {
@@ -118,11 +120,12 @@ export function Sidebar({ onSearch, onSettings, onProjectClosed, forceCollapsed 
   const { t } = useTranslation()
   const width = useUiStore((s) => s.sideLayout.width)
   const collapsed = useUiStore((s) => s.sideLayout.collapsed) || forceCollapsed
+  const runtime = useUiStore(s => s.runtimeView)
   const artifacts = useUiStore((s) => s.artifacts.length)
   // 票 03：「产物」「项目文件」是画布里的清单页签；当前项 = 画布可见且停在该清单或它打开的产物 / 文件页签
   // （canvas#artifact、canvas#file 侧栏高亮）
   const canvasPane = useUiStore((s) => {
-    if (!s.canvasOpen || s.usageView) return null
+    if (!s.canvasOpen || s.usageView || s.runtimeView) return null
     const kind = s.tabs.find((x) => x.id === s.activeTab)?.kind
     return kind === 'artifacts' || kind === 'artifact' ? 'artifacts' : kind === 'files' || kind === 'file' ? 'files' : null
   })
@@ -153,6 +156,8 @@ export function Sidebar({ onSearch, onSettings, onProjectClosed, forceCollapsed 
           trailing={<span className="text-[12px] text-ink-3">{artifacts}</span>} />
         <NavItem icon="folder" label={t('sidebar.files')} data="files"
           on={canvasPane === 'files'} onClick={() => st().openCanvas('files')} />
+        <NavItem icon="clock" label={t('runtime.title')} data="runtime" on={runtime}
+          action="runtimeOverview" onClick={() => st().openRuntimeOverview()} />
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto pb-2">
         <SectionTitle label={t('sidebar.flow')} action={
@@ -182,12 +187,12 @@ export function Sidebar({ onSearch, onSettings, onProjectClosed, forceCollapsed 
   )
 }
 
-function RailButton({ icon, label, action, onClick, dot, data }: {
-  icon: IconName; label: string; action?: ActionId; onClick: () => void; dot?: boolean; data?: string
+function RailButton({ icon, label, action, onClick, dot, data, on }: {
+  icon: IconName; label: string; action?: ActionId; onClick: () => void; dot?: boolean; data?: string; on?: boolean
 }) {
   return (
     <span className="relative" data-rail={data}>
-      <IconButton label={label} action={action} onClick={onClick}>
+      <IconButton label={label} action={action} onClick={onClick} on={on}>
         <Icon name={icon} size={16} />
       </IconButton>
       {dot && <span aria-hidden data-pending-dot className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-orange shadow-[0_0_0_2px_var(--app-side)]" />}
@@ -199,6 +204,7 @@ function RailButton({ icon, label, action, onClick, dot, data }: {
 function SidebarRail({ onSearch, onSettings, pendingCount }: { onSearch: () => void; onSettings: () => void; pendingCount: number }) {
   const { t } = useTranslation()
   const team = useUiStore((s) => s.team)
+  const runtime = useUiStore(s => s.runtimeView)
   const avatars = useUiStore((s) => s.avatars)
   const working = useWorkingAgents()
   const st = useUiStore.getState
@@ -214,6 +220,7 @@ function SidebarRail({ onSearch, onSettings, pendingCount }: { onSearch: () => v
           label={pendingCount > 0 ? t('sidebar.pendingCount', { count: pendingCount }) : t('sidebar.pending')} />
         <RailButton icon="layers" label={t('sidebar.artifacts')} onClick={() => st().openCanvas('artifacts')} data="artifacts" />
         <RailButton icon="folder" label={t('sidebar.files')} onClick={() => st().openCanvas('files')} data="files" />
+        <RailButton icon="clock" on={runtime} label={t('runtime.title')} action="runtimeOverview" onClick={() => st().openRuntimeOverview()} data="runtime" />
       </div>
       <div aria-hidden className="my-3 h-px w-6 bg-line" />
       <ul aria-label={t('sidebar.team')} className="flex min-h-0 flex-1 flex-col items-center gap-1.5 overflow-y-auto">

@@ -5,6 +5,7 @@
 //! Tauri/WebView 只是薄壳，经进程内 API 边界（本 crate 的公开面）与核交互。
 //! 该边界同时是全项目唯一的测试主接缝（见 spec「Testing Decisions」）。
 
+pub mod action_timing;
 pub(crate) mod actions;
 pub mod api;
 pub mod approval_mode;
@@ -36,6 +37,7 @@ pub mod files;
 pub mod git;
 pub mod grants;
 pub mod harnessgate;
+pub mod hooks;
 pub mod image_gen;
 pub mod install;
 pub mod intake;
@@ -72,6 +74,7 @@ pub mod release_chat;
 pub mod release_secret;
 pub mod release_targets;
 pub mod replay;
+pub mod request_timing;
 pub mod reveal;
 pub mod review;
 pub mod reviewer;
@@ -80,6 +83,7 @@ pub mod rolesurf;
 pub mod sandbox;
 pub mod scenario;
 pub mod search;
+pub mod search_route;
 pub mod semsearch;
 pub mod session_host;
 pub mod sessions;

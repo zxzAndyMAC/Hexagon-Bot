@@ -92,18 +92,23 @@ pub fn write(
     // purpose 把它归到画师名下。
     let mut artist_ctx = ctx.clone();
     artist_ctx.agent_id = String::new();
+    artist_ctx.request_origin =
+        ctx.action_key
+            .clone()
+            .map(|id| crate::usage::RequestOrigin::Action {
+                id,
+                caller: ctx.agent_id.clone(),
+            });
     let provider = model.provider.as_ref();
-    let resp = crate::model_failure::bounded_call(db, &artist_ctx, || {
-        crate::usage::request(
-            db,
-            &artist_ctx,
-            &req.model_slot,
-            PROMPT_PURPOSE,
-            provider,
-            Some(&req),
-            || provider.complete(&req),
-        )
-    });
+    let resp = crate::usage::bounded_request(
+        db,
+        &artist_ctx,
+        &req.model_slot,
+        PROMPT_PURPOSE,
+        provider,
+        Some(&req),
+        || provider.complete(&req),
+    );
     let resp = match resp {
         Ok(r) => r,
         Err(e) => {
@@ -143,16 +148,21 @@ fn request(slot: &str, style: &str, briefs: &[RoleBrief]) -> ChatRequest {
         messages: vec![
             Message {
                 role: Role::System,
-                content: vec![ContentBlock::Text { text: instructions }],
+                content: vec![ContentBlock::Text {
+                    citations: None,
+                    text: instructions,
+                }],
             },
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
+                    citations: None,
                     text: input.to_string(),
                 }],
             },
         ],
         tools: vec![],
+        search_route: None,
     }
 }
 

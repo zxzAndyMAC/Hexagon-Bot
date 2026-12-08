@@ -3,6 +3,8 @@ import { useTranslation } from 'react-i18next'
 import { api, errText } from '../api'
 import { bindingFor, formatBinding, matches } from '../keymap'
 import type { ProjectSkillDocument } from '../gen/ProjectSkillDocument'
+import type { ExperiencePathBasis } from '../gen/ExperiencePathBasis'
+import { NativeSelect } from '@/components/ui/native-select'
 import { buttonVariants } from '@/components/ui/button'
 import { Field, Input, Textarea } from '@/components/ui/input'
 
@@ -21,10 +23,13 @@ export function ExperienceCuration({ document }: { document: ProjectSkillDocumen
   const [roles, setRoles] = useState('')
   const [stages, setStages] = useState('')
   const [paths, setPaths] = useState('')
+  const [basis, setBasis] = useState<ExperiencePathBasis>('delivered_artifacts')
+  const prefixes = paths.split(',').map((v) => v.trim()).filter(Boolean)
+  const missingPrefix = basis === 'repository_observed' && !prefixes.length
   const [busy, setBusy] = useState(false)
   const id = useId()
   const [notice, setNotice] = useState('')
-  const valid = !!range && !!body.trim() && !!reason.trim() && Number.isSafeInteger(Number(review)) && Number(review) > 0
+  const valid = !missingPrefix && !!range && !!body.trim() && !!reason.trim() && Number.isSafeInteger(Number(review)) && Number(review) > 0
   async function submit() {
     if (!valid || !range || busy) return
     setBusy(true)
@@ -34,7 +39,7 @@ export function ExperienceCuration({ document }: { document: ProjectSkillDocumen
       const values = (text: string) => text.split(',').map((v) => v.trim()).filter(Boolean)
       const result = await api.curateLegacyExperience({ project_root: document.project_root, review_event: Number(review),
         legacy: { skill: document.skill, start_byte: bytes.encode(document.content.slice(0, range[0])).length, end_byte: bytes.encode(document.content.slice(0, range[1])).length, digest },
-        request: { create_role_skill: false, body, notes, review_event: Number(review), conditions: { roles: values(roles), stages: values(stages), paths: values(paths) }, targets: [{ skill: document.skill, expected_digest: document.digest, reason }] } })
+        request: { create_role_skill: false, body, notes, review_event: Number(review), conditions: { roles: values(roles), stages: values(stages), paths: prefixes, ...(basis === 'repository_observed' && { path_basis: basis }) }, targets: [{ skill: document.skill, expected_digest: document.digest, reason }] } })
       setNotice(t('experience.curationSubmitted', { id: result.proposal_id }))
     } catch (e) { setNotice(errText(e)) }
     finally { setBusy(false) }
@@ -63,8 +68,14 @@ export function ExperienceCuration({ document }: { document: ProjectSkillDocumen
     <div className="grid grid-cols-3 gap-3">
       <Field label={t('experience.roles')} htmlFor={f('roles')}><Input id={f('roles')} value={roles} onChange={(e) => setRoles(e.target.value)} /></Field>
       <Field label={t('experience.stages')} htmlFor={f('stages')}><Input id={f('stages')} value={stages} onChange={(e) => setStages(e.target.value)} /></Field>
-      <Field label={t('experience.paths')} htmlFor={f('paths')}><Input id={f('paths')} value={paths} onChange={(e) => setPaths(e.target.value)} /></Field>
+      <Field label={t('experience.paths')} error={missingPrefix ? t('experience.pathRequired') : undefined} htmlFor={f('paths')}><Input id={f('paths')} value={paths} onChange={(e) => setPaths(e.target.value)} /></Field>
     </div>
+    <Field label={t('experience.pathBasis')} htmlFor={f('basis')}>
+      <NativeSelect id={f('basis')} value={basis} onChange={(e) => setBasis(e.target.value === 'repository_observed' ? 'repository_observed' : 'delivered_artifacts')}>
+        <option value="delivered_artifacts">{t('experience.delivered_artifacts')}</option>
+        <option value="repository_observed">{t('experience.repository_observed')}</option>
+      </NativeSelect>
+    </Field>
     <div className="flex items-center gap-2">
       {notice ? <p role="status" className="min-w-0 flex-1 text-[12.5px] text-ink-2">{notice}</p> : <span className="flex-1" />}
       <button type="button" className={nativeBtn} disabled={!valid || busy} onClick={() => void submit()} title={`${t('experience.curate')} (${formatBinding(bindingFor('curateLegacyExperience'))})`}>{t('experience.curate')}</button>

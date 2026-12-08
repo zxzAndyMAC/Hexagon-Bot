@@ -491,6 +491,64 @@ pub fn count_queued(db: &Db, project_id: &str, kind: Option<CardKind>) -> Result
     Ok(n)
 }
 
+/// I03: a terminal records a historical wait. Display its present state only
+/// when the referenced card still belongs to this project and agent.
+/// I03: only the immutable role-turn recovery packet proves this card's
+/// activation. Never infer origin from the agent's most recent request.
+pub(crate) fn recovery_origin(
+    db: &Db,
+    project: &str,
+    agent: Option<&str>,
+    stage: Option<&str>,
+    id: &str,
+) -> rusqlite::Result<Option<i64>> {
+    db.conn().query_row("SELECT json_extract(payload,'$.packet.origin_turn_id')
+        FROM pending_questions WHERE id=?1 AND project_id=?2 AND agent_id IS ?3 AND kind='recovery'
+        AND json_extract(payload,'$.purpose')='turn' AND json_extract(payload,'$.sub')='model_request'
+        AND json_extract(payload,'$.packet.agent_id') IS ?3 AND json_extract(payload,'$.packet.run_id') IS ?4
+        AND json_type(payload,'$.packet.origin_turn_id')='integer'",
+        rusqlite::params![id,project,agent,stage], |r| r.get(0)).optional()
+}
+
+/// I04 permission evidence requires both the card and the action to name
+/// one another. Never expose the card payload (it may contain raw input).
+pub(crate) fn permission_action(
+    db: &Db,
+    project: &str,
+    agent: Option<&str>,
+    stage: Option<&str>,
+    q: &str,
+) -> rusqlite::Result<Option<String>> {
+    db.conn().query_row("SELECT a.id FROM pending_questions c JOIN tool_actions a
+        ON a.id=json_extract(c.payload,'$.action_id') AND a.question_id=c.id
+        AND a.project_id=c.project_id AND a.agent_id=c.agent_id
+        WHERE c.id=?1 AND c.project_id=?2 AND c.agent_id IS ?3 AND a.stage_run_id IS ?4 AND c.kind='permission'",
+        rusqlite::params![q,project,agent,stage], |r| r.get(0)).optional()
+}
+
+/// Read only identities from recovery cards; their raw packets can include prompts and screen material.
+pub(crate) fn action_review_item(
+    db: &Db,
+    project: &str,
+    agent: Option<&str>,
+    stage: Option<&str>,
+    action: &str,
+) -> rusqlite::Result<Option<String>> {
+    db.conn().query_row("SELECT id FROM pending_questions WHERE project_id=?1 AND agent_id IS ?2 AND kind='recovery' AND state='queued'
+        AND idem_key=?3 AND json_extract(payload,'$.sub')='tool_outcome_unknown' AND json_extract(payload,'$.action_id')=?4 AND json_extract(payload,'$.stage_run_id') IS ?5",
+        rusqlite::params![project,agent,format!("unknown:{action}"),action,stage],|r|r.get(0)).optional()
+}
+
+pub(crate) fn question_queued_for_agent(
+    db: &Db,
+    project: &str,
+    agent: Option<&str>,
+    id: &str,
+) -> rusqlite::Result<Option<bool>> {
+    db.conn().query_row("SELECT state='queued' FROM pending_questions WHERE id=?1 AND project_id=?2 AND agent_id IS ?3",
+        rusqlite::params![id,project,agent], |r| r.get(0)).optional()
+}
+
 /// 挂在某个 Agent 名下的 queued 卡数（gap D2「移出团队」守门：有待决就拒）。
 pub fn count_queued_for_agent(
     db: &Db,
@@ -839,4 +897,55 @@ mod tests {
             q1
         );
     }
+}
+
+// The synthetic approval is queued exactly when a paper review attempt enters
+// the usage ledger. Only the cards owner writes its queue in this test fixture.
+#[cfg(test)]
+pub(crate) fn queue_paper_approval_at_closeout(db: &Db, previous_sends: usize) -> String {
+    let card = enqueue(
+        db,
+        "p1",
+        Some("a0"),
+        CardKind::Permission,
+        serde_json::json!({"marker":"late-paper"}),
+        None,
+    )
+    .unwrap();
+    answer(db, &card, "owner").unwrap();
+    db.conn().execute_batch(&format!("CREATE TEMP TRIGGER paper_approval AFTER INSERT ON usage
+      WHEN NEW.record_kind='request' AND EXISTS(SELECT 1 FROM events WHERE id=NEW.origin_event_id AND json_type(payload,'$.task_closeout_check_id')='integer')
+        AND (SELECT count(*) FROM events WHERE json_extract(payload,'$.kind')='task_closeout_check' AND json_extract(payload,'$.phase')='dispatch')={previous_sends}
+        AND NOT EXISTS(SELECT 1 FROM usage WHERE origin_event_id=NEW.origin_event_id AND request_state='not_sent')
+      BEGIN UPDATE pending_questions SET state='queued' WHERE project_id=NEW.project_id AND agent_id=NEW.agent_id AND json_extract(payload,'$.marker')='late-paper'; END;")).unwrap();
+    card
+}
+
+#[cfg(test)]
+#[test]
+fn r11_approval_queued_during_model_admission_preserves_the_original_final_text() {
+    // Use the queue owner's synthetic DB fixture at the exact host ledger seam.
+    // An interrupted transport would discard the draft and misrepresent a send.
+    use crate::turn::{text_response, tool_response};
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = crate::api::Workbench::for_test(dir.path(), &["printer"], None).unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    let card = queue_paper_approval_at_closeout(&wb.db, 0);
+    let p = std::sync::Arc::new(crate::provider::ScriptedProvider::new(vec![
+        tool_response(vec![(
+            "paper",
+            "tasks",
+            serde_json::json!({"action":"create","title":"Check label"}),
+        )]),
+        text_response("The two labels still need checking."),
+    ]));
+    wb.ctx_for("a0", None).skill_hooks.own_fixture(dir.path());
+    wb.register_provider("default", p.clone());
+    wb.run_instance("a0", "Read the labels.").unwrap();
+    assert_eq!(p.recorded().len(), 2);
+    assert_eq!(wb.db.conn().query_row("SELECT count(*) FROM events WHERE json_extract(payload,'$.kind')='task_closeout_check' AND json_extract(payload,'$.phase')='dispatch'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(wb.db.conn().query_row("SELECT count(*) FROM messages WHERE author='a0' AND body='The two labels still need checking.'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    let reason:String=wb.db.conn().query_row("SELECT json_extract(payload,'$.skip_reason') FROM events WHERE json_extract(payload,'$.kind')='task_closeout'",[],|r|r.get(0)).unwrap();
+    assert_eq!(reason, "pending_decision");
+    assert_eq!(get(&wb.db, &card).unwrap().state, CardState::Queued);
 }

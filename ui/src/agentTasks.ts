@@ -5,6 +5,7 @@
 // 标题：回合里最后一条 Agent 消息的首行；没有消息时用最后一步的「动作 · 对象」。
 
 export type TaskStep = {
+  turnId?: number
   id: number
   kind: string
   label: string
@@ -46,7 +47,8 @@ function titleOf(steps: TaskStep[], fallback: string): string {
 
 export function groupTasks<S extends TaskStep>(steps: S[], busy: boolean): TaskGroup<S>[] {
   const out: TaskGroup<S>[] = []
-  let open: { start: S; steps: S[] } | null = null
+  const open = new Map<number, { start: S; steps: S[] }>()
+  let latest: number | undefined
   const close = (start: S, inner: S[], end: S | null) => {
     out.push({
       id: start.id,
@@ -61,16 +63,26 @@ export function groupTasks<S extends TaskStep>(steps: S[], busy: boolean): TaskG
   }
   for (const s of steps) {
     if (s.kind === 'turn_started') {
-      if (open) close(open.start, open.steps, null)
-      open = { start: s, steps: [] }
+      // Historical pages can interleave a delegated turn with its parent.
+      // Only the host index can assign their calls to the right summary.
+      if (s.turnId == null && latest !== undefined) {
+        const previous = open.get(latest)
+        if (previous) close(previous.start, previous.steps, null)
+        open.delete(latest)
+      }
+      open.set(s.id, { start: s, steps: [] })
+      latest = s.id
       continue
     }
-    if (open && (s.kind === 'turn_finished' || s.kind === 'turn_failed')) {
-      close(open.start, open.steps, s)
-      open = null
+    const key = s.turnId ?? (open.size === 1 ? latest : undefined)
+    const parent = key !== undefined ? open.get(key) : undefined
+    if (parent && (s.kind === 'turn_finished' || s.kind === 'turn_failed')) {
+      close(parent.start, parent.steps, s)
+      open.delete(parent.start.id)
+      latest = [...open.keys()].at(-1)
       continue
     }
-    if (open) { open.steps.push(s); continue }
+    if (parent) { parent.steps.push(s); continue }
     out.push({
       id: s.id,
       title: clip(s.message ? firstLine(s.message) : s.summary ? `${s.label} · ${s.summary}` : s.label),
@@ -83,7 +95,8 @@ export function groupTasks<S extends TaskStep>(steps: S[], busy: boolean): TaskG
       step: s,
     })
   }
-  if (open) close(open.start, open.steps, null)
+  for (const parent of open.values()) close(parent.start, parent.steps, null)
+  out.sort((a, b) => a.id - b.id)
   // 只有最后一个未收尾回合、且 Agent 正忙，才是进行中
   return out.map((g, i) => (g.state === 'running' && !(busy && i === out.length - 1) ? { ...g, state: 'done' } : g))
 }

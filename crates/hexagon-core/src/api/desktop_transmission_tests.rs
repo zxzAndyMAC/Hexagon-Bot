@@ -7,9 +7,11 @@ fn request(flags: &[bool]) -> ChatRequest {
     ChatRequest {
         model_slot: "chat".into(),
         tools: vec![],
+        search_route: None,
         messages: vec![Message {
             role: Role::Tool,
             content: vec![ContentBlock::ToolResult {
+                load_action: None,
                 tool_use_id: "observed".into(),
                 content: "trimmed context".into(),
                 is_error: false,

@@ -99,3 +99,14 @@ it('updates late tool completion metadata in an around window without appending 
   expect(view.page?.boundary_pairs.map(item=>item.event.id)).toEqual([120])
   expect(view.change).toBe('metadata')
 })
+
+it('keeps the old conversation and retries the original event when around cannot materialize it',async()=>{
+  const read=vi.spyOn(api,'timelineWindow').mockResolvedValueOnce(page([100])).mockResolvedValueOnce(page([20],{target_event_id:21})).mockResolvedValueOnce(page([21],{target_event_id:21}))
+  await act(async()=>root.render(<Probe/>))
+  await act(async()=>view.jumpAround(21))
+  expect(view.error).toContain('#21')
+  expect(view.page?.items[0].event.id).toBe(100)
+  await act(async()=>view.retry())
+  expect(read.mock.calls[2][0].cursor).toEqual({kind:'around',event_id:21})
+  expect(view.page?.items[0].event.id).toBe(21)
+})

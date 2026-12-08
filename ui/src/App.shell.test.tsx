@@ -159,3 +159,48 @@ describe('头部 ⋯ 全员休眠（票 02：仍要二次确认）', () => {
     expect(useUiStore.getState().confirmReq?.title).toMatch(/whole team/)
   })
 })
+
+it('runtime navigation preserves the workbench and blocks shortcuts targeting hidden panes', async () => {
+  await act(async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 })
+    window.dispatchEvent(new Event('resize'))
+    useUiStore.setState({ projectRoot: '/runtime-demo', projectGeneration: 4, runtimeView: false })
+    useUiStore.getState().openTab({ id: 'file:x', kind: 'file', title: 'x', path: 'x' })
+  })
+  const composer = el.querySelector('#composer-input')
+  const chat = el.querySelector('[data-conversation]')!
+  const canvas = el.querySelector('[data-canvas]')!
+  await act(async () => el.querySelector<HTMLButtonElement>('[data-nav="runtime"]')!.click())
+  expect(el.querySelector('[data-workbench]')?.getAttribute('data-main-view')).toBe('runtime')
+  expect(el.querySelector('[data-runtime-overview]')?.textContent).toContain('Waiting for approval')
+  expect(chat.hasAttribute('hidden')).toBe(true)
+  expect(canvas.hasAttribute('hidden')).toBe(true)
+  const save = useUiStore.getState().saveFileReq
+  await key('w', mod)
+  await key('s', mod)
+  expect(useUiStore.getState().tabs.map(tab => tab.id)).toEqual(['file:x'])
+  expect(useUiStore.getState().saveFileReq).toBe(save)
+  await key('n', mod)
+  expect(chat.hasAttribute('hidden')).toBe(false)
+  expect(el.querySelector('#composer-input')).toBe(composer)
+  expect(el.querySelector('[data-canvas]')).toBe(canvas)
+  await key('b', mod)
+  await act(async () => el.querySelector<HTMLButtonElement>('[data-rail="runtime"] button')!.click())
+  expect(useUiStore.getState().modalScope).toBe('runtime')
+  await key('.', mod)
+  expect(chat.hasAttribute('hidden')).toBe(false)
+  expect(useUiStore.getState().focusSnapshot).not.toBe(null)
+})
+
+it('a closed palette lets the shell explain a hidden decision shortcut and approve after return', async () => {
+  const answer = vi.spyOn(api, 'answerPermission').mockResolvedValue(undefined as never)
+  const q = { id: 'permission', kind: 'permission', state: 'queued', agent_id: 'qa', payload: {} }
+  await act(async () => useUiStore.setState({ projectRoot: '/test', projectGeneration: 1, pending: [q] as never }))
+  await act(async () => useUiStore.getState().openRuntimeOverview())
+  await key('Enter', mod)
+  expect(useUiStore.getState().toasts.at(-1)?.text).toBe(i18n.t('decisions.scopeBlocked'))
+  expect(answer).not.toHaveBeenCalled()
+  await act(async () => useUiStore.getState().showConversation())
+  await key('Enter', mod)
+  expect(answer).toHaveBeenCalledWith(q.id, true)
+})

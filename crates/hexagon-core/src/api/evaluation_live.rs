@@ -211,6 +211,7 @@ impl Workbench {
             request.messages.push(Message {
                 role: Role::Tool,
                 content: vec![ContentBlock::ToolResult {
+                    load_action: None,
                     tool_use_id: call_id,
                     content: nonce.clone(),
                     is_error: false,
@@ -235,7 +236,7 @@ impl Workbench {
                 .content
                 .iter()
                 .filter_map(|b| {
-                    if let ContentBlock::Text { text } = b {
+                    if let ContentBlock::Text { text, .. } = b {
                         Some(text.as_str())
                     } else {
                         None

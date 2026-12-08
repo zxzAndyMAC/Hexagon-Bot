@@ -733,3 +733,23 @@ input, textarea { font: inherit; color: var(--ink); }
 
 .desktop-tool-details figure { margin: 8px 0; }
 .desktop-tool-details img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: var(--r-xs); }
+
+/* ADR 0099 / D21. A plan stays inside the conversation's existing reading column. */
+.task-plan [data-slot="trace-title"],
+.task-plan [data-slot="trace-description"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+.task-plan [data-slot="trace-description"] {
+  display: block;
+  color: var(--ink-2);
+}
+.task-plan [data-slot="trace-title"] { color: var(--ink); }
+.task-plan [data-slot="trace-collapsible-content-inner"] { border-color: var(--line-soft); }
+.task-plan [data-slot="trace-collapsible-trigger"]:hover { background: var(--hover); }
+.task-plan [data-slot="trace-line"][data-status="pending"] { opacity: 1; }
+.task-plan [data-slot="trace-collapsible-trigger"] { min-height: 24px; }
+@media (prefers-reduced-motion: reduce) {
+  .task-plan [data-slot] { animation: none; transition: none; }
+}

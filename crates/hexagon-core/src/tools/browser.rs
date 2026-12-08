@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn browser_pixels_are_transmission_guarded_and_never_persisted() {
         let value = json!({"image":{"media_type":"image/png","data":"pixels"}});
-        let block = crate::turn::tool_result_block("b".into(), "browser_observe", &value);
+        let block = crate::turn::tool_result_block("b".into(), "browser_observe", &value, None);
         assert!(
             matches!(block, crate::provider::ContentBlock::ToolResult{images,..} if images.len()==1 && images[0].computer_screenshot)
         );

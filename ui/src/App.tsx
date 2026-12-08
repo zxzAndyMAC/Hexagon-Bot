@@ -39,6 +39,8 @@ import { dispatchMessageAction, messageTarget } from './messageActions'
 import { changeMemberAvatar, copyMemberName, memberRowTarget, mentionMember, openMemberDetail, restoreMemberAvatar } from './memberActions'
 
 
+import { RuntimeOverview } from './components/RuntimeOverview'
+
 export default function App() {
   const { t } = useTranslation()
   const refresh = useUiStore((s) => s.refresh)
@@ -89,13 +91,16 @@ export default function App() {
     }
     // Ticket 05: a report entry asked for its timeline row; the timeline jumps.
     // review R2: locating a pending card also needs the workbench (the dock lives there).
-    const toTimeline = () => setSettingsOpen(false)
+    const toTimeline = () => { setSettingsOpen(false); if (useUiStore.getState().runtimeView) useUiStore.getState().showConversation() }
     window.addEventListener('hexagon:computer-model-settings', openModels)
     window.addEventListener('hexagon:computer-settings', openComputer)
     window.addEventListener('hexagon:open-settings-section', openSection)
+    const showWorkbench = () => setSettingsOpen(false)
+    window.addEventListener('hexagon:show-workbench', showWorkbench)
     window.addEventListener(TIMELINE_JUMP_EVENT, toTimeline)
     window.addEventListener(LOCATE_PENDING_EVENT, toTimeline)
     return () => {
+      window.removeEventListener('hexagon:show-workbench', showWorkbench)
       window.removeEventListener(TIMELINE_JUMP_EVENT, toTimeline)
       window.removeEventListener(LOCATE_PENDING_EVENT, toTimeline)
       window.removeEventListener('hexagon:computer-model-settings', openModels)
@@ -107,8 +112,8 @@ export default function App() {
   // ui-audit 票 01/02：界面作用域同步进 store——裁决快捷键据此放行/拦截。
   // palette 可在设置页之上再开一层，优先级 palette > settings。
   useEffect(() => {
-    useUiStore.getState().setModalScope(paletteOpen ? 'palette' : settingsOpen ? 'settings' : flowDialogOpen ? 'flow' : 'workbench')
-  }, [settingsOpen, paletteOpen, flowDialogOpen])
+    useUiStore.getState().setModalScope(paletteOpen ? 'palette' : settingsOpen ? 'settings' : flowDialogOpen ? 'flow' : view === 'runtime' ? 'runtime' : 'workbench')
+  }, [settingsOpen, paletteOpen, flowDialogOpen, view])
 
   // 票 17：工作台已经在了再分析。不等这条命令，输入框不被它挡住。
   useEffect(() => {
@@ -131,7 +136,7 @@ export default function App() {
       try {
         const rows = await api.mcpServices()
         if (stop) return
-        const pending = rows.some((r) => r.status === 'starting')
+        const pending = rows.some((r) => r.blocks_startup)
         useUiStore.setState({ mcpPending: pending })
         if (!pending && !toldDown) {
           const down = rows.filter((r) => r.status === 'down')
@@ -230,7 +235,26 @@ export default function App() {
       // 保存要在 Monaco 自己的 textarea 里也生效，所以赶在输入框豁免之前。
       if (matches(e, bindingFor('saveFile'))) {
         e.preventDefault()
-        useUiStore.getState().requestSaveFile()
+        if (!useUiStore.getState().runtimeView) useUiStore.getState().requestSaveFile()
+        return
+      }
+      const state = useUiStore.getState()
+      const runtimeScope = state.runtimeView && state.modalScope === 'runtime'
+      if (projectOpen && (state.modalScope === 'workbench' || runtimeScope) && matches(e, bindingFor('runtimeOverview'))) {
+        e.preventDefault()
+        state.openRuntimeOverview()
+        return
+      }
+      if (projectOpen && (state.modalScope === 'workbench' || runtimeScope) && matches(e, bindingFor('agentCapabilities'))) {
+        e.preventDefault()
+        const tab = !runtimeScope && state.canvasOpen ? state.tabs.find(item => item.id === state.activeTab) : undefined
+        state.openAgentCapabilities(tab?.kind === 'agent' ? tab.agentId : undefined)
+        return
+      }
+      if (runtimeScope && matches(e, bindingFor('focusComposer'))) {
+        e.preventDefault()
+        state.showConversation()
+        requestAnimationFrame(() => document.getElementById('composer-input')?.focus())
         return
       }
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
@@ -287,14 +311,14 @@ export default function App() {
       }
       if (matches(e, bindingFor('focusMode'))) {
         e.preventDefault()
-        if (projectOpen === true && useUiStore.getState().modalScope === 'workbench') useUiStore.getState().toggleFocusMode()
+        if (projectOpen === true && (state.modalScope === 'workbench' || runtimeScope)) state.toggleFocusMode()
         return
       }
       // ADR 0088（票 03）：⌘W 关画布当前页签；画布看不见时不关（时间线不再是页签，没有可关的）。
       if (matches(e, bindingFor('closeTab'))) {
         e.preventDefault()
         const s = useUiStore.getState()
-        if (s.modalScope === 'workbench' && s.canvasOpen && !s.usageView && s.activeTab) s.closeTab(s.activeTab)
+        if (s.modalScope === 'workbench' && !s.runtimeView && s.canvasOpen && !s.usageView && s.activeTab) s.closeTab(s.activeTab)
         return
       }
       // owner-followups-1015 #08（A16b 成员行 / 消息）：默认空绑定。消息动作作用于焦点（或选区）所在的消息，
@@ -322,7 +346,7 @@ export default function App() {
         if (!matches(e, bindingFor(action))) continue
         e.preventDefault()
         const s = useUiStore.getState()
-        if (s.modalScope === 'workbench' && s.canvasOpen && !s.usageView) stepTab(dir)
+        if (s.modalScope === 'workbench' && !s.runtimeView && s.canvasOpen && !s.usageView) stepTab(dir)
         return
       }
       for (const [action, run] of [['closeOtherTabs', closeOtherTabs], ['closeTabsToRight', closeTabsToRight]] as const) {
@@ -330,7 +354,7 @@ export default function App() {
         if (!b || !matches(e, b)) continue
         e.preventDefault()
         const s = useUiStore.getState()
-        if (s.modalScope === 'workbench' && s.canvasOpen && !s.usageView && s.activeTab) void run(s.activeTab)
+        if (s.modalScope === 'workbench' && !s.runtimeView && s.canvasOpen && !s.usageView && s.activeTab) void run(s.activeTab)
         return
       }
       // owner-followups-1015 #07（A16b 文件树行）：路径动作（复制 / 插入到输入条 / 在访达中显示）的键位入口，
@@ -339,7 +363,7 @@ export default function App() {
       // 面板按打开前的焦点（文件树行）或当前文件 / 产物页签列编辑器，另列整个项目。
       if (matches(e, bindingFor('openWith')) && bindingFor('openWith')) {
         e.preventDefault()
-        if (useUiStore.getState().modalScope !== 'workbench') return
+        if (state.runtimeView || state.modalScope !== 'workbench') return
         setPaletteScope('openWith')
         setPaletteOpen(true)
         return
@@ -349,7 +373,7 @@ export default function App() {
         if (!b || !matches(e, b)) continue
         e.preventDefault()
         const s = useUiStore.getState()
-        if (s.modalScope !== 'workbench') return
+        if (s.runtimeView || s.modalScope !== 'workbench') return
         const tab = s.canvasOpen && !s.usageView ? tabPath(s.tabs.find((x) => x.id === s.activeTab)) : null
         const row = treeRowTarget()
         const target = row ?? (tab ? { path: tab, kind: 'file' as const } : null)
@@ -439,7 +463,7 @@ export default function App() {
               ['--col-w' as string]: shell.canvas === 'side' ? '560px' : '720px' }}>
             <Header side={shell.side} />
             {/* 票 13：切换项目阻塞横条（头部下方，feedback#errors） */}
-            <SwitchWaitBanner />
+            {view !== 'runtime' && <SwitchWaitBanner />}
             {/* 票 07：对话列宽只由 --col-w 决定（时间线 .tl-col、恢复条、触顶横幅、输入条同读），主区不再加左右内距 */}
             <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
               {/* owner-followups-1015 #11（C12a「改为头部胶囊」）：会话卡不再钉在这里——常驻时把归来摘要压到约 170px、
@@ -458,6 +482,7 @@ export default function App() {
             {/* ADR 0103（components D1a）：外部拖入落点 = 整个对话主区 */}
             <DropOverlay zone={conversationRef} />
           </main>
+          <RuntimeOverview ready={!!projectRoot && projectGeneration !== null} key={JSON.stringify([projectRoot, projectGeneration])} visible={view === 'runtime'} active={!settingsOpen && view === 'runtime'} />
           {view === 'usage' && <UsageView narrowLead={narrowLead} />}
           {shell.canvas === 'side' && <CanvasHandle width={shell.canvasWidth} max={shell.canvasMax} />}
           {(hasTabs || canvasOpen) && (

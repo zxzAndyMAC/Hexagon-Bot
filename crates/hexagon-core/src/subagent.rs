@@ -17,10 +17,16 @@
 //! 任务清单（票 07）挂同一模块：它只为「父代理派了什么活/收回什么」服务，
 //! 同 root 续接保留，确认的手建待办由既有工具回执恢复；不碰阶段指针。
 
+mod manual;
+pub mod progress;
+pub(crate) mod receipts;
+#[cfg(test)]
+mod taskboard_tests;
 use crate::db::Db;
 use crate::provider::ModelProvider;
 use crate::tools::{CallOutcome, Registry, ToolContext, ToolError};
 use crate::turn::{run_turn_streaming, TurnOutcome};
+use manual::Metadata;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,8 +101,8 @@ struct Task {
     id: String,
     title: String,
     kind: TaskKind,
-    /// open|running|done|failed|stopped
     status: &'static str,
+    meta: Metadata,
     result: Option<Value>,
     error: Option<String>,
     halt: Arc<AtomicBool>,
@@ -105,12 +111,41 @@ struct Task {
     retired: bool,
 }
 
+impl Task {
+    // Only workers owned by this process have a directly observable drain.
+    fn flight_observation(&self) -> Option<bool> {
+        if self.meta.recorded_dispatch_status.is_some() {
+            self.meta.observed_in_flight
+        } else {
+            Some(TaskBoard::in_flight(self))
+        }
+    }
+
+    fn entry(&self, in_flight: Option<bool>) -> Value {
+        let mut entry = json!({
+            "id": self.id,
+            "title": self.title,
+            "kind": if self.kind == TaskKind::Subagent { "subagent" } else { "manual" },
+            "status": self.status,
+            "in_flight": in_flight,
+            "schema_version":self.meta.version,"updated_event_id":self.meta.watermark,
+            "note":self.meta.note,"evidence_action_ids":self.meta.evidence,
+            "result": self.result,
+            "error": self.error,
+        });
+        if self.kind == TaskKind::Manual && self.status == "stopped" {
+            entry["stop_reason"] = json!(self.meta.stop_reason);
+        }
+        entry
+    }
+}
 /// 激活内任务清单。`Clone` 共享同一内表——ctx 各层克隆看到的
 /// 是同一块板（父与子代理同板；子代理看不到 tasks 工具所以无妨）。
 #[derive(Clone, Default)]
 pub struct TaskBoard {
     inner: Arc<Mutex<Vec<Task>>>,
     seq: Arc<Mutex<u64>>,
+    diag_scope: Arc<std::sync::RwLock<Option<crate::diag::Scope>>>,
 }
 
 /// dispatch 落位成功的回执：任务 id + 三格共享面（halt 旗 / 回执格 /
@@ -123,6 +158,25 @@ pub struct Dispatched {
 }
 
 impl TaskBoard {
+    #[cfg(test)]
+    pub(crate) fn hold_for_fixture(&self, f: impl FnOnce()) {
+        let _board = self.inner.lock().unwrap();
+        f();
+    }
+    /// Bind the host-issued project incarnation once per Workbench. Cloned
+    /// boards carry it into child workers; they never consult the current UI
+    /// project when a late result is written.
+    pub fn set_diag_scope(&self, scope: crate::diag::Scope) {
+        *self.diag_scope.write().unwrap_or_else(|e| e.into_inner()) = Some(scope);
+    }
+
+    pub fn diag_scope(&self) -> Option<crate::diag::Scope> {
+        self.diag_scope
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Same-root resumes retain their board. A fresh root retires only this
     /// parent's old board; a halt request must not free a live worker's slot.
     pub fn begin_activation(&self, key: &str) {
@@ -184,7 +238,9 @@ impl TaskBoard {
     fn restored_tasks(operations: &[(Value, Value)]) -> Result<Vec<Task>, ToolError> {
         let mut restored: Vec<Task> = Vec::new();
         for (input, output) in operations {
-            if input["host_tool"] == "subagent" {
+            let watermark = input["confirmed_event_id"].as_i64();
+            let creation_failed = input["host_tool"] == "child_creation_failed";
+            if creation_failed || input["host_tool"] == "subagent" {
                 // I2/I3 Spec sibling 2026-10-06: native refusals succeed as
                 // model feedback but do not allocate a child. Requiring their
                 // task_id blocked resume; ignoring dispatched:false instead
@@ -222,10 +278,8 @@ impl TaskBoard {
                     continue;
                 }
                 let id = crate::tools::str_arg(output, "task_id")?;
-                let title = input["title"]
-                    .as_str()
-                    .or(input["task"].as_str())
-                    .ok_or_else(|| ToolError::Exec("confirmed child missing task".into()))?;
+                let task_text = crate::tools::str_arg(input, "task")?;
+                let title = dispatch_title(input, task_text);
                 let status = match output["status"].as_str() {
                     Some("done") => "done",
                     Some("failed") => "failed",
@@ -234,12 +288,38 @@ impl TaskBoard {
                     Some("running" | "interrupted") => "interrupted",
                     _ => return Err(ToolError::Exec("confirmed child status invalid".into())),
                 };
-                if !restored.iter().any(|t| t.id == id) {
+                let flight = if creation_failed {
+                    output["in_flight"].as_bool()
+                } else {
+                    (status != "interrupted").then_some(false)
+                };
+                if let Some(existing) = restored.iter_mut().find(|t| t.id == id) {
+                    if creation_failed {
+                        if existing.kind != TaskKind::Subagent || existing.status != "interrupted" {
+                            return Err(ToolError::Exec(
+                                "inconsistent child creation failure".into(),
+                            ));
+                        }
+                        existing.status = "failed";
+                        existing.meta.watermark = watermark;
+                        existing.meta.observed_in_flight = flight;
+                        existing.error = output["error"].as_str().map(Into::into);
+                    }
+                } else {
                     restored.push(Task {
                         key: String::new(),
                         id: id.into(),
-                        title: title.into(),
+                        title,
                         kind: TaskKind::Subagent,
+                        meta: Metadata {
+                            recorded_dispatch_status: Some(match output["status"].as_str() {
+                                Some("running") => "running",
+                                _ => status,
+                            }),
+                            observed_in_flight: flight,
+                            watermark,
+                            ..Default::default()
+                        },
                         status,
                         result: output.get("result").cloned(),
                         error: if status == "interrupted" {
@@ -258,6 +338,13 @@ impl TaskBoard {
             if input.get("host_tool").is_some_and(|v| v != "tasks") {
                 return Err(ToolError::Exec("invalid confirmed task tool".into()));
             }
+            if let Some(version) = output.get("schema_version") {
+                if version != 2 {
+                    return Err(ToolError::Exec("unknown task receipt version".into()));
+                }
+                manual::restore_v2(&mut restored, input, output)?;
+                continue;
+            }
             match input["action"].as_str() {
                 Some("create") => {
                     let id = crate::tools::str_arg(output, "task_id")?;
@@ -268,6 +355,10 @@ impl TaskBoard {
                             id: id.into(),
                             title: title.into(),
                             kind: TaskKind::Manual,
+                            meta: Metadata {
+                                watermark,
+                                ..Default::default()
+                            },
                             status: "open",
                             result: None,
                             error: None,
@@ -292,9 +383,10 @@ impl TaskBoard {
                             "confirmed close cannot complete a child".into(),
                         ));
                     }
-                    if task.status == "open"
-                        || op == "stop" && matches!(task.status, "interrupted" | "failed")
-                    {
+                    // R09: a legacy stop only proves a request to halt a
+                    // running child. It cannot settle an unknown outcome.
+                    if task.status == "open" || op == "stop" && task.status == "failed" {
+                        task.meta.watermark = watermark;
                         task.status = if op == "close" { "done" } else { "stopped" };
                     }
                 }
@@ -312,33 +404,78 @@ impl TaskBoard {
                         if entry["kind"] != "subagent" {
                             continue;
                         }
+                        let Some(task) = restored.iter_mut().find(|task| {
+                            task.kind == TaskKind::Subagent
+                                && entry["id"].as_str() == Some(task.id.as_str())
+                        }) else {
+                            continue;
+                        };
+                        // A real list can observe interrupted while the worker is
+                        // still unwinding. Its return and drain are independent.
+                        if entry["status"] == "interrupted" && task.status == "interrupted" {
+                            if let Some(flight) = entry["in_flight"].as_bool() {
+                                let changed = task.meta.recorded_dispatch_status
+                                    != Some("interrupted")
+                                    || task.meta.observed_in_flight != Some(flight);
+                                if changed {
+                                    task.meta.recorded_dispatch_status = Some("interrupted");
+                                    task.meta.observed_in_flight = Some(flight);
+                                    task.meta.watermark = watermark;
+                                }
+                            }
+                            continue;
+                        }
                         let status = match entry["status"].as_str() {
                             Some("done") => "done",
                             Some("failed") => "failed",
                             Some("stopped") => "stopped",
                             _ => continue,
                         };
-                        let Some(task) = restored.iter_mut().find(|task| {
-                            task.kind == TaskKind::Subagent
-                                && entry["id"].as_str() == Some(task.id.as_str())
-                                && task.status == "interrupted"
-                        }) else {
+                        let observed = entry["in_flight"].as_bool();
+                        if task.status == status || task.status == "stopped" {
+                            // R09: an owner may acknowledge interrupted/unknown
+                            // before the original worker returns. Its later list
+                            // can prove drain independently of that disposition.
+                            if observed == Some(false)
+                                && task.meta.observed_in_flight != Some(false)
+                            {
+                                task.meta.observed_in_flight = observed;
+                                task.meta.watermark = watermark;
+                            }
                             continue;
-                        };
+                        }
+                        if task.status != "interrupted" {
+                            continue;
+                        }
+                        task.meta.observed_in_flight = observed;
+                        task.meta.watermark = watermark;
                         task.status = status;
                         task.result = entry.get("result").cloned();
                         task.error = entry["error"].as_str().map(Into::into);
                     }
                 }
-                Some("close" | "stop") => {}
+                Some("close") if output == &json!({"closed":false}) => {}
+                Some("stop") if output == &json!({"stopped":false}) => {}
                 _ => return Err(ToolError::Exec("invalid confirmed task operation".into())),
             }
         }
         Ok(restored)
     }
 
+    #[cfg(test)]
     pub(crate) fn validate_operations(operations: &[(Value, Value)]) -> Result<(), ToolError> {
         Self::restored_tasks(operations).map(|_| ())
+    }
+
+    pub(crate) fn restore_snapshot(
+        &self,
+        key: &str,
+        snapshot: &receipts::ConfirmedSnapshot,
+    ) -> Result<(), ToolError> {
+        if snapshot.key != key {
+            return Err(ToolError::Exec("unverified task activation".into()));
+        }
+        self.restore_operations(key, &snapshot.operations)
     }
 
     /// Restore the validated host root chain, never history prose or tool calls.
@@ -366,18 +503,32 @@ impl TaskBoard {
             if let Some(current) = tasks.iter_mut().find(|t| t.key == key && t.id == task.id) {
                 // I3 Spec: repeated recovery can extend the confirmed chain.
                 // Fill an unknown restored child, never replace a live worker,
-                // manual entry, or already published terminal receipt.
-                if current.kind == TaskKind::Subagent
-                    && current.status == "interrupted"
-                    && current.handle.is_none()
-                    && !current.worker_pending
-                    && task.kind == TaskKind::Subagent
-                    && matches!(task.status, "done" | "failed" | "stopped")
+                // or already published terminal receipt. Manual edits advance only
+                // when the confirming event is newer than the live projection.
+                if current.kind == TaskKind::Manual
+                    && task.kind == TaskKind::Manual
+                    && task.meta.watermark > current.meta.watermark
                 {
                     current.status = task.status;
+                    current.title = task.title;
+                    current.meta = task.meta;
+                } else if current.kind == TaskKind::Subagent
+                    && task.kind == TaskKind::Subagent
+                    && current.handle.is_none()
+                    && !current.worker_pending
+                    && (current.status == "interrupted"
+                        && matches!(task.status, "done" | "failed" | "stopped")
+                        && task.meta.watermark >= current.meta.watermark
+                        || task.meta.watermark > current.meta.watermark
+                            && (current.status == "failed" && task.status == "stopped"
+                                || current.status == task.status
+                                    && current.meta.recorded_dispatch_status.is_some()))
+                {
+                    current.status = task.status;
+                    current.meta = task.meta;
                     current.result = task.result;
                     current.error = task.error;
-                    confirmed_terminal = true;
+                    confirmed_terminal |= matches!(task.status, "done" | "failed" | "stopped");
                 }
                 continue;
             }
@@ -423,6 +574,7 @@ impl TaskBoard {
             id: id.clone(),
             title: title.into(),
             kind: TaskKind::Manual,
+            meta: Metadata::default(),
             status: "open",
             result: None,
             error: None,
@@ -455,6 +607,7 @@ impl TaskBoard {
             id: id.clone(),
             title: title.into(),
             kind: TaskKind::Subagent,
+            meta: Metadata::default(),
             status: "running",
             result: None,
             error: None,
@@ -479,7 +632,7 @@ impl TaskBoard {
         }
     }
 
-    fn mark_worker_pending(&self, key: &str, id: &str) {
+    fn set_worker_pending(&self, key: &str, id: &str, pending: bool) {
         if let Some(t) = self
             .inner
             .lock()
@@ -487,7 +640,7 @@ impl TaskBoard {
             .iter_mut()
             .find(|t| t.key == key && t.id == id)
         {
-            t.worker_pending = true;
+            t.worker_pending = pending;
         }
     }
 
@@ -547,17 +700,7 @@ impl TaskBoard {
             .unwrap()
             .iter()
             .filter(|t| t.key == key)
-            .map(|t| {
-                json!({
-                    "id": t.id,
-                    "title": t.title,
-                    "kind": if t.kind == TaskKind::Subagent { "subagent" } else { "manual" },
-                    "status": t.status,
-                    "in_flight": Self::in_flight(t),
-                    "result": t.result,
-                    "error": t.error,
-                })
-            })
+            .map(|t| t.entry(t.flight_observation()))
             .collect()
     }
 
@@ -578,14 +721,83 @@ impl TaskBoard {
         self.inner.lock().unwrap().iter().any(Self::in_flight)
     }
 
-    /// Supplemental completion cannot hide a parent's open todo or unfinished child.
+    #[cfg(test)]
     pub(crate) fn any_unfinished(&self) -> bool {
+        self.unfinished_items(true)
+    }
+
+    fn unfinished_items(&self, include_history: bool) -> bool {
         self.reap_finished();
-        self.inner.lock().unwrap().iter().any(|task| {
-            Self::in_flight(task)
-                || !task.retired
-                    && matches!(task.status, "open" | "running" | "failed" | "interrupted")
+        self.inner.lock().unwrap().iter().any(|t| {
+            // The DB consumer will validate historical placeholders against
+            // today's receipts. A locally owned worker is always authoritative
+            // about its occupancy, including after retirement.
+            if !include_history && t.meta.recorded_dispatch_status.is_some() {
+                return false;
+            }
+            Self::in_flight(t)
+                || !t.retired
+                    && (t.kind == TaskKind::Subagent && t.flight_observation() != Some(false)
+                        || matches!(
+                            t.status,
+                            "open"
+                                | "in_progress"
+                                | "blocked"
+                                | "running"
+                                | "failed"
+                                | "interrupted"
+                        ))
         })
+    }
+
+    /// R09: session completion and supplemental rescue also run after a host
+    /// reopen. A missing live board is not proof that the last parent finished.
+    pub(crate) fn project_unfinished(&self, db: &Db, project: &str) -> Result<bool, ToolError> {
+        if self.unfinished_items(false) {
+            return Ok(true);
+        }
+        let mut query=db.conn().prepare(
+            "SELECT t.agent_id,t.stage_run_id,t.id FROM events t
+             WHERE t.project_id=?1 AND t.kind='turn_started' AND t.root_turn_id=t.id
+             AND coalesce(json_extract(t.payload,'$.subagent'),0)=0
+             AND NOT EXISTS(SELECT 1 FROM events n WHERE n.project_id=t.project_id AND n.agent_id=t.agent_id
+               AND n.kind='turn_started' AND n.root_turn_id=n.id AND n.id>t.id AND coalesce(json_extract(n.payload,'$.subagent'),0)=0)
+             AND (EXISTS(SELECT 1 FROM events c WHERE c.project_id=t.project_id AND c.agent_id=t.agent_id AND c.stage_run_id IS t.stage_run_id
+               AND json_extract(c.payload,'$.kind')='task_closeout' AND json_extract(c.payload,'$.activation_root_turn_id')=t.id
+               AND json_extract(c.payload,'$.availability')='unverified')
+               OR EXISTS(SELECT 1 FROM events f WHERE f.project_id=t.project_id AND f.root_turn_id=t.id
+               AND json_extract(f.execution_facts,'$.status')='creation_failed' AND json_extract(f.execution_facts,'$.dispatch') IS NOT NULL)
+               OR EXISTS(SELECT 1 FROM events e WHERE e.project_id=t.project_id AND e.root_turn_id=t.id AND e.kind='tool_result'
+               AND (json_extract(e.payload,'$.tool') IN ('tasks','subagent') OR json_extract(e.payload,'$.spilled') IS NOT NULL))
+               OR EXISTS(SELECT 1 FROM tool_actions a WHERE a.project_id=t.project_id AND a.agent_id=t.agent_id
+               AND a.stage_run_id IS t.stage_run_id AND a.request_id>t.id AND a.tool IN ('tasks','subagent')))")?;
+        let roots = query.query_map([project], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in roots {
+            let (agent, stage, root) = row?;
+            let scope = receipts::Activation {
+                project,
+                agent: &agent,
+                stage: stage.as_deref(),
+                root,
+            };
+            let Ok(mut snapshot) = receipts::snapshot(db, scope) else {
+                return Ok(true);
+            };
+            snapshot.observe_workers(self);
+            if snapshot.entries.iter().any(|item| {
+                !matches!(item["status"].as_str(), Some("done" | "stopped"))
+                    || item["in_flight"] != false
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 测试接缝：等所有在跑的派遣线程收尾（join 而不是轮询）。
@@ -787,8 +999,21 @@ fn run_child(
         // 子代理没有自己的时间线气泡——delta 全弃（答案走回执格）。
         None,
     );
-    let scope = nctx.subagent.clone().expect("child ctx carries scope");
-    finish_child(outcome, &scope)
+    let (state, code) = match &outcome {
+        Ok(TurnOutcome::Finished) => ("returned", None),
+        Ok(TurnOutcome::Interrupted) => ("interrupted", Some("worker_interrupted")),
+        Ok(TurnOutcome::Suspended) => ("interrupted", Some("network_suspended")),
+        Ok(TurnOutcome::SkippedSleeping) => ("not_started", Some("parent_sleeping")),
+        Ok(TurnOutcome::SkippedCap) => ("not_started", Some("usage_cap")),
+        Ok(TurnOutcome::Truncated) => ("failed", Some("step_budget")),
+        _ => ("failed", Some("worker_failed")),
+    };
+    let scope = nctx.subagent.as_ref().expect("child ctx carries scope");
+    let done = finish_child(outcome, scope);
+    if let Some(origin) = &nctx.child_origin {
+        dispatch_outcome(db, nctx, origin, state, code);
+    }
+    done
 }
 
 /// turn 层截获入口（票 04）：`subagent` 工具调用不往权限管线走——派遣
@@ -812,11 +1037,183 @@ pub(crate) fn call_nested_with_seq(
     input: Value,
     seq: Option<&str>,
 ) -> Result<CallOutcome, ToolError> {
-    let task = input["task"].as_str().unwrap_or("").trim().to_string();
-    let title = input["title"].as_str().unwrap_or("").trim().to_string();
-    registry.tracked_nested(db, ctx, &input, seq, || {
-        dispatch(db, provider, registry, ctx, &input, task, title).map(CallOutcome::Done)
+    registry.tracked_nested(db, ctx, &input, seq, |action, call, ctx| {
+        let mut record = DispatchRecord {
+            action,
+            call,
+            origin: None,
+            allocated: None,
+            creation_failed: false,
+        };
+        record
+            .run(db, provider, registry, ctx, &input)
+            .map(CallOutcome::Done)
     })
+}
+
+// I06: model input and task titles never supply IDs. A receipt failure costs
+// inspection evidence; propagating it could replay already-started work.
+struct DispatchRecord<'a> {
+    action: &'a str,
+    call: i64,
+    origin: Option<ChildOrigin>,
+    allocated: Option<String>,
+    creation_failed: bool,
+}
+
+/// Created only by the host after reserving a slot. The event reference
+/// resolves the reservation; the other identities reject conflicting evidence.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct ChildOrigin {
+    pub(crate) reservation: i64,
+    parent_turn: i64,
+    action: String,
+    task: String,
+}
+
+impl DispatchRecord<'_> {
+    fn run(
+        &mut self,
+        db: &Db,
+        provider: &dyn ModelProvider,
+        registry: &Registry,
+        ctx: &ToolContext,
+        input: &Value,
+    ) -> Result<Value, ToolError> {
+        let result = dispatch(db, provider, registry, ctx, input, self);
+        if result.is_err() || result.as_ref().is_ok_and(|v| v["dispatched"] == false) {
+            let (state, code) = match &result {
+                Ok(receipt) => (
+                    "not_started",
+                    match receipt["reason"].as_str() {
+                        Some("capacity full") => Some("capacity_full"),
+                        Some("parent agent sleeping") => Some("parent_sleeping"),
+                        Some("subagents cannot dispatch") => Some("nested_dispatch"),
+                        _ => None,
+                    },
+                ),
+                Err(_) if self.creation_failed => {
+                    ("creation_failed", Some("worker_creation_failed"))
+                }
+                Err(ToolError::NotExecuted(_)) => ("not_started", Some("execution_gate")),
+                Err(ToolError::BadInput(_)) => ("creation_failed", Some("invalid_task")),
+                Err(_) => ("creation_failed", Some("setup_failed")),
+            };
+            // I06 review: a failed permission snapshot used to leave its
+            // reserved task running forever. Every Err here precedes worker
+            // handoff; the OS-failure and stop branches already release theirs.
+            if state == "creation_failed" && !self.creation_failed {
+                if let (Some(task), Err(error)) = (&self.allocated, &result) {
+                    ctx.tasks.finish(
+                        &activation_key(ctx),
+                        task,
+                        "failed",
+                        None,
+                        Some(error.to_string()),
+                    );
+                }
+            }
+            if let Some(origin) = &self.origin {
+                dispatch_outcome(db, ctx, origin, state, code);
+            } else {
+                self.append(db, ctx, self.allocated.as_deref(), state, code);
+            }
+        }
+        result
+    }
+
+    fn thread_error(
+        &mut self,
+        ctx: &ToolContext,
+        key: &str,
+        id: &str,
+        e: std::io::Error,
+    ) -> ToolError {
+        // I06 review: an OS refusal creates no worker. Returning an opaque
+        // execution error here would put the action in unknown-effect recovery.
+        ctx.tasks.set_worker_pending(key, id, false);
+        ctx.tasks
+            .finish(key, id, "failed", None, Some(e.to_string()));
+        self.creation_failed = true;
+        ToolError::NotExecuted(format!("child worker creation: {e}"))
+    }
+    fn append(
+        &self,
+        db: &Db,
+        ctx: &ToolContext,
+        task: Option<&str>,
+        state: &str,
+        code: Option<&str>,
+    ) -> Option<i64> {
+        let parent = ctx.trigger_turn_id?;
+        let root = ctx.activation_root_turn_id?;
+        note_dispatch(
+            db,
+            ctx,
+            json!({"kind":"child_dispatch","parent_action":self.action,
+            "parent_call":self.call,"turn_id":parent,"activation_root_turn_id":root,
+            "task_id":task,"dispatch_state":state,"code":code}),
+        )
+    }
+}
+
+fn note_dispatch(db: &Db, ctx: &ToolContext, payload: Value) -> Option<i64> {
+    match db.append_event(
+        &ctx.project_id,
+        crate::trace::EventKind::System,
+        payload,
+        Some(&ctx.agent_id),
+        ctx.stage_run_id.as_deref(),
+    ) {
+        Ok(id) => Some(id),
+        Err(error) => {
+            log::warn!("child dispatch evidence unavailable: {error}");
+            None
+        }
+    }
+}
+
+fn dispatch_outcome(
+    db: &Db,
+    ctx: &ToolContext,
+    origin: &ChildOrigin,
+    state: &str,
+    code: Option<&str>,
+) {
+    let terminal = note_dispatch(
+        db,
+        ctx,
+        json!({"kind":"child_dispatch_outcome","child_origin":origin,
+        "activation_root_turn_id":ctx.activation_root_turn_id,"dispatch_state":state,"code":code}),
+    );
+    // H1/H5: terminal notification can only record suggestions. The original
+    // outcome closes the child's view even if its notification fails.
+    if let Some(terminal_event_id) = terminal.filter(|_| {
+        ctx.child_origin.is_some() && matches!(state, "returned" | "failed" | "interrupted")
+    }) {
+        if let Err(error) = crate::hooks::activation::lifecycle(
+            db,
+            ctx,
+            crate::hooks::Instance::SubagentStop {
+                dispatch_id: origin.reservation,
+                terminal_event_id,
+            },
+        ) {
+            log::warn!(
+                "subagent hook notification rejected for {}: {error}",
+                origin.reservation
+            );
+        }
+    }
+}
+
+fn dispatch_title(input: &Value, task: &str) -> String {
+    input["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| task.trim().chars().take(60).collect())
 }
 
 fn dispatch(
@@ -825,11 +1222,15 @@ fn dispatch(
     registry: &Registry,
     ctx: &ToolContext,
     input: &Value,
-    task: String,
-    title: String,
+    record: &mut DispatchRecord<'_>,
 ) -> Result<Value, ToolError> {
+    // I06 review: the post-authorization stop must reach the dispatch
+    // recorder even when it prevents admission before task allocation.
+    crate::evaluation::control::checkpoint(&ctx.repo_root)
+        .map_err(|e| ToolError::NotExecuted(e.to_string()))?;
     let evaluation_work = crate::evaluation::control::work_lease(&ctx.repo_root)
         .map_err(|e| ToolError::NotExecuted(e.to_string()))?;
+    let task = input["task"].as_str().unwrap_or("").trim().to_owned();
     if task.is_empty() {
         return Err(ToolError::BadInput("subagent needs a task".into()));
     }
@@ -852,11 +1253,7 @@ fn dispatch(
     }
 
     let key = activation_key(ctx);
-    let title = if title.is_empty() {
-        task.chars().take(60).collect()
-    } else {
-        title
-    };
+    let title = dispatch_title(input, &task);
     let Some(disp) = ctx.tasks.dispatch(&key, &title) else {
         // 容量满立即拒（不排队）：父代理应等既有的收尾再派。
         return Ok(json!({
@@ -866,6 +1263,17 @@ fn dispatch(
         }));
     };
     let id = disp.id;
+    record.allocated = Some(id.clone());
+    record.origin = ctx.trigger_turn_id.and_then(|parent_turn| {
+        record
+            .append(db, ctx, Some(&id), "reserved", None)
+            .map(|reservation| ChildOrigin {
+                parent_turn,
+                reservation,
+                action: record.action.into(),
+                task: id.clone(),
+            })
+    });
 
     // reliability 05: reserve the existing bounded dispatch slot first. A fifth
     // dispatch must not start isolation work before being refused.
@@ -886,7 +1294,16 @@ fn dispatch(
             let candidate = if selectable(db, ctx, registry, name)? {
                 registry
                     .get(name)
-                    .ok_or_else(|| ToolError::Exec("tool unavailable".into()))
+                    .filter(|tool| {
+                        ctx.mcp_bindings.as_ref().is_none_or(|bound| {
+                            bound.get(name).map(String::as_str) == tool.mcp_generation()
+                        })
+                    })
+                    .ok_or_else(|| {
+                        ToolError::NotExecuted(
+                            "mcp: service unavailable or configuration changed".into(),
+                        )
+                    })
                     .and_then(|tool| tool.for_subagent(ctx))
             } else {
                 Err(ToolError::Exec(
@@ -940,7 +1357,15 @@ fn dispatch(
         reads: disp.reads,
     };
     let mut nctx = ctx.clone();
+    nctx.action_timing = None;
     nctx.subagent = Some(scope);
+    nctx.child_origin = record.origin.clone();
+    nctx.skill_hooks = ctx.skill_hooks.for_child();
+    nctx.hook_view.clear();
+    nctx.routed_owner_message = None;
+    // R01 / ADR 0095: child must resolve its own route under subagent rules and
+    // never inherit a parent's Native server search route.
+    nctx.search_route = None;
     let sub_registry = registry.subagent_scope(&isolated);
 
     // D09: isolating selected MCP tools can wait across a stop. Release the
@@ -956,26 +1381,111 @@ fn dispatch(
         return Err(ToolError::NotExecuted(error.to_string()));
     }
 
+    // H1 SubagentStart uses the durable reservation, before worker handoff.
+    if nctx.hook_session.is_some() && nctx.child_origin.is_none() {
+        ctx.tasks.finish(
+            &key,
+            &id,
+            "failed",
+            None,
+            Some("hook_child_reservation_missing".into()),
+        );
+        return Err(ToolError::NotExecuted(
+            "hook_child_reservation_missing".into(),
+        ));
+    }
+    if let Some(origin) = &nctx.child_origin {
+        match crate::hooks::activation::lifecycle(
+            db,
+            &nctx,
+            crate::hooks::Instance::SubagentStart {
+                dispatch_id: origin.reservation,
+            },
+        ) {
+            Ok(selected) => nctx.hook_view = selected,
+            Err(error) => {
+                ctx.tasks
+                    .finish(&key, &id, "failed", None, Some(error.to_string()));
+                return Err(ToolError::NotExecuted(error.to_string()));
+            }
+        }
+    }
+    if !nctx.hook_view.is_empty() && crate::turn::halted(db, &nctx) {
+        ctx.tasks.finish(
+            &key,
+            &id,
+            "interrupted",
+            None,
+            Some("child stopped before Hook delivery".into()),
+        );
+        return Err(ToolError::NotExecuted(
+            "child stopped before Hook delivery".into(),
+        ));
+    }
     // 线程派遣需要两件套：可移动的第二连接（内存库没有文件路径，退化为
     // 内联同步——测试接缝的诚实降级）与可移动的 provider Arc。
     match (db.path(), ctx.subagent_provider.clone()) {
         (Some(path), Some(prov)) => {
             let board = ctx.tasks.clone();
+            let diag_scope = ctx.tasks.diag_scope();
+            let action_clock = db.action_clock.clone();
             let id2 = id.clone();
             let key2 = key.clone();
-            ctx.tasks.mark_worker_pending(&key, &id);
-            let handle = std::thread::spawn(move || {
-                let _evaluation_work = evaluation_work;
-                let done = match Db::open(&path) {
-                    Ok(db2) => run_child(&db2, prov.as_ref(), &sub_registry, &nctx, &task),
-                    Err(e) => ChildDone {
-                        status: "failed",
-                        result: None,
-                        error: Some(format!("db open: {e}")),
-                    },
-                };
-                board.finish(&key2, &id2, done.status, done.result, done.error);
-            });
+            ctx.tasks.set_worker_pending(&key, &id, true);
+            ctx.begin_tool_execution();
+            let handle = std::thread::Builder::new()
+                .spawn(move || {
+                    let run = || {
+                        let _evaluation_work = evaluation_work;
+                        match Db::open(&path) {
+                            Ok(mut db2) => {
+                                db2.action_clock = action_clock;
+                                // I06: preserve the existing join/panic lifecycle and
+                                // let the same worker publish the missing failure receipt.
+                                let run =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        run_child(&db2, prov.as_ref(), &sub_registry, &nctx, &task)
+                                    }));
+                                run.unwrap_or_else(|panic| {
+                                    if let Some(origin) = &nctx.child_origin {
+                                        dispatch_outcome(
+                                            &db2,
+                                            &nctx,
+                                            origin,
+                                            "failed",
+                                            Some("worker_panicked"),
+                                        );
+                                    }
+                                    std::panic::resume_unwind(panic)
+                                })
+                            }
+                            Err(e) => {
+                                if let (Some(reservation), Ok(peer)) =
+                                    (nctx.child_origin.as_ref(), Db::open_current(&path))
+                                {
+                                    dispatch_outcome(
+                                        &peer,
+                                        &nctx,
+                                        reservation,
+                                        "creation_failed",
+                                        Some("worker_database_unavailable"),
+                                    );
+                                }
+                                ChildDone {
+                                    status: "failed",
+                                    result: None,
+                                    error: Some(format!("db open: {e}")),
+                                }
+                            }
+                        }
+                    };
+                    let done = match diag_scope {
+                        Some(scope) => crate::diag::with_scope(scope, run),
+                        None => run(),
+                    };
+                    board.finish(&key2, &id2, done.status, done.result, done.error);
+                })
+                .map_err(|e| record.thread_error(ctx, &key, &id, e))?;
             ctx.tasks.attach(&key, &id, handle);
             Ok(json!({
                 "dispatched": true, "task_id": id, "status": "running",
@@ -987,6 +1497,7 @@ fn dispatch(
         _ => {
             // 内联路径（内存库/无 Arc provider 的直测）：同一块板、同一收尾，
             // 只是派遣调用同步返回带结果——测试不需要跨连接可见性。
+            ctx.begin_tool_execution();
             let done = run_child(db, provider, &sub_registry, &nctx, &task);
             ctx.tasks.finish(
                 &key,
@@ -1042,49 +1553,38 @@ impl crate::tools::Tool for Subagent {
 }
 
 /// `tasks` 工具（票 07）：激活任务清单的读/建/停/勾掉。
-/// Read 类：操作对象全是本激活内存条目，无持久副作用。
+/// 清单沿用 Read 权限分类，变更在宿主回执提交后发布（R09）。
 pub struct Tasks;
 impl crate::tools::Tool for Tasks {
     fn name(&self) -> &str {
         "tasks"
     }
     fn description(&self) -> &str {
-        r#"The activation task list: your own to-do items plus subagent dispatches and their results.
-- Use when: the work has 3 or more steps (create items, close each as you finish it), or to collect subagent results.
-- Do not use: for a single trivial step.
-- `action`: "list" shows every task with its status and result; "create" adds an item (`title`); "close" marks an item done (`task_id`); "stop" halts a running task (`task_id`). Same-root resumes preserve the list. A new task starts a separate list; `in_flight` remains true until a stopped child actually drains.
-- Errors: an unknown action or task_id is reported."#
+        r#"Manage this activation's outcome items and observe its child tasks.
+- Use when: work has multiple outcomes, implementation depends on later checks, or a child has a result to collect. Investigate first as needed.
+- Do not use: for a direct answer or an obvious small edit and check. Respect analysis-only requests.
+- list on same-root resume or before adjusting the plan. A new activation has a separate list. Use include_evidence:true for the latest 20 confirmed parent action references, then check the actual result before citing it. A reference is not a passing test.
+- create a manual item with title (1–240 trimmed characters). update its title, status (open/in_progress/blocked), note (up to 1000 characters), or evidence_action_ids (up to 8). Omitted fields stay as recorded; [] clears evidence. Only one manual step can be in_progress. Explain a block, its resolution, and a reopen to open with a fresh note.
+- close a manual item after checking its outcome; include a note and evidence_action_ids when applicable. Done is self-reported. stop a withdrawn manual item with a reason in note. For a child, stop requests cancellation; in_flight stays true until the worker drains. Manual updates cannot settle children."#
     }
     fn input_schema(&self) -> Value {
         json!({"type":"object","properties":{
-            "action":{"type":"string","enum":["list","create","close","stop"],"description":"what to do with the list"},
-            "title":{"type":"string","description":"for create"},
-            "task_id":{"type":"string","description":"for close/stop"}},
-            "required":["action"]})
+            "action":{"type":"string","enum":["list","create","close","stop","update"],"description":"list current items, create or update a step, close a self-reported completed outcome, or stop a withdrawn item"},
+            "title":{"type":"string","description":"trimmed outcome title, at most 240 Unicode scalars"},
+            "task_id":{"type":"string","description":"existing item ID in this activation for update, close or stop"},
+            "status":{"type":"string","enum":["open","in_progress","blocked"],"description":"manual step state for update; use close or stop for terminal outcomes"},
+            "note":{"type":"string","description":"at most 1000 Unicode scalars"},
+            "evidence_action_ids":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"update or close with confirmed IDs from list(include_evidence:true); an empty array clears existing references"},
+            "include_evidence":{"type":"boolean","description":"only for list, default false"}
+        },"required":["action"]})
     }
     fn risk(&self) -> crate::tools::RiskClass {
         crate::tools::RiskClass::Read
     }
-    fn exec(&self, _db: &Db, input: &Value, ctx: &ToolContext) -> Result<Value, ToolError> {
-        let key = activation_key(ctx);
-        match input["action"].as_str().unwrap_or("") {
-            "list" => Ok(json!({"tasks": ctx.tasks.list(&key)})),
-            "create" => {
-                let title = crate::tools::str_arg(input, "title")?;
-                Ok(json!({"task_id": ctx.tasks.create_manual(&key, title)}))
-            }
-            "close" => {
-                let id = crate::tools::str_arg(input, "task_id")?;
-                Ok(json!({"closed": ctx.tasks.close(&key, id)}))
-            }
-            "stop" => {
-                let id = crate::tools::str_arg(input, "task_id")?;
-                Ok(json!({"stopped": ctx.tasks.stop(&key, id)}))
-            }
-            other => Err(ToolError::BadInput(format!(
-                "unknown tasks action: {other}"
-            ))),
-        }
+    fn exec(&self, _db: &Db, _input: &Value, _ctx: &ToolContext) -> Result<Value, ToolError> {
+        Err(ToolError::NotExecuted(
+            "tasks requires the action receipt transaction".into(),
+        ))
     }
 }
 
@@ -1370,6 +1870,9 @@ fn test_output_known(out: &Value) -> Result<(), ToolError> {
 /// 日志通道；要看全文父代理自己跑）。
 pub struct RunTest;
 impl crate::tools::Tool for RunTest {
+    fn measures_dispatch(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "run_test"
     }
@@ -1517,7 +2020,6 @@ impl crate::tools::Tool for RunTest {
 mod tests {
     use super::*;
     use crate::provider::ScriptedProvider;
-    use crate::tools::Tool;
     use crate::turn::{text_response, tool_response};
 
     fn setup() -> (crate::api::Workbench, tempfile::TempDir) {
@@ -1529,6 +2031,51 @@ mod tests {
 
     // Benchmark I3, 2026-10-06: stage ids identify shared workflow runs,
     // not parents or activations. A second parent must not erase another's todo.
+    #[test]
+    fn r09_manual_state_and_commit_boundary() {
+        let (wb, _dir) = setup();
+        let ctx = wb.ctx_for("a0", None);
+        let call = |input| wb.registry.call(&wb.db, &ctx, "tasks", input);
+        let value = |input| match call(input).unwrap() {
+            CallOutcome::Done(v) => v,
+            _ => panic!("expected task receipt"),
+        };
+        let a = value(json!({"action":"create","title":" A "}))["task_id"].clone();
+        let b = value(json!({"action":"create","title":"B"}))["task_id"].clone();
+        let edit =
+            |id: &Value, status: &str| json!({"action":"update","task_id":id,"status":status});
+        value(edit(&a, "in_progress"));
+        assert!(call(json!({"action":"update","task_id":b,"title":"invalid concurrent change","status":"in_progress"})).unwrap_err().to_string().contains(a.as_str().unwrap()));
+        assert!(call(edit(&a, "blocked")).is_err());
+        value(json!({"action":"update","task_id":a,"status":"blocked","note":"await paper"}));
+        assert!(call(edit(&a, "open")).is_err());
+        let input = json!({"action":"update","task_id":a,"status":"open","note":"paper arrived"});
+        assert_eq!(value(input.clone())["changed"], true);
+        let before = value(json!({"action":"list"}))["tasks"].clone();
+        assert_eq!(value(input)["changed"], false);
+        assert_eq!(value(json!({"action":"list"}))["tasks"], before);
+        assert_eq!(before[1]["title"], "B");
+        assert_eq!(before[0]["title"], "A");
+        assert!(before[0]["updated_event_id"].is_number());
+        assert_eq!(value(json!({"action":"close","task_id":a}))["closed"], true);
+        assert!(call(edit(&a, "open")).is_err());
+        value(
+            json!({"action":"update","task_id":a,"status":"open","note":"recheck revised print"}),
+        );
+        assert_eq!(
+            value(json!({"action":"close","task_id":"missing"})),
+            json!({"closed":false})
+        );
+        assert_eq!(
+            value(json!({"action":"stop","task_id":"missing"})),
+            json!({"stopped":false})
+        );
+        let before = ctx.tasks.list(&activation_key(&ctx));
+        wb.db.conn().execute_batch("CREATE TRIGGER reject_task_receipt BEFORE INSERT ON events WHEN NEW.kind='tool_result' BEGIN SELECT RAISE(ABORT,'synthetic receipt failure'); END;").unwrap();
+        assert!(call(json!({"action":"stop","task_id":a,"note":"withdrawn"})).is_err());
+        assert_eq!(ctx.tasks.list(&activation_key(&ctx)), before);
+    }
+
     #[test]
     fn same_stage_parents_never_clear_each_other() {
         let (wb, _dir) = setup();
@@ -1694,11 +2241,13 @@ mod tests {
         board.restore_operations("root", &ops).unwrap();
         assert_eq!(board.list("root")[0]["kind"], "subagent");
         assert_eq!(board.list("root")[0]["status"], "interrupted");
-        assert_eq!(board.list("root")[0]["in_flight"], false);
+        // R09: the dispatch alone never confirmed that the old worker drained.
+        assert!(board.list("root")[0]["in_flight"].is_null());
         assert!(board.any_unfinished());
         assert!(!board.any_running_subagent());
         assert!(board.stop("root", "task-12"));
-        assert!(!board.any_unfinished());
+        // R09: acknowledging a cold task cannot prove the old thread drained.
+        assert!(board.any_unfinished());
     }
 
     proptest::proptest! {
@@ -1903,6 +2452,348 @@ mod tests {
         let cites = v["result"]["citations"].as_array().unwrap();
         assert!(cites.iter().any(|c| c["path"] == "note.md"), "{cites:?}");
         assert!(!dir.path().join("x").exists(), "派遣域不许写盘");
+    }
+
+    // I06: all calls share the same title/agent. A replay must preserve its
+    // original reservation, and the next resumed call gets a fresh identity.
+    #[test]
+    fn dispatch_receipts_survive_replay_resume_refusal_and_failure() {
+        let (wb, dir) = setup();
+        let db = &wb.db;
+        let mut ctx = wb.ctx_for("a0", None);
+        let event = |kind, p| db.append_event("p1", kind, p, Some("a0"), None).unwrap();
+        use crate::trace::EventKind;
+        let root = event(
+            EventKind::TurnStarted,
+            json!({"subagent":false,"activation_root_turn_id":null}),
+        );
+        let request = |turn| {
+            event(
+                EventKind::System,
+                json!({"kind":"request_envelope","turn_id":turn}),
+            )
+        };
+        let first = request(root);
+        let seq = |r, id: &str| json!([r, id]).to_string();
+        ctx.activation_root_turn_id = Some(root);
+        ctx.trigger_turn_id = Some(root);
+        let provider = ScriptedProvider::new(vec![
+            text_response("count two"),
+            text_response("count three"),
+        ]);
+        let input = json!({"task":"Count markers.","parent_action":"forged","child_origin":{"reservation":999,"parent_turn":999,"task":"task-77","action":"invented"}});
+        let run = |ctx: &ToolContext, r, id, p| {
+            call_nested_with_seq(db, &provider, &wb.registry, ctx, p, Some(&seq(r, id)))
+        };
+        let CallOutcome::Done(original) = run(&ctx, first, "one", input.clone()).unwrap() else {
+            panic!()
+        };
+        let CallOutcome::Done(replay) = run(&ctx, first, "one", input.clone()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(original, replay);
+        ctx.tasks = TaskBoard::default();
+        ctx.tasks
+            .restore_operations(
+                &activation_key(&ctx),
+                &[(
+                    json!({"host_tool":"subagent","task":"Count markers."}),
+                    original.clone(),
+                )],
+            )
+            .unwrap();
+        let resumed = event(
+            EventKind::TurnStarted,
+            json!({"subagent":false,"resume_from_turn_id":root,"activation_root_turn_id":root}),
+        );
+        ctx.trigger_turn_id = Some(resumed);
+        let second = request(resumed);
+        let CallOutcome::Done(next) = run(&ctx, second, "one", input.clone()).unwrap() else {
+            panic!()
+        };
+        assert_ne!(original["task_id"], next["task_id"]);
+        assert!(matches!(
+            run(&ctx, second, "empty", json!({})),
+            Err(ToolError::BadInput(_))
+        ));
+        for _ in 0..MAX_CHILDREN {
+            ctx.tasks
+                .dispatch(&activation_key(&ctx), "Count markers.")
+                .unwrap();
+        }
+        let CallOutcome::Done(refused) = run(&ctx, second, "full", input).unwrap() else {
+            panic!()
+        };
+        assert_eq!(refused["dispatched"], false);
+        assert_eq!(provider.recorded().len(), 2);
+        let graph = crate::trace::execution::evidence::graph(
+            db,
+            "p1",
+            dir.path(),
+            1,
+            &crate::trace::execution::evidence::EvidenceQuery {
+                event: root,
+                water: None,
+                cursor: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+        let calls = graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "tool_called")
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].turn, root);
+        assert!(calls[1..].iter().all(|n| n.turn == resumed));
+        for (i, call) in calls.iter().enumerate() {
+            let rows = crate::trace::execution::evidence::detail(
+                db,
+                "p1",
+                dir.path(),
+                root,
+                call.id,
+                graph.water,
+            )
+            .unwrap()
+            .child_dispatch;
+            if i < 2 {
+                assert_eq!(
+                    rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(),
+                    ["reserved", "started", "returned"]
+                );
+                assert!(rows.iter().all(|r| r.task.as_deref()
+                    == [original["task_id"].as_str(), next["task_id"].as_str()][i]));
+            } else {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].state,
+                    if i == 2 {
+                        "creation_failed"
+                    } else {
+                        "not_started"
+                    }
+                );
+                assert!(rows[0].task.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_after_action_claim_records_no_worker_and_os_refusal_is_known() {
+        use crate::trace::EventKind;
+        let (wb, dir) = setup();
+        let db = &wb.db;
+        let mut ctx = wb.ctx_for("a0", None);
+        let event = |kind, p| db.append_event("p1", kind, p, Some("a0"), None).unwrap();
+        let root = event(
+            EventKind::TurnStarted,
+            json!({"subagent":false,"activation_root_turn_id":null}),
+        );
+        ctx.trigger_turn_id = Some(root);
+        ctx.activation_root_turn_id = Some(root);
+        let req = event(
+            EventKind::System,
+            json!({"kind":"request_envelope","turn_id":root}),
+        );
+        let provider = ScriptedProvider::new(vec![]);
+        let input = json!({"task":"Count tokens."});
+        let mut call_id = 0;
+        let result = wb.registry.tracked_nested(
+            db,
+            &ctx,
+            &input,
+            Some(&json!([req, "after-claim"]).to_string()),
+            |action, call, ctx| {
+                call_id = call;
+                // Inject the failing gate only after the real tracker claims the action.
+                std::fs::create_dir_all(ctx.repo_root.join(".hexagon")).unwrap();
+                std::fs::write(ctx.repo_root.join(".hexagon/evaluation-worker"), "fixture")
+                    .unwrap();
+                let mut record = DispatchRecord {
+                    action,
+                    call,
+                    origin: None,
+                    allocated: None,
+                    creation_failed: false,
+                };
+                record
+                    .run(db, &provider, &wb.registry, ctx, &input)
+                    .map(CallOutcome::Done)
+            },
+        );
+        assert!(matches!(result, Err(ToolError::NotExecuted(_))));
+        let max: i64 = db
+            .conn()
+            .query_row("SELECT max(id) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let detail =
+            crate::trace::execution::evidence::detail(db, "p1", dir.path(), root, call_id, max)
+                .unwrap();
+        assert_eq!(detail.child_dispatch.len(), 1);
+        assert_eq!(detail.child_dispatch[0].state, "not_started");
+        assert!(detail.child_dispatch[0].task.is_none());
+        assert_eq!(detail.current_state.as_deref(), Some("failed"));
+        let key = activation_key(&ctx);
+        let slot = ctx.tasks.dispatch(&key, "Count").unwrap();
+        ctx.tasks.set_worker_pending(&key, &slot.id, true);
+        let mut record = DispatchRecord {
+            action: "unused",
+            call: call_id,
+            origin: None,
+            allocated: None,
+            creation_failed: false,
+        };
+        let failure = record.thread_error(
+            &ctx,
+            &key,
+            &slot.id,
+            std::io::Error::other("synthetic OS refusal"),
+        );
+        assert!(record.creation_failed);
+        assert!(!crate::tools::effect_uncertain(
+            crate::tools::RiskClass::Exec,
+            &failure
+        ));
+        assert!(!ctx.tasks.any_running_subagent());
+        assert_eq!(ctx.tasks.list(&key)[0]["status"], "failed");
+    }
+
+    #[test]
+    fn failed_dispatch_permission_snapshot_returns_reserved_capacity_without_a_child() {
+        use crate::trace::EventKind;
+        let (wb, dir) = setup();
+        let db = &wb.db;
+        let mut ctx = wb.ctx_for("a0", None);
+        let event = |kind, p| db.append_event("p1", kind, p, Some("a0"), None).unwrap();
+        let root = event(
+            EventKind::TurnStarted,
+            json!({"subagent":false,"activation_root_turn_id":null,"instruction":"Count markers."}),
+        );
+        ctx.activation_root_turn_id = Some(root);
+        ctx.trigger_turn_id = Some(root);
+        let req = event(
+            EventKind::System,
+            json!({"kind":"request_envelope","turn_id":root}),
+        );
+        db.conn().execute("INSERT INTO permission_rules(id,project_id,tool,shape,effect,scope,network_allowed)
+           VALUES ('broken','p1','bash','npm *','allow','project','invalid')",[]).unwrap();
+        let provider = ScriptedProvider::new(vec![]);
+        assert!(call_nested_with_seq(
+            db,
+            &provider,
+            &wb.registry,
+            &ctx,
+            json!({"task":"Count markers."}),
+            Some(&json!([req, "count"]).to_string())
+        )
+        .is_err());
+        let key = activation_key(&ctx);
+        assert!(!ctx.tasks.any_running_subagent());
+        assert_eq!(ctx.tasks.list(&key)[0]["status"], "failed");
+        let scope = receipts::Activation::from_ctx(&ctx).unwrap();
+        let failed = receipts::snapshot(db, scope).unwrap();
+        assert_eq!(failed.entries[0]["status"], "failed");
+        // Even if the only ledger link is lost, the bound reservation and
+        // creation_failed still make the cold board unverified.
+        db.conn()
+            .execute(
+                "UPDATE tool_actions SET request_id=NULL WHERE tool='subagent'",
+                [],
+            )
+            .unwrap();
+        assert!(receipts::snapshot(db, scope).is_err());
+        let outstanding = TaskBoard::default().project_unfinished(db, "p1").unwrap();
+        assert!(outstanding);
+        assert!(!crate::stallwatch::supplemental_settled(
+            true,
+            true,
+            true,
+            outstanding
+        ));
+        db.conn()
+            .execute(
+                "UPDATE tool_actions SET request_id=?1 WHERE tool='subagent'",
+                [req],
+            )
+            .unwrap();
+        // Local acknowledgement is a separate receipt after the returned slot.
+        // The malformed fixture rule exercised the setup path and can now be removed.
+        db.conn()
+            .execute("DELETE FROM permission_rules WHERE id='broken'", [])
+            .unwrap();
+        let unknown: Option<String> = db
+            .conn()
+            .query_row(
+                "SELECT max(id) FROM tool_actions WHERE state='unknown'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if let Some(id) = unknown {
+            wb.abandon_tool_action(&id, "Worker creation failed")
+                .unwrap();
+        }
+        wb.registry
+            .call_with_seq(
+                db,
+                &ctx,
+                "tasks",
+                json!({"action":"stop","task_id":"task-1"}),
+                Some(&json!([req, "acknowledge"]).to_string()),
+            )
+            .unwrap();
+        let stopped = receipts::snapshot(db, scope).unwrap();
+        assert_eq!(stopped.entries[0]["status"], "stopped");
+        assert!(stopped.confirmed_event_id > failed.confirmed_event_id);
+        let recovered = TaskBoard::default();
+        for snap in [&failed, &stopped, &failed] {
+            recovered.restore_snapshot(&key, snap).unwrap();
+        }
+        assert_eq!(
+            recovered.list(&key)[0]["updated_event_id"].as_i64(),
+            stopped.confirmed_event_id
+        );
+        assert_eq!(recovered.list(&key)[0]["status"], "stopped");
+        for _ in 0..MAX_CHILDREN {
+            assert!(ctx.tasks.dispatch(&key, "available capacity").is_some());
+        }
+        assert!(provider.recorded().is_empty());
+        let graph = crate::trace::execution::evidence::graph(
+            db,
+            "p1",
+            dir.path(),
+            1,
+            &crate::trace::execution::evidence::EvidenceQuery {
+                event: root,
+                water: None,
+                cursor: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+        let call = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == "tool_called")
+            .unwrap();
+        let facts = crate::trace::execution::evidence::detail(
+            db,
+            "p1",
+            dir.path(),
+            root,
+            call.id,
+            graph.water,
+        )
+        .unwrap()
+        .child_dispatch;
+        assert_eq!(
+            facts.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(),
+            ["reserved", "creation_failed"]
+        );
+        assert!(facts.iter().all(|r| r.task.as_deref() == Some("task-1")));
+        assert!(graph.edges.iter().all(|e| e.relation != "spawn"));
     }
 
     /// 空任务连回合都不起——BadInput 且不留派遣事件。
@@ -2209,35 +3100,43 @@ mod tests {
         let (wb, _d) = setup();
         let db = &wb.db;
         let ctx = wb.ctx_for("a0", None);
-        let t = Tasks;
-        let id = t
-            .exec(db, &json!({"action": "create", "title": "盘点接口"}), &ctx)
-            .unwrap()["task_id"]
+        // R09 makes the production registry receipt transaction mandatory.
+        let exec = |db: &Db, input: &Value, ctx: &ToolContext| match wb.registry.call(
+            db,
+            ctx,
+            "tasks",
+            input.clone(),
+        )? {
+            CallOutcome::Done(v) => Ok(v),
+            _ => Err(ToolError::Exec("expected task receipt".into())),
+        };
+        let id = exec(db, &json!({"action": "create", "title": "盘点接口"}), &ctx).unwrap()
+            ["task_id"]
             .as_str()
             .unwrap()
             .to_string();
-        let list = t.exec(db, &json!({"action": "list"}), &ctx).unwrap();
+        let list = exec(db, &json!({"action": "list"}), &ctx).unwrap();
         assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
-        assert!(t
-            .exec(db, &json!({"action": "close", "task_id": id}), &ctx)
-            .unwrap()["closed"]
-            .as_bool()
-            .unwrap());
+        assert!(
+            exec(db, &json!({"action": "close", "task_id": id}), &ctx).unwrap()["closed"]
+                .as_bool()
+                .unwrap()
+        );
         // 已关闭不能再勾
-        assert!(!t
-            .exec(db, &json!({"action": "close", "task_id": id}), &ctx)
-            .unwrap()["closed"]
-            .as_bool()
-            .unwrap());
+        assert!(
+            !exec(db, &json!({"action": "close", "task_id": id}), &ctx).unwrap()["closed"]
+                .as_bool()
+                .unwrap()
+        );
         // I3: starting another turn of this root used to erase the board.
         ctx.tasks.begin_activation(&activation_key(&ctx));
-        let list = t.exec(db, &json!({"action": "list"}), &ctx).unwrap();
+        let list = exec(db, &json!({"action": "list"}), &ctx).unwrap();
         assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
         let mut fresh = ctx.clone();
         fresh.activation_root_turn_id = Some(900);
         fresh.tasks.begin_activation(&activation_key(&fresh));
         assert!(
-            t.exec(db, &json!({"action":"list"}), &fresh).unwrap()["tasks"]
+            exec(db, &json!({"action":"list"}), &fresh).unwrap()["tasks"]
                 .as_array()
                 .unwrap()
                 .is_empty()

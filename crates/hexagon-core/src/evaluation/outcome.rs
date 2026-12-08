@@ -406,7 +406,7 @@ fn native_effect_observed(
                             .is_ok_and(|p| super::safe_path(&p.to_string_lossy()))))
         }
         NativeEffect::RepositorySearch => matches!(action.tool.as_str(), "fs_find" | "fs_grep"),
-        NativeEffect::FileRead { path, digest } => {
+        NativeEffect::FileRead { path, digest, .. } => {
             action.tool == "fs_read"
                 && super::safe_path(path)
                 && digest.len() == 64

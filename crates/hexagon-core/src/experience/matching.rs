@@ -1,12 +1,13 @@
 //! Governance 06: applicability comes from host work records, never tool arguments.
-use super::ExperienceConditions;
+use super::{ExperienceConditions, ExperiencePathBasis};
 use crate::{db::Db, proposals::PropError, tools::ToolContext};
 use rusqlite::{params, OptionalExtension};
 
 pub(super) struct Context {
     role: Option<String>,
-    stage: Option<String>,
-    paths: Vec<String>,
+    pub(super) stage: Option<String>,
+    pub(super) paths: Vec<String>,
+    observed: std::cell::OnceCell<Option<Vec<String>>>,
 }
 
 pub(super) fn normalized_path(path: &str) -> bool {
@@ -35,6 +36,7 @@ pub(super) fn context(db: &Db, ctx: &ToolContext) -> Result<Context, PropError> 
             role,
             stage: None,
             paths: Vec::new(),
+            observed: Default::default(),
         });
     }
     let activation: i64 = db.conn().query_row("SELECT COALESCE(MAX(id),0) FROM events WHERE project_id=?1 AND agent_id=?2 AND kind='agent_activated'",params![ctx.project_id,ctx.agent_id],|r|r.get(0))?;
@@ -45,7 +47,27 @@ pub(super) fn context(db: &Db, ctx: &ToolContext) -> Result<Context, PropError> 
             |r| r.get(0),
         )?
         .collect::<Result<Vec<String>, _>>()?;
-    Ok(Context { role, stage, paths })
+    Ok(Context {
+        role,
+        stage,
+        paths,
+        observed: Default::default(),
+    })
+}
+
+impl Context {
+    pub(super) fn collect_observed(&self, db: &Db, ctx: &ToolContext) {
+        self.observed.get_or_init(|| {
+            if ctx.stage_run_id != self.stage {
+                return None;
+            }
+            crate::tools::effects::repository_read_paths(db, ctx)
+        });
+    }
+
+    pub(super) fn observed_paths(&self) -> Option<&[String]> {
+        self.observed.get().and_then(Option::as_deref)
+    }
 }
 
 pub(super) fn reason(conditions: &ExperienceConditions, ctx: &Context) -> &'static str {
@@ -67,11 +89,20 @@ pub(super) fn reason(conditions: &ExperienceConditions, ctx: &Context) -> &'stat
             return "stage_mismatch";
         }
     }
+    if conditions.path_basis == ExperiencePathBasis::RepositoryObserved
+        && conditions.paths.is_empty()
+    {
+        return "missing_paths";
+    }
     if !conditions.paths.is_empty() {
-        if ctx.paths.is_empty() {
+        let paths = match conditions.path_basis {
+            ExperiencePathBasis::DeliveredArtifacts => &ctx.paths[..],
+            ExperiencePathBasis::RepositoryObserved => ctx.observed_paths().unwrap_or_default(),
+        };
+        if paths.is_empty() {
             return "missing_paths";
         }
-        if !ctx.paths.iter().all(|path| {
+        if !paths.iter().all(|path| {
             normalized_path(path)
                 && conditions.paths.iter().any(|prefix| {
                     normalized_path(prefix)
@@ -97,11 +128,13 @@ mod tests {
             roles: vec!["author".into(), "reviewer".into()],
             stages: vec!["run-1".into()],
             paths: vec![],
+            ..Default::default()
         };
         let mut ctx = Context {
             role: Some("author".into()),
             stage: Some("run-1".into()),
             paths: vec![],
+            observed: Default::default(),
         };
         assert_eq!(reason(&conditions, &ctx), "matched");
         ctx.stage = None;
@@ -113,11 +146,43 @@ mod tests {
         ctx.role = None;
         assert_eq!(reason(&conditions, &ctx), "missing_role");
     }
+
+    proptest! {
+        #[test]
+        fn r06_path_basis_preserves_legacy_bytes_and_all_paths_must_match(
+            prefix in "[a-z]{1,8}", leaf in "[a-z]{1,8}", other in "[a-z]{1,8}") {
+            let legacy = serde_json::json!({"roles":[],"stages":[],"paths":[prefix]});
+            let original: ExperienceConditions = serde_json::from_value(legacy.clone()).unwrap();
+            prop_assert_eq!(serde_json::to_value(&original).unwrap(), legacy);
+            let path = format!("{prefix}/{leaf}");
+            let ctx = Context {
+                role: None,
+                stage: None,
+                paths: Vec::new(),
+                observed: Default::default(),
+            };
+            let reviewed = ExperienceConditions {
+                path_basis: ExperiencePathBasis::RepositoryObserved,
+                ..original.clone()
+            };
+            ctx.observed.set(Some(vec![path.clone()])).unwrap();
+            prop_assert_eq!(reason(&original, &ctx), "missing_paths");
+            prop_assert_eq!(reason(&reviewed, &ctx), "matched");
+            let known = vec![path, format!("{prefix}-{other}/{leaf}")];
+            let ctx = Context {
+                paths: vec![format!("{prefix}/delivered")],
+                observed: std::cell::OnceCell::from(Some(known)),
+                ..ctx
+            };
+            prop_assert_eq!(reason(&reviewed, &ctx), "path_mismatch");
+            prop_assert_eq!(reason(&original, &ctx), "matched");
+        }
+    }
     proptest! {
         #[test]
         fn every_known_path_must_be_covered(part in "[a-z]{1,20}") {
             let conditions = ExperienceConditions { paths: vec!["src".into()], ..Default::default() };
-            let mut ctx = Context { role: None, stage: None, paths: vec![format!("src/{part}")] };
+            let mut ctx = Context { role: None, stage: None, paths: vec![format!("src/{part}")], observed: Default::default() };
             prop_assert_eq!(reason(&conditions,&ctx), "matched");
             ctx.paths.push(format!("src-extra/{part}"));
             prop_assert_eq!(reason(&conditions,&ctx), "path_mismatch");

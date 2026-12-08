@@ -1,0 +1,7 @@
+{
+  "instructions": "# Owner\nKEEP_ME\n\n## 经验\n[Legacy experience withheld: not yet governed.]\n\n[Experience exp1]\nAPPROVED_BODY\n\nConditions: {\"roles\":[],\"stages\":[],\"paths\":[]}\n",
+  "reasons": [
+    "matched",
+    "missing_paths"
+  ]
+}

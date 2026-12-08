@@ -1,0 +1,22 @@
+{
+  "reference": "https://code.claude.com/docs/en/hooks",
+  "retrieved": "2026-12-04",
+  "cases": [
+    ["PreToolUse", {}, []],
+    ["PreToolUse", {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}, []],
+    ["PreToolUse", {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"review"}}, [{"kind":"ask","reason":"review"}]],
+    ["PreToolUse", {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"fixture"}}, [{"kind":"deny","reason":"fixture"}]],
+    ["PreToolUse", {"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"path":"fixture.txt"}}}, [{"kind":"updated_input","input":{"path":"fixture.txt"}}]],
+    ["SessionStart", {"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"fixture"}}, [{"kind":"additional_context","text":"fixture"}]],
+    ["PermissionRequest", {"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"review"}}}, [{"kind":"deny","reason":"review"}]],
+    ["Stop", {"systemMessage":"done"}, [{"kind":"system_message","text":"done"}]],
+    ["PermissionRequest", {"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}, null],
+    ["PermissionRequest", {"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","updatedPermissions":[]}}}, null],
+    ["Stop", {"decision":"block","reason":"continue"}, null],
+    ["Stop", {"hookSpecificOutput":{"hookEventName":"Stop","additionalContext":"continue"}}, null],
+    ["PostToolUse", {"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedMCPToolOutput":"replacement"}}, null],
+    ["PreToolUse", {"continue":true}, null],
+    ["PreToolUse", {"hookSpecificOutput":{"hookEventName":"PermissionRequest","permissionDecision":"allow"}}, null],
+    ["SessionStart", {"unlistedData":true}, null]
+  ]
+}

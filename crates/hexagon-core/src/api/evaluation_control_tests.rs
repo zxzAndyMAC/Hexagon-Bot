@@ -115,6 +115,7 @@ fn evaluation_stop_inflight_tool_only_response_never_executes_its_write() {
     let provider = Arc::new(BlockingFixture {
         inner: ScriptedProvider::new(vec![
             response(vec![ContentBlock::Text {
+                citations: None,
                 text: "plan".into(),
             }]),
             response(vec![ContentBlock::ToolUse {

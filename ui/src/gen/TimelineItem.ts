@@ -5,4 +5,8 @@ import type { MessageRow } from "./MessageRow";
 /**
  * 时间线条目：事件行，若是消息事件则带消息体。
  */
-export type TimelineItem = { event: Event, message: MessageRow | null, };
+export type TimelineItem = { 
+/**
+ * The host's persisted member turn. Legacy rows can lack this index.
+ */
+indexed_turn_id?: number, event: Event, message: MessageRow | null, };

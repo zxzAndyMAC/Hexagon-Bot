@@ -58,7 +58,7 @@ fn serve(script: Vec<Reply>) -> (String, Arc<Mutex<Vec<Seen>>>, std::thread::Joi
             let (status, text) = match reply {
                 Reply::Png => (
                     200,
-                    json!({"created":1,"data":[{"b64_json":png_b64()}],
+                    json!({"created":1,"model":"local-image-revision","data":[{"b64_json":png_b64()}],
                     "usage":{"input_tokens":40,"output_tokens":1000,"total_tokens":1040}})
                     .to_string(),
                 ),
@@ -182,7 +182,7 @@ fn texts(req: &crate::provider::ChatRequest, role: crate::provider::Role) -> Str
         .filter(|m| m.role == role)
         .flat_map(|m| &m.content)
         .filter_map(|b| match b {
-            crate::provider::ContentBlock::Text { text } => Some(text.as_str()),
+            crate::provider::ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -263,6 +263,61 @@ fn bound_image_slot_draws_each_role_and_posts_a_proposal_that_is_not_a_pending_c
     let proposals = system(&wb, "artist_avatar_proposal");
     assert_eq!(proposals.len(), 1);
     let id = proposals[0]["proposal_id"].as_str().unwrap();
+    // I05: the artist prompt follows the specific summon action. Each image
+    // follows only its own image intent and proposal; billing keeps NULL agent.
+    let query = |scope| {
+        super::request_attempts(
+            &wb.db,
+            "p1",
+            dir.path().to_str().unwrap(),
+            1,
+            &crate::trace::execution::attempts::AttemptQuery {
+                scope,
+                cursor: None,
+                limit: None,
+            },
+        )
+        .unwrap()
+    };
+    use crate::trace::execution::attempts::AttemptScope;
+    let standalone = query(AttemptScope::Detached);
+    let images: Vec<_> = standalone
+        .attempts
+        .iter()
+        .filter(|row| row.purpose.as_deref() == Some("artist_image"))
+        .collect();
+    assert_eq!(images.len(), 2);
+    assert_ne!(images[0].origin_event, images[1].origin_event);
+    for image in images {
+        assert_eq!(image.origin_ref.as_deref(), Some(id));
+        assert_eq!(image.configured_model.as_deref(), Some("gpt-image-1"));
+        assert_eq!(
+            image.observed_model.as_deref(),
+            Some("local-image-revision")
+        );
+        assert_eq!(
+            query(AttemptScope::Event {
+                event: image.origin_event.unwrap()
+            })
+            .attempts
+            .len(),
+            1
+        );
+    }
+    let action=wb.db.conn().query_row("SELECT id FROM events WHERE kind='tool_called' AND json_extract(execution_facts,'$.tool')='summon_artist'",[],|r|r.get(0)).unwrap();
+    let prompts = query(AttemptScope::Event { event: action });
+    assert_eq!(prompts.attempts.len(), 1);
+    assert_eq!(
+        prompts.attempts[0].purpose.as_deref(),
+        Some("artist_prompt")
+    );
+    assert_eq!(
+        prompts.attempts[0].origin_kind.as_deref(),
+        Some("tool_action")
+    );
+    assert!(query(AttemptScope::ImageGaps)
+        .missing_image_events
+        .is_empty());
     let p = crate::artist_proposal::load(&wb.repo_root, id).unwrap();
     assert_eq!(p.items.len(), 2);
     assert!(

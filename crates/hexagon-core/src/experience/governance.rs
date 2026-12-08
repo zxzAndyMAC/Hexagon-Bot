@@ -8,6 +8,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+/// R06 / ADR 0097. Omitting the original basis preserves signed legacy blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub enum ExperiencePathBasis {
+    #[default]
+    DeliveredArtifacts,
+    RepositoryObserved,
+}
+
+impl ExperiencePathBasis {
+    fn is_delivered(&self) -> bool {
+        *self == Self::DeliveredArtifacts
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
@@ -15,6 +31,9 @@ pub struct ExperienceConditions {
     pub roles: Vec<String>,
     pub stages: Vec<String>,
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "ExperiencePathBasis::is_delivered")]
+    #[ts(optional, as = "Option<_>")]
+    pub path_basis: ExperiencePathBasis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -98,6 +117,13 @@ pub(super) fn validate_request(
         .any(|target| !names.insert(&target.skill))
     {
         return Err(invalid("experience targets must be distinct"));
+    }
+    if request.conditions.path_basis == ExperiencePathBasis::RepositoryObserved
+        && request.conditions.paths.is_empty()
+    {
+        return Err(invalid(
+            "repository_observed requires reviewed repository path prefixes",
+        ));
     }
     for path in &request.conditions.paths {
         if !super::matching::normalized_path(path) {

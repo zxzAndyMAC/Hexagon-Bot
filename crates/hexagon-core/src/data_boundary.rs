@@ -58,13 +58,21 @@ pub(crate) fn read(
         }
     }));
     if let Some(search) = &doc.search {
+        // R02 / ADR 0095: the search slot is a frozen backend binding, not a
+        // generic Brave-shaped destination.  The old fallback displayed Brave
+        // for every non-custom backend, which made DeepSeek and unknown config
+        // look like an external recipient they could not reach.  Unknown is
+        // intentionally origin-less (false positives disclose a destination;
+        // false negatives only require an owner to inspect the configuration).
+        let search_endpoint = match search.backend.as_str() {
+            "deepseek" => endpoint(crate::websearch::DEEPSEEK_ENDPOINT),
+            "brave" => endpoint(crate::websearch::BRAVE_ENDPOINT),
+            "custom" => search.endpoint.as_deref().and_then(endpoint),
+            _ => None,
+        };
         recipients.push(DataRecipient {
             kind: "search".into(),
-            endpoint: if search.backend == "custom" {
-                search.endpoint.as_deref().and_then(endpoint)
-            } else {
-                Some("https://api.search.brave.com".into())
-            },
+            endpoint: search_endpoint,
             transport: "http".into(),
             enabled: true,
         });

@@ -46,12 +46,46 @@ impl Faulty {
     fn decides(&self) -> u32 {
         *self.decides.lock().unwrap()
     }
+    fn respond(
+        &self,
+        sink: &mut crate::provider::StreamSink<'_>,
+    ) -> Result<ChatResponse, ProviderError> {
+        match self.next() {
+            Some(Step::Reply(response)) => Ok(response),
+            Some(Step::Partial(text, error)) => {
+                sink(&StreamDelta::Text(text.into()));
+                Err(error)
+            }
+            Some(Step::Fail(error)) => Err(error),
+            None => Err(ProviderError::ScriptExhausted),
+        }
+    }
     fn next(&self) -> Option<Step> {
         if let Some((clock, step)) = &self.clock {
             clock.advance(*step);
         }
         self.steps.lock().unwrap().pop_front()
     }
+}
+
+impl crate::provider::handoff::FixtureReceiver for Faulty {
+    fn receive(
+        &self,
+        sink: &mut crate::provider::StreamSink<'_>,
+        edge: &mut dyn crate::provider::handoff::Boundary,
+    ) -> Result<ChatResponse, ProviderError> {
+        let mut received = self.sent.lock().unwrap();
+        received.reserve(1);
+        edge.receive_local(Box::new(move |transfer| {
+            Some(transfer.record_in(&mut received))
+        }))?;
+        self.respond(sink)
+    }
+}
+fn witnessed(steps: Vec<Step>) -> Arc<Faulty> {
+    let p = Arc::new(Faulty::new(steps));
+    crate::provider::handoff::remember_fixture(p.clone());
+    p
 }
 
 impl ModelProvider for Faulty {
@@ -67,15 +101,7 @@ impl ModelProvider for Faulty {
         sink: &mut crate::provider::StreamSink<'_>,
     ) -> Result<ChatResponse, ProviderError> {
         self.sent.lock().unwrap().push(req.clone());
-        match self.next() {
-            Some(Step::Reply(response)) => Ok(response),
-            Some(Step::Partial(text, error)) => {
-                sink(&StreamDelta::Text(text.into()));
-                Err(error)
-            }
-            Some(Step::Fail(error)) => Err(error),
-            None => Err(ProviderError::ScriptExhausted),
-        }
+        self.respond(sink)
     }
     fn uses_decision_api(&self) -> bool {
         self.decision_api
@@ -128,6 +154,7 @@ fn fast_policy(budget: Duration) -> crate::turn::WaitPolicy {
 fn worker_wb(dir: &Path) -> Workbench {
     let wb = Workbench::for_test(dir, &["worker"], None).unwrap();
     orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    wb.ctx_for("a0", None).skill_hooks.own_fixture(dir);
     wb
 }
 
@@ -184,6 +211,73 @@ fn first_token_auth_failure_is_immediate_and_retry_resends_the_exact_request() {
 }
 
 #[test]
+fn mcp_saved_request_retry_keeps_the_original_service_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join(".hexagon/mcp.json");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    let peer = dir.path().join("fixture.cjs");
+    std::fs::write(&peer, crate::mcp::TEST_PEER).unwrap();
+    let save = |version| {
+        std::fs::write(
+            &manifest,
+            serde_json::json!([{
+                "name":"A","command":"node","args":[peer],"env":{"V":version}
+            }])
+            .to_string(),
+        )
+        .unwrap()
+    };
+    save("first");
+    let mut wb = worker_wb(dir.path());
+    crate::roles::set_grants(&wb.db, "a0", "mcp", &["A".into()]).unwrap();
+    let old = wb
+        .registry
+        .get("mcp:A:echo")
+        .unwrap()
+        .mcp_generation()
+        .unwrap()
+        .to_owned();
+    wb.register_provider(
+        "default",
+        Arc::new(Faulty::new(vec![Step::Fail(http(401))])),
+    );
+    assert!(wb.run_instance("a0", "Invoke the local fixture.").is_err());
+    let card = turn_card(&wb);
+    save("second");
+    let ctrl = wb.mcp_control().unwrap();
+    assert_eq!(
+        ctrl.apply("A", Some(&ctrl.configuration().saved[0].version)),
+        crate::mcp::McpApplyOutcome::Applying
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while wb.registry.get("mcp:A:echo").is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let retry = Arc::new(Faulty::new(vec![
+        Step::Reply(tool_response(vec![(
+            "saved",
+            "mcp:A:echo",
+            serde_json::json!({}),
+        )])),
+        Step::Reply(text_response("Finished")),
+    ]));
+    wb.register_provider("default", retry.clone());
+    wb.retry_model_request(&card.id).unwrap();
+    assert!(request_text(&retry.sent()[1]).contains("configuration changed"));
+    let ledger: (String, String, Option<String>) = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT mcp_generation,state,question_id FROM tool_actions WHERE tool='mcp:A:echo'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(ledger, (old, "failed".into(), None));
+}
+
+#[test]
 fn planning_failure_resumes_the_saved_planning_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut wb = worker_wb(dir.path());
@@ -191,6 +285,30 @@ fn planning_failure_resumes_the_saved_planning_request() {
     wb.register_provider("default", first.clone());
     assert!(wb.dispatch("worker", "Write the spec.", &[]).is_err());
     let card = turn_card(&wb);
+    // I02: ordinary export must not become a recovery bundle.  Export the
+    // synthetic failed checkpoint, then continue through the same Workbench
+    // recovery façade; the original event remains available to recovery.
+    let export_path = dir.path().join("ordinary-export.json");
+    wb.db
+        .export_events(
+            &wb.project_id,
+            &export_path,
+            &crate::trace::ExportFilter::default(),
+        )
+        .unwrap();
+    let exported = std::fs::read_to_string(&export_path).unwrap();
+    let exported_json: Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(exported_json["format"], "hexagon-trace-export");
+    assert!(exported_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["omitted"].to_string().contains("internal_request")));
+    assert!(!exported_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["payload"].to_string().contains("Write the spec.")));
     let next = Arc::new(Faulty::new(vec![
         Step::Reply(text_response("Plan: outline then write.")),
         Step::Reply(text_response("Spec written.")),
@@ -254,6 +372,42 @@ fn partial_reply_is_unfinished_and_never_joins_the_new_answer() {
         1,
         "the failed attempt stays in history"
     );
+}
+
+#[test]
+fn r04_private_native_checkpoint_resumes_without_public_replay_material() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(dir.path());
+    let response = crate::provider::anthropic_shape::from_response(&json!({
+        "stop_reason":"tool_use", "content":[
+            {"type":"text","text":"A sourced answer.","citations":[{"type":"unknown_fixture","private":"checkpoint-fixture-secret"}]},
+            {"type":"tool_use","name":"fs_read","id":"read1","input":{"path":"a.txt"}}
+        ]
+    })).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "fixture").unwrap();
+    let first = Arc::new(Faulty::new(vec![
+        Step::Reply(response),
+        Step::Fail(http(401)),
+    ]));
+    wb.register_provider("default", first.clone());
+    assert!(wb.run_instance("a0", "Read a.txt.").is_err());
+    let card = turn_card(&wb);
+    let public = wb.db.timeline("p1", None, 200, None).unwrap();
+    assert!(!serde_json::to_string(&public)
+        .unwrap()
+        .contains("checkpoint-fixture-secret"));
+    assert!(public
+        .iter()
+        .any(|item| item.event.payload["kind"] == "model_request_checkpoint"));
+    let next = Arc::new(Faulty::new(vec![Step::Reply(text_response("done"))]));
+    wb.register_provider("default", next.clone());
+    wb.retry_model_request(&card.id).unwrap();
+    let saved = request_text(&first.sent()[1]);
+    assert!(saved.contains("checkpoint-fixture-secret"));
+    assert_eq!(request_text(&next.sent()[0]), saved);
+    assert!(!crate::provider::openai_shape::to_request(&next.sent()[0])
+        .to_string()
+        .contains("checkpoint-fixture-secret"));
 }
 
 #[test]
@@ -925,4 +1079,524 @@ fn delegation_retries_a_failed_request_within_budget_then_ends_incomplete() {
     assert_eq!(ended.answered_by.as_deref(), Some(actor.as_str()));
     assert!(wb.managed_tick().unwrap().is_empty());
     assert_eq!(probe.sent().len(), 3, "an ended item never sends again");
+}
+
+#[test]
+fn r11_owner_retry_uses_the_original_closeout_envelope_and_keeps_partial_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(dir.path());
+    let first = witnessed(vec![
+        Step::Reply(tool_response(vec![(
+            "paper",
+            "tasks",
+            json!({"action":"create","title":"Compare two paper labels"}),
+        )])),
+        Step::Reply(text_response("Provisional draft.")),
+        Step::Partial("Partial comparison.", http(401)),
+    ]);
+    wb.register_provider("default", first.clone());
+    assert!(wb.run_instance("a0", "Inspect the print sample.").is_err());
+    assert_eq!(first.sent().len(), 3);
+    let card = turn_card(&wb);
+    assert!(view(&wb, &card.id).unfinished);
+    let count = |kind: &str| {
+        wb.db.conn().query_row("SELECT COUNT(*) FROM events WHERE json_extract(payload,'$.kind')=?1 AND json_extract(payload,'$.phase')='reserved'",[kind],|r|r.get::<_,i64>(0)).unwrap()
+    };
+    assert_eq!(count("task_closeout_check"), 1);
+    let (_,envelope):(String,i64)=wb.db.conn().query_row("SELECT payload,id FROM events WHERE json_extract(payload,'$.task_closeout_check_id') IS NOT NULL",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let next = witnessed(vec![Step::Reply(text_response(
+        "Both samples still need comparison.",
+    ))]);
+    wb.register_provider("default", next.clone());
+    wb.retry_model_request(&card.id).unwrap();
+    assert_eq!(
+        request_text(&first.sent()[2]),
+        request_text(&next.sent()[0])
+    );
+    let attempts:Vec<i64>=wb.db.conn().prepare("SELECT json_extract(payload,'$.request_id') FROM events WHERE json_extract(payload,'$.kind')='task_closeout_check' AND json_extract(payload,'$.phase')='dispatch' ORDER BY id").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(attempts, vec![envelope, envelope]);
+    assert_eq!(wb.db.conn().query_row("SELECT COUNT(*) FROM events WHERE json_extract(payload,'$.task_closeout_check_id') IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(view(&wb, &card.id).state, "recovered");
+}
+
+#[test]
+fn r11_damaged_closeout_checkpoint_cannot_be_reissued_as_an_ordinary_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(dir.path());
+    let first = witnessed(vec![
+        Step::Reply(tool_response(vec![(
+            "paper",
+            "tasks",
+            json!({"action":"create","title":"Read the printed label"}),
+        )])),
+        Step::Reply(text_response("First paper response.")),
+        Step::Partial("Reading the faded label.", http(401)),
+    ]);
+    wb.register_provider("default", first.clone());
+    assert!(wb.run_instance("a0", "Read both printouts.").is_err());
+    let card = turn_card(&wb);
+    let checkpoint = card.payload["checkpoint_event_id"].as_i64().unwrap();
+    let stored:String=wb.db.conn().query_row("SELECT coalesce((SELECT payload FROM native_search_replay WHERE event_id=e.id),e.payload)
+        FROM events e WHERE e.id=?1",[checkpoint],|r|r.get(0)).unwrap();
+    let mut material = wb
+        .db
+        .hydrate_payload("p1", serde_json::from_str(&stored).unwrap());
+    let native = material["checkpoint"].as_object_mut().unwrap();
+    assert!(native.remove("closeout_request_id").is_some());
+    assert!(native.remove("closeout_draft").is_some());
+    let damaged = serde_json::to_string(&material).unwrap();
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE events SET payload=?1 WHERE id=?2",
+            rusqlite::params![damaged, checkpoint],
+        )
+        .unwrap();
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE native_search_replay SET payload=?1 WHERE event_id=?2",
+            rusqlite::params![damaged, checkpoint],
+        )
+        .unwrap();
+    let next = witnessed(vec![Step::Reply(text_response("Unexpected request."))]);
+    wb.register_provider("default", next.clone());
+    let before: i64 = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT max(id) FROM events WHERE json_extract(payload,'$.kind')='request_envelope'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(wb.retry_model_request(&card.id).is_err());
+    assert!(next.sent().is_empty());
+    assert_eq!(wb.db.conn().query_row("SELECT max(id) FROM events WHERE json_extract(payload,'$.kind')='request_envelope'",[],|r|r.get::<_,i64>(0)).unwrap(),before);
+}
+
+#[test]
+fn r11_followup_after_a_tool_keeps_its_own_exact_envelope_on_explicit_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(dir.path());
+    let p = witnessed(vec![
+        Step::Reply(tool_response(vec![(
+            "paper",
+            "tasks",
+            json!({"action":"create","title":"Read a proof"}),
+        )])),
+        Step::Reply(text_response("A paper proof remains.")),
+        Step::Reply(tool_response(vec![(
+            "read-board",
+            "tasks",
+            json!({"action":"list"}),
+        )])),
+        Step::Partial("Partial follow-up.", http(401)),
+    ]);
+    wb.register_provider("default", p.clone());
+    assert!(wb.run_instance("a0", "Inspect paper proofs.").is_err());
+    let card = turn_card(&wb);
+    let event:i64=wb.db.conn().query_row("SELECT id FROM events WHERE json_type(payload,'$.task_closeout_continuation_of')='integer'",[],|r|r.get(0)).unwrap();
+    let next = witnessed(vec![Step::Reply(text_response("Awaiting the comparison."))]);
+    wb.register_provider("default", next.clone());
+    wb.retry_model_request(&card.id).unwrap();
+    assert_eq!(request_text(&p.sent()[3]), request_text(&next.sent()[0]));
+    let (attempts,envelopes):(i64,i64)=wb.db.conn().query_row(
+        "SELECT count(*),count(DISTINCT origin_event_id) FROM usage WHERE origin_event_id=?1 AND record_kind='request'",[event],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!((attempts, envelopes), (2, 1));
+    assert_eq!(wb.db.conn().query_row("SELECT count(*) FROM events WHERE json_extract(payload,'$.kind')='task_closeout_check' AND json_extract(payload,'$.phase')='reserved'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+}
+
+#[test]
+fn r11_held_explicit_retry_preserves_the_failed_item_and_does_not_publish_a_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(dir.path());
+    let p = witnessed(vec![
+        Step::Reply(tool_response(vec![(
+            "paper",
+            "tasks",
+            json!({"action":"create","title":"Read the label"}),
+        )])),
+        Step::Reply(text_response("Original unconfirmed comparison.")),
+        Step::Partial("Partial reading.", http(401)),
+    ]);
+    wb.register_provider("default", p);
+    assert!(wb.run_instance("a0", "Compare printouts.").is_err());
+    let card = turn_card(&wb);
+    let approval = crate::cards::enqueue(
+        &wb.db,
+        "p1",
+        Some("a0"),
+        crate::cards::CardKind::Permission,
+        json!({"marker":"paper"}),
+        None,
+    )
+    .unwrap();
+    let next = witnessed(vec![Step::Reply(text_response(
+        "Two sheets still need comparison.",
+    ))]);
+    wb.register_provider("default", next.clone());
+    assert!(wb.retry_model_request(&card.id).is_err());
+    assert!(next.sent().is_empty());
+    assert_ne!(view(&wb, &card.id).state, "recovered");
+    let formal:i64=wb.db.conn().query_row("SELECT count(*) FROM messages WHERE author='a0' AND body='Original unconfirmed comparison.'",[],|r|r.get(0)).unwrap();
+    assert_eq!(formal, 0);
+    crate::cards::answer(&wb.db, &approval, "owner").unwrap();
+    wb.retry_model_request(&card.id).unwrap();
+    assert_eq!(next.sent().len(), 1);
+    assert_eq!(view(&wb, &card.id).state, "recovered");
+}
+
+#[test]
+fn r11_owner_retry_after_a_recovered_list_can_resume_its_failed_followup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(dir.path());
+    let p = witnessed(vec![
+        Step::Reply(tool_response(vec![(
+            "sheet",
+            "tasks",
+            json!({"action":"create","title":"Compare paper labels"}),
+        )])),
+        Step::Reply(text_response("Two labels remain.")),
+        Step::Fail(http(401)),
+        Step::Reply(tool_response(vec![(
+            "sheet-list",
+            "tasks",
+            json!({"action":"list"}),
+        )])),
+        Step::Fail(http(401)),
+        Step::Reply(text_response("The sample is still unverified.")),
+    ]);
+    wb.register_provider("default", p.clone());
+    assert!(wb.run_instance("a0", "Compare the labels.").is_err());
+    let card = turn_card(&wb);
+    assert!(wb.retry_model_request(&card.id).is_err());
+    assert_eq!(p.sent().len(), 5);
+    wb.retry_model_request(&card.id).unwrap();
+    assert_eq!(request_text(&p.sent()[4]), request_text(&p.sent()[5]));
+    assert_eq!(view(&wb, &card.id).state, "recovered");
+    assert_eq!(
+        wb.db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM tool_actions WHERE tool_call_id='sheet-list'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn r11_late_approval_on_explicit_retry_can_be_cleared_without_superseding_the_failed_envelope() {
+    for spilled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = worker_wb(dir.path());
+        let p = witnessed(vec![
+            Step::Reply(tool_response(vec![(
+                "sheet",
+                "tasks",
+                json!({"action":"create","title":"Read the printed date"}),
+            )])),
+            Step::Reply(text_response("The date still needs checking.")),
+            Step::Fail(http(401)),
+            Step::Reply(text_response("The printed date remains unverified.")),
+        ]);
+        wb.register_provider("default", p.clone());
+        let instruction = if spilled {
+            format!("Inspect the printed date. {}", "a".repeat(70_000))
+        } else {
+            "Inspect the printed date.".into()
+        };
+        assert!(wb.run_instance("a0", &instruction).is_err());
+        let card = turn_card(&wb);
+        let approval = crate::cards::queue_paper_approval_at_closeout(&wb.db, 1);
+        assert!(wb.retry_model_request(&card.id).is_err());
+        assert_eq!(p.sent().len(), 3);
+        assert_eq!(
+            events_of(&wb, "task_closeout")
+                .iter()
+                .filter(|f| f["retry_without_dispatch"].is_i64())
+                .count(),
+            1
+        );
+        let (pointer,bound):(bool,bool)=wb.db.conn().query_row("SELECT json_type(payload,'$.spilled') IS NOT NULL,json_type(execution_facts,'$.closeout_retry_of')='integer' FROM events WHERE kind='turn_started' ORDER BY id DESC LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(pointer, spilled);
+        assert!(bound);
+        crate::cards::answer(&wb.db, &approval, "owner").unwrap();
+        wb.retry_model_request(&card.id).unwrap();
+        assert_eq!(request_text(&p.sent()[2]), request_text(&p.sent()[3]));
+        assert_eq!(view(&wb, &card.id).state, "recovered");
+    }
+}
+
+#[test]
+fn r11_late_approval_while_waiting_closes_the_wait_and_preserves_the_failed_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(dir.path());
+    wb.wait_policy = fast_policy(Duration::from_secs(20));
+    let approval = crate::cards::queue_paper_approval_at_closeout(&wb.db, 4);
+    let mut steps = vec![
+        Step::Reply(tool_response(vec![(
+            "sheet",
+            "tasks",
+            json!({"action":"create","title":"Read the printed date"}),
+        )])),
+        Step::Reply(text_response("The date still needs checking.")),
+    ];
+    steps.extend((0..4).map(|_| {
+        Step::Partial(
+            "Partial date.",
+            ProviderError::Transport("synthetic printer offline".into()),
+        )
+    }));
+    steps.push(Step::Reply(text_response("Still waiting on confirmation.")));
+    let p = witnessed(steps);
+    wb.register_provider("default", p.clone());
+    assert!(wb.run_instance("a0", "Inspect the printed date.").is_err());
+    assert_eq!(p.sent().len(), 6);
+    let card = turn_card(&wb);
+    assert_eq!(view(&wb, &card.id).state, "failed");
+    assert!(view(&wb, &card.id).unfinished);
+    assert_eq!(events_of(&wb, "net_wait_enter").len(), 1);
+    assert_eq!(events_of(&wb, "net_wait_exit").len(), 1);
+    assert!(events_of(&wb, "task_closeout").is_empty());
+    crate::cards::answer(&wb.db, &approval, "owner").unwrap();
+    wb.retry_model_request(&card.id).unwrap();
+    assert_eq!(request_text(&p.sent()[5]), request_text(&p.sent()[6]));
+    assert_eq!(view(&wb, &card.id).state, "recovered");
+}
+
+#[test]
+fn r11_pause_after_explicit_retry_start_keeps_the_stopped_envelope_resumable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(dir.path());
+    let p = witnessed(vec![
+        Step::Reply(tool_response(vec![(
+            "paper",
+            "tasks",
+            json!({"action":"create","title":"Check the date"}),
+        )])),
+        Step::Reply(text_response("The date remains unchecked.")),
+        Step::Fail(http(401)),
+        Step::Reply(text_response("The paper still needs checking.")),
+    ]);
+    wb.register_provider("default", p.clone());
+    assert!(wb.run_instance("a0", "Inspect the paper date.").is_err());
+    let card = turn_card(&wb);
+    wb.db.conn().execute_batch("CREATE TEMP TRIGGER pause_paper_retry AFTER INSERT ON usage
+        WHEN NEW.record_kind='request' AND EXISTS(SELECT 1 FROM events e WHERE e.id=NEW.origin_event_id AND json_type(e.payload,'$.task_closeout_check_id')='integer')
+        BEGIN INSERT INTO events(project_id,kind,payload) VALUES(NEW.project_id,'paused','{}'); END;").unwrap();
+    assert!(wb.retry_model_request(&card.id).is_err());
+    assert_eq!(p.sent().len(), 3);
+    assert_eq!(view(&wb, &card.id).state, "stopped");
+    assert!(wb.db.conn().query_row("SELECT EXISTS(SELECT 1 FROM events WHERE kind='turn_failed' AND json_extract(payload,'$.outcome_code')='stopped' AND json_type(payload,'$.retry_without_dispatch')='integer')",[],|r|r.get::<_,bool>(0)).unwrap());
+    assert_eq!(
+        wb.db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM usage WHERE request_state='not_sent'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    wb.db
+        .conn()
+        .execute_batch("DROP TRIGGER pause_paper_retry")
+        .unwrap();
+    crate::orchestra::resume(&wb.db, "p1").unwrap();
+    wb.retry_model_request(&card.id).unwrap();
+    assert_eq!(request_text(&p.sent()[2]), request_text(&p.sent()[3]));
+    assert_eq!(view(&wb, &card.id).state, "recovered");
+}
+
+#[test]
+fn r11_revision_checkpoint_purpose_and_empty_view_wire_proof_cannot_be_rebound() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(tmp.path());
+    let recv = witnessed(vec![
+        Step::Reply(tool_response(vec![(
+            "paper",
+            "tasks",
+            json!({"action":"create","title":"Read"}),
+        )])),
+        Step::Reply(text_response("Draft.")),
+        Step::Partial("Old partial.", http(401)),
+        Step::Reply(text_response("Recovered draft.")),
+    ]);
+    wb.register_provider("default", recv.clone());
+    assert!(wb.run_instance("a0", "Read paper").is_err());
+    let card = turn_card(&wb);
+    let cp = card.payload["checkpoint_event_id"].as_i64().unwrap();
+    let id: String = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT request_id FROM usage WHERE origin_ref IS NOT NULL ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let raw: String = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT origin_ref FROM usage WHERE request_id=?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // R11 round-2 review: keep the same checkpoint's chronological order —
+    // the dispatch event the original run materialized stays in place and is
+    // validated in situ, never deleted and later re-created (which would let
+    // an earlier condition substitute for purpose validation).
+    let dispatch_count = || {
+        wb.db.conn().query_row("SELECT COUNT(*) FROM events WHERE json_extract(payload,'$.kind')='task_closeout_check' AND json_extract(payload,'$.phase') IN ('dispatch','continuation_dispatch')",[],|r|r.get::<_,i64>(0)).unwrap()
+    };
+    let dispatch_before = dispatch_count();
+    for value in ["", "not-a-digest", &"0".repeat(64)] {
+        wb.db
+            .conn()
+            .execute(
+                "UPDATE usage SET origin_ref=json_set(?2,'$.accepted',?3) WHERE request_id=?1",
+                rusqlite::params![id, raw, value],
+            )
+            .unwrap();
+        assert!(crate::hooks::activation::delivery::reconcile(&wb.db, &id).is_err());
+        assert_eq!(dispatch_count(), dispatch_before);
+    }
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE usage SET origin_ref=?2 WHERE request_id=?1",
+            rusqlite::params![id, raw],
+        )
+        .unwrap();
+    crate::hooks::activation::delivery::reconcile(&wb.db, &id).unwrap();
+    assert_eq!(dispatch_count(), dispatch_before);
+    let stored:String=wb.db.conn().query_row("SELECT coalesce((SELECT payload FROM native_search_replay WHERE event_id=e.id),e.payload) FROM events e WHERE e.id=?1",[cp],|r|r.get(0)).unwrap();
+    let mut material = wb
+        .db
+        .hydrate_payload(&wb.project_id, serde_json::from_str(&stored).unwrap());
+    assert_eq!(material["checkpoint"]["purpose"], "turn");
+    material["checkpoint"]["purpose"] = json!("planning");
+    let damaged = material.to_string();
+    assert_eq!(
+        wb.db
+            .conn()
+            .execute(
+                "UPDATE events SET payload=?2 WHERE id=?1",
+                rusqlite::params![cp, damaged]
+            )
+            .unwrap(),
+        1
+    );
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE native_search_replay SET payload=?2 WHERE event_id=?1",
+            rusqlite::params![cp, damaged],
+        )
+        .unwrap();
+    let n = || {
+        wb.db.conn().query_row("SELECT COUNT(*) FROM events WHERE kind='turn_started' OR json_extract(payload,'$.kind')='request_envelope'",[],|r|r.get::<_,i64>(0)).unwrap()
+    };
+    let before = n();
+    assert!(wb.retry_model_request(&card.id).is_err());
+    assert_eq!(n(), before);
+    assert_eq!(dispatch_count(), dispatch_before);
+    assert_eq!(recv.sent().len(), 3);
+    // Untampered, the same checkpoint in the same chronological order is
+    // retryable: the original envelope is re-sent byte-identically and the
+    // card recovers.
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE events SET payload=?2 WHERE id=?1",
+            rusqlite::params![cp, stored],
+        )
+        .unwrap();
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE native_search_replay SET payload=?2 WHERE event_id=?1",
+            rusqlite::params![cp, stored],
+        )
+        .unwrap();
+    wb.retry_model_request(&card.id).unwrap();
+    assert_eq!(recv.sent().len(), 4);
+    assert_eq!(request_text(&recv.sent()[2]), request_text(&recv.sent()[3]));
+    assert_eq!(view(&wb, &card.id).state, "recovered");
+}
+
+#[test]
+fn r11_revision_public_dispatch_cannot_replace_a_damaged_local_witness() {
+    // R11 round-2 review: an explicit retry without a Hook must re-verify the
+    // local takeover witness (the bound origin_ref record), the original
+    // attempt, and the complete input — even while a public dispatch event
+    // for the same envelope exists. A damaged witness can never be
+    // substituted by the public record alone.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut wb = worker_wb(tmp.path());
+    let recv = witnessed(vec![
+        Step::Reply(tool_response(vec![(
+            "paper",
+            "tasks",
+            json!({"action":"create","title":"Read"}),
+        )])),
+        Step::Reply(text_response("Draft.")),
+        Step::Partial("Old partial.", http(401)),
+        Step::Reply(text_response("Recovered draft.")),
+    ]);
+    wb.register_provider("default", recv.clone());
+    assert!(wb.run_instance("a0", "Read paper").is_err());
+    let card = turn_card(&wb);
+    let (id, raw, state): (String, String, String) = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT request_id,origin_ref,request_state FROM usage WHERE origin_ref IS NOT NULL ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "failed");
+    let dispatch_count = || {
+        wb.db.conn().query_row("SELECT COUNT(*) FROM events WHERE json_extract(payload,'$.kind')='task_closeout_check' AND json_extract(payload,'$.phase') IN ('dispatch','continuation_dispatch')",[],|r|r.get::<_,i64>(0)).unwrap()
+    };
+    let dispatch_before = dispatch_count();
+    assert!(dispatch_before > 0);
+    let sends = || recv.sent().len();
+    // The public dispatch stays untouched while the local witness is damaged.
+    for broken in [
+        serde_json::Value::Null,
+        json!("not a record"),
+        json!({"attempt":"forged","intent":null}),
+    ] {
+        wb.db
+            .conn()
+            .execute(
+                "UPDATE usage SET origin_ref=?2 WHERE request_id=?1",
+                rusqlite::params![id, broken.to_string()],
+            )
+            .unwrap();
+        assert!(wb.retry_model_request(&card.id).is_err());
+        assert_eq!(sends(), 3);
+        assert_eq!(dispatch_count(), dispatch_before);
+    }
+    // The intact witness admits the retry on the same original envelope.
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE usage SET origin_ref=?2 WHERE request_id=?1",
+            rusqlite::params![id, raw],
+        )
+        .unwrap();
+    wb.retry_model_request(&card.id).unwrap();
+    assert_eq!(sends(), 4);
+    assert_eq!(request_text(&recv.sent()[2]), request_text(&recv.sent()[3]));
+    assert_eq!(view(&wb, &card.id).state, "recovered");
 }

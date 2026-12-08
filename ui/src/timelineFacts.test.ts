@@ -19,9 +19,10 @@ it('shows current activity even when no history window is loaded', () => {
     .toEqual({stage:null,role:'QA',tool:'bash'})
 })
 it('clears only explicitly settled watched tool buffers, preserving concurrent work', async () => {
-  useUiStore.getState().applyToolOutput({agent_id:'worker',seq:'["req:1","call:1"]',stream:'stdout',text:'done'})
-  useUiStore.getState().applyToolOutput({agent_id:'worker',seq:'["req:1","call:2"]',stream:'stdout',text:'running'})
-  const response=facts();response.settled_tool_streams=[{agent_id:'worker',seq:'["req:1","call:1"]'}]
+  // I09: even identical provider call sequences must keep separate actions.
+  useUiStore.getState().applyToolOutput({agent_id:'worker',seq:'shared',action_id:'first',call_event:21,stream:'stdout',text:'done'})
+  useUiStore.getState().applyToolOutput({agent_id:'worker',seq:'shared',action_id:'second',call_event:22,stream:'stdout',text:'running'})
+  const response=facts();response.settled_tool_streams=[{agent_id:'worker',seq:'shared',action_id:'first',call_event:21}]
   const read=vi.spyOn(api,'timelineFacts').mockResolvedValue(response)
   await useUiStore.getState().refreshFacts()
   expect(read.mock.calls[0][0].watched_tool_streams).toHaveLength(2)

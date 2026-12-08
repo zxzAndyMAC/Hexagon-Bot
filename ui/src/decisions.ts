@@ -220,7 +220,7 @@ export async function handlePendingKey(
   if (!q) return 'none'
   // Enter 对聚焦按钮的默认 click 激活由 preventDefault 一并按住
   e.preventDefault()
-  if (useUiStore.getState().modalScope !== 'workbench') {
+  if (useUiStore.getState().modalScope !== 'workbench' || useUiStore.getState().runtimeView) {
     useUiStore.getState().pushToast(i18n.t('decisions.scopeBlocked'))
     return 'blocked-scope'
   }

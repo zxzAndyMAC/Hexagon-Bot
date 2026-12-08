@@ -589,19 +589,27 @@ pub fn get(db: &Db, session_id: &str) -> Result<SessionRecord, SessionError> {
 }
 
 pub fn bind_turn(db: &Db, session_id: &str, turn_id: &str) -> Result<SessionRecord, SessionError> {
-    let record = get(db, session_id)?;
-    if record.status.terminal() {
-        emit_rejection(db, &record, "bind_turn", "terminal_session");
+    // H02: the caller may have admitted this root before another host forked
+    // or paused it. Bind and verify the admitted session in the same write.
+    let changed = db.conn().execute(
+        "UPDATE session_hosts SET current_turn_id=?2,updated_at=?3 WHERE session_id=?1
+         AND is_current=1 AND status NOT IN ('paused','completed','failed')",
+        rusqlite::params![session_id, turn_id, now()],
+    )?;
+    if changed == 0 {
+        let record = get(db, session_id)?;
+        let code = if record.status.terminal() {
+            "terminal_session"
+        } else {
+            "session_changed_or_paused"
+        };
+        emit_rejection(db, &record, "bind_turn", code);
         return Err(SessionError::InvalidTransition {
             from: record.status,
             action: "bind_turn",
-            code: "terminal_session",
+            code,
         });
     }
-    db.conn().execute(
-        "UPDATE session_hosts SET current_turn_id=?2,updated_at=?3 WHERE session_id=?1",
-        rusqlite::params![session_id, turn_id, now()],
-    )?;
     get(db, session_id)
 }
 

@@ -2,6 +2,7 @@
 //! of success or failure. False uncertainty costs a reconciliation; false success
 //! or retry can duplicate an unreviewed side effect. Bias toward uncertainty.
 
+use crate::action_timing::{boundary, Boundary};
 use crate::db::Db;
 use crate::tools::{CallOutcome, ToolContext, ToolError};
 use crate::trace::EventKind;
@@ -13,7 +14,9 @@ pub(crate) struct Action {
     pub id: String,
     pub agent_id: String,
     pub stage_run_id: Option<String>,
+    pub request_id: Option<i64>,
     pub tool: String,
+    pub mcp_generation: Option<String>,
     pub input: Value,
     pub state: String,
     pub question_id: Option<String>,
@@ -24,31 +27,45 @@ pub(crate) struct Action {
 pub(crate) fn get(db: &Db, project: &str, id: &str) -> Result<Action, ToolError> {
     db.conn()
         .query_row(
-            "SELECT id,agent_id,stage_run_id,tool,input_json,state,question_id,output_json,error
+            "SELECT id,agent_id,stage_run_id,request_id,tool,input_json,state,question_id,output_json,error,mcp_generation
          FROM tool_actions WHERE project_id=?1 AND id=?2",
             [project, id],
             |r| {
-                let input: String = r.get(4)?;
+                let input: String = r.get(5)?;
                 Ok(Action {
                     id: r.get(0)?,
                     agent_id: r.get(1)?,
                     stage_run_id: r.get(2)?,
-                    tool: r.get(3)?,
+                    request_id: r.get(3)?,
+                    tool: r.get(4)?,
                     input: serde_json::from_str(&input).map_err(|e| {
                         rusqlite::Error::FromSqlConversionFailure(
-                            4,
+                            5,
                             rusqlite::types::Type::Text,
                             Box::new(e),
                         )
                     })?,
-                    state: r.get(5)?,
-                    question_id: r.get(6)?,
-                    output: r.get(7)?,
-                    error: r.get(8)?,
+                    state: r.get(6)?,
+                    question_id: r.get(7)?,
+                    output: r.get(8)?,
+                    error: r.get(9)?,
+                    mcp_generation: r.get(10)?,
                 })
             },
         )
         .map_err(Into::into)
+}
+
+fn identity(ctx: &ToolContext, seq: &str) -> String {
+    json!([ctx.project_id, ctx.agent_id, ctx.stage_run_id, seq]).to_string()
+}
+
+pub(crate) fn id_for_seq(db: &Db, ctx: &ToolContext, seq: &str) -> rusqlite::Result<String> {
+    db.conn().query_row(
+        "SELECT id FROM tool_actions WHERE identity=?1",
+        [identity(ctx, seq)],
+        |r| r.get(0),
+    )
 }
 
 pub(crate) fn prepare(
@@ -58,6 +75,17 @@ pub(crate) fn prepare(
     input: &Value,
     seq: Option<&str>,
 ) -> Result<Action, ToolError> {
+    prepare_bound(db, ctx, tool, input, seq, None)
+}
+
+pub(crate) fn prepare_bound(
+    db: &Db,
+    ctx: &ToolContext,
+    tool: &str,
+    input: &Value,
+    seq: Option<&str>,
+    generation: Option<&str>,
+) -> Result<Action, ToolError> {
     let nonce;
     let seq = match seq {
         Some(s) => s,
@@ -66,17 +94,17 @@ pub(crate) fn prepare(
             &nonce
         }
     };
-    let identity = json!([ctx.project_id, ctx.agent_id, ctx.stage_run_id, seq]).to_string();
+    let identity = identity(ctx, seq);
     let canonical = input.to_string();
     let id = format!("action{}", db.next_id("action")?);
     // New model dispatches use [request event id, provider tool-call id]. Legacy
     // explicit seq callers remain supported without fabricating a request id.
     let request: Option<(i64, String)> = serde_json::from_str(seq).ok();
     db.conn().execute("INSERT OR IGNORE INTO tool_actions
-        (id,identity,project_id,agent_id,stage_run_id,request_id,tool_call_id,tool,input_json,input_digest,state)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending')",
+        (id,identity,project_id,agent_id,stage_run_id,request_id,tool_call_id,tool,input_json,input_digest,state,mcp_generation)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'pending',?11)",
         rusqlite::params![id,identity,ctx.project_id,ctx.agent_id,ctx.stage_run_id,request.as_ref().map(|r| r.0),
-            request.as_ref().map(|r| r.1.as_str()).unwrap_or(seq),tool,canonical,format!("{:016x}",crate::tools::fnv64(&canonical))])?;
+            request.as_ref().map(|r| r.1.as_str()).unwrap_or(seq),tool,canonical,format!("{:016x}",crate::tools::fnv64(&canonical)),generation])?;
     let id: String = db.conn().query_row(
         "SELECT id FROM tool_actions WHERE identity=?1",
         [&identity],
@@ -121,7 +149,10 @@ pub(crate) fn replay(action: &Action) -> Result<Option<CallOutcome>, ToolError> 
 }
 
 pub(crate) fn authorize(db: &Db, ctx: &ToolContext, id: &str) -> Result<(), ToolError> {
-    db.conn().execute("UPDATE tool_actions SET state='authorized' WHERE project_id=?1 AND id=?2 AND state='pending'", [&ctx.project_id,id])?;
+    let changed = db.conn().execute("UPDATE tool_actions SET state='authorized' WHERE project_id=?1 AND id=?2 AND state='pending'", [&ctx.project_id,id])?;
+    if changed == 1 {
+        boundary(db, ctx, id, Boundary::Granted);
+    }
     Ok(())
 }
 
@@ -155,15 +186,16 @@ pub(crate) fn start(db: &Db, ctx: &ToolContext, id: &str) -> Result<(), ToolErro
         return Err(ToolError::ActionInProgress(id.into()));
     }
     let action = get(db, &ctx.project_id, id)?;
-    if action
-        .question_id
-        .as_deref()
-        .is_some_and(|qid| crate::cards::get(db, qid).is_ok_and(|card| card.kind == "permission"))
-    {
+    if action.tool == "web_search" {
+        // Ordinary Allow dispatches have no permission card, but still need a
+        // durable backend receipt so reopen recovery can charge only a proven
+        // DeepSeek action rather than guessing from legacy state.
+        let search_backend = ctx.websearch.as_ref().map(|backend| backend.name());
         db.append_event(
             &ctx.project_id,
             EventKind::System,
-            json!({"kind":"tool_execution_started","action_id":id,"tool":action.tool}),
+            json!({"kind":"tool_execution_started","action_id":id,"tool":action.tool,
+                "search_backend":search_backend}),
             Some(&ctx.agent_id),
             ctx.stage_run_id.as_deref(),
         )?;
@@ -236,6 +268,7 @@ pub(crate) fn activation_superseded(
 pub(crate) fn denied(db: &Db, ctx: &ToolContext, id: &str, reason: &str) -> Result<(), ToolError> {
     let n = db.conn().execute("UPDATE tool_actions SET state='denied',error=?1 WHERE project_id=?2 AND id=?3 AND state IN ('pending','authorized')", [reason,&ctx.project_id,id])?;
     if n > 0 {
+        boundary(db, ctx, id, Boundary::Stopped);
         clear_ready_card(db, ctx, id)?;
     }
     Ok(())
@@ -247,7 +280,9 @@ pub(crate) fn finish(
     id: &str,
     result: &Result<Value, ToolError>,
     uncertain: bool,
-) -> Result<(), ToolError> {
+    timing: &crate::action_timing::Mark,
+    board_source: Option<&str>,
+) -> Result<i64, ToolError> {
     let started = std::time::Instant::now();
     #[cfg(test)]
     checkpoint(CrashPoint::Effect);
@@ -268,11 +303,12 @@ pub(crate) fn finish(
     let output = persisted.as_ref().map(Value::to_string);
     let error = result.as_ref().err().map(ToString::to_string);
     let tx = db.conn().unchecked_transaction()?;
-    let n = db.conn().execute("UPDATE tool_actions SET state=?1,output_json=?2,error=?3 WHERE project_id=?4 AND id=?5 AND state='executing'",
-        rusqlite::params![state,output,error,ctx.project_id,id])?;
+    let n = db.conn().execute("UPDATE tool_actions SET state=?1,output_json=?2,error=?3,task_board_source=?6 WHERE project_id=?4 AND id=?5 AND state='executing'",
+        rusqlite::params![state,output,error,ctx.project_id,id,board_source])?;
     if n != 1 {
         return Err(ToolError::OutcomeUnknown(id.into()));
     }
+    crate::action_timing::record(db, ctx, id, timing.clone());
     // Ticket 24: bind only a successful native execution's private observation.
     // Reconciliation and plugin-returned JSON cannot manufacture this receipt.
     let native_effect = if uncertain {
@@ -282,18 +318,53 @@ pub(crate) fn finish(
             crate::tools::effects::receipt(ctx, id, &action.tool, &action.input, output)
         })
     };
-    db.append_event(&ctx.project_id,EventKind::ToolResult,
-        json!({"action_id":id,"tool":action.tool,"native_effect":native_effect,"ok":if uncertain {None} else {Some(result.is_ok())},
+    let mut receipt = json!({"action_id":id,"tool":action.tool,"execution_ms":timing.execution_ms(),"native_effect":native_effect,"ok":if uncertain {None} else {Some(result.is_ok())},
             "state":state,"result":{"tool":action.tool,"output":persisted.as_ref(),"error":error,
-                "code":result.as_ref().err().map(crate::errcode::ErrorCode::code)}}),
-        Some(&ctx.agent_id),ctx.stage_run_id.as_deref())?;
+                "code":result.as_ref().err().map(crate::errcode::ErrorCode::code)}});
+    if let Some(source) = board_source {
+        receipt["task_board_source"] = json!(source);
+    }
+    let confirmed_event = db.append_event(
+        &ctx.project_id,
+        EventKind::ToolResult,
+        receipt,
+        Some(&ctx.agent_id),
+        ctx.stage_run_id.as_deref(),
+    )?;
     clear_ready_card(db, ctx, id)?;
     if uncertain {
         let code = result.as_ref().err().map(crate::errcode::ErrorCode::code);
         expose_unknown(db, ctx, id, &action.tool, code.as_deref(), started)?;
     }
+    // DeepSeek search usage belongs to the same action transaction as its
+    // ToolResult. This is the sole owner for ordinary, approved, and resumed
+    // dispatches; post-turn callers must not append duplicate fee facts.
+    if action.tool == "web_search"
+        && ctx
+            .websearch
+            .as_ref()
+            .is_some_and(|backend| backend.name() == "deepseek")
+    {
+        match result {
+            Ok(output) => crate::usage::record_search_success_for_action(
+                db,
+                ctx,
+                Some(id),
+                output["results"]
+                    .as_array()
+                    .is_some_and(|results| !results.is_empty()),
+            )?,
+            Err(ToolError::OutcomeUnknown(_)) => {
+                crate::usage::record_search_outcome_for_action(db, ctx, Some(id), true)?
+            }
+            Err(ToolError::SupplierRejected { .. }) => {
+                crate::usage::record_search_outcome_for_action(db, ctx, Some(id), false)?
+            }
+            Err(_) => {}
+        }
+    }
     tx.commit()?;
-    Ok(())
+    Ok(confirmed_event)
 }
 
 pub(crate) fn expose_unknown(
@@ -322,7 +393,14 @@ pub(crate) fn expose_unknown(
             Some(&key),
         )?;
     }
-    crate::diag::note(
+    // An Action id is only a durable intent, not proof that this producer may
+    // navigate to it. Validate ownership and the persisted tool event in the
+    // same project DB before emitting a clickable reference; guessing across
+    // p1 reuse would cost a false-positive side effect during investigation.
+    let reference = validated_diag_reference(db, ctx, id);
+    crate::diag::note_scoped_with_reference(
+        crate::diag::current_scope().as_ref(),
+        reference,
         crate::diag::CLASS_REJECT,
         true,
         Some(&ctx.project_id),
@@ -336,10 +414,77 @@ pub(crate) fn expose_unknown(
     Ok(())
 }
 
+fn validated_diag_reference(
+    db: &Db,
+    ctx: &ToolContext,
+    id: &str,
+) -> Option<crate::diag::DiagReference> {
+    let action = get(db, &ctx.project_id, id).ok()?;
+    if action.agent_id != ctx.agent_id || action.stage_run_id != ctx.stage_run_id {
+        return None;
+    }
+    let event: Option<(i64, String)> = db
+        .conn()
+        .query_row(
+            "SELECT id, json_extract(payload,'$.tool') FROM events
+             WHERE project_id=?1 AND agent_id=?2 AND stage_run_id IS ?3
+               AND kind IN ('tool_called','tool_result')
+               AND json_extract(payload,'$.action_id')=?4
+             ORDER BY id DESC LIMIT 1",
+            rusqlite::params![ctx.project_id, ctx.agent_id, ctx.stage_run_id, id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    validated_event_reference(id, &action.tool, event)
+}
+
+fn validated_event_reference(
+    id: &str,
+    action_tool: &str,
+    event: Option<(i64, String)>,
+) -> Option<crate::diag::DiagReference> {
+    let (event_id, event_tool) = event?;
+    // An event for the same action id is not sufficient: legacy/corrupt rows
+    // can reuse ids across tools. Only the action's own tool is a trusted
+    // navigation target; otherwise omit the reference (false negatives cost
+    // one manual lookup, false positives can hide an unrelated side effect).
+    if event_tool != action_tool {
+        return None;
+    }
+    Some(crate::diag::DiagReference::Action {
+        id: id.to_owned(),
+        event_id: Some(event_id),
+    })
+}
+
+#[cfg(test)]
+mod diagnostic_reference_tests {
+    use super::validated_event_reference;
+
+    #[test]
+    fn action_reference_requires_matching_current_tool_event() {
+        assert!(validated_event_reference("a", "fs_write", None).is_none());
+        assert!(validated_event_reference("a", "fs_write", Some((7, "bash".into()))).is_none());
+        let reference = validated_event_reference("a", "fs_write", Some((7, "fs_write".into())));
+        assert!(matches!(
+            reference,
+            Some(crate::diag::DiagReference::Action {
+                event_id: Some(7),
+                ..
+            })
+        ));
+    }
+}
+
 /// Called by Workbench startup or D10 explicit evaluation recovery holding the
 /// exclusive driver/work leases. Read-only/control opens never recover live work.
 pub(crate) fn recover(db: &Db, project: &str) -> Result<(), ToolError> {
     let started = std::time::Instant::now();
+    if let Err(e) = crate::action_timing::recover(db, project) {
+        log::debug!("action timing recovery unavailable: {e}");
+    }
     migrate_legacy_cards(db, project)?;
     let ids: Vec<String> = {
         let mut st = db.conn().prepare(
@@ -352,6 +497,27 @@ pub(crate) fn recover(db: &Db, project: &str) -> Result<(), ToolError> {
     };
     for id in ids {
         let action = get(db, project, &id)?;
+        // Only a new execution-start receipt can prove which frozen search
+        // backend owned this action. Legacy rows without that receipt stay
+        // unknown without inventing a DeepSeek fee fact.
+        let search_backend: Option<String> = db
+            .conn()
+            .query_row(
+                "SELECT CASE WHEN json_type(payload,'$.search_backend')='text'
+                         THEN json_extract(payload,'$.search_backend') ELSE NULL END
+                 FROM events
+                 WHERE project_id=?1 AND kind='system'
+                   AND json_extract(payload,'$.kind')='tool_execution_started'
+                   AND json_extract(payload,'$.action_id')=?2
+                 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![project, id],
+                // Old receipts and ordinary non-search starts legitimately
+                // carry JSON null; preserve that as an absent binding rather
+                // than rejecting Workbench reopen (R02 review, D05).
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
         let ctx = ToolContext {
             project_id: project.into(),
             agent_id: action.agent_id,
@@ -365,7 +531,10 @@ pub(crate) fn recover(db: &Db, project: &str) -> Result<(), ToolError> {
         if action.state == "executing" || recovered_retry {
             db.conn()
                 .execute("UPDATE tool_actions SET state='unknown' WHERE id=?1", [&id])?;
-            db.append_event(project,EventKind::ToolResult,json!({"action_id":id,"tool":action.tool,"state":"unknown","ok":null,"result":{"error":"execution interrupted; outcome requires reconciliation"}}),Some(&ctx.agent_id),ctx.stage_run_id.as_deref())?;
+            db.append_event(project,EventKind::ToolResult,json!({"action_id":id,"tool":action.tool,"state":"unknown","ok":null,"discovery":true,"result":{"error":"execution interrupted; outcome requires reconciliation"}}),Some(&ctx.agent_id),ctx.stage_run_id.as_deref())?;
+            if action.tool == "web_search" && search_backend.as_deref() == Some("deepseek") {
+                crate::usage::record_search_outcome_for_action(db, &ctx, Some(&id), true)?;
+            }
         }
         if action.state == "authorized" && !recovered_retry {
             expose_ready(db, &ctx, &id)?;
@@ -416,6 +585,7 @@ pub(crate) fn fail_authorized(
         rusqlite::params![ctx.project_id,id,reason],
     )?;
     if changed == 1 {
+        boundary(db, ctx, id, Boundary::Stopped);
         let action = get(db, &ctx.project_id, id)?;
         db.append_event(&ctx.project_id, EventKind::ToolResult,
             json!({"action_id":id,"tool":action.tool,"state":"failed","ok":false,"error":reason,"reason":"saved_permission_not_executed"}),
@@ -651,6 +821,7 @@ pub(crate) fn authorize_idempotent_retry(
     let tx = db.conn().unchecked_transaction()?;
     let changed = db.conn().execute("UPDATE tool_actions SET state='authorized' WHERE id=?1 AND project_id=?2 AND state='unknown' AND NOT EXISTS(SELECT 1 FROM action_resolutions r WHERE r.action_id=?1) AND EXISTS(SELECT 1 FROM action_retry_contracts c WHERE c.action_id=?1 AND c.stable_key=?1 AND c.contract_version=?3 AND c.expires_at_ms>?4)", rusqlite::params![id,ctx.project_id,contract.version,now_ms()])?;
     if changed == 1 {
+        boundary(db, ctx, id, Boundary::Granted);
         db.conn().execute(
             "UPDATE action_retry_contracts SET retry_authorized=1 WHERE action_id=?1",
             [id],
@@ -781,6 +952,7 @@ pub(crate) fn new_owner_attempt(
     reason: &str,
     accepts_duplicate: bool,
     actor: &str,
+    generation: Option<&str>,
 ) -> Result<Action, ToolError> {
     let started = std::time::Instant::now();
     if !accepts_duplicate || reason.trim().is_empty() {
@@ -816,12 +988,13 @@ pub(crate) fn new_owner_attempt(
     // Reliability 11: reject other unresolved actions before linking a pending
     // attempt; linking first can make two recovery attempts block each other.
     ensure_clear_except(db, ctx, id)?;
-    let next = prepare(
+    let next = prepare_bound(
         db,
         ctx,
         &original.tool,
         &original.input,
         Some(&format!("owner-new-attempt:{id}")),
+        generation,
     )?;
     db.conn().execute("INSERT INTO action_resolutions(action_id,decision,reason,actor,next_action_id) VALUES (?1,'new_attempt',?2,?4,?3)", [id,reason,&next.id,actor])?;
     db.append_event(&ctx.project_id,EventKind::ToolResult,json!({"action_id":id,"tool":original.tool,"state":"unknown","ok":null,"resolution":"new_attempt","actor":actor,"reason":reason,"next_action_id":next.id}),Some(&ctx.agent_id),ctx.stage_run_id.as_deref())?;
@@ -874,6 +1047,7 @@ pub(crate) fn fail_unstarted_attempt(
         rusqlite::params![ctx.project_id, id, error.to_string()],
     )?;
     if changed == 1 {
+        boundary(db, ctx, id, Boundary::Stopped);
         let action = get(db, &ctx.project_id, id)?;
         db.append_event(&ctx.project_id, EventKind::ToolResult,
             json!({"action_id":id,"tool":action.tool,"state":"failed","ok":false,"error":error.to_string(),"reason":"preflight_rejected"}),

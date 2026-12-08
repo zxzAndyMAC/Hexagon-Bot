@@ -2,8 +2,9 @@
 import type { AttachRef } from "./AttachRef";
 import type { ElementRef } from "./ElementRef";
 import type { MessageToken } from "./MessageToken";
+import type { SearchSource } from "./SearchSource";
 
-export type MessageRow = { id: number, author: string, body: string, tokens: Array<MessageToken>, 
+export type MessageRow = { id: number, author: string, body: string, sources?: Array<SearchSource>, tokens: Array<MessageToken>, 
 /**
  * 票 03：图片附件引用（无附件为 []）。
  */

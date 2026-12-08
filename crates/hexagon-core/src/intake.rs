@@ -222,7 +222,7 @@ pub fn response_text(resp: &ChatResponse) -> String {
     resp.content
         .iter()
         .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()

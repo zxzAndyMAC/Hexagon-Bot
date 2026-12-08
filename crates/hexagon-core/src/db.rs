@@ -327,6 +327,54 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0067_release_target_card",
         include_str!("../migrations/0067_release_target_card.sql"),
     ),
+    (
+        "0068_execution_index",
+        include_str!("../migrations/0068_execution_index.sql"),
+    ),
+    (
+        "0069_execution_evidence",
+        include_str!("../migrations/0069_execution_evidence.sql"),
+    ),
+    (
+        "0070_request_attempts",
+        include_str!("../migrations/0070_request_attempts.sql"),
+    ),
+    (
+        "0071_child_dispatch",
+        include_str!("../migrations/0071_child_dispatch.sql"),
+    ),
+    (
+        "0072_request_timing",
+        include_str!("../migrations/0072_request_timing.sql"),
+    ),
+    (
+        "0073_mcp_generation",
+        include_str!("../migrations/0073_mcp_generation.sql"),
+    ),
+    (
+        "0074_search_citations",
+        include_str!("../migrations/0074_search_citations.sql"),
+    ),
+    (
+        "0075_experience_load_receipts",
+        include_str!("../migrations/0075_experience_load_receipts.sql"),
+    ),
+    (
+        "0076_task_board_receipt_source",
+        include_str!("../migrations/0076_task_board_receipt_source.sql"),
+    ),
+    (
+        "0077_hook_skill_receipts",
+        include_str!("../migrations/0077_hook_skill_receipts.sql"),
+    ),
+    (
+        "0078_hook_skill_delivery_attempts",
+        include_str!("../migrations/0078_hook_skill_delivery_attempts.sql"),
+    ),
+    (
+        "0079_hook_skill_freeze_state",
+        include_str!("../migrations/0079_hook_skill_freeze_state.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -337,6 +385,8 @@ pub enum DbError {
 
 pub struct Db {
     conn: Connection,
+    pub(crate) incarnation: std::sync::Arc<()>,
+    pub(crate) action_clock: std::sync::Arc<crate::action_timing::Clock>,
 }
 
 impl Db {
@@ -360,7 +410,11 @@ impl Db {
         if !current {
             return Err(DbError::Sqlite(rusqlite::Error::InvalidQuery));
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            incarnation: Default::default(),
+            action_clock: Default::default(),
+        })
     }
 
     /// 测试用：在 `path` 建一份只迁移到 `last`（含）的旧版本库，供「旧库升级读回」
@@ -393,6 +447,16 @@ impl Db {
         conn
     }
 
+    /// I07: the control connection must belong to this particular opening.
+    /// A path or p1 also matches a later reopening and independent memory DBs.
+    pub fn open_control_peer(&self) -> Result<Self, DbError> {
+        let path = self.path().ok_or(rusqlite::Error::InvalidQuery)?;
+        let mut peer = Self::open(path)?;
+        peer.incarnation = self.incarnation.clone();
+        peer.action_clock = self.action_clock.clone();
+        Ok(peer)
+    }
+
     /// 内存库，测试用。
     pub fn open_in_memory() -> Result<Self, DbError> {
         Self::init(Connection::open_in_memory()?)
@@ -404,7 +468,11 @@ impl Db {
         // 票 04/05：壳层在回合进行中用第二条连接写 owner 消息/暂停事件，
         // WAL 单写者瞬间撞车 → busy_timeout 兜底，不然偶发 SQLITE_BUSY。
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            incarnation: Default::default(),
+            action_clock: Default::default(),
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -500,6 +568,56 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn outbound_0078_upgrades_empty_w16_and_0077_without_historical_attempts() {
+        for last in [
+            None,
+            Some("0074_search_citations"),
+            Some("0077_hook_skill_receipts"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            if let Some(version) = last {
+                let old = Db::create_migrated_until(&path, version);
+                old.pragma_update(None, "foreign_keys", "ON").unwrap();
+                old.execute_batch("INSERT INTO projects(id,dir,name,mode) VALUES('p','fixture','fixture','pack');
+                    INSERT INTO events(id,project_id,kind,payload) VALUES(4,'p','system','{}');
+                    INSERT INTO usage(id,project_id,record_kind,request_id,request_state) VALUES(5,'p','request','historical','succeeded');").unwrap();
+                if version == "0077_hook_skill_receipts" {
+                    old.execute_batch("INSERT INTO hook_skill_events(event_key,envelope,matches_json) VALUES('e','{}','[]');
+                        INSERT INTO hook_skill_receipts(execution_key,event_key,snapshot) VALUES('x','e','{}');
+                        INSERT INTO hook_skill_deliveries(execution_key,request_id) VALUES('x',4);").unwrap();
+                }
+                drop(old);
+                assert!(Db::open_current(&path).is_err());
+            }
+            for _ in 0..2 {
+                let db = Db::open(&path).unwrap();
+                let n = |sql: &str| {
+                    db.conn()
+                        .query_row(sql, [], |r| r.get::<_, i64>(0))
+                        .unwrap()
+                };
+                assert_eq!(n("SELECT COUNT(*) FROM schema_migrations WHERE version='0078_hook_skill_delivery_attempts'"),1);
+                assert_eq!(n("SELECT COUNT(*) FROM hook_skill_delivery_attempts"), 0);
+                assert_eq!(n("SELECT COUNT(*) FROM usage WHERE id=5 AND request_id='historical' AND request_state='succeeded'"),i64::from(last.is_some()));
+                assert_eq!(n("SELECT COUNT(*) FROM hook_skill_deliveries WHERE execution_key='x' AND request_id=4"),i64::from(last==Some("0077_hook_skill_receipts")));
+                assert_eq!(n("SELECT COUNT(*) FROM pragma_foreign_key_list('hook_skill_delivery_attempts')"),3);
+                assert_eq!(n("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+                assert_eq!(n("SELECT COUNT(*) FROM pragma_table_info('hook_skill_delivery_attempts') WHERE (name='execution_key' AND pk=1) OR (name='usage_row_id' AND pk=2)"),2);
+                assert!(db
+                    .conn()
+                    .execute(
+                        "INSERT INTO hook_skill_delivery_attempts VALUES('missing',4,5,?1)",
+                        ["0".repeat(64)]
+                    )
+                    .is_err());
+                drop(db);
+                Db::open_current(&path).unwrap();
+            }
+        }
     }
 
     /// ADR 0093 / 0064: a pre-rename database reads back as push — cards keep

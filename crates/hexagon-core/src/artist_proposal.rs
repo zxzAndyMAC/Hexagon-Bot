@@ -178,7 +178,7 @@ fn draw(
     revision: u32,
 ) -> Result<ItemRec, ArtistError> {
     let summary = duty_summary_of(cx.db, cx.project_id, role);
-    cx.db.append_event(
+    let event = cx.db.append_event(
         cx.project_id,
         EventKind::System,
         json!({"kind":IMAGE_REQUEST,"speaker":ARTIST_ROLE,"speaker_code":ARTIST_CODE,
@@ -188,7 +188,7 @@ fn draw(
         cx.stage_run_id,
     )?;
     let started = std::time::Instant::now();
-    let result = generate_metered(cx, ep, prompt)?;
+    let result = generate_metered(cx, ep, prompt, event, proposal_id)?;
     let mut rec = ItemRec {
         role: role.into(),
         prompt: prompt.into(),
@@ -214,23 +214,37 @@ fn generate_metered(
     cx: &DrawCtx,
     ep: &ImageEndpoint,
     prompt: &str,
+    event: i64,
+    proposal: &str,
 ) -> Result<Result<image_gen::Generated, image_gen::ImageFailure>, ArtistError> {
-    if crate::usage::enforce_cap(cx.db, cx.project_id)? {
+    let Some(flight) =
+        crate::usage::begin_image(cx.db, cx.root, cx.project_id, event, proposal, &ep.model)?
+    else {
         return Ok(Err(image_gen::ImageFailure {
             code: "budget_exhausted",
             status: None,
         }));
-    }
+    };
+    crate::request_timing::dispatched(crate::request_timing::TimingSource::Image, false);
     let r = image_gen::generate(ep, prompt);
+    let timing = flight
+        .capture
+        .finish(if r.is_ok() { "succeeded" } else { "failed" });
     crate::usage::record_artist_image(
         cx.db,
         cx.root,
         cx.project_id,
         cx.stage_run_id,
         &ep.model,
-        r.is_ok(),
-        r.as_ref().ok().and_then(|g| g.usage),
+        event,
+        proposal,
+        &flight.id,
+        timing,
+        &r,
     )?;
+    if flight.fresh {
+        let _ = flight.lock.set_len(0);
+    }
     Ok(r)
 }
 

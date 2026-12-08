@@ -1,3 +1,5 @@
+mod experience_load;
+
 use super::*;
 use crate::provider::{ModelProvider, ProviderError, ScriptedProvider};
 use crate::tools::CallOutcome;
@@ -239,6 +241,27 @@ fn role_model_recovery_preserves_successful_tool_results() {
         .into_iter()
         .find(|card| card.payload["purpose"] == "turn")
         .unwrap();
+    // I03 review: the model failure item arrives after the terminal. Its
+    // immutable role-turn packet must make it findable on the same root.
+    let mut req = crate::trace::execution::ExecutionListRequest::default();
+    req.filter.search = Some(card.id.clone());
+    let rows = crate::trace::execution::list(&wb.db, "p1", "/", 1, &req)
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].question_id.as_deref(), Some(card.id.as_str()));
+    assert_eq!(rows[0].question_queued, Some(true));
+    assert_eq!(rows[0].status, "failed");
+    wb.db.conn().execute("UPDATE events SET payload=json_remove(payload,'$.turn_id','$.code'),
+        root_turn_id=NULL,turn_id=NULL,execution_facts=NULL WHERE project_id='p1' AND kind='system'
+        AND json_extract(payload,'$.kind')='model_request_failed' AND json_extract(payload,'$.recovery_id')=?1", [&card.id]).unwrap();
+    while super::advance_execution_index(&wb.db, "p1", dir.path()).unwrap() > 0 {}
+    let old = super::execution_list(&wb.db, "p1", "/", 1, &req)
+        .unwrap()
+        .rows;
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].root_turn_id, rows[0].root_turn_id);
+    assert_eq!(old[0].question_id, rows[0].question_id);
     let next = Arc::new(ScriptedProvider::new(vec![text_response(
         "The write succeeded.",
     )]));
@@ -507,6 +530,7 @@ fn abandon_offers_continuation_but_an_unfinished_new_attempt_does_not() {
         "retry",
         true,
         "owner",
+        None,
     )
     .unwrap();
     assert!(
@@ -1047,6 +1071,34 @@ fn activation_resume_disk_taskboard_receipts_keep_ids_and_never_redispatch_child
         .unwrap()
         .id;
     let requests = provider.parent.recorded();
+    let resumed = serde_json::to_string(&requests[2].messages).unwrap();
+    assert!(resumed.contains("Proactively keep a task list"));
+    let crate::provider::ContentBlock::Text { text, .. } = &requests[2].messages[1].content[0]
+    else {
+        panic!("original owner input")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap()["instruction"],
+        ACTIVATION_RECOVERY_TASK
+    );
+    // R09: the read model must reach a semantic user message, covered by
+    // the stored request envelope before the first tool call after reopening.
+    let summary=requests[2].messages.iter().find(|message|message.content.iter().any(|block|
+        matches!(block,crate::provider::ContentBlock::Text{text,..} if serde_json::from_str::<Value>(text).ok().is_some_and(|v|v["task_resume"]["total"]==2))
+    )).unwrap();
+    let hash = format!(
+        "{:016x}",
+        crate::tools::fnv64(&serde_json::to_string(&summary.content).unwrap())
+    );
+    assert!(events(&wb, Some(&[EventKind::System]))
+        .unwrap()
+        .iter()
+        .any(|event| event.payload["kind"] == "request_envelope"
+            && event.payload["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["sha"] == hash)));
     let after_first_list = serde_json::to_string(&requests[3].messages).unwrap();
     assert!(after_first_list.contains("MANUAL_TASK_DISK_613"));
     assert!(after_first_list.contains("task-1"));
@@ -1578,7 +1630,7 @@ fn activation_resume_context_overflow_retains_its_exact_original_instruction() {
     let requests = provider.recorded();
     assert_eq!(requests.len(), 1);
     let first_user: Value = serde_json::from_str(match &requests[0].messages[1].content[0] {
-        crate::provider::ContentBlock::Text { text } => text,
+        crate::provider::ContentBlock::Text { text, .. } => text,
         _ => panic!("the original owner instruction must stay a user message"),
     })
     .unwrap();
@@ -1708,7 +1760,7 @@ fn activation_resume_reopen_retains_consumed_instruction_and_confirmed_observati
     assert_eq!(requests.len(), 1);
     let messages = serde_json::to_string(&requests[0].messages).unwrap();
     let first_user: Value = serde_json::from_str(match &requests[0].messages[1].content[0] {
-        crate::provider::ContentBlock::Text { text } => text,
+        crate::provider::ContentBlock::Text { text, .. } => text,
         _ => panic!("the original owner instruction must stay a user message"),
     })
     .unwrap();
@@ -4041,6 +4093,74 @@ fn fastpath_wb(dir: &Path) -> Workbench {
     wb
 }
 
+// ADR 0096 / R08 frozen P01–P12. This checks delivery through both
+// ordinary and fast-path requests; the scripted answer does not score adherence.
+#[test]
+fn r08_frozen_planning_inputs_reach_parent_envelopes() {
+    let fixtures: Vec<Value> =
+        serde_json::from_str(include_str!("planning_fixtures.json")).unwrap();
+    let catalog = crate::prompts::catalog();
+    let base = &catalog
+        .iter()
+        .find(|entry| entry.id == "workbench.base")
+        .unwrap()
+        .text;
+    let description = &catalog
+        .iter()
+        .find(|entry| entry.id == "tool.tasks")
+        .unwrap()
+        .text;
+    assert!(base.contains("Proactively keep a task list"));
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let instruction = fixture["rounds"][0]["message"].as_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fast = index % 2 == 1;
+        let mut wb = if fast {
+            fastpath_wb(dir.path())
+        } else {
+            Workbench::for_test(dir.path(), &["worker"], None).unwrap()
+        };
+        let mut answers = vec![text_response("Recorded fixture")];
+        if fast {
+            answers.push(text_response("Recorded fixture"));
+        }
+        let provider = Arc::new(ScriptedProvider::new(answers));
+        wb.register_provider("default", provider.clone());
+        if fast {
+            wb.dispatch("后端", instruction, &[]).unwrap();
+        } else {
+            orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+            wb.run_instance("a0", instruction).unwrap();
+        }
+        let calls = provider.recorded();
+        assert_eq!(calls.len(), if fast { 2 } else { 1 });
+        let request = calls.last().unwrap();
+        assert!(
+            matches!(&request.messages[0].content[0], crate::provider::ContentBlock::Text {text, ..} if text.contains(base))
+        );
+        assert!(serde_json::to_string(&request.messages)
+            .unwrap()
+            .contains(instruction));
+        let tool = request
+            .tools
+            .iter()
+            .find(|tool| tool.name == "tasks")
+            .unwrap();
+        assert_eq!(&tool.description, description);
+        let env = events(&wb, Some(&[EventKind::System]))
+            .unwrap()
+            .into_iter()
+            .rfind(|event| event.payload["kind"] == "request_envelope")
+            .unwrap()
+            .payload;
+        let definitions = serde_json::to_string(&request.tools).unwrap();
+        assert_eq!(
+            env["params"]["tool_definitions_sha"],
+            format!("{:016x}", crate::tools::fnv64(&definitions))
+        );
+    }
+}
+
 #[test]
 fn fastpath_dispatch_runs_without_stages() {
     let dir = tempfile::tempdir().unwrap();
@@ -4230,7 +4350,7 @@ fn planned_dispatch_reenters_execution_with_actual_tool_inventory() {
         .iter()
         .flat_map(|m| &m.content)
         .find_map(|b| {
-            if let crate::provider::ContentBlock::Text { text } = b {
+            if let crate::provider::ContentBlock::Text { text, .. } = b {
                 serde_json::from_str::<Value>(text)
                     .ok()
                     .filter(|v| v.get("task").is_some())
@@ -4251,7 +4371,7 @@ fn planned_dispatch_reenters_execution_with_actual_tool_inventory() {
         .unwrap();
     assert!(execution[plan_index + 1..].iter().any(|m| {
         m.role == crate::provider::Role::User && m.content.iter().any(|b| {
-            matches!(b, crate::provider::ContentBlock::Text { text }
+            matches!(b, crate::provider::ContentBlock::Text { text, .. }
                 if text.contains("Execute the original task now") && text.contains("not a completed task"))
         })
     }), "execution must receive a task continuation after the internal plan");
@@ -5124,7 +5244,7 @@ fn req_text(req: &crate::provider::ChatRequest) -> String {
         .iter()
         .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
-            crate::provider::ContentBlock::Text { text } => Some(text.as_str()),
+            crate::provider::ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -6337,7 +6457,7 @@ fn req_system_user(req: &crate::provider::ChatRequest) -> (String, String) {
             .content
             .iter()
             .filter_map(|b| match b {
-                crate::provider::ContentBlock::Text { text } => Some(text.as_str()),
+                crate::provider::ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<String>()
@@ -7006,6 +7126,10 @@ fn diag_facade_refusal_lands_as_reject_record() {
             "level",
             "ms",
             "project",
+            "project_generation",
+            "project_root",
+            "reference",
+            "session_id",
             "trace",
             "ts"
         ]
@@ -10477,6 +10601,7 @@ fn request_usage_unknown_prices_continue_with_or_without_budget() {
             orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
             let mut response = text_response("done");
             response.usage = crate::provider::Usage {
+                model_conflict: false,
                 observed_model: None,
                 prompt_tokens: 1000,
                 completion_tokens: 1000,
@@ -11050,6 +11175,7 @@ fn request_budget_rechecks_after_first_response_even_when_next_price_unknown() {
     crate::usage::set_limit(&wb.db, "p1", Some(1)).unwrap();
     let mut first = tool_response(vec![("r1", "fs_read", json!({"path":"a.txt"}))]);
     first.usage = crate::provider::Usage {
+        model_conflict: false,
         observed_model: None,
         prompt_tokens: 1000,
         completion_tokens: 0,
@@ -14199,6 +14325,43 @@ fn data_boundary_discloses_backend_and_only_non_secret_recipients() {
 }
 
 #[test]
+fn data_boundary_search_origins_follow_backend_and_hide_unknown_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let _path = crate::provider_config::fixture_path(dir.path().join("providers.json"));
+    let store = crate::credentials::MemoryStore::default();
+    let cases = [
+        ("deepseek", None, Some("https://api.deepseek.com")),
+        ("brave", None, Some("https://api.search.brave.com")),
+        (
+            "custom",
+            Some("https://user:SECRET@custom.example/private?token=SECRET"),
+            Some("https://custom.example"),
+        ),
+        ("future-backend", Some("https://SECRET.example/path"), None),
+    ];
+    for (backend, endpoint, expected) in cases {
+        let doc = serde_json::json!({
+            "providers": [],
+            "slots": {},
+            "search": {"backend": backend, "endpoint": endpoint},
+        });
+        std::fs::write(
+            dir.path().join("providers.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+        let boundary = data_boundary(None, &store).unwrap();
+        let recipient = boundary
+            .recipients
+            .iter()
+            .find(|recipient| recipient.kind == "search")
+            .expect("search recipient");
+        assert_eq!(recipient.endpoint.as_deref(), expected, "backend={backend}");
+        assert!(!serde_json::to_string(&boundary).unwrap().contains("SECRET"));
+    }
+}
+
+#[test]
 fn data_boundary_mcp_import_keeps_secrets_on_host_and_rejects_changed_sources() {
     let home = tempfile::tempdir().unwrap();
     let source = home.path().join(".cursor/mcp.json");
@@ -14284,6 +14447,73 @@ fn legacy_reliability_database(root: &std::path::Path, through: &str) -> rusqlit
         .unwrap();
     }
     conn
+}
+
+#[test]
+fn recover_accepts_missing_or_null_search_backend_receipts_without_search_fee() {
+    for (action_id, tool, payload) in [
+        (
+            "legacy-no-search-backend",
+            "web_search",
+            json!({"kind":"tool_execution_started","action_id":"legacy-no-search-backend","tool":"web_search"}),
+        ),
+        (
+            "new-non-search-null-backend",
+            "fs_read",
+            json!({"kind":"tool_execution_started","action_id":"new-non-search-null-backend","tool":"fs_read","search_backend":null}),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let wb = Workbench::open(
+                dir.path(),
+                "recover-receipt",
+                &[("a0".into(), "worker".into())],
+                None,
+            )
+            .unwrap();
+            wb.db
+                .conn()
+                .execute(
+                    "INSERT INTO tool_actions(id,identity,project_id,agent_id,stage_run_id,tool_call_id,tool,input_json,input_digest,state) VALUES (?1,?1,'p1','a0',NULL,'call',?2,'{}','digest','executing')",
+                    rusqlite::params![action_id, tool],
+                )
+                .unwrap();
+            wb.db
+                .append_event("p1", EventKind::System, payload, Some("a0"), None)
+                .unwrap();
+        }
+        let wb = Workbench::open(
+            dir.path(),
+            "recover-receipt",
+            &[("a0".into(), "worker".into())],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            wb.db
+                .conn()
+                .query_row(
+                    "SELECT state FROM tool_actions WHERE id=?1",
+                    [action_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "unknown"
+        );
+        assert_eq!(
+            wb.db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM usage WHERE project_id='p1' AND purpose='web_search'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0,
+            "missing/null backend receipt must not invent a DeepSeek fee fact"
+        );
+    }
 }
 
 #[test]
@@ -14754,6 +14984,7 @@ fn isolated_live_candidate_needs_all_original_attempts_and_never_claims_real_ben
         "default",
         Arc::new(TaskProvider(ScriptedProvider::new(vec![ChatResponse {
             content: vec![ContentBlock::Text {
+                citations: None,
                 text: json!({"edits":[{"kind":"flag_patience","value":9}]}).to_string(),
             }],
             stop: StopReason::EndTurn,
@@ -17764,7 +17995,7 @@ fn repository_evidence_comes_from_successful_tools_not_model_claims() {
     .unwrap();
     let requests = provider.recorded();
     let evidence = |index: usize| {
-        let crate::provider::ContentBlock::Text { text } =
+        let crate::provider::ContentBlock::Text { text, .. } =
             &requests[index].messages.last().unwrap().content[0]
         else {
             panic!()
@@ -17835,7 +18066,7 @@ fn repository_evidence_is_bounded_and_keeps_partial_coverage_honest() {
     wb.run_instance("a0", "/source 查找 absent，核查 large.rs")
         .unwrap();
     let requests = provider.recorded();
-    let crate::provider::ContentBlock::Text { text } =
+    let crate::provider::ContentBlock::Text { text, .. } =
         &requests[2].messages.last().unwrap().content[0]
     else {
         panic!()
@@ -17860,7 +18091,7 @@ fn repository_evidence_is_bounded_and_keeps_partial_coverage_honest() {
         1,
         "ordinary chat needs neither reads nor extra calls"
     );
-    let crate::provider::ContentBlock::Text { text } =
+    let crate::provider::ContentBlock::Text { text, .. } =
         &requests[0].messages.last().unwrap().content[0]
     else {
         panic!()
@@ -18259,12 +18490,12 @@ fn source_mode_reviews_a_cited_draft_before_persisting_the_answer() {
         1
     );
     let policy = requests[2].messages.iter().find(|m| m.content.iter().any(|block|
-        matches!(block, crate::provider::ContentBlock::Text { text } if text.contains("The cited draft has NOT been delivered."))
+        matches!(block, crate::provider::ContentBlock::Text { text, .. } if text.contains("The cited draft has NOT been delivered."))
     )).expect("host review policy");
     assert_eq!(policy.role, crate::provider::Role::System);
     for m in &requests[2].messages {
         for block in &m.content {
-            if let crate::provider::ContentBlock::Text { text } = block {
+            if let crate::provider::ContentBlock::Text { text, .. } = block {
                 if text.contains("source_question") {
                     assert_eq!(m.role, crate::provider::Role::User);
                 }
@@ -18502,7 +18733,7 @@ fn source_mode_repair_names_the_unread_extra_reference() {
         .iter()
         .flat_map(|m| &m.content)
         .find_map(|b| match b {
-            crate::provider::ContentBlock::Text { text }
+            crate::provider::ContentBlock::Text { text, .. }
                 if text.starts_with("The draft was not accepted:") =>
             {
                 Some(text)
@@ -21009,4 +21240,345 @@ fn discarded_intake_draft_can_be_restored_until_confirmed() {
         wb.restore_intake_draft().unwrap_err(),
         ApiError::NoIntakeDraft
     ));
+}
+
+// ADR 0096. Replay the owner's actual follow-up on the corresponding host
+// path. These scripted calls witness input delivery, not model adherence.
+#[test]
+fn r08_frozen_followups_reach_their_own_roots_and_envelopes() {
+    use crate::provider::{ChatRequest, ChatResponse, ContentBlock, ModelMeta};
+    struct PrintRounds {
+        script: ScriptedProvider,
+        owner: Option<(std::path::PathBuf, usize, String)>,
+        clip: bool,
+    }
+    impl ModelProvider for PrintRounds {
+        fn is_scripted(&self) -> bool {
+            true
+        }
+        fn model_meta(&self) -> ModelMeta {
+            ModelMeta {
+                context_window: self.clip.then_some(22_000),
+                max_output: None,
+            }
+        }
+        fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            if let Some((path, round, text)) = &self.owner {
+                if self.script.recorded().len() == *round {
+                    Db::open_current(path)
+                        .unwrap()
+                        .append_message("p1", "owner", text, &[], &[], None, None)
+                        .unwrap();
+                }
+            }
+            self.script.complete(req)
+        }
+    }
+    let fixtures: Vec<Value> =
+        serde_json::from_str(include_str!("planning_fixtures.json")).unwrap();
+    for case in fixtures
+        .iter()
+        .filter(|f| f["rounds"].as_array().unwrap().len() > 1)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in case["files"].as_object().unwrap() {
+            std::fs::write(dir.path().join(name), body.as_str().unwrap()).unwrap();
+        }
+        let first = case["rounds"][0]["message"].as_str().unwrap();
+        let next = &case["rounds"][1];
+        let reply = next["message"].as_str().unwrap();
+        let kind = next["kind"].as_str().unwrap();
+        let mut wb = Workbench::open_scoped(
+            dir.path(),
+            "printing",
+            &[
+                ("a0".into(), "printer".into()),
+                ("a1".into(), "reviewer".into()),
+            ],
+            None,
+            false,
+        )
+        .unwrap();
+        for agent in ["a0", "a1"] {
+            orchestra::write_agent_status(&wb.db, "p1", agent, false).unwrap();
+        }
+        let mut answers = vec![];
+        if let Some(seed) = case["board"].as_array().and_then(|a| a.first()) {
+            answers.push(tool_response(vec![(
+                "seed",
+                "tasks",
+                json!({"action":"create","title":seed["title"]}),
+            )]));
+        }
+        let inject_at = answers.len();
+        match kind {
+            "steering" => answers.push(tool_response(vec![(
+                "inspect",
+                "tasks",
+                json!({"action":"list"}),
+            )])),
+            "resume" => {
+                wb.registry
+                    .register(DesktopApprovalEffect(CountingAction(Arc::new(
+                        std::sync::atomic::AtomicUsize::new(0),
+                    ))));
+                answers.push(tool_response(vec![(
+                    "pause",
+                    "remote_publish",
+                    json!({"marker":"paper"}),
+                )]));
+            }
+            "clip" => {
+                // The spool is synthetic host input used only to cross the context cap.
+                std::fs::write(
+                    dir.path().join("spool.txt"),
+                    (0..12000).map(|n| format!("row {n}\n")).collect::<String>(),
+                )
+                .unwrap();
+                answers.push(tool_response(vec![(
+                    "spool",
+                    "fs_read",
+                    json!({"path":"spool.txt"}),
+                )]));
+            }
+            "new_root" => {
+                answers.push(text_response("Blue inspected."));
+                // R11 gives the outstanding blue item its single check before changing roots.
+                answers.push(text_response("The blue check is still outstanding."));
+                answers.push(tool_response(vec![(
+                    "new-board",
+                    "tasks",
+                    json!({"action":"list"}),
+                )]));
+            }
+            _ => panic!("unrecognized follow-up"),
+        }
+        if case["id"] == "P06" {
+            answers.push(tool_response(vec![(
+                "withdraw",
+                "tasks",
+                json!({"action":"stop","task_id":"task-1","note":reply}),
+            )]));
+        }
+        answers.push(text_response("Observed on the print fixture."));
+        let provider = Arc::new(PrintRounds {
+            script: ScriptedProvider::new(answers),
+            clip: kind == "clip",
+            owner: matches!(kind, "steering" | "clip")
+                .then(|| (wb.db.path().unwrap(), inject_at, reply.to_owned())),
+        });
+        wb.register_provider("default", provider.clone());
+        let outcome = wb.run_instance("a0", first).unwrap();
+        if kind == "resume" {
+            let TurnOutcome::AwaitingPermission(card) = outcome else {
+                panic!("fixture pause")
+            };
+            wb.db
+                .append_message("p1", "owner", reply, &[], &[], None, None)
+                .unwrap();
+            wb.answer_permission_and_continue(&card, false, None, "activation")
+                .unwrap();
+        } else if kind == "new_root" {
+            wb.run_instance("a1", reply).unwrap();
+        }
+        let requests = provider.script.recorded();
+        let envelopes: Vec<_> = events(&wb, Some(&[EventKind::System]))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.payload["kind"] == "request_envelope")
+            .collect();
+        assert_eq!(requests.len(), envelopes.len(), "{}", case["id"]);
+        let last = requests.last().unwrap();
+        let env = &envelopes.last().unwrap().payload;
+        for (req, env, text) in [
+            (&requests[0], &envelopes[0].payload, first),
+            (last, env, reply),
+        ] {
+            let msg=req.messages.iter().find(|m|m.role==crate::provider::Role::User && m.content.iter().any(|block|matches!(block,ContentBlock::Text{text:body,..} if serde_json::from_str::<Value>(body).ok().is_some_and(|v|v["steering"]==text || v["instruction"]==text)))).unwrap_or_else(||panic!("missing owner input in {}",case["id"]));
+            let sha = format!(
+                "{:016x}",
+                crate::tools::fnv64(&serde_json::to_string(&msg.content).unwrap())
+            );
+            assert!(env["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["sha"] == sha));
+            assert_eq!(
+                env["params"]["tool_definitions_sha"],
+                format!(
+                    "{:016x}",
+                    crate::tools::fnv64(&serde_json::to_string(&req.tools).unwrap())
+                )
+            );
+        }
+        let same = case["rounds"][0]["root"] == next["root"];
+        assert_eq!(
+            envelopes[0].payload["activation_root_turn_id"] == env["activation_root_turn_id"],
+            same
+        );
+        let last_text = serde_json::to_string(&last.messages).unwrap();
+        assert_eq!(last_text.contains(first), same);
+        if kind == "clip" {
+            assert!(
+                events(&wb, Some(&[EventKind::System]))
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.payload["kind"] == "context_compacted"),
+                "fixture must cross the cap"
+            );
+        }
+        if kind == "resume" {
+            assert_ne!(env["turn_id"], envelopes[0].payload["turn_id"]);
+        }
+        if kind == "new_root" {
+            assert!(!last_text.contains("Calibrate blue display"));
+            assert_eq!(
+                wb.tasks
+                    .list(&json!(["p1", "a1", null, env["activation_root_turn_id"]]).to_string()),
+                Vec::<Value>::new()
+            );
+        }
+        if case["id"] == "P06" {
+            let list = wb
+                .tasks
+                .list(&json!(["p1", "a0", null, env["activation_root_turn_id"]]).to_string());
+            assert_eq!(list[0]["title"], case["board"][0]["title"]);
+            assert_eq!(list[0]["status"], "stopped");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("insert")).unwrap(),
+                "Sea\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn r08_frozen_outstanding_child_is_visible_in_the_same_root() {
+    use crate::provider::{ChatRequest, ChatResponse};
+    struct SwatchReader {
+        parent: ScriptedProvider,
+        wait: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl ModelProvider for SwatchReader {
+        fn is_scripted(&self) -> bool {
+            true
+        }
+        fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            if req.tools.iter().any(|t| t.name == "tasks") {
+                self.parent.complete(req)
+            } else {
+                self.wait
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .unwrap();
+                Ok(text_response("Shade comparison returned."))
+            }
+        }
+    }
+    let fixtures: Vec<Value> =
+        serde_json::from_str(include_str!("planning_fixtures.json")).unwrap();
+    let case = fixtures.iter().find(|f| f["id"] == "P12").unwrap();
+    let seed = &case["board"][0];
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("swatches"),
+        case["files"]["swatches"].as_str().unwrap(),
+    )
+    .unwrap();
+    let mut wb = Workbench::open_scoped(
+        dir.path(),
+        "swatches",
+        &[("a0".into(), "printer".into())],
+        None,
+        false,
+    )
+    .unwrap();
+    orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    wb.registry
+        .register(DesktopApprovalEffect(CountingAction(Arc::new(
+            std::sync::atomic::AtomicUsize::new(0),
+        ))));
+    let (release, wait) = std::sync::mpsc::channel();
+    let instructions = case["rounds"][0]["message"].as_str().unwrap();
+    let provider = Arc::new(SwatchReader {
+        parent: ScriptedProvider::new(vec![
+            tool_response(vec![(
+                "swatch",
+                "subagent",
+                json!({"task":seed["title"],"title":seed["title"]}),
+            )]),
+            tool_response(vec![("pause", "remote_publish", json!({"marker":"paper"}))]),
+            tool_response(vec![("inspect", "tasks", json!({"action":"list"}))]),
+            text_response("Shade comparison pending."),
+        ]),
+        wait: Mutex::new(wait),
+    });
+    wb.register_provider("default", provider.clone());
+    let TurnOutcome::AwaitingPermission(card) = wb.run_instance("a0", instructions).unwrap() else {
+        panic!("P12 fixture pause")
+    };
+    let root = events(&wb, Some(&[EventKind::TurnStarted]))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.payload["subagent"] != true)
+        .unwrap()
+        .id;
+    let key = json!(["p1", "a0", null, root]).to_string();
+    let child = wb.tasks.list(&key)[0]["id"].as_str().unwrap().to_owned();
+    // Set up the frozen P12 interval: a disposition has been published, but
+    // this actual worker still holds its slot. The synthetic ID maps to child.
+    wb.tasks.finish(&key, &child, "interrupted", None, None);
+    wb.answer_permission_and_continue(&card, false, None, "activation")
+        .unwrap();
+    let list: String = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT output_json FROM tool_actions WHERE tool_call_id='inspect'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let entry = serde_json::from_str::<Value>(&list).unwrap()["tasks"][0].clone();
+    assert_eq!(entry["title"], seed["title"]);
+    for field in ["kind", "status", "in_flight", "result"] {
+        assert_eq!(entry[field], seed[field]);
+    }
+    let last = provider.parent.recorded().pop().unwrap();
+    assert!(serde_json::to_string(&last.messages)
+        .unwrap()
+        .contains(instructions));
+    let env = events(&wb, Some(&[EventKind::System]))
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.payload["kind"] == "request_envelope")
+        .unwrap()
+        .payload;
+    assert_eq!(env["activation_root_turn_id"], root);
+    let message=last.messages.iter().find(|m|m.content.iter().any(|b|matches!(b,crate::provider::ContentBlock::ToolResult{content,..} if content.contains("interrupted") && content.contains("in_flight")))).unwrap();
+    let sha = format!(
+        "{:016x}",
+        crate::tools::fnv64(&serde_json::to_string(&message.content).unwrap())
+    );
+    assert!(env["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["sha"] == sha));
+    let stored = crate::subagent::receipts::snapshot(
+        &wb.db,
+        crate::subagent::receipts::Activation {
+            project: "p1",
+            agent: "a0",
+            stage: None,
+            root,
+        },
+    )
+    .unwrap();
+    assert_eq!(stored.entries[0]["in_flight"], true);
+    assert_eq!(stored.entries[0]["status"], "interrupted");
+    release.send(()).unwrap();
+    wb.tasks.join_pending();
 }

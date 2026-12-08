@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import './i18n'
 import { SettingsPage } from './components/SettingsPage'
 import { api, type DiagRecord } from './api'
+import { useUiStore } from './store'
 
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -32,7 +33,7 @@ describe('SettingsPage projectless 门（收口回归）', () => {
     const team = vi.spyOn(api, 'team')
     const rules = vi.spyOn(api, 'permissionRules')
     const skills = vi.spyOn(api, 'listSkills')
-    const mcp = vi.spyOn(api, 'mcpServices')
+    const mcp = vi.spyOn(api, 'mcpConfiguration')
     const reviewer = vi.spyOn(api, 'reviewerMode')
     const usage = vi.spyOn(api, 'usage')
     const tpls = vi.spyOn(api, 'listRoleTemplates').mockResolvedValue([
@@ -204,13 +205,14 @@ describe('SettingsPage list|detail 分区', () => {
       { name: 'starting-peer', command: 'node', args: [], env: {}, cwd: null, disabled: false,
         transport: 'stdio', url: null, headers: {}, origin: 'global' },
     ])
-    vi.spyOn(api, 'mcpServices').mockResolvedValue([
-      { name: 'starting-peer', command: 'node', status: 'starting', tools: [], error: null },
-    ])
+    // I10 settings and capabilities share the versioned project-bound observation.
+    vi.spyOn(api, 'mcpConfiguration').mockResolvedValue({ saved: [], unreadable: [],
+      running: [{ name: 'starting-peer', version: 'candidate', running_version: null, captured_at: '2026-01-01', status: 'starting', announced_tools: [], reason: null }],
+    })
     const { el, root } = await render(<SettingsPage onBack={() => {}} />)
     await clickNav(el, 'MCP services')
     await clickText(el, 'starting-peer')
-    expect(el.textContent).toContain('Initializing…')
+    expect(el.textContent).toContain('Applying…')
     await act(async () => root.unmount())
   })
 
@@ -452,7 +454,8 @@ describe('SettingsPage list|detail 分区', () => {
 describe('SettingsPage 日志分区（diagnostic-records 票 01）', () => {
   const rec = (over: Partial<DiagRecord>): DiagRecord => ({
     ts: '2026-09-18T11:05:12Z', class: '判定', level: 'debug',
-    project: 'p1', agent: 'a0', activation: 'sr1', trace: '512',
+    project: 'p1', project_root: '/tmp/project', project_generation: 1, session_id: null, reference: null,
+    agent: 'a0', activation: 'sr1', trace: '512',
     branch: 'permission', code: 'autonomy_allow', ms: 3, ...over,
   })
   const ROWS: DiagRecord[] = [
@@ -461,16 +464,20 @@ describe('SettingsPage 日志分区（diagnostic-records 票 01）', () => {
     rec({ class: '拒绝', level: 'warn', branch: 'set_autonomy', code: 'gears_removed', agent: null, activation: null, trace: null }),
     rec({}),
     rec({ class: '槽位', level: 'warn', branch: 'execute_judgment', code: 'jev_unbound', trace: null }),
+    rec({ class: '拒绝', level: 'warn', branch: 'tool_action', code: 'outcome_unknown', reference: { kind: 'action', id: { id: 'action-real', event_id: 42 } } }),
+    rec({ class: '拒绝', level: 'warn', branch: 'tool_action', code: 'legacy_unknown', reference: { kind: 'action', id: { id: 'action-legacy', event_id: null } } }),
   ]
 
   beforeEach(() => {
+    useUiStore.setState({ projectRoot: '/tmp/project', projectGeneration: 1 })
     vi.spyOn(api, 'logEnabled').mockResolvedValue(true)
     // 过滤口径与 core records() 对齐——mock 不是替身语义，是同一份形状。
-    vi.spyOn(api, 'diagnosticRecords').mockImplementation(async (proj, cls) =>
-      ROWS.filter((r) => (cls ? r.class === cls : true)).filter((r) =>
+    vi.spyOn(api, 'diagnosticRecords').mockImplementation(async (proj, cls) => {
+      const records = ROWS.filter((r) => (cls ? r.class === cls : true)).filter((r) =>
         proj ? r.project === proj || r.class === '宿主' : r.class === '宿主',
-      ),
-    )
+      )
+      return { records, state: records.length ? 'records' : 'empty', dropped_lines: 0, truncated: false, unknown_count: 0 }
+    })
   })
   afterEach(() => vi.restoreAllMocks())
 
@@ -505,6 +512,67 @@ describe('SettingsPage 日志分区（diagnostic-records 票 01）', () => {
     expect(el.textContent).toContain('sr1')
     expect(el.textContent).toContain('512')
     root.unmount()
+  })
+
+  it('真实 unknown-action 引用经事件关联后可用现有 timeline jump 定位', async () => {
+    const jumped: number[] = []
+    const listen = (event: Event) => jumped.push((event as CustomEvent<number>).detail)
+    window.addEventListener('hexagon:timeline-jump', listen)
+    const { el, root } = await render(<SettingsPage onBack={() => {}} />)
+    await clickNav(el, 'Logs')
+    const row = [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('outcome_unknown'))!
+    await act(async () => { row.click() })
+    const locate = [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('Locate in timeline'))!
+    expect(locate).toBeTruthy()
+    await act(async () => { locate.click() })
+    expect(jumped).toEqual([42])
+    window.removeEventListener('hexagon:timeline-jump', listen)
+    root.unmount()
+  })
+
+  it('未验证或旧 action 引用不显示 timeline jump', async () => {
+    const { el, root } = await render(<SettingsPage onBack={() => {}} />)
+    await clickNav(el, 'Logs')
+    const row = [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('legacy_unknown'))!
+    await act(async () => { row.click() })
+    expect([...el.querySelectorAll('button')].some((b) => b.textContent?.includes('Locate in timeline'))).toBe(false)
+    root.unmount()
+  })
+
+  it('项目身份切换当帧清除旧日志且迟到同筛选响应不串项目', async () => {
+    const pending: Array<(value: { records: DiagRecord[]; state: string; dropped_lines: number; truncated: boolean; unknown_count: number }) => void> = []
+    vi.spyOn(api, 'diagnosticRecords').mockImplementation(() => new Promise(resolve => pending.push(resolve)))
+    useUiStore.setState({ projectRoot: '/project-a', projectGeneration: 1 })
+    const { el, root } = await render(<SettingsPage onBack={() => {}} />)
+    await clickNav(el, 'Logs')
+    expect(pending.length).toBeGreaterThan(0)
+    await act(async () => pending.shift()!({ records: [rec({ code: 'project-a-row' })], state: 'records', dropped_lines: 0, truncated: false, unknown_count: 0 }))
+    expect(el.textContent).toContain('project-a-row')
+    // I01: applying rows no longer triggers a second read. Start an actual
+    // refresh in A before switching, so this delayed response belongs to A.
+    await act(async () => el.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!.click())
+    await act(async () => { useUiStore.setState({ projectRoot: '/project-b', projectGeneration: 2 }) })
+    expect(el.textContent).not.toContain('project-a-row')
+    expect(pending.length).toBeGreaterThan(0)
+    await act(async () => pending.shift()!({ records: [rec({ code: 'late-project-a-row' })], state: 'records', dropped_lines: 0, truncated: false, unknown_count: 0 }))
+    expect(el.textContent).not.toContain('late-project-a-row')
+    root.unmount()
+  })
+
+  it('null 到 ready 不发送无身份 p1 读请求且只显示已验证响应', async () => {
+    const spy = vi.spyOn(api, 'diagnosticRecords').mockResolvedValue({ records: [rec({ code: 'verified-row' })], state: 'records', dropped_lines: 0, truncated: false, unknown_count: 2 })
+    useUiStore.setState({ projectRoot: null, projectGeneration: null })
+    const { el, root } = await render(<SettingsPage onBack={() => {}} />)
+    await clickNav(el, 'Logs')
+    expect(spy).not.toHaveBeenCalled()
+    expect(el.textContent).toContain('Waiting for project identity')
+    await act(async () => { useUiStore.setState({ projectRoot: '/verified', projectGeneration: 8 }) })
+    expect(spy).toHaveBeenCalledWith('p1', null)
+    expect(el.textContent).toContain('verified-row')
+    expect(el.textContent).toContain('2 historical record(s) with unknown origin omitted')
+    expect(el.textContent).not.toContain('/other')
+    root.unmount()
+    useUiStore.setState({ projectRoot: '/tmp/project', projectGeneration: 1 })
   })
 
   it('分类筛选把词表字面量发给 core', async () => {
@@ -566,6 +634,41 @@ describe('SettingsPage 日志分区（diagnostic-records 票 01）', () => {
       await new Promise((r) => setTimeout(r, 0))
     })
     expect(setSpy).toHaveBeenCalledWith(false)
+    root.unmount()
+  })
+
+  it('keeps the previous result visible across a read failure and replaces it on retry', async () => {
+    let finish!: (v: Awaited<ReturnType<typeof api.diagnosticRecords>>) => void
+    const records = (code: string) => ({ records: [rec({ code })], state: 'records', dropped_lines: 0, truncated: false, unknown_count: 0 })
+    const read = vi.spyOn(api, 'diagnosticRecords').mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const { el, root } = await render(<SettingsPage onBack={() => {}} />)
+    await clickNav(el, 'Logs')
+    expect(el.textContent).toContain('Loading diagnostic records')
+    read.mockResolvedValue(records('before_read_failure'))
+    await act(async () => finish(records('before_read_failure')))
+    expect(el.textContent).toContain('before_read_failure')
+    read.mockRejectedValue({ code: 'io', message: 'diagnostic log unavailable' })
+    const refresh = () => act(async () => el.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!.click())
+    await refresh()
+    expect(el.textContent).toContain('Showing older diagnostic records')
+    expect(el.textContent).toContain('diagnostic log unavailable')
+    expect(el.textContent).toContain('before_read_failure')
+    read.mockResolvedValue(records('after_read_retry'))
+    await refresh()
+    expect(el.textContent).toContain('after_read_retry')
+    expect(el.textContent).not.toContain('Showing older diagnostic records')
+    expect(el.textContent).not.toContain('diagnostic log unavailable')
+    root.unmount()
+  })
+
+  it('开关失败时回读实际值并保留失败原因', async () => {
+    vi.spyOn(api, 'setLogEnabled').mockRejectedValue(new Error('permission denied'))
+    vi.spyOn(api, 'logEnabled').mockResolvedValue(true)
+    const { el, root } = await render(<SettingsPage onBack={() => {}} />)
+    await clickNav(el, 'Logs')
+    await act(async () => { el.querySelector<HTMLButtonElement>('[role="switch"]')!.click(); await new Promise((r) => setTimeout(r, 0)) })
+    expect(el.textContent).toContain('permission denied')
+    expect(el.querySelector<HTMLElement>('[role="switch"]')?.getAttribute('aria-checked')).toBe('true')
     root.unmount()
   })
 })
