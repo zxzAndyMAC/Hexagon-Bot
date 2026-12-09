@@ -5479,7 +5479,12 @@ mod project_identity_tests {
                     identity: Some(identity),
                 },
                 hexagon_core::subagent::progress::TaskProgressRequest {
-                    expected_project_root: dir.path().to_string_lossy().into_owned(),
+                    expected_project_root: dir
+                        .path()
+                        .canonicalize()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
                     agent_id: "printer".into(),
                     activation_root_turn_id: 41,
                 },
