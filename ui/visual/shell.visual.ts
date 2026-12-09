@@ -2,26 +2,102 @@
 import { expect, test, type Page } from '@playwright/test'
 import { boot, settle, snap, store, THEMES, type Lang, type Theme } from './helpers.ts'
 
-/** 时间线跳到某条事件并藏起钉住条（与票 16 截图同一取景）。 */
+/** 等待时间线就绪后跳到某条事件并藏起钉住条（与票 16 截图同一取景）。 */
 async function jump(page: Page, seq: number) {
+  // 先等首屏虚拟列表 settle 完（aria-busy=false），避免加载期与跳转竞态。
+  await page.locator('[aria-busy="false"] [data-virtuoso-scroller]').first().waitFor({ state: 'visible' })
   await page.addStyleTag({ content: '.tl-pin { display: none !important }' })
-  // 反复跳到落点不再变：第一次跳转时虚拟列表还在量行高，落点随量测进度漂
-  // （同一基线前后差 2% 像素；固定跳两次仍偶发漂，票 17 实测）。
-  // 只要求「连续两次读数相同」仍会偶发差一行（约 32px，recovery-model-dark / managed-strip-fr，
-  // 2026-10-17 合并 review 修复后全量门禁实测）：量测在两次读数之间暂停又继续。
-  // 现在读数含 scroller 偏移 + 全部已渲染行的高度签名，连续三次相同才算稳。
-  const probe = () => page.evaluate(() => [...document.querySelectorAll('[data-virtuoso-scroller]')]
-    .map((e) => `${e.scrollTop}:${e.scrollHeight}:${[...e.querySelectorAll('[data-item-index]')].map((r) => (r as HTMLElement).offsetHeight).join('.')}`)
-    .join('|'))
-  let prev: string | null = null
-  let same = 0
-  for (let i = 0; i < 12 && same < 2; i++) {
-    await page.evaluate((d) => window.dispatchEvent(new CustomEvent('hexagon:timeline-jump', { detail: d })), seq)
-    await settle(page, 600)
-    const now = await probe()
-    same = now === prev ? same + 1 : 0
-    prev = now
+  // 藏起 .tl-pin 会放大视口高度；等布局与 ResizeObserver 生效后再触发跳转，防止 clientHeight 滞后。
+  await page.waitForFunction(() => {
+    const pin = document.querySelector<HTMLElement>('.tl-pin')
+    const sc = document.querySelector<HTMLElement>('[data-virtuoso-scroller]')
+    return (!pin || pin.getBoundingClientRect().height === 0) && !!sc && sc.clientHeight > 0
+  })
+  await settle(page, 150)
+
+  // 根因（FIX-GATE18-STRIP，续 2026-10-17 约 32px / 2% 错位问题）：
+  // 1) Virtuoso 的 overscan（increaseViewportBy: 600）上沿恰好落在带 CSS 纵向 margin（不计入
+  //    ResizeObserver offsetHeight，约 16px）的历史行上（如 managed-strip 的 item:75 / 1000026）。
+  //    目标行（seq=122）的理想居中位落在这段 16px 卸载/重挂跳变缝内，使 useTimelineViewport.jumpToRow
+  //    的两帧 rAF centerEvent 形成双稳态震荡：
+  //      - 状态 A（基线，行已挂）：evTop ≈ idealTop + 16px（scrollTop 较小）
+  //      - 状态 B（错位 ~32px / 17–20k px，行已卸）：evTop ≈ idealTop - 16px（scrollTop 较大）
+  // 2) 高负载或并行跑时，Virtuoso 的 scrollToIndex / React commit 晚一帧，jumpToRow 落到状态 B；
+  //    且两次 centerEvent 在 {A, B} 上构成对合（B→A→B），旧逻辑只判「连续三次签名相同」会误把状态 B 当成已收敛。
+  // 确定性收敛：先走真实 hexagon:timeline-jump 完成松钉与初定位；若落到状态 B（delta < -1px），
+  // 以一次带 wheel 意图（deltaY=0，不触发 loadOlder）的 scrollTop += delta 补齐被竞态错过的居中校正，
+  // 让 useTimelineViewport 更新 anchor 并避免 onHeight 的 restoreAnchor 拉回状态 B；
+  // 最后连续多帧验证 scrollTop / scrollHeight / 目标行 top / 渲染行高完全稳定且 delta ∈ [-1, 20]。
+  const inspect = () => page.evaluate((targetSeq) => {
+    const sc = document.querySelector<HTMLElement>('[data-virtuoso-scroller]')
+    if (!sc) return null
+    const ev = sc.querySelector<HTMLElement>(`[data-timeline-event="${targetSeq}"], [data-timeline-result="${targetSeq}"]`)
+    const scRect = sc.getBoundingClientRect()
+    const evRect = ev?.getBoundingClientRect() ?? null
+    const idealTop = evRect ? scRect.top + Math.max(0, (sc.clientHeight - evRect.height) / 2) : null
+    const delta = evRect && idealTop != null ? evRect.top - idealTop : null
+    const heights = [...sc.querySelectorAll<HTMLElement>('[data-item-index]')]
+      .map((r) => `${r.dataset.itemIndex}:${r.offsetHeight}`)
+      .join('.')
+    const sig = `${Math.round(sc.scrollTop)}:${sc.scrollHeight}:${sc.clientHeight}:${evRect ? Math.round(evRect.top * 2) : 'none'}:${heights}`
+    return { found: !!evRect, delta, sig, scrollTop: sc.scrollTop, scrollHeight: sc.scrollHeight }
+  }, seq)
+
+  const waitStable = async () => {
+    let prev = ''
+    let stable = 0
+    for (let k = 0; k < 20; k++) {
+      await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+      await page.waitForTimeout(80)
+      const cur = await inspect()
+      if (cur && cur.sig === prev) {
+        stable++
+        if (stable >= 2) return cur
+      } else {
+        prev = cur?.sig ?? ''
+        stable = 0
+      }
+    }
+    return inspect()
   }
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    await page.evaluate((d) => window.dispatchEvent(new CustomEvent('hexagon:timeline-jump', { detail: d })), seq)
+    const state = await waitStable()
+    if (!state || !state.found || state.delta == null) continue
+
+    if (state.delta < -1) {
+      await page.evaluate((targetSeq) => {
+        const sc = document.querySelector<HTMLElement>('[data-virtuoso-scroller]')
+        const ev = sc?.querySelector<HTMLElement>(`[data-timeline-event="${targetSeq}"], [data-timeline-result="${targetSeq}"]`)
+        if (!sc || !ev) return
+        const scRect = sc.getBoundingClientRect()
+        const evRect = ev.getBoundingClientRect()
+        const idealTop = scRect.top + Math.max(0, (sc.clientHeight - evRect.height) / 2)
+        const delta = evRect.top - idealTop
+        if (delta >= -1) return
+        sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 0, bubbles: true }))
+        sc.scrollTop = Math.max(0, sc.scrollTop + delta)
+      }, seq)
+      // 等 250ms userUntil 窗口结束后再验稳，确保 onHeight / ResizeObserver 不会把落点拉回。
+      await page.waitForTimeout(300)
+      const settled = await waitStable()
+      if (settled?.found && settled.delta != null && settled.delta >= -1 && settled.delta <= 20) {
+        return
+      }
+      continue
+    }
+
+    if (state.delta <= 20) {
+      const confirmed = await waitStable()
+      if (confirmed?.sig === state.sig && confirmed.delta != null && confirmed.delta >= -1 && confirmed.delta <= 20) {
+        return
+      }
+    }
+  }
+
+  const final = await inspect()
+  throw new Error(`jump(${seq}) failed to converge deterministically: ${JSON.stringify(final)}`)
 }
 
 async function shell(page: Page, theme: Theme, lang: Lang, tag: string) {
@@ -79,6 +155,7 @@ const OVERFLOW_PATHS = [
 async function managed(page: Page, theme: Theme, lang: Lang, tag: string) {
   await boot(page, { theme, lang, query: 'mockmanaged' })
   await store(page, 's.getState().closePendingDialog()')
+  await page.locator('[data-managed-strip]').waitFor({ state: 'visible' })
   await jump(page, 122)
   await snap(page, `managed-strip-${tag}`)
   await page.locator('[data-managed-state]').first().click()

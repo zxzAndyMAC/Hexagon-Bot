@@ -1221,6 +1221,65 @@ pub(crate) fn run_quality_checks(
     Ok(())
 }
 
+// GATE-18-R2: renice-throttled gate runners make wall-clock sleep workloads
+// institutionally flaky. This test-only seam keeps the real runner process,
+// exit code, streams, fingerprint and evidence pipeline, while replacing only
+// the measured milliseconds at the verdict boundary with controlled samples.
+// It is keyed to one temporary project root and command and is compiled out of
+// production; never use it to alter execution facts or source stability.
+#[cfg(test)]
+type PerformanceFixtureKey = (std::path::PathBuf, String);
+#[cfg(test)]
+type PerformanceFixtureQueues =
+    std::collections::BTreeMap<PerformanceFixtureKey, std::collections::VecDeque<f64>>;
+
+#[cfg(test)]
+static PERFORMANCE_SAMPLE_FIXTURES: std::sync::OnceLock<
+    std::sync::Mutex<PerformanceFixtureQueues>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn performance_fixture_key(root: &Path, command: &str) -> PerformanceFixtureKey {
+    (
+        root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+        command.into(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn set_performance_samples_for_test(root: &Path, command: &str, samples: &[f64]) {
+    PERFORMANCE_SAMPLE_FIXTURES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(
+            performance_fixture_key(root, command),
+            samples.iter().copied().collect(),
+        );
+}
+
+#[cfg(test)]
+fn performance_sample_fixture(root: &Path, command: &str) -> Option<f64> {
+    let mut fixtures = PERFORMANCE_SAMPLE_FIXTURES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap();
+    let samples = fixtures.get_mut(&performance_fixture_key(root, command))?;
+    Some(samples.pop_front().unwrap_or(f64::NAN))
+}
+
+#[cfg(test)]
+fn performance_fixtures_configured(root: &Path) -> bool {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    PERFORMANCE_SAMPLE_FIXTURES.get().is_some_and(|fixtures| {
+        fixtures
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(fixture_root, _)| fixture_root == &root)
+    })
+}
+
 fn run_checks_inner(
     db: &Db,
     project_id: &str,
@@ -1254,6 +1313,26 @@ fn run_checks_inner(
                 jobs.entry(command.clone()).or_default().push(requirement);
             }
         }
+        let ctx = crate::tools::ToolContext {
+            project_id: project_id.into(),
+            agent_id: "owner".into(),
+            stage_run_id: Some(run.id.clone()),
+            repo_root: repo_root.into(),
+            write_lease: Some(lease.clone()),
+            ..Default::default()
+        };
+        // GATE-18-R2: only a unit test that installs controlled performance
+        // samples reuses one Seatbelt profile inside its check batch, so a
+        // throttled gate does not rebuild the same 290k-entry inventory for
+        // every sample. All other tests keep the production per-command path.
+        // This is not a production cache and never ships: reliability 03
+        // requires every real invocation to inventory freshly because runtime
+        // roots are mutable. Cropping the inventory was likewise rejected
+        // because owner-declared commands may invoke any local runtime.
+        #[cfg(test)]
+        let reuse_batch_spec = performance_fixtures_configured(repo_root);
+        #[cfg(test)]
+        let mut batch_spec = None;
         for (cmd, aliases) in jobs {
             let job_started = std::time::Instant::now();
             // An unchanged failed run is still a completed attempt. Retrying it
@@ -1278,14 +1357,6 @@ fn run_checks_inner(
                 &required_kinds(stage),
             )
             .ok();
-            let ctx = crate::tools::ToolContext {
-                project_id: project_id.into(),
-                agent_id: "owner".into(),
-                stage_run_id: Some(run.id.clone()),
-                repo_root: repo_root.into(),
-                write_lease: Some(lease.clone()),
-                ..Default::default()
-            };
             let performance = aliases.iter().any(|r| r.category == "performance");
             let signature = if performance {
                 Some(quality::measurement_signature(repo_root, &cmd)?)
@@ -1301,12 +1372,44 @@ fn run_checks_inner(
             let mut code = 0;
             let mut stdout = String::new();
             let mut stderr = String::new();
+            #[cfg(test)]
+            let spec = if reuse_batch_spec {
+                Some(
+                    batch_spec
+                        .get_or_insert_with(|| sessions.spec_for_test(db, &ctx, true))
+                        .clone(),
+                )
+            } else {
+                None
+            };
             for _ in 0..if performance { 3 } else { 1 } {
                 // D08: owned process-tree cleanup is part of evidence stability.
+                #[cfg(test)]
+                let res = match spec.as_ref() {
+                    Some(spec) => sessions.run_oneshot_with_spec(
+                        db,
+                        &ctx,
+                        &cmd,
+                        std::time::Duration::from_secs(300),
+                        (true, Some(spec.clone()), None),
+                    ),
+                    None => sessions.run_oneshot(
+                        db,
+                        &ctx,
+                        &cmd,
+                        std::time::Duration::from_secs(300),
+                        true,
+                    ),
+                }
+                .map_err(std::io::Error::other)?;
+                #[cfg(not(test))]
                 let res = sessions
                     .run_oneshot(db, &ctx, &cmd, std::time::Duration::from_secs(300), true)
                     .map_err(std::io::Error::other)?;
-                samples.push(res["command_elapsed_ms"].as_f64().unwrap_or(f64::NAN));
+                let measured = res["command_elapsed_ms"].as_f64().unwrap_or(f64::NAN);
+                #[cfg(test)]
+                let measured = performance_sample_fixture(repo_root, &cmd).unwrap_or(measured);
+                samples.push(measured);
                 code = if res["timed_out"] == true {
                     -1
                 } else {

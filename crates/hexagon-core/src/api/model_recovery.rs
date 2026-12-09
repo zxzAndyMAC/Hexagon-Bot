@@ -253,6 +253,19 @@ pub fn model_request_recovery(
     })
 }
 
+impl Workbench {
+    // D08/GR-06: core tests exercise this owner-facing projection through the
+    // Workbench seam; direct crate::api function calls from hook modules are
+    // reserved for the shell and trip the architecture boundary.
+    #[cfg(test)]
+    pub(crate) fn model_request_recovery_for_test(
+        &self,
+        qid: &str,
+    ) -> Result<ModelRequestRecovery, ApiError> {
+        model_request_recovery(&self.db, &self.project_id, qid)
+    }
+}
+
 /// Store the derived view on the card and append the matching timeline row
 /// (free so the turn kernel's item hook can publish on its own connection).
 pub(super) fn publish_view(

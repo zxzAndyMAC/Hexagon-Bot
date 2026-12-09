@@ -31,6 +31,7 @@ import { Icon } from './components/Icon'
 import { usePendingKeys } from './decisions'
 import { SwitchWaitBanner } from './components/SwitchWaitBanner'
 import { bindingFor, matches } from './keymap'
+import { leaveProjectToImport } from './projectSwitch'
 import { closeOtherTabs, closeTabsToRight, copyTabPath, tabPath, stepTab } from './tabActions'
 import { copyProjectPath, insertPathToComposer, revealPath, treeRowTarget } from './fileActions'
 import { treeInsertPath } from './composerAtoms'
@@ -62,9 +63,18 @@ export default function App() {
   const focusMode = useUiStore((s) => s.focusSnapshot != null)
   // 启动闸：null=未查，false=未开项目→启动页，true=工作台。mock 恒 true。
   const [projectOpen, setProjectOpen] = useState<boolean | null>(null)
+  const [launcherAutoImport, setLauncherAutoImport] = useState(false)
   const projectRoot = useUiStore(s => s.projectRoot)
   const projectGeneration = useUiStore(s => s.projectGeneration)
   const { onKey } = usePendingKeys()
+  const requestImportFromWorkbench = useCallback(() => {
+    void leaveProjectToImport(() => {
+      setSettingsOpen(false)
+      setPaletteOpen(false)
+      setLauncherAutoImport(true)
+      setProjectOpen(false)
+    })
+  }, [])
   // 票 09（D17，interaction §6）：进设置也过离开守卫——设置页盖住工作台时编辑器不卸载（Benchmark I1），
   // 但负责人看不见画布里的脏稿，可能就此忘掉；先三选一再进。取消 = 留在工作台。
   const enterSettings = useCallback(async (section?: Section) => {
@@ -115,16 +125,28 @@ export default function App() {
     useUiStore.getState().setModalScope(paletteOpen ? 'palette' : settingsOpen ? 'settings' : flowDialogOpen ? 'flow' : view === 'runtime' ? 'runtime' : 'workbench')
   }, [settingsOpen, paletteOpen, flowDialogOpen, view])
 
-  // 票 17：工作台已经在了再分析。不等这条命令，输入框不被它挡住。
+  // 票 17 / SPEC-18 §11：工作台已经在了再分析。不等这条命令，输入框不被它挡住；
+  // 期间标记 intakeRunning 以便首屏草案卡位显示像素格加载态，切项目按 generation 隔离。
   useEffect(() => {
     if (projectOpen !== true || !projectRoot || projectGeneration === null) return
     let cancel = false
+    const expectedGen = projectGeneration
+    useUiStore.setState({ intakeRunning: true })
     void api.runOpeningIntake().then(() => {
-      if (!cancel) void useUiStore.getState().refreshFast()
+      if (!cancel && useUiStore.getState().projectGeneration === expectedGen) {
+        useUiStore.setState({ intakeRunning: false })
+        void useUiStore.getState().refreshFast()
+      }
     }).catch((e) => {
-      if (!cancel) useUiStore.getState().pushToast(errText(e), 'err')
+      if (!cancel && useUiStore.getState().projectGeneration === expectedGen) {
+        useUiStore.setState({ intakeRunning: false })
+        useUiStore.getState().pushToast(errText(e), 'err')
+      }
     })
-    return () => { cancel = true }
+    return () => {
+      cancel = true
+      useUiStore.setState({ intakeRunning: false })
+    }
   }, [projectOpen, projectRoot, projectGeneration])
 
   // 进工作台不等 MCP 握手。有服务在 starting 时停输入，状态轮询里更新。
@@ -262,6 +284,15 @@ export default function App() {
         e.preventDefault()
         setPaletteScope('all')
         setPaletteOpen((v) => !v)
+        return
+      }
+      if (matches(e, bindingFor('importProject'))) {
+        e.preventDefault()
+        if (projectOpen === false) {
+          window.dispatchEvent(new CustomEvent('hexagon:import-project'))
+        } else if (projectOpen === true && useUiStore.getState().modalScope === 'workbench') {
+          requestImportFromWorkbench()
+        }
         return
       }
       if (matches(e, bindingFor('settings'))) {
@@ -404,7 +435,7 @@ export default function App() {
     }
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
-  }, [onKey, projectOpen, enterSettings])
+  }, [onKey, projectOpen, enterSettings, requestImportFromWorkbench])
 
   // ui-audit 票 06（P2-14）：冷启动骨架屏——projectOpen 查询期间
   // 不再渲染纯白窗口（曾被当成崩溃）。
@@ -419,7 +450,15 @@ export default function App() {
     )
   }
   if (!projectOpen) {
-    return <Launcher onOpen={() => setProjectOpen(true)} />
+    return (
+      <TooltipProvider>
+        <Launcher
+          onOpen={() => setProjectOpen(true)}
+          autoImport={launcherAutoImport}
+          onAutoImportConsumed={() => setLauncherAutoImport(false)}
+        />
+      </TooltipProvider>
+    )
   }
   // Benchmark I1/2026-10-06: unmounting the workbench for Settings lost
   // unsaved file text before the project-leave guard could see it. Keep the
@@ -449,6 +488,7 @@ export default function App() {
       {!settingsOpen && shell.side !== 'hidden' && (
         <>
           <Sidebar onSearch={() => { setPaletteScope('all'); setPaletteOpen(true) }} onSettings={openSettings} onProjectClosed={() => setProjectOpen(false)}
+            onImportProject={requestImportFromWorkbench}
             forceCollapsed={shell.sideForced} />
           <SidebarHandle forced={shell.sideForced} />
         </>
@@ -492,7 +532,7 @@ export default function App() {
         </div>
       </div>
       {!settingsOpen && <FlowDialog />}
-      {!settingsOpen && paletteOpen && <CommandPalette scope={paletteScope} onClose={() => setPaletteOpen(false)} onSettings={openSettings} />}
+      {!settingsOpen && paletteOpen && <CommandPalette scope={paletteScope} onClose={() => setPaletteOpen(false)} onSettings={openSettings} onImportProject={requestImportFromWorkbench} />}
     </div>
     </TooltipProvider>
   )

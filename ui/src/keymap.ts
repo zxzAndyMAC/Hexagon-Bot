@@ -126,6 +126,8 @@ export type ActionId =
   | 'stopWizardGeneration'
   | 'moveStageUp'
   | 'moveStageDown'
+  | 'importProject'
+  | 'cancelImportPreflight'
   | 'requestException'
   | 'reviewPerformanceBaseline'
   | 'reviewQualityCommands'
@@ -305,6 +307,12 @@ const DEFAULTS: Record<ActionId, string> = {
   // （accessibility §3）。只在焦点落在阶段行内时生效，裸 alt+↑↓ 不占全局。
   moveStageUp: 'alt+ArrowUp',
   moveStageDown: 'alt+ArrowDown',
+  // SPEC-18（interaction §12；DSPEC-18-FU2 撤除 cancelImportInit）：
+  // 启动页 / 命令面板发起导入既有项目（避开 WebKit DevTools alt+mod+I / mod+shift+I）；
+  // 慢 Git 预检放弃等待默认空绑定（可自设），不用裸 Escape 防误触（accessibility §5）。
+  // 创建=提交点（REVIEW-18-UI P1-2/P1-3 + PM 裁决），创建期无取消出口，不再注册 cancelImportInit。
+  importProject: 'mod+shift+O',
+  cancelImportPreflight: '',
   requestException: 'alt+mod+e',
   acceptException: 'alt+mod+shift+Enter',
   openPolicyReport: 'alt+mod+p',
@@ -458,6 +466,8 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'stopWizardGeneration', labelKey: 'wizard.stopGeneration' },
   { id: 'moveStageUp', labelKey: 'wizard.moveUp' },
   { id: 'moveStageDown', labelKey: 'wizard.moveDown' },
+  { id: 'importProject', labelKey: 'keys.importProject' },
+  { id: 'cancelImportPreflight', labelKey: 'keys.cancelImportPreflight' },
   { id: 'requestException', labelKey: 'exceptions.request' },
   { id: 'acceptException', labelKey: 'exceptions.accept' },
   { id: 'curateLegacyExperience', labelKey: 'experience.curate' },
@@ -477,8 +487,8 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
 
 /** 改名动作的旧 id → 新 id（ADR 0088：toggleRail → toggleSidebar）。 */
 const RENAMED: Record<string, ActionId> = { toggleRail: 'toggleSidebar' }
-/** 撤掉的动作（票 03，R-04：分屏随中栏 Tab 容器撤掉）：用户对它的重映射直接丢弃，不迁到新动作。 */
-const DROPPED = ['splitEditor'] as const
+/** 撤掉的动作（票 03 R-04 分屏；DSPEC-18-FU2 cancelImportInit 创建=提交点）：用户对它的重映射直接丢弃，不迁到新动作。 */
+const DROPPED = ['splitEditor', 'cancelImportInit'] as const
 
 /**
  * 把用户对已改名动作的重映射搬到新 id，删除旧键。新 id 已有用户绑定时以新的为准，旧键只清掉。

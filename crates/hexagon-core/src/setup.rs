@@ -43,6 +43,39 @@ pub enum SetupError {
     AlreadyProject(PathBuf),
     #[error("目录没有工作台状态，不能按已有项目打开: {0}")]
     NotAProject(PathBuf),
+    /// SPEC-18 §9：导入是「既有文件夹」入口，路径不存在时不许静默新建。
+    #[error("导入路径不存在: {0}")]
+    ImportMissing(PathBuf),
+    #[error("导入路径不是文件夹: {0}")]
+    ImportNotDirectory(PathBuf),
+    #[error("导入路径无法读取，不能完成只读预检: {0}")]
+    ImportUnreadable(PathBuf),
+    #[error("导入路径明显不可写，不能创建 .hexagon 状态: {0}")]
+    ImportUnwritable(PathBuf),
+    /// SPEC-18 §9/§10.8：非空 `.hexagon` 无 state.db 时它是冲突事实，
+    /// 不是可占用的空命名空间。误拒花一次人工，误覆盖可能毁掉残留证据。
+    #[error(".hexagon 已存在但没有可打开的工作台状态，拒绝覆盖导入: {0}")]
+    HexagonConflict(PathBuf),
+    /// SPEC-18 §9：明显损坏/不可读的 state.db 只能走诊断恢复，不能覆盖导入。
+    /// 预检只做无锁元数据探测；原因见 hexagon_dir_state 的 QA14 注释。
+    #[error(".hexagon/state.db 明显损坏或不可读，拒绝覆盖导入: {0}")]
+    HexagonCorrupt(PathBuf),
+    /// SPEC-18 §9 并发/中断行：create.lock 是首次项目化过程中的原子占用标记；
+    /// 它还在时表示上次中断或另一个进程正在建，open/create 都不能把它当完整项目。
+    #[error("上次项目化中断或另一个项目化仍在进行: {0}")]
+    CreateInterrupted(PathBuf),
+    /// SPEC-18 §7.3/§8：导入模式初始化阶段永不写 AGENTS.md；调用方传入即整单拒绝，
+    /// 偏向拒止（false positive 花一次调用修正，false negative 是未审覆盖用户说明）。
+    #[error("导入模式不能写 AGENTS.md")]
+    ImportWritesInstructions,
+    /// SPEC-18 §8：无 git 目录的初始化分支必须由负责人显式选择，后端不补默认。
+    #[error("显式初始化 git 必须选择初始分支")]
+    MissingGitBranch,
+    #[error("初始化失败且回滚不完整: {reason}; 残留: {}", residue.join(", "))]
+    RollbackIncomplete {
+        reason: String,
+        residue: Vec<String>,
+    },
     #[error("未知预置角色: {0}")]
     UnknownRole(String),
     #[error("角色定制传了未勾选的角色: {0}")]
@@ -79,7 +112,84 @@ pub enum SetupError {
 mod generation;
 pub use generation::{host_generate, stop_generation, GenerationFailure};
 
+/// SPEC-18 §7.2/§9：路径形态。`exists` 历史上只表示「是目录」，
+/// 预检还必须区分不存在与普通文件，不能把它们都揉成 false。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub enum ImportPathKind {
+    Missing,
+    Directory,
+    File,
+    Other,
+}
+
+/// SPEC-18 §9：写权限只报「明显不可写」；不写 probe 文件。
+/// `Unknown` 不是可写保证——ACL/保护目录/网络盘只能由真实初始化失败最终揭示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub enum WriteAccess {
+    Unknown,
+    ObviouslyBlocked,
+}
+
+/// SPEC-18 §9 `.hexagon` 冲突矩阵。Ready = state.db 通过无锁元数据探测；
+/// Corrupt = 零字节/截短/明显不可读，深度损坏仍由打开路径 fail-closed；
+/// Interrupted = 原子 create.lock 仍在（中断或并发），不能当完整项目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub enum HexagonDirState {
+    Absent,
+    Empty,
+    Ready,
+    Corrupt,
+    Conflict,
+    Interrupted,
+}
+
+/// SPEC-18 §7.2 预检结论。OpenExisting 不是错误：导入入口选到既有项目时
+/// 产品动作是转打开；NeedsGitInit 是必须选择，不是阻断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub enum ImportStatus {
+    Ready,
+    NeedsGitInit,
+    OpenExisting,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub enum ImportBlocker {
+    Missing,
+    NotDirectory,
+    Unreadable,
+    Unwritable,
+    HexagonConflict,
+    HexagonCorrupt,
+    CreateInterrupted,
+}
+
+/// SPEC-18 §7.2：这些事实可继续但必须如实展示； warnings 不阻断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub enum ImportWarning {
+    DirtyGit,
+    MissingInstructions,
+    AliasPath,
+    GitRootOutsideSelection,
+    GitStatusUnknown,
+}
+
 /// 目录体检报告：向导每一步的判定依据。
+///
+/// SPEC-18 §7.2 扩展后它同时是导入预检的唯一 core truth：canonical 身份、
+/// `.hexagon` 冲突态、读/写可见性、外层 git 根与导入结论都在这里，UI 不另造判定。
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../ui/src/gen/")]
 pub struct DirReport {
@@ -88,32 +198,253 @@ pub struct DirReport {
     pub empty: bool,
     pub is_git: bool,
     pub dirty: bool,
+    /// git status 命令失败时 false；此时 dirty 只是未知，不是干净证明（SPEC-18 §9 慢/异常仓库）。
+    pub git_status_known: bool,
     /// 已有工作台状态（`.hexagon/state.db`）。向导走打开，`create_project` 拒绝再建。
     pub has_workbench: bool,
     /// 主说明文件：AGENTS.md 优先，其次 CLAUDE.md；都没有 = None
     pub instructions: Option<String>,
+    /// SPEC-18 §10.7：项目身份按 canonical path；用户输入路径只是展示别名。
+    pub canonical_dir: Option<String>,
+    pub path_kind: ImportPathKind,
+    pub readable: bool,
+    pub write_access: WriteAccess,
+    pub hexagon_state: HexagonDirState,
+    /// 外层 git 仓库 canonical root。选中子目录时它与 canonical_dir 不同；
+    /// Hexagon 项目根仍是选中目录，不上移（SPEC-18 §9）。
+    pub git_root: Option<String>,
+    pub import_status: ImportStatus,
+    pub import_blocker: Option<ImportBlocker>,
+    pub import_warnings: Vec<ImportWarning>,
+}
+
+const CREATE_LOCK_FILE: &str = "create.lock";
+const CREATE_LOCK_COMPLETE: &str = "complete\n";
+
+fn create_lock_in_progress(path: &Path) -> bool {
+    path.is_file()
+        && std::fs::read_to_string(path)
+            .map(|body| body != CREATE_LOCK_COMPLETE)
+            .unwrap_or(true)
+}
+
+fn absolute_lexical(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}
+
+/// 不用 probe 文件判定写权限（SPEC-18 §9 明确禁止预检写探针）。只能识别
+/// 元数据层面「明显不可写」；返回 Unknown 时真实初始化仍可能失败。
+fn write_access(metadata: &std::fs::Metadata) -> WriteAccess {
+    if metadata.permissions().readonly() {
+        return WriteAccess::ObviouslyBlocked;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o222 == 0 {
+            return WriteAccess::ObviouslyBlocked;
+        }
+    }
+    WriteAccess::Unknown
+}
+
+fn state_db_obviously_unopenable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return true;
+    };
+    if !meta.is_file() || meta.len() < 512 {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o444 == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn hexagon_dir_state(dir: &Path) -> HexagonDirState {
+    let hex = dir.join(".hexagon");
+    let Ok(meta) = std::fs::symlink_metadata(&hex) else {
+        return HexagonDirState::Absent;
+    };
+    if !meta.is_dir() {
+        return HexagonDirState::Conflict;
+    }
+    if create_lock_in_progress(&hex.join(CREATE_LOCK_FILE)) {
+        return HexagonDirState::Interrupted;
+    }
+    let state_db = hex.join("state.db");
+    if state_db.is_file() {
+        // QA14 / 2026-10-05：本进程裸打开再关闭活跃 SQLite inode 会清掉 POSIX/WAL 锁，
+        // 所以预检不能用 rusqlite 试开来判损坏。这里只做无锁元数据探测，接住
+        // 零字节/截短/明显无读位；外壳相同的深度损坏仍由打开路径 fail-closed，
+        // 绝不靠覆盖导入“修复”（SPEC-18 §9）。
+        if state_db_obviously_unopenable(&state_db) {
+            return HexagonDirState::Corrupt;
+        }
+        return HexagonDirState::Ready;
+    }
+    match std::fs::read_dir(&hex) {
+        Ok(mut it) => {
+            if it.next().is_none() {
+                HexagonDirState::Empty
+            } else {
+                HexagonDirState::Conflict
+            }
+        }
+        Err(_) => HexagonDirState::Conflict,
+    }
 }
 
 pub fn inspect_dir(dir: impl AsRef<Path>) -> DirReport {
     let dir = dir.as_ref();
-    let exists = dir.is_dir();
-    let empty = exists
-        && std::fs::read_dir(dir)
-            .map(|mut it| it.next().is_none())
-            .unwrap_or(true);
-    let is_git = exists && git::is_repo(dir);
-    let has_workbench = exists && dir.join(".hexagon/state.db").is_file();
+    let metadata = std::fs::metadata(dir).ok();
+    let path_kind = match &metadata {
+        None => ImportPathKind::Missing,
+        Some(m) if m.is_dir() => ImportPathKind::Directory,
+        Some(m) if m.is_file() => ImportPathKind::File,
+        Some(_) => ImportPathKind::Other,
+    };
+    let exists = path_kind == ImportPathKind::Directory;
+    let (readable, empty) = if exists {
+        match std::fs::read_dir(dir) {
+            Ok(mut it) => match it.next() {
+                None => (true, true),
+                Some(Ok(_)) => (true, false),
+                Some(Err(_)) => (false, false),
+            },
+            Err(_) => (false, false),
+        }
+    } else {
+        (false, true)
+    };
+    let canonical_dir = if exists {
+        dir.canonicalize().ok()
+    } else {
+        None
+    };
+    // git 判定本身不递归扫描内容，只是 git 的仓库元数据/status（SPEC-18 §8 禁全量索引）。
+    let is_git = exists && readable && git::is_repo(dir);
+    let mut git_status_known = false;
+    let dirty = if is_git {
+        match git::run(dir, &["status", "--porcelain"]) {
+            Ok(status) => {
+                git_status_known = true;
+                !status.is_empty()
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    let git_root = if is_git {
+        git::canonical_root(dir).ok()
+    } else {
+        None
+    };
+    let hexagon_state = if exists {
+        hexagon_dir_state(dir)
+    } else {
+        HexagonDirState::Absent
+    };
+    let has_workbench = hexagon_state == HexagonDirState::Ready;
     let instructions = ["AGENTS.md", "CLAUDE.md"]
         .iter()
         .find(|f| dir.join(f).is_file())
         .map(|f| f.to_string());
+    // 写闸看的是状态真正要落的位置：`.hexagon` 已存在时看它自己的写位；
+    // 不存在时才看选中目录是否允许创建这个一级子目录。这样空 `.hexagon`
+    // 自身只读不会等到显式 git init 之后才暴露（SPEC-18 §8/§9）。
+    let write_target_metadata = if hexagon_state != HexagonDirState::Absent {
+        std::fs::metadata(dir.join(".hexagon"))
+            .ok()
+            .or(metadata.clone())
+    } else {
+        metadata.clone()
+    };
+    let write = write_target_metadata
+        .as_ref()
+        .map(write_access)
+        .unwrap_or(WriteAccess::ObviouslyBlocked);
+
+    let mut warnings = Vec::new();
+    let input_abs = absolute_lexical(dir);
+    if canonical_dir
+        .as_ref()
+        .is_some_and(|canonical| *canonical != input_abs)
+    {
+        warnings.push(ImportWarning::AliasPath);
+    }
+    if dirty {
+        warnings.push(ImportWarning::DirtyGit);
+    }
+    if is_git && !git_status_known {
+        warnings.push(ImportWarning::GitStatusUnknown);
+    }
+    if exists && instructions.is_none() {
+        warnings.push(ImportWarning::MissingInstructions);
+    }
+    if let (Some(root), Some(selected)) = (&git_root, &canonical_dir) {
+        if root != selected {
+            warnings.push(ImportWarning::GitRootOutsideSelection);
+        }
+    }
+
+    let mut blocker = None;
+    if path_kind == ImportPathKind::Missing {
+        blocker = Some(ImportBlocker::Missing);
+    } else if path_kind != ImportPathKind::Directory {
+        blocker = Some(ImportBlocker::NotDirectory);
+    } else if !readable {
+        blocker = Some(ImportBlocker::Unreadable);
+    } else if hexagon_state == HexagonDirState::Interrupted {
+        blocker = Some(ImportBlocker::CreateInterrupted);
+    } else if hexagon_state == HexagonDirState::Conflict {
+        blocker = Some(ImportBlocker::HexagonConflict);
+    } else if hexagon_state == HexagonDirState::Corrupt {
+        blocker = Some(ImportBlocker::HexagonCorrupt);
+    } else if hexagon_state != HexagonDirState::Ready && write == WriteAccess::ObviouslyBlocked {
+        blocker = Some(ImportBlocker::Unwritable);
+    }
+    let import_status = if hexagon_state == HexagonDirState::Ready
+        && path_kind == ImportPathKind::Directory
+        && readable
+    {
+        ImportStatus::OpenExisting
+    } else if blocker.is_some() {
+        ImportStatus::Blocked
+    } else if !is_git {
+        ImportStatus::NeedsGitInit
+    } else {
+        ImportStatus::Ready
+    };
+
     DirReport {
         exists,
         empty,
         is_git,
-        dirty: is_git && git::is_dirty(dir),
+        dirty,
+        git_status_known,
         has_workbench,
         instructions,
+        canonical_dir: canonical_dir.map(|p| p.to_string_lossy().into_owned()),
+        path_kind,
+        readable,
+        write_access: write,
+        hexagon_state,
+        git_root: git_root.map(|p| p.to_string_lossy().into_owned()),
+        import_status,
+        import_blocker: blocker,
+        import_warnings: warnings,
     }
 }
 
@@ -829,6 +1160,16 @@ pub const CREATE_STEP_ORDER: [CreateStep; 5] = [
     CreateStep::OpenProject,
 ];
 
+/// SPEC-18 §7.3：导入不是第二种项目模型，只是同一创建接缝的入口模式。
+/// 缺省 New 保持旧 IPC 调用兼容；Import 只改初始化承诺，不留下永久 origin 字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/gen/")]
+pub enum CreateMode {
+    New,
+    Import,
+}
+
 /// `create_project` 命令的入参 DTO。原本在 src-tauri 定义，但 ts-rs 跨 crate
 /// 引用时把依赖类型的 `export_to` 原样写进 import 路径（src-tauri 的
 /// `../../ui/src/gen/` × 依赖的 `../../../ui/src/gen/` 拼出仓外路径，
@@ -867,6 +1208,273 @@ pub struct CreateProjectOpts {
     #[serde(default)]
     #[ts(optional)]
     pub autonomy: Option<String>,
+    /// SPEC-18：省略 = New（旧调用）。Import 时核执行零用户内容写入契约。
+    #[serde(default)]
+    #[ts(optional)]
+    pub mode: Option<CreateMode>,
+    /// SPEC-18 §8：Import 且 init_git=true 时由负责人显式选择的初始分支。
+    /// 后端不补默认分支；New 路径保留既有 main + 空树首提交行为。
+    #[serde(default)]
+    #[ts(optional)]
+    pub git_branch: Option<String>,
+}
+
+/// SPEC-18 §9 并发行：首次项目化的原子占用标记。`create_new` 让同一台机器上
+/// 两个并发创建只有一个能进入 `.hexagon` 写段；另一个 fail-closed，不靠 UI 记忆。
+struct CreateLock {
+    path: PathBuf,
+    hex_preexisted: bool,
+}
+
+fn acquire_create_lock(dir: &Path, for_import: bool) -> Result<CreateLock, SetupError> {
+    let hex = dir.join(".hexagon");
+    let hex_preexisted = hex.exists();
+    // SPEC-18 §9 移动/删除行：这里只创建一级 `.hexagon`，不用 create_dir_all。
+    // 若导入目录在预检后被移走，不能顺着旧字符串路径把项目根静默造回来。
+    if !hex_preexisted {
+        std::fs::create_dir(&hex)?;
+    }
+    let path = hex.join(CREATE_LOCK_FILE);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(_) => Ok(CreateLock {
+            path,
+            hex_preexisted,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            note_setup_reject("create_lock", "already_exists");
+            Err(SetupError::CreateInterrupted(dir.to_path_buf()))
+        }
+        Err(e) => {
+            // 锁 acquisition 本身失败时还没进入写段；若 `.hexagon` 只是我们为锁创建的
+            // 空目录，顺手收回，避免 NoGit/权限失败也留下状态命名空间（SPEC-18 §8）。
+            if !hex_preexisted {
+                let _ = std::fs::remove_dir(&hex);
+            }
+            if for_import && e.kind() == std::io::ErrorKind::PermissionDenied {
+                note_setup_reject("create_lock", "permission_denied");
+                Err(SetupError::ImportUnwritable(dir.to_path_buf()))
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
+impl CreateLock {
+    /// 成功收尾前先写 complete 再删：若删除罕见失败，留下的锁不会把完整项目误判成半成品；
+    /// 若崩溃发生在写 complete 前，锁仍是中断证据（SPEC-18 §9 中断/并发矩阵）。
+    fn finish(self) -> std::io::Result<()> {
+        std::fs::write(&self.path, CREATE_LOCK_COMPLETE)?;
+        std::fs::remove_file(&self.path)
+    }
+}
+
+/// SPEC-18 §8 失败契约：导入前已有 `.hexagon` 时只删本次新增，绝不删既有内容；
+/// 本次新建的 `.hexagon` 才整目录收回。快照只覆盖 `.hexagon`（Hexagon 自己的状态命名空间），
+/// 不扫描用户目录树。
+struct HexagonRollback {
+    root: PathBuf,
+    root_preexisted: bool,
+    lock_path: PathBuf,
+    preexisting: std::collections::HashSet<PathBuf>,
+}
+
+fn collect_hexagon_entries(
+    root: &Path,
+    exclude: &Path,
+    out: &mut std::collections::HashSet<PathBuf>,
+) -> std::io::Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == exclude {
+            continue;
+        }
+        out.insert(path.clone());
+        if entry.file_type()?.is_dir() {
+            collect_hexagon_entries(&path, exclude, out)?;
+        }
+    }
+    Ok(())
+}
+
+impl HexagonRollback {
+    fn begin(dir: &Path, lock: &CreateLock) -> Result<Self, SetupError> {
+        let root = dir.join(".hexagon");
+        let mut preexisting = std::collections::HashSet::new();
+        collect_hexagon_entries(&root, &lock.path, &mut preexisting)?;
+        Ok(Self {
+            root,
+            root_preexisted: lock.hex_preexisted,
+            lock_path: lock.path.clone(),
+            preexisting,
+        })
+    }
+
+    /// 返回无法移除的残留说明。只删除快照后新增的路径；预先存在的文件/目录一律不碰。
+    fn rollback(self) -> Vec<String> {
+        let mut failures = Vec::new();
+        if !self.root_preexisted {
+            if let Err(e) = std::fs::remove_dir_all(&self.root) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    failures.push(format!("{}: {e}", self.root.display()));
+                }
+            }
+            return failures;
+        }
+
+        let mut current = std::collections::HashSet::new();
+        if let Err(e) = collect_hexagon_entries(&self.root, &self.lock_path, &mut current) {
+            failures.push(format!("{}: {e}", self.root.display()));
+            return failures;
+        }
+        let mut added: Vec<PathBuf> = current.difference(&self.preexisting).cloned().collect();
+        added.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for path in added {
+            let result = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir(&path),
+                Ok(_) => std::fs::remove_file(&path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    failures.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            if let Err(e) = result {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    failures.push(format!("{}: {e}", path.display()));
+                }
+            }
+        }
+        if let Err(e) = std::fs::remove_file(&self.lock_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                failures.push(format!("{}: {e}", self.lock_path.display()));
+            }
+        }
+        failures
+    }
+}
+
+fn rollback_error(error: SetupError, rollback: HexagonRollback) -> SetupError {
+    let residue = rollback.rollback();
+    if residue.is_empty() {
+        error
+    } else {
+        SetupError::RollbackIncomplete {
+            reason: error.to_string(),
+            residue,
+        }
+    }
+}
+
+/// SPEC-18 §10.7：项目身份按 canonical path；不存在的路径退回绝对字面值，
+/// 让 recent 里已删除目录仍有稳定 identity，不在读取时隐形丢条目。
+pub fn canonical_project_key(path: impl AsRef<Path>) -> String {
+    let path = path.as_ref();
+    path.canonicalize()
+        .unwrap_or_else(|_| absolute_lexical(path))
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn same_project_path(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+    canonical_project_key(a) == canonical_project_key(b)
+}
+
+/// SPEC-18 §7.3：导入显示名的 canonical 末段 fallback。壳层 recent 与核心建档
+/// 共用同一规则，避免项目库里是目录名、最近列表却是空字符串。
+pub fn default_import_name(dir: impl AsRef<Path>) -> String {
+    dir.as_ref()
+        .canonicalize()
+        .ok()
+        .and_then(|canonical| {
+            canonical
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "project".to_string())
+}
+
+fn dedupe_by_key<T, K: Eq + std::hash::Hash>(items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| seen.insert(key(item)))
+        .collect()
+}
+
+/// recent 去重不变量：同一物理目录经 symlink/别名进入只占一条。
+/// 保留第一顺位的展示别名（调用方把最新选择放最前），不把 recent 误当全局注册表。
+pub fn dedupe_canonical_paths<T>(items: Vec<T>, path: impl Fn(&T) -> &str) -> Vec<T> {
+    dedupe_by_key(items, |item| canonical_project_key(path(item)))
+}
+
+fn note_setup_reject(branch: &'static str, reason: &'static str) {
+    crate::diag::note(
+        crate::diag::CLASS_REJECT,
+        true,
+        None,
+        None,
+        None,
+        None,
+        branch,
+        reason,
+        std::time::Instant::now(),
+    );
+}
+
+/// SPEC-18 §9 导入入口预检矩阵的核侧强制面。UI 可以先用 DirReport 展示，
+/// 但核心创建必须自己复查，不能把 safety 委托给调用顺序。
+fn validate_import_target(dir: &Path) -> Result<(), SetupError> {
+    let report = inspect_dir(dir);
+    if report.hexagon_state == HexagonDirState::Ready {
+        return Err(SetupError::AlreadyProject(dir.to_path_buf()));
+    }
+    let reject = |error: SetupError, reason: &'static str| {
+        // 诊断记录治理（2026-09-23）：门面拒绝要能对上分支；正文只放稳定原因码，
+        // 路径细节仍在返回给负责人的错误里，不进日志面。
+        note_setup_reject("import_preflight", reason);
+        error
+    };
+    match report.import_blocker {
+        None => Ok(()),
+        Some(ImportBlocker::Missing) => Err(reject(
+            SetupError::ImportMissing(dir.to_path_buf()),
+            "missing",
+        )),
+        Some(ImportBlocker::NotDirectory) => Err(reject(
+            SetupError::ImportNotDirectory(dir.to_path_buf()),
+            "not_directory",
+        )),
+        Some(ImportBlocker::Unreadable) => Err(reject(
+            SetupError::ImportUnreadable(dir.to_path_buf()),
+            "unreadable",
+        )),
+        Some(ImportBlocker::Unwritable) => Err(reject(
+            SetupError::ImportUnwritable(dir.to_path_buf()),
+            "unwritable",
+        )),
+        Some(ImportBlocker::HexagonConflict) => Err(reject(
+            SetupError::HexagonConflict(dir.to_path_buf()),
+            "hexagon_conflict",
+        )),
+        Some(ImportBlocker::HexagonCorrupt) => Err(reject(
+            SetupError::HexagonCorrupt(dir.to_path_buf()),
+            "hexagon_corrupt",
+        )),
+        Some(ImportBlocker::CreateInterrupted) => Err(reject(
+            SetupError::CreateInterrupted(dir.to_path_buf()),
+            "create_interrupted",
+        )),
+    }
 }
 
 /// 建项目（向导最后一步）。`roles` 是模板目录（内置∪自定义）角色名子集；
@@ -922,6 +1530,84 @@ pub fn create_project_reporting<F>(
     doc: &crate::provider_config::ProviderDoc,
     autonomy: Option<&str>,
     agents_md: Option<&str>,
+    on_step: F,
+) -> Result<Workbench, SetupError>
+where
+    F: FnMut(CreateStep),
+{
+    create_project_mode_reporting(
+        dir,
+        name,
+        roles,
+        role_overrides,
+        pack,
+        fastpath_role,
+        init_git,
+        store,
+        doc,
+        CreateMode::New,
+        None,
+        autonomy,
+        agents_md,
+        on_step,
+    )
+}
+
+/// SPEC-18 §7.3：导入既有项目的同一创建接缝。差异只在初始化承诺：
+/// 目录必须存在、永不写 AGENTS.md、显式 git init 只写元数据与所选分支。
+/// `agents_md` 只允许为 None；传入即由核拒绝，避免壳层复用 DTO 时误偷写。
+#[allow(clippy::too_many_arguments)]
+pub fn import_project_reporting<F>(
+    dir: impl AsRef<Path>,
+    name: &str,
+    roles: &[String],
+    role_overrides: &[RoleDef],
+    pack: Option<&PackDef>,
+    fastpath_role: Option<&str>,
+    init_git: bool,
+    git_branch: Option<&str>,
+    store: &dyn CredentialStore,
+    doc: &crate::provider_config::ProviderDoc,
+    autonomy: Option<&str>,
+    agents_md: Option<&str>,
+    on_step: F,
+) -> Result<Workbench, SetupError>
+where
+    F: FnMut(CreateStep),
+{
+    create_project_mode_reporting(
+        dir,
+        name,
+        roles,
+        role_overrides,
+        pack,
+        fastpath_role,
+        init_git,
+        store,
+        doc,
+        CreateMode::Import,
+        git_branch,
+        autonomy,
+        agents_md,
+        on_step,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_project_mode_reporting<F>(
+    dir: impl AsRef<Path>,
+    name: &str,
+    roles: &[String],
+    role_overrides: &[RoleDef],
+    pack: Option<&PackDef>,
+    fastpath_role: Option<&str>,
+    init_git: bool,
+    store: &dyn CredentialStore,
+    doc: &crate::provider_config::ProviderDoc,
+    mode: CreateMode,
+    git_branch: Option<&str>,
+    autonomy: Option<&str>,
+    agents_md: Option<&str>,
     mut on_step: F,
 ) -> Result<Workbench, SetupError>
 where
@@ -934,6 +1620,24 @@ where
         ));
     }
     let dir = dir.as_ref();
+    if mode == CreateMode::Import {
+        // SPEC-18 §7.3/§8：导入不写 AGENTS.md、不静默新建目录；核心复查预检矩阵，
+        // 防止 UI/脚本绕过预检直接调用创建接缝。
+        if agents_md.is_some() {
+            note_setup_reject("import_create", "agents_md_write");
+            return Err(SetupError::ImportWritesInstructions);
+        }
+        validate_import_target(dir)?;
+    }
+    // SPEC-18 §7.3：导入显示名缺省取 canonical path 最后一段；它只是展示名，不改目录名。
+    // New 路径保留调用方/向导原有命名语义（包括其自身对空名的处理）。
+    let import_fallback_name;
+    let name = if mode == CreateMode::Import && name.trim().is_empty() {
+        import_fallback_name = default_import_name(dir);
+        import_fallback_name.as_str()
+    } else {
+        name
+    };
     // 票 17：空不空看写说明文件之前。壳层确认过的一句话会在下面才落盘，
     // 若先写再看，空目录会变成「已有 AGENTS.md」从而误走开场分析。
     // 被否决：用「只有说明文件」反推空目录——只有一份现成 AGENTS.md 的仓库
@@ -946,7 +1650,10 @@ where
     if dir.join(".hexagon/state.db").is_file() {
         return Err(SetupError::AlreadyProject(dir.to_path_buf()));
     }
-    std::fs::create_dir_all(dir)?;
+    // SPEC-18 §8：导入对象必须已经存在；只有新建路径允许 create_dir_all。
+    if mode == CreateMode::New {
+        std::fs::create_dir_all(dir)?;
+    }
     // 负责人已确认的说明。已有 AGENTS.md / CLAUDE.md 时 write 拒绝，不覆盖。
     // 放在进度回调之前：写失败等于这一步还没完成，界面不该亮「检查目录」。
     if let Some(md) = agents_md {
@@ -959,7 +1666,21 @@ where
     // 失败不报告 Git，调用方停在这一步。
     if !git::is_repo(dir) {
         if init_git {
-            git::init(dir, "main")?;
+            match mode {
+                CreateMode::New => git::init(dir, "main")?,
+                CreateMode::Import => {
+                    // SPEC-18 §8/§13.1-3：显式 init 只建 `.git` 元数据与所选分支；
+                    // 没有分支选择即拒绝，后端不偷偷补 main，更不许创建提交。
+                    let branch = git_branch
+                        .map(str::trim)
+                        .filter(|branch| !branch.is_empty());
+                    let Some(branch) = branch else {
+                        note_setup_reject("import_git_init", "missing_branch");
+                        return Err(SetupError::MissingGitBranch);
+                    };
+                    git::init_metadata(dir, branch)?;
+                }
+            }
         } else {
             return Err(SetupError::NoGit(dir.to_path_buf()));
         }
@@ -1027,7 +1748,28 @@ where
             return Err(SetupError::MissingKeys(missing));
         }
     }
-    let hex_existed = dir.join(".hexagon").exists();
+    // SPEC-18 §9 并发与失败回滚：进入 `.hexagon` 写段前拿原子锁并做新增快照。
+    // 锁失败者没拥有写段，绝不能参与回滚（否则会误删赢家正在写的状态）。
+    let lock = acquire_create_lock(dir, mode == CreateMode::Import)?;
+    let mut rollback = match HexagonRollback::begin(dir, &lock) {
+        Ok(rollback) => Some(rollback),
+        Err(e) => {
+            let _ = std::fs::remove_file(&lock.path);
+            if !lock.hex_preexisted {
+                let _ = std::fs::remove_dir(dir.join(".hexagon"));
+            }
+            return Err(e);
+        }
+    };
+    // 锁内复查：并发者可能在预检后、落锁前补出 state.db；后看见者转打开/拒绝，
+    // 不写第二份项目身份（SPEC-18 §9 并发两次导入同一目录）。
+    if dir.join(".hexagon/state.db").is_file() {
+        let rb = rollback.take().expect("rollback snapshot present");
+        return Err(rollback_error(
+            SetupError::AlreadyProject(dir.to_path_buf()),
+            rb,
+        ));
+    }
 
     // 开项目 + 实例化角色（model_slot / globs / 技能授权）
     let pairs: Vec<(String, String)> = picked
@@ -1100,8 +1842,8 @@ where
     let wb = match persisted {
         Ok(wb) => wb,
         Err(e) => {
-            rollback_fresh_hexagon(dir, hex_existed);
-            return Err(e);
+            let rb = rollback.take().expect("rollback snapshot present");
+            return Err(rollback_error(e, rb));
         }
     };
     if needs_intake {
@@ -1110,19 +1852,31 @@ where
             [crate::intake::STATUS_PENDING],
         ) {
             drop(wb);
-            rollback_fresh_hexagon(dir, hex_existed);
-            return Err(e.into());
+            let rb = rollback.take().expect("rollback snapshot present");
+            return Err(rollback_error(e.into(), rb));
         }
     }
     on_step(CreateStep::PersistRoles);
 
-    let missing = missing_model_keys(store, &picked, doc)?;
+    let missing = match missing_model_keys(store, &picked, doc) {
+        Ok(missing) => missing,
+        Err(e) => {
+            drop(wb);
+            let rb = rollback.take().expect("rollback snapshot present");
+            return Err(rollback_error(e, rb));
+        }
+    };
     if !missing.is_empty() {
         drop(wb);
-        rollback_fresh_hexagon(dir, hex_existed);
-        return Err(SetupError::MissingKeys(missing));
+        let rb = rollback.take().expect("rollback snapshot present");
+        return Err(rollback_error(SetupError::MissingKeys(missing), rb));
     }
     on_step(CreateStep::RecheckKeys);
+    if let Err(e) = lock.finish() {
+        drop(wb);
+        let rb = rollback.take().expect("rollback snapshot present");
+        return Err(rollback_error(e.into(), rb));
+    }
     // 工作台对象已经在手里。壳层随后才把它装进窗口；这一步失败则命令报错，
     // 界面不得因为本回调而进入工作台。
     on_step(CreateStep::OpenProject);
@@ -1134,8 +1888,19 @@ where
 /// 被否决的替代：没有状态也 `Workbench::open`（那会把空目录建成新库）。
 pub fn open_existing(dir: impl AsRef<Path>) -> Result<Workbench, SetupError> {
     let dir = dir.as_ref();
-    if !dir.join(".hexagon/state.db").is_file() {
+    let state_db = dir.join(".hexagon/state.db");
+    if !state_db.is_file() {
         return Err(SetupError::NotAProject(dir.to_path_buf()));
+    }
+    // 零字节 SQLite 文件会被 sqlite 当成空库初始化；对 Hexagon 它不是可恢复项目，
+    // 而是损坏/中断证据。打开路径必须与导入预检同一 fail-closed 结论。
+    if state_db_obviously_unopenable(&state_db) {
+        return Err(SetupError::HexagonCorrupt(dir.to_path_buf()));
+    }
+    // SPEC-18 §9 中断行：create.lock 未完成时 state.db 只是半成品证据，不是可打开项目。
+    // complete 标记只覆盖「收尾删除锁罕见失败」的完整项目；正常成功路径锁会被删除。
+    if create_lock_in_progress(&dir.join(".hexagon").join(CREATE_LOCK_FILE)) {
+        return Err(SetupError::CreateInterrupted(dir.to_path_buf()));
     }
     let pack = PackDef::pinned(dir).ok();
     let name = dir
@@ -1149,16 +1914,19 @@ pub fn open_existing(dir: impl AsRef<Path>) -> Result<Workbench, SetupError> {
 /// 目录、已经是项目的目录，都不走开场分析。
 fn opening_intake_needed(dir: &Path) -> bool {
     let report = inspect_dir(dir);
-    report.exists && !report.empty && !report.has_workbench
-}
-
-/// 落库后失败：本次新建的 `.hexagon` 整目录删掉，避免缺密钥却留下项目库。
-/// 目录事先就有 `.hexagon` 时不动（里面可能是已有工作台）。
-fn rollback_fresh_hexagon(dir: &Path, hex_existed: bool) {
-    if hex_existed {
-        return;
+    if !report.exists || report.has_workbench {
+        return false;
     }
-    let _ = std::fs::remove_dir_all(dir.join(".hexagon"));
+    // SPEC-18 §11：opening intake 的证据是用户内容，不是宿主/版本控制元数据。
+    // 预检允许“空 `.hexagon`”继续；若把它也算非空，空文件夹会被误叫一次模型。
+    // `.git` 同理只是仓库元数据。这里只看顶层一层，仍遵守不全树扫描契约。
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| !matches!(entry.file_name().to_str(), Some(".hexagon") | Some(".git")))
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -2357,6 +3125,757 @@ mod tests {
             draft_role_defs("一句", &roles, &provider).unwrap_err(),
             SetupError::BadRoleDefs(_)
         ));
+    }
+
+    /// SPEC-18 §13.1 的导入测试入口：pack 通道、单角色、无 agents_md。
+    fn import_dir(
+        dir: &Path,
+        init_git: bool,
+        git_branch: Option<&str>,
+        store: &dyn CredentialStore,
+        doc: &crate::provider_config::ProviderDoc,
+    ) -> Result<Workbench, SetupError> {
+        import_project_reporting(
+            dir,
+            "导入项目",
+            &["产品策划".into()],
+            &[],
+            Some(&pack()),
+            None,
+            init_git,
+            git_branch,
+            store,
+            doc,
+            None,
+            None,
+            |_| {},
+        )
+    }
+
+    trait SetupResultExt {
+        fn expect_setup_err(self) -> SetupError;
+    }
+
+    impl SetupResultExt for Result<Workbench, SetupError> {
+        fn expect_setup_err(self) -> SetupError {
+            match self {
+                Ok(wb) => {
+                    drop(wb);
+                    panic!("setup should fail")
+                }
+                Err(e) => e,
+            }
+        }
+    }
+
+    proptest::proptest! {
+        /// D12 / SPEC-18 §10.7：canonical 去重的顺序不变量——同 key 只留第一顺位，
+        /// 且留下的一定是输入中该 key 的第一份（recent 把最新选择放最前依赖这一点）。
+        #[test]
+        fn dedupe_keeps_first_entry_per_identity(rows in proptest::collection::vec((0usize..50, 0usize..8), 0..64)) {
+            let deduped = dedupe_by_key(rows.clone(), |row| row.1);
+            let mut seen = std::collections::HashSet::new();
+            for row in &deduped {
+                proptest::prop_assert!(seen.insert(row.1), "duplicate identity survived");
+                let first = rows.iter().find(|candidate| candidate.1 == row.1).unwrap();
+                proptest::prop_assert_eq!(row, first);
+            }
+            proptest::prop_assert_eq!(deduped.len(), rows.iter().map(|row| row.1).collect::<std::collections::HashSet<_>>().len());
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+        /// D12 / SPEC-18 §7.2/§8：导入预检分类器的 fail-closed 不变量。
+        /// 阻断结论必须带类型化 blocker；预检本身绝不创建 `.hexagon`/`.git`。
+        /// false negative（漏报冲突）可能误接管用户目录，false positive 只花一次重选。
+        #[test]
+        fn import_preflight_classifier_stays_typed_and_readonly(case in 0usize..5) {
+            let d = tempfile::tempdir().unwrap();
+            let target = d.path().join("target");
+            match case {
+                0 => {}
+                1 => {
+                    std::fs::write(&target, "file").unwrap();
+                }
+                2 => {
+                    std::fs::create_dir(&target).unwrap();
+                }
+                3 => {
+                    std::fs::create_dir_all(target.join(".hexagon")).unwrap();
+                }
+                _ => {
+                    std::fs::create_dir_all(target.join(".hexagon")).unwrap();
+                    std::fs::write(target.join(".hexagon/sentinel"), "keep").unwrap();
+                }
+            }
+            let report = inspect_dir(&target);
+            proptest::prop_assert!(!target.join(".git").exists(), "preflight must not initialize git");
+            match case {
+                0 => proptest::prop_assert_eq!(report.import_blocker, Some(ImportBlocker::Missing)),
+                1 => proptest::prop_assert_eq!(report.import_blocker, Some(ImportBlocker::NotDirectory)),
+                2 => {
+                    proptest::prop_assert_eq!(report.import_blocker, None);
+                    proptest::prop_assert_eq!(report.import_status, ImportStatus::NeedsGitInit);
+                }
+                3 => {
+                    proptest::prop_assert_eq!(report.hexagon_state, HexagonDirState::Empty);
+                    proptest::prop_assert_eq!(report.import_blocker, None);
+                }
+                _ => {
+                    proptest::prop_assert_eq!(report.hexagon_state, HexagonDirState::Conflict);
+                    proptest::prop_assert_eq!(report.import_blocker, Some(ImportBlocker::HexagonConflict));
+                }
+            }
+            if report.import_status == ImportStatus::Blocked {
+                proptest::prop_assert!(report.import_blocker.is_some());
+            }
+        }
+    }
+
+    /// SPEC-18 §7.2/§9：预检把不存在、普通文件、`.hexagon` 冲突和空 `.hexagon`
+    /// 分成类型化结论；UI 不需要也不许重新猜这些状态。
+    #[test]
+    fn import_preflight_reports_path_and_hexagon_matrix() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("missing");
+        let r = inspect_dir(&missing);
+        assert_eq!(r.path_kind, ImportPathKind::Missing);
+        assert_eq!(r.import_status, ImportStatus::Blocked);
+        assert_eq!(r.import_blocker, Some(ImportBlocker::Missing));
+
+        let file = d.path().join("file.txt");
+        std::fs::write(&file, "not a dir").unwrap();
+        let r = inspect_dir(&file);
+        assert_eq!(r.path_kind, ImportPathKind::File);
+        assert_eq!(r.import_blocker, Some(ImportBlocker::NotDirectory));
+
+        let conflict = d.path().join("conflict");
+        std::fs::create_dir_all(conflict.join(".hexagon")).unwrap();
+        std::fs::write(conflict.join(".hexagon/sentinel"), "keep").unwrap();
+        let r = inspect_dir(&conflict);
+        assert_eq!(r.hexagon_state, HexagonDirState::Conflict);
+        assert_eq!(r.import_status, ImportStatus::Blocked);
+        assert_eq!(r.import_blocker, Some(ImportBlocker::HexagonConflict));
+
+        let empty_hex = d.path().join("empty-hex");
+        std::fs::create_dir_all(empty_hex.join(".hexagon")).unwrap();
+        let r = inspect_dir(&empty_hex);
+        assert_eq!(r.hexagon_state, HexagonDirState::Empty);
+        assert_eq!(r.import_status, ImportStatus::NeedsGitInit);
+        assert_eq!(r.import_blocker, None);
+    }
+
+    /// SPEC-18 §10.7：symlink 与真实路径 canonical 后同身份；报告同时保留 alias 事实。
+    #[cfg(unix)]
+    #[test]
+    fn import_preflight_canonicalizes_symlink_alias() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let report = inspect_dir(&link);
+        assert_eq!(
+            report.canonical_dir.as_deref(),
+            Some(real.canonicalize().unwrap().to_string_lossy().as_ref())
+        );
+        assert!(report.import_warnings.contains(&ImportWarning::AliasPath));
+        assert!(same_project_path(&link, &real));
+        let rows = vec![
+            link.to_string_lossy().into_owned(),
+            real.to_string_lossy().into_owned(),
+        ];
+        let deduped = dedupe_canonical_paths(rows, |row| row.as_str());
+        assert_eq!(deduped.len(), 1);
+    }
+
+    /// SPEC-18 §13.1-1/6/7/12/13：普通脏 git 仓库导入成功；用户文件、HEAD/index
+    /// 不变，`.hexagon` 之外零写入，opening intake 记 pending。
+    #[test]
+    fn import_dirty_repo_preserves_user_content_and_git_state() {
+        let d = tempfile::tempdir().unwrap();
+        git::init(d.path(), "main").unwrap();
+        std::fs::write(d.path().join("tracked.txt"), "base").unwrap();
+        git::commit_all(d.path(), "base").unwrap();
+        let head = git::head(d.path()).unwrap();
+        std::fs::write(d.path().join("tracked.txt"), "modified").unwrap();
+        std::fs::write(d.path().join("staged.txt"), "staged").unwrap();
+        git::run(d.path(), &["add", "staged.txt"]).unwrap();
+        std::fs::write(d.path().join("untracked.txt"), "untracked").unwrap();
+        let status_before = git::run(d.path(), &["status", "--porcelain"]).unwrap();
+        let cached_before = git::run(d.path(), &["diff", "--cached"]).unwrap();
+        let files_before = [
+            std::fs::read(d.path().join("tracked.txt")).unwrap(),
+            std::fs::read(d.path().join("staged.txt")).unwrap(),
+            std::fs::read(d.path().join("untracked.txt")).unwrap(),
+        ];
+        #[cfg(unix)]
+        let modes_before = {
+            use std::os::unix::fs::PermissionsExt;
+            [
+                std::fs::metadata(d.path().join("tracked.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode(),
+                std::fs::metadata(d.path().join("staged.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode(),
+                std::fs::metadata(d.path().join("untracked.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode(),
+            ]
+        };
+
+        let wb = import_dir(
+            d.path(),
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .unwrap();
+        assert!(d.path().join(".hexagon/state.db").is_file());
+        assert_eq!(git::head(d.path()).unwrap(), head);
+        assert_eq!(
+            git::run(d.path(), &["diff", "--cached"]).unwrap(),
+            cached_before
+        );
+        let status_after = git::run(d.path(), &["status", "--porcelain"]).unwrap();
+        fn strip_hexagon(status: &str) -> Vec<String> {
+            status
+                .lines()
+                .filter(|line| !line.contains(".hexagon"))
+                .map(str::to_string)
+                .collect()
+        }
+        assert_eq!(strip_hexagon(&status_after), strip_hexagon(&status_before));
+        assert_eq!(
+            files_before,
+            [
+                std::fs::read(d.path().join("tracked.txt")).unwrap(),
+                std::fs::read(d.path().join("staged.txt")).unwrap(),
+                std::fs::read(d.path().join("untracked.txt")).unwrap(),
+            ]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                modes_before,
+                [
+                    std::fs::metadata(d.path().join("tracked.txt"))
+                        .unwrap()
+                        .permissions()
+                        .mode(),
+                    std::fs::metadata(d.path().join("staged.txt"))
+                        .unwrap()
+                        .permissions()
+                        .mode(),
+                    std::fs::metadata(d.path().join("untracked.txt"))
+                        .unwrap()
+                        .permissions()
+                        .mode(),
+                ],
+                "SPEC-18 §13.1-1: permission bits are user content too"
+            );
+        }
+        assert!(!d.path().join("AGENTS.md").exists());
+        let intake: String = wb
+            .db
+            .conn()
+            .query_row(
+                "SELECT opening_intake FROM projects WHERE id='p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(intake, crate::intake::STATUS_PENDING);
+    }
+
+    /// SPEC-18 §13.1-14：导入入口对不存在路径与普通文件给类型化错误，
+    /// 不进入创建进度，也不把它们静默新建成目录。
+    #[test]
+    fn import_missing_and_regular_file_are_typed_creation_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("missing");
+        let err = import_dir(
+            &missing,
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .expect_setup_err();
+        assert!(matches!(err, SetupError::ImportMissing(_)));
+        assert!(!missing.exists());
+
+        let file = d.path().join("file.txt");
+        std::fs::write(&file, "keep").unwrap();
+        let err = import_dir(&file, false, None, &store_with_key(), &doc_with_provider())
+            .expect_setup_err();
+        assert!(matches!(err, SetupError::ImportNotDirectory(_)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+    }
+
+    /// SPEC-18 §13.1-14/真实只读目录：元数据明显无写位即预检阻断；
+    /// 不写 probe、不残留 `.hexagon`。ACL/保护目录仍由真实初始化失败兜底。
+    #[cfg(unix)]
+    #[test]
+    fn import_obviously_unwritable_directory_is_blocked_without_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("readonly");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "keep").unwrap();
+        let original = std::fs::metadata(&target).unwrap().permissions().mode();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let report = inspect_dir(&target);
+        assert_eq!(report.write_access, WriteAccess::ObviouslyBlocked);
+        assert_eq!(report.import_blocker, Some(ImportBlocker::Unwritable));
+        let err = import_dir(
+            &target,
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .expect_setup_err();
+        assert!(matches!(err, SetupError::ImportUnwritable(_)));
+        assert!(!target.join(".hexagon").exists());
+        assert!(!target.join(".git").exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(original)).unwrap();
+    }
+
+    /// SPEC-18 §13.1-2：无 git 且未显式选择 init 时阻断；目录除可能的 `.git` 外
+    /// 连 `.hexagon` 也不残留（当前实现连 `.git` 也不会开始）。
+    #[test]
+    fn import_non_git_requires_explicit_choice_and_writes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.py"), "print('keep')\n").unwrap();
+        let before = std::fs::read(d.path().join("main.py")).unwrap();
+        let err = import_dir(
+            d.path(),
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .expect_setup_err();
+        assert!(matches!(err, SetupError::NoGit(_)));
+        assert!(!d.path().join(".hexagon").exists());
+        assert!(!d.path().join(".git").exists());
+        assert_eq!(std::fs::read(d.path().join("main.py")).unwrap(), before);
+    }
+
+    /// SPEC-18 §13.1-3：显式 git init 只出现 `.git` 元数据和所选初始分支；
+    /// 无 commit、无 index staging，工作树内容不变。
+    #[test]
+    fn import_explicit_git_init_has_no_commit_and_no_staging() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.py"), "print('keep')\n").unwrap();
+        import_dir(
+            d.path(),
+            true,
+            Some("trunk"),
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .unwrap();
+        assert!(d.path().join(".git").is_dir());
+        assert!(git::run(d.path(), &["rev-parse", "HEAD"]).is_err());
+        assert_eq!(
+            git::run(d.path(), &["branch", "--show-current"]).unwrap(),
+            "trunk"
+        );
+        assert_eq!(git::run(d.path(), &["ls-files"]).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("main.py")).unwrap(),
+            "print('keep')\n"
+        );
+    }
+
+    /// SPEC-18 §8：初始分支选择是显式授权的一部分；缺省/空白不能由后端偷补。
+    #[test]
+    fn import_explicit_git_init_requires_branch_choice() {
+        for branch in [None, Some(""), Some("   ")] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("x"), "keep").unwrap();
+            let err = import_dir(
+                d.path(),
+                true,
+                branch,
+                &store_with_key(),
+                &doc_with_provider(),
+            )
+            .expect_setup_err();
+            assert!(matches!(err, SetupError::MissingGitBranch));
+            assert!(!d.path().join(".git").exists());
+            assert!(!d.path().join(".hexagon").exists());
+        }
+    }
+
+    /// SPEC-18 §7.3/§13.1-8：导入向导可选简报只供草稿输入；初始化链路传入
+    /// agents_md 是契约违反，核心拒绝且磁盘不变。
+    #[test]
+    fn import_rejects_agents_md_write_even_when_caller_reuses_create_dto() {
+        let d = tempfile::tempdir().unwrap();
+        git::init(d.path(), "main").unwrap();
+        std::fs::write(d.path().join("src.txt"), "evidence").unwrap();
+        let err = import_project_reporting(
+            d.path(),
+            "导入项目",
+            &["产品策划".into()],
+            &[],
+            Some(&pack()),
+            None,
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+            None,
+            Some("# 不许写"),
+            |_| {},
+        )
+        .expect_setup_err();
+        assert!(matches!(err, SetupError::ImportWritesInstructions));
+        assert!(!d.path().join("AGENTS.md").exists());
+        assert!(!d.path().join(".hexagon").exists());
+    }
+
+    /// SPEC-18 §13.1-9：非空 `.hexagon` 无 state.db 默认拒绝；拒绝后逐字节不变。
+    #[test]
+    fn import_hexagon_conflict_is_fail_closed_and_byte_preserving() {
+        let d = tempfile::tempdir().unwrap();
+        git::init(d.path(), "main").unwrap();
+        std::fs::create_dir(d.path().join(".hexagon")).unwrap();
+        std::fs::write(d.path().join(".hexagon/sentinel"), b"keep\x00bytes").unwrap();
+        let err = import_dir(
+            d.path(),
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .expect_setup_err();
+        assert!(matches!(err, SetupError::HexagonConflict(_)));
+        assert_eq!(
+            std::fs::read(d.path().join(".hexagon/sentinel")).unwrap(),
+            b"keep\x00bytes"
+        );
+        assert!(!d.path().join(".hexagon/state.db").exists());
+    }
+
+    /// SPEC-18 §9 损坏 state.db 行：零字节/截短库明显不是可打开项目；
+    /// 阻断后该文件逐字节保留，不用覆盖导入假装修复。
+    #[test]
+    fn import_obviously_corrupt_state_db_is_fail_closed() {
+        for bytes in [b"".as_slice(), b"sqlite-but-truncated".as_slice()] {
+            let d = tempfile::tempdir().unwrap();
+            git::init(d.path(), "main").unwrap();
+            std::fs::create_dir(d.path().join(".hexagon")).unwrap();
+            std::fs::write(d.path().join(".hexagon/state.db"), bytes).unwrap();
+            let report = inspect_dir(d.path());
+            assert_eq!(report.hexagon_state, HexagonDirState::Corrupt);
+            assert_eq!(report.import_blocker, Some(ImportBlocker::HexagonCorrupt));
+            let err = import_dir(
+                d.path(),
+                false,
+                None,
+                &store_with_key(),
+                &doc_with_provider(),
+            )
+            .expect_setup_err();
+            assert!(matches!(err, SetupError::HexagonCorrupt(_)));
+            assert!(matches!(
+                open_existing(d.path()),
+                Err(SetupError::HexagonCorrupt(_))
+            ));
+            assert_eq!(
+                std::fs::read(d.path().join(".hexagon/state.db")).unwrap(),
+                bytes
+            );
+        }
+    }
+
+    /// SPEC-18 §13.1-9/10/11：预先存在的空 `.hexagon` 可继续；缺 key 失败只删
+    /// 本次新增状态，不删除这个预先存在目录本身，也不留下可打开半成品。
+    #[test]
+    fn import_failure_rolls_back_only_new_files_inside_preexisting_empty_hexagon() {
+        let d = tempfile::tempdir().unwrap();
+        git::init(d.path(), "main").unwrap();
+        std::fs::write(d.path().join("evidence.txt"), "keep").unwrap();
+        std::fs::create_dir(d.path().join(".hexagon")).unwrap();
+        let err = import_dir(
+            d.path(),
+            false,
+            None,
+            &MemoryStore::default(),
+            &crate::provider_config::ProviderDoc::default(),
+        )
+        .expect_setup_err();
+        assert!(matches!(err, SetupError::MissingKeys(_)));
+        assert!(d.path().join(".hexagon").is_dir());
+        assert_eq!(
+            std::fs::read_dir(d.path().join(".hexagon"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(matches!(
+            open_existing(d.path()),
+            Err(SetupError::NotAProject(_))
+        ));
+    }
+
+    /// SPEC-18 §8 失败契约：显式 git init 是负责人授权的用户侧状态；
+    /// 后续缺 key 失败只回滚 `.hexagon`，绝不自动删除 `.git`，且仍然没有 commit/staging。
+    #[test]
+    fn import_failure_does_not_roll_back_explicit_git_init() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("snapshot.txt"), "keep").unwrap();
+        let err = import_dir(
+            d.path(),
+            true,
+            Some("trunk"),
+            &MemoryStore::default(),
+            &crate::provider_config::ProviderDoc::default(),
+        )
+        .expect_setup_err();
+        assert!(matches!(err, SetupError::MissingKeys(_)));
+        assert!(d.path().join(".git").is_dir());
+        assert!(git::run(d.path(), &["rev-parse", "HEAD"]).is_err());
+        assert_eq!(git::run(d.path(), &["ls-files"]).unwrap(), "");
+        assert!(!d.path().join(".hexagon").exists());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("snapshot.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    /// SPEC-18 §13.1-4/9：已有项目导入入口转打开语义；中断锁存在时 state.db
+    /// 不能被当成完整项目打开。
+    #[test]
+    fn import_existing_project_is_refused_and_interrupted_lock_blocks_open() {
+        let d = tempfile::tempdir().unwrap();
+        git::init(d.path(), "main").unwrap();
+        std::fs::write(d.path().join("evidence.txt"), "keep").unwrap();
+        let wb = import_dir(
+            d.path(),
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .unwrap();
+        drop(wb);
+        let report = inspect_dir(d.path());
+        assert_eq!(report.import_status, ImportStatus::OpenExisting);
+        let err = import_dir(
+            d.path(),
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .expect_setup_err();
+        assert!(matches!(err, SetupError::AlreadyProject(_)));
+
+        std::fs::write(d.path().join(".hexagon/create.lock"), "in-progress").unwrap();
+        let report = inspect_dir(d.path());
+        assert_eq!(report.hexagon_state, HexagonDirState::Interrupted);
+        assert!(matches!(
+            open_existing(d.path()),
+            Err(SetupError::CreateInterrupted(_))
+        ));
+    }
+
+    /// SPEC-18 §9 移动/删除行：锁用于占用 `.hexagon`，但它本身不得把已经消失的
+    /// 导入目录按旧字符串路径重建出来。
+    #[test]
+    fn create_lock_does_not_recreate_missing_import_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("missing");
+        assert!(acquire_create_lock(&missing, true).is_err());
+        assert!(!missing.exists());
+    }
+
+    /// SPEC-18 §9 并发矩阵：原子 create.lock 只许一个写段；持有者收尾后另一个才能进入。
+    #[test]
+    fn create_lock_admits_only_one_concurrent_project_creation() {
+        let d = tempfile::tempdir().unwrap();
+        let first = acquire_create_lock(d.path(), false).unwrap();
+        assert!(matches!(
+            acquire_create_lock(d.path(), false),
+            Err(SetupError::CreateInterrupted(_))
+        ));
+        first.finish().unwrap();
+        let second = acquire_create_lock(d.path(), false).unwrap();
+        second.finish().unwrap();
+        assert!(!d.path().join(".hexagon/create.lock").exists());
+    }
+
+    /// SPEC-18 §13.1-6：既有 AGENTS.md 是用户内容；导入初始化逐字节保留。
+    /// opening intake 的“只引用、不替换”由 api 层既有 intake 测试守住。
+    #[test]
+    fn import_existing_agents_md_is_byte_identical() {
+        let d = tempfile::tempdir().unwrap();
+        git::init(d.path(), "main").unwrap();
+        let kept = b"# keep\n\nexact bytes\x00\n";
+        std::fs::write(d.path().join("AGENTS.md"), kept).unwrap();
+        std::fs::write(d.path().join("evidence"), "keep").unwrap();
+        import_dir(
+            d.path(),
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(d.path().join("AGENTS.md")).unwrap(), kept);
+    }
+
+    /// SPEC-18 §8/§13.1-11：无法完整回滚不能静默成功；错误必须带残留路径。
+    /// 测试直接把一个本次新增子路径伪装成预先存在，迫使父目录删除失败——
+    /// 这覆盖回滚器的报告分支，不依赖平台权限细节。
+    #[test]
+    fn rollback_incomplete_reports_residue_paths() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(".hexagon")).unwrap();
+        let lock = acquire_create_lock(d.path(), false).unwrap();
+        let mut rb = HexagonRollback::begin(d.path(), &lock).unwrap();
+        let newdir = d.path().join(".hexagon/newdir");
+        let child = newdir.join("child");
+        std::fs::create_dir(&newdir).unwrap();
+        std::fs::write(&child, "left behind").unwrap();
+        rb.preexisting.insert(child.clone());
+        let err = rollback_error(SetupError::MissingKeys(vec!["chat".into()]), rb);
+        match err {
+            SetupError::RollbackIncomplete { reason, residue } => {
+                assert!(reason.contains("chat"));
+                assert!(
+                    residue.iter().any(|path| path.contains("newdir")),
+                    "residue should name the directory that could not be removed: {residue:?}"
+                );
+            }
+            other => panic!("expected rollback incomplete, got {other:?}"),
+        }
+        assert!(child.exists());
+    }
+
+    /// SPEC-18 §9 外层 git 根行：选中子目录时项目根不上移；报告只暴露外层根事实，
+    /// 初始化写入仍限在选中目录的 `.hexagon`。
+    #[test]
+    fn import_git_subdirectory_keeps_selected_project_root() {
+        let d = tempfile::tempdir().unwrap();
+        git::init(d.path(), "main").unwrap();
+        let sub = d.path().join("pkg");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("lib.rs"), "pub fn keep() {}\n").unwrap();
+        let report = inspect_dir(&sub);
+        assert!(report.is_git);
+        assert_eq!(
+            report.git_root.as_deref(),
+            Some(d.path().canonicalize().unwrap().to_string_lossy().as_ref())
+        );
+        assert!(report
+            .import_warnings
+            .contains(&ImportWarning::GitRootOutsideSelection));
+        let wb = import_dir(&sub, false, None, &store_with_key(), &doc_with_provider()).unwrap();
+        assert_eq!(wb.repo_root, sub.canonicalize().unwrap());
+        assert!(sub.join(".hexagon/state.db").is_file());
+        assert!(!d.path().join(".hexagon").exists());
+    }
+
+    /// SPEC-18 §9/§11：预先存在的空 `.hexagon` 可继续，但它不是用户内容证据；
+    /// 除此之外为空的导入不应触发 opening intake。
+    #[test]
+    fn import_empty_dir_with_empty_hexagon_does_not_pending_intake() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(".hexagon")).unwrap();
+        let wb = import_dir(
+            d.path(),
+            true,
+            Some("trunk"),
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .unwrap();
+        let intake: String = wb
+            .db
+            .conn()
+            .query_row(
+                "SELECT opening_intake FROM projects WHERE id='p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(intake, crate::intake::STATUS_SKIP);
+    }
+
+    /// SPEC-18 §9/§8：`.hexagon` 已存在时写权限看状态目录本身；明显不可写应在
+    /// 显式 git init 之前就阻断，避免先产生用户侧 `.git` 再失败。
+    #[cfg(unix)]
+    #[test]
+    fn import_unwritable_empty_hexagon_is_blocked_before_git_init() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let hex = d.path().join(".hexagon");
+        std::fs::create_dir(&hex).unwrap();
+        let original = std::fs::metadata(&hex).unwrap().permissions().mode();
+        std::fs::set_permissions(&hex, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let report = inspect_dir(d.path());
+        assert_eq!(report.write_access, WriteAccess::ObviouslyBlocked);
+        assert_eq!(report.import_blocker, Some(ImportBlocker::Unwritable));
+        let err = import_dir(
+            d.path(),
+            true,
+            Some("trunk"),
+            &store_with_key(),
+            &doc_with_provider(),
+        )
+        .expect_setup_err();
+        assert!(matches!(err, SetupError::ImportUnwritable(_)));
+        assert!(!d.path().join(".git").exists());
+        std::fs::set_permissions(&hex, std::fs::Permissions::from_mode(original)).unwrap();
+    }
+
+    /// SPEC-18 §7.3：导入默认项目名取 canonical path 最后一段；该名字只进数据库展示字段。
+    #[test]
+    fn import_empty_display_name_defaults_to_canonical_folder_name() {
+        let d = tempfile::tempdir().unwrap();
+        let project = d.path().join("真实项目目录");
+        std::fs::create_dir(&project).unwrap();
+        git::init(&project, "main").unwrap();
+        std::fs::write(project.join("evidence"), "keep").unwrap();
+        let wb = import_project_reporting(
+            &project,
+            "  ",
+            &["产品策划".into()],
+            &[],
+            Some(&pack()),
+            None,
+            false,
+            None,
+            &store_with_key(),
+            &doc_with_provider(),
+            None,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        let name: String = wb
+            .db
+            .conn()
+            .query_row("SELECT name FROM projects WHERE id='p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "真实项目目录");
     }
 
     fn block_text(msg: &crate::provider::Message) -> String {

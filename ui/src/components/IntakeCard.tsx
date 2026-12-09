@@ -20,6 +20,7 @@ import { Icon } from './Icon'
 import { Button } from './ui/button'
 import { CodeChip } from './ui/code-chip'
 import { ShortcutKbd } from './ui/kbd'
+import { PixelGrid, Shimmer } from './ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 
 /** 撤销「先不写」：失败（开场分析已起草了新的 / 已写入）报错，不静默。 */
@@ -35,6 +36,7 @@ async function restoreDiscarded() {
 export function IntakeCard() {
   const { t } = useTranslation()
   const pending = useUiStore((s) => s.intakeDraft)
+  const running = useUiStore((s) => s.intakeRunning)
   const [body, setBody] = useState<string | null>(null)
   const [editing, setEditing] = useState<string | null>(null)
   const [busy, setBusy] = useState<'' | 'confirm' | 'save' | 'discard'>('')
@@ -45,6 +47,19 @@ export function IntakeCard() {
     api.intakeDraft().then((d) => { if (live) setBody(d) }).catch(() => { if (live) setBody(null) })
     return () => { live = false }
   }, [pending])
+
+  // C13 / SPEC-18 §11：非空项目首次进入触发只读开场分析，在途时卡位显示像素格 +「正在分析仓库」。
+  if (!pending && running) {
+    return (
+      <section className="tl-intake" data-testid="intake-loading" role="status" aria-busy="true" aria-live="polite">
+        <div className="tl-intake-h">
+          <PixelGrid />
+          <Shimmer className="text-[13px] font-medium">{t('intake.analyzing')}</Shimmer>
+        </div>
+        <p className="mt-1.5 text-[12px] text-ink-3">{t('intake.analyzingHint')}</p>
+      </section>
+    )
+  }
 
   if (!pending) return null
   const fail = (e: unknown) => useUiStore.getState().pushToast(errText(e), 'err')

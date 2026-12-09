@@ -1,28 +1,52 @@
-// ⑦ 创建进度（Task Rows，components E10，entry#wz-flow 右半）：完成 = 绿色实心勾，进行中 = 环形，
+// ⑦ 创建进度（Task Rows，components E10 / E10b §3，entry#wz-flow 右半）：完成 = 绿色实心勾，进行中 = 环形，
 // 未开始 = 空心圈，失败 = circleX 红 + 原因、后续行保持未开始（票 14：失败停在该步，不进入工作台）。
 // 耗时按相邻两次进度回报的间隔计（core 不回报耗时，E10 补设计）。
 // gap B5（2026-10-15）：「写入角色」行带计数「N / M」（entry#wz-flow「9 / 9」）。M 是本次提交的角色数——
 // core 要么把它们全部落库、要么整单失败回滚（setup.rs create_project_reporting），所以进行中写 0 / M，
 // 完成写 M / M；票 10 时以「没有数据源」为由不显示。不另开逐角色回报：落库是一次本地写，没有可见的中间态。
+// DSPEC-18-FU2（REVIEW-18-UI P1-2/P1-3 + PM 裁决）：导入创建 = 提交点，创建期不提供放弃等待 / 取消出口，
+// 容器置 role="status" + aria-busy="true" 并播报「正在创建项目，通常只需几秒」。
+import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { CreateMode } from '../../api'
 import { CREATE_STEPS, type CreateStep } from '../../createProgress'
 import { cn } from '@/lib/utils'
 import { Spinner } from '@/components/ui/spinner'
 import { Icon } from '../Icon'
 
-export function CreateProgress({ name, busy, done, fail, durations, roleCount }: {
+export function CreateProgress({
+  name,
+  busy,
+  done,
+  fail,
+  durations,
+  roleCount,
+  mode = 'new',
+  errorRecovery,
+}: {
   name: string
   roleCount?: number
   busy: boolean
   done: CreateStep[]
   fail: { step: CreateStep; reason: string } | null
   durations: Partial<Record<CreateStep, number>>
+  mode?: CreateMode
+  errorRecovery?: ReactNode
 }) {
   const { t } = useTranslation()
+  const isImport = mode === 'import'
   const runningStep = busy && !fail ? CREATE_STEPS.find((x) => !done.includes(x)) : undefined
+
   return (
-    <div className="mt-5 rounded-[12px] bg-surface px-[22px] py-5 shadow-[var(--shadow-card)]">
-      <h4 className="text-[15px] font-semibold">{t('wizard.create.title', { name })}</h4>
+    <div
+      data-create-progress
+      role="status"
+      aria-busy={busy ? 'true' : undefined}
+      className="mt-5 rounded-[12px] bg-surface px-[22px] py-5 shadow-[var(--shadow-card)]"
+    >
+      <h4 className="text-[15px] font-semibold">
+        {isImport ? t('wizard.import.progressTitle', { name }) : t('wizard.create.title', { name })}
+      </h4>
       <ul data-testid="create-progress" className="mt-4 flex list-none flex-col gap-0.5 p-0">
         {CREATE_STEPS.map((s) => {
           const isDone = done.includes(s)
@@ -48,14 +72,22 @@ export function CreateProgress({ name, busy, done, fail, durations, roleCount }:
                 )}
                 {isDone && ms !== undefined && <span className="font-mono text-[12px] text-ink-3">{(ms / 1000).toFixed(1)}s</span>}
               </div>
-              {failed && <div className="pb-2 pl-[30px] text-[12.5px] text-red-ink">{fail.reason}</div>}
+              {failed && !errorRecovery && <div className="pb-2 pl-[30px] text-[12.5px] text-red-ink">{fail.reason}</div>}
             </li>
           )
         })}
       </ul>
-      <div className="mt-4 flex items-center gap-2 rounded-[var(--r-card)] bg-canvas px-3 py-2.5 text-[12.5px] text-ink-2">
-        <Icon name="info" size={14} />{t('wizard.create.note')}
-      </div>
+
+      {errorRecovery && <div className="mt-3">{errorRecovery}</div>}
+
+      {(!isImport || !fail) && (
+        <div data-create-progress-note className="mt-4 flex flex-wrap items-center gap-2 rounded-[var(--r-card)] bg-canvas px-3 py-2.5 text-[12.5px] text-ink-2">
+          <Icon name="info" size={14} className="shrink-0" />
+          <span className="min-w-0 flex-1">
+            {isImport ? t('wizard.import.progressNote') : t('wizard.create.note')}
+          </span>
+        </div>
+      )}
     </div>
   )
 }

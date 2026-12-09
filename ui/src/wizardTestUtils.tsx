@@ -26,9 +26,30 @@ export function prov(over: Partial<ProviderView> & Pick<ProviderView, 'id' | 'na
 }
 
 export function report(over: Partial<DirReport>): DirReport {
+  const exists = over.exists ?? true
+  const isGit = over.is_git ?? true
+  const hasWorkbench = over.has_workbench ?? false
+  const canonicalDir = over.canonical_dir !== undefined ? over.canonical_dir : (exists ? '/repo/demo' : null)
+  const importBlocker = over.import_blocker !== undefined ? over.import_blocker : (!exists ? 'missing' : null)
+  const importStatus = over.import_status
+    ?? (importBlocker ? 'blocked' : hasWorkbench ? 'open_existing' : !isGit ? 'needs_git_init' : 'ready')
   return {
-    exists: true, empty: false, is_git: true, dirty: false, has_workbench: false, instructions: null,
-    ...over,
+    exists,
+    empty: over.empty ?? false,
+    is_git: isGit,
+    dirty: over.dirty ?? false,
+    git_status_known: over.git_status_known ?? true,
+    has_workbench: hasWorkbench,
+    instructions: over.instructions ?? null,
+    canonical_dir: canonicalDir,
+    path_kind: over.path_kind ?? (exists ? 'directory' : 'missing'),
+    readable: over.readable ?? exists,
+    write_access: over.write_access ?? 'unknown',
+    hexagon_state: over.hexagon_state ?? (hasWorkbench ? 'ready' : 'absent'),
+    git_root: over.git_root !== undefined ? over.git_root : (isGit ? canonicalDir : null),
+    import_status: importStatus,
+    import_blocker: importBlocker,
+    import_warnings: over.import_warnings ?? [],
   }
 }
 

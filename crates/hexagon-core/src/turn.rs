@@ -401,7 +401,7 @@ fn save_checkpoint(
     // boundary); the public event payload gets no raw text at all.
     let protected_partial = ctx.hook_view.iter().any(|s| s.carries_instructions());
     let checkpoint = checkpoint
-        .map(|c| serde_json::to_value(c))
+        .map(serde_json::to_value)
         .transpose()
         .map_err(|e| ToolError::Exec(e.to_string()))?;
     let checkpoint = checkpoint.map(|mut c| {

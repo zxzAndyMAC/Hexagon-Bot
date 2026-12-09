@@ -64,7 +64,12 @@ function usePushReleaseTargets() {
   return { releases, pushTargets, startPush }
 }
 
-export function CommandPalette({ onClose, onSettings, scope: initialScope = 'all' }: { onClose: () => void; onSettings?: () => void; scope?: PaletteScope }) {
+export function CommandPalette({ onClose, onSettings, onImportProject, scope: initialScope = 'all' }: {
+  onClose: () => void
+  onSettings?: () => void
+  onImportProject?: () => void
+  scope?: PaletteScope
+}) {
   const { t } = useTranslation()
   const { team, artifacts, openTab, toggleSidebar, toggleCanvas, toggleCanvasFull, showConversation, toggleFocusMode, activeTab, tabs, closeTab, invalidate, pushToast, setFlowDialogOpen, setSessionLaterOpen, sessionSummary } = useUiStore()
   const runtime = useUiStore(s => s.runtimeView)
@@ -127,6 +132,15 @@ export function CommandPalette({ onClose, onSettings, scope: initialScope = 'all
       { id: 'n-runtime', group: 'nav', label: t('runtime.title'), icon: 'clock', hint: bind('runtimeOverview'), run: () => { useUiStore.getState().openRuntimeOverview(); window.dispatchEvent(new Event('hexagon:show-workbench')) } },
       { id: 'n-conversation', group: 'nav', label: t('palette.conversation'), icon: 'message', hint: bind('focusComposer'), run: () => showConversation() },
       { id: 'n-flow', group: 'nav', label: t('palette.flow'), icon: 'flow', keywords: ['flow', 'quality', '流程', '质量'], run: () => setFlowDialogOpen(true) },
+      ...(onImportProject ? [{
+        id: 'n-import-project',
+        group: 'nav' as const,
+        label: t('launch.importExisting'),
+        icon: 'folder' as const,
+        hint: bind('importProject'),
+        keywords: ['import', 'existing', 'folder', 'project', '导入', '既有项目', '文件夹'],
+        run: onImportProject,
+      }] : []),
       ...(onSettings ? [{ id: 'n-settings', group: 'nav' as const, label: t('palette.settings'), icon: 'settings' as const, hint: bind('settings'), keywords: ['settings', 'preferences'], run: onSettings }] : []),
       ...tabItems(t, bind, tabs, runtime ? null : activeTab, closeTab),
       ...memberItems(t, bind, memberTarget),
@@ -138,7 +152,7 @@ export function CommandPalette({ onClose, onSettings, scope: initialScope = 'all
       ...quickOpenItems(t, artifacts, team, openTab),
     ]
     return list
-  }, [t, runtime, scope, openTarget, targetApps, projectApps, memberTarget, msgHost, team, artifacts, openTab, toggleSidebar, toggleCanvas, toggleCanvasFull, showConversation, toggleFocusMode, closeTab, activeTab, tabs, pushToast, setFlowDialogOpen, setSessionLaterOpen, laterBlocked, onSettings, pushTargets, startPush, invalidate, releases, picking])
+  }, [t, runtime, scope, openTarget, targetApps, projectApps, memberTarget, msgHost, team, artifacts, openTab, toggleSidebar, toggleCanvas, toggleCanvasFull, showConversation, toggleFocusMode, closeTab, activeTab, tabs, pushToast, setFlowDialogOpen, setSessionLaterOpen, laterBlocked, onSettings, onImportProject, pushTargets, startPush, invalidate, releases, picking])
 
   // ui-audit 票 09（P3-19）：keywords 参与匹配（英文动词/缩写），
   // 最近使用项置顶（localStorage hexagon.palette.recents）。

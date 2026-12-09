@@ -76,10 +76,9 @@ impl SkillHooks {
     pub(crate) fn receiver_owned(&self, root: &Path) -> bool {
         #[cfg(test)]
         {
-            return self
-                .fixture_root
+            self.fixture_root
                 .get()
-                .is_some_and(|r| root.canonicalize().ok().as_ref() == Some(r));
+                .is_some_and(|r| root.canonicalize().ok().as_ref() == Some(r))
         }
         #[cfg(not(test))]
         {

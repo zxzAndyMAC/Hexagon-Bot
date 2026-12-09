@@ -222,13 +222,15 @@ pub(crate) enum FixturePoint {
     Received,
 }
 #[cfg(test)]
-thread_local! {static FIXTURE_POINT:std::cell::RefCell<Option<Box<dyn Fn(FixturePoint,Option<&crate::db::Db>,Option<&crate::tools::ToolContext>)>>> = const {std::cell::RefCell::new(None)};}
+pub(crate) type FixtureCheckpoint =
+    Box<dyn Fn(FixturePoint, Option<&crate::db::Db>, Option<&crate::tools::ToolContext>)>;
 #[cfg(test)]
-pub(crate) fn set_fixture_checkpoint(
-    f: Option<
-        Box<dyn Fn(FixturePoint, Option<&crate::db::Db>, Option<&crate::tools::ToolContext>)>,
-    >,
-) {
+thread_local! {
+    static FIXTURE_POINT: std::cell::RefCell<Option<FixtureCheckpoint>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_fixture_checkpoint(f: Option<FixtureCheckpoint>) {
     FIXTURE_POINT.set(f);
 }
 // The db/ctx are Option because FixturePoint::BoardQueued is raised inside

@@ -352,7 +352,7 @@ fn late_stop_after_the_adapter_queue_books_not_sent() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut wb, responder) = file_fixture(tmp.path());
     let path = wb.db.path().unwrap();
-    register(&mut wb, responder.clone(), Fault::Pause(path.into()));
+    register(&mut wb, responder.clone(), Fault::Pause(path));
     let _ = wb.run_instance("a0", "Inspect paper");
     assert!(responder.recorded().is_empty());
     assert_eq!(count(&wb, "skill_activated"), 0);
@@ -502,7 +502,7 @@ fn late_desktop_consent_after_receiver_queue_preserves_zero_attempt() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut wb, responder) = file_fixture(tmp.path());
     let path = wb.db.path().unwrap();
-    let recv = register(&mut wb, responder.clone(), Fault::RevokeScreen(path.into()));
+    let recv = register(&mut wb, responder.clone(), Fault::RevokeScreen(path));
     screen_consent(&wb.db, true);
     let (ctx, req, _) = screen_request(&wb);
     assert!(crate::turn::stream_request_for_test(&wb.db, &ctx, recv.as_ref(), &req).is_err());
@@ -569,7 +569,7 @@ fn revision_failure_echo_is_absent_from_spill_events_and_recovery_view() {
     let mut older = card.payload["packet"].clone();
     older["partial_text"] = serde_json::json!("Legacy partial: Synthetic instruction H02-A.");
     crate::cards::annotate(&wb.db, &card.id, &[("packet", older)]).unwrap();
-    let view = crate::api::model_request_recovery(&wb.db, &wb.project_id, &card.id).unwrap();
+    let view = wb.model_request_recovery_for_test(&card.id).unwrap();
     assert!(view.partial_text.is_none());
     assert!(!view.unfinished);
     crate::cards::annotate(
@@ -1491,7 +1491,7 @@ fn revision_fragmented_partial_and_observation_stay_protected() {
     let card = recovery_card(&wb);
     let held = crate::cards::get(&wb.db, &card).unwrap();
     assert!(held.payload["packet"]["partial_text"].is_null());
-    let view = crate::api::model_request_recovery(&wb.db, &wb.project_id, &card).unwrap();
+    let view = wb.model_request_recovery_for_test(&card).unwrap();
     assert!(view.partial_text.is_none());
     if let Ok(files) = std::fs::read_dir(tmp.path().join(".hexagon/spill")) {
         for file in files.flatten().filter(|f| f.path().is_file()) {
@@ -1503,7 +1503,7 @@ fn revision_fragmented_partial_and_observation_stay_protected() {
     drop(wb);
     let wb = crate::api::Workbench::open_evaluation_host(tmp.path()).unwrap();
     assert_eq!(clean(&wb), 0);
-    let view = crate::api::model_request_recovery(&wb.db, &wb.project_id, &card).unwrap();
+    let view = wb.model_request_recovery_for_test(&card).unwrap();
     assert!(view.partial_text.is_none());
 }
 
@@ -1994,7 +1994,13 @@ fn revision17_subagentstart_persisted_pin_replays_unsettled_live_checks() {
         role: crate::provider::Role::User,
         content: Vec::new(),
     }];
-    let outcome = activation::inject(&wb.db, &ctx, &[s.clone()], &mut messages, |_| true);
+    let outcome = activation::inject(
+        &wb.db,
+        &ctx,
+        std::slice::from_ref(&s),
+        &mut messages,
+        |_| true,
+    );
     match outcome.unwrap_err() {
         crate::turn::TurnError::Tool(crate::tools::ToolError::NotExecuted(code)) => {
             assert_eq!(code, "hook_skill_source_changed")
@@ -2028,8 +2034,14 @@ fn revision17_subagentstart_persisted_pin_replays_unsettled_live_checks() {
         role: crate::provider::Role::User,
         content: Vec::new(),
     }];
-    let delivered =
-        activation::inject(&wb.db, &ctx, &[s.clone()], &mut messages, |_| true).unwrap();
+    let delivered = activation::inject(
+        &wb.db,
+        &ctx,
+        std::slice::from_ref(&s),
+        &mut messages,
+        |_| true,
+    )
+    .unwrap();
     assert_eq!(delivered.len(), 1);
     let injected = serde_json::to_string(&messages[0].content).unwrap();
     assert!(injected.contains("Synthetic instruction H02-A."));

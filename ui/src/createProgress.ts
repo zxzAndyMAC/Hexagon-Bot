@@ -22,6 +22,7 @@ const CODE_STEP: Partial<Record<string, CreateStep>> = {
   no_git: 'git',
   git_cli: 'git',
   not_repo: 'git',
+  missing_git_branch: 'git',
   missing_keys: 'recheck_keys',
   unknown_role: 'persist_roles',
   stray_override: 'persist_roles',
@@ -29,6 +30,15 @@ const CODE_STEP: Partial<Record<string, CreateStep>> = {
   unknown_override_reviewer: 'persist_roles',
   no_fast_role: 'persist_roles',
   agents_md_exists: 'check_dir',
+  already_project: 'check_dir',
+  import_missing: 'check_dir',
+  import_not_directory: 'check_dir',
+  import_unreadable: 'check_dir',
+  import_unwritable: 'check_dir',
+  hexagon_conflict: 'check_dir',
+  hexagon_corrupt: 'check_dir',
+  create_interrupted: 'check_dir',
+  import_writes_instructions: 'check_dir',
 }
 
 export function applyCreateFailure(

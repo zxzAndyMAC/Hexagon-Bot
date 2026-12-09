@@ -318,6 +318,8 @@ interface UiState extends ThemeSlice {
   /// return_summary 行。失败走 pushToast（票 04 错误出口约定）。
   /// 票 17：开场分析附的项目说明草案还在等人点头。不是待决弹窗。
   intakeDraft: boolean
+  /** SPEC-18 §11 / C13：开场分析在途时首屏草案卡位显示像素格加载态。 */
+  intakeRunning: boolean
   away: boolean
   markAway: () => Promise<void>
   markBack: () => Promise<void>
@@ -361,7 +363,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       usageTotal: null, usageRows: [], usageSeries7d: [], contextPressure: null,
       projectName: '', autonomy: 'L0', mode: 'pack', fastRole: null, packName: null, mcpPending: false,
       tabs: [], activeTab: null, canvasOpen: false, runtimeView: false, runtimePage: 'runs', capabilityAgent: null, runtimeEvidenceTarget: null, usageView: false, flowDialogOpen: false, sessionLaterOpen: false,
-      fileEdits: {}, fileTreeReq: null, confirmReq: null, intakeDraft: false, away: false,
+      fileEdits: {}, fileTreeReq: null, confirmReq: null, intakeDraft: false, intakeRunning: false, away: false,
       evidenceRevision: s.evidenceRevision + 1,
       timelineFacts: null, factsError: null, sessionSummary: null, sessionError: null, timeline: [], timelineCaughtUp: false,
       streams: {}, thinkings: {}, streamDone: {}, toolStreams: {}, toolStreamKeys: {}, plans: {}, waitingSince: {} }))
@@ -464,6 +466,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   nodeRailPulse: 0,
   focusNodeRail: () => set((s) => ({ nodeRailPulse: s.nodeRailPulse + 1 })),
   intakeDraft: false,
+  intakeRunning: false,
   away: false,
   markAway: async () => {
     const s = useUiStore.getState()

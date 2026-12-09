@@ -98,7 +98,9 @@ describe('向导创建进度（票 14）', () => {
     const reason = '缺模型密钥，补齐或拿掉对应角色才能开跑: chat'
     await act(async () => { rejectCreate({ code: 'missing_keys', message: reason }) })
     expect(step('recheck_keys').dataset.state).toBe('failed')
-    expect(step('recheck_keys').textContent).toContain(reason)
+    // REVIEW-18-UI P1-1（PM 裁决）：errors.missing_keys 已登记普通人可读的多语言文案，
+    // errText 优先返回本地化人话文案而非透出后端原始 message，测试断言随行为同步更新。
+    expect(step('recheck_keys').textContent).toContain(i18n.t('errors.missing_keys'))
     expect(step('open_project').dataset.state).toBe('pending')
     expect(onDone).not.toHaveBeenCalled()
     await act(async () => { root.unmount() })
