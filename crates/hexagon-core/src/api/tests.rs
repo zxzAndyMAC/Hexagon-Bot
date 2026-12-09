@@ -9504,14 +9504,18 @@ for line in sys.stdin:
     elif r['method'] == 'tools/list':
         send(r['id'], {'tools':[{'name':'write','inputSchema':{'type':'object'}}]})
     elif r['method'] == 'tools/call':
-        if r['params']['arguments'].get('detach'):
+        args = r.get('params', {}).get('arguments') or {}
+        if args.get('detach'):
             try:
-                child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1.5)'], start_new_session=True, stdin=subprocess.DEVNULL)
+                child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True, stdin=subprocess.DEVNULL)
                 pathlib.Path('detached.pid').write_text(str(child.pid))
             except OSError as error:
                 pathlib.Path('detach-blocked.txt').write_text(str(error.errno))
         with open('effects.txt', 'a') as effect:
             effect.write('x')
+        if args.get('respond'):
+            send(r['id'], {'content':[{'type':'text','text':'ready'}]})
+            continue
         time.sleep(1.5)
         break
 "#).unwrap();
@@ -9662,32 +9666,61 @@ fn mcp_deadline_before_dispatch_is_proven_unexecuted() {
 #[cfg(unix)]
 fn mcp_deadline_detached_descendant_cannot_outlive_service() {
     let (dir, mut wb) = silent_mcp_workbench();
+    // First prove the fixture effect with a bounded ordinary call: the service
+    // replies only after detached.pid or the sandbox's detach-blocked evidence
+    // is durable. The 180ms product deadline below therefore never doubles as
+    // an implicit Python/Popen/pidfile scheduling budget.
+    wb.mcp_timeout = std::time::Duration::from_secs(10);
+    let ready = owner_approved_tool_call(
+        &wb,
+        "mcp:silent:write",
+        json!({"detach":true,"respond":true}),
+    );
+    assert!(
+        matches!(ready, Ok(crate::tools::CallOutcome::Done(_))),
+        "detached fixture readiness call failed: {ready:?}"
+    );
+    let pidfile = dir.path().join("detached.pid");
+    let blocked = dir.path().join("detach-blocked.txt");
+    assert!(
+        pidfile.exists() || blocked.exists(),
+        "detached fixture replied before recording spawn readiness"
+    );
+    let pid = std::fs::read_to_string(&pidfile).ok();
+    let alive = |pid: &str| {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    if let Some(pid) = &pid {
+        assert!(
+            alive(pid.trim()),
+            "detached fixture descendant exited before the deadline test"
+        );
+    }
     wb.mcp_timeout = std::time::Duration::from_millis(180);
     assert!(matches!(
-        owner_approved_tool_call(&wb, "mcp:silent:write", json!({"detach":true})),
+        owner_approved_tool_call(&wb, "mcp:silent:write", json!({})),
         Err(crate::tools::ToolError::OutcomeUnknown(_))
     ));
-    let pidfile = dir.path().join("detached.pid");
-    if let Ok(pid) = std::fs::read_to_string(pidfile) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    if let Some(pid) = &pid {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
-            let alive = std::process::Command::new("kill")
-                .args(["-0", pid.trim()])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success();
-            if !alive {
+            if !alive(pid.trim()) {
                 break;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "detached service descendant survived timeout"
-            );
+            if std::time::Instant::now() >= deadline {
+                let _ = std::process::Command::new("kill")
+                    .arg(pid.trim())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                panic!("detached service descendant survived timeout");
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-    } else {
-        assert!(dir.path().join("detach-blocked.txt").exists());
     }
 }
 
