@@ -14,11 +14,19 @@ use crate::turn::text_response;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// REV19-FIX2: the test workbench canonicalizes its fixture root once, while
+// session binding validation intentionally compares the persisted spelling
+// exactly. Direct session_host calls must use that same canonical spelling;
+// on macOS tempfile returns /var/... but canonicalize yields /private/var/....
+fn canonical_root(dir: &Path) -> String {
+    dir.canonicalize().unwrap().to_string_lossy().into_owned()
+}
+
 fn live_trigger_workbench(dir: &Path) -> (Workbench, String, i64) {
     let wb = Workbench::for_test(dir, &["worker"], None).unwrap();
     orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
     let session =
-        session_host::ensure_current(&wb.db, "p1", &dir.to_string_lossy(), "main", 3).unwrap();
+        session_host::ensure_current(&wb.db, "p1", &canonical_root(dir), "main", 3).unwrap();
     session_host::transition(&wb.db, &session.session_id, Transition::Start, 0).unwrap();
     let turn = wb
         .db
@@ -43,7 +51,7 @@ fn live_due_trigger_continues_the_existing_session_once() {
     let trigger = session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "due-1",
         "default",
@@ -113,7 +121,7 @@ fn reopening_only_expires_due_trigger_until_explicit_continue() {
     session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "reopen-1",
         "default",
@@ -160,7 +168,7 @@ fn live_due_trigger_failure_waits_for_its_recovery_item_without_retrying_the_tri
     session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "failed-1",
         "default",
@@ -218,7 +226,7 @@ fn explicit_continue_rejects_a_trigger_before_its_due_time() {
     session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "early-1",
         "default",
@@ -230,7 +238,7 @@ fn explicit_continue_rejects_a_trigger_before_its_due_time() {
     let error = session_host::consume_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "early-1",
         PermissionRecheck::confirmed_for("trigger_consume"),
@@ -255,7 +263,7 @@ fn due_trigger_waits_for_permission_recheck_without_consuming_or_running() {
     session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "denied-1",
         "default",
@@ -296,7 +304,7 @@ fn trigger_consume_proof_is_operation_bound() {
     session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "proof-1",
         "default",
@@ -309,7 +317,7 @@ fn trigger_consume_proof_is_operation_bound() {
     let error = session_host::consume_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "proof-1",
         PermissionRecheck::confirmed_for("resume"),
@@ -339,7 +347,7 @@ fn live_due_trigger_wakes_a_window_closed_paused_host() {
     session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "closed-1",
         "default",
@@ -380,7 +388,7 @@ fn live_beat_leaves_a_paused_host_alone_before_the_trigger_is_due() {
     session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "later-1",
         "default",
@@ -555,7 +563,7 @@ fn cancel_after_the_trigger_fired_is_refused() {
     session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "fired-1",
         "default",
@@ -594,7 +602,7 @@ fn cancel_of_an_expired_trigger_is_refused() {
     session_host::schedule_once(
         &wb.db,
         &session_id,
-        &dir.path().to_string_lossy(),
+        &canonical_root(dir.path()),
         "main",
         "expired-1",
         "default",
