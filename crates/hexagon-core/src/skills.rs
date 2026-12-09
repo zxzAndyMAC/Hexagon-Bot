@@ -604,7 +604,7 @@ fn protected_mute_file<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::
     Ok(Some(serde_json::from_slice(&std::fs::read(path)?)?))
 }
 pub(crate) fn protected_muted(root: &Path, session: &str, name: &str) -> std::io::Result<bool> {
-    let global = global_mutes_path();
+    let global = global_mutes_path_for(root);
     protected_muted_at(root, session, name, global.as_deref())
 }
 fn protected_muted_at(
@@ -682,7 +682,7 @@ pub fn effective_muted_at(repo_root: &Path, session: &str, global_path: &Path) -
 }
 
 pub fn effective_muted(repo_root: &Path, session: &str) -> HashSet<String> {
-    match global_mutes_path() {
+    match global_mutes_path_for(repo_root) {
         Some(p) => effective_muted_at(repo_root, session, &p),
         None => {
             let mutes = SkillMutes::load(repo_root);
@@ -981,6 +981,31 @@ fn global_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| Path::new(&h).join(".hexagon/skills"))
 }
 
+#[cfg(test)]
+fn fixture_home(root: &Path) -> Option<PathBuf> {
+    crate::hooks::activation::fixture_home(root)
+}
+
+fn global_dir_for(root: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = fixture_home(root) {
+        return Some(home.join(".hexagon/skills"));
+    }
+    #[cfg(not(test))]
+    let _ = root;
+    global_dir()
+}
+
+fn global_mutes_path_for(root: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = fixture_home(root) {
+        return Some(home.join(".hexagon/skill-mutes.json"));
+    }
+    #[cfg(not(test))]
+    let _ = root;
+    global_mutes_path()
+}
+
 fn is_evaluation_worker(repo_root: &Path) -> bool {
     repo_root.join(".hexagon/evaluation-worker").exists()
 }
@@ -992,7 +1017,7 @@ pub fn skill_dirs(repo_root: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = if is_evaluation_worker(repo_root) {
         Vec::new()
     } else {
-        global_dir().into_iter().collect()
+        global_dir_for(repo_root).into_iter().collect()
     };
     v.push(repo_root.join(".hexagon/skills"));
     v

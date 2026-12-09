@@ -726,6 +726,15 @@ pub struct ScriptedProvider {
 }
 
 impl ScriptedProvider {
+    #[cfg(test)]
+    pub(crate) fn receive_fixture(
+        &self,
+        sink: &mut StreamSink<'_>,
+        boundary: &mut dyn handoff::Boundary,
+    ) -> Result<ChatResponse, ProviderError> {
+        self.receive_local(sink, boundary)
+    }
+
     fn receive_local(
         &self,
         sink: &mut StreamSink<'_>,

@@ -39,20 +39,95 @@ pub struct SkillHooks {
     sources: Arc<RwLock<Registry>>,
     child_ceiling: Option<Arc<Vec<ReviewedSkillHook>>>,
     #[cfg(test)]
-    fixture_root: Arc<std::sync::OnceLock<std::path::PathBuf>>,
+    fixture_root: Arc<RwLock<Option<Arc<FixtureAuthority>>>>,
 }
 #[cfg(test)]
 pub(crate) static FIXTURE_AUTHORITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// A test fixture owns one explicitly selected closure. The synthetic global
+/// home lives inside that closure; tests never inherit or mutate the host HOME.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct FixtureAuthority {
+    id: u64,
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+}
+
+#[cfg(test)]
+static FIXTURE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[cfg(test)]
+static FIXTURE_HOMES: std::sync::Mutex<Vec<(u64, std::path::PathBuf, std::path::PathBuf)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+impl FixtureAuthority {
+    fn new(root: &Path) -> Arc<Self> {
+        let root = root.canonicalize().unwrap();
+        let home = root.join(".hexagon/local/fixture-global-home");
+        let id = FIXTURE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let authority = Arc::new(Self { id, root, home });
+        FIXTURE_HOMES.lock().expect("fixture registry").push((
+            id,
+            authority.root.clone(),
+            authority.home.clone(),
+        ));
+        authority
+    }
+}
+
+#[cfg(test)]
+impl Drop for FixtureAuthority {
+    fn drop(&mut self) {
+        if let Ok(mut homes) = FIXTURE_HOMES.lock() {
+            homes.retain(|(id, _, _)| *id != self.id);
+        }
+    }
+}
+
+/// Resolve the synthetic HOME for a registered fixture root. The lookup is keyed
+/// by canonical closure membership, never by TMPDIR or process environment.
+#[cfg(test)]
+pub(crate) fn fixture_home(root: &Path) -> Option<std::path::PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let homes = FIXTURE_HOMES.lock().ok()?;
+    homes
+        .iter()
+        .filter(|(_, base, _)| root.starts_with(base))
+        .max_by_key(|(_, base, _)| base.components().count())
+        .map(|(_, _, home)| home.clone())
+}
+
+#[cfg(test)]
+fn resolved_within(base: &Path, path: &Path) -> Option<std::path::PathBuf> {
+    if path
+        .components()
+        .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let mut cursor = path.to_path_buf();
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(mut resolved) = cursor.canonicalize() {
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved.starts_with(base).then_some(resolved);
+        }
+        let name = cursor.file_name()?.to_os_string();
+        suffix.push(name);
+        if !cursor.pop() {
+            return None;
+        }
+    }
+}
+
 #[cfg(test)]
 fn fixture_path(base: &Path, path: &Path) -> bool {
-    if !path.starts_with(base)
-        || path
-            .components()
-            .any(|p| matches!(p, std::path::Component::ParentDir))
-    {
+    let Some(path) = resolved_within(base, path) else {
         return false;
-    }
+    };
     for item in path.ancestors().take_while(|p| p.starts_with(base)) {
         match item.symlink_metadata() {
             Ok(m) if m.is_symlink() => return false,
@@ -77,8 +152,13 @@ impl SkillHooks {
         #[cfg(test)]
         {
             self.fixture_root
-                .get()
-                .is_some_and(|r| root.canonicalize().ok().as_ref() == Some(r))
+                .read()
+                .expect("fixture authority poisoned")
+                .as_ref()
+                .is_some_and(|authority| {
+                    root.canonicalize()
+                        .is_ok_and(|root| root.starts_with(&authority.root))
+                })
         }
         #[cfg(not(test))]
         {
@@ -86,18 +166,16 @@ impl SkillHooks {
             false
         }
     }
-    /// Only the isolated regression harness owns these files, DB connections and
-    /// synthetic responders. It serializes every concurrent fixture mutation here.
+    /// The isolated regression harness explicitly selects the fixture closure it
+    /// owns. Nested host/worker scenarios select their common test-created
+    /// container; no TMPDIR, HOME, or HEXAGON_* environment variable participates.
     #[cfg(test)]
     pub(crate) fn own_fixture(&self, root: &Path) {
-        let root = root.canonicalize().unwrap();
-        let parent = std::env::var_os("HEXAGON_JOINT_FIXTURE_PARENT").map(std::path::PathBuf::from);
-        if parent
-            .as_ref()
-            .is_some_and(|p| root.starts_with(p) && root != *p)
-        {
-            let _ = self.fixture_root.set(root);
-        }
+        let authority = FixtureAuthority::new(root);
+        *self
+            .fixture_root
+            .write()
+            .expect("fixture authority poisoned") = Some(authority);
     }
     pub(crate) fn with_receiver_authority<T>(
         &self,
@@ -111,9 +189,13 @@ impl SkillHooks {
                     "fixture authority outside exclusive scope".into(),
                 )
             };
-            let base = std::env::var_os("HEXAGON_JOINT_FIXTURE_PARENT")
-                .map(std::path::PathBuf::from)
+            let authority = self
+                .fixture_root
+                .read()
+                .expect("fixture authority poisoned")
+                .clone()
                 .ok_or_else(fail)?;
+            let base = authority.root.clone();
             let _permit = FIXTURE_AUTHORITY.lock().map_err(|_| fail())?;
             let policy_paths = [
                 root.join(".hexagon/hooks.json"),
@@ -122,16 +204,16 @@ impl SkillHooks {
                 root.join(".hexagon/evaluation-control.json"),
                 root.join(".hexagon/evaluation-budget.json"),
                 root.join(".hexagon/state.db"),
+                authority.home.join(".hexagon/skill-mutes.json"),
+                authority.home.join(".hexagon/skills"),
             ];
             if policy_paths.iter().any(|p| !fixture_path(&base, p)) {
                 return Err(fail());
             }
             if !root.join(".hexagon/evaluation-worker").exists() {
-                let global = crate::skills::global_mutes_path().ok_or_else(fail)?;
-                if !fixture_path(&base, &global)
-                    || crate::skills::skill_dirs(root)
-                        .iter()
-                        .any(|p| !fixture_path(&base, p))
+                if crate::skills::skill_dirs(root)
+                    .iter()
+                    .any(|p| !fixture_path(&base, p))
                 {
                     return Err(fail());
                 }
@@ -149,7 +231,6 @@ impl SkillHooks {
             if budget["scope"] != "scripted_debug"
                 || budget["host"] != control["host"]
                 || host == root
-                || host == base
                 || !fixture_path(&base, &db_path)
                 || !root.starts_with(host.join(".hexagon/evaluation-runs"))
             {
@@ -188,8 +269,10 @@ impl SkillHooks {
         #[cfg(test)]
         let _gate = self
             .fixture_root
-            .get()
-            .map(|_| FIXTURE_AUTHORITY.lock().expect("fixture authority"));
+            .read()
+            .expect("fixture authority poisoned")
+            .is_some()
+            .then(|| FIXTURE_AUTHORITY.lock().expect("fixture authority"));
         self.sources
             .write()
             .expect("skill hook sources poisoned")
@@ -199,8 +282,10 @@ impl SkillHooks {
         #[cfg(test)]
         let _gate = self
             .fixture_root
-            .get()
-            .map(|_| FIXTURE_AUTHORITY.lock().expect("fixture authority"));
+            .read()
+            .expect("fixture authority poisoned")
+            .is_some()
+            .then(|| FIXTURE_AUTHORITY.lock().expect("fixture authority"));
         *self.live.write().expect("skill hook policy poisoned") = reviews;
     }
     pub(crate) fn for_child(&self) -> Self {
@@ -371,10 +456,13 @@ fn registry(ctx: &ToolContext, time: &EventBudget) -> Result<Registry, TurnError
         .expect("skill hook sources poisoned")
         .clone();
     if !ctx.repo_root.join(".hexagon/evaluation-worker").exists() {
-        if let Some(home) = std::env::var_os("HOME") {
+        let ambient_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        #[cfg(test)]
+        let ambient_home = fixture_home(&ctx.repo_root).or(ambient_home);
+        if let Some(home) = ambient_home {
             config_at(
                 &mut reg,
-                Path::new(&home),
+                &home,
                 SourceKind::Global,
                 "~/.hexagon/hooks.json",
                 time,

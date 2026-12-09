@@ -213,7 +213,7 @@ impl Boundary for Edge<'_, '_> {
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum FixturePoint {
     BeforeReview,
     BoardQueued,

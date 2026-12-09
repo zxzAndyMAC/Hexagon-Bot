@@ -636,33 +636,78 @@ fn revision_mute_file_absence_invalid_json_or_nonfile_at_handoff() {
 #[test]
 fn revision_receiver_orders_pin_with_prepared_and_received_barriers() {
     use crate::turn::outbound::{set_fixture_checkpoint, FixturePoint};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     for before in [true, false] {
+        let expected = if before {
+            FixturePoint::Prepared
+        } else {
+            FixturePoint::Received
+        };
         let tmp = tempfile::tempdir().unwrap();
         let (wb, recv, pin) = setup(tmp.path());
         wb.set_skill_hook_reviews(vec![pin]);
         let hooks = wb.ctx_for("a0", None).skill_hooks;
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let peer = barrier.clone();
-        let writer = std::thread::spawn(move || {
-            peer.wait();
-            hooks.replace(vec![]);
-            peer.wait();
-        });
-        set_fixture_checkpoint(Some(Box::new(move |point, _db, _ctx| {
-            if point
-                == if before {
-                    FixturePoint::Prepared
-                } else {
-                    FixturePoint::Received
-                }
-            {
-                barrier.wait();
-                barrier.wait();
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered_in_turn = entered.clone();
+        let (point_tx, point_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        struct CheckpointGuard {
+            release: mpsc::Sender<()>,
+        }
+        impl Drop for CheckpointGuard {
+            fn drop(&mut self) {
+                set_fixture_checkpoint(None);
+                let _ = self.release.send(());
             }
-        })));
-        let result = wb.run_turn("sample-role", "Paper");
-        set_fixture_checkpoint(None);
-        writer.join().unwrap();
+        }
+        let release_cleanup = release_tx.clone();
+        let (wb, result) = std::thread::scope(|scope| {
+            let turn = scope.spawn(move || {
+                let _guard = CheckpointGuard {
+                    release: release_cleanup,
+                };
+                set_fixture_checkpoint(Some(Box::new(move |point, _db, _ctx| {
+                    if point == expected {
+                        let count = entered_in_turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let _ = point_tx.send(point);
+                        if release_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                            panic!(
+                                "checkpoint release missing: expected={expected:?} observed={point:?} receiver_entered={count}"
+                            );
+                        }
+                    }
+                })));
+                let result = wb.run_turn("sample-role", "Paper");
+                (wb, result)
+            });
+            let observed = point_rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|e| {
+                panic!(
+                    "checkpoint rendezvous missing: expected={expected:?} observed=none entered={} error={e}",
+                    entered.load(std::sync::atomic::Ordering::SeqCst)
+                )
+            });
+            assert_eq!(observed, expected);
+            hooks.replace(vec![]);
+            release_tx.send(()).unwrap();
+            // The harness itself is bounded independently of each rendezvous wait.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !turn.is_finished() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "checkpoint harness expired: expected={expected:?} observed={observed:?} entered={}",
+                    entered.load(std::sync::atomic::Ordering::SeqCst)
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            turn.join().unwrap()
+        });
+        assert!(
+            point_rx.try_recv().is_err(),
+            "unexpected extra checkpoint rendezvous after {expected:?}"
+        );
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(result.is_ok(), !before);
         let copies = recv.recorded();
         assert_eq!(copies.len(), usize::from(!before));
@@ -779,6 +824,11 @@ fn revision_budget_last_request_passes_real_control_and_next_is_refused() {
         std::fs::create_dir_all(&work).unwrap();
         let tmp = tempfile::tempdir_in(work).unwrap();
         let (mut wb, _) = file_fixture(tmp.path());
+        // Nested host/worker fixtures explicitly select the common container
+        // before the evaluation host is created; no ambient parent is inferred.
+        wb.ctx_for("a0", None)
+            .skill_hooks
+            .own_fixture(authority.path());
         // Evaluations deliberately deny reading project-private Skill files.
         // Use a real reserved R11 request with no Hook instead.
         std::fs::remove_file(tmp.path().join(".hexagon/hooks.json")).unwrap();

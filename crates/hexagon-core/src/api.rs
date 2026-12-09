@@ -1212,6 +1212,10 @@ impl Workbench {
 
     /// 测试构造：内存库 + 临时仓。
     pub fn for_test(dir: &Path, roles: &[&str], pack: Option<PackDef>) -> Result<Self, ApiError> {
+        // REV19-FIX: canonicalize the explicitly selected fixture root once at
+        // the harness boundary. macOS /var symlinks must not leak into source
+        // closure or receiver authority checks as a spelling-only difference.
+        let dir = dir.canonicalize()?;
         let db = Db::open_in_memory()?;
         // 票 01：for_test 不是新项目。钉 L0，避免把「默认 L4、执行如 L2」灌进
         // 既有「未声明档位 = 全部排队」的执行语义用例。用户路径是 open / create_project。
@@ -1226,14 +1230,14 @@ impl Workbench {
             )?;
         }
         if let Some(p) = &pack {
-            p.pin(dir)?;
+            p.pin(&dir)?;
         }
         // for_test 同样接 MCP（票 06）——测试仓写 .hexagon/mcp.json
         // 即得端到端覆盖；无配置则 None。
         let registry = Arc::new(Registry::builtin());
-        let specs = crate::mcp::configured_specs(dir);
+        let specs = crate::mcp::configured_specs(&dir);
         let mcp_host = Some(crate::mcp::McpHost::start(specs, &registry));
-        Ok(Self {
+        let wb = Self {
             db,
             registry,
             providers: HashMap::new(),
@@ -1242,7 +1246,7 @@ impl Workbench {
             managed_provider_slots: HashSet::new(),
             creds: Arc::new(crate::credentials::MemoryStore::default()),
             project_id: crate::PROJECT_ID.into(),
-            repo_root: dir.to_path_buf(),
+            repo_root: dir.clone(),
             pack,
             delta_hook: Mutex::new(None),
             skill_hooks: Default::default(),
@@ -1265,7 +1269,13 @@ impl Workbench {
             turn_depth: AtomicUsize::new(0),
             owner_message: Mutex::new(None),
             decider: Arc::new(Mutex::new(None)),
-        })
+        };
+        // REV19-FIX / architect fixture ruling: the test harness explicitly
+        // selects the project root it was handed, canonicalized once inside
+        // own_fixture. This replaces the former ambient HEXAGON_JOINT_* parent.
+        #[cfg(test)]
+        wb.skill_hooks.own_fixture(&dir);
+        Ok(wb)
     }
 
     /// H02: trusted embedding host only, intentionally absent from tool/IPC
