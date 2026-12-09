@@ -19,7 +19,25 @@ fn fixture() -> (tempfile::TempDir, Workbench) {
     )
     .unwrap();
     crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    wb.ctx_for("a0", None).skill_hooks.own_fixture(dir.path());
     (dir, wb)
+}
+
+fn controlled(provider: ScriptedProvider) -> Arc<ScriptedProvider> {
+    let provider = Arc::new(provider);
+    crate::provider::handoff::remember_script(&provider);
+    provider
+}
+
+fn controlled_new(responses: Vec<crate::provider::ChatResponse>) -> Arc<ScriptedProvider> {
+    controlled(ScriptedProvider::new(responses))
+}
+
+fn controlled_chunked(
+    responses: Vec<crate::provider::ChatResponse>,
+    chunk: usize,
+) -> Arc<ScriptedProvider> {
+    controlled(ScriptedProvider::chunked(responses, chunk))
 }
 fn events_named(wb: &Workbench, kind: &str) -> Vec<(i64, Value)> {
     let mut s = wb
@@ -45,7 +63,7 @@ fn read(wb: &Workbench, dir: &Path, agent: &str, root: i64) -> TaskProgressSnaps
         dir,
         &TaskProgressRequest {
             agent_id: agent.into(),
-            expected_project_root: dir.to_string_lossy().into_owned(),
+            expected_project_root: dir.canonicalize().unwrap().to_string_lossy().into_owned(),
             activation_root_turn_id: root,
         },
     )
@@ -54,7 +72,7 @@ fn read(wb: &Workbench, dir: &Path, agent: &str, root: i64) -> TaskProgressSnaps
 #[test]
 fn r11_draft_resets_once_and_the_owner_sees_only_the_final_reply_and_remaining_note() {
     let (dir, wb) = fixture();
-    let provider = ScriptedProvider::chunked(
+    let provider = controlled_chunked(
         vec![
             tool_response(vec![(
                 "step",
@@ -70,7 +88,7 @@ fn r11_draft_resets_once_and_the_owner_sees_only_the_final_reply_and_remaining_n
     let mut frames = vec![];
     let result = run_turn_streaming(
         &wb.db,
-        &provider,
+        provider.as_ref(),
         &wb.registry,
         &wb.ctx_for("a0", None),
         vec![],
@@ -216,6 +234,10 @@ fn r10_real_progress_distinguishes_open_blocked_stopped_and_empty_after_reopen()
     assert_ne!(newer["activation_root_turn_id"], root);
     drop(wb);
     let reopened = Workbench::open_scoped(dir.path(), "paper", &[], None, false).unwrap();
+    reopened
+        .ctx_for("a0", None)
+        .skill_hooks
+        .own_fixture(dir.path());
     let previous = read(&reopened, dir.path(), "a0", root);
     assert_eq!(previous.confirmed_event_id, snap.confirmed_event_id);
     assert_eq!(previous.entries[0].note.as_deref(), Some("Missing paper"));
@@ -294,10 +316,10 @@ fn r11_unverified_with_or_without_a_previous_snapshot_omits_counts_preserves_rep
         let mut ctx = wb.ctx_for("a0", None);
         ctx.activation_root_turn_id = Some(root);
         ctx.resume_from_turn_id = Some(root);
-        let p = ScriptedProvider::new(vec![text_response("I cannot confirm the list.")]);
+        let p = controlled_new(vec![text_response("I cannot confirm the list.")]);
         run_turn_streaming(
             &wb.db,
-            &p,
+            p.as_ref(),
             &wb.registry,
             &ctx,
             vec![],
@@ -413,21 +435,21 @@ proptest::proptest! {
         if let Some(update)=update {script.push(tool_response(vec![("revise","tasks",update)]))}
         script.push(text_response("First answer."));
         if mode<2{script.push(text_response("After checking, still open."))}
-        let provider=ScriptedProvider::new(script);
+        let provider=controlled_new(script);
         let mut ctx=wb.ctx_for("a0",None);
         if mode==4{ctx.deadline=Some(std::time::Instant::now())}
         if mode==5{crate::cards::enqueue(&wb.db,"p1",Some("a0"),crate::cards::CardKind::Permission,json!({"marker":"paper"}),None).unwrap();}
-        run_turn_streaming(&wb.db,&provider,&wb.registry,&ctx,vec![],"Read two paper labels.",&[],false,None).unwrap();
+        run_turn_streaming(&wb.db,provider.as_ref(),&wb.registry,&ctx,vec![],"Read two paper labels.",&[],false,None).unwrap();
         let fact=events_named(&wb,"task_closeout").pop().unwrap().1;
         let root=fact["activation_root_turn_id"].as_i64().unwrap();
         let count=|wb:&Workbench|events_named(wb,"task_closeout_check").iter().filter(|(_,v)|v["phase"]=="reserved").count();
         proptest::prop_assert_eq!(count(&wb),usize::from(mode<2));
         if mode<2{
-            if reopen{drop(wb);wb=Workbench::open_scoped(dir.path(),"paper",&[],None,false).unwrap();}
+            if reopen{drop(wb);wb=Workbench::open_scoped(dir.path(),"paper",&[],None,false).unwrap();wb.ctx_for("a0",None).skill_hooks.own_fixture(dir.path());}
             for _ in 0..repeats {
                 let mut ctx=wb.ctx_for("a0",None);ctx.activation_root_turn_id=Some(root);ctx.resume_from_turn_id=Some(root);
-                let provider=ScriptedProvider::new(vec![tool_response(vec![("list","tasks",json!({"action":"list"}))]),text_response("Still open.")]);
-                run_turn_streaming(&wb.db,&provider,&wb.registry,&ctx,vec![],"Review existing print state.",&[],false,None).unwrap();
+                let provider=controlled_new(vec![tool_response(vec![("list","tasks",json!({"action":"list"}))]),text_response("Still open.")]);
+                run_turn_streaming(&wb.db,provider.as_ref(),&wb.registry,&ctx,vec![],"Review existing print state.",&[],false,None).unwrap();
                 proptest::prop_assert_eq!(provider.recorded().len(),2);proptest::prop_assert_eq!(count(&wb),1);
             }
         }
@@ -438,7 +460,7 @@ proptest::proptest! {
 fn r11_approval_after_reset_preserves_draft_without_dispatch_and_stop_retains_interruption() {
     for stopped in [false, true] {
         let (_dir, wb) = fixture();
-        let provider = ScriptedProvider::chunked(
+        let provider = controlled_chunked(
             vec![
                 tool_response(vec![(
                     "paper",
@@ -452,7 +474,7 @@ fn r11_approval_after_reset_preserves_draft_without_dispatch_and_stop_retains_in
         let mut saw_reset = false;
         let outcome = run_turn_streaming(
             &wb.db,
-            &provider,
+            provider.as_ref(),
             &wb.registry,
             &wb.ctx_for("a0", None),
             vec![],
@@ -503,10 +525,10 @@ fn r11_final_reply_and_remaining_work_note_roll_back_together() {
       BEGIN SELECT RAISE(ABORT,'synthetic note write failure'); END;",
         )
         .unwrap();
-    let provider = ScriptedProvider::new(vec![text_response("Printed label.")]);
+    let provider = controlled_new(vec![text_response("Printed label.")]);
     assert!(run_turn_streaming(
         &wb.db,
-        &provider,
+        provider.as_ref(),
         &wb.registry,
         &wb.ctx_for("a0", None),
         vec![],
@@ -557,10 +579,10 @@ fn r11_last_available_round_is_shared_by_original_work_and_closeout() {
                 text_response("The sheet is still outstanding.")
             });
         }
-        let provider = ScriptedProvider::new(script);
+        let provider = controlled_new(script);
         run_turn_streaming(
             &wb.db,
-            &provider,
+            provider.as_ref(),
             &wb.registry,
             &wb.ctx_for("a0", None),
             vec![],
@@ -593,7 +615,7 @@ fn r11_last_available_round_is_shared_by_original_work_and_closeout() {
 fn r10_interleaved_parent_and_child_share_agent_but_keep_distinct_paged_boundaries() {
     use crate::trace::window::{TimelineFilter, TimelineWindowCursor, TimelineWindowRequest};
     let (dir, wb) = fixture();
-    let p = ScriptedProvider::chunked(
+    let p = controlled_chunked(
         vec![
             tool_response(vec![(
                 "paper",
@@ -608,7 +630,7 @@ fn r10_interleaved_parent_and_child_share_agent_but_keep_distinct_paged_boundari
     );
     let mut child = None;
     let mut ids = None;
-    run_turn_streaming(&wb.db,&p,&wb.registry,&wb.ctx_for("a0",None),vec![],"Inspect paper.",&[],false,Some(&mut |d|{
+    run_turn_streaming(&wb.db,p.as_ref(),&wb.registry,&wb.ctx_for("a0",None),vec![],"Inspect paper.",&[],false,Some(&mut |d|{
         if d.text.is_empty(){return;}
         let root=d.root_turn_id.unwrap();
         if d.call==1 && child.is_none(){
@@ -681,7 +703,7 @@ fn r11_late_corrupt_receipt_prevents_transport_preserves_draft_and_nulls_counts(
     wb.db.conn().execute_batch("CREATE TEMP TRIGGER damage_paper_receipt AFTER INSERT ON usage
       WHEN NEW.record_kind='request' AND EXISTS(SELECT 1 FROM events WHERE id=NEW.origin_event_id AND json_type(payload,'$.task_closeout_check_id')='integer')
       BEGIN UPDATE tool_actions SET request_id=NULL WHERE tool_call_id='paper'; END;").unwrap();
-    let p = ScriptedProvider::new(vec![
+    let p = controlled_new(vec![
         tool_response(vec![(
             "paper",
             "tasks",
@@ -691,7 +713,7 @@ fn r11_late_corrupt_receipt_prevents_transport_preserves_draft_and_nulls_counts(
     ]);
     run_turn_streaming(
         &wb.db,
-        &p,
+        p.as_ref(),
         &wb.registry,
         &wb.ctx_for("a0", None),
         vec![],
@@ -739,7 +761,7 @@ fn r11_time_budget_still_applies_after_the_closeout_response_asks_for_tools() {
     let mut ctx = wb.ctx_for("a0", None);
     ctx.deadline = Some(deadline);
     wb.registry.register(PaperDrying(deadline));
-    let p = ScriptedProvider::new(vec![
+    let p = controlled_new(vec![
         tool_response(vec![(
             "paper",
             "tasks",
@@ -753,7 +775,7 @@ fn r11_time_budget_still_applies_after_the_closeout_response_asks_for_tools() {
     ]);
     run_turn_streaming(
         &wb.db,
-        &p,
+        p.as_ref(),
         &wb.registry,
         &ctx,
         vec![],

@@ -2,6 +2,7 @@ use super::*;
 use crate::provider::ScriptedProvider;
 use crate::tools::ToolContext;
 use crate::trace::MessageToken;
+use std::sync::Arc;
 
 // Owner raised the default to 1M on 2026-10-01. These existing overflow fixtures
 // deliberately retain a 150K model, rather than allocating million-token inputs.
@@ -33,22 +34,26 @@ fn setup() -> (Db, Registry, ToolContext, tempfile::TempDir) {
         )
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    (
-        db,
-        Registry::builtin(),
-        ToolContext {
-            project_id: "p1".into(),
-            agent_id: "a1".into(),
-            repo_root: dir.path().to_path_buf(),
-            stage_run_id: None,
-            owned_globs: vec![],
-            tiers: crate::artifacts::TierMap::new(),
-            sessions: Default::default(),
-            caps: Default::default(),
-            ..Default::default()
-        },
-        dir,
-    )
+    let root = dir.path().canonicalize().unwrap();
+    let ctx = ToolContext {
+        project_id: "p1".into(),
+        agent_id: "a1".into(),
+        repo_root: root.clone(),
+        stage_run_id: None,
+        owned_globs: vec![],
+        tiers: crate::artifacts::TierMap::new(),
+        sessions: Default::default(),
+        caps: Default::default(),
+        ..Default::default()
+    };
+    ctx.skill_hooks.own_fixture(&root);
+    (db, Registry::builtin(), ctx, dir)
+}
+
+fn controlled(provider: ScriptedProvider) -> Arc<ScriptedProvider> {
+    let provider = Arc::new(provider);
+    crate::provider::handoff::remember_script(&provider);
+    provider
 }
 
 struct SlowDeepSeekSearch(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -3184,8 +3189,8 @@ fn pe05_open_task_untouched_five_rounds_gets_one_reminder() {
     script.push(text_response("done"));
     // R11: provide the single closeout response while leaving the reminder's item open.
     script.push(text_response("The listed task is still open."));
-    let provider = ScriptedProvider::new(script);
-    run_turn(&db, &provider, &reg, &ctx, vec![], "go").unwrap();
+    let provider = controlled(ScriptedProvider::new(script));
+    run_turn(&db, provider.as_ref(), &reg, &ctx, vec![], "go").unwrap();
     let calls = provider.recorded();
     assert!(!has_reminder(&calls[4]), "未满 5 轮不提醒");
     assert!(has_reminder(&calls[5]), "第 5 轮应提醒");
@@ -3234,8 +3239,8 @@ fn pe05_list_and_identical_update_do_not_reset_the_countdown() {
     script.push(text_response("done"));
     // R11: provide the single closeout response while leaving the reminder's item open.
     script.push(text_response("The listed task is still open."));
-    let provider = ScriptedProvider::new(script);
-    run_turn(&db, &provider, &reg, &ctx, vec![], "go").unwrap();
+    let provider = controlled(ScriptedProvider::new(script));
+    run_turn(&db, provider.as_ref(), &reg, &ctx, vec![], "go").unwrap();
     // R09: only a material change postpones the five-round reminder.
     assert!(has_reminder(&provider.recorded()[5]));
     assert_eq!(system_events(&db, "task_reminder"), 1);

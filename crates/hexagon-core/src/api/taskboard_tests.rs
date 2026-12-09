@@ -38,6 +38,7 @@ fn r09_catalogue_projection_and_reopen_share_confirmed_facts() {
         false,
     )
     .unwrap();
+    wb.ctx_for("a0", None).skill_hooks.own_fixture(dir.path());
     crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
     wb.registry.register(PrintCheck);
     let ids: Vec<_> = (0..22).map(|i| format!("sheet-{i}")).collect();
@@ -229,6 +230,7 @@ fn r09_orphaned_last_receipt_keeps_session_and_rescue_outstanding() {
             false,
         )
         .unwrap();
+        wb.ctx_for("a0", None).skill_hooks.own_fixture(dir.path());
         start_print_job(&mut wb);
         let (root, _) = last_envelope(&wb);
         wb.db.conn().execute(corruption, []).unwrap();
@@ -276,6 +278,7 @@ fn r09_same_named_adapter_cannot_publish_a_native_task() {
         false,
     )
     .unwrap();
+    wb.ctx_for("a0", None).skill_hooks.own_fixture(dir.path());
     wb.registry.register(AlternateTasks);
     start_print_job(&mut wb);
     let (root, _) = last_envelope(&wb);
@@ -308,6 +311,7 @@ fn r09_owner_disposition_resumes_confirmed_board_without_replaying_unknown() {
             false,
         )
         .unwrap();
+        wb.ctx_for("a0", None).skill_hooks.own_fixture(dir.path());
         start_print_job(&mut wb);
         let (root, req) = last_envelope(&wb);
         let mut ctx = wb.ctx_for("a0", None);

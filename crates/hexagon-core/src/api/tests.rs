@@ -21328,6 +21328,28 @@ fn r08_frozen_followups_reach_their_own_roots_and_envelopes() {
         owner: Option<(std::path::PathBuf, usize, String)>,
         clip: bool,
     }
+    impl PrintRounds {
+        fn inject_owner_followup(&self) {
+            if let Some((path, round, text)) = &self.owner {
+                if self.script.recorded().len() == *round {
+                    Db::open_current(path)
+                        .unwrap()
+                        .append_message("p1", "owner", text, &[], &[], None, None)
+                        .unwrap();
+                }
+            }
+        }
+    }
+    impl crate::provider::handoff::FixtureReceiver for PrintRounds {
+        fn receive(
+            &self,
+            sink: &mut crate::provider::StreamSink<'_>,
+            edge: &mut dyn crate::provider::handoff::Boundary,
+        ) -> Result<ChatResponse, ProviderError> {
+            self.inject_owner_followup();
+            self.script.receive_fixture(sink, edge)
+        }
+    }
     impl ModelProvider for PrintRounds {
         fn is_scripted(&self) -> bool {
             true
@@ -21339,14 +21361,7 @@ fn r08_frozen_followups_reach_their_own_roots_and_envelopes() {
             }
         }
         fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
-            if let Some((path, round, text)) = &self.owner {
-                if self.script.recorded().len() == *round {
-                    Db::open_current(path)
-                        .unwrap()
-                        .append_message("p1", "owner", text, &[], &[], None, None)
-                        .unwrap();
-                }
-            }
+            self.inject_owner_followup();
             self.script.complete(req)
         }
     }
@@ -21375,6 +21390,7 @@ fn r08_frozen_followups_reach_their_own_roots_and_envelopes() {
             false,
         )
         .unwrap();
+        wb.ctx_for("a0", None).skill_hooks.own_fixture(dir.path());
         for agent in ["a0", "a1"] {
             orchestra::write_agent_status(&wb.db, "p1", agent, false).unwrap();
         }
@@ -21443,6 +21459,7 @@ fn r08_frozen_followups_reach_their_own_roots_and_envelopes() {
             owner: matches!(kind, "steering" | "clip")
                 .then(|| (wb.db.path().unwrap(), inject_at, reply.to_owned())),
         });
+        crate::provider::handoff::remember_fixture(provider.clone());
         wb.register_provider("default", provider.clone());
         let outcome = wb.run_instance("a0", first).unwrap();
         if kind == "resume" {
