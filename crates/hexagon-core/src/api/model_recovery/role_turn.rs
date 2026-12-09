@@ -21,6 +21,13 @@ pub(in crate::api) struct TurnRecoveryPacket {
     pub partial_text: Option<String>,
 }
 
+#[derive(Debug)]
+enum RecoveryCheckpoint {
+    Missing,
+    Damaged,
+    Present(Value),
+}
+
 /// Facts compared before a role retry is sent. Pure so proptest can pin the
 /// admission order independently of database fixtures.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -400,9 +407,12 @@ impl Workbench {
         let reject = |code: &str| self.reject_recovery(card, code, started);
         let packet: TurnRecoveryPacket = serde_json::from_value(card.payload["packet"].clone())
             .map_err(|_| reject("packet_missing"))?;
-        let checkpoint = self.recovery_checkpoint(card, &packet)?;
+        let checkpoint_state = self.recovery_checkpoint(card, &packet)?;
+        let checkpoint = match &checkpoint_state {
+            RecoveryCheckpoint::Present(payload) => Some(payload),
+            RecoveryCheckpoint::Missing | RecoveryCheckpoint::Damaged => None,
+        };
         let saved: Option<crate::turn::ModelContinuation> = checkpoint
-            .as_ref()
             .and_then(|payload| serde_json::from_value(payload["checkpoint"].clone()).ok());
         let resume = checkpoint
             .as_ref()
@@ -426,8 +436,9 @@ impl Workbench {
             paused: orchestra::is_paused(&self.db, &self.project_id)?,
             agent_sleeping: self.agent_sleeping(&packet.agent_id),
             unknown_tool_pending: self.unknown_tool_pending(&packet.agent_id)?,
-            checkpoint_present: checkpoint.is_some(),
-            native_material: saved.is_some(),
+            checkpoint_present: !matches!(checkpoint_state, RecoveryCheckpoint::Missing),
+            native_material: matches!(checkpoint_state, RecoveryCheckpoint::Present(_))
+                && saved.is_some(),
             chain_matches: resume.as_ref().is_some_and(|resume| {
                 resume.instruction == packet.input && root == Some(resume.root_turn_id)
             }),
@@ -546,10 +557,10 @@ impl Workbench {
         &self,
         card: &crate::cards::Card,
         packet: &TurnRecoveryPacket,
-    ) -> Result<Option<Value>, ApiError> {
+    ) -> Result<RecoveryCheckpoint, ApiError> {
         use rusqlite::OptionalExtension;
         let Some(id) = card.payload["checkpoint_event_id"].as_i64() else {
-            return Ok(None);
+            return Ok(RecoveryCheckpoint::Missing);
         };
         let payload: Option<String> = self
             .db
@@ -562,13 +573,26 @@ impl Workbench {
                 |row| row.get(0),
             )
             .optional()?;
-        // A corrupt payload is missing material, not an error to surface raw.
-        let Some(checkpoint) = payload
-            .and_then(|text| serde_json::from_str(&text).ok())
+        // Missing durable material is distinct from material that exists but
+        // cannot be verified. The latter remains checkpoint-present and loses
+        // only the native-material axis, so admission reports its real class.
+        let Some(payload) = payload else {
+            return Ok(RecoveryCheckpoint::Missing);
+        };
+        let Some(checkpoint) = serde_json::from_str(&payload)
+            .ok()
             .map(|p| self.db.hydrate_payload(&self.project_id, p))
         else {
-            return Ok(None);
+            return Ok(RecoveryCheckpoint::Damaged);
         };
+        if !checkpoint["checkpoint"].is_object()
+            || serde_json::from_value::<crate::turn::ModelContinuation>(
+                checkpoint["checkpoint"].clone(),
+            )
+            .is_err()
+        {
+            return Ok(RecoveryCheckpoint::Damaged);
+        }
         let claimed = checkpoint["checkpoint"]["closeout_request_id"].as_i64();
         let attempt = checkpoint["request_id"].as_str();
         let history_attempt = card.payload["history"]
@@ -593,10 +617,10 @@ impl Workbench {
                 || original["attempt"].as_str() != attempt
                 || original["envelope"].as_i64() != Some(envelope)
             {
-                return Ok(None);
+                return Ok(RecoveryCheckpoint::Damaged);
             }
         } else if !original.is_null() {
-            return Ok(None);
+            return Ok(RecoveryCheckpoint::Damaged);
         }
         let root = checkpoint["activation_root_turn_id"].as_i64();
         // R11: an optional native field cannot erase the actual failed dispatch.
@@ -627,7 +651,7 @@ impl Workbench {
             || history_attempt.is_some_and(|h| Some(h) != attempt)
             || (marked && purpose != Some("turn"))
         {
-            return Ok(None);
+            return Ok(RecoveryCheckpoint::Damaged);
         }
         let has_draft = !checkpoint["checkpoint"]["closeout_draft"].is_null();
         let was_closeout = claimed.is_some() || marked || witness.is_some() || has_draft;
@@ -655,9 +679,9 @@ impl Workbench {
             && has_draft
             && local_witness;
         if was_closeout && !complete {
-            return Ok(None);
+            return Ok(RecoveryCheckpoint::Damaged);
         }
-        Ok(Some(checkpoint))
+        Ok(RecoveryCheckpoint::Present(checkpoint))
     }
 
     fn turn_recovery_same_task(
