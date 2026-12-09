@@ -5827,6 +5827,14 @@ pub use crate::trace::execution::{advance as advance_execution_index, list as ex
 // be checked under the read connection lock before labeling any history response.
 fn check_timeline_project(root: &Path, expected: &str) -> Result<(), String> {
     let started = std::time::Instant::now();
+    // R10 canonicalization: the shell may retain the path spelling it opened
+    // (notably macOS /var for /private/var). Identity is the canonical project
+    // root; an unresolvable spelling keeps its original bytes and mismatches.
+    let canonical = Path::new(expected)
+        .canonicalize()
+        .ok()
+        .map(|p| p.display().to_string());
+    let expected = canonical.as_deref().unwrap_or(expected);
     if let Err(error) = crate::desktop::actions::verify_project(root, expected) {
         crate::diag::note(
             crate::diag::CLASS_REJECT,
