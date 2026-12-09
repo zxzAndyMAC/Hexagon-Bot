@@ -208,7 +208,14 @@ fn evaluation_stop_and_claim_use_the_same_host_transaction_before_releasing_allo
             if stop {
                 assert!(peer.stop_evaluation_plan(&plan_id).is_ok());
             } else {
-                assert!(peer.evaluate_next_debug(&plan_id, &[]).is_err());
+                // REV19-FIX2: race the claim unit itself, not the debug facade.
+                // The facade first pays the intentionally fresh runtime probe in
+                // check_evaluation_configuration; that admission preface is not
+                // part of the transaction/allowance race and made this rendezvous
+                // a wall-clock measurement under load.
+                assert!(
+                    crate::evaluation::plan::claim(&peer.db, &peer.repo_root, &plan_id).is_err()
+                );
             }
         }));
         controls.push((start_tx, busy_rx, release_tx));
