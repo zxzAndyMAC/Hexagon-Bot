@@ -97,6 +97,8 @@ fn actual_skill_load_reports_source_and_owner_grant_expires_after_activation() {
         loaded["source"],
         dir.path()
             .join(".hexagon/skills/automatic-fixture")
+            .canonicalize()
+            .unwrap()
             .to_string_lossy()
             .as_ref()
     );
