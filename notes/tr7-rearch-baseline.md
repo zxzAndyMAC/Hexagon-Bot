@@ -257,6 +257,16 @@ Rust 生产+壳合计约 7.86 万行；UI 生产约 5.5 万行（含 i18n 七语
 
 ## 附录 A：测量 artifacts
 
+### A.0 本机确认跑（2026-12-10 收尾回填，同 HEAD `16d9456`）
+
+冷缓存全量 `cargo test --workspace --no-fail-fast` 在本机（M3 Pro 18GB，跑程中被资源调度升至 NI 19、与 fusion probe 等负载并发）完成：
+
+- **libtest 执行 2,889.08 秒（48.2 分钟）**，2,318 passed / **1 failed** / 9 ignored（总数 2,328 与权威跑一致）；含编译总墙钟约 51 分钟
+- 对照权威热缓存跑 3,701s：执行阶段快约 22%——**单样本，方差本身即事实**：同一 HEAD 两次全量执行时间差达 800 秒级，机器负载/缓存态影响显著，任何"测试提速"声明必须同机多次对照才有效
+- **失败测试：`api::tests::experience_repeated_submission_never_reactivates_a_revoked_identity`（proptest）**，panic 于 `crates/hexagon-core/src/api/tests.rs:16189`，错误为 `Proposal(Io(WouldBlock, "repository has an active writer; stop/wait for terminal sessions before writing"))`——权威跑（同 HEAD）全绿，故为**时序/环境敏感的不稳定测试**。批判性注记：单样本无法区分 flake 与负载诱发；但失败形态本身值得记录——单写者守卫的 WouldBlock 拒绝直接穿透为测试 panic，正是 §3 串行化清单中"写者独占"约束在测试面的显现，且该测试的失败意味着 proptest 用例库对此类竞争无确定性回放保护
+
+### A.1 artifacts 清单
+
 - 本次 cargo test 冷编译+执行日志：`/tmp/tr7-measure/cargo-test.log`（易失，关键数字已摘入本文）
 - vite build：`/tmp/tr7-measure/vite-build.log`
 - 2026-12-09 权威门禁日志（同一 HEAD）：`~/.orca/bots/qa/gate-rev19-r4-evidence-20261209T095509Z/logs/{npm-test,npm-run-check,visual-workers4}.{log,meta}`
