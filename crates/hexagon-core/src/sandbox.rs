@@ -313,7 +313,19 @@ pub(crate) fn runtime_version_spec(root: &Path) -> SandboxSpec {
     let Ok(rules) = hardlink_rules(&aliases) else {
         return SandboxSpec::Unavailable;
     };
-    let mut profile = seatbelt_profile_with_roots(root, &canon, &[], false, true, &roots, false);
+    let Ok(fence) = checkpoint_fence_input(root) else {
+        return SandboxSpec::Unavailable;
+    };
+    let mut profile = seatbelt_profile_with_roots(ProfileInput {
+        repo: root,
+        canon: &canon,
+        globs: &[],
+        net: false,
+        read_only: true,
+        roots: &roots,
+        outside: false,
+        fence: &fence,
+    });
     profile.push_str(&rules);
     if profile.len() > 64 * 1024 {
         return SandboxSpec::Unavailable;
@@ -396,7 +408,12 @@ fn scoped_spec(
             let Ok(aliases) = hardlink_paths(&read_roots(&canon)) else {
                 return SandboxSpec::Unavailable;
             };
-            let mut profile = seatbelt_profile(repo_root, &canon, owned_globs, net, read_only);
+            // e718 终裁：状态链歧义/不可解析一律 fail-closed，不静默少写规则。
+            let Ok(fence) = checkpoint_fence_input(repo_root) else {
+                return SandboxSpec::Unavailable;
+            };
+            let mut profile =
+                seatbelt_profile(repo_root, &canon, owned_globs, net, read_only, &fence);
             let Ok(rules) = hardlink_rules(&aliases) else {
                 return SandboxSpec::Unavailable;
             };
@@ -824,6 +841,99 @@ fn ci_body(path: &str) -> String {
     out
 }
 
+/// e718 / R07 C2（ADR 0098）：检查点备份子树 `.hexagon/checkpoints` 只经
+/// 检查点 API 可读——与 `db.rs::generic_file_access_allowed` 的逻辑名规则
+/// 同口径。不分大小写，与结构化工具的小写比较及 macOS 默认卷语义一致。
+/// 该段注入每个普通子进程 profile（shell 与父 MCP），先于任何写入者存在；
+/// 名字属保留字，备份能力未启用时拒读也不放开。
+pub(crate) fn checkpoint_deny_rules() -> String {
+    format!(
+        "(deny file-read-data (regex #\"{}\"))\n",
+        ci_segment_regex(".hexagon/checkpoints")
+    )
+}
+
+/// e718 / R07 C2 终裁合同：shell 与 MCP 冷/热启共用的 project-state
+/// 解析器 + 纯 renderer。旧实现只在 `.hexagon` canonicalize 成功时追加
+/// 解析后字面拒读——首个命名 shell 的 profile 生成于 `.hexagon` 尚不存在
+/// 时，`Session::spawn` 随后创建 write-lock 目录，第二条命令重算的
+/// profile 多出字面 deny，活会话 spec 比较按 ADR 0058-4 拒（联合门禁
+/// 红灯 RED-c-old-tools-session-spec-drift）。修复方向是让合法 pre-writer
+/// 状态变化（`.hexagon`、`write-locks`、`checkpoints` 的普通创建）对
+/// 输出不可见；真实安全输入变化（可解析 alias 的出现/迁移）仍改 profile。
+pub(crate) struct CheckpointFence {
+    /// canonical repo root——常驻逻辑字面拒读的基座。
+    canon: PathBuf,
+    /// 生成时已存在且完全解析的 `.hexagon[/checkpoints]` 链物理目标——
+    /// 排序去重，保证 profile byte-for-byte 确定性。
+    physical: std::collections::BTreeSet<PathBuf>,
+}
+
+/// 解析检查点围栏输入。区分「确实不存在」（合法 pre-writer 状态，不追加
+/// 物理规则）与「canonicalize 失败」（dangling/loop/权限/IO 错误/普通
+/// 文件/歧义形态/repo root 解析失败）——后者 fail-closed 返回 Err，调用方
+/// 不得静默少写规则（shell → Unavailable，MCP → spawn/init 失败）。
+pub(crate) fn checkpoint_fence_input(repo: &Path) -> std::io::Result<CheckpointFence> {
+    let canon = repo.canonicalize()?;
+    let mut physical = std::collections::BTreeSet::new();
+    let mut bases = vec![repo.to_path_buf()];
+    if canon != repo {
+        bases.push(canon.clone());
+    }
+    let ambiguous =
+        |what: &str| std::io::Error::other(format!("checkpoint fence: {what} is not a directory"));
+    for base in bases {
+        let hex = base.join(".hexagon");
+        let meta = match hex.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !(meta.is_dir() || meta.file_type().is_symlink()) {
+            return Err(ambiguous(".hexagon"));
+        }
+        let resolved = hex.canonicalize()?;
+        if !resolved.is_dir() {
+            return Err(ambiguous(".hexagon alias target"));
+        }
+        let cp = resolved.join("checkpoints");
+        match cp.symlink_metadata() {
+            // 保留名出现前的物理位置——字面拒读预置，目录出现后 profile 不变。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                physical.insert(cp);
+            }
+            Err(e) => return Err(e),
+            Ok(m) => {
+                if !(m.is_dir() || m.file_type().is_symlink()) {
+                    return Err(ambiguous("checkpoints"));
+                }
+                let resolved = cp.canonicalize()?;
+                if !resolved.is_dir() {
+                    return Err(ambiguous("checkpoints alias target"));
+                }
+                physical.insert(resolved);
+            }
+        }
+    }
+    Ok(CheckpointFence { canon, physical })
+}
+
+/// 纯 renderer：常驻保留名 regex + canonical 逻辑字面；物理目标拒读只随
+/// 已解析输入变化。对同一解析结果 byte-for-byte 确定。
+pub(crate) fn checkpoint_fence_rules(fence: &CheckpointFence) -> String {
+    let mut rules = checkpoint_deny_rules();
+    let mut literals = std::collections::BTreeSet::new();
+    literals.insert(fence.canon.join(".hexagon/checkpoints"));
+    literals.extend(fence.physical.iter().cloned());
+    for dir in literals {
+        rules.push_str(&format!(
+            "(deny file-read-data (subpath \"{}\"))\n",
+            sbq(&dir)
+        ));
+    }
+    rules
+}
+
 /// 项目外读取的 Seatbelt 段：全盘可读，黑名单拒（与 `outside_read::denied` 同一份名单），
 /// 仓库自身再放行（最后匹配者胜）。
 fn outside_read_rules(repo: &Path, canon: &Path) -> String {
@@ -884,30 +994,48 @@ fn seatbelt_profile(
     globs: &[String],
     net: bool,
     read_only: bool,
+    fence: &CheckpointFence,
 ) -> String {
     // ADR 0103：应用级开关开且非评测工作区时放开全盘读；评测隔离不随开关变化。
     let outside =
         crate::outside_read::enabled() && !canon.join(".hexagon/evaluation-worker").is_file();
-    seatbelt_profile_with_roots(
+    seatbelt_profile_with_roots(ProfileInput {
         repo,
         canon,
         globs,
         net,
         read_only,
-        &read_roots(canon),
+        roots: &read_roots(canon),
         outside,
-    )
+        fence,
+    })
 }
 
-fn seatbelt_profile_with_roots(
-    repo: &Path,
-    canon: &Path,
-    globs: &[String],
+/// 渲染一份 seatbelt profile 的全部输入，收为参数对象——联合门禁
+/// RED-npm-run-check-20261210：e718 为传入 `fence` 使本函数到 8 参，
+/// 越过 clippy too_many_arguments 7 参上限；收束不改语义。
+struct ProfileInput<'a> {
+    repo: &'a Path,
+    canon: &'a Path,
+    globs: &'a [String],
     net: bool,
     read_only: bool,
-    roots: &[PathBuf],
+    roots: &'a [PathBuf],
     outside: bool,
-) -> String {
+    fence: &'a CheckpointFence,
+}
+
+fn seatbelt_profile_with_roots(input: ProfileInput) -> String {
+    let ProfileInput {
+        repo,
+        canon,
+        globs,
+        net,
+        read_only,
+        roots,
+        outside,
+        fence,
+    } = input;
     // reliability 05: unrestricted signals let a claimed read-only MCP kill
     // host/parent processes. Only processes in the same sandbox may be signalled.
     let mut prof = String::from(
@@ -978,6 +1106,10 @@ fn seatbelt_profile_with_roots(
             sbq(&root.join(".hexagon"))
         ));
     }
+    // e718 / R07 C2（ADR 0098 + 终裁合同）：检查点备份子树拒读——本项目
+    // `.hexagon/` 其余状态照旧可读，仅该保留子树收走；规则由共享解析器
+    // 生成，合法 pre-writer 状态变化不改变 profile 文本。
+    prof.push_str(&checkpoint_fence_rules(fence));
     // reliability 02 / D02: deny names even if created after profile generation;
     // enumerating existing files alone permits replacing policy via a new path.
     // Character classes keep the deny case-insensitive like structured tools.
@@ -1132,7 +1264,17 @@ mod tests {
                     prop_assert!(!roots.contains(&Path::new(&home).join(rel)));
                 }
             }
-            let profile = seatbelt_profile_with_roots(&repo, &repo, &[], false, true, &roots, false);
+            let fence = CheckpointFence { canon: repo.clone(), physical: Default::default() };
+            let profile = seatbelt_profile_with_roots(ProfileInput {
+                repo: &repo,
+                canon: &repo,
+                globs: &[],
+                net: false,
+                read_only: true,
+                roots: &roots,
+                outside: false,
+                fence: &fence,
+            });
             prop_assert!(subs_of(&profile).is_empty());
             prop_assert!(!profile.contains("(allow network"));
             prop_assert!(profile.contains("(deny file-link)"));
@@ -1163,7 +1305,8 @@ mod tests {
             net in any::<bool>(),
         ) {
             let repo = Path::new("/repo/proj");
-            let p = seatbelt_profile(repo, repo, &globs, net, false);
+            let fence = CheckpointFence { canon: repo.to_path_buf(), physical: Default::default() };
+            let p = seatbelt_profile(repo, repo, &globs, net, false, &fence);
             for s in subs_of(&p) {
                 let ok = s.starts_with("/repo/proj")
                     || ["/tmp", "/private/tmp", "/private/var/folders"]
@@ -1181,7 +1324,17 @@ mod tests {
             net in any::<bool>(),
         ) {
             let repo = Path::new("/repo/proj");
-            let p = seatbelt_profile_with_roots(repo, repo, &globs, net, false, &read_roots(repo), true);
+            let fence = CheckpointFence { canon: repo.to_path_buf(), physical: Default::default() };
+            let p = seatbelt_profile_with_roots(ProfileInput {
+                repo,
+                canon: repo,
+                globs: &globs,
+                net,
+                read_only: false,
+                roots: &read_roots(repo),
+                outside: true,
+                fence: &fence,
+            });
             for line in p.lines().filter(|l| l.starts_with("(allow file-write*")) {
                 let ok = line.contains("\"/repo/proj")
                     || ["/dev/null", "/tmp", "/private/tmp", "/private/var/folders"]
@@ -1193,6 +1346,25 @@ mod tests {
             prop_assert!(denies > crate::outside_read::SYSTEM_DENY.len());
         }
 
+        /// e718 / D12 不变量：任意作用域生成的 profile 都必须含检查点
+        /// 备份子树的拒读规则——名字保留，先于任何写入者存在。
+        #[test]
+        fn every_profile_denies_checkpoint_backup(
+            globs in proptest::collection::vec("[a-zA-Z0-9._/*?-]{0,40}", 0..6),
+            net in any::<bool>(),
+            read_only in any::<bool>(),
+        ) {
+            let repo = Path::new("/repo/proj");
+            let fence = CheckpointFence { canon: repo.to_path_buf(), physical: Default::default() };
+            let p = seatbelt_profile(repo, repo, &globs, net, read_only, &fence);
+            let deny = checkpoint_deny_rules();
+            prop_assert!(p.contains(deny.trim_end()), "missing checkpoint deny:\n{p}");
+            // 终裁：canonical 逻辑字面拒读同样常驻——不依赖 `.hexagon` 存在。
+            let literal =
+                format!("(subpath \"{}\")", sbq(&repo.join(".hexagon/checkpoints")));
+            prop_assert!(p.contains(&literal), "missing canonical literal deny:\n{p}");
+        }
+
         /// D12 不变量二：net=false 时 profile 不含 network 放行；
         /// deny default 在 ⇒ 网络被围死。
         #[test]
@@ -1200,10 +1372,11 @@ mod tests {
             globs in proptest::collection::vec("[a-zA-Z0-9._/*?-]{0,40}", 0..4),
         ) {
             let repo = Path::new("/repo/proj");
-            let p = seatbelt_profile(repo, repo, &globs, false, false);
+            let fence = CheckpointFence { canon: repo.to_path_buf(), physical: Default::default() };
+            let p = seatbelt_profile(repo, repo, &globs, false, false, &fence);
             prop_assert!(!p.contains("network"), "net=false leaked network:\n{p}");
             prop_assert!(p.contains("(deny default)"));
-            let p2 = seatbelt_profile(repo, repo, &globs, true, false);
+            let p2 = seatbelt_profile(repo, repo, &globs, true, false, &fence);
             prop_assert!(p2.contains("(allow network*)"));
         }
 
@@ -1375,6 +1548,203 @@ print('runtime isolated')
         );
     }
 
+    /// e718 / R07 C2：每个普通子进程 profile 都拒读保留名
+    /// `.hexagon/checkpoints`，`.hexagon` 其余状态照旧可读——真实
+    /// sandbox-exec 探针，不只断言 profile 文本。终裁合同：profile 在
+    /// pre-writer 状态（`.hexagon`/`checkpoints` 尚不存在）下生成，
+    /// 目录出现前后 byte-for-byte 相同；逻辑拼写、canonical 拼写与
+    /// 大小写变体均拒读字节。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn checkpoint_backup_subtree_is_read_denied() {
+        if !status().available {
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("ok.txt"), "ordinary").unwrap();
+        // Pre-writer 形态：`.hexagon` 尚不存在时取 profile。
+        let spec = spec_for(repo.path(), &[], false);
+        // 目录与字节在 profile 生成之后才出现——规则不因诞生而变化。
+        std::fs::create_dir_all(repo.path().join(".hexagon/checkpoints")).unwrap();
+        std::fs::write(
+            repo.path().join(".hexagon/checkpoints/blob"),
+            "synthetic-backup",
+        )
+        .unwrap();
+        std::fs::write(repo.path().join(".hexagon/state-note.txt"), "own-state").unwrap();
+        assert_eq!(
+            spec,
+            spec_for(repo.path(), &[], false),
+            "profile must be identical before/after state subtree birth"
+        );
+        let run = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]).current_dir(repo.path());
+            wrap_command(&mut command, &spec).unwrap().output().unwrap()
+        };
+        assert_eq!(
+            run("cat ok.txt .hexagon/state-note.txt").stdout,
+            b"ordinaryown-state"
+        );
+        for denied in ["cat .hexagon/checkpoints/blob", "ls .hexagon/checkpoints"] {
+            assert!(!run(denied).status.success(), "{denied}");
+        }
+        // Canonical spelling hits the same deny (macOS /var→/private/var).
+        let canon = repo.path().canonicalize().unwrap();
+        let denied = format!("cat '{}/.hexagon/checkpoints/blob'", canon.display());
+        assert!(!run(&denied).status.success(), "{denied}");
+        // 大小写变体经不分大小写 regex 同样被拒（默认卷语义）。
+        assert!(!run("cat .HEXAGON/CHECKPOINTS/blob").status.success());
+    }
+
+    /// e718 终裁矩阵：fresh 无 `.hexagon` → 生成 S0；创建
+    /// `.hexagon/write-locks/repository.lock` 与 `checkpoints` → 生成 S1，
+    /// 必须 byte-for-byte 相同——write-lock 的普通创建不改变围栏输入。
+    /// regex 与 canonical 逻辑字面各出现一次（排序去重生效）。
+    #[test]
+    fn fence_rules_survive_state_dir_birth_byte_for_byte() {
+        let repo = tempfile::tempdir().unwrap();
+        let rules = |r: &Path| {
+            checkpoint_fence_input(r)
+                .map(|f| checkpoint_fence_rules(&f))
+                .unwrap()
+        };
+        let s0 = rules(repo.path());
+        std::fs::create_dir_all(repo.path().join(".hexagon/write-locks")).unwrap();
+        std::fs::write(repo.path().join(".hexagon/write-locks/repository.lock"), "").unwrap();
+        let s1 = rules(repo.path());
+        std::fs::create_dir_all(repo.path().join(".hexagon/checkpoints")).unwrap();
+        let s2 = rules(repo.path());
+        assert_eq!(s0, s1, "write-lock birth must not change the fence");
+        assert_eq!(s1, s2, "checkpoints birth must not change the fence");
+        assert_eq!(s0.matches("(deny file-read-data (regex").count(), 1);
+        let canon = repo.path().canonicalize().unwrap();
+        let literal = format!("(subpath \"{}\")", sbq(&canon.join(".hexagon/checkpoints")));
+        assert_eq!(s0.matches(&literal).count(), 1, "dedupe broken:\n{s0}");
+        // spec_for 整体同样稳定——红灯修复的核心保证。
+        if status().available {
+            assert_eq!(
+                spec_for(repo.path(), &[], false),
+                spec_for(repo.path(), &[], false)
+            );
+        }
+    }
+
+    /// e718 终裁矩阵：可解析 `.hexagon` alias 追加物理目标字面拒读且
+    /// 重复生成稳定；dangling/loop/普通文件/歧义形态 fail-closed——
+    /// 解析器 Err，shell 规格 Unavailable。
+    #[test]
+    fn fence_input_fail_closed_forms() {
+        // 可解析 alias：物理目标进拒读，重复生成逐字节相同。
+        let real = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(real.path().join("checkpoints")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let project = outside.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(real.path(), project.join(".hexagon")).unwrap();
+        let rules = checkpoint_fence_input(&project)
+            .map(|f| checkpoint_fence_rules(&f))
+            .unwrap();
+        let canon_real = real.path().canonicalize().unwrap();
+        assert!(rules.contains(&format!(
+            "(subpath \"{}\")",
+            sbq(&canon_real.join("checkpoints"))
+        )));
+        assert_eq!(
+            rules,
+            checkpoint_fence_input(&project)
+                .map(|f| checkpoint_fence_rules(&f))
+                .unwrap()
+        );
+        // 歧义/失败形态：普通文件、dangling、loop、目标非目录、缺 repo——
+        // 一律 Err；对应 shell 规格 Unavailable。
+        for case in [
+            "hexagon-is-file",
+            "hexagon-dangling",
+            "hexagon-to-file",
+            "checkpoints-dangling",
+            "checkpoints-is-file",
+            "checkpoints-to-file",
+        ] {
+            let host = tempfile::tempdir().unwrap();
+            let proj = host.path().join("p");
+            std::fs::create_dir(&proj).unwrap();
+            let hex = proj.join(".hexagon");
+            match case {
+                "hexagon-is-file" => std::fs::write(&hex, "x").unwrap(),
+                "hexagon-dangling" => std::os::unix::fs::symlink(proj.join("gone"), &hex).unwrap(),
+                "hexagon-to-file" => {
+                    let f = proj.join("plain");
+                    std::fs::write(&f, "x").unwrap();
+                    std::os::unix::fs::symlink(&f, &hex).unwrap()
+                }
+                _ => {
+                    std::fs::create_dir(&hex).unwrap();
+                    let cp = hex.join("checkpoints");
+                    match case {
+                        "checkpoints-dangling" => {
+                            std::os::unix::fs::symlink(hex.join("gone"), &cp).unwrap()
+                        }
+                        "checkpoints-is-file" => std::fs::write(&cp, "x").unwrap(),
+                        "checkpoints-to-file" => {
+                            let f = proj.join("plain");
+                            std::fs::write(&f, "x").unwrap();
+                            std::os::unix::fs::symlink(&f, &cp).unwrap()
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            assert!(
+                checkpoint_fence_input(&proj).is_err(),
+                "{case} must fail closed"
+            );
+        }
+        assert!(checkpoint_fence_input(Path::new("/definitely/gone/hx-e718")).is_err());
+        if status().available {
+            let host = tempfile::tempdir().unwrap();
+            let proj = host.path().join("p");
+            std::fs::create_dir(&proj).unwrap();
+            std::fs::write(proj.join(".hexagon"), "x").unwrap();
+            assert_eq!(
+                spec_for(&proj, &[], false),
+                crate::sandbox::SandboxSpec::Unavailable
+            );
+        }
+    }
+
+    /// e718：`.hexagon` 本身是符号链接时，内核按解析后的真实路径裁决——
+    /// 纯名字规则会漏，解析后的字面拒读必须兜住；重复生成稳定。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn symlinked_state_dir_cannot_move_backup_past_the_fence() {
+        if !status().available {
+            return;
+        }
+        let real = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(real.path().join("checkpoints")).unwrap();
+        std::fs::write(real.path().join("checkpoints/blob"), "synthetic-backup").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let project = outside.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(real.path(), project.join(".hexagon")).unwrap();
+        let spec = spec_for(&project, &[], false);
+        let run = |script: String| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &script]).current_dir(&project);
+            wrap_command(&mut command, &spec).unwrap().output().unwrap()
+        };
+        for target in [
+            project.join(".hexagon/checkpoints/blob"),
+            real.path().join("checkpoints/blob"),
+        ] {
+            let denied = format!("cat '{}'", target.display());
+            assert!(!run(denied.clone()).status.success(), "{denied}");
+        }
+        // 可解析 alias 下重复生成逐字节相同。
+        assert_eq!(spec, spec_for(&project, &[], false));
+    }
+
     #[test]
     fn unavailable_never_returns_an_executable_command() {
         let mut command = Command::new("sh");
@@ -1406,7 +1776,8 @@ print('runtime isolated')
         #[test]
         fn explicit_scope_has_no_writable_repo_ancestor(name in "[a-z]{1,12}") {
             let repo = Path::new("/private/tmp/project");
-            let profile = seatbelt_profile(repo, repo, &[format!("{name}/**")], false, false);
+            let fence = CheckpointFence { canon: repo.to_path_buf(), physical: Default::default() };
+            let profile = seatbelt_profile(repo, repo, &[format!("{name}/**")], false, false, &fence);
             for line in profile.lines().filter(|line| line.starts_with("(allow file-write*")) {
                 prop_assert!(!line.contains("(subpath \"/private/tmp\")"));
                 prop_assert!(!line.contains("(subpath \"/private/tmp/project\")"));

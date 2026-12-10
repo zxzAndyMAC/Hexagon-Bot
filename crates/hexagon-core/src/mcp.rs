@@ -794,6 +794,7 @@ impl Drop for ManagedProcess {
 fn lifecycle_command(
     spec: &McpSpec,
     isolation: Option<&crate::sandbox::SandboxSpec>,
+    checkpoint_denies: &Result<String, String>,
 ) -> Result<Command, ToolError> {
     let mut original = Command::new(&spec.command);
     original.args(&spec.args).envs(&spec.env);
@@ -815,11 +816,20 @@ fn lifecycle_command(
             .map_err(|e| ToolError::NotExecuted(format!("mcp isolation: {e}")));
         }
         // Parent sessions keep their configured environment and external rights;
-        // this additional boundary controls process lifetime only.
+        // this additional boundary controls process lifetime only — plus the
+        // e718 / R07 C2 exception: the reserved checkpoint backup subtree stays
+        // read-denied even under allow default (checkpoint bytes preview only
+        // through the checkpoint API). The deny is generated per spawn, so
+        // every child this binary launches carries it; a seatbelt profile
+        // cannot be retrofitted onto an already-running process.
+        // 终裁：解析失败必须 spawn/init 失败——不得静默少写规则。
+        let checkpoint_denies = checkpoint_denies
+            .as_deref()
+            .map_err(|e| ToolError::NotExecuted(format!("mcp checkpoint fence: {e}")))?;
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.args([
             "-p",
-            &format!("(version 1)(allow default)\n{PROCESS_GROUP_RULES}"),
+            &format!("(version 1)(allow default)\n{PROCESS_GROUP_RULES}{checkpoint_denies}"),
             "--",
         ])
         .arg(&spec.command)
@@ -841,6 +851,9 @@ fn lifecycle_command(
     }
     #[cfg(target_os = "linux")]
     {
+        // e718: checkpoint backup read denial is a macOS seatbelt boundary;
+        // Linux keeps PID-lifetime isolation only (task scope: no Linux change).
+        let _ = checkpoint_denies;
         if isolation.is_some() {
             return Err(ToolError::NotExecuted(
                 "mcp: readonly isolation unavailable".into(),
@@ -869,7 +882,7 @@ fn lifecycle_command(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (original, isolation);
+        let _ = (original, isolation, checkpoint_denies);
         Err(ToolError::NotExecuted(
             "mcp: process lifetime isolation unavailable".into(),
         ))
@@ -896,17 +909,14 @@ struct Conn {
 }
 
 impl Conn {
-    fn spawn(spec: &McpSpec) -> Result<Self, ToolError> {
-        Self::spawn_with(spec, None)
-    }
-
     fn spawn_with(
         spec: &McpSpec,
         isolation: Option<&crate::sandbox::SandboxSpec>,
+        checkpoint_denies: &Result<String, String>,
     ) -> Result<Self, ToolError> {
         // reliability 05: command arguments may contain service credentials.
         log::info!("mcp spawn: {}", spec.name);
-        let mut cmd = lifecycle_command(spec, isolation)?;
+        let mut cmd = lifecycle_command(spec, isolation, checkpoint_denies)?;
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1594,6 +1604,94 @@ mod tests {
             observation_reason(Some("private peer error")),
             Some("initFailed")
         );
+    }
+
+    /// e718 / R07 C2：父会话 MCP 子进程的 allow-default profile 也拒读
+    /// `.hexagon/checkpoints`——经真实 sandbox-exec 子进程验证，普通文件
+    /// 仍可读、备份目录不可读。profile 每次 spawn 生成，本二进制拉起的
+    /// 每个进程（冷启与热启）都带上该拒读。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn parent_mcp_profile_denies_checkpoint_backup_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".hexagon/checkpoints")).unwrap();
+        let blob = dir.path().join(".hexagon/checkpoints/blob");
+        std::fs::write(&blob, "synthetic-backup").unwrap();
+        let ok = dir.path().join("ok.txt");
+        std::fs::write(&ok, "ordinary").unwrap();
+        let denies = crate::sandbox::checkpoint_fence_input(dir.path())
+            .map(|f| crate::sandbox::checkpoint_fence_rules(&f))
+            .map_err(|e| e.to_string());
+        assert!(denies.as_deref().unwrap().contains("checkpoints"));
+        // 终裁：pre-writer 形态（无 `.hexagon`）与真实形态渲染同一规则集。
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_denies = crate::sandbox::checkpoint_fence_input(fresh.path())
+            .map(|f| crate::sandbox::checkpoint_fence_rules(&f))
+            .unwrap();
+        assert!(fresh_denies.contains("checkpoints"));
+        let read = |target: &std::path::Path| {
+            let spec = McpSpec {
+                name: "probe".into(),
+                command: "/bin/cat".into(),
+                args: vec![target.to_string_lossy().into()],
+                ..Default::default()
+            };
+            lifecycle_command(&spec, None, &denies)
+                .unwrap()
+                .output()
+                .unwrap()
+        };
+        let out = read(&ok);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"ordinary");
+        // `.hexagon` 其余状态照旧可读——只有保留子树被拒。
+        let state = dir.path().join(".hexagon/state-note.txt");
+        std::fs::write(&state, "own-state").unwrap();
+        let out = read(&state);
+        assert_eq!(out.stdout, b"own-state");
+        assert!(!read(&blob).status.success());
+    }
+
+    /// e718：未给 root 的兜底路径仍带保留名拒读——没有任何一条 spawn
+    /// 路径能漏掉该规则。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn rootless_mcp_spawn_still_denies_checkpoint_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".hexagon/checkpoints")).unwrap();
+        let blob = dir.path().join(".hexagon/checkpoints/blob");
+        std::fs::write(&blob, "synthetic-backup").unwrap();
+        let spec = McpSpec {
+            name: "probe".into(),
+            command: "/bin/cat".into(),
+            args: vec![blob.to_string_lossy().into()],
+            ..Default::default()
+        };
+        let out = lifecycle_command(&spec, None, &Ok(crate::sandbox::checkpoint_deny_rules()))
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+
+    /// e718 终裁：围栏解析失败必须 spawn/init 失败（结构化 ToolError），
+    /// 不得静默生成少写规则的进程。`.hexagon` 为普通文件即歧义形态。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn unresolved_fence_fails_spawn_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".hexagon"), "ambiguous").unwrap();
+        let denies = crate::sandbox::checkpoint_fence_input(dir.path())
+            .map(|f| crate::sandbox::checkpoint_fence_rules(&f))
+            .map_err(|e| e.to_string());
+        assert!(denies.is_err(), "ambiguous .hexagon must fail resolution");
+        let spec = McpSpec {
+            name: "probe".into(),
+            command: "/bin/cat".into(),
+            args: vec!["/dev/null".into()],
+            ..Default::default()
+        };
+        assert!(lifecycle_command(&spec, None, &denies).is_err());
     }
 
     #[test]

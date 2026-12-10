@@ -1074,8 +1074,8 @@ impl Workbench {
             Vec::new()
         };
         // 2026-09-22：握手不挡进入工作台。工具在后台就绪后由 poll / 回合入口装上。
-        let mcp_host =
-            external_services.then(|| crate::mcp::McpHost::attached(specs, &registry, None));
+        let mcp_host = external_services
+            .then(|| crate::mcp::McpHost::attached_at(specs, &registry, None, Some(&dir)));
         let wb = Self {
             db,
             registry,
@@ -1236,7 +1236,7 @@ impl Workbench {
         // 即得端到端覆盖；无配置则 None。
         let registry = Arc::new(Registry::builtin());
         let specs = crate::mcp::configured_specs(&dir);
-        let mcp_host = Some(crate::mcp::McpHost::start(specs, &registry));
+        let mcp_host = Some(crate::mcp::McpHost::start_at(specs, &registry, Some(&dir)));
         let wb = Self {
             db,
             registry,

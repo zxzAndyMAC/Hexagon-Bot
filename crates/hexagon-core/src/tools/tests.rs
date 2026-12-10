@@ -1019,6 +1019,108 @@ fn session_exit_and_respawn() {
     assert_eq!(kinds.iter().filter(|k| *k == "session_started").count(), 2);
 }
 
+/// e718 终裁矩阵：write-lock 已在时再开同名会话仍稳定——两条命令连续
+/// 成功（profile 对合法 pre-writer 状态变化不敏感）。
+#[test]
+fn session_survives_existing_write_lock_state() {
+    let (db, _reg, ctx, dir) = setup();
+    // 提前造出 `.hexagon/write-locks`——等价于此前会话留下的合法状态。
+    std::fs::create_dir_all(dir.path().join(".hexagon/write-locks")).unwrap();
+    let v = Bash
+        .exec(&db, &json!({"cmd": "echo one", "session": "swl"}), &ctx)
+        .unwrap();
+    assert_eq!(v["exit_code"], 0);
+    let v = Bash
+        .exec(&db, &json!({"cmd": "echo two", "session": "swl"}), &ctx)
+        .unwrap();
+    assert_eq!(v["stdout"].as_str().unwrap().trim(), "two");
+}
+
+/// e718 终裁矩阵·正向守门：net 标志改变仍必须拒——不得为修 profile
+/// 稳定而放宽活会话围笼比较。
+#[test]
+fn session_net_flag_change_is_still_rejected() {
+    let (db, _reg, ctx, _dir) = setup();
+    Bash.exec(&db, &json!({"cmd": "echo a", "session": "snet"}), &ctx)
+        .unwrap();
+    let err = Bash
+        .exec(
+            &db,
+            &json!({"cmd": "echo b", "session": "snet", "net": true}),
+            &ctx,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ToolError::BadInput(_)), "{err:?}");
+}
+
+/// e718 终裁矩阵·正向守门：活会话期间 `.hexagon` 链的可解析 alias 目标
+/// 变化属于真实安全输入变化——下一条命令必须拒，不能悄悄跟着换围笼。
+#[test]
+fn session_rejects_state_dir_alias_change() {
+    let (db, _reg, ctx, dir) = setup();
+    Bash.exec(&db, &json!({"cmd": "echo a", "session": "sal"}), &ctx)
+        .unwrap();
+    // 宿主侧把 `.hexagon` 换成可解析 alias——围栏物理目标随之改变。
+    let real = dir.path().join("real-state");
+    std::fs::create_dir_all(real.join("checkpoints")).unwrap();
+    std::fs::remove_dir_all(dir.path().join(".hexagon")).unwrap();
+    std::os::unix::fs::symlink(&real, dir.path().join(".hexagon")).unwrap();
+    let err = Bash
+        .exec(&db, &json!({"cmd": "echo b", "session": "sal"}), &ctx)
+        .unwrap_err();
+    assert!(matches!(err, ToolError::BadInput(_)), "{err:?}");
+}
+
+/// e718 终裁矩阵：并发首次会话只会产生一个一致 session 或一个结构化
+/// 失败——不得退化为 spec-drift BadInput 或双写 lease。两个 ctx 克隆
+/// 共享同一 SessionTable；两个 Db 仅承载各自的 emit 账本。
+#[test]
+fn concurrent_first_named_session_settles_consistently() {
+    let (db1, _reg, ctx, _dir) = setup();
+    let db2 = Db::open_in_memory().unwrap();
+    db2.conn()
+        .execute(
+            "INSERT INTO projects (id, dir, name, mode, autonomy) VALUES ('p1','/tmp/x','x','pack','L0')",
+            [],
+        )
+        .unwrap();
+    db2.conn()
+        .execute(
+            "INSERT INTO agents (id, project_id, role) VALUES ('a1','p1','后端开发')",
+            [],
+        )
+        .unwrap();
+    let ctx2 = ctx.clone();
+    let t = std::thread::spawn(move || {
+        ctx2.sessions.run_in(
+            &db2,
+            &ctx2,
+            "sc1",
+            "echo b",
+            std::time::Duration::from_secs(15),
+            false,
+        )
+    });
+    let v1 = ctx.sessions.run_in(
+        &db1,
+        &ctx,
+        "sc1",
+        "echo a",
+        std::time::Duration::from_secs(15),
+        false,
+    );
+    let v2 = t.join().unwrap();
+    for v in [&v1, &v2] {
+        if let Err(ToolError::BadInput(m)) = v {
+            panic!("spec drift leaked into first-session concurrency: {m}");
+        }
+    }
+    assert!(
+        v1.is_ok() || v2.is_ok(),
+        "at least one caller must land a consistent session: {v1:?} / {v2:?}"
+    );
+}
+
 #[test]
 fn kill_all_drains_table() {
     let (db, _reg, ctx, _dir) = setup();

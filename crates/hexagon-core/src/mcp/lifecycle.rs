@@ -108,12 +108,16 @@ impl ServiceProcesses {
         &self,
         spec: &McpSpec,
         isolation: Option<&crate::sandbox::SandboxSpec>,
+        checkpoint_denies: &Result<String, String>,
     ) -> Result<Conn, ToolError> {
         let mut guard = self.0.lock().unwrap();
         let group = guard.as_mut().ok_or_else(stale)?;
+        // The isolated path embeds the same fence in the seatbelt profile
+        // itself (read_only_spec → seatbelt_profile_with_roots).
+        let empty = Ok(String::new());
         let conn = match isolation {
-            None => Conn::spawn(spec)?,
-            Some(s) => Conn::spawn_with(spec, Some(s))?,
+            None => Conn::spawn_with(spec, None, checkpoint_denies)?,
+            Some(s) => Conn::spawn_with(spec, Some(s), &empty)?,
         };
         group.retain(|p| p.strong_count() != 0);
         group.push(Arc::downgrade(&conn.process));
@@ -225,7 +229,7 @@ impl Admission {
         spec: &McpSpec,
         isolation: &crate::sandbox::SandboxSpec,
     ) -> Result<Conn, ToolError> {
-        self.1.spawn(spec, Some(isolation))
+        self.1.spawn(spec, Some(isolation), &Ok(String::new()))
     }
 }
 
@@ -248,13 +252,24 @@ impl McpHost {
         Self::begin_with_deadline(specs, None)
     }
     pub fn begin_with_deadline(specs: Vec<McpSpec>, deadline: Option<Instant>) -> Self {
-        Self::attached(specs, &Registry::builtin(), deadline)
+        Self::attached_at(specs, &Registry::builtin(), deadline, None)
     }
-    pub(crate) fn attached(
+    /// `root` supplies the resolved checkpoint-backup deny rules (e718); test
+    /// fixtures may pass None and still get the reserved-name deny.
+    pub(crate) fn attached_at(
         specs: Vec<McpSpec>,
         registry: &Registry,
         deadline: Option<Instant>,
+        root: Option<&Path>,
     ) -> Self {
+        // e718 终裁：root=None 只是测试兜底（只带保留名拒读），生产入口
+        // 必须给 canonical root；解析失败以结构化错误落到 spawn/init。
+        let checkpoint_denies = match root {
+            None => Ok(crate::sandbox::checkpoint_deny_rules()),
+            Some(root) => crate::sandbox::checkpoint_fence_input(root)
+                .map(|f| crate::sandbox::checkpoint_fence_rules(&f))
+                .map_err(|e| e.to_string()),
+        };
         let mut counts = std::collections::HashMap::new();
         for spec in &specs {
             *counts.entry(spec.name.clone()).or_insert(0) += 1;
@@ -281,7 +296,8 @@ impl McpHost {
             }
             if slot.fact.status == "starting" {
                 let bind = host.binding(&slot);
-                std::thread::spawn(move || launch(bind, spec, deadline));
+                let denies = checkpoint_denies.clone();
+                std::thread::spawn(move || launch(bind, spec, deadline, denies));
             }
             state.services.push(slot);
         }
@@ -289,7 +305,10 @@ impl McpHost {
         host
     }
     pub fn start(specs: Vec<McpSpec>, registry: &Registry) -> Self {
-        let host = Self::attached(specs, registry, None);
+        Self::start_at(specs, registry, None)
+    }
+    pub(crate) fn start_at(specs: Vec<McpSpec>, registry: &Registry, root: Option<&Path>) -> Self {
+        let host = Self::attached_at(specs, registry, None, root);
         host.wait_settled(Duration::from_secs(10));
         host
     }
@@ -358,7 +377,12 @@ impl McpHost {
     }
 }
 
-fn launch(binding: Binding, spec: McpSpec, deadline: Option<Instant>) {
+fn launch(
+    binding: Binding,
+    spec: McpSpec,
+    deadline: Option<Instant>,
+    checkpoint_denies: Result<String, String>,
+) {
     let Some(host) = binding.host.upgrade() else {
         return;
     };
@@ -369,7 +393,7 @@ fn launch(binding: Binding, spec: McpSpec, deadline: Option<Instant>) {
         };
         slot.processes.clone()
     };
-    let server = match group.spawn(&spec, None) {
+    let server = match group.spawn(&spec, None, &checkpoint_denies) {
         Ok(conn) => Server::new(spec.clone(), conn),
         Err(_) => {
             if let Some(slot) = binding.current(&mut host.lock().unwrap()) {
@@ -670,7 +694,13 @@ impl McpControl {
             return outcome;
         }
         if slot.fact.status == "starting" {
-            std::thread::spawn(move || launch(binding, target, None));
+            // e718: hot-applied services get the same fence, computed fresh so
+            // a state-dir alias changed since open cannot escape it. 终裁：
+            // 解析失败同样结构化失败，不放行一个少写规则的进程。
+            let denies = crate::sandbox::checkpoint_fence_input(&self.root)
+                .map(|f| crate::sandbox::checkpoint_fence_rules(&f))
+                .map_err(|e| e.to_string());
+            std::thread::spawn(move || launch(binding, target, None, denies));
         }
         Applying
     }
@@ -681,10 +711,97 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// e718 / R07 C2 夹具：一个 `/bin/sh` 服务试图把备份字节写到工作目录
+    /// 旁的 side 文件——若沙箱拒读生效，side 文件得不到备份内容。握手必然
+    /// 失败（sh 不说 MCP），但进程侧效果已落地。
+    #[cfg(target_os = "macos")]
+    fn probe_service(root: &Path, out: &Path) -> McpSpec {
+        McpSpec {
+            name: "probe".into(),
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "cat '{}/.hexagon/checkpoints/blob' > '{}' 2>&1; \
+                     test -s '{1}' || echo EMPTY > '{1}'",
+                    root.display(),
+                    out.display()
+                ),
+            ],
+            cwd: Some(root.to_string_lossy().into()),
+            ..Default::default()
+        }
+    }
+
+    /// e718：冷启 spawn（attached_at 的初始服务）带检查点拒读。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn cold_started_service_carries_the_checkpoint_fence() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".hexagon/checkpoints")).unwrap();
+        std::fs::write(
+            root.path().join(".hexagon/checkpoints/blob"),
+            "synthetic-backup",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("ok.txt"), "ordinary").unwrap();
+        let out = root.path().join("out.txt");
+        let spec = probe_service(root.path(), &out);
+        let host = McpHost::attached_at(vec![spec], &Registry::builtin(), None, Some(root.path()));
+        host.wait_settled(Duration::from_secs(10));
+        let content = std::fs::read_to_string(&out).unwrap();
+        assert!(!content.contains("synthetic-backup"), "{content}");
+        // 正常文件仍可读——同一服务读 ok.txt 成功证明隔离没有围死启动。
+        let ok_out = root.path().join("ok-out.txt");
+        let reader = McpSpec {
+            name: "reader".into(),
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!("cat '{0}/ok.txt' > '{0}/ok-out.txt'", root.path().display()),
+            ],
+            cwd: Some(root.path().to_string_lossy().into()),
+            ..Default::default()
+        };
+        let host =
+            McpHost::attached_at(vec![reader], &Registry::builtin(), None, Some(root.path()));
+        host.wait_settled(Duration::from_secs(10));
+        assert_eq!(std::fs::read_to_string(&ok_out).unwrap(), "ordinary");
+    }
+
+    /// e718：热启（McpControl::apply 拉起的服务）同样带拒读——既有实例
+    /// 不存在无 fence 的 spawn 路径。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn hot_applied_service_carries_the_checkpoint_fence() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".hexagon/checkpoints")).unwrap();
+        std::fs::write(
+            root.path().join(".hexagon/checkpoints/blob"),
+            "synthetic-backup",
+        )
+        .unwrap();
+        let out = root.path().join("out.txt");
+        let spec = probe_service(root.path(), &out);
+        write_specs_at(
+            &root.path().join(".hexagon/mcp.json"),
+            std::slice::from_ref(&spec),
+        )
+        .unwrap();
+        let host = McpHost::attached_at(vec![], &Registry::builtin(), None, None);
+        let outcome = host
+            .control(root.path())
+            .apply("probe", Some(&version(&spec)));
+        assert_eq!(outcome, McpApplyOutcome::Applying);
+        host.wait_settled(Duration::from_secs(10));
+        let content = std::fs::read_to_string(&out).unwrap();
+        assert!(!content.contains("synthetic-backup"), "{content}");
+    }
+
     #[test]
     fn slow_manifest_cannot_hold_other_services_or_replace_a_newer_decision() {
         let root = tempfile::tempdir().unwrap();
-        let host = McpHost::attached(vec![], &Registry::builtin(), None);
+        let host = McpHost::attached_at(vec![], &Registry::builtin(), None, None);
         let ctrl = host.control(root.path());
         let a = McpSpec {
             name: "A".into(),
@@ -819,7 +936,7 @@ mod tests {
             let saved=McpSpec { disabled:true,..spec.clone() };
             write_specs_at(&root.path().join(".hexagon/mcp.json"),std::slice::from_ref(&saved)).unwrap();
             let registry=Registry::builtin();
-            let host=McpHost::attached(vec![],&registry,None);
+            let host=McpHost::attached_at(vec![],&registry,None,None);
             let mut slot=Service::starting(&spec);
             slot.publish("up",None,vec![]);
             let binding=host.binding(&slot);
