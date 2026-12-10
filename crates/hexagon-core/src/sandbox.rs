@@ -1109,6 +1109,11 @@ fn seatbelt_profile_with_roots(input: ProfileInput) -> String {
     // e718 / R07 C2（ADR 0098 + 终裁合同）：检查点备份子树拒读——本项目
     // `.hexagon/` 其余状态照旧可读，仅该保留子树收走；规则由共享解析器
     // 生成，合法 pre-writer 状态变化不改变 profile 文本。
+    // 位序出处（R07 #6）：本段必须写在全部 `allow file-read-data` 之后——
+    // SBPL 后写规则恒胜，outside=on 时 `outside_read_rules` 注入的 `/`
+    // 全局 allow 与 repo/canon 放行若落在拒读之后会静默冲掉围栏；位序由
+    // 测试 `checkpoint_deny_follows_every_read_allow_when_outside_read_is_on`
+    // 钉住，调整本函数规则顺序前先过它。
     prof.push_str(&checkpoint_fence_rules(fence));
     // reliability 02 / D02: deny names even if created after profile generation;
     // enumerating existing files alone permits replacing policy via a new path.
@@ -1392,6 +1397,42 @@ mod tests {
             // reliability 02: full repo write is only valid for empty ownership.
             prop_assert_eq!(a.windows(3).any(|w| w[0] == "--bind" && w[1] == "/repo/proj"), globs.is_empty());
         }
+    }
+
+    /// e718 / R07 #6：outside_read=on 时 checkpoint 拒读必须排在最后一条
+    /// `allow file-read-data` 之后——SBPL 后写者恒胜，落在拒读之后的 read
+    /// allow（尤其 `outside_read_rules` 注入的 `/` 全局 allow）会静默
+    /// 冲掉围栏。纯文本位序断言，不需要 sandbox-exec。
+    #[test]
+    fn checkpoint_deny_follows_every_read_allow_when_outside_read_is_on() {
+        let repo = Path::new("/repo/proj");
+        let fence = CheckpointFence {
+            canon: repo.to_path_buf(),
+            physical: Default::default(),
+        };
+        let roots = vec![repo.to_path_buf()];
+        let p = seatbelt_profile_with_roots(ProfileInput {
+            repo,
+            canon: repo,
+            globs: &[],
+            net: false,
+            read_only: false,
+            roots: &roots,
+            outside: true,
+            fence: &fence,
+        });
+        assert!(
+            p.contains("(allow file-read-data (subpath \"/\"))"),
+            "outside=true must render the global read allow:\n{p}"
+        );
+        let fence_pos = p
+            .find(&checkpoint_deny_rules())
+            .expect("checkpoint fence rules injected");
+        let last_allow = p.rfind("allow file-read-data").expect("read allow present");
+        assert!(
+            fence_pos > last_allow,
+            "checkpoint deny at byte {fence_pos} must follow last read allow at {last_allow}:\n{p}"
+        );
     }
 
     // Evaluation 02 (2026-09-27): Xcode's python launcher was readable while

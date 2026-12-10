@@ -248,9 +248,13 @@ pub struct McpHost {
 }
 
 impl McpHost {
+    // e718 / R07 #2：rootless 入口只供测试——生产必须走 `*_at` 带 root，
+    // 否则 spawn 拿不到解析后的检查点拒读（只有保留名兜底）。
+    #[cfg(test)]
     pub fn begin(specs: Vec<McpSpec>) -> Self {
         Self::begin_with_deadline(specs, None)
     }
+    #[cfg(test)]
     pub fn begin_with_deadline(specs: Vec<McpSpec>, deadline: Option<Instant>) -> Self {
         Self::attached_at(specs, &Registry::builtin(), deadline, None)
     }
@@ -304,6 +308,19 @@ impl McpHost {
         drop(state);
         host
     }
+    // e718 / R07 #2：需要 checkpoint fence root 的公共/集成测试接缝——
+    // `tests/` 下的外部集成测试 crate 看不到 #[cfg(test)] 项，经此入口
+    // 拿与生产一致的拒读解析（`Workbench::for_test` /
+    // `open_evaluation_host` 同为 pub 测试接缝）。生产 api.rs 仍走
+    // `start_at`；Option root 不暴露成公共 API。
+    pub fn start_with_root(specs: Vec<McpSpec>, registry: &Registry, root: &Path) -> Self {
+        Self::start_at(specs, registry, Some(root))
+    }
+    // e718 / R07 #2：rootless 只供 unit test——spawn 只有保留名兜底拒读，
+    // 与 begin/begin_with_deadline 同口径收进 #[cfg(test)]。外部集成
+    // 测试（`tests/`）必须用 `start_with_root` 带 fence root，生产走
+    // `start_at`（api.rs 调用点均带 `Some(root)`）。
+    #[cfg(test)]
     pub fn start(specs: Vec<McpSpec>, registry: &Registry) -> Self {
         Self::start_at(specs, registry, None)
     }
@@ -393,9 +410,35 @@ fn launch(
         };
         slot.processes.clone()
     };
+    let spawn_started = Instant::now();
     let server = match group.spawn(&spec, None, &checkpoint_denies) {
         Ok(conn) => Server::new(spec.clone(), conn),
-        Err(_) => {
+        Err(error) => {
+            // e718 / R07 #3：spawn Err 曾整体丢弃——unresolved fence 与别的
+            // spawn 失败都只剩 initFailed，诊断不可区分。fail-closed 不变：
+            // publish 仍给 initFailed（status() 的 `_` 映射保持通用文案；
+            // 内部错误正文不进 UI——reason 词表每加一个值都要七语言 i18n，
+            // `capability.{reason}` 是 `t()` 拼接键）。真实 ToolError 文本
+            // （含 "mcp checkpoint fence: …" 的 alias 归属）只进诊断记录；
+            // 记录只带分支+原因码，无提示词/凭据/工具输出（诊断纪律）。
+            // 分类「拒绝」+Warn：与 fence 本体同一代价模型——false negative
+            // 放走一个少写规则的未审进程，false positive 只是一次可重试的
+            // 启动失败；判定偏向拒。
+            crate::diag::note(
+                crate::diag::CLASS_REJECT,
+                true,
+                Some(crate::PROJECT_ID),
+                None,
+                None,
+                None,
+                "mcp_spawn",
+                if error.to_string().contains("checkpoint fence") {
+                    "checkpoint_fence"
+                } else {
+                    "spawn_failed"
+                },
+                spawn_started,
+            );
             if let Some(slot) = binding.current(&mut host.lock().unwrap()) {
                 slot.publish("down", Some("initFailed"), vec![]);
             }
@@ -767,6 +810,77 @@ mod tests {
             McpHost::attached_at(vec![reader], &Registry::builtin(), None, Some(root.path()));
         host.wait_settled(Duration::from_secs(10));
         assert_eq!(std::fs::read_to_string(&ok_out).unwrap(), "ordinary");
+    }
+
+    /// e718 / R07 #3：spawn Err 的 fail-closed publish 保持
+    /// `down`+`initFailed`（UI 文案不走内部正文），同时诊断记录区分
+    /// unresolved fence（`checkpoint_fence`）与一般 spawn 失败
+    /// （`spawn_failed`）。直接在本线程驱动 `launch`——测试的
+    /// `diag::records` 每线程一本账，记录写进本线程那份才可读回。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn spawn_failure_publishes_closed_and_diag_distinguishes_fence() {
+        let _level = crate::diag::TEST_LEVEL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 与 quality_tests 同款 RAII：进时存级别、出时恢复——panic 也不把
+        // 改动后的全局级别漏给并发用例。
+        struct RestoreLevel(log::LevelFilter);
+        impl Drop for RestoreLevel {
+            fn drop(&mut self) {
+                log::set_max_level(self.0);
+            }
+        }
+        let _restore = RestoreLevel(log::max_level());
+        log::set_max_level(log::LevelFilter::Debug);
+        let host = McpHost::attached_at(vec![], &Registry::builtin(), None, None);
+        let spec = McpSpec {
+            name: "fenced".into(),
+            command: "/bin/cat".into(),
+            ..Default::default()
+        };
+        let slot = Service::starting(&spec);
+        let bind = host.binding(&slot);
+        host.inner.lock().unwrap().services.push(slot);
+        launch(
+            bind,
+            spec,
+            None,
+            Err("checkpoint fence: .hexagon is not a directory".into()),
+        );
+        let running = host.observer().snapshot();
+        assert_eq!(running[0].status, "down");
+        assert_eq!(running[0].reason.as_deref(), Some("initFailed"));
+        let reject =
+            || crate::diag::records(Some(crate::PROJECT_ID), Some(crate::diag::CLASS_REJECT));
+        assert!(
+            reject().iter().any(|r| {
+                r.branch == "mcp_spawn" && r.code == "checkpoint_fence" && r.level == "warn"
+            }),
+            "unresolved fence must leave a warn rejection record"
+        );
+        // 一般 spawn 失败（stale process group）同落 initFailed，原因码可区分。
+        let spec = McpSpec {
+            name: "stale".into(),
+            command: "/bin/cat".into(),
+            ..Default::default()
+        };
+        let slot = Service::starting(&spec);
+        slot.processes.stop();
+        let bind = host.binding(&slot);
+        host.inner.lock().unwrap().services.push(slot);
+        launch(
+            bind,
+            spec,
+            None,
+            Ok(crate::sandbox::checkpoint_deny_rules()),
+        );
+        let running = host.observer().snapshot();
+        assert_eq!(running[1].status, "down");
+        assert_eq!(running[1].reason.as_deref(), Some("initFailed"));
+        assert!(reject()
+            .iter()
+            .any(|r| { r.branch == "mcp_spawn" && r.code == "spawn_failed" && r.level == "warn" }));
     }
 
     /// e718：热启（McpControl::apply 拉起的服务）同样带拒读——既有实例

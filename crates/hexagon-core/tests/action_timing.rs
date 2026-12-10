@@ -569,7 +569,9 @@ lines.on('line', async line => {
   }
 });
 "#).unwrap();
-    let _host = McpHost::start(
+    // e718 / R07 #2：外部集成测试走 rootful 接缝——与生产同一 fence
+    // 解析路径；rootless start 已收进 #[cfg(test)] 只供 unit test。
+    let _host = McpHost::start_with_root(
         vec![McpSpec {
             name: "counter".into(),
             command: "node".into(),
@@ -578,6 +580,7 @@ lines.on('line', async line => {
             ..Default::default()
         }],
         &wb.registry,
+        path,
     );
     let run = |agent: &str, hold: bool| {
         db.conn()
