@@ -930,6 +930,22 @@ fn safe_read_command(input: &Value) -> bool {
     cmd.trim() == "pwd"
 }
 
+/// Both an owner continuation and C04's actual enqueue re-read these stops.
+pub(crate) fn instance_stopped(
+    db: &Db,
+    project: &str,
+    agent: &str,
+) -> Result<bool, crate::tools::ToolError> {
+    let paused = crate::orchestra::is_paused(db, project)
+        .map_err(|e| crate::tools::ToolError::NotExecuted(e.to_string()))?;
+    Ok(paused
+        || db.conn().query_row(
+            "SELECT status='sleeping' FROM agents WHERE project_id=?1 AND id=?2",
+            rusqlite::params![project, agent],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
 /// 五层求值。`tool` 用于第 1 层内置 deny。
 /// 封印约定（票 05）：本函数与执行共用同一 `&input` 借用——裁决看到的
 /// 字节就是执行的字节；必问卡路径更硬：resolve 从持久化的 pending_question

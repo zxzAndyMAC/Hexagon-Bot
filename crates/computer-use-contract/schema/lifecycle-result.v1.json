@@ -1,0 +1,253 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "protocol_version": {
+      "const": 1
+    },
+    "session_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "status": {
+      "enum": [
+        "completed",
+        "in_progress",
+        "needs_user",
+        "paused",
+        "cancelled",
+        "failed",
+        "unknown"
+      ]
+    },
+    "dispatch": {
+      "enum": [
+        "not_executed",
+        "dispatched",
+        "confirmed",
+        "possibly_dispatched"
+      ]
+    },
+    "outcome_unknown": {
+      "type": "boolean"
+    },
+    "error_code": {},
+    "next_step": {
+      "enum": [
+        "none",
+        "poll",
+        "await_user",
+        "reobserve"
+      ]
+    },
+    "approval_id": {
+      "$ref": "#/$defs/id"
+    },
+    "phase": {
+      "enum": [
+        "new",
+        "waiting_host",
+        "waiting_app_approval",
+        "ready",
+        "acting",
+        "paused",
+        "cancelling",
+        "ended",
+        "failed"
+      ]
+    },
+    "decision": {
+      "enum": [
+        "deny",
+        "allow_once",
+        "allow_session",
+        "always_allow_app"
+      ]
+    }
+  },
+  "required": [
+    "protocol_version",
+    "session_id",
+    "status",
+    "dispatch",
+    "outcome_unknown",
+    "error_code",
+    "next_step"
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "Opaque public reference. The host authenticates the connection and checks current authority separately."
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "status": {
+          "const": "completed"
+        },
+        "dispatch": {
+          "const": "confirmed"
+        },
+        "outcome_unknown": {
+          "const": false
+        },
+        "error_code": {
+          "const": null
+        },
+        "next_step": {
+          "const": "none"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "in_progress"
+        },
+        "dispatch": {
+          "const": "dispatched"
+        },
+        "outcome_unknown": {
+          "const": false
+        },
+        "error_code": {
+          "const": null
+        },
+        "next_step": {
+          "const": "poll"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "needs_user"
+        },
+        "dispatch": {
+          "const": "not_executed"
+        },
+        "outcome_unknown": {
+          "const": false
+        },
+        "error_code": {
+          "const": "approval_required"
+        },
+        "next_step": {
+          "const": "await_user"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "paused"
+        },
+        "dispatch": {
+          "const": "not_executed"
+        },
+        "outcome_unknown": {
+          "const": false
+        },
+        "error_code": {
+          "const": "paused"
+        },
+        "next_step": {
+          "const": "await_user"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "cancelled"
+        },
+        "dispatch": {
+          "const": "not_executed"
+        },
+        "outcome_unknown": {
+          "const": false
+        },
+        "error_code": {
+          "const": "cancelled"
+        },
+        "next_step": {
+          "const": "reobserve"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "failed"
+        },
+        "dispatch": {
+          "const": "not_executed"
+        },
+        "outcome_unknown": {
+          "const": false
+        },
+        "error_code": {
+          "enum": [
+            "unsupported",
+            "stale_session"
+          ]
+        },
+        "next_step": {
+          "const": "none"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "unknown"
+        },
+        "dispatch": {
+          "const": "possibly_dispatched"
+        },
+        "outcome_unknown": {
+          "const": true
+        },
+        "error_code": {
+          "const": "outcome_unknown"
+        },
+        "next_step": {
+          "const": "reobserve"
+        }
+      }
+    },
+    {
+      "properties": {
+        "status": {
+          "const": "failed"
+        },
+        "dispatch": {
+          "const": "not_executed"
+        },
+        "outcome_unknown": {
+          "const": false
+        },
+        "error_code": {
+          "enum": [
+            "permission_denied",
+            "stale_observation"
+          ]
+        },
+        "next_step": {
+          "const": "reobserve"
+        }
+      }
+    }
+  ]
+}

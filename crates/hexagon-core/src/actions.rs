@@ -148,6 +148,23 @@ pub(crate) fn replay(action: &Action) -> Result<Option<CallOutcome>, ToolError> 
     }
 }
 
+/// C04: the owner decision is the complete effect of this private receipt.
+/// Keep it in the same transaction as the immutable PermissionAllowed event.
+pub(crate) fn finish_computer_approval(
+    db: &Db,
+    ctx: &ToolContext,
+    id: &str,
+) -> Result<(), ToolError> {
+    let changed=db.conn().execute("UPDATE tool_actions SET state='succeeded',output_json='{}' WHERE id=?1 AND project_id=?2 AND agent_id=?3 AND tool=?4 AND state='pending'",rusqlite::params![id,ctx.project_id,ctx.agent_id,crate::computer_approval::RECEIPT])?;
+    if changed != 1 {
+        return Err(ToolError::NotExecuted(
+            "approval receipt unavailable".into(),
+        ));
+    }
+    boundary(db, ctx, id, Boundary::Settled);
+    Ok(())
+}
+
 pub(crate) fn authorize(db: &Db, ctx: &ToolContext, id: &str) -> Result<(), ToolError> {
     let changed = db.conn().execute("UPDATE tool_actions SET state='authorized' WHERE project_id=?1 AND id=?2 AND state='pending'", [&ctx.project_id,id])?;
     if changed == 1 {

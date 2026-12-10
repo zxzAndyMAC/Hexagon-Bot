@@ -22,6 +22,7 @@ pub mod capabilities;
 pub mod cards;
 pub mod commands;
 pub mod composer_paths;
+pub mod computer_approval;
 pub mod credentials;
 pub mod data_boundary;
 pub mod db;

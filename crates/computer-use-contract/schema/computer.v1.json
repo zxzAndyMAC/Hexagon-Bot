@@ -1,0 +1,578 @@
+{
+  "name": "computer",
+  "description": "Computer Use contract v1. Coordinates are pixels of the referenced observation. The standalone contract server has no runtime and refuses execution.",
+  "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "protocol_version": {
+        "const": 1
+      },
+      "session_id": {
+        "$ref": "#/$defs/id"
+      },
+      "observation_id": {
+        "$ref": "#/$defs/id"
+      },
+      "target_generation": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "action": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "screenshot"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "click"
+              },
+              "x": {
+                "$ref": "#/$defs/pixel"
+              },
+              "y": {
+                "$ref": "#/$defs/pixel"
+              },
+              "button": {
+                "enum": [
+                  "left",
+                  "right",
+                  "middle"
+                ]
+              }
+            },
+            "required": [
+              "type",
+              "x",
+              "y"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "double_click"
+              },
+              "x": {
+                "$ref": "#/$defs/pixel"
+              },
+              "y": {
+                "$ref": "#/$defs/pixel"
+              }
+            },
+            "required": [
+              "type",
+              "x",
+              "y"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "move"
+              },
+              "x": {
+                "$ref": "#/$defs/pixel"
+              },
+              "y": {
+                "$ref": "#/$defs/pixel"
+              }
+            },
+            "required": [
+              "type",
+              "x",
+              "y"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "drag"
+              },
+              "path": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 64,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "x": {
+                      "$ref": "#/$defs/pixel"
+                    },
+                    "y": {
+                      "$ref": "#/$defs/pixel"
+                    }
+                  },
+                  "required": [
+                    "x",
+                    "y"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "type",
+              "path"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "scroll"
+              },
+              "x": {
+                "$ref": "#/$defs/pixel"
+              },
+              "y": {
+                "$ref": "#/$defs/pixel"
+              },
+              "scroll_x": {
+                "$ref": "#/$defs/scrollDelta"
+              },
+              "scroll_y": {
+                "$ref": "#/$defs/scrollDelta"
+              }
+            },
+            "required": [
+              "type",
+              "x",
+              "y",
+              "scroll_x",
+              "scroll_y"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "keypress"
+              },
+              "keys": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 24,
+                  "pattern": "^[A-Z0-9_]+$"
+                }
+              }
+            },
+            "required": [
+              "type",
+              "keys"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "type"
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              }
+            },
+            "required": [
+              "type",
+              "text"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "wait"
+              },
+              "ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000
+              }
+            },
+            "required": [
+              "type",
+              "ms"
+            ]
+          }
+        ]
+      }
+    },
+    "required": [
+      "protocol_version",
+      "session_id",
+      "action"
+    ],
+    "$defs": {
+      "id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9_-]+$",
+        "description": "Opaque public reference. The host authenticates the connection and checks current authority separately."
+      },
+      "pixel": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 16383
+      },
+      "scrollDelta": {
+        "type": "integer",
+        "minimum": -4096,
+        "maximum": 4096
+      }
+    },
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "action": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "click",
+                    "double_click",
+                    "move",
+                    "drag",
+                    "scroll",
+                    "keypress",
+                    "type"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "observation_id",
+            "target_generation"
+          ]
+        }
+      }
+    ],
+    "dependentRequired": {
+      "observation_id": [
+        "target_generation"
+      ],
+      "target_generation": [
+        "observation_id"
+      ]
+    }
+  },
+  "outputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "protocol_version": {
+        "const": 1
+      },
+      "session_id": {
+        "$ref": "#/$defs/id"
+      },
+      "status": {
+        "enum": [
+          "completed",
+          "in_progress",
+          "needs_user",
+          "paused",
+          "cancelled",
+          "failed",
+          "unknown"
+        ]
+      },
+      "dispatch": {
+        "enum": [
+          "not_executed",
+          "dispatched",
+          "confirmed",
+          "possibly_dispatched"
+        ]
+      },
+      "outcome_unknown": {
+        "type": "boolean"
+      },
+      "error_code": {},
+      "next_step": {
+        "enum": [
+          "none",
+          "poll",
+          "await_user",
+          "reobserve"
+        ]
+      },
+      "observation_id": {
+        "$ref": "#/$defs/id"
+      },
+      "target_generation": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "controller_id": {
+        "$ref": "#/$defs/id"
+      },
+      "approval_id": {
+        "$ref": "#/$defs/id"
+      },
+      "target": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "window",
+              "screen",
+              "tab"
+            ]
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16384
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16384
+          }
+        },
+        "required": [
+          "kind",
+          "width",
+          "height"
+        ]
+      },
+      "diagnostics": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400000
+          }
+        },
+        "required": [
+          "duration_ms"
+        ]
+      }
+    },
+    "required": [
+      "protocol_version",
+      "session_id",
+      "status",
+      "dispatch",
+      "outcome_unknown",
+      "error_code",
+      "next_step"
+    ],
+    "$defs": {
+      "id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9_-]+$",
+        "description": "Opaque public reference. The host authenticates the connection and checks current authority separately."
+      }
+    },
+    "dependentRequired": {
+      "observation_id": [
+        "target_generation"
+      ],
+      "target_generation": [
+        "observation_id"
+      ]
+    },
+    "oneOf": [
+      {
+        "properties": {
+          "status": {
+            "const": "completed"
+          },
+          "dispatch": {
+            "const": "confirmed"
+          },
+          "outcome_unknown": {
+            "const": false
+          },
+          "error_code": {
+            "const": null
+          },
+          "next_step": {
+            "const": "none"
+          }
+        }
+      },
+      {
+        "properties": {
+          "status": {
+            "const": "in_progress"
+          },
+          "dispatch": {
+            "const": "dispatched"
+          },
+          "outcome_unknown": {
+            "const": false
+          },
+          "error_code": {
+            "const": null
+          },
+          "next_step": {
+            "const": "poll"
+          }
+        }
+      },
+      {
+        "properties": {
+          "status": {
+            "const": "needs_user"
+          },
+          "dispatch": {
+            "const": "not_executed"
+          },
+          "outcome_unknown": {
+            "const": false
+          },
+          "error_code": {
+            "const": "approval_required"
+          },
+          "next_step": {
+            "const": "await_user"
+          }
+        }
+      },
+      {
+        "properties": {
+          "status": {
+            "const": "paused"
+          },
+          "dispatch": {
+            "const": "not_executed"
+          },
+          "outcome_unknown": {
+            "const": false
+          },
+          "error_code": {
+            "const": "paused"
+          },
+          "next_step": {
+            "const": "await_user"
+          }
+        }
+      },
+      {
+        "properties": {
+          "status": {
+            "const": "cancelled"
+          },
+          "dispatch": {
+            "const": "not_executed"
+          },
+          "outcome_unknown": {
+            "const": false
+          },
+          "error_code": {
+            "const": "cancelled"
+          },
+          "next_step": {
+            "const": "reobserve"
+          }
+        }
+      },
+      {
+        "properties": {
+          "status": {
+            "const": "failed"
+          },
+          "dispatch": {
+            "const": "not_executed"
+          },
+          "outcome_unknown": {
+            "const": false
+          },
+          "error_code": {
+            "enum": [
+              "unsupported",
+              "stale_session"
+            ]
+          },
+          "next_step": {
+            "const": "none"
+          }
+        }
+      },
+      {
+        "properties": {
+          "status": {
+            "const": "unknown"
+          },
+          "dispatch": {
+            "const": "possibly_dispatched"
+          },
+          "outcome_unknown": {
+            "const": true
+          },
+          "error_code": {
+            "const": "outcome_unknown"
+          },
+          "next_step": {
+            "const": "reobserve"
+          }
+        }
+      },
+      {
+        "properties": {
+          "status": {
+            "const": "failed"
+          },
+          "dispatch": {
+            "const": "not_executed"
+          },
+          "outcome_unknown": {
+            "const": false
+          },
+          "error_code": {
+            "enum": [
+              "permission_denied",
+              "stale_observation"
+            ]
+          },
+          "next_step": {
+            "const": "reobserve"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,77 @@
+[
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "status": "completed",
+    "dispatch": "confirmed",
+    "outcome_unknown": false,
+    "error_code": null,
+    "next_step": "none",
+    "target": {
+      "kind": "window",
+      "width": 1,
+      "height": 1
+    },
+    "observation_id": "sample-obs",
+    "target_generation": 2,
+    "controller_id": "sample-controller",
+    "diagnostics": {
+      "duration_ms": 0
+    }
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "status": "in_progress",
+    "dispatch": "dispatched",
+    "outcome_unknown": false,
+    "error_code": null,
+    "next_step": "poll"
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "status": "needs_user",
+    "dispatch": "not_executed",
+    "outcome_unknown": false,
+    "error_code": "approval_required",
+    "next_step": "await_user",
+    "approval_id": "sample-pending"
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "status": "paused",
+    "dispatch": "not_executed",
+    "outcome_unknown": false,
+    "error_code": "paused",
+    "next_step": "await_user"
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "status": "cancelled",
+    "dispatch": "not_executed",
+    "outcome_unknown": false,
+    "error_code": "cancelled",
+    "next_step": "reobserve"
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "status": "failed",
+    "dispatch": "not_executed",
+    "outcome_unknown": false,
+    "error_code": "unsupported",
+    "next_step": "none"
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "status": "unknown",
+    "dispatch": "possibly_dispatched",
+    "outcome_unknown": true,
+    "error_code": "outcome_unknown",
+    "next_step": "reobserve"
+  }
+]

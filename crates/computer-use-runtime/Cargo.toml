@@ -1,0 +1,31 @@
+[package]
+name = "computer-use-runtime"
+description = "Host-bound Computer Use sessions and single-use observations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+computer-use-contract = { path = "../computer-use-contract" }
+computer-use-worker = { path = "../computer-use-worker" }
+jsonschema = { version = "0.57", default-features = false }
+log = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+png = "0.18"
+base64 = "0.22"
+tempfile = "3"
+proptest = "1.11.0"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", features = ["event", "fs"] }
+
+[[test]]
+name = "stdio_facade"
+path = "tests/stdio_facade.rs"
+harness = false

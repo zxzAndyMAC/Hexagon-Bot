@@ -1,7 +1,11 @@
 //! Ticket 07 / owner 2026-10-01: one desktop, one role, explicit owner pause.
 //! Native input delivery is not proof of application success. Unknown delivery
 //! never gains an idempotency contract or permits replay of a stale screenshot.
-use crate::{db::Db, tools::ToolError, trace::EventKind};
+use crate::{
+    db::Db,
+    tools::{ToolContext, ToolError},
+    trace::EventKind,
+};
 use base64::Engine as _;
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
@@ -385,6 +389,8 @@ struct State {
     owner: Option<Owner>,
     paused: bool,
     busy: bool,
+    control_generation: u64,
+    sdk_activity: Option<SdkActivity>,
     active: Option<u64>,
     active_backend: Option<Arc<dyn Backend>>,
     executor: Executor,
@@ -398,6 +404,158 @@ struct Controller {
 }
 static CONTROLLER: OnceLock<Arc<Controller>> = OnceLock::new();
 static EVIDENCE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SDK_CONTROL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Share the existing stop/ownership fence with the SDK's bounded enqueue.
+/// A poisoned or occupied control lock does not admit an operation.
+pub(crate) struct SdkDesktop {
+    controller: Arc<Controller>,
+    acquire: Box<dyn Fn() -> Result<std::fs::File, String> + Send + Sync>,
+}
+struct SdkActivity {
+    reservation: computer_use_runtime::approval::Reservation,
+    operation: Option<computer_use_runtime::approval::HostOperation>,
+    previous_owner: Option<Owner>,
+    acquired_lease: bool,
+}
+impl SdkDesktop {
+    pub(crate) fn shared() -> Self {
+        Self {
+            controller: controller().clone(),
+            acquire: Box::new(lease::acquire),
+        }
+    }
+    pub(crate) fn admission(&self, ctx: &ToolContext, visit: impl FnOnce(bool, u64)) {
+        if let Ok(state) = self.controller.state.try_lock() {
+            visit(state.sdk_admits(ctx), state.control_generation)
+        }
+    }
+    pub(crate) fn reserve(
+        &self,
+        ctx: &ToolContext,
+        reservation: &computer_use_runtime::approval::Reservation,
+    ) -> bool {
+        // W28/C04: reserve before entering even a faulty ABI. A token
+        // returned without invoking the guard must still occupy the desktop.
+        let Ok(mut state) = self.controller.state.try_lock() else {
+            return false;
+        };
+        if !state.sdk_admits(ctx) {
+            return false;
+        }
+        let acquired_lease = state.system_lease.is_none();
+        if acquired_lease {
+            let Ok(file) = (self.acquire)() else {
+                return false;
+            };
+            state.system_lease = Some(file);
+        }
+        let previous_owner = state.owner.replace(Owner {
+            project: ctx.repo_root.clone(),
+            agent: ctx.agent_id.clone(),
+        });
+        state.busy = true;
+        state.snapshot = None;
+        state.sdk_activity = Some(SdkActivity {
+            reservation: reservation.clone(),
+            operation: None,
+            previous_owner,
+            acquired_lease,
+        });
+        true
+    }
+    pub(crate) fn enqueue(
+        &self,
+        reservation: &computer_use_runtime::approval::Reservation,
+        visit: impl FnOnce(u64) -> Option<computer_use_runtime::approval::HostOperation>,
+    ) {
+        let Ok(mut state) = self.controller.state.try_lock() else {
+            return;
+        };
+        if state.paused || state.outcome_unknown {
+            return;
+        }
+        let revision = state.control_generation;
+        let Some(held) = state
+            .sdk_activity
+            .as_mut()
+            .filter(|h| h.reservation.same(reservation) && h.operation.is_none())
+        else {
+            return;
+        };
+        if let Some(operation) = visit(revision) {
+            let id = operation.id().get();
+            held.operation = Some(operation);
+            state.active = Some(id);
+        }
+    }
+    pub(crate) fn drained(
+        &self,
+        reservation: &computer_use_runtime::approval::Reservation,
+        operation: Option<&computer_use_runtime::approval::HostOperation>,
+        receipt: computer_use_runtime::approval::DrainReceipt,
+    ) -> Option<computer_use_runtime::approval::DrainReceipt> {
+        let mut state = self.controller.state.lock().ok()?;
+        let held = state.sdk_activity.take_if(|held| {
+            held.reservation.same(reservation)
+                && match (&held.operation, operation) {
+                    (Some(a), Some(b)) => a.same(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })?;
+        let receipt = operation.map_or(receipt, |op| op.finish(receipt));
+        state.busy = false;
+        state.active = None;
+        state.owner = held.previous_owner;
+        if receipt.is_err() {
+            state.paused = true;
+            state.outcome_unknown = true;
+        }
+        if held.acquired_lease {
+            state.system_lease = None;
+        }
+        Some(receipt)
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn isolated(directory: PathBuf) -> Self {
+        Self {
+            controller: Arc::new(Controller {
+                backend: Arc::new(NativeBackend),
+                state: Mutex::new(State::default()),
+            }),
+            acquire: Box::new(move || lease::acquire_at(&directory)),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn competing_claim(&self, root: &Path) -> bool {
+        let mut state = self.controller.state.lock().unwrap();
+        let other = Owner {
+            project: root.into(),
+            agent: "another-lane".into(),
+        };
+        if state.session(&other, "acquire").is_err() {
+            return false;
+        }
+        state.session(&other, "release").unwrap();
+        true
+    }
+    #[cfg(test)]
+    pub(crate) fn competing_kernel_lease(&self) -> bool {
+        (self.acquire)().is_ok()
+    }
+    #[cfg(test)]
+    pub(crate) fn control_fixture(
+        &self,
+        project: &Path,
+        action: DesktopControl,
+    ) -> Result<(), String> {
+        self.controller
+            .state
+            .lock()
+            .unwrap()
+            .apply_control(project, action)
+    }
+}
 fn controller() -> &'static Arc<Controller> {
     CONTROLLER.get_or_init(|| {
         Arc::new(Controller {
@@ -422,6 +580,16 @@ pub fn initialize(library: &Path) -> Result<(), String> {
 }
 
 impl State {
+    fn sdk_admits(&self, ctx: &ToolContext) -> bool {
+        !self.paused
+            && !self.busy
+            && !self.outcome_unknown
+            && self
+                .owner
+                .as_ref()
+                .is_none_or(|o| o.project == ctx.repo_root && o.agent == ctx.agent_id)
+    }
+
     fn close_project(&mut self, project: &Path) -> Result<(), String> {
         let started = std::time::Instant::now();
         let agent = self.owner.as_ref().map(|owner| owner.agent.clone());
@@ -491,12 +659,42 @@ impl State {
     }
 
     fn cancel_active(&self, id: u64) -> Result<(), String> {
+        if let Some(op) = self
+            .sdk_activity
+            .as_ref()
+            .and_then(|h| h.operation.as_ref())
+        {
+            if op.id().get() != id {
+                return Err("desktop operation changed".into());
+            }
+            return op
+                .stop_from_host()
+                .map_err(|_| "SDK operation cancellation unconfirmed".into());
+        }
         if let Some(backend) = self.active_backend.as_ref() {
             backend.cancel(id)?;
         }
         Ok(())
     }
 
+    fn apply_control(&mut self, project: &Path, action: DesktopControl) -> Result<(), String> {
+        let cancel = self.control(project, action)?;
+        if matches!(
+            action,
+            DesktopControl::Enable
+                | DesktopControl::Disable
+                | DesktopControl::Pause
+                | DesktopControl::Resume
+                | DesktopControl::Release
+        ) {
+            self.control_generation =
+                SDK_CONTROL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        }
+        if let Some(id) = cancel {
+            self.cancel_active(id)?
+        }
+        Ok(())
+    }
     fn control(&mut self, project: &Path, action: DesktopControl) -> Result<Option<u64>, String> {
         if self.owner.as_ref().is_some_and(|v| v.project != project)
             && matches!(
@@ -575,9 +773,11 @@ impl State {
                 Ok(json!({"acquired":true,"requires_observation":true}))
             }
             "release" => {
+                let revision = self.control_generation;
                 let paused = self.paused;
                 let unknown = self.outcome_unknown;
                 *self = State::default();
+                self.control_generation = revision;
                 self.paused = paused;
                 self.outcome_unknown = unknown;
                 Ok(json!({"released":true}))
@@ -837,8 +1037,12 @@ pub fn verify_project(root: &Path, expected: &str) -> Result<(), String> {
 }
 
 pub fn enabled(db: &Db) -> Result<bool, String> {
-    db.conn().query_row("SELECT json_extract(payload,'$.enabled')=1 AND json_extract(payload,'$.actor')='owner' AND json_extract(payload,'$.screen_to_selected_model')=1 FROM events WHERE project_id=?1 AND kind='system' AND json_extract(payload,'$.kind')='computer_control' AND json_extract(payload,'$.action') IN ('enable','disable') ORDER BY id DESC LIMIT 1",
-        [crate::PROJECT_ID], |row| row.get::<_, bool>(0)).optional().map(|v| v.unwrap_or(false)).map_err(|e| e.to_string())
+    Ok(consent_evidence(db)?.0)
+}
+
+pub(crate) fn consent_evidence(db: &Db) -> Result<(bool, i64), String> {
+    db.conn().query_row("SELECT id,json_extract(payload,'$.enabled')=1 AND json_extract(payload,'$.actor')='owner' AND json_extract(payload,'$.screen_to_selected_model')=1 FROM events WHERE project_id=?1 AND kind='system' AND json_extract(payload,'$.kind')='computer_control' AND json_extract(payload,'$.action') IN ('enable','disable') ORDER BY id DESC LIMIT 1",
+        [crate::PROJECT_ID], |row| Ok((row.get::<_, bool>(1)?,row.get(0)?))).optional().map(|v| v.unwrap_or((false,0))).map_err(|e| e.to_string())
 }
 
 pub fn status(db: &Db, root: &Path) -> Result<DesktopStatus, String> {
@@ -962,11 +1166,7 @@ fn control_inner(db: &Db, root: &Path, action: DesktopControl) -> Result<Desktop
             .state
             .lock()
             .map_err(|_| "desktop state unavailable")?;
-        if let Some(id) = state.control(&project, action)? {
-            // Pause/revoke must cancel the executor which owns this operation,
-            // not whichever adapter happened to be the original native default.
-            state.cancel_active(id)?;
-        }
+        state.apply_control(&project, action)?;
         if matches!(action, DesktopControl::ClearScreenshots) {
             EVIDENCE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             for file in screenshot_files(root)? {
@@ -1541,4 +1741,38 @@ pub(crate) fn reserve_owner_focus(root: &Path) -> Result<OwnerFocusGuard, String
         started,
     );
     result
+}
+
+#[cfg(test)]
+mod sdk_control_tests {
+    use super::*;
+    #[test]
+    fn owner_pause_and_foreign_or_busy_lane_deny_sdk_enqueue() {
+        let ctx = ToolContext {
+            repo_root: "fixture-root".into(),
+            agent_id: "fixture-agent".into(),
+            ..Default::default()
+        };
+        let mut state = State::default();
+        assert!(state.sdk_admits(&ctx));
+        state
+            .control(&ctx.repo_root, DesktopControl::Pause)
+            .unwrap();
+        assert!(!state.sdk_admits(&ctx));
+        state
+            .control(&ctx.repo_root, DesktopControl::Resume)
+            .unwrap();
+        assert!(state.sdk_admits(&ctx));
+        state.busy = true;
+        assert!(!state.sdk_admits(&ctx));
+        state.busy = false;
+        state.outcome_unknown = true;
+        assert!(!state.sdk_admits(&ctx));
+        state.outcome_unknown = false;
+        state.owner = Some(Owner {
+            project: ctx.repo_root.clone(),
+            agent: "other".into(),
+        });
+        assert!(!state.sdk_admits(&ctx));
+    }
 }

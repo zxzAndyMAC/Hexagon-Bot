@@ -419,6 +419,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "computer-use-contract"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "jsonschema",
+ "png 0.18.1",
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
+name = "computer-use-runtime"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "computer-use-contract",
+ "computer-use-worker",
+ "jsonschema",
+ "log",
+ "png 0.18.1",
+ "proptest",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "computer-use-worker"
+version = "0.1.0"
+dependencies = [
+ "computer-use-contract",
+ "getrandom 0.3.4",
+ "libc",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "cookie"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1546,6 +1592,8 @@ name = "hexagon-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "computer-use-runtime",
+ "computer-use-worker",
  "getrandom 0.3.4",
  "globset",
  "ignore",

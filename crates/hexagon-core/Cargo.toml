@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+computer-use-runtime = { path = "../computer-use-runtime" }
 base64 = "0.22"
 quick-xml = "0.42"
 png = "0.18"
@@ -42,6 +43,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSGraphics", "objc2-core-foundation"] }
 
 [dev-dependencies]
+computer-use-worker = { path = "../computer-use-worker" }
 proptest = "1.11.0"
 
 [build-dependencies]

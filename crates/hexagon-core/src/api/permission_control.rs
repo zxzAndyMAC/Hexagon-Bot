@@ -77,12 +77,7 @@ impl Workbench {
         }
         let mut ctx = self.ctx_for(aid, action.stage_run_id.clone());
         self.attach_live_search_route(&mut ctx, aid);
-        let stopped = orchestra::is_paused(&self.db, &self.project_id)?
-            || self.db.conn().query_row(
-                "SELECT status='sleeping' FROM agents WHERE project_id=?1 AND id=?2",
-                rusqlite::params![self.project_id, aid],
-                |row| row.get::<_, bool>(0),
-            )?;
+        let stopped = crate::permissions::instance_stopped(&self.db, &self.project_id, aid)?;
         if stopped {
             crate::actions::expose_ready(&self.db, &ctx, id)?;
             if matches!(action.state.as_str(), "succeeded" | "failed" | "denied") {
@@ -237,6 +232,25 @@ impl PermissionControl {
         self.save_with_origin(db, question_id, allow, remember_shape, scope, "owner")
     }
 
+    /// Authenticated owner hosts with an explicit scope chooser use this
+    /// narrow path. The ordinary desktop Allow once button continues to use save.
+    pub fn save_computer_approval(
+        &self,
+        db: &Db,
+        question_id: &str,
+        choice: computer_use_runtime::approval::Decision,
+    ) -> Result<(), ApiError> {
+        self.save_inner_with_origin(
+            db,
+            question_id,
+            choice != computer_use_runtime::approval::Decision::Deny,
+            None,
+            "activation",
+            "owner",
+            Some(choice),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn save_with_origin(
         &self,
@@ -248,8 +262,15 @@ impl PermissionControl {
         origin: &str,
     ) -> Result<(), ApiError> {
         let started = std::time::Instant::now();
-        let result =
-            self.save_inner_with_origin(db, question_id, allow, remember_shape, scope, origin);
+        let result = self.save_inner_with_origin(
+            db,
+            question_id,
+            allow,
+            remember_shape,
+            scope,
+            origin,
+            None,
+        );
         let card = crate::cards::get(db, question_id).ok();
         let reason = result
             .as_ref()
@@ -283,6 +304,7 @@ impl PermissionControl {
         remember_shape: Option<&str>,
         scope: &str,
         origin: &str,
+        computer_choice: Option<computer_use_runtime::approval::Decision>,
     ) -> Result<(), ApiError> {
         let root: String = db.conn().query_row(
             "SELECT dir FROM projects WHERE id=?1",
@@ -306,6 +328,7 @@ impl PermissionControl {
             |row| row.get(0),
         )?;
         if allow
+            && card.payload["tool"] != crate::computer_approval::RECEIPT
             && crate::provider_config::resolve_slot(
                 &self.slots.read().unwrap(),
                 slot.as_deref().unwrap_or("default"),
@@ -334,6 +357,7 @@ impl PermissionControl {
             pack.as_ref(),
             origin,
             true,
+            computer_choice,
         )?;
         Ok(())
     }

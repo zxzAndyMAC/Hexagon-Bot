@@ -369,17 +369,15 @@ pub fn is_paused(db: &Db, project_id: &str) -> Result<bool, OrchError> {
     // idx_events_project 全项目倒扫（10 万事件实测 50ms/次——arch-review
     // 附录 B2；流式循环每 delta 调一次）。MAX 走 idx_events_kind
     // (project_id,kind,id) 末项定位，O(log n) 且不依赖规划器。
-    let latest = |kind: &str| -> Option<i64> {
-        db.conn()
-            .query_row(
-                "SELECT MAX(id) FROM events WHERE project_id=?1 AND kind=?2",
-                rusqlite::params![project_id, kind],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten()
+    // C04: an unreadable stop history cannot authorize a desktop enqueue.
+    let latest = |kind: &str| -> rusqlite::Result<Option<i64>> {
+        db.conn().query_row(
+            "SELECT MAX(id) FROM events WHERE project_id=?1 AND kind=?2",
+            rusqlite::params![project_id, kind],
+            |r| r.get(0),
+        )
     };
-    Ok(match (latest("paused"), latest("resumed")) {
+    Ok(match (latest("paused")?, latest("resumed")?) {
         (Some(p), Some(r)) => p > r,
         (Some(_), None) => true,
         _ => false,

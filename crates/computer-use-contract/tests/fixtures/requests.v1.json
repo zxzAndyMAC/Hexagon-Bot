@@ -1,0 +1,106 @@
+[
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "action": {
+      "type": "screenshot"
+    }
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "observation_id": "sample-obs",
+    "target_generation": 2,
+    "action": {
+      "type": "click",
+      "x": 0,
+      "y": 39,
+      "button": "left"
+    }
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "observation_id": "sample-obs",
+    "target_generation": 2,
+    "action": {
+      "type": "double_click",
+      "x": 1,
+      "y": 0
+    }
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "observation_id": "sample-obs",
+    "target_generation": 2,
+    "action": {
+      "type": "move",
+      "x": 0,
+      "y": 2
+    }
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "observation_id": "sample-obs",
+    "target_generation": 2,
+    "action": {
+      "type": "drag",
+      "path": [
+        {
+          "x": 0,
+          "y": 0
+        },
+        {
+          "x": 12,
+          "y": 23
+        }
+      ]
+    }
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "observation_id": "sample-obs",
+    "target_generation": 2,
+    "action": {
+      "type": "scroll",
+      "x": 0,
+      "y": 4,
+      "scroll_x": 0,
+      "scroll_y": -32
+    }
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "observation_id": "sample-obs",
+    "target_generation": 2,
+    "action": {
+      "type": "keypress",
+      "keys": [
+        "CTRL",
+        "L"
+      ]
+    }
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "observation_id": "sample-obs",
+    "target_generation": 2,
+    "action": {
+      "type": "type",
+      "text": "合成 fixture"
+    }
+  },
+  {
+    "protocol_version": 1,
+    "session_id": "sample",
+    "action": {
+      "type": "wait",
+      "ms": 20
+    }
+  }
+]

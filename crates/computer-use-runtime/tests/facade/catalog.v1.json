@@ -1,0 +1,12 @@
+[
+  "computer",
+  "computer_session_start",
+  "computer_session_status",
+  "computer_session_pause",
+  "computer_session_resume",
+  "computer_session_takeover",
+  "computer_session_cancel",
+  "computer_session_end",
+  "computer_app_approval",
+  "computer_app_revoke"
+]

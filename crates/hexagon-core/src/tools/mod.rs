@@ -842,6 +842,7 @@ impl Registry {
             pack,
             origin,
             false,
+            None,
         )?;
         self.resume_action(db, ctx, &action_id)
     }
@@ -861,6 +862,7 @@ impl Registry {
         pack: Option<&crate::orchestra::PackDef>,
         origin: &str,
         continue_original: bool,
+        computer_choice: Option<computer_use_runtime::approval::Decision>,
     ) -> Result<String, ToolError> {
         let tx = rusqlite::Transaction::new_unchecked(
             db.conn(),
@@ -898,6 +900,23 @@ impl Registry {
                 action.id
             }
         };
+        let receipt = tool_name == crate::computer_approval::RECEIPT;
+        if (computer_choice.is_some() && (!receipt || origin != "owner"))
+            || (receipt
+                && (remember_shape.is_some()
+                    || (raw_input["kind"] == "Sensitive"
+                        && computer_choice.is_some_and(|c| {
+                            !matches!(
+                                c,
+                                computer_use_runtime::approval::Decision::Deny
+                                    | computer_use_runtime::approval::Decision::AllowOnce
+                            )
+                        }))))
+        {
+            return Err(ToolError::BadInput(
+                "computer approval scope mismatch".into(),
+            ));
+        }
         let action = crate::actions::get(db, &ctx.project_id, &action_id)?;
         if action.agent_id != ctx.agent_id || action.tool != tool_name || action.input != raw_input
         {
@@ -979,6 +998,21 @@ impl Registry {
             };
             let reason = format!("(owner): {msg}");
             crate::actions::denied(db, ctx, &action_id, &reason)?;
+            tx.commit()?;
+            return Ok(action_id);
+        }
+
+        if receipt {
+            // C04: the ordinary owner button says Allow once. A persistent
+            // scope comes only from the explicit trusted owner choice API.
+            // The whole effect of this ledger action is saving this decision:
+            // there is no model activation or native command to resume.
+            let choice =
+                computer_choice.unwrap_or(computer_use_runtime::approval::Decision::AllowOnce);
+            db.append_event(&ctx.project_id,EventKind::PermissionAllowed,
+                json!({"tool":tool_name,"via":origin,"action_id":action_id,"question_id":question_id,"computer_approval_scope":choice,"execution":"recorded"}),
+                Some(&ctx.agent_id),ctx.stage_run_id.as_deref())?;
+            crate::actions::finish_computer_approval(db, ctx, &action_id)?;
             tx.commit()?;
             return Ok(action_id);
         }
