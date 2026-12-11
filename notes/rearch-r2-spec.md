@@ -1,6 +1,6 @@
 # R2-SPEC：internal substrate 切换实施规格
 
-- 状态：实施规格候选 v1.4（R2-REV-DELTA 四段残余已裁决，供第二轮 delta 核验）
+- 状态：实施规格候选 v1.5（R2-REV-DELTA2 幽灵预占+挂起类枚举已闭环，供终审 delta）
 - 日期：2026-12-11
 - 基线：main `5b674431f18cee865b80eedba652b2239330e409`；R1 实施证据 zxzAndyMAC/rearch-r1-impl @ `f852b61`
 - 分支：`zxzAndyMAC/rearch-r2-spec`
@@ -8,6 +8,7 @@
 
 ### 变更记录
 
+- v1.5（2026-12-11，R2-REV-DELTA2 收尾轮）：concern 幽灵预占裁决——terminalize 责任恒定归 kernel runtime（唯一合法写者），三层触发机制（drain 停止强制最终 scan/flip 残留维护扫描/owner 显式 reconcile 动作），owner 行动前幽灵全额计入 union 是有意保守方向+激励自愈合，staleness decay 否决；note——R2C-GOV-PARALLEL 断言升级为「kernel turn 任意非终态」并枚举持有态。
 - v1.4（2026-12-11，R2-REV-DELTA 残余裁决）：残余一（治理 turn 身份两难）裁决——项目级运行时互斥**作废**，预算相干性正确解是统一账本而非 turn 互斥（会计 union 双源直读+writer 事务内权威复核消灭跨 runtime TOCTOU），互斥降级为 per-agent 串行；残余二（loser 的钱）——loser usage evidence 照常 settle 入账，rejected fact 仅约束状态机面；残余三——pre-13 无 reservation 行按保守定额计入；残余四——扫描闸 enumeration 形态含运行时组装查询 builder 面。
 - v1.3（2026-12-11，R2-REV 修订闭环）：按复审报告 r2-spec-rev.md 三条 concern 段落级修订——C1：预算裂脑改为「运行时互斥常驻不变量+entry funnel 单点执行」（否决文档软化）；C2：budget baseline 方向修正（unknown 按 reservation 估计计入+baseline_cost_known flag+budget_uncertain 标记，否决下界坍缩）；C3：exporter 防混线冻结为 check-arch 式静态扫描闸（论证默认不可见方案在现有查询直读表结构下不成立）。强制 note 吸收：N3 分歧登记处、N5 walkthrough 双红确认+出题人独立、N6 WithUsage(Transport) 可重试集显式化；判断吸收：N1 写者纪律措辞+乱序警告、N4 cancelling 态 lease 收紧；N2 归口注记（PM 已裁 R2-P0 前置，无异议）。
 - v1.2（2026-12-11）：PM 裁决吸收——两层拆分（机制就绪=工程验收对象/发布翻转=owner 保留线）确认采纳；补充裁决：发布翻转的裁决材料准备（owner 可裁决形态的证据包）入 R2 验收产出，但不预设翻转发生，落 §10.6 旁新增 §10.8。
@@ -193,6 +194,12 @@ reviewer 缺席需要一句加重：legacy reviewer 是安全判定面，kernel 
 2. **kernel runtime admission 失败**（runtime init 失败/configure precondition 失败）：turn 不进 kernel，typed rejection surfacing 给 owner；**不自动 silent fallback**——自动改路由会把内核故障藏进 legacy 成功里，测量与信任双造假。owner 看到明确错误后自行决定切回。
 3. **kernel turn 失败不传染**：单个 kernel turn terminal(failed) 不触发路由变化；只有 owner 显式动作改路由。
 4. 明确的非目标：自动健康检测自动 fallback。理由：健康判据本身是未裁决产品语义，且自动切换在 in-flight 差异场景制造不可预期行为。一个发布窗口内靠 owner 手动+错误显式化足够。
+5. **幽灵预占（R2-REV-DELTA2 concern 裁决）**：场景——fallback 后 owner 永不再开 kernel runtime 是完全合法结局，但 runtime 死亡瞬间 started/leased effect 的 outstanding reservation 无人 terminalize（drain/ScanRecovery/ExpireLeaseScan 都要 runtime 活着）；union 记账前这只污染 kernel 自己视图，union 后**永久膨胀 legacy admission 消费额**——owner 回到纯 legacy 世界背着永远还不清的幽灵预占，假拒绝跟随项目终身。裁决链：
+   - **terminalize 责任恒定归 kernel runtime**——它是 kernel facts 唯一合法写者，任何让 legacy 侧直接改 kernel 投影或假装事实变质的方案都否决；staleness decay 具体否决理由：事实不随墙钟变质，预占行要么真花了钱要么没花，时间不能证明方向（与复审者事实洁癖一致）。
+   - **证据形态**：与正常恢复完全同构的 ScanRecovery 分类事实——started 无 winner → outcome_unknown+explicit unknown settle；leased 未 start → supersede+usage_voided（start witness 缺席+worker 契约，证据充分）。幽灵场景没有任何新语义，缺的只是触发。
+   - **三层触发机制**：(a) 自然层——kernel in-flight drain 到零后 runtime 停止流程**强制执行最终 ScanRecovery** 再退出，并写 `kernel_runtime_stopped` fact（这是 runtime 死活的最强证据形态，也是会计展示面区分活跃/残留的依据）；(b) flip 层——owner 切 off 时若 kernel in-flight 已空（纯残留场景），flip 流程自动做一次 boot-scan-shutdown 维护扫描，一次性 terminalize 残留；in-flight 非空则不做（turn 终身 kernel-owned 继续跑，runtime 本来就要活着服务它们）；(c) owner 显式层——legacy 侧 budget/usage 面提供「reconcile kernel residues」维护动作：按需 boot kernel runtime 跑 ScanRecovery 后关闭——**不需要翻 mode、不产生新 turn、不改变路由**，是维护操作不是 routing 变更；这是 owner 永不回归场景下的最终责任出口。
+   - **owner 行动前的计入方向**：幽灵预占在 union 里**照常全额计入**——这是有意选择不是疏漏：放松计入是超收方向（钱），全额计入的代价是假拒绝（烦）——且假拒绝正是驱动 owner 做 reconcile 的激励，设计自愈合。对应义务：会计展示面必须把幽灵残留与活跃预占**分开显示**（kernel runtime 状态+pending 时长+reconcile 入口同屏），使烦恼可诊断而不是糊涂账——展示是缓解，计入方向不变。
+   - 范围收窄说明：permission_wait/recovery_wait 中冻结的 turn 本身不持有 outstanding reservation（write effect 未 lease、model effect 已 settle），幽灵只来自 runtime 死亡瞬间 started/leased 的 effect——这限制了问题量级，也使 reconcile 扫描的分类表无需新增行。
 
 ### 4.3 双写期一致性责任：projection exporter
 
@@ -288,9 +295,11 @@ R1 11 行矩阵全继承（它们在 kernel 机制上仍然必须绿——回归
 | R2C-EPOCH-INFLIGHT | in-flight legacy turn 存在时 kernel-routed admission（含首次 epoch 与 re-entry） | typed `inflight_turn_exists` rejection，无半 admission 状态 |
 | R2C-EXPORTER-LAG | exporter 崩溃于 kernel commit 后翻译前 | 重启重放补齐；legacy 读模型行不重不漏（idempotent 翻译） |
 | R2C-AGENT-SERIAL | 同一 agent 的 kernel turn 在飞（含 permission_wait 挂起）时提交该 agent 的 legacy turn | funnel typed `inflight_turn_exists` 拒绝；**不同 agent 的 legacy turn 同期可正常 admission**（项目级并发合法化断言）；agent 串行释放后 admission 成功 |
-| R2C-GOV-PARALLEL | kernel 用户 turn permission_wait 挂起期间治理 turn（PM/stage/dispatch）持续运行 | 治理 turn 不被拒绝（steady-state 合法性）；两侧 admission 的 accounting union 一致（无双计无漏计，exported copies 不入 union 的查询审计） |
+| R2C-GOV-PARALLEL | kernel 用户 turn **任意非终态**（permission_wait/tool_batch_active/model_effect_active/recovery_wait/cancelling 全持有态枚举）期间治理 turn（PM/stage/dispatch）持续运行 | 治理 turn 不被拒绝（steady-state 合法性）；两侧 admission 的 accounting union 一致（无双计无漏计，exported copies 不入 union 的查询审计） |
 | R2C-FLIPFLOP-BUDGET | off→kernel→off→kernel flip-flop 并发消费 | 任意交错下两侧 cap 判定基于同一 union；writer 事务内权威复核与 legacy admission tx 序列化无重叠窗口；cap 语义不软化 |
 | R2C-LOSER-SETTLE | expiry/cancel 竞态 loser 携 WithUsage evidence 到达 | loser usage 照常 settle 入账（引用 loser attempt id、lineage 明示）；状态机面 rejected 不复活；同 attempt 至多一次 settle |
+| R2C-GHOST-RECONCILE | runtime 死亡后 owner 切 off 永不回归；残留 outstanding reservation | reconcile 维护动作 boot-scan-shutdown 后：started 残留 outcome_unknown+explicit unknown settle、未 start 残留 voided；union 消费额随事实 terminalize 收敛；全程无 mode 变更无新 turn |
+| R2C-RUNTIME-STOP-SCAN | kernel in-flight drain 到零触发 runtime 停止 | 停止流程强制最终 ScanRecovery 先于退出；`kernel_runtime_stopped` fact 落账；停止后无 outstanding kernel reservation 处于可 terminalize 而未分类状态 |
 
 矩阵纪律继承 R1：subprocess 真重启、barrier/marker 禁 sleep、instrumentation 与业务事实分离。
 
@@ -367,6 +376,8 @@ R2 验收产出必须包含一份 owner 可裁决形态的发布翻转证据包�
 | loser usage 照常 settle 入账 | R2-REV-DELTA 残余二：settle 是金钱事实不是胜负名次；不入账=超收方向违反账本诚实中央原则；N4 交互自洽性 | R2C-LOSER-SETTLE 行；同 attempt 单 settle proptest |
 | pre-13 无 reservation 行保守定额 | R2-REV-DELTA 残余三：reserved_mc=0 坍缩回下界；假精确不如诚实保守定额 | epoch import 对拍含 pre-13 fixture 行；定额常数入 epoch fact 审计 |
 | 扫描闸含 query builder enumeration | R2-REV-DELTA 残余四：运行时组装查询绕过字面量扫描 | P5 builder 清单产出；动态拼装人工审计名单零或可数 |
+| 幽灵预占 terminalize 归 kernel runtime+三层触发 | R2-REV-DELTA2 concern：union 记账固有负债；staleness decay 违事实洁癖否决；drain 停止/flip/owner reconcile 三层全覆盖 | R2C-GHOST-RECONCILE/RUNTIME-STOP-SCAN 两行；reconcile 动作不改路由的断言 |
+| 幽灵全额计入+展示面分离 | 残余二方向纪律延伸：放松计入是超收方向，假拒绝是 reconcile 激励（自愈合）；但烦恼必须可诊断 | usage UI 面幽灵/活跃分离展示审计；计入方向 proptest |
 | baseline unknown 按 reservation 计入+known flag | R2-REV C2；INV-B9 不对称纪律——false rejection 花 owner 一次调整，低估超收花钱 | baseline 构造对拍；budget_uncertain 标记落账测试；硬 cap 保守一刀切路径测试 |
 | exporter 防混线静态扫描闸 | R2-REV C3：opt-in 枚举漏一条即破口且 legacy 维护期持续腐蚀；默认不可见方案结构不可能（无查询拦截层） | check-arch 式扫描闸 CI 红绿实证；人为新增漏谓词查询必红 |
 | 消费方因果键排序不依赖 rowid | R2-REV N1：exporter lag 使行进入序≠因果序 | P5 UI 排序键假设审计 |
