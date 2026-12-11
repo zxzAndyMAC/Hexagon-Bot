@@ -379,6 +379,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0090_kernel_shadow_core",
         include_str!("../migrations/0090_kernel_shadow_core.sql"),
     ),
+    (
+        "0091_kernel_r2_groundwork",
+        include_str!("../migrations/0091_kernel_r2_groundwork.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -572,6 +576,59 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n as usize, MIGRATIONS.len());
+    }
+
+    /// R2-SPEC §7 验收：0091 纯 additive——mode_r2 列存在且词表扩展含
+    /// internal_kernel；R1 词表行（mode_r2 NULL）语义不变；重复 open
+    /// idempotent；0090 全部表原样在。
+    #[test]
+    fn kernel_0091_additive_mode_vocabulary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        for round in 0..2 {
+            let db = Db::open(&path).unwrap();
+            let n = |sql: &str| {
+                db.conn()
+                    .query_row(sql, [], |r| r.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(
+                n("SELECT COUNT(*) FROM schema_migrations WHERE version='0091_kernel_r2_groundwork'"),
+                1,
+                "round {round}"
+            );
+            assert_eq!(
+                n("SELECT COUNT(*) FROM pragma_table_info('kernel_runtime_modes') WHERE name='mode_r2'"),
+                1,
+                "mode_r2 column must exist"
+            );
+            db.conn()
+                .execute_batch("INSERT OR IGNORE INTO projects(id,dir,name,mode) VALUES('p91','fixture','fixture','pack');")
+                .unwrap();
+            // R1 词表值仍可写（mode_r2 NULL 兼容路径）。
+            db.conn()
+                .execute_batch("INSERT OR REPLACE INTO kernel_runtime_modes(project_id,mode,updated_by,updated_wall_ms) VALUES('p91','off','test',0);")
+                .unwrap();
+            // R2 扩展词表可写进 mode_r2。
+            db.conn()
+                .execute_batch("UPDATE kernel_runtime_modes SET mode_r2='internal_kernel' WHERE project_id='p91';")
+                .unwrap();
+            let effective: String = db
+                .conn()
+                .query_row(
+                    "SELECT COALESCE(mode_r2, mode) FROM kernel_runtime_modes WHERE project_id='p91'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(effective, "internal_kernel");
+            // 非法词表值被 CHECK 拒绝。
+            let bad = db.conn().execute_batch(
+                "UPDATE kernel_runtime_modes SET mode_r2='bogus' WHERE project_id='p91';",
+            );
+            assert!(bad.is_err(), "unknown mode must fail CHECK");
+            drop(db);
+        }
     }
 
     /// R1-SPEC §4.1 验收：0090 纯 additive、重复 open idempotent、row absent=off、

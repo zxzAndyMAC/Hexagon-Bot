@@ -93,6 +93,7 @@ pub(crate) fn open_latency_runtime(
                 agent_id: crate::kernel::FIXTURE_AGENT_ID.into(),
             }),
             token_log_path: Some(layout.token_log_path()),
+            clock: None,
         })
         .unwrap(),
     )

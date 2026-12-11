@@ -472,3 +472,67 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    /// INV-A1 显式授权 witness（R2 spec v1.5 §3.5.3 硬化措辞）：lease
+    /// decider 独立核验 durable effect_authorized fact，不靠状态推断。
+    /// 攻击用例——人为绕过状态机：effect 被伪造 mutation 直接置 pending
+    /// （permission 流程从未发生、witness 从未写入）也必须 fail-closed。
+    /// witness 存在时（seq 序由 snapshot 装载边界结构性保证 < lease seq）
+    /// lease 放行。本质分类驱动：fixture_write_file golden input 属 Ask
+    /// 类必须 witness；fs_read golden input 属 Allow 类无需 witness。
+    #[test]
+    fn lease_requires_authorization_witness_independent_of_state(
+        witness_present in proptest::bool::ANY,
+        is_write in proptest::bool::ANY,
+    ) {
+        let mut snap = DeciderSnapshot::default();
+        let (tool_name, input) = if is_write {
+            (
+                "fixture_write_file",
+                crate::kernel::fixture_write::FixtureWriteFile::golden_input(),
+            )
+        } else {
+            ("fs_read", json!({"path":"seed.txt"}))
+        };
+        snap.effects.insert("ke_a".into(), EffectRow {
+            effect_id: "ke_a".into(),
+            kind: "tool".into(),
+            turn_id: None,
+            batch_id: None,
+            batch_ordinal: None,
+            tool_call_id: None,
+            // 攻击面核心：state 已是 pending（上游不变式声称这隐含授权
+            // 前置满足）——本属性证明闸不依赖该传递论证。
+            state: "pending".into(),
+            input_json: json!({"tool_name": tool_name, "input": input}),
+            resolution_json: json!({}),
+            idempotency_key: "k".into(),
+            current_attempt_no: 0,
+        });
+        if witness_present {
+            snap.authorized_effects.insert("ke_a".into(), 7);
+        }
+        let cmd = envelope(
+            super::CMD_LEASE_EFFECT,
+            "lease-inv-a1",
+            json!({
+                "effect_id": "ke_a",
+                "attempt_no": 1,
+                "worker_id": "w",
+                "lease_duration_ms": 1000,
+                "lease_token_sha256": "tok",
+            }),
+        );
+        let batch = decide(&snap, "p_kernel_r1", &cmd);
+        if is_write && !witness_present {
+            prop_assert_eq!(batch.receipt_status, super::cmd::ReceiptStatus::Rejected);
+            prop_assert_eq!(
+                batch.receipt_error_code.as_deref(),
+                Some("missing_authorization_witness")
+            );
+        } else {
+            prop_assert_eq!(batch.receipt_status, super::cmd::ReceiptStatus::Accepted);
+        }
+    }
+}

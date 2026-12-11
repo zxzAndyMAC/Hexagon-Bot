@@ -135,6 +135,12 @@ pub struct DeciderSnapshot {
     pub batch_items: Vec<BatchItemRow>,
     /// (kind, idempotency_key) -> receipts（幂等裁决面，spec §4.3 精确语义）
     pub commands: HashMap<(String, String), Vec<CommandRow>>,
+    /// effect_id -> 授权 witness 事件的 seq（INV-A1 显式 witness，R2-IMPL
+    /// 实现侧修正：lease decider 独立核验 durable effect_authorized fact
+    /// 存在，不靠状态机传递论证——见 R2 spec v1.5 §3.5.3）。snapshot 内任意
+    /// witness 的 seq 必然 < 本次 lease 事件 seq（lease seq 在 commit 时
+    /// 分配且 > max_event_seq），故 seq 序不等式由装载边界结构性保证。
+    pub authorized_effects: HashMap<String, i64>,
 }
 
 fn json_parse(s: String) -> Value {
@@ -359,6 +365,25 @@ pub fn load_snapshot(
                 .entry((row.kind.clone(), row.idempotency_key.clone()))
                 .or_default()
                 .push(row);
+        }
+    }
+    {
+        // INV-A1 witness 投影：effect_authorized 是 append-only 事实，纯
+        // 事件扫描装载，不依赖 kernel_effects.state 的任何推断。
+        let mut st = conn.prepare(
+            "SELECT seq,payload_json FROM kernel_events WHERE project_id=?1 AND kind='effect_authorized' ORDER BY seq",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (seq, payload) = row?;
+            if let Some(eid) = serde_json::from_str::<serde_json::Value>(&payload)
+                .ok()
+                .and_then(|v| v["effect_id"].as_str().map(str::to_string))
+            {
+                snap.authorized_effects.insert(eid, seq);
+            }
         }
     }
     Ok(snap)

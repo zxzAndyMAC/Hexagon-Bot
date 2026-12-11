@@ -2477,15 +2477,33 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
     };
     match effect.state.as_str() {
         "pending" => {}
+        "permission_wait" => return DecisionBatch::rejected("permission_unresolved"),
         "succeeded" | "failed" | "denied" | "abandoned" | "retired" | "cancelled" => {
             return DecisionBatch::rejected("terminal_effect")
         }
         _ => return DecisionBatch::rejected("stale_effect"),
     }
-    // permission block（spec §3.6 步骤 2/INV-A1）：无 durable effect_authorized
-    // 不得 lease。permission_wait 状态本身已是结构性拦截；此处双保险。
-    if effect.state == "permission_wait" {
-        return DecisionBatch::rejected("permission_unresolved");
+    // INV-A1 显式授权 witness（R2 spec v1.5 §3.5.3 裁决：升实现不降措辞）。
+    // 中央安全不变量必须在最后一道闸自我执行，不靠状态机上游不变式的
+    // 传递论证——状态机不变式是证据，闸本身是执行，两者事故半径不同
+    // （上游一个 bug 在隐含方案下直接击穿授权前置，显式 witness 方案下
+    // 被本闸接住 fail-closed）。核验逻辑：
+    //   1. effect 是否 permissioned 由本质分类决定（narrow_classify 重算
+    //      input 的 Ask 类别），不读状态、不读 permission row——状态与
+    //      行都可被上游 bug 绕过，分类是纯函数无法绕过。
+    //   2. permissioned effect 必须存在 durable effect_authorized witness
+    //      （seq < lease seq 由 snapshot 装载边界结构性保证，见 schema.rs
+    //      authorized_effects 注释）。缺席即 fail-closed typed rejection，
+    //      哪怕 effect.state 已是 pending（攻击面：绕过状态机的伪造
+    //      mutation 使 state=pending 但 witness 从未写入）。
+    // model effect 与 Allow 类 tool effect 无需 witness（无授权前置语义）。
+    let requires_witness = effect.kind == "tool" && {
+        let tool_name = effect.input_json["tool_name"].as_str().unwrap_or("");
+        let input = &effect.input_json["input"];
+        narrow_classify(tool_name, input) == NarrowClass::Ask
+    };
+    if requires_witness && !snap.authorized_effects.contains_key(&effect_id) {
+        return DecisionBatch::rejected("missing_authorization_witness");
     }
     let attempt_no = effect.current_attempt_no + 1;
     if cmd.payload["attempt_no"].as_i64() != Some(attempt_no) {

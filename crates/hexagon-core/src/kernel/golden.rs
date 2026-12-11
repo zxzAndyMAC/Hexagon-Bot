@@ -417,6 +417,7 @@ pub fn run_kernel_fixture(
             agent_id: crate::kernel::FIXTURE_AGENT_ID.into(),
         }),
         token_log_path: None,
+        clock: None,
     })
     .unwrap();
     // configure：evidence 全部由 harness 在 command 外收集（spec §2.5）。

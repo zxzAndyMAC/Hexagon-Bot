@@ -168,6 +168,7 @@ fn open_runtime(
         } else {
             None
         },
+        clock: None,
     })
     .unwrap();
     (rt, provider)
@@ -893,9 +894,27 @@ fn r1c_c2_model() {
         )
         .expect("usage_voided fact must exist");
     assert!(voided.contains("not_started_redispatch"));
+    // 时序无关断言（2026-12-11 R2 修：原断言数全部 usage_reserved==1，
+    // 依赖「断言赶在 dispatcher 重派 lease 之前」的竞态窗口——重派新
+    // attempt 的 reservation 是 spec 正确行为，并行度变化可使其提前
+    // 落账造成假红。真正要证的是原 reservation fact 未擦除：按 voided
+    // payload 里的原 attempt_id 定点查它自己的 reservation 仍在）。
+    let voided_attempt: String = conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.attempt_id') FROM kernel_events WHERE kind='usage_voided' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let original_reservation: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_events WHERE kind='usage_reserved' AND json_extract(payload_json,'$.attempt_id')=?1",
+            [&voided_attempt],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(
-        count_where(&conn, "kernel_events", "kind='usage_reserved'"),
-        1,
+        original_reservation, 1,
         "original reservation fact not erased"
     );
     assert_eq!(

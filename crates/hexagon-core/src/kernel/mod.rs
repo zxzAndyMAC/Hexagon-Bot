@@ -10,6 +10,9 @@
 //! 表；不消费 legacy runtime，不改 legacy 写路径，不双写投影（spec §0 冻结）。
 
 pub mod canon;
+#[cfg(test)]
+pub mod cassette;
+pub mod clock;
 pub mod cmd;
 pub mod crash_hooks;
 pub mod decider;
@@ -89,6 +92,23 @@ pub const EV_TURN_TERMINAL: &str = "turn_terminal";
 pub const EV_RECOVERY_REQUIRED: &str = "recovery_required";
 pub const EV_RECOVERY_RESOLVED: &str = "recovery_resolved";
 
+// ---- R2 词表地基（spec v1.5 frozen 部分；实现落在后续包，登记先行是
+// R1 §4.2 集中词表纪律——fail-closed 闸只认登记词）----
+/// spec §6：epoch 是事实不是配置——项目首次 internal_kernel-routed
+/// turn 的 admission 即 epoch 事件（P5 冻结最终词表形）。
+pub const EV_KERNEL_EPOCH_COMMITTED: &str = "kernel_epoch_committed";
+/// spec §4.2 幽灵预占三层触发之自然层：in-flight drain 到零后 runtime
+/// 停止流程强制执行最终 ScanRecovery 再退出并落本 fact——runtime 死活
+/// 的最强证据形态，会计展示面区分活跃/残留的依据。
+pub const EV_KERNEL_RUNTIME_STOPPED: &str = "kernel_runtime_stopped";
+
+/// spec §4.1：kernel_runtime_modes 词表全集。off/shadow_fixture 继承
+/// R1（shadow_fixture 仍 test-only）；internal_kernel 是 R2 路由目标态。
+/// 持久化形状见 0091 migration（additive mode_r2 列，COALESCE 读取）。
+pub const MODE_OFF: &str = "off";
+pub const MODE_SHADOW_FIXTURE: &str = "shadow_fixture";
+pub const MODE_INTERNAL_KERNEL: &str = "internal_kernel";
+
 pub const EVENT_KINDS: &[&str] = &[
     EV_KERNEL_CONFIGURED,
     EV_TURN_ADMITTED,
@@ -113,6 +133,8 @@ pub const EVENT_KINDS: &[&str] = &[
     EV_TURN_TERMINAL,
     EV_RECOVERY_REQUIRED,
     EV_RECOVERY_RESOLVED,
+    EV_KERNEL_EPOCH_COMMITTED,
+    EV_KERNEL_RUNTIME_STOPPED,
 ];
 
 /// fail-closed 闸（spec §4.6）：未知 kind 就是拒绝，不容忍前向漂移。
@@ -129,7 +151,7 @@ mod tests {
     #[test]
     fn vocabulary_is_complete_and_unique() {
         assert_eq!(super::COMMAND_KINDS.len(), 9);
-        assert_eq!(super::EVENT_KINDS.len(), 23);
+        assert_eq!(super::EVENT_KINDS.len(), 25);
         let mut cmds = super::COMMAND_KINDS.to_vec();
         cmds.sort_unstable();
         cmds.dedup();
@@ -137,7 +159,7 @@ mod tests {
         let mut evs = super::EVENT_KINDS.to_vec();
         evs.sort_unstable();
         evs.dedup();
-        assert_eq!(evs.len(), 23, "event kinds must be unique");
+        assert_eq!(evs.len(), 25, "event kinds must be unique");
         assert!(super::known_command_kind("SubmitTurn"));
         assert!(!super::known_command_kind("CancelTurn")); // spec §2.3：未纳入 R1
         assert!(super::known_event_kind("turn_terminal"));
@@ -161,6 +183,8 @@ pub fn schema_json(s: String) -> serde_json::Value {
 
 #[cfg(test)]
 mod decider_props;
+#[cfg(test)]
+mod p0_tests;
 #[cfg(test)]
 mod p1_tests;
 #[cfg(test)]

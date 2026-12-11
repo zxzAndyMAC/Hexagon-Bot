@@ -11,6 +11,7 @@
 //!   project 任一时刻只启动一个 kernel runtime；跨进程互斥/fencing 不是
 //!   R1 已解决能力（不得冒充）。
 
+use super::clock::Clock;
 use super::cmd::CommandEnvelope;
 use super::writer::{KernelWriter, PostCommitNotice, WriterHandle};
 use crate::provider::{ChatRequest, Message, ModelProvider, Role};
@@ -37,6 +38,9 @@ pub struct RuntimeConfig {
     /// jsonl——R1C-STALE-COMPLETION 需要以正确 generation 伪造迟到
     /// completion 证明 loser 路径。生产路径为 None；token 不落业务表。
     pub token_log_path: Option<std::path::PathBuf>,
+    /// runtime 时钟（R2 spec §5.3）：生产 Realtime，测试 FakeClock——
+    /// expiry/cancel 矩阵靠它消除真实等待。缺省 Realtime。
+    pub clock: Option<Clock>,
 }
 
 /// tool worker 的执行上下文冻结输入。repo_root 是 fixture project root
@@ -53,6 +57,8 @@ pub struct KernelRuntime {
     pub writer: WriterHandle,
     pub project_id: String,
     pub process_incarnation: String,
+    /// runtime 边界时钟（spec §5.3）：envelope 盖章唯一来源。
+    pub clock: Clock,
     dispatcher_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     dispatcher_stop: Sender<()>,
     /// 启动时刻（时钟在 runtime 边界，不进 decider）。
@@ -70,6 +76,7 @@ impl KernelRuntime {
         read_conn.pragma_update(None, "busy_timeout", 5000_i64)?;
         let (notice_tx, notice_rx) = channel::<PostCommitNotice>();
         let writer = KernelWriter::spawn(writer_conn, config.project_id.clone(), notice_tx);
+        let clock = config.clock.clone().unwrap_or(Clock::Realtime);
         let (stop_tx, stop_rx) = channel::<()>();
         let dispatcher = Dispatcher {
             project_id: config.project_id.clone(),
@@ -80,6 +87,7 @@ impl KernelRuntime {
             process_incarnation: config.process_incarnation.clone(),
             tool_exec: config.tool_exec,
             token_log_path: config.token_log_path.clone(),
+            clock: clock.clone(),
             spawned: HashSet::new(),
             tokens: HashMap::new(),
         };
@@ -98,7 +106,7 @@ impl KernelRuntime {
                 serde_json::json!({
                     "process_incarnation": config.process_incarnation,
                 }),
-                crate::kernel::measure_wall_ms(),
+                clock.now_ms(),
             )
             .with_incarnation(&config.process_incarnation);
             let receipt = writer.submit(env);
@@ -115,6 +123,7 @@ impl KernelRuntime {
             writer,
             project_id: config.project_id,
             process_incarnation: config.process_incarnation,
+            clock,
             dispatcher_join: Mutex::new(Some(join)),
             dispatcher_stop: stop_tx,
             started: std::time::Instant::now(),
@@ -124,12 +133,7 @@ impl KernelRuntime {
     /// envelope 盖章入口（spec §3.5）：received_wall_ms 由 runtime 在
     /// submission 处盖章，worker/owner payload 自带时间只是 evidence。
     pub fn envelope(&self, kind: &str, idempotency_key: String, payload: Value) -> CommandEnvelope {
-        let mut env = CommandEnvelope::new(
-            kind,
-            idempotency_key,
-            payload,
-            crate::kernel::measure_wall_ms(),
-        );
+        let mut env = CommandEnvelope::new(kind, idempotency_key, payload, self.clock.now_ms());
         env.process_incarnation = self.process_incarnation.clone();
         env
     }
@@ -192,6 +196,7 @@ struct Dispatcher {
     process_incarnation: String,
     tool_exec: Option<ToolExecConfig>,
     token_log_path: Option<std::path::PathBuf>,
+    clock: Clock,
     /// 已派 worker 的 attempt——内存调度状态，不是业务事实（重启后由
     /// ScanRecovery 按 durable facts 重建，spec §6.5）。
     spawned: HashSet<String>,
@@ -243,7 +248,7 @@ impl Dispatcher {
             let token = format!(
                 "lt-{}-{}-{}",
                 self.process_incarnation,
-                crate::kernel::measure_wall_ms(),
+                self.clock.now_ms(),
                 TOKEN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             );
             let token_sha = crate::kernel::canon::sha256_hex(token.as_bytes());
@@ -258,7 +263,7 @@ impl Dispatcher {
                 super::CMD_LEASE_EFFECT,
                 super::cmd::lease_key(&effect_id, attempt_no),
                 payload,
-                crate::kernel::measure_wall_ms(),
+                self.clock.now_ms(),
             );
             env.process_incarnation = self.process_incarnation.clone();
             env.actor_kind = "dispatcher".into();
@@ -333,6 +338,7 @@ impl Dispatcher {
                     tool_name,
                     input: tool_input,
                     exec,
+                    clock: self.clock.clone(),
                 };
                 std::thread::spawn(move || worker.run());
                 continue;
@@ -368,6 +374,7 @@ impl Dispatcher {
                 token,
                 request,
                 provider,
+                clock: self.clock.clone(),
             };
             std::thread::spawn(move || worker.run());
         }
@@ -501,6 +508,7 @@ struct ModelWorker {
     token: String,
     request: ChatRequest,
     provider: Arc<dyn ModelProvider>,
+    clock: Clock,
 }
 
 impl ModelWorker {
@@ -509,7 +517,7 @@ impl ModelWorker {
     }
 
     fn envelope(&self, kind: &str, key: String, payload: Value) -> CommandEnvelope {
-        let mut env = CommandEnvelope::new(kind, key, payload, crate::kernel::measure_wall_ms());
+        let mut env = CommandEnvelope::new(kind, key, payload, self.clock.now_ms());
         env.process_incarnation = self.process_incarnation.clone();
         env.actor_kind = "worker".into();
         env.actor_id = format!("w-{}", self.process_incarnation);
@@ -525,7 +533,7 @@ impl ModelWorker {
                 "effect_id": self.effect_id,
                 "attempt_id": self.attempt_id,
                 "lease_token_sha256": self.token_sha(),
-                "started_wall_ms": crate::kernel::measure_wall_ms(),
+                "started_wall_ms": self.clock.now_ms(),
             }),
         );
         let receipt = self.writer.submit(start);
@@ -610,6 +618,7 @@ struct ToolWorker {
     tool_name: String,
     input: Value,
     exec: ToolExecConfig,
+    clock: Clock,
 }
 
 impl ToolWorker {
@@ -618,7 +627,7 @@ impl ToolWorker {
     }
 
     fn envelope(&self, kind: &str, key: String, payload: Value) -> CommandEnvelope {
-        let mut env = CommandEnvelope::new(kind, key, payload, crate::kernel::measure_wall_ms());
+        let mut env = CommandEnvelope::new(kind, key, payload, self.clock.now_ms());
         env.process_incarnation = self.process_incarnation.clone();
         env.actor_kind = "worker".into();
         env.actor_id = format!("w-{}", self.process_incarnation);
@@ -634,7 +643,7 @@ impl ToolWorker {
                 "effect_id": self.effect_id,
                 "attempt_id": self.attempt_id,
                 "lease_token_sha256": self.token_sha(),
-                "started_wall_ms": crate::kernel::measure_wall_ms(),
+                "started_wall_ms": self.clock.now_ms(),
             }),
         );
         let receipt = self.writer.submit(start);
