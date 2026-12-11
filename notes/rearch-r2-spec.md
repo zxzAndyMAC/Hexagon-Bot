@@ -1,6 +1,6 @@
 # R2-SPEC：internal substrate 切换实施规格
 
-- 状态：实施规格候选 v1.0（供 PM 派工）
+- 状态：实施规格候选 v1.1（R1 独立验收三项硬化输入已吸收，供 PM 派工）
 - 日期：2026-12-11
 - 基线：main `5b674431f18cee865b80eedba652b2239330e409`；R1 实施证据 zxzAndyMAC/rearch-r1-impl @ `f852b61`
 - 分支：`zxzAndyMAC/rearch-r2-spec`
@@ -8,6 +8,7 @@
 
 ### 变更记录
 
+- v1.1（2026-12-11）：吸收 R1 独立验收（PASS with concerns）三项规格级硬化输入——§3.5 新增：case0 self-parity 次序升级为单一 orchestrating test 结构强制（原测试名字典序+串行纪律在并行 harness 下可破）；comparator diff artifact 的 forensic provenance 从 R1 要求升级为 schema 机检；INV-A1 裁决为 lease decider 显式授权 witness（否决降措辞）。
 - v1.0（2026-12-11）：初版。
 
 ## 0. 结论先行
@@ -162,6 +163,12 @@ R2 毕业 scope：`approve_once`/`deny`（R1 继承）+ `remember_shape`。remem
 
 reviewer 缺席需要一句加重：legacy reviewer 是安全判定面，kernel mode 下它的缺席意味着 ask 全部直达 owner。这在 Restricted 模式等价（reviewer 本就不是 owner 批准的替代），但 owner 必须知情——flag 说明显式列出「kernel mode 当前无 reviewer 预审」。
 
+### 3.5 R1 验收硬化项吸收（R1 独立验收 PASS with concerns 的规格级输入）
+
+1. **case0 self-parity 次序必须是结构强制，不是纪律约定。** R1 实现靠测试名字典序+串行纪律，并行 harness 下 cross-parity 可与 case0 并发执行——控制组红时 cross-parity 结果不可解释却已被消费。R2 裁决：**单一 orchestrating test**——case0 与全部 cross-parity 用例在同一个测试进程的控制流内串行编排，case0 非空 diff 时 orchestrator 直接 fail 且不执行任何 cross-parity（不是 skip 标记而是根本不跑）；harness 内部并行化只允许发生在 case0 绿之后的 cross-parity 之间。被否决的替代：显式 harness barrier——barrier 仍是可误用的约定（新用例忘挂 barrier 即破），orchestrating test 把依赖关系编码进控制流本身，误用在结构上不可能。
+2. **comparator diff artifact 的 forensic provenance 机检化。** R1-SPEC §5.4 原要求（第一处 mismatch 的 JSON path、双边 normalized value、原始出处表/行或 event seq、artifact 落 test temp dir）在 R1 实现只兑现了红绿正确而 provenance 不足。R2 裁决：diff artifact 输出为 schema 化 JSON（`hexagon.r2-golden-diff/v1`：`json_path`、`legacy_value`、`kernel_value`、`legacy_provenance{table,rowid或event_seq}`、`kernel_provenance{table,rowid或event_seq}`、`first_mismatch_ordinal`），且 harness 带 artifact schema 自验测试——人为制造一个 mismatch，断言 artifact 五字段全非空。红绿有效但 forensic 不足的 comparator 在派工节奏下必然退化成「看 diff 猜原因」，豁免清单腐蚀通道（R1-REV concern 1 的论证）由此进入。
+3. **INV-A1 裁决：lease decider 显式授权 witness，否决降措辞。** R1 实现的 lease decider 实际接受 `kernel_effects.state=pending` 作为可 lease 条件，授权前置是由状态机上游不变式隐含保证的——终审措辞「lease decider 只读 effect_authorized 投影」过度精确。裁决不降措辞而升实现，理由：INV-A1 是内核中央安全不变量，必须在**最后一道闸**（lease 决策点）自我执行，而不是依赖上游状态机正确性的传递论证——状态机不变式是证据，闸本身是执行；两者的事故半径不同（上游一个 bug 在隐含方案下直接击穿授权前置，在显式 witness 方案下被 lease 闸接住 fail-closed）。成本微不足道：snapshot 本已携带投影，lease decider 对 permissioned effect 独立核验 `effect_authorized` fact 存在且 event seq < lease seq 是纯函数几行。R2 全部 permissioned effect（T2/T3 毕业面）按此执行；R1-SPEC §8.1 继承的 proptest 靶点措辞同步硬化为「lease seq 前必须存在匹配 effect_authorized seq」的**独立查询**而非状态推断。R1 实现的对应修正是 implementation conformance follow-up（不在本规格范围，但派工时应排入 R2-P0 前置或 R1 维护线）。
+
 ## 4. legacy fallback 共存形态（R2 最难设计题）
 
 ### 4.1 切换闸：turn 级单主路由
@@ -254,7 +261,7 @@ scripted fingerprint 的继任者：**协议级 cassette mock server**。
 
 1. 机制：本地 HTTP server 实现 Anthropic/OpenAI 两协议的 wire 形状（SSE streaming 按字节脚本播放），response cassette 是版本化声明式文件（headers/event 序/字节块/块间边界/可注入的截断点）。fingerprint=cassette canonical digest+协议版本+codec 版本。legacy 与 kernel 的真实 adapter 都走真 HTTP/SSE 代码路径打 mock——被测面因此包含 codec/折叠器/错误分类全链，而非 scripted 的内存结构。
 2. 崩溃注入升级：cassette 可声明「第 N 字节后 TCP reset」——deterministic mid-stream death，倒逼 §3.1.2 partial 分类与 WithUsage settle 的对拍。进程级 crash 矩阵叠加协议级故障注入，两维正交。
-3. 对拍语义继承 R1：canonical semantic fact stream、self-parity 控制组先行（case 0 纪律继承——legacy-vs-legacy 两跑 cassette 重放 diff 必须空）、豁免清单初始为空、diff 处置流程不变。streaming 时代的漂移面新增：checkpoint 的分段边界（4KB/1s 触发依赖墙钟）——裁决：checkpoint 触发在 golden harness 用 deterministic 注入（fake clock+固定字节序），分段边界 byte-exact 对拍；1s 触发器在 harness 中被 fake clock 控制为确定性。墙钟自由的运行环境不进 byte-exact 面。
+3. 对拍语义继承 R1：canonical semantic fact stream、self-parity 控制组先行（case 0 纪律继承——legacy-vs-legacy 两跑 cassette 重放 diff 必须空——且按 §3.5.1 升级为单一 orchestrating test 结构强制）、豁免清单初始为空、diff 处置流程不变（diff artifact 按 §3.5.2 schema 化 forensic provenance）。streaming 时代的漂移面新增：checkpoint 的分段边界（4KB/1s 触发依赖墙钟）——裁决：checkpoint 触发在 golden harness 用 deterministic 注入（fake clock+固定字节序），分段边界 byte-exact 对拍；1s 触发器在 harness 中被 fake clock 控制为确定性。墙钟自由的运行环境不进 byte-exact 面。
 4. 真实供应商 smoke：cassette parity 之外，每协议一条真实供应商 smoke（真人触发、非门禁、凭证自理）——证明 adapter 对真实服务的假设（SSE 形状/usage 位置/error 形状）不是 cassette 自证循环。结果进验收报告，不进 CI 门禁。
 5. usage parity 对拍（§3.2）与 permission classifier 对拍（§3.3.2）复用同一 harness 基础设施。
 
@@ -297,7 +304,7 @@ R1 11 行矩阵全继承（它们在 kernel 机制上仍然必须绿——回归
 
 ### 10.3 golden/parity 闸
 
-case0 self-parity→cross-parity 次序纪律原样；cassette fingerprint mismatch fail-fast；usage/classifier 对拍空 diff。真实供应商 smoke 结果附报告但不门禁。
+case0 self-parity→cross-parity 按 §3.5.1 单一 orchestrating test 结构强制；diff artifact 按 §3.5.2 schema 机检（人为 mismatch 五字段全非空）；cassette fingerprint mismatch fail-fast；usage/classifier 对拍空 diff。真实供应商 smoke 结果附报告但不门禁。
 
 ### 10.4 crash/recovery 闸
 
@@ -335,6 +342,9 @@ epoch import 后首个 kernel turn 的 materialized context 与 legacy 同历史
 | permission rules 分叉不回写 | 双向同步循环一致性否决；单向纪律统一性 | 文档/flag 说明审计+分叉行为测试 |
 | 状态词表扩展不重建 R1 表 | append-only trigger 下表重建是大手术；additive 纪律 | 迁移 additive 机检（R1 schema 测试继承） |
 | walkthrough 闸制度化 | §1 假设重估：复杂度未证伪即扩张是赌博 | P6 验收报告含实验记录（人选/计时/得分） |
+| case0 单一 orchestrating test 结构强制 | R1 独立验收 concern：字典序+串行纪律在并行 harness 可破 | orchestrator 控制流审计：case0 红时 cross-parity 根本未执行的测试证据 |
+| diff artifact forensic provenance schema | R1-SPEC §5.4 要求+R1 验收发现兑现不足；R1-REV concern 1 豁免腐蚀通道论证 | artifact schema 自验测试（人为 mismatch 五字段非空） |
+| INV-A1 lease 显式授权 witness | R1 验收 concern：状态推断是传递论证不是闸；INV-A1 中央安全不变量 | lease decider 独立核验 effect_authorized seq<lease seq 的 proptest；人为绕过状态机的攻击用例 fail-closed |
 | 墙钟 ≤15% 预算 | REV1 strangler 预警 | measure.rs 同机对比进报告 |
 
 ## 12. 最可能错的三个假设与证伪手段
