@@ -1,0 +1,354 @@
+# R2-SPEC：internal substrate 切换实施规格
+
+- 状态：实施规格候选 v1.0（供 PM 派工）
+- 日期：2026-12-11
+- 基线：main `5b674431f18cee865b80eedba652b2239330e409`；R1 实施证据 zxzAndyMAC/rearch-r1-impl @ `f852b61`
+- 分支：`zxzAndyMAC/rearch-r2-spec`
+- 作者口径：本规格不是 rearch-design §4.2 R2 行的复述，而是把「内部直连模型成为第一种 EffectWorker substrate、permission/usage/recovery 原生接入、默认路径走新内核+legacy fallback 保留一个发布窗口」落成可施工、可验收、可停止的实施规格。凡引用 R1 实证，锚定 notes/r1-final-conformance.md；凡引用 legacy 行为，锚定 main 源码行级事实。
+
+### 变更记录
+
+- v1.0（2026-12-11）：初版。
+
+## 0. 结论先行
+
+R2 的核心裁决，一句话：**turn 级单主路由 + legacy 表转型为集成读模型 + 执行面直接复用 legacy Tool/provider 实现、毕业的是治理语义而非执行代码**。
+
+三条结构性裁决：
+
+1. **共存形态是路由，不是镜像。** 真实 provider 时代不存在 R1 式影子双跑——镜像真实模型调用等于双倍计费，物理上否决。每个 turn 在 admission 时刻唯一绑定 runtime owner（legacy 或 kernel），终身不变；`kernel_runtime_modes` 只决定**下一个** turn 的路由。in-flight turn 不随开关迁移。双写仅存在于一个方向：kernel 时代的事实经 projection exporter 写 legacy 形状的读模型行，供 UI 与跨切换上下文连续；反向（legacy 写 kernel 表）永不发生。
+2. **毕业的是治理语义，执行复用 legacy。** fs_write/bash 等工具的执行实现是进程内 Rust 函数，重写它们是纯成本无收益；R2 不重写执行，而把 permission 判定、usage 账本、recovery 分类、effect 生命周期从 legacy 内联控制流毕业内核。non-graduated 工具在 kernel turn 中对模型呈现 typed unsupported 错误反馈——这是 owner 可见、文档明示的能力边界，不是隐藏降级。
+3. **R1 的全部纪律原样继承**：pure decider/单 writer/同事务/commit latency 闸/append-only/崩溃不盲重放。R2 新增的全部复杂度必须过同一闸门——任何一面过不了，停止点关闭，回退裁决而非强行推进。
+
+范围切割结论：R2 交付「真实 provider + fs 工具族 + 保守 bash + usage 原生账本 + cancel/lease expiry/stream checkpoint + 迁移 epoch + fallback 路由」的 kernel 模式，可在真实项目上逐项目开启；MCP/desktop/browser/ACP/hooks/search 仍 legacy-only，进 R4 视野。
+
+## 1. 引言：R1 证据下的假设重估
+
+rearch-design §12（原 §11 编号）假设一原文：事件内核的复杂度搬家是否值得——「工程师一次 walkthrough 能解释命令流」是成立条件。R1 证据下重新评估：
+
+**已证实的部分**：commit latency 不仅达标而且余量 20 倍（release aggregate p95 0.479ms vs 闸 10ms，max 4.522ms 无长尾爆炸；notes/r1-p5-latency-artifact.json）。「单 writer+BEGIN IMMEDIATE 会成为新瓶颈」这一反方预言被证伪。golden parity 零豁免空 diff、crash 11/11、stale completion loser 机制在矩阵倒逼下抓出真实现 bug——显式状态机确实把隐式控制流的暗面逼到了明处。
+
+**未证实、且 R2 必须正面计价的部分**：walkthrough 可解释性。R1 实施产出 kernel/ 模块 10,658 行（含测试与 fixture），其中 decider.rs/writer.rs/runtime.rs 是治理语义本体。诚实评估：(a) 复杂度确实是搬家不是消灭——R1 验收报告自己的措辞是「显式状态机使非法跃迁可机检」，从未声称行数减少；(b) walkthrough 测试从未被实施——没有任何一位未参与编写的工程师做过计时解释实验；(c) R2 引入真实 provider/stream/cancel/usage 后，命令种类约翻倍，可解释性风险单调上升。
+
+因此本规格把 walkthrough 测试制度化为 R2 验收闸（§10.6）：一名未参与 R1/R2 编写的工程师，在只读 spec+decider.rs+writer.rs 的条件下，90 分钟内独立正确回答 8 个命令流追问（含 2 个对抗陷阱题）。答对 <7/8 即闸红——不是装饰性验收，而是「内核复杂度是否已越过了人能维护的边界」的证伪手段。若红，停止扩张、回头简化，这正是 rearch-design §2.1 裁决推理链第 4 条预留的收回通道。
+
+**R1 验收依赖性声明**（纪律：不得假设 R1 验收必然全绿）：本规格撰写时独立验收在途。若验收出 blocker，本规格的修订吸收点在 §3（范围切割）与 §10（分包）——所有 R2 设计元素以 R1 机制的语义合同为输入，不以 R1 实现的具体行数为输入；机制级 blocker（如单 writer 或 pure decider 被推翻）会触发本规格重写而非修补，届时停止派工。
+
+## 2. 输入事实与裁决边界
+
+### 2.1 直接输入
+
+- rearch-design §2/§3/§4.2 R2 行：internal substrate 切换、legacy fallback 保留一个发布窗口、全回归墙/迁移/usage parity/recovery matrix 通过。
+- R1-SPEC v1.2 + notes/r1-final-conformance.md：R1 机制的实证合同与未覆盖清单。
+- R0-A：IPC 传输层主导（宿主 <1ms vs 往返 25-232ms）；wait_policy 注入为第一杠杆；measure.rs 已随 R1-P0 移植（KIND_KERNEL 词表扩展）。
+- R0-D 不变量册：形态转换 24 条中 R2 触及部分逐条挂接（§11）。
+- REV1 预警：strangler 期门禁墙钟不降反升——双路径并存期测试成本必须计价（§4.4）。
+- legacy 现实接缝（main 实查）：`ProviderError::WithUsage` 使已收 usage 在传输失败后存活（provider.rs reliability 13）；`StreamDelta::Text/Thinking` 两型 + sink 返回 false 叫停的唯一反压通道（票 04）→ `ProviderError::Interrupted`；`model_failure.rs` MR-02/MR-06 有界瞬时重试——仅 `Transport` cause 可重试、时间窗内有界、wait policy 注入缝已存在；`usage.rs::request_with_admission` 的预算预占形状（price 表+tiktoken 估计+output limit+BEGIN IMMEDIATE 预占）；`ApprovalMode::Restricted/Assisted` 分层。
+
+### 2.2 本规格裁决，不留待实现期自由发挥
+
+1. turn 级路由与 turn ownership freeze 的精确语义（§4）。
+2. 真实 provider substrate 的 worker/adapter 边界与 partial stream 分类（§3.1、§5.1）。
+3. usage 原生账本形状（§3.2）与 in-turn 有界重试的 kernel 语义（§3.1.4）。
+4. permission 毕业阶梯与破口防线（§3.3）。
+5. stream/cancel/lease expiry 三面内核语义（§5）。
+6. migration epoch 与历史 import 规则（§6）。
+7. 0091+ schema 演进纪律（§7）。
+8. golden parity 演进为协议级 mock server 的机制（§8）。
+9. 分包与验收闸（§10）。
+
+### 2.3 本规格明确不裁决
+
+- UI/IPC 形态改版（R2 只保证 UI 经读模型不失明；UI 架构演进是 rearch-design 边缘面）。
+- MCP/desktop/browser/ACP substrate 的内核语义（R4）。
+- stage/PM/orchestra 治理编排上内核（R3）。
+- async runtime 引入与否（rearch-design §2.5 已裁决 v1 不引 Tokio；R2 实测若撞线程扇出上限，作为独立裁决回报，不擅自引入）。
+
+## 3. R2 范围精确切割
+
+### 3.1 真实 provider substrate 进 EffectWorker
+
+#### 3.1.1 adapter 边界
+
+- kernel 内核永远只说 normalized 事实语言：`ChatResponse`/`ProviderError` 的 typed 分类，不见 HTTP/SSE/JSON 协议细节。
+- 协议适配层整体位于 `ModelEffectWorker` 内部：复用 legacy `HttpProvider`+codec（Anthropic/OpenAI/Gemini）**原实现原行为**，不重写。worker 是 adapter 宿主；adapter 的每一行协议代码都不进内核 crate 的 decider/writer 可见面。
+- `ChatRequest` 仍只有 `model_slot/messages/tools/search_route` 四面（REV1 机验）；R2 不新增隐藏字段。max_tokens/temperature 等若属 provider codec 内部常量，留在 adapter；若需 per-model 参数化，必须先进 frozen resolution 成为可审计事实——禁止 worker 从环境/配置文件偷读未冻结参数。
+- 凭证解析（`MissingCredential/CredentialStore`）发生在 worker 侧 lease 之后；缺失即 typed completion observation，decider 归类 terminal failure，turn 进 terminal(failed) 而非静默卡住。credential 明文永不入 kernel facts——只有 typed error class。
+
+#### 3.1.2 partial stream 与 WithUsage 分类
+
+真实流与 scripted 的本质差异：响应不是原子 pop，连接可以死在任何字节偏移。分类规则（decider 纯函数，输入是 worker completion observation）：
+
+| 观察 | 分类 | usage |
+| --- | --- | --- |
+| terminal `ChatResponse` 完整到达 | succeeded | settle 自 response.usage |
+| `ProviderError` 且从未收到任何 SSE data 字节 | failed（typed failure_code） | settle 自 `WithUsage` evidence（有则）否则 unknown/零 |
+| `ProviderError` 且已收到部分字节（stream 中途死） | failed（typed failure_code）+ partial checkpoint facts 已落 | settle 自 `WithUsage` evidence；`WithUsage` 缺席时 token/cost `NULL`+known flags false——**不得**因为「可能已计费」编造成有，也不得清零 |
+| sink 叫停 `Interrupted` | interrupted（cancel 语义见 §5.2） | 同上 |
+
+- `failure_code` 词表原样继承 legacy `model_failure.rs`：`quota/configuration/invalid_response/authentication/rate_limited/provider_unavailable/request_rejected/transport/missing_credential/credential_store/budget_unavailable/interrupted/deadline/provider_error`——这是 model-visible/UI remedy 的既有词汇，内核不新造同义词。
+- 中途死的服务器侧已生成与否**不可知**这一事实不需要单独 outcome_unknown 分类——effect 的业务结局（没拿到可用响应）是确定的 failed；不可知的是供应商计费面，该不可知性由 usage known flags 承载，不由 effect outcome 承载。这是与 R1 crash-after-pop（进程死亡、结果彻底无人目击）的明确分界：那里 outcome_unknown 是因为没人知道 response 内容；这里 worker 活着目击了 transport death，失败本身是确定事实。
+
+#### 3.1.3 模型请求的服务器侧幂等
+
+真实 provider 无 idempotency key 通道（Anthropic/OpenAI chat 协议均无）。kernel 的 exactly-once 因此仍只靠 start witness+attempt lineage，不得伪装协议级去重。in-turn 有界重试（下条）与 recovery 显式 retry 都是**owner/legacy 政策知情承担的重发**，每次重发独立 reservation 独立计费事实——账本诚实优先于省钱幻觉。
+
+#### 3.1.4 in-turn 有界瞬时重试（毕业 legacy MR-02/MR-06）
+
+legacy `bounded_attempt` 语义移植为 decider 纯函数：
+
+- 仅 `failure_code=transport`（即 `ProviderError::retryable()`，cause=Transport）触发 in-turn retry；其余 failure code 一律 terminal。
+- retry = 同一 logical effect 下新 `attempt_no+1`（沿用 R1 attempt lineage 机制），**不是** recovery 语义、不需 owner 介入；上限继承 legacy 时间窗有界（window 常数随 frozen resolution 冻结进 turn，wait policy 注入缝保留——测试可用注入政策缩短，真实运行不睡长于窗）。
+- 每个 attempt 独立 usage reservation；失败 attempt 按 §3.1.2 settle。
+- 崩于 retry 窗口内按普通 crash 语义恢复——窗口墙钟不进持久事实，恢复后不补偿性重试（attempt 若已 started 则 outcome_unknown，未 started 则 re-dispatch 自然构成重试）。这条与 R1「outcome_unknown 不自动 retry」不冲突：crash recovery 盲重放仍禁止；in-turn retry 是 worker 活着时的 live 政策。
+
+### 3.2 usage 原生接入形状
+
+R1 只有 reservation 骨架（estimate 允许 NULL）；R2 把 legacy `request_with_admission` 的完整语义毕业内核 UsageDecider：
+
+1. **reserve**（lease transaction 同事务，沿用 R1 机制）：`estimated_prompt_tokens` 现在是真估计——tiktoken cl100k 对 canonical request input 编码 + output_token_limit 作为 completion 上界，与 legacy `reservation_input` 同一算法。算法本体必须是纯函数进 decider 可用面（tokenizer 是 deterministic pure，无 I/O，合规）；`reserved_mc` 由 frozen price 表计算，price 缺席时 `cost_known=false`/NULL 不编造。
+2. **budget admission**：reserve 前 decider 检查项目预算投影（outstanding reservations + settled cost 对预算上限）；超预算即 typed `BudgetUnavailable`，effect 不 lease，turn 按 legacy 同语义进 terminal(failed, budget_unavailable) 或等待——**与 legacy 行为分歧点必须明示**：legacy 是请求边界即时拒绝；kernel 是 admission 决策。预算上限、price 表都属 frozen resolution；预算配置变更只影响下一 turn。
+3. **settle**：winner completion 同事务；usage 来源优先级 terminal response.usage > `WithUsage` evidence > unknown。unknown 永远 NULL+flags，不为 0。`observed_model` 与 slot 不符时 `model_conflict` flag 继承 legacy 词表。
+4. **void**：维持 R1 纪律——只有证明未 start/未 I/O 的 attempt 可 void；任何 started attempt 的失败/unknown/abandon 都 settle explicit unknown。in-turn retry 的旧 attempt 是 failed-with-settlement 不是 void。
+5. **不进入 R2**：`record_tools` 的 tool-output token heuristic（沿 R1 排除）、search outcome 记账、agent-reported usage 进硬账本（INV 纪律永禁）。验收报告只能声称 model request ledger parity。
+
+usage parity 验收定义：同一 cassette/golden 场景下 legacy/kernel 的 request ledger 逐行对拍——reserved/estimated/settled/unknown flags/attempt lineage，token 估计算法同一实现所以 byte-equal 是合理要求；价格表缺失场景的 unknownness 形状对拍。
+
+### 3.3 permission 毕业路径
+
+#### 3.3.1 毕业阶梯
+
+| tier | 工具面 | 毕业内容 | 破口防线 |
+| --- | --- | --- | --- |
+| T1 | `fs_read` 全项目面 | 路径 canonicalize/symlink 逃逸/sensitive 词表/ownership 的窄判定毕业为 decider 纯函数 | proptest 对抗路径构造；与 legacy classifier 对拍 10k 随机用例 diff 为空 |
+| T2 | `fs_write`/`fs_patch` | read-before-write activation evidence chain + writeguard manifest 语义的内核化 + `dont_escape_project` | 见 3.3.2 |
+| T3 | `bash` | 保守子集：全部 foreground bash 一律 `RiskClass::Exec` 走 permission ask；执行复用 legacy seatbelt/bwrap funnel（sessions::sh_command 原路径）；**不毕业** shell-like 分类器、opaque 复合命令判定、safety net 豁免、background/持久 session | 见 3.3.3 |
+
+明确不毕业（kernel turn 中 typed unsupported）：MCP 全部、desktop、browser、ACP、`fs_write` 系之外的 artifact write、search/websearch、hooks、skill 触发面。模型在 kernel turn 调用它们时收到 canonical `is_error=true` unsupported 反馈（固定文案模板，typed class `unsupported_in_r2`），turn 继续——模型可改用已毕业工具或说明做不到。这是 kernel mode 的显式能力边界，写进 feature flag 的 owner-facing 说明，不是隐藏行为。
+
+#### 3.3.2 T2 毕业设计：activation evidence 与 writeguard 的内核化
+
+这是 permission 毕业最硬的一环，legacy 语义链（main 实查 `writeguard.rs`）：capture 在授权前快照 target manifest（path/resolved/digest 三元组+排序去重），verify 在执行前同一 host lock 下重算比对，manifest 漂移即 WriteConflict fail-closed；注释纪律自述「false rejection 花一次重读，false acceptance 覆盖未审 owner 编辑」。内核化设计：
+
+1. **activation fact**：`fs_read` 的 winner completion 同时写 `read_activation` fact（path canonical+digest+byte_len+read attempt id）。fs_write 的 permission 判定要求 target 存在未过期 activation——「过期」语义继承 legacy：同 path 在 activation 之后无任何 write completion（kernel 或外部不可知者）。
+2. **manifest evidence 外置采集**：writeguard 的 digest 计算是文件 I/O，不能进 decider。capture/verify 两个时点都由 **worker/harness 在 command 外采集 evidence 作 payload 提交**（同 R1 ConfigureKernel evidence 模式）：`RequestPermission` 流程中 dispatcher 先派一个 read-only manifest-capture 子任务——它是 tool effect 的一部分不是独立 effect，evidence 进 `permission_requested` payload；winner 执行前 worker 重算 digest 作 verify evidence 附在 completion observation。decider 纯比对 expected vs actual；漂移即 typed `WriteConflict` 失败分类，execution 不发生。
+3. **host write lock**：repository.lock 的 flock 协调是进程内执行细节，worker 复用 legacy `repository_lock_for_root` 原函数——它是执行面不是判定面，毕业豁免。跨进程 writer fencing 仍不声称（R1 继承）。
+4. **外部编辑不可知**：owner 在 capture→verify 窗口外用编辑器改文件，kernel 与 legacy 一样只能靠 verify digest 漂移检测——语义等价，不需要超 legacy 保证。
+5. 对拍靶点：构造 capture 后 owner 编辑/不编辑两路，legacy/kernel 的 WriteConflict/成功分支对拍；digest 算法、targets JSON 形状、排序去重 byte-exact。
+
+「毕业即破口」总防线：每一 tier 的 classifier 与 legacy 实现跑**同一对抗用例库**（proptest 种子共享+10k 随机输入对拍 diff 为空）；凡 legacy 判定依赖 kernel 尚未建模的事实面（如 approval mode 的 Assisted 细分、remember shape 匹配、ownership glob），该输入域直接 fail-closed 到 ask 或 unsupported，绝不猜。毕业定义写在验收报告：不是「工具能跑」，是「该 tier 的不变量对拍全绿」。
+
+#### 3.3.3 T3 bash 保守子集
+
+- 分类：一律 `risk_exec_default_ask`——不移植 shell-like/只读启发式。后果是 kernel mode 下 bash 审批密度高于 legacy Assisted mode，这是明示的保守代价，owner 在 flag 说明中可见；分类器毕业留给后续（它是独立判定面，按 D12 需 proptest 属性测试先行）。
+- 执行：worker 复用 legacy sandbox funnel——命令唯一出口仍经 seatbelt/bwrap wrap、网络默认关闭、Unavailable fail-closed。sandbox 是执行面豁免（同 flock），但 sandbox profile 输入、exit code/stdout/stderr 的 canonical 化进 completion observation 必须内核化词表。
+- 进程死亡不可判定性：bash effect started 后进程崩溃，child 可能已脱离——outcome_unknown 一律，不得因为「shell 像只读」自动重试（R1 继承，rearch-design §4.1 词）。confirm_observed 对 bash unsupported（无通用 reconcile evidence）；owner 只有 retry/abandon。
+- background/持久 terminal session 不进 R2——它们是独立生命周期面，kernel turn 中 unsupported。
+
+#### 3.3.4 permission resolution 语义扩展
+
+R2 毕业 scope：`approve_once`/`deny`（R1 继承）+ `remember_shape`。remember 写入 **kernel 原生** permission rule facts（kernel 自己的事实表，规则匹配是 decider 纯函数）；migration epoch 时 legacy rules 一次性 import（§6）。共存期 legacy turn 用 legacy rules、kernel turn 用 kernel rules+import 快照——两套规则在 epoch 后分叉是**有意语义**，必须在 flag 说明中告诉 owner：kernel 时代 remember 的规则不回写 legacy（切回 legacy 后那些 remember 不存在）。这是双写纪律下唯一诚实的形状；反向同步会制造循环一致性问题，明确否决。
+
+### 3.4 明确排除面（R2 不做）
+
+| 排除 | 理由 | 去哪 |
+| --- | --- | --- |
+| MCP/desktop/browser/ACP substrate | 各需独立 effect 协议设计（session 态/像素不可证/半响应） | R4 |
+| stage/PM/orchestra/reviewer | 治理编排上内核是独立阶段 | R3；reviewer 在内核 turn 继续缺席（同 R1 隔离纪律——kernel mode 没有 reviewer，这是与 legacy 的明示语义差，写进 flag 说明） |
+| hooks/skills/compression/steering/search | 额外模型调用与副作用面 | 后续独立批次 |
+| background bash/持久 session | 独立生命周期 | 后续 |
+| UI 架构改版 | 边缘面 | rearch-design 边缘演进 |
+| 多项目并行 writer 分离 | R2 单项目内核先行；全局 scheduler 是 R3 面 | R3 |
+
+reviewer 缺席需要一句加重：legacy reviewer 是安全判定面，kernel mode 下它的缺席意味着 ask 全部直达 owner。这在 Restricted 模式等价（reviewer 本就不是 owner 批准的替代），但 owner 必须知情——flag 说明显式列出「kernel mode 当前无 reviewer 预审」。
+
+## 4. legacy fallback 共存形态（R2 最难设计题）
+
+### 4.1 切换闸：turn 级单主路由
+
+- `kernel_runtime_modes` 词表扩展：`off`/`shadow_fixture`（R1 保留，仍 test-only）/`internal_kernel`。row absent=off 继承 INV-A11。
+- **路由粒度=turn**：SubmitTurn 等效入口在 admission 时刻读 mode 决定 owner runtime；turn 终身绑定，mid-turn 切开关只影响下一 turn（turn ownership freeze）。kernel 内部这自然成立（frozen resolution）；legacy 侧需要一条等价的 entry-point 分流——这是 R2 对 legacy 唯一的侵入式改动面，必须 additive：分流函数读 mode，internal_kernel 时构造 kernel runtime 路径，否则原路。不得重构 legacy turn 本体。
+- 项目级 flag 就是 `kernel_runtime_modes` 本身（per-project keyed）；不设会话级/全局级第二开关——多开关的路由歧义（项目 on+会话 off 谁赢）是 complexity trap，单源真相。
+- runtime 生命周期：kernel runtime per-project 懒起，首个 kernel-routed turn admission 时启动；项目关闭或 fallback 后 runtime 可停，但 in-flight kernel turn 必须 drain 或按 crash 语义恢复——停 runtime 不等于杀 turn，turn 事实在 SQLite，重启后 ScanRecovery 继续。
+- 「默认路径走新内核」的操作化（rearch-design §4.2 R2 验收口径）：必须区分两层——(a) **机制就绪**是 R2 验收对象：mode 切到 internal_kernel 的项目其全部新 turn 默认走 kernel，legacy 仅作 fallback 存在；这是 per-project 的默认翻转，验收闸全绿即算机制达成。(b) **发布翻转**是 owner 产品裁决：全项目/新项目的默认 mode 从 off 改为 internal_kernel，属于发布窗口决策，本规格不预设其结果——但 R2 交付物必须包含使该翻翻转成为可能的全套机制与证据（P6 终审 conformance 报告就是供该裁决的输入）。一个发布窗口内 fallback 保留的含义：任何项目随时可切回 off 且语义连续（§6 回退不可逆点：无）。
+
+### 4.2 fallback 触发条件
+
+1. **owner 手动**：随时可切回 off——这是「保留一个发布窗口」的产品裁决落地。
+2. **kernel runtime admission 失败**（runtime init 失败/configure precondition 失败）：turn 不进 kernel，typed rejection surfacing 给 owner；**不自动 silent fallback**——自动改路由会把内核故障藏进 legacy 成功里，测量与信任双造假。owner 看到明确错误后自行决定切回。
+3. **kernel turn 失败不传染**：单个 kernel turn terminal(failed) 不触发路由变化；只有 owner 显式动作改路由。
+4. 明确的非目标：自动健康检测自动 fallback。理由：健康判据本身是未裁决产品语义，且自动切换在 in-flight 差异场景制造不可预期行为。一个发布窗口内靠 owner 手动+错误显式化足够。
+
+### 4.3 双写期一致性责任：projection exporter
+
+唯一双写方向：kernel facts → legacy 形状读模型行。设计：
+
+- **exporter 写 legacy `messages`/`events` 等 UI/上下文消费表**，行内容 faithful 复刻 legacy 形状，append-only，标记 kernel 来源（来源列或可判别 id 前缀——具体列在 P5 设计冻结，原则是不改 legacy schema 语义、可过滤）。
+- 用途有二，缺一不可：(a) UI 连续性——UI 现读 legacy 表，kernel turn 期间不失明；(b) **上下文连续性**——切回 legacy 后下一个 legacy turn 从 legacy messages 组建上下文，kernel 时代的对话必须在场，否则切回即失忆。这条决定 exporter 不是 nice-to-have 而是路由架构的承重墙。
+- **对 R1「kernel 永不写 legacy runtime tables」纪律的显式修订**：该纪律是 shadow 时代的正确形状（影子无权触碰真相）；R2 kernel 成为 runtime owner 后，legacy 表转型为集成读模型，exporter 写它们是**有意架构演进**而非纪律破坏。不变的是方向纪律（永不反向）与 operational 隔离（legacy operational 逻辑不操作 kernel 来源行）。此修订必须在验收报告显著位置声明，因为它是 R1 反向义务登记表的实质变更。
+- 单向纪律：kernel 永不读 exporter 写的行（kernel 有自己的 normalized facts）；legacy operational 逻辑（resume/recovery/actions 状态机）**不得**把 kernel 来源行当操作对象——kernel turn 的 recovery 只归 kernel ScanRecovery。防混线机制：kernel 来源行带判别标记，legacy operational 路径的 SQL 谓词排除之（R2 对 legacy 的第二处侵入面，additive filter，逐点列清单进验收）。
+- 一致性责任切分：exporter 是 kernel commit 的 postcommit 消费者（同事务写 outbox 行，异步翻译落 legacy 表）。崩溃只可能丢 postcommit 翻译不丢 kernel 事实——恢复时 exporter 从 kernel events 重放补齐（投影永远可重建，rearch-design 词表纪律）。legacy 表出现而 kernel 表缺席的行在 kernel 时代不可能发生（方向不可逆）。
+- 写者纪律：exporter 是 legacy 表在 kernel turn 期间的唯一写者；legacy runtime 此时不写这些表（它没有 turn）。两 runtime 并行写同表的场景被 turn 单主路由结构性排除。
+
+### 4.4 REV1 strangler 墙钟预警的分包计价
+
+REV1 预警原文精神：strangler 期门禁墙钟不降反升。R2 计价：
+
+- golden/crash/parity 测试在双路径并存期确实双倍运行面——但 **R2 新增 kernel 测试不进 legacy 套件**，legacy 现有套件不扩；增量集中在 kernel 套件与对拍 harness。
+- 预算线：R2 结束时 `npm test` 总墙钟增长 ≤15%（相对 R1 合并后基线，同机测量），超线即停止点——迫使分包选择共享 fixture/并行化而非堆测试时长。measure.rs 墙钟锚进验收报告。
+- walkthrough 闸（§10.6）与墙钟预算是同一枚硬币两面：strangler 成本不只 CI 分钟，还有人的理解成本。
+
+## 5. stream/cancel/lease expiry 三面内核语义
+
+### 5.1 stream checkpoint（MISS-REC-04 中间段毕业）
+
+- 纪律继承：token delta 永不入 durable log；ephemeral bus 负责「人马上看见」。
+- durable coarse checkpoint 三触发取先到（rearch-design §2.5）：稳定语义段边界（content block 完成）/累计约 4KB 未 checkpoint 文本/距上次 checkpoint 约 1s。终态必须落（R1 已有）。
+- checkpoint 内容：block ordinal、text 累计 canonical bytes、thinking 文本分离、wall_ms。tool_use 增量不进 checkpoint/delta（legacy 纪律：拼装正确性归折叠器，UI 不见 partial tool_call）。
+- worker 是 checkpoint 唯一来源：worker 在 stream 循环内按触发器发 `CommitStreamCheckpoint` command；此 command 高频——必须进 low lane、批量合并（writer 单事务可合并多个 pending checkpoint 为一 command batch，heartbeat 式无 domain event 的 projection 例外不适用：checkpoint 是业务事实必须落 `kernel_stream_checkpoints`+event）。写放大控制：4KB/1s 触发器保证上界约每秒一条；latency gate 扩展监测此 kind。
+- 崩溃恢复语义：restart 后 partial checkpoints 是「已观察到哪」的证据，供 UI/owner 展示与 recovery 决策参考；**不构成** continuation 输入——模型请求不可断点续传，outcome 分类仍按 §3.1.2。checkpoint 的恢复价值是取证与透明，不是节省 token。
+- Thinking delta 同样落 checkpoint（分字段）；citations/images 等 opaque block 面在 R2 若出现（模型自然返回），按终态 normalized content 落 base message fact，delta/checkpoint 只覆盖 text/thinking 两型。
+
+### 5.2 cancel 内核语义（新语义，无 legacy oracle 不声称 parity）
+
+- command `CancelTurn`，high lane（与 ResolvePermission 同级），actor owner。payload：turn_id、reason 可选。
+- decider 纯状态机：
+  - `model_effect_active`：写 cancel intent fact + turn 置 `cancelling`；worker 侧唯一反压通道是 StreamSink 返回 false（legacy 票 04 接缝）→ `ProviderError::Interrupted` 作为 completion observation 回灌 → terminal interrupted + usage settle。worker 不回 ack（死亡/未 lease）则走 lease expiry 路径，expiry 分类后 terminal interrupted——**cancel 不等 worker 死透才生效**：cancel intent 一旦 commit，后续任何 completion winner 都不能把 turn 复活为 succeeded，loser completion 照 R1 explicit rejected 纪律。
+  - `permission_wait`：cancel 直接 terminal interrupted；pending permission 置 cancelled 终态不再可决；tail 本就没 prepare，无占位需求。
+  - `tool_batch_active`：已 started tool effect 不可撤销——cancel 写 intent，在途 effect 跑完 winner/loser 照常入账，但后续 ordinal 不再 lease、不再发下一轮 model intent；全部在途 terminal 后 turn interrupted。未 started 的全部 not_started。bash 子进程 kill 语义：worker 收到 cancel notice 后可 SIGTERM 进程组（执行面细节），但 kernel 不把 kill 当事实证据——outcome 仍按 completion observation 分类。
+  - `recovery_wait`：cancel 直接 terminal interrupted；open recovery item 转 resolved(cancelled)——owner 不再需要决策。
+  - `terminal`：幂等返回原 receipt（command idempotency 纪律）。
+- 明确不声称与 legacy cancel 行为 parity（legacy 无可对照 oracle，R1 裁决继承）；这是 kernel-mode 新语义，truthfulness 验收：事实链完整、无幻觉成功、usage 不丢。
+- CancelTurn 不杀线程：worker 线程 death 唯一权威证据是 completion/heartbeat 缺席+lease expiry（rearch-design §2.3.1 纪律原样）。
+
+### 5.3 lease expiry 时钟矩阵
+
+- 语义继承 R1/rearch-design：expiry 是「worker 可能死了」的证据不是「effect 没发生」的证据；分类不对称性保持。
+- R1 只立了字段没做矩阵，原因是无可控假时钟。R2 裁决：**runtime 时钟抽象**——lease liveness 判定全部经 `kernel::clock` 接缝（生产=CLOCK_REALTIME wall ms，测试=fake clock injection），时钟在 runtime/dispatcher 边界不进 decider（decider 纯性不破：scan command 的 scan_wall_ms 由 caller 盖）。
+- `ExpireLeaseScan`（并入 ScanRecovery 或独立 command，P4 冻结）：分类表——leased+expired+heartbeat 超时+无 started witness ⇒ supersede+re-dispatch（安全，start 前无 I/O 契约）；started+expired+heartbeat 超时 ⇒ outcome_unknown（不自动 retry，R1 继承）；heartbeat 在窗内 ⇒ 不动，lease 延展纪律沿用 R1 heartbeat 词表。
+-  mandatory 时钟矩阵（P4）：fake clock 注入——(a) heartbeat 断续后 expiry 分类时点精确；(b) 墙钟回跳（NTP 修正模拟）：expiry 判定必须单调稳健——判定依据 `last_heartbeat_wall_ms+lease_duration` 比较只用 scan 时刻快照，回跳最多造成不 expire（保守方向正确），前跳造成过早 expire 但 start-witness 契约保底；(c) expiry 与 completion winner 竞态：同事务 version 复核决定胜负，loser explicit fact。
+- lease_duration_ms 是 runtime config 不是 per-effect 参数（R1 继承）；不同 substrate 不同 lease 时长（模型分钟级 vs bash 秒级）的需求若出现，以 frozen resolution per-effect-kind 配置进 P4 设计，不临时拉。
+
+## 6. 迁移路径：epoch 与历史 import
+
+1. **kernel epoch 定义**：项目首次 internal_kernel-routed turn 的 admission 即该项目的 epoch 事件。epoch 是事实不是配置——写 `kernel_epoch_committed` 类 fact（或 ConfigureKernel 变体，P5 冻结词表）。
+2. **一次性 projection import**（epoch 同事务或紧随的独立 command，单事务原子）：
+   - legacy `messages` 的会话历史 import 为 kernel base conversation facts——**形状是 normalized projection 不是伪造事件**（rearch-design §3.2：不把旧事件伪装成新粒度事件）。import 标记 `epoch_import` provenance，dynamic tail 当然不在其中。materialize 首个 kernel request 时 context 连续。
+   - legacy permission rules 一次性 import 进 kernel rule facts（标记 import provenance）；此后两系分叉（§3.3.4）。
+   - usage 历史**不 import** 进 kernel ledger——预算投影的基线如何处理是真实设计题：裁决=epoch 时项目预算消费基线快照为 `budget_baseline_mc` fact，kernel 预算投影=baseline+kernel 时代 settled/reserved；legacy 时代 usage 行不进 kernel 表但进基线数字。unknown 历史按 legacy 已 settle 口径计入，不重新估价。
+   - 不 import：events/tool_actions/pending_questions/activation ledger/writeguard manifests——它们是 legacy runtime operational 历史，kernel 从无操作需要。in-flight legacy turn 在 epoch 时必须已 terminal（见下）。
+3. **epoch 前置不变量**：项目无 in-flight legacy turn（drain 或 terminal）；有则 epoch command rejected typed `inflight_turn_exists`，owner 等终态或取消后再开。反向（kernel→legacy fallback）无此约束——legacy turn 从 exporter 读模型行继续，无需 drain kernel runtime（kernel turn 在 flight 也终身 kernel-owned 至 terminal）。
+4. **切换身份**：turn id 跨 runtime 唯一性——kernel turn_id 有 `ktr_` 前缀天然可判别；legacy 行与 kernel 行在读模型共存时靠 exporter 来源标记区分（§4.3）。
+5. **回退不可逆点**：无。fallback 后 kernel facts 原样保留（append-only 不擦除），再切回 kernel 时 ScanRecovery+投影重建即可继续——这要求 kernel runtime 对 epoch 重复进出自幂等（mode 切换不重置 epoch）。
+
+## 7. schema 演进纪律（0091+）
+
+- 迁移序号：0091 起归 R2（0090 属 R1，0080–0083 仍 fusion 保留）。每包一个迁移文件，序号在分包派工时冻结防碰撞。
+- 演进纪律：只允许 additive——新表/新列（nullable 或带 default）/新词表值。R1 表结构的语义（UNIQUE/CHECK/trigger）不削弱；若必须变更，停止点回改本规格。
+- 预期新增（设计冻结在对应包）：`kernel_permission_rules`（T 级毕业）、`kernel_stream_checkpoints` 扩展列或中间段词表、epoch/budget baseline facts 表或词表扩展、cancel 相关词表值（state CHECK 扩展——`cancelling` 等）。state 词表扩展是 CHECK constraint 变更，SQLite 中必须表重建或新表替代——这是 R2 schema 最敏感点：**裁决=新词表值用新列/新表表达，不重建 R1 表**（表重建在 append-only trigger 下是大手术）。设计冻结时优先考虑 additive 列表达状态细分。
+- canonical JSON/digest/id 派生纪律全继承 R1 §4.2/§4.3。新 command/event kind 进集中词表登记+schema_version 纪律。
+
+## 8. golden parity 在真实 provider 形态下的演进
+
+scripted fingerprint 的继任者：**协议级 cassette mock server**。
+
+1. 机制：本地 HTTP server 实现 Anthropic/OpenAI 两协议的 wire 形状（SSE streaming 按字节脚本播放），response cassette 是版本化声明式文件（headers/event 序/字节块/块间边界/可注入的截断点）。fingerprint=cassette canonical digest+协议版本+codec 版本。legacy 与 kernel 的真实 adapter 都走真 HTTP/SSE 代码路径打 mock——被测面因此包含 codec/折叠器/错误分类全链，而非 scripted 的内存结构。
+2. 崩溃注入升级：cassette 可声明「第 N 字节后 TCP reset」——deterministic mid-stream death，倒逼 §3.1.2 partial 分类与 WithUsage settle 的对拍。进程级 crash 矩阵叠加协议级故障注入，两维正交。
+3. 对拍语义继承 R1：canonical semantic fact stream、self-parity 控制组先行（case 0 纪律继承——legacy-vs-legacy 两跑 cassette 重放 diff 必须空）、豁免清单初始为空、diff 处置流程不变。streaming 时代的漂移面新增：checkpoint 的分段边界（4KB/1s 触发依赖墙钟）——裁决：checkpoint 触发在 golden harness 用 deterministic 注入（fake clock+固定字节序），分段边界 byte-exact 对拍；1s 触发器在 harness 中被 fake clock 控制为确定性。墙钟自由的运行环境不进 byte-exact 面。
+4. 真实供应商 smoke：cassette parity 之外，每协议一条真实供应商 smoke（真人触发、非门禁、凭证自理）——证明 adapter 对真实服务的假设（SSE 形状/usage 位置/error 形状）不是 cassette 自证循环。结果进验收报告，不进 CI 门禁。
+5. usage parity 对拍（§3.2）与 permission classifier 对拍（§3.3.2）复用同一 harness 基础设施。
+
+## 9. 崩溃/恢复矩阵 R2 扩展
+
+R1 11 行矩阵全继承（它们在 kernel 机制上仍然必须绿——回归不 retired）。R2 新增 mandatory：
+
+| ID | 场景 | 必过断言 |
+| --- | --- | --- |
+| R2C-MIDSTREAM-DEATH | cassette 声明 mid-stream reset；worker 活着目击 | failed 分类+WithUsage settle 正确；partial checkpoint 全在场；in-turn retry 仅限 transport 类且窗口有界 |
+| R2C-CRASH-MIDSTREAM | 进程死于 stream 中段（已落 n 条 checkpoint） | outcome_unknown、不自动重发；checkpoints 可取证展示；owner retry/abandon 语义同 R1 |
+| R2C-CANCEL-STREAM | cancel intent commit 后 stream 中段 | sink 叫停→Interrupted→terminal+usage settle；后续 completion 不能复活 turn |
+| R2C-CANCEL-PERMWAIT | permission_wait 中 cancel | permission 终态 cancelled；turn interrupted；不可再决 |
+| R2C-EXPIRY-RACE | fake clock expiry 与 winner completion 竞态 | 单 winner；loser explicit fact；无双 lease 执行 |
+| R2C-CLOCK-SKEW | 墙钟回跳/前跳注入 | 回跳不造成误 expire；前跳过早 expire 因 start-witness 契约无外部副作用重复 |
+| R2C-EPOCH-INFLIGHT | in-flight legacy turn 存在时 epoch | typed rejection，无半 epoch 状态 |
+| R2C-EXPORTER-LAG | exporter 崩溃于 kernel commit 后翻译前 | 重启重放补齐；legacy 读模型行不重不漏（idempotent 翻译） |
+
+矩阵纪律继承 R1：subprocess 真重启、barrier/marker 禁 sleep、instrumentation 与业务事实分离。
+
+## 10. 分包建议与验收闸
+
+### 10.1 包划分
+
+| 包 | 内容 | 停止点/验收 |
+| --- | --- | --- |
+| R2-P0 | 0091 schema 地基、cassette mock server harness、measure/时钟抽象接缝、epoch 词表 | mock server 能回放两协议 cassette；fake clock 注入缝实证；legacy 行为零变化（纯 additive） |
+| R2-P1 | 真实 provider substrate：ModelEffectWorker 宿主 adapter、streaming checkpoint 全触发器、WithUsage/partial 分类、in-turn transport retry | text-only turn 对 cassette 全链绿；MIDSTREAM-DEATH/CRASH-MIDSTREAM 矩阵行绿；checkpoint 写放大在 latency 监测内 |
+| R2-P2 | usage 原生：tiktoken reserve、budget admission、settle 优先链、void 纪律 | usage parity 对拍空 diff；budget_unavailable 路径 typed；proptest unknown 不为零 |
+| R2-P3 | permission T1+T2 毕业：fs_read 全面、fs_write/fs_patch activation+writeguard 内核化、remember kernel 原生 | classifier 10k 对拍空 diff；WriteConflict 两路对拍；unsupported 工具反馈 typed |
+| R2-P4 | T3 bash 保守子集+cancel+lease expiry 时钟矩阵 | bash ask-only 路径、sandbox funnel 复用实证；cancel 全状态机矩阵；时钟矩阵 6 行绿 |
+| R2-P5 | epoch/迁移/exporter/fallback 路由集成 | epoch import 对拍（context 连续）；exporter lag 恢复；切回 legacy 后上下文无失忆；inflight rejection |
+| R2-P6 | 硬化：latency 闸扩展、walkthrough 验收、strangler 墙钟核算、终审 conformance | 见 10.2–10.6 全闸 |
+
+依赖：P0→P1→(P2 可与 P1 末段并行开头但 settle 依赖 P1 completion 语义)→P3→P4→P5→P6。P3/P4 对 decider 是共享写入热点——串行纪律继承 R1 REV 裁决，不并行。
+
+### 10.2 commit latency 闸扩展
+
+继承 R1 闸（p95<10ms nearest-rank，同 measure.rs 接缝），新增受测 kind：CommitStreamCheckpoint（高频，单独列报）、CancelTurn、ExpireLeaseScan；checkpoint 在 streaming workload 下的 aggregate 影响必须单列——允许 checkpoint kind 自身进闸，不得用「它高频所以不算」豁免。WAL/写放大报告继承 R1 格式。
+
+### 10.3 golden/parity 闸
+
+case0 self-parity→cross-parity 次序纪律原样；cassette fingerprint mismatch fail-fast；usage/classifier 对拍空 diff。真实供应商 smoke 结果附报告但不门禁。
+
+### 10.4 crash/recovery 闸
+
+R1 11 行回归+R2 8 行 mandatory 全绿，三轮零 flake。
+
+### 10.5 fallback/迁移闸
+
+epoch import 后首个 kernel turn 的 materialized context 与 legacy 同历史构建的 context canonical-equal（对拍）；exporter 行 faithful 抽查；切回 legacy 后 legacy turn 能看到 kernel 时代消息（上下文连续实证）；kernel 来源行不被 legacy operational 路径操作的 SQL 谓词清单审计。
+
+### 10.6 walkthrough 闸（复杂度证伪）
+
+未参与编写的工程师一名，90 分钟只读 spec+decider/writer/runtime，回答 8 题（例：ResolvePermission 从 command 到 effect lease 的完整事务链；checkpoint 为何不心跳式例外；cancel 在 permwait 的全部 writes；陷阱题如「stale completion 在哪一层被拒」）。<7/8 闸红，停止扩张回简化——这是 §1 假设重估的执行机制，不得因档期跳过。
+
+### 10.7 strangler 墙钟预算
+
+`npm test` 总墙钟增长 ≤15%（同机 R1 合并后基线）；kernel 套件与 legacy 套件时长分列报告。
+
+## 11. 反向义务登记表
+
+| R2 决策 | 依赖证据/不变量 | 回核义务 |
+| --- | --- | --- |
+| turn 级单主路由不镜像 | 真实 provider 双倍计费物理否决；R1 影子纪律仅限 scripted | 路由审计：任意时点每 turn 单 owner 的 SQL 断言 |
+| turn ownership freeze | rearch-design 恢复纪律；in-flight 迁移的不可判定性 | mid-turn 切开关测试：in-flight 不受影响、下一 turn 新路由 |
+| exporter 是承重墙非装饰 | 上下文连续性（切回 legacy 不失忆）+UI 不失明 | 10.5 闸全项；exporter lag 崩溃行 R2C-EXPORTER-LAG |
+| 不 silent auto-fallback | 测量/信任诚实——故障藏进 legacy 成功是双造假 | admission 失败 typed surfacing 测试 |
+| adapter 复用 legacy codec 不重写 | 边缘演进面裁决（rearch-design §4.1）；重写纯成本 | codec diff 为零的依赖审计；wire 行为 cassette 对拍 |
+| worker 外采集 digest/manifest evidence | R1 ConfigureKernel evidence 模式实证；decider 纯性 | decider proptest 无 I/O 继承；evidence 缺失 typed rejection |
+| failure_code 词表继承不新造 | model_failure.rs MR 词表是 UI remedy 既有资产 | 词表 1:1 映射审计 |
+| in-turn transport retry 是 live 政策非 recovery | legacy bounded_attempt 实测行为；R1 crash 不盲重放边界 | 分类矩阵：crash-recovery 零自动 retry+live transport 有界 retry 两路并存测试 |
+| checkpoint 三触发器+终态必落 | rearch-design §2.5；token delta 禁落库 R1 实证 | 写放大监测+checkpoint golden 对拍 |
+| cancel 不声称 legacy parity | R1 裁决（legacy 无 oracle）继承 | 验收报告措辞审计：只写 truthfulness 不写 parity |
+| bash 保守 ask-only 不毕业分类器 | 分类器是独立判定面 D12；毕业即破口防线 | kernel mode 审批密度差异写进 flag 说明的文案审计 |
+| reviewer/kernel mode 缺席明示 | R1 隔离实证 reviewer 消耗 provider 调用；治理面属 R3 | flag owner-facing 说明含此句的验收 |
+| usage estimate 真计算+预算投影 | legacy request_with_admission 实测形状；INV-B5/B9 | usage parity 空 diff；unknown=NULL proptest |
+| permission rules 分叉不回写 | 双向同步循环一致性否决；单向纪律统一性 | 文档/flag 说明审计+分叉行为测试 |
+| 状态词表扩展不重建 R1 表 | append-only trigger 下表重建是大手术；additive 纪律 | 迁移 additive 机检（R1 schema 测试继承） |
+| walkthrough 闸制度化 | §1 假设重估：复杂度未证伪即扩张是赌博 | P6 验收报告含实验记录（人选/计时/得分） |
+| 墙钟 ≤15% 预算 | REV1 strangler 预警 | measure.rs 同机对比进报告 |
+
+## 12. 最可能错的三个假设与证伪手段
+
+1. **假设：exporter 单向上泵能撑起上下文连续， legacy operational 谓词排除清单可控。** 证伪：P5 集成矩阵+谓词审计。最可能错处不是 exporter 本身，而是 legacy 消费面里散落在各处的 SQL/reader 把 kernel 行当成本 runtime 事实——清单漏一处即混线。若审计发现消费面不可枚举（读取点过多过散），停止点：降级方案是 kernel mode 期限定新项目/空历史项目 dogfood，把 exporter 从承重墙降级为 UI-only，路由架构随之缩scope——必须在派工前明示此降级路径存在。
+2. **假设：usage/budget 的 admission 决策语义与 legacy 请求边界语义足够等价，parity 可谈。** 证伪：usage 对拍。legacy 的预占发生在请求边界的即时计算，kernel 在 lease transaction——时序差异使并发 in-flight 场景（多 turn 并行同项目）的预算语义可能实质分歧。若对拍暴露分歧不是 drift 而是语义级，必须回改规格做 owner 裁决，不得豁免。
+3. **假设：bash 保守 ask-only 是 owner 可接受的过渡代价。** 证伪：dogfood——kernel mode 在真实项目用一周，审批密度若高到 owner 直接关开关，T3 保守子集的产品假设即证伪，分类器毕业优先级必须重排。这条无法实验室证伪，写进验收报告的 dogfood 计划。
+
+## 13. 非目标重申
+
+R2 的成功不是「默认全部项目切 kernel」，而是证明：
+
+- 内部直连 substrate 在真实 provider/真实工具面上的治理语义（permission/usage/recovery/cancel/stream）能以 kernel 形态成立；
+- fallback 架构使切换可逆、上下文连续、故障不隐藏；
+- 全部 R1 纪律在复杂度翻倍后仍然成立（latency/parity/crash/walkthrough）。
+
+R2 结束时「默认路径走新内核」达到机制就绪（per-project 默认翻转验收全绿、fallback 一个发布窗口内随时可逆）；是否做全量发布翻转是 owner 裁决，输入是 P6 conformance+dogfood 证据——本规格不预设该裁决结果，但规格的成功标准要求该裁决在证据上可做。
