@@ -390,6 +390,22 @@ impl Dispatcher {
         });
         let tools: Vec<crate::provider::ToolDef> = serde_json::from_str(&tools_json).ok()?;
         let _ = model_slot;
+        // frozen ingress 原样重放（spec §3.7）：search_route 在 turn
+        // resolution 冻结，恢复/重建必须 byte-identical——golden parity
+        // model_request byte-exact 面依赖此（cross-parity 首跑实证：
+        // hardcoded None 与 legacy Unavailable 语义不等价）。
+        let search_route: Option<Box<crate::search_route::SearchRoute>> = self
+            .read_conn
+            .query_row(
+                "SELECT json_extract(resolution_json,'$.search_route') FROM kernel_turns WHERE project_id=?1 AND turn_id=?2",
+                rusqlite::params![self.project_id, turn_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<crate::search_route::SearchRoute>(v).ok())
+            .map(Box::new);
         Some((
             ChatRequest {
                 model_slot: resolution_json["model_slot"]
@@ -398,7 +414,7 @@ impl Dispatcher {
                     .into(),
                 messages,
                 tools,
-                search_route: None,
+                search_route,
             },
             materialize_wall_ms,
         ))

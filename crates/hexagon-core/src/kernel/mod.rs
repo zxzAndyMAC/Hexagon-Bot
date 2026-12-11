@@ -15,6 +15,9 @@ pub mod decider;
 #[cfg(test)]
 pub mod fixture;
 pub mod fixture_write;
+#[cfg(test)]
+mod golden;
+pub mod parity;
 pub mod runtime;
 pub mod schema;
 pub mod writer;
