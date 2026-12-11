@@ -375,6 +375,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0079_hook_skill_freeze_state",
         include_str!("../migrations/0079_hook_skill_freeze_state.sql"),
     ),
+    (
+        "0090_kernel_shadow_core",
+        include_str!("../migrations/0090_kernel_shadow_core.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -568,6 +572,158 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n as usize, MIGRATIONS.len());
+    }
+
+    /// R1-SPEC §4.1 验收：0090 纯 additive、重复 open idempotent、row absent=off、
+    /// 关键约束存在、append-only trigger 四面墙拒写。
+    #[test]
+    fn kernel_0090_additive_idempotent_and_append_only() {
+        let kernel_tables = [
+            "kernel_commands",
+            "kernel_events",
+            "kernel_turns",
+            "kernel_turn_messages",
+            "kernel_effects",
+            "kernel_effect_attempts",
+            "kernel_tool_batch_items",
+            "kernel_permissions",
+            "kernel_usage_entries",
+            "kernel_stream_checkpoints",
+            "kernel_recovery_items",
+            "kernel_runtime_modes",
+        ];
+        for last in [None, Some("0079_hook_skill_freeze_state")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            if let Some(version) = last {
+                let old = Db::create_migrated_until(&path, version);
+                old.execute_batch("INSERT INTO projects(id,dir,name,mode) VALUES('p','fixture','fixture','pack');").unwrap();
+                drop(old);
+            }
+            // 重复 open 两次：幂等。
+            for round in 0..2 {
+                let db = Db::open(&path).unwrap();
+                let n = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+                    db.conn()
+                        .query_row(sql, params, |r| r.get::<_, i64>(0))
+                        .unwrap()
+                };
+                assert_eq!(
+                    n(
+                        "SELECT COUNT(*) FROM schema_migrations WHERE version='0090_kernel_shadow_core'",
+                        &[]
+                    ),
+                    1,
+                    "round {round}"
+                );
+                for t in kernel_tables {
+                    assert_eq!(
+                        n(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                            &[&t]
+                        ),
+                        1,
+                        "table {t} missing"
+                    );
+                }
+                // row absent = off（INV-A11）：迁移后 runtime_modes 不得有自动行。
+                assert_eq!(n("SELECT COUNT(*) FROM kernel_runtime_modes", &[]), 0);
+                // legacy 表未被改动：projects 行原样保留。
+                assert_eq!(
+                    n("SELECT COUNT(*) FROM projects", &[]),
+                    i64::from(last.is_some())
+                );
+                drop(db);
+            }
+            // append-only trigger 四面墙：UPDATE/DELETE 必须失败。
+            let db = Db::open(&path).unwrap();
+            if last.is_none() {
+                db.conn().execute_batch("INSERT INTO projects(id,dir,name,mode) VALUES('p','fixture','fixture','pack');").unwrap();
+            }
+            db.conn().execute_batch(
+                "INSERT INTO kernel_commands(project_id,command_id,kind,schema_version,idempotency_key,actor_kind,actor_id,process_incarnation,payload_json,payload_sha256,received_wall_ms,receipt_status)
+                 VALUES('p','cmd_test','ConfigureKernel',1,'k','harness','h','i0','{}','00',0,'accepted');
+                 INSERT INTO kernel_events(project_id,event_id,kind,schema_version,command_id,payload_json,payload_sha256,wall_ms)
+                 VALUES('p','kev_test','kernel_configured',1,'cmd_test','{}','00',0);"
+            )
+            .unwrap();
+            for (table, sql_upd, sql_del) in [
+                (
+                    "kernel_commands",
+                    "UPDATE kernel_commands SET kind='x' WHERE command_id='cmd_test'",
+                    "DELETE FROM kernel_commands WHERE command_id='cmd_test'",
+                ),
+                (
+                    "kernel_events",
+                    "UPDATE kernel_events SET kind='x' WHERE event_id='kev_test'",
+                    "DELETE FROM kernel_events WHERE event_id='kev_test'",
+                ),
+            ] {
+                assert!(
+                    db.conn().execute_batch(sql_upd).is_err(),
+                    "{table} UPDATE must be rejected by trigger"
+                );
+                assert!(
+                    db.conn().execute_batch(sql_del).is_err(),
+                    "{table} DELETE must be rejected by trigger"
+                );
+            }
+            // turn_messages / stream_checkpoints 两面墙需要父行：先造 turn。
+            db.conn().execute_batch(
+                "INSERT INTO kernel_turns(project_id,turn_id,agent_id,activation_root_turn_id,state,instruction,instruction_sha256,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+                 VALUES('p','ktr_t','a0','ktr_t','model_effect_active','i','00','default','{}','00','[]','00',0,0,0,1,1,0,0);
+                 INSERT INTO kernel_turn_messages(project_id,turn_id,seq,role,content_json,content_sha256,origin_event_seq,wall_ms)
+                 VALUES('p','ktr_t',0,'system','[]','00',1,0);
+                 INSERT INTO kernel_stream_checkpoints(project_id,turn_id,effect_id,attempt_id,checkpoint_seq,kind,content_json,content_sha256,byte_len,origin_event_seq,wall_ms)
+                 VALUES('p','ktr_t','ke_t','ka_t',0,'terminal','{}','00',0,1,0);"
+            )
+            .unwrap();
+            for (table, sql_upd, sql_del) in [
+                (
+                    "kernel_turn_messages",
+                    "UPDATE kernel_turn_messages SET role='x' WHERE turn_id='ktr_t'",
+                    "DELETE FROM kernel_turn_messages WHERE turn_id='ktr_t'",
+                ),
+                (
+                    "kernel_stream_checkpoints",
+                    "UPDATE kernel_stream_checkpoints SET kind='x' WHERE turn_id='ktr_t'",
+                    "DELETE FROM kernel_stream_checkpoints WHERE turn_id='ktr_t'",
+                ),
+            ] {
+                assert!(
+                    db.conn().execute_batch(sql_upd).is_err(),
+                    "{table} UPDATE must be rejected by trigger"
+                );
+                assert!(
+                    db.conn().execute_batch(sql_del).is_err(),
+                    "{table} DELETE must be rejected by trigger"
+                );
+            }
+            // 关键约束：effects idempotency unique、attempts (effect,no) unique、
+            // permissions (turn,batch,ordinal) unique、recovery (project,effect) unique、
+            // usage (effect,attempt) unique。
+            let uniq = |index_table: &str, cols: &str| {
+                let cnt: i64 = db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM pragma_index_list(?1) WHERE origin='u'",
+                        [index_table],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(cnt >= 1, "{index_table} missing unique index over {cols}");
+            };
+            uniq("kernel_effects", "project_id,idempotency_key");
+            uniq("kernel_effect_attempts", "project_id,effect_id,attempt_no");
+            uniq("kernel_permissions", "project_id,turn_id,batch_id,ordinal");
+            uniq("kernel_recovery_items", "project_id,effect_id");
+            uniq("kernel_usage_entries", "project_id,effect_id,attempt_id");
+            uniq(
+                "kernel_tool_batch_items",
+                "project_id,batch_id,tool_call_id",
+            );
+            drop(db);
+        }
     }
 
     #[test]

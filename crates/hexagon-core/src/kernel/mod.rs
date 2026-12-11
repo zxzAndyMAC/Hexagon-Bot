@@ -1,0 +1,122 @@
+//! 内核竖切影子（R1-SPEC v1.2）。模块边界按 spec §3.1：
+//!
+//! - `canon`：canonical JSON/digest 唯一面；
+//! - `fixture_write`：写副作用语义探针（测试夹具，非生产写工具替身）；
+//! - 词表（command/event kind）集中登记于本文件（spec §4.6：新增 kind 必须
+//!   同步 schema_version、测试与 glossary）。reader/decider 遇到未知 version
+//!   或未知 kind 必须 fail-closed。
+//!
+//! R1 是影子验证不是产品替换：shadow 模式只读 legacy 静态配置并写 kernel_*
+//! 表；不消费 legacy runtime，不改 legacy 写路径，不双写投影（spec §0 冻结）。
+
+pub mod canon;
+#[cfg(test)]
+pub mod fixture;
+pub mod fixture_write;
+
+/// v1 全部 command/event row 的 schema_version（spec §4.6）。
+pub const SCHEMA_VERSION_V1: i64 = 1;
+
+// ---- command kind 词表（spec §4.6）----
+pub const CMD_CONFIGURE_KERNEL: &str = "ConfigureKernel";
+pub const CMD_SUBMIT_TURN: &str = "SubmitTurn";
+pub const CMD_LEASE_EFFECT: &str = "LeaseEffect";
+pub const CMD_MARK_EFFECT_STARTED: &str = "MarkEffectStarted";
+pub const CMD_HEARTBEAT_EFFECT: &str = "HeartbeatEffect";
+pub const CMD_COMPLETE_EFFECT: &str = "CompleteEffect";
+pub const CMD_RESOLVE_PERMISSION: &str = "ResolvePermission";
+pub const CMD_SCAN_RECOVERY: &str = "ScanRecovery";
+pub const CMD_RESOLVE_RECOVERY: &str = "ResolveRecovery";
+
+pub const COMMAND_KINDS: &[&str] = &[
+    CMD_CONFIGURE_KERNEL,
+    CMD_SUBMIT_TURN,
+    CMD_LEASE_EFFECT,
+    CMD_MARK_EFFECT_STARTED,
+    CMD_HEARTBEAT_EFFECT,
+    CMD_COMPLETE_EFFECT,
+    CMD_RESOLVE_PERMISSION,
+    CMD_SCAN_RECOVERY,
+    CMD_RESOLVE_RECOVERY,
+];
+
+// ---- event kind 词表（spec §4.6）----
+pub const EV_KERNEL_CONFIGURED: &str = "kernel_configured";
+pub const EV_TURN_ADMITTED: &str = "turn_admitted";
+pub const EV_EFFECT_INTENT_COMMITTED: &str = "effect_intent_committed";
+pub const EV_EFFECT_LEASE_COMMITTED: &str = "effect_lease_committed";
+pub const EV_EFFECT_STARTED: &str = "effect_started";
+pub const EV_EFFECT_FINISHED: &str = "effect_finished";
+pub const EV_EFFECT_DENIED: &str = "effect_denied";
+pub const EV_EFFECT_COMPLETION_REJECTED: &str = "effect_completion_rejected";
+pub const EV_EFFECT_OUTCOME_CLASSIFIED: &str = "effect_outcome_classified";
+pub const EV_EFFECT_RETIRED: &str = "effect_retired";
+pub const EV_EFFECT_AUTHORIZED: &str = "effect_authorized";
+pub const EV_MODEL_OUTPUT_OBSERVED: &str = "model_output_observed";
+pub const EV_TOOL_BATCH_DECIDED: &str = "tool_batch_decided";
+pub const EV_PERMISSION_REQUESTED: &str = "permission_requested";
+pub const EV_PERMISSION_RESOLVED: &str = "permission_resolved";
+pub const EV_TOOL_RESULTS_COMMITTED: &str = "tool_results_committed";
+pub const EV_USAGE_RESERVED: &str = "usage_reserved";
+pub const EV_USAGE_SETTLED: &str = "usage_settled";
+pub const EV_USAGE_VOIDED: &str = "usage_voided";
+pub const EV_STREAM_CHECKPOINT_COMMITTED: &str = "stream_checkpoint_committed";
+pub const EV_TURN_TERMINAL: &str = "turn_terminal";
+pub const EV_RECOVERY_REQUIRED: &str = "recovery_required";
+pub const EV_RECOVERY_RESOLVED: &str = "recovery_resolved";
+
+pub const EVENT_KINDS: &[&str] = &[
+    EV_KERNEL_CONFIGURED,
+    EV_TURN_ADMITTED,
+    EV_EFFECT_INTENT_COMMITTED,
+    EV_EFFECT_LEASE_COMMITTED,
+    EV_EFFECT_STARTED,
+    EV_EFFECT_FINISHED,
+    EV_EFFECT_DENIED,
+    EV_EFFECT_COMPLETION_REJECTED,
+    EV_EFFECT_OUTCOME_CLASSIFIED,
+    EV_EFFECT_RETIRED,
+    EV_EFFECT_AUTHORIZED,
+    EV_MODEL_OUTPUT_OBSERVED,
+    EV_TOOL_BATCH_DECIDED,
+    EV_PERMISSION_REQUESTED,
+    EV_PERMISSION_RESOLVED,
+    EV_TOOL_RESULTS_COMMITTED,
+    EV_USAGE_RESERVED,
+    EV_USAGE_SETTLED,
+    EV_USAGE_VOIDED,
+    EV_STREAM_CHECKPOINT_COMMITTED,
+    EV_TURN_TERMINAL,
+    EV_RECOVERY_REQUIRED,
+    EV_RECOVERY_RESOLVED,
+];
+
+/// fail-closed 闸（spec §4.6）：未知 kind 就是拒绝，不容忍前向漂移。
+pub fn known_command_kind(kind: &str) -> bool {
+    COMMAND_KINDS.contains(&kind)
+}
+
+pub fn known_event_kind(kind: &str) -> bool {
+    EVENT_KINDS.contains(&kind)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn vocabulary_is_complete_and_unique() {
+        assert_eq!(super::COMMAND_KINDS.len(), 9);
+        assert_eq!(super::EVENT_KINDS.len(), 23);
+        let mut cmds = super::COMMAND_KINDS.to_vec();
+        cmds.sort_unstable();
+        cmds.dedup();
+        assert_eq!(cmds.len(), 9, "command kinds must be unique");
+        let mut evs = super::EVENT_KINDS.to_vec();
+        evs.sort_unstable();
+        evs.dedup();
+        assert_eq!(evs.len(), 23, "event kinds must be unique");
+        assert!(super::known_command_kind("SubmitTurn"));
+        assert!(!super::known_command_kind("CancelTurn")); // spec §2.3：未纳入 R1
+        assert!(super::known_event_kind("turn_terminal"));
+        assert!(!super::known_event_kind("turn_admission_rejected")); // spec §4.6：receipt 承载
+    }
+}

@@ -465,6 +465,25 @@ impl Registry {
         self.tools.lock().unwrap().get(name).cloned()
     }
 
+    /// R1-SPEC §5.1：test-only narrow registry seam——exactly `fs_read` +
+    /// `fixture_write_file`，为 golden parity harness 的 legacy 侧服务。
+    /// 全量 builtin definitions 若混入 ingress snapshot，窄表面证明即失效
+    /// （spec 原文：不得用「脚本不会调用其它工具」冒充窄表面）。cfg(test)
+    /// 编译闸：生产二进制没有这条构造路径；crash harness 子进程即测试
+    /// binary 本身，同样覆盖。
+    #[cfg(test)]
+    pub(crate) fn r1_fixture_narrow(exec_log_path: std::path::PathBuf) -> Self {
+        let r = Self {
+            tools: Default::default(),
+            schemas: Default::default(),
+        };
+        r.register(FsRead);
+        r.register(crate::kernel::fixture_write::FixtureWriteFile::new(
+            exec_log_path,
+        ));
+        r
+    }
+
     /// 子代理注册表（code-search-and-subagent 票 04/06）：只读工具 +
     /// 仓内搜索 + web 摘要 + 测试执行（自带 OS 隔离）+ 宿主新建的只读 MCP 能力。
     /// 没有写/bash/git/web_fetch/子代理入口 → 结构性不可写、不可再派生、
@@ -1651,4 +1670,34 @@ fn unknown_target_summary(input: &Value) -> String {
         .find_map(|key| input[*key].as_str())
         .unwrap_or_default();
     raw.chars().take(160).collect()
+}
+
+#[cfg(test)]
+mod r1_seam_tests {
+    /// R1-SPEC §5.1：narrow registry 必须 exactly fs_read + fixture_write_file——
+    /// 多一个 builtin 混入 ingress snapshot 即窄表面证明失效。
+    #[test]
+    fn r1_fixture_narrow_is_exactly_two_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = super::Registry::r1_fixture_narrow(dir.path().join("exec.log"));
+        assert!(r.get("fs_read").is_some());
+        assert!(r.get("fixture_write_file").is_some());
+        for absent in [
+            "fs_write",
+            "fs_patch",
+            "bash",
+            "fs_find",
+            "fs_grep",
+            "web_fetch",
+        ] {
+            assert!(
+                r.get(absent).is_none(),
+                "{absent} must not enter the narrow surface"
+            );
+        }
+        assert_eq!(
+            r.get("fixture_write_file").unwrap().risk(),
+            super::RiskClass::Exec
+        );
+    }
 }
