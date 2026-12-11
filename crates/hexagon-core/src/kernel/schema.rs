@@ -1,0 +1,357 @@
+//! kernel 表只读 snapshot loader（R1-SPEC §3.1：不得绕过 writer 写入——
+//! 本模块只有 SELECT，没有任何写路径）。snapshot 是 pure decider 的唯一
+//! 事实输入；writer 在写锁外构造它（spec §3.2 步骤 1）。
+
+use rusqlite::Connection;
+use serde_json::Value;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub struct TurnRow {
+    pub turn_id: String,
+    pub agent_id: String,
+    pub state: String,
+    pub instruction: String,
+    pub model_slot: String,
+    pub resolution_json: Value,
+    pub resolution_sha256: String,
+    pub initial_tools_json: Value,
+    pub initial_tools_sha256: String,
+    pub continuation_index: i64,
+    pub round: i64,
+    pub next_message_seq: i64,
+    pub active_batch_id: Option<String>,
+    pub terminal_outcome: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageRow {
+    pub turn_id: String,
+    pub seq: i64,
+    pub role: String,
+    pub content_json: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectRow {
+    pub effect_id: String,
+    pub kind: String,
+    pub turn_id: Option<String>,
+    pub batch_id: Option<String>,
+    pub batch_ordinal: Option<i64>,
+    pub tool_call_id: Option<String>,
+    pub state: String,
+    pub input_json: Value,
+    pub resolution_json: Value,
+    pub idempotency_key: String,
+    pub current_attempt_no: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttemptRow {
+    pub attempt_id: String,
+    pub effect_id: String,
+    pub attempt_no: i64,
+    pub retry_class: String,
+    pub worker_id: String,
+    pub lease_incarnation: String,
+    pub lease_token_sha256: String,
+    pub leased_wall_ms: i64,
+    pub lease_duration_ms: i64,
+    pub lease_expires_wall_ms: i64,
+    pub heartbeat_seq: i64,
+    pub started_wall_ms: Option<i64>,
+    pub completed_wall_ms: Option<i64>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PermissionRow {
+    pub permission_id: String,
+    pub turn_id: String,
+    pub batch_id: String,
+    pub ordinal: i64,
+    pub effect_id: String,
+    pub state: String,
+    pub decision: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageRow {
+    pub usage_entry_id: String,
+    pub effect_id: String,
+    pub attempt_id: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveryRow {
+    pub recovery_id: String,
+    pub effect_id: String,
+    pub state: String,
+    pub opened_event_seq: i64,
+    pub reopen_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchItemRow {
+    pub batch_id: String,
+    pub ordinal: i64,
+    pub turn_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub input_json: Value,
+    pub status: String,
+    pub effect_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandRow {
+    pub command_id: String,
+    pub kind: String,
+    pub idempotency_key: String,
+    pub payload_sha256: String,
+    pub receipt_status: String,
+    pub receipt_error_code: Option<String>,
+}
+
+/// pure decider 的唯一事实输入（spec §3.5）。clone 自只读查询——decider
+/// 永远不碰 Connection。
+#[derive(Debug, Default)]
+pub struct DeciderSnapshot {
+    pub max_event_seq: i64,
+    pub runtime_mode: Option<String>,
+    pub turns: HashMap<String, TurnRow>,
+    pub messages: HashMap<String, Vec<MessageRow>>, // turn_id -> ordered by seq
+    pub effects: HashMap<String, EffectRow>,
+    pub attempts: HashMap<String, AttemptRow>,
+    pub permissions: HashMap<String, PermissionRow>,
+    pub usage: Vec<UsageRow>,
+    pub recovery: HashMap<String, RecoveryRow>, // effect_id -> living row
+    pub batch_items: Vec<BatchItemRow>,
+    /// (kind, idempotency_key) -> receipts（幂等裁决面，spec §4.3 精确语义）
+    pub commands: HashMap<(String, String), Vec<CommandRow>>,
+}
+
+fn json_parse(s: String) -> Value {
+    serde_json::from_str(&s).unwrap_or(Value::Null)
+}
+
+/// 只读装载。fixture scale（spec §7.2 workload 上限 5 projects × 20 turns）
+/// 下全量投影读是毫秒以下级；latency gate 会实证——若长成瓶颈，收缩范围
+/// 是优化不是语义（优化也必须保持 pure snapshot 语义不变）。
+#[allow(clippy::field_reassign_with_default)] // 分表装载天然增量填充：先默认再逐段赋值是本意
+pub fn load_snapshot(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<DeciderSnapshot, rusqlite::Error> {
+    let mut snap = DeciderSnapshot::default();
+    snap.max_event_seq = conn.query_row(
+        "SELECT COALESCE(MAX(seq),0) FROM kernel_events WHERE project_id=?1",
+        [project_id],
+        |r| r.get(0),
+    )?;
+    snap.runtime_mode = conn
+        .query_row(
+            "SELECT mode FROM kernel_runtime_modes WHERE project_id=?1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+
+    {
+        let mut st = conn.prepare(
+            "SELECT turn_id,agent_id,state,instruction,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,active_batch_id,terminal_outcome FROM kernel_turns WHERE project_id=?1",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(TurnRow {
+                turn_id: r.get(0)?,
+                agent_id: r.get(1)?,
+                state: r.get(2)?,
+                instruction: r.get(3)?,
+                model_slot: r.get(4)?,
+                resolution_json: json_parse(r.get(5)?),
+                resolution_sha256: r.get(6)?,
+                initial_tools_json: json_parse(r.get(7)?),
+                initial_tools_sha256: r.get(8)?,
+                continuation_index: r.get(9)?,
+                round: r.get(10)?,
+                next_message_seq: r.get(11)?,
+                active_batch_id: r.get(12)?,
+                terminal_outcome: r.get(13)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            snap.turns.insert(row.turn_id.clone(), row);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT turn_id,seq,role,content_json FROM kernel_turn_messages WHERE project_id=?1 ORDER BY turn_id,seq",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(MessageRow {
+                turn_id: r.get(0)?,
+                seq: r.get(1)?,
+                role: r.get(2)?,
+                content_json: json_parse(r.get(3)?),
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            snap.messages
+                .entry(row.turn_id.clone())
+                .or_default()
+                .push(row);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT effect_id,kind,turn_id,batch_id,batch_ordinal,tool_call_id,state,input_json,resolution_json,idempotency_key,current_attempt_no FROM kernel_effects WHERE project_id=?1",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(EffectRow {
+                effect_id: r.get(0)?,
+                kind: r.get(1)?,
+                turn_id: r.get(2)?,
+                batch_id: r.get(3)?,
+                batch_ordinal: r.get(4)?,
+                tool_call_id: r.get(5)?,
+                state: r.get(6)?,
+                input_json: json_parse(r.get(7)?),
+                resolution_json: json_parse(r.get(8)?),
+                idempotency_key: r.get(9)?,
+                current_attempt_no: r.get(10)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            snap.effects.insert(row.effect_id.clone(), row);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT attempt_id,effect_id,attempt_no,retry_class,worker_id,lease_incarnation,lease_token_sha256,leased_wall_ms,lease_duration_ms,lease_expires_wall_ms,heartbeat_seq,started_wall_ms,completed_wall_ms,state FROM kernel_effect_attempts WHERE project_id=?1",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(AttemptRow {
+                attempt_id: r.get(0)?,
+                effect_id: r.get(1)?,
+                attempt_no: r.get(2)?,
+                retry_class: r.get(3)?,
+                worker_id: r.get(4)?,
+                lease_incarnation: r.get(5)?,
+                lease_token_sha256: r.get(6)?,
+                leased_wall_ms: r.get(7)?,
+                lease_duration_ms: r.get(8)?,
+                lease_expires_wall_ms: r.get(9)?,
+                heartbeat_seq: r.get(10)?,
+                started_wall_ms: r.get(11)?,
+                completed_wall_ms: r.get(12)?,
+                state: r.get(13)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            snap.attempts.insert(row.attempt_id.clone(), row);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT permission_id,turn_id,batch_id,ordinal,effect_id,state,decision FROM kernel_permissions WHERE project_id=?1",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(PermissionRow {
+                permission_id: r.get(0)?,
+                turn_id: r.get(1)?,
+                batch_id: r.get(2)?,
+                ordinal: r.get(3)?,
+                effect_id: r.get(4)?,
+                state: r.get(5)?,
+                decision: r.get(6)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            snap.permissions.insert(row.permission_id.clone(), row);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT usage_entry_id,effect_id,attempt_id,state FROM kernel_usage_entries WHERE project_id=?1",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(UsageRow {
+                usage_entry_id: r.get(0)?,
+                effect_id: r.get(1)?,
+                attempt_id: r.get(2)?,
+                state: r.get(3)?,
+            })
+        })?;
+        for row in rows {
+            snap.usage.push(row?);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT recovery_id,effect_id,state,opened_event_seq,reopen_count FROM kernel_recovery_items WHERE project_id=?1",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(RecoveryRow {
+                recovery_id: r.get(0)?,
+                effect_id: r.get(1)?,
+                state: r.get(2)?,
+                opened_event_seq: r.get(3)?,
+                reopen_count: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            snap.recovery.insert(row.effect_id.clone(), row);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,status,effect_id FROM kernel_tool_batch_items WHERE project_id=?1",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(BatchItemRow {
+                batch_id: r.get(0)?,
+                ordinal: r.get(1)?,
+                turn_id: r.get(2)?,
+                tool_call_id: r.get(3)?,
+                tool_name: r.get(4)?,
+                input_json: json_parse(r.get(5)?),
+                status: r.get(6)?,
+                effect_id: r.get(7)?,
+            })
+        })?;
+        for row in rows {
+            snap.batch_items.push(row?);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT command_id,kind,idempotency_key,payload_sha256,receipt_status,receipt_error_code FROM kernel_commands WHERE project_id=?1",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(CommandRow {
+                command_id: r.get(0)?,
+                kind: r.get(1)?,
+                idempotency_key: r.get(2)?,
+                payload_sha256: r.get(3)?,
+                receipt_status: r.get(4)?,
+                receipt_error_code: r.get(5)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            snap.commands
+                .entry((row.kind.clone(), row.idempotency_key.clone()))
+                .or_default()
+                .push(row);
+        }
+    }
+    Ok(snap)
+}

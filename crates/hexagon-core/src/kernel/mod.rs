@@ -10,9 +10,29 @@
 //! 表；不消费 legacy runtime，不改 legacy 写路径，不双写投影（spec §0 冻结）。
 
 pub mod canon;
+pub mod cmd;
+pub mod decider;
 #[cfg(test)]
 pub mod fixture;
 pub mod fixture_write;
+pub mod runtime;
+pub mod schema;
+pub mod writer;
+
+/// spec §2.1 fixture constants——shadow_fixture precondition 的 pure 验证基准。
+/// 它们不是测试私有值：decider 的窄 grammar 匹配依赖同一组常量（spec §3.8）。
+pub const FIXTURE_PROJECT_ID: &str = "p_kernel_r1";
+pub const FIXTURE_AGENT_ID: &str = "a0";
+pub const FIXTURE_INSTRUCTION: &str = "Run the kernel R1 golden fixture.";
+pub const SEED_SHA256: &str = "3f4425820c31534490af18d495cc2c7b3ba8ff53f911ced03675729304499835";
+pub const TAIL_SHA256: &str = "f85acd58d7ae7fd88f9d87756f41637bdd2434072f5ff83d646ca95c1b727713";
+pub const WRITE_SHA256: &str = "87bec775b4e7ac0d92529df7de2d14270d9124c8eb9c85cec8ce51ad986c4dfc";
+pub const WRITE_BYTE_LEN: u64 = 17;
+pub const WRITE_CONTENT: &str = "fixture-write-v1\n";
+pub const WRITE_TARGET_REL: &str = "out.txt";
+pub const FINAL_TEXT: &str = "kernel fixture final v1";
+/// legacy 当前 MAX_TOOL_ROUNDS（spec §2.1 dynamic tail rounds 行）。
+pub const MAX_TOOL_ROUNDS: i64 = 32;
 
 /// v1 全部 command/event row 的 schema_version（spec §4.6）。
 pub const SCHEMA_VERSION_V1: i64 = 1;
@@ -120,3 +140,22 @@ mod tests {
         assert!(!super::known_event_kind("turn_admission_rejected")); // spec §4.6：receipt 承载
     }
 }
+
+/// runtime 边界时钟（spec §3.5：wall clock 只在 envelope 盖章处进入决策
+/// 事实）。decider 绝不调用本函数——它在 writer/runtime/worker 侧。
+pub fn measure_wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// snapshot/dispatcher 共用的 JSON 解析小助手。
+pub fn schema_json(s: String) -> serde_json::Value {
+    serde_json::from_str(&s).unwrap_or(serde_json::Value::Null)
+}
+
+#[cfg(test)]
+mod decider_props;
+#[cfg(test)]
+mod p1_tests;

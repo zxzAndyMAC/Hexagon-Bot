@@ -1,0 +1,635 @@
+//! 单 writer command loop（R1-SPEC §3.2）——kernel_* 表的唯一写者。
+//!
+//! 纪律（spec 原文）：
+//! - 只有一个 `KernelWriter` 线程持有可写 SQLite connection；
+//! - queue 分 high/low lane：owner intent 优先于 worker bookkeeping，同 lane FIFO；
+//! - snapshot 在写锁外构造；`BEGIN IMMEDIATE` 开事务；事务内复核
+//!   `max(kernel_events.seq)`，不匹配则 reject/redecide 不得盲写；
+//! - 同一事务写 receipt/events/projections/outbox——SQLite commit 是原子
+//!   事实边界；commit 后才发布 postcommit notice；
+//! - 不得执行模型/工具/网络/文件副作用（本模块没有任何此类调用）。
+
+use super::cmd::{CommandEnvelope, Receipt, ReceiptStatus};
+use super::decider::{decide, DecisionBatch, Mutation};
+use super::schema::load_snapshot;
+use crate::measure;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// lane 结构（spec §3.2）：R1 不实现 CancelTurn，但 lane 结构必须存在，
+/// 避免后续架构倒退。owner intent（目前主要是 ResolvePermission）走 high。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    High,
+    Low,
+}
+
+pub fn lane_of(kind: &str) -> Lane {
+    match kind {
+        super::CMD_RESOLVE_PERMISSION | super::CMD_RESOLVE_RECOVERY => Lane::High,
+        _ => Lane::Low,
+    }
+}
+
+pub struct QueuedCommand {
+    pub envelope: CommandEnvelope,
+    pub reply: Sender<Receipt>,
+}
+
+enum WriterMsg {
+    Command(Box<QueuedCommand>),
+    Shutdown,
+}
+
+/// writer 句柄：提交命令 + 等 receipt（receipt 只在 commit 后发出——
+/// 这就是 spec §3.6 worker 等待的 committed ack）。
+#[derive(Clone)]
+pub struct WriterHandle {
+    tx: Sender<WriterMsg>,
+}
+
+impl WriterHandle {
+    /// 提交并阻塞等 committed receipt。exact duplicate 回显原 receipt。
+    pub fn submit(&self, envelope: CommandEnvelope) -> Receipt {
+        let (tx, rx) = channel();
+        self.tx
+            .send(WriterMsg::Command(Box::new(QueuedCommand {
+                envelope,
+                reply: tx,
+            })))
+            .expect("writer thread alive");
+        rx.recv().expect("writer thread replies")
+    }
+
+    /// 提交后立即返回——等 receipt 的时机由调用方控制（dispatcher/worker
+    /// 流水线重叠用）。返回的 Receiver 仍只在 commit 后有信。
+    pub fn submit_async(&self, envelope: CommandEnvelope) -> Receiver<Receipt> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(WriterMsg::Command(Box::new(QueuedCommand {
+                envelope,
+                reply: tx,
+            })))
+            .expect("writer thread alive");
+        rx
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(WriterMsg::Shutdown);
+    }
+}
+
+/// postcommit 通知（spec §3.2 步骤 6：commit 后才发布）。dispatcher 按
+/// notice 扫 outbox/投影，不发指令直改 effect 状态。
+#[derive(Debug, Clone)]
+pub struct PostCommitNotice {
+    pub command_kind: String,
+    pub max_event_seq: i64,
+}
+
+pub struct KernelWriter {
+    conn: Connection,
+    project_id: String,
+}
+
+impl KernelWriter {
+    /// 启动 writer 线程。`conn` 是本线程独占的可写连接（同一 project 任一
+    /// 时刻只有一个 runtime，spec §3.6 harness 串行纪律）。
+    pub fn spawn(
+        conn: Connection,
+        project_id: String,
+        notice_tx: Sender<PostCommitNotice>,
+    ) -> WriterHandle {
+        let (tx, rx) = channel::<WriterMsg>();
+        let writer = Self { conn, project_id };
+        std::thread::spawn(move || writer.run(rx, notice_tx));
+        WriterHandle { tx }
+    }
+
+    fn run(self, rx: Receiver<WriterMsg>, notice_tx: Sender<PostCommitNotice>) {
+        // high/low lane（spec §3.2）：channel 保序，lane 拆分在 drain 时做——
+        // 先把挂起的全部收进 lane，再按 high 优先弹出。
+        let mut high: VecDeque<Box<QueuedCommand>> = VecDeque::new();
+        let mut low: VecDeque<Box<QueuedCommand>> = VecDeque::new();
+        let mut open = true;
+        while open {
+            let first = if high.is_empty() && low.is_empty() {
+                match rx.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => break,
+                }
+            } else {
+                rx.try_recv().ok()
+            };
+            match first {
+                Some(WriterMsg::Command(q)) => match lane_of(&q.envelope.kind) {
+                    Lane::High => high.push_back(q),
+                    Lane::Low => low.push_back(q),
+                },
+                Some(WriterMsg::Shutdown) => open = false,
+                None => {}
+            }
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    WriterMsg::Command(q) => match lane_of(&q.envelope.kind) {
+                        Lane::High => high.push_back(q),
+                        Lane::Low => low.push_back(q),
+                    },
+                    WriterMsg::Shutdown => open = false,
+                }
+            }
+            let next = high.pop_front().or_else(|| low.pop_front());
+            let Some(queued) = next else {
+                if !open && high.is_empty() && low.is_empty() {
+                    break;
+                }
+                continue;
+            };
+            let outcome = self.process(&queued.envelope);
+            let kind = queued.envelope.kind.clone();
+            let _ = queued.reply.send(outcome.0);
+            if let Some(max_seq) = outcome.1 {
+                let _ = notice_tx.send(PostCommitNotice {
+                    command_kind: kind,
+                    max_event_seq: max_seq,
+                });
+            }
+        }
+    }
+
+    /// 单命令生命周期（spec §3.2 步骤 1-6）。measure span 词表按 spec §7.1。
+    fn process(&self, cmd: &CommandEnvelope) -> (Receipt, Option<i64>) {
+        let _total = measure::SpanGuard::new(
+            measure::KIND_KERNEL,
+            "kernel.command_total",
+            &[("command", cmd.kind.as_str())],
+        );
+        let batch = {
+            let _d = measure::SpanGuard::new(
+                measure::KIND_KERNEL,
+                "kernel.decide",
+                &[("command", cmd.kind.as_str())],
+            );
+            let snap = load_snapshot(&self.conn, &self.project_id).unwrap_or_default();
+            decide(&snap, &self.project_id, cmd)
+        };
+        let command_id = cmd.command_id(&self.project_id);
+        let receipt = Receipt {
+            command_id: command_id.clone(),
+            status: batch.receipt_status,
+            error_code: batch.receipt_error_code.clone(),
+        };
+        if !batch.write_command_row {
+            // exact duplicate：不写 row，回显原 receipt（spec §4.3）。
+            return (receipt, None);
+        }
+        let committed = {
+            let _c = measure::SpanGuard::new(
+                measure::KIND_KERNEL,
+                "kernel.commit_lock",
+                &[("command", cmd.kind.as_str())],
+            );
+            self.commit_batch(cmd, &command_id, batch)
+        };
+        match committed {
+            Ok(max_seq) => (receipt, Some(max_seq)),
+            Err(code) => (
+                Receipt {
+                    command_id,
+                    status: ReceiptStatus::Rejected,
+                    error_code: Some(code.into()),
+                },
+                None,
+            ),
+        }
+    }
+
+    /// BEGIN IMMEDIATE 单事务：receipt + events + projections。事务内复核
+    /// snapshot 版本（spec §3.2 步骤 4——单 writer 已结构性消除并发写者，
+    /// 复核仍保留：它验证 decider 合同并保护未来多入口重构）。
+    fn commit_batch(
+        &self,
+        cmd: &CommandEnvelope,
+        command_id: &str,
+        batch: DecisionBatch,
+    ) -> Result<i64, &'static str> {
+        let precheck_seq: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq),0) FROM kernel_events WHERE project_id=?1",
+                [&self.project_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "recheck_failed")?;
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|_| "begin_failed")?;
+        let result = self.commit_inner(cmd, command_id, &batch, precheck_seq);
+        match result {
+            Ok(max_seq) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|_| "commit_failed")?;
+                Ok(max_seq)
+            }
+            Err(code) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(code)
+            }
+        }
+    }
+
+    fn commit_inner(
+        &self,
+        cmd: &CommandEnvelope,
+        command_id: &str,
+        batch: &DecisionBatch,
+        precheck_seq: i64,
+    ) -> Result<i64, &'static str> {
+        // 事务内复核：写锁内版本与快照不一致即 reject/redecide。
+        let in_tx_seq: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq),0) FROM kernel_events WHERE project_id=?1",
+                [&self.project_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "recheck_failed")?;
+        if in_tx_seq != precheck_seq {
+            return Err("snapshot_version_conflict");
+        }
+        // 1. command receipt（append-only；trigger 守 UPDATE/DELETE）。
+        self.conn
+            .execute(
+                "INSERT INTO kernel_commands(project_id,command_id,kind,schema_version,idempotency_key,actor_kind,actor_id,process_incarnation,causation_event_seq,correlation_id,payload_json,payload_sha256,received_wall_ms,receipt_status,receipt_error_code)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                rusqlite::params![
+                    self.project_id,
+                    command_id,
+                    cmd.kind,
+                    super::SCHEMA_VERSION_V1,
+                    cmd.idempotency_key,
+                    cmd.actor_kind,
+                    cmd.actor_id,
+                    cmd.process_incarnation,
+                    cmd.causation_event_seq,
+                    cmd.correlation_id,
+                    crate::kernel::canon::canonical_string(&cmd.payload)
+                        .map_err(|_| "uncanonicalizable_payload")?,
+                    cmd.payload_sha256(),
+                    cmd.received_wall_ms,
+                    batch.receipt_status.as_str(),
+                    batch.receipt_error_code,
+                ],
+            )
+            .map_err(|_| "command_insert_failed")?;
+        // 2. domain events：seq 由 AUTOINCREMENT 分配，ordinal→seq 解析表。
+        let mut ordinal_to_seq: Vec<i64> = Vec::with_capacity(batch.events.len());
+        for (ordinal, ev) in batch.events.iter().enumerate() {
+            let event_id = crate::kernel::canon::kernel_id(
+                "kev_",
+                &[
+                    Value::String(self.project_id.clone()),
+                    Value::String(command_id.into()),
+                    Value::from(ordinal as i64),
+                ],
+                32,
+            );
+            self.conn
+                .execute(
+                    "INSERT INTO kernel_events(project_id,event_id,kind,schema_version,command_id,causation_event_seq,correlation_id,turn_id,payload_json,payload_sha256,wall_ms)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    rusqlite::params![
+                        self.project_id,
+                        event_id,
+                        ev.kind,
+                        super::SCHEMA_VERSION_V1,
+                        command_id,
+                        cmd.causation_event_seq,
+                        cmd.correlation_id,
+                        ev.turn_id,
+                        crate::kernel::canon::canonical_string(&ev.payload)
+                            .map_err(|_| "uncanonicalizable_payload")?,
+                        crate::kernel::canon::digest_canon(&ev.payload)
+                            .map_err(|_| "uncanonicalizable_payload")?,
+                        cmd.received_wall_ms,
+                    ],
+                )
+                .map_err(|_| "event_insert_failed")?;
+            ordinal_to_seq.push(self.conn.last_insert_rowid());
+        }
+        // 3. projection/outbox mutations。
+        for m in &batch.mutations {
+            apply_mutation(&self.conn, &self.project_id, m, &ordinal_to_seq)
+                .map_err(|_| "mutation_failed")?;
+        }
+        Ok(in_tx_seq + batch.events.len() as i64)
+    }
+}
+
+/// mutation 应用：ordinal 解析为事务内真实 event seq。
+fn apply_mutation(
+    conn: &Connection,
+    project_id: &str,
+    m: &Mutation,
+    ordinal_to_seq: &[i64],
+) -> Result<(), rusqlite::Error> {
+    let seq_of = |ordinal: usize| -> i64 { ordinal_to_seq.get(ordinal).copied().unwrap_or(0) };
+    match m {
+        Mutation::UpsertRuntimeMode {
+            mode,
+            updated_by,
+            updated_wall_ms,
+            epoch_event_ordinal,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_runtime_modes(project_id,mode,kernel_epoch_event_seq,updated_by,updated_wall_ms)
+                 VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode,kernel_epoch_event_seq=excluded.kernel_epoch_event_seq,updated_by=excluded.updated_by,updated_wall_ms=excluded.updated_wall_ms",
+                rusqlite::params![project_id, mode, seq_of(*epoch_event_ordinal), updated_by, updated_wall_ms],
+            )?;
+        }
+        Mutation::InsertTurn {
+            turn_id,
+            agent_id,
+            activation_root_turn_id,
+            state,
+            instruction,
+            instruction_sha256,
+            model_slot,
+            resolution_json,
+            resolution_sha256,
+            initial_tools_json,
+            initial_tools_sha256,
+            continuation_index,
+            round,
+            next_message_seq,
+            created_event_ordinal,
+            updated_event_ordinal,
+            created_wall_ms,
+            updated_wall_ms,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_turns(project_id,turn_id,agent_id,stage_run_id,activation_root_turn_id,state,instruction,instruction_sha256,model_slot,resolution_json,resolution_sha256,binding_resolution_id,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,active_batch_id,terminal_outcome,terminal_reason,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+                 VALUES(?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,NULL,?11,?12,?13,?14,?15,NULL,NULL,NULL,?16,?17,?18,?19)",
+                rusqlite::params![
+                    project_id, turn_id, agent_id, activation_root_turn_id, state, instruction,
+                    instruction_sha256, model_slot,
+                    crate::kernel::canon::canonical_string(resolution_json).unwrap_or_default(),
+                    resolution_sha256,
+                    crate::kernel::canon::canonical_string(initial_tools_json).unwrap_or_default(),
+                    initial_tools_sha256,
+                    continuation_index, round, next_message_seq,
+                    seq_of(*created_event_ordinal), seq_of(*updated_event_ordinal),
+                    created_wall_ms, updated_wall_ms,
+                ],
+            )?;
+        }
+        Mutation::UpdateTurnState {
+            turn_id,
+            state,
+            terminal_outcome,
+            terminal_reason,
+            continuation_index,
+            round,
+            next_message_seq,
+            active_batch_id,
+            updated_event_ordinal,
+            updated_wall_ms,
+        } => {
+            conn.execute(
+                "UPDATE kernel_turns SET state=?3,terminal_outcome=?4,terminal_reason=?5,continuation_index=?6,round=?7,next_message_seq=?8,active_batch_id=?9,updated_event_seq=?10,updated_wall_ms=?11 WHERE project_id=?1 AND turn_id=?2",
+                rusqlite::params![
+                    project_id, turn_id, state, terminal_outcome, terminal_reason,
+                    continuation_index, round, next_message_seq, active_batch_id,
+                    seq_of(*updated_event_ordinal), updated_wall_ms,
+                ],
+            )?;
+        }
+        Mutation::InsertMessage {
+            turn_id,
+            seq,
+            role,
+            content_json,
+            content_sha256,
+            origin_event_ordinal,
+            wall_ms,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_turn_messages(project_id,turn_id,seq,role,content_json,content_sha256,origin_event_seq,wall_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                rusqlite::params![
+                    project_id, turn_id, seq, role,
+                    crate::kernel::canon::canonical_string(content_json).unwrap_or_default(),
+                    content_sha256, seq_of(*origin_event_ordinal), wall_ms,
+                ],
+            )?;
+        }
+        Mutation::InsertEffect {
+            effect_id,
+            kind,
+            turn_id,
+            batch_id,
+            batch_ordinal,
+            tool_call_id,
+            state,
+            input_json,
+            input_sha256,
+            resolution_json,
+            resolution_sha256,
+            idempotency_key,
+            current_attempt_no,
+            created_event_ordinal,
+            updated_event_ordinal,
+            created_wall_ms,
+            updated_wall_ms,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_effects(project_id,effect_id,kind,turn_id,batch_id,batch_ordinal,tool_call_id,state,input_json,input_sha256,resolution_json,resolution_sha256,idempotency_key,current_attempt_no,not_before_wall_ms,outcome_json,terminal_error_code,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,NULL,NULL,?15,?16,?17,?18)",
+                rusqlite::params![
+                    project_id, effect_id, kind, turn_id, batch_id, batch_ordinal, tool_call_id,
+                    state,
+                    crate::kernel::canon::canonical_string(input_json).unwrap_or_default(),
+                    input_sha256,
+                    crate::kernel::canon::canonical_string(resolution_json).unwrap_or_default(),
+                    resolution_sha256,
+                    idempotency_key, current_attempt_no,
+                    seq_of(*created_event_ordinal), seq_of(*updated_event_ordinal),
+                    created_wall_ms, updated_wall_ms,
+                ],
+            )?;
+        }
+        Mutation::UpdateEffect {
+            effect_id,
+            state,
+            current_attempt_no,
+            outcome_json,
+            terminal_error_code,
+            updated_event_ordinal,
+            updated_wall_ms,
+        } => {
+            let outcome_str = outcome_json
+                .as_ref()
+                .map(|v| crate::kernel::canon::canonical_string(v).unwrap_or_default());
+            conn.execute(
+                "UPDATE kernel_effects SET state=?3,current_attempt_no=?4,outcome_json=?5,terminal_error_code=?6,updated_event_seq=?7,updated_wall_ms=?8 WHERE project_id=?1 AND effect_id=?2",
+                rusqlite::params![
+                    project_id, effect_id, state, current_attempt_no, outcome_str,
+                    terminal_error_code, seq_of(*updated_event_ordinal), updated_wall_ms,
+                ],
+            )?;
+        }
+        Mutation::InsertAttempt {
+            attempt_id,
+            effect_id,
+            attempt_no,
+            retry_class,
+            worker_id,
+            lease_incarnation,
+            lease_token_sha256,
+            leased_wall_ms,
+            lease_duration_ms,
+            lease_expires_wall_ms,
+            state,
+            created_event_ordinal,
+            updated_event_ordinal,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_effect_attempts(project_id,attempt_id,effect_id,attempt_no,retry_class,worker_id,lease_incarnation,lease_token_sha256,leased_wall_ms,lease_duration_ms,lease_expires_wall_ms,heartbeat_seq,last_heartbeat_wall_ms,started_wall_ms,completed_wall_ms,state,created_event_seq,updated_event_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,NULL,NULL,NULL,?12,?13,?14)",
+                rusqlite::params![
+                    project_id, attempt_id, effect_id, attempt_no, retry_class, worker_id,
+                    lease_incarnation, lease_token_sha256, leased_wall_ms, lease_duration_ms,
+                    lease_expires_wall_ms, state,
+                    seq_of(*created_event_ordinal), seq_of(*updated_event_ordinal),
+                ],
+            )?;
+        }
+        Mutation::UpdateAttempt {
+            attempt_id,
+            state,
+            started_wall_ms,
+            completed_wall_ms,
+            updated_event_ordinal,
+        } => {
+            // None = 保留原值（sql 层面用 COALESCE 语义手写）。
+            if let Some(started) = started_wall_ms {
+                conn.execute(
+                    "UPDATE kernel_effect_attempts SET state=?3,started_wall_ms=?4,updated_event_seq=?5 WHERE project_id=?1 AND attempt_id=?2",
+                    rusqlite::params![project_id, attempt_id, state, started, seq_of(*updated_event_ordinal)],
+                )?;
+            } else if let Some(completed) = completed_wall_ms {
+                conn.execute(
+                    "UPDATE kernel_effect_attempts SET state=?3,completed_wall_ms=?4,updated_event_seq=?5 WHERE project_id=?1 AND attempt_id=?2",
+                    rusqlite::params![project_id, attempt_id, state, completed, seq_of(*updated_event_ordinal)],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE kernel_effect_attempts SET state=?3,updated_event_seq=?4 WHERE project_id=?1 AND attempt_id=?2",
+                    rusqlite::params![project_id, attempt_id, state, seq_of(*updated_event_ordinal)],
+                )?;
+            }
+        }
+        Mutation::UpdateAttemptHeartbeat {
+            attempt_id,
+            heartbeat_seq,
+            last_heartbeat_wall_ms,
+            lease_expires_wall_ms,
+        } => {
+            // spec §4.5 唯一例外：updated_event_seq 保持上一个 domain event
+            // 不变，不得伪造 event seq——所以本 UPDATE 不碰该列。
+            conn.execute(
+                "UPDATE kernel_effect_attempts SET heartbeat_seq=?3,last_heartbeat_wall_ms=?4,lease_expires_wall_ms=?5 WHERE project_id=?1 AND attempt_id=?2",
+                rusqlite::params![project_id, attempt_id, heartbeat_seq, last_heartbeat_wall_ms, lease_expires_wall_ms],
+            )?;
+        }
+        Mutation::InsertUsageEntry {
+            usage_entry_id,
+            turn_id,
+            effect_id,
+            attempt_id,
+            state,
+            reserved_mc,
+            estimated_prompt_tokens,
+            output_limit,
+            actual_model,
+            prompt_known,
+            completion_known,
+            prompt_tokens,
+            completion_tokens,
+            cost_known,
+            cost_millicents,
+            price_basis,
+            evidence_json,
+            created_event_ordinal,
+            updated_event_ordinal,
+            created_wall_ms,
+            updated_wall_ms,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_usage_entries(project_id,usage_entry_id,turn_id,effect_id,attempt_id,state,reserved_mc,estimated_prompt_tokens,output_limit,actual_model,prompt_known,completion_known,prompt_tokens,completion_tokens,cost_known,cost_millicents,price_basis,evidence_json,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                rusqlite::params![
+                    project_id, usage_entry_id, turn_id, effect_id, attempt_id, state,
+                    reserved_mc, estimated_prompt_tokens, output_limit, actual_model,
+                    *prompt_known as i64, *completion_known as i64, prompt_tokens, completion_tokens,
+                    *cost_known as i64, cost_millicents, price_basis,
+                    crate::kernel::canon::canonical_string(evidence_json).unwrap_or_default(),
+                    seq_of(*created_event_ordinal), seq_of(*updated_event_ordinal),
+                    created_wall_ms, updated_wall_ms,
+                ],
+            )?;
+        }
+        Mutation::UpdateUsageEntry {
+            usage_entry_id,
+            state,
+            actual_model,
+            prompt_known,
+            completion_known,
+            prompt_tokens,
+            completion_tokens,
+            cost_known,
+            cost_millicents,
+            evidence_json,
+            updated_event_ordinal,
+            updated_wall_ms,
+        } => {
+            conn.execute(
+                "UPDATE kernel_usage_entries SET state=?3,actual_model=?4,prompt_known=?5,completion_known=?6,prompt_tokens=?7,completion_tokens=?8,cost_known=?9,cost_millicents=?10,evidence_json=?11,updated_event_seq=?12,updated_wall_ms=?13 WHERE project_id=?1 AND usage_entry_id=?2",
+                rusqlite::params![
+                    project_id, usage_entry_id, state, actual_model,
+                    *prompt_known as i64, *completion_known as i64, prompt_tokens, completion_tokens,
+                    *cost_known as i64, cost_millicents,
+                    crate::kernel::canon::canonical_string(evidence_json).unwrap_or_default(),
+                    seq_of(*updated_event_ordinal), updated_wall_ms,
+                ],
+            )?;
+        }
+        Mutation::InsertCheckpoint {
+            turn_id,
+            effect_id,
+            attempt_id,
+            checkpoint_seq,
+            kind,
+            content_json,
+            content_sha256,
+            byte_len,
+            origin_event_ordinal,
+            wall_ms,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_stream_checkpoints(project_id,turn_id,effect_id,attempt_id,checkpoint_seq,kind,content_json,content_sha256,byte_len,origin_event_seq,wall_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                rusqlite::params![
+                    project_id, turn_id, effect_id, attempt_id, checkpoint_seq, kind,
+                    crate::kernel::canon::canonical_string(content_json).unwrap_or_default(),
+                    content_sha256, byte_len, seq_of(*origin_event_ordinal), wall_ms,
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}

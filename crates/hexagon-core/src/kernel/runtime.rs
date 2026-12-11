@@ -1,0 +1,477 @@
+//! kernel runtime 组装（R1-SPEC §3.1/§3.6）：dispatcher + effect worker。
+//!
+//! 纪律（spec 原文）：
+//! - dispatcher commit 后扫 outbox、发 lease command、派 worker；不得直接
+//!   改 effect 状态（一切状态变更走 command）；
+//! - worker 在收到 start ack 前不得产生外部副作用——对 scripted provider，
+//!   调用 stream/complete 就算 I/O；
+//! - worker completion 只报告观察事实；decider 决定分类；
+//! - 模型/工具副作用只发生在 start ack 后；
+//! - R1 crash/golden harness 串行控制 runtime 生命周期：同一 fixture
+//!   project 任一时刻只启动一个 kernel runtime；跨进程互斥/fencing 不是
+//!   R1 已解决能力（不得冒充）。
+
+use super::cmd::CommandEnvelope;
+use super::writer::{KernelWriter, PostCommitNotice, WriterHandle};
+use crate::provider::{ChatRequest, Message, ModelProvider, Role};
+use rusqlite::Connection;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+/// runtime 构造参数。provider 按 model slot 注入——shadow_fixture 下只有
+/// scripted provider（spec §2.2：不引入真实网络不确定性）。
+pub struct RuntimeConfig {
+    pub project_id: String,
+    pub db_path: std::path::PathBuf,
+    pub providers: HashMap<String, Arc<dyn ModelProvider>>,
+    pub lease_duration_ms: i64,
+    /// 测试可注入 deterministic nonce；生产由调用方生成唯一值。command
+    /// caller 不得伪造为已有 incarnation（spec §3.6）。
+    pub process_incarnation: String,
+}
+
+pub struct KernelRuntime {
+    pub writer: WriterHandle,
+    pub project_id: String,
+    pub process_incarnation: String,
+    dispatcher_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    dispatcher_stop: Sender<()>,
+    /// 启动时刻（时钟在 runtime 边界，不进 decider）。
+    started: std::time::Instant,
+}
+
+impl KernelRuntime {
+    /// 启动 writer+dispatcher。调用方负责 harness 串行纪律（spec §3.6）。
+    pub fn start(config: RuntimeConfig) -> Result<Self, crate::db::DbError> {
+        let writer_conn = Connection::open(&config.db_path)?;
+        writer_conn.pragma_update(None, "journal_mode", "WAL")?;
+        writer_conn.pragma_update(None, "foreign_keys", "ON")?;
+        writer_conn.pragma_update(None, "busy_timeout", 5000_i64)?;
+        let read_conn = Connection::open(&config.db_path)?;
+        read_conn.pragma_update(None, "busy_timeout", 5000_i64)?;
+        let (notice_tx, notice_rx) = channel::<PostCommitNotice>();
+        let writer = KernelWriter::spawn(writer_conn, config.project_id.clone(), notice_tx);
+        let (stop_tx, stop_rx) = channel::<()>();
+        let dispatcher = Dispatcher {
+            project_id: config.project_id.clone(),
+            read_conn,
+            writer: writer.clone(),
+            providers: config.providers,
+            lease_duration_ms: config.lease_duration_ms,
+            process_incarnation: config.process_incarnation.clone(),
+            spawned: HashSet::new(),
+            tokens: HashMap::new(),
+        };
+        let join = std::thread::spawn(move || dispatcher.run(notice_rx, stop_rx));
+        Ok(Self {
+            writer,
+            project_id: config.project_id,
+            process_incarnation: config.process_incarnation,
+            dispatcher_join: Mutex::new(Some(join)),
+            dispatcher_stop: stop_tx,
+            started: std::time::Instant::now(),
+        })
+    }
+
+    /// envelope 盖章入口（spec §3.5）：received_wall_ms 由 runtime 在
+    /// submission 处盖章，worker/owner payload 自带时间只是 evidence。
+    pub fn envelope(&self, kind: &str, idempotency_key: String, payload: Value) -> CommandEnvelope {
+        let mut env = CommandEnvelope::new(
+            kind,
+            idempotency_key,
+            payload,
+            crate::kernel::measure_wall_ms(),
+        );
+        env.process_incarnation = self.process_incarnation.clone();
+        env
+    }
+
+    pub fn submit(
+        &self,
+        kind: &str,
+        idempotency_key: String,
+        payload: Value,
+    ) -> super::cmd::Receipt {
+        let env = self.envelope(kind, idempotency_key, payload);
+        self.writer.submit(env)
+    }
+
+    pub fn uptime(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.dispatcher_stop.send(());
+        self.writer.shutdown();
+        if let Some(join) = self.dispatcher_join.lock().unwrap().take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for KernelRuntime {
+    fn drop(&mut self) {
+        let _ = self.dispatcher_stop.send(());
+        self.writer.shutdown();
+    }
+}
+
+static TOKEN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct Dispatcher {
+    project_id: String,
+    read_conn: Connection,
+    writer: WriterHandle,
+    providers: HashMap<String, Arc<dyn ModelProvider>>,
+    lease_duration_ms: i64,
+    process_incarnation: String,
+    /// 已派 worker 的 attempt——内存调度状态，不是业务事实（重启后由
+    /// ScanRecovery 按 durable facts 重建，spec §6.5）。
+    spawned: HashSet<String>,
+    /// lease token 明文（只 hash 持久化；worker packet 携带明文用于
+    /// start/heartbeat/complete 的 generation 校验）。
+    tokens: HashMap<String, String>,
+}
+
+impl Dispatcher {
+    fn run(mut self, notice_rx: Receiver<PostCommitNotice>, stop_rx: Receiver<()>) {
+        // 启动即扫一遍（ConfigureKernel 前的命令面不存在 pending effect，
+        // 但 recovery 重启路径有——spec §6.5 pending 无 lease 可重新 dispatch）。
+        self.scan();
+        loop {
+            if stop_rx.try_recv().is_ok() {
+                break;
+            }
+            match notice_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(_) => self.scan(),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    /// commit 后扫 outbox（spec §3.1 dispatcher 责任）。只读查询——状态
+    /// 变更全走 command。
+    fn scan(&mut self) {
+        // 1. pending effects → lease。
+        let pending: Vec<(String, Option<String>, i64)> = (|| {
+            let mut st = self
+                .read_conn
+                .prepare(
+                    "SELECT effect_id,turn_id,current_attempt_no FROM kernel_effects WHERE project_id=?1 AND state='pending' ORDER BY created_event_seq",
+                )
+                .ok()?;
+            let rows = st
+                .query_map([&self.project_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))
+                })
+                .ok()?;
+            Some(rows.flatten().collect())
+        })()
+        .unwrap_or_default();
+        for (effect_id, _turn_id, current_attempt_no) in pending {
+            let attempt_no = current_attempt_no + 1;
+            // lease token 由 command submitter（本 dispatcher）生成——decider
+            // 外/runtime 边界，不污染 pure 面（spec §3.5）。
+            let token = format!(
+                "lt-{}-{}-{}",
+                self.process_incarnation,
+                crate::kernel::measure_wall_ms(),
+                TOKEN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let token_sha = crate::kernel::canon::sha256_hex(token.as_bytes());
+            let payload = serde_json::json!({
+                "effect_id": effect_id,
+                "attempt_no": attempt_no,
+                "worker_id": format!("w-{}", self.process_incarnation),
+                "lease_duration_ms": self.lease_duration_ms,
+                "lease_token_sha256": token_sha,
+            });
+            let mut env = CommandEnvelope::new(
+                super::CMD_LEASE_EFFECT,
+                super::cmd::lease_key(&effect_id, attempt_no),
+                payload,
+                crate::kernel::measure_wall_ms(),
+            );
+            env.process_incarnation = self.process_incarnation.clone();
+            env.actor_kind = "dispatcher".into();
+            env.actor_id = "dispatcher".into();
+            let receipt = self.writer.submit(env);
+            if receipt.status == super::cmd::ReceiptStatus::Accepted {
+                self.tokens.insert(effect_id.clone(), token);
+            }
+        }
+        // 2. leased attempts 未派 worker → materialize + spawn。
+        let leased: Vec<(String, String, String, Value, Value, Option<String>)> = (|| {
+            let mut st = self
+                .read_conn
+                .prepare(
+                    "SELECT a.attempt_id,a.effect_id,e.kind,e.input_json,e.resolution_json,e.turn_id
+                     FROM kernel_effect_attempts a JOIN kernel_effects e ON e.project_id=a.project_id AND e.effect_id=a.effect_id
+                     WHERE a.project_id=?1 AND a.state='leased' AND e.state='leased'",
+                )
+                .ok()?;
+            let rows = st
+                .query_map([&self.project_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        crate::kernel::schema_json(r.get::<_, String>(3)?),
+                        crate::kernel::schema_json(r.get::<_, String>(4)?),
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .ok()?;
+            Some(rows.flatten().collect())
+        })()
+        .unwrap_or_default();
+        for (attempt_id, effect_id, kind, input_json, resolution_json, turn_id) in leased {
+            if self.spawned.contains(&attempt_id) {
+                continue;
+            }
+            let Some(token) = self.tokens.get(&effect_id).cloned() else {
+                continue;
+            };
+            if kind != "model_request" {
+                // tool worker 属 P2。
+                continue;
+            }
+            let Some(turn_id) = turn_id else { continue };
+            // materialize：base facts + frozen env + materialize_wall_ms 全部
+            // 来自 durable facts——崩溃重放同一 attempt 不得重新观察（spec §3.3）。
+            let Some((request, _materialize_wall_ms)) = self.materialize_model_request(
+                &turn_id,
+                &input_json,
+                &resolution_json,
+                &effect_id,
+                &attempt_id,
+            ) else {
+                continue;
+            };
+            let model_slot = resolution_json["model_slot"]
+                .as_str()
+                .unwrap_or("default")
+                .to_string();
+            let Some(provider) = self.providers.get(&model_slot).cloned() else {
+                continue;
+            };
+            self.spawned.insert(attempt_id.clone());
+            let worker = ModelWorker {
+                writer: self.writer.clone(),
+                process_incarnation: self.process_incarnation.clone(),
+                effect_id,
+                attempt_id,
+                token,
+                request,
+                provider,
+            };
+            std::thread::spawn(move || worker.run());
+        }
+    }
+
+    /// spec §3.3：dispatcher 在 lease 后由 durable facts deterministic 生成
+    /// tail 并 materialize `ChatRequest`；禁止凭当前项目配置重组（§4.5）。
+    fn materialize_model_request(
+        &self,
+        turn_id: &str,
+        input_json: &Value,
+        resolution_json: &Value,
+        effect_id: &str,
+        attempt_id: &str,
+    ) -> Option<(ChatRequest, i64)> {
+        let through_seq = input_json["messages_through_seq"].as_i64()?;
+        let round = input_json["round_in_continuation"].as_i64()?;
+        let max_rounds = input_json["max_rounds"].as_i64()?;
+        // lease event payload 的 materialize_wall_ms 是唯一权威盖章。
+        let materialize_wall_ms: i64 = self
+            .read_conn
+            .query_row(
+                "SELECT json_extract(payload_json,'$.materialize_wall_ms') FROM kernel_events
+                 WHERE project_id=?1 AND kind='effect_lease_committed'
+                 AND json_extract(payload_json,'$.effect_id')=?2 AND json_extract(payload_json,'$.attempt_id')=?3
+                 ORDER BY seq DESC LIMIT 1",
+                rusqlite::params![self.project_id, effect_id, attempt_id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let (tools_json, model_slot): (String, String) = self
+            .read_conn
+            .query_row(
+                "SELECT initial_tools_json,model_slot FROM kernel_turns WHERE project_id=?1 AND turn_id=?2",
+                rusqlite::params![self.project_id, turn_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let frozen_env = resolution_json.pointer("/frozen_env").cloned().or_else(|| {
+            // frozen env 在 turn resolution（spec §3.3）——effect resolution
+            // 引用 resolution_sha256；从 turn resolution 取。
+            self.read_conn
+                .query_row(
+                    "SELECT json_extract(resolution_json,'$.frozen_env') FROM kernel_turns WHERE project_id=?1 AND turn_id=?2",
+                    rusqlite::params![self.project_id, turn_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+        })?;
+        let mut st = self
+            .read_conn
+            .prepare(
+                "SELECT role,content_json FROM kernel_turn_messages WHERE project_id=?1 AND turn_id=?2 AND seq<=?3 ORDER BY seq",
+            )
+            .ok()?;
+        let rows = st
+            .query_map(
+                rusqlite::params![self.project_id, turn_id, through_seq],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()?;
+        let mut messages: Vec<Message> = Vec::new();
+        for row in rows.flatten() {
+            let role = match row.0.as_str() {
+                "system" => Role::System,
+                "user" => Role::User,
+                "assistant" => Role::Assistant,
+                "tool" => Role::Tool,
+                _ => continue,
+            };
+            let content: Vec<crate::provider::ContentBlock> = serde_json::from_str(&row.1).ok()?;
+            messages.push(Message { role, content });
+        }
+        let tail_text = crate::kernel::decider::materialize_tail_text(
+            &frozen_env,
+            round,
+            max_rounds,
+            materialize_wall_ms,
+        );
+        messages.push(Message {
+            role: Role::User,
+            content: vec![crate::provider::ContentBlock::Text {
+                text: tail_text,
+                citations: None,
+            }],
+        });
+        let tools: Vec<crate::provider::ToolDef> = serde_json::from_str(&tools_json).ok()?;
+        let _ = model_slot;
+        Some((
+            ChatRequest {
+                model_slot: resolution_json["model_slot"]
+                    .as_str()
+                    .unwrap_or("default")
+                    .into(),
+                messages,
+                tools,
+                search_route: None,
+            },
+            materialize_wall_ms,
+        ))
+    }
+}
+
+/// model effect worker（spec §3.6 协议）：
+/// submit MarkEffectStarted → 等 committed ack → 之后才可 provider I/O →
+/// submit CompleteEffect exactly once。heartbeat 在 I/O 期间按 lease
+/// 节奏发出（scripted provider 同步返回，R1 fixture 心跳路径由 blocking
+/// fixture 构造，spec §7.2）。
+struct ModelWorker {
+    writer: WriterHandle,
+    process_incarnation: String,
+    effect_id: String,
+    attempt_id: String,
+    token: String,
+    request: ChatRequest,
+    provider: Arc<dyn ModelProvider>,
+}
+
+impl ModelWorker {
+    fn token_sha(&self) -> String {
+        crate::kernel::canon::sha256_hex(self.token.as_bytes())
+    }
+
+    fn envelope(&self, kind: &str, key: String, payload: Value) -> CommandEnvelope {
+        let mut env = CommandEnvelope::new(kind, key, payload, crate::kernel::measure_wall_ms());
+        env.process_incarnation = self.process_incarnation.clone();
+        env.actor_kind = "worker".into();
+        env.actor_id = format!("w-{}", self.process_incarnation);
+        env
+    }
+
+    fn run(self) {
+        // 1. start witness。
+        let start = self.envelope(
+            super::CMD_MARK_EFFECT_STARTED,
+            super::cmd::start_key(&self.effect_id, &self.attempt_id),
+            serde_json::json!({
+                "effect_id": self.effect_id,
+                "attempt_id": self.attempt_id,
+                "lease_token_sha256": self.token_sha(),
+                "started_wall_ms": crate::kernel::measure_wall_ms(),
+            }),
+        );
+        let receipt = self.writer.submit(start);
+        if receipt.status != super::cmd::ReceiptStatus::Accepted {
+            // typed loser：stale lease/attempt——不得产生外部副作用（spec §3.6）。
+            return;
+        }
+        // 2. ack 后才允许 I/O。 scripted provider 同步——heartbeat 对短调用
+        // 无窗口；blocking fixture 的心跳用例由专用 barrier provider 构造。
+        let outcome = self.provider.complete(&self.request);
+        // 3. completion 只报告观察事实（spec §3.6）；decider 决定分类。
+        let observation = match outcome {
+            Ok(resp) => {
+                let stop = match resp.stop {
+                    crate::provider::StopReason::EndTurn => "end_turn",
+                    crate::provider::StopReason::ToolUse => "tool_use",
+                    crate::provider::StopReason::MaxTokens => "max_tokens",
+                    crate::provider::StopReason::Error => "error",
+                };
+                serde_json::json!({
+                    "status": "ok",
+                    "stop_reason": stop,
+                    "content": serde_json::to_value(&resp.content).unwrap_or(Value::Null),
+                    "usage": {
+                        "observed_model": resp.usage.observed_model,
+                        "model_conflict": resp.usage.model_conflict,
+                        "unpriced": resp.usage.unpriced,
+                        "prompt_reported": resp.usage.prompt_reported,
+                        "completion_reported": resp.usage.completion_reported,
+                        "prompt_tokens": resp.usage.prompt_tokens,
+                        "completion_tokens": resp.usage.completion_tokens,
+                    },
+                })
+            }
+            Err(err) => {
+                let usage = err.usage();
+                let empty = crate::provider::Usage::default();
+                let usage = usage.unwrap_or(&empty);
+                serde_json::json!({
+                    "status": "error",
+                    "error_class": format!("{err:?}").split(' ').next().unwrap_or("unknown"),
+                    "usage": {
+                        "observed_model": usage.observed_model.clone(),
+                        "model_conflict": usage.model_conflict,
+                        "unpriced": usage.unpriced,
+                        "prompt_reported": usage.prompt_reported,
+                        "completion_reported": usage.completion_reported,
+                        "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                    },
+                })
+            }
+        };
+        let complete = self.envelope(
+            super::CMD_COMPLETE_EFFECT,
+            super::cmd::complete_key(&self.effect_id, &self.attempt_id),
+            serde_json::json!({
+                "effect_id": self.effect_id,
+                "attempt_id": self.attempt_id,
+                "lease_token_sha256": self.token_sha(),
+                "observation": observation,
+            }),
+        );
+        let _ = self.writer.submit(complete);
+    }
+}

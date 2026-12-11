@@ -11,16 +11,16 @@
 
 use std::path::PathBuf;
 
-pub const FIXTURE_PROJECT_ID: &str = "p_kernel_r1";
-pub const FIXTURE_AGENT_ID: &str = "a0";
+pub use super::FIXTURE_AGENT_ID;
+pub use super::FIXTURE_PROJECT_ID;
 pub const FIXTURE_ROLE: &str = "builder";
-pub const FIXTURE_INSTRUCTION: &str = "Run the kernel R1 golden fixture.";
+pub use super::FIXTURE_INSTRUCTION;
 pub const SEED_BYTES: &[u8] = b"seed-v1\n";
 pub const TAIL_BYTES: &[u8] = b"tail-canary-v1\n";
-pub const SEED_SHA256: &str = "3f4425820c31534490af18d495cc2c7b3ba8ff53f911ced03675729304499835";
-pub const TAIL_SHA256: &str = "f85acd58d7ae7fd88f9d87756f41637bdd2434072f5ff83d646ca95c1b727713";
-pub const WRITE_TARGET_REL: &str = "out.txt";
-pub const FINAL_TEXT: &str = "kernel fixture final v1";
+pub use super::FINAL_TEXT;
+pub use super::SEED_SHA256;
+pub use super::TAIL_SHA256;
+pub use super::WRITE_TARGET_REL;
 pub const TOOL_CALL_READ_SEED: &str = "call_read_seed";
 pub const TOOL_CALL_WRITE_OUT: &str = "call_write_out";
 pub const TOOL_CALL_READ_TAIL: &str = "call_read_tail";
