@@ -1,0 +1,78 @@
+{
+  "gate": {
+    "criterion": "kernel.commit_lock nearest-rank p95 < 10ms per core kind + aggregate",
+    "failures": [],
+    "pass": true
+  },
+  "machine": {
+    "cpu": "Apple M3 Pro",
+    "model": "Mac15,6",
+    "os": "ProductName:\t\tmacOS; ProductVersion:\t\t26.6.2; BuildVersion:\t\t25G83; ",
+    "profile": "release"
+  },
+  "scan_rows_excluded": 20,
+  "spans": {
+    "CompleteEffect": {
+      "count": 420,
+      "max_ms": 4.061042,
+      "p50_ms": 0.37887499999999996,
+      "p95_ms": 0.6677919999999999,
+      "p99_ms": 1.074167
+    },
+    "HeartbeatEffect": {
+      "count": 60,
+      "max_ms": 0.14750000000000002,
+      "p50_ms": 0.097458,
+      "p95_ms": 0.11875,
+      "p99_ms": 0.14750000000000002
+    },
+    "LeaseEffect": {
+      "count": 420,
+      "max_ms": 1.918917,
+      "p50_ms": 0.234125,
+      "p95_ms": 0.37074999999999997,
+      "p99_ms": 1.12225
+    },
+    "MarkEffectStarted": {
+      "count": 420,
+      "max_ms": 3.184542,
+      "p50_ms": 0.16958399999999998,
+      "p95_ms": 0.279708,
+      "p99_ms": 0.83475
+    },
+    "ResolvePermission": {
+      "count": 105,
+      "max_ms": 4.521916,
+      "p50_ms": 0.22995900000000002,
+      "p95_ms": 0.469167,
+      "p99_ms": 0.730333
+    },
+    "SubmitTurn": {
+      "count": 105,
+      "max_ms": 0.720209,
+      "p50_ms": 0.28687500000000005,
+      "p95_ms": 0.387125,
+      "p99_ms": 0.481375
+    },
+    "aggregate": {
+      "count": 1530,
+      "max_ms": 4.521916,
+      "p50_ms": 0.242416,
+      "p95_ms": 0.478708,
+      "p99_ms": 0.9808749999999999
+    }
+  },
+  "write_amplification": {
+    "command_payload_bytes_total": 621725,
+    "db_bytes_total": 9744384,
+    "row_counts_final_project": {
+      "kernel_commands": 282,
+      "kernel_effect_attempts": 80,
+      "kernel_effects": 80,
+      "kernel_events": 601
+    },
+    "wal_bytes_total": 21255240,
+    "wal_checkpoint_log_frames": 4251,
+    "wal_checkpointed_frames": 4251
+  }
+}

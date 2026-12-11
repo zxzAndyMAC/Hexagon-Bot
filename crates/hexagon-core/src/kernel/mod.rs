@@ -167,3 +167,5 @@ mod p1_tests;
 mod p2_tests;
 #[cfg(test)]
 mod p4_tests;
+#[cfg(test)]
+mod p5_latency;

@@ -38,7 +38,22 @@ pub struct FixtureLayout {
 impl FixtureLayout {
     /// 建一份干净副本：seed/tail 落盘、out.txt 缺席、无 extra 内容面。
     pub fn build() -> std::io::Result<Self> {
-        let guard = tempfile::tempdir()?;
+        Self::build_in(None)
+    }
+
+    /// latency gate 专用：显式指定父目录——外接盘是构建产物纪律
+    /// （CARGO_TARGET_DIR 19Gi），不是机器基准存储；fixture db 很小，
+    /// commit latency 必须测机器内置盘否则测的是 USB 总线不是内核
+    /// 写路径（artifact 注明机器与盘）。
+    pub fn build_internal_tmp() -> std::io::Result<Self> {
+        Self::build_in(Some(std::path::Path::new("/tmp")))
+    }
+
+    fn build_in(parent: Option<&std::path::Path>) -> std::io::Result<Self> {
+        let guard = match parent {
+            Some(p) => tempfile::tempdir_in(p)?,
+            None => tempfile::tempdir()?,
+        };
         let root = guard.path().join("project");
         let instrumentation = guard.path().join("instrumentation");
         std::fs::create_dir_all(&root)?;

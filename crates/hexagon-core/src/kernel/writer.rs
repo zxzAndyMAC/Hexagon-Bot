@@ -194,9 +194,17 @@ impl KernelWriter {
 
     /// 单命令生命周期（spec §3.2 步骤 1-6）。measure span 词表按 spec §7.1。
     fn process(&self, cmd: &CommandEnvelope) -> (Receipt, Option<i64>) {
+        // ScanRecovery 的诊断面独立词表（spec §7.1：kernel.recovery_scan
+        // 不进普通 p95 gate——扫描是 startup 一次性大事务，混进 command_
+        // total 会污染核心 kind 的延迟口径）。
+        let total_span = if cmd.kind == super::CMD_SCAN_RECOVERY {
+            "kernel.recovery_scan"
+        } else {
+            "kernel.command_total"
+        };
         let _total = measure::SpanGuard::new(
             measure::KIND_KERNEL,
-            "kernel.command_total",
+            total_span,
             &[("command", cmd.kind.as_str())],
         );
         let batch = {
