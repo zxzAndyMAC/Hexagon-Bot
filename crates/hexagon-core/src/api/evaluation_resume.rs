@@ -472,7 +472,7 @@ impl Workbench {
                                 "tool_tail_not_started",
                                 std::time::Instant::now(),
                             );
-                            resume_error(call_id,"Host did not prepare or start this call. No execution result exists; do not assume success.".into())
+                            resume_error(call_id, crate::turn::NOT_STARTED_PLACEHOLDER.into())
                         };
                         results.push(result);
                     }
@@ -735,7 +735,7 @@ impl Workbench {
                 id.to_owned(), &action.tool, &value,
                 (action.tool == "load_skill").then(|| action.id.clone()),
             ),
-            Ok(Some(CallOutcome::Denied(reason)))=>resume_error(id,format!("denied: {reason}")),
+            Ok(Some(CallOutcome::Denied(reason)))=>resume_error(id,crate::turn::denied_resume_content(&reason)),
             Err(crate::tools::ToolError::Exec(reason)) if action.state=="failed"=>resume_error(id,format!("error: {reason}")),
             Err(crate::tools::ToolError::OutcomeUnknown(_)) if crate::actions::has_resolution(&self.db,&action.id)?=>
                 self.resolved_unknown_result(id, &action.id)?,

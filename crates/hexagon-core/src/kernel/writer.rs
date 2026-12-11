@@ -608,6 +608,113 @@ fn apply_mutation(
                 ],
             )?;
         }
+        Mutation::InsertBatchItem {
+            batch_id,
+            ordinal,
+            turn_id,
+            tool_call_id,
+            tool_name,
+            input_json,
+            input_sha256,
+            status,
+            effect_id,
+            result_class,
+            result_json,
+            canonical_result_json,
+            placeholder_reason,
+            created_event_ordinal,
+            updated_event_ordinal,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_tool_batch_items(project_id,batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,input_sha256,status,effect_id,result_class,result_json,canonical_result_json,placeholder_reason,created_event_seq,updated_event_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                rusqlite::params![
+                    project_id, batch_id, ordinal, turn_id, tool_call_id, tool_name,
+                    crate::kernel::canon::canonical_string(input_json).unwrap_or_default(),
+                    input_sha256, status, effect_id, result_class,
+                    result_json.as_ref().map(|v| crate::kernel::canon::canonical_string(v).unwrap_or_default()),
+                    canonical_result_json.as_ref().map(|v| crate::kernel::canon::canonical_string(v).unwrap_or_default()),
+                    placeholder_reason,
+                    seq_of(*created_event_ordinal), seq_of(*updated_event_ordinal),
+                ],
+            )?;
+        }
+        Mutation::UpdateBatchItem {
+            batch_id,
+            ordinal,
+            status,
+            effect_id,
+            result_class,
+            result_json,
+            canonical_result_json,
+            placeholder_reason,
+            updated_event_ordinal,
+        } => {
+            // None 字段 = 保留原值（与 UpdateAttempt 同一 COALESCE 纪律）。
+            conn.execute(
+                "UPDATE kernel_tool_batch_items SET status=?4,
+                 effect_id=COALESCE(?5,effect_id),
+                 result_class=COALESCE(?6,result_class),
+                 result_json=COALESCE(?7,result_json),
+                 canonical_result_json=COALESCE(?8,canonical_result_json),
+                 placeholder_reason=COALESCE(?9,placeholder_reason),
+                 updated_event_seq=?10
+                 WHERE project_id=?1 AND batch_id=?2 AND ordinal=?3",
+                rusqlite::params![
+                    project_id,
+                    batch_id,
+                    ordinal,
+                    status,
+                    effect_id,
+                    result_class,
+                    result_json
+                        .as_ref()
+                        .map(|v| crate::kernel::canon::canonical_string(v).unwrap_or_default()),
+                    canonical_result_json
+                        .as_ref()
+                        .map(|v| crate::kernel::canon::canonical_string(v).unwrap_or_default()),
+                    placeholder_reason,
+                    seq_of(*updated_event_ordinal),
+                ],
+            )?;
+        }
+        Mutation::InsertPermission {
+            permission_id,
+            turn_id,
+            batch_id,
+            ordinal,
+            effect_id,
+            request_event_ordinal,
+            created_wall_ms,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_permissions(project_id,permission_id,turn_id,batch_id,ordinal,effect_id,state,decision,decision_actor,scope,reason,request_event_seq,decision_event_seq,created_wall_ms,decision_wall_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,'pending',NULL,NULL,NULL,NULL,?7,NULL,?8,NULL)",
+                rusqlite::params![
+                    project_id, permission_id, turn_id, batch_id, ordinal, effect_id,
+                    seq_of(*request_event_ordinal), created_wall_ms,
+                ],
+            )?;
+        }
+        Mutation::UpdatePermission {
+            permission_id,
+            state,
+            decision,
+            decision_actor,
+            scope,
+            reason,
+            decision_event_ordinal,
+            decision_wall_ms,
+        } => {
+            conn.execute(
+                "UPDATE kernel_permissions SET state=?3,decision=?4,decision_actor=?5,scope=?6,reason=?7,decision_event_seq=?8,decision_wall_ms=?9
+                 WHERE project_id=?1 AND permission_id=?2",
+                rusqlite::params![
+                    project_id, permission_id, state, decision, decision_actor, scope, reason,
+                    seq_of(*decision_event_ordinal), decision_wall_ms,
+                ],
+            )?;
+        }
         Mutation::InsertCheckpoint {
             turn_id,
             effect_id,

@@ -171,6 +171,53 @@ pub enum Mutation {
         updated_event_ordinal: usize,
         updated_wall_ms: i64,
     },
+    InsertBatchItem {
+        batch_id: String,
+        ordinal: i64,
+        turn_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        input_json: Value,
+        input_sha256: String,
+        status: String,
+        effect_id: Option<String>,
+        result_class: Option<String>,
+        result_json: Option<Value>,
+        canonical_result_json: Option<Value>,
+        placeholder_reason: Option<String>,
+        created_event_ordinal: usize,
+        updated_event_ordinal: usize,
+    },
+    UpdateBatchItem {
+        batch_id: String,
+        ordinal: i64,
+        status: String,
+        effect_id: Option<String>,
+        result_class: Option<String>,
+        result_json: Option<Value>,
+        canonical_result_json: Option<Value>,
+        placeholder_reason: Option<String>,
+        updated_event_ordinal: usize,
+    },
+    InsertPermission {
+        permission_id: String,
+        turn_id: String,
+        batch_id: String,
+        ordinal: i64,
+        effect_id: String,
+        request_event_ordinal: usize,
+        created_wall_ms: i64,
+    },
+    UpdatePermission {
+        permission_id: String,
+        state: String,
+        decision: String,
+        decision_actor: String,
+        scope: String,
+        reason: Option<String>,
+        decision_event_ordinal: usize,
+        decision_wall_ms: i64,
+    },
     InsertCheckpoint {
         turn_id: String,
         effect_id: String,
@@ -380,9 +427,10 @@ pub fn decide(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope) -
         super::CMD_MARK_EFFECT_STARTED => decide_mark_started(snap, project_id, cmd),
         super::CMD_HEARTBEAT_EFFECT => decide_heartbeat(snap, project_id, cmd),
         super::CMD_COMPLETE_EFFECT => decide_complete(snap, project_id, cmd),
-        // P2/P4 面：typed 拒绝是 fail-closed 正确形态，不是缺实现。
-        super::CMD_RESOLVE_PERMISSION | super::CMD_SCAN_RECOVERY | super::CMD_RESOLVE_RECOVERY => {
-            DecisionBatch::rejected("unsupported_in_r1_p1")
+        super::CMD_RESOLVE_PERMISSION => decide_resolve_permission(snap, project_id, cmd),
+        // P4 面：typed 拒绝是 fail-closed 正确形态，不是缺实现。
+        super::CMD_SCAN_RECOVERY | super::CMD_RESOLVE_RECOVERY => {
+            DecisionBatch::rejected("unsupported_in_r1_p2")
         }
         _ => DecisionBatch::rejected("unknown_command_kind"),
     }
@@ -662,6 +710,1177 @@ fn decide_submit_turn(
         },
     ];
     let _ = (base0, base1);
+    DecisionBatch::accepted(events, mutations)
+}
+
+// ---------- P2：tool batch + permission 竖切 ----------
+
+/// spec §4.3：batch_id = `kbatch_` + sha256(project_id, turn_id,
+/// continuation_index, round_in_continuation, assistant_message_seq) 前 32 hex。
+pub fn batch_id_of(
+    project_id: &str,
+    turn_id: &str,
+    continuation_index: i64,
+    round: i64,
+    assistant_message_seq: i64,
+) -> String {
+    crate::kernel::canon::kernel_id(
+        "kbatch_",
+        &[
+            json!(project_id),
+            json!(turn_id),
+            json!(continuation_index),
+            json!(round),
+            json!(assistant_message_seq),
+        ],
+        32,
+    )
+}
+
+/// spec §4.3：permission_id = `kperm_` + sha256(project_id, turn_id, batch_id,
+/// ordinal) 前 32 hex。
+pub fn permission_id_of(project_id: &str, turn_id: &str, batch_id: &str, ordinal: i64) -> String {
+    crate::kernel::canon::kernel_id(
+        "kperm_",
+        &[
+            json!(project_id),
+            json!(turn_id),
+            json!(batch_id),
+            json!(ordinal),
+        ],
+        32,
+    )
+}
+
+/// tool effect logical identity（spec §4.3 固定 canonical 形状）。
+pub fn tool_logical_identity(
+    turn_id: &str,
+    batch_id: &str,
+    ordinal: i64,
+    tool_call_id: &str,
+) -> Value {
+    json!({
+        "kind": "tool",
+        "turn_id": turn_id,
+        "batch_id": batch_id,
+        "ordinal": ordinal,
+        "tool_call_id": tool_call_id,
+    })
+}
+
+/// R1 窄权限文法（spec §3.8）：完全匹配才 allow/ask；其余一律 unsupported，
+/// 不得转 owner ask，不得自动 allow。fail-closed 代价模型：false negative
+/// （误拒一个理论上合法的输入）花一次 fixture 重设；false positive（误放行/
+/// 误问 owner）花一次未审副作用或语义膨胀——本实现坚决偏向误拒侧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowClass {
+    Allow,
+    Ask,
+    Unsupported,
+}
+
+pub fn narrow_classify(tool_name: &str, input: &Value) -> NarrowClass {
+    match tool_name {
+        "fs_read" => {
+            if input == &json!({"path":"seed.txt"}) || input == &json!({"path":"tail.txt"}) {
+                NarrowClass::Allow
+            } else {
+                NarrowClass::Unsupported
+            }
+        }
+        "fixture_write_file" => {
+            if input == &crate::kernel::fixture_write::FixtureWriteFile::golden_input() {
+                NarrowClass::Ask
+            } else {
+                NarrowClass::Unsupported
+            }
+        }
+        _ => NarrowClass::Unsupported,
+    }
+}
+
+/// canonical success result（spec §5.3 规则 8）：必须复用 legacy
+/// `turn::tool_result_block` 同一实现，禁止手抄字符串后两边漂移。
+pub fn canonical_success_result(tool_use_id: &str, tool_name: &str, output: &Value) -> Value {
+    serde_json::to_value(crate::turn::tool_result_block(
+        tool_use_id.to_string(),
+        tool_name,
+        output,
+        None,
+    ))
+    .expect("tool result block serializes")
+}
+
+/// canonical error/placeholder result——shape 与 legacy `resume_error` 一致
+/// （is_error=true、无 images、无 load_action；load_action serde skip）。
+pub fn canonical_error_result(tool_use_id: &str, content: String) -> Value {
+    serde_json::to_value(crate::provider::ContentBlock::ToolResult {
+        load_action: None,
+        tool_use_id: tool_use_id.into(),
+        content,
+        is_error: true,
+        images: vec![],
+    })
+    .expect("tool result serializes")
+}
+
+/// unsupported typed outcome 的 canonical result（spec §5.5 case 5：typed
+/// unsupported_in_r1，不 lease、不执行、不产生 owner ask）。
+pub fn canonical_unsupported_result(tool_use_id: &str) -> Value {
+    canonical_error_result(
+        tool_use_id,
+        "unsupported_in_r1: input outside kernel narrow grammar".into(),
+    )
+}
+
+/// not_started tail placeholder（spec §5.3 规则 8）：复用 evaluation_resume
+/// 同一常量，禁止手抄漂移。
+pub fn canonical_not_started_result(tool_use_id: &str) -> Value {
+    canonical_error_result(tool_use_id, crate::turn::NOT_STARTED_PLACEHOLDER.into())
+}
+
+/// 批内 item 的决策期画像。
+struct BatchItemPlan {
+    ordinal: i64,
+    tool_call_id: String,
+    tool_name: String,
+    input: Value,
+    class: NarrowClass,
+}
+
+/// tool effect intent 创建（decision/completion/deny 三处共用）：logical
+/// identity、idempotency key、input/resolution digest 全部 deterministic。
+#[allow(clippy::too_many_arguments)]
+fn tool_effect_insert(
+    project_id: &str,
+    turn: &super::schema::TurnRow,
+    batch_id: &str,
+    item: &BatchItemPlan,
+    initial_state: &str,
+    wall: i64,
+    event_ordinal: usize,
+) -> (String, Mutation) {
+    let logical_identity =
+        tool_logical_identity(&turn.turn_id, batch_id, item.ordinal, &item.tool_call_id);
+    let effect_input = json!({
+        "kind": "tool",
+        "tool_name": item.tool_name,
+        "tool_call_id": item.tool_call_id,
+        "batch_id": batch_id,
+        "ordinal": item.ordinal,
+        "input": item.input,
+    });
+    let input_sha = crate::kernel::canon::digest_canon(&effect_input).expect("input canonical");
+    let effect_resolution = json!({
+        "tools_sha256": turn.initial_tools_sha256,
+        "resolution_sha256": turn.resolution_sha256,
+    });
+    let effect_resolution_sha =
+        crate::kernel::canon::digest_canon(&effect_resolution).expect("canonical");
+    let effect_id = effect_id_of(project_id, &turn.turn_id, &logical_identity);
+    let idem_key = effect_idem_key(
+        project_id,
+        "tool",
+        &logical_identity,
+        &input_sha,
+        &effect_resolution_sha,
+    );
+    (
+        effect_id.clone(),
+        Mutation::InsertEffect {
+            effect_id,
+            kind: "tool".into(),
+            turn_id: Some(turn.turn_id.clone()),
+            batch_id: Some(batch_id.into()),
+            batch_ordinal: Some(item.ordinal),
+            tool_call_id: Some(item.tool_call_id.clone()),
+            state: initial_state.into(),
+            input_json: effect_input,
+            input_sha256: input_sha,
+            resolution_json: effect_resolution,
+            resolution_sha256: effect_resolution_sha,
+            idempotency_key: idem_key,
+            current_attempt_no: 0,
+            created_event_ordinal: event_ordinal,
+            updated_event_ordinal: event_ordinal,
+            created_wall_ms: wall,
+            updated_wall_ms: wall,
+        },
+    )
+}
+
+/// 下一个 model intent（continuation close-out 共用）。
+#[allow(clippy::too_many_arguments)]
+fn model_intent_insert(
+    project_id: &str,
+    turn: &super::schema::TurnRow,
+    continuation_index: i64,
+    round: i64,
+    messages_through_seq: i64,
+    wall: i64,
+    event_ordinal: usize,
+) -> (String, Mutation) {
+    let logical_identity = model_logical_identity(&turn.turn_id, continuation_index, round);
+    let effect_input = json!({
+        "kind": "model_request",
+        "continuation_index": continuation_index,
+        "round_in_continuation": round,
+        "messages_through_seq": messages_through_seq,
+        "max_rounds": crate::kernel::MAX_TOOL_ROUNDS,
+    });
+    let input_sha = crate::kernel::canon::digest_canon(&effect_input).expect("input canonical");
+    let effect_resolution = json!({
+        "model_slot": turn.model_slot,
+        "tools_sha256": turn.initial_tools_sha256,
+        "resolution_sha256": turn.resolution_sha256,
+    });
+    let effect_resolution_sha =
+        crate::kernel::canon::digest_canon(&effect_resolution).expect("canonical");
+    let effect_id = effect_id_of(project_id, &turn.turn_id, &logical_identity);
+    let idem_key = effect_idem_key(
+        project_id,
+        "model_request",
+        &logical_identity,
+        &input_sha,
+        &effect_resolution_sha,
+    );
+    (
+        effect_id.clone(),
+        Mutation::InsertEffect {
+            effect_id,
+            kind: "model_request".into(),
+            turn_id: Some(turn.turn_id.clone()),
+            batch_id: None,
+            batch_ordinal: None,
+            tool_call_id: None,
+            state: "pending".into(),
+            input_json: effect_input,
+            input_sha256: input_sha,
+            resolution_json: effect_resolution,
+            resolution_sha256: effect_resolution_sha,
+            idempotency_key: idem_key,
+            current_attempt_no: 0,
+            created_event_ordinal: event_ordinal,
+            updated_event_ordinal: event_ordinal,
+            created_wall_ms: wall,
+            updated_wall_ms: wall,
+        },
+    )
+}
+
+/// spec §3.6 步骤 1：`tool_batch_decided` 创建全部 batch item rows（含 tail
+/// 的 ordering/placeholder 位置），但只为当前可调度 ordinal 创建 logical
+/// effect intent；permission block 之后的 tail 永远没有 effect row。
+#[allow(clippy::too_many_arguments)]
+fn decide_tool_batch(
+    snap: &DeciderSnapshot,
+    project_id: &str,
+    cmd: &CommandEnvelope,
+    effect: &super::schema::EffectRow,
+    attempt: &super::schema::AttemptRow,
+    turn: &super::schema::TurnRow,
+    usage_entry_id: &str,
+    usage: &Value,
+    prompt_known: bool,
+    completion_known: bool,
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
+    blocks: &[Value],
+) -> DecisionBatch {
+    let wall = cmd.received_wall_ms;
+    let turn_id = turn.turn_id.clone();
+    // 内容面窄化：只接受 text/tool_use block；opaque native/thinking/image/
+    // citation 出局（spec §2.2）。
+    let mut items: Vec<BatchItemPlan> = Vec::new();
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("text") => {}
+            Some("tool_use") => {
+                let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else {
+                    return DecisionBatch::rejected("malformed_observation");
+                };
+                let input = block["input"].clone();
+                if !input.is_object() {
+                    return DecisionBatch::rejected("malformed_observation");
+                }
+                let class = narrow_classify(name, &input);
+                items.push(BatchItemPlan {
+                    ordinal: items.len() as i64,
+                    tool_call_id: id.into(),
+                    tool_name: name.into(),
+                    input,
+                    class,
+                });
+            }
+            _ => return DecisionBatch::rejected("unsupported_in_r1"),
+        }
+    }
+    if items.is_empty() {
+        return DecisionBatch::rejected("malformed_observation");
+    }
+    let assistant_seq = turn.next_message_seq;
+    let batch_id = batch_id_of(
+        project_id,
+        &turn_id,
+        turn.continuation_index,
+        turn.round,
+        assistant_seq,
+    );
+    let content_json = json!(blocks);
+
+    // 事件序：0 model_output_observed / 1 usage_settled / 2 effect_finished /
+    // 3 tool_batch_decided / 4 effect_intent_committed / 5 permission_requested。
+    let mut events = vec![
+        NewEvent {
+            kind: super::EV_MODEL_OUTPUT_OBSERVED.into(),
+            turn_id: Some(turn_id.clone()),
+            payload: json!({
+                "effect_id": effect.effect_id,
+                "attempt_id": attempt.attempt_id,
+                "outcome": "ok",
+                "stop_reason": "tool_use",
+                "content": content_json,
+                "usage": usage,
+            }),
+        },
+        NewEvent {
+            kind: super::EV_USAGE_SETTLED.into(),
+            turn_id: Some(turn_id.clone()),
+            payload: json!({
+                "usage_entry_id": usage_entry_id,
+                "prompt_known": prompt_known,
+                "completion_known": completion_known,
+            }),
+        },
+        NewEvent {
+            kind: super::EV_EFFECT_FINISHED.into(),
+            turn_id: Some(turn_id.clone()),
+            payload: json!({
+                "effect_id": effect.effect_id,
+                "attempt_id": attempt.attempt_id,
+                "outcome": "succeeded",
+            }),
+        },
+        NewEvent {
+            kind: super::EV_TOOL_BATCH_DECIDED.into(),
+            turn_id: Some(turn_id.clone()),
+            payload: json!({
+                "batch_id": batch_id,
+                "items": items.iter().map(|it| json!({
+                    "ordinal": it.ordinal,
+                    "tool_call_id": it.tool_call_id,
+                    "tool_name": it.tool_name,
+                    "input": it.input,
+                    "permission_class": match it.class {
+                        NarrowClass::Allow => "allow",
+                        NarrowClass::Ask => "risk_exec_default_ask",
+                        NarrowClass::Unsupported => "unsupported_in_r1",
+                    },
+                })).collect::<Vec<_>>(),
+            }),
+        },
+    ];
+    let mut mutations = vec![
+        Mutation::InsertMessage {
+            turn_id: turn_id.clone(),
+            seq: assistant_seq,
+            role: "assistant".into(),
+            content_sha256: crate::kernel::canon::digest_canon(&content_json).expect("canonical"),
+            content_json: content_json.clone(),
+            origin_event_ordinal: 0,
+            wall_ms: wall,
+        },
+        settle_usage_mutation(
+            usage_entry_id,
+            1,
+            usage,
+            prompt_known,
+            completion_known,
+            prompt_tokens,
+            completion_tokens,
+            wall,
+        ),
+        Mutation::UpdateAttempt {
+            attempt_id: attempt.attempt_id.clone(),
+            state: "completed".into(),
+            started_wall_ms: None,
+            completed_wall_ms: Some(wall),
+            updated_event_ordinal: 2,
+        },
+        Mutation::UpdateEffect {
+            effect_id: effect.effect_id.clone(),
+            state: "succeeded".into(),
+            current_attempt_no: attempt.attempt_no,
+            outcome_json: Some(json!({"outcome": "succeeded", "stop_reason": "tool_use"})),
+            terminal_error_code: None,
+            updated_event_ordinal: 2,
+            updated_wall_ms: wall,
+        },
+    ];
+    // 全部 batch item rows 同事务创建（含 tail 的 placeholder 位置）。
+    for item in &items {
+        let input_sha = crate::kernel::canon::digest_canon(&item.input).expect("canonical");
+        let (status, result_class, canonical_result) = if item.class == NarrowClass::Unsupported {
+            (
+                "unsupported",
+                Some("unsupported".to_string()),
+                Some(canonical_unsupported_result(&item.tool_call_id)),
+            )
+        } else {
+            ("queued", None, None)
+        };
+        mutations.push(Mutation::InsertBatchItem {
+            batch_id: batch_id.clone(),
+            ordinal: item.ordinal,
+            turn_id: turn_id.clone(),
+            tool_call_id: item.tool_call_id.clone(),
+            tool_name: item.tool_name.clone(),
+            input_json: item.input.clone(),
+            input_sha256: input_sha,
+            status: status.into(),
+            effect_id: None,
+            result_class,
+            result_json: None,
+            canonical_result_json: canonical_result,
+            placeholder_reason: None,
+            created_event_ordinal: 3,
+            updated_event_ordinal: 3,
+        });
+    }
+    // 只为当前可调度 ordinal 创建 logical effect intent：按 ordinal 扫描，
+    // 跳过 decision 期已 terminal 的 unsupported item；permission block 之后
+    // 的 tail 永远没有 effect row（首个非 terminal item 即 head，其后不扫）。
+    let head = items.iter().find(|it| it.class != NarrowClass::Unsupported);
+    let mut next_ordinal = 4usize;
+    let mut turn_state = "tool_batch_active";
+    if let Some(head) = head {
+        let needs_ask = head.class == NarrowClass::Ask;
+        let initial_state = if needs_ask {
+            "permission_wait"
+        } else {
+            "pending"
+        };
+        let (effect_id, insert) = tool_effect_insert(
+            project_id,
+            turn,
+            &batch_id,
+            head,
+            initial_state,
+            wall,
+            next_ordinal,
+        );
+        events.push(NewEvent {
+            kind: super::EV_EFFECT_INTENT_COMMITTED.into(),
+            turn_id: Some(turn_id.clone()),
+            payload: json!({
+                "effect_id": effect_id,
+                "kind": "tool",
+                "tool_name": head.tool_name,
+                "batch_id": batch_id,
+                "ordinal": head.ordinal,
+            }),
+        });
+        mutations.push(insert);
+        mutations.push(Mutation::UpdateBatchItem {
+            batch_id: batch_id.clone(),
+            ordinal: head.ordinal,
+            status: if needs_ask {
+                "permission_wait".into()
+            } else {
+                "queued".into()
+            },
+            effect_id: Some(effect_id.clone()),
+            result_class: None,
+            result_json: None,
+            canonical_result_json: None,
+            placeholder_reason: None,
+            updated_event_ordinal: next_ordinal,
+        });
+        next_ordinal += 1;
+        if needs_ask {
+            let permission_id = permission_id_of(project_id, &turn_id, &batch_id, head.ordinal);
+            events.push(NewEvent {
+                kind: super::EV_PERMISSION_REQUESTED.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "permission_id": permission_id,
+                    "effect_id": effect_id,
+                    "batch_id": batch_id,
+                    "ordinal": head.ordinal,
+                    "tool_name": head.tool_name,
+                    "input": head.input,
+                    "permission_class": "risk_exec_default_ask",
+                }),
+            });
+            mutations.push(Mutation::InsertPermission {
+                permission_id,
+                turn_id: turn_id.clone(),
+                batch_id: batch_id.clone(),
+                ordinal: head.ordinal,
+                effect_id,
+                request_event_ordinal: next_ordinal,
+                created_wall_ms: wall,
+            });
+            turn_state = "permission_wait";
+        }
+    }
+    if head.is_none() {
+        // 全部 item 在 decision 期 typed unsupported terminal：批无执行面，
+        // 同事务立即 close-out——feedback 诚实携带每个 ordinal 的 typed
+        // outcome（INV canonical ordering：placeholder 不丢、ordinal 递增）。
+        let closeout: Vec<CloseoutItem> = items
+            .iter()
+            .map(|it| CloseoutItem {
+                ordinal: it.ordinal,
+                tool_call_id: it.tool_call_id.clone(),
+                canonical_result: canonical_unsupported_result(&it.tool_call_id),
+                status: "unsupported".into(),
+                placeholder: false,
+            })
+            .collect();
+        let (tail_events, tail_mutations, _, _) = closeout_batch_tail(
+            project_id,
+            turn,
+            &batch_id,
+            &closeout,
+            false,
+            wall,
+            4,
+            assistant_seq + 1,
+        );
+        events.extend(tail_events);
+        mutations.extend(tail_mutations);
+        let _ = snap;
+        return DecisionBatch::accepted(events, mutations);
+    }
+    mutations.push(Mutation::UpdateTurnState {
+        turn_id: turn_id.clone(),
+        state: turn_state.into(),
+        terminal_outcome: None,
+        terminal_reason: None,
+        continuation_index: turn.continuation_index,
+        round: turn.round,
+        next_message_seq: assistant_seq + 1,
+        active_batch_id: Some(batch_id.clone()),
+        updated_event_ordinal: 3,
+        updated_wall_ms: wall,
+    });
+    let _ = snap;
+    DecisionBatch::accepted(events, mutations)
+}
+
+/// 批内 item 终态合并视图：snapshot rows + 本事务 overlay（completing item
+/// 的新结果 / deny 的 denied 结果 / tail 的 not_started）。
+#[allow(dead_code)] // tool_call_id 是装配审计面（结果与 call 配对的证据），writer 不单独消费
+struct CloseoutItem {
+    ordinal: i64,
+    tool_call_id: String,
+    canonical_result: Value,
+    status: String,
+    placeholder: bool,
+}
+
+/// canonical feedback 装配（spec §3.6 步骤 4/5 共用面）：按 ordinal 严格
+/// 递增；无 canonical terminal outcome 的 item 一律 not_started 占位，
+/// 不得丢失 ordinal（INV canonical ordering）。
+fn assemble_closeout(
+    snap: &DeciderSnapshot,
+    batch_id: &str,
+    overlay: &[(i64, Value, String)], // (ordinal, canonical_result, status)
+) -> Vec<CloseoutItem> {
+    let mut items: Vec<&super::schema::BatchItemRow> = snap
+        .batch_items
+        .iter()
+        .filter(|it| it.batch_id == batch_id)
+        .collect();
+    items.sort_by_key(|it| it.ordinal);
+    items
+        .into_iter()
+        .map(|row| {
+            if let Some((_, result, status)) = overlay.iter().find(|(o, _, _)| *o == row.ordinal) {
+                return CloseoutItem {
+                    ordinal: row.ordinal,
+                    tool_call_id: row.tool_call_id.clone(),
+                    canonical_result: result.clone(),
+                    status: status.clone(),
+                    placeholder: false,
+                };
+            }
+            if let Some(result) = row.canonical_result_json.clone() {
+                return CloseoutItem {
+                    ordinal: row.ordinal,
+                    tool_call_id: row.tool_call_id.clone(),
+                    canonical_result: result,
+                    status: row.status.clone(),
+                    placeholder: false,
+                };
+            }
+            // tail：从未 prepare——placeholder 复用 legacy 常量（spec §5.3）。
+            CloseoutItem {
+                ordinal: row.ordinal,
+                tool_call_id: row.tool_call_id.clone(),
+                canonical_result: canonical_not_started_result(&row.tool_call_id),
+                status: "not_started".into(),
+                placeholder: true,
+            }
+        })
+        .collect()
+}
+
+/// 批 close-out 的共用尾段：tool_results_committed + tool-role base message
+/// fact + 下一个 continuation model intent（spec §3.6 步骤 4/5）。
+/// 返回追加的 events/mutations；caller 负责前置的 item/effect 状态 mutation。
+#[allow(clippy::too_many_arguments)]
+fn closeout_batch_tail(
+    project_id: &str,
+    turn: &super::schema::TurnRow,
+    batch_id: &str,
+    closeout: &[CloseoutItem],
+    interrupted: bool,
+    wall: i64,
+    first_event_ordinal: usize,
+    tool_msg_seq: i64,
+) -> (Vec<NewEvent>, Vec<Mutation>, i64, i64) {
+    let turn_id = turn.turn_id.clone();
+    let results: Vec<Value> = closeout
+        .iter()
+        .map(|it| it.canonical_result.clone())
+        .collect();
+    let (continuation_index, round) = if interrupted {
+        (turn.continuation_index + 1, 0)
+    } else {
+        (turn.continuation_index, turn.round + 1)
+    };
+    let content_json = json!(results);
+    let mut events = vec![NewEvent {
+        kind: super::EV_TOOL_RESULTS_COMMITTED.into(),
+        turn_id: Some(turn_id.clone()),
+        payload: json!({
+            "batch_id": batch_id,
+            "results": results,
+        }),
+    }];
+    let mut mutations = vec![Mutation::InsertMessage {
+        turn_id: turn_id.clone(),
+        seq: tool_msg_seq,
+        role: "tool".into(),
+        content_sha256: crate::kernel::canon::digest_canon(&content_json).expect("canonical"),
+        content_json,
+        origin_event_ordinal: first_event_ordinal,
+        wall_ms: wall,
+    }];
+    let (next_effect_id, insert) = model_intent_insert(
+        project_id,
+        turn,
+        continuation_index,
+        round,
+        tool_msg_seq,
+        wall,
+        first_event_ordinal + 1,
+    );
+    events.push(NewEvent {
+        kind: super::EV_EFFECT_INTENT_COMMITTED.into(),
+        turn_id: Some(turn_id.clone()),
+        payload: json!({
+            "effect_id": next_effect_id,
+            "kind": "model_request",
+            "continuation_index": continuation_index,
+            "round_in_continuation": round,
+        }),
+    });
+    mutations.push(insert);
+    mutations.push(Mutation::UpdateTurnState {
+        turn_id: turn_id.clone(),
+        state: "model_effect_active".into(),
+        terminal_outcome: None,
+        terminal_reason: None,
+        continuation_index,
+        round,
+        next_message_seq: tool_msg_seq + 1,
+        active_batch_id: None,
+        updated_event_ordinal: first_event_ordinal,
+        updated_wall_ms: wall,
+    });
+    (events, mutations, continuation_index, round)
+}
+
+/// tool completion winner（spec §3.6 步骤 2/4）：winner transaction 才创建
+/// 下一个 ordinal 的 intent；批尽则 close-out（feedback + tool message +
+/// next model intent 同事务）。
+fn decide_complete_tool(
+    snap: &DeciderSnapshot,
+    project_id: &str,
+    cmd: &CommandEnvelope,
+    effect: &super::schema::EffectRow,
+    attempt: &super::schema::AttemptRow,
+    observation: &Value,
+) -> DecisionBatch {
+    let wall = cmd.received_wall_ms;
+    let turn_id = effect.turn_id.clone().unwrap_or_default();
+    let Some(turn) = snap.turns.get(&turn_id) else {
+        return DecisionBatch::rejected("stale_effect");
+    };
+    let Some(batch_id) = effect.batch_id.clone() else {
+        return DecisionBatch::rejected("malformed_observation");
+    };
+    let Some(ordinal) = effect.batch_ordinal else {
+        return DecisionBatch::rejected("malformed_observation");
+    };
+    let tool_call_id = effect.tool_call_id.clone().unwrap_or_default();
+    let tool_name = effect.input_json["tool_name"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let status = observation["status"].as_str().unwrap_or("");
+    let succeeded = status == "ok";
+    let canonical_result = if succeeded {
+        canonical_success_result(&tool_call_id, &tool_name, &observation["output"])
+    } else {
+        let error_class = observation["error_class"].as_str().unwrap_or("unknown");
+        canonical_error_result(&tool_call_id, format!("error: {error_class}"))
+    };
+    let item_status = if succeeded { "succeeded" } else { "failed" };
+    // 事件序：0 effect_finished / 1 effect_intent_committed? / 2 permission_requested?
+    // close-out 时：0 effect_finished / 1 tool_results_committed / 2 intent。
+    let mut events = vec![NewEvent {
+        kind: super::EV_EFFECT_FINISHED.into(),
+        turn_id: Some(turn_id.clone()),
+        payload: json!({
+            "effect_id": effect.effect_id,
+            "attempt_id": attempt.attempt_id,
+            "outcome": if succeeded { "succeeded" } else { "failed" },
+        }),
+    }];
+    let mut mutations = vec![
+        Mutation::UpdateAttempt {
+            attempt_id: attempt.attempt_id.clone(),
+            state: "completed".into(),
+            started_wall_ms: None,
+            completed_wall_ms: Some(wall),
+            updated_event_ordinal: 0,
+        },
+        Mutation::UpdateEffect {
+            effect_id: effect.effect_id.clone(),
+            state: if succeeded {
+                "succeeded".into()
+            } else {
+                "failed".into()
+            },
+            current_attempt_no: attempt.attempt_no,
+            outcome_json: Some(json!({
+                "outcome": if succeeded { "succeeded" } else { "failed" },
+            })),
+            terminal_error_code: if succeeded {
+                None
+            } else {
+                Some("tool_error".into())
+            },
+            updated_event_ordinal: 0,
+            updated_wall_ms: wall,
+        },
+        Mutation::UpdateBatchItem {
+            batch_id: batch_id.clone(),
+            ordinal,
+            status: item_status.into(),
+            effect_id: None,
+            result_class: Some(if succeeded {
+                "success".into()
+            } else {
+                "error".into()
+            }),
+            result_json: Some(observation.clone()),
+            canonical_result_json: Some(canonical_result.clone()),
+            placeholder_reason: None,
+            updated_event_ordinal: 0,
+        },
+    ];
+    // 严格 ordinal 串行（spec §3.6）：扫描下一个非 terminal ordinal——
+    // permission block 之后的 tail 永远不再调度（scan 规则见批决策）。
+    let batch_permissioned = snap
+        .permissions
+        .values()
+        .any(|p| p.batch_id == batch_id && p.turn_id == turn_id);
+    let mut batch_rows: Vec<&super::schema::BatchItemRow> = snap
+        .batch_items
+        .iter()
+        .filter(|it| it.batch_id == batch_id)
+        .collect();
+    batch_rows.sort_by_key(|it| it.ordinal);
+    let terminal = |st: &str| {
+        matches!(
+            st,
+            "succeeded" | "failed" | "denied" | "not_started" | "unsupported"
+        )
+    };
+    let mut next_head: Option<(i64, String, String, Value)> = None;
+    for row in &batch_rows {
+        if row.ordinal == ordinal {
+            continue; // 本 item 刚 terminal，overlay 尚未入 snapshot。
+        }
+        if terminal(&row.status) {
+            continue;
+        }
+        // permission block 之后的 tail：本 batch 存在 permission row 且该
+        // row ordinal 在本 item 之前 → 永不调度（spec §3.6 冻结语义）。
+        let blocked_by_permission = snap
+            .permissions
+            .values()
+            .any(|p| p.batch_id == batch_id && p.turn_id == turn_id && p.ordinal < row.ordinal);
+        if blocked_by_permission {
+            continue;
+        }
+        let input = row.input_json.clone();
+        next_head = Some((
+            row.ordinal,
+            row.tool_call_id.clone(),
+            row.tool_name.clone(),
+            input,
+        ));
+        break;
+    }
+    if let Some((head_ordinal, head_call, head_name, head_input)) = next_head {
+        let class = narrow_classify(&head_name, &head_input);
+        if class == NarrowClass::Unsupported {
+            // unsupported 在批决策期已 terminal，不会出现在扫描里——到达此处
+            // 即实现错误信号，fail-closed 拒绝而非静默吞掉。
+            return DecisionBatch::rejected("unsupported_in_r1");
+        }
+        let plan = BatchItemPlan {
+            ordinal: head_ordinal,
+            tool_call_id: head_call,
+            tool_name: head_name.clone(),
+            input: head_input.clone(),
+            class,
+        };
+        let needs_ask = class == NarrowClass::Ask;
+        let initial_state = if needs_ask {
+            "permission_wait"
+        } else {
+            "pending"
+        };
+        let (new_effect_id, insert) =
+            tool_effect_insert(project_id, turn, &batch_id, &plan, initial_state, wall, 1);
+        events.push(NewEvent {
+            kind: super::EV_EFFECT_INTENT_COMMITTED.into(),
+            turn_id: Some(turn_id.clone()),
+            payload: json!({
+                "effect_id": new_effect_id,
+                "kind": "tool",
+                "tool_name": head_name,
+                "batch_id": batch_id,
+                "ordinal": head_ordinal,
+            }),
+        });
+        mutations.push(insert);
+        mutations.push(Mutation::UpdateBatchItem {
+            batch_id: batch_id.clone(),
+            ordinal: head_ordinal,
+            status: if needs_ask {
+                "permission_wait".into()
+            } else {
+                "queued".into()
+            },
+            effect_id: Some(new_effect_id.clone()),
+            result_class: None,
+            result_json: None,
+            canonical_result_json: None,
+            placeholder_reason: None,
+            updated_event_ordinal: 1,
+        });
+        let mut turn_state = "tool_batch_active";
+        if needs_ask {
+            let permission_id = permission_id_of(project_id, &turn_id, &batch_id, head_ordinal);
+            events.push(NewEvent {
+                kind: super::EV_PERMISSION_REQUESTED.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "permission_id": permission_id,
+                    "effect_id": new_effect_id,
+                    "batch_id": batch_id,
+                    "ordinal": head_ordinal,
+                    "tool_name": head_name,
+                    "input": head_input,
+                    "permission_class": "risk_exec_default_ask",
+                }),
+            });
+            mutations.push(Mutation::InsertPermission {
+                permission_id,
+                turn_id: turn_id.clone(),
+                batch_id: batch_id.clone(),
+                ordinal: head_ordinal,
+                effect_id: new_effect_id,
+                request_event_ordinal: 2,
+                created_wall_ms: wall,
+            });
+            turn_state = "permission_wait";
+        }
+        mutations.push(Mutation::UpdateTurnState {
+            turn_id: turn_id.clone(),
+            state: turn_state.into(),
+            terminal_outcome: None,
+            terminal_reason: None,
+            continuation_index: turn.continuation_index,
+            round: turn.round,
+            next_message_seq: turn.next_message_seq,
+            active_batch_id: turn.active_batch_id.clone(),
+            updated_event_ordinal: 1,
+            updated_wall_ms: wall,
+        });
+        return DecisionBatch::accepted(events, mutations);
+    }
+    // 批尽——close-out（spec §3.6 步骤 4）：feedback + tool message + next
+    // model intent 同事务；permission 中断过的批 continuation+1/round=0。
+    let overlay = [(ordinal, canonical_result.clone(), item_status.to_string())];
+    let closeout = assemble_closeout(snap, &batch_id, &overlay);
+    // tail placeholder mutation（permission 中断路径才有 tail）。
+    for it in &closeout {
+        if it.placeholder {
+            mutations.push(Mutation::UpdateBatchItem {
+                batch_id: batch_id.clone(),
+                ordinal: it.ordinal,
+                status: "not_started".into(),
+                effect_id: None,
+                result_class: Some("not_started".into()),
+                result_json: None,
+                canonical_result_json: Some(it.canonical_result.clone()),
+                placeholder_reason: Some("permission_interrupt_tail".into()),
+                updated_event_ordinal: 1,
+            });
+        }
+    }
+    let (tail_events, tail_mutations, _, _) = closeout_batch_tail(
+        project_id,
+        turn,
+        &batch_id,
+        &closeout,
+        batch_permissioned,
+        wall,
+        1,
+        turn.next_message_seq,
+    );
+    events.extend(tail_events);
+    mutations.extend(tail_mutations);
+    DecisionBatch::accepted(events, mutations)
+}
+
+// ---------- ResolvePermission ----------
+
+/// spec §3.6 步骤 3/5 + §3.8 窄文法：approve_once 写 durable
+/// `effect_authorized` 并把 write effect 置回可 lease（它不执行 write，
+/// 也不提前补 tail placeholder）；deny 同事务写 denied canonical result、
+/// tail not_started、完整 feedback 与下一个 continuation model intent。
+fn decide_resolve_permission(
+    snap: &DeciderSnapshot,
+    project_id: &str,
+    cmd: &CommandEnvelope,
+) -> DecisionBatch {
+    let Some(permission_id) = str_field(&cmd.payload, "permission_id") else {
+        return DecisionBatch::rejected("malformed_payload");
+    };
+    let Some(decision) = str_field(&cmd.payload, "decision") else {
+        return DecisionBatch::rejected("malformed_payload");
+    };
+    if decision != "approve_once" && decision != "deny" {
+        // remember/project_shared/activation scope 不在 R1 启用（spec §3.8）。
+        return DecisionBatch::rejected("scope_unsupported");
+    }
+    if cmd.payload["reason"]
+        .as_str()
+        .is_some_and(|r| !r.is_empty())
+    {
+        // owner 自定义 reason 的文案合成不在 R1 窄文法内——fail-closed，
+        // 不得猜一个 drift 的形状（spec §5.3 byte-exact 纪律）。
+        return DecisionBatch::rejected("unsupported_in_r1");
+    }
+    let Some(perm) = snap.permissions.get(&permission_id) else {
+        return DecisionBatch::rejected("unknown_permission");
+    };
+    if perm.state != "pending" {
+        return DecisionBatch::rejected("already_decided");
+    }
+    let Some(effect) = snap.effects.get(&perm.effect_id) else {
+        return DecisionBatch::rejected("stale_effect");
+    };
+    if effect.state != "permission_wait" {
+        return DecisionBatch::rejected("stale_effect");
+    }
+    let turn_id = perm.turn_id.clone();
+    let Some(turn) = snap.turns.get(&turn_id) else {
+        return DecisionBatch::rejected("stale_effect");
+    };
+    if turn.state != "permission_wait" {
+        return DecisionBatch::rejected("stale_effect");
+    }
+    let wall = cmd.received_wall_ms;
+    let actor = cmd
+        .payload
+        .get("actor")
+        .and_then(Value::as_str)
+        .unwrap_or("owner")
+        .to_string();
+    if decision == "approve_once" {
+        // 事件序：0 permission_resolved / 1 effect_authorized。
+        let events = vec![
+            NewEvent {
+                kind: super::EV_PERMISSION_RESOLVED.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "permission_id": permission_id,
+                    "decision": "approve_once",
+                    "actor": actor,
+                    "ordinal": perm.ordinal,
+                }),
+            },
+            NewEvent {
+                kind: super::EV_EFFECT_AUTHORIZED.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "effect_id": perm.effect_id,
+                    "permission_id": permission_id,
+                    "scope": "once",
+                }),
+            },
+        ];
+        return DecisionBatch::accepted(
+            events,
+            vec![
+                Mutation::UpdatePermission {
+                    permission_id: permission_id.clone(),
+                    state: "approved".into(),
+                    decision: "approve_once".into(),
+                    decision_actor: actor,
+                    scope: "once".into(),
+                    reason: None,
+                    decision_event_ordinal: 0,
+                    decision_wall_ms: wall,
+                },
+                Mutation::UpdateEffect {
+                    effect_id: perm.effect_id.clone(),
+                    state: "pending".into(),
+                    current_attempt_no: effect.current_attempt_no,
+                    outcome_json: None,
+                    terminal_error_code: None,
+                    updated_event_ordinal: 1,
+                    updated_wall_ms: wall,
+                },
+                Mutation::UpdateBatchItem {
+                    batch_id: perm.batch_id.clone(),
+                    ordinal: perm.ordinal,
+                    status: "queued".into(),
+                    effect_id: None,
+                    result_class: None,
+                    result_json: None,
+                    canonical_result_json: None,
+                    placeholder_reason: None,
+                    updated_event_ordinal: 1,
+                },
+                Mutation::UpdateTurnState {
+                    turn_id: turn_id.clone(),
+                    state: "tool_batch_active".into(),
+                    terminal_outcome: None,
+                    terminal_reason: None,
+                    continuation_index: turn.continuation_index,
+                    round: turn.round,
+                    next_message_seq: turn.next_message_seq,
+                    active_batch_id: turn.active_batch_id.clone(),
+                    updated_event_ordinal: 1,
+                    updated_wall_ms: wall,
+                },
+            ],
+        );
+    }
+    // deny（spec §3.6 步骤 5）：denied canonical resume-denied result + tail
+    // not_started + 完整 tool_results_committed + tool-role base fact + 下一
+    // 个 continuation model intent，同一 transaction；deny 不创建 lease。
+    // 事件序：0 permission_resolved / 1 effect_denied / 2 tool_results_committed
+    // / 3 intent。reason 复刻 legacy owner-denied 形状（actions.rs 出处：
+    // "(owner): owner denied"，无 DENIED_GUIDANCE——后者只属于 live turn
+    // 即时 denial 分支，spec §5.3.2）。
+    let tool_call_id = effect.tool_call_id.clone().unwrap_or_default();
+    let denied_content = crate::turn::denied_resume_content("(owner): owner denied");
+    let denied_result = canonical_error_result(&tool_call_id, denied_content);
+    let overlay = [(perm.ordinal, denied_result.clone(), "denied".to_string())];
+    let closeout = assemble_closeout(snap, &perm.batch_id, &overlay);
+    let mut events = vec![
+        NewEvent {
+            kind: super::EV_PERMISSION_RESOLVED.into(),
+            turn_id: Some(turn_id.clone()),
+            payload: json!({
+                "permission_id": permission_id,
+                "decision": "deny",
+                "actor": actor,
+                "ordinal": perm.ordinal,
+            }),
+        },
+        NewEvent {
+            kind: super::EV_EFFECT_DENIED.into(),
+            turn_id: Some(turn_id.clone()),
+            payload: json!({
+                "effect_id": perm.effect_id,
+                "permission_id": permission_id,
+                "ordinal": perm.ordinal,
+            }),
+        },
+    ];
+    let mut mutations = vec![
+        Mutation::UpdatePermission {
+            permission_id: permission_id.clone(),
+            state: "denied".into(),
+            decision: "deny".into(),
+            decision_actor: actor,
+            scope: "once".into(),
+            reason: None,
+            decision_event_ordinal: 0,
+            decision_wall_ms: wall,
+        },
+        Mutation::UpdateEffect {
+            effect_id: perm.effect_id.clone(),
+            state: "denied".into(),
+            current_attempt_no: effect.current_attempt_no,
+            outcome_json: Some(json!({"outcome": "denied"})),
+            terminal_error_code: Some("owner_denied".into()),
+            updated_event_ordinal: 1,
+            updated_wall_ms: wall,
+        },
+        Mutation::UpdateBatchItem {
+            batch_id: perm.batch_id.clone(),
+            ordinal: perm.ordinal,
+            status: "denied".into(),
+            effect_id: None,
+            result_class: Some("denied".into()),
+            result_json: None,
+            canonical_result_json: Some(denied_result),
+            placeholder_reason: None,
+            updated_event_ordinal: 1,
+        },
+    ];
+    for it in &closeout {
+        if it.placeholder {
+            mutations.push(Mutation::UpdateBatchItem {
+                batch_id: perm.batch_id.clone(),
+                ordinal: it.ordinal,
+                status: "not_started".into(),
+                effect_id: None,
+                result_class: Some("not_started".into()),
+                result_json: None,
+                canonical_result_json: Some(it.canonical_result.clone()),
+                placeholder_reason: Some("permission_interrupt_tail".into()),
+                updated_event_ordinal: 2,
+            });
+        }
+    }
+    let (tail_events, tail_mutations, _, _) = closeout_batch_tail(
+        project_id,
+        turn,
+        &perm.batch_id,
+        &closeout,
+        true,
+        wall,
+        2,
+        turn.next_message_seq,
+    );
+    events.extend(tail_events);
+    mutations.extend(tail_mutations);
     DecisionBatch::accepted(events, mutations)
 }
 
@@ -960,8 +2179,7 @@ fn decide_complete(
     if effect.kind == "model_request" {
         decide_complete_model(snap, project_id, cmd, effect, attempt, observation)
     } else {
-        // tool completion 属 P2 面；P1 typed 拒绝。
-        DecisionBatch::rejected("unsupported_in_r1_p1")
+        decide_complete_tool(snap, project_id, cmd, effect, attempt, observation)
     }
 }
 
@@ -1227,8 +2445,26 @@ fn decide_complete_model(
             ],
         );
     }
-    // tool_use 批路径属 P2；P1 内 typed terminal（不伪造成功也不盲重试）。
-    DecisionBatch::rejected("unsupported_in_r1_p1")
+    if stop == "tool_use" {
+        return decide_tool_batch(
+            snap,
+            project_id,
+            cmd,
+            effect,
+            attempt,
+            turn,
+            &usage_entry_id,
+            usage,
+            prompt_known,
+            completion_known,
+            prompt_tokens,
+            completion_tokens,
+            &blocks,
+        );
+    }
+    // max_tokens/error-stop 等形状不在 R1 窄语义内：typed terminal，不伪造
+    // 成功也不盲重试（spec §2.2 opaque 出局纪律）。
+    DecisionBatch::rejected("unsupported_in_r1")
 }
 
 /// usage settle mutation（spec §3.9 窄语义）：token unknown 用 NULL + known

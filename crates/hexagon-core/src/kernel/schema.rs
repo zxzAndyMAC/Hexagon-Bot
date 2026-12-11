@@ -103,6 +103,7 @@ pub struct BatchItemRow {
     pub input_json: Value,
     pub status: String,
     pub effect_id: Option<String>,
+    pub canonical_result_json: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -313,7 +314,7 @@ pub fn load_snapshot(
     }
     {
         let mut st = conn.prepare(
-            "SELECT batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,status,effect_id FROM kernel_tool_batch_items WHERE project_id=?1",
+            "SELECT batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,status,effect_id,canonical_result_json FROM kernel_tool_batch_items WHERE project_id=?1",
         )?;
         let rows = st.query_map([project_id], |r| {
             Ok(BatchItemRow {
@@ -325,6 +326,7 @@ pub fn load_snapshot(
                 input_json: json_parse(r.get(5)?),
                 status: r.get(6)?,
                 effect_id: r.get(7)?,
+                canonical_result_json: r.get::<_, Option<String>>(8)?.map(json_parse),
             })
         })?;
         for row in rows {

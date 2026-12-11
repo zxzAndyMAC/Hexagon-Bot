@@ -76,6 +76,18 @@ pub(crate) const PLAN_FIRST_INSTRUCTION: &str =
 const TASK_REMINDER_ROUNDS: usize = 5;
 /// 被拒绝的工具结果后缀（票 04）：旧写法只回 `denied: …`，模型往往原样
 /// 重试，要连错三次才被熔断收场。
+/// R1-SPEC §5.3：unprepared batch tail 的 canonical placeholder——kernel
+/// 与 legacy evaluation_resume 必须共用同一常量，禁止两处手抄漂移
+/// （spec 规则 8 原文：comparator 只比 class 不够，bytes 必须同源）。
+pub(crate) const NOT_STARTED_PLACEHOLDER: &str =
+    "Host did not prepare or start this call. No execution result exists; do not assume success.";
+
+/// owner-denied continuation 形状（spec §5.3.2：`denied: (owner): owner denied`，
+/// is_error=true，无 DENIED_GUIDANCE suffix——后者只属于 live turn 即时 denial 分支）。
+pub(crate) fn denied_resume_content(reason: &str) -> String {
+    format!("denied: {reason}")
+}
+
 pub(crate) const DENIED_GUIDANCE: &str = "Do not repeat this call unchanged. Work out why it was denied and take another approach, or say in your reply what you need from the owner.";
 /// 瞬时重试（US57）：Transport 类抖动按 100/250/500ms 指数退避，最多 3 次；
 /// Refused（4xx/权限拒绝）、MissingCredential、ScriptExhausted 不重试直接上报。

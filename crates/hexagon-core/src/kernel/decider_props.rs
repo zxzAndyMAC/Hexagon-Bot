@@ -176,3 +176,30 @@ proptest! {
         }
     }
 }
+
+/// D12/spec §8.1：窄权限文法 fail-closed 属性——任意输入只有 exact fixture
+/// grammar 命中 allow/ask；一切其它（含近似拼写、额外字段、大小写变体、
+/// 嵌套注入）都落 Unsupported，绝不放大成 ask/allow。
+#[test]
+fn narrow_classify_fail_closed_on_random_inputs() {
+    use proptest::prelude::*;
+    let golden = crate::kernel::fixture_write::FixtureWriteFile::golden_input();
+    proptest!(|(name in "[a-z_]{1,24}", path in "[a-zA-Z0-9_./]{0,32}", extra in proptest::bool::ANY)| {
+        let input = if extra {
+            serde_json::json!({"path": path, "extra": true})
+        } else {
+            serde_json::json!({"path": path})
+        };
+        let class = super::decider::narrow_classify(&name, &input);
+        let is_exact_read = name == "fs_read"
+            && (input == serde_json::json!({"path":"seed.txt"}) || input == serde_json::json!({"path":"tail.txt"}));
+        let is_exact_write = name == "fixture_write_file" && input == golden;
+        match class {
+            super::decider::NarrowClass::Allow => prop_assert!(is_exact_read, "allow requires exact fs_read fixture input"),
+            super::decider::NarrowClass::Ask => prop_assert!(is_exact_write, "ask requires exact fixture_write_file golden input"),
+            super::decider::NarrowClass::Unsupported => {
+                prop_assert!(!is_exact_read && !is_exact_write, "exact grammar input must never fall to unsupported");
+            }
+        }
+    });
+}

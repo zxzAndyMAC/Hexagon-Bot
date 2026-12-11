@@ -30,6 +30,19 @@ pub struct RuntimeConfig {
     /// 测试可注入 deterministic nonce；生产由调用方生成唯一值。command
     /// caller 不得伪造为已有 incarnation（spec §3.6）。
     pub process_incarnation: String,
+    /// tool effect 执行面（spec §2.2 窄文法）：P1 text-only 路径为 None——
+    /// 无 tool effect 可调度；shadow_fixture 批路径必须提供。
+    pub tool_exec: Option<ToolExecConfig>,
+}
+
+/// tool worker 的执行上下文冻结输入。repo_root 是 fixture project root
+/// （已 canonicalize，spec §5.3）；exec_log 在 root 之外（instrumentation
+/// 不得改变模型可见文件面）。
+#[derive(Clone)]
+pub struct ToolExecConfig {
+    pub repo_root: std::path::PathBuf,
+    pub exec_log_path: std::path::PathBuf,
+    pub agent_id: String,
 }
 
 pub struct KernelRuntime {
@@ -61,6 +74,7 @@ impl KernelRuntime {
             providers: config.providers,
             lease_duration_ms: config.lease_duration_ms,
             process_incarnation: config.process_incarnation.clone(),
+            tool_exec: config.tool_exec,
             spawned: HashSet::new(),
             tokens: HashMap::new(),
         };
@@ -127,6 +141,7 @@ struct Dispatcher {
     providers: HashMap<String, Arc<dyn ModelProvider>>,
     lease_duration_ms: i64,
     process_incarnation: String,
+    tool_exec: Option<ToolExecConfig>,
     /// 已派 worker 的 attempt——内存调度状态，不是业务事实（重启后由
     /// ScanRecovery 按 durable facts 重建，spec §6.5）。
     spawned: HashSet<String>,
@@ -235,8 +250,27 @@ impl Dispatcher {
             let Some(token) = self.tokens.get(&effect_id).cloned() else {
                 continue;
             };
+            if kind == "tool" {
+                let Some(exec) = self.tool_exec.clone() else {
+                    continue;
+                };
+                let tool_name = input_json["tool_name"].as_str().unwrap_or("").to_string();
+                let tool_input = input_json["input"].clone();
+                self.spawned.insert(attempt_id.clone());
+                let worker = ToolWorker {
+                    writer: self.writer.clone(),
+                    process_incarnation: self.process_incarnation.clone(),
+                    effect_id,
+                    attempt_id,
+                    token,
+                    tool_name,
+                    input: tool_input,
+                    exec,
+                };
+                std::thread::spawn(move || worker.run());
+                continue;
+            }
             if kind != "model_request" {
-                // tool worker 属 P2。
                 continue;
             }
             let Some(turn_id) = turn_id else { continue };
@@ -473,5 +507,111 @@ impl ModelWorker {
             }),
         );
         let _ = self.writer.submit(complete);
+    }
+}
+
+/// tool effect worker（spec §3.6 同一协议）：start witness ack 前不得产生
+/// 外部副作用——对 fixture write，打开目标文件写即算 I/O；对 fs_read，
+/// 打开文件读即算 I/O。worker 线程不持有可写 Db（spec §3.6）：fixture
+/// 路径下 fs_read/fixture_write_file 都不写 SQLite；内存一次性 Db 上
+/// 任何意外写既无 durable 效果也是正确失败信号。
+struct ToolWorker {
+    writer: WriterHandle,
+    process_incarnation: String,
+    effect_id: String,
+    attempt_id: String,
+    token: String,
+    tool_name: String,
+    input: Value,
+    exec: ToolExecConfig,
+}
+
+impl ToolWorker {
+    fn token_sha(&self) -> String {
+        crate::kernel::canon::sha256_hex(self.token.as_bytes())
+    }
+
+    fn envelope(&self, kind: &str, key: String, payload: Value) -> CommandEnvelope {
+        let mut env = CommandEnvelope::new(kind, key, payload, crate::kernel::measure_wall_ms());
+        env.process_incarnation = self.process_incarnation.clone();
+        env.actor_kind = "worker".into();
+        env.actor_id = format!("w-{}", self.process_incarnation);
+        env
+    }
+
+    fn run(self) {
+        // 1. start witness——ack 前零副作用（spec §3.6 硬边界）。
+        let start = self.envelope(
+            super::CMD_MARK_EFFECT_STARTED,
+            super::cmd::start_key(&self.effect_id, &self.attempt_id),
+            serde_json::json!({
+                "effect_id": self.effect_id,
+                "attempt_id": self.attempt_id,
+                "lease_token_sha256": self.token_sha(),
+                "started_wall_ms": crate::kernel::measure_wall_ms(),
+            }),
+        );
+        let receipt = self.writer.submit(start);
+        if receipt.status != super::cmd::ReceiptStatus::Accepted {
+            return;
+        }
+        // 2. ack 后执行。窄文法只允许两个工具名；其它名字在 decider 层已
+        // fail-closed，这里再兜一道——不得静默当成功。
+        let observation = self.execute();
+        // 3. completion 只报告观察事实；canonical result 由 decider 构造。
+        let complete = self.envelope(
+            super::CMD_COMPLETE_EFFECT,
+            super::cmd::complete_key(&self.effect_id, &self.attempt_id),
+            serde_json::json!({
+                "effect_id": self.effect_id,
+                "attempt_id": self.attempt_id,
+                "lease_token_sha256": self.token_sha(),
+                "observation": observation,
+            }),
+        );
+        let _ = self.writer.submit(complete);
+    }
+
+    fn execute(&self) -> Value {
+        let tool: Arc<dyn crate::tools::Tool> = match self.tool_name.as_str() {
+            "fs_read" => Arc::new(crate::tools::FsRead),
+            "fixture_write_file" => Arc::new(crate::kernel::fixture_write::FixtureWriteFile::new(
+                self.exec.exec_log_path.clone(),
+            )),
+            other => {
+                return serde_json::json!({
+                    "status": "error",
+                    "error_class": format!("unsupported_in_r1:{other}"),
+                });
+            }
+        };
+        let db = match crate::db::Db::open_in_memory() {
+            Ok(db) => db,
+            Err(e) => {
+                return serde_json::json!({
+                    "status": "error",
+                    "error_class": format!("worker_db_unavailable:{e}"),
+                });
+            }
+        };
+        let ctx = crate::tools::ToolContext {
+            // kernel effect 不用 legacy project 面；action_key 进 fixture
+            // exec log 的审计行（spec §5.1 第 3 级 oracle）。
+            project_id: String::new(),
+            agent_id: self.exec.agent_id.clone(),
+            repo_root: self.exec.repo_root.clone(),
+            action_key: Some(self.effect_id.clone()),
+            ..Default::default()
+        };
+        match tool.exec(&db, &self.input, &ctx) {
+            Ok(output) => serde_json::json!({
+                "status": "ok",
+                "output": output,
+            }),
+            Err(e) => serde_json::json!({
+                "status": "error",
+                "error_class": format!("{e:?}").split(' ').next().unwrap_or("unknown"),
+            }),
+        }
     }
 }

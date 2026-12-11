@@ -159,3 +159,5 @@ pub fn schema_json(s: String) -> serde_json::Value {
 mod decider_props;
 #[cfg(test)]
 mod p1_tests;
+#[cfg(test)]
+mod p2_tests;
