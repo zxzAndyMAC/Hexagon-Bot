@@ -35,6 +35,13 @@ impl CommandEnvelope {
         }
     }
 
+    pub fn with_incarnation(mut self, incarnation: &str) -> Self {
+        self.process_incarnation = incarnation.to_string();
+        self.actor_kind = "runtime".into();
+        self.actor_id = format!("rt-{incarnation}");
+        self
+    }
+
     pub fn payload_sha256(&self) -> String {
         crate::kernel::canon::digest_canon(&self.payload).expect("payload must be canonicalizable")
     }

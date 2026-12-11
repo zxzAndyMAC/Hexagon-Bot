@@ -33,6 +33,10 @@ pub struct RuntimeConfig {
     /// tool effect 执行面（spec §2.2 窄文法）：P1 text-only 路径为 None——
     /// 无 tool effect 可调度；shadow_fixture 批路径必须提供。
     pub tool_exec: Option<ToolExecConfig>,
+    /// test-only instrumentation：lease 接受后把 generation token 追加到
+    /// jsonl——R1C-STALE-COMPLETION 需要以正确 generation 伪造迟到
+    /// completion 证明 loser 路径。生产路径为 None；token 不落业务表。
+    pub token_log_path: Option<std::path::PathBuf>,
 }
 
 /// tool worker 的执行上下文冻结输入。repo_root 是 fixture project root
@@ -75,9 +79,37 @@ impl KernelRuntime {
             lease_duration_ms: config.lease_duration_ms,
             process_incarnation: config.process_incarnation.clone(),
             tool_exec: config.tool_exec,
+            token_log_path: config.token_log_path.clone(),
             spawned: HashSet::new(),
             tokens: HashMap::new(),
         };
+        // ScanRecovery 只在 runtime startup 运行（spec §6.5）：先于
+        // dispatcher 首次扫描提交——分类写入单事务完成后 pending 重派/
+        // outcome_unknown 事实才面对 dispatcher。同 incarnation 重扫幂等
+        // （scan_key 派生，spec §4.3）。
+        {
+            let env = CommandEnvelope::new(
+                super::CMD_SCAN_RECOVERY,
+                super::cmd::scan_key(&config.project_id, &config.process_incarnation),
+                // payload 只带 incarnation——scan_wall_ms 曾在此但从未
+                // 被 decider 使用（wall 取 envelope.received_wall_ms），
+                // 且破坏 exact-duplicate 幂等指纹：同 incarnation 重扫
+                // wall 必不同 → idempotency_conflict 假 rejected。
+                serde_json::json!({
+                    "process_incarnation": config.process_incarnation,
+                }),
+                crate::kernel::measure_wall_ms(),
+            )
+            .with_incarnation(&config.process_incarnation);
+            let receipt = writer.submit(env);
+            // scan 失败不静默——runtime 启动失败比错误分类好（fail-closed）。
+            // 首启空库 scan 是合法 no-op accepted；rejected 即实现错误信号。
+            assert!(
+                receipt.status == super::cmd::ReceiptStatus::Accepted,
+                "ScanRecovery must accept at startup: {:?}",
+                receipt.error_code
+            );
+        }
         let join = std::thread::spawn(move || dispatcher.run(notice_rx, stop_rx));
         Ok(Self {
             writer,
@@ -112,6 +144,23 @@ impl KernelRuntime {
         self.writer.submit(env)
     }
 
+    /// test-only：以指定 incarnation 提交——crash matrix 用其模拟死亡
+    /// incarnation 的僵尸 worker 迟到 completion（R1C-STALE-COMPLETION：
+    /// 真实僵尸出示的是自己合法的 lease 凭证，token 验证身份、状态机
+    /// 验证时效——harness 必须能重建同一 credential 面）。
+    #[cfg(test)]
+    pub fn submit_as(
+        &self,
+        incarnation: &str,
+        kind: &str,
+        idempotency_key: String,
+        payload: Value,
+    ) -> super::cmd::Receipt {
+        let mut env = self.envelope(kind, idempotency_key, payload);
+        env.process_incarnation = incarnation.to_string();
+        self.writer.submit(env)
+    }
+
     pub fn uptime(&self) -> std::time::Duration {
         self.started.elapsed()
     }
@@ -142,6 +191,7 @@ struct Dispatcher {
     lease_duration_ms: i64,
     process_incarnation: String,
     tool_exec: Option<ToolExecConfig>,
+    token_log_path: Option<std::path::PathBuf>,
     /// 已派 worker 的 attempt——内存调度状态，不是业务事实（重启后由
     /// ScanRecovery 按 durable facts 重建，spec §6.5）。
     spawned: HashSet<String>,
@@ -215,6 +265,23 @@ impl Dispatcher {
             env.actor_id = "dispatcher".into();
             let receipt = self.writer.submit(env);
             if receipt.status == super::cmd::ReceiptStatus::Accepted {
+                // test-only instrumentation（R1C-STALE-COMPLETION）：generation
+                // token 落 jsonl——进程死后 parent 仍能按正确 generation 伪造
+                // 迟到 completion。不是业务事实，不进决策面。
+                if let Some(path) = &self.token_log_path {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(
+                            f,
+                            "{{\"effect_id\":\"{}\",\"attempt_no\":{},\"token\":\"{}\"}}",
+                            effect_id, attempt_no, token
+                        );
+                    }
+                }
                 self.tokens.insert(effect_id.clone(), token);
             }
         }
@@ -512,6 +579,9 @@ impl ModelWorker {
                 })
             }
         };
+        // crash hook：provider script pop 完成、CompleteEffect 未提交
+        // （R1C-C3-MODEL 注入点，spec §6.1）。
+        super::crash_hooks::maybe_exit(super::crash_hooks::WORKER_AFTER_IO);
         let complete = self.envelope(
             super::CMD_COMPLETE_EFFECT,
             super::cmd::complete_key(&self.effect_id, &self.attempt_id),
@@ -574,6 +644,9 @@ impl ToolWorker {
         // 2. ack 后执行。窄文法只允许两个工具名；其它名字在 decider 层已
         // fail-closed，这里再兜一道——不得静默当成功。
         let observation = self.execute();
+        // crash hook：fixture bytes write 完成、CompleteEffect 未提交
+        // （R1C-C5-WRITE 注入点，spec §6.1）。
+        super::crash_hooks::maybe_exit(super::crash_hooks::WORKER_AFTER_IO);
         // 3. completion 只报告观察事实；canonical result 由 decider 构造。
         let complete = self.envelope(
             super::CMD_COMPLETE_EFFECT,

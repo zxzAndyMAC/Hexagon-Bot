@@ -94,6 +94,39 @@ pub struct KernelWriter {
     project_id: String,
 }
 
+/// postcommit 注入点选择（spec §6.1 表）：按批内事件语义而非 command
+/// 名——permission_requested 可能由批决策或 read completion 两路产生，
+/// 语义边界才是注入点（MISS-REC-REV1-01 P0 实证依据）。
+fn postcommit_hook_of(batch: &DecisionBatch, kind: &str) -> &'static str {
+    use super::crash_hooks as hooks;
+    if batch
+        .events
+        .iter()
+        .any(|e| e.kind == super::EV_PERMISSION_REQUESTED)
+    {
+        return hooks::AFTER_PERMISSION_COMMIT;
+    }
+    if batch
+        .events
+        .iter()
+        .any(|e| e.kind == super::EV_EFFECT_AUTHORIZED)
+    {
+        return hooks::AFTER_AUTHORIZATION_COMMIT;
+    }
+    if batch
+        .events
+        .iter()
+        .any(|e| e.kind == super::EV_EFFECT_LEASE_COMMITTED)
+    {
+        return hooks::AFTER_LEASE_COMMIT;
+    }
+    if kind == super::CMD_COMPLETE_EFFECT {
+        return hooks::AFTER_COMPLETION_COMMIT;
+    }
+    // 无匹配点位的命令永远不打标——maybe_exit 对不匹配点名零成本。
+    ""
+}
+
 impl KernelWriter {
     /// 启动 writer 线程。`conn` 是本线程独占的可写连接（同一 project 任一
     /// 时刻只有一个 runtime，spec §3.6 harness 串行纪律）。
@@ -185,6 +218,11 @@ impl KernelWriter {
             // exact duplicate：不写 row，回显原 receipt（spec §4.3）。
             return (receipt, None);
         }
+        // crash hook 点位（spec §6.1 表）：commit 已返回、postcommit notice
+        // 未发。hook 只 exit(73)，不改业务决策。点位按批内事件语义选择——
+        // permission_requested/effect_authorized/lease/completion 各有专用
+        // 注入点（MISS-REC-REV1-01 的 P0/P1 与 R1C-C1/C2/C7 行）。
+        let postcommit_hook = postcommit_hook_of(&batch, &cmd.kind);
         let committed = {
             let _c = measure::SpanGuard::new(
                 measure::KIND_KERNEL,
@@ -193,6 +231,9 @@ impl KernelWriter {
             );
             self.commit_batch(cmd, &command_id, batch)
         };
+        if committed.is_ok() {
+            super::crash_hooks::maybe_exit(postcommit_hook);
+        }
         match committed {
             Ok(max_seq) => (receipt, Some(max_seq)),
             Err(code) => (
@@ -324,6 +365,18 @@ impl KernelWriter {
         for m in &batch.mutations {
             apply_mutation(&self.conn, &self.project_id, m, &ordinal_to_seq)
                 .map_err(|_| "mutation_failed")?;
+        }
+        // inside-tx crash hooks（spec §6.1）：writes 已部分执行、commit 未
+        // 调用——此时 exit(73) 由 SQLite 连接销毁保证 rollback，验证
+        // 「无半授权/半投影」（MISS-REC-PERM-TX / R1C-C7-TX-ATOMIC）。
+        match cmd.kind.as_str() {
+            super::CMD_RESOLVE_PERMISSION => {
+                super::crash_hooks::maybe_exit(super::crash_hooks::INSIDE_PERMISSION_TX)
+            }
+            super::CMD_COMPLETE_EFFECT => {
+                super::crash_hooks::maybe_exit(super::crash_hooks::INSIDE_COMPLETION_TX)
+            }
+            _ => {}
         }
         Ok(in_tx_seq + batch.events.len() as i64)
     }
@@ -712,6 +765,43 @@ fn apply_mutation(
                 rusqlite::params![
                     project_id, permission_id, state, decision, decision_actor, scope, reason,
                     seq_of(*decision_event_ordinal), decision_wall_ms,
+                ],
+            )?;
+        }
+        Mutation::UpsertRecoveryOpen {
+            recovery_id,
+            effect_id,
+            turn_id,
+            evidence_json,
+            opened_event_ordinal,
+            opened_wall_ms,
+        } => {
+            // living row（spec §4.5）：首次 INSERT reopen_count=0；复活时
+            // state 回 open、reopen_count+1、resolution 清零、opened_* 更新。
+            // 序次历史由 append-only events 承载，row 只表达当前状态。
+            conn.execute(
+                "INSERT INTO kernel_recovery_items(project_id,recovery_id,effect_id,turn_id,state,classification,required_action,evidence_json,resolution_json,opened_event_seq,resolved_event_seq,opened_wall_ms,resolved_wall_ms,reopen_count)
+                 VALUES(?1,?2,?3,?4,'open','outcome_unknown','owner_resolution_required',?5,NULL,?6,NULL,?7,NULL,0)
+                 ON CONFLICT(project_id,effect_id) DO UPDATE SET state='open',evidence_json=excluded.evidence_json,resolution_json=NULL,opened_event_seq=excluded.opened_event_seq,resolved_event_seq=NULL,opened_wall_ms=excluded.opened_wall_ms,resolved_wall_ms=NULL,reopen_count=kernel_recovery_items.reopen_count+1",
+                rusqlite::params![
+                    project_id, recovery_id, effect_id, turn_id,
+                    crate::kernel::canon::canonical_string(evidence_json).unwrap_or_default(),
+                    seq_of(*opened_event_ordinal), opened_wall_ms,
+                ],
+            )?;
+        }
+        Mutation::ResolveRecoveryItem {
+            effect_id,
+            resolution_json,
+            resolved_event_ordinal,
+            resolved_wall_ms,
+        } => {
+            conn.execute(
+                "UPDATE kernel_recovery_items SET state='resolved',resolution_json=?3,resolved_event_seq=?4,resolved_wall_ms=?5 WHERE project_id=?1 AND effect_id=?2",
+                rusqlite::params![
+                    project_id, effect_id,
+                    crate::kernel::canon::canonical_string(resolution_json).unwrap_or_default(),
+                    seq_of(*resolved_event_ordinal), resolved_wall_ms,
                 ],
             )?;
         }

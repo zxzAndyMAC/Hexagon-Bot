@@ -91,6 +91,9 @@ pub struct RecoveryRow {
     pub state: String,
     pub opened_event_seq: i64,
     pub reopen_count: i64,
+    /// living row resolved 态的最近 resolution（retry→再 unknown 复活时清零，
+    /// spec §4.5）——lease 的 retry_class 派生只认 resolved+retry decision。
+    pub resolution_json: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,7 +299,7 @@ pub fn load_snapshot(
     }
     {
         let mut st = conn.prepare(
-            "SELECT recovery_id,effect_id,state,opened_event_seq,reopen_count FROM kernel_recovery_items WHERE project_id=?1",
+            "SELECT recovery_id,effect_id,state,opened_event_seq,reopen_count,resolution_json FROM kernel_recovery_items WHERE project_id=?1",
         )?;
         let rows = st.query_map([project_id], |r| {
             Ok(RecoveryRow {
@@ -305,6 +308,9 @@ pub fn load_snapshot(
                 state: r.get(2)?,
                 opened_event_seq: r.get(3)?,
                 reopen_count: r.get(4)?,
+                resolution_json: r
+                    .get::<_, Option<String>>(5)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
             })
         })?;
         for row in rows {

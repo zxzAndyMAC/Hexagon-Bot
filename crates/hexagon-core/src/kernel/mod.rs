@@ -11,6 +11,7 @@
 
 pub mod canon;
 pub mod cmd;
+pub mod crash_hooks;
 pub mod decider;
 #[cfg(test)]
 pub mod fixture;
@@ -164,3 +165,5 @@ mod decider_props;
 mod p1_tests;
 #[cfg(test)]
 mod p2_tests;
+#[cfg(test)]
+mod p4_tests;

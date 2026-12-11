@@ -29,7 +29,8 @@ pub const TOOL_CALL_READ_TAIL: &str = "call_read_tail";
 /// 在 root 之外（exec/provider log 不得改变模型可见项目文件面，spec §5.1）。
 pub struct FixtureLayout {
     /// 持有 tempdir 句柄——drop 即清理；拷贝语义不开放（每副本独立）。
-    _guard: tempfile::TempDir,
+    /// attach（crash child 跨进程重建路径面）时没有所有权——None。
+    _guard: Option<tempfile::TempDir>,
     pub root: PathBuf,
     pub instrumentation: PathBuf,
 }
@@ -47,7 +48,7 @@ impl FixtureLayout {
         let root = root.canonicalize()?;
         let instrumentation = instrumentation.canonicalize()?;
         let layout = Self {
-            _guard: guard,
+            _guard: Some(guard),
             root,
             instrumentation,
         };
@@ -83,8 +84,33 @@ impl FixtureLayout {
         );
     }
 
+    /// crash child 的路径面重建（spec §6.1：parent/child 只共享文件
+    /// 系统）。instrumentation 是 root 的 sibling——build() 的布局约定。
+    pub fn attach(root: PathBuf) -> Self {
+        let root = root.canonicalize().unwrap_or(root);
+        let instrumentation = root
+            .parent()
+            .expect("fixture root has parent")
+            .join("instrumentation")
+            .canonicalize()
+            .unwrap_or_else(|_| root.parent().unwrap().join("instrumentation"));
+        Self {
+            _guard: None,
+            root,
+            instrumentation,
+        }
+    }
+
     pub fn exec_log_path(&self) -> PathBuf {
         self.instrumentation.join("fixture_exec.log")
+    }
+
+    pub fn token_log_path(&self) -> PathBuf {
+        self.instrumentation.join("lease_tokens.jsonl")
+    }
+
+    pub fn crash_file_path(&self) -> PathBuf {
+        self.instrumentation.join("crash_arm.txt")
     }
 
     pub fn provider_log_path(&self) -> PathBuf {

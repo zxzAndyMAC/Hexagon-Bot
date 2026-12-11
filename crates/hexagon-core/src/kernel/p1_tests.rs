@@ -76,6 +76,7 @@ fn start_fixture_runtime(layout: &FixtureLayout, provider: Arc<ScriptedProvider>
         lease_duration_ms: 30_000,
         process_incarnation: "test-inc-1".into(),
         tool_exec: None,
+        token_log_path: None,
     })
     .unwrap()
 }

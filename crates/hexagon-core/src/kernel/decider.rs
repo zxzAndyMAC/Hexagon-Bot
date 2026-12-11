@@ -230,6 +230,24 @@ pub enum Mutation {
         origin_event_ordinal: usize,
         wall_ms: i64,
     },
+    /// recovery item living row open/复活（spec §4.5）：首次 INSERT 或
+    /// ON CONFLICT 复活——state 回 open、reopen_count+1、resolution 字段清零。
+    /// 复活不重派 recovery_id（spec v1.2 delta）。
+    UpsertRecoveryOpen {
+        recovery_id: String,
+        effect_id: String,
+        turn_id: Option<String>,
+        evidence_json: Value,
+        opened_event_ordinal: usize,
+        opened_wall_ms: i64,
+    },
+    /// owner resolution 接受：row 转 resolved 并记录 resolution/seq/wall。
+    ResolveRecoveryItem {
+        effect_id: String,
+        resolution_json: Value,
+        resolved_event_ordinal: usize,
+        resolved_wall_ms: i64,
+    },
 }
 
 #[derive(Debug)]
@@ -428,10 +446,8 @@ pub fn decide(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope) -
         super::CMD_HEARTBEAT_EFFECT => decide_heartbeat(snap, project_id, cmd),
         super::CMD_COMPLETE_EFFECT => decide_complete(snap, project_id, cmd),
         super::CMD_RESOLVE_PERMISSION => decide_resolve_permission(snap, project_id, cmd),
-        // P4 面：typed 拒绝是 fail-closed 正确形态，不是缺实现。
-        super::CMD_SCAN_RECOVERY | super::CMD_RESOLVE_RECOVERY => {
-            DecisionBatch::rejected("unsupported_in_r1_p2")
-        }
+        super::CMD_SCAN_RECOVERY => decide_scan_recovery(snap, project_id, cmd),
+        super::CMD_RESOLVE_RECOVERY => decide_resolve_recovery(snap, project_id, cmd),
         _ => DecisionBatch::rejected("unknown_command_kind"),
     }
 }
@@ -1884,6 +1900,562 @@ fn decide_resolve_permission(
     DecisionBatch::accepted(events, mutations)
 }
 
+// ---------- ScanRecovery / ResolveRecovery（P4，spec §6.5） ----------
+
+/// recovery_id deterministic derivation（spec v1.2：仅首建派生，复活不重派）。
+pub fn recovery_id_of(project_id: &str, effect_id: &str) -> String {
+    crate::kernel::canon::kernel_id("krec_", &[json!(project_id), json!(effect_id)], 32)
+}
+
+/// spec §6.5 deterministic 分类表——扫描只在 runtime startup 运行，永不
+/// supersede 当前 process_incarnation 的 attempt（spec §3.6）。全部
+/// 分类写入在同一个 command transaction（spec §6.3 纪律 a：扫描中途
+/// 崩溃在结构上等于扫描未发生，不存在半扫描态）。
+///
+/// 分类确定性：effects 按 effect_id 字典序遍历——相同 snapshot 必出
+/// 相同事件序（pure decider 合同）。
+fn decide_scan_recovery(
+    snap: &DeciderSnapshot,
+    project_id: &str,
+    cmd: &CommandEnvelope,
+) -> DecisionBatch {
+    let incarnation = cmd.process_incarnation.clone();
+    if incarnation.is_empty() {
+        return DecisionBatch::rejected("malformed_payload");
+    }
+    let wall = cmd.received_wall_ms;
+    let mut effects: Vec<&super::schema::EffectRow> = snap.effects.values().collect();
+    effects.sort_by(|a, b| a.effect_id.cmp(&b.effect_id));
+    let mut events: Vec<NewEvent> = Vec::new();
+    let mut mutations: Vec<Mutation> = Vec::new();
+    for effect in effects {
+        if effect.state != "leased" && effect.state != "running" {
+            // pending 无 lease attempt：可重新 dispatch——这不是 retry，
+            // 副作用从未 lease（spec §6.5 行 1），dispatcher 自然拾起，
+            // 扫描不写任何事实。
+            continue;
+        }
+        let attempt_id = attempt_id_of(project_id, &effect.effect_id, effect.current_attempt_no);
+        let Some(attempt) = snap.attempts.get(&attempt_id) else {
+            continue;
+        };
+        // 永不 supersede/分类当前 incarnation 的 attempt（spec §3.6）。
+        if attempt.lease_incarnation == incarnation {
+            continue;
+        }
+        match attempt.state.as_str() {
+            "leased" => {
+                // start witness 缺席 + worker 契约（start ack 前无 I/O）=
+                // 结构性 not-started 证明，不是猜测（spec §6.5 行 2）。
+                // supersede + 回 pending 允许新 lease；model reservation
+                // 必须在同一 recovery transaction 写 usage_voided——void
+                // 是新事实不是改写（R1C-C2-MODEL mandatory 行）。
+                let base = events.len();
+                events.push(NewEvent {
+                    kind: super::EV_EFFECT_OUTCOME_CLASSIFIED.into(),
+                    turn_id: effect.turn_id.clone(),
+                    payload: json!({
+                        "effect_id": effect.effect_id,
+                        "attempt_id": attempt.attempt_id,
+                        "classification": "not_started_redispatch",
+                        "evidence": "start_witness_absent",
+                    }),
+                });
+                mutations.push(Mutation::UpdateAttempt {
+                    attempt_id: attempt.attempt_id.clone(),
+                    state: "superseded".into(),
+                    started_wall_ms: None,
+                    completed_wall_ms: None,
+                    updated_event_ordinal: base,
+                });
+                mutations.push(Mutation::UpdateEffect {
+                    effect_id: effect.effect_id.clone(),
+                    state: "pending".into(),
+                    current_attempt_no: effect.current_attempt_no,
+                    outcome_json: None,
+                    terminal_error_code: None,
+                    updated_event_ordinal: base,
+                    updated_wall_ms: wall,
+                });
+                if effect.kind == "model_request" {
+                    let usage_entry_id =
+                        usage_entry_id_of(project_id, &effect.effect_id, &attempt.attempt_id);
+                    let has_reserved = snap
+                        .usage
+                        .iter()
+                        .any(|u| u.usage_entry_id == usage_entry_id && u.state == "reserved");
+                    if has_reserved {
+                        events.push(NewEvent {
+                            kind: super::EV_USAGE_VOIDED.into(),
+                            turn_id: effect.turn_id.clone(),
+                            payload: json!({
+                                "usage_entry_id": usage_entry_id,
+                                "effect_id": effect.effect_id,
+                                "attempt_id": attempt.attempt_id,
+                                "reason": "not_started_redispatch",
+                            }),
+                        });
+                        let void_ordinal = events.len() - 1;
+                        mutations.push(Mutation::UpdateUsageEntry {
+                            usage_entry_id,
+                            state: "voided".into(),
+                            actual_model: None,
+                            prompt_known: false,
+                            completion_known: false,
+                            prompt_tokens: None,
+                            completion_tokens: None,
+                            cost_known: false,
+                            cost_millicents: None,
+                            evidence_json: json!({"void": "not_started_redispatch"}),
+                            updated_event_ordinal: void_ordinal,
+                            updated_wall_ms: wall,
+                        });
+                    }
+                }
+            }
+            "started" => {
+                // start witness 在、winner completion 缺席 = outcome_unknown。
+                // process death/lease expiry/timeout 都不是副作用未发生的
+                // 证据（spec §6.4）——不自动 retry、不 continuation。
+                let base = events.len();
+                let recovery_id = recovery_id_of(project_id, &effect.effect_id);
+                events.push(NewEvent {
+                    kind: super::EV_EFFECT_OUTCOME_CLASSIFIED.into(),
+                    turn_id: effect.turn_id.clone(),
+                    payload: json!({
+                        "effect_id": effect.effect_id,
+                        "attempt_id": attempt.attempt_id,
+                        "classification": "outcome_unknown",
+                        "evidence": "start_witness_present_no_winner_completion",
+                    }),
+                });
+                events.push(NewEvent {
+                    kind: super::EV_RECOVERY_REQUIRED.into(),
+                    turn_id: effect.turn_id.clone(),
+                    payload: json!({
+                        "recovery_id": recovery_id,
+                        "effect_id": effect.effect_id,
+                        "attempt_id": attempt.attempt_id,
+                        "kind": effect.kind,
+                        "required_action": "owner_resolution_required",
+                    }),
+                });
+                mutations.push(Mutation::UpdateEffect {
+                    effect_id: effect.effect_id.clone(),
+                    state: "outcome_unknown".into(),
+                    current_attempt_no: effect.current_attempt_no,
+                    outcome_json: None,
+                    terminal_error_code: None,
+                    updated_event_ordinal: base,
+                    updated_wall_ms: wall,
+                });
+                mutations.push(Mutation::UpsertRecoveryOpen {
+                    recovery_id,
+                    effect_id: effect.effect_id.clone(),
+                    turn_id: effect.turn_id.clone(),
+                    evidence_json: json!({
+                        "classification": "outcome_unknown",
+                        "attempt_id": attempt.attempt_id,
+                        "attempt_no": attempt.attempt_no,
+                        "lease_incarnation": attempt.lease_incarnation,
+                        "started_wall_ms": attempt.started_wall_ms,
+                    }),
+                    opened_event_ordinal: base + 1,
+                    opened_wall_ms: wall,
+                });
+            }
+            // completed/expired/superseded/rejected/abandoned 都已有终态
+            // 事实——扫描不重分类（spec §6.5 行 4 同精神）。
+            _ => {}
+        }
+    }
+    DecisionBatch::accepted(events, mutations)
+}
+
+/// spec §6.5 ResolveRecovery 三 decision。pure command：不在 decider 内
+/// 读文件/调 reconcile——evidence 由 harness/owner 在 command 外收集
+/// 作为 payload 提交，decider 只做纯验证（spec 原文纪律）。
+fn decide_resolve_recovery(
+    snap: &DeciderSnapshot,
+    project_id: &str,
+    cmd: &CommandEnvelope,
+) -> DecisionBatch {
+    let Some(effect_id) = str_field(&cmd.payload, "effect_id") else {
+        return DecisionBatch::rejected("malformed_payload");
+    };
+    let Some(decision) = str_field(&cmd.payload, "decision") else {
+        return DecisionBatch::rejected("malformed_payload");
+    };
+    let Some(effect) = snap.effects.get(&effect_id) else {
+        return DecisionBatch::rejected("unknown_recovery");
+    };
+    let Some(item) = snap.recovery.get(&effect_id) else {
+        return DecisionBatch::rejected("unknown_recovery");
+    };
+    if item.state != "open" || effect.state != "outcome_unknown" {
+        return DecisionBatch::rejected("unknown_recovery");
+    }
+    let reason = cmd.payload["reason"].as_str().unwrap_or("").to_string();
+    // abandon/retry 的 reason 必填非空（spec §6.5：与 legacy owner
+    // resolution 纪律一致）；confirm_observed 可省略。
+    if decision != "confirm_observed" && reason.is_empty() {
+        return DecisionBatch::rejected("missing_reason");
+    }
+    let wall = cmd.received_wall_ms;
+    let recovery_id = item.recovery_id.clone();
+    let resolution_json = json!({
+        "decision": decision,
+        "reason": reason,
+        "evidence": cmd.payload["evidence"].clone(),
+        "actor": cmd.payload["actor"].as_str().unwrap_or("owner"),
+    });
+    match decision.as_str() {
+        "confirm_observed" => {
+            // 只接受 fixture_write_file tool effect（spec §6.5 表：
+            // model_request 的 confirm 是 unsupported）。
+            if effect.kind != "tool"
+                || effect.input_json["tool_name"].as_str() != Some("fixture_write_file")
+            {
+                return DecisionBatch::rejected("unsupported_retry");
+            }
+            // evidence 纯验证：sha256/byte_len 与 frozen input 完全一致——
+            // mismatch/missing/unreadable 都不是 success（spec §6.4）。
+            let frozen = &effect.input_json["input"];
+            let ev = &cmd.payload["evidence"];
+            if ev["sha256"].as_str() != frozen["expected_sha256"].as_str()
+                || ev["byte_len"].as_u64() != frozen["expected_byte_len"].as_u64()
+                || ev["sha256"].as_str().is_none()
+            {
+                return DecisionBatch::rejected("evidence_mismatch");
+            }
+            let turn_id = effect.turn_id.clone().unwrap_or_default();
+            let Some(turn) = snap.turns.get(&turn_id) else {
+                return DecisionBatch::rejected("stale_effect");
+            };
+            let Some(batch_id) = effect.batch_id.clone() else {
+                return DecisionBatch::rejected("malformed_observation");
+            };
+            let Some(ordinal) = effect.batch_ordinal else {
+                return DecisionBatch::rejected("malformed_observation");
+            };
+            let tool_call_id = effect.tool_call_id.clone().unwrap_or_default();
+            // deterministic success output shape 重建（spec §6.5：result
+            // 由 fixture 的 deterministic success output shape 重建，
+            // event lineage 标明 recovered_confirmed——recovery lineage
+            // 留在 events，不拼进 success result 伪装 legacy 形状）。
+            let success_output = json!({
+                "written": frozen["path"].as_str().unwrap_or(""),
+                "bytes": frozen["expected_byte_len"].as_u64().unwrap_or(0),
+                "sha256": frozen["expected_sha256"].as_str().unwrap_or(""),
+            });
+            let canonical_result =
+                canonical_success_result(&tool_call_id, "fixture_write_file", &success_output);
+            let overlay = [(ordinal, canonical_result.clone(), "succeeded".to_string())];
+            let closeout = assemble_closeout(snap, &batch_id, &overlay);
+            // 事件序：0 recovery_resolved / 1 effect_finished(recovered_confirmed)
+            // / 2 tool_results_committed / 3 intent。
+            let mut events = vec![
+                NewEvent {
+                    kind: super::EV_RECOVERY_RESOLVED.into(),
+                    turn_id: Some(turn_id.clone()),
+                    payload: json!({
+                        "recovery_id": recovery_id,
+                        "effect_id": effect_id,
+                        "decision": "confirm_observed",
+                        "evidence": cmd.payload["evidence"].clone(),
+                    }),
+                },
+                NewEvent {
+                    kind: super::EV_EFFECT_FINISHED.into(),
+                    turn_id: Some(turn_id.clone()),
+                    payload: json!({
+                        "effect_id": effect_id,
+                        "outcome": "succeeded",
+                        "recovered_confirmed": true,
+                    }),
+                },
+            ];
+            let mut mutations = vec![
+                Mutation::ResolveRecoveryItem {
+                    effect_id: effect_id.clone(),
+                    resolution_json: resolution_json.clone(),
+                    resolved_event_ordinal: 0,
+                    resolved_wall_ms: wall,
+                },
+                Mutation::UpdateEffect {
+                    effect_id: effect_id.clone(),
+                    state: "succeeded".into(),
+                    current_attempt_no: effect.current_attempt_no,
+                    outcome_json: Some(json!({"outcome":"succeeded","recovered_confirmed":true})),
+                    terminal_error_code: None,
+                    updated_event_ordinal: 1,
+                    updated_wall_ms: wall,
+                },
+                Mutation::UpdateBatchItem {
+                    batch_id: batch_id.clone(),
+                    ordinal,
+                    status: "succeeded".into(),
+                    effect_id: None,
+                    result_class: Some("success".into()),
+                    result_json: Some(
+                        json!({"status":"ok","output":success_output,"recovered_confirmed":true}),
+                    ),
+                    canonical_result_json: Some(canonical_result),
+                    placeholder_reason: None,
+                    updated_event_ordinal: 1,
+                },
+            ];
+            for it in &closeout {
+                if it.placeholder {
+                    mutations.push(Mutation::UpdateBatchItem {
+                        batch_id: batch_id.clone(),
+                        ordinal: it.ordinal,
+                        status: "not_started".into(),
+                        effect_id: None,
+                        result_class: Some("not_started".into()),
+                        result_json: None,
+                        canonical_result_json: Some(it.canonical_result.clone()),
+                        placeholder_reason: Some("permission_interrupt_tail".into()),
+                        updated_event_ordinal: 2,
+                    });
+                }
+            }
+            let batch_permissioned = snap
+                .permissions
+                .values()
+                .any(|p| p.batch_id == batch_id && p.turn_id == turn_id);
+            let (tail_events, tail_mutations, _, _) = closeout_batch_tail(
+                project_id,
+                turn,
+                &batch_id,
+                &closeout,
+                batch_permissioned,
+                wall,
+                2,
+                turn.next_message_seq,
+            );
+            events.extend(tail_events);
+            mutations.extend(tail_mutations);
+            DecisionBatch::accepted(events, mutations)
+        }
+        "retry_same_resolution" => {
+            // 至多一次（spec §6.5）：再次 unknown 后只能 abandon/confirm——
+            // living row 复活过（reopen_count>=1）即禁第二次 retry。
+            if item.reopen_count >= 1 {
+                return DecisionBatch::rejected("unsupported_retry");
+            }
+            // effect 回 pending：dispatcher 按原 resolution/idempotency key
+            // 重新 lease（attempt_no+1，retry_class 由 lease 派生
+            // same_resolution_retry）；新 attempt 不得伪装原 attempt——
+            // 序次由 append-only events 与 attempt_no 唯一区分。
+            let events = vec![NewEvent {
+                kind: super::EV_RECOVERY_RESOLVED.into(),
+                turn_id: effect.turn_id.clone(),
+                payload: json!({
+                    "recovery_id": recovery_id,
+                    "effect_id": effect_id,
+                    "decision": "retry_same_resolution",
+                    "reason": reason,
+                }),
+            }];
+            DecisionBatch::accepted(
+                events,
+                vec![
+                    Mutation::ResolveRecoveryItem {
+                        effect_id: effect_id.clone(),
+                        resolution_json: resolution_json.clone(),
+                        resolved_event_ordinal: 0,
+                        resolved_wall_ms: wall,
+                    },
+                    Mutation::UpdateEffect {
+                        effect_id: effect_id.clone(),
+                        state: "pending".into(),
+                        current_attempt_no: effect.current_attempt_no,
+                        outcome_json: None,
+                        terminal_error_code: None,
+                        updated_event_ordinal: 0,
+                        updated_wall_ms: wall,
+                    },
+                ],
+            )
+        }
+        "abandon" => {
+            let turn_id = effect.turn_id.clone().unwrap_or_default();
+            let Some(turn) = snap.turns.get(&turn_id) else {
+                return DecisionBatch::rejected("stale_effect");
+            };
+            if effect.kind == "model_request" {
+                // model abandon（spec §6.5 表）：turn terminal interrupted/
+                // abandoned——不得凭空补 assistant output，也不得把 unknown
+                // 当空回复继续。
+                let events = vec![
+                    NewEvent {
+                        kind: super::EV_RECOVERY_RESOLVED.into(),
+                        turn_id: Some(turn_id.clone()),
+                        payload: json!({
+                            "recovery_id": recovery_id,
+                            "effect_id": effect_id,
+                            "decision": "abandon",
+                            "reason": reason,
+                        }),
+                    },
+                    NewEvent {
+                        kind: super::EV_EFFECT_RETIRED.into(),
+                        turn_id: Some(turn_id.clone()),
+                        payload: json!({
+                            "effect_id": effect_id,
+                            "outcome": "abandoned",
+                        }),
+                    },
+                    NewEvent {
+                        kind: super::EV_TURN_TERMINAL.into(),
+                        turn_id: Some(turn_id.clone()),
+                        payload: json!({
+                            "outcome": "abandoned",
+                            "reason": "owner_abandoned_recovery",
+                            "final_text": Value::Null,
+                        }),
+                    },
+                ];
+                return DecisionBatch::accepted(
+                    events,
+                    vec![
+                        Mutation::ResolveRecoveryItem {
+                            effect_id: effect_id.clone(),
+                            resolution_json: resolution_json.clone(),
+                            resolved_event_ordinal: 0,
+                            resolved_wall_ms: wall,
+                        },
+                        Mutation::UpdateEffect {
+                            effect_id: effect_id.clone(),
+                            state: "abandoned".into(),
+                            current_attempt_no: effect.current_attempt_no,
+                            outcome_json: Some(json!({"outcome":"abandoned"})),
+                            terminal_error_code: Some("owner_abandoned".into()),
+                            updated_event_ordinal: 1,
+                            updated_wall_ms: wall,
+                        },
+                        Mutation::UpdateTurnState {
+                            turn_id: turn_id.clone(),
+                            state: "terminal".into(),
+                            terminal_outcome: Some("abandoned".into()),
+                            terminal_reason: Some("owner_abandoned_recovery".into()),
+                            continuation_index: turn.continuation_index,
+                            round: turn.round,
+                            next_message_seq: turn.next_message_seq,
+                            active_batch_id: turn.active_batch_id.clone(),
+                            updated_event_ordinal: 2,
+                            updated_wall_ms: wall,
+                        },
+                    ],
+                );
+            }
+            // tool abandon（spec §6.5）：canonical result 是 is_error=true
+            // 的固定模板——不得说成功，也不得要求 replay；随后 continuation
+            // 可继续，tail 仍 not_started 占位。
+            let Some(batch_id) = effect.batch_id.clone() else {
+                return DecisionBatch::rejected("malformed_observation");
+            };
+            let Some(ordinal) = effect.batch_ordinal else {
+                return DecisionBatch::rejected("malformed_observation");
+            };
+            let tool_call_id = effect.tool_call_id.clone().unwrap_or_default();
+            let abandoned_content = format!(
+                "The owner abandoned this action (reason: {reason}). The original effect remains unknown: do not replay it or assume it succeeded."
+            );
+            let abandoned_result = canonical_error_result(&tool_call_id, abandoned_content);
+            let overlay = [(ordinal, abandoned_result.clone(), "failed".to_string())];
+            let closeout = assemble_closeout(snap, &batch_id, &overlay);
+            // 事件序：0 recovery_resolved / 1 effect_retired / 2 tool_results
+            // / 3 intent。batch item 状态词表无 abandoned——用 failed 承载
+            // 执行面终态，result_class=abandoned 承载语义区分（DDL CHECK
+            // 约束是词表边界，注释存档出处）。
+            let mut events = vec![
+                NewEvent {
+                    kind: super::EV_RECOVERY_RESOLVED.into(),
+                    turn_id: Some(turn_id.clone()),
+                    payload: json!({
+                        "recovery_id": recovery_id,
+                        "effect_id": effect_id,
+                        "decision": "abandon",
+                        "reason": reason,
+                    }),
+                },
+                NewEvent {
+                    kind: super::EV_EFFECT_RETIRED.into(),
+                    turn_id: Some(turn_id.clone()),
+                    payload: json!({
+                        "effect_id": effect_id,
+                        "outcome": "abandoned",
+                        "ordinal": ordinal,
+                    }),
+                },
+            ];
+            let mut mutations = vec![
+                Mutation::ResolveRecoveryItem {
+                    effect_id: effect_id.clone(),
+                    resolution_json: resolution_json.clone(),
+                    resolved_event_ordinal: 0,
+                    resolved_wall_ms: wall,
+                },
+                Mutation::UpdateEffect {
+                    effect_id: effect_id.clone(),
+                    state: "abandoned".into(),
+                    current_attempt_no: effect.current_attempt_no,
+                    outcome_json: Some(json!({"outcome":"abandoned"})),
+                    terminal_error_code: Some("owner_abandoned".into()),
+                    updated_event_ordinal: 1,
+                    updated_wall_ms: wall,
+                },
+                Mutation::UpdateBatchItem {
+                    batch_id: batch_id.clone(),
+                    ordinal,
+                    status: "failed".into(),
+                    effect_id: None,
+                    result_class: Some("abandoned".into()),
+                    result_json: None,
+                    canonical_result_json: Some(abandoned_result),
+                    placeholder_reason: None,
+                    updated_event_ordinal: 1,
+                },
+            ];
+            for it in &closeout {
+                if it.placeholder {
+                    mutations.push(Mutation::UpdateBatchItem {
+                        batch_id: batch_id.clone(),
+                        ordinal: it.ordinal,
+                        status: "not_started".into(),
+                        effect_id: None,
+                        result_class: Some("not_started".into()),
+                        result_json: None,
+                        canonical_result_json: Some(it.canonical_result.clone()),
+                        placeholder_reason: Some("permission_interrupt_tail".into()),
+                        updated_event_ordinal: 2,
+                    });
+                }
+            }
+            let batch_permissioned = snap
+                .permissions
+                .values()
+                .any(|p| p.batch_id == batch_id && p.turn_id == turn_id);
+            let (tail_events, tail_mutations, _, _) = closeout_batch_tail(
+                project_id,
+                turn,
+                &batch_id,
+                &closeout,
+                batch_permissioned,
+                wall,
+                2,
+                turn.next_message_seq,
+            );
+            events.extend(tail_events);
+            mutations.extend(tail_mutations);
+            DecisionBatch::accepted(events, mutations)
+        }
+        _ => DecisionBatch::rejected("unsupported_retry"),
+    }
+}
+
 // ---------- LeaseEffect ----------
 
 fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope) -> DecisionBatch {
@@ -1928,6 +2500,35 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
         }
     }
     let attempt_id = attempt_id_of(project_id, &effect_id, attempt_no);
+    // retry_class deterministic 派生（spec §6.5/DDL 词表）：owner
+    // retry_same_resolution 的 resolution 还在 living row 上 →
+    // same_resolution_retry；上一 attempt 被 scan supersede（无 start
+    // witness 的 not-started 重派）→ not_started_redispatch；余 initial。
+    // 序次历史在 append-only events——本派生只读 projection 当前态，
+    // 与事件流一致因为复活清零 resolution 与 attempt 状态转换同事务。
+    let retry_class = if snap.recovery.get(&effect_id).is_some_and(|r| {
+        r.state == "resolved"
+            && r.resolution_json
+                .as_ref()
+                .and_then(|j| j["decision"].as_str().map(str::to_string))
+                .as_deref()
+                == Some("retry_same_resolution")
+    }) {
+        "same_resolution_retry"
+    } else if effect.current_attempt_no >= 1 {
+        let prev_id = attempt_id_of(project_id, &effect_id, effect.current_attempt_no);
+        if snap
+            .attempts
+            .get(&prev_id)
+            .is_some_and(|a| a.state == "superseded")
+        {
+            "not_started_redispatch"
+        } else {
+            "initial"
+        }
+    } else {
+        "initial"
+    };
     let wall = cmd.received_wall_ms;
     let events = vec![NewEvent {
         kind: super::EV_EFFECT_LEASE_COMMITTED.into(),
@@ -1946,7 +2547,7 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
             attempt_id: attempt_id.clone(),
             effect_id: effect_id.clone(),
             attempt_no,
-            retry_class: "initial".into(),
+            retry_class: retry_class.into(),
             worker_id,
             lease_incarnation: cmd.process_incarnation.clone(),
             lease_token_sha256,
@@ -2166,11 +2767,31 @@ fn decide_complete(
     let Some(effect) = snap.effects.get(&effect_id) else {
         return DecisionBatch::rejected("stale_effect");
     };
-    if effect.state != "running" {
-        // completion loser 不得静默丢弃（spec §3.6）：typed rejection 即
-        // explicit rejected receipt；effect_completion_rejected fact 的
-        // 显式事件面在 P4 stale-completion 矩阵补全。
-        return DecisionBatch::rejected("stale_effect");
+    // completion loser 防护（R1C-STALE-COMPLETION mandatory 行）：
+    // ①完成中的 attempt 必须是 effect 当前 attempt——旧 attempt 在
+    //   supersede/reclassification/retry 后到达的 completion 是 loser，
+    //   否则它会覆盖新 attempt 的在飞工作成双 winner（本检查加入前
+    //   此路径可通行，matrix 行正是为逼出它）；
+    // ②effect 必须 running。loser 不得静默丢弃：typed rejected receipt
+    //   + effect_completion_rejected 显式事实面（spec §4.6 词表），
+    //   状态不被旧 completion 覆盖——无 mutation。
+    if attempt.attempt_no != effect.current_attempt_no || effect.state != "running" {
+        let events = vec![NewEvent {
+            kind: super::EV_EFFECT_COMPLETION_REJECTED.into(),
+            turn_id: effect.turn_id.clone(),
+            payload: json!({
+                "effect_id": effect_id,
+                "attempt_id": attempt_id,
+                "reason": if attempt.attempt_no != effect.current_attempt_no {
+                    "stale_attempt_generation"
+                } else {
+                    "effect_not_running"
+                },
+            }),
+        }];
+        let mut batch = DecisionBatch::rejected("stale_completion");
+        batch.events = events;
+        return batch;
     }
     let observation = &cmd.payload["observation"];
     if observation.is_null() || !observation.is_object() {

@@ -203,3 +203,272 @@ fn narrow_classify_fail_closed_on_random_inputs() {
         }
     });
 }
+
+// ---------- §6.3(b) living-row 复活序次 proptest ----------
+//
+// 连续崩溃不进 R1 进程级 mandatory matrix，但 retry→再 unknown 的事实链
+// 闭环必须在 R1 内钉死——proptest 覆盖该序次（spec §6.3 两条结构性纪律
+// 之 b）。驱动面：pure decider 上跑 scan/resolve 序列，crash cycle 用直接
+// snapshot 突变模拟（lease+start 是 dispatcher/runtime 事实，不属于
+// recovery decider 判定面）。不变量：
+//  1. 每 effect 至多一行 living item（UNIQUE 语义）
+//  2. recovery_id 首建派生后跨复活稳定，永不重派（spec v1.2 patch）
+//  3. reopen_count 单调不减；>=1 后 retry 永远 unsupported_retry
+//  4. evidence mismatch 的 confirm 永远 reject 且 item 保持 open
+//  5. resolved 后任何进一步 decision 都 reject（episode 关闭）
+
+use super::schema::RecoveryRow;
+
+/// recovery 子集的内存 mutation applier——只服务 proptest 序次驱动，
+/// 不是 writer 逻辑（writer 的 SQL 应用面由集成测试覆盖）。
+fn apply_recovery_mutations(snap: &mut DeciderSnapshot, mutations: &[Mutation]) {
+    for m in mutations {
+        match m {
+            Mutation::UpdateEffect {
+                effect_id,
+                state,
+                current_attempt_no,
+                ..
+            } => {
+                if let Some(e) = snap.effects.get_mut(effect_id) {
+                    e.state = state.clone();
+                    e.current_attempt_no = *current_attempt_no;
+                }
+            }
+            Mutation::UpdateAttempt {
+                attempt_id, state, ..
+            } => {
+                if let Some(a) = snap.attempts.get_mut(attempt_id) {
+                    a.state = state.clone();
+                }
+            }
+            Mutation::UpsertRecoveryOpen {
+                recovery_id,
+                effect_id,
+                opened_event_ordinal,
+                ..
+            } => {
+                // living-row 语义：存在则复活（reopen_count+1、resolution
+                // 清零、opened_event_seq 前进），不存在则首建（spec §4.5）。
+                if let Some(row) = snap.recovery.get_mut(effect_id) {
+                    row.state = "open".into();
+                    row.reopen_count += 1;
+                    row.resolution_json = None;
+                    row.opened_event_seq = *opened_event_ordinal as i64;
+                    assert_eq!(
+                        &row.recovery_id, recovery_id,
+                        "recovery_id 复活不重派（spec v1.2）"
+                    );
+                } else {
+                    snap.recovery.insert(
+                        effect_id.clone(),
+                        RecoveryRow {
+                            recovery_id: recovery_id.clone(),
+                            effect_id: effect_id.clone(),
+                            state: "open".into(),
+                            opened_event_seq: *opened_event_ordinal as i64,
+                            reopen_count: 0,
+                            resolution_json: None,
+                        },
+                    );
+                }
+            }
+            Mutation::ResolveRecoveryItem {
+                effect_id,
+                resolution_json,
+                ..
+            } => {
+                if let Some(row) = snap.recovery.get_mut(effect_id) {
+                    row.state = "resolved".into();
+                    row.resolution_json = Some(resolution_json.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fixture_write_effect_snapshot(effect_id: &str, attempt_no: i64) -> DeciderSnapshot {
+    let mut snap = DeciderSnapshot::default();
+    snap.effects.insert(
+        effect_id.into(),
+        EffectRow {
+            effect_id: effect_id.into(),
+            kind: "tool".into(),
+            turn_id: Some("ktr_t".into()),
+            batch_id: Some("kb_t".into()),
+            batch_ordinal: Some(1),
+            tool_call_id: Some("tc_w".into()),
+            state: "running".into(),
+            input_json: json!({
+                "tool_name": "fixture_write_file",
+                "input": {
+                    "path": "out.txt",
+                    "expected_sha256": crate::kernel::WRITE_SHA256,
+                    "expected_byte_len": 17,
+                },
+            }),
+            resolution_json: json!({}),
+            idempotency_key: "k".into(),
+            current_attempt_no: attempt_no,
+        },
+    );
+    let attempt_id = super::decider::attempt_id_of("p_kernel_r1", effect_id, attempt_no);
+    snap.attempts.insert(
+        attempt_id.clone(),
+        AttemptRow {
+            attempt_id,
+            effect_id: effect_id.into(),
+            attempt_no,
+            retry_class: "initial".into(),
+            worker_id: "w".into(),
+            lease_incarnation: "dead-incarnation".into(),
+            lease_token_sha256: "tok".into(),
+            leased_wall_ms: 0,
+            lease_duration_ms: 1000,
+            lease_expires_wall_ms: 1000,
+            heartbeat_seq: 0,
+            started_wall_ms: Some(1),
+            completed_wall_ms: None,
+            state: "started".into(),
+        },
+    );
+    snap
+}
+
+proptest! {
+    /// retry→再 unknown 复活序次（spec §6.3b/§4.5）：随机 decision/crash
+    /// cycle 序列下 living-row 语义闭环。
+    #[test]
+    fn living_row_revival_ordering(
+        ops in prop::collection::vec(
+            prop::sample::select(vec!["retry", "confirm_bad", "abandon", "crashcycle", "rescan"]),
+            1..10usize,
+        ),
+    ) {
+        let effect_id = "ke_lr".to_string();
+        let mut snap = fixture_write_effect_snapshot(&effect_id, 1);
+        let mut attempt_no = 1i64;
+        let mut scan_count = 0u32;
+        let scan = |incarnation: &str, n: u32| -> CommandEnvelope {
+            // decider 读 envelope.process_incarnation 字段（runtime 用
+            // with_incarnation 设置）——payload 里的同名键只是事实镜像。
+            envelope(
+                super::CMD_SCAN_RECOVERY,
+                &format!("scan-{incarnation}-{n}"),
+                json!({"process_incarnation": incarnation}),
+            )
+            .with_incarnation(incarnation)
+        };
+        // 首次 scan：started+foreign → outcome_unknown + item open。
+        let batch = decide(&snap, "p_kernel_r1", &scan("parent", 0));
+        prop_assert_eq!(batch.receipt_status, super::cmd::ReceiptStatus::Accepted);
+        apply_recovery_mutations(&mut snap, &batch.mutations);
+        prop_assert_eq!(snap.effects[&effect_id].state.as_str(), "outcome_unknown");
+        prop_assert_eq!(snap.recovery.len(), 1, "living row 至多一行");
+        let original_recovery_id = snap.recovery[&effect_id].recovery_id.clone();
+        scan_count += 1;
+
+        for op in ops {
+            match op {
+                "retry" => {
+                    let reopen = snap.recovery[&effect_id].reopen_count;
+                    let was_open = snap.recovery[&effect_id].state == "open";
+                    let cmd = envelope(
+                        super::CMD_RESOLVE_RECOVERY,
+                        &format!("rr-{}-{}", scan_count, attempt_no),
+                        json!({"effect_id": effect_id, "decision": "retry_same_resolution", "reason": "r"}),
+                    );
+                    let batch = decide(&snap, "p_kernel_r1", &cmd);
+                    if was_open && reopen == 0 && snap.effects[&effect_id].state.as_str() == "outcome_unknown" {
+                        prop_assert_eq!(batch.receipt_status, super::cmd::ReceiptStatus::Accepted);
+                    } else {
+                        // 复活过一次后 retry 永远关闭；resolved/非 unknown
+                        // 态也拒绝（spec §6.5 表）。
+                        prop_assert_eq!(batch.receipt_status, super::cmd::ReceiptStatus::Rejected);
+                    }
+                    apply_recovery_mutations(&mut snap, &batch.mutations);
+                }
+                "confirm_bad" => {
+                    let cmd = envelope(
+                        super::CMD_RESOLVE_RECOVERY,
+                        &format!("cb-{}-{}", scan_count, attempt_no),
+                        json!({
+                            "effect_id": effect_id,
+                            "decision": "confirm_observed",
+                            "evidence": {"sha256": "bad", "byte_len": 17},
+                        }),
+                    );
+                    let batch = decide(&snap, "p_kernel_r1", &cmd);
+                    prop_assert_eq!(batch.receipt_status, super::cmd::ReceiptStatus::Rejected);
+                    if snap.recovery[&effect_id].state == "open" {
+                        prop_assert_eq!(
+                            snap.effects[&effect_id].state.as_str(), "outcome_unknown",
+                            "mismatch 不得部分接受——保持 unknown"
+                        );
+                    }
+                }
+                "abandon" => {
+                    let cmd = envelope(
+                        super::CMD_RESOLVE_RECOVERY,
+                        &format!("ab-{}-{}", scan_count, attempt_no),
+                        json!({"effect_id": effect_id, "decision": "abandon", "reason": "r"}),
+                    );
+                    let batch = decide(&snap, "p_kernel_r1", &cmd);
+                    apply_recovery_mutations(&mut snap, &batch.mutations);
+                }
+                "crashcycle" => {
+                    // 直接突变模拟 retry 后再 lease+start+死亡（dispatcher
+                    // 事实不属于 recovery decider 判定面），然后 scan。
+                    if snap.effects[&effect_id].state == "pending" {
+                        attempt_no += 1;
+                        let aid = super::decider::attempt_id_of("p_kernel_r1", &effect_id, attempt_no);
+                        snap.attempts.insert(aid.clone(), AttemptRow {
+                            attempt_id: aid,
+                            effect_id: effect_id.clone(),
+                            attempt_no,
+                            retry_class: "same_resolution_retry".into(),
+                            worker_id: "w".into(),
+                            lease_incarnation: "dead-incarnation".into(),
+                            lease_token_sha256: "tok2".into(),
+                            leased_wall_ms: 0,
+                            lease_duration_ms: 1000,
+                            lease_expires_wall_ms: 1000,
+                            heartbeat_seq: 0,
+                            started_wall_ms: Some(1),
+                            completed_wall_ms: None,
+                            state: "started".into(),
+                        });
+                        snap.effects.get_mut(&effect_id).unwrap().state = "running".into();
+                        snap.effects.get_mut(&effect_id).unwrap().current_attempt_no = attempt_no;
+                    }
+                    scan_count += 1;
+                    let batch = decide(&snap, "p_kernel_r1", &scan("parent", scan_count));
+                    prop_assert_eq!(batch.receipt_status, super::cmd::ReceiptStatus::Accepted);
+                    apply_recovery_mutations(&mut snap, &batch.mutations);
+                }
+                "rescan" => {
+                    // 扫描中途崩溃结构性等于扫描未发生——重扫幂等：outcome_
+                    // unknown 态的 effect 不在 leased/running，扫描不产生
+                    // 任何新事实。
+                    scan_count += 1;
+                    let events_before = snap.recovery[&effect_id].reopen_count;
+                    let batch = decide(&snap, "p_kernel_r1", &scan("parent", scan_count));
+                    prop_assert_eq!(batch.receipt_status, super::cmd::ReceiptStatus::Accepted);
+                    apply_recovery_mutations(&mut snap, &batch.mutations);
+                    prop_assert_eq!(
+                        snap.recovery[&effect_id].reopen_count, events_before,
+                        "重扫不重复分类"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            // 全程不变量。
+            prop_assert_eq!(snap.recovery.len(), 1, "living row UNIQUE");
+            prop_assert_eq!(
+                &snap.recovery[&effect_id].recovery_id, &original_recovery_id,
+                "recovery_id 跨复活稳定"
+            );
+        }
+    }
+}

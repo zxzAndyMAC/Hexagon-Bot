@@ -96,6 +96,7 @@ fn start_p2_runtime(layout: &FixtureLayout, provider: Arc<ScriptedProvider>) -> 
             exec_log_path: layout.exec_log_path(),
             agent_id: crate::kernel::FIXTURE_AGENT_ID.into(),
         }),
+        token_log_path: None,
     })
     .unwrap()
 }

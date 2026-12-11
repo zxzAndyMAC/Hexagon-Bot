@@ -416,6 +416,7 @@ pub fn run_kernel_fixture(
             exec_log_path: layout.exec_log_path(),
             agent_id: crate::kernel::FIXTURE_AGENT_ID.into(),
         }),
+        token_log_path: None,
     })
     .unwrap();
     // configure：evidence 全部由 harness 在 command 外收集（spec §2.5）。
@@ -510,7 +511,7 @@ pub fn run_kernel_fixture(
     }
 }
 
-fn wait_kernel_turn(db_path: &std::path::Path, want: &str) {
+pub fn wait_kernel_turn(db_path: &std::path::Path, want: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Ok(conn) = rusqlite::Connection::open(db_path) {
