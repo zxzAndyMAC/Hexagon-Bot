@@ -1,6 +1,6 @@
 # R2-SPEC：internal substrate 切换实施规格
 
-- 状态：实施规格候选 v1.1（R1 独立验收三项硬化输入已吸收，供 PM 派工）
+- 状态：实施规格候选 v1.2（R1 验收硬化输入+PM 发布翻转证据包裁决已吸收，供 PM 派工）
 - 日期：2026-12-11
 - 基线：main `5b674431f18cee865b80eedba652b2239330e409`；R1 实施证据 zxzAndyMAC/rearch-r1-impl @ `f852b61`
 - 分支：`zxzAndyMAC/rearch-r2-spec`
@@ -8,6 +8,7 @@
 
 ### 变更记录
 
+- v1.2（2026-12-11）：PM 裁决吸收——两层拆分（机制就绪=工程验收对象/发布翻转=owner 保留线）确认采纳；补充裁决：发布翻转的裁决材料准备（owner 可裁决形态的证据包）入 R2 验收产出，但不预设翻转发生，落 §10.6 旁新增 §10.8。
 - v1.1（2026-12-11）：吸收 R1 独立验收（PASS with concerns）三项规格级硬化输入——§3.5 新增：case0 self-parity 次序升级为单一 orchestrating test 结构强制（原测试名字典序+串行纪律在并行 harness 下可破）；comparator diff artifact 的 forensic provenance 从 R1 要求升级为 schema 机检；INV-A1 裁决为 lease decider 显式授权 witness（否决降措辞）。
 - v1.0（2026-12-11）：初版。
 
@@ -321,6 +322,10 @@ epoch import 后首个 kernel turn 的 materialized context 与 legacy 同历史
 ### 10.7 strangler 墙钟预算
 
 `npm test` 总墙钟增长 ≤15%（同机 R1 合并后基线）；kernel 套件与 legacy 套件时长分列报告。
+
+### 10.8 发布翻转裁决证据包（PM 裁决补充）
+
+R2 验收产出必须包含一份 owner 可裁决形态的发布翻转证据包：parity/usage 对账/恢复矩阵/walkthrough/latency/strangler 墙钟六项结果汇总，每项给一句话结论+原始 artifact 指针+未覆盖/未证伪面的诚实清单（含 §12 三假设的证伪状态）。证据包只呈现事实与风险，不含「建议翻转/不建议翻转」的预设结论——裁决权在 owner，证据包的角色是让裁决可在一屏内做出。不产出证据包=P6 闸不完整；产出但翻转未发生不算 R2 失败（机制就绪才是验收对象）。
 
 ## 11. 反向义务登记表
 
