@@ -1,6 +1,6 @@
 # R2-SPEC：internal substrate 切换实施规格
 
-- 状态：实施规格候选 v1.2（R1 验收硬化输入+PM 发布翻转证据包裁决已吸收，供 PM 派工）
+- 状态：实施规格候选 v1.3（R2-REV 三条 concern+强制 note 已闭环，供 delta 核验）
 - 日期：2026-12-11
 - 基线：main `5b674431f18cee865b80eedba652b2239330e409`；R1 实施证据 zxzAndyMAC/rearch-r1-impl @ `f852b61`
 - 分支：`zxzAndyMAC/rearch-r2-spec`
@@ -8,6 +8,7 @@
 
 ### 变更记录
 
+- v1.3（2026-12-11，R2-REV 修订闭环）：按复审报告 r2-spec-rev.md 三条 concern 段落级修订——C1：预算裂脑改为「运行时互斥常驻不变量+entry funnel 单点执行」（否决文档软化）；C2：budget baseline 方向修正（unknown 按 reservation 估计计入+baseline_cost_known flag+budget_uncertain 标记，否决下界坍缩）；C3：exporter 防混线冻结为 check-arch 式静态扫描闸（论证默认不可见方案在现有查询直读表结构下不成立）。强制 note 吸收：N3 分歧登记处、N5 walkthrough 双红确认+出题人独立、N6 WithUsage(Transport) 可重试集显式化；判断吸收：N1 写者纪律措辞+乱序警告、N4 cancelling 态 lease 收紧；N2 归口注记（PM 已裁 R2-P0 前置，无异议）。
 - v1.2（2026-12-11）：PM 裁决吸收——两层拆分（机制就绪=工程验收对象/发布翻转=owner 保留线）确认采纳；补充裁决：发布翻转的裁决材料准备（owner 可裁决形态的证据包）入 R2 验收产出，但不预设翻转发生，落 §10.6 旁新增 §10.8。
 - v1.1（2026-12-11）：吸收 R1 独立验收（PASS with concerns）三项规格级硬化输入——§3.5 新增：case0 self-parity 次序升级为单一 orchestrating test 结构强制（原测试名字典序+串行纪律在并行 harness 下可破）；comparator diff artifact 的 forensic provenance 从 R1 要求升级为 schema 机检；INV-A1 裁决为 lease decider 显式授权 witness（否决降措辞）。
 - v1.0（2026-12-11）：初版。
@@ -103,6 +104,7 @@ legacy `bounded_attempt` 语义移植为 decider 纯函数：
 - retry = 同一 logical effect 下新 `attempt_no+1`（沿用 R1 attempt lineage 机制），**不是** recovery 语义、不需 owner 介入；上限继承 legacy 时间窗有界（window 常数随 frozen resolution 冻结进 turn，wait policy 注入缝保留——测试可用注入政策缩短，真实运行不睡长于窗）。
 - 每个 attempt 独立 usage reservation；失败 attempt 按 §3.1.2 settle。
 - 崩于 retry 窗口内按普通 crash 语义恢复——窗口墙钟不进持久事实，恢复后不补偿性重试（attempt 若已 started 则 outcome_unknown，未 started 则 re-dispatch 自然构成重试）。这条与 R1「outcome_unknown 不自动 retry」不冲突：crash recovery 盲重放仍禁止；in-turn retry 是 worker 活着时的 live 政策。
+- **可重试集的显式化（R2-REV N6）**：机验确认 legacy `cause()` 对 `WithUsage`/`HttpStatus` 透传——`WithUsage(Transport)` 因此满足 `retryable()`，即**已携带 usage evidence 的 transport failure 仍在可重试集**。语义写死：此类重试产生的是第二次独立生成的响应（第一次可能已被供应商处理），财务上由独立 reservation+独立 settle 诚实入账（spec 账本诚实优先原则已覆盖）；这是 legacy 继承行为不是新破口，但 kernel 实现不得「优化」成不重试——那会与 legacy 产生行为分歧；也不得把带 usage evidence 的 failure 当 outcome_unknown 处理——worker 活着目击 transport death 是确定 failed（§3.1.2）。
 
 ### 3.2 usage 原生接入形状
 
@@ -140,6 +142,8 @@ usage parity 验收定义：同一 cassette/golden 场景下 legacy/kernel 的 r
 
 「毕业即破口」总防线：每一 tier 的 classifier 与 legacy 实现跑**同一对抗用例库**（proptest 种子共享+10k 随机输入对拍 diff 为空）；凡 legacy 判定依赖 kernel 尚未建模的事实面（如 approval mode 的 Assisted 细分、remember shape 匹配、ownership glob），该输入域直接 fail-closed 到 ask 或 unsupported，绝不猜。毕业定义写在验收报告：不是「工具能跑」，是「该 tier 的不变量对拍全绿」。
 
+**分歧登记处（R2-REV N3，认识论防线）**：对拍 oracle 是 legacy classifier 本身——若 legacy 对某输入域的判定本身错误（过宽），parity 空 diff 会把错误当真理固化进内核，对拍全绿还会给它颁发证书（REV7 已在 fusion 面抓出此类 legacy 词表盲区，非理论风险）。因此：对拍开发与运行期间发现的每处 legacy 可疑判定必须进**分歧登记处**（divergence registry，机器可读文件随包演进），逐条裁决「固化（legacy 有意行为，parity 保持）/修正并有意分歧（kernel 偏离 legacy 且登记理由+owner 可见）」；验收报告列登记处全表，空表也要明示「零分歧发现」。parity 是回归证据不是真理来源——对拍全绿证明的是一致不是正确。
+
 #### 3.3.3 T3 bash 保守子集
 
 - 分类：一律 `risk_exec_default_ask`——不移植 shell-like/只读启发式。后果是 kernel mode 下 bash 审批密度高于 legacy Assisted mode，这是明示的保守代价，owner 在 flag 说明中可见；分类器毕业留给后续（它是独立判定面，按 D12 需 proptest 属性测试先行）。
@@ -168,7 +172,7 @@ reviewer 缺席需要一句加重：legacy reviewer 是安全判定面，kernel 
 
 1. **case0 self-parity 次序必须是结构强制，不是纪律约定。** R1 实现靠测试名字典序+串行纪律，并行 harness 下 cross-parity 可与 case0 并发执行——控制组红时 cross-parity 结果不可解释却已被消费。R2 裁决：**单一 orchestrating test**——case0 与全部 cross-parity 用例在同一个测试进程的控制流内串行编排，case0 非空 diff 时 orchestrator 直接 fail 且不执行任何 cross-parity（不是 skip 标记而是根本不跑）；harness 内部并行化只允许发生在 case0 绿之后的 cross-parity 之间。被否决的替代：显式 harness barrier——barrier 仍是可误用的约定（新用例忘挂 barrier 即破），orchestrating test 把依赖关系编码进控制流本身，误用在结构上不可能。
 2. **comparator diff artifact 的 forensic provenance 机检化。** R1-SPEC §5.4 原要求（第一处 mismatch 的 JSON path、双边 normalized value、原始出处表/行或 event seq、artifact 落 test temp dir）在 R1 实现只兑现了红绿正确而 provenance 不足。R2 裁决：diff artifact 输出为 schema 化 JSON（`hexagon.r2-golden-diff/v1`：`json_path`、`legacy_value`、`kernel_value`、`legacy_provenance{table,rowid或event_seq}`、`kernel_provenance{table,rowid或event_seq}`、`first_mismatch_ordinal`），且 harness 带 artifact schema 自验测试——人为制造一个 mismatch，断言 artifact 五字段全非空。红绿有效但 forensic 不足的 comparator 在派工节奏下必然退化成「看 diff 猜原因」，豁免清单腐蚀通道（R1-REV concern 1 的论证）由此进入。
-3. **INV-A1 裁决：lease decider 显式授权 witness，否决降措辞。** R1 实现的 lease decider 实际接受 `kernel_effects.state=pending` 作为可 lease 条件，授权前置是由状态机上游不变式隐含保证的——终审措辞「lease decider 只读 effect_authorized 投影」过度精确。裁决不降措辞而升实现，理由：INV-A1 是内核中央安全不变量，必须在**最后一道闸**（lease 决策点）自我执行，而不是依赖上游状态机正确性的传递论证——状态机不变式是证据，闸本身是执行；两者的事故半径不同（上游一个 bug 在隐含方案下直接击穿授权前置，在显式 witness 方案下被 lease 闸接住 fail-closed）。成本微不足道：snapshot 本已携带投影，lease decider 对 permissioned effect 独立核验 `effect_authorized` fact 存在且 event seq < lease seq 是纯函数几行。R2 全部 permissioned effect（T2/T3 毕业面）按此执行；R1-SPEC §8.1 继承的 proptest 靶点措辞同步硬化为「lease seq 前必须存在匹配 effect_authorized seq」的**独立查询**而非状态推断。R1 实现的对应修正是 implementation conformance follow-up——PM 已裁决归口：**排入 R2-P0 前置，写入 R2-P0 任务书首行**（同一内核代码单作者连续性；shadow 实现即将被 R2 演进，单独维护线是虚耗）。
+3. **INV-A1 裁决：lease decider 显式授权 witness，否决降措辞。** R1 实现的 lease decider 实际接受 `kernel_effects.state=pending` 作为可 lease 条件，授权前置是由状态机上游不变式隐含保证的——终审措辞「lease decider 只读 effect_authorized 投影」过度精确。裁决不降措辞而升实现，理由：INV-A1 是内核中央安全不变量，必须在**最后一道闸**（lease 决策点）自我执行，而不是依赖上游状态机正确性的传递论证——状态机不变式是证据，闸本身是执行；两者的事故半径不同（上游一个 bug 在隐含方案下直接击穿授权前置，在显式 witness 方案下被 lease 闸接住 fail-closed）。成本微不足道：snapshot 本已携带投影，lease decider 对 permissioned effect 独立核验 `effect_authorized` fact 存在且 event seq < lease seq 是纯函数几行。R2 全部 permissioned effect（T2/T3 毕业面）按此执行；R1-SPEC §8.1 继承的 proptest 靶点措辞同步硬化为「lease seq 前必须存在匹配 effect_authorized seq」的**独立查询**而非状态推断。R1 实现的对应修正是 implementation conformance follow-up——PM 已裁决归口：**排入 R2-P0 前置，写入 R2-P0 任务书首行**（同一内核代码单作者连续性；shadow 实现即将被 R2 演进，单独维护线是虚耗）。R2-REV N2 指出该修正不得悬空——归口裁决已闭环此项，spec 作者无异议，注记即可。
 
 ## 4. legacy fallback 共存形态（R2 最难设计题）
 
@@ -176,6 +180,7 @@ reviewer 缺席需要一句加重：legacy reviewer 是安全判定面，kernel 
 
 - `kernel_runtime_modes` 词表扩展：`off`/`shadow_fixture`（R1 保留，仍 test-only）/`internal_kernel`。row absent=off 继承 INV-A11。
 - **路由粒度=turn**：SubmitTurn 等效入口在 admission 时刻读 mode 决定 owner runtime；turn 终身绑定，mid-turn 切开关只影响下一 turn（turn ownership freeze）。kernel 内部这自然成立（frozen resolution）；legacy 侧需要一条等价的 entry-point 分流——这是 R2 对 legacy 唯一的侵入式改动面，必须 additive：分流函数读 mode，internal_kernel 时构造 kernel runtime 路径，否则原路。不得重构 legacy turn 本体。
+- **运行时互斥常驻不变量（R2-REV C1 裁决）**：任一时刻一个项目至多一个 runtime 拥有 in-flight turn。这不是 epoch 一次性前置，而是**每次 admission 都 enforced 的常驻不变量**——否则 kernel turn 在飞时 owner 切回 off（或 flip-flop 重叠期）会出现两 runtime 并行消费预算互不可见，票 12 cap 硬闸结构性失效（kernel 预算投影看不到 legacy usage 行，legacy admission 看不到 kernel reservation）。执行点=entry funnel（上条的分流函数）单点：(a) kernel-routed admission 前 funnel 检查无 in-flight legacy turn，有则 typed `inflight_turn_exists` 拒绝（owner 等 drain 或取消）；(b) legacy-routed admission 前 funnel 检查无 in-flight kernel turn（只读查询 kernel 投影——读不是写，不违反单向纪律），有则同样 typed 拒绝；(c) funnel 对每项目持进程内 admission 互斥锁消除 check-then-admit 竞态；mode 固定后 in-flight 人口单调递减（无新 turn 进入对侧 runtime），拒绝方向因此收敛不活锁。跨进程多实例不是受支持配置（单实例桌面应用），funnel 互斥的进程边界写进验收报告诚实清单。被否决的替代：预算投影 union 两侧 usage——实质要求 legacy operational 读 kernel 行的反向通道，违反单向纪律，否决；文档明示软化 cap——硬闸变软不该是默认，否决。复审者实证内核内 TOCTOU 干净（单 writer 原子性），破口全部来自跨 runtime 共存，因此防线全部压在 funnel 单点。
 - 项目级 flag 就是 `kernel_runtime_modes` 本身（per-project keyed）；不设会话级/全局级第二开关——多开关的路由歧义（项目 on+会话 off 谁赢）是 complexity trap，单源真相。
 - runtime 生命周期：kernel runtime per-project 懒起，首个 kernel-routed turn admission 时启动；项目关闭或 fallback 后 runtime 可停，但 in-flight kernel turn 必须 drain 或按 crash 语义恢复——停 runtime 不等于杀 turn，turn 事实在 SQLite，重启后 ScanRecovery 继续。
 - 「默认路径走新内核」的操作化（rearch-design §4.2 R2 验收口径）：必须区分两层——(a) **机制就绪**是 R2 验收对象：mode 切到 internal_kernel 的项目其全部新 turn 默认走 kernel，legacy 仅作 fallback 存在；这是 per-project 的默认翻转，验收闸全绿即算机制达成。(b) **发布翻转**是 owner 产品裁决：全项目/新项目的默认 mode 从 off 改为 internal_kernel，属于发布窗口决策，本规格不预设其结果——但 R2 交付物必须包含使该翻翻转成为可能的全套机制与证据（P6 终审 conformance 报告就是供该裁决的输入）。一个发布窗口内 fallback 保留的含义：任何项目随时可切回 off 且语义连续（§6 回退不可逆点：无）。
@@ -194,9 +199,9 @@ reviewer 缺席需要一句加重：legacy reviewer 是安全判定面，kernel 
 - **exporter 写 legacy `messages`/`events` 等 UI/上下文消费表**，行内容 faithful 复刻 legacy 形状，append-only，标记 kernel 来源（来源列或可判别 id 前缀——具体列在 P5 设计冻结，原则是不改 legacy schema 语义、可过滤）。
 - 用途有二，缺一不可：(a) UI 连续性——UI 现读 legacy 表，kernel turn 期间不失明；(b) **上下文连续性**——切回 legacy 后下一个 legacy turn 从 legacy messages 组建上下文，kernel 时代的对话必须在场，否则切回即失忆。这条决定 exporter 不是 nice-to-have 而是路由架构的承重墙。
 - **对 R1「kernel 永不写 legacy runtime tables」纪律的显式修订**：该纪律是 shadow 时代的正确形状（影子无权触碰真相）；R2 kernel 成为 runtime owner 后，legacy 表转型为集成读模型，exporter 写它们是**有意架构演进**而非纪律破坏。不变的是方向纪律（永不反向）与 operational 隔离（legacy operational 逻辑不操作 kernel 来源行）。此修订必须在验收报告显著位置声明，因为它是 R1 反向义务登记表的实质变更。
-- 单向纪律：kernel 永不读 exporter 写的行（kernel 有自己的 normalized facts）；legacy operational 逻辑（resume/recovery/actions 状态机）**不得**把 kernel 来源行当操作对象——kernel turn 的 recovery 只归 kernel ScanRecovery。防混线机制：kernel 来源行带判别标记，legacy operational 路径的 SQL 谓词排除之（R2 对 legacy 的第二处侵入面，additive filter，逐点列清单进验收）。
+- 单向纪律：kernel 永不读 exporter 写的行（kernel 有自己的 normalized facts）；legacy operational 逻辑（resume/recovery/actions 状态机）**不得**把 kernel 来源行当操作对象——kernel turn 的 recovery 只归 kernel ScanRecovery。防混线机制（R2-REV C3 裁决，冻结为机检闸）：**check-arch 式静态扫描闸**——scripts/check-arch 同族检查扫 legacy operational 写/状态机路径的全部 SQL 命中点，凡未携带 kernel 来源排除谓词且未挂行内豁免标签（写明理由）即红；初始清单逐点列进验收，新增 legacy operational 查询（legacy 还有一个发布窗口的维护寿命）漏谓词时扫描闸变红——枚举完整性由机检背书而非人工记忆。被否决的替代：判别标记反转为默认不可见——legacy operational 查询直读物理表，不存在查询拦截层，「默认不可见」在不改写同一批查询点的前提下结构性不可能，改写成本与枚举面相同还多一层间接；故扫描闸是唯一诚实选项，方向仍是 fail-closed（漏谓词即红不是即放行）。
 - 一致性责任切分：exporter 是 kernel commit 的 postcommit 消费者（同事务写 outbox 行，异步翻译落 legacy 表）。崩溃只可能丢 postcommit 翻译不丢 kernel 事实——恢复时 exporter 从 kernel events 重放补齐（投影永远可重建，rearch-design 词表纪律）。legacy 表出现而 kernel 表缺席的行在 kernel 时代不可能发生（方向不可逆）。
-- 写者纪律：exporter 是 legacy 表在 kernel turn 期间的唯一写者；legacy runtime 此时不写这些表（它没有 turn）。两 runtime 并行写同表的场景被 turn 单主路由结构性排除。
+- 写者纪律（R2-REV N1 措辞修正）：互斥不变量（§4.1）使两 runtime 的 turn 不重叠，但 exporter 的 postcommit 翻译是异步的——flip-back 后 exporter 补齐写入可与新 legacy turn 写入并行落同表。这在机械上安全（WAL 序列化、两批行属不同 turn 互不干扰），但**行进入序不等于因果序**：exporter lag/重放补齐的行以乱序进入，rowid/时间序可与因果序倒置。消费方（UI 时间线、上下文组装）必须以行内时间戳/因果键排序，不得依赖 rowid 序——P5 验收含 UI 排序键假设审计。
 
 ### 4.4 REV1 strangler 墙钟预警的分包计价
 
@@ -221,7 +226,7 @@ REV1 预警原文精神：strangler 期门禁墙钟不降反升。R2 计价：
 
 - command `CancelTurn`，high lane（与 ResolvePermission 同级），actor owner。payload：turn_id、reason 可选。
 - decider 纯状态机：
-  - `model_effect_active`：写 cancel intent fact + turn 置 `cancelling`；worker 侧唯一反压通道是 StreamSink 返回 false（legacy 票 04 接缝）→ `ProviderError::Interrupted` 作为 completion observation 回灌 → terminal interrupted + usage settle。worker 不回 ack（死亡/未 lease）则走 lease expiry 路径，expiry 分类后 terminal interrupted——**cancel 不等 worker 死透才生效**：cancel intent 一旦 commit，后续任何 completion winner 都不能把 turn 复活为 succeeded，loser completion 照 R1 explicit rejected 纪律。
+  - `model_effect_active`：写 cancel intent fact + turn 置 `cancelling`；worker 侧唯一反压通道是 StreamSink 返回 false（legacy 票 04 接缝）→ `ProviderError::Interrupted` 作为 completion observation 回灌 → terminal interrupted + usage settle。worker 不回 ack（死亡/未 lease）则走 lease expiry 路径，expiry 分类后 terminal interrupted——**cancel 不等 worker 死透才生效**：cancel intent 一旦 commit，后续任何 completion winner 都不能把 turn 复活为 succeeded，loser completion 照 R1 explicit rejected 纪律。**cancelling 态 lease 收紧（R2-REV N4 吸收）**：cancel 是 owner 主动作，死 worker 路径若等模型 lease 分钟级 expiry，体验劣于被动 stall——turn 进入 cancelling 后 in-flight effect 的 heartbeat 期望收紧为单独常数（P4 冻结，建议量级 10-15s）：heartbeat 缺席超时即按 expiry 分类，不等原 lease 全长。语义不变（expiry 仍是证据不是未发生证明、不自动重试），只是 terminal 延迟上界收敛；该常数随 frozen resolution 可测，fake clock 矩阵覆盖。
   - `permission_wait`：cancel 直接 terminal interrupted；pending permission 置 cancelled 终态不再可决；tail 本就没 prepare，无占位需求。
   - `tool_batch_active`：已 started tool effect 不可撤销——cancel 写 intent，在途 effect 跑完 winner/loser 照常入账，但后续 ordinal 不再 lease、不再发下一轮 model intent；全部在途 terminal 后 turn interrupted。未 started 的全部 not_started。bash 子进程 kill 语义：worker 收到 cancel notice 后可 SIGTERM 进程组（执行面细节），但 kernel 不把 kill 当事实证据——outcome 仍按 completion observation 分类。
   - `recovery_wait`：cancel 直接 terminal interrupted；open recovery item 转 resolved(cancelled)——owner 不再需要决策。
@@ -243,9 +248,9 @@ REV1 预警原文精神：strangler 期门禁墙钟不降反升。R2 计价：
 2. **一次性 projection import**（epoch 同事务或紧随的独立 command，单事务原子）：
    - legacy `messages` 的会话历史 import 为 kernel base conversation facts——**形状是 normalized projection 不是伪造事件**（rearch-design §3.2：不把旧事件伪装成新粒度事件）。import 标记 `epoch_import` provenance，dynamic tail 当然不在其中。materialize 首个 kernel request 时 context 连续。
    - legacy permission rules 一次性 import 进 kernel rule facts（标记 import provenance）；此后两系分叉（§3.3.4）。
-   - usage 历史**不 import** 进 kernel ledger——预算投影的基线如何处理是真实设计题：裁决=epoch 时项目预算消费基线快照为 `budget_baseline_mc` fact，kernel 预算投影=baseline+kernel 时代 settled/reserved；legacy 时代 usage 行不进 kernel 表但进基线数字。unknown 历史按 legacy 已 settle 口径计入，不重新估价。
+   - usage 历史**不 import** 进 kernel ledger——预算投影的基线如何处理是真实设计题：裁决=epoch 时项目预算消费基线快照为 `budget_baseline_mc` fact，kernel 预算投影=baseline+kernel 时代 settled/reserved；legacy 时代 usage 行不进 kernel 表但进基线数字。**unknown 历史的方向纪律（R2-REV C2 修订）**：按已 settle 口径计入会把 unknown 坍缩为下界——低估消费、高估余额、超收方向，违反 INV-B9「unknown 永远不得在数值上被当作零或有利方向坍缩」。修订后规则：baseline fact 携带 `baseline_cost_known` flag 与 `unknown_count`；凡历史含 unknown usage 的行，其计入额为该行的 **reservation 估计值**（`reserved_mc` 是宿主自己事前算出的预占上界，用它是证据优先于猜测），不是 settled 下界；全部 known 才 known=true。方向论证：reservation 估计计入偏保守方向（可能高估消费→false rejection，代价是 owner 调一次预算），下界坍缩是超收方向（代价是钱）——INV-B9 的不对称纪律选前者。`baseline_cost_known=false` 时 admission 语义写死：**照常放行**（不因历史不可知而永久锁死项目），但 turn facts 必须落 `budget_uncertain` 标记使不确定性在审查面可见；若 owner 配置了硬 cap 且基线按 reservation 计入后已超 cap，则照超 cap 语义拒绝——保守方向一刀切。
    - 不 import：events/tool_actions/pending_questions/activation ledger/writeguard manifests——它们是 legacy runtime operational 历史，kernel 从无操作需要。in-flight legacy turn 在 epoch 时必须已 terminal（见下）。
-3. **epoch 前置不变量**：项目无 in-flight legacy turn（drain 或 terminal）；有则 epoch command rejected typed `inflight_turn_exists`，owner 等终态或取消后再开。反向（kernel→legacy fallback）无此约束——legacy turn 从 exporter 读模型行继续，无需 drain kernel runtime（kernel turn 在 flight 也终身 kernel-owned 至 terminal）。
+3. **运行时互斥是常驻不变量而非 epoch 一次性前置**（R2-REV C1 修订，原「epoch 前置只在首次 enforced」设计作废）：首次 epoch 自然满足互斥（此前无 kernel turn）；此后每次 admission 由 §4.1 entry funnel 双向执行（kernel 侧查 legacy in-flight、legacy 侧查 kernel in-flight、同 typed `inflight_turn_exists`），re-entry internal_kernel 无需单独重新检查——它被子情形 (a) 自动覆盖。kernel turn 在 flight 终身 kernel-owned 至 terminal 不变；owner 切回 off 后新 legacy turn 须等 kernel in-flight drain（或被 owner cancel）才可 admission——这是 cap 硬闸在共存期不失效的必要代价，flag 说明必须写明这个等待语义。
 4. **切换身份**：turn id 跨 runtime 唯一性——kernel turn_id 有 `ktr_` 前缀天然可判别；legacy 行与 kernel 行在读模型共存时靠 exporter 来源标记区分（§4.3）。
 5. **回退不可逆点**：无。fallback 后 kernel facts 原样保留（append-only 不擦除），再切回 kernel 时 ScanRecovery+投影重建即可继续——这要求 kernel runtime 对 epoch 重复进出自幂等（mode 切换不重置 epoch）。
 
@@ -278,8 +283,10 @@ R1 11 行矩阵全继承（它们在 kernel 机制上仍然必须绿——回归
 | R2C-CANCEL-PERMWAIT | permission_wait 中 cancel | permission 终态 cancelled；turn interrupted；不可再决 |
 | R2C-EXPIRY-RACE | fake clock expiry 与 winner completion 竞态 | 单 winner；loser explicit fact；无双 lease 执行 |
 | R2C-CLOCK-SKEW | 墙钟回跳/前跳注入 | 回跳不造成误 expire；前跳过早 expire 因 start-witness 契约无外部副作用重复 |
-| R2C-EPOCH-INFLIGHT | in-flight legacy turn 存在时 epoch | typed rejection，无半 epoch 状态 |
+| R2C-EPOCH-INFLIGHT | in-flight legacy turn 存在时 kernel-routed admission（含首次 epoch 与 re-entry） | typed `inflight_turn_exists` rejection，无半 admission 状态 |
 | R2C-EXPORTER-LAG | exporter 崩溃于 kernel commit 后翻译前 | 重启重放补齐；legacy 读模型行不重不漏（idempotent 翻译） |
+| R2C-FUNNEL-REVERSE | kernel turn 在飞时 owner 切 off 并提交新 legacy turn | funnel typed `inflight_turn_exists` 拒绝；kernel in-flight drain/cancel 后 admission 可成功；任意时点单 runtime in-flight 的 SQL 断言成立 |
+| R2C-FLIPFLOP-BUDGET | off→kernel→off→kernel flip-flop 重叠尝试 | 每次 admission 互斥 enforced；两侧 budget 投影/账本在任意交错下无双盲消费（cap 语义不软化） |
 
 矩阵纪律继承 R1：subprocess 真重启、barrier/marker 禁 sleep、instrumentation 与业务事实分离。
 
@@ -317,7 +324,7 @@ epoch import 后首个 kernel turn 的 materialized context 与 legacy 同历史
 
 ### 10.6 walkthrough 闸（复杂度证伪）
 
-未参与编写的工程师一名，90 分钟只读 spec+decider/writer/runtime，回答 8 题（例：ResolvePermission 从 command 到 effect lease 的完整事务链；checkpoint 为何不心跳式例外；cancel 在 permwait 的全部 writes；陷阱题如「stale completion 在哪一层被拒」）。<7/8 闸红，停止扩张回简化——这是 §1 假设重估的执行机制，不得因档期跳过。
+未参与编写的工程师一名，90 分钟只读 spec+decider/writer/runtime，回答 8 题（例：ResolvePermission 从 command 到 effect lease 的完整事务链；checkpoint 为何不心跳式例外；cancel 在 permwait 的全部 writes；陷阱题如「stale completion 在哪一层被拒」）。<7/8 闸红，停止扩张回简化——这是 §1 假设重估的执行机制，不得因档期跳过。**出题纪律与噪声防护（R2-REV N5）**：(a) 题目由 spec 作者出、由未参与内核实现的复审角色审定陷阱锋利度——内核实现者不得出题（知道自己设计暗面在哪会 unconsciously 避开，题目失真方向是偏简单）；(b) 单红不触发简化裁决——先转「定向文档/结构修补」轻处置并由第二名独立受试复测；双红才启动停止扩张回简化。单样本噪声（受试者状态）不得触发 major 行动，但双红的证据强度足以支撑裁决。
 
 ### 10.7 strangler 墙钟预算
 
@@ -351,6 +358,14 @@ R2 验收产出必须包含一份 owner 可裁决形态的发布翻转证据包�
 | diff artifact forensic provenance schema | R1-SPEC §5.4 要求+R1 验收发现兑现不足；R1-REV concern 1 豁免腐蚀通道论证 | artifact schema 自验测试（人为 mismatch 五字段非空） |
 | INV-A1 lease 显式授权 witness | R1 验收 concern：状态推断是传递论证不是闸；INV-A1 中央安全不变量 | lease decider 独立核验 effect_authorized seq<lease seq 的 proptest；人为绕过状态机的攻击用例 fail-closed |
 | 墙钟 ≤15% 预算 | REV1 strangler 预警 | measure.rs 同机对比进报告 |
+| 运行时互斥常驻不变量+funnel 单点执行 | R2-REV C1：跨 runtime 预算裂脑使票 12 cap 硬闸结构性失效；union 反向通道与文档软化均已否决 | R2C-FUNNEL-REVERSE/FLIPFLOP-BUDGET 矩阵行；funnel 互斥锁审计 |
+| baseline unknown 按 reservation 计入+known flag | R2-REV C2；INV-B9 不对称纪律——false rejection 花 owner 一次调整，低估超收花钱 | baseline 构造对拍；budget_uncertain 标记落账测试；硬 cap 保守一刀切路径测试 |
+| exporter 防混线静态扫描闸 | R2-REV C3：opt-in 枚举漏一条即破口且 legacy 维护期持续腐蚀；默认不可见方案结构不可能（无查询拦截层） | check-arch 式扫描闸 CI 红绿实证；人为新增漏谓词查询必红 |
+| 消费方因果键排序不依赖 rowid | R2-REV N1：exporter lag 使行进入序≠因果序 | P5 UI 排序键假设审计 |
+| 分歧登记处 | R2-REV N3：parity oracle 是 legacy 本身，bug 化石是认识论风险；parity 证明一致不证明正确 | 验收报告列登记处全表（含空表明示）；至少一次「修正并有意分歧」演练流程 |
+| cancelling 态 lease 收紧常数 | R2-REV N4：cancel 是 owner 主动作，分钟级等待劣于被动 stall | fake clock 矩阵覆盖收紧常数；语义不变断言（不自动重试） |
+| walkthrough 出题人独立+双红确认 | R2-REV N5：作者出题 unconsciously 偏简；单样本噪声不得触发 major 行动 | P6 验收报告含出题/审定/受试三方身份与两轮记录 |
+| WithUsage(Transport) 在可重试集显式化 | R2-REV N6 机验：cause() 透传使带 usage evidence 的 transport failure 可重试；独立生成独立入账 | legacy/kernel retry 行为对拍含带 usage 的 transport 场景 |
 
 ## 12. 最可能错的三个假设与证伪手段
 
