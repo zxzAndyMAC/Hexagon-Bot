@@ -558,11 +558,24 @@ fn apply_mutation(
             created_event_ordinal,
             updated_event_ordinal,
         } => {
+            // retry_class 词表扩展分流（0092/spec §7 additive 列）：
+            // R1 三词表值写兼容列；扩展值（in_turn_transport_retry）兼容列
+            // 落 'initial' 形（语义真值：每次都是独立新执行）+扩展列承载
+            // 真类。读取侧统一 COALESCE(retry_class_r2, retry_class)——
+            // 兼容列是 lossy 投影不是事实面（事实在 lease event payload）。
+            const R1_RETRY_CLASSES: [&str; 3] =
+                ["initial", "not_started_redispatch", "same_resolution_retry"];
+            let (retry_class_compat, retry_class_r2) =
+                if R1_RETRY_CLASSES.contains(&retry_class.as_str()) {
+                    (retry_class.clone(), None)
+                } else {
+                    ("initial".to_string(), Some(retry_class.clone()))
+                };
             conn.execute(
-                "INSERT INTO kernel_effect_attempts(project_id,attempt_id,effect_id,attempt_no,retry_class,worker_id,lease_incarnation,lease_token_sha256,leased_wall_ms,lease_duration_ms,lease_expires_wall_ms,heartbeat_seq,last_heartbeat_wall_ms,started_wall_ms,completed_wall_ms,state,created_event_seq,updated_event_seq)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,NULL,NULL,NULL,?12,?13,?14)",
+                "INSERT INTO kernel_effect_attempts(project_id,attempt_id,effect_id,attempt_no,retry_class,retry_class_r2,worker_id,lease_incarnation,lease_token_sha256,leased_wall_ms,lease_duration_ms,lease_expires_wall_ms,heartbeat_seq,last_heartbeat_wall_ms,started_wall_ms,completed_wall_ms,state,created_event_seq,updated_event_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,NULL,NULL,NULL,?13,?14,?15)",
                 rusqlite::params![
-                    project_id, attempt_id, effect_id, attempt_no, retry_class, worker_id,
+                    project_id, attempt_id, effect_id, attempt_no, retry_class_compat, retry_class_r2, worker_id,
                     lease_incarnation, lease_token_sha256, leased_wall_ms, lease_duration_ms,
                     lease_expires_wall_ms, state,
                     seq_of(*created_event_ordinal), seq_of(*updated_event_ordinal),

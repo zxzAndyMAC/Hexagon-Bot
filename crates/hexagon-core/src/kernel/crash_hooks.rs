@@ -18,6 +18,11 @@ pub const AFTER_LEASE_COMMIT: &str = "after_lease_commit_before_worker_spawn";
 pub const WORKER_AFTER_IO: &str = "worker_after_io_before_completion";
 pub const INSIDE_COMPLETION_TX: &str = "inside_completion_tx_before_commit";
 pub const AFTER_COMPLETION_COMMIT: &str = "after_completion_commit_before_postcommit";
+/// R2C-CRASH-MIDSTREAM（spec §9）：首个 intermediate checkpoint 落账后、
+/// stream 中段死亡。确定性来源：checkpoint submit 是同步的（writer 队列
+/// 内联返回 receipt），hook 在 sink 内触发——流阻塞在 sink 里不可能
+/// 越过，checkpoint 已 durable 而 completion 未到达，两事实无竞态。
+pub const WORKER_AFTER_CHECKPOINT: &str = "worker_after_checkpoint_midstream";
 
 pub const CRASH_EXIT_CODE: i32 = 73;
 

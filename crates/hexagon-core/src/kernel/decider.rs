@@ -448,6 +448,9 @@ pub fn decide(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope) -
         super::CMD_RESOLVE_PERMISSION => decide_resolve_permission(snap, project_id, cmd),
         super::CMD_SCAN_RECOVERY => decide_scan_recovery(snap, project_id, cmd),
         super::CMD_RESOLVE_RECOVERY => decide_resolve_recovery(snap, project_id, cmd),
+        super::CMD_COMMIT_STREAM_CHECKPOINT => {
+            decide_commit_stream_checkpoint(snap, project_id, cmd)
+        }
         _ => DecisionBatch::rejected("unknown_command_kind"),
     }
 }
@@ -2541,6 +2544,16 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
             .is_some_and(|a| a.state == "superseded")
         {
             "not_started_redispatch"
+        } else if snap
+            .attempts
+            .get(&prev_id)
+            .is_some_and(|a| a.state == "completed")
+        {
+            // spec §3.1.4：前置 attempt completed（worker 活着目击的失败）
+            // 而 effect 重新 pending——唯一合法路径是 in-turn transport
+            // retry（成功 completion effect 必 terminal 不可能再 lease；
+            // owner recovery retry 已被上行 same_resolution_retry 捕获）。
+            "in_turn_transport_retry"
         } else {
             "initial"
         }
@@ -2754,6 +2767,103 @@ fn decide_heartbeat(
 
 // ---------- CompleteEffect ----------
 
+/// CommitStreamCheckpoint（R2 spec v1.5 §5.1）：worker 是 checkpoint
+/// 唯一来源。coarse 段是业务事实必须落 event+row（heartbeat 式例外
+/// 不适用）。decider 纯校验三项：身份（同 completion 纪律）、attempt
+/// 在飞、seq 严格 max+1（单调无洞）——内容不校验语义（worker 观察
+/// 证据，decider 不猜字节含义），只落定 canonical 形状。
+///
+/// 拒码：stale_completion（身份不符）/effect_not_inflight。
+fn decide_commit_stream_checkpoint(
+    snap: &DeciderSnapshot,
+    _project_id: &str,
+    cmd: &CommandEnvelope,
+) -> DecisionBatch {
+    let Some(effect_id) = str_field(&cmd.payload, "effect_id") else {
+        return DecisionBatch::rejected("malformed_payload");
+    };
+    let Some(attempt_id) = str_field(&cmd.payload, "attempt_id") else {
+        return DecisionBatch::rejected("malformed_payload");
+    };
+    let Some(lease_token_sha256) = str_field(&cmd.payload, "lease_token_sha256") else {
+        return DecisionBatch::rejected("malformed_payload");
+    };
+    let Some(checkpoint_seq) = cmd.payload["checkpoint_seq"].as_i64() else {
+        return DecisionBatch::rejected("malformed_payload");
+    };
+    let content = &cmd.payload["content"];
+    if content.is_null() || !content.is_object() {
+        return DecisionBatch::rejected("malformed_payload");
+    }
+    let Some(attempt) = snap.attempts.get(&attempt_id) else {
+        return DecisionBatch::rejected("stale_attempt");
+    };
+    if attempt.effect_id != effect_id
+        || attempt.lease_token_sha256 != lease_token_sha256
+        || attempt.lease_incarnation != cmd.process_incarnation
+    {
+        return DecisionBatch::rejected("stale_attempt");
+    }
+    // 只有 started 在飞 attempt 可推进 checkpoint——completed/终态后迟到
+    // 的 checkpoint 是 worker 乱序证据，typed rejected 不污染单调段序。
+    if attempt.state != "started" {
+        return DecisionBatch::rejected("stale_attempt");
+    }
+    let Some(effect) = snap.effects.get(&effect_id) else {
+        return DecisionBatch::rejected("stale_effect");
+    };
+    if attempt.attempt_no != effect.current_attempt_no || effect.state != "running" {
+        return DecisionBatch::rejected("stale_effect");
+    }
+    // seq 单调无洞：必须恰为 max+1（worker 本地计数器崩溃重放可能漂，
+    // durable max 是唯一权威——重发/乱序在此 fail-closed）。
+    let next_seq = snap
+        .checkpoint_max_seq
+        .get(&attempt_id)
+        .map(|m| m + 1)
+        .unwrap_or(0);
+    if checkpoint_seq != next_seq {
+        return DecisionBatch::rejected("checkpoint_seq_gap");
+    }
+    let wall = cmd.received_wall_ms;
+    let content_sha = crate::kernel::canon::digest_canon(content).expect("canonical");
+    let byte_len = content["text"]
+        .as_str()
+        .map(|t| t.len() as i64)
+        .unwrap_or(0)
+        + content["thinking"]
+            .as_str()
+            .map(|t| t.len() as i64)
+            .unwrap_or(0);
+    let turn_id = effect.turn_id.clone().unwrap_or_default();
+    let events = vec![NewEvent {
+        kind: super::EV_STREAM_CHECKPOINT_COMMITTED.into(),
+        turn_id: effect.turn_id.clone(),
+        payload: json!({
+            "effect_id": effect_id,
+            "attempt_id": attempt_id,
+            "checkpoint_seq": checkpoint_seq,
+            "kind": "intermediate",
+            "trigger": cmd.payload["trigger"].as_str().unwrap_or("unknown"),
+        }),
+    }];
+    DecisionBatch::accepted(
+        events,
+        vec![Mutation::InsertCheckpoint {
+            turn_id,
+            effect_id,
+            attempt_id,
+            checkpoint_seq,
+            kind: "intermediate".into(),
+            content_json: content.clone(),
+            content_sha256: content_sha,
+            byte_len,
+            origin_event_ordinal: 0,
+            wall_ms: wall,
+        }],
+    )
+}
+
 fn decide_complete(
     snap: &DeciderSnapshot,
     project_id: &str,
@@ -2854,10 +2964,104 @@ fn decide_complete_model(
     let usage_entry_id = usage_entry_id_of(project_id, &effect.effect_id, &attempt.attempt_id);
 
     if status != "ok" {
-        // provider error（含 interrupted）：R1 窄语义——error-with-usage 照常
-        // settle；turn terminal failed。outcome_unknown 的恢复分类属 P4；
-        // worker observation 只报告观察事实，decider 决定分类（spec §3.6）。
-        let error_class = observation["error_class"].as_str().unwrap_or("unknown");
+        // failure_code 词表 1:1 继承 legacy model_failure.rs（spec §3.1.2
+        // 纪律：内核不新造同义词）；error_class 是 R1 遗留粗糙派生，仅作
+        // 兼容读取兜底。
+        let failure_code = observation["failure_code"]
+            .as_str()
+            .or_else(|| observation["error_class"].as_str())
+            .unwrap_or("provider_error");
+        let error_class = failure_code;
+
+        // ---- in-turn transport retry（spec §3.1.4）----
+        // 仅 failure_code=transport 触发（legacy retryable() 等价——
+        // cause() 透传使 WithUsage(Transport) 同词，N6 语义自动成立）；
+        // 窗口自首个 attempt lease 起算（leased_wall_ms durable），常数
+        // 随 frozen resolution（缺省 60s=legacy 上界）。窗内 → 同 logical
+        // effect attempt_no+1 重派：usage 独立 settle（每 attempt 独立
+        // reservation 独立计费事实，账本诚实优先于省钱幻觉）、effect 回
+        // pending、turn 保持 model_effect_active。非 retry 语义：crash
+        // recovery 盲重放仍禁——本路径只在 worker 活着目击时成立。
+        if failure_code == "transport" {
+            let window_ms = turn.resolution_json["model_retry_window_ms"]
+                .as_i64()
+                .unwrap_or(60_000);
+            let first_attempt_id = attempt_id_of(project_id, &effect.effect_id, 1);
+            let window_start = snap
+                .attempts
+                .get(&first_attempt_id)
+                .map(|a| a.leased_wall_ms);
+            let elapsed = window_start.map(|ws| wall - ws);
+            if elapsed.is_some_and(|e| e >= 0 && e < window_ms) {
+                let events = vec![
+                    NewEvent {
+                        kind: super::EV_MODEL_OUTPUT_OBSERVED.into(),
+                        turn_id: Some(turn_id.clone()),
+                        payload: json!({
+                            "effect_id": effect.effect_id,
+                            "attempt_id": attempt.attempt_id,
+                            "outcome": "error",
+                            "failure_code": failure_code,
+                            "bytes_observed": observation["bytes_observed"].as_bool().unwrap_or(false),
+                        }),
+                    },
+                    NewEvent {
+                        kind: super::EV_USAGE_SETTLED.into(),
+                        turn_id: Some(turn_id.clone()),
+                        payload: json!({
+                            "usage_entry_id": usage_entry_id,
+                            "prompt_known": prompt_known,
+                            "completion_known": completion_known,
+                        }),
+                    },
+                    NewEvent {
+                        kind: super::EV_EFFECT_RETRY_COMMITTED.into(),
+                        turn_id: Some(turn_id.clone()),
+                        payload: json!({
+                            "effect_id": effect.effect_id,
+                            "failed_attempt_id": attempt.attempt_id,
+                            "failed_attempt_no": attempt.attempt_no,
+                            "next_attempt_no": attempt.attempt_no + 1,
+                            "failure_code": failure_code,
+                            "retry_window_ms": window_ms,
+                            "elapsed_ms": elapsed.unwrap_or(0),
+                        }),
+                    },
+                ];
+                return DecisionBatch::accepted(
+                    events,
+                    vec![
+                        settle_usage_mutation(
+                            &usage_entry_id,
+                            1,
+                            usage,
+                            prompt_known,
+                            completion_known,
+                            prompt_tokens,
+                            completion_tokens,
+                            wall,
+                        ),
+                        Mutation::UpdateAttempt {
+                            attempt_id: attempt.attempt_id.clone(),
+                            state: "completed".into(),
+                            started_wall_ms: None,
+                            completed_wall_ms: Some(wall),
+                            updated_event_ordinal: 2,
+                        },
+                        Mutation::UpdateEffect {
+                            effect_id: effect.effect_id.clone(),
+                            state: "pending".into(),
+                            current_attempt_no: attempt.attempt_no,
+                            outcome_json: None,
+                            terminal_error_code: None,
+                            updated_event_ordinal: 2,
+                            updated_wall_ms: wall,
+                        },
+                    ],
+                );
+            }
+        }
+
         let events = vec![
             NewEvent {
                 kind: super::EV_MODEL_OUTPUT_OBSERVED.into(),
@@ -2884,7 +3088,11 @@ fn decide_complete_model(
                 payload: json!({
                     "effect_id": effect.effect_id,
                     "attempt_id": attempt.attempt_id,
-                    "outcome": "failed",
+                    "outcome": if failure_code == "interrupted" {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    },
                 }),
             },
             NewEvent {
@@ -2892,7 +3100,11 @@ fn decide_complete_model(
                 turn_id: Some(turn_id.clone()),
                 payload: json!({
                     "turn_id": turn_id,
-                    "outcome": "failed",
+                    "outcome": if failure_code == "interrupted" {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    },
                     "reason": format!("model_error:{error_class}"),
                 }),
             },
@@ -2956,6 +3168,14 @@ fn decide_complete_model(
         // happy path（spec §2.1 语义路径末段）：assistant base fact →
         // usage settle → terminal coarse checkpoint → effect finished →
         // turn terminal，同一 transaction。
+        // 终态 checkpoint seq 严格续中间段（R2 spec §5.1：单调无洞
+        // 段序 PK (attempt,seq)——硬编码 0 在已有中间段时撞主键，
+        // 该缺陷在 R2 中间段落地前隐性）。
+        let terminal_ckpt_seq = snap
+            .checkpoint_max_seq
+            .get(&attempt.attempt_id)
+            .map(|m| m + 1)
+            .unwrap_or(0);
         let content_json = json!(blocks);
         let content_sha = crate::kernel::canon::digest_canon(&content_json).expect("canonical");
         let checkpoint_content = json!({
@@ -2992,7 +3212,7 @@ fn decide_complete_model(
                 payload: json!({
                     "effect_id": effect.effect_id,
                     "attempt_id": attempt.attempt_id,
-                    "checkpoint_seq": 0,
+                    "checkpoint_seq": terminal_ckpt_seq,
                     "kind": "terminal_output",
                 }),
             },
@@ -3041,7 +3261,7 @@ fn decide_complete_model(
                     turn_id: turn_id.clone(),
                     effect_id: effect.effect_id.clone(),
                     attempt_id: attempt.attempt_id.clone(),
-                    checkpoint_seq: 0,
+                    checkpoint_seq: terminal_ckpt_seq,
                     kind: "terminal_output".into(),
                     byte_len: final_text.len() as i64,
                     content_json: checkpoint_content,

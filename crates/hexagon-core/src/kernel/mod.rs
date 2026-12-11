@@ -53,8 +53,10 @@ pub const CMD_HEARTBEAT_EFFECT: &str = "HeartbeatEffect";
 pub const CMD_COMPLETE_EFFECT: &str = "CompleteEffect";
 pub const CMD_RESOLVE_PERMISSION: &str = "ResolvePermission";
 pub const CMD_SCAN_RECOVERY: &str = "ScanRecovery";
+pub const CMD_COMMIT_STREAM_CHECKPOINT: &str = "CommitStreamCheckpoint";
 pub const CMD_RESOLVE_RECOVERY: &str = "ResolveRecovery";
-
+// spec §5.1：worker 是 checkpoint 唯一来源——stream 循环内三触发器
+// （4KB/1s/block 边界）取先到。高频 command，写放大上界约每秒一条。
 pub const COMMAND_KINDS: &[&str] = &[
     CMD_CONFIGURE_KERNEL,
     CMD_SUBMIT_TURN,
@@ -65,6 +67,7 @@ pub const COMMAND_KINDS: &[&str] = &[
     CMD_RESOLVE_PERMISSION,
     CMD_SCAN_RECOVERY,
     CMD_RESOLVE_RECOVERY,
+    CMD_COMMIT_STREAM_CHECKPOINT,
 ];
 
 // ---- event kind 词表（spec §4.6）----
@@ -96,6 +99,9 @@ pub const EV_RECOVERY_RESOLVED: &str = "recovery_resolved";
 // R1 §4.2 集中词表纪律——fail-closed 闸只认登记词）----
 /// spec §6：epoch 是事实不是配置——项目首次 internal_kernel-routed
 /// turn 的 admission 即 epoch 事件（P5 冻结最终词表形）。
+/// spec §3.1.4：in-turn transport retry——同 logical effect attempt_no+1
+/// 的 live 政策重试（非 recovery 语义、不需 owner 介入）。
+pub const EV_EFFECT_RETRY_COMMITTED: &str = "effect_retry_committed";
 pub const EV_KERNEL_EPOCH_COMMITTED: &str = "kernel_epoch_committed";
 /// spec §4.2 幽灵预占三层触发之自然层：in-flight drain 到零后 runtime
 /// 停止流程强制执行最终 ScanRecovery 再退出并落本 fact——runtime 死活
@@ -133,6 +139,7 @@ pub const EVENT_KINDS: &[&str] = &[
     EV_TURN_TERMINAL,
     EV_RECOVERY_REQUIRED,
     EV_RECOVERY_RESOLVED,
+    EV_EFFECT_RETRY_COMMITTED,
     EV_KERNEL_EPOCH_COMMITTED,
     EV_KERNEL_RUNTIME_STOPPED,
 ];
@@ -150,16 +157,16 @@ pub fn known_event_kind(kind: &str) -> bool {
 mod tests {
     #[test]
     fn vocabulary_is_complete_and_unique() {
-        assert_eq!(super::COMMAND_KINDS.len(), 9);
-        assert_eq!(super::EVENT_KINDS.len(), 25);
+        assert_eq!(super::COMMAND_KINDS.len(), 10);
+        assert_eq!(super::EVENT_KINDS.len(), 26);
         let mut cmds = super::COMMAND_KINDS.to_vec();
         cmds.sort_unstable();
         cmds.dedup();
-        assert_eq!(cmds.len(), 9, "command kinds must be unique");
+        assert_eq!(cmds.len(), 10, "command kinds must be unique");
         let mut evs = super::EVENT_KINDS.to_vec();
         evs.sort_unstable();
         evs.dedup();
-        assert_eq!(evs.len(), 25, "event kinds must be unique");
+        assert_eq!(evs.len(), 26, "event kinds must be unique");
         assert!(super::known_command_kind("SubmitTurn"));
         assert!(!super::known_command_kind("CancelTurn")); // spec §2.3：未纳入 R1
         assert!(super::known_event_kind("turn_terminal"));
@@ -193,3 +200,5 @@ mod p2_tests;
 mod p4_tests;
 #[cfg(test)]
 mod p5_latency;
+#[cfg(test)]
+mod r2p1_tests;

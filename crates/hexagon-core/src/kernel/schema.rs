@@ -52,7 +52,7 @@ pub struct AttemptRow {
     pub attempt_id: String,
     pub effect_id: String,
     pub attempt_no: i64,
-    pub retry_class: String,
+    pub retry_class: String, // 有效类（COALESCE(retry_class_r2, retry_class) 已折叠）
     pub worker_id: String,
     pub lease_incarnation: String,
     pub lease_token_sha256: String,
@@ -135,6 +135,9 @@ pub struct DeciderSnapshot {
     pub batch_items: Vec<BatchItemRow>,
     /// (kind, idempotency_key) -> receipts（幂等裁决面，spec §4.3 精确语义）
     pub commands: HashMap<(String, String), Vec<CommandRow>>,
+    /// attempt_id -> 已落 checkpoint 的最大 seq（CommitStreamCheckpoint
+    /// 的 seq 校验面：worker 提交必须是 max+1——单调无洞的 coarse 段序）。
+    pub checkpoint_max_seq: std::collections::HashMap<String, i64>,
     /// effect_id -> 授权 witness 事件的 seq（INV-A1 显式 witness，R2-IMPL
     /// 实现侧修正：lease decider 独立核验 durable effect_authorized fact
     /// 存在，不靠状态机传递论证——见 R2 spec v1.5 §3.5.3）。snapshot 内任意
@@ -242,7 +245,7 @@ pub fn load_snapshot(
     }
     {
         let mut st = conn.prepare(
-            "SELECT attempt_id,effect_id,attempt_no,retry_class,worker_id,lease_incarnation,lease_token_sha256,leased_wall_ms,lease_duration_ms,lease_expires_wall_ms,heartbeat_seq,started_wall_ms,completed_wall_ms,state FROM kernel_effect_attempts WHERE project_id=?1",
+            "SELECT attempt_id,effect_id,attempt_no,COALESCE(retry_class_r2,retry_class),worker_id,lease_incarnation,lease_token_sha256,leased_wall_ms,lease_duration_ms,lease_expires_wall_ms,heartbeat_seq,started_wall_ms,completed_wall_ms,state FROM kernel_effect_attempts WHERE project_id=?1",
         )?;
         let rows = st.query_map([project_id], |r| {
             Ok(AttemptRow {
@@ -365,6 +368,18 @@ pub fn load_snapshot(
                 .entry((row.kind.clone(), row.idempotency_key.clone()))
                 .or_default()
                 .push(row);
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT attempt_id,MAX(checkpoint_seq) FROM kernel_stream_checkpoints WHERE project_id=?1 GROUP BY attempt_id",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (attempt_id, max_seq) = row?;
+            snap.checkpoint_max_seq.insert(attempt_id, max_seq);
         }
     }
     {

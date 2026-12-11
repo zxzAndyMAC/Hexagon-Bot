@@ -102,6 +102,12 @@ pub fn complete_key(effect_id: &str, attempt_id: &str) -> String {
 pub fn permission_key(permission_id: &str, decision: &str) -> String {
     format!("perm:{permission_id}:{decision}")
 }
+/// checkpoint 幂等 key：attempt 内 seq 唯一——worker 本地计数器与
+/// durable seq 对齐（decider 校验 max+1），重提交 exact-duplicate 幂等。
+pub fn checkpoint_key(effect_id: &str, attempt_id: &str, seq: i64) -> String {
+    format!("ckpt-{effect_id}-{attempt_id}-{seq}")
+}
+
 pub fn scan_key(project_id: &str, process_incarnation: &str) -> String {
     format!("scan:{project_id}:{process_incarnation}")
 }

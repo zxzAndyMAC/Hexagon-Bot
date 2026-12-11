@@ -383,6 +383,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0091_kernel_r2_groundwork",
         include_str!("../migrations/0091_kernel_r2_groundwork.sql"),
     ),
+    (
+        "0092_kernel_r2_stream_retry",
+        include_str!("../migrations/0092_kernel_r2_stream_retry.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

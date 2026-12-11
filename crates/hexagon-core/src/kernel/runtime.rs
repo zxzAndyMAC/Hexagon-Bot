@@ -541,9 +541,86 @@ impl ModelWorker {
             // typed loser：stale lease/attempt——不得产生外部副作用（spec §3.6）。
             return;
         }
-        // 2. ack 后才允许 I/O。 scripted provider 同步——heartbeat 对短调用
-        // 无窗口；blocking fixture 的心跳用例由专用 barrier provider 构造。
-        let outcome = self.provider.complete(&self.request);
+        // 2. ack 后才允许 I/O。R2 spec §3.1.1：真实 substrate 经 stream()
+        // ——scripted provider 的默认 stream 实现 = complete+一次性全文
+        // delta（诚实兜底不造假流），R1 fixture 语义不回归；真 HTTP
+        // provider 走真 SSE 全链。
+        //
+        // checkpoint 三触发器（spec §5.1，取先到）：累计约 4KB 未
+        // checkpoint 文本/距上次 checkpoint 约 1s（delta 驱动检查——
+        // 「约」覆盖稀疏 delta 的粒度，无独立计时线程）/content block
+        // 边界。block 边界触发器暂缓：StreamDelta 只有 Text/Thinking 两
+        // 型，codec 不透出块边界而 codec diff 为零是反向义务——已回问
+        // spec/PM，未决前 text-only 面不受影响（单块响应的块边界即终态
+        // checkpoint，必落纪律已覆盖）。
+        let mut acc_text = String::new();
+        let mut acc_thinking = String::new();
+        let mut pending_bytes = 0usize;
+        let mut last_checkpoint_wall = self.clock.now_ms();
+        let mut checkpoint_seq: i64 = 0;
+        let bytes_observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bytes_flag = bytes_observed.clone();
+        let outcome = {
+            let mut sink = |delta: &crate::provider::StreamDelta| -> bool {
+                bytes_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                match delta {
+                    crate::provider::StreamDelta::Text(t) => {
+                        pending_bytes += t.len();
+                        acc_text.push_str(t);
+                    }
+                    crate::provider::StreamDelta::Thinking(t) => {
+                        pending_bytes += t.len();
+                        acc_thinking.push_str(t);
+                    }
+                }
+                let now = self.clock.now_ms();
+                let trigger = if pending_bytes >= 4096 {
+                    Some("size_4kb")
+                } else if now - last_checkpoint_wall >= 1000 {
+                    Some("elapsed_1s")
+                } else {
+                    None
+                };
+                if let Some(trigger) = trigger {
+                    // token delta 永不落库——checkpoint 是 coarse 累计段
+                    // （spec §5.1 纪律）。失败不阻断流：checkpoint 是取证
+                    // 事实不是业务关键路径，乱序/拒绝由 decider 闸守护。
+                    let checkpoint = self.envelope(
+                        super::CMD_COMMIT_STREAM_CHECKPOINT,
+                        super::cmd::checkpoint_key(
+                            &self.effect_id,
+                            &self.attempt_id,
+                            checkpoint_seq,
+                        ),
+                        serde_json::json!({
+                            "effect_id": self.effect_id,
+                            "attempt_id": self.attempt_id,
+                            "lease_token_sha256": self.token_sha(),
+                            "checkpoint_seq": checkpoint_seq,
+                            "trigger": trigger,
+                            "content": {
+                                "block_ordinal": 0,
+                                "text": acc_text,
+                                "thinking": acc_thinking,
+                            },
+                        }),
+                    );
+                    let receipt = self.writer.submit(checkpoint);
+                    if receipt.status == super::cmd::ReceiptStatus::Accepted {
+                        checkpoint_seq += 1;
+                        pending_bytes = 0;
+                        last_checkpoint_wall = now;
+                        // R2C-CRASH-MIDSTREAM 注入点（crash_hooks.rs 注释
+                        // 有确定性论证）：checkpoint 已 durable、流阻塞在
+                        // sink 内——死亡时刻两事实无竞态。
+                        super::crash_hooks::maybe_exit(super::crash_hooks::WORKER_AFTER_CHECKPOINT);
+                    }
+                }
+                true
+            };
+            self.provider.stream(&self.request, &mut sink)
+        };
+        let bytes_observed = bytes_observed.load(std::sync::atomic::Ordering::Relaxed);
         // 3. completion 只报告观察事实（spec §3.6）；decider 决定分类。
         let observation = match outcome {
             Ok(resp) => {
@@ -574,6 +651,10 @@ impl ModelWorker {
                 let usage = usage.unwrap_or(&empty);
                 serde_json::json!({
                     "status": "error",
+                    // failure_code 词表 1:1 继承 legacy（spec §3.1.2 纪律：
+                    // 同一函数不新造）——retryable/partial 分类的事实输入。
+                    "failure_code": crate::model_failure::failure_code(&err),
+                    "bytes_observed": bytes_observed,
                     "error_class": format!("{err:?}").split(' ').next().unwrap_or("unknown"),
                     "usage": {
                         "observed_model": usage.observed_model.clone(),
