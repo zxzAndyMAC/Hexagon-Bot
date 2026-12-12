@@ -726,5 +726,31 @@ fn exporter_translates_turn_messages_with_source_marking() {
         )
         .unwrap();
     assert_eq!(legacy_only_sum, 0, "accounting exclusion—no double count");
+    // events 翻译面（exporter-4）：turn 生命周期上 UI 时间线——
+    // turn_started+turn_finished 各一行、source='kernel'、export_key
+    // 因果键在场、幂等无重复。无工具回合无 tool_* 行=诚实无对应物。
+    let ev_rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT kind, COALESCE(source,'') FROM events WHERE project_id='p_kernel_r1' AND source='kernel' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let kinds: Vec<&str> = ev_rows.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["turn_started", "turn_finished"],
+        "turn lifecycle exactly once, in causal order: {kinds:?}"
+    );
+    let keyed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE project_id='p_kernel_r1' AND source='kernel' AND json_extract(payload,'$.export_key') IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(keyed, 2, "every translated event carries causal key");
     rt.shutdown();
 }

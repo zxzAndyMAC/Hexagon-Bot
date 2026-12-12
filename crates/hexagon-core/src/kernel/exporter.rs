@@ -126,6 +126,25 @@ fn translate_one(
                     )?;
                     let _ = agent_id; // 保留：mention/token 解析随切片 2 对齐
                 }
+                // events 翻译面：turn_started 上 UI 时间线。注意——本臂
+                // 与 messages 同kind 同事务翻译是合并实现不是重复：
+                // match 臂按 kind 唯一分派（Rust const pattern 不做
+                // 等值不可达检查——同kind 双臂会静默遮蔽，exporter-4
+                // 首版即在此踩坑，测试空集断言抓获）。
+                let agent = turn_agent(conn, project_id, &turn_id);
+                insert_event_once(
+                    conn,
+                    project_id,
+                    "turn_started",
+                    serde_json::json!({
+                        "subagent": false,
+                        "activation_root_turn_id": null,
+                        "kernel_turn_id": turn_id,
+                    }),
+                    agent.as_deref(),
+                    wall,
+                    &format!("kev-ts-{seq}"),
+                )?;
             }
         }
         // turn terminal(finished)→messages（author=agent_id，body=最终
@@ -145,6 +164,35 @@ fn translate_one(
                 )
                 .ok();
             if let Some((turn_id, outcome, wall)) = row {
+                // events 翻译面：outcome 分派词表——finished→turn_finished；
+                // failed/interrupted→turn_failed（票 04/13 判例：
+                // interrupted 收束语义=回合没正常完归 TurnFailed）。
+                let reason: String = conn
+                    .query_row(
+                        "SELECT COALESCE(json_extract(payload_json,'$.reason'),'') FROM kernel_events WHERE project_id=?1 AND seq=?2",
+                        rusqlite::params![project_id, seq],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_default();
+                let ev_kind = if outcome == "finished" {
+                    "turn_finished"
+                } else {
+                    "turn_failed"
+                };
+                let agent = turn_agent(conn, project_id, &turn_id);
+                insert_event_once(
+                    conn,
+                    project_id,
+                    ev_kind,
+                    serde_json::json!({
+                        "kernel_turn_id": turn_id,
+                        "outcome": outcome,
+                        "reason": reason,
+                    }),
+                    agent.as_deref(),
+                    wall,
+                    &format!("kev-tt-{seq}"),
+                )?;
                 if outcome == "finished" {
                     if let Ok(agent_id) = conn.query_row(
                         "SELECT agent_id FROM kernel_turns WHERE project_id=?1 AND turn_id=?2",
@@ -194,11 +242,249 @@ fn translate_one(
                 translate_usage_row(conn, project_id, &entry_id, wall)?;
             }
         }
+        // ---- events 翻译面（exporter-4）：UI 时间线连续。映射裁决----
+        // 只翻 UI 时间线有对应物的 kind；kernel 特有事实（lease/checkpoint/
+        // recovery/epoch…）legacy 读模型无形状=显式无操作非丢失。
+        // payload 形状 mimic legacy 键（UI 消费面），kernel 特有维度以
+        // kernel_* 前缀键附带不冒充；question_id/action_id/stage_run_id
+        // 等 legacy 状态机外键无对应物=诚实缺位不编造。turn_admitted/
+        // turn_terminal 的 events 翻译合并在上方 messages 同 kind 臂
+        //（match 按 kind 唯一分派——双臂静默遮蔽教训见臂内注释）。
+        super::EV_PERMISSION_REQUESTED => {
+            if let Some((turn_id, wall)) = event_turn_wall(conn, project_id, seq) {
+                let (tool, perm_id) = conn
+                    .query_row(
+                        "SELECT json_extract(payload_json,'$.tool_name'), json_extract(payload_json,'$.permission_id') FROM kernel_events WHERE project_id=?1 AND seq=?2",
+                        rusqlite::params![project_id, seq],
+                        |r| {
+                            Ok((
+                                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            ))
+                        },
+                    )
+                    .unwrap_or_default();
+                let agent = turn_agent(conn, project_id, &turn_id);
+                insert_event_once(
+                    conn,
+                    project_id,
+                    "permission_asked",
+                    serde_json::json!({
+                        "tool": tool,
+                        "kernel_permission_id": perm_id,
+                        "kernel_turn_id": turn_id,
+                    }),
+                    agent.as_deref(),
+                    wall,
+                    &format!("kev-pa-{seq}"),
+                )?;
+            }
+        }
+        super::EV_PERMISSION_RESOLVED => {
+            if let Some((turn_id, wall)) = event_turn_wall(conn, project_id, seq) {
+                let (decision, perm_id, actor) = conn
+                    .query_row(
+                        "SELECT json_extract(payload_json,'$.decision'), json_extract(payload_json,'$.permission_id'), json_extract(payload_json,'$.actor') FROM kernel_events WHERE project_id=?1 AND seq=?2",
+                        rusqlite::params![project_id, seq],
+                        |r| {
+                            Ok((
+                                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            ))
+                        },
+                    )
+                    .unwrap_or_default();
+                let kind = if decision == "deny" {
+                    "permission_denied"
+                } else {
+                    "permission_allowed"
+                };
+                // tool 名经 kernel_permissions→kernel_effects 溯源（resolved
+                // payload 不载 tool——裁决面与请求面分离是 kernel 设计）。
+                let tool: String = conn
+                    .query_row(
+                        "SELECT e.kind FROM kernel_permissions p JOIN kernel_effects e ON e.project_id=p.project_id AND e.effect_id=p.effect_id WHERE p.project_id=?1 AND p.permission_id=?2",
+                        rusqlite::params![project_id, perm_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_default();
+                let agent = turn_agent(conn, project_id, &turn_id);
+                insert_event_once(
+                    conn,
+                    project_id,
+                    kind,
+                    serde_json::json!({
+                        "tool": tool,
+                        "layer": "owner",
+                        "kernel_permission_id": perm_id,
+                        "decision": decision,
+                        "actor": actor,
+                        "kernel_turn_id": turn_id,
+                    }),
+                    agent.as_deref(),
+                    wall,
+                    &format!("kev-pr-{seq}"),
+                )?;
+            }
+        }
+        super::EV_EFFECT_STARTED => {
+            // ToolCalled：只翻 tool 类 effect——model_request 是模型调用
+            // 不是工具，legacy 词表无对应（模型生命周期在 messages/usage
+            // 与 turn_* 已覆盖）。
+            if let Some((effect_id, wall)) = conn
+                .query_row(
+                    "SELECT json_extract(payload_json,'$.effect_id'), wall_ms FROM kernel_events WHERE project_id=?1 AND seq=?2",
+                    rusqlite::params![project_id, seq],
+                    |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, i64>(1)?)),
+                )
+                .ok()
+            {
+                if let Some((tool, input_json, turn_id)) = effect_tool_row(conn, project_id, &effect_id) {
+                    let input: serde_json::Value =
+                        serde_json::from_str(&input_json).unwrap_or(serde_json::json!({}));
+                    let agent = turn_agent(conn, project_id, &turn_id);
+                    insert_event_once(
+                        conn,
+                        project_id,
+                        "tool_called",
+                        serde_json::json!({
+                            "tool": tool,
+                            "input": input,
+                            "seq": seq,
+                            "kernel_effect_id": effect_id,
+                        }),
+                        agent.as_deref(),
+                        wall,
+                        &format!("kev-tc-{seq}"),
+                    )?;
+                }
+            }
+        }
+        super::EV_EFFECT_FINISHED => {
+            if let Some((effect_id, outcome, wall)) = conn
+                .query_row(
+                    "SELECT json_extract(payload_json,'$.effect_id'), json_extract(payload_json,'$.outcome'), wall_ms FROM kernel_events WHERE project_id=?1 AND seq=?2",
+                    rusqlite::params![project_id, seq],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .ok()
+            {
+                if let Some((tool, _input, turn_id)) = effect_tool_row(conn, project_id, &effect_id) {
+                    let agent = turn_agent(conn, project_id, &turn_id);
+                    insert_event_once(
+                        conn,
+                        project_id,
+                        "tool_result",
+                        serde_json::json!({
+                            "tool": tool,
+                            "outcome": outcome,
+                            "kernel_effect_id": effect_id,
+                        }),
+                        agent.as_deref(),
+                        wall,
+                        &format!("kev-tr-{seq}"),
+                    )?;
+                }
+            }
+        }
         _ => {
             // 无映射 kind：legacy 读模型无该事实形状——显式无操作完成
             //（kernel_events 永久在场，非丢失）。
         }
     }
+    Ok(())
+}
+
+/// kernel_events 行直读 turn_id 列+wall_ms（turn_id 是物化列不必
+/// json_extract——0090 schema 设计即为此类投影消费）。
+fn event_turn_wall(conn: &Connection, project_id: &str, seq: i64) -> Option<(String, i64)> {
+    conn.query_row(
+        "SELECT turn_id, wall_ms FROM kernel_events WHERE project_id=?1 AND seq=?2 AND turn_id IS NOT NULL",
+        rusqlite::params![project_id, seq],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    )
+    .ok()
+}
+
+/// turn→agent 溯源。kernel turn 的 agent 在 legacy agents 表未必存在
+///（FK wedge 同 usage 面纪律）——调用方负责 NULL 化。
+fn turn_agent(conn: &Connection, project_id: &str, turn_id: &str) -> Option<String> {
+    let raw: String = conn
+        .query_row(
+            "SELECT agent_id FROM kernel_turns WHERE project_id=?1 AND turn_id=?2",
+            rusqlite::params![project_id, turn_id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    conn.query_row(
+        "SELECT id FROM agents WHERE project_id=?1 AND id=?2",
+        rusqlite::params![project_id, raw],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// tool 类 effect 溯源行：(kind, input_json, turn_id)。model_request
+/// 与非 tool effect=None（legacy 词表无对应物）；turn_id 缺席=None
+///（agent 溯源必需，无线索的 effect 不上时间线）。
+fn effect_tool_row(
+    conn: &Connection,
+    project_id: &str,
+    effect_id: &str,
+) -> Option<(String, String, String)> {
+    let (kind, input_json, turn_id): (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT kind, input_json, turn_id FROM kernel_effects WHERE project_id=?1 AND effect_id=?2",
+            rusqlite::params![project_id, effect_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()?;
+    if kind == "model_request" {
+        return None;
+    }
+    Some((kind, input_json, turn_id?))
+}
+
+/// events 幂等写：因果键 export_key 嵌 payload 对象（events.payload
+/// 是 JSON object 有自由键空间，比 messages 的 tokens 数组更干净的
+/// 机检面）。agent_id 已 FK 安全化（NULL=诚实缺位）。stage_run_id/
+/// action_id/execution_facts 等 legacy 状态机列不填=NULL 诚实缺位
+/// ——operational 路径本就被 source 排除谓词挡在门外。
+fn insert_event_once(
+    conn: &Connection,
+    project_id: &str,
+    kind: &str,
+    mut payload: serde_json::Value,
+    agent_id: Option<&str>,
+    wall_ms: i64,
+    causal_key: &str,
+) -> Result<(), rusqlite::Error> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE project_id=?1 AND source='kernel' AND json_extract(payload,'$.export_key')=?2",
+        rusqlite::params![project_id, causal_key],
+        |r| r.get(0),
+    )?;
+    if exists > 0 {
+        return Ok(());
+    }
+    payload["export_key"] = serde_json::Value::String(causal_key.to_string());
+    conn.execute(
+        "INSERT INTO events(project_id,kind,payload,agent_id,created_at,source) VALUES(?1,?2,?3,?4,?5,'kernel')",
+        rusqlite::params![
+            project_id,
+            kind,
+            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
+            agent_id,
+            wall_ms_to_datetime(wall_ms),
+        ],
+    )?;
     Ok(())
 }
 
@@ -381,5 +667,124 @@ mod tests {
         let j = r#"[{"type":"text","text":"hello"},{"type":"tool_use","id":"x"},{"type":"text","text":" world"}]"#;
         assert_eq!(extract_text_blocks(j), "hello world");
         assert_eq!(extract_text_blocks("not json"), "");
+    }
+
+    /// events 翻译面合成钉死：tool/permission 类 kernel fact→legacy 词表
+    /// 映射、model_request 显式无对应、因果键幂等、agent 缺席=NULL 不
+    /// wedge drain。合成行直插（不跑 runtime）——翻译函数是纯投影
+    /// 机械，e2e 时序已由 r2p5 承重墙测试覆盖。
+    #[test]
+    fn events_translation_maps_tool_and_permission_vocabulary() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let conn = db.conn();
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO projects(id,dir,name,mode) VALUES('p1','fixture','fixture','pack');
+             INSERT INTO kernel_commands(project_id,command_id,kind,schema_version,idempotency_key,actor_kind,actor_id,process_incarnation,payload_json,payload_sha256,received_wall_ms,receipt_status)
+               VALUES('p1','c1','submit_turn',1,'idem','owner','owner','inc','{}','sha',1000,'accepted');
+             INSERT INTO kernel_turns(project_id,turn_id,agent_id,activation_root_turn_id,state,instruction,instruction_sha256,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+               VALUES('p1','t1','a1','t1','terminal','instr','sha','default','{}','sha','[]','sha',0,0,1,1,1,1000,1000);
+             INSERT INTO kernel_effects(project_id,effect_id,kind,turn_id,state,input_json,input_sha256,resolution_json,resolution_sha256,idempotency_key,current_attempt_no,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+               VALUES
+               ('p1','e1','fs_write','t1','succeeded','{}','sha','{}','sha','idem-e1',1,1,1,1000,1000),
+               ('p1','e2','model_request','t1','succeeded','{}','sha','{}','sha','idem-e2',1,1,1,1000,1000);
+             INSERT INTO kernel_permissions(project_id,permission_id,turn_id,batch_id,ordinal,effect_id,state,request_event_seq,created_wall_ms)
+               VALUES('p1','perm1','t1','b1',0,'e1','approved',4,1000);",
+        )
+        .unwrap();
+        let ev = |seq_kind: (i64, &str), turn: &str, payload: &str| {
+            conn.execute(
+                "INSERT INTO kernel_events(project_id,event_id,kind,schema_version,command_id,turn_id,payload_json,payload_sha256,wall_ms) VALUES('p1',?1,?2,1,'c1',?3,?4,'sha',1000)",
+                rusqlite::params![format!("ev{}", seq_kind.0), seq_kind.1, turn, payload],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO kernel_export_outbox(project_id,event_seq,kind) VALUES('p1',?1,?2)",
+                rusqlite::params![seq_kind.0, seq_kind.1],
+            )
+            .unwrap();
+        };
+        // seq 直控（AUTOINCREMENT 第一行从 1 起——插入序即因果序）。
+        ev(
+            (1, "effect_started"),
+            "t1",
+            r#"{"effect_id":"e1","attempt_id":"at1"}"#,
+        );
+        ev(
+            (2, "effect_finished"),
+            "t1",
+            r#"{"effect_id":"e1","attempt_id":"at1","outcome":"succeeded"}"#,
+        );
+        ev(
+            (3, "effect_started"),
+            "t1",
+            r#"{"effect_id":"e2","attempt_id":"at2"}"#,
+        );
+        ev(
+            (4, "permission_requested"),
+            "t1",
+            r#"{"permission_id":"perm1","effect_id":"e1","batch_id":"b1","ordinal":0,"tool_name":"fs_write"}"#,
+        );
+        ev(
+            (5, "permission_resolved"),
+            "t1",
+            r#"{"permission_id":"perm1","decision":"approve_once","actor":"owner","ordinal":0}"#,
+        );
+        // event_seq 必须与 kernel_events.seq 对齐——上面插入序保证
+        // 1:1（AUTOINCREMENT 单调）。断言前置防误判。
+        let maxseq: i64 = conn
+            .query_row("SELECT MAX(seq) FROM kernel_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(maxseq, 5, "synthetic seq control precondition");
+        let n1 = drain(conn, "p1").unwrap();
+        assert_eq!(n1, 5, "all outbox rows complete (no-op or translated)");
+        let kinds: Vec<String> = conn
+            .prepare(
+                "SELECT kind FROM events WHERE project_id='p1' AND source='kernel' ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            kinds,
+            vec![
+                "tool_called",
+                "tool_result",
+                "permission_asked",
+                "permission_allowed"
+            ],
+            "model_request must NOT translate; vocabulary exact: {kinds:?}"
+        );
+        // tool 名溯源：permission_allowed 的 tool 经 kernel_permissions
+        // →kernel_effects 链解出 fs_write。
+        let tool: String = conn
+            .query_row(
+                "SELECT json_extract(payload,'$.tool') FROM events WHERE kind='permission_allowed' AND project_id='p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tool, "fs_write");
+        // agent 缺席=NULL 不 wedge（FK 诚实缺位纪律）。
+        let null_agents: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE project_id='p1' AND source='kernel' AND agent_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(null_agents, 4);
+        // 幂等重放零新增。
+        let n2 = drain(conn, "p1").unwrap();
+        assert_eq!(n2, 0);
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE project_id='p1' AND source='kernel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 4, "idempotent replay—no duplicates");
     }
 }
