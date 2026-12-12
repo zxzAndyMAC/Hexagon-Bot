@@ -82,6 +82,11 @@ pub struct UsageRow {
     pub effect_id: String,
     pub attempt_id: String,
     pub state: String,
+    /// budget 投影输入（spec §3.2.2）：settled 行的实际成本与 reserved
+    /// 行的预占——admission fast path 从 snapshot 算，writer 复核从
+    /// live union 重读。
+    pub cost_millicents: Option<i64>,
+    pub reserved_mc: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +130,11 @@ pub struct CommandRow {
 pub struct DeciderSnapshot {
     pub max_event_seq: i64,
     pub runtime_mode: Option<String>,
+    /// 最近一次 kernel_configured 的 evidence["pricing"]（R2 spec §3.2：
+    /// price 表/output_token_limit/budget_cap 属项目配置事实，turn
+    /// admission 时冻结进 resolution——本字段是其 snapshot 来源）。
+    /// 缺席=Null（无 price 无 cap——legacy price_unknown_continue 同语义）。
+    pub pricing_config: serde_json::Value,
     pub turns: HashMap<String, TurnRow>,
     pub messages: HashMap<String, Vec<MessageRow>>, // turn_id -> ordered by seq
     pub effects: HashMap<String, EffectRow>,
@@ -171,6 +181,17 @@ pub fn load_snapshot(
             |r| r.get::<_, String>(0),
         )
         .ok();
+
+    snap.pricing_config = conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.evidence.pricing') FROM kernel_events
+             WHERE project_id=?1 AND kind='kernel_configured' ORDER BY seq DESC LIMIT 1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
 
     {
         let mut st = conn.prepare(
@@ -292,7 +313,7 @@ pub fn load_snapshot(
     }
     {
         let mut st = conn.prepare(
-            "SELECT usage_entry_id,effect_id,attempt_id,state FROM kernel_usage_entries WHERE project_id=?1",
+            "SELECT usage_entry_id,effect_id,attempt_id,state,cost_millicents,reserved_mc FROM kernel_usage_entries WHERE project_id=?1",
         )?;
         let rows = st.query_map([project_id], |r| {
             Ok(UsageRow {
@@ -300,6 +321,8 @@ pub fn load_snapshot(
                 effect_id: r.get(1)?,
                 attempt_id: r.get(2)?,
                 state: r.get(3)?,
+                cost_millicents: r.get(4)?,
+                reserved_mc: r.get(5)?,
             })
         })?;
         for row in rows {

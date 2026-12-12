@@ -24,6 +24,7 @@ mod golden;
 pub mod parity;
 pub mod runtime;
 pub mod schema;
+pub mod usage_pure;
 pub mod writer;
 
 /// spec §2.1 fixture constants——shadow_fixture precondition 的 pure 验证基准。
@@ -202,3 +203,5 @@ mod p4_tests;
 mod p5_latency;
 #[cfg(test)]
 mod r2p1_tests;
+#[cfg(test)]
+mod r2p2_tests;

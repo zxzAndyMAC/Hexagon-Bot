@@ -17,7 +17,11 @@ use std::sync::Arc;
 // ---------- cassette 构造 ----------
 
 /// anthropic 文本 cassette：text 按 chunks 分段 delta——帧序即 wire 序。
-fn anthropic_cassette(text_chunks: &[&str], input_tokens: i64, output_tokens: i64) -> String {
+pub(crate) fn anthropic_cassette(
+    text_chunks: &[&str],
+    input_tokens: i64,
+    output_tokens: i64,
+) -> String {
     let mut frames = vec![
         json!({"event":"message_start","data":{"type":"message_start","message":{"usage":{"input_tokens":input_tokens}}}}),
         json!({"event":"content_block_start","data":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}),
@@ -38,7 +42,7 @@ fn anthropic_cassette(text_chunks: &[&str], input_tokens: i64, output_tokens: i6
 }
 
 /// 截断变体：wire 字节流在 fraction 处切断（mid-stream death 注入）。
-fn truncated(cassette_src: &str, num: usize, denom: usize) -> String {
+pub(crate) fn truncated(cassette_src: &str, num: usize, denom: usize) -> String {
     let full = Cassette::parse(cassette_src).unwrap();
     let wire_len = full.wire_bytes().len();
     let mut v: Value = serde_json::from_str(cassette_src).unwrap();
@@ -48,7 +52,7 @@ fn truncated(cassette_src: &str, num: usize, denom: usize) -> String {
 
 // ---------- runtime 构造 ----------
 
-fn cassette_provider(server: &CassetteServer) -> Arc<HttpProvider> {
+pub(crate) fn cassette_provider(server: &CassetteServer) -> Arc<HttpProvider> {
     let creds = Arc::new(crate::credentials::MemoryStore::default());
     creds.set("k", "test-key").unwrap();
     Arc::new(HttpProvider::new(
@@ -61,7 +65,7 @@ fn cassette_provider(server: &CassetteServer) -> Arc<HttpProvider> {
     ))
 }
 
-fn start_runtime(
+pub(crate) fn start_runtime(
     layout: &FixtureLayout,
     provider: Arc<dyn crate::provider::ModelProvider>,
     incarnation: &str,
@@ -89,7 +93,7 @@ fn start_runtime(
     .unwrap()
 }
 
-fn configure(rt: &KernelRuntime, layout: &FixtureLayout) {
+pub(crate) fn configure(rt: &KernelRuntime, layout: &FixtureLayout) {
     let receipt = rt.submit(
         super::CMD_CONFIGURE_KERNEL,
         "cfg-r2p1".into(),
@@ -126,7 +130,7 @@ fn tail_text(round: i64) -> String {
     .unwrap()
 }
 
-fn submit_turn(rt: &KernelRuntime, client_reference: &str) {
+pub(crate) fn submit_turn(rt: &KernelRuntime, client_reference: &str) {
     let receipt = rt.submit(
         super::CMD_SUBMIT_TURN,
         client_reference.into(),
@@ -153,7 +157,7 @@ fn submit_turn(rt: &KernelRuntime, client_reference: &str) {
     );
 }
 
-fn wait_turn_terminal(db_path: &std::path::Path) -> (String, String) {
+pub(crate) fn wait_turn_terminal(db_path: &std::path::Path) -> (String, String) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Ok(conn) = rusqlite::Connection::open(db_path) {
@@ -175,7 +179,7 @@ fn wait_turn_terminal(db_path: &std::path::Path) -> (String, String) {
     }
 }
 
-fn count_where(conn: &rusqlite::Connection, table: &str, cond: &str) -> i64 {
+pub(crate) fn count_where(conn: &rusqlite::Connection, table: &str, cond: &str) -> i64 {
     conn.query_row(
         &format!("SELECT COUNT(*) FROM {table} WHERE {cond}"),
         [],

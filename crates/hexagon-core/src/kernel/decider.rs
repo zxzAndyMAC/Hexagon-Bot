@@ -167,6 +167,7 @@ pub enum Mutation {
         completion_tokens: Option<i64>,
         cost_known: bool,
         cost_millicents: Option<i64>,
+        price_basis: Option<String>,
         evidence_json: Value,
         updated_event_ordinal: usize,
         updated_wall_ms: i64,
@@ -597,6 +598,14 @@ fn decide_submit_turn(
     let tools_sha = crate::kernel::canon::digest_canon(&tools).unwrap_or_default();
     // turn resolution freeze（spec §3.7）：之后所有 effect 用 frozen
     // resolution，不随项目配置漂移。binding_resolution_id 初始为空。
+    // R2 spec §3.2：price 表/output_token_limit/预算上限属 frozen
+    // resolution——配置变更只影响下一 turn。来源是 configure evidence 的
+    // pricing 面（snapshot pricing_config）；缺席=Null 与 legacy
+    // price_unknown_continue 同语义（不编造不阻断）。
+    let slot_pricing = snap.pricing_config["slots"][model_slot.as_str()].clone();
+    let output_token_limit = slot_pricing["output_token_limit"].clone();
+    let price = slot_pricing["price"].clone();
+    let budget_cap_mc = snap.pricing_config["budget_cap_mc"].clone();
     let resolution = json!({
         "agent_id": agent_id,
         "model_slot": model_slot,
@@ -605,6 +614,9 @@ fn decide_submit_turn(
         "search_route": initial_request.get("search_route").cloned().unwrap_or(Value::Null),
         "owned_globs": Value::Array(vec![]),
         "usage_mode": "no_cap_no_prices",
+        "output_token_limit": output_token_limit,
+        "price": price,
+        "budget_cap_mc": budget_cap_mc,
         "frozen_env": frozen_env,
         "binding_resolution_id": Value::Null,
     });
@@ -1006,6 +1018,7 @@ fn decide_tool_batch(
     completion_tokens: Option<i64>,
     blocks: &[Value],
 ) -> DecisionBatch {
+    let price = turn.resolution_json["price"].clone();
     let wall = cmd.received_wall_ms;
     let turn_id = turn.turn_id.clone();
     // 内容面窄化：只接受 text/tool_use block；opaque native/thinking/image/
@@ -1117,8 +1130,10 @@ fn decide_tool_batch(
             completion_known,
             prompt_tokens,
             completion_tokens,
+            &price,
             wall,
-        ),
+        )
+        .0,
         Mutation::UpdateAttempt {
             attempt_id: attempt.attempt_id.clone(),
             state: "completed".into(),
@@ -2009,6 +2024,7 @@ fn decide_scan_recovery(
                             completion_tokens: None,
                             cost_known: false,
                             cost_millicents: None,
+                            price_basis: None,
                             evidence_json: json!({"void": "not_started_redispatch"}),
                             updated_event_ordinal: void_ordinal,
                             updated_wall_ms: wall,
@@ -2599,13 +2615,146 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
             updated_wall_ms: wall,
         },
     ];
-    // spec §3.9：model effect 的 usage reservation 与 attempt 同事务创建；
-    // cost unknown 时 cost_millicents=NULL 绝不写 0；estimated_prompt_tokens
-    // 允许 NULL 不得编造成 0。tool effect 不创建 usage row。
+    // spec §3.9+§3.2.1：model effect 的 usage reservation 与 attempt
+    // 同事务创建。R2 起是真估计（不再是 R1 骨架）：tiktoken cl100k 对
+    // canonical request input 编码——与 legacy usage.rs:705-722 同一
+    // 算法（usage_pure.rs 出处注释，byte-equal parity 依据）。
     let mut events = events;
     if effect.kind == "model_request" {
         let turn_id = effect.turn_id.clone().unwrap_or_default();
         let usage_entry_id = usage_entry_id_of(project_id, &effect_id, &attempt_id);
+        let resolution = snap
+            .turns
+            .get(&turn_id)
+            .map(|t| t.resolution_json.clone())
+            .unwrap_or(Value::Null);
+        let price = resolution["price"].clone();
+        let output_limit = resolution["output_token_limit"].as_i64();
+
+        // canonical input 重建：snapshot 消息（seq<=through_seq）+frozen
+        // tail（materialize_wall_ms=本 lease 盖章时刻——worker 物化用同
+        // 一值，估计对象与实发对象字节一致）。typed struct 序列化保持
+        // byte-equal parity（usage_pure.rs 注释）。
+        let estimate = estimate_model_request_tokens(snap, effect, &turn_id, &resolution, wall);
+        let has_price =
+            price["prompt_per_1k_mc"].is_i64() && price["completion_per_1k_mc"].is_i64();
+        // legacy 分支语义逐字对齐：price+output_limit 齐才算估计与成本；
+        // 缺任一 → reserved_mc=0/estimated NULL（legacy usage.rs:706）。
+        let (estimated_prompt, completion_bound, reserved_mc, price_basis) =
+            if has_price && output_limit.is_some() {
+                let est_prompt = estimate as i64;
+                let comp = output_limit.unwrap_or(0);
+                let cost = super::usage_pure::cost_for(
+                    price["prompt_per_1k_mc"].as_i64().unwrap_or(0),
+                    price["completion_per_1k_mc"].as_i64().unwrap_or(0),
+                    est_prompt.max(0) as u64,
+                    comp.max(0) as u64,
+                )
+                .unwrap_or(i64::MAX);
+                (
+                    Some(est_prompt),
+                    Some(comp),
+                    cost,
+                    Some(
+                        json!({
+                            "model_slot": resolution["model_slot"].as_str().unwrap_or("default"),
+                            "prompt_per_1k_mc": price["prompt_per_1k_mc"],
+                            "completion_per_1k_mc": price["completion_per_1k_mc"],
+                        })
+                        .to_string(),
+                    ),
+                )
+            } else {
+                (None, None, 0, None)
+            };
+
+        // ---- budget admission（spec §3.2.2）----
+        // decider fast path 从 snapshot 算投影；writer 权威复核在 BEGIN
+        // IMMEDIATE 事务内重读 live union（kernel-only 世界单写者串行
+        // 使两者等价；跨 runtime union 复核随 P5 路由落地——此处结构
+        // 已就位：同一纯函数 admission_fits 两路供数）。
+        // 超预算=effect 不 lease，turn terminal(failed,budget_unavailable)
+        // ——与 legacy 请求边界即时拒绝的分歧点 spec 已明示（kernel 是
+        // admission 决策）。仅 estimated_prompt present 才查（legacy 同）。
+        if let (Some(_), Some(cap)) = (estimated_prompt, resolution["budget_cap_mc"].as_i64()) {
+            let mut spent: i64 = 0;
+            let mut in_flight: i64 = 0;
+            for u in &snap.usage {
+                if u.state == "settled" {
+                    spent = spent.saturating_add(u.cost_millicents.unwrap_or(0));
+                } else if u.state == "reserved" {
+                    in_flight = in_flight.saturating_add(u.reserved_mc.unwrap_or(0));
+                }
+            }
+            let projection = super::usage_pure::BudgetProjection {
+                spent_mc: spent,
+                in_flight_mc: in_flight,
+            };
+            if !super::usage_pure::admission_fits(&projection, reserved_mc, Some(cap)) {
+                let events = vec![
+                    NewEvent {
+                        kind: super::EV_EFFECT_FINISHED.into(),
+                        turn_id: Some(turn_id.clone()),
+                        payload: json!({
+                            "effect_id": effect_id,
+                            "outcome": "failed",
+                            "terminal_error_code": "budget_unavailable",
+                            "admission": true,
+                            "projection": {
+                                "spent_mc": spent,
+                                "in_flight_mc": in_flight,
+                                "needed_mc": reserved_mc,
+                                "cap_mc": cap,
+                            },
+                        }),
+                    },
+                    NewEvent {
+                        kind: super::EV_TURN_TERMINAL.into(),
+                        turn_id: Some(turn_id.clone()),
+                        payload: json!({
+                            "turn_id": turn_id,
+                            "outcome": "failed",
+                            "reason": "budget_unavailable",
+                        }),
+                    },
+                ];
+                return DecisionBatch::accepted(
+                    events,
+                    vec![
+                        Mutation::UpdateEffect {
+                            effect_id: effect_id.clone(),
+                            state: "failed".into(),
+                            current_attempt_no: effect.current_attempt_no,
+                            outcome_json: None,
+                            terminal_error_code: Some("budget_unavailable".into()),
+                            updated_event_ordinal: 0,
+                            updated_wall_ms: wall,
+                        },
+                        Mutation::UpdateTurnState {
+                            turn_id: turn_id.clone(),
+                            state: "terminal".into(),
+                            terminal_outcome: Some("failed".into()),
+                            terminal_reason: Some("budget_unavailable".into()),
+                            continuation_index: snap
+                                .turns
+                                .get(&turn_id)
+                                .map(|t| t.continuation_index)
+                                .unwrap_or(0),
+                            round: snap.turns.get(&turn_id).map(|t| t.round).unwrap_or(0),
+                            next_message_seq: snap
+                                .turns
+                                .get(&turn_id)
+                                .map(|t| t.next_message_seq)
+                                .unwrap_or(0),
+                            active_batch_id: None,
+                            updated_event_ordinal: 1,
+                            updated_wall_ms: wall,
+                        },
+                    ],
+                );
+            }
+        }
+
         events.push(NewEvent {
             kind: super::EV_USAGE_RESERVED.into(),
             turn_id: effect.turn_id.clone(),
@@ -2613,6 +2762,8 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
                 "usage_entry_id": usage_entry_id,
                 "effect_id": effect_id,
                 "attempt_id": attempt_id,
+                "estimated_prompt_tokens": estimated_prompt,
+                "reserved_mc": reserved_mc,
             }),
         });
         let usage_ordinal = events.len() - 1;
@@ -2622,9 +2773,9 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
             effect_id: effect_id.clone(),
             attempt_id: attempt_id.clone(),
             state: "reserved".into(),
-            reserved_mc: None,
-            estimated_prompt_tokens: None,
-            output_limit: None,
+            reserved_mc: Some(reserved_mc),
+            estimated_prompt_tokens: estimated_prompt,
+            output_limit: completion_bound,
             actual_model: None,
             prompt_known: false,
             completion_known: false,
@@ -2632,7 +2783,7 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
             completion_tokens: None,
             cost_known: false,
             cost_millicents: None,
-            price_basis: None,
+            price_basis,
             evidence_json: json!({"reservation": "lease_transaction"}),
             created_event_ordinal: usage_ordinal,
             updated_event_ordinal: usage_ordinal,
@@ -2904,7 +3055,7 @@ fn decide_complete(
     //   + effect_completion_rejected 显式事实面（spec §4.6 词表），
     //   状态不被旧 completion 覆盖——无 mutation。
     if attempt.attempt_no != effect.current_attempt_no || effect.state != "running" {
-        let events = vec![NewEvent {
+        let mut events = vec![NewEvent {
             kind: super::EV_EFFECT_COMPLETION_REJECTED.into(),
             turn_id: effect.turn_id.clone(),
             payload: json!({
@@ -2917,8 +3068,67 @@ fn decide_complete(
                 },
             }),
         }];
+        let mut mutations = Vec::new();
+        // loser 的钱（R2 spec v1.5 §3.2.3 R2-REV-DELTA 残余二裁决）：
+        // loser completion 携带的 usage evidence 照常 settle 入账——
+        // settle 是金钱事实不是胜负名次，completion_rejected 只约束状态
+        // 机面不约束会计面；不入账=真实消费退出预算投影=超收方向。
+        // 纪律：同一 attempt 至多一次 settle（entry 仍 reserved 才补账；
+        // retry 批已 settle 的不再覆盖——winner/loser 互斥由单 winner
+        // 不变量保证，双重入账结构性不可能）。零证据 loser 同样 settle
+        // explicit unknown——reservation 必须释放，否则成自造幽灵预占。
+        if effect.kind == "model_request" {
+            let loser_entry = usage_entry_id_of(project_id, &effect_id, &attempt_id);
+            let still_reserved = snap
+                .usage
+                .iter()
+                .any(|u| u.usage_entry_id == loser_entry && u.state == "reserved");
+            if still_reserved {
+                let obs = &cmd.payload["observation"];
+                let usage = &obs["usage"];
+                let pk = usage["prompt_reported"].as_bool().unwrap_or(false);
+                let ck = usage["completion_reported"].as_bool().unwrap_or(false);
+                let pt = if pk {
+                    usage["prompt_tokens"].as_i64()
+                } else {
+                    None
+                };
+                let ct = if ck {
+                    usage["completion_tokens"].as_i64()
+                } else {
+                    None
+                };
+                let price = effect_turn_price(snap, effect);
+                events.push(NewEvent {
+                    kind: super::EV_USAGE_SETTLED.into(),
+                    turn_id: effect.turn_id.clone(),
+                    payload: json!({
+                        "usage_entry_id": loser_entry,
+                        "prompt_known": pk,
+                        "completion_known": ck,
+                        "budget_uncertain": !pk && !ck,
+                        "loser": true,
+                        "lineage_attempt_id": attempt_id,
+                    }),
+                });
+                let ordinal = events.len() - 1;
+                let (m, _) = settle_usage_mutation(
+                    &loser_entry,
+                    ordinal,
+                    usage,
+                    pk,
+                    ck,
+                    pt,
+                    ct,
+                    &price,
+                    cmd.received_wall_ms,
+                );
+                mutations.push(m);
+            }
+        }
         let mut batch = DecisionBatch::rejected("stale_completion");
         batch.events = events;
+        batch.mutations = mutations;
         return batch;
     }
     let observation = &cmd.payload["observation"];
@@ -2962,6 +3172,9 @@ fn decide_complete_model(
         None
     };
     let usage_entry_id = usage_entry_id_of(project_id, &effect.effect_id, &attempt.attempt_id);
+    // frozen resolution 的 price 表（spec §3.2.3：settle 用冻结价格不随
+    // 配置漂移——turn 存续期 price 变更只影响下一 turn）。
+    let price = turn.resolution_json["price"].clone();
 
     if status != "ok" {
         // failure_code 词表 1:1 继承 legacy model_failure.rs（spec §3.1.2
@@ -3012,6 +3225,7 @@ fn decide_complete_model(
                             "usage_entry_id": usage_entry_id,
                             "prompt_known": prompt_known,
                             "completion_known": completion_known,
+                            "budget_uncertain": !prompt_known && !completion_known,
                         }),
                     },
                     NewEvent {
@@ -3039,8 +3253,10 @@ fn decide_complete_model(
                             completion_known,
                             prompt_tokens,
                             completion_tokens,
+                            &price,
                             wall,
-                        ),
+                        )
+                        .0,
                         Mutation::UpdateAttempt {
                             attempt_id: attempt.attempt_id.clone(),
                             state: "completed".into(),
@@ -3080,6 +3296,7 @@ fn decide_complete_model(
                     "usage_entry_id": usage_entry_id,
                     "prompt_known": prompt_known,
                     "completion_known": completion_known,
+                    "budget_uncertain": !prompt_known && !completion_known,
                 }),
             },
             NewEvent {
@@ -3120,8 +3337,10 @@ fn decide_complete_model(
                     completion_known,
                     prompt_tokens,
                     completion_tokens,
+                    &price,
                     wall,
-                ),
+                )
+                .0,
                 Mutation::UpdateAttempt {
                     attempt_id: attempt.attempt_id.clone(),
                     state: "completed".into(),
@@ -3204,6 +3423,7 @@ fn decide_complete_model(
                     "usage_entry_id": usage_entry_id,
                     "prompt_known": prompt_known,
                     "completion_known": completion_known,
+                    "budget_uncertain": !prompt_known && !completion_known,
                 }),
             },
             NewEvent {
@@ -3255,8 +3475,10 @@ fn decide_complete_model(
                     completion_known,
                     prompt_tokens,
                     completion_tokens,
+                    &price,
                     wall,
-                ),
+                )
+                .0,
                 Mutation::InsertCheckpoint {
                     turn_id: turn_id.clone(),
                     effect_id: effect.effect_id.clone(),
@@ -3326,8 +3548,112 @@ fn decide_complete_model(
     DecisionBatch::rejected("unsupported_in_r1")
 }
 
-/// usage settle mutation（spec §3.9 窄语义）：token unknown 用 NULL + known
-/// flags；cost unknown 同理，绝不写 0。
+/// lease 时刻重建 canonical request input 并 tiktoken 编码（spec §3.2.1
+/// 「estimated_prompt_tokens 现在是真估计」）。估计对象必须与 worker
+/// 实发对象逐字节同一：snapshot 消息+同 wall 物化的 tail+ frozen tools
+/// ——worker 物化用的 materialize_wall_ms 正是本 lease 的盖章时刻。
+/// 任何输入缺失（孤儿 effect/消息空洞/tools 反序列化失败）退化为
+/// 尾巴+既有消息的 best-effort 估计——估计精度降级不是 correctness
+/// 问题（reservation 是上界语义），但绝不 panic。
+fn estimate_model_request_tokens(
+    snap: &DeciderSnapshot,
+    effect: &super::schema::EffectRow,
+    turn_id: &str,
+    resolution: &Value,
+    wall: i64,
+) -> u64 {
+    let through_seq = effect.input_json["messages_through_seq"]
+        .as_i64()
+        .unwrap_or(0);
+    let round = effect.input_json["round_in_continuation"]
+        .as_i64()
+        .unwrap_or(0);
+    let max_rounds = effect.input_json["max_rounds"]
+        .as_i64()
+        .unwrap_or(crate::kernel::MAX_TOOL_ROUNDS);
+    let frozen_env = resolution["frozen_env"].clone();
+    let mut messages: Vec<crate::provider::Message> = Vec::new();
+    if let Some(rows) = snap.messages.get(turn_id) {
+        for row in rows.iter().filter(|r| r.seq <= through_seq) {
+            let role = match row.role.as_str() {
+                "system" => crate::provider::Role::System,
+                "user" => crate::provider::Role::User,
+                "assistant" => crate::provider::Role::Assistant,
+                "tool" => crate::provider::Role::Tool,
+                _ => continue,
+            };
+            if let Ok(content) = serde_json::from_value::<Vec<crate::provider::ContentBlock>>(
+                row.content_json.clone(),
+            ) {
+                messages.push(crate::provider::Message { role, content });
+            }
+        }
+    }
+    let tail_text = materialize_tail_text(&frozen_env, round, max_rounds, wall);
+    messages.push(crate::provider::Message {
+        role: crate::provider::Role::User,
+        content: vec![crate::provider::ContentBlock::Text {
+            text: tail_text,
+            citations: None,
+        }],
+    });
+    let tools: Vec<crate::provider::ToolDef> = snap
+        .turns
+        .get(turn_id)
+        .and_then(|t| serde_json::from_value(t.initial_tools_json.clone()).ok())
+        .unwrap_or_default();
+    match super::usage_pure::reservation_input_bytes(&messages, &tools) {
+        Ok(input) => super::usage_pure::estimate_prompt_tokens(&input),
+        Err(_) => 0,
+    }
+}
+
+/// loser/边缘路径取 turn frozen price 的辅助——effect 无 turn（孤儿）
+/// 时退 Null（cost unknown 方向，不编造）。
+fn effect_turn_price(snap: &DeciderSnapshot, effect: &super::schema::EffectRow) -> Value {
+    effect
+        .turn_id
+        .as_ref()
+        .and_then(|tid| snap.turns.get(tid))
+        .map(|t| t.resolution_json["price"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// proptest 接缝（r2p2_tests::settle_props）——纯函数本体的 pub 壳，
+/// 不改变任何行为。
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn settle_usage_mutation_pub_for_test(
+    usage_entry_id: &str,
+    updated_event_ordinal: usize,
+    usage: &Value,
+    prompt_known: bool,
+    completion_known: bool,
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
+    price: &Value,
+    wall: i64,
+) -> (Mutation, bool) {
+    settle_usage_mutation(
+        usage_entry_id,
+        updated_event_ordinal,
+        usage,
+        prompt_known,
+        completion_known,
+        prompt_tokens,
+        completion_tokens,
+        price,
+        wall,
+    )
+}
+
+/// R2 spec §3.2.3 settle 优先链：terminal response.usage > WithUsage
+/// evidence > unknown。cost 计算走 frozen resolution 的 price 表——
+/// price 缺席或 overflow 时 cost_known=false/NULL 不编造（INV-B9）。
+/// explicit-unknown（prompt/completion 双 unknown=usage 证据零到场）
+/// 强制 budget_uncertain 标记进 evidence 与事件 payload——live unknown
+/// 计零的代价必须在审查面可见（notes/r2-p2-live-unknown-adjudication.md
+/// 裁决行，delta3 advisory 落地）。
 #[allow(clippy::too_many_arguments)]
 fn settle_usage_mutation(
     usage_entry_id: &str,
@@ -3337,22 +3663,52 @@ fn settle_usage_mutation(
     completion_known: bool,
     prompt_tokens: Option<i64>,
     completion_tokens: Option<i64>,
+    price: &Value,
     wall: i64,
-) -> Mutation {
-    Mutation::UpdateUsageEntry {
-        usage_entry_id: usage_entry_id.into(),
-        state: "settled".into(),
-        actual_model: usage["observed_model"].as_str().map(str::to_string),
-        prompt_known,
-        completion_known,
-        prompt_tokens,
-        completion_tokens,
-        cost_known: false,
-        cost_millicents: None,
-        evidence_json: json!({
-            "provider_usage": usage,
-        }),
-        updated_event_ordinal,
-        updated_wall_ms: wall,
-    }
+) -> (Mutation, bool) {
+    let budget_uncertain = !prompt_known && !completion_known;
+    let cost = if prompt_known || completion_known {
+        let ppk = price["prompt_per_1k_mc"].as_i64();
+        let cpk = price["completion_per_1k_mc"].as_i64();
+        match (ppk, cpk) {
+            (Some(ppk), Some(cpk)) => super::usage_pure::cost_for(
+                ppk,
+                cpk,
+                prompt_tokens.unwrap_or(0).max(0) as u64,
+                completion_tokens.unwrap_or(0).max(0) as u64,
+            ),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // cost 可算仅当 price 在场且 token 双 known（partial 未知部分使
+    // 总额不可知——unknown 方向不坍缩，cost_known=false）。
+    let cost_known = cost.is_some() && prompt_known && completion_known;
+    let price_basis = if price.is_object() && price["prompt_per_1k_mc"].is_i64() {
+        Some(price.to_string())
+    } else {
+        None
+    };
+    (
+        Mutation::UpdateUsageEntry {
+            usage_entry_id: usage_entry_id.into(),
+            state: "settled".into(),
+            actual_model: usage["observed_model"].as_str().map(str::to_string),
+            prompt_known,
+            completion_known,
+            prompt_tokens,
+            completion_tokens,
+            cost_known,
+            cost_millicents: if cost_known { cost } else { None },
+            price_basis,
+            evidence_json: json!({
+                "provider_usage": usage,
+                "budget_uncertain": budget_uncertain,
+            }),
+            updated_event_ordinal,
+            updated_wall_ms: wall,
+        },
+        budget_uncertain,
+    )
 }

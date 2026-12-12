@@ -667,18 +667,19 @@ fn apply_mutation(
             completion_tokens,
             cost_known,
             cost_millicents,
+            price_basis,
             evidence_json,
             updated_event_ordinal,
             updated_wall_ms,
         } => {
             conn.execute(
-                "UPDATE kernel_usage_entries SET state=?3,actual_model=?4,prompt_known=?5,completion_known=?6,prompt_tokens=?7,completion_tokens=?8,cost_known=?9,cost_millicents=?10,evidence_json=?11,updated_event_seq=?12,updated_wall_ms=?13 WHERE project_id=?1 AND usage_entry_id=?2",
+                "UPDATE kernel_usage_entries SET state=?3,actual_model=?4,prompt_known=?5,completion_known=?6,prompt_tokens=?7,completion_tokens=?8,cost_known=?9,cost_millicents=?10,price_basis=COALESCE(?14,price_basis),evidence_json=?11,updated_event_seq=?12,updated_wall_ms=?13 WHERE project_id=?1 AND usage_entry_id=?2",
                 rusqlite::params![
                     project_id, usage_entry_id, state, actual_model,
                     *prompt_known as i64, *completion_known as i64, prompt_tokens, completion_tokens,
                     *cost_known as i64, cost_millicents,
                     crate::kernel::canon::canonical_string(evidence_json).unwrap_or_default(),
-                    seq_of(*updated_event_ordinal), updated_wall_ms,
+                    seq_of(*updated_event_ordinal), updated_wall_ms, price_basis,
                 ],
             )?;
         }
