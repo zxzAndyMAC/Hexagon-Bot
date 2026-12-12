@@ -553,6 +553,36 @@ fn waterline_baseline_counted_once_not_double() {
         outcome, "finished",
         "double-count would falsely reject at cap 1100 with baseline 1000"
     );
+    // R2C-ADMIT-SNAPSHOT replay 重建钉死：仅凭事实流（kernel_events
+    // 载荷，无 live 表）重建 admission 输入并重判——必须与 pass 结论
+    // 一致。basis=writer_in_tx（权威复核补丁后）非 decider_snapshot。
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM kernel_events WHERE kind='usage_reserved' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let v: Value = serde_json::from_str(&payload).unwrap();
+    let proj = &v["admission_projection"];
+    assert_eq!(proj["basis"], json!("writer_in_tx"));
+    let spent = proj["spent_mc"].as_i64().unwrap();
+    let in_flight = proj["in_flight_mc"].as_i64().unwrap();
+    let needed = proj["needed_mc"].as_i64().unwrap();
+    let cap = proj["cap_mc"].as_i64().unwrap();
+    // baseline 1000 计入 spent 一次——双计则 spent>=2000。
+    assert_eq!(spent, 1000, "baseline counted exactly once");
+    assert_eq!(cap, 1100);
+    // 重建重判：同一纯函数同输入必同结论（pass）。
+    assert!(super::usage_pure::admission_fits(
+        &super::usage_pure::BudgetProjection {
+            spent_mc: spent,
+            in_flight_mc: in_flight,
+        },
+        needed,
+        Some(cap),
+    ));
     rt.shutdown();
 }
 
@@ -588,5 +618,25 @@ fn waterline_baseline_over_cap_rejects() {
         )
         .unwrap();
     assert_eq!(err, "budget_unavailable");
+    // rejection 侧同律：effect_finished 事实携带 union 输入快照，
+    // replay 重建必重判同结论（拒）。
+    let payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM kernel_events WHERE kind='effect_finished' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let v: Value = serde_json::from_str(&payload).unwrap();
+    let proj = &v["projection"];
+    let fits = super::usage_pure::admission_fits(
+        &super::usage_pure::BudgetProjection {
+            spent_mc: proj["spent_mc"].as_i64().unwrap(),
+            in_flight_mc: proj["in_flight_mc"].as_i64().unwrap(),
+        },
+        proj["needed_mc"].as_i64().unwrap(),
+        proj["cap_mc"].as_i64(),
+    );
+    assert!(!fits, "rejection inputs must replay to rejection");
     rt.shutdown();
 }

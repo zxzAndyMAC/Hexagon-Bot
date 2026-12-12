@@ -336,6 +336,20 @@ impl KernelWriter {
         // 快照由 epoch fact 载荷承担）。
         let batch_override2 = self.epoch_quiet_window_recheck(batch);
         let batch = batch_override2.as_ref().unwrap_or(batch);
+        // ---- R2C-ADMIT-SNAPSHOT pass 侧权威补丁（spec v1.7 批次末
+        // 追加）：admission pass 的 union 决策输入以 writer 事务内 live
+        // 数字为权威——legacy 行可跨 runtime 并行变动，decider snapshot
+        // 天然滞后。复核 pass 时用 live union 覆写 usage_reserved 的
+        // admission_projection（basis=writer_in_tx），仅凭事实流可重建
+        // 权威输入重判同结论。rejection 批无 usage_reserved 行=自然
+        // no-op；cap 缺席=admission 未运行，无快照义务不编造。
+        let patched;
+        let batch = if let Some(projection) = self.budget_union_pass_projection(batch) {
+            patched = patch_usage_reserved_projection(batch, projection);
+            &patched
+        } else {
+            batch
+        };
         // 1. command receipt（append-only；trigger 守 UPDATE/DELETE）。
         self.conn
             .execute(
@@ -468,6 +482,96 @@ impl KernelWriter {
             _ => {}
         }
         Ok(in_tx_seq + batch.events.len() as i64)
+    }
+
+    /// R2C-ADMIT-SNAPSHOT pass 侧（spec v1.7）：batch 含 lease 预占且
+    /// admission 复核 pass 时返回事务内 live union 投影——调用方据此
+    /// 补丁 usage_reserved 事实。与 budget_union_recheck 同源查询，
+    /// 数字语义逐字一致（分离实现=INV-MINE 发散温床，故共享查询段落
+    /// 形状故意镜像；拒绝路径在 recheck 内先判，pass 到这里必然 fits）。
+    fn budget_union_pass_projection(&self, batch: &DecisionBatch) -> Option<serde_json::Value> {
+        use super::decider::Mutation;
+        let reservation = batch.mutations.iter().find_map(|m| match m {
+            Mutation::InsertUsageEntry {
+                turn_id,
+                reserved_mc,
+                state,
+                ..
+            } if state == "reserved" => Some((turn_id.clone(), reserved_mc.unwrap_or(0))),
+            _ => None,
+        })?;
+        let (turn_id, needed) = reservation;
+        let resolution_json: String = self
+            .conn
+            .query_row(
+                "SELECT resolution_json FROM kernel_turns WHERE project_id=?1 AND turn_id=?2",
+                rusqlite::params![self.project_id, turn_id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let resolution: serde_json::Value = serde_json::from_str(&resolution_json).ok()?;
+        let cap = resolution["budget_cap_mc"].as_i64()?;
+        if resolution["output_token_limit"].is_null() {
+            return None;
+        }
+        let kernel_spent: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(cost_millicents),0) FROM kernel_usage_entries WHERE project_id=?1 AND state='settled'",
+                [&self.project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let kernel_in_flight: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(reserved_mc),0) FROM kernel_usage_entries WHERE project_id=?1 AND state='reserved'",
+                [&self.project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let (high_water, baseline_mc): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM kernel_events WHERE project_id=?1 AND kind='kernel_epoch_committed' ORDER BY seq DESC LIMIT 1",
+                [&self.project_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+            .map(|v| {
+                (
+                    v["epoch_usage_rowid_high_water"].as_i64().unwrap_or(0),
+                    v["budget_baseline_mc"].as_i64().unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0));
+        let legacy_spent: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN request_state!='pending' THEN
+                   CASE WHEN cost_known=1 THEN cost_millicents ELSE reserved_mc END
+                 ELSE 0 END),0)
+                 FROM usage WHERE project_id=?1 AND rowid>?2",
+                rusqlite::params![self.project_id, high_water],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let legacy_in_flight: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending' AND rowid>?2",
+                rusqlite::params![self.project_id, high_water],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Some(serde_json::json!({
+            "spent_mc": kernel_spent + legacy_spent + baseline_mc,
+            "in_flight_mc": kernel_in_flight + legacy_in_flight,
+            "needed_mc": needed,
+            "cap_mc": cap,
+            "basis": "writer_in_tx",
+        }))
     }
 
     /// epoch 静窗权威复核（R2-P5b spec §6.2）：batch 含 epoch fact 时在
@@ -1194,4 +1298,22 @@ fn apply_mutation(
         }
     }
     Ok(())
+}
+
+/// R2C-ADMIT-SNAPSHOT：用 writer 权威投影覆写 batch 内 usage_reserved
+/// 事件的 admission_projection 字段——事件其他字节不动（canonical
+/// digest 在插入时重算，覆写先于插入无陈旧 hash 面）。
+fn patch_usage_reserved_projection(
+    batch: &DecisionBatch,
+    projection: serde_json::Value,
+) -> DecisionBatch {
+    let mut out = batch.clone();
+    for ev in out.events.iter_mut() {
+        if ev.kind == super::EV_USAGE_RESERVED {
+            if let Some(obj) = ev.payload.as_object_mut() {
+                obj.insert("admission_projection".into(), projection.clone());
+            }
+        }
+    }
+    out
 }

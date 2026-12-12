@@ -294,7 +294,7 @@ pub enum Mutation {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DecisionBatch {
     pub receipt_status: ReceiptStatus,
     pub receipt_error_code: Option<String>,
@@ -3983,24 +3983,23 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
         // 超预算=effect 不 lease，turn terminal(failed,budget_unavailable)
         // ——与 legacy 请求边界即时拒绝的分歧点 spec 已明示（kernel 是
         // admission 决策）。仅 estimated_prompt present 才查（legacy 同）。
-        if let (Some(_), Some(cap)) = (estimated_prompt, resolution["budget_cap_mc"].as_i64()) {
-            let mut spent: i64 = 0;
-            let mut in_flight: i64 = 0;
-            for u in &snap.usage {
-                if u.state == "settled" {
-                    spent = spent.saturating_add(u.cost_millicents.unwrap_or(0));
-                } else if u.state == "reserved" {
-                    in_flight = in_flight.saturating_add(u.reserved_mc.unwrap_or(0));
-                }
+        // union 合计只算一次——admission 判定与 pass 侧快照同源
+        //（分离计算是 INV-MINE 静默发散族的典型温床）。
+        let mut union_spent: i64 = snap
+            .legacy_above_water
+            .0
+            .saturating_add(snap.epoch_baseline_mc);
+        let mut union_in_flight: i64 = snap.legacy_above_water.1;
+        for u in &snap.usage {
+            if u.state == "settled" {
+                union_spent = union_spent.saturating_add(u.cost_millicents.unwrap_or(0));
+            } else if u.state == "reserved" {
+                union_in_flight = union_in_flight.saturating_add(u.reserved_mc.unwrap_or(0));
             }
-            // 双记分治 waterline union（spec §6.2/§3.2，R2-P5b）：epoch
-            // 后 legacy 侧只计水上行+baseline 一次。无 epoch 时 high
-            // water=0 → 全量 legacy 计（kernel-only 世界退化正确）；
-            // baseline=0 无贡献。
-            spent = spent
-                .saturating_add(snap.legacy_above_water.0)
-                .saturating_add(snap.epoch_baseline_mc);
-            in_flight = in_flight.saturating_add(snap.legacy_above_water.1);
+        }
+        if let (Some(_), Some(cap)) = (estimated_prompt, resolution["budget_cap_mc"].as_i64()) {
+            let spent = union_spent;
+            let in_flight = union_in_flight;
             let projection = super::usage_pure::BudgetProjection {
                 spent_mc: spent,
                 in_flight_mc: in_flight,
@@ -4026,6 +4025,25 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
             }
         }
 
+        // R2C-ADMIT-SNAPSHOT（spec v1.7 批次末追加，§307 行）：pass 侧
+        // 同律——union 决策输入随事实落账，仅凭事实流可重建 admission
+        // 输入重判同结论。decider fast-path 数字为 snapshot 视图；writer
+        // 事务内权威复核后若 live union 漂移则以复核数字打补丁（writer
+        // 是权威——legacy 行可跨 runtime 并行变动，snapshot 天然滞后）。
+        // cap 缺席=admission 未运行，projection 为 Null 不编造。
+        let admission_projection = if let (Some(_), Some(cap)) =
+            (estimated_prompt, resolution["budget_cap_mc"].as_i64())
+        {
+            json!({
+                "spent_mc": union_spent,
+                "in_flight_mc": union_in_flight,
+                "needed_mc": reserved_mc,
+                "cap_mc": cap,
+                "basis": "decider_snapshot",
+            })
+        } else {
+            Value::Null
+        };
         events.push(NewEvent {
             kind: super::EV_USAGE_RESERVED.into(),
             turn_id: effect.turn_id.clone(),
@@ -4035,6 +4053,7 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
                 "attempt_id": attempt_id,
                 "estimated_prompt_tokens": estimated_prompt,
                 "reserved_mc": reserved_mc,
+                "admission_projection": admission_projection,
             }),
         });
         let usage_ordinal = events.len() - 1;
