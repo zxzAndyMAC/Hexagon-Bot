@@ -699,5 +699,32 @@ fn exporter_translates_turn_messages_with_source_marking() {
     }
     // 幂等：第二轮 drain 零新增（translated 行全部已盖章+因果键去重）。
     assert_eq!(n2, 0);
+    // usage 翻译面：settled 行落 legacy usage 展示表（source='kernel'
+    // +幂等键=request_id）；会计防双计——排除谓词下 legacy 侧 SUM=0
+    //（会计真身只在 kernel_usage_entries，spec §4.1）。
+    let usage_rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT COALESCE(request_state,''), COALESCE(source,'') FROM usage WHERE project_id='p_kernel_r1'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(usage_rows.len(), 1, "settled translation exactly once");
+    assert_eq!(usage_rows[0].1, "kernel");
+    assert!(
+        usage_rows[0].0 == "settled" || usage_rows[0].0 == "outcome_unknown",
+        "state vocabulary honest: {}",
+        usage_rows[0].0
+    );
+    let legacy_only_sum: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(cost_millicents),0) FROM usage WHERE project_id='p_kernel_r1' AND (source IS NULL OR source!='kernel')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_only_sum, 0, "accounting exclusion—no double count");
     rt.shutdown();
 }

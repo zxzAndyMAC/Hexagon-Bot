@@ -175,11 +175,135 @@ fn translate_one(
                 }
             }
         }
+        // kernel usage settle→legacy usage 展示行（UI 会计连续；source=
+        // 'kernel' 永不进会计 union——排除谓词已前置，spec §4.1 防双计）。
+        // 只翻 settled：voided=零消费无展示内容；reserved=in-flight 实时
+        // 性差且 legacy recover 逻辑会误操作 pending 行（operational 不
+        // 得碰 kernel 行——干脆不产生）。cost_known=0 的 settle 翻
+        // outcome_unknown 不是 settled——INV-B9：unknown 不得在展示面
+        // 被当作零或确定值坍缩。
+        super::EV_USAGE_SETTLED => {
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT json_extract(payload_json,'$.usage_entry_id'), wall_ms FROM kernel_events WHERE project_id=?1 AND seq=?2",
+                    rusqlite::params![project_id, seq],
+                    |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, i64>(1)?)),
+                )
+                .ok();
+            if let Some((entry_id, wall)) = row {
+                translate_usage_row(conn, project_id, &entry_id, wall)?;
+            }
+        }
         _ => {
             // 无映射 kind：legacy 读模型无该事实形状——显式无操作完成
             //（kernel_events 永久在场，非丢失）。
         }
     }
+    Ok(())
+}
+
+/// usage 翻译写：kernel_usage_entries→legacy usage 展示行。幂等键=
+/// request_id+source 对（usage_entry_id 全局唯一天然因果键）。
+/// 列映射裁决：record_kind='request'（翻译行表示模型请求事实）；
+/// reserved_mc=0（settled 释放预占同 legacy settle 原地 UPDATE 形状）；
+/// origin_* 不翻（kernel 事实体系无 legacy envelope 对应物，NULL=
+/// 诚实的无对应不编造）。
+fn translate_usage_row(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    wall_ms: i64,
+) -> Result<(), rusqlite::Error> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM usage WHERE project_id=?1 AND request_id=?2 AND source='kernel'",
+        rusqlite::params![project_id, entry_id],
+        |r| r.get(0),
+    )?;
+    if exists > 0 {
+        return Ok(());
+    }
+    let row = conn.query_row(
+        "SELECT u.turn_id, u.cost_known, u.cost_millicents, u.prompt_known, u.completion_known,
+                COALESCE(u.prompt_tokens,0), COALESCE(u.completion_tokens,0), u.actual_model,
+                u.estimated_prompt_tokens, u.output_limit
+         FROM kernel_usage_entries u WHERE u.project_id=?1 AND u.usage_entry_id=?2 AND u.state='settled'",
+        rusqlite::params![project_id, entry_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Option<i64>>(9)?,
+            ))
+        },
+    );
+    let Ok((
+        turn_id,
+        cost_known,
+        cost_mc,
+        prompt_known,
+        completion_known,
+        prompt_tokens,
+        completion_tokens,
+        actual_model,
+        est_prompt,
+        output_limit,
+    )) = row
+    else {
+        return Ok(()); // 非 settled/行缺席=无可展示事实，显式无操作
+    };
+    // usage.agent_id 有 FK（messages.author 无）——agent 被 owner 移除
+    // 后 FK 会拒写。缺席=NULL 诚实缺位：若让 FK 失败 wedge 住 drain
+    // 循环，后续全部翻译被一行阻塞=展示面拒绝服务，比缺 attribution
+    // 更坏；NULL 列语义合规且 UI 对 NULL agent 已有渲染路径（legacy
+    // 系统行同形）。
+    let turn_agent: String = conn
+        .query_row(
+            "SELECT agent_id FROM kernel_turns WHERE project_id=?1 AND turn_id=?2",
+            rusqlite::params![project_id, turn_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    let agent_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM agents WHERE project_id=?1 AND id=?2",
+            rusqlite::params![project_id, turn_agent],
+            |r| r.get(0),
+        )
+        .ok();
+    let cost = cost_mc.unwrap_or(0);
+    let state = if cost_known == 1 {
+        "settled"
+    } else {
+        "outcome_unknown"
+    };
+    conn.execute(
+        "INSERT INTO usage(project_id,agent_id,model,prompt_tokens,completion_tokens,cost_millicents,created_at,record_kind,request_id,request_state,cost_known,prompt_known,completion_known,reserved_mc,estimated_prompt_tokens,output_limit,actual_model,source)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'request',?8,?9,?10,?11,?12,0,?13,?14,?15,'kernel')",
+        rusqlite::params![
+            project_id,
+            agent_id,
+            actual_model,
+            prompt_tokens,
+            completion_tokens,
+            cost,
+            wall_ms_to_datetime(wall_ms),
+            entry_id,
+            state,
+            cost_known,
+            prompt_known,
+            completion_known,
+            est_prompt,
+            output_limit,
+            actual_model,
+        ],
+    )?;
     Ok(())
 }
 
