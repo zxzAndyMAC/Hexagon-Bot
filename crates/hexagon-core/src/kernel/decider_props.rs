@@ -491,17 +491,25 @@ proptest! {
     #[test]
     fn lease_requires_authorization_witness_independent_of_state(
         witness_present in proptest::bool::ANY,
-        is_write in proptest::bool::ANY,
+        surface in 0u8..4,
     ) {
         let mut snap = DeciderSnapshot::default();
-        let (tool_name, input) = if is_write {
-            (
+        // R2-FIX-1（R2-ACCEPT-1 concern 1）：攻击用例扩展到真实毕业面
+        // fs_write/fs_patch——此前它们落 narrow_classify 的 Unsupported 臂
+        // 闸结构性不触发；现在写面统一要求 witness，伪造 pending 无
+        // witness 必须 fail-closed，witness 在（无论 owner/rule 来源）
+        // 放行。fs_read 是 Allow 类对照面（读无需授权前置）。
+        let (tool_name, input, permissioned) = match surface {
+            0 => (
                 "fixture_write_file",
                 crate::kernel::fixture_write::FixtureWriteFile::golden_input(),
-            )
-        } else {
-            ("fs_read", json!({"path":"seed.txt"}))
+                true,
+            ),
+            1 => ("fs_write", json!({"path":"src/x.txt","content":"y"}), true),
+            2 => ("fs_patch", json!({"path":"src/x.txt","edits":[]}), true),
+            _ => ("fs_read", json!({"path":"seed.txt"}), false),
         };
+        let is_write = permissioned;
         snap.effects.insert("ke_a".into(), EffectRow {
             effect_id: "ke_a".into(),
             kind: "tool".into(),

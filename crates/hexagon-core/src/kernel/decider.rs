@@ -1007,8 +1007,11 @@ fn kernel_rule_verdict(
     turn: &super::schema::TurnRow,
     tool_name: &str,
     input: &Value,
-) -> Option<NarrowClass> {
-    let mut allow_hit = false;
+) -> Option<(NarrowClass, String, String)> {
+    // R2-FIX-1（R2-ACCEPT-1 concern 1）：返回值携带命中规则 provenance——
+    // rule-allowed 写的 effect_authorized witness 合成需要 authority
+    // 出处（rule id+scope，owner 批准规则时即预授）。
+    let mut allow_hit: Option<(String, String)> = None;
     for rule in &snap.permission_rules {
         if rule.tool != tool_name {
             continue;
@@ -1030,15 +1033,13 @@ fn kernel_rule_verdict(
             continue;
         }
         if rule.effect == "deny" {
-            return Some(NarrowClass::Deny);
+            return Some((NarrowClass::Deny, rule.rule_id.clone(), rule.scope.clone()));
         }
-        allow_hit = true;
+        if allow_hit.is_none() {
+            allow_hit = Some((rule.rule_id.clone(), rule.scope.clone()));
+        }
     }
-    if allow_hit {
-        Some(NarrowClass::Allow)
-    } else {
-        None
-    }
+    allow_hit.map(|(rid, scope)| (NarrowClass::Allow, rid, scope))
 }
 
 /// T2 activation 门的路径解析：replay evidence 重放 repo_path+
@@ -1143,6 +1144,7 @@ struct BatchItemPlan {
     tool_name: String,
     input: Value,
     class: NarrowClass,
+    rule_allow: Option<(String, String)>,
 }
 
 /// tool effect intent 创建（decision/completion/deny 三处共用）：logical
@@ -1309,6 +1311,7 @@ fn decide_tool_batch(
                 if !input.is_object() {
                     return DecisionBatch::rejected("malformed_observation");
                 }
+                let mut rule_allow: Option<(String, String)> = None;
                 // R2-P3 T1：fs_read 的判定走 evidence 回放（worker 采集
                 // 随 completion 携带）；其余工具走窄文法。evidence 缺失
                 // 即 fail-closed Deny——不猜不问。
@@ -1332,7 +1335,9 @@ fn decide_tool_batch(
                                 ev.as_ref(),
                             );
                             if base == NarrowClass::Ask {
-                                kernel_rule_verdict(snap, turn, name, &input).unwrap_or(base)
+                                kernel_rule_verdict(snap, turn, name, &input)
+                                    .map(|(c, _, _)| c)
+                                    .unwrap_or(base)
                             } else {
                                 base
                             }
@@ -1382,7 +1387,15 @@ fn decide_tool_batch(
                                     // 豁免 ask。规则不豁免 capture/activation
                                     // 前置（legacy capture 内联 precondition
                                     // 同语义——remembered allow 仍验写卫）。
-                                    kernel_rule_verdict(snap, turn, name, &input).unwrap_or(gated)
+                                    match kernel_rule_verdict(snap, turn, name, &input) {
+                                        Some((cls, rid, scope)) => {
+                                            if cls == NarrowClass::Allow {
+                                                rule_allow = Some((rid, scope));
+                                            }
+                                            cls
+                                        }
+                                        None => gated,
+                                    }
                                 }
                             }
                         }
@@ -1397,6 +1410,7 @@ fn decide_tool_batch(
                     tool_name: name.into(),
                     input,
                     class,
+                    rule_allow,
                 });
             }
             _ => return DecisionBatch::rejected("unsupported_in_r1"),
@@ -1463,6 +1477,38 @@ fn decide_tool_batch(
             }),
         },
     ];
+    // R2-FIX-1（R2-ACCEPT-1 concern 1 正确解）：rule-allowed 写直进 pending
+    // 无 owner approve witness——INV-A1 lease 闸对写面统一要求 witness，
+    // 故批决策期对每条 rule-allowed 写（含非 head ordinal，effect id 由
+    // deterministic logical identity 可预计算）合成 effect_authorized
+    // fact，authority provenance=rule id+scope（owner 批准规则时即预授，
+    // reviewer 复审裁定语义）。witness 是纯事件投影无需 mutation。
+    for item in &items {
+        if item.class == NarrowClass::Allow
+            && matches!(item.tool_name.as_str(), "fs_write" | "fs_patch")
+        {
+            let Some((rid, scope)) = &item.rule_allow else {
+                // class Allow 的写必为规则命中（分类器上限 Ask）——到达
+                // 此处即实现错误，但宁可缺 witness fail-closed 不伪造出处。
+                continue;
+            };
+            let logical_identity =
+                tool_logical_identity(&turn_id, &batch_id, item.ordinal, &item.tool_call_id);
+            let auth_effect_id = effect_id_of(project_id, &turn_id, &logical_identity);
+            events.push(NewEvent {
+                kind: super::EV_EFFECT_AUTHORIZED.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "effect_id": auth_effect_id,
+                    "authority": "rule",
+                    "rule_id": rid,
+                    "scope": scope,
+                    "batch_id": batch_id,
+                    "ordinal": item.ordinal,
+                }),
+            });
+        }
+    }
     let mut mutations = vec![
         Mutation::InsertMessage {
             turn_id: turn_id.clone(),
@@ -2076,6 +2122,7 @@ fn decide_complete_tool(
             tool_name: head_name.clone(),
             input: head_input.clone(),
             class,
+            rule_allow: None,
         };
         let needs_ask = class == NarrowClass::Ask;
         let initial_state = if needs_ask {
@@ -2627,6 +2674,58 @@ fn decide_scan_recovery(
                     opened_event_ordinal: base + 1,
                     opened_wall_ms: wall,
                 });
+                // R2-FIX-2（R2-ACCEPT-1 concern 2）：outcome_unknown 的 model
+                // reservation 同事务写 usage_settled explicit unknown——
+                // worker 死透时 completion 永不到达，loser settle 路径救不
+                // 了，entry 永久 reserved 即幽灵预占实现版（spec §4.1 裁决
+                // 要 terminalize 的对象；r2-p2-live-unknown-adjudication.md
+                // 明文 crash outcome_unknown 属 explicit-unknown settle
+                // 路径）。void 不可——start witness 在，副作用可能已发生；
+                // unknown 方向不编造 token/cost，budget_uncertain 强制可见。
+                if effect.kind == "model_request" {
+                    let usage_entry_id =
+                        usage_entry_id_of(project_id, &effect.effect_id, &attempt.attempt_id);
+                    let has_reserved = snap
+                        .usage
+                        .iter()
+                        .any(|u| u.usage_entry_id == usage_entry_id && u.state == "reserved");
+                    if has_reserved {
+                        events.push(NewEvent {
+                            kind: super::EV_USAGE_SETTLED.into(),
+                            turn_id: effect.turn_id.clone(),
+                            payload: json!({
+                                "usage_entry_id": usage_entry_id,
+                                "effect_id": effect.effect_id,
+                                "attempt_id": attempt.attempt_id,
+                                "prompt_known": false,
+                                "completion_known": false,
+                                "budget_uncertain": true,
+                                "settle_reason": "outcome_unknown_scan",
+                            }),
+                        });
+                        let settle_ordinal = events.len() - 1;
+                        mutations.push(Mutation::UpdateUsageEntry {
+                            usage_entry_id,
+                            state: "settled".into(),
+                            actual_model: None,
+                            prompt_known: false,
+                            completion_known: false,
+                            prompt_tokens: None,
+                            completion_tokens: None,
+                            cost_known: false,
+                            cost_millicents: None,
+                            price_basis: None,
+                            evidence_json: json!({
+                                "explicit_unknown": true,
+                                "budget_uncertain": true,
+                                "settle_reason": "outcome_unknown_scan",
+                                "start_witness": "present",
+                            }),
+                            updated_event_ordinal: settle_ordinal,
+                            updated_wall_ms: wall,
+                        });
+                    }
+                }
             }
             // completed/expired/superseded/rejected/abandoned 都已有终态
             // 事实——扫描不重分类（spec §6.5 行 4 同精神）。
@@ -3061,10 +3160,16 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
     //      哪怕 effect.state 已是 pending（攻击面：绕过状态机的伪造
     //      mutation 使 state=pending 但 witness 从未写入）。
     // model effect 与 Allow 类 tool effect 无需 witness（无授权前置语义）。
+    // R2-FIX-1（R2-ACCEPT-1 concern 1）：fs_write/fs_patch 真实毕业面统一
+    // 要求 witness——两条合法来源：owner approve（approve_once 写入）或
+    // 批决策期 rule-allowed 合成（authority=rule id+scope）。此前闸按
+    // narrow_classify==Ask 判定而写面落 Unsupported 臂，结构性从不触发
+    // （复审机验 decider.rs:927-945）。kind 判别是词表纯函数闸纯度不破。
     let requires_witness = effect.kind == "tool" && {
         let tool_name = effect.input_json["tool_name"].as_str().unwrap_or("");
         let input = &effect.input_json["input"];
-        narrow_classify(tool_name, input) == NarrowClass::Ask
+        matches!(tool_name, "fs_write" | "fs_patch")
+            || narrow_classify(tool_name, input) == NarrowClass::Ask
     };
     if requires_witness && !snap.authorized_effects.contains_key(&effect_id) {
         return DecisionBatch::rejected("missing_authorization_witness");
@@ -3556,6 +3661,23 @@ fn decide_complete(
     //   + effect_completion_rejected 显式事实面（spec §4.6 词表），
     //   状态不被旧 completion 覆盖——无 mutation。
     if attempt.attempt_no != effect.current_attempt_no || effect.state != "running" {
+        // R2-FIX-1 note(b)（R2-ACCEPT-1 note 1）：rejection payload 无条件
+        // 附 usage evidence 取证摘要——scan 已 settle 后迟到的带证据
+        // completion 不再入账（单 settle 纪律正确）但证据连取证面都不留
+        // 是灭失；附摘要一行 mutation 不改语义。
+        let loser_usage_evidence = {
+            let u = &cmd.payload["observation"]["usage"];
+            if u.is_object() {
+                json!({
+                    "prompt_reported": u["prompt_reported"].as_bool().unwrap_or(false),
+                    "completion_reported": u["completion_reported"].as_bool().unwrap_or(false),
+                    "prompt_tokens": u["prompt_tokens"].as_i64(),
+                    "completion_tokens": u["completion_tokens"].as_i64(),
+                })
+            } else {
+                Value::Null
+            }
+        };
         let mut events = vec![NewEvent {
             kind: super::EV_EFFECT_COMPLETION_REJECTED.into(),
             turn_id: effect.turn_id.clone(),
@@ -3567,6 +3689,7 @@ fn decide_complete(
                 } else {
                     "effect_not_running"
                 },
+                "usage_evidence": loser_usage_evidence,
             }),
         }];
         let mut mutations = Vec::new();

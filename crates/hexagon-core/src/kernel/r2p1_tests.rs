@@ -503,6 +503,33 @@ fn crash_midstream_outcome_unknown_checkpoints_preserved() {
     // checkpoints 可取证展示：至少 1 条 intermediate 已 durable。
     let intermediate = count_where(&conn, "kernel_stream_checkpoints", "kind='intermediate'");
     assert!(intermediate >= 1, "partial checkpoints must survive crash");
+    // R2-FIX-2（R2-ACCEPT-1 concern 2 矩阵断言堵盲区）：outcome_unknown
+    // 后 usage entry 终态必须非 reserved——scan 分类同事务 explicit
+    // unknown settle。修复前此 entry 永久 reserved（幽灵预占实现版）
+    // 且矩阵从不断言 usage 状态，泄漏完全不可见。
+    assert_eq!(
+        count_where(&conn, "kernel_usage_entries", "state='reserved'"),
+        0,
+        "outcome_unknown must not leave ghost reservation"
+    );
+    let settled_unknown = count_where(
+        &conn,
+        "kernel_usage_entries",
+        "state='settled' AND cost_known=0 AND cost_millicents IS NULL",
+    );
+    assert_eq!(
+        settled_unknown, 1,
+        "scan must settle explicit unknown (cost NULL not fabricated)"
+    );
+    assert_eq!(
+        count_where(
+            &conn,
+            "kernel_events",
+            "kind='usage_settled' AND json_extract(payload_json,'$.settle_reason')='outcome_unknown_scan'",
+        ),
+        1,
+        "usage_settled event must carry scan provenance"
+    );
     drop(conn);
     rt.shutdown();
 }
