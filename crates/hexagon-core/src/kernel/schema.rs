@@ -519,7 +519,12 @@ pub fn load_snapshot(
                 created_event_seq: r.get(6)?,
             })
         })?;
-        for row in rows.flatten() {
+        for row in rows {
+            // fail-loud 纪律（R2-ACCEPT-2 前置 2）：kernel loader 禁止
+            // flatten——行损坏即装载失败，snapshot 缺省=fail-closed 拒绝
+            // 面放大但绝不静默丢证据（静默丢行比响亮报错危险一个量
+            // 级：attempts loader NULL heartbeat 病灶同族）。
+            let row = row?;
             // ASC 序遍历覆写=同键最新者胜出。
             snap.activations
                 .insert((row.turn_id.clone(), row.path_canonical.clone()), row);
@@ -542,7 +547,14 @@ pub fn load_snapshot(
                 provenance: r.get(7)?,
             })
         })?;
-        snap.permission_rules = rows.flatten().collect();
+        // fail-loud 同上——permission_rules 若静默丢行，deny 规则蒸发
+        // 是 fail-OPEN 方向（凭据词/bash deny 全靠规则在场），比激活
+        // 丢失更危险；此处必须最响。
+        let mut rules = Vec::new();
+        for row in rows {
+            rules.push(row?);
+        }
+        snap.permission_rules = rules;
     }
 
     Ok(snap)

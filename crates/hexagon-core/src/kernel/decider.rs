@@ -2830,6 +2830,52 @@ fn decide_cancel_turn(
     }
 }
 
+/// R2-ACCEPT-2 前置 1：scan tightening terminalize 的 batch item 终态
+/// 化。缺此投影永久不一致——turn terminal 而 item 挂 queued/running，
+/// 且 closeout 的「全 item 终局才推进」不变量意外承担了阻断承重
+/// （正确性靠巧合非设计）。终态纪律与 CancelTurn 同型：未 started
+/// not_started；在途（running）行按 scan 分类诚实落 failed——
+/// outcome_unknown 的副作用真相是不知道，item 不洗白。
+fn tightening_terminalize_batch_items(
+    snap: &DeciderSnapshot,
+    turn_id: &str,
+    expired_effect_id: &str,
+    event_ordinal: usize,
+    out: &mut Vec<Mutation>,
+) {
+    for row in snap
+        .batch_items
+        .iter()
+        .filter(|r| r.turn_id == turn_id)
+        .collect::<Vec<_>>()
+    {
+        let terminal = matches!(
+            row.status.as_str(),
+            "succeeded" | "failed" | "denied" | "not_started" | "unsupported"
+        );
+        if terminal {
+            continue;
+        }
+        let is_expired = row.effect_id.as_deref() == Some(expired_effect_id);
+        let (status, result_class) = if is_expired {
+            ("failed", "outcome_unknown")
+        } else {
+            ("not_started", "not_started")
+        };
+        out.push(Mutation::UpdateBatchItem {
+            batch_id: row.batch_id.clone(),
+            ordinal: row.ordinal,
+            status: status.into(),
+            effect_id: None,
+            result_class: Some(result_class.into()),
+            result_json: None,
+            canonical_result_json: None,
+            placeholder_reason: Some("cancelled:lease_expiry".into()),
+            updated_event_ordinal: event_ordinal,
+        });
+    }
+}
+
 // ---------- ScanRecovery / ResolveRecovery（P4，spec §6.5） ----------
 
 /// recovery_id deterministic derivation（spec v1.2：仅首建派生，复活不重派）。
@@ -2965,7 +3011,7 @@ fn decide_scan_recovery(
                                 });
                                 let ord = events.len() - 1;
                                 mutations.push(Mutation::UpdateTurnState {
-                                    turn_id: tid,
+                                    turn_id: tid.clone(),
                                     state: "terminal".into(),
                                     terminal_outcome: Some("interrupted".into()),
                                     terminal_reason: Some("cancelled:lease_expiry".into()),
@@ -2976,6 +3022,13 @@ fn decide_scan_recovery(
                                     updated_event_ordinal: ord,
                                     updated_wall_ms: wall,
                                 });
+                                tightening_terminalize_batch_items(
+                                    snap,
+                                    &tid,
+                                    &effect.effect_id,
+                                    ord,
+                                    &mut mutations,
+                                );
                             }
                         }
                     }
@@ -3087,7 +3140,7 @@ fn decide_scan_recovery(
                                 });
                                 let ord = events.len() - 1;
                                 mutations.push(Mutation::UpdateTurnState {
-                                    turn_id: tid,
+                                    turn_id: tid.clone(),
                                     state: "terminal".into(),
                                     terminal_outcome: Some("interrupted".into()),
                                     terminal_reason: Some(
@@ -3100,6 +3153,13 @@ fn decide_scan_recovery(
                                     updated_event_ordinal: ord,
                                     updated_wall_ms: wall,
                                 });
+                                tightening_terminalize_batch_items(
+                                    snap,
+                                    &tid,
+                                    &effect.effect_id,
+                                    ord,
+                                    &mut mutations,
+                                );
                             }
                         }
                     }
@@ -3943,7 +4003,25 @@ fn decide_heartbeat(
     {
         return DecisionBatch::rejected("stale_attempt");
     }
-    if attempt.state != "started" && attempt.state != "leased" {
+    // R2-ACCEPT-2 前置 3 裁决（公开推理链，复审者 delta 核验）：
+    // leased 态 heartbeat 拒收 typed protocol_violation。裁决链：
+    // (1) worker 协议次序实证——MarkEffectStarted 的 receipt ack 是
+    //     spawn heartbeat 线程的前置（runtime.rs run() 控制流），故
+    //     合法 heartbeat 在因果上必然晚于 start witness 落库，到达时
+    //     attempt 必为 started；leased 态 heartbeat 在正确实现下不可达。
+    // (2) 若接受：卡 start 前的病态 worker（调度饥饿/协议违规）可凭
+    //     heartbeat 无限延展 lease——expiry 作为「worker 可能死了」
+    //     的唯一证据通道被失效，scan 永不分类，与幽灵预占同族。
+    // (3) 拒收方向 fail-closed：合法 worker 零影响（不可达路径）；
+    //     病态 worker 的 lease 按原长到期走 not_started_redispatch
+    //     分类（start witness 缺席+worker 契约=结构性证明），语义完整。
+    // (4) 被否决替代：接受但不延展——接受本身谎称协议面正常，且
+    //     heartbeat_seq 推进会污染 seq 严格性取证；拒收的 typed
+    //     rejection 把协议违规显式化进命令账本正是取证义务。
+    if attempt.state == "leased" {
+        return DecisionBatch::rejected("protocol_violation");
+    }
+    if attempt.state != "started" {
         return DecisionBatch::rejected("expired_lease");
     }
     // spec §3.6：seq 从 1 开始按 attempt 严格 +1；gap/reorder 是 typed

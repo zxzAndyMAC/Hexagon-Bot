@@ -1339,3 +1339,135 @@ fn cancel_recovery_wait_decider_matrix() {
         .any(|e| e.kind == super::EV_TURN_CANCEL_COMMITTED);
     assert!(has_intent_event, "cancel intent fact 必落");
 }
+
+// ---------- R2-ACCEPT-2 三前置钉死 ----------
+
+/// 前置 3：leased 态 heartbeat 拒收 typed protocol_violation——卡 start
+/// 前的病态 worker 不得凭心跳无限延展 lease（裁决链见 decide_heartbeat
+/// 注释）。started 态不受影响仍接受。
+#[test]
+fn heartbeat_leased_state_rejected_protocol_violation() {
+    use super::decider::decide;
+    let mut snap = expiry_snap(
+        "leased", "leased", 1000, 30_000, 31_000, 0, 0, None, "inc-hb",
+    );
+    snap_keyed(&mut snap);
+    let aid = super::decider::attempt_id_of("p_kernel_r1", "ke_x", 1);
+    let env = super::cmd::CommandEnvelope::new(
+        super::CMD_HEARTBEAT_EFFECT,
+        "hb-leased-test".into(),
+        json!({
+            "effect_id": "ke_x",
+            "attempt_id": aid,
+            "lease_token_sha256": "tok",
+            "heartbeat_seq": 1,
+        }),
+        5000,
+    )
+    .with_incarnation("inc-hb");
+    let batch = decide(&snap, "p_kernel_r1", &env);
+    assert_eq!(batch.receipt_status, ReceiptStatus::Rejected);
+    assert_eq!(
+        batch.receipt_error_code.as_deref(),
+        Some("protocol_violation"),
+        "leased heartbeat 须 typed protocol_violation 拒收"
+    );
+    // 对照：started 态同 seq 接受（协议面回归保护）。
+    snap.attempts.get_mut(&aid).unwrap().state = "started".into();
+    let batch = decide(&snap, "p_kernel_r1", &env);
+    assert_eq!(
+        batch.receipt_status,
+        ReceiptStatus::Accepted,
+        "started heartbeat 须照常接受: {:?}",
+        batch.receipt_error_code
+    );
+}
+
+/// 前置 1：scan tightening terminalize 同事务终态化 batch item——
+/// 在途 item failed(outcome_unknown)、未 started item not_started，
+/// 投影不留永久悬挂（closeout 阻断不得靠巧合承重）。
+#[test]
+fn scan_tightening_terminalizes_batch_items() {
+    use super::decider::decide;
+    let mut snap = expiry_snap(
+        "running",
+        "started",
+        1000,
+        80_000,
+        81_000,
+        3,
+        21_000,
+        Some(2000),
+        "inc-ti",
+    );
+    snap_keyed(&mut snap);
+    snap.turns.insert(
+        "kt_x".into(),
+        TurnRow {
+            turn_id: "kt_x".into(),
+            agent_id: "a".into(),
+            state: "tool_batch_active".into(),
+            instruction: "i".into(),
+            model_slot: "default".into(),
+            resolution_json: json!({}),
+            resolution_sha256: "r".into(),
+            initial_tools_json: json!([]),
+            initial_tools_sha256: "t".into(),
+            continuation_index: 0,
+            round: 0,
+            next_message_seq: 3,
+            active_batch_id: Some("kb_x".into()),
+            terminal_outcome: None,
+            cancel_intent_seq: Some(7),
+        },
+    );
+    // 两 item：ordinal 0=在途（绑 ke_x）、ordinal 1=queued 未启动。
+    for (ordinal, status, eid) in [
+        (0i64, "running", Some("ke_x".to_string())),
+        (1i64, "queued", None),
+    ] {
+        snap.batch_items.push(super::schema::BatchItemRow {
+            batch_id: "kb_x".into(),
+            ordinal,
+            turn_id: "kt_x".into(),
+            tool_call_id: format!("tc_{ordinal}"),
+            tool_name: "bash".into(),
+            input_json: json!({}),
+            status: status.into(),
+            effect_id: eid,
+            canonical_result_json: None,
+            permission_class: None,
+            writeguard_capture: None,
+        });
+    }
+    // scan 在 hb_base 21000+10s 收紧后过期（lease 全长 81s 远未到）。
+    let batch = decide(&snap, "p_kernel_r1", &scan_env(31_001, "inc-ti", 40));
+    assert_eq!(batch.receipt_status, ReceiptStatus::Accepted);
+    let item_updates: Vec<_> = batch
+        .mutations
+        .iter()
+        .filter_map(|m| match m {
+            super::decider::Mutation::UpdateBatchItem {
+                ordinal,
+                status,
+                result_class,
+                ..
+            } => Some((*ordinal, status.clone(), result_class.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        item_updates.len(),
+        2,
+        "两 item 都须终态化: {item_updates:?}"
+    );
+    let o0 = item_updates.iter().find(|(o, _, _)| *o == 0).unwrap();
+    assert_eq!(o0.1, "failed", "在途 item 须 failed 不洗白");
+    assert_eq!(
+        o0.2.as_deref(),
+        Some("outcome_unknown"),
+        "在途 item 真相是 outcome_unknown"
+    );
+    let o1 = item_updates.iter().find(|(o, _, _)| *o == 1).unwrap();
+    assert_eq!(o1.1, "not_started", "未启动 item 须 not_started");
+}
