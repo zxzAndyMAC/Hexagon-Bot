@@ -349,6 +349,7 @@ fn t2_start(
         }),
         token_log_path: None,
         clock: None,
+        heartbeat_interval_ms: None,
     })
     .unwrap();
     // configure——repo_root 是 fs 判定的 replay 根（T1 起）。

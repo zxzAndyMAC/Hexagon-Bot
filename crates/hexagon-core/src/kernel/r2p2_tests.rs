@@ -278,6 +278,7 @@ fn loser_completion_settles_usage_when_entry_reserved() {
             next_message_seq: 2,
             active_batch_id: None,
             terminal_outcome: None,
+            cancel_intent_seq: None,
         },
     );
     snap.effects.insert(
@@ -310,6 +311,7 @@ fn loser_completion_settles_usage_when_entry_reserved() {
             lease_duration_ms: 1000,
             lease_expires_wall_ms: 1000,
             heartbeat_seq: 0,
+            last_heartbeat_wall_ms: 0,
             started_wall_ms: Some(1),
             completed_wall_ms: None,
             state: "started".into(),
@@ -558,6 +560,7 @@ fn start_runtime_frozen(
         clock: Some(super::clock::Clock::Fake(super::clock::FakeClock::new(
             T0_MS,
         ))),
+        heartbeat_interval_ms: None,
     })
     .unwrap()
 }

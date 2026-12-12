@@ -41,6 +41,11 @@ pub struct RuntimeConfig {
     /// runtime 时钟（R2 spec §5.3）：生产 Realtime，测试 FakeClock——
     /// expiry/cancel 矩阵靠它消除真实等待。缺省 Realtime。
     pub clock: Option<Clock>,
+    /// heartbeat 节奏覆盖（test-only）：生产 None=2000ms 缺省。cancel
+    /// 反压矩阵的信号往返延迟上界=本节奏——测试调小到毫秒级使
+    /// notice→停流 在 drip 流内确定性闭合。语义零变更：节奏本来就
+    /// 是「约」量级（lease 延展按 max 纪律与节奏无关）。
+    pub heartbeat_interval_ms: Option<u64>,
 }
 
 /// tool worker 的执行上下文冻结输入。repo_root 是 fixture project root
@@ -88,6 +93,7 @@ impl KernelRuntime {
             tool_exec: config.tool_exec,
             token_log_path: config.token_log_path.clone(),
             clock: clock.clone(),
+            heartbeat_interval_ms: config.heartbeat_interval_ms.unwrap_or(2000),
             spawned: HashSet::new(),
             tokens: HashMap::new(),
         };
@@ -197,6 +203,7 @@ struct Dispatcher {
     tool_exec: Option<ToolExecConfig>,
     token_log_path: Option<std::path::PathBuf>,
     clock: Clock,
+    heartbeat_interval_ms: u64,
     /// 已派 worker 的 attempt——内存调度状态，不是业务事实（重启后由
     /// ScanRecovery 按 durable facts 重建，spec §6.5）。
     spawned: HashSet<String>,
@@ -210,6 +217,8 @@ impl Dispatcher {
         // 启动即扫一遍（ConfigureKernel 前的命令面不存在 pending effect，
         // 但 recovery 重启路径有——spec §6.5 pending 无 lease 可重新 dispatch）。
         self.scan();
+        let mut last_live_scan = std::time::Instant::now();
+        let mut live_scan_seq: i64 = 0;
         loop {
             if stop_rx.try_recv().is_ok() {
                 break;
@@ -218,6 +227,29 @@ impl Dispatcher {
                 Ok(_) => self.scan(),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            // R2-P4 lease expiry 矩阵（spec §5.3）：live 过期分类的唯一
+            // 触发面——commit-notice 扫描只驱动 dispatch 维度不评估时钟。
+            // 1s 节奏：过期判定精度要求=秒级（lease 30s/收紧 10s 量级）。
+            // key 带递增序号——startup scan_key 幂等槽不被占用，每次扫描
+            // 都是新 envelope（扫面空转时零事件零 mutation，成本可控；
+            // 命令行增长与 heartbeat 同量级，P6 硬化期再评估合并）。
+            if last_live_scan.elapsed() >= std::time::Duration::from_secs(1) {
+                last_live_scan = std::time::Instant::now();
+                live_scan_seq += 1;
+                let mut env = CommandEnvelope::new(
+                    super::CMD_SCAN_RECOVERY,
+                    format!(
+                        "scan:{}:{}:live-{live_scan_seq}",
+                        self.project_id, self.process_incarnation
+                    ),
+                    serde_json::json!({}),
+                    self.clock.now_ms(),
+                );
+                env.process_incarnation = self.process_incarnation.clone();
+                env.actor_kind = "dispatcher".into();
+                env.actor_id = "dispatcher".into();
+                let _ = self.writer.submit(env);
             }
         }
     }
@@ -330,6 +362,7 @@ impl Dispatcher {
                 let tool_input = input_json["input"].clone();
                 self.spawned.insert(attempt_id.clone());
                 let worker = ToolWorker {
+                    heartbeat_interval_ms: self.heartbeat_interval_ms,
                     writer: self.writer.clone(),
                     process_incarnation: self.process_incarnation.clone(),
                     effect_id,
@@ -368,6 +401,7 @@ impl Dispatcher {
             };
             self.spawned.insert(attempt_id.clone());
             let worker = ModelWorker {
+                heartbeat_interval_ms: self.heartbeat_interval_ms,
                 writer: self.writer.clone(),
                 process_incarnation: self.process_incarnation.clone(),
                 effect_id,
@@ -497,12 +531,92 @@ impl Dispatcher {
     }
 }
 
+/// R2-P4 lease expiry 矩阵的 worker 侧义务（spec §5.3）：lease 存续期
+/// 按节奏 heartbeat——缺席即过期证据。返回停止旗（置 true 即退出）。
+/// 2s 节奏：lease_duration 30s 默认下 15 跳/lease，收紧 10s 下 5 跳——
+/// 时钟矩阵精度要求远低于此粒度。
+/// heartbeat 线程参数包（clippy 纪律：多项身份/配置成组传递）。
+struct HeartbeatParams {
+    writer: WriterHandle,
+    process_incarnation: String,
+    effect_id: String,
+    attempt_id: String,
+    token_sha: String,
+    clock: Clock,
+    interval_ms: u64,
+    // R2-P4 cancel 反压（spec §5.2）：decider 在 turn cancelling 时给
+    // heartbeat receipt 附 turn_cancelling 通知，本线程置此旗——
+    // worker 执行侧（StreamSink/exec 循环）读旗叫停。None=无反压义务。
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+fn spawn_heartbeat(p: HeartbeatParams) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let HeartbeatParams {
+        writer,
+        process_incarnation,
+        effect_id,
+        attempt_id,
+        token_sha,
+        clock,
+        interval_ms,
+        cancel_flag,
+    } = p;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_t = stop.clone();
+    std::thread::spawn(move || {
+        let mut seq: i64 = 0;
+        loop {
+            // 200ms 粒度检查停止旗——exec 完成到 heartbeat 退出最大延迟
+            // 有界，completion 后的迟到 heartbeat 由 generation 校验拒绝。
+            // 停止旗检查粒度=min(200ms, interval)——interval 调小的
+            // 测试场景下退出延迟仍有界。
+            let step = interval_ms.clamp(1, 200);
+            let mut waited = 0u64;
+            while waited < interval_ms.max(1) {
+                if stop_t.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(step));
+                waited += step;
+            }
+            seq += 1;
+            let mut env = CommandEnvelope::new(
+                super::CMD_HEARTBEAT_EFFECT,
+                super::cmd::heartbeat_key(&effect_id, &attempt_id, seq),
+                serde_json::json!({
+                    "effect_id": effect_id,
+                    "attempt_id": attempt_id,
+                    "lease_token_sha256": token_sha,
+                    "heartbeat_seq": seq,
+                }),
+                clock.now_ms(),
+            );
+            env.process_incarnation = process_incarnation.clone();
+            env.actor_kind = "worker".into();
+            env.actor_id = format!("w-{process_incarnation}");
+            // 拒绝不打断：stale/expired 拒绝是预期终局面，worker 的义务
+            // 只是存续期如实上报。
+            let receipt = writer.submit(env);
+            // spec §5.2 cancel notice：turn_cancelling 是信息性侧信道
+            // （receipt 接受语义不变）——置旗即完成 worker 侧义务，停流
+            // 与 completion observation 由执行侧闭环。
+            if receipt.notice.as_deref() == Some("turn_cancelling") {
+                if let Some(flag) = &cancel_flag {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    });
+    stop
+}
+
 /// model effect worker（spec §3.6 协议）：
 /// submit MarkEffectStarted → 等 committed ack → 之后才可 provider I/O →
 /// submit CompleteEffect exactly once。heartbeat 在 I/O 期间按 lease
 /// 节奏发出（scripted provider 同步返回，R1 fixture 心跳路径由 blocking
 /// fixture 构造，spec §7.2）。
 struct ModelWorker {
+    heartbeat_interval_ms: u64,
     writer: WriterHandle,
     process_incarnation: String,
     effect_id: String,
@@ -547,6 +661,21 @@ impl ModelWorker {
             // typed loser：stale lease/attempt——不得产生外部副作用（spec §3.6）。
             return;
         }
+        // R2-P4：streaming 是长 I/O——heartbeat 义务与 tool worker 同。
+        // cancel 反压旗（spec §5.2）：heartbeat 通知置旗→sink 读旗返
+        // false→ProviderError::Interrupted 作 completion observation
+        // 回灌（legacy 票 04 唯一反压通道原样继承）。
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hb_stop = spawn_heartbeat(HeartbeatParams {
+            writer: self.writer.clone(),
+            process_incarnation: self.process_incarnation.clone(),
+            effect_id: self.effect_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            token_sha: self.token_sha(),
+            clock: self.clock.clone(),
+            interval_ms: self.heartbeat_interval_ms,
+            cancel_flag: Some(cancel_flag.clone()),
+        });
         // 2. ack 后才允许 I/O。R2 spec §3.1.1：真实 substrate 经 stream()
         // ——scripted provider 的默认 stream 实现 = complete+一次性全文
         // delta（诚实兜底不造假流），R1 fixture 语义不回归；真 HTTP
@@ -568,6 +697,11 @@ impl ModelWorker {
         let bytes_flag = bytes_observed.clone();
         let outcome = {
             let mut sink = |delta: &crate::provider::StreamDelta| -> bool {
+                // spec §5.2 反压叫停：旗已置即返 false——provider 侧折
+                // 叠为 Interrupted 完成观察，流不再消费一个 token。
+                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
                 bytes_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 match delta {
                     crate::provider::StreamDelta::Text(t) => {
@@ -626,6 +760,7 @@ impl ModelWorker {
             };
             self.provider.stream(&self.request, &mut sink)
         };
+        hb_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let bytes_observed = bytes_observed.load(std::sync::atomic::Ordering::Relaxed);
         // 3. completion 只报告观察事实（spec §3.6）；decider 决定分类。
         let mut observation = match outcome {
@@ -761,6 +896,7 @@ impl ModelWorker {
 /// 路径下 fs_read/fixture_write_file 都不写 SQLite；内存一次性 Db 上
 /// 任何意外写既无 durable 效果也是正确失败信号。
 struct ToolWorker {
+    heartbeat_interval_ms: u64,
     writer: WriterHandle,
     process_incarnation: String,
     effect_id: String,
@@ -806,7 +942,24 @@ impl ToolWorker {
         }
         // 2. ack 后执行。窄文法只允许两个工具名；其它名字在 decider 层已
         // fail-closed，这里再兜一道——不得静默当成功。
+        // R2-P4：lease 存续期 heartbeat 义务——长 exec（bash 可达 600s
+        // 超时）无心跳必被 expiry 矩阵误分类，本线程是唯一防误报面。
+        let hb_stop = spawn_heartbeat(HeartbeatParams {
+            writer: self.writer.clone(),
+            process_incarnation: self.process_incarnation.clone(),
+            effect_id: self.effect_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            token_sha: self.token_sha(),
+            clock: self.clock.clone(),
+            interval_ms: self.heartbeat_interval_ms,
+            // spec §5.2 tool_batch_active 行：已 started tool effect 不可
+            // 撤销跑完照常入账；bash kill 是「可」不是「须」——R2 执行
+            // 面不做 SIGTERM（kernel 不把 kill 当证据，做了也无账本差
+            // 异），故无反压旗义务。
+            cancel_flag: None,
+        });
         let observation = self.execute();
+        hb_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         // crash hook：fixture bytes write 完成、CompleteEffect 未提交
         // （R1C-C5-WRITE 注入点，spec §6.1）。
         super::crash_hooks::maybe_exit(super::crash_hooks::WORKER_AFTER_IO);
@@ -851,6 +1004,15 @@ impl ToolWorker {
             // 由 kernel evidence 链承担，不经 legacy 内联控制流。
             "fs_write" => Arc::new(crate::tools::FsWrite),
             "fs_patch" => Arc::new(crate::tools::FsPatch),
+            // R2-P4 T3（spec §3.3.3）：bash 执行复用 legacy Bash::exec
+            // foreground 路径——sandbox funnel（seatbelt/bwrap wrap+net
+            // 默认关+Unavailable fail-closed）是执行面豁免同 flock。
+            // 分类层已保证 background/session 不到达（Unsupported
+            // typed），此处命中的一定是 oneshot 分支。输出形状即 legacy
+            // run_oneshot canonical 词表镜像（F3 冻结点：exit_code/
+            // timed_out/command_elapsed_ms/stdout/stderr 逐键同一函数
+            // 产出，截断与 ring overflow 标记同源）。
+            "bash" => Arc::new(crate::tools::Bash),
             "fixture_write_file" => Arc::new(crate::kernel::fixture_write::FixtureWriteFile::new(
                 self.exec.exec_log_path.clone(),
             )),

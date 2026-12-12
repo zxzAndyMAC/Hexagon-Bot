@@ -98,6 +98,7 @@ fn start_p2_runtime(layout: &FixtureLayout, provider: Arc<ScriptedProvider>) -> 
         }),
         token_log_path: None,
         clock: None,
+        heartbeat_interval_ms: None,
     })
     .unwrap()
 }

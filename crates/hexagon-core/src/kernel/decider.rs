@@ -246,7 +246,9 @@ pub enum Mutation {
     UpdatePermission {
         permission_id: String,
         state: String,
-        decision: String,
+        /// NULL-able（0090 CHECK 只含 approve_once/deny）：cancelled 终态
+        /// 不是 owner decision——decision 列必须 NULL 才诚实（R2-P4）。
+        decision: Option<String>,
         decision_actor: String,
         scope: String,
         reason: Option<String>,
@@ -276,6 +278,13 @@ pub enum Mutation {
         opened_event_ordinal: usize,
         opened_wall_ms: i64,
     },
+    /// R2-P4 cancel（spec §5.2）：cancel intent commit——additive 旗标列
+    /// kernel_turns.cancel_intent_seq 置位（值由 writer 取 committing
+    /// event seq）。一旦置位不可撤销，无清除路径。
+    UpdateTurnCancelIntent {
+        turn_id: String,
+        updated_wall_ms: i64,
+    },
     /// owner resolution 接受：row 转 resolved 并记录 resolution/seq/wall。
     ResolveRecoveryItem {
         effect_id: String,
@@ -289,6 +298,9 @@ pub enum Mutation {
 pub struct DecisionBatch {
     pub receipt_status: ReceiptStatus,
     pub receipt_error_code: Option<String>,
+    /// 接受态的信息性通知（词表见 cmd.rs Receipt.notice）——仅 heartbeat
+    /// 反压通道使用；None=无通知。
+    pub receipt_notice: Option<String>,
     pub events: Vec<NewEvent>,
     pub mutations: Vec<Mutation>,
     /// exact duplicate 不写 command row（command_id 相同撞 PK）——返回原
@@ -303,6 +315,7 @@ impl DecisionBatch {
         Self {
             receipt_status: ReceiptStatus::Accepted,
             receipt_error_code: None,
+            receipt_notice: None,
             events,
             mutations,
             write_command_row: true,
@@ -314,6 +327,7 @@ impl DecisionBatch {
         Self {
             receipt_status: ReceiptStatus::Rejected,
             receipt_error_code: Some(code.into()),
+            receipt_notice: None,
             events: Vec::new(),
             mutations: Vec::new(),
             write_command_row: true,
@@ -329,6 +343,7 @@ impl DecisionBatch {
                 ReceiptStatus::Rejected
             },
             receipt_error_code: error_code.clone(),
+            receipt_notice: None,
             events: Vec::new(),
             mutations: Vec::new(),
             write_command_row: false,
@@ -482,6 +497,7 @@ pub fn decide(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope) -
         super::CMD_COMPLETE_EFFECT => decide_complete(snap, project_id, cmd),
         super::CMD_RESOLVE_PERMISSION => decide_resolve_permission(snap, project_id, cmd),
         super::CMD_SCAN_RECOVERY => decide_scan_recovery(snap, project_id, cmd),
+        super::CMD_CANCEL_TURN => decide_cancel_turn(snap, project_id, cmd),
         super::CMD_RESOLVE_RECOVERY => decide_resolve_recovery(snap, project_id, cmd),
         super::CMD_COMMIT_STREAM_CHECKPOINT => {
             decide_commit_stream_checkpoint(snap, project_id, cmd)
@@ -937,6 +953,25 @@ pub fn narrow_classify(tool_name: &str, input: &Value) -> NarrowClass {
             } else {
                 NarrowClass::Unsupported
             }
+        }
+        "bash" => {
+            // R2-P4 T3（spec §3.3.3）：保守子集——一律 risk_exec_default_ask，
+            // 不移植 shell-like/只读启发式（classifier graduation 是未来
+            // D12-proptest-gated 工作，明示保守代价=每条 bash 都花一次
+            // owner 裁决）。凭据词表命中直接 Deny——legacy builtin_deny
+            // 同一纯函数（tools::safety::bash_hits_credentials 单源），
+            // fail-closed 不对称性：误拒花一次人工，误放行是未审凭据外泄。
+            // background/持久 session 不进 kernel R2（spec 明文）→Unsupported。
+            let Some(cmd) = input["cmd"].as_str() else {
+                return NarrowClass::Unsupported;
+            };
+            if crate::tools::bash_hits_credentials(cmd) {
+                return NarrowClass::Deny;
+            }
+            if input["background"].as_bool().unwrap_or(false) || input["session"].is_string() {
+                return NarrowClass::Unsupported;
+            }
+            NarrowClass::Ask
         }
         _ => NarrowClass::Unsupported,
     }
@@ -1402,7 +1437,24 @@ fn decide_tool_batch(
                         (None, _) => NarrowClass::Deny,
                     }
                 } else {
-                    narrow_classify(name, &input)
+                    let base = narrow_classify(name, &input);
+                    // R2-P4 T3：非 fs 毕业面（bash）的 remember 规则层——
+                    // 与写面同序：内置分类之后规则匹配，deny 升级/allow
+                    // 豁免。fixture_write_file 无规则命中实务上不改行为
+                    // （golden parity 面不受触）。
+                    if base == NarrowClass::Ask {
+                        match kernel_rule_verdict(snap, turn, name, &input) {
+                            Some((cls, rid, scope)) => {
+                                if cls == NarrowClass::Allow {
+                                    rule_allow = Some((rid, scope));
+                                }
+                                cls
+                            }
+                            None => base,
+                        }
+                    } else {
+                        base
+                    }
                 };
                 items.push(BatchItemPlan {
                     ordinal: items.len() as i64,
@@ -1484,9 +1536,11 @@ fn decide_tool_batch(
     // fact，authority provenance=rule id+scope（owner 批准规则时即预授，
     // reviewer 复审裁定语义）。witness 是纯事件投影无需 mutation。
     for item in &items {
-        if item.class == NarrowClass::Allow
-            && matches!(item.tool_name.as_str(), "fs_write" | "fs_patch")
-        {
+        // R2-P4 T3：合成面从写面泛化到全部 rule-allowed permissioned
+        // 工具——bash 的窄分类是 Ask（lease 闸必查 witness），规则豁免
+        // 后唯一合法 witness 来源即规则预授。fs_read 的 Allow 非规则
+        // 豁免语义（读本无授权前置）但合成 witness 无害且词表统一。
+        if item.class == NarrowClass::Allow && item.rule_allow.is_some() {
             let Some((rid, scope)) = &item.rule_allow else {
                 // class Allow 的写必为规则命中（分类器上限 Ask）——到达
                 // 此处即实现错误，但宁可缺 witness fail-closed 不伪造出处。
@@ -1856,6 +1910,35 @@ fn closeout_batch_tail(
         origin_event_ordinal: first_event_ordinal,
         wall_ms: wall,
     }];
+    // R2-P4 cancel 闸（spec §5.2 tool_batch_active 行）：cancel intent 已
+    // commit 的 turn，批尽不入账下轮 model intent——results 事实照落
+    // （在途 completion 照常入账是 spec 原文），turn 直接 terminal
+    // interrupted。「不复活」语义的唯一闸门就在本函数与
+    // decide_complete_model 头部——所有 continuation 调度都过这里。
+    if turn.cancel_intent_seq.is_some() {
+        events.push(NewEvent {
+            kind: super::EV_TURN_TERMINAL.into(),
+            turn_id: Some(turn_id.clone()),
+            payload: json!({
+                "turn_id": turn_id,
+                "outcome": "interrupted",
+                "reason": "cancelled:closeout",
+            }),
+        });
+        mutations.push(Mutation::UpdateTurnState {
+            turn_id: turn_id.clone(),
+            state: "terminal".into(),
+            terminal_outcome: Some("interrupted".into()),
+            terminal_reason: Some("cancelled:closeout".into()),
+            continuation_index: turn.continuation_index,
+            round: turn.round,
+            next_message_seq: tool_msg_seq + 1,
+            active_batch_id: Some(batch_id.to_string()),
+            updated_event_ordinal: first_event_ordinal + 1,
+            updated_wall_ms: wall,
+        });
+        return (events, mutations, turn.continuation_index, turn.round);
+    }
     let (next_effect_id, insert) = model_intent_insert(
         project_id,
         turn,
@@ -2347,7 +2430,7 @@ fn decide_resolve_permission(
             Mutation::UpdatePermission {
                 permission_id: permission_id.clone(),
                 state: "approved".into(),
-                decision: "approve_once".into(),
+                decision: Some("approve_once".into()),
                 decision_actor: actor,
                 scope: "once".into(),
                 reason: None,
@@ -2452,7 +2535,7 @@ fn decide_resolve_permission(
         Mutation::UpdatePermission {
             permission_id: permission_id.clone(),
             state: "denied".into(),
-            decision: "deny".into(),
+            decision: Some("deny".into()),
             decision_actor: actor,
             scope: "once".into(),
             reason: None,
@@ -2510,12 +2593,255 @@ fn decide_resolve_permission(
     DecisionBatch::accepted(events, mutations)
 }
 
+// ---------- CancelTurn（R2-P4，spec §5.2） ----------
+
+/// cancel 纯状态机五态矩阵（spec §5.2 原文实现，无 legacy oracle 不声称
+/// parity——kernel-mode 新语义）。核心不变量：cancel intent 一旦 commit，
+/// 后续任何 completion winner 不得把 turn 复活为 succeeded——前向转移
+/// 闸在 decide_complete_model/decide_complete_tool 读 cancel_intent_seq。
+///
+/// cancelling 建模为 additive 旗标列不是 state 词表成员（0090 CHECK
+/// 不可 additive 扩展——OBS-T2-1 同型）：生命状态（in-flight 工作怎么
+/// 收尾）与取消意图（不许前向转移）是正交事实，列方案机械上更真。
+fn decide_cancel_turn(
+    snap: &DeciderSnapshot,
+    project_id: &str,
+    cmd: &CommandEnvelope,
+) -> DecisionBatch {
+    let Some(turn_id) = str_field(&cmd.payload, "turn_id") else {
+        return DecisionBatch::rejected("malformed_payload");
+    };
+    let Some(turn) = snap.turns.get(&turn_id) else {
+        return DecisionBatch::rejected("unknown_turn");
+    };
+    let wall = cmd.received_wall_ms;
+    let reason = cmd.payload["reason"].as_str().unwrap_or("owner_cancel");
+    // terminal/已 cancelling：幂等回显（command idempotency 纪律——
+    // cancel 多按一次不产生新事实）。
+    if turn.state == "terminal" || turn.cancel_intent_seq.is_some() {
+        return DecisionBatch::accepted(Vec::new(), Vec::new());
+    }
+    let intent_event = || NewEvent {
+        kind: super::EV_TURN_CANCEL_COMMITTED.into(),
+        turn_id: Some(turn_id.clone()),
+        payload: json!({
+            "turn_id": turn_id,
+            "reason": reason,
+            "actor": cmd.payload["actor"].as_str().unwrap_or("owner"),
+        }),
+    };
+    let _ = project_id;
+    match turn.state.as_str() {
+        "model_effect_active" => {
+            // intent+旗标置位——in-flight model effect 由 worker 反压
+            // （StreamSink false→Interrupted completion）或 lease expiry
+            // 收紧路径收尾；completion 到达时 complete_model 闸统一
+            // terminal interrupted（自然完成也不得复活）。
+            DecisionBatch::accepted(
+                vec![intent_event()],
+                vec![Mutation::UpdateTurnCancelIntent {
+                    turn_id: turn_id.clone(),
+                    updated_wall_ms: wall,
+                }],
+            )
+        }
+        "permission_wait" => {
+            // 直接 terminal interrupted；pending permission 置 cancelled
+            // 不再可决；permission_wait 的 effect 未 started→cancelled
+            // 终态（词表 0090 已含）；batch 全部未决 item→not_started。
+            let Some(perm) = snap
+                .permissions
+                .values()
+                .find(|p| p.turn_id == turn_id && p.state == "pending")
+            else {
+                return DecisionBatch::rejected("precondition_failed");
+            };
+            let mut events = vec![intent_event()];
+            events.push(NewEvent {
+                kind: super::EV_TURN_TERMINAL.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "turn_id": turn_id,
+                    "outcome": "interrupted",
+                    "reason": format!("cancelled:{reason}"),
+                }),
+            });
+            let mut mutations = vec![
+                Mutation::UpdateTurnCancelIntent {
+                    turn_id: turn_id.clone(),
+                    updated_wall_ms: wall,
+                },
+                Mutation::UpdatePermission {
+                    permission_id: perm.permission_id.clone(),
+                    state: "cancelled".into(),
+                    decision: None,
+                    decision_actor: "owner".into(),
+                    scope: String::new(),
+                    reason: Some(format!("cancelled:{reason}")),
+                    decision_event_ordinal: 1,
+                    decision_wall_ms: wall,
+                },
+                Mutation::UpdateEffect {
+                    effect_id: perm.effect_id.clone(),
+                    state: "cancelled".into(),
+                    current_attempt_no: 0,
+                    outcome_json: Some(json!({"outcome": "cancelled"})),
+                    terminal_error_code: Some("cancelled".into()),
+                    updated_event_ordinal: 1,
+                    updated_wall_ms: wall,
+                },
+                Mutation::UpdateTurnState {
+                    turn_id: turn_id.clone(),
+                    state: "terminal".into(),
+                    terminal_outcome: Some("interrupted".into()),
+                    terminal_reason: Some(format!("cancelled:{reason}")),
+                    continuation_index: turn.continuation_index,
+                    round: turn.round,
+                    next_message_seq: turn.next_message_seq,
+                    active_batch_id: turn.active_batch_id.clone(),
+                    updated_event_ordinal: 1,
+                    updated_wall_ms: wall,
+                },
+            ];
+            // 批内未终局 item 全部 not_started（spec：未 started 的全部
+            // not_started——tail 本就没 prepare 无占位需求）。
+            for row in snap
+                .batch_items
+                .iter()
+                .filter(|r| r.turn_id == turn_id)
+                .collect::<Vec<_>>()
+            {
+                if matches!(
+                    row.status.as_str(),
+                    "queued" | "permission_wait" | "leased" | "running" | "pending"
+                ) {
+                    mutations.push(Mutation::UpdateBatchItem {
+                        batch_id: row.batch_id.clone(),
+                        ordinal: row.ordinal,
+                        status: "not_started".into(),
+                        effect_id: None,
+                        result_class: Some("not_started".into()),
+                        result_json: None,
+                        canonical_result_json: None,
+                        placeholder_reason: Some("cancelled".into()),
+                        updated_event_ordinal: 1,
+                    });
+                }
+            }
+            DecisionBatch::accepted(events, mutations)
+        }
+        "tool_batch_active" => {
+            // intent+旗标；未 started 的 effect 直接 cancelled 终态（不
+            // lease 不执行——dispatcher 只派 pending，cancelled 终态结构性
+            // 不可 lease）；在途 leased/running 跑完照常入账，closeout 闸
+            // 负责全 terminal 后 interrupted 不发下轮 model intent。
+            let mut mutations = vec![Mutation::UpdateTurnCancelIntent {
+                turn_id: turn_id.clone(),
+                updated_wall_ms: wall,
+            }];
+            for effect in snap.effects.values() {
+                if effect.turn_id.as_deref() != Some(turn_id.as_str()) {
+                    continue;
+                }
+                if effect.kind == "tool"
+                    && matches!(effect.state.as_str(), "pending" | "permission_wait")
+                {
+                    mutations.push(Mutation::UpdateEffect {
+                        effect_id: effect.effect_id.clone(),
+                        state: "cancelled".into(),
+                        current_attempt_no: effect.current_attempt_no,
+                        outcome_json: Some(json!({"outcome": "cancelled"})),
+                        terminal_error_code: Some("cancelled".into()),
+                        updated_event_ordinal: 0,
+                        updated_wall_ms: wall,
+                    });
+                }
+            }
+            for row in snap
+                .batch_items
+                .iter()
+                .filter(|r| r.turn_id == turn_id)
+                .collect::<Vec<_>>()
+            {
+                if matches!(row.status.as_str(), "queued" | "permission_wait") {
+                    mutations.push(Mutation::UpdateBatchItem {
+                        batch_id: row.batch_id.clone(),
+                        ordinal: row.ordinal,
+                        status: "not_started".into(),
+                        effect_id: None,
+                        result_class: Some("not_started".into()),
+                        result_json: None,
+                        canonical_result_json: None,
+                        placeholder_reason: Some("cancelled".into()),
+                        updated_event_ordinal: 0,
+                    });
+                }
+            }
+            DecisionBatch::accepted(vec![intent_event()], mutations)
+        }
+        "recovery_wait" => {
+            // 直接 terminal；open recovery item resolved(cancelled)——
+            // owner 不再需要决策。
+            let mut events = vec![intent_event()];
+            events.push(NewEvent {
+                kind: super::EV_TURN_TERMINAL.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "turn_id": turn_id,
+                    "outcome": "interrupted",
+                    "reason": format!("cancelled:{reason}"),
+                }),
+            });
+            let mut mutations = vec![
+                Mutation::UpdateTurnCancelIntent {
+                    turn_id: turn_id.clone(),
+                    updated_wall_ms: wall,
+                },
+                Mutation::UpdateTurnState {
+                    turn_id: turn_id.clone(),
+                    state: "terminal".into(),
+                    terminal_outcome: Some("interrupted".into()),
+                    terminal_reason: Some(format!("cancelled:{reason}")),
+                    continuation_index: turn.continuation_index,
+                    round: turn.round,
+                    next_message_seq: turn.next_message_seq,
+                    active_batch_id: turn.active_batch_id.clone(),
+                    updated_event_ordinal: 1,
+                    updated_wall_ms: wall,
+                },
+            ];
+            for item in snap.recovery.values() {
+                let item_turn = snap
+                    .effects
+                    .get(&item.effect_id)
+                    .and_then(|e| e.turn_id.clone());
+                if item_turn.as_deref() == Some(turn_id.as_str()) && item.state == "open" {
+                    mutations.push(Mutation::ResolveRecoveryItem {
+                        effect_id: item.effect_id.clone(),
+                        resolution_json: json!({"decision": "cancelled", "reason": reason}),
+                        resolved_event_ordinal: 1,
+                        resolved_wall_ms: wall,
+                    });
+                }
+            }
+            DecisionBatch::accepted(events, mutations)
+        }
+        _ => DecisionBatch::rejected("precondition_failed"),
+    }
+}
+
 // ---------- ScanRecovery / ResolveRecovery（P4，spec §6.5） ----------
 
 /// recovery_id deterministic derivation（spec v1.2：仅首建派生，复活不重派）。
 pub fn recovery_id_of(project_id: &str, effect_id: &str) -> String {
     crate::kernel::canon::kernel_id("krec_", &[json!(project_id), json!(effect_id)], 32)
 }
+
+/// R2-P4 F2 冻结值（notes/r2p4-freeze-points.md）：cancelling 态 in-flight
+/// effect 的 heartbeat 收紧超时=10s（spec §5.2 建议区间 10-15s 取下限）。
+/// 进 cancelling 后有效 expiry 收紧为 min(lease_expires, 心跳基底+10s)——
+/// 心跳基底=last_heartbeat（曾心跳）或 leased_wall（从未心跳）。
+pub const CANCELLING_HEARTBEAT_TIMEOUT_MS: i64 = 10_000;
 
 /// spec §6.5 deterministic 分类表——扫描只在 runtime startup 运行，永不
 /// supersede 当前 process_incarnation 的 attempt（spec §3.6）。全部
@@ -2549,8 +2875,41 @@ fn decide_scan_recovery(
         let Some(attempt) = snap.attempts.get(&attempt_id) else {
             continue;
         };
-        // 永不 supersede/分类当前 incarnation 的 attempt（spec §3.6）。
-        if attempt.lease_incarnation == incarnation {
+        // R2-P4 lease expiry 矩阵（spec §5.3，F1：ExpireLeaseScan 并入
+        // 本扫描循环——单扫描器无分类竞态面）：
+        // - 跨 incarnation（startup/重启路径）：attempt 所属进程已死，
+        //   按 witness 分类表全量分类（既有语义不变）。
+        // - 同 incarnation（live 周期扫描）：只有 lease 过期才分类——
+        //   未过期的心跳窗内 attempt 不动（spec §5.3 分类表行 3）。
+        //   过期+无 start witness→supersede+redispatch；过期+started→
+        //   outcome_unknown 不 retry。判定只比较 scan 时刻快照：
+        //   lease_expires 由 heartbeat 延展维护，回拨墙钟最多造成
+        //   不 expire（保守正确），前跳过早 expire 由 start-witness
+        //   保底不盲重放。
+        let same_incarnation = attempt.lease_incarnation == incarnation;
+        // cancelling 收紧（F2）：turn 在 cancelling 态时 in-flight effect
+        // 不等原 lease 全长——有效 expiry 收紧。
+        let tightening = effect
+            .turn_id
+            .as_ref()
+            .and_then(|tid| snap.turns.get(tid))
+            .is_some_and(|t| t.cancel_intent_seq.is_some());
+        let effective_expiry = if tightening {
+            let hb_base = if attempt.heartbeat_seq > 0 {
+                attempt.last_heartbeat_wall_ms
+            } else {
+                attempt.leased_wall_ms
+            };
+            attempt
+                .lease_expires_wall_ms
+                .min(hb_base + CANCELLING_HEARTBEAT_TIMEOUT_MS)
+        } else {
+            attempt.lease_expires_wall_ms
+        };
+        // 过期边界：scan_wall 严格大于 expires 才算过期——恰在 expires
+        // 时刻 lease 仍有效（与 heartbeat 延展 max 语义对齐）。
+        let expired = wall > effective_expiry;
+        if same_incarnation && !expired {
             continue;
         }
         match attempt.state.as_str() {
@@ -2578,15 +2937,59 @@ fn decide_scan_recovery(
                     completed_wall_ms: None,
                     updated_event_ordinal: base,
                 });
-                mutations.push(Mutation::UpdateEffect {
-                    effect_id: effect.effect_id.clone(),
-                    state: "pending".into(),
-                    current_attempt_no: effect.current_attempt_no,
-                    outcome_json: None,
-                    terminal_error_code: None,
-                    updated_event_ordinal: base,
-                    updated_wall_ms: wall,
-                });
+                if tightening {
+                    // spec §5.2 model_effect_active 行：cancelling 态的
+                    // expiry 分类后 terminal interrupted——redispatch 被
+                    // cancel intent 否决（再 lease 即违背「不得复活」），
+                    // 未 start 无副作用故 effect cancelled 终态诚实。
+                    mutations.push(Mutation::UpdateEffect {
+                        effect_id: effect.effect_id.clone(),
+                        state: "cancelled".into(),
+                        current_attempt_no: effect.current_attempt_no,
+                        outcome_json: Some(json!({"outcome": "cancelled"})),
+                        terminal_error_code: Some("cancelled".into()),
+                        updated_event_ordinal: base,
+                        updated_wall_ms: wall,
+                    });
+                    if let Some(tid) = effect.turn_id.clone() {
+                        if let Some(turn) = snap.turns.get(&tid) {
+                            if turn.state != "terminal" {
+                                events.push(NewEvent {
+                                    kind: super::EV_TURN_TERMINAL.into(),
+                                    turn_id: Some(tid.clone()),
+                                    payload: json!({
+                                        "turn_id": tid,
+                                        "outcome": "interrupted",
+                                        "reason": "cancelled:lease_expiry",
+                                    }),
+                                });
+                                let ord = events.len() - 1;
+                                mutations.push(Mutation::UpdateTurnState {
+                                    turn_id: tid,
+                                    state: "terminal".into(),
+                                    terminal_outcome: Some("interrupted".into()),
+                                    terminal_reason: Some("cancelled:lease_expiry".into()),
+                                    continuation_index: turn.continuation_index,
+                                    round: turn.round,
+                                    next_message_seq: turn.next_message_seq,
+                                    active_batch_id: turn.active_batch_id.clone(),
+                                    updated_event_ordinal: ord,
+                                    updated_wall_ms: wall,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    mutations.push(Mutation::UpdateEffect {
+                        effect_id: effect.effect_id.clone(),
+                        state: "pending".into(),
+                        current_attempt_no: effect.current_attempt_no,
+                        outcome_json: None,
+                        terminal_error_code: None,
+                        updated_event_ordinal: base,
+                        updated_wall_ms: wall,
+                    });
+                }
                 if effect.kind == "model_request" {
                     let usage_entry_id =
                         usage_entry_id_of(project_id, &effect.effect_id, &attempt.attempt_id);
@@ -2660,20 +3063,62 @@ fn decide_scan_recovery(
                     updated_event_ordinal: base,
                     updated_wall_ms: wall,
                 });
-                mutations.push(Mutation::UpsertRecoveryOpen {
-                    recovery_id,
-                    effect_id: effect.effect_id.clone(),
-                    turn_id: effect.turn_id.clone(),
-                    evidence_json: json!({
-                        "classification": "outcome_unknown",
-                        "attempt_id": attempt.attempt_id,
-                        "attempt_no": attempt.attempt_no,
-                        "lease_incarnation": attempt.lease_incarnation,
-                        "started_wall_ms": attempt.started_wall_ms,
-                    }),
-                    opened_event_ordinal: base + 1,
-                    opened_wall_ms: wall,
-                });
+                if tightening {
+                    // spec §5.2：cancelling 态的 expiry 分类后 terminal
+                    // interrupted——owner 已经做了 cancel 这个决定，不再
+                    // 需要 recovery 决策。effect 保持 outcome_unknown
+                    // 终态 honest（不洗白为 cancelled——副作用真相是
+                    // 不知道）；usage explicit unknown settle 下方照常。
+                    events.retain(|e| {
+                        !(e.kind == super::EV_RECOVERY_REQUIRED
+                            && e.payload["effect_id"].as_str() == Some(effect.effect_id.as_str()))
+                    });
+                    if let Some(tid) = effect.turn_id.clone() {
+                        if let Some(turn) = snap.turns.get(&tid) {
+                            if turn.state != "terminal" {
+                                events.push(NewEvent {
+                                    kind: super::EV_TURN_TERMINAL.into(),
+                                    turn_id: Some(tid.clone()),
+                                    payload: json!({
+                                        "turn_id": tid,
+                                        "outcome": "interrupted",
+                                        "reason": "cancelled:lease_expiry_outcome_unknown",
+                                    }),
+                                });
+                                let ord = events.len() - 1;
+                                mutations.push(Mutation::UpdateTurnState {
+                                    turn_id: tid,
+                                    state: "terminal".into(),
+                                    terminal_outcome: Some("interrupted".into()),
+                                    terminal_reason: Some(
+                                        "cancelled:lease_expiry_outcome_unknown".into(),
+                                    ),
+                                    continuation_index: turn.continuation_index,
+                                    round: turn.round,
+                                    next_message_seq: turn.next_message_seq,
+                                    active_batch_id: turn.active_batch_id.clone(),
+                                    updated_event_ordinal: ord,
+                                    updated_wall_ms: wall,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    mutations.push(Mutation::UpsertRecoveryOpen {
+                        recovery_id,
+                        effect_id: effect.effect_id.clone(),
+                        turn_id: effect.turn_id.clone(),
+                        evidence_json: json!({
+                            "classification": "outcome_unknown",
+                            "attempt_id": attempt.attempt_id,
+                            "attempt_no": attempt.attempt_no,
+                            "lease_incarnation": attempt.lease_incarnation,
+                            "started_wall_ms": attempt.started_wall_ms,
+                        }),
+                        opened_event_ordinal: base + 1,
+                        opened_wall_ms: wall,
+                    });
+                }
                 // R2-FIX-2（R2-ACCEPT-1 concern 2）：outcome_unknown 的 model
                 // reservation 同事务写 usage_settled explicit unknown——
                 // worker 死透时 completion 永不到达，loser settle 路径救不
@@ -3511,7 +3956,17 @@ fn decide_heartbeat(
     let new_expiry = attempt
         .lease_expires_wall_ms
         .max(cmd.received_wall_ms + attempt.lease_duration_ms);
-    DecisionBatch::accepted(
+    // R2-P4 cancel 反压（spec §5.2）：turn 已 commit cancel intent 时
+    // heartbeat 照常用接受（liveness 事实不变），但 receipt 附
+    // turn_cancelling 通知——worker 侧唯一反压通道（StreamSink false）
+    // 的信号源。通知本身不改任何账本语义。
+    let cancelling = snap
+        .effects
+        .get(&attempt.effect_id)
+        .and_then(|e| e.turn_id.as_ref())
+        .and_then(|t| snap.turns.get(t))
+        .is_some_and(|t| t.cancel_intent_seq.is_some());
+    let mut batch = DecisionBatch::accepted(
         Vec::new(),
         vec![Mutation::UpdateAttemptHeartbeat {
             attempt_id,
@@ -3519,7 +3974,11 @@ fn decide_heartbeat(
             last_heartbeat_wall_ms: cmd.received_wall_ms,
             lease_expires_wall_ms: new_expiry,
         }],
-    )
+    );
+    if cancelling {
+        batch.receipt_notice = Some("turn_cancelling".into());
+    }
+    batch
 }
 
 // ---------- CompleteEffect ----------
@@ -3799,6 +4258,101 @@ fn decide_complete_model(
     // frozen resolution 的 price 表（spec §3.2.3：settle 用冻结价格不随
     // 配置漂移——turn 存续期 price 变更只影响下一 turn）。
     let price = turn.resolution_json["price"].clone();
+
+    // R2-P4 cancel 闸（spec §5.2 核心语义）：cancel intent commit 后任何
+    // completion winner——包括自然成功——不得把 turn 复活为 succeeded/
+    // continuation。usage 照 settle（spec 原文「usage 仍 settle」：
+    // _provider 真实计费事实不因取消而消失）；effect 落 interrupted 终
+    // 局；turn terminal interrupted。worker 反压路径（sink false →
+    // Interrupted completion）殊途同归到本闸——失败路径的 interrupted
+    // 分支与这里语义重叠但后者覆盖「winner 比 cancel 晚到的自然完成」。
+    if turn.cancel_intent_seq.is_some() {
+        let events = vec![
+            NewEvent {
+                kind: super::EV_MODEL_OUTPUT_OBSERVED.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "effect_id": effect.effect_id,
+                    "attempt_id": attempt.attempt_id,
+                    "outcome": "interrupted",
+                    "superseded_status": status,
+                }),
+            },
+            NewEvent {
+                kind: super::EV_USAGE_SETTLED.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "usage_entry_id": usage_entry_id,
+                    "prompt_known": prompt_known,
+                    "completion_known": completion_known,
+                    "budget_uncertain": !prompt_known && !completion_known,
+                }),
+            },
+            NewEvent {
+                kind: super::EV_EFFECT_FINISHED.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "effect_id": effect.effect_id,
+                    "attempt_id": attempt.attempt_id,
+                    "outcome": "interrupted",
+                }),
+            },
+            NewEvent {
+                kind: super::EV_TURN_TERMINAL.into(),
+                turn_id: Some(turn_id.clone()),
+                payload: json!({
+                    "turn_id": turn_id,
+                    "outcome": "interrupted",
+                    "reason": "cancelled:model_completion",
+                }),
+            },
+        ];
+        return DecisionBatch::accepted(
+            events,
+            vec![
+                settle_usage_mutation(
+                    &usage_entry_id,
+                    1,
+                    usage,
+                    prompt_known,
+                    completion_known,
+                    prompt_tokens,
+                    completion_tokens,
+                    &price,
+                    wall,
+                )
+                .0,
+                Mutation::UpdateAttempt {
+                    attempt_id: attempt.attempt_id.clone(),
+                    state: "completed".into(),
+                    started_wall_ms: None,
+                    completed_wall_ms: Some(wall),
+                    updated_event_ordinal: 2,
+                },
+                Mutation::UpdateEffect {
+                    effect_id: effect.effect_id.clone(),
+                    state: "failed".into(),
+                    current_attempt_no: attempt.attempt_no,
+                    outcome_json: Some(json!({"outcome": "interrupted"})),
+                    terminal_error_code: Some("interrupted".into()),
+                    updated_event_ordinal: 2,
+                    updated_wall_ms: wall,
+                },
+                Mutation::UpdateTurnState {
+                    turn_id: turn_id.clone(),
+                    state: "terminal".into(),
+                    terminal_outcome: Some("interrupted".into()),
+                    terminal_reason: Some("cancelled:model_completion".into()),
+                    continuation_index: turn.continuation_index,
+                    round: turn.round,
+                    next_message_seq: turn.next_message_seq,
+                    active_batch_id: turn.active_batch_id.clone(),
+                    updated_event_ordinal: 3,
+                    updated_wall_ms: wall,
+                },
+            ],
+        );
+    }
 
     if status != "ok" {
         // failure_code 词表 1:1 继承 legacy model_failure.rs（spec §3.1.2

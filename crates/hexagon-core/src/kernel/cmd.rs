@@ -68,6 +68,12 @@ pub struct Receipt {
     pub command_id: String,
     pub status: ReceiptStatus,
     pub error_code: Option<String>,
+    /// R2-P4 cancel 反压通知（spec §5.2 实现缝）：accept 不变语义——
+    /// heartbeat 接受仍只证 liveness；notice 是附带的的信息性侧信道，
+    /// 当前唯一词表值 "turn_cancelling"。worker heartbeat 线程读此通知
+    /// 置停流旗→StreamSink false→Interrupted（legacy 票 04 唯一反压
+    /// 通道）。不污染 receipt 接受语义：notice 永远不改变 status。
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

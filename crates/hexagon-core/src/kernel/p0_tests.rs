@@ -41,6 +41,7 @@ fn start_with_clock(
         tool_exec: None,
         token_log_path: None,
         clock: Some(clock),
+        heartbeat_interval_ms: None,
     })
     .unwrap()
 }

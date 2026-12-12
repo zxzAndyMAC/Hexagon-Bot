@@ -22,6 +22,10 @@ pub struct TurnRow {
     pub next_message_seq: i64,
     pub active_batch_id: Option<String>,
     pub terminal_outcome: Option<String>,
+    /// R2-P4 cancel（spec §5.2）：cancel intent commit 即事实，正交于
+    /// 生命周期的 additive 列（0090 CHECK 不含 cancelling 词——0095
+    ///  additive 列承载，OBS-T2-1 同型先例）。Some(seq)=已 commit。
+    pub cancel_intent_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +64,9 @@ pub struct AttemptRow {
     pub lease_duration_ms: i64,
     pub lease_expires_wall_ms: i64,
     pub heartbeat_seq: i64,
+    /// R2-P4：cancelling 收紧（F2）与 expiry 矩阵的心跳证据面——列在
+    /// 表/写入侧早已存在，snapshot 装载此前未读（实现遗漏非设计）。
+    pub last_heartbeat_wall_ms: i64,
     pub started_wall_ms: Option<i64>,
     pub completed_wall_ms: Option<i64>,
     pub state: String,
@@ -261,7 +268,7 @@ pub fn load_snapshot(
 
     {
         let mut st = conn.prepare(
-            "SELECT turn_id,agent_id,state,instruction,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,active_batch_id,terminal_outcome FROM kernel_turns WHERE project_id=?1",
+            "SELECT turn_id,agent_id,state,instruction,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,active_batch_id,terminal_outcome,cancel_intent_seq FROM kernel_turns WHERE project_id=?1",
         )?;
         let rows = st.query_map([project_id], |r| {
             Ok(TurnRow {
@@ -279,6 +286,7 @@ pub fn load_snapshot(
                 next_message_seq: r.get(11)?,
                 active_batch_id: r.get(12)?,
                 terminal_outcome: r.get(13)?,
+                cancel_intent_seq: r.get(14)?,
             })
         })?;
         for row in rows {
@@ -332,7 +340,7 @@ pub fn load_snapshot(
     }
     {
         let mut st = conn.prepare(
-            "SELECT attempt_id,effect_id,attempt_no,COALESCE(retry_class_r2,retry_class),worker_id,lease_incarnation,lease_token_sha256,leased_wall_ms,lease_duration_ms,lease_expires_wall_ms,heartbeat_seq,started_wall_ms,completed_wall_ms,state FROM kernel_effect_attempts WHERE project_id=?1",
+            "SELECT attempt_id,effect_id,attempt_no,COALESCE(retry_class_r2,retry_class),worker_id,lease_incarnation,lease_token_sha256,leased_wall_ms,lease_duration_ms,lease_expires_wall_ms,heartbeat_seq,COALESCE(last_heartbeat_wall_ms,0),started_wall_ms,completed_wall_ms,state FROM kernel_effect_attempts WHERE project_id=?1",
         )?;
         let rows = st.query_map([project_id], |r| {
             Ok(AttemptRow {
@@ -347,9 +355,10 @@ pub fn load_snapshot(
                 lease_duration_ms: r.get(8)?,
                 lease_expires_wall_ms: r.get(9)?,
                 heartbeat_seq: r.get(10)?,
-                started_wall_ms: r.get(11)?,
-                completed_wall_ms: r.get(12)?,
-                state: r.get(13)?,
+                last_heartbeat_wall_ms: r.get(11)?,
+                started_wall_ms: r.get(12)?,
+                completed_wall_ms: r.get(13)?,
+                state: r.get(14)?,
             })
         })?;
         for row in rows {

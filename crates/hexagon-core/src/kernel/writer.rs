@@ -19,7 +19,8 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 /// lane 结构（spec §3.2）：R1 不实现 CancelTurn，但 lane 结构必须存在，
-/// 避免后续架构倒退。owner intent（目前主要是 ResolvePermission）走 high。
+/// 避免后续架构倒退。owner intent（ResolvePermission/ResolveRecovery/
+/// R2-P4 起 CancelTurn）走 high。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     High,
@@ -28,7 +29,11 @@ pub enum Lane {
 
 pub fn lane_of(kind: &str) -> Lane {
     match kind {
-        super::CMD_RESOLVE_PERMISSION | super::CMD_RESOLVE_RECOVERY => Lane::High,
+        // spec §5.2：CancelTurn 是 owner 显式终局意图——high lane 保证
+        // 不被 worker bookkeeping 洪流饿死（取消的实时性就是其语义）。
+        super::CMD_RESOLVE_PERMISSION | super::CMD_RESOLVE_RECOVERY | super::CMD_CANCEL_TURN => {
+            Lane::High
+        }
         _ => Lane::Low,
     }
 }
@@ -221,6 +226,7 @@ impl KernelWriter {
             command_id: command_id.clone(),
             status: batch.receipt_status,
             error_code: batch.receipt_error_code.clone(),
+            notice: batch.receipt_notice.clone(),
         };
         if !batch.write_command_row {
             // exact duplicate：不写 row，回显原 receipt（spec §4.3）。
@@ -249,6 +255,7 @@ impl KernelWriter {
                     command_id,
                     status: ReceiptStatus::Rejected,
                     error_code: Some(code.into()),
+                    notice: None,
                 },
                 None,
             ),
@@ -582,6 +589,20 @@ fn apply_mutation(
                     seq_of(*created_event_ordinal), seq_of(*updated_event_ordinal),
                     created_wall_ms, updated_wall_ms,
                 ],
+            )?;
+        }
+        Mutation::UpdateTurnCancelIntent {
+            turn_id,
+            updated_wall_ms: _,
+        } => {
+            // seq 值=本事务内 cancel intent 事件的绝对 seq——由 writer
+            // 统一在事件落库后回填（见 commit 路径的 cancel_seq_override）。
+            // 此处先置 0 占位？否——exact seq 在写入时未知事件序？事件
+            // 先于 mutation 落库且 ordinal 0 即 intent 事件——
+            // base_event_seq+ordinal 推导与同批 UpdatePermission 同机制。
+            conn.execute(
+                "UPDATE kernel_turns SET cancel_intent_seq=?3 WHERE project_id=?1 AND turn_id=?2 AND cancel_intent_seq IS NULL",
+                rusqlite::params![project_id, turn_id, seq_of(0)],
             )?;
         }
         Mutation::UpdateTurnState {

@@ -169,6 +169,7 @@ fn open_runtime(
             None
         },
         clock: None,
+        heartbeat_interval_ms: None,
     })
     .unwrap();
     (rt, provider)

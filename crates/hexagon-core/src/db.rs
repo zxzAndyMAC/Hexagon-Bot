@@ -375,6 +375,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0094_kernel_r2_activations_rules",
         include_str!("../migrations/0094_kernel_r2_activations_rules.sql"),
     ),
+    (
+        "0095_kernel_r2_cancel",
+        include_str!("../migrations/0095_kernel_r2_cancel.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

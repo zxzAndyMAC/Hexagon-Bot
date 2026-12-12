@@ -94,6 +94,7 @@ pub(crate) fn open_latency_runtime(
             }),
             token_log_path: Some(layout.token_log_path()),
             clock: None,
+            heartbeat_interval_ms: None,
         })
         .unwrap(),
     )

@@ -89,6 +89,7 @@ pub(crate) fn start_runtime(
         tool_exec: None,
         token_log_path: None,
         clock: None,
+        heartbeat_interval_ms: None,
     })
     .unwrap()
 }

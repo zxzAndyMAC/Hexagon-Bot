@@ -9,6 +9,36 @@
    "rationale": "证据时代批决策不可重算与执行时点精确对齐不可兼得；选择 fail-closed+可重试 typed 反馈。promotion 时点重估需要 evidence 随 batch item durable 化——留给 P4+ 的改进面。【R2-ACCEPT-1 复审裁决补充——语义优越论证，此条 closed】activation 不变量的目的是 informed writing：写方必须见过内容。legacy 执行时点评估有真洞：同一 model response emit [fs_read X, fs_write X] 批，执行时点评估放行（read 先执行完）但 write 内容生成于模型见到 read 结果之前——informed 字面满足、精神违反。kernel 批决策时点评估要求 activation 先于批存在=read 必在上一轮且模型真见过内容，堵的是真洞不是假严格。代价有界且无死锁：仅自编排边缘多一次往返，activation_missing 是 typed 可重试反馈，activation 在无介入写时不在轮间过期，活锁结构性不可能。复审裁决：接受 deviate 且定性为语义优越于 legacy 的修正非妥协。",
    "spec_anchor": "§3.3.2",
    "status": "closed_by_accept_review"
+  },
+  {
+   "id": "OBS-P4-1",
+   "note": "cancelling 建模为 additive 旗标列 kernel_turns.cancel_intent_seq 而非 state 词表成员：spec §7 裁决原文「新词表值用新列/新表表达，不重建 R1 表」的直接应用——cancelling 本质是取消意图事实（正交于生命状态），列方案在机械上比状态词表更真：terminal 后 intent 留痕可审计，五态矩阵读同一列。 tightening/完成闸/closeout 闸全部读 cancel_intent_seq 单一真源。",
+   "disposition": "solidify",
+   "rationale": "spec §7 明文裁决的 additive 表达路径，非临时权宜"
+  },
+  {
+   "id": "OBS-P4-2",
+   "note": "bash 子进程 SIGTERM 不实施：spec §5.2 tool_batch_active 行原文「可 SIGTERM（执行面细节），但 kernel 不把 kill 当事实证据」——「可」非「须」。kernel 账本语义不因 kill 与否有任何差异（outcome 按 completion observation 分类），已 started effect 跑完照常入账。实施 kill 只省 wall-clock 不改事实，且引入平台相关的进程组管理复杂度；P4 不做的代价是 cancel 后 bash 跑完才 terminal（上界=bash 超时 600s），可用 tightening 后的 lease expiry 路径兜底。",
+   "disposition": "solidify",
+   "rationale": "spec 明示 optional 且账本零差异"
+  },
+  {
+   "id": "OBS-P4-3",
+   "note": "cancel 反压信号通道选择：heartbeat receipt 的 notice 侧信道（Receipt.notice 字段，接受语义不变）。spec §5.2 只冻结「StreamSink false 是唯一反压通道」，signaling 机制留实现。备选（worker 直读 db 投影）被否：破坏 single-writer 纪律边界且引入读连接生命周期管理。notice 通道复用既有 heartbeat 往返，延迟上界=heartbeat 节奏（生产 2s，测试注入 100ms 确定性闭合），心跳本来就是 worker 存续义务不增成本。",
+   "disposition": "solidify",
+   "rationale": "spec 未裁决的实现缝，选机制成本最低且语义最诚实者"
+  },
+  {
+   "id": "OBS-P4-4",
+   "note": "permission cancelled 终态的 decision 列必须 NULL（0090 CHECK 只含 approve_once/deny）：cancel 不是 owner decision——取消语义在 state 列已完整表达，强行落 decision 词会污染 decision 列的取证含义。UpdatePermission mutation 字段相应 Option 化。",
+   "disposition": "solidify",
+   "rationale": "CHECK 词表语义诚实性"
+  },
+  {
+   "id": "OBS-P4-5",
+   "note": "cancelling+lease expiry 的分类偏离标准矩阵：标准路径 outcome_unknown→recovery_wait owner 决策；cancelling 下 spec §5.2 明文「expiry 分类后 terminal interrupted」——owner 已做 cancel 决定不再需要 recovery 决策。effect 保持 outcome_unknown 终态诚实（不洗白为 cancelled）；usage explicit unknown settle 路径不变（FIX-2 纪律延伸）。leased 未 start 行：禁 redispatch（再 lease 即违背不复活），effect cancelled+usage void 事实不变。",
+   "disposition": "deviate",
+   "rationale": "spec §5.2 原文路径，非实现自由发挥"
   }
  ],
  "zero_divergences_statement": "T1 零分歧维持。T2 登记一处有意分歧 DIV-T2-1（activation 评估时点，fail-closed 方向）。",

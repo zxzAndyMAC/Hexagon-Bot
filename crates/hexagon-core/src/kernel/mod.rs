@@ -54,6 +54,8 @@ pub const CMD_HEARTBEAT_EFFECT: &str = "HeartbeatEffect";
 pub const CMD_COMPLETE_EFFECT: &str = "CompleteEffect";
 pub const CMD_RESOLVE_PERMISSION: &str = "ResolvePermission";
 pub const CMD_SCAN_RECOVERY: &str = "ScanRecovery";
+/// R2-P4 cancel（spec §5.2）：owner 显式终局意图，high lane。
+pub const CMD_CANCEL_TURN: &str = "CancelTurn";
 pub const CMD_COMMIT_STREAM_CHECKPOINT: &str = "CommitStreamCheckpoint";
 pub const CMD_RESOLVE_RECOVERY: &str = "ResolveRecovery";
 // spec §5.1：worker 是 checkpoint 唯一来源——stream 循环内三触发器
@@ -64,6 +66,7 @@ pub const COMMAND_KINDS: &[&str] = &[
     CMD_LEASE_EFFECT,
     CMD_MARK_EFFECT_STARTED,
     CMD_HEARTBEAT_EFFECT,
+    CMD_CANCEL_TURN,
     CMD_COMPLETE_EFFECT,
     CMD_RESOLVE_PERMISSION,
     CMD_SCAN_RECOVERY,
@@ -93,6 +96,9 @@ pub const EV_USAGE_SETTLED: &str = "usage_settled";
 pub const EV_USAGE_VOIDED: &str = "usage_voided";
 pub const EV_STREAM_CHECKPOINT_COMMITTED: &str = "stream_checkpoint_committed";
 pub const EV_TURN_TERMINAL: &str = "turn_terminal";
+/// R2-P4：cancel intent commit 事实——一旦落库后续 completion winner
+/// 不得复活 turn（spec §5.2 核心语义）。
+pub const EV_TURN_CANCEL_COMMITTED: &str = "turn_cancel_committed";
 pub const EV_RECOVERY_REQUIRED: &str = "recovery_required";
 pub const EV_RECOVERY_RESOLVED: &str = "recovery_resolved";
 
@@ -138,6 +144,7 @@ pub const EVENT_KINDS: &[&str] = &[
     EV_USAGE_VOIDED,
     EV_STREAM_CHECKPOINT_COMMITTED,
     EV_TURN_TERMINAL,
+    EV_TURN_CANCEL_COMMITTED,
     EV_RECOVERY_REQUIRED,
     EV_RECOVERY_RESOLVED,
     EV_EFFECT_RETRY_COMMITTED,
@@ -158,18 +165,21 @@ pub fn known_event_kind(kind: &str) -> bool {
 mod tests {
     #[test]
     fn vocabulary_is_complete_and_unique() {
-        assert_eq!(super::COMMAND_KINDS.len(), 10);
-        assert_eq!(super::EVENT_KINDS.len(), 26);
+        // R2-P4 行为变更说明（测试守门纪律）：CancelTurn+turn_cancel_committed
+        // 入词表（spec §5.2 毕业），计数 10→11/26→27；R1 时代「未纳入」
+        // 负向断言随毕业反转为正向。
+        assert_eq!(super::COMMAND_KINDS.len(), 11);
+        assert_eq!(super::EVENT_KINDS.len(), 27);
         let mut cmds = super::COMMAND_KINDS.to_vec();
         cmds.sort_unstable();
         cmds.dedup();
-        assert_eq!(cmds.len(), 10, "command kinds must be unique");
+        assert_eq!(cmds.len(), 11, "command kinds must be unique");
         let mut evs = super::EVENT_KINDS.to_vec();
         evs.sort_unstable();
         evs.dedup();
-        assert_eq!(evs.len(), 26, "event kinds must be unique");
+        assert_eq!(evs.len(), 27, "event kinds must be unique");
         assert!(super::known_command_kind("SubmitTurn"));
-        assert!(!super::known_command_kind("CancelTurn")); // spec §2.3：未纳入 R1
+        assert!(super::known_command_kind("CancelTurn")); // R2-P4：spec §5.2 毕业
         assert!(super::known_event_kind("turn_terminal"));
         assert!(!super::known_event_kind("turn_admission_rejected")); // spec §4.6：receipt 承载
     }
@@ -207,3 +217,5 @@ mod r2p1_tests;
 mod r2p2_tests;
 #[cfg(test)]
 mod r2p3_tests;
+#[cfg(test)]
+mod r2p4_tests;

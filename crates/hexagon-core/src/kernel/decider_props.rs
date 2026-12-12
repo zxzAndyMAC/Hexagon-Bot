@@ -77,6 +77,7 @@ proptest! {
             lease_duration_ms: 1000,
             lease_expires_wall_ms: 1000,
             heartbeat_seq: existing_seq,
+            last_heartbeat_wall_ms: 0,
             started_wall_ms: Some(1),
             completed_wall_ms: None,
             state: "started".into(),
@@ -154,6 +155,7 @@ proptest! {
             lease_duration_ms: 1000,
             lease_expires_wall_ms: 1000,
             heartbeat_seq: seq - 1,
+            last_heartbeat_wall_ms: 0,
             started_wall_ms: Some(1),
             completed_wall_ms: None,
             state: "started".into(),
@@ -335,6 +337,7 @@ fn fixture_write_effect_snapshot(effect_id: &str, attempt_no: i64) -> DeciderSna
             lease_duration_ms: 1000,
             lease_expires_wall_ms: 1000,
             heartbeat_seq: 0,
+            last_heartbeat_wall_ms: 0,
             started_wall_ms: Some(1),
             completed_wall_ms: None,
             state: "started".into(),
@@ -442,6 +445,7 @@ proptest! {
                             lease_duration_ms: 1000,
                             lease_expires_wall_ms: 1000,
                             heartbeat_seq: 0,
+                            last_heartbeat_wall_ms: 0,
                             started_wall_ms: Some(1),
                             completed_wall_ms: None,
                             state: "started".into(),
@@ -491,7 +495,7 @@ proptest! {
     #[test]
     fn lease_requires_authorization_witness_independent_of_state(
         witness_present in proptest::bool::ANY,
-        surface in 0u8..4,
+        surface in 0u8..5,
     ) {
         let mut snap = DeciderSnapshot::default();
         // R2-FIX-1（R2-ACCEPT-1 concern 1）：攻击用例扩展到真实毕业面
@@ -507,6 +511,9 @@ proptest! {
             ),
             1 => ("fs_write", json!({"path":"src/x.txt","content":"y"}), true),
             2 => ("fs_patch", json!({"path":"src/x.txt","edits":[]}), true),
+            // R2-P4 T3：bash 真实毕业面进攻击矩阵——窄分类 Ask 类必须
+            // witness（kind 词表纯函数闸，复审明示勿留 Unsupported 盲区）。
+            3 => ("bash", json!({"cmd":"echo hi"}), true),
             _ => ("fs_read", json!({"path":"seed.txt"}), false),
         };
         let is_write = permissioned;

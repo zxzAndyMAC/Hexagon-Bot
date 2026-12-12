@@ -79,6 +79,7 @@ fn start_fixture_runtime(layout: &FixtureLayout, provider: Arc<ScriptedProvider>
         tool_exec: None,
         token_log_path: None,
         clock: None,
+        heartbeat_interval_ms: None,
     })
     .unwrap()
 }

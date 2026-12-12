@@ -418,6 +418,7 @@ pub fn run_kernel_fixture(
         }),
         token_log_path: None,
         clock: None,
+        heartbeat_interval_ms: None,
     })
     .unwrap();
     // configure：evidence 全部由 harness 在 command 外收集（spec §2.5）。
