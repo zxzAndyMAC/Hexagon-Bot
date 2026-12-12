@@ -383,6 +383,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0096_kernel_r2_epoch_import",
         include_str!("../migrations/0096_kernel_r2_epoch_import.sql"),
     ),
+    (
+        "0097_kernel_r2_exporter",
+        include_str!("../migrations/0097_kernel_r2_exporter.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

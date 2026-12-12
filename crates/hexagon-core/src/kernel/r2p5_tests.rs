@@ -640,3 +640,64 @@ fn waterline_baseline_over_cap_rejects() {
     assert!(!fits, "rejection inputs must replay to rejection");
     rt.shutdown();
 }
+
+// ---------- R2-P5c exporter（spec §4.3）----------
+
+/// 承重墙钉死：kernel turn 的 owner instruction 与最终 assistant 文本
+/// 翻译成 legacy messages 行（source='kernel' 标记+因果键幂等）——
+/// 切回 legacy 后上下文连续性依赖此形状。幂等重放不双写。
+#[test]
+fn exporter_translates_turn_messages_with_source_marking() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    assert_eq!(
+        configure(&rt, production_evidence(&layout)).status,
+        ReceiptStatus::Accepted
+    );
+    let receipt = rt.submit(
+        super::CMD_SUBMIT_TURN,
+        "prod-turn-export".into(),
+        json!({
+            "agent_id": "agent-prod",
+            "instruction": "export me",
+            "initial_request": production_request(1),
+        }),
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted);
+    let db_path = layout.root.join(".hexagon/state.db");
+    let outcome = wait_terminal_outcome(&db_path);
+    assert_eq!(outcome, "finished");
+    // 确定性 drain（不依赖异步 wiring 时序）+幂等重放两轮。
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    // 异步 wiring（dispatcher notice 循环）可能已先行 drain——两轮
+    // 手动 drain 证幂等终态，不断言首轮计数（时序竞争无意义）。
+    let _ = super::exporter::drain(&conn, "p_kernel_r1").unwrap();
+    let n2 = super::exporter::drain(&conn, "p_kernel_r1").unwrap();
+    let rows: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT author, body, COALESCE(source,'') FROM messages WHERE project_id='p_kernel_r1' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2, "instruction+final answer, no dup: {rows:?}");
+    assert_eq!(rows[0].0, "owner");
+    assert_eq!(rows[0].1, "export me");
+    assert_eq!(rows[1].0, "agent-prod");
+    assert!(
+        rows[1].1.contains(crate::kernel::FINAL_TEXT),
+        "final assistant text must materialize: {:?}",
+        rows[1].1
+    );
+    for (_, _, source) in &rows {
+        assert_eq!(
+            source, "kernel",
+            "source marking is the filterable discipline"
+        );
+    }
+    // 幂等：第二轮 drain 零新增（translated 行全部已盖章+因果键去重）。
+    assert_eq!(n2, 0);
+    rt.shutdown();
+}

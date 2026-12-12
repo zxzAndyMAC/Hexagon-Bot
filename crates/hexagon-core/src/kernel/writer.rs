@@ -409,6 +409,17 @@ impl KernelWriter {
                 )
                 .map_err(|_| "event_insert_failed")?;
             ordinal_to_seq.push(self.conn.last_insert_rowid());
+            // export outbox 同事务（spec §4.3 原子纪律）：崩溃只丢
+            // postcommit 翻译不丢事实——恢复重放未翻译行补齐。全 kind
+            // 登记：kernel_events 是永久真相，outbox 只是 cursor 机制，
+            // drain 对无映射 kind 标无操作完成不丢信息（重放永远可从
+            // seq 0 重建投影）。
+            self.conn
+                .execute(
+                    "INSERT INTO kernel_export_outbox(project_id,event_seq,kind) VALUES(?1,?2,?3)",
+                    rusqlite::params![self.project_id, self.conn.last_insert_rowid(), ev.kind],
+                )
+                .map_err(|_| "outbox_insert_failed")?;
         }
         // 3. projection/outbox mutations。
         for m in &batch.mutations {

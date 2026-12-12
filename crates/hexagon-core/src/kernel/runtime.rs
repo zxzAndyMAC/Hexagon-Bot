@@ -229,6 +229,7 @@ impl Dispatcher {
         // 启动即扫一遍（ConfigureKernel 前的命令面不存在 pending effect，
         // 但 recovery 重启路径有——spec §6.5 pending 无 lease 可重新 dispatch）。
         self.scan();
+        let _ = super::exporter::drain(&self.read_conn, &self.project_id);
         let mut last_live_scan = std::time::Instant::now();
         let mut live_scan_seq: i64 = 0;
         loop {
@@ -236,7 +237,14 @@ impl Dispatcher {
                 break;
             }
             match notice_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(_) => self.scan(),
+                Ok(_) => {
+                    self.scan();
+                    // exporter drain（spec §4.3）：postcommit 异步翻译
+                    // 落 legacy 读模型——commit-notice 是天然触发面，lag
+                    // 即 notice 周期量级。崩溃遗漏由下次 drain 重放补齐
+                    //（outbox 未翻译行幂等 cursor，投影永远可重建）。
+                    let _ = super::exporter::drain(&self.read_conn, &self.project_id);
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }

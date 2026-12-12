@@ -16,6 +16,7 @@ pub mod clock;
 pub mod cmd;
 pub mod crash_hooks;
 pub mod decider;
+pub mod exporter;
 #[cfg(test)]
 pub mod fixture;
 pub mod fixture_write;
