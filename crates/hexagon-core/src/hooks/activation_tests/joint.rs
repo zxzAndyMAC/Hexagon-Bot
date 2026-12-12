@@ -1120,16 +1120,85 @@ fn revision_old_0077_two_attempts_then_only_new_receipt_is_linked() {
     // leftover row as current. create_migrated_until was evaluated and rejected:
     // it builds an empty schema-only db, while this test needs the rows real
     // turns just persisted (envelopes, deliveries, usage scope).
-    wb.db
-        .conn()
-        .execute_batch(
-            "DROP TABLE hook_skill_delivery_attempts;
-    ALTER TABLE hook_skill_receipts DROP COLUMN freeze_state;
-    DELETE FROM schema_migrations WHERE version='0078_hook_skill_delivery_attempts';
-    DELETE FROM schema_migrations WHERE version='0079_hook_skill_freeze_state';
-    UPDATE usage SET origin_ref=NULL WHERE record_kind='request';",
-        )
-        .unwrap();
+    // Strip every post-0077 artifact by diffing against a scratch 0077 schema,
+    // not by hard-coding: 2026-12-12 the R2 kernel migrations (0090-0097) broke
+    // this test deterministically in two full legs because the hard-coded strip
+    // predated them — open_current probes MIGRATIONS.last() (0097 since R2-P5c),
+    // whose row survived untouched, so the downgrade stopped erroring and the
+    // failure masqueraded as a flake. A future post-0077 migration must make
+    // this strip fail loudly at diff time, never silently pass.
+    {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let scratch = crate::db::Db::create_migrated_until(
+            &scratch_dir.path().join("s0077.db"),
+            "0077_hook_skill_receipts",
+        );
+        let inventory = |conn: &rusqlite::Connection| -> (
+            std::collections::BTreeMap<String, Vec<String>>,
+            Vec<String>,
+        ) {
+            let mut st = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                )
+                .unwrap();
+            let tables: Vec<String> = st
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut cols = std::collections::BTreeMap::new();
+            for t in &tables {
+                let mut cst = conn
+                    .prepare(&format!("PRAGMA table_info(\"{t}\")"))
+                    .unwrap();
+                let names: Vec<String> = cst
+                    .query_map([], |r| r.get(1))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                cols.insert(t.clone(), names);
+            }
+            let versions: Vec<String> = conn
+                .prepare("SELECT version FROM schema_migrations")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            (cols, versions)
+        };
+        let (scratch_cols, scratch_versions) = inventory(&scratch);
+        let (fixture_cols, _) = inventory(wb.db.conn());
+        let mut strip = String::from("PRAGMA foreign_keys=OFF;\n");
+        for (table, cols) in &fixture_cols {
+            // id_counters is runtime-lazily created (next_id), not migration-owned:
+            // a real 0077 host has it with live counter state — dropping it reset
+            // request ids and collided usage.request_id on the post-downgrade turn.
+            if table == "id_counters" {
+                continue;
+            }
+            match scratch_cols.get(table) {
+                None => strip.push_str(&format!("DROP TABLE \"{table}\";\n")),
+                Some(want) => {
+                    for c in cols.iter().filter(|c| !want.contains(c)) {
+                        strip.push_str(&format!("ALTER TABLE \"{table}\" DROP COLUMN \"{c}\";\n"));
+                    }
+                }
+            }
+        }
+        let keep = scratch_versions
+            .iter()
+            .map(|v| format!("'{v}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        strip.push_str(&format!(
+            "DELETE FROM schema_migrations WHERE version NOT IN ({keep});\n"
+        ));
+        strip.push_str("UPDATE usage SET origin_ref=NULL WHERE record_kind='request';\n");
+        strip.push_str("PRAGMA foreign_keys=ON;");
+        wb.db.conn().execute_batch(&strip).unwrap();
+    }
     let parents: i64 = wb
         .db
         .conn()
