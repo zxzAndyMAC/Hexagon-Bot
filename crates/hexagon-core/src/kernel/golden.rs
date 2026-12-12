@@ -514,7 +514,10 @@ pub fn run_kernel_fixture(
 }
 
 pub fn wait_kernel_turn(db_path: &std::path::Path, want: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // deadline 5s→30s（R2-ACCEPT-1-DELTA 程序裁决一行根治）：这是保险
+    // 非同步机制——状态到达即返回，30s 只在真卡死时兜底。5s 在机器级
+    // 调度饥饿（重烧让路时段）下误报，flake 定性证据链被污染。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         if let Ok(conn) = rusqlite::Connection::open(db_path) {
             let state: Option<String> = conn
