@@ -201,8 +201,11 @@ fn narrow_classify_fail_closed_on_random_inputs() {
             super::decider::NarrowClass::Unsupported => {
                 prop_assert!(!is_exact_write, "exact grammar input must never fall to unsupported");
             }
-            super::decider::NarrowClass::Allow | super::decider::NarrowClass::Deny => {
-                prop_assert!(false, "bare narrow_classify must never allow/deny in evidence era");
+            super::decider::NarrowClass::Allow
+            | super::decider::NarrowClass::Deny
+            | super::decider::NarrowClass::ActivationMissing
+            | super::decider::NarrowClass::CaptureMissing => {
+                prop_assert!(false, "bare narrow_classify must never allow/deny/gate in evidence era");
             }
         }
     });

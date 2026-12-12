@@ -116,6 +116,10 @@ pub struct BatchItemRow {
     /// promotion 重算——本字段是唯一权威。0093 前的行（R1 时代影子库）
     /// 为 None，promotion 对 None fail-closed。
     pub permission_class: Option<String>,
+    /// writeguard capture manifest（byte-exact JSON string，0094）——批
+    /// 决策期落库，promotion 路径创建 effect 时嵌入 input（spec §3.3.2
+    /// capture evidence 进 permission_requested/执行链）。
+    pub writeguard_capture: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +147,9 @@ pub struct DeciderSnapshot {
     /// 必须复用采集侧同一路径字符串（evidence key 是路径字符串）。
     /// 缺席=fs_read 全 fail-closed Deny（无根不猜）。
     pub config_repo_root: Option<String>,
+    /// R2-P3 T2：configure evidence 冻结的 ownership globs——写面判定
+    /// 的 glob 匹配输入。缺席=None=空集语义（legacy：空 globs 不越权）。
+    pub config_owned_globs: Option<serde_json::Value>,
     pub turns: HashMap<String, TurnRow>,
     pub messages: HashMap<String, Vec<MessageRow>>, // turn_id -> ordered by seq
     pub effects: HashMap<String, EffectRow>,
@@ -162,6 +169,38 @@ pub struct DeciderSnapshot {
     /// witness 的 seq 必然 < 本次 lease 事件 seq（lease seq 在 commit 时
     /// 分配且 > max_event_seq），故 seq 序不等式由装载边界结构性保证。
     pub authorized_effects: HashMap<String, i64>,
+    /// R2-P3 T2：read_activation 投影——(turn_id, path_canonical) → 最新
+    /// 未失效激活。kernel 时代每 turn 自为 activation root（无跨 role 共享
+    /// 账本——窄文法无 subagent 激活树），故键就是 turn_id。
+    pub activations: HashMap<(String, String), ActivationRow>,
+    /// R2-P3 remember kernel 原生（spec §3.3.4）：kernel_permission_rules
+    /// 投影——decider 纯匹配的输入面。
+    pub permission_rules: Vec<PermissionRuleRow>,
+}
+
+/// kernel_permission_rules 投影行（0094，spec §3.3.4）。
+#[derive(Debug, Clone)]
+pub struct PermissionRuleRow {
+    pub rule_id: String,
+    pub tool: String,
+    pub shape: String,
+    pub effect: String,
+    pub scope: String,
+    pub agent_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub provenance: String,
+}
+
+/// kernel_read_activations 投影行（0094）。
+#[derive(Debug, Clone)]
+pub struct ActivationRow {
+    pub activation_id: String,
+    pub turn_id: String,
+    pub path_canonical: String,
+    pub digest: Option<String>,
+    pub byte_len: i64,
+    pub read_attempt_id: String,
+    pub created_event_seq: i64,
 }
 
 fn json_parse(s: String) -> Value {
@@ -209,6 +248,16 @@ pub fn load_snapshot(
             |r| r.get::<_, String>(0),
         )
         .ok();
+
+    snap.config_owned_globs = conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.evidence.owned_globs') FROM kernel_events
+             WHERE project_id=?1 AND kind='kernel_configured' ORDER BY seq DESC LIMIT 1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
 
     {
         let mut st = conn.prepare(
@@ -369,7 +418,7 @@ pub fn load_snapshot(
     }
     {
         let mut st = conn.prepare(
-            "SELECT batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,status,effect_id,canonical_result_json,permission_class FROM kernel_tool_batch_items WHERE project_id=?1",
+            "SELECT batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,status,effect_id,canonical_result_json,permission_class,writeguard_capture FROM kernel_tool_batch_items WHERE project_id=?1",
         )?;
         let rows = st.query_map([project_id], |r| {
             Ok(BatchItemRow {
@@ -383,6 +432,7 @@ pub fn load_snapshot(
                 effect_id: r.get(7)?,
                 canonical_result_json: r.get::<_, Option<String>>(8)?.map(json_parse),
                 permission_class: r.get(9)?,
+                writeguard_capture: r.get(10)?,
             })
         })?;
         for row in rows {
@@ -442,5 +492,49 @@ pub fn load_snapshot(
             }
         }
     }
+    // R2-P3 T2：read_activation 投影——未失效行按 (turn,path) 取最新。
+    {
+        let mut st = conn.prepare(
+            "SELECT activation_id,turn_id,path_canonical,digest,byte_len,read_attempt_id,created_event_seq
+             FROM kernel_read_activations WHERE project_id=?1 AND invalidated_event_seq IS NULL
+             ORDER BY created_event_seq ASC",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(ActivationRow {
+                activation_id: r.get(0)?,
+                turn_id: r.get(1)?,
+                path_canonical: r.get(2)?,
+                digest: r.get(3)?,
+                byte_len: r.get(4)?,
+                read_attempt_id: r.get(5)?,
+                created_event_seq: r.get(6)?,
+            })
+        })?;
+        for row in rows.flatten() {
+            // ASC 序遍历覆写=同键最新者胜出。
+            snap.activations
+                .insert((row.turn_id.clone(), row.path_canonical.clone()), row);
+        }
+    }
+
+    {
+        let mut st = conn.prepare(
+            "SELECT rule_id,tool,shape,effect,scope,agent_id,turn_id,provenance FROM kernel_permission_rules WHERE project_id=?1",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok(PermissionRuleRow {
+                rule_id: r.get(0)?,
+                tool: r.get(1)?,
+                shape: r.get(2)?,
+                effect: r.get(3)?,
+                scope: r.get(4)?,
+                agent_id: r.get(5)?,
+                turn_id: r.get(6)?,
+                provenance: r.get(7)?,
+            })
+        })?;
+        snap.permission_rules = rows.flatten().collect();
+    }
+
     Ok(snap)
 }

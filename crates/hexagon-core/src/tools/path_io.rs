@@ -511,3 +511,62 @@ impl PathIo for ReplayIo<'_> {
     }
     // diag_note 默认 no-op——决策面事实由 kernel 事件承载。
 }
+
+// ---------- fs_write/fs_patch 写面判定纯核（T2） ----------
+
+/// `builtin.rs` FsWrite::builtin_deny 纯核（R2-P3 T2）。控制流逐行复刻：
+/// repo_path 逃逸→canonical strip root 得 relative→permission_rule 词表→
+/// agent_policy 词表→sensitive。返回 Some(reason)=拒，None=通过本层。
+/// ownership 判定独立（glob 匹配纯函数不需要 io——但它消费 repo_path
+/// 结果，故也走本模块 evidence 链）。
+pub fn core_fs_write_builtin_deny(io: &dyn PathIo, root: &Path, raw: &str) -> Option<String> {
+    let resolved = match core_repo_path(io, root, raw) {
+        Ok(path) => path,
+        Err(_) => return Some("path escapes repo root".into()),
+    };
+    let root_c = io.canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical = io.canonicalize(&resolved).unwrap_or(resolved.clone());
+    let relative = canonical
+        .strip_prefix(&root_c)
+        .unwrap_or(&canonical)
+        .to_string_lossy()
+        .into_owned();
+    let p = relative.as_str();
+    if crate::tools::is_permission_rule_path(p) {
+        return Some("agents cannot modify permission rules".into());
+    }
+    if crate::tools::is_agent_policy_path(p) {
+        return Some("skill/policy files are owner-managed".into());
+    }
+    if core_sensitive_file_path(io, &canonical) {
+        return Some("sensitive files are not writable by agents".into());
+    }
+    None
+}
+
+/// legacy violates_ownership 的写面纯核（permissions.rs:1156）：输入路径经
+/// repo_path 解析后 strip root，对 owned_globs 做 glob_match——全链唯一
+/// I/O 是 repo_path/canonicalize（走 io 接口）。返回 true=越权。
+/// 注意 legacy 原义：repo_path 失败即 true（越权 fail-closed）。
+pub fn core_write_ownership_violates(
+    io: &dyn PathIo,
+    root: &Path,
+    raw: &str,
+    owned_globs: &[String],
+) -> bool {
+    if owned_globs.is_empty() {
+        return false;
+    }
+    let Ok(resolved) = core_repo_path(io, root, raw) else {
+        return true;
+    };
+    let root_c = io.canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let path: String = resolved
+        .strip_prefix(&root_c)
+        .unwrap_or(&resolved)
+        .to_string_lossy()
+        .into_owned();
+    !owned_globs
+        .iter()
+        .any(|g| crate::tools::glob_match(g, &path))
+}

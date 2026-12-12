@@ -1,8 +1,16 @@
 {
   "schema": "r2p3-divergence-registry/v1",
   "spec": "rearch-r2-spec §3.3 分歧登记处（R2-REV N3）：对拍 oracle 是 legacy classifier 本身——parity 空 diff 证明一致不证明正确。每处 legacy 可疑判定逐条裁决：solidify（固化，有意 parity）/deviate（修正并有意分歧，kernel 偏离登记理由）。空表必须明示。",
-  "entries": [],
-  "zero_divergences_statement": "T1 对拍开发运行期间（10k 随机+proptest 对抗+symlink 逃逸面）未发现 legacy 可疑判定——agent_read_path 链的判定在全部用例上与设计意图一致。T2/remember 对拍推进时继续登记。",
+  "entries": [
+    {
+      "id": "DIV-T2-1",
+      "note": "activation 门的评估时点：kernel 在批决策期判定（evidence 时代的唯一证据时点），legacy 在执行前逐 tools 判定。后果：同一 batch 内先 fs_read 后 fs_write 的序列，kernel 在批决策时 activation 尚不存在→write 得 activation_missing typed 反馈，模型下一轮重试即过（此时 read 已完成 activation 落库）。legacy 同序列一轮直通。方向 fail-closed，代价是极端编排多一次模型往返；不错误放行任何未读写。",
+      "disposition": "deviate",
+      "rationale": "证据时代批决策不可重算与执行时点精确对齐不可兼得；选择 fail-closed+可重试 typed 反馈。promotion 时点重估需要 evidence 随 batch item durable 化——留给 P4+ 的改进面。",
+      "spec_anchor": "§3.3.2"
+    }
+  ],
+  "zero_divergences_statement": "T1 零分歧维持。T2 登记一处有意分歧 DIV-T2-1（activation 评估时点，fail-closed 方向）。",
   "observations_not_divergences": [
     {
       "id": "OBS-T1-1",
@@ -12,6 +20,26 @@
     {
       "id": "OBS-T1-2",
       "note": "fs_read 的 ownership 判定在 legacy decision pipeline 中不适用（violates_ownership 只管 fs_write/fs_patch/artifact_write 写面）——T1 纯读面不含 ownership 检查是 legacy 原义不是 kernel 简化。",
+      "disposition": "documented"
+    },
+    {
+      "id": "OBS-T2-1",
+      "note": "activation_missing/capture_missing 的 batch item status 落 'failed' 而非新词表——0090 CHECK 约束 SQLite 不可 additive 扩展，重建表违背 spec §7 additive 优先；typed 语义由 result_class/permission_class/canonical_result 三面完整承载，terminal 扫描对 failed 本就闭合。",
+      "disposition": "documented"
+    },
+    {
+      "id": "OBS-T2-2",
+      "note": "remember allow 不豁免 writeguard capture/verify 与 activation 前置——legacy 同语义（capture 内联 precondition 在 remembered 路径同样执行）；kernel 规则层只影响 ask/allow 判定不影响证据链。",
+      "disposition": "documented"
+    },
+    {
+      "id": "OBS-T2-3",
+      "note": "kernel 时代 activation 按 turn 键控（每 turn 自为 activation root——窄文法无 subagent 跨 role 激活树）；legacy readstate 账本跨 role 共享是宽文法面，kernel 窄文法内无对应语义损失。",
+      "disposition": "documented"
+    },
+    {
+      "id": "OBS-T2-4",
+      "note": "epoch import 的 legacy stage_run_id 映射到 kernel rule turn_id——legacy activation scope 的 stage_run 与 kernel turn 是近似映射不是等价；窄文法单 turn 语义下行为一致。",
       "disposition": "documented"
     }
   ]

@@ -187,6 +187,7 @@ pub enum Mutation {
         canonical_result_json: Option<Value>,
         placeholder_reason: Option<String>,
         permission_class: NarrowClass,
+        writeguard_capture: Option<String>,
         created_event_ordinal: usize,
         updated_event_ordinal: usize,
     },
@@ -200,6 +201,38 @@ pub enum Mutation {
         canonical_result_json: Option<Value>,
         placeholder_reason: Option<String>,
         updated_event_ordinal: usize,
+    },
+    /// R2-P3 T2：fs_read winner completion 的激活事实写入（spec §3.3.2
+    /// read_activation fact）。
+    InsertActivation {
+        activation_id: String,
+        turn_id: String,
+        path_canonical: String,
+        digest: Option<String>,
+        byte_len: i64,
+        read_attempt_id: String,
+        event_ordinal: usize,
+    },
+    /// R2-P3 remember（spec §3.3.4）：owner 裁决带 remember_shape 或
+    /// epoch import 写入 kernel 原生 rule。
+    InsertPermissionRule {
+        rule_id: String,
+        tool: String,
+        shape: String,
+        effect: String,
+        scope: String,
+        agent_id: Option<String>,
+        turn_id: Option<String>,
+        provenance: String,
+        wall_ms: i64,
+        event_ordinal: usize,
+    },
+    /// 写 completion 使同 (turn,path) 旧激活失效（legacy readstate 账本
+    /// 覆盖语义）。
+    InvalidateActivations {
+        turn_id: String,
+        path_canonical: String,
+        event_ordinal: usize,
     },
     InsertPermission {
         permission_id: String,
@@ -509,15 +542,49 @@ fn decide_configure(
             "evidence": cmd.payload["evidence"].clone(),
         }),
     };
-    DecisionBatch::accepted(
-        vec![event],
-        vec![Mutation::UpsertRuntimeMode {
-            mode,
-            updated_by: cmd.actor_id.clone(),
-            updated_wall_ms: cmd.received_wall_ms,
-            epoch_event_ordinal: 0,
-        }],
-    )
+    // R2-P3 epoch import（spec §3.3.4）：legacy permission_rules 在 epoch
+    // 一次性快照进 kernel 原生表——之后两系统有意分叉不回写。import 幂等
+    // 靠 configure 的单次性（重复 configure 的 rule_id deterministic 撞
+    // PK 在 writer 层失败——kernel configure 本就一次性语义）。
+    let mut rule_mutations = Vec::new();
+    if let Some(rules) = cmd.payload["evidence"]["legacy_rules"].as_array() {
+        for (i, rule) in rules.iter().enumerate() {
+            let (Some(tool), Some(shape), Some(effect)) = (
+                rule["tool"].as_str(),
+                rule["shape"].as_str(),
+                rule["effect"].as_str(),
+            ) else {
+                continue;
+            };
+            if shape.is_empty() || !matches!(effect, "allow" | "deny") {
+                continue;
+            }
+            let scope = rule["scope"].as_str().unwrap_or("project");
+            if !matches!(scope, "project" | "activation") {
+                continue;
+            }
+            rule_mutations.push(Mutation::InsertPermissionRule {
+                rule_id: format!("epoch-import-{i}"),
+                tool: tool.into(),
+                shape: shape.into(),
+                effect: effect.into(),
+                scope: scope.into(),
+                agent_id: rule["agent_id"].as_str().map(|s| s.to_string()),
+                turn_id: rule["stage_run_id"].as_str().map(|s| s.to_string()),
+                provenance: "epoch_import".into(),
+                wall_ms: cmd.received_wall_ms,
+                event_ordinal: 0,
+            });
+        }
+    }
+    let mut all_mutations = rule_mutations;
+    all_mutations.push(Mutation::UpsertRuntimeMode {
+        mode,
+        updated_by: cmd.actor_id.clone(),
+        updated_wall_ms: cmd.received_wall_ms,
+        epoch_event_ordinal: 0,
+    });
+    DecisionBatch::accepted(vec![event], all_mutations)
 }
 
 // ---------- SubmitTurn ----------
@@ -813,6 +880,13 @@ pub enum NarrowClass {
     /// 决策期 terminal，typed denial 反馈，不 lease 不问 owner。fail-closed
     /// 含 evidence 缺失/不足（证据时代不问 owner 补证据）。
     Deny,
+    /// R2-P3 T2：写目标存在但无未失效 read_activation——typed 反馈让
+    /// 模型先读后写（legacy readstate NotRead/Changed 同语义位）。这不是
+    /// 路径判定拒绝：路径合法，前置缺失——修好可重试。
+    ActivationMissing,
+    /// R2-P3 T2：writeguard capture evidence 缺失——审批无法绑定 durable
+    /// manifest，fail-closed 不 lease（spec §3.3.2 缺证据不猜）。
+    CaptureMissing,
 }
 
 /// class 的稳定字符串形（kernel_batch_items.permission_class 列+事件 payload）。
@@ -822,6 +896,8 @@ pub fn narrow_class_str(class: NarrowClass) -> &'static str {
         NarrowClass::Ask => "risk_exec_default_ask",
         NarrowClass::Unsupported => "unsupported_in_r1",
         NarrowClass::Deny => "denied_in_r2",
+        NarrowClass::ActivationMissing => "activation_missing",
+        NarrowClass::CaptureMissing => "capture_missing",
     }
 }
 
@@ -831,13 +907,21 @@ pub fn narrow_class_parse(s: &str) -> Option<NarrowClass> {
         "risk_exec_default_ask" => Some(NarrowClass::Ask),
         "unsupported_in_r1" => Some(NarrowClass::Unsupported),
         "denied_in_r2" => Some(NarrowClass::Deny),
+        "activation_missing" => Some(NarrowClass::ActivationMissing),
+        "capture_missing" => Some(NarrowClass::CaptureMissing),
         _ => None,
     }
 }
 
 /// 决策期 terminal 的 class（item 永不 lease/执行，canonical result 决策期就位）。
 pub fn narrow_class_decision_terminal(class: NarrowClass) -> bool {
-    matches!(class, NarrowClass::Unsupported | NarrowClass::Deny)
+    matches!(
+        class,
+        NarrowClass::Unsupported
+            | NarrowClass::Deny
+            | NarrowClass::ActivationMissing
+            | NarrowClass::CaptureMissing
+    )
 }
 
 pub fn narrow_classify(tool_name: &str, input: &Value) -> NarrowClass {
@@ -880,6 +964,100 @@ pub fn classify_fs_read_evidence(
         Ok(_) => NarrowClass::Allow,
         Err(_) => NarrowClass::Deny,
     }
+}
+
+/// R2-P3 T2：fs_write/fs_patch 的 evidence 回放分类。legacy 语义链：
+/// builtin deny（逃逸/permission_rule/agent_policy/sensitive）→Deny；
+/// ownership 越权→Deny；两关全过→Ask（WriteLocal 风险类——approval
+/// mode 的 Assisted 细分是 kernel 未建模面，spec §3.3 总防线 fail-closed
+/// 到 ask 绝不猜；remembered allow 的豁免在 rule 匹配层不在本函数）。
+/// activation 前置缺失不是本层职责——那是 typed 反馈链（read-first
+/// 是 precondition 语义不是路径判定）。
+pub fn classify_fs_write_evidence(
+    repo_root: &std::path::Path,
+    input: &Value,
+    evidence: Option<&crate::tools::path_io::IoEvidence>,
+    owned_globs: &[String],
+) -> NarrowClass {
+    if input["path"].as_str().is_none() {
+        return NarrowClass::Unsupported;
+    }
+    let Some(ev) = evidence else {
+        return NarrowClass::Deny;
+    };
+    let replay = crate::tools::path_io::ReplayIo { evidence: ev };
+    let raw = input["path"].as_str().unwrap_or("");
+    if crate::tools::path_io::core_fs_write_builtin_deny(&replay, repo_root, raw).is_some() {
+        return NarrowClass::Deny;
+    }
+    if crate::tools::path_io::core_write_ownership_violates(&replay, repo_root, raw, owned_globs) {
+        return NarrowClass::Deny;
+    }
+    NarrowClass::Ask
+}
+
+/// R2-P3 remember 纯匹配（spec §3.3.4）：kernel_permission_rules 投影
+/// 对 (tool,input) 的形状判定——复用 legacy `shape_matches` 同一实现
+/// （glob_match+exact: 前缀语义全仓单源）。scope project 恒真、activation
+/// 要求 rule.turn_id 匹配（kernel 时代 activation=turn）；agent_id 空=通配。
+/// deny 优先于 allow——fail-closed 不对称性：误放行的代价是未审副作用。
+/// 返回 None=无规则命中（不改变分类）。
+fn kernel_rule_verdict(
+    snap: &DeciderSnapshot,
+    turn: &super::schema::TurnRow,
+    tool_name: &str,
+    input: &Value,
+) -> Option<NarrowClass> {
+    let mut allow_hit = false;
+    for rule in &snap.permission_rules {
+        if rule.tool != tool_name {
+            continue;
+        }
+        if let Some(agent) = &rule.agent_id {
+            if *agent != turn.agent_id {
+                continue;
+            }
+        }
+        let scope_ok = match rule.scope.as_str() {
+            "project" => true,
+            "activation" => rule.turn_id.as_deref() == Some(turn.turn_id.as_str()),
+            _ => false,
+        };
+        if !scope_ok {
+            continue;
+        }
+        if !crate::permissions::shape_matches(&rule.shape, tool_name, input) {
+            continue;
+        }
+        if rule.effect == "deny" {
+            return Some(NarrowClass::Deny);
+        }
+        allow_hit = true;
+    }
+    if allow_hit {
+        Some(NarrowClass::Allow)
+    } else {
+        None
+    }
+}
+
+/// T2 activation 门的路径解析：replay evidence 重放 repo_path+
+/// canonicalize，返回目标 canonical 字符串。None=目标不存在（新建文件
+/// 豁免 activation——legacy readstate (_,None)=>Ok 语义）或 evidence
+/// 不足（此时分类层已 fail-closed Deny 不会到达）。
+/// 键一致性：worker 采集侧 collect_activation_evidence 用同一
+/// canonicalize 全链（repo_path 输出再 canonicalize）——两侧同算法。
+fn write_target_canonical(
+    root: &std::path::Path,
+    input: &Value,
+    evidence: Option<&crate::tools::path_io::IoEvidence>,
+) -> Option<String> {
+    let ev = evidence?;
+    let replay = crate::tools::path_io::ReplayIo { evidence: ev };
+    let raw = input["path"].as_str()?;
+    let resolved = crate::tools::path_io::core_repo_path(&replay, root, raw).ok()?;
+    let canonical = crate::tools::path_io::PathIo::canonicalize(&replay, &resolved).ok()?;
+    Some(canonical.to_string_lossy().into_owned())
 }
 
 /// canonical success result（spec §5.3 规则 8）：必须复用 legacy
@@ -925,6 +1103,33 @@ pub fn canonical_deny_result(tool_use_id: &str) -> Value {
     )
 }
 
+/// activation missing 的 typed 反馈——legacy readstate 文案同源语义
+/// （builtin.rs:190 NotRead）：内核文本可 kernel-native 但指令必须同样
+/// 可操作（先 fs_read 再重试）。
+pub fn canonical_activation_missing_result(tool_use_id: &str) -> Value {
+    canonical_error_result(
+        tool_use_id,
+        "activation_missing: target has not been read in this activation. Read it with fs_read first, then retry the edit.".into(),
+    )
+}
+
+/// capture evidence 缺失的 typed 反馈（fail-closed——不写不猜）。
+pub fn canonical_capture_missing_result(tool_use_id: &str) -> Value {
+    canonical_error_result(
+        tool_use_id,
+        "capture_missing_in_r2: writeguard target evidence unavailable; write refused without durable manifest".into(),
+    )
+}
+
+/// WriteConflict 的 typed 反馈（spec §3.3.2）：capture 后目标漂移——
+/// 不执行。legacy WriteConflict 是 NotExecuted 面，kernel typed 化。
+pub fn canonical_write_conflict_result(tool_use_id: &str) -> Value {
+    canonical_error_result(
+        tool_use_id,
+        "write_conflict: target changed since approval was captured; read it again with fs_read and redo the edit against the current content.".into(),
+    )
+}
+
 /// not_started tail placeholder（spec §5.3 规则 8）：复用 evaluation_resume
 /// 同一常量，禁止手抄漂移。
 pub fn canonical_not_started_result(tool_use_id: &str) -> Value {
@@ -951,10 +1156,11 @@ fn tool_effect_insert(
     initial_state: &str,
     wall: i64,
     event_ordinal: usize,
+    writeguard_capture: Option<&str>,
 ) -> (String, Mutation) {
     let logical_identity =
         tool_logical_identity(&turn.turn_id, batch_id, item.ordinal, &item.tool_call_id);
-    let effect_input = json!({
+    let mut effect_input = json!({
         "kind": "tool",
         "tool_name": item.tool_name,
         "tool_call_id": item.tool_call_id,
@@ -962,6 +1168,12 @@ fn tool_effect_insert(
         "ordinal": item.ordinal,
         "input": item.input,
     });
+    // writeguard capture 随 effect durable——执行 worker 的 verify 比对
+    // 基准与 decider 的权威重比对都读此处（spec §3.3.2 capture 入
+    // permission/执行链）。
+    if let Some(capture) = writeguard_capture {
+        effect_input["writeguard_capture"] = Value::String(capture.to_string());
+    }
     let input_sha = crate::kernel::canon::digest_canon(&effect_input).expect("input canonical");
     let effect_resolution = json!({
         "tools_sha256": turn.initial_tools_sha256,
@@ -1100,20 +1312,81 @@ fn decide_tool_batch(
                 // R2-P3 T1：fs_read 的判定走 evidence 回放（worker 采集
                 // 随 completion 携带）；其余工具走窄文法。evidence 缺失
                 // 即 fail-closed Deny——不猜不问。
-                let class = if name == "fs_read" {
+                let class = if matches!(name, "fs_read" | "fs_write" | "fs_patch") {
                     let ev = observation["fs_evidence"][id].as_object().and_then(|v| {
                         serde_json::from_value::<crate::tools::path_io::IoEvidence>(Value::Object(
                             v.clone(),
                         ))
                         .ok()
                     });
-                    match &snap.config_repo_root {
-                        Some(root) => classify_fs_read_evidence(
-                            std::path::Path::new(root),
-                            &input,
-                            ev.as_ref(),
-                        ),
-                        None => NarrowClass::Deny,
+                    let globs: Vec<String> = snap
+                        .config_owned_globs
+                        .as_ref()
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    match (&snap.config_repo_root, name) {
+                        (Some(root), "fs_read") => {
+                            let base = classify_fs_read_evidence(
+                                std::path::Path::new(root),
+                                &input,
+                                ev.as_ref(),
+                            );
+                            if base == NarrowClass::Ask {
+                                kernel_rule_verdict(snap, turn, name, &input).unwrap_or(base)
+                            } else {
+                                base
+                            }
+                        }
+                        (Some(root), _) => {
+                            let base = classify_fs_write_evidence(
+                                std::path::Path::new(root),
+                                &input,
+                                ev.as_ref(),
+                                &globs,
+                            );
+                            // R2-P3 T2 activation 门（spec §3.3.2）：路径判定
+                            // 通过的写目标若存在且无未失效 read_activation→
+                            // typed ActivationMissing（legacy readstate 同
+                            // 语义位）；目标不存在（新建）豁免——legacy
+                            // readstate judge 的 (_, None)=>Ok 语义。
+                            if base != NarrowClass::Ask {
+                                base
+                            } else {
+                                let canonical = write_target_canonical(
+                                    std::path::Path::new(root),
+                                    &input,
+                                    ev.as_ref(),
+                                );
+                                let gated = if let Some(canon) = canonical {
+                                    let key = (turn.turn_id.clone(), canon);
+                                    if !snap.activations.contains_key(&key) {
+                                        NarrowClass::ActivationMissing
+                                    } else {
+                                        base
+                                    }
+                                } else {
+                                    // 目标不存在（新建）豁免 activation——
+                                    // legacy readstate (_,None)=>Ok 语义。
+                                    base
+                                };
+                                if gated != NarrowClass::Ask {
+                                    gated
+                                } else if observation["writeguard_capture"][id].is_null() {
+                                    // capture evidence 缺失=审批无法绑
+                                    // durable manifest——fail-closed。
+                                    NarrowClass::CaptureMissing
+                                } else {
+                                    // remember 规则层（spec §3.3.4）：
+                                    // builtin/ownership/activation/capture
+                                    // 全过后规则匹配——deny 升级、allow
+                                    // 豁免 ask。规则不豁免 capture/activation
+                                    // 前置（legacy capture 内联 precondition
+                                    // 同语义——remembered allow 仍验写卫）。
+                                    kernel_rule_verdict(snap, turn, name, &input).unwrap_or(gated)
+                                }
+                            }
+                        }
+                        (None, _) => NarrowClass::Deny,
                     }
                 } else {
                     narrow_classify(name, &input)
@@ -1243,7 +1516,29 @@ fn decide_tool_batch(
                 Some("denied".to_string()),
                 Some(canonical_deny_result(&item.tool_call_id)),
             ),
+            // 0090 CHECK 约束词表不可 additive 扩展（SQLite 不支持改
+            // CHECK，重建表违背 spec §7 additive 优先）——status 落
+            // failed，typed 语义由 result_class/permission_class 承载
+            // （terminal 扫描对 failed 本就闭合，语义无损）。
+            NarrowClass::ActivationMissing => (
+                "failed",
+                Some("activation_missing".to_string()),
+                Some(canonical_activation_missing_result(&item.tool_call_id)),
+            ),
+            NarrowClass::CaptureMissing => (
+                "failed",
+                Some("capture_missing".to_string()),
+                Some(canonical_capture_missing_result(&item.tool_call_id)),
+            ),
             _ => ("queued", None, None),
+        };
+        // capture 落 batch item durable（promotion 路径的唯一取处）。
+        let capture = if matches!(item.tool_name.as_str(), "fs_write" | "fs_patch") {
+            observation["writeguard_capture"][&item.tool_call_id]
+                .as_str()
+                .map(|s| s.to_string())
+        } else {
+            None
         };
         mutations.push(Mutation::InsertBatchItem {
             batch_id: batch_id.clone(),
@@ -1260,6 +1555,7 @@ fn decide_tool_batch(
             canonical_result_json: canonical_result,
             placeholder_reason: None,
             permission_class: item.class,
+            writeguard_capture: capture,
             created_event_ordinal: 3,
             updated_event_ordinal: 3,
         });
@@ -1279,6 +1575,11 @@ fn decide_tool_batch(
         } else {
             "pending"
         };
+        let head_capture = if matches!(head.tool_name.as_str(), "fs_write" | "fs_patch") {
+            observation["writeguard_capture"][&head.tool_call_id].as_str()
+        } else {
+            None
+        };
         let (effect_id, insert) = tool_effect_insert(
             project_id,
             turn,
@@ -1287,6 +1588,7 @@ fn decide_tool_batch(
             initial_state,
             wall,
             next_ordinal,
+            head_capture,
         );
         events.push(NewEvent {
             kind: super::EV_EFFECT_INTENT_COMMITTED.into(),
@@ -1329,6 +1631,7 @@ fn decide_tool_batch(
                     "tool_name": head.tool_name,
                     "input": head.input,
                     "permission_class": "risk_exec_default_ask",
+                    "writeguard_capture": head_capture,
                 }),
             });
             mutations.push(Mutation::InsertPermission {
@@ -1353,13 +1656,19 @@ fn decide_tool_batch(
         let closeout: Vec<CloseoutItem> = items
             .iter()
             .map(|it| {
-                let (result, status) = if it.class == NarrowClass::Deny {
-                    (canonical_deny_result(&it.tool_call_id), "denied")
-                } else {
-                    (
+                let (result, status) = match it.class {
+                    NarrowClass::Deny => (canonical_deny_result(&it.tool_call_id), "denied"),
+                    NarrowClass::ActivationMissing => (
+                        canonical_activation_missing_result(&it.tool_call_id),
+                        "failed",
+                    ),
+                    NarrowClass::CaptureMissing => {
+                        (canonical_capture_missing_result(&it.tool_call_id), "failed")
+                    }
+                    _ => (
                         canonical_unsupported_result(&it.tool_call_id),
                         "unsupported",
-                    )
+                    ),
                 };
                 CloseoutItem {
                     ordinal: it.ordinal,
@@ -1564,8 +1873,28 @@ fn decide_complete_tool(
         .unwrap_or("")
         .to_string();
     let status = observation["status"].as_str().unwrap_or("");
-    let succeeded = status == "ok";
-    let canonical_result = if succeeded {
+    // R2-P3 T2 WriteConflict 权威判定（spec §3.3.2）：decider 独立重比
+    // 对 durable capture（effect input）vs verify evidence（completion
+    // observation）——worker 侧的执行闸比对只是第一道，本层是裁决。
+    // 不一致/缺 evidence/或 worker 已报 write_conflict，三面合一 typed
+    // WriteConflict 终局不掩码。
+    let is_write_tool = matches!(tool_name.as_str(), "fs_write" | "fs_patch");
+    let write_conflict = if is_write_tool {
+        let capture = effect.input_json["writeguard_capture"]
+            .as_str()
+            .unwrap_or("");
+        let verify = observation["writeguard_verify"].as_str().unwrap_or("");
+        capture.is_empty()
+            || verify.is_empty()
+            || capture != verify
+            || observation["error_class"].as_str() == Some("write_conflict")
+    } else {
+        false
+    };
+    let succeeded = status == "ok" && !write_conflict;
+    let canonical_result = if write_conflict {
+        canonical_write_conflict_result(&tool_call_id)
+    } else if succeeded {
         canonical_success_result(&tool_call_id, &tool_name, &observation["output"])
     } else {
         let error_class = observation["error_class"].as_str().unwrap_or("unknown");
@@ -1604,6 +1933,8 @@ fn decide_complete_tool(
             })),
             terminal_error_code: if succeeded {
                 None
+            } else if write_conflict {
+                Some("write_conflict".into())
             } else {
                 Some("tool_error".into())
             },
@@ -1626,6 +1957,52 @@ fn decide_complete_tool(
             updated_event_ordinal: 0,
         },
     ];
+    // R2-P3 T2 activation facts（spec §3.3.2）：fs_read winner completion
+    // →激活写入；fs_write/fs_patch winner completion→旧激活失效+写后
+    // digest 刷新激活（legacy exec 后 reads.record 重戳语义——连续写不需
+    // 重读，因为写者 byte-exact 知道结果）。evidence 缺失即不写激活——
+    // 后续写 activation 门 fail-closed，保守方向正确。
+    if succeeded && tool_name == "fs_read" {
+        if let (Some(path), Some(len)) = (
+            observation["read_activation"]["path_canonical"].as_str(),
+            observation["read_activation"]["byte_len"].as_i64(),
+        ) {
+            mutations.push(Mutation::InsertActivation {
+                activation_id: format!("act-{}", attempt.attempt_id),
+                turn_id: turn_id.clone(),
+                path_canonical: path.to_string(),
+                digest: observation["read_activation"]["digest"]
+                    .as_str()
+                    .map(|s| s.to_string()),
+                byte_len: len,
+                read_attempt_id: attempt.attempt_id.clone(),
+                event_ordinal: 0,
+            });
+        }
+    }
+    if succeeded && matches!(tool_name.as_str(), "fs_write" | "fs_patch") {
+        if let (Some(path), Some(len)) = (
+            observation["write_refresh"]["path_canonical"].as_str(),
+            observation["write_refresh"]["byte_len"].as_i64(),
+        ) {
+            mutations.push(Mutation::InvalidateActivations {
+                turn_id: turn_id.clone(),
+                path_canonical: path.to_string(),
+                event_ordinal: 0,
+            });
+            mutations.push(Mutation::InsertActivation {
+                activation_id: format!("act-{}", attempt.attempt_id),
+                turn_id: turn_id.clone(),
+                path_canonical: path.to_string(),
+                digest: observation["write_refresh"]["digest"]
+                    .as_str()
+                    .map(|s| s.to_string()),
+                byte_len: len,
+                read_attempt_id: attempt.attempt_id.clone(),
+                event_ordinal: 0,
+            });
+        }
+    }
     // 严格 ordinal 串行（spec §3.6）：扫描下一个非 terminal ordinal——
     // permission block 之后的 tail 永远不再调度（scan 规则见批决策）。
     let batch_permissioned = snap
@@ -1641,7 +2018,13 @@ fn decide_complete_tool(
     let terminal = |st: &str| {
         matches!(
             st,
-            "succeeded" | "failed" | "denied" | "not_started" | "unsupported"
+            "succeeded"
+                | "failed"
+                | "denied"
+                | "not_started"
+                | "unsupported"
+                | "activation_missing"
+                | "capture_missing"
         )
     };
     let mut next_head: Option<(i64, String, String, Value)> = None;
@@ -1700,8 +2083,21 @@ fn decide_complete_tool(
         } else {
             "pending"
         };
-        let (new_effect_id, insert) =
-            tool_effect_insert(project_id, turn, &batch_id, &plan, initial_state, wall, 1);
+        let promote_capture = snap
+            .batch_items
+            .iter()
+            .find(|r| r.batch_id == batch_id && r.ordinal == head_ordinal)
+            .and_then(|r| r.writeguard_capture.as_deref());
+        let (new_effect_id, insert) = tool_effect_insert(
+            project_id,
+            turn,
+            &batch_id,
+            &plan,
+            initial_state,
+            wall,
+            1,
+            promote_capture,
+        );
         events.push(NewEvent {
             kind: super::EV_EFFECT_INTENT_COMMITTED.into(),
             turn_id: Some(turn_id.clone()),
@@ -1743,6 +2139,7 @@ fn decide_complete_tool(
                     "tool_name": head_name,
                     "input": head_input,
                     "permission_class": "risk_exec_default_ask",
+                    "writeguard_capture": promote_capture,
                 }),
             });
             mutations.push(Mutation::InsertPermission {
@@ -1823,8 +2220,24 @@ fn decide_resolve_permission(
         return DecisionBatch::rejected("malformed_payload");
     };
     if decision != "approve_once" && decision != "deny" {
-        // remember/project_shared/activation scope 不在 R1 启用（spec §3.8）。
+        // project_shared 等宽 scope 不在窄文法（spec §3.8）；remember 走
+        // approve_once+remember_shape+remember_scope 载荷组合（R2-P3
+        // spec §3.3.4）。
         return DecisionBatch::rejected("scope_unsupported");
+    }
+    // R2-P3 remember：approve 携带 remember_shape 即写 kernel 原生 rule。
+    // 校验纯函数化——shape 非空+scope 词表；不满足即 reject 不猜。
+    let remember = cmd.payload["remember_shape"]
+        .as_str()
+        .map(|s| s.to_string());
+    let remember_scope = cmd.payload["remember_scope"].as_str().unwrap_or("project");
+    if let Some(shape) = &remember {
+        if decision != "approve_once"
+            || shape.is_empty()
+            || !matches!(remember_scope, "project" | "activation")
+        {
+            return DecisionBatch::rejected("malformed_payload");
+        }
     }
     if cmd.payload["reason"]
         .as_str()
@@ -1883,53 +2296,77 @@ fn decide_resolve_permission(
                 }),
             },
         ];
-        return DecisionBatch::accepted(
-            events,
-            vec![
-                Mutation::UpdatePermission {
-                    permission_id: permission_id.clone(),
-                    state: "approved".into(),
-                    decision: "approve_once".into(),
-                    decision_actor: actor,
-                    scope: "once".into(),
-                    reason: None,
-                    decision_event_ordinal: 0,
-                    decision_wall_ms: wall,
+        let mut mutations = vec![
+            Mutation::UpdatePermission {
+                permission_id: permission_id.clone(),
+                state: "approved".into(),
+                decision: "approve_once".into(),
+                decision_actor: actor,
+                scope: "once".into(),
+                reason: None,
+                decision_event_ordinal: 0,
+                decision_wall_ms: wall,
+            },
+            Mutation::UpdateEffect {
+                effect_id: perm.effect_id.clone(),
+                state: "pending".into(),
+                current_attempt_no: effect.current_attempt_no,
+                outcome_json: None,
+                terminal_error_code: None,
+                updated_event_ordinal: 1,
+                updated_wall_ms: wall,
+            },
+            Mutation::UpdateBatchItem {
+                batch_id: perm.batch_id.clone(),
+                ordinal: perm.ordinal,
+                status: "queued".into(),
+                effect_id: None,
+                result_class: None,
+                result_json: None,
+                canonical_result_json: None,
+                placeholder_reason: None,
+                updated_event_ordinal: 1,
+            },
+            Mutation::UpdateTurnState {
+                turn_id: turn_id.clone(),
+                state: "tool_batch_active".into(),
+                terminal_outcome: None,
+                terminal_reason: None,
+                continuation_index: turn.continuation_index,
+                round: turn.round,
+                next_message_seq: turn.next_message_seq,
+                active_batch_id: turn.active_batch_id.clone(),
+                updated_event_ordinal: 1,
+                updated_wall_ms: wall,
+            },
+        ];
+        // R2-P3 remember（spec §3.3.4）：approve 携带 remember_shape →
+        // kernel 原生 rule 同事务写入。rule_id deterministic（permission
+        // 派生）；scope activation 在 kernel 时代=本 turn（窄文法无跨
+        // role 激活树）；deny 决策不携 shape（malformed 已前置拒绝）。
+        if let Some(shape) = &remember {
+            let tool_name = effect.input_json["tool_name"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            mutations.push(Mutation::InsertPermissionRule {
+                rule_id: format!("rule-{permission_id}"),
+                tool: tool_name,
+                shape: shape.clone(),
+                effect: "allow".into(),
+                scope: remember_scope.into(),
+                agent_id: None,
+                turn_id: if remember_scope == "activation" {
+                    Some(turn_id.clone())
+                } else {
+                    None
                 },
-                Mutation::UpdateEffect {
-                    effect_id: perm.effect_id.clone(),
-                    state: "pending".into(),
-                    current_attempt_no: effect.current_attempt_no,
-                    outcome_json: None,
-                    terminal_error_code: None,
-                    updated_event_ordinal: 1,
-                    updated_wall_ms: wall,
-                },
-                Mutation::UpdateBatchItem {
-                    batch_id: perm.batch_id.clone(),
-                    ordinal: perm.ordinal,
-                    status: "queued".into(),
-                    effect_id: None,
-                    result_class: None,
-                    result_json: None,
-                    canonical_result_json: None,
-                    placeholder_reason: None,
-                    updated_event_ordinal: 1,
-                },
-                Mutation::UpdateTurnState {
-                    turn_id: turn_id.clone(),
-                    state: "tool_batch_active".into(),
-                    terminal_outcome: None,
-                    terminal_reason: None,
-                    continuation_index: turn.continuation_index,
-                    round: turn.round,
-                    next_message_seq: turn.next_message_seq,
-                    active_batch_id: turn.active_batch_id.clone(),
-                    updated_event_ordinal: 1,
-                    updated_wall_ms: wall,
-                },
-            ],
-        );
+                provenance: "owner_remember".into(),
+                wall_ms: wall,
+                event_ordinal: 0,
+            });
+        }
+        return DecisionBatch::accepted(events, mutations);
     }
     // deny（spec §3.6 步骤 5）：denied canonical resume-denied result + tail
     // not_started + 完整 tool_results_committed + tool-role base fact + 下一

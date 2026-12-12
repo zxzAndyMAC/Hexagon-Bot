@@ -1157,25 +1157,17 @@ pub(crate) fn violates_ownership(tool: &str, input: &Value, ctx: &ToolContext) -
     if !matches!(tool, "fs_write" | "fs_patch" | "artifact_write") || ctx.owned_globs.is_empty() {
         return false;
     }
-    let path = if tool == "artifact_write" {
-        ownership_path(tool, input)
-    } else {
-        let Ok(resolved) =
-            crate::tools::repo_path(&ctx.repo_root, input["path"].as_str().unwrap_or(""))
-        else {
-            return true;
-        };
-        let root = ctx
-            .repo_root
-            .canonicalize()
-            .unwrap_or_else(|_| ctx.repo_root.clone());
-        resolved
-            .strip_prefix(&root)
-            .unwrap_or(&resolved)
-            .to_string_lossy()
-            .into_owned()
-    };
-    !ctx.owned_globs.iter().any(|g| glob_match(g, &path))
+    if tool == "artifact_write" {
+        let path = ownership_path(tool, input);
+        return !ctx.owned_globs.iter().any(|g| glob_match(g, &path));
+    }
+    // R2-P3 T2：fs_write/fs_patch 的 ownership 判定收口 path_io 纯核。
+    crate::tools::path_io::core_write_ownership_violates(
+        &crate::tools::path_io::LiveIo,
+        &ctx.repo_root,
+        input["path"].as_str().unwrap_or(""),
+        &ctx.owned_globs,
+    )
 }
 
 /// 产物交付的路径是调用参数，不是落盘后的 `.hexagon/` 前缀。

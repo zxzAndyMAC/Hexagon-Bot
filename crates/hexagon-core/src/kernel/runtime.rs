@@ -337,6 +337,7 @@ impl Dispatcher {
                     token,
                     tool_name,
                     input: tool_input,
+                    effect_input: input_json.clone(),
                     exec,
                     clock: self.clock.clone(),
                 };
@@ -683,6 +684,7 @@ impl ModelWorker {
             observation["content"].as_array().cloned(),
         ) {
             let mut fs_evidence = serde_json::Map::new();
+            let mut captures = serde_json::Map::new();
             for block in &blocks {
                 if block["type"].as_str() != Some("tool_use") {
                     continue;
@@ -691,19 +693,49 @@ impl ModelWorker {
                 else {
                     continue;
                 };
-                if name != "fs_read" {
+                // fs 三族共用同一 evidence 采集：写面判定链（repo_path/
+                // sensitive/ownership 解析）与读面共享 canonicalize 等
+                // I/O 原语——evidence key 按路径字符串索引天然兼容。
+                // 写面额外跑 builtin_deny+ownership 纯核采集其 query 序列。
+                if !matches!(name, "fs_read" | "fs_write" | "fs_patch") {
                     continue;
                 }
                 let raw = block["input"]["path"].as_str().unwrap_or("");
                 let rec = crate::tools::path_io::RecordingIo::new();
                 let _ = crate::tools::path_io::core_agent_read_path(&rec, &root, raw);
+                if name != "fs_read" {
+                    // 写面：ownership glob 是 decider 侧冻结事实不进采集
+                    // （纯字符串无 I/O）——采集只录 io query；globs 用
+                    // 空切片跑 builtin 链不影响其 io query 序列。
+                    let _ = crate::tools::path_io::core_fs_write_builtin_deny(&rec, &root, raw);
+                    let _ =
+                        crate::tools::path_io::core_write_ownership_violates(&rec, &root, raw, &[]);
+                }
                 let ev = rec.evidence.into_inner().unwrap_or_default();
                 if let Ok(v) = serde_json::to_value(&ev) {
                     fs_evidence.insert(call_id.to_string(), v);
                 }
+                // R2-P3 T2 writeguard capture（spec §3.3.2）：审批绑定完整
+                // durable target manifest。capture 在 completion 提交边界采集
+                // ——与 batch decision/permission request 同一逻辑时点（legacy
+                // capture 在 ask 生成前，序位等价）。manifest 算法复用
+                // writeguard::targets_manifest 单实现 byte-exact；采集失败
+                // （逃逸/IO）即无 capture——decider 侧缺 evidence fail-closed
+                // 不 lease。fs_patch 的 write_targets 与 fs_write 同为单 path。
+                if matches!(name, "fs_write" | "fs_patch") {
+                    let root_c = root.canonicalize().unwrap_or_else(|_| root.clone());
+                    if let Ok(manifest) =
+                        crate::tools::writeguard::targets_manifest(&root_c, &[raw.to_string()])
+                    {
+                        captures.insert(call_id.to_string(), Value::String(manifest));
+                    }
+                }
             }
             if !fs_evidence.is_empty() {
                 observation["fs_evidence"] = Value::Object(fs_evidence);
+            }
+            if !captures.is_empty() {
+                observation["writeguard_capture"] = Value::Object(captures);
             }
         }
         // crash hook：provider script pop 完成、CompleteEffect 未提交
@@ -736,6 +768,9 @@ struct ToolWorker {
     token: String,
     tool_name: String,
     input: Value,
+    /// 完整 effect input_json——writeguard_capture 等批决策期嵌入的
+    /// durable evidence 所在层（input 只是模型工具输入内层）。
+    effect_input: Value,
     exec: ToolExecConfig,
     clock: Clock,
 }
@@ -789,9 +824,33 @@ impl ToolWorker {
         let _ = self.writer.submit(complete);
     }
 
+    /// T2 activation evidence 采集（worker 边界 I/O）：canonical path+
+    /// writeguard digest+byte_len。digest 为 None=目标不存在（legacy
+    /// writeguard Target.digest 同语义）；整体 None=路径解析失败（逃逸/
+    /// io——decider 侧缺 evidence fail-closed）。
+    fn collect_activation_evidence(repo_root: &std::path::Path, raw: &str) -> Option<Value> {
+        let resolved = crate::tools::repo_path(repo_root, raw).ok()?;
+        let canonical = resolved.canonicalize().unwrap_or(resolved);
+        let digest = crate::tools::writeguard::digest(&canonical).ok().flatten();
+        let byte_len = std::fs::metadata(&canonical)
+            .ok()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        Some(serde_json::json!({
+            "path_canonical": canonical.to_string_lossy(),
+            "digest": digest,
+            "byte_len": byte_len,
+        }))
+    }
+
     fn execute(&self) -> Value {
         let tool: Arc<dyn crate::tools::Tool> = match self.tool_name.as_str() {
             "fs_read" => Arc::new(crate::tools::FsRead),
+            // R2-P3 T2：执行复用 legacy Tool impl（spec §3.3 纪律——毕业
+            // 的是治理语义不是执行）。writeguard capture/verify/host lock
+            // 由 kernel evidence 链承担，不经 legacy 内联控制流。
+            "fs_write" => Arc::new(crate::tools::FsWrite),
+            "fs_patch" => Arc::new(crate::tools::FsPatch),
             "fixture_write_file" => Arc::new(crate::kernel::fixture_write::FixtureWriteFile::new(
                 self.exec.exec_log_path.clone(),
             )),
@@ -820,11 +879,68 @@ impl ToolWorker {
             action_key: Some(self.effect_id.clone()),
             ..Default::default()
         };
-        match tool.exec(&db, &self.input, &ctx) {
-            Ok(output) => serde_json::json!({
-                "status": "ok",
-                "output": output,
-            }),
+        // R2-P3 T2 writeguard verify（spec §3.3.2）：winner worker 执行前
+        // 重算 target manifest 比对 capture——drift 即不执行，verify
+        // evidence 随 completion 入 observation，decider 独立重比对出
+        // typed WriteConflict（worker 的比对是执行闸，decider 的比对是
+        // 权威判定——两层同源算法 byte-exact）。
+        let mut write_conflict: Option<String> = None;
+        let mut pre_exec_manifest: Option<String> = None;
+        if matches!(self.tool_name.as_str(), "fs_write" | "fs_patch") {
+            let capture = self.effect_input["writeguard_capture"]
+                .as_str()
+                .unwrap_or("");
+            let raw = self.input["path"].as_str().unwrap_or("");
+            let root_c = ctx
+                .repo_root
+                .canonicalize()
+                .unwrap_or_else(|_| ctx.repo_root.clone());
+            let actual = crate::tools::writeguard::targets_manifest(&root_c, &[raw.to_string()])
+                .unwrap_or_default();
+            // verify evidence=执行前 manifest（与 capture 同口径比对面）——
+            // 写后 manifest 必然不等（写本身就改文件），绝不可混用。
+            pre_exec_manifest = Some(actual.clone());
+            if capture.is_empty() || actual != capture {
+                write_conflict = Some(actual);
+            }
+        }
+        if let Some(actual) = write_conflict {
+            return serde_json::json!({
+                "status": "error",
+                "error_class": "write_conflict",
+                "writeguard_verify": actual,
+            });
+        }
+        let exec_result = tool.exec(&db, &self.input, &ctx);
+        match exec_result {
+            Ok(output) => {
+                let mut obs = serde_json::json!({
+                    "status": "ok",
+                    "output": output,
+                });
+                if let Some(pre) = pre_exec_manifest {
+                    obs["writeguard_verify"] = Value::String(pre);
+                }
+                // R2-P3 T2 activation evidence：fs_read 成功→read_activation
+                // （path canonical+digest+byte_len，digest 算法复用
+                // writeguard::digest byte-exact）；fs_write/fs_patch 成功→
+                // write_refresh（写后文件 digest——legacy exec 后
+                // reads.record 重戳语义的内核对应）。采集失败静默降级为无
+                // evidence——decider 侧缺失即 activation 不成立 fail-closed。
+                if matches!(self.tool_name.as_str(), "fs_read" | "fs_write" | "fs_patch") {
+                    if let Some(ev) = Self::collect_activation_evidence(
+                        &self.exec.repo_root,
+                        self.input["path"].as_str().unwrap_or(""),
+                    ) {
+                        if self.tool_name == "fs_read" {
+                            obs["read_activation"] = ev;
+                        } else {
+                            obs["write_refresh"] = ev;
+                        }
+                    }
+                }
+                obs
+            }
             Err(e) => serde_json::json!({
                 "status": "error",
                 "error_class": format!("{e:?}").split(' ').next().unwrap_or("unknown"),

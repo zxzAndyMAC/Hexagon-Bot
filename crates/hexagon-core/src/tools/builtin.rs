@@ -234,28 +234,13 @@ impl Tool for FsWrite {
         RiskClass::WriteLocal
     }
     fn builtin_deny(&self, input: &Value, ctx: &ToolContext) -> Option<String> {
-        let raw = input["path"].as_str().unwrap_or("");
-        let resolved = match repo_path(&ctx.repo_root, raw) {
-            Ok(path) => path,
-            Err(_) => return Some("path escapes repo root".into()),
-        };
-        let root = ctx
-            .repo_root
-            .canonicalize()
-            .unwrap_or_else(|_| ctx.repo_root.clone());
-        let canonical = resolved.canonicalize().unwrap_or(resolved);
-        let relative = canonical
-            .strip_prefix(&root)
-            .unwrap_or(&canonical)
-            .to_string_lossy();
-        let p = relative.as_ref();
-        if is_permission_rule_path(p) {
-            return Some("agents cannot modify permission rules".into());
-        }
-        if is_agent_policy_path(p) {
-            return Some("skill/policy files are owner-managed".into());
-        }
-        sensitive_file_path(&canonical).then(|| "sensitive files are not writable by agents".into())
+        // R2-P3 T2：控制流单实现收口 tools::path_io 纯核（LiveIo 直驱，
+        // 行为不变——kernel 侧经 RecordingIo/ReplayIo 走同一实现）。
+        crate::tools::path_io::core_fs_write_builtin_deny(
+            &crate::tools::path_io::LiveIo,
+            &ctx.repo_root,
+            input["path"].as_str().unwrap_or(""),
+        )
     }
     fn precondition(&self, input: &Value, ctx: &ToolContext) -> Result<(), ToolError> {
         require_fresh_read(ctx, str_arg(input, "path")?)

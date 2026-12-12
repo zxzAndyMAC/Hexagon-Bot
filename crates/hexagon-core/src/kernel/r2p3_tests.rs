@@ -7,9 +7,11 @@
 //! notes/r2p3-divergence-registry.json，本文件断言行数与登记处同步。
 
 use super::decider::{classify_fs_read_evidence, NarrowClass};
+use super::fixture::FixtureLayout;
 use crate::tools::path_io::{core_agent_read_path, RecordingIo, ReplayIo};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 对拍 fixture：含 symlink 陷阱/凭据文件/.hexagon 状态树的项目根。
 struct ParityFixture {
@@ -282,4 +284,501 @@ fn t1_live_vs_replay_direct() {
             "core vs legacy wrapper diverge at {path:?}"
         );
     }
+}
+
+// ---------- R2-P3 T2 验收：writeguard capture/verify+activation+remember ----------
+//
+// 驱动面：ScriptedProvider 多轮脚本+真 tool_exec（fs 三族 legacy impl 真
+// 执行）；spec §10 P3 闸——WriteConflict 两路+activation 前置+remember
+// 原生 rule。等待纪律继承 r2p1：轮询是观察节奏，5s 上限防挂死。
+
+use super::runtime::ToolExecConfig;
+use crate::provider::{ChatResponse, ScriptedProvider, ToolDef, Usage};
+
+fn t2_tool_defs() -> Vec<ToolDef> {
+    ["fs_read", "fs_write", "fs_patch"]
+        .iter()
+        .map(|name| ToolDef {
+            name: name.to_string(),
+            description: "t2".into(),
+            input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}),
+        })
+        .collect()
+}
+
+fn t2_usage(prompt: u64, completion: u64) -> Usage {
+    Usage {
+        prompt_reported: true,
+        completion_reported: true,
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        ..Default::default()
+    }
+}
+
+fn t2_start(
+    layout: &FixtureLayout,
+    script: Vec<ChatResponse>,
+) -> (
+    super::runtime::KernelRuntime,
+    std::path::PathBuf,
+    Arc<ScriptedProvider>,
+) {
+    let db_path = layout.root.join(".hexagon/state.db");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    {
+        let db = crate::db::Db::open(&db_path).unwrap();
+        db.conn()
+            .execute_batch("INSERT OR IGNORE INTO projects(id,dir,name,mode) VALUES('p_kernel_r1','fixture','fixture','pack');")
+            .unwrap();
+    }
+    let provider = Arc::new(ScriptedProvider::new(script));
+    let mut providers: std::collections::HashMap<String, Arc<dyn crate::provider::ModelProvider>> =
+        std::collections::HashMap::new();
+    providers.insert("default".into(), provider.clone());
+    let rt = super::runtime::KernelRuntime::start(super::runtime::RuntimeConfig {
+        project_id: crate::kernel::FIXTURE_PROJECT_ID.into(),
+        db_path: db_path.clone(),
+        providers,
+        lease_duration_ms: 30_000,
+        process_incarnation: "t2-inc".into(),
+        tool_exec: Some(ToolExecConfig {
+            repo_root: layout.root.clone(),
+            exec_log_path: layout.exec_log_path(),
+            agent_id: crate::kernel::FIXTURE_AGENT_ID.into(),
+        }),
+        token_log_path: None,
+        clock: None,
+    })
+    .unwrap();
+    // configure——repo_root 是 fs 判定的 replay 根（T1 起）。
+    let receipt = rt.submit(
+        super::CMD_CONFIGURE_KERNEL,
+        "cfg-t2".into(),
+        json!({
+            "mode": "shadow_fixture",
+            "evidence": {
+                "seed_sha256": crate::kernel::SEED_SHA256,
+                "tail_sha256": crate::kernel::TAIL_SHA256,
+                "write_target_absent": true,
+                "script_sha256": "t2-script",
+                "tools_sha256": "t2-tools",
+                "plan_first": false,
+                "approval_mode": "restricted",
+                "static_config_sha256": "t2-static",
+                "repo_root": layout.root.to_string_lossy(),
+            },
+        }),
+    );
+    assert_eq!(
+        receipt.status,
+        super::cmd::ReceiptStatus::Accepted,
+        "configure: {:?}",
+        receipt.error_code
+    );
+    (rt, db_path, provider)
+}
+
+fn t2_submit(rt: &super::runtime::KernelRuntime, cref: &str) {
+    let receipt = rt.submit(
+        super::CMD_SUBMIT_TURN,
+        cref.into(),
+        json!({
+            "agent_id": crate::kernel::FIXTURE_AGENT_ID,
+            "instruction": crate::kernel::FIXTURE_INSTRUCTION,
+            "initial_request": {
+                "model_slot": "default",
+                "messages": [
+                    {"role":"system","content":[{"type":"text","text":"sys"}]},
+                    {"role":"user","content":[{"type":"text","text":crate::kernel::FIXTURE_INSTRUCTION}]},
+                    {"role":"user","content":[{"type":"text","text":"{\"env\":{\"unix_time\":1700000000,\"round\":0,\"max_rounds\":32,\"python\":\"python3\",\"browser_verify\":\"unavailable\"}}"}]},
+                ],
+                "tools": t2_tool_defs(),
+                "search_route": null,
+            },
+        }),
+    );
+    assert_eq!(
+        receipt.status,
+        super::cmd::ReceiptStatus::Accepted,
+        "submit: {:?}",
+        receipt.error_code
+    );
+}
+
+fn t2_wait_permission(db_path: &std::path::Path) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        if let Ok(id) = conn.query_row(
+            "SELECT permission_id FROM kernel_permissions WHERE state='pending' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            return id;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "permission never appeared"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn t2_resolve(rt: &super::runtime::KernelRuntime, permission_id: &str, extra: Value) {
+    let mut payload = json!({
+        "permission_id": permission_id,
+        "decision": "approve_once",
+        "actor": "owner",
+    });
+    if let Some(obj) = extra.as_object() {
+        for (k, v) in obj {
+            payload[k] = v.clone();
+        }
+    }
+    let receipt = rt.submit(
+        super::CMD_RESOLVE_PERMISSION,
+        super::cmd::permission_key(permission_id, "approve_once"),
+        payload,
+    );
+    assert_eq!(
+        receipt.status,
+        super::cmd::ReceiptStatus::Accepted,
+        "resolve: {:?}",
+        receipt.error_code
+    );
+}
+
+fn t2_wait_terminal(db_path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let state: String = conn
+            .query_row("SELECT state FROM kernel_turns LIMIT 1", [], |r| r.get(0))
+            .unwrap_or_default();
+        if state == "terminal" {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let conn = rusqlite::Connection::open(db_path).unwrap();
+            let mut st = conn
+                .prepare("SELECT kind,receipt_status,receipt_error_code FROM kernel_commands ORDER BY rowid")
+                .unwrap();
+            let rows: Vec<String> = st
+                .query_map([], |r| {
+                    Ok(format!(
+                        "{}:{}:{:?}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?
+                    ))
+                })
+                .unwrap()
+                .flatten()
+                .collect();
+            panic!("turn never terminal (state={state}) commands={rows:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn write_script(path: &str, content: &str, prompt: u64) -> ChatResponse {
+    let mut r = crate::turn::tool_response(vec![(
+        "call_w",
+        "fs_write",
+        json!({"path": path, "content": content}),
+    )]);
+    r.usage = t2_usage(prompt, 3);
+    r
+}
+
+fn final_script() -> ChatResponse {
+    let mut r = crate::turn::text_response(crate::kernel::FINAL_TEXT);
+    r.usage = t2_usage(202, 4);
+    r
+}
+
+#[test]
+fn t2_write_new_file_executes_after_approval() {
+    let layout = FixtureLayout::build().unwrap();
+    let script = vec![
+        write_script("out.txt", "hello-kernel\n", 101),
+        final_script(),
+    ];
+    let (rt, db_path, _p) = t2_start(&layout, script);
+    t2_submit(&rt, "t2-new-file");
+    let pid = t2_wait_permission(&db_path);
+    // capture evidence 进 permission payload（spec §3.3.2）。
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let capture: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(payload_json,'$.writeguard_capture') FROM kernel_events
+                 WHERE kind='permission_requested' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            capture.as_deref().is_some_and(|c| c.contains("out.txt")),
+            "capture manifest must be in permission payload: {capture:?}"
+        );
+    }
+    t2_resolve(&rt, &pid, Value::Null);
+    t2_wait_terminal(&db_path);
+    assert_eq!(
+        std::fs::read_to_string(layout.root.join("out.txt")).unwrap(),
+        "hello-kernel\n",
+        "write must execute after approval"
+    );
+    // write_refresh 激活事实落库（digest 非空——文件存在）。
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_read_activations WHERE digest IS NOT NULL AND invalidated_event_seq IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1, "write refresh activation must be written");
+}
+
+#[test]
+fn t2_activation_missing_blocks_unread_write() {
+    let layout = FixtureLayout::build().unwrap();
+    // victim.txt 预存但从未读——activation 门 fail-closed（legacy readstate
+    // NotRead 同语义位）。
+    std::fs::write(layout.root.join("victim.txt"), "owner-data\n").unwrap();
+    let script = vec![write_script("victim.txt", "hostile\n", 101), final_script()];
+    let (rt, db_path, _p) = t2_start(&layout, script);
+    t2_submit(&rt, "t2-act-missing");
+    t2_wait_terminal(&db_path);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let class: String = conn
+        .query_row(
+            "SELECT result_class FROM kernel_tool_batch_items WHERE tool_name='fs_write' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(class, "activation_missing");
+    // 无 permission 行（不问 owner——typed 反馈直接回模型）。
+    let perms: i64 = conn
+        .query_row("SELECT COUNT(*) FROM kernel_permissions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(perms, 0, "activation missing must not ask owner");
+    // 文件未动。
+    assert_eq!(
+        std::fs::read_to_string(layout.root.join("victim.txt")).unwrap(),
+        "owner-data\n"
+    );
+    // 反馈文本携 read-first 指令。
+    let result: String = conn
+        .query_row(
+            "SELECT canonical_result_json FROM kernel_tool_batch_items WHERE tool_name='fs_write' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        result.contains("fs_read first"),
+        "feedback must instruct read-first: {result}"
+    );
+}
+
+#[test]
+fn t2_read_then_write_executes_after_approval() {
+    let layout = FixtureLayout::build().unwrap();
+    std::fs::write(layout.root.join("victim.txt"), "owner-data\n").unwrap();
+    let mut read_batch =
+        crate::turn::tool_response(vec![("call_r", "fs_read", json!({"path": "victim.txt"}))]);
+    read_batch.usage = t2_usage(100, 2);
+    let script = vec![
+        read_batch,
+        write_script("victim.txt", "updated\n", 101),
+        final_script(),
+    ];
+    let (rt, db_path, _p) = t2_start(&layout, script);
+    t2_submit(&rt, "t2-read-write");
+    let pid = t2_wait_permission(&db_path);
+    t2_resolve(&rt, &pid, Value::Null);
+    t2_wait_terminal(&db_path);
+    assert_eq!(
+        std::fs::read_to_string(layout.root.join("victim.txt")).unwrap(),
+        "updated\n",
+        "read-then-write must execute"
+    );
+}
+
+#[test]
+fn t2_write_conflict_owner_edit_blocks_execution() {
+    let layout = FixtureLayout::build().unwrap();
+    std::fs::write(layout.root.join("victim.txt"), "owner-data\n").unwrap();
+    let mut read_batch =
+        crate::turn::tool_response(vec![("call_r", "fs_read", json!({"path": "victim.txt"}))]);
+    read_batch.usage = t2_usage(100, 2);
+    let script = vec![
+        read_batch,
+        write_script("victim.txt", "updated\n", 101),
+        final_script(),
+    ];
+    let (rt, db_path, _p) = t2_start(&layout, script);
+    t2_submit(&rt, "t2-conflict");
+    let pid = t2_wait_permission(&db_path);
+    // owner 在 capture 后执行前编辑目标——WriteConflict 路径一（spec §3.3.2）。
+    std::fs::write(layout.root.join("victim.txt"), "owner-edit-in-between\n").unwrap();
+    t2_resolve(&rt, &pid, Value::Null);
+    t2_wait_terminal(&db_path);
+    // 不执行：owner 编辑内容原样保留。
+    assert_eq!(
+        std::fs::read_to_string(layout.root.join("victim.txt")).unwrap(),
+        "owner-edit-in-between\n",
+        "conflict must NOT execute the write"
+    );
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    // typed WriteConflict 终局。
+    let code: Option<String> = conn
+        .query_row(
+            "SELECT terminal_error_code FROM kernel_effects WHERE kind='tool'
+             AND json_extract(input_json,'$.tool_name')='fs_write' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(code.as_deref(), Some("write_conflict"));
+    let result: String = conn
+        .query_row(
+            "SELECT canonical_result_json FROM kernel_tool_batch_items WHERE tool_name='fs_write' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        result.contains("write_conflict"),
+        "typed WriteConflict feedback: {result}"
+    );
+}
+
+#[test]
+fn t2_remembered_allow_skips_second_permission() {
+    let layout = FixtureLayout::build().unwrap();
+    let script = vec![
+        write_script("out.txt", "v1\n", 101),
+        write_script("out.txt", "v2\n", 102),
+        final_script(),
+    ];
+    let (rt, db_path, _p) = t2_start(&layout, script);
+    t2_submit(&rt, "t2-remember");
+    let pid = t2_wait_permission(&db_path);
+    // approve 携 remember_shape——kernel 原生 rule 写入（spec §3.3.4）。
+    t2_resolve(&rt, &pid, json!({"remember_shape": "exact:out.txt"}));
+    t2_wait_terminal(&db_path);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    // rule 落库。
+    let rules: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_permission_rules WHERE shape='exact:out.txt' AND provenance='owner_remember'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rules, 1, "remember rule must be durable");
+    // 第二次写同 path：rule 豁免 ask——全程恰好一张 permission。
+    let perms: i64 = conn
+        .query_row("SELECT COUNT(*) FROM kernel_permissions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(perms, 1, "remembered allow must skip second ask");
+    assert_eq!(
+        std::fs::read_to_string(layout.root.join("out.txt")).unwrap(),
+        "v2\n",
+        "second write must execute via remembered allow"
+    );
+}
+
+#[test]
+fn t2_capture_manifest_byte_exact_shape() {
+    // spec §3.3.2 parity 锚：digest 算法/targets JSON shape/sort-dedup
+    // byte-exact——kernel 采集与 legacy capture 同一实现同一序列化。
+    let layout = FixtureLayout::build().unwrap();
+    std::fs::write(layout.root.join("a.txt"), "alpha\n").unwrap();
+    let root_c = layout.root.canonicalize().unwrap();
+    let manifest = crate::tools::writeguard::targets_manifest(
+        &root_c,
+        &["a.txt".to_string(), "a.txt".to_string()],
+    )
+    .unwrap();
+    // dedup：单 target。
+    let parsed: Vec<Value> = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(parsed.len(), 1, "sort-dedup byte-exact");
+    assert_eq!(parsed[0]["path"].as_str().unwrap(), "a.txt");
+    assert_eq!(parsed[0]["resolved"].as_str().unwrap(), "a.txt");
+    // digest=sha256 hex of file bytes——手工复算比对。
+    use sha2::Digest;
+    let expect = format!("{:x}", sha2::Sha256::digest(b"alpha\n"));
+    assert_eq!(parsed[0]["digest"].as_str().unwrap(), expect);
+    // 不存在目标 digest=null（legacy Target.digest=None 同语义）。
+    let missing =
+        crate::tools::writeguard::targets_manifest(&root_c, &["nope.txt".to_string()]).unwrap();
+    assert!(
+        missing.contains("\"digest\":null"),
+        "missing=None: {missing}"
+    );
+}
+
+/// T2 epoch import（spec §3.3.4）：configure evidence 携 legacy_rules →
+/// kernel 原生表快照，之后两系统有意分叉。
+#[test]
+fn t2_epoch_import_snapshot_in_rules_table() {
+    let layout = FixtureLayout::build().unwrap();
+    let script = vec![final_script()];
+    let (_rt, db_path, _p) = t2_start(&layout, script);
+    // 重 configure 幂等不在语义内——用独立 configure 验证 import 路径：
+    // 直接在同一 db 上构造第二个 runtime 太重，改为验证 decider 接受的
+    // evidence 形状——用首个 runtime 重发带 legacy_rules 的 configure
+    // 命令（不同 idempotency key）。
+    let rt = _rt;
+    let receipt = rt.submit(
+        super::CMD_CONFIGURE_KERNEL,
+        "cfg-t2-import".into(),
+        json!({
+            "mode": "shadow_fixture",
+            "evidence": {
+                "seed_sha256": crate::kernel::SEED_SHA256,
+                "tail_sha256": crate::kernel::TAIL_SHA256,
+                "write_target_absent": true,
+                "script_sha256": "t2-script",
+                "tools_sha256": "t2-tools",
+                "plan_first": false,
+                "approval_mode": "restricted",
+                "static_config_sha256": "t2-static",
+                "repo_root": layout.root.to_string_lossy(),
+                "legacy_rules": [
+                    {"tool":"fs_write","shape":"exact:imported.txt","effect":"allow","scope":"project"},
+                    {"tool":"fs_patch","shape":"src/*","effect":"deny","scope":"project","agent_id":null},
+                    {"tool":"fs_write","shape":"","effect":"allow","scope":"project"},
+                    {"tool":"fs_write","shape":"bad-scope.txt","effect":"allow","scope":"bogus"}
+                ]
+            },
+        }),
+    );
+    assert_eq!(
+        receipt.status,
+        super::cmd::ReceiptStatus::Accepted,
+        "import configure: {:?}",
+        receipt.error_code
+    );
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    // 两条合法行进表；空 shape/非法 scope 被纯校验过滤。
+    let rows: Vec<(String, String, String)> = conn
+        .prepare("SELECT tool,shape,provenance FROM kernel_permission_rules ORDER BY rule_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(rows.len(), 2, "only valid rows import: {rows:?}");
+    assert!(rows.iter().all(|(_, _, prov)| prov == "epoch_import"));
+    assert!(rows
+        .iter()
+        .any(|(tool, shape, _)| tool == "fs_write" && shape == "exact:imported.txt"));
 }

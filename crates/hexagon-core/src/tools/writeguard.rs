@@ -12,11 +12,14 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
 
+// R2-P3 T2：kernel evidence 链复用同一 Target 形状与采集算法——
+// byte-exact parity 是硬约束（spec §3.3.2 digest 算法/targets JSON
+// shape/sort-dedup byte-exact），单实现消除漂移。
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Target {
-    path: String,
-    resolved: String,
-    digest: Option<String>,
+pub(crate) struct Target {
+    pub(crate) path: String,
+    pub(crate) resolved: String,
+    pub(crate) digest: Option<String>,
 }
 
 pub(crate) fn digest(path: &Path) -> std::io::Result<Option<String>> {
@@ -45,16 +48,18 @@ pub(crate) fn digest(path: &Path) -> std::io::Result<Option<String>> {
     Ok(Some(format!("{:x}", hash.finalize())))
 }
 
-fn targets(ctx: &ToolContext, paths: &[String]) -> Result<Vec<Target>, ToolError> {
-    let root = ctx.repo_root.canonicalize()?;
+/// 共享采集核（legacy capture/verify 与 kernel worker evidence 同源）：
+/// root 必须先 canonicalize——resolved 是 root 相对路径不是绝对路径
+/// （legacy 形状取证：strip_prefix(root) 的 lossy string）。
+pub(crate) fn targets_for_root(root: &Path, paths: &[String]) -> Result<Vec<Target>, ToolError> {
     paths
         .iter()
         .map(|path| {
-            let actual = repo_path(&root, path)?;
+            let actual = repo_path(root, path)?;
             Ok(Target {
                 path: path.clone(),
                 resolved: actual
-                    .strip_prefix(&root)
+                    .strip_prefix(root)
                     .map_err(|_| ToolError::PathEscape(path.clone()))?
                     .to_string_lossy()
                     .into(),
@@ -62,6 +67,21 @@ fn targets(ctx: &ToolContext, paths: &[String]) -> Result<Vec<Target>, ToolError
             })
         })
         .collect()
+}
+
+fn targets(ctx: &ToolContext, paths: &[String]) -> Result<Vec<Target>, ToolError> {
+    let root = ctx.repo_root.canonicalize()?;
+    targets_for_root(&root, paths)
+}
+
+/// capture/verify 共用的 byte-exact 序列化面：sort+dedup 后 serde
+/// to_string——比较是字符串相等不是结构相等（spec byte-exact 纪律）。
+pub(crate) fn targets_manifest(root: &Path, paths: &[String]) -> Result<String, ToolError> {
+    let mut sorted: Vec<String> = paths.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    serde_json::to_string(&targets_for_root(root, &sorted)?)
+        .map_err(|e| ToolError::BadInput(e.to_string()))
 }
 
 /// Opaque terminal commands cannot enumerate their write targets. A repository

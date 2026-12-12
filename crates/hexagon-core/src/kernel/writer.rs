@@ -834,12 +834,13 @@ fn apply_mutation(
             canonical_result_json,
             placeholder_reason,
             permission_class,
+            writeguard_capture,
             created_event_ordinal,
             updated_event_ordinal,
         } => {
             conn.execute(
-                "INSERT INTO kernel_tool_batch_items(project_id,batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,input_sha256,status,effect_id,result_class,result_json,canonical_result_json,placeholder_reason,permission_class,created_event_seq,updated_event_seq)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                "INSERT INTO kernel_tool_batch_items(project_id,batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,input_sha256,status,effect_id,result_class,result_json,canonical_result_json,placeholder_reason,permission_class,writeguard_capture,created_event_seq,updated_event_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 rusqlite::params![
                     project_id, batch_id, ordinal, turn_id, tool_call_id, tool_name,
                     crate::kernel::canon::canonical_string(input_json).unwrap_or_default(),
@@ -848,6 +849,7 @@ fn apply_mutation(
                     canonical_result_json.as_ref().map(|v| crate::kernel::canon::canonical_string(v).unwrap_or_default()),
                     placeholder_reason,
                     permission_class_str(permission_class),
+                    writeguard_capture,
                     seq_of(*created_event_ordinal), seq_of(*updated_event_ordinal),
                 ],
             )?;
@@ -888,6 +890,58 @@ fn apply_mutation(
                         .map(|v| crate::kernel::canon::canonical_string(v).unwrap_or_default()),
                     placeholder_reason,
                     seq_of(*updated_event_ordinal),
+                ],
+            )?;
+        }
+        Mutation::InsertActivation {
+            activation_id,
+            turn_id,
+            path_canonical,
+            digest,
+            byte_len,
+            read_attempt_id,
+            event_ordinal,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_read_activations(project_id,activation_id,turn_id,path_canonical,digest,byte_len,read_attempt_id,created_event_seq,invalidated_event_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL)",
+                rusqlite::params![
+                    project_id, activation_id, turn_id, path_canonical, digest,
+                    byte_len, read_attempt_id, seq_of(*event_ordinal),
+                ],
+            )?;
+        }
+        Mutation::InsertPermissionRule {
+            rule_id,
+            tool,
+            shape,
+            effect,
+            scope,
+            agent_id,
+            turn_id,
+            provenance,
+            wall_ms,
+            event_ordinal,
+        } => {
+            conn.execute(
+                "INSERT INTO kernel_permission_rules(project_id,rule_id,tool,shape,effect,scope,agent_id,turn_id,provenance,created_event_seq,created_wall_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                rusqlite::params![
+                    project_id, rule_id, tool, shape, effect, scope, agent_id,
+                    turn_id, provenance, seq_of(*event_ordinal), wall_ms,
+                ],
+            )?;
+        }
+        Mutation::InvalidateActivations {
+            turn_id,
+            path_canonical,
+            event_ordinal,
+        } => {
+            conn.execute(
+                "UPDATE kernel_read_activations SET invalidated_event_seq=?3
+                 WHERE project_id=?1 AND turn_id=?2 AND path_canonical=?4 AND invalidated_event_seq IS NULL",
+                rusqlite::params![
+                    project_id, turn_id, seq_of(*event_ordinal), path_canonical,
                 ],
             )?;
         }
