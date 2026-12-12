@@ -270,3 +270,323 @@ fn submit_internal_kernel_before_configure_rejected() {
     assert_eq!(receipt.status, ReceiptStatus::Rejected);
     assert_eq!(receipt.error_code.as_deref(), Some("precondition_failed"));
 }
+
+// ---------- R2-P5b epoch（spec §6）----------
+
+static USAGE_ROW_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn insert_usage_row(
+    db_path: &std::path::Path,
+    cost_known: i64,
+    cost_mc: i64,
+    reserved: i64,
+    state: &str,
+) {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute(
+        "INSERT INTO usage(project_id,record_kind,request_id,request_state,cost_known,cost_millicents,reserved_mc,prompt_tokens,completion_tokens)
+         VALUES('p_kernel_r1','request',?1,?2,?3,?4,?5,0,0)",
+        rusqlite::params![
+            format!(
+                "r-{}-{}",
+                cost_known,
+                USAGE_ROW_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ),
+            state,
+            cost_known,
+            cost_mc,
+            reserved
+        ],
+    )
+    .unwrap();
+}
+
+fn epoch_fact(db_path: &std::path::Path) -> Value {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM kernel_events WHERE kind='kernel_epoch_committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&payload).unwrap()
+}
+
+#[test]
+fn epoch_fact_committed_with_high_water_and_baseline() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    let db_path = layout.root.join(".hexagon/state.db");
+    // 历史面：两行 known settled（实额计）+一行 unknown 有 reserved
+    //（按 reservation 计，INV-B9 不对称）+一行 pre-13 zero-reserved
+    // unknown（按保守定额计——无 pricing evidence 时冻结常数 100_000）。
+    insert_usage_row(&db_path, 1, 500, 0, "settled");
+    insert_usage_row(&db_path, 1, 300, 0, "settled");
+    insert_usage_row(&db_path, 0, 0, 700, "outcome_unknown");
+    insert_usage_row(&db_path, 0, 0, 0, "outcome_unknown");
+    let receipt = configure(&rt, production_evidence(&layout));
+    assert_eq!(
+        receipt.status,
+        ReceiptStatus::Accepted,
+        "configure: {:?}",
+        receipt.error_code
+    );
+    let fact = epoch_fact(&db_path);
+    assert!(fact["epoch_usage_rowid_high_water"].as_i64().unwrap() >= 4);
+    // baseline=500+300+700+1*100_000=101_500。
+    assert_eq!(fact["budget_baseline_mc"], json!(101_500));
+    assert_eq!(fact["baseline_cost_known"], json!(false));
+    assert_eq!(fact["unknown_count"], json!(2));
+    assert_eq!(fact["conservative_flat_mc"], json!(100_000));
+    // v1.7 决策输入事实化：inputs 快照随 fact——replay 可重建同结论。
+    assert_eq!(fact["inputs"]["known_settled_sum_mc"], json!(800));
+    assert_eq!(fact["inputs"]["unknown_reserved_sum_mc"], json!(700));
+    assert_eq!(fact["inputs"]["pre13_zero_reserved_count"], json!(1));
+}
+
+#[test]
+fn epoch_all_known_baseline_cost_known_true() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    let db_path = layout.root.join(".hexagon/state.db");
+    insert_usage_row(&db_path, 1, 900, 0, "settled");
+    assert_eq!(
+        configure(&rt, production_evidence(&layout)).status,
+        ReceiptStatus::Accepted
+    );
+    let fact = epoch_fact(&db_path);
+    assert_eq!(fact["budget_baseline_mc"], json!(900));
+    assert_eq!(fact["baseline_cost_known"], json!(true));
+}
+
+#[test]
+fn epoch_quiet_window_blocks_on_pending_rows() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    let db_path = layout.root.join(".hexagon/state.db");
+    // pending 行=真实模型 HTTP 在飞——静窗未开 typed 拒绝并点名阻塞行。
+    insert_usage_row(&db_path, 0, 0, 400, "pending");
+    let receipt = configure(&rt, production_evidence(&layout));
+    assert_eq!(receipt.status, ReceiptStatus::Rejected);
+    assert_eq!(
+        receipt.error_code.as_deref(),
+        Some("epoch_quiet_window_required")
+    );
+    let notice = receipt.notice.unwrap_or_default();
+    assert!(
+        notice.contains("blocking_rows"),
+        "zombie 必须命名阻塞行: {notice}"
+    );
+    // 拒绝不产生半 import：无 epoch fact、无 configure fact。
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let epoch_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_events WHERE kind='kernel_epoch_committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(epoch_count, 0);
+}
+
+#[test]
+fn epoch_reentry_typed_rejection() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    assert_eq!(
+        configure(&rt, production_evidence(&layout)).status,
+        ReceiptStatus::Accepted
+    );
+    // 重入（不同 idempotency key）→ typed epoch_already_committed——
+    // mode flip 不走 configure，重复 configure 是病理调用形状（§6.5）。
+    let receipt = rt.submit(
+        super::CMD_CONFIGURE_KERNEL,
+        "cfg-p5-reentry".into(),
+        json!({
+            "mode": "internal_kernel",
+            "evidence": production_evidence(&layout),
+        }),
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Rejected);
+    assert_eq!(
+        receipt.error_code.as_deref(),
+        Some("epoch_already_committed")
+    );
+}
+
+#[test]
+fn epoch_rules_imported_via_production_configure() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    let db_path = layout.root.join(".hexagon/state.db");
+    let mut ev = production_evidence(&layout);
+    ev["legacy_rules"] = json!([
+        {"tool":"fs_write","shape":"src/*","effect":"allow","scope":"project"},
+        {"tool":"bash","shape":"cargo *","effect":"deny","scope":"project"}
+    ]);
+    assert_eq!(configure(&rt, ev).status, ReceiptStatus::Accepted);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_permission_rules WHERE provenance='epoch_import'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn epoch_messages_imported_as_normalized_projection() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    let db_path = layout.root.join(".hexagon/state.db");
+    // 会话历史：两条 owner/agent 消息——epoch 时 normalized projection
+    // 进 kernel_legacy_messages（spec §6.2：不是伪造事件）。
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO messages(project_id,author,body,tokens) VALUES('p_kernel_r1','owner','first instruction','[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(project_id,author,body,tokens) VALUES('p_kernel_r1','agent-x','working on it','[]')",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        configure(&rt, production_evidence(&layout)).status,
+        ReceiptStatus::Accepted
+    );
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut st = conn
+        .prepare(
+            "SELECT author,body,provenance,epoch_event_seq FROM kernel_legacy_messages WHERE project_id='p_kernel_r1' ORDER BY import_seq",
+        )
+        .unwrap();
+    let rows: Vec<(String, String, String, i64)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, "owner");
+    assert_eq!(rows[0].1, "first instruction");
+    assert_eq!(rows[1].0, "agent-x");
+    for (_, _, prov, seq) in &rows {
+        assert_eq!(prov, "epoch_import");
+        assert!(*seq > 0);
+    }
+}
+
+fn production_evidence_with_pricing(layout: &FixtureLayout, cap_mc: i64) -> Value {
+    json!({
+        "repo_root": layout.root.to_string_lossy(),
+        "approval_mode": "restricted",
+        "provider_kind": "anthropic",
+        "owned_globs": ["src/**"],
+        "pricing": {
+            "slots": {
+                "default": {
+                    "output_token_limit": 1000,
+                    "price": {
+                        "prompt_per_1k_mc": 1,
+                        "completion_per_1k_mc": 1,
+                    },
+                },
+            },
+            "budget_cap_mc": cap_mc,
+        },
+    })
+}
+
+fn wait_terminal_outcome(db_path: &std::path::Path) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if let Ok(conn) = rusqlite::Connection::open(db_path) {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT state,COALESCE(terminal_outcome,'') FROM kernel_turns WHERE project_id='p_kernel_r1' ORDER BY created_event_seq DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            if let Some((state, outcome)) = row {
+                if state == "terminal" {
+                    return outcome;
+                }
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "turn never terminal");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// 双记分治 waterline（spec §6.2/§3.2）：baseline 一次性计入+
+/// 水下行从 live union 排除——双计则本测试的 cap 窗口必然误拒。
+#[test]
+fn waterline_baseline_counted_once_not_double() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    let db_path = layout.root.join(".hexagon/state.db");
+    // 历史消费 1000mc known settled——epoch 后 baseline=1000。
+    insert_usage_row(&db_path, 1, 1000, 0, "settled");
+    // cap=1100：正确数学 spent=1000+小 reservation 放行；双计
+    // spent=2000 必拒。cap 窗口 1100∈(1000+ε, 2000) 判别双计。
+    let receipt = configure(&rt, production_evidence_with_pricing(&layout, 1100));
+    assert_eq!(receipt.status, ReceiptStatus::Accepted);
+    let receipt = rt.submit(
+        super::CMD_SUBMIT_TURN,
+        "prod-turn-waterline".into(),
+        json!({
+            "agent_id": "agent-prod",
+            "instruction": "hi",
+            "initial_request": production_request(1),
+        }),
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted);
+    let outcome = wait_terminal_outcome(&db_path);
+    assert_eq!(
+        outcome, "finished",
+        "double-count would falsely reject at cap 1100 with baseline 1000"
+    );
+    rt.shutdown();
+}
+
+/// 反方向钉死：baseline 真超 cap 时 admission 必拒——waterline 不是
+/// 免检通道（保守方向一刀切，spec §6.2）。
+#[test]
+fn waterline_baseline_over_cap_rejects() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    let db_path = layout.root.join(".hexagon/state.db");
+    insert_usage_row(&db_path, 1, 1000, 0, "settled");
+    // cap=900 < baseline 1000——admission 必拒 typed terminal。
+    let receipt = configure(&rt, production_evidence_with_pricing(&layout, 900));
+    assert_eq!(receipt.status, ReceiptStatus::Accepted);
+    let receipt = rt.submit(
+        super::CMD_SUBMIT_TURN,
+        "prod-turn-overcap".into(),
+        json!({
+            "agent_id": "agent-prod",
+            "instruction": "hi",
+            "initial_request": production_request(1),
+        }),
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted);
+    let outcome = wait_terminal_outcome(&db_path);
+    assert_eq!(outcome, "failed");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let err: String = conn
+        .query_row(
+            "SELECT terminal_error_code FROM kernel_effects WHERE kind='model_request' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(err, "budget_unavailable");
+    rt.shutdown();
+}

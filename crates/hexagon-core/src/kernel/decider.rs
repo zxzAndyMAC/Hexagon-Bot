@@ -335,6 +335,21 @@ impl DecisionBatch {
         }
     }
 
+    /// R2-P5b：带证据细节的 typed 拒绝——code 仍是干净 typed token，
+    /// 阻塞面证据走 notice 侧信道（spec §6.2 zombie 命名义务：typed
+    /// 错误必须指明阻塞行）。notice 不改变 status 语义不变。
+    pub(crate) fn rejected_with(code: &str, detail: Value) -> Self {
+        Self {
+            receipt_status: ReceiptStatus::Rejected,
+            receipt_error_code: Some(code.into()),
+            receipt_notice: Some(detail.to_string()),
+            events: Vec::new(),
+            mutations: Vec::new(),
+            write_command_row: true,
+            echoed_receipt: None,
+        }
+    }
+
     fn echo(status: &str, error_code: Option<String>) -> Self {
         Self {
             receipt_status: if status == "accepted" {
@@ -511,7 +526,7 @@ fn str_field(payload: &Value, key: &str) -> Option<String> {
 }
 
 fn decide_configure(
-    _snap: &DeciderSnapshot,
+    snap: &DeciderSnapshot,
     _project_id: &str,
     cmd: &CommandEnvelope,
 ) -> DecisionBatch {
@@ -542,6 +557,28 @@ fn decide_configure(
             if !globs.is_null() && !globs.is_array() {
                 return DecisionBatch::rejected("malformed_payload");
             }
+        }
+        // R2-P5b epoch（spec §6.1/§6.2）：首个 internal_kernel configure
+        // 即 epoch。重入幂等（§6.5）：epoch fact 已存在=重复 configure，
+        // typed 拒绝——mode flip 不走 configure（owner 直写 mode_r2），
+        // runtime ScanRecovery 幂等续跑天然满足重入。
+        if snap.epoch_committed {
+            return DecisionBatch::rejected("epoch_already_committed");
+        }
+        // 静窗前置（R2-ACCEPT-1 裁决）：零 pending legacy usage 行才准
+        // epoch——有则 typed 拒绝并点名阻塞行（zombie 不做 silent
+        // workaround；owner 处置=跑 legacy admission 触发 recover 清扫）。
+        // writer 事务内复核同判（竞态关闭，v1.7 决策输入快照同律）。
+        if !snap.legacy_usage_pending.is_empty() {
+            let blocking: Vec<Value> = snap
+                .legacy_usage_pending
+                .iter()
+                .map(|(rowid, rid)| json!({"rowid": rowid, "request_id": rid}))
+                .collect();
+            return DecisionBatch::rejected_with(
+                "epoch_quiet_window_required",
+                json!({"blocking_rows": blocking}),
+            );
         }
     }
     if mode == "shadow_fixture" {
@@ -616,14 +653,68 @@ fn decide_configure(
             });
         }
     }
+    // R2-P5b epoch fact（spec §6.1/§6.2）：internal_kernel 首个 configure
+    // 即 epoch——kernel_epoch_committed 与 kernel_configured 同批同事务。
+    // baseline 计算纯函数：输入=snapshot 聚合装载（legacy 跨读会计面），
+    // 全部决策输入随 fact 载荷事实化（v1.7 放行侧同律——replay 重建
+    // 测试可凭 fact 重算同结论）。
+    let mut events = vec![event];
+    // epoch_event_ordinal：usize::MAX=无 epoch 事件（writer seq_of 越界
+    // 回 0=列语义「无 epoch」）；internal_kernel 指向批内 epoch 事件序号。
+    let mut epoch_event_ordinal = usize::MAX;
+    if mode == "internal_kernel" {
+        let (known_sum, unknown_reserved_sum, unknown_count, pre13_count) =
+            snap.legacy_usage_baseline_inputs;
+        // 保守定额（spec §6.2 残余三）：price 表 max output 档名义成本；
+        // 缺席=冻结绝对上限常数 100_000mc（$1——量纲裁决登记：8k output
+        // tokens 名义档位的数倍，高估方向保守，假精确不如诚实定额）。
+        let pricing = &cmd.payload["evidence"]["pricing"];
+        let mut flat_mc: i64 = 100_000;
+        // 多槽取 max——定额用途是 unknown 行的高估型保守计入，取低槽
+        // 会低估消费偏向超收方向（INV-B9 不对称纪律反向）。
+        if let Some(slots) = pricing["slots"].as_object() {
+            let nominals: Vec<i64> = slots
+                .values()
+                .filter_map(|slot| {
+                    let limit = slot["output_token_limit"].as_i64()?;
+                    let out_price = slot["price"]["output_per_mtok_mc"].as_i64()?;
+                    let nominal = limit * out_price / 1_000_000;
+                    (nominal > 0).then_some(nominal)
+                })
+                .collect();
+            if let Some(max_nominal) = nominals.into_iter().max() {
+                flat_mc = max_nominal;
+            }
+        }
+        let baseline_mc = known_sum + unknown_reserved_sum + pre13_count * flat_mc;
+        epoch_event_ordinal = events.len();
+        events.push(NewEvent {
+            kind: super::EV_KERNEL_EPOCH_COMMITTED.into(),
+            turn_id: None,
+            payload: json!({
+                "epoch_usage_rowid_high_water": snap.legacy_usage_high_water,
+                "budget_baseline_mc": baseline_mc,
+                "baseline_cost_known": unknown_count == 0,
+                "unknown_count": unknown_count,
+                "conservative_flat_mc": flat_mc,
+                "inputs": {
+                    "known_settled_sum_mc": known_sum,
+                    "unknown_reserved_sum_mc": unknown_reserved_sum,
+                    "pre13_zero_reserved_count": pre13_count,
+                    "pending_count_at_epoch": 0,
+                    "high_water": snap.legacy_usage_high_water,
+                },
+            }),
+        });
+    }
     let mut all_mutations = rule_mutations;
     all_mutations.push(Mutation::UpsertRuntimeMode {
         mode,
         updated_by: cmd.actor_id.clone(),
         updated_wall_ms: cmd.received_wall_ms,
-        epoch_event_ordinal: 0,
+        epoch_event_ordinal,
     });
-    DecisionBatch::accepted(vec![event], all_mutations)
+    DecisionBatch::accepted(events, all_mutations)
 }
 
 // ---------- SubmitTurn ----------
@@ -3902,6 +3993,14 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
                     in_flight = in_flight.saturating_add(u.reserved_mc.unwrap_or(0));
                 }
             }
+            // 双记分治 waterline union（spec §6.2/§3.2，R2-P5b）：epoch
+            // 后 legacy 侧只计水上行+baseline 一次。无 epoch 时 high
+            // water=0 → 全量 legacy 计（kernel-only 世界退化正确）；
+            // baseline=0 无贡献。
+            spent = spent
+                .saturating_add(snap.legacy_above_water.0)
+                .saturating_add(snap.epoch_baseline_mc);
+            in_flight = in_flight.saturating_add(snap.legacy_above_water.1);
             let projection = super::usage_pure::BudgetProjection {
                 spent_mc: spent,
                 in_flight_mc: in_flight,

@@ -328,6 +328,14 @@ impl KernelWriter {
         // 拒绝批整体替换——writer 不发明第二种 facts 形状。
         let batch_override = self.budget_union_recheck(batch);
         let batch = batch_override.as_ref().unwrap_or(batch);
+        // ---- epoch 静窗权威复核（R2-P5b，spec §6.2 同型机制）----
+        // decider fast path 从 snapshot 判静窗；本复核在写锁内重读 live
+        // pending——epoch check-and-import 与 legacy admission tx 同锁
+        // 串行无竞态。diverge 整批替换为 typed rejection 并点名 live
+        // 阻塞行（v1.7 决策输入快照：否决与放行同律——放行侧的输入
+        // 快照由 epoch fact 载荷承担）。
+        let batch_override2 = self.epoch_quiet_window_recheck(batch);
+        let batch = batch_override2.as_ref().unwrap_or(batch);
         // 1. command receipt（append-only；trigger 守 UPDATE/DELETE）。
         self.conn
             .execute(
@@ -393,6 +401,60 @@ impl KernelWriter {
             apply_mutation(&self.conn, &self.project_id, m, &ordinal_to_seq)
                 .map_err(|_| "mutation_failed")?;
         }
+        // 3b. epoch messages import（spec §6.2，R2-P5b）：batch 含 epoch
+        // fact 时同事务内从 legacy messages 机械拷贝进 normalized
+        // projection 表。决策面无自由裁量（全量投影是 spec 写死的语义），
+        // 故不走 decider evidence 通道——且拷贝与静窗复核同锁原子，无
+        // snapshot 陈旧洞。epoch fact 的 ordinal→seq 解析给
+        // epoch_event_seq 列取证。clone 纪律：行内容机械复制不改写。
+        if let Some(epoch_ordinal) = batch
+            .events
+            .iter()
+            .position(|e| e.kind == "kernel_epoch_committed")
+        {
+            let epoch_seq = ordinal_to_seq[epoch_ordinal];
+            let mut st = self
+                .conn
+                .prepare(
+                    "SELECT id, author, body, tokens, created_at FROM messages WHERE project_id=?1 ORDER BY id",
+                )
+                .map_err(|_| "epoch_import_failed")?;
+            let rows = st
+                .query_map([&self.project_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|_| "epoch_import_failed")?;
+            let mut import_seq: i64 = 0;
+            for row in rows {
+                // flatten 禁令同 loader 纪律：decode 失败即事务失败回滚
+                // ——半 import 比无 import 更坏（spec §6.2 原子性明文）。
+                let (legacy_id, author, body, tokens, created_at) =
+                    row.map_err(|_| "epoch_import_failed")?;
+                import_seq += 1;
+                self.conn
+                    .execute(
+                        "INSERT INTO kernel_legacy_messages(project_id,import_seq,legacy_message_id,author,body,tokens_json,created_at,provenance,epoch_event_seq)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,'epoch_import',?8)",
+                        rusqlite::params![
+                            self.project_id,
+                            import_seq,
+                            legacy_id,
+                            author,
+                            body,
+                            tokens,
+                            created_at,
+                            epoch_seq,
+                        ],
+                    )
+                    .map_err(|_| "epoch_import_failed")?;
+            }
+        }
         // inside-tx crash hooks（spec §6.1）：writes 已部分执行、commit 未
         // 调用——此时 exit(73) 由 SQLite 连接销毁保证 rollback，验证
         // 「无半授权/半投影」（MISS-REC-PERM-TX / R1C-C7-TX-ATOMIC）。
@@ -406,6 +468,45 @@ impl KernelWriter {
             _ => {}
         }
         Ok(in_tx_seq + batch.events.len() as i64)
+    }
+
+    /// epoch 静窗权威复核（R2-P5b spec §6.2）：batch 含 epoch fact 时在
+    /// 事务内重读 live pending usage——竞态窗口（snapshot 后新开张的
+    /// legacy admission）唯一权威关闭点。
+    fn epoch_quiet_window_recheck(&self, batch: &DecisionBatch) -> Option<DecisionBatch> {
+        let has_epoch = batch
+            .events
+            .iter()
+            .any(|e| e.kind == super::EV_KERNEL_EPOCH_COMMITTED);
+        if !has_epoch {
+            return None;
+        }
+        let mut blocking: Vec<serde_json::Value> = Vec::new();
+        if let Ok(mut st) = self.conn.prepare(
+            "SELECT rowid, COALESCE(request_id,'') FROM usage
+             WHERE project_id=?1 AND record_kind='request' AND request_state='pending'",
+        ) {
+            if let Ok(rows) = st.query_map([&self.project_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            }) {
+                // decode 失败=schema 漂移——fail-loud panic 不静默漏判
+                //（漏判=静窗假开，R2-ACCEPT-2 纪律同族）。
+                for row in rows {
+                    let row =
+                        row.expect("usage pending row decode—schema drift, never drop silently");
+                    blocking.push(serde_json::json!({"rowid": row.0, "request_id": row.1}));
+                }
+            }
+        }
+        if blocking.is_empty() {
+            return None;
+        }
+        // diverge：写锁内 pending 非零=静窗在 snapshot 后关闭——整批替换
+        // 为 typed rejection（不产生半 import，spec §6.2 原子性纪律）。
+        Some(super::decider::DecisionBatch::rejected_with(
+            "epoch_quiet_window_required",
+            serde_json::json!({"blocking_rows": blocking, "recheck": "writer_in_tx"}),
+        ))
     }
 
     /// union 权威复核（spec §3.2.2）：batch 含 fresh reservation 时在
@@ -465,23 +566,47 @@ impl KernelWriter {
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        // 双记分治 waterline（spec §6.2/§3.2，R2-P5b）：committed epoch
+        // fact 的 high water/baseline 从事务内 kernel_events 读回（epoch
+        // fact immutable——读最新即唯一）。legacy 侧只计 rowid 严格大于
+        // high water 的行；水下行已被 baseline 保守覆盖，再计=双计洞。
+        // 无 epoch=0/0 退化为全量计数（kernel-only 世界语义不变）。
+        let (high_water, baseline_mc): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM kernel_events WHERE project_id=?1 AND kind='kernel_epoch_committed' ORDER BY seq DESC LIMIT 1",
+                [&self.project_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+            .map(|v| {
+                (
+                    v["epoch_usage_rowid_high_water"].as_i64().unwrap_or(0),
+                    v["budget_baseline_mc"].as_i64().unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0));
         let legacy_spent: i64 = self
             .conn
             .query_row(
-                "SELECT COALESCE(SUM(cost_millicents),0) FROM usage WHERE project_id=?1",
-                [&self.project_id],
+                "SELECT COALESCE(SUM(CASE WHEN request_state!='pending' THEN
+                   CASE WHEN cost_known=1 THEN cost_millicents ELSE reserved_mc END
+                 ELSE 0 END),0)
+                 FROM usage WHERE project_id=?1 AND rowid>?2",
+                rusqlite::params![self.project_id, high_water],
                 |r| r.get(0),
             )
             .unwrap_or(0);
         let legacy_in_flight: i64 = self
             .conn
             .query_row(
-                "SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending'",
-                [&self.project_id],
+                "SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending' AND rowid>?2",
+                rusqlite::params![self.project_id, high_water],
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let spent = kernel_spent + legacy_spent;
+        let spent = kernel_spent + legacy_spent + baseline_mc;
         let in_flight = kernel_in_flight + legacy_in_flight;
         if super::usage_pure::admission_fits(
             &super::usage_pure::BudgetProjection {

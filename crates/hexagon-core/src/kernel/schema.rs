@@ -164,6 +164,33 @@ pub struct DeciderSnapshot {
     /// None 只是防御性兜底语义。
     pub config_approval_mode: Option<String>,
     pub config_provider_kind: Option<String>,
+    /// R2-P5b epoch（spec §6.2）：静窗前置的 snapshot 面——legacy usage
+    /// pending 行清单（rowid+request_id）。会计面只读跨读（spec §4.1
+    /// 显式扩展同 budget union）。空=静窗开。
+    pub legacy_usage_pending: Vec<(i64, String)>,
+    /// epoch high water 输入：usage 表 max rowid（rowid 对 append-mostly
+    /// 单调，settle 原地 UPDATE 不影响创建序——v1.6 delta 核验闭环）。
+    /// 空表=0。
+    pub legacy_usage_high_water: i64,
+    /// baseline 计算输入聚合（spec §6.2 修订规则）：(known settle 实额
+    /// 合计, unknown 行 reserved 合计, unknown 行数, pre-13 零 reserved
+    /// unknown 行数)。聚合在 SQL 层完成——决策输入的 fact 化由 epoch
+    /// fact 载荷承担（v1.7 放行侧同律）。
+    pub legacy_usage_baseline_inputs: (i64, i64, i64, i64),
+    /// epoch 重入幂等面（§6.5）：kernel_epoch_committed fact 是否已存在。
+    pub epoch_committed: bool,
+    /// 双记分治 waterline（spec §6.2/§3.2）：已 commit epoch 的 high
+    /// water 与 baseline——union 投影的 legacy 侧只计 rowid 严格大于
+    /// high water 的行（水下行已被 baseline 一次性保守计入，再计=
+    /// 双计洞），baseline 本身计入 spent 一次。无 epoch=0/0 退化
+    /// 为全量 legacy 计数（pre-epoch kernel-only 世界语义）。
+    pub epoch_high_water: i64,
+    pub epoch_baseline_mc: i64,
+    /// 水上 legacy 聚合（post-epoch legacy-routed turn 的 usage 行——
+    /// runtime-owned turn 仍写 legacy 表，rowid 天然高于 high water）：
+    /// (非 pending 实额+reserved 合计, pending reserved 合计)。
+    /// 聚合 SQL 侧完成同 baseline inputs 纪律。
+    pub legacy_above_water: (i64, i64),
     pub turns: HashMap<String, TurnRow>,
     pub messages: HashMap<String, Vec<MessageRow>>, // turn_id -> ordered by seq
     pub effects: HashMap<String, EffectRow>,
@@ -293,6 +320,100 @@ pub fn load_snapshot(
             |r| r.get::<_, String>(0),
         )
         .ok();
+
+    // R2-P5b epoch 输入装载（spec §6.2）：legacy usage 跨读——会计面
+    // 显式扩展，行级清单只装 pending（静窗判定面，量级=在飞 HTTP 数，
+    // 秒级生命周期天然小）；baseline 聚合 SQL 侧完成不装行。
+    {
+        let mut st = conn.prepare(
+            "SELECT rowid, COALESCE(request_id,'') FROM usage
+             WHERE project_id=?1 AND record_kind='request' AND request_state='pending'",
+        )?;
+        let rows = st.query_map([project_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            // 本 loader 纪律（R2-ACCEPT-2）：行 decode 失败即 fail-loud，
+            // 永不 flatten——pending 行静默漏判=静窗假开=epoch 双计洞。
+            let row = row?;
+            snap.legacy_usage_pending.push(row);
+        }
+        // image_dispatches 的 pending 行同为 usage-bearing（legacy
+        // admission union line 265 同型覆盖）——保守方向：静窗判全覆盖。
+        let mut st2 = conn.prepare(
+            "SELECT rowid, COALESCE(timing_key,'') FROM image_dispatches
+             WHERE project_id=?1 AND timing_key IS NOT NULL",
+        )?;
+        let rows2 = st2.query_map([project_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows2 {
+            let row = row?;
+            snap.legacy_usage_pending.push(row);
+        }
+    }
+    snap.legacy_usage_high_water = conn.query_row(
+        "SELECT COALESCE(MAX(rowid),0) FROM usage WHERE project_id=?1",
+        [project_id],
+        |r| r.get(0),
+    )?;
+    // baseline 聚合输入：实额/unknown reserved/计数/pre-13 计数。
+    // unknown 判定=request_state='outcome_unknown' 或（cost_known=0 且非
+    // pending）——与 legacy 词表对齐：settled 行 cost_known=1 实额计。
+    snap.legacy_usage_baseline_inputs = conn.query_row(
+        "SELECT
+           COALESCE(SUM(CASE WHEN cost_known=1 THEN cost_millicents ELSE 0 END),0),
+           COALESCE(SUM(CASE WHEN cost_known=0 AND request_state!='pending' THEN reserved_mc ELSE 0 END),0),
+           COALESCE(SUM(CASE WHEN cost_known=0 AND request_state!='pending' THEN 1 ELSE 0 END),0),
+           COALESCE(SUM(CASE WHEN cost_known=0 AND request_state!='pending' AND reserved_mc=0 THEN 1 ELSE 0 END),0)
+         FROM usage WHERE project_id=?1",
+        [project_id],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        },
+    )?;
+    snap.epoch_committed = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_events WHERE project_id=?1 AND kind='kernel_epoch_committed'",
+            [project_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    // waterline 装载：committed epoch fact 载荷是高 water/baseline 的
+    // 唯一真相（writer 事务内写入，读回即冻结值——epoch fact 语义上
+    // immutable，spec §6.2）。
+    if snap.epoch_committed {
+        if let Ok(payload) = conn.query_row(
+            "SELECT payload_json FROM kernel_events WHERE project_id=?1 AND kind='kernel_epoch_committed' ORDER BY seq DESC LIMIT 1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        ) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) {
+                snap.epoch_high_water = v["epoch_usage_rowid_high_water"].as_i64().unwrap_or(0);
+                snap.epoch_baseline_mc = v["budget_baseline_mc"].as_i64().unwrap_or(0);
+            }
+        }
+    }
+    // 水上 legacy 聚合：epoch 后 runtime-owned legacy turn 的会计行。
+    // 水下行不查——baseline 已保守覆盖（含 unknown 方向不对称）。
+    snap.legacy_above_water = conn
+        .query_row(
+            "SELECT
+               COALESCE(SUM(CASE WHEN request_state!='pending' THEN
+                 CASE WHEN cost_known=1 THEN cost_millicents ELSE reserved_mc END
+               ELSE 0 END),0),
+               COALESCE(SUM(CASE WHEN request_state='pending' THEN reserved_mc ELSE 0 END),0)
+             FROM usage WHERE project_id=?1 AND rowid>?2",
+            rusqlite::params![project_id, snap.epoch_high_water],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap_or((0, 0));
 
     {
         let mut st = conn.prepare(

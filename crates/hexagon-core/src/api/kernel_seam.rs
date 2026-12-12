@@ -34,7 +34,7 @@ use super::ApiError;
 use crate::kernel::cmd::ReceiptStatus;
 use crate::kernel::runtime::{KernelRuntime, RuntimeConfig, ToolExecConfig};
 use crate::turn::TurnOutcome;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// 有效 kernel mode（0091 纪律）：COALESCE(mode_r2, mode)——缺行=off。
@@ -193,6 +193,31 @@ impl super::Workbench {
                     rows.collect::<Result<Vec<_>, _>>()
                 })
                 .unwrap_or_default();
+            // R2-P5b：legacy permission_rules epoch import 采集（spec
+            // §6.2/§3.3.4）——P3 内核机制已备但 P5a seam 漏采集（重配置
+            // 面静默缺失=deny 规则 fail-OPEN 蒸发同族，import 是 epoch
+            // 一次性语义补不回来）。全表行 normalized 进 evidence——
+            // decider 纯校验过滤非法行（空 shape/非法 scope 词表）。
+            let legacy_rules: Vec<Value> = self
+                .db
+                .conn()
+                .prepare(
+                    "SELECT tool,shape,effect,scope,agent_id,stage_run_id FROM permission_rules WHERE project_id=?1",
+                )
+                .and_then(|mut st| {
+                    let rows = st.query_map([&self.project_id], |r| {
+                        Ok(json!({
+                            "tool": r.get::<_, String>(0)?,
+                            "shape": r.get::<_, String>(1)?,
+                            "effect": r.get::<_, String>(2)?,
+                            "scope": r.get::<_, String>(3)?,
+                            "agent_id": r.get::<_, Option<String>>(4)?,
+                            "stage_run_id": r.get::<_, Option<String>>(5)?,
+                        }))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
             let receipt = rt.submit(
                 crate::kernel::CMD_CONFIGURE_KERNEL,
                 format!("cfg-{}-{}", self.project_id, nanos),
@@ -203,6 +228,7 @@ impl super::Workbench {
                         "approval_mode": approval,
                         "provider_kind": "live",
                         "owned_globs": owned_globs,
+                        "legacy_rules": legacy_rules,
                     },
                 }),
             );
