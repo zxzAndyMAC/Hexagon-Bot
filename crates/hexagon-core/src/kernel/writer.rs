@@ -548,10 +548,15 @@ fn apply_mutation(
             updated_wall_ms,
             epoch_event_ordinal,
         } => {
+            // R2-P5a 写入侧纪律（0091 migration 注释预定「P5 路由实现时执行」）：
+            // R2 词表值一律写 mode_r2，mode 列是 R1 词表（CHECK 只许
+            // off/shadow_fixture）的 NOT NULL 占位——新行写 'off' 占位，
+            // 有效 mode 永远走 COALESCE(mode_r2, mode) 读取（schema loader
+            // 同规）。R1 存量行 mode_r2 NULL 时 base mode 仍承重，语义不变。
             conn.execute(
-                "INSERT INTO kernel_runtime_modes(project_id,mode,kernel_epoch_event_seq,updated_by,updated_wall_ms)
-                 VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode,kernel_epoch_event_seq=excluded.kernel_epoch_event_seq,updated_by=excluded.updated_by,updated_wall_ms=excluded.updated_wall_ms",
+                "INSERT INTO kernel_runtime_modes(project_id,mode,mode_r2,kernel_epoch_event_seq,updated_by,updated_wall_ms)
+                 VALUES(?1,'off',?2,?3,?4,?5)
+                 ON CONFLICT(project_id) DO UPDATE SET mode_r2=excluded.mode_r2,kernel_epoch_event_seq=excluded.kernel_epoch_event_seq,updated_by=excluded.updated_by,updated_wall_ms=excluded.updated_wall_ms",
                 rusqlite::params![project_id, mode, seq_of(*epoch_event_ordinal), updated_by, updated_wall_ms],
             )?;
         }

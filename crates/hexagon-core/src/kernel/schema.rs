@@ -157,6 +157,13 @@ pub struct DeciderSnapshot {
     /// R2-P3 T2：configure evidence 冻结的 ownership globs——写面判定
     /// 的 glob 匹配输入。缺席=None=空集语义（legacy：空 globs 不越权）。
     pub config_owned_globs: Option<serde_json::Value>,
+    /// R2-P5a：internal_kernel 生产 mode 的 frozen approval/provider 面——
+    /// submit resolution 的参数化来源（fixture mode 硬编码词表不变；
+    /// 生产 mode 从 configure evidence 冻结，不随项目配置漂移）。
+    /// 缺席=None——生产 submit 在 configure 缺席时本就被 mode gate 拒绝，
+    /// None 只是防御性兜底语义。
+    pub config_approval_mode: Option<String>,
+    pub config_provider_kind: Option<String>,
     pub turns: HashMap<String, TurnRow>,
     pub messages: HashMap<String, Vec<MessageRow>>, // turn_id -> ordered by seq
     pub effects: HashMap<String, EffectRow>,
@@ -230,7 +237,9 @@ pub fn load_snapshot(
     )?;
     snap.runtime_mode = conn
         .query_row(
-            "SELECT mode FROM kernel_runtime_modes WHERE project_id=?1",
+            // R2-P5a 写入侧纪律落地（0091 预定）：有效 mode = COALESCE(mode_r2,
+            // mode)——R2 时代 configure 写 mode_r2，mode 列是 R1 遗留占位。
+            "SELECT COALESCE(mode_r2, mode) FROM kernel_runtime_modes WHERE project_id=?1",
             [project_id],
             |r| r.get::<_, String>(0),
         )
@@ -265,6 +274,25 @@ pub fn load_snapshot(
         )
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
+
+    // R2-P5a：生产 resolution 参数化面——与 pricing/repo_root 同源
+    // （kernel_configured evidence 冻结值）。
+    snap.config_approval_mode = conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.evidence.approval_mode') FROM kernel_events
+             WHERE project_id=?1 AND kind='kernel_configured' ORDER BY seq DESC LIMIT 1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    snap.config_provider_kind = conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.evidence.provider_kind') FROM kernel_events
+             WHERE project_id=?1 AND kind='kernel_configured' ORDER BY seq DESC LIMIT 1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
 
     {
         let mut st = conn.prepare(

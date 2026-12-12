@@ -518,8 +518,31 @@ fn decide_configure(
     let Some(mode) = str_field(&cmd.payload, "mode") else {
         return DecisionBatch::rejected("malformed_payload");
     };
-    if mode != "off" && mode != "shadow_fixture" {
+    if mode != "off" && mode != "shadow_fixture" && mode != "internal_kernel" {
         return DecisionBatch::rejected("unsupported_mode");
+    }
+    // R2-P5a：internal_kernel 生产 mode 的 evidence 形状——与 fixture 不同源：
+    // fixture 证据是写死词表的全等校验，生产证据是 resolution 参数化的
+    // frozen 配置面。必填：repo_root（fs 判定根，无根不猜）、approval_mode
+    // 词表、provider_kind。可选：owned_globs/pricing/legacy_rules（缺席=
+    // 空集/Null 语义，与 fixture 一致）。未知 key 不拒——evidence 是
+    // additive 事实面，前向兼容。
+    if mode == "internal_kernel" {
+        let ev = &cmd.payload["evidence"];
+        let repo_root_ok = ev["repo_root"].as_str().is_some_and(|s| !s.is_empty());
+        let approval_ok = matches!(
+            ev["approval_mode"].as_str(),
+            Some("restricted") | Some("assisted")
+        );
+        let provider_ok = ev["provider_kind"].as_str().is_some_and(|s| !s.is_empty());
+        if !repo_root_ok || !approval_ok || !provider_ok {
+            return DecisionBatch::rejected("precondition_failed");
+        }
+        if let Some(globs) = ev.get("owned_globs") {
+            if !globs.is_null() && !globs.is_array() {
+                return DecisionBatch::rejected("malformed_payload");
+            }
+        }
     }
     if mode == "shadow_fixture" {
         // spec §2.5：decider 只对 snapshot 与 payload 做纯验证——evidence
@@ -612,9 +635,14 @@ fn decide_submit_turn(
     project_id: &str,
     cmd: &CommandEnvelope,
 ) -> DecisionBatch {
-    if snap.runtime_mode.as_deref() != Some("shadow_fixture") {
+    // R2-P5a：internal_kernel 生产 mode 与 shadow_fixture 共用 admission
+    // 管道——窄语法 shape 校验两 mode 同律，fixture 专属词表钉（max_rounds
+    // 常量/硬编码 resolution 面）只在 fixture 分支生效。
+    let runtime_mode = snap.runtime_mode.as_deref().unwrap_or("");
+    if runtime_mode != "shadow_fixture" && runtime_mode != "internal_kernel" {
         return DecisionBatch::rejected("precondition_failed");
     }
+    let fixture_mode = runtime_mode == "shadow_fixture";
     let Some(agent_id) = str_field(&cmd.payload, "agent_id") else {
         return DecisionBatch::rejected("malformed_payload");
     };
@@ -647,10 +675,19 @@ fn decide_submit_turn(
         Some(env) => env,
         None => return DecisionBatch::rejected("unsupported_content"),
     };
-    // round 必须 0 起步、max_rounds 固定 fixture 词表（spec §2.1）。
-    if frozen_env["round"].as_i64() != Some(0)
-        || frozen_env["max_rounds"].as_i64() != Some(crate::kernel::MAX_TOOL_ROUNDS)
-    {
+    // round 必须 0 起步——结构性（turn 生命周期从 round 0 开始），两 mode
+    // 同律。max_rounds：fixture 钉死词表常量（spec §2.1）；生产 mode 只要求
+    // 正整数——真实值由宿主组装侧决定并随 env 冻结。
+    let max_rounds_env = frozen_env["max_rounds"].as_i64();
+    if frozen_env["round"].as_i64() != Some(0) {
+        return DecisionBatch::rejected("unsupported_content");
+    }
+    let max_rounds_ok = if fixture_mode {
+        max_rounds_env == Some(crate::kernel::MAX_TOOL_ROUNDS)
+    } else {
+        max_rounds_env.is_some_and(|n| n > 0)
+    };
+    if !max_rounds_ok {
         return DecisionBatch::rejected("unsupported_content");
     }
     // 内容面窄化（spec §2.2）：opaque native/thinking/image/citation block 出局。
@@ -693,10 +730,32 @@ fn decide_submit_turn(
     let resolution = json!({
         "agent_id": agent_id,
         "model_slot": model_slot,
-        "approval_mode": "restricted",
-        "provider_kind": "scripted",
+        // R2-P5a：approval/provider/owned_globs 在 fixture 保持硬编码词表
+        // （spec §2.x fixture 语义不变）；生产 mode 从 configure evidence
+        // 的 frozen 配置面取值——configure 缺席时 mode gate 已拒，这里
+        // None 兜底与 fixture 词表同值，不编造新语义。
+        "approval_mode": if fixture_mode {
+            json!("restricted")
+        } else {
+            snap.config_approval_mode
+                .as_deref()
+                .map(|s| json!(s))
+                .unwrap_or(json!("restricted"))
+        },
+        "provider_kind": if fixture_mode {
+            json!("scripted")
+        } else {
+            snap.config_provider_kind
+                .as_deref()
+                .map(|s| json!(s))
+                .unwrap_or(json!("scripted"))
+        },
         "search_route": initial_request.get("search_route").cloned().unwrap_or(Value::Null),
-        "owned_globs": Value::Array(vec![]),
+        "owned_globs": if fixture_mode {
+            Value::Array(vec![])
+        } else {
+            snap.config_owned_globs.clone().unwrap_or(Value::Array(vec![]))
+        },
         "usage_mode": "no_cap_no_prices",
         "output_token_limit": output_token_limit,
         "price": price,
@@ -713,7 +772,9 @@ fn decide_submit_turn(
         "continuation_index": 0,
         "round_in_continuation": 0,
         "messages_through_seq": 1,
-        "max_rounds": crate::kernel::MAX_TOOL_ROUNDS,
+        // max_rounds 取 env 冻结值（生产 mode 变量化；fixture 已被钉=常量，
+        // 两 mode 统一走 env 值语义不变）。
+        "max_rounds": max_rounds_env.unwrap_or(crate::kernel::MAX_TOOL_ROUNDS),
     });
     let input_sha = crate::kernel::canon::digest_canon(&effect_input).expect("input canonical");
     let effect_resolution = json!({

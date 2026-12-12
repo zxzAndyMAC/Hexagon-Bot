@@ -219,3 +219,5 @@ mod r2p2_tests;
 mod r2p3_tests;
 #[cfg(test)]
 mod r2p4_tests;
+#[cfg(test)]
+mod r2p5_tests;
