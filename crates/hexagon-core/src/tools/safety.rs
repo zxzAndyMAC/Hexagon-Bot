@@ -34,30 +34,8 @@ pub(crate) fn is_credential_path(p: &str) -> bool {
 /// False negative refuses one read; false positive leaks a secret into durable
 /// context. Hard-linked files have ambiguous identities and are denied too.
 pub(crate) fn sensitive_file_path(path: &Path) -> bool {
-    if is_credential_path(&path.to_string_lossy()) {
-        return true;
-    }
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if crate::db::validate_generic_file_access(&resolved).is_err() {
-        return true;
-    }
-    // Desktop ticket 07: ordinary file/search tools must not bypass revocation
-    // of screenshot-sharing consent by rereading the clearable private trail.
-    let normalized = resolved.to_string_lossy().replace('\\', "/").to_lowercase();
-    if normalized.contains("/.hexagon/computer-use/")
-        || normalized.ends_with("/.hexagon/computer-use")
-    {
-        return true;
-    }
-    if is_credential_path(&resolved.to_string_lossy()) {
-        return true;
-    }
-    if crate::credentials::active_file_path()
-        .is_some_and(|p| p.canonicalize().unwrap_or(p) == resolved)
-    {
-        return true;
-    }
-    false
+    // R2-P3：控制流单实现收口 tools::path_io 纯核（LiveIo 直驱，行为不变）。
+    crate::tools::path_io::core_sensitive_file_path(&crate::tools::path_io::LiveIo, path)
 }
 
 pub(crate) fn record_sensitive_read_rejection(started: std::time::Instant) {
@@ -77,15 +55,7 @@ pub(crate) fn record_sensitive_read_rejection(started: std::time::Instant) {
 }
 
 pub(crate) fn readable_repo_path(root: &Path, rel: &str) -> Result<PathBuf, ToolError> {
-    let started = std::time::Instant::now();
-    let path = repo_path(root, rel)?;
-    if is_credential_path(rel) || sensitive_file_path(&path) {
-        record_sensitive_read_rejection(started);
-        return Err(ToolError::BadInput(
-            "sensitive content is not readable by agents".into(),
-        ));
-    }
-    Ok(path)
+    crate::tools::path_io::core_readable_repo_path(&crate::tools::path_io::LiveIo, root, rel)
 }
 
 /// Generic file/search tools in evaluation workers cannot read host state.
@@ -93,35 +63,7 @@ pub(crate) fn readable_repo_path(root: &Path, rel: &str) -> Result<PathBuf, Tool
 /// costs an artifact_read; false positive exposes host protocol state. Registered
 /// artifacts retain the separate host-validated artifact_read path.
 pub(crate) fn agent_readable_repo_path(root: &Path, rel: &str) -> Result<PathBuf, ToolError> {
-    let started = std::time::Instant::now();
-    let path = readable_repo_path(root, rel)?;
-    if root.join(".hexagon/evaluation-worker").is_file()
-        && path
-            .strip_prefix(root.canonicalize()?)
-            .ok()
-            .and_then(|p| p.components().next())
-            .is_some_and(|c| {
-                c.as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(".hexagon")
-            })
-    {
-        crate::diag::note(
-            crate::diag::CLASS_REJECT,
-            true,
-            Some(crate::PROJECT_ID),
-            None,
-            None,
-            None,
-            "content_read",
-            "evaluation_private_state",
-            started,
-        );
-        return Err(ToolError::BadInput(
-            "evaluation host state requires a registered artifact".into(),
-        ));
-    }
-    Ok(path)
+    crate::tools::path_io::core_agent_readable_repo_path(&crate::tools::path_io::LiveIo, root, rel)
 }
 
 /// Agent 读路径的判定结果：仓内路径沿用全部仓内规则；`outside` 标记仓根外的读取，
@@ -137,66 +79,8 @@ pub(crate) struct AgentRead {
 /// 评测工作区一律不放行——评测隔离（ADR 0007 余下部分）不随本开关变化。
 /// 代价模型：误拦花一次人工，漏拦是一次未审泄露——拿不准一律拒。
 pub(crate) fn agent_read_path(root: &Path, raw: &str) -> Result<AgentRead, ToolError> {
-    let started = std::time::Instant::now();
-    let expanded = crate::outside_read::expand_tilde(raw);
-    if !expanded.is_absolute() {
-        return agent_readable_repo_path(root, raw).map(|path| AgentRead {
-            path,
-            outside: false,
-        });
-    }
-    let root_c = root.canonicalize()?;
-    let resolved = match expanded.canonicalize() {
-        Ok(p) => p,
-        // 不存在的仓外路径无可读字节；仓内的交原规则给出同样的报错口径。
-        Err(e) if !expanded.starts_with(&root_c) && !expanded.starts_with(root) => {
-            return Err(e.into())
-        }
-        Err(_) => {
-            return agent_readable_repo_path(root, raw).map(|path| AgentRead {
-                path,
-                outside: false,
-            })
-        }
-    };
-    if resolved.starts_with(&root_c) {
-        let rel = resolved.strip_prefix(&root_c).unwrap_or(&resolved);
-        return agent_readable_repo_path(root, &rel.to_string_lossy()).map(|path| AgentRead {
-            path,
-            outside: false,
-        });
-    }
-    if !crate::outside_read::enabled() {
-        return Err(ToolError::PathEscape(format!(
-            "{raw} (reading outside the project is turned off in Hexagon settings)"
-        )));
-    }
-    let deny = |code: &'static str| {
-        crate::diag::note(
-            crate::diag::CLASS_REJECT,
-            true,
-            None,
-            None,
-            None,
-            None,
-            "outside_read",
-            code,
-            started,
-        );
-        ToolError::BadInput("sensitive content is not readable by agents".into())
-    };
-    if root.join(".hexagon/evaluation-worker").is_file() {
-        return Err(deny("evaluation_isolated"));
-    }
-    if sensitive_file_path(&resolved)
-        || crate::outside_read::denied(&resolved, crate::outside_read::home().as_deref())
-    {
-        return Err(deny("sensitive_outside"));
-    }
-    Ok(AgentRead {
-        path: resolved,
-        outside: true,
-    })
+    crate::tools::path_io::core_agent_read_path(&crate::tools::path_io::LiveIo, root, raw)
+        .map(|(path, outside)| AgentRead { path, outside })
 }
 
 /// 项目外读取留痕（ADR 0103）：每次读仓根外路径记一条 System 事件，时间线以工具行显示，
@@ -465,48 +349,7 @@ pub fn spill_trim(ctx: &ToolContext, content: &str, cap: usize) -> String {
 
 /// 仓内路径归一化：拒绝越出 repo_root。
 pub fn repo_path(root: &Path, rel: &str) -> Result<PathBuf, ToolError> {
-    let joined = if Path::new(rel).is_absolute() {
-        PathBuf::from(rel)
-    } else {
-        root.join(rel)
-    };
-    let mut norm = PathBuf::new();
-    for c in joined.components() {
-        match c {
-            Component::ParentDir => {
-                norm.pop();
-            }
-            Component::CurDir => {}
-            other => norm.push(other),
-        }
-    }
-    // reliability 02: the old lexical OR accepted a symlink inside the repo
-    // even when its target escaped. Resolve the nearest existing ancestor too,
-    // so creating a new file under an escaping directory symlink is rejected.
-    let mut existing = norm.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        if std::fs::symlink_metadata(existing).is_ok() {
-            return Err(ToolError::PathEscape(rel.into()));
-        }
-        let Some(name) = existing.file_name() else {
-            return Err(ToolError::PathEscape(rel.into()));
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            return Err(ToolError::PathEscape(rel.into()));
-        };
-        existing = parent;
-    }
-    let mut check = existing.canonicalize()?;
-    for part in tail.iter().rev() {
-        check.push(part);
-    }
-    let root_c = root.canonicalize()?;
-    if !check.starts_with(&root_c) {
-        return Err(ToolError::PathEscape(rel.into()));
-    }
-    Ok(check)
+    crate::tools::path_io::core_repo_path(&crate::tools::path_io::LiveIo, root, rel)
 }
 
 /// 极简 glob：`*` 匹配任意段内字符，`**` 跨段。

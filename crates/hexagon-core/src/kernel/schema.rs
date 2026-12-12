@@ -112,6 +112,10 @@ pub struct BatchItemRow {
     pub status: String,
     pub effect_id: Option<String>,
     pub canonical_result_json: Option<Value>,
+    /// 批决策期的 permission class（R2-P3 0093）：证据时代 class 不可在
+    /// promotion 重算——本字段是唯一权威。0093 前的行（R1 时代影子库）
+    /// 为 None，promotion 对 None fail-closed。
+    pub permission_class: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +139,10 @@ pub struct DeciderSnapshot {
     /// admission 时冻结进 resolution——本字段是其 snapshot 来源）。
     /// 缺席=Null（无 price 无 cap——legacy price_unknown_continue 同语义）。
     pub pricing_config: serde_json::Value,
+    /// R2-P3 T1：configure evidence 冻结的项目根——fs 路径判定的 replay
+    /// 必须复用采集侧同一路径字符串（evidence key 是路径字符串）。
+    /// 缺席=fs_read 全 fail-closed Deny（无根不猜）。
+    pub config_repo_root: Option<String>,
     pub turns: HashMap<String, TurnRow>,
     pub messages: HashMap<String, Vec<MessageRow>>, // turn_id -> ordered by seq
     pub effects: HashMap<String, EffectRow>,
@@ -192,6 +200,15 @@ pub fn load_snapshot(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(serde_json::Value::Null);
+
+    snap.config_repo_root = conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.evidence.repo_root') FROM kernel_events
+             WHERE project_id=?1 AND kind='kernel_configured' ORDER BY seq DESC LIMIT 1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
 
     {
         let mut st = conn.prepare(
@@ -352,7 +369,7 @@ pub fn load_snapshot(
     }
     {
         let mut st = conn.prepare(
-            "SELECT batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,status,effect_id,canonical_result_json FROM kernel_tool_batch_items WHERE project_id=?1",
+            "SELECT batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,status,effect_id,canonical_result_json,permission_class FROM kernel_tool_batch_items WHERE project_id=?1",
         )?;
         let rows = st.query_map([project_id], |r| {
             Ok(BatchItemRow {
@@ -365,6 +382,7 @@ pub fn load_snapshot(
                 status: r.get(6)?,
                 effect_id: r.get(7)?,
                 canonical_result_json: r.get::<_, Option<String>>(8)?.map(json_parse),
+                permission_class: r.get(9)?,
             })
         })?;
         for row in rows {

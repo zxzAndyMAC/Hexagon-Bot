@@ -38,6 +38,7 @@ fn configure_with_pricing(
                 "plan_first": false,
                 "approval_mode": "restricted",
                 "static_config_sha256": "static-config-test-digest",
+                "repo_root": layout.root.to_string_lossy(),
                 "pricing": {
                     "slots": {
                         "default": {

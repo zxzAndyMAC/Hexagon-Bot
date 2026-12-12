@@ -375,6 +375,7 @@ impl Dispatcher {
                 request,
                 provider,
                 clock: self.clock.clone(),
+                repo_root: self.tool_exec.as_ref().map(|t| t.repo_root.clone()),
             };
             std::thread::spawn(move || worker.run());
         }
@@ -509,6 +510,10 @@ struct ModelWorker {
     request: ChatRequest,
     provider: Arc<dyn ModelProvider>,
     clock: Clock,
+    /// fs evidence 采集的项目根（R2-P3 T1）：tool_use 块里的 fs_read
+    /// 路径判定 I/O 在 worker 边界采集，decider 侧 ReplayIo 纯回放。
+    /// None=未配置工具面→fs evidence 缺失→decider fail-closed。
+    repo_root: Option<std::path::PathBuf>,
 }
 
 impl ModelWorker {
@@ -622,7 +627,7 @@ impl ModelWorker {
         };
         let bytes_observed = bytes_observed.load(std::sync::atomic::Ordering::Relaxed);
         // 3. completion 只报告观察事实（spec §3.6）；decider 决定分类。
-        let observation = match outcome {
+        let mut observation = match outcome {
             Ok(resp) => {
                 let stop = match resp.stop {
                     crate::provider::StopReason::EndTurn => "end_turn",
@@ -668,6 +673,39 @@ impl ModelWorker {
                 })
             }
         };
+        // R2-P3 T1：tool_use 块中的 fs_read 路径判定 evidence 在 worker
+        // 边界采集（spec §3.3——I/O 不进 decider）。同一纯核跑 RecordingIo
+        // 恰好录下控制流触碰的全部 key——evidence 完备性是构造性保证不
+        // 是人工清单。verdict 本身丢弃：判定唯一权威是 decider 的 ReplayIo
+        // 重放（时点解耦由对拍 harness 验证）。
+        if let (Some(root), Some(blocks)) = (
+            self.repo_root.clone(),
+            observation["content"].as_array().cloned(),
+        ) {
+            let mut fs_evidence = serde_json::Map::new();
+            for block in &blocks {
+                if block["type"].as_str() != Some("tool_use") {
+                    continue;
+                }
+                let (Some(call_id), Some(name)) = (block["id"].as_str(), block["name"].as_str())
+                else {
+                    continue;
+                };
+                if name != "fs_read" {
+                    continue;
+                }
+                let raw = block["input"]["path"].as_str().unwrap_or("");
+                let rec = crate::tools::path_io::RecordingIo::new();
+                let _ = crate::tools::path_io::core_agent_read_path(&rec, &root, raw);
+                let ev = rec.evidence.into_inner().unwrap_or_default();
+                if let Ok(v) = serde_json::to_value(&ev) {
+                    fs_evidence.insert(call_id.to_string(), v);
+                }
+            }
+            if !fs_evidence.is_empty() {
+                observation["fs_evidence"] = Value::Object(fs_evidence);
+            }
+        }
         // crash hook：provider script pop 完成、CompleteEffect 未提交
         // （R1C-C3-MODEL 注入点，spec §6.1）。
         super::crash_hooks::maybe_exit(super::crash_hooks::WORKER_AFTER_IO);

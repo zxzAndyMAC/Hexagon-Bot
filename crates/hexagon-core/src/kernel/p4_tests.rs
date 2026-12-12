@@ -174,7 +174,7 @@ fn open_runtime(
     (rt, provider)
 }
 
-fn configure_and_submit(rt: &KernelRuntime, tag: &str) {
+fn configure_and_submit(rt: &KernelRuntime, layout: &FixtureLayout, tag: &str) {
     let receipt = rt.submit(
         super::CMD_CONFIGURE_KERNEL,
         format!("cfg-{tag}"),
@@ -189,6 +189,7 @@ fn configure_and_submit(rt: &KernelRuntime, tag: &str) {
                 "plan_first": false,
                 "approval_mode": "restricted",
                 "static_config_sha256": "crash-static",
+                "repo_root": layout.root.to_string_lossy(),
             },
         }),
     );
@@ -322,7 +323,7 @@ fn p4_crash_child() {
             );
         });
     }
-    configure_and_submit(&rt, "child");
+    configure_and_submit(&rt, &layout, "child");
     // park：crash hook 在 writer/worker 线程触发 exit(73)。若 hook 从未
     // 武装，child 最终由 parent kill——marker 缺失即「没走到点位」证据。
     loop {

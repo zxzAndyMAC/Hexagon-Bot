@@ -1,0 +1,18 @@
+{
+  "schema": "r2p3-divergence-registry/v1",
+  "spec": "rearch-r2-spec §3.3 分歧登记处（R2-REV N3）：对拍 oracle 是 legacy classifier 本身——parity 空 diff 证明一致不证明正确。每处 legacy 可疑判定逐条裁决：solidify（固化，有意 parity）/deviate（修正并有意分歧，kernel 偏离登记理由）。空表必须明示。",
+  "entries": [],
+  "zero_divergences_statement": "T1 对拍开发运行期间（10k 随机+proptest 对抗+symlink 逃逸面）未发现 legacy 可疑判定——agent_read_path 链的判定在全部用例上与设计意图一致。T2/remember 对拍推进时继续登记。",
+  "observations_not_divergences": [
+    {
+      "id": "OBS-T1-1",
+      "note": "agent_readable_repo_path 在 evaluation-worker 存在时 canonicalize(root) 失败会整体报错传播（而非放行）——行为正确但埋点深；kernel 纯核 byte-careful 保持同语义，非分歧。",
+      "disposition": "documented"
+    },
+    {
+      "id": "OBS-T1-2",
+      "note": "fs_read 的 ownership 判定在 legacy decision pipeline 中不适用（violates_ownership 只管 fs_write/fs_patch/artifact_write 写面）——T1 纯读面不含 ownership 检查是 legacy 原义不是 kernel 简化。",
+      "disposition": "documented"
+    }
+  ]
+}

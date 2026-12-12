@@ -22,6 +22,7 @@ fn evidence(layout: &FixtureLayout, script_sha: &str, tools_sha: &str) -> Value 
         "plan_first": false,
         "approval_mode": "restricted",
         "static_config_sha256": "static-config-test-digest",
+                "repo_root": layout.root.to_string_lossy(),
     })
 }
 

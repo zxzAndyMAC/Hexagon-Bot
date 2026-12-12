@@ -108,6 +108,7 @@ pub(crate) fn configure(rt: &KernelRuntime, layout: &FixtureLayout) {
                 "plan_first": false,
                 "approval_mode": "restricted",
                 "static_config_sha256": "static-config-test-digest",
+                "repo_root": layout.root.to_string_lossy(),
             },
         }),
     );

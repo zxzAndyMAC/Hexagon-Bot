@@ -36,28 +36,8 @@ pub(crate) fn validate_generic_file_access(path: &Path) -> std::io::Result<()> {
 }
 
 fn generic_file_access_allowed(path: &Path) -> bool {
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mut previous_is_state_dir = false;
-    for part in resolved.components() {
-        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-        // Match the reserved database family, including SQLite's sidecars and
-        // temporary journals; ordinary .hexagon deliverables remain readable.
-        if previous_is_state_dir && name.starts_with("state.db") {
-            return false;
-        }
-        previous_is_state_dir = name == ".hexagon";
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if resolved
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.nlink() > 1)
-        {
-            return false;
-        }
-    }
-    true
+    // R2-P3：控制流单实现收口 tools::path_io 纯核（LiveIo 直驱，行为不变）。
+    crate::tools::path_io::core_generic_file_access_allowed(&crate::tools::path_io::LiveIo, path)
 }
 
 /// 迁移清单：(版本名, SQL)。追加新迁移 = 往数组尾部加一行，禁止改已发布的项。
@@ -386,6 +366,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0092_kernel_r2_stream_retry",
         include_str!("../migrations/0092_kernel_r2_stream_retry.sql"),
+    ),
+    (
+        "0093_kernel_r2_permission_class",
+        include_str!("../migrations/0093_kernel_r2_permission_class.sql"),
     ),
 ];
 

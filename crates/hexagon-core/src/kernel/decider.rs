@@ -186,6 +186,7 @@ pub enum Mutation {
         result_json: Option<Value>,
         canonical_result_json: Option<Value>,
         placeholder_reason: Option<String>,
+        permission_class: NarrowClass,
         created_event_ordinal: usize,
         updated_event_ordinal: usize,
     },
@@ -808,16 +809,43 @@ pub enum NarrowClass {
     Allow,
     Ask,
     Unsupported,
+    /// R2-P3 T1：builtin 路径判定命中 deny（sensitive/逃逸/仓外黑名单）——
+    /// 决策期 terminal，typed denial 反馈，不 lease 不问 owner。fail-closed
+    /// 含 evidence 缺失/不足（证据时代不问 owner 补证据）。
+    Deny,
+}
+
+/// class 的稳定字符串形（kernel_batch_items.permission_class 列+事件 payload）。
+pub fn narrow_class_str(class: NarrowClass) -> &'static str {
+    match class {
+        NarrowClass::Allow => "allow",
+        NarrowClass::Ask => "risk_exec_default_ask",
+        NarrowClass::Unsupported => "unsupported_in_r1",
+        NarrowClass::Deny => "denied_in_r2",
+    }
+}
+
+pub fn narrow_class_parse(s: &str) -> Option<NarrowClass> {
+    match s {
+        "allow" => Some(NarrowClass::Allow),
+        "risk_exec_default_ask" => Some(NarrowClass::Ask),
+        "unsupported_in_r1" => Some(NarrowClass::Unsupported),
+        "denied_in_r2" => Some(NarrowClass::Deny),
+        _ => None,
+    }
+}
+
+/// 决策期 terminal 的 class（item 永不 lease/执行，canonical result 决策期就位）。
+pub fn narrow_class_decision_terminal(class: NarrowClass) -> bool {
+    matches!(class, NarrowClass::Unsupported | NarrowClass::Deny)
 }
 
 pub fn narrow_classify(tool_name: &str, input: &Value) -> NarrowClass {
     match tool_name {
         "fs_read" => {
-            if input == &json!({"path":"seed.txt"}) || input == &json!({"path":"tail.txt"}) {
-                NarrowClass::Allow
-            } else {
-                NarrowClass::Unsupported
-            }
+            // fs_read 的判定必须经 classify_fs_read_evidence（批决策期
+            // evidence 回放）——无证据上下文本函数永远 fail-closed。
+            NarrowClass::Unsupported
         }
         "fixture_write_file" => {
             if input == &crate::kernel::fixture_write::FixtureWriteFile::golden_input() {
@@ -827,6 +855,30 @@ pub fn narrow_classify(tool_name: &str, input: &Value) -> NarrowClass {
             }
         }
         _ => NarrowClass::Unsupported,
+    }
+}
+
+/// R2-P3 T1 核心：fs_read 的 evidence 回放分类（spec §3.3）。
+/// 判定链=legacy agent_read_path 同一纯核（tools::path_io 单实现收口），
+/// I/O 全部回放自批决策携带的 IoEvidence。映射：Ok→Allow（legacy Read
+/// 风险类本来自动放行，builtin deny 是唯一拒面）；Err→Deny typed；
+/// evidence 缺失/损坏→Deny（fail-closed，绝不倒向 ask/allow）。
+pub fn classify_fs_read_evidence(
+    repo_root: &std::path::Path,
+    input: &Value,
+    evidence: Option<&crate::tools::path_io::IoEvidence>,
+) -> NarrowClass {
+    if input["path"].as_str().is_none() {
+        return NarrowClass::Unsupported;
+    }
+    let Some(ev) = evidence else {
+        return NarrowClass::Deny;
+    };
+    let replay = crate::tools::path_io::ReplayIo { evidence: ev };
+    let raw = input["path"].as_str().unwrap_or("");
+    match crate::tools::path_io::core_agent_read_path(&replay, repo_root, raw) {
+        Ok(_) => NarrowClass::Allow,
+        Err(_) => NarrowClass::Deny,
     }
 }
 
@@ -861,6 +913,15 @@ pub fn canonical_unsupported_result(tool_use_id: &str) -> Value {
     canonical_error_result(
         tool_use_id,
         "unsupported_in_r1: input outside kernel narrow grammar".into(),
+    )
+}
+
+/// denied typed outcome 的 canonical result（R2-P3 T1）：builtin 路径判定
+/// 拒绝——模型可读 denial 反馈改道合法路径，turn 继续。
+pub fn canonical_deny_result(tool_use_id: &str) -> Value {
+    canonical_error_result(
+        tool_use_id,
+        "denied_in_r2: path rejected by builtin read policy (sensitive/credential/escape)".into(),
     )
 }
 
@@ -1017,6 +1078,7 @@ fn decide_tool_batch(
     prompt_tokens: Option<i64>,
     completion_tokens: Option<i64>,
     blocks: &[Value],
+    observation: &Value,
 ) -> DecisionBatch {
     let price = turn.resolution_json["price"].clone();
     let wall = cmd.received_wall_ms;
@@ -1035,7 +1097,27 @@ fn decide_tool_batch(
                 if !input.is_object() {
                     return DecisionBatch::rejected("malformed_observation");
                 }
-                let class = narrow_classify(name, &input);
+                // R2-P3 T1：fs_read 的判定走 evidence 回放（worker 采集
+                // 随 completion 携带）；其余工具走窄文法。evidence 缺失
+                // 即 fail-closed Deny——不猜不问。
+                let class = if name == "fs_read" {
+                    let ev = observation["fs_evidence"][id].as_object().and_then(|v| {
+                        serde_json::from_value::<crate::tools::path_io::IoEvidence>(Value::Object(
+                            v.clone(),
+                        ))
+                        .ok()
+                    });
+                    match &snap.config_repo_root {
+                        Some(root) => classify_fs_read_evidence(
+                            std::path::Path::new(root),
+                            &input,
+                            ev.as_ref(),
+                        ),
+                        None => NarrowClass::Deny,
+                    }
+                } else {
+                    narrow_classify(name, &input)
+                };
                 items.push(BatchItemPlan {
                     ordinal: items.len() as i64,
                     tool_call_id: id.into(),
@@ -1103,11 +1185,7 @@ fn decide_tool_batch(
                     "tool_call_id": it.tool_call_id,
                     "tool_name": it.tool_name,
                     "input": it.input,
-                    "permission_class": match it.class {
-                        NarrowClass::Allow => "allow",
-                        NarrowClass::Ask => "risk_exec_default_ask",
-                        NarrowClass::Unsupported => "unsupported_in_r1",
-                    },
+                    "permission_class": narrow_class_str(it.class),
                 })).collect::<Vec<_>>(),
             }),
         },
@@ -1154,14 +1232,18 @@ fn decide_tool_batch(
     // 全部 batch item rows 同事务创建（含 tail 的 placeholder 位置）。
     for item in &items {
         let input_sha = crate::kernel::canon::digest_canon(&item.input).expect("canonical");
-        let (status, result_class, canonical_result) = if item.class == NarrowClass::Unsupported {
-            (
+        let (status, result_class, canonical_result) = match item.class {
+            NarrowClass::Unsupported => (
                 "unsupported",
                 Some("unsupported".to_string()),
                 Some(canonical_unsupported_result(&item.tool_call_id)),
-            )
-        } else {
-            ("queued", None, None)
+            ),
+            NarrowClass::Deny => (
+                "denied",
+                Some("denied".to_string()),
+                Some(canonical_deny_result(&item.tool_call_id)),
+            ),
+            _ => ("queued", None, None),
         };
         mutations.push(Mutation::InsertBatchItem {
             batch_id: batch_id.clone(),
@@ -1177,6 +1259,7 @@ fn decide_tool_batch(
             result_json: None,
             canonical_result_json: canonical_result,
             placeholder_reason: None,
+            permission_class: item.class,
             created_event_ordinal: 3,
             updated_event_ordinal: 3,
         });
@@ -1184,7 +1267,9 @@ fn decide_tool_batch(
     // 只为当前可调度 ordinal 创建 logical effect intent：按 ordinal 扫描，
     // 跳过 decision 期已 terminal 的 unsupported item；permission block 之后
     // 的 tail 永远没有 effect row（首个非 terminal item 即 head，其后不扫）。
-    let head = items.iter().find(|it| it.class != NarrowClass::Unsupported);
+    let head = items
+        .iter()
+        .find(|it| !narrow_class_decision_terminal(it.class));
     let mut next_ordinal = 4usize;
     let mut turn_state = "tool_batch_active";
     if let Some(head) = head {
@@ -1262,14 +1347,27 @@ fn decide_tool_batch(
         // 全部 item 在 decision 期 typed unsupported terminal：批无执行面，
         // 同事务立即 close-out——feedback 诚实携带每个 ordinal 的 typed
         // outcome（INV canonical ordering：placeholder 不丢、ordinal 递增）。
+        // R2-P3 修正：close-out 的 canonical result 必须按决策期 class 分
+        // 配——denied/unsupported 是两种 typed outcome（先前硬编码
+        // unsupported 会把 deny 的面貌错标）。R1 时代 deny 不存在故无回归。
         let closeout: Vec<CloseoutItem> = items
             .iter()
-            .map(|it| CloseoutItem {
-                ordinal: it.ordinal,
-                tool_call_id: it.tool_call_id.clone(),
-                canonical_result: canonical_unsupported_result(&it.tool_call_id),
-                status: "unsupported".into(),
-                placeholder: false,
+            .map(|it| {
+                let (result, status) = if it.class == NarrowClass::Deny {
+                    (canonical_deny_result(&it.tool_call_id), "denied")
+                } else {
+                    (
+                        canonical_unsupported_result(&it.tool_call_id),
+                        "unsupported",
+                    )
+                };
+                CloseoutItem {
+                    ordinal: it.ordinal,
+                    tool_call_id: it.tool_call_id.clone(),
+                    canonical_result: result,
+                    status: status.into(),
+                    placeholder: false,
+                }
             })
             .collect();
         let (tail_events, tail_mutations, _, _) = closeout_batch_tail(
@@ -1573,10 +1671,20 @@ fn decide_complete_tool(
         break;
     }
     if let Some((head_ordinal, head_call, head_name, head_input)) = next_head {
-        let class = narrow_classify(&head_name, &head_input);
-        if class == NarrowClass::Unsupported {
-            // unsupported 在批决策期已 terminal，不会出现在扫描里——到达此处
-            // 即实现错误信号，fail-closed 拒绝而非静默吞掉。
+        // R2-P3：class 唯一权威是批决策期落库的 permission_class（0093）——
+        // fs 判定依赖 completion 期 evidence，promotion 时点无证据可重放。
+        let class = snap
+            .batch_items
+            .iter()
+            .find(|r| r.batch_id == batch_id && r.ordinal == head_ordinal)
+            .and_then(|r| r.permission_class.as_deref())
+            .and_then(narrow_class_parse);
+        let Some(class) = class else {
+            return DecisionBatch::rejected("precondition_failed");
+        };
+        if narrow_class_decision_terminal(class) {
+            // decision-terminal 在批决策期已终局，不会出现在扫描里——到达
+            // 此处即实现错误信号，fail-closed 拒绝而非静默吞掉。
             return DecisionBatch::rejected("unsupported_in_r1");
         }
         let plan = BatchItemPlan {
@@ -3497,6 +3605,7 @@ fn decide_complete_model(
             prompt_tokens,
             completion_tokens,
             &blocks,
+            observation,
         );
     }
     // max_tokens/error-stop 等形状不在 R1 窄语义内：typed terminal，不伪造

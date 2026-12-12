@@ -238,17 +238,6 @@ pub(crate) fn home() -> Option<PathBuf> {
     })
 }
 
-/// `~/x` 展开为家目录下的绝对路径；其他输入原样返回。
-pub(crate) fn expand_tilde(p: &str) -> PathBuf {
-    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(h)) => Path::new(&h).join(rest),
-        _ if p == "~" => std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(p)),
-        _ => PathBuf::from(p),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

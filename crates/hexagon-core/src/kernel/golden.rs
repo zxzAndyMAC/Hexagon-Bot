@@ -436,6 +436,7 @@ pub fn run_kernel_fixture(
                 "plan_first": false,
                 "approval_mode": "restricted",
                 "static_config_sha256": "static-config-golden",
+                "repo_root": layout.root.to_string_lossy(),
             },
         }),
     );

@@ -1635,6 +1635,7 @@ mod builtin;
 pub mod deps;
 pub(crate) mod desktop;
 pub(crate) mod effects;
+pub(crate) mod path_io;
 pub mod readstate;
 mod safety;
 pub(crate) mod schema;

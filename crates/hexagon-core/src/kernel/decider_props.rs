@@ -191,14 +191,18 @@ fn narrow_classify_fail_closed_on_random_inputs() {
             serde_json::json!({"path": path})
         };
         let class = super::decider::narrow_classify(&name, &input);
-        let is_exact_read = name == "fs_read"
-            && (input == serde_json::json!({"path":"seed.txt"}) || input == serde_json::json!({"path":"tail.txt"}));
+        // R2-P3 语义更新：bare narrow_classify 对 fs_read 永远 Unsupported——
+        // 证据时代无 evidence 上下文不可判定，fail-closed（判定唯一入口是
+        // 批决策期的 classify_fs_read_evidence 回放）。Allow/Deny 都不可能
+        // 从 bare 调用产出。
         let is_exact_write = name == "fixture_write_file" && input == golden;
         match class {
-            super::decider::NarrowClass::Allow => prop_assert!(is_exact_read, "allow requires exact fs_read fixture input"),
             super::decider::NarrowClass::Ask => prop_assert!(is_exact_write, "ask requires exact fixture_write_file golden input"),
             super::decider::NarrowClass::Unsupported => {
-                prop_assert!(!is_exact_read && !is_exact_write, "exact grammar input must never fall to unsupported");
+                prop_assert!(!is_exact_write, "exact grammar input must never fall to unsupported");
+            }
+            super::decider::NarrowClass::Allow | super::decider::NarrowClass::Deny => {
+                prop_assert!(false, "bare narrow_classify must never allow/deny in evidence era");
             }
         }
     });

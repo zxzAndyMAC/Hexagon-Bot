@@ -117,6 +117,7 @@ fn configure(rt: &KernelRuntime, layout: &FixtureLayout, tools_sha: &str) {
                 "plan_first": false,
                 "approval_mode": "restricted",
                 "static_config_sha256": "static-config-test-digest",
+                "repo_root": layout.root.to_string_lossy(),
             },
         }),
     );
@@ -509,11 +510,14 @@ fn duplicate_resolve_permission_is_idempotent() {
 
 #[test]
 fn narrow_grammar_unsupported_input_never_executes() {
-    // spec §5.5 case 5：fs_read 其它合法项目文件 / fixture_write_file 不同
-    // content——typed unsupported_in_r1，不 lease、不执行、不产生 owner ask。
+    // spec §5.5 case 5 的 R2-P3 演进：fixture_write_file 不同 content 仍
+    // typed unsupported_in_r1；fs_read 凭据路径 `.env` 走 T1 evidence 判
+    // 定→typed denied_in_r2——两者皆决策期 terminal：不 lease、不执行、
+    // 不产生 owner ask。（R1 时代本测试用 other.txt 作 unsupported 用例；
+    // T1 毕业后 other.txt 是合法 Allow，覆盖转移到语义更强的 deny 面。）
     let layout = FixtureLayout::build().unwrap();
     let mut batch = crate::turn::tool_response(vec![
-        ("call_read_other", "fs_read", json!({"path":"other.txt"})),
+        ("call_read_other", "fs_read", json!({"path":".env"})),
         (
             "call_write_diff",
             "fixture_write_file",
@@ -563,7 +567,7 @@ fn narrow_grammar_unsupported_input_never_executes() {
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    assert_eq!(statuses, vec!["unsupported", "unsupported"]);
+    assert_eq!(statuses, vec!["denied", "unsupported"]);
     assert!(!layout.exec_log_path().exists());
     // 批仍然 close-out：turn terminal，模型收到 is_error feedback——kernel
     // 说了实话，不静默吞掉 ordinal。
@@ -571,6 +575,7 @@ fn narrow_grammar_unsupported_input_never_executes() {
     let results = second_request_tool_results(&provider);
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r.2));
-    assert!(results[0].1.contains("unsupported_in_r1"));
+    assert!(results[0].1.contains("denied_in_r2"));
+    assert!(results[1].1.contains("unsupported_in_r1"));
     rt.shutdown();
 }

@@ -523,6 +523,10 @@ impl KernelWriter {
 }
 
 /// mutation 应用：ordinal 解析为事务内真实 event seq。
+fn permission_class_str(class: &super::decider::NarrowClass) -> &'static str {
+    super::decider::narrow_class_str(*class)
+}
+
 fn apply_mutation(
     conn: &Connection,
     project_id: &str,
@@ -829,12 +833,13 @@ fn apply_mutation(
             result_json,
             canonical_result_json,
             placeholder_reason,
+            permission_class,
             created_event_ordinal,
             updated_event_ordinal,
         } => {
             conn.execute(
-                "INSERT INTO kernel_tool_batch_items(project_id,batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,input_sha256,status,effect_id,result_class,result_json,canonical_result_json,placeholder_reason,created_event_seq,updated_event_seq)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                "INSERT INTO kernel_tool_batch_items(project_id,batch_id,ordinal,turn_id,tool_call_id,tool_name,input_json,input_sha256,status,effect_id,result_class,result_json,canonical_result_json,placeholder_reason,permission_class,created_event_seq,updated_event_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 rusqlite::params![
                     project_id, batch_id, ordinal, turn_id, tool_call_id, tool_name,
                     crate::kernel::canon::canonical_string(input_json).unwrap_or_default(),
@@ -842,6 +847,7 @@ fn apply_mutation(
                     result_json.as_ref().map(|v| crate::kernel::canon::canonical_string(v).unwrap_or_default()),
                     canonical_result_json.as_ref().map(|v| crate::kernel::canon::canonical_string(v).unwrap_or_default()),
                     placeholder_reason,
+                    permission_class_str(permission_class),
                     seq_of(*created_event_ordinal), seq_of(*updated_event_ordinal),
                 ],
             )?;
