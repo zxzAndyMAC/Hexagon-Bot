@@ -782,7 +782,26 @@ pub(crate) fn request_with_admission(
         if let Some(limit) = limit {
             let spent = spent_mc(db, &ctx.project_id).map_err(|e| ledger_error(e.to_string()))?;
             let in_flight: i64 = db.conn().query_row("SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending'", [&ctx.project_id], |r| r.get(0)).map_err(|e| ledger_error(e.to_string()))?;
-            if !reservation_fits(spent, in_flight, reserved_mc, limit) {
+            // R2-MIXED-CAP（spec v1.8 §4.1 第二侵入面，additive）：项目内
+            // flip-flop 混跑时 kernel 侧消费必须进本 admission 的 union
+            // ——同一项目账本同一 cap，legacy 对 kernel 失明=超收方向真
+            // 钱洞。爆炸半径有界：pre-epoch 项目 kernel 投影表全空
+            // （SUM=0）行为与 main 逐位相同；post-epoch kernel settled/
+            // reserved 行全额计入（幽灵预占照常计入是 §4.2.5 有意保守
+            // 方向——假拒绝驱动 owner reconcile，放松计入是超收方向）。
+            // kernel 行全在 epoch 后天然无水线问题；exporter 翻译行只进
+            // legacy 展示面永不进会计 union（防双计纪律——落地时翻译行
+            // 带来源标记，本查询读的是 kernel_usage_entries 源表不受影响）。
+            // 注意只进 admission 不进 spent_mc：展示面连续性是 exporter
+            // 职责，spent_mc 若 union 会在 exporter 落地后双计。
+            let kernel_spent: i64 = db.conn().query_row("SELECT COALESCE(SUM(cost_millicents),0) FROM kernel_usage_entries WHERE project_id=?1 AND state='settled'", [&ctx.project_id], |r| r.get(0)).map_err(|e| ledger_error(e.to_string()))?;
+            let kernel_in_flight: i64 = db.conn().query_row("SELECT COALESCE(SUM(reserved_mc),0) FROM kernel_usage_entries WHERE project_id=?1 AND state='reserved'", [&ctx.project_id], |r| r.get(0)).map_err(|e| ledger_error(e.to_string()))?;
+            if !reservation_fits(
+                spent + kernel_spent,
+                in_flight + kernel_in_flight,
+                reserved_mc,
+                limit,
+            ) {
                 crate::diag::note(
                     crate::diag::CLASS_REJECT,
                     true,

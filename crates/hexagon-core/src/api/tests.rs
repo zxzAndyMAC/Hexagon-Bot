@@ -10907,6 +10907,76 @@ fn request_budget_insufficient_reservation_does_not_dispatch() {
     );
 }
 
+/// R2C-MIXED-CAP（spec v1.8 §4.1 第二侵入面）：项目内 flip-flop 混跑
+/// ——kernel 侧消费必须进 legacy admission 的 union，cap 边界处 typed
+/// 拒绝而非超收放行。对照段同证 pre-epoch 回归：kernel 投影表全空时
+/// 行为与 main 逐位相同（SUM=0 不改变 admission 数学）。
+#[test]
+fn mixed_cap_legacy_admission_sees_kernel_consumption() {
+    struct BoundedProvider(std::sync::atomic::AtomicUsize);
+    impl ModelProvider for BoundedProvider {
+        fn model_meta(&self) -> crate::provider::ModelMeta {
+            crate::provider::ModelMeta {
+                context_window: Some(2_000_000),
+                max_output: Some(1_000),
+            }
+        }
+        fn complete(
+            &self,
+            _: &crate::provider::ChatRequest,
+        ) -> Result<crate::provider::ChatResponse, ProviderError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(text_response("done"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbench::for_test(dir.path(), &["worker", "worker"], None).unwrap();
+    std::fs::create_dir_all(dir.path().join(".hexagon")).unwrap();
+    std::fs::write(
+        dir.path().join(".hexagon/prices.json"),
+        r#"{"default":{"prompt_per_1k_mc":1000,"completion_per_1k_mc":1000}}"#,
+    )
+    .unwrap();
+    // cap 100 cents=100_000mc；reservation ~1100mc（1k output 档）。
+    crate::usage::set_limit(&wb.db, "p1", Some(100)).unwrap();
+    let provider = Arc::new(BoundedProvider(std::sync::atomic::AtomicUsize::new(0)));
+    wb.register_provider("default", provider.clone());
+    orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    // 对照段（pre-epoch 回归等价证据）：kernel 投影表全空——admission
+    // 数学不变，放行且真派遣。
+    wb.run_instance("a0", "continue").unwrap();
+    assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // 混跑段：kernel 侧 settled 消费 99_500mc（fk 链 turn→effect→
+    // attempt→usage 全锚，post-epoch 行天然无水线问题）。legacy 表
+    // 零消费——若 admission 对 kernel 失明则剩余 100_000mc 全可见必
+    // 放行（超收方向洞）；union 正确则 99_500+~1100>100_000 必拒。
+    wb.db
+        .conn()
+        .execute_batch(
+            "INSERT INTO kernel_turns(project_id,turn_id,agent_id,activation_root_turn_id,state,instruction,instruction_sha256,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+             VALUES('p1','ktr_mix','a1','ktr_mix','terminal','x','sha','default','{}','sha','[]','sha',0,0,1,1,1,0,0);
+             INSERT INTO kernel_effects(project_id,effect_id,kind,state,input_json,input_sha256,resolution_json,resolution_sha256,idempotency_key,current_attempt_no,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+             VALUES('p1','kef_mix','model_request','succeeded','{}','sha','{}','sha','idem_mix',1,1,1,0,0);
+             INSERT INTO kernel_effect_attempts(project_id,attempt_id,effect_id,attempt_no,retry_class,worker_id,lease_incarnation,lease_token_sha256,leased_wall_ms,lease_duration_ms,lease_expires_wall_ms,state,created_event_seq,updated_event_seq)
+             VALUES('p1','kea_mix','kef_mix',1,'initial','w','inc','sha',0,1000,1000,'completed',1,1);
+             INSERT INTO kernel_usage_entries(project_id,usage_entry_id,turn_id,effect_id,attempt_id,state,reserved_mc,estimated_prompt_tokens,output_limit,prompt_known,completion_known,cost_known,cost_millicents,evidence_json,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+             VALUES('p1','kue_mix','ktr_mix','kef_mix','kea_mix','settled',0,0,1000,1,1,1,99500,'{}',1,1,0,0);",
+        )
+        .unwrap();
+    orchestra::write_agent_status(&wb.db, "p1", "a1", false).unwrap();
+    let error = wb.run_instance("a1", "continue").unwrap_err();
+    assert_eq!(
+        crate::errcode::ErrorCode::code(&error),
+        "budget_unavailable",
+        "kernel consumption must be visible to legacy admission—blindness is the overcharge-direction hole"
+    );
+    assert_eq!(
+        provider.0.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "rejected before dispatch"
+    );
+}
+
 #[test]
 fn request_budget_four_concurrent_instances_share_one_balance() {
     struct HeldBudget {
