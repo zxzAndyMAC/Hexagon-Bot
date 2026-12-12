@@ -236,6 +236,7 @@ mod tests {
         let tampered = format!("{digest}-changed");
         db.conn()
             .execute(
+                // R2C-exempt: test-fixture 篡改面——测试构造 legacy 形状行，不操作生产数据
                 "UPDATE events SET payload=json_set(payload,'$.params.tool_definitions_sha',?1)
              WHERE json_extract(payload,'$.kind')='request_envelope'",
                 [&tampered],
@@ -268,6 +269,7 @@ mod tests {
         // 篡改信封载荷：改一个 layer 的 hash——指纹立刻对不上
         db.conn()
             .execute(
+                // R2C-exempt: test-fixture 篡改面——测试构造 legacy 形状行，不操作生产数据
                 "UPDATE events SET payload = json_set(payload,'$.layers[0].sha','0000')
                  WHERE json_extract(payload,'$.kind')='request_envelope'",
                 [],
@@ -296,6 +298,7 @@ mod tests {
         // 删掉信封——用量账还在,配对立刻失衡
         db.conn()
             .execute(
+                // R2C-exempt: test-fixture 篡改面——测试构造 legacy 形状行，不操作生产数据
                 "DELETE FROM events
                  WHERE json_extract(payload,'$.kind')='request_envelope'",
                 [],
@@ -512,6 +515,7 @@ mod tests {
                         .unwrap();
                         db.conn()
                             .execute(
+                                // R2C-exempt: test-fixture 篡改面——测试构造 legacy 形状行，不操作生产数据
                                 "UPDATE events SET payload =
                                  json_set(payload,'$.fingerprint','deadbeef')
                                  WHERE id = (SELECT MAX(id) FROM events

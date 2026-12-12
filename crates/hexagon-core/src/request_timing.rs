@@ -290,7 +290,7 @@ pub(crate) fn recover(db: &Db, project: &str, id: &str, mut file: &File) -> rusq
             if t.ended_ms.is_some() == t.elapsed_ms.is_some() {
                 let data = serde_json::to_string(&t).ok();
                 let args = params![data, project, id, key];
-                if db.conn().execute("UPDATE usage SET request_timing=?1 WHERE project_id=?2 AND request_id=?3 AND timing_key=?4 AND request_state='pending' AND request_timing IS NULL",args)? == 0 {
+                if db.conn().execute("UPDATE usage SET request_timing=?1 WHERE project_id=?2 AND request_id=?3 AND timing_key=?4 AND request_state='pending' AND request_timing IS NULL AND (source IS NULL OR source!='kernel')",args)? == 0 {
                     db.conn().execute("UPDATE image_dispatches SET request_timing=?1 WHERE project_id=?2 AND request_id=?3 AND timing_key=?4",args)?;
                 }
             }

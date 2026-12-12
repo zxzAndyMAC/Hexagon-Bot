@@ -113,7 +113,7 @@ impl Intent {
             receipt_sha256: None,
         };
         let stage = crate::usage::verified_preparation(db, id)?;
-        let n = db.conn().execute("UPDATE usage SET origin_ref=?2 WHERE request_id=?1 AND request_state='pending' AND error_code IS NULL AND origin_ref=?3",
+        let n = db.conn().execute("UPDATE usage SET origin_ref=?2 WHERE request_id=?1 AND request_state='pending' AND error_code IS NULL AND origin_ref=?3 AND (source IS NULL OR source!='kernel')",
             params![id, serde_json::to_string(&initial)?,stage])?;
         if n != 1 {
             return Err(refused("hook_attempt_rebound"));
@@ -442,7 +442,7 @@ pub(crate) fn accepted(db: &Db, id: &str, expected: &Intent, wire: &str) -> Resu
     rec.receipt_sha256 = Some(rec.seal(wire)?);
     rec.accepted = Some(wire.into());
     if tx.execute(
-        "UPDATE usage SET origin_ref=?2 WHERE request_id=?1 AND origin_ref=?3",
+        "UPDATE usage SET origin_ref=?2 WHERE request_id=?1 AND origin_ref=?3 AND (source IS NULL OR source!='kernel')",
         params![id, serde_json::to_string(&rec)?, raw],
     )? != 1
     {

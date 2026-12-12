@@ -176,7 +176,7 @@ pub(crate) fn mark_request_unknown(
             preparing.authority
         ])
         .to_string();
-        db.conn().execute("UPDATE usage SET error_code=?3 WHERE request_id=?1 AND origin_ref=?2 AND request_state='pending' AND error_code IS NULL",params![id,stage,proof])?;
+        db.conn().execute("UPDATE usage SET error_code=?3 WHERE request_id=?1 AND origin_ref=?2 AND request_state='pending' AND error_code IS NULL AND (source IS NULL OR source!='kernel')",params![id,stage,proof])?;
     }
     let proof:Option<String>=db.conn().query_row("SELECT error_code FROM usage WHERE project_id=?1 AND request_id=?2 AND request_state='pending'",params![project,id],|r|r.get(0)).optional()?.flatten();
     if let Some((raw, (version, attempt, reason, authority))) = proof.as_ref().and_then(|p| {
@@ -207,7 +207,7 @@ pub(crate) fn mark_request_unknown(
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
     }
     let started = std::time::Instant::now();
-    let changed = db.conn().execute("UPDATE usage SET request_state='outcome_unknown',reserved_mc=0,cost_known=0 WHERE project_id=?1 AND request_id=?2 AND request_state='pending'",params![project,id])?;
+    let changed = db.conn().execute("UPDATE usage SET request_state='outcome_unknown',reserved_mc=0,cost_known=0 WHERE project_id=?1 AND request_id=?2 AND request_state='pending' AND (source IS NULL OR source!='kernel')",params![project,id])?;
     db.conn().execute("UPDATE image_dispatches SET timing_key=NULL WHERE project_id=?1 AND request_id=?2 AND timing_key IS NOT NULL",params![project,id])?;
     if changed > 0 {
         let (agent, activation): (Option<String>, Option<String>) = db.conn().query_row(
@@ -458,7 +458,8 @@ fn cancel_unsent(
     let intent = db.conn().execute(
         "UPDATE usage SET error_code=?2 WHERE request_id=?1 AND record_kind='request' AND request_state='pending'
          AND (error_code IS NULL OR error_code=?2)
-         AND NOT (origin_kind IS 'request_envelope' AND CASE WHEN json_valid(origin_ref) THEN json_type(origin_ref,'$.accepted') IS 'text' ELSE 0 END)",
+         AND NOT (origin_kind IS 'request_envelope' AND CASE WHEN json_valid(origin_ref) THEN json_type(origin_ref,'$.accepted') IS 'text' ELSE 0 END)
+         AND (source IS NULL OR source!='kernel')",
         params![id,proof]).map_err(|e|failure(e.to_string()))?;
     if intent != 1 {
         if !settled_unsent(db, id, reason).map_err(|e| failure(e.to_string()))? {
@@ -490,7 +491,7 @@ fn settled_unsent(db: &Db, id: &str, reason: &str) -> rusqlite::Result<bool> {
 }
 
 fn finish_unsent(db: &Db, id: &str, reason: &str, proof: &str) -> rusqlite::Result<()> {
-    if db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1,prompt_known=1,completion_known=1,error_code=?2 WHERE request_id=?1 AND request_state='pending' AND error_code=?3",params![id,reason,proof])?!=1 && !settled_unsent(db,id,reason)? {
+    if db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1,prompt_known=1,completion_known=1,error_code=?2 WHERE request_id=?1 AND request_state='pending' AND error_code=?3 AND (source IS NULL OR source!='kernel')",params![id,reason,proof])?!=1 && !settled_unsent(db,id,reason)? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(())
@@ -870,7 +871,7 @@ pub(crate) fn request_with_admission(
                 &format!("admission_refused:{id}"),
                 started,
             );
-            db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1,prompt_known=1,completion_known=1,error_code='budget_unavailable' WHERE request_id=?1 AND request_state='pending'", [&id]).map_err(|e| ledger_error(e.to_string()))?;
+            db.conn().execute("UPDATE usage SET request_state='not_sent',reserved_mc=0,cost_known=1,prompt_known=1,completion_known=1,error_code='budget_unavailable' WHERE request_id=?1 AND request_state='pending' AND (source IS NULL OR source!='kernel')", [&id]).map_err(|e| ledger_error(e.to_string()))?;
             return Err(ledger_error(error.to_string()));
         }
     };
@@ -885,7 +886,7 @@ pub(crate) fn request_with_admission(
                 serde_json::to_string(&stage).map_err(|_| rusqlite::Error::InvalidQuery)?;
             db.conn().execute(
                 "UPDATE usage SET origin_ref=?2 WHERE request_id=?1 AND request_state='pending'
-                AND origin_ref IS NULL AND error_code IS NULL",
+                AND origin_ref IS NULL AND error_code IS NULL AND (source IS NULL OR source!='kernel')",
                 params![id, marker],
             )
         });
@@ -1001,7 +1002,7 @@ pub(crate) fn request_with_admission(
     )));
     let unpriced =
         extra_unpriced || usage.is_some_and(|u| !u.prompt_reported || !u.completion_reported);
-    db.conn().execute("UPDATE usage SET reserved_mc=0,prompt_tokens=?1,completion_tokens=?2,cost_millicents=?3,cost_known=?4,request_state=?5,prompt_known=?7,completion_known=?8,observed_model=?9,error_code=?10,http_status=?11,request_timing=?12 WHERE request_id=?6 AND request_state='pending'",params![usage.map(|u|u.prompt_tokens.min(i64::MAX as u64) as i64).unwrap_or(0),usage.map(|u|u.completion_tokens.min(i64::MAX as u64) as i64).unwrap_or(0),cost.unwrap_or(0),cost.is_some() && !unpriced,state,id,usage.is_some_and(|u|u.prompt_reported),usage.is_some_and(|u|u.completion_reported),usage.filter(|u|!u.model_conflict).and_then(|u|u.observed_model.as_deref()),result.as_ref().err().map(crate::model_failure::failure_code),result.as_ref().err().and_then(|e|e.http_status()),timing.and_then(|t|serde_json::to_string(&t).ok())]).map_err(|e|ledger_error(e.to_string()))?;
+    db.conn().execute("UPDATE usage SET reserved_mc=0,prompt_tokens=?1,completion_tokens=?2,cost_millicents=?3,cost_known=?4,request_state=?5,prompt_known=?7,completion_known=?8,observed_model=?9,error_code=?10,http_status=?11,request_timing=?12 WHERE request_id=?6 AND request_state='pending' AND (source IS NULL OR source!='kernel')",params![usage.map(|u|u.prompt_tokens.min(i64::MAX as u64) as i64).unwrap_or(0),usage.map(|u|u.completion_tokens.min(i64::MAX as u64) as i64).unwrap_or(0),cost.unwrap_or(0),cost.is_some() && !unpriced,state,id,usage.is_some_and(|u|u.prompt_reported),usage.is_some_and(|u|u.completion_reported),usage.filter(|u|!u.model_conflict).and_then(|u|u.observed_model.as_deref()),result.as_ref().err().map(crate::model_failure::failure_code),result.as_ref().err().and_then(|e|e.http_status()),timing.and_then(|t|serde_json::to_string(&t).ok())]).map_err(|e|ledger_error(e.to_string()))?;
     if let Some(guard) = &evaluation {
         guard
             .settle(usage, result.is_ok(), state == "not_sent", extra_unpriced)
@@ -2087,6 +2088,7 @@ mod tests {
             )
             .unwrap();
         db.conn()
+            // R2C-exempt: test-fixture 篡改面——测试构造 legacy 形状行，不操作生产数据
             .execute(
                 "UPDATE events SET created_at=datetime('now','-20 days') WHERE id=?1",
                 [old],
@@ -2179,6 +2181,7 @@ mod tests {
         record(&db, &ctx, "chat", &u, 0).unwrap();
         record(&db, &ctx, "chat", &u, 0).unwrap();
         db.conn()
+            // R2C-exempt: test-fixture 篡改面——测试构造 legacy 形状行，不操作生产数据
             .execute(
                 "UPDATE usage SET created_at='2026-01-02 23:59:00' WHERE rowid=(SELECT MIN(rowid) FROM usage)",
                 [],

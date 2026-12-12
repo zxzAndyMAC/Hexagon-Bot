@@ -427,3 +427,43 @@ fn fifty_thousand_event_overview_plan_and_payload() {
 }
 
 mod support_cases;
+
+/// R2C 防混线钉死（spec §4.3）：kernel 翻译行（source='kernel'）永不被
+/// execution 索引消费——advance() 跳过、execution_facts 恒 NULL、不进
+/// legacy 执行链。扫描闸审计 2026-12-12 抓获：无排除谓词时 kernel 行
+/// （execution_facts NULL+kind 在索引词表内）被当待索引行错误派生。
+#[test]
+fn kernel_sourced_rows_never_enter_execution_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(dir.path());
+    let legacy_root = fresh(&db);
+    // 模拟 exporter 翻译行：kind 在索引词表内+execution_facts NULL——
+    // 无排除谓词时必被 advance() 吃掉。
+    db.conn()
+        .execute(
+            "INSERT INTO events(project_id,kind,payload,agent_id,created_at,source) VALUES('p1','turn_started','{\"kernel_turn_id\":\"kt1\",\"export_key\":\"kev-ts-9\"}','a',datetime('now'),'kernel')",
+            [],
+        )
+        .unwrap();
+    while advance(&db, "p1", dir.path()).unwrap() > 0 {}
+    // legacy 行照常索引（对照组证明 advance 真的跑了）。
+    let legacy_indexed: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE id=?1 AND execution_facts IS NOT NULL",
+            [legacy_root],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_indexed, 1, "control: legacy rows indexed");
+    // kernel 行永不索引——execution_facts/root/turn 全 NULL 保持。
+    let kernel_dirty: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE source='kernel' AND (execution_facts IS NOT NULL OR root_turn_id IS NOT NULL OR turn_id IS NOT NULL OR action_id IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kernel_dirty, 0, "kernel rows stay out of execution index");
+}

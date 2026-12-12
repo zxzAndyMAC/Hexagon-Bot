@@ -3073,6 +3073,7 @@ mod tests {
                 json!({"subagent":true,"turn_id":child,"outcome_code":"finished","body":"y".repeat(70_000)}),
             );
             if old {
+                // R2C-exempt: test-fixture 篡改面——测试构造 legacy 形状行，不操作生产数据
                 db.conn().execute("UPDATE events SET execution_facts=NULL,root_turn_id=NULL,turn_id=NULL WHERE id>=?1",[parent]).unwrap();
             }
             assert_eq!(detect_interrupted(&db, "p1").unwrap(), 1);

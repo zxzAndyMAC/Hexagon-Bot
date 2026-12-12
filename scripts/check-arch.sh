@@ -60,6 +60,31 @@ deny D13 "get(\"default\") only in resolve_slot or D13-exempt" \
   "$(rg -n 'get\("default"\)' crates/hexagon-core/src \
      | rg -v 'provider_config\.rs:|D13-exempt')"
 
+
+# R2C 防混线扫描闸（spec §4.3）：legacy operational 对 messages/events/
+# usage 的 mutation（UPDATE/DELETE）必须带 source 排除谓词或 R2C-exempt
+# 行内豁免。kernel 翻译行永不进 legacy 状态机——exporter 写行纪律
+#（只翻 settled/voided、execution_facts 恒 NULL、origin_* 无对应物）是
+# 结构免疫的一部分，但谓词把纪律钉在消费侧不依赖 exporter 行为不变。
+# 豁免路径：kernel/（生产者本体）、exporter.rs、*tests.rs/test_support
+#（fixture 篡改面）。inline cfg(test) 命中挂 R2C-exempt 注释。
+r2c_hits=$(rg -n 'UPDATE (usage|events|messages)\b|DELETE FROM (usage|events|messages)\b' crates/hexagon-core/src \
+  | rg -v 'kernel/|exporter\.rs|tests\.rs|_tests/|/tests/|test_support')
+r2c_bad=""
+while IFS= read -r hit; do
+  [ -z "$hit" ] && continue
+  file=$(printf '%s' "$hit" | cut -d: -f1)
+  line=$(printf '%s' "$hit" | cut -d: -f2)
+  # 窗口=命中行前 3 行（豁免注释位置）至后 6 行（多行 SQL 的 WHERE 展开）
+  start=$((line-3)); [ $start -lt 1 ] && start=1
+  end=$((line+6))
+  window=$(sed -n "${start},${end}p" "$file")
+  if ! printf '%s' "$window" | rg -q "source|R2C-exempt"; then
+    r2c_bad=$(printf '%s\n%s' "$r2c_bad" "$hit")
+  fi
+done <<< "$r2c_hits"
+deny R2C "operational mutations on messages/events/usage need source exclusion or R2C-exempt" "$r2c_bad"
+
 # D10 System 子 kind 词表：登记完整性由 trace.rs 测试
 # system_subkinds_stay_registered 守（读回校验）。以下为仍写裸字面量
 # 的写入点清单——提示级，常量化的重构面，不入禁线。
@@ -70,4 +95,4 @@ rg -n 'json!\(\{"kind":' crates/hexagon-core/src \
 if [ "$fail" -ne 0 ]; then
   echo "check-arch FAILED"; exit 1
 fi
-echo "check-arch ok — D01/D04/D09/D06/D08/D13 enforced, D10 informational"
+echo "check-arch ok — D01/D04/D09/D06/D08/D13/R2C enforced, D10 informational"

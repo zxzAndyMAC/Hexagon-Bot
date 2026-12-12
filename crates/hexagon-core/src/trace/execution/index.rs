@@ -8,7 +8,11 @@ use std::{
     path::Path,
 };
 
-pub(super) const PENDING: &str = "execution_facts IS NULL AND kind IN ('turn_started','turn_finished','turn_failed','system','tool_called','tool_result','permission_asked','permission_allowed','permission_denied')";
+// R2C 防混线（spec §4.3）：kernel 翻译行（source='kernel'）永不被 legacy
+// execution 索引派生——其 turn 语义独立成体系，进链即幽灵 activation。
+// exporter 写行 execution_facts 恒 NULL，无排除谓词会被 advance() 当
+// 待索引行吃掉并错误派生 root/turn/action（审计抓获 2026-12-12）。
+pub(super) const PENDING: &str = "execution_facts IS NULL AND (source IS NULL OR source!='kernel') AND kind IN ('turn_started','turn_finished','turn_failed','system','tool_called','tool_result','permission_asked','permission_allowed','permission_denied')";
 
 #[derive(Default)]
 pub(crate) struct Relations {
@@ -579,6 +583,8 @@ pub fn advance(db: &Db, project: &str, root: &Path) -> rusqlite::Result<usize> {
             kind,
             &p,
         )?;
+        // R2C-exempt: mutation 目标行全部来自上方 PENDING 扫描（已带 source
+        // 排除谓词）——kernel 行进不了 ids 集合，逐行 id 键控无另开命中面。
         tx.execute("UPDATE events SET root_turn_id=CASE WHEN kind='turn_started' THEN coalesce(?1,id) ELSE ?1 END,
             turn_id=CASE WHEN kind='turn_started' THEN id ELSE ?2 END,
             request_event_id=CASE WHEN json_extract(?5,'$.envelope')=1 THEN id ELSE ?3 END,
