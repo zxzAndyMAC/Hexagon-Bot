@@ -265,7 +265,7 @@ pub struct DecisionBatch {
 }
 
 impl DecisionBatch {
-    fn accepted(events: Vec<NewEvent>, mutations: Vec<Mutation>) -> Self {
+    pub(crate) fn accepted(events: Vec<NewEvent>, mutations: Vec<Mutation>) -> Self {
         Self {
             receipt_status: ReceiptStatus::Accepted,
             receipt_error_code: None,
@@ -2691,67 +2691,23 @@ fn decide_lease(snap: &DeciderSnapshot, project_id: &str, cmd: &CommandEnvelope)
                 in_flight_mc: in_flight,
             };
             if !super::usage_pure::admission_fits(&projection, reserved_mc, Some(cap)) {
-                let events = vec![
-                    NewEvent {
-                        kind: super::EV_EFFECT_FINISHED.into(),
-                        turn_id: Some(turn_id.clone()),
-                        payload: json!({
-                            "effect_id": effect_id,
-                            "outcome": "failed",
-                            "terminal_error_code": "budget_unavailable",
-                            "admission": true,
-                            "projection": {
-                                "spent_mc": spent,
-                                "in_flight_mc": in_flight,
-                                "needed_mc": reserved_mc,
-                                "cap_mc": cap,
-                            },
-                        }),
-                    },
-                    NewEvent {
-                        kind: super::EV_TURN_TERMINAL.into(),
-                        turn_id: Some(turn_id.clone()),
-                        payload: json!({
-                            "turn_id": turn_id,
-                            "outcome": "failed",
-                            "reason": "budget_unavailable",
-                        }),
-                    },
-                ];
-                return DecisionBatch::accepted(
-                    events,
-                    vec![
-                        Mutation::UpdateEffect {
-                            effect_id: effect_id.clone(),
-                            state: "failed".into(),
-                            current_attempt_no: effect.current_attempt_no,
-                            outcome_json: None,
-                            terminal_error_code: Some("budget_unavailable".into()),
-                            updated_event_ordinal: 0,
-                            updated_wall_ms: wall,
-                        },
-                        Mutation::UpdateTurnState {
-                            turn_id: turn_id.clone(),
-                            state: "terminal".into(),
-                            terminal_outcome: Some("failed".into()),
-                            terminal_reason: Some("budget_unavailable".into()),
-                            continuation_index: snap
-                                .turns
-                                .get(&turn_id)
-                                .map(|t| t.continuation_index)
-                                .unwrap_or(0),
-                            round: snap.turns.get(&turn_id).map(|t| t.round).unwrap_or(0),
-                            next_message_seq: snap
-                                .turns
-                                .get(&turn_id)
-                                .map(|t| t.next_message_seq)
-                                .unwrap_or(0),
-                            active_batch_id: None,
-                            updated_event_ordinal: 1,
-                            updated_wall_ms: wall,
-                        },
-                    ],
+                let counters = snap
+                    .turns
+                    .get(&turn_id)
+                    .map(|t| (t.continuation_index, t.round, t.next_message_seq))
+                    .unwrap_or((0, 0, 0));
+                let (events, mutations) = budget_rejection_batch(
+                    counters,
+                    &turn_id,
+                    &effect_id,
+                    effect.current_attempt_no,
+                    spent,
+                    in_flight,
+                    reserved_mc,
+                    cap,
+                    wall,
                 );
+                return DecisionBatch::accepted(events, mutations);
             }
         }
 
@@ -3546,6 +3502,74 @@ fn decide_complete_model(
     // max_tokens/error-stop 等形状不在 R1 窄语义内：typed terminal，不伪造
     // 成功也不盲重试（spec §2.2 opaque 出局纪律）。
     DecisionBatch::rejected("unsupported_in_r1")
+}
+
+/// budget admission 拒绝批共享构造器（spec §3.2.2）——decide_lease
+/// fast path 与 writer BEGIN IMMEDIATE 权威复核共用同一纯函数，
+/// 两路产出逐字节同一批 facts（复核 diverge 时不得发明第二种形状）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn budget_rejection_batch(
+    turn_counters: (i64, i64, i64),
+    turn_id: &str,
+    effect_id: &str,
+    current_attempt_no: i64,
+    spent: i64,
+    in_flight: i64,
+    needed: i64,
+    cap: i64,
+    wall: i64,
+) -> (Vec<NewEvent>, Vec<Mutation>) {
+    let events = vec![
+        NewEvent {
+            kind: super::EV_EFFECT_FINISHED.into(),
+            turn_id: Some(turn_id.into()),
+            payload: json!({
+                "effect_id": effect_id,
+                "outcome": "failed",
+                "terminal_error_code": "budget_unavailable",
+                "admission": true,
+                "projection": {
+                    "spent_mc": spent,
+                    "in_flight_mc": in_flight,
+                    "needed_mc": needed,
+                    "cap_mc": cap,
+                },
+            }),
+        },
+        NewEvent {
+            kind: super::EV_TURN_TERMINAL.into(),
+            turn_id: Some(turn_id.into()),
+            payload: json!({
+                "turn_id": turn_id,
+                "outcome": "failed",
+                "reason": "budget_unavailable",
+            }),
+        },
+    ];
+    let mutations = vec![
+        Mutation::UpdateEffect {
+            effect_id: effect_id.into(),
+            state: "failed".into(),
+            current_attempt_no,
+            outcome_json: None,
+            terminal_error_code: Some("budget_unavailable".into()),
+            updated_event_ordinal: 0,
+            updated_wall_ms: wall,
+        },
+        Mutation::UpdateTurnState {
+            turn_id: turn_id.into(),
+            state: "terminal".into(),
+            terminal_outcome: Some("failed".into()),
+            terminal_reason: Some("budget_unavailable".into()),
+            continuation_index: turn_counters.0,
+            round: turn_counters.1,
+            next_message_seq: turn_counters.2,
+            active_batch_id: None,
+            updated_event_ordinal: 1,
+            updated_wall_ms: wall,
+        },
+    ];
+    (events, mutations)
 }
 
 /// lease 时刻重建 canonical request input 并 tiktoken 编码（spec §3.2.1

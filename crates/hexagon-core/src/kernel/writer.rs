@@ -309,6 +309,18 @@ impl KernelWriter {
         if in_tx_seq != precheck_seq {
             return Err("snapshot_version_conflict");
         }
+
+        // ---- budget admission 权威复核（R2 spec v1.5 §3.2.2）----
+        // decider fast path 从 snapshot 算投影；本复核在 BEGIN IMMEDIATE
+        // 事务内重读 live union（kernel 投影+legacy usage 表只读跨读），
+        // 「查-写」在同一 SQLite 写锁上原子——跨 runtime admitting 在
+        // cap 边界无重叠窗口。kernel-only 世界单写者串行使复核与 fast
+        // path 必然同判（结构正确性由 divergence 单测实证）；legacy 侧
+        // union 扩展（request_with_admission 加 kernel 投影只读）是 P5
+        // 路由落地的配套件，届时两侧对称。diverge 时用共享纯函数生成
+        // 拒绝批整体替换——writer 不发明第二种 facts 形状。
+        let batch_override = self.budget_union_recheck(batch);
+        let batch = batch_override.as_ref().unwrap_or(batch);
         // 1. command receipt（append-only；trigger 守 UPDATE/DELETE）。
         self.conn
             .execute(
@@ -387,6 +399,126 @@ impl KernelWriter {
             _ => {}
         }
         Ok(in_tx_seq + batch.events.len() as i64)
+    }
+
+    /// union 权威复核（spec §3.2.2）：batch 含 fresh reservation 时在
+    /// 事务内重读 live union 重判 cap 不变式。返回 Some(rejection batch)
+    /// 表示 diverge——调用方整体替换。fast path 判拒的批本就不含
+    /// reservation mutation，天然不再复核（幂等收敛）。
+    fn budget_union_recheck(&self, batch: &DecisionBatch) -> Option<DecisionBatch> {
+        use super::decider::Mutation;
+        let reservation = batch.mutations.iter().find_map(|m| match m {
+            Mutation::InsertUsageEntry {
+                turn_id,
+                effect_id,
+                state,
+                reserved_mc,
+                ..
+            } if state == "reserved" => {
+                Some((turn_id.clone(), effect_id.clone(), reserved_mc.unwrap_or(0)))
+            }
+            _ => None,
+        })?;
+        let (turn_id, effect_id, needed) = reservation;
+        if needed <= 0 {
+            return None; // price 缺席的零预占不进 cap 判定（legacy 同语义）
+        }
+        // frozen cap 与 turn counters 从 live 表读（事务内真相）。
+        let row: Option<(String, i64, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT resolution_json,continuation_index,round,next_message_seq FROM kernel_turns WHERE project_id=?1 AND turn_id=?2",
+                rusqlite::params![self.project_id, turn_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok();
+        let (resolution_json, cont, round, next_seq) = row?;
+        let resolution: serde_json::Value = serde_json::from_str(&resolution_json).ok()?;
+        let cap = resolution["budget_cap_mc"].as_i64()?;
+        if resolution["output_token_limit"].is_null() {
+            return None; // estimated_prompt 缺席 fast path 不查，复核同判
+        }
+        // live union：kernel 投影+legacy usage 只读跨读（spec §4.1 会计
+        // 面显式扩展——exporter 翻译行进 legacy 表时按来源标记排除的
+        // 纪律在 P5 落地，届时本查询加排除谓词；R2-P2 kernel-only 世界
+        // legacy 表无 kernel 来源行，语义已正确）。
+        let kernel_spent: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(cost_millicents),0) FROM kernel_usage_entries WHERE project_id=?1 AND state='settled'",
+                [&self.project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let kernel_in_flight: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(reserved_mc),0) FROM kernel_usage_entries WHERE project_id=?1 AND state='reserved'",
+                [&self.project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let legacy_spent: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(cost_millicents),0) FROM usage WHERE project_id=?1",
+                [&self.project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let legacy_in_flight: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending'",
+                [&self.project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let spent = kernel_spent + legacy_spent;
+        let in_flight = kernel_in_flight + legacy_in_flight;
+        if super::usage_pure::admission_fits(
+            &super::usage_pure::BudgetProjection {
+                spent_mc: spent,
+                in_flight_mc: in_flight,
+            },
+            needed,
+            Some(cap),
+        ) {
+            return None;
+        }
+        let attempt_no = batch
+            .mutations
+            .iter()
+            .find_map(|m| match m {
+                Mutation::InsertAttempt { attempt_no, .. } => Some(*attempt_no),
+                _ => None,
+            })
+            .unwrap_or(1);
+        // wall 盖章权威=原 batch 的 lease wall——复核不发明新时刻
+        //（decider 唯一时间真相纪律不因复核位置改变）。
+        let wall = batch
+            .mutations
+            .iter()
+            .find_map(|m| match m {
+                Mutation::InsertAttempt { leased_wall_ms, .. } => Some(*leased_wall_ms),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let (events, mutations) = super::decider::budget_rejection_batch(
+            (cont, round, next_seq),
+            &turn_id,
+            &effect_id,
+            attempt_no - 1,
+            spent,
+            in_flight,
+            needed,
+            cap,
+            wall,
+        );
+        let mut out = DecisionBatch::accepted(events, mutations);
+        out.receipt_status = batch.receipt_status;
+        out.receipt_error_code = batch.receipt_error_code.clone();
+        Some(out)
     }
 }
 
@@ -673,7 +805,7 @@ fn apply_mutation(
             updated_wall_ms,
         } => {
             conn.execute(
-                "UPDATE kernel_usage_entries SET state=?3,actual_model=?4,prompt_known=?5,completion_known=?6,prompt_tokens=?7,completion_tokens=?8,cost_known=?9,cost_millicents=?10,price_basis=COALESCE(?14,price_basis),evidence_json=?11,updated_event_seq=?12,updated_wall_ms=?13 WHERE project_id=?1 AND usage_entry_id=?2",
+                "UPDATE kernel_usage_entries SET state=?3,actual_model=?4,prompt_known=?5,completion_known=?6,prompt_tokens=?7,completion_tokens=?8,cost_known=?9,cost_millicents=?10,price_basis=COALESCE(?14,price_basis),evidence_json=?11,updated_event_seq=?12,updated_wall_ms=?13,reserved_mc=CASE WHEN ?3 IN ('settled','voided') THEN 0 ELSE reserved_mc END WHERE project_id=?1 AND usage_entry_id=?2",
                 rusqlite::params![
                     project_id, usage_entry_id, state, actual_model,
                     *prompt_known as i64, *completion_known as i64, prompt_tokens, completion_tokens,
