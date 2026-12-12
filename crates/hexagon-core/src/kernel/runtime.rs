@@ -193,6 +193,18 @@ impl Drop for KernelRuntime {
 
 static TOKEN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// dispatcher lease 扫描行（clippy type_complexity 因子化）：attempt/
+/// effect 标识+kind+input/resolution facts+owning turn 与 per-attempt agent。
+type LeaseScanRow = (
+    String,
+    String,
+    String,
+    Value,
+    Value,
+    Option<String>,
+    Option<String>,
+);
+
 struct Dispatcher {
     project_id: String,
     read_conn: Connection,
@@ -323,12 +335,19 @@ impl Dispatcher {
             }
         }
         // 2. leased attempts 未派 worker → materialize + spawn。
-        let leased: Vec<(String, String, String, Value, Value, Option<String>)> = (|| {
+        // R2-P5a：per-attempt agent_id 从 owning turn 事实取（生产 multi-agent
+        // 项目共享 per-project runtime——ToolContext.agent_id 进 readstate
+        // 记录/bash session 标签，runtime-wide fixture 标签在生产是错标）。
+        // flatten 清除（R2-ACCEPT-2 模式级纪律同族）：行 decode 失败=
+        // schema 漂移/DB 损坏，panic fail-loud 不静默吞行——静默跳过
+        // leased attempt 是 effect 永久悬空的隐形死锁源。
+        let leased: Vec<LeaseScanRow> = (|| {
             let mut st = self
                 .read_conn
                 .prepare(
-                    "SELECT a.attempt_id,a.effect_id,e.kind,e.input_json,e.resolution_json,e.turn_id
+                    "SELECT a.attempt_id,a.effect_id,e.kind,e.input_json,e.resolution_json,e.turn_id,t.agent_id
                      FROM kernel_effect_attempts a JOIN kernel_effects e ON e.project_id=a.project_id AND e.effect_id=a.effect_id
+                     LEFT JOIN kernel_turns t ON t.project_id=e.project_id AND t.turn_id=e.turn_id
                      WHERE a.project_id=?1 AND a.state='leased' AND e.state='leased'",
                 )
                 .ok()?;
@@ -341,13 +360,19 @@ impl Dispatcher {
                         crate::kernel::schema_json(r.get::<_, String>(3)?),
                         crate::kernel::schema_json(r.get::<_, String>(4)?),
                         r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
                     ))
                 })
                 .ok()?;
-            Some(rows.flatten().collect())
+            Some(
+                rows.collect::<Result<Vec<_>, _>>()
+                    .expect("lease scan row decode failure—schema drift, never drop rows silently"),
+            )
         })()
         .unwrap_or_default();
-        for (attempt_id, effect_id, kind, input_json, resolution_json, turn_id) in leased {
+        for (attempt_id, effect_id, kind, input_json, resolution_json, turn_id, turn_agent_id) in
+            leased
+        {
             if self.spawned.contains(&attempt_id) {
                 continue;
             }
@@ -361,6 +386,13 @@ impl Dispatcher {
                 let tool_name = input_json["tool_name"].as_str().unwrap_or("").to_string();
                 let tool_input = input_json["input"].clone();
                 self.spawned.insert(attempt_id.clone());
+                // per-attempt agent 覆盖（R2-P5a）：turn 事实携带的 agent_id
+                // 优先于 runtime-wide exec 标签；缺席（孤儿 effect/fixture）
+                // 回退 exec.agent_id 不变。
+                let mut exec = exec.clone();
+                if let Some(aid) = &turn_agent_id {
+                    exec.agent_id = aid.clone();
+                }
                 let worker = ToolWorker {
                     heartbeat_interval_ms: self.heartbeat_interval_ms,
                     writer: self.writer.clone(),

@@ -23,6 +23,9 @@ use std::sync::Mutex;
 mod effective_capabilities;
 #[cfg(test)]
 mod effective_capabilities_tests;
+mod kernel_seam;
+#[cfg(test)]
+mod kernel_seam_tests;
 #[cfg(test)]
 mod mcp_apply_tests;
 mod permission_control;
@@ -239,6 +242,12 @@ pub enum ApiError {
     Judge(#[from] crate::judge::JudgeError),
     #[error("bad input: {0}")]
     BadInput(String),
+    /// R2-P5a kernel routing seam 的 typed surfacing（spec §4.2：无
+    /// silent fallback——runtime init/configure/admission 失败显式化）。
+    /// 串内首段是 typed 词（inflight_turn_exists/runtime_start/configure/
+    /// submit/turn_row_missing），冒号后上下文。
+    #[error("kernel admission: {0}")]
+    KernelAdmission(String),
     /// 封闭选择的模型调用失败（不是聊天回合的 Turn 错）。
     #[error("decision model: {0}")]
     Decision(String),
@@ -414,6 +423,9 @@ pub struct Workbench {
     /// 开场分析已经领走、还没落时间线的接话人。模型调用在壳层的锁外面，
     /// 所以接话人不能只放在栈上。
     intake_speaker: Mutex<Option<(String, String)>>,
+    /// R2-P5a kernel runtime per-project 懒起（spec §4.1）：首个
+    /// kernel-routed admission 启动；None=未启动/项目非 internal_kernel。
+    kernel_runtime: Mutex<Option<Arc<crate::kernel::runtime::KernelRuntime>>>,
     /// Per-process runtime observation for the SessionHost beat: what each
     /// capability looked like on the previous beat and which ones were seen
     /// healthy and then lost. Deliberately not persisted (a new process has
@@ -1096,6 +1108,7 @@ impl Workbench {
             mcp_host,
             sessions: Default::default(),
             intake_speaker: Mutex::new(None),
+            kernel_runtime: Mutex::new(None),
             runtime_observed: Mutex::new(RuntimeObserved::default()),
             tasks: Default::default(),
             wait_policy: Default::default(),
@@ -1253,6 +1266,7 @@ impl Workbench {
             mcp_host,
             sessions: Default::default(),
             intake_speaker: Mutex::new(None),
+            kernel_runtime: Mutex::new(None),
             runtime_observed: Mutex::new(RuntimeObserved::default()),
             tasks: Default::default(),
             wait_policy: Default::default(),
@@ -2639,6 +2653,41 @@ impl Workbench {
         // its current role only for templates; stale/deleted IDs cannot retarget.
         let current_role = self.instance_role(aid)?;
         let role = current_role.as_str();
+        // R2-P5a routing seam（spec §4.1 唯一侵入面）：additive 首行分流——
+        // internal_kernel 项目的新 turn 默认走 kernel；判别序与 typed
+        // rejection 见 kernel_seam 模块头。legacy 路径零改动原路继续。
+        match kernel_seam::classify_route(
+            &self.db,
+            &self.project_id,
+            role,
+            resume.is_some(),
+            attachments.len(),
+            // followup 只是编排链控制（是否续派下一位）不是 continuation
+            // 载体——recovery/history 才是 legacy 状态机语义携带者。
+            recovery_id.is_some() || !history.is_empty(),
+        ) {
+            kernel_seam::KernelRoute::Kernel => {
+                return self.run_turn_kernel_admission(aid, input);
+            }
+            kernel_seam::KernelRoute::Reject(code) => {
+                return Err(ApiError::KernelAdmission(code.into()));
+            }
+            kernel_seam::KernelRoute::Legacy => {
+                // spec §4.1 line 188「反之亦然」：internal_kernel 项目里被
+                // 判别进 legacy 的 admission（PM/resume/continuation 类），
+                // kernel 侧非终态 turn 持有同 agent 同样 typed 拒绝——
+                // per-agent 串行双向同律。off 项目 kernel_turns 恒空检查
+                // 自然 vacuous，无需特判。
+                if kernel_seam::effective_kernel_mode(&self.db, &self.project_id)
+                    == "internal_kernel"
+                    && kernel_seam::kernel_inflight_only(&self.db, &self.project_id, aid)
+                {
+                    return Err(ApiError::KernelAdmission(format!(
+                        "inflight_turn_exists:{aid}"
+                    )));
+                }
+            }
+        }
         // MR-02/MR-03: request nature is fixed before dispatch. Owner-started
         // top-level turns and every manual recovery are interactive (1 min);
         // follow-ups, stall retriggers and background continuations are

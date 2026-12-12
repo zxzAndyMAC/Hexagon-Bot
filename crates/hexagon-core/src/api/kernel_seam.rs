@@ -1,0 +1,390 @@
+//! R2-P5a legacy routing seam（spec §4.1 唯一侵入面）：turn admission 时刻
+//! 读项目有效 kernel mode，internal_kernel 时构造 kernel runtime 路径，
+//! 否则原路 legacy。additive 纪律——本模块只做分流与组装，不重构 legacy
+//! 回合内核。
+//!
+//! 路由判别序（冻结记忆 r2-impl-progress.md，2026-12 批次设计冻结）：
+//! 1. `resume.is_some()` → 强制 legacy——结构性：kernel turn 永不产生
+//!    legacy activation resume，resume 语义本身属 legacy 状态机。
+//! 2. agent role == PM_ROLE（项目经理）→ 强制 legacy——治理与用户 turn
+//!    同径到达本 funnel，治理编排 R2 永远 legacy-only（spec §4.1 残余一
+//!    裁决链 (1)：多 agent 编排是产品形态本体）。
+//! 3. attachments 非空 → typed rejection（spec §4.2 不 silent fallback）：
+//!    附件块不在 kernel 窄文法词表，静默丢弃是内容造假，静默改路由是
+//!    测量造假——typed surfacing 后 owner 自行决定。
+//! 4. approval_mode broad → typed rejection：kernel permission 语义只有
+//!    restricted/assisted 词表，broad 项目的放行语义无内核对应——
+//!    P5a 登记分歧，不编造映射。
+//! 5. per-agent inflight 双向检查（spec §4.1 line 188）：legacy 侧无收束
+//!    turn_started 或 kernel 侧非终态 turn 持有该 agent → typed
+//!    `inflight_turn_exists`。
+//!
+//! 已知 P5a 登记分歧（验收报告声明义务）：
+//! - 同步等待映射：kernel turn 异步本质，本批次 seam 同步轮询终态——
+//!   legacy 调用方零感知；异步化是 P6+ 面。
+//! - permission_wait/recovery_wait 持久态 → Failed(typed P5a 词)——owner
+//!   裁决回路闭合依赖 exporter/UI 集成（P5c），此前挂起态不假装可裁决。
+//! - prompt 组装复用同源函数但缺 context-dependent 注入（skills catalog/
+//!   hook 选择依赖 session ctx）——canonical-equal 对拍是 §10.5 批次末
+//!   闸，本批次声明偏差来源。
+//! - 无 owner cancel 接线/无请求预算中断——seam 轮询不设超时上限，
+//!   模型层超时由 provider 自身承担。
+
+use super::ApiError;
+use crate::kernel::cmd::ReceiptStatus;
+use crate::kernel::runtime::{KernelRuntime, RuntimeConfig, ToolExecConfig};
+use crate::turn::TurnOutcome;
+use serde_json::json;
+use std::sync::Arc;
+
+/// 有效 kernel mode（0091 纪律）：COALESCE(mode_r2, mode)——缺行=off。
+pub fn effective_kernel_mode(db: &crate::db::Db, project_id: &str) -> String {
+    db.conn()
+        .query_row(
+            "SELECT COALESCE(mode_r2, mode) FROM kernel_runtime_modes WHERE project_id=?1",
+            [project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| "off".into())
+}
+
+/// 路由判别结果——Kernel 之外的拒绝都 typed，无 silent fallback。
+pub enum KernelRoute {
+    Legacy,
+    Kernel,
+    Reject(&'static str),
+}
+
+/// 路由判别纯分类（spec §4.1 判别序，测试直接打本函数）。
+pub fn classify_route(
+    db: &crate::db::Db,
+    project_id: &str,
+    role: &str,
+    resume_present: bool,
+    attachment_count: usize,
+    continuation_present: bool,
+) -> KernelRoute {
+    if effective_kernel_mode(db, project_id) != "internal_kernel" {
+        return KernelRoute::Legacy;
+    }
+    if resume_present {
+        return KernelRoute::Legacy;
+    }
+    // continuation 类（followup/history/recovery）→ 强制 legacy：activation
+    // 连续性与 history 是 legacy 状态机语义，kernel 窄文法 ingress 无
+    // history 词表（spec §3.3 边界），recovery 更是 legacy 恢复机械本体。
+    if continuation_present {
+        return KernelRoute::Legacy;
+    }
+    if role == crate::pm_route::PM_ROLE {
+        return KernelRoute::Legacy;
+    }
+    if attachment_count > 0 {
+        return KernelRoute::Reject("kernel_unsupported_attachments");
+    }
+    let approval = crate::approval_mode::read(db, project_id)
+        .map(|s| s.mode)
+        .unwrap_or_default();
+    if approval == crate::approval_mode::ApprovalMode::Broad {
+        return KernelRoute::Reject("kernel_unsupported_approval_broad");
+    }
+    KernelRoute::Kernel
+}
+
+/// per-agent inflight 双向检查（spec §4.1）：任一侧持有即 typed 拒绝。
+/// legacy 侧=无收束 turn_started（execution.rs 同型 root_turn_id 关联）；
+/// kernel 侧=kernel_turns 非终态行。
+pub fn inflight_conflict(db: &crate::db::Db, project_id: &str, agent_id: &str) -> bool {
+    let legacy_inflight: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM events s
+             WHERE s.project_id=?1 AND s.agent_id=?2 AND s.kind='turn_started'
+             AND NOT EXISTS (SELECT 1 FROM events c WHERE c.project_id=s.project_id
+                             AND c.root_turn_id=s.id AND c.kind IN ('turn_finished','turn_failed'))",
+            [project_id, agent_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if legacy_inflight > 0 {
+        return true;
+    }
+    kernel_inflight_only(db, project_id, agent_id)
+}
+
+/// kernel 侧单向持有检查——legacy 路径 admission 的反向串行闸用
+///（spec §4.1「反之亦然」；legacy 侧持有由既有 legacy 纪律自担）。
+pub fn kernel_inflight_only(db: &crate::db::Db, project_id: &str, agent_id: &str) -> bool {
+    let kernel_inflight: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_turns WHERE project_id=?1 AND agent_id=?2 AND state NOT IN ('terminal')",
+            [project_id, agent_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    kernel_inflight > 0
+}
+
+impl super::Workbench {
+    /// kernel runtime per-project 懒起（spec §4.1 line 190）+ 首次
+    /// configure。Mutex 串行化保证单进程内 configure 单次性。
+    pub(crate) fn ensure_kernel_runtime(&self) -> Result<Arc<KernelRuntime>, ApiError> {
+        let mut cell = self
+            .kernel_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = cell.as_ref() {
+            return Ok(rt.clone());
+        }
+        let db_path = self.repo_root.join(".hexagon/state.db");
+        let tool_exec = ToolExecConfig {
+            repo_root: self.repo_root.clone(),
+            exec_log_path: self.repo_root.join(".hexagon/kernel-exec-log.jsonl"),
+            // 占位标签——per-attempt agent_id 由 owning turn 事实覆盖
+            //（R2-P5a runtime widen）；本值只在孤儿 effect 出现。
+            agent_id: "kernel-host".into(),
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let rt = KernelRuntime::start(RuntimeConfig {
+            project_id: self.project_id.clone(),
+            db_path,
+            providers: self.providers.clone(),
+            lease_duration_ms: 30_000,
+            process_incarnation: format!("inc-{}-{nanos}", std::process::id()),
+            tool_exec: Some(tool_exec),
+            token_log_path: None,
+            clock: None,
+            heartbeat_interval_ms: None,
+        })
+        .map_err(|e| ApiError::KernelAdmission(format!("runtime_start:{e}")))?;
+        // configure 单次性判定=kernel_configured 事件存在性，不是 mode 行
+        // 存在性——owner flip（UI/测试）写 mode_r2 行但不构成 configure；
+        // 把行存在当已配置会让 frozen 配置面全空、resolution 静默落 fixture
+        // 兜底词表（e2e 实证 2026-12：provider_kind 错标 "scripted"）。
+        let configured: bool = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM kernel_events WHERE project_id=?1 AND kind='kernel_configured'",
+                [&self.project_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        if !configured {
+            let approval = crate::approval_mode::read(&self.db, &self.project_id)
+                .map(|s| s.mode.as_str().to_string())
+                .unwrap_or_else(|_| "restricted".into());
+            // 项目级 union globs（登记分歧：legacy 归属是 per-agent，
+            // kernel configure 是项目级 frozen——union 是宽方向，严格
+            // 方向 fail-closed；per-agent 归属精化是后续批次面）。
+            let owned_globs: Vec<String> = self
+                .db
+                .conn()
+                .prepare(
+                    "SELECT DISTINCT g.glob FROM agent_globs g JOIN agents a ON a.id=g.agent_id WHERE a.project_id=?1",
+                )
+                .and_then(|mut st| {
+                    let rows = st.query_map([&self.project_id], |r| r.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
+            let receipt = rt.submit(
+                crate::kernel::CMD_CONFIGURE_KERNEL,
+                format!("cfg-{}-{}", self.project_id, nanos),
+                json!({
+                    "mode": "internal_kernel",
+                    "evidence": {
+                        "repo_root": self.repo_root.to_string_lossy(),
+                        "approval_mode": approval,
+                        "provider_kind": "live",
+                        "owned_globs": owned_globs,
+                    },
+                }),
+            );
+            if receipt.status != ReceiptStatus::Accepted {
+                return Err(ApiError::KernelAdmission(format!(
+                    "configure:{}",
+                    receipt.error_code.unwrap_or_else(|| "unknown".into())
+                )));
+            }
+        }
+        let rt = Arc::new(rt);
+        *cell = Some(rt.clone());
+        Ok(rt)
+    }
+
+    /// kernel-routed turn admission（spec §4.1）：构造 initial_request →
+    /// submit → 同步等终态 → 映射 TurnOutcome。同步等待是 P5a 登记分歧。
+    pub(crate) fn run_turn_kernel_admission(
+        &self,
+        aid: &str,
+        input: &str,
+    ) -> Result<TurnOutcome, ApiError> {
+        if inflight_conflict(&self.db, &self.project_id, aid) {
+            return Err(ApiError::KernelAdmission(format!(
+                "inflight_turn_exists:{aid}"
+            )));
+        }
+        let rt = self.ensure_kernel_runtime()?;
+        // prompt 组装同源复用（登记分歧：context-dependent 注入缺席——
+        // skills catalog/hook 选择依赖 session ctx，§10.5 对拍闸前补齐）。
+        let mut layers = crate::turn::prompt::workbench_layers(false);
+        if let Some((text, _degraded)) = crate::turn::prompt::load_instructions(&self.repo_root) {
+            layers.push(crate::turn::prompt::PromptLayer::new(
+                crate::turn::prompt::LayerLevel::AgentsMd,
+                text,
+            ));
+        }
+        // RoleDef 层同源（api.rs:2764 同型）：agent 身份面（职责/归属
+        // globs/技能/阶段 due kind）——缺席时模型只能猜，产物 kind 不声明。
+        let role = self.instance_role(aid)?;
+        let run_for_stage = self.active_run()?;
+        if let Ok(def) = crate::roles::role_def(&self.db, &self.project_id, &role) {
+            let owned = crate::permissions::agent_globs(&self.db, aid).unwrap_or_default();
+            let stage = run_for_stage.as_ref().and_then(|r| {
+                self.pack
+                    .as_ref()
+                    .and_then(|p| p.stages.get(r.seq as usize))
+            });
+            let text = crate::turn::prompt::role_layer_text(
+                &role,
+                &def.duty,
+                &owned,
+                &def.skills,
+                stage.map(|s| (s.name.as_str(), s.due.as_slice())),
+            );
+            layers.push(crate::turn::prompt::PromptLayer::new(
+                crate::turn::prompt::LayerLevel::RoleDef,
+                text,
+            ));
+        }
+        let system = crate::turn::prompt::build_system_prompt(layers);
+        // user envelope 同 legacy 形状：instruction+context brief——
+        // build_brief_context 是公开同源函数，artifact/upstream/mention
+        // 连续性不虚标。
+        let run = self.active_run()?;
+        let brief = crate::turn::prompt::build_brief_context(
+            &self.db,
+            aid,
+            run.as_ref().map(|r| r.id.as_str()),
+        )
+        .map_err(ApiError::Turn)?;
+        let user_envelope = json!({
+            "instruction": input,
+            "context": {
+                "artifacts": brief.artifacts,
+                "upstream": brief.upstream,
+                "mentions": brief.mentions,
+                "paths": brief.paths,
+                "notices": brief.notices,
+            },
+        });
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let tail = json!({"env": {
+            "unix_time": secs,
+            "round": 0,
+            "max_rounds": crate::turn::MAX_TOOL_ROUNDS,
+            "python": crate::sandbox::python_interpreter(),
+            "browser_verify": if crate::tools::verify_browser::browser_runtime().is_some() { "firefox" } else { "unavailable" },
+        }});
+        let initial_request = json!({
+            "model_slot": "default",
+            "messages": [
+                {"role":"system","content":[{"type":"text","text":system}]},
+                {"role":"user","content":[{"type":"text","text":user_envelope.to_string()}]},
+                {"role":"user","content":[{"type":"text","text":tail.to_string()}]},
+            ],
+            "tools": narrow_tool_defs(&self.registry),
+            "search_route": null,
+        });
+        let client_reference = format!(
+            "seam-{}-{}-{}",
+            self.project_id,
+            aid,
+            secs * 1000 + nanos_suffix()
+        );
+        let receipt = rt.submit(
+            crate::kernel::CMD_SUBMIT_TURN,
+            client_reference.clone(),
+            json!({
+                "agent_id": aid,
+                "instruction": input,
+                "initial_request": initial_request,
+            }),
+        );
+        if receipt.status != ReceiptStatus::Accepted {
+            return Err(ApiError::KernelAdmission(format!(
+                "submit:{}",
+                receipt.error_code.unwrap_or_else(|| "unknown".into())
+            )));
+        }
+        // turn_id deterministic from idempotency key——canonical 同一函数。
+        let turn_id = crate::kernel::decider::turn_id_of(&self.project_id, &client_reference);
+        self.wait_kernel_turn_terminal(&turn_id)
+    }
+
+    /// 同步轮询终态（P5a 登记分歧：异步化 P6+）。permission/recovery
+    /// 持久等待态 typed surface——不假装可裁决（exporter/UI 是 P5c）。
+    fn wait_kernel_turn_terminal(&self, turn_id: &str) -> Result<TurnOutcome, ApiError> {
+        loop {
+            let row: Option<(String, Option<String>)> = self
+                .db
+                .conn()
+                .query_row(
+                    "SELECT state, terminal_outcome FROM kernel_turns WHERE project_id=?1 AND turn_id=?2",
+                    rusqlite::params![self.project_id, turn_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            match row.as_ref().map(|(st, oc)| (st.as_str(), oc.as_deref())) {
+                Some(("terminal", outcome)) => {
+                    return Ok(match outcome {
+                        Some("finished") => TurnOutcome::Finished,
+                        Some("interrupted") => TurnOutcome::Interrupted,
+                        Some(other) => TurnOutcome::Failed(format!("kernel:{other}")),
+                        None => TurnOutcome::Failed("kernel:terminal_without_outcome".into()),
+                    });
+                }
+                Some(("permission_wait", _)) | Some(("recovery_wait", _)) => {
+                    return Ok(TurnOutcome::Failed(
+                        "kernel:p5a_wait_state_unresolved_exporter_pending".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    return Err(ApiError::KernelAdmission(format!(
+                        "turn_row_missing:{turn_id}"
+                    )));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+fn nanos_suffix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// 窄文法工具清单（spec §2.2）：从统一注册表滤出内核词表四名——
+/// schema 与 legacy 执行面同源，不维护第二份描述。
+fn narrow_tool_defs(registry: &crate::tools::Registry) -> serde_json::Value {
+    let narrow = ["fs_read", "fs_write", "fs_patch", "bash"];
+    let defs: Vec<_> = registry
+        .defs()
+        .into_iter()
+        .filter(|d| narrow.contains(&d.name.as_str()))
+        .collect();
+    serde_json::to_value(defs).unwrap_or(serde_json::Value::Array(vec![]))
+}
