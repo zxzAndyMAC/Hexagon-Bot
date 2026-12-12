@@ -563,7 +563,7 @@ impl KernelWriter {
                 "SELECT COALESCE(SUM(CASE WHEN request_state!='pending' THEN
                    CASE WHEN cost_known=1 THEN cost_millicents ELSE reserved_mc END
                  ELSE 0 END),0)
-                 FROM usage WHERE project_id=?1 AND rowid>?2",
+                 FROM usage WHERE project_id=?1 AND rowid>?2 AND (source IS NULL OR source!='kernel')",
                 rusqlite::params![self.project_id, high_water],
                 |r| r.get(0),
             )
@@ -571,7 +571,7 @@ impl KernelWriter {
         let legacy_in_flight: i64 = self
             .conn
             .query_row(
-                "SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending' AND rowid>?2",
+                "SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending' AND rowid>?2 AND (source IS NULL OR source!='kernel')",
                 rusqlite::params![self.project_id, high_water],
                 |r| r.get(0),
             )
@@ -708,7 +708,7 @@ impl KernelWriter {
                 "SELECT COALESCE(SUM(CASE WHEN request_state!='pending' THEN
                    CASE WHEN cost_known=1 THEN cost_millicents ELSE reserved_mc END
                  ELSE 0 END),0)
-                 FROM usage WHERE project_id=?1 AND rowid>?2",
+                 FROM usage WHERE project_id=?1 AND rowid>?2 AND (source IS NULL OR source!='kernel')",
                 rusqlite::params![self.project_id, high_water],
                 |r| r.get(0),
             )
@@ -716,7 +716,7 @@ impl KernelWriter {
         let legacy_in_flight: i64 = self
             .conn
             .query_row(
-                "SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending' AND rowid>?2",
+                "SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending' AND rowid>?2 AND (source IS NULL OR source!='kernel')",
                 rusqlite::params![self.project_id, high_water],
                 |r| r.get(0),
             )

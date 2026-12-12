@@ -66,6 +66,8 @@ pub struct KernelRuntime {
     pub clock: Clock,
     dispatcher_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     dispatcher_stop: Sender<()>,
+    exporter_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    exporter_stop: Sender<()>,
     /// 启动时刻（时钟在 runtime 边界，不进 decider）。
     started: std::time::Instant,
 }
@@ -124,7 +126,36 @@ impl KernelRuntime {
                 receipt.error_code
             );
         }
+        let drain_project_id = config.project_id.clone();
         let join = std::thread::spawn(move || dispatcher.run(notice_rx, stop_rx));
+        // exporter drain 独立线程（slice 2 修正）：slice 1 挂在
+        // dispatcher commit-notice 关键路径上——read_conn 写 tx 与 writer
+        // BEGIN IMMEDIATE 争锁可 stall 派发循环（busy_timeout 上界 5s），
+        // turn 推进被会计展示面拖累是范畴错误。独立线程+独立连接+定时器
+        // 驱动：lag 有界（200ms 节奏）且崩溃安全不变（outbox cursor
+        // 幂等，投影永远可重建——translated 行丢失由后轮补齐）。
+        let (exporter_stop_tx, exporter_stop_rx) = channel::<()>();
+        let exporter_join = {
+            let db_path = config.db_path.clone();
+            let project_id = drain_project_id.clone();
+            std::thread::spawn(move || {
+                let Ok(conn) = Connection::open(&db_path) else {
+                    return;
+                };
+                let _ = conn.pragma_update(None, "busy_timeout", 5000_i64);
+                loop {
+                    if exporter_stop_rx.try_recv().is_ok() {
+                        // 停止前终扫——drain/停止语义与 kernel in-flight
+                        // drain 同构：尽量不留未翻译残留（崩溃也安全，
+                        // 这只是 lag 优化不是正确性依赖）。
+                        let _ = super::exporter::drain(&conn, &project_id);
+                        break;
+                    }
+                    let _ = super::exporter::drain(&conn, &project_id);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            })
+        };
         Ok(Self {
             writer,
             project_id: config.project_id,
@@ -132,6 +163,8 @@ impl KernelRuntime {
             clock,
             dispatcher_join: Mutex::new(Some(join)),
             dispatcher_stop: stop_tx,
+            exporter_join: Mutex::new(Some(exporter_join)),
+            exporter_stop: exporter_stop_tx,
             started: std::time::Instant::now(),
         })
     }
@@ -177,8 +210,12 @@ impl KernelRuntime {
 
     pub fn shutdown(&self) {
         let _ = self.dispatcher_stop.send(());
+        let _ = self.exporter_stop.send(());
         self.writer.shutdown();
         if let Some(join) = self.dispatcher_join.lock().unwrap().take() {
+            let _ = join.join();
+        }
+        if let Some(join) = self.exporter_join.lock().unwrap().take() {
             let _ = join.join();
         }
     }
@@ -187,6 +224,7 @@ impl KernelRuntime {
 impl Drop for KernelRuntime {
     fn drop(&mut self) {
         let _ = self.dispatcher_stop.send(());
+        let _ = self.exporter_stop.send(());
         self.writer.shutdown();
     }
 }
@@ -229,7 +267,6 @@ impl Dispatcher {
         // 启动即扫一遍（ConfigureKernel 前的命令面不存在 pending effect，
         // 但 recovery 重启路径有——spec §6.5 pending 无 lease 可重新 dispatch）。
         self.scan();
-        let _ = super::exporter::drain(&self.read_conn, &self.project_id);
         let mut last_live_scan = std::time::Instant::now();
         let mut live_scan_seq: i64 = 0;
         loop {
@@ -237,14 +274,7 @@ impl Dispatcher {
                 break;
             }
             match notice_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(_) => {
-                    self.scan();
-                    // exporter drain（spec §4.3）：postcommit 异步翻译
-                    // 落 legacy 读模型——commit-notice 是天然触发面，lag
-                    // 即 notice 周期量级。崩溃遗漏由下次 drain 重放补齐
-                    //（outbox 未翻译行幂等 cursor，投影永远可重建）。
-                    let _ = super::exporter::drain(&self.read_conn, &self.project_id);
-                }
+                Ok(_) => self.scan(),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }

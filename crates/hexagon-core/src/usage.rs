@@ -781,7 +781,7 @@ pub(crate) fn request_with_admission(
             .map_err(|e| ledger_error(e.to_string()))?;
         if let Some(limit) = limit {
             let spent = spent_mc(db, &ctx.project_id).map_err(|e| ledger_error(e.to_string()))?;
-            let in_flight: i64 = db.conn().query_row("SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending'", [&ctx.project_id], |r| r.get(0)).map_err(|e| ledger_error(e.to_string()))?;
+            let in_flight: i64 = db.conn().query_row("SELECT COALESCE(SUM(reserved_mc),0) FROM usage WHERE project_id=?1 AND request_state='pending' AND (source IS NULL OR source!='kernel')", [&ctx.project_id], |r| r.get(0)).map_err(|e| ledger_error(e.to_string()))?;
             // R2-MIXED-CAP（spec v1.8 §4.1 第二侵入面，additive）：项目内
             // flip-flop 混跑时 kernel 侧消费必须进本 admission 的 union
             // ——同一项目账本同一 cap，legacy 对 kernel 失明=超收方向真
@@ -1253,13 +1253,30 @@ pub(crate) fn record_artist_image(
     tx.commit()
 }
 
-/// 项目已花费（毫分）。
+/// 项目已花费（毫分）——纯 legacy 真相：exporter 翻译行（source=
+/// 'kernel'）结构性排除（spec §4.1 防双计纪律：翻译行只服务 UI 展示
+/// 连续，永远不进会计 union——它们的会计真身在 kernel_usage_entries）。
+/// 0097 前时代的库无 source 列值=NULL 自然纳入，pre-epoch 行为逐位不变。
 pub fn spent_mc(db: &Db, project_id: &str) -> Result<i64, rusqlite::Error> {
     db.conn().query_row(
-        "SELECT COALESCE(SUM(cost_millicents),0) FROM usage WHERE project_id=?1",
+        "SELECT COALESCE(SUM(cost_millicents),0) FROM usage WHERE project_id=?1 AND (source IS NULL OR source!='kernel')",
         [project_id],
         |r| r.get(0),
     )
+}
+
+/// 会计 union 消费（spec §4.1 统一账本）：legacy 非翻译行+kernel 投影
+/// settled——enforce_cap/admission 等需要项目全局账本真理的判定面用
+/// 本函数，不得自行拼装（拼装发散=INV-MINE 副本族温床）。kernel 行全
+/// 在 epoch 后无水线问题；pre-epoch 空表 SUM=0 逐位不变。
+pub fn union_spent_mc(db: &Db, project_id: &str) -> Result<i64, rusqlite::Error> {
+    let legacy = spent_mc(db, project_id)?;
+    let kernel: i64 = db.conn().query_row(
+        "SELECT COALESCE(SUM(cost_millicents),0) FROM kernel_usage_entries WHERE project_id=?1 AND state='settled'",
+        [project_id],
+        |r| r.get(0),
+    )?;
+    Ok(legacy + kernel)
 }
 
 /// 上限硬闸：触顶则全员休眠 + 落事件，返回 true。未设上限或未到顶返回 false。
@@ -1273,7 +1290,9 @@ pub fn enforce_cap(db: &Db, project_id: &str) -> Result<bool, crate::trace::Trac
     let Some(limit_cents) = limit else {
         return Ok(false);
     };
-    if i128::from(spent_mc(db, project_id)?) < i128::from(limit_cents) * 1000 {
+    // R2 统一账本（spec §4.1）：触顶判定必须见 kernel 侧消费——混跑
+    // 项目 cap 是同一项目账本，legacy-only 视图=超收方向洞（v1.8 同族）。
+    if i128::from(union_spent_mc(db, project_id)?) < i128::from(limit_cents) * 1000 {
         return Ok(false);
     }
     let active: i64 = db.conn().query_row(

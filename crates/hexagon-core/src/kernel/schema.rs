@@ -409,7 +409,7 @@ pub fn load_snapshot(
                  CASE WHEN cost_known=1 THEN cost_millicents ELSE reserved_mc END
                ELSE 0 END),0),
                COALESCE(SUM(CASE WHEN request_state='pending' THEN reserved_mc ELSE 0 END),0)
-             FROM usage WHERE project_id=?1 AND rowid>?2",
+             FROM usage WHERE project_id=?1 AND rowid>?2 AND (source IS NULL OR source!='kernel')",
             rusqlite::params![project_id, snap.epoch_high_water],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )
