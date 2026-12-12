@@ -1,6 +1,6 @@
 # R2-SPEC：internal substrate 切换实施规格
 
-- 状态：实施规格候选 v1.7（决策输入事实化 delta——INV-FORMAL 攻击 2.1 时敏条，P5 批次末追加项）
+- 状态：实施规格候选 v1.8（legacy 对称 union 读归口明示：cap per-project 实证+分配 P5 remainder）
 - 日期：2026-12-11
 - 基线：main `5b674431f18cee865b80eedba652b2239330e409`；R1 实施证据 zxzAndyMAC/rearch-r1-impl @ `f852b61`
 - 分支：`zxzAndyMAC/rearch-r2-spec`
@@ -8,6 +8,7 @@
 
 ### 变更记录
 
+- v1.8（2026-12-12，混跑盲区裁决归口）：cap 作用域实证 per-project（`projects.usage_limit_cents`，全部会计查询 project_id 域）——跨项目混跑无洞（无共享预算可盲），项目内 flip-flop/在飞交错混跑是真洞但 **v1.4 已 spec 闭环**（§4.1 第二侵入面明文）；实施者发现的现状属实但性质是未实施不是设计缺口。真 spec 缺口在分包表未点名——delta：legacy 侧 additive union 读显式分配 R2-P5 remainder+验收矩阵行 R2C-MIXED-CAP。否决两个替代形态：迁移排序压缩混跑窗口（flip-back 是设计的安全阀，「混跑不发生」与 fallback 设计自相矛盾）、cap 分域（改变 owner 可见预算语义，v1.4 已否决同型）。风险论证：kernel 投影表 pre-epoch 为空故 pre-flip 行为逐位相同，爆炸半径有界。
 - v1.7（2026-12-12，INV-FORMAL 攻击备忘录 2.1 时敏条 delta）：决策输入事实化原则入 §4.1——writer 用环境输入否决**或放行** decider 批，输入快照随批事实化；复审者行级实证 admission 通过侧零携带致 cap 违规形状「不该过的过了」原理性不可审计。实施节奏裁决：P5 批次末追加（改动自含+无生产事实污染窗口+插入打乱成本不对称），批次验收闸附 replay 重建测试防疲劳裁掉。
 - v1.6（2026-12-11，R2-ACCEPT-1 前置裁决）：baseline/union live-read 双计裁决——采 refined (a)：union 加 epoch rowid 水线排除 pre-epoch 行（baseline 独占历史面），并以 epoch 静窗前置（import 事务原子要求零 pending usage 行）关闭 pre-epoch in-flight 行的 settle 漂移洞；(b) 否决（invert baseline 自然语义且同样绕不开分划问题）。epoch fact 新增 `epoch_usage_rowid_high_water`。
 - v1.5（2026-12-11，R2-REV-DELTA2 收尾轮）：concern 幽灵预占裁决——terminalize 责任恒定归 kernel runtime（唯一合法写者），三层触发机制（drain 停止强制最终 scan/flip 残留维护扫描/owner 显式 reconcile 动作），owner 行动前幽灵全额计入 union 是有意保守方向+激励自愈合，staleness decay 否决；note——R2C-GOV-PARALLEL 断言升级为「kernel turn 任意非终态」并枚举持有态。
@@ -305,6 +306,7 @@ R1 11 行矩阵全继承（它们在 kernel 机制上仍然必须绿——回归
 | R2C-EPOCH-QUIET | epoch import 时存在 pending legacy usage 行 | typed `epoch_quiet_window_required` 拒绝，无半 import；静窗后重试成功；水线前后行在 union/baseline 的双侧查询审计恰好计一次 |
 | R2C-UNION-PARTITION | pre/post-epoch legacy 行+kernel 行混合消费 | 两侧 gate 的 accounting 查询对同一消费行恰好计一次（无双计无漏计）；zombie pending 阻塞静窗时 typed 错误指明阻塞行 |
 | R2C-ADMIT-SNAPSHOT | admission 通过（含 cap 边界擦过）与 rejection 两侧 | 两侧批事实均携带 union 输入快照；仅凭事实流（无 live 表）可重建 admission 决策输入并重判同结论——replay 重建测试，缺失即批次不绿 |
+| R2C-MIXED-CAP | 项目内 flip-flop：kernel 消费后切回 legacy 起新 turn，cap 余额被 kernel 侧消耗逼近边界 | legacy admission 看见 kernel 投影消费——cap 边界处 legacy typed 拒绝而非超收放行；反向（legacy 消费后 kernel admission）对称已证；pre-epoch 项目 legacy 行为与 main 逐位相同（空表 SUM=0 回归） |
 
 矩阵纪律继承 R1：subprocess 真重启、barrier/marker 禁 sleep、instrumentation 与业务事实分离。
 
@@ -319,7 +321,7 @@ R1 11 行矩阵全继承（它们在 kernel 机制上仍然必须绿——回归
 | R2-P2 | usage 原生：tiktoken reserve、budget admission、settle 优先链、void 纪律 | usage parity 对拍空 diff；budget_unavailable 路径 typed；proptest unknown 不为零 |
 | R2-P3 | permission T1+T2 毕业：fs_read 全面、fs_write/fs_patch activation+writeguard 内核化、remember kernel 原生 | classifier 10k 对拍空 diff；WriteConflict 两路对拍；unsupported 工具反馈 typed |
 | R2-P4 | T3 bash 保守子集+cancel+lease expiry 时钟矩阵 | bash ask-only 路径、sandbox funnel 复用实证；cancel 全状态机矩阵；时钟矩阵 6 行绿 |
-| R2-P5 | epoch/迁移/exporter/fallback 路由集成 | epoch import 对拍（context 连续）；exporter lag 恢复；切回 legacy 后上下文无失忆；inflight rejection |
+| R2-P5 | epoch/迁移/exporter/fallback 路由集成+**legacy 侧 additive union 读（v1.8 显式归口）** | epoch import 对拍（context 连续）；exporter lag 恢复；切回 legacy 后上下文无失忆；inflight rejection；R2C-MIXED-CAP 绿 |
 | R2-P6 | 硬化：latency 闸扩展、walkthrough 验收、strangler 墙钟核算、终审 conformance | 见 10.2–10.6 全闸 |
 
 依赖：P0→P1→(P2 可与 P1 末段并行开头但 settle 依赖 P1 completion 语义)→P3→P4→P5→P6。P3/P4 对 decider 是共享写入热点——串行纪律继承 R1 REV 裁决，不并行。
