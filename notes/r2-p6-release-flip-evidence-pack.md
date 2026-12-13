@@ -2,11 +2,19 @@
 
 > 本包只呈现事实与风险，不含「建议翻转/不建议翻转」的预设结论——
 > 裁决权在 owner。每项：一句话结论+原始 artifact 指针+未覆盖/未证伪
-> 面诚实清单。freeze 点：本包组装时的分支 HEAD（见末节 commits 序列）。
+> 面诚实清单。freeze 点：9c7254cb（权威全量腿锚；cc05bce 为纯 docs 登记件不触行为——见末节 commits 序列）。
 
 ## 1. parity（golden/对拍，spec §10.3）
 
-- 结论：【待填——release 收口时核最终全量腿】
+- 结论：**PASS 权威全量腿零残余**——freeze 9c7254cb npm test 全形态：
+  cargo workspace 25 result 行 **2609 passed/0 failed/9 ignored**、
+  vitest 169 文件 **1429 passed/2 skipped**、swift **42/42**
+  （/tmp/r2-authoritative-leg.log，2026-12-13 10:42 完结）。
+  golden/对拍全件在此腿内逐名绿
+- **归因账终局（预期残余=零兑现）**：t2_remembered_allow 机制级根因
+  修复后转绿销案（标本 11）；mcp 四件同绿——迁移税撤除受益假说
+  第二数据点，归因账改写「已机制级根因修复+观察销案」（首腿
+  main pre-existing 名册归因归档不再适用新 HEAD）。批次回归零件
 - artifact：`crates/hexagon-core/src/kernel/golden.rs`（orchestrating test
   单一控制流，905d981）+parity comparator artifact schema 机检同测试内
 - 覆盖：case0 self-parity 结构强制（并行 harness 下 cross 永不先于
