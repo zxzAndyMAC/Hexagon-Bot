@@ -149,7 +149,11 @@ fn submit_turn(rt: &KernelRuntime, tools: &[crate::provider::ToolDef]) {
 }
 
 fn wait_turn_state(db_path: &std::path::Path, want: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // stall 保险非同步机制（t2 衰变调查 invariant 同族升格，详见 p1 注释）。
+    let stall_deadline = std::time::Duration::from_secs(10);
+    let absolute_deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut last_progress = std::time::Instant::now();
+    let mut witness: (i64, i64) = (0, 0);
     loop {
         if let Ok(conn) = rusqlite::Connection::open(db_path) {
             let state: Option<String> = conn
@@ -162,10 +166,27 @@ fn wait_turn_state(db_path: &std::path::Path, want: &str) {
             if state.as_deref() == Some(want) {
                 return;
             }
+            let cmd: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(rowid),0) FROM kernel_commands",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let ev: i64 = conn
+                .query_row("SELECT COALESCE(MAX(seq),0) FROM kernel_events", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(0);
+            if (cmd, ev) != witness {
+                witness = (cmd, ev);
+                last_progress = std::time::Instant::now();
+            }
         }
         assert!(
-            std::time::Instant::now() < deadline,
-            "turn never reached {want}"
+            last_progress.elapsed() < stall_deadline
+                && std::time::Instant::now() < absolute_deadline,
+            "turn never reached {want} (persistence stalled 10s—mechanism fault, not slowness)"
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }

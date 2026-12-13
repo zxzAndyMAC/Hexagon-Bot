@@ -115,7 +115,13 @@ fn submit(rt: &KernelRuntime, client_reference: &str) -> super::cmd::Receipt {
 
 /// 轮询等 turn 终态：观察节奏是测试节奏；上限只是防挂死保险。
 fn wait_turn_state(db_path: &std::path::Path, want: &str) -> String {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // stall 保险非同步机制（t2 衰变调查 invariant 同族升格）：轮询 SQL
+    // 状态证据本身即同步机制——fixed wall-clock 当行为界=把机器负载谱
+    // 写进断言。10s 零持久化进展（commands/events 双见证）=真 stall。
+    let stall_deadline = std::time::Duration::from_secs(10);
+    let absolute_deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut last_progress = std::time::Instant::now();
+    let mut witness: (i64, i64) = (0, 0);
     loop {
         if let Ok(conn) = rusqlite::Connection::open(db_path) {
             let state: Option<String> = conn
@@ -130,10 +136,27 @@ fn wait_turn_state(db_path: &std::path::Path, want: &str) -> String {
                     return state;
                 }
             }
+            let cmd: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(rowid),0) FROM kernel_commands",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let ev: i64 = conn
+                .query_row("SELECT COALESCE(MAX(seq),0) FROM kernel_events", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(0);
+            if (cmd, ev) != witness {
+                witness = (cmd, ev);
+                last_progress = std::time::Instant::now();
+            }
         }
         assert!(
-            std::time::Instant::now() < deadline,
-            "turn never reached {want}"
+            last_progress.elapsed() < stall_deadline
+                && std::time::Instant::now() < absolute_deadline,
+            "turn never reached {want} (persistence stalled 10s—mechanism fault, not slowness)"
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
