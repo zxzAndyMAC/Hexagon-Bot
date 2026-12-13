@@ -758,12 +758,18 @@ fn exporter_translates_turn_messages_with_source_marking() {
     rt.shutdown();
 }
 
-/// exporter lag 崩溃重放剧本（spec §10.5 验收行 R2C-EXPORTER-LAG）：
-/// turn1 drain 后 turn2 未 drain 即「崩溃」（runtime shutdown 不补
-/// drain）——崩溃中点的部分导出态=部分 outbox 行已盖章部分未盖，
-/// 与真实 mid-drain crash 因果同构。恢复后 drain 必须：turn1 行零
-/// 双写（因果键幂等）+turn2 行补齐（lag 恢复）——exactly-once 的
-/// 崩溃不变量钉死。
+/// exporter lag 崩溃重放剧本（spec §10.5 验收行 R2C-EXPORTER-LAG）。
+///
+/// 复审捕获修正（批次封盘条件项，test-only）：初版是 vacuous green——
+/// rt.shutdown() 的 exporter 终扫+200ms drain 循环使 lag 态在两条路径
+/// 上都不可存活，「崩溃」时 turn2 早已被确定性翻译；且真正 mid-drain
+/// 崩溃窗（逐行 INSERT 与 cursor UPDATE 两句 autocommit 之间）的
+/// 已翻译未标记态从未被构造——三面幂等键从未被击发一次。本版按复审
+/// 处方构造精确同构态：drain 完成后把 outbox 全行 cursor 回退 NULL
+///（translations 保留+cursor 回退=崩溃于首个 cursor 更新前的精确
+/// mid-drain 状态），重 drain 必须击发三面幂等键（insert-once 存在性
+/// 检查命中既有行跳过）而零双写。shutdown 先于操作——join 后排斥
+/// 异步 drain 线程竞争，操作面确定性。
 #[test]
 fn exporter_crash_replay_recovers_lag_exactly_once() {
     let layout = FixtureLayout::build().unwrap();
@@ -773,7 +779,6 @@ fn exporter_crash_replay_recovers_lag_exactly_once() {
         ReceiptStatus::Accepted
     );
     let db_path = layout.root.join(".hexagon/state.db");
-    // turn1：跑完+drain（崩溃前已导出部分）。
     let r1 = rt.submit(
         super::CMD_SUBMIT_TURN,
         "crash-turn-1".into(),
@@ -787,68 +792,61 @@ fn exporter_crash_replay_recovers_lag_exactly_once() {
     assert_eq!(wait_terminal_outcome(&db_path), "finished");
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let _ = super::exporter::drain(&conn, "p_kernel_r1").unwrap();
-    let pre_crash_msgs: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM messages WHERE project_id='p_kernel_r1' AND source='kernel'",
+    // 基线计数：三面翻译行（messages/events/usage）——崩溃后必须逐字
+    // 保持，任何增长=幂等键未击发的双写。
+    let count = |conn: &rusqlite::Connection, sql: &str| -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let msg_sql =
+        "SELECT COUNT(*) FROM messages WHERE project_id='p_kernel_r1' AND source='kernel'";
+    let ev_sql = "SELECT COUNT(*) FROM events WHERE project_id='p_kernel_r1' AND source='kernel'";
+    let usage_sql = "SELECT COUNT(*) FROM usage WHERE project_id='p_kernel_r1' AND source='kernel'";
+    let base_msgs = count(&conn, msg_sql);
+    let base_evs = count(&conn, ev_sql);
+    let base_usage = count(&conn, usage_sql);
+    assert!(
+        base_msgs >= 2 && base_evs >= 2 && base_usage >= 1,
+        "fixture must exercise all three translation surfaces: {base_msgs}/{base_evs}/{base_usage}"
+    );
+    // shutdown join 后排斥异步 drain 竞争——操作面确定性前提。
+    rt.shutdown();
+    // 构造精确 mid-drain 同构态：translations 全部保留+cursor 全行回退
+    // ——崩溃于首个 cursor UPDATE 前的状态。重 drain 重新尝试每一行，
+    // 幂等键三面全部击发。
+    let rolled = conn
+        .execute(
+            "UPDATE kernel_export_outbox SET translated_wall_ms=NULL WHERE project_id='p_kernel_r1'",
             [],
-            |r| r.get(0),
         )
         .unwrap();
-    assert!(pre_crash_msgs >= 2, "turn1 exported before crash");
-    // turn2：跑完不 drain——lag 在途时「崩溃」（shutdown 的终扫是
-    // runtime 内部扫描不是 exporter drain；exporter lag 原样遗留）。
-    let r2 = rt.submit(
-        super::CMD_SUBMIT_TURN,
-        "crash-turn-2".into(),
-        json!({
-            "agent_id": "agent-prod",
-            "instruction": "during crash window",
-            "initial_request": production_request(1),
-        }),
+    assert!(
+        rolled >= 3,
+        "rollback must cover multi-row outbox: {rolled}"
     );
-    assert_eq!(r2.status, ReceiptStatus::Accepted);
-    assert_eq!(wait_terminal_outcome(&db_path), "finished");
-    rt.shutdown();
-    drop(conn);
-    // 「重启」：新连接 drain——恢复路径补 lag。
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
-    let _ = super::exporter::drain(&conn, "p_kernel_r1").unwrap();
-    // 恢复后再重放一轮证幂等终态。
+    let retranslated = super::exporter::drain(&conn, "p_kernel_r1").unwrap();
+    assert_eq!(
+        retranslated, rolled,
+        "every rolled-back row re-attempted (attempt count, not insert count)"
+    );
+    // exactly-once 崩溃不变量：三面计数与基线逐字相等——幂等键全部
+    // 击发命中，零双写。
+    assert_eq!(count(&conn, msg_sql), base_msgs, "messages no dup");
+    assert_eq!(count(&conn, ev_sql), base_evs, "events no dup");
+    assert_eq!(count(&conn, usage_sql), base_usage, "usage no dup");
+    // 恢复后重放=cursor 已重盖章，no-op。
     let replay = super::exporter::drain(&conn, "p_kernel_r1").unwrap();
     assert_eq!(replay, 0, "post-recovery replay must be a no-op");
-    // exactly-once 不变量：两 turn 的 instruction 各一行无双写。
+    // 因果内容抽查：instruction 行逐字一行。
     let instructions: Vec<String> = conn
         .prepare(
-            "SELECT body FROM messages WHERE project_id='p_kernel_r1' AND author='owner' AND source='kernel' ORDER BY id",
+            "SELECT body FROM messages WHERE project_id='p_kernel_r1' AND author='owner' AND source='kernel'",
         )
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(
-        instructions,
-        vec!["before crash", "during crash window"],
-        "both eras exactly once, causal order: {instructions:?}"
-    );
-    // lag 补齐实证：turn2 的 assistant 行在崩溃前未导出、恢复后在场。
-    let answers: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM messages WHERE project_id='p_kernel_r1' AND author='agent-prod' AND source='kernel'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(answers, 2, "both turns' answers present after recovery");
-    // events 面同律：两 turn 生命周期各一组无重复。
-    let started: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE project_id='p_kernel_r1' AND source='kernel' AND kind='turn_started'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(started, 2, "turn_started per turn exactly once");
+    assert_eq!(instructions, vec!["before crash"], "{instructions:?}");
 }
 
 /// fallback 幽灵预占自然层（spec §4.2 三层触发 (a)）：runtime shutdown
