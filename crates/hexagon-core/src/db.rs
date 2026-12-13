@@ -474,6 +474,33 @@ impl Db {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// kernel tool worker 执行 shim 的锚点（t2 衰变调查根因修复）：
+    /// shared-cache in-memory，每 runtime 迁移一次。钉死为什么不是
+    /// 逐次执行开库——open_in_memory 的全量迁移套件（~174 条 DDL）
+    /// solo ~75ms、全量套并行负载下放大到秒级（纯 CPU parse×分配器
+    /// 竞争），曾是 t2 家族 decaying timing margin 的机制级根因。
+    /// 被否决方案：(a) 逐次开库免税=免迁移 shim——bash 经 sessions
+    /// 读 agent_role 等空表，缺表报错非空结果，工具直接失败；
+    /// (b) Mutex 共享单连接——锁跨 exec 持有会把并行工具串行化
+    /// （并行 bash 长任务阻塞 fs_write），制造新的衰变源。
+    pub(crate) fn open_shim_anchor(uri: &str) -> Result<Self, DbError> {
+        Self::init(Connection::open(uri)?)
+    }
+
+    /// worker 侧连接：零迁移（schema 由锚点保证——锚点生命周期覆盖
+    /// worker 首次打开：dispatcher spawn 即执行，且 worker 自连后
+    /// shared-cache 库由任一存活连接续命）。打开成本为微秒级。
+    pub(crate) fn open_shim_worker(uri: &str) -> Result<Self, DbError> {
+        let conn = Connection::open(uri)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self {
+            conn,
+            incarnation: Default::default(),
+            action_clock: Default::default(),
+        })
+    }
+
     fn init(conn: Connection) -> Result<Self, DbError> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;

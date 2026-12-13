@@ -83,6 +83,19 @@ impl KernelRuntime {
         read_conn.pragma_update(None, "busy_timeout", 5000_i64)?;
         let (notice_tx, notice_rx) = channel::<PostCommitNotice>();
         let writer = KernelWriter::spawn(writer_conn, config.project_id.clone(), notice_tx);
+        // tool 执行 shim：shared-cache in-memory，每 runtime 迁移一次
+        // （调查实证：逐次执行开库的全量迁移成本是全量套 t2 家族衰变
+        // 的机制级根因，非负载表象——solo ~75ms、负载放大秒级）。
+        // URI 必须进程内唯一：测试进程多 runtime 并存，同名共享库
+        // 会跨测试串味（虽消费面真空，但 agents/permissions 等表若被
+        // 写入会污染 bash 经 sessions 的空表读语义）。
+        static SHIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let shim_uri = format!(
+            "file:hxshm-{}-{}?mode=memory&cache=shared",
+            std::process::id(),
+            SHIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        let shim_anchor = crate::db::Db::open_shim_anchor(&shim_uri)?;
         let clock = config.clock.clone().unwrap_or(Clock::Realtime);
         let (stop_tx, stop_rx) = channel::<()>();
         let dispatcher = Dispatcher {
@@ -98,6 +111,8 @@ impl KernelRuntime {
             heartbeat_interval_ms: config.heartbeat_interval_ms.unwrap_or(2000),
             spawned: HashSet::new(),
             tokens: HashMap::new(),
+            _shim_anchor: shim_anchor,
+            shim_uri,
         };
         // ScanRecovery 只在 runtime startup 运行（spec §6.5）：先于
         // dispatcher 首次扫描提交——分类写入单事务完成后 pending 重派/
@@ -284,6 +299,11 @@ struct Dispatcher {
     /// lease token 明文（只 hash 持久化；worker packet 携带明文用于
     /// start/heartbeat/complete 的 generation 校验）。
     tokens: HashMap<String, String>,
+    /// 锚点连接持活 shared-cache shim 库（worker 首开前库必须存在；
+    /// worker 自连后任一存活连接续命）。唯一目的是生命周期——
+    /// 字段不读，下划线豁免 dead_code。
+    _shim_anchor: crate::db::Db,
+    shim_uri: String,
 }
 
 impl Dispatcher {
@@ -462,6 +482,7 @@ impl Dispatcher {
                     effect_id,
                     attempt_id,
                     token,
+                    shim_uri: self.shim_uri.clone(),
                     tool_name,
                     input: tool_input,
                     effect_input: input_json.clone(),
@@ -997,6 +1018,7 @@ struct ToolWorker {
     attempt_id: String,
     token: String,
     tool_name: String,
+    shim_uri: String,
     input: Value,
     /// 完整 effect input_json——writeguard_capture 等批决策期嵌入的
     /// durable evidence 所在层（input 只是模型工具输入内层）。
@@ -1117,7 +1139,12 @@ impl ToolWorker {
                 });
             }
         };
-        let db = match crate::db::Db::open_in_memory() {
+        // shim worker 连接（t2 衰变调查根因修复，机制细节见
+        // db::open_shim_anchor 注释）：微秒级打开、零迁移、跨 worker
+        // 无串行化。工具对 db 的使用在 kernel 窄文法下本即真空
+        // （bash 空表读/fs_read outside 记录写后即弃），语义与
+        // 原逐次开库全等，成本全消。
+        let db = match crate::db::Db::open_shim_worker(&self.shim_uri) {
             Ok(db) => db,
             Err(e) => {
                 return serde_json::json!({
@@ -1126,6 +1153,7 @@ impl ToolWorker {
                 });
             }
         };
+        let db: &crate::db::Db = &db;
         let ctx = crate::tools::ToolContext {
             // kernel effect 不用 legacy project 面；action_key 进 fixture
             // exec log 的审计行（spec §5.1 第 3 级 oracle）。
@@ -1167,7 +1195,7 @@ impl ToolWorker {
                 "writeguard_verify": actual,
             });
         }
-        let exec_result = tool.exec(&db, &self.input, &ctx);
+        let exec_result = tool.exec(db, &self.input, &ctx);
         match exec_result {
             Ok(output) => {
                 let mut obs = serde_json::json!({

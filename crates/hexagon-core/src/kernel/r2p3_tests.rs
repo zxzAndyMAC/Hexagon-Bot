@@ -408,7 +408,11 @@ fn t2_submit(rt: &super::runtime::KernelRuntime, cref: &str) {
 }
 
 fn t2_wait_permission(db_path: &std::path::Path) -> String {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // stall 保险同 t2_wait_terminal——chain 前进中 permission 必出现，
+    // 10s 无新命令=上游链挂死才是真信号。
+    let stall_deadline = std::time::Duration::from_secs(10);
+    let mut last_progress = std::time::Instant::now();
+    let mut max_command_rowid: i64 = 0;
     loop {
         let conn = rusqlite::Connection::open(db_path).unwrap();
         if let Ok(id) = conn.query_row(
@@ -418,9 +422,20 @@ fn t2_wait_permission(db_path: &std::path::Path) -> String {
         ) {
             return id;
         }
+        let rowid: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(rowid),0) FROM kernel_commands",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if rowid > max_command_rowid {
+            max_command_rowid = rowid;
+            last_progress = std::time::Instant::now();
+        }
         assert!(
-            std::time::Instant::now() < deadline,
-            "permission never appeared"
+            last_progress.elapsed() < stall_deadline,
+            "permission never appeared (chain stalled 10s—mechanism fault, not slowness)"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -450,8 +465,17 @@ fn t2_resolve(rt: &super::runtime::KernelRuntime, permission_id: &str, extra: Va
     );
 }
 
+/// 等待语义（t2 衰变调查裁决修复，「保险非同步机制」invariant 实物
+/// 标本）：轮询 SQL 状态证据本身就是同步机制——fixed wall-clock
+/// deadline 不做行为界（链时延随并行负载弹性变化，5s 界=把机器
+/// 负载谱写进断言），只做 STALL 保险：命令流持续前进则等待不设
+/// 墙上限，10s 零进展=真挂死才 fail（stall 是机制故障唯一证据）。
+/// 绝对上限 300s 防路径性拖堂污染套件墙钟。
 fn t2_wait_terminal(db_path: &std::path::Path) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let stall_deadline = std::time::Duration::from_secs(10);
+    let absolute_deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut last_progress = std::time::Instant::now();
+    let mut max_command_rowid: i64 = 0;
     loop {
         let conn = rusqlite::Connection::open(db_path).unwrap();
         let state: String = conn
@@ -460,7 +484,21 @@ fn t2_wait_terminal(db_path: &std::path::Path) {
         if state == "terminal" {
             return;
         }
-        if std::time::Instant::now() >= deadline {
+        // 进展见证=新命令入账（异步链任何一跳都产生命令行）。
+        let rowid: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(rowid),0) FROM kernel_commands",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if rowid > max_command_rowid {
+            max_command_rowid = rowid;
+            last_progress = std::time::Instant::now();
+        }
+        if last_progress.elapsed() >= stall_deadline
+            || std::time::Instant::now() >= absolute_deadline
+        {
             let conn = rusqlite::Connection::open(db_path).unwrap();
             let mut st = conn
                 .prepare("SELECT kind,receipt_status,receipt_error_code FROM kernel_commands ORDER BY rowid")
@@ -477,7 +515,25 @@ fn t2_wait_terminal(db_path: &std::path::Path) {
                 .unwrap()
                 .flatten()
                 .collect();
-            panic!("turn never terminal (state={state}) commands={rows:?}");
+            // 事件 wall_ms 时间线（t2 衰变调查遗产常设化）：异步链
+            // 失败的唯一 forensic 通道——submit 时刻分布是定位 stalled
+            // 段的先决证据， panic 时缺它则调查退化成一个一个猜。
+            let mut est = conn
+                .prepare("SELECT seq,kind,wall_ms FROM kernel_events ORDER BY seq")
+                .unwrap();
+            let erows: Vec<String> = est
+                .query_map([], |r| {
+                    Ok(format!(
+                        "#{}:{}@{}",
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?
+                    ))
+                })
+                .unwrap()
+                .flatten()
+                .collect();
+            panic!("turn never terminal (state={state}) commands={rows:?} events={erows:?}");
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
