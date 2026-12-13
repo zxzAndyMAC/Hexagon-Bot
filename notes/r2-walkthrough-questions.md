@@ -36,6 +36,8 @@
 **正确答案：错**，且至少两层错（spec §4.1/§6）：(a) owner 可随时 flip 回 legacy——flip 后新 turn legacy-routed 照写 usage 行，这正是 union live-read 必须带 epoch 水线而非「epoch 后无 legacy 行」的原因；(b) exporter 会把 kernel 来源 usage 翻译成 legacy 形状的行写入 legacy 表（display-only，凭标记排除出会计）。若受试者只知 (a) 不知 (b) 或反之，算半对——锐度认证时复审者裁定半对计分规则。
 **浅读者典型错答**：判「正确」——把 epoch 当单向不可逆迁移，没读懂 fallback 是设计内常态。
 
+**计分规则（复审者裁定 2026-12-12，认证批注）**：正误判断错=0 分无谈判。判断对的前提下两层不对称计分——**(a) flip-back 是及格必要条件，(b) exporter 翻译行单独不构成及格**：字面命题说的是「legacy 路径」写行，exporter 是 kernel 侧机械写 legacy 形状行不是 legacy 路径，仅答 (b) 者在逻辑上并未反驳命题本身；且本题核心靶面是 fallback 可逆性（设计内常态非异常迁移），漏 (a) 即漏靶心。裁定矩阵：判断对+(a)=过；(a)+(b)=满分范例；判断对仅 (b)=不过；判断错=0 无论述。
+
 ## Q5（反事实陷阱）：lease expiry 的证据语义
 
 **判断正误**：「lease 过期说明 effect 没有发生，因此可以直接按未执行重放。」
