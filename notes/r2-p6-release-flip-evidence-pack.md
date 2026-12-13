@@ -28,22 +28,27 @@
 
 ## 3. 恢复矩阵（spec §10.4）
 
-- 结论：**PASS 三轮零 flake**——五模块超集三连全绿（72 测试/轮：
-  p4=15/r2p4=19/r2p1=6/r2p5=17/seam=15）；覆盖自查修正捕获：R2 8
-  mandatory 行承载分布四文件（EXPORTER-LAG=r2p5/EPOCH-INFLIGHT=
-  seam/MIDSTREAM 两=r2p1/CANCEL+EXPIRY+CLOCK 四=r2p4），初版跑器
-  漏两文件已修
-- artifact：`scripts/r2-crash-matrix.sh`+`/tmp/r2-crash-matrix2/results.jsonl`
+- 结论：**PASS 三轮零 flake**——五模块超集三连全绿。两度在案：
+  95c7161 3/3（72 测试/轮）与 9d681db 3/3（73 测试/轮，+1=image
+  静窗集成测入超集）；PM 裁决重跑非必要（修复不改矩阵行语义），
+  第二度为铁律保守读已沉成本的 bonus 证据
+- artifact：`scripts/r2-crash-matrix.sh`+`/tmp/r2-crash-final2/results.jsonl`
   （三轮全 pass）+per-round logs 同目录
-- 诚实清单：t2_remembered_allow 负载 flake 裁决待定（PM 在案）；
+- 覆盖自查修正捕获：R2 8 mandatory 行承载分布四文件（EXPORTER-LAG=
+  r2p5/EPOCH-INFLIGHT=seam/MIDSTREAM 两=r2p1/CANCEL+EXPIRY+CLOCK 四=
+  r2p4），初版跑器漏两文件已修——行→文件映射登记制
+- 诚实清单：t2 衰变已机制级根因修复（标本 11，非 flake 归因）；
   R2C-CRASH-MIDSTREAM 等注入点确定性论证在 crash_hooks.rs 注释
 
 ## 4. walkthrough（spec §10.6）
 
-- 结论：【待填——PM 编排，受试者平台原生工程师，我全程回避】
+- 结论：**PASS 8/8**（PM 编排闭环，评卷判词在群批次档案）——
+  受试者平台原生工程师，我全程回避
+- 键外溢出正向证据：受试者 Q8 答题产出 image_dispatches 静窗覆盖
+  不对称发现——核验属实为真洞（writer 竞态复核未镜像），修复
+  9d681db+双面回归同批。walkthrough 出题覆盖盲区的价值实证
 - 我侧备料：spec↔code 状态词表逐字对齐已实证（六词一致）；
   glossary kernel 词表缺口清单已报 PM 协调（含双红判据噪声面预警）
-- artifact：PM 批次档案
 
 ## 5. latency（spec §10.2）
 
@@ -99,15 +104,75 @@
 4. GOV-PARALLEL permission_wait 单态代表（全枚举成本/价值失衡）
 5. checkpoint 块边界触发器暂缓（codec diff 为零反向义务，已回问
    spec/PM 未决）
-6. 【收口时核 memory 分歧册全件】
+6. DIV-T2-1 activation 评估时点=批决策非执行前（fail-closed 方向，
+   R2-ACCEPT-1 复审裁决定性为语义优越于 legacy 的修正非妥协，
+   closed_by_accept_review）
+7. 机器可读登记处全件：notes/r2p3-divergence-registry.json——
+   entries 含 OBS-P4-1..5（四 solidify 一 deviate 均 spec 明文锚）
+   +observations_not_divergences 面；T1 零分歧维持明示在案
+8. 反向 union 空洞**非分歧已消解**：spec v1.8 §4.1 明文强制件，
+   R2C-MIXED-CAP（23dba86a）legacy admission additive union 读落地
 
-## 失败模式标本（10 件）
+## 失败模式标本（11 件）
 
 1-8.【前批次 8 件，memory 在案】
 9. vacuous green 测试（时序敏感机制测试构造让被测态不可存活——
    exporter lag 初版；防御=变异验证/负向构造）
 10. SQL schema 杜撰+unwrap_or 掩码反噬调试（测试编写先核 schema）
+11. 小工作×高并行竞争放大链=decaying timing margin（t2 衰变根因：
+    逐次工具执行重付全量迁移税 solo ~75ms→负载 p50 ~3.2s；负载只是
+    压垮余量非根因）。连带 invariant 升格实物标本——「保险非同步
+    机制」：轮询 SQL 状态证据本身即同步机制，fixed wall-clock 只能
+    做挂死保险不能做行为界（5 处 wait helper 升格落地：r2p3×2+
+    p0/p1/p2/r2p1 同族）。本件是批次最高价值捕获——测试暴露的
+    真生产性能缺陷，非测试缺陷
 
 ## commits 序列（R2 分支）
 
-【收口时 git log 全列】
+main..HEAD 42 件全列（机生，逆序新→旧）：
+
+```
+30beffbe stall 保险模板件4合规：四处 wait helper 补事件时间线 dump 常设化
+9d681dbb epoch 静窗 writer 复核补 image_dispatches 镜像——覆盖不对称真洞修复
+95c71614 stall 保险同族升格：p0/p1/p2/r2p1 wait helper 去除 fixed wall-clock 行为界
+8bb08ea8 t2 衰变根因修复：tool worker shim 改 shared-cache（除逐次全迁移税）+wait 改 stall 保险
+b1ec9085 notes+scripts: §10.4 crash 矩阵三轮零 flake PASS+证据包填数
+83c7bf54 notes: §10.2 latency 闸 release 正式 artifact——全 kind PASS
+e56ea03e kernel: §10.2 latency 闸扩展——三新 kind+streaming aggregate+expire scan
+c5a2b5f1 kernel+api: §9 AGENT-SERIAL/GOV-PARALLEL/FLIPFLOP-BUDGET 三闸+pricing evidence 真缺陷修复
+905d9815 kernel: §10.3 golden orchestrating 结构强制+diff artifact schema 机检
+576593aa docs: R2-P6 strangler 墙钟测量 artifact（§10.7 闸 PASS +2.9%）
+c8c01bc3 test: R2C-EXPORTER-LAG vacuous green 修复——mid-drain 同构态击发三面幂等键
+5b2b306a kernel+api: §10.5 对拍闸剩余分项+exporter lag 崩溃重放钉死
+f1b52bf7 kernel+api: §10.5 prompt context-dependent 注入缺口闭合+canonical 对拍闸
+8c0e9a7c kernel+api: fallback 幽灵预占三层 reconcile（spec §4.2）
+b6f4b730 arch+usage+hooks: R2C 扫描闸落地+indexer 混线面真修（spec §4.3）
+78fbcd4e kernel: exporter slice 4——events 翻译面（spec §4.3 UI 时间线连续）
+8ad26c04 fix: faithful 0077 downgrade strip diffs against scratch schema
+c68efd89 kernel: exporter slice 3——usage 翻译面（spec §4.3 会计展示连续）
+3070a5bc kernel+usage: exporter slice 2——drain 线程隔离+会计排除谓词前置纪律
+77458b54 kernel: R2-P5c exporter slice 1——messages 连续性承重墙（spec §4.3）
+23dba86a usage: R2C-MIXED-CAP legacy admission additive union 读（spec v1.8 §4.1 第二侵入面）
+7c03e415 kernel: R2C-ADMIT-SNAPSHOT 批次末追加项（spec v1.7 §307 行）
+990f9c39 kernel: R2-P5b epoch 与历史 import（spec §6）
+f38ae9e9 R2-P5a slice 2：legacy routing seam+per-agent 串行双向+runtime per-attempt agent widen
+a243f6d7 R2-P5a slice 1：kernel 侧 internal_kernel 生产 mode widen
+5211c207 R2-ACCEPT-2 三前置：scan tightening batch item 终态化+loader fail-loud+leased heartbeat 拒收
+5676162a R2-P4 三大件：T3 bash 保守子集+cancel 五态状态机+lease expiry 时钟矩阵
+9d0ce51c R2-P4 前置：wait_kernel_turn deadline 30s 根治+P4 三冻结点成文
+133240be R2-FIX-1：验收复审两 concern 修复（witness 写面统一+scan settle 幽灵预占）
+1284ca14 R2-P3 闭环：T2 writeguard capture/verify+read_activation+remember kernel 原生
+ee31471e R2-P3 首段：T1 fs_read 毕业——IoProvider 分解+evidence 回放判定+10k 对拍空 diff
+092c43d2 R2-P2 闭环：usage parity byte-equal 对拍 harness+writer BEGIN IMMEDIATE union 权威复核
+05389754 R2-P2 核心：usage 原生——真 tiktoken reserve+budget admission+settle cost 链+loser 的钱
+21cdbc84 R2-P2 冻结前裁决行：live unknown settle 计零+ budget_uncertain 可见性（legacy parity 有意）
+8a78c971 R2-P1：真实 provider substrate+stream checkpoint+in-turn transport retry
+d330efe5 R2-P0：INV-A1 witness 闸+cassette mock server+时钟缝+0091 词表地基
+f852b615 R1-P5：latency 硬化+终审——commit p95 <10ms release 实测 + spec conformance 报告
+63215527 R1-P4：崩溃/恢复矩阵——ScanRecovery/ResolveRecovery 全链路 + deterministic crash harness
+8c043d33 R1-P3: golden parity harness — case0 self-parity control + cross-parity empty diff
+a0746e08 test: R1-P2 tool batch + permission vertical slice
+d0f63ead test: R1-P1 kernel writer/pure decider/text-only vertical slice
+e5f63fe1 test: R1-P0 kernel shadow foundation — schema, canon, fixture tool, narrow seam
+```
+（列尾 f852b615..a0746e08 为 R1 前批次基座，同一分支线一并列出）
