@@ -436,3 +436,195 @@ fn set_kernel_mode_flip_off_triggers_maintenance_reconcile() {
         .unwrap();
     assert!(wb.set_kernel_mode("off").unwrap().is_none());
 }
+
+// ---------- §10.5 materialized-context canonical 对拍闸 ----------
+
+/// 递归归一：剥时间易变键（unix_time）——canonical-equal 比对的是
+/// 结构+内容不是墙体时钟；两侧同机先后跑 secs 必然差。
+fn canonicalize(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in m {
+                if k == "unix_time" {
+                    continue;
+                }
+                out.insert(k.clone(), canonicalize(val));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.iter().map(canonicalize).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// 请求的 messages 归一为可比对 JSON 树：text 块内嵌 JSON envelope
+/// 解析成结构（字符串逐字比对会被键序/时间戳噪声毁掉的形状）。
+fn canonical_messages(req: &crate::provider::ChatRequest) -> serde_json::Value {
+    let msgs: Vec<serde_json::Value> = req
+        .messages
+        .iter()
+        .map(|m| {
+            let content: Vec<serde_json::Value> = m
+                .content
+                .iter()
+                .map(|b| match b {
+                    crate::provider::ContentBlock::Text { text, .. } => {
+                        let inner = serde_json::from_str::<serde_json::Value>(text)
+                            .unwrap_or_else(|_| serde_json::json!(text));
+                        serde_json::json!({"type":"text","text":inner})
+                    }
+                    other => serde_json::json!(format!("{other:?}")),
+                })
+                .collect();
+            serde_json::json!({"role": format!("{:?}", m.role), "content": content})
+        })
+        .collect();
+    canonicalize(&serde_json::json!(msgs))
+}
+
+/// spec §10.5 对拍闸：同一 fixture 历史下，legacy 构建的首请求 materialized
+/// context 与 kernel-routed turn 的首请求 canonical-equal。fixture 用
+/// VACUUM INTO 备份/恢复制造字节级同历史——legacy 回合自身的 mutation
+/// 不污染 kernel 侧比对面。注入面全覆盖：AGENTS.md 说明层+skills catalog
+/// +RoleDef+brief context+search note+env tail。
+#[test]
+fn p105_materialized_context_canonical_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    // fixture 注入面：AGENTS.md + 一个命中查询词的技能。
+    std::fs::write(
+        dir.path().join("AGENTS.md"),
+        "# parity fixture\n\nfixture instructions body\n",
+    )
+    .unwrap();
+    let skill_dir = dir.path().join(".hexagon/skills/parity-probe");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: parity-probe\ndescription: parity probe skill for canonical comparison\n---\n\nprobe body\n",
+    )
+    .unwrap();
+
+    // 阶段 0：建 fixture+种子，VACUUM INTO 备份（字节级同历史快照）。
+    let backup = dir.path().join("fixture-backup.db");
+    {
+        let wb = Workbench::open(
+            dir.path(),
+            "t",
+            &[("a0".to_string(), "dev".to_string())],
+            None,
+        )
+        .unwrap();
+        crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+        // 同历史种子：owner 消息+事件（brief/watermark 非空面）。
+        wb.db
+            .append_event(
+                "p1",
+                crate::trace::EventKind::OwnerMessage,
+                serde_json::json!({"body":"seed owner context"}),
+                None,
+                None,
+            )
+            .unwrap();
+        wb.db
+            .conn()
+            .execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])
+            .unwrap();
+        drop(wb);
+    }
+
+    // 阶段 A：legacy 路径跑同 input，capture 首请求。
+    let legacy_canon = {
+        let mut wb = Workbench::open(
+            dir.path(),
+            "t",
+            &[("a0".to_string(), "dev".to_string())],
+            None,
+        )
+        .unwrap();
+        crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![crate::turn::text_response(
+            "legacy done",
+        )]));
+        wb.register_provider("default", provider.clone());
+        let outcome = wb.run_instance("a0", "parity probe task").unwrap();
+        assert_eq!(outcome, crate::turn::TurnOutcome::Finished);
+        let recorded = provider.recorded();
+        assert!(!recorded.is_empty(), "legacy must record first request");
+        let canon = canonical_messages(&recorded[0]);
+        // 对拍有效性守卫 1：legacy 相位必须零 kernel 事实——否则两侧
+        // 同路由的假等同（gate 最危险的自欺形状是「都对而且都是 legacy」）。
+        let kernel_rows: i64 = wb
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM kernel_turns WHERE project_id='p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(kernel_rows, 0, "phase A must be pure legacy");
+        drop(wb);
+        canon
+    };
+
+    // 恢复字节级同历史（去 WAL 残余防幻影回放）。
+    let db_file = dir.path().join(".hexagon/state.db");
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", db_file.display(), suffix));
+    }
+    std::fs::copy(&backup, &db_file).unwrap();
+
+    // 阶段 B：flip internal_kernel，kernel admission 跑同 input，capture 首请求。
+    let kernel_canon = {
+        let mut wb = Workbench::open(
+            dir.path(),
+            "t",
+            &[("a0".to_string(), "dev".to_string())],
+            None,
+        )
+        .unwrap();
+        crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![crate::turn::text_response(
+            "kernel done",
+        )]));
+        wb.register_provider("default", provider.clone());
+        wb.db
+            .conn()
+            .execute(
+                "INSERT INTO kernel_runtime_modes(project_id,mode,mode_r2,updated_by,updated_wall_ms)
+                 VALUES('p1','off','internal_kernel','test',0)",
+                [],
+            )
+            .unwrap();
+        let outcome = wb.run_instance("a0", "parity probe task").unwrap();
+        assert_eq!(outcome, crate::turn::TurnOutcome::Finished);
+        let recorded = provider.recorded();
+        assert!(!recorded.is_empty(), "kernel must record first request");
+        // 对拍有效性守卫 2：kernel 相位必须真走 kernel 路由（kernel_turns
+        // 终态行在）——静默落 legacy 会让本闸恒绿造假。
+        let kernel_rows: i64 = wb
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM kernel_turns WHERE project_id='p1' AND state='terminal'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert!(kernel_rows > 0, "phase B must route through kernel");
+        canonical_messages(&recorded[0])
+    };
+
+    if legacy_canon != kernel_canon {
+        // 诊断输出：逐消息 diff 定位缺口（gate 的价值就在这份报告）。
+        let l = serde_json::to_string_pretty(&legacy_canon).unwrap();
+        let k = serde_json::to_string_pretty(&kernel_canon).unwrap();
+        panic!(
+            "materialized context diverged\n--- legacy ---\n{}\n--- kernel ---\n{}",
+            l, k
+        );
+    }
+}
