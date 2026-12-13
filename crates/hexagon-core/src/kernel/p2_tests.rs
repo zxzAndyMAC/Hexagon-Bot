@@ -183,11 +183,32 @@ fn wait_turn_state(db_path: &std::path::Path, want: &str) {
                 last_progress = std::time::Instant::now();
             }
         }
-        assert!(
-            last_progress.elapsed() < stall_deadline
-                && std::time::Instant::now() < absolute_deadline,
-            "turn never reached {want} (persistence stalled 10s—mechanism fault, not slowness)"
-        );
+        if last_progress.elapsed() >= stall_deadline
+            || std::time::Instant::now() >= absolute_deadline
+        {
+            // 事件 wall_ms 时间线（stall 保险模板件4：forensic 通道常设化——
+            // 异步链 panic 缺它则调查退化成一个一个猜，t2 实证）。
+            let evline = rusqlite::Connection::open(db_path)
+                .ok()
+                .map(|c| {
+                    let mut st = c
+                        .prepare("SELECT seq,kind,wall_ms FROM kernel_events ORDER BY seq")
+                        .unwrap();
+                    st.query_map([], |r| {
+                        Ok(format!(
+                            "#{}:{}@{}",
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?
+                        ))
+                    })
+                    .unwrap()
+                    .flatten()
+                    .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            panic!("turn never reached {want} (persistence stalled 10s—mechanism fault, not slowness) events={evline:?}");
+        }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
