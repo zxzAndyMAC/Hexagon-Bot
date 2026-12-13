@@ -209,12 +209,19 @@ pub fn compare(legacy: &Value, kernel: &Value) -> CompareOutcome {
                     });
                 }
             }
+            // schema 纪律（spec §10.3 五字段非空机检）：缺席行写显式
+            // 哨兵非 null——null 无法区分「值字面为 null」与「行缺席」，
+            // forensic provenance 的歧义正是 diff 处置退化成猜的通道。
             (l, k) => diffs.push(FactDiff {
                 index: i,
                 kind: "stream_length".into(),
                 json_path: format!("$.facts[{i}]"),
-                legacy_value: l.cloned().unwrap_or(Value::Null),
-                kernel_value: k.cloned().unwrap_or(Value::Null),
+                legacy_value: l
+                    .cloned()
+                    .unwrap_or(Value::String("<absent:missing-row>".into())),
+                kernel_value: k
+                    .cloned()
+                    .unwrap_or(Value::String("<absent:missing-row>".into())),
             }),
         }
     }

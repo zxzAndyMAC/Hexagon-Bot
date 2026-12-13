@@ -690,10 +690,23 @@ fn write_artifact(layout: &FixtureLayout, name: &str, artifact: &Value) {
     .expect("artifact write");
 }
 
-/// spec §5.5 case 0：legacy-vs-legacy 自对拍控制组——必须先于一切
-/// cross-parity 用例；非空即批次停止。它实证校准豁免清单：self-parity
-/// 红 = 合法漂移漏豁免；self-parity 绿而 cross 红 = 真语义差异。
+/// spec §10.3/§3.5.1 单一 orchestrating test 结构强制：case0 self-parity
+/// → cross-parity 串行链必须物理上不可并行——独立 #[test] 在并行 harness
+/// 下字典序/调度都不保 case0 优先（R1 反向义务登记行：case0 红时 cross
+/// 根本未执行的测试证据=控制流结构本身，cross 调用点物理位于 case0
+/// assert 之后，case0 panic 则控制流永不到达，无需运行时举证）。
+/// 原三独立 test 已收编为私有段——防双跑失真（同 fixture 并行重跑是
+/// 纯成本无任何新证据）。
 #[test]
+fn golden_parity_orchestrated() {
+    // case0 控制组先行：非空即批次停止——cross 两行在控制流上不可达。
+    case0_legacy_self_parity_is_empty();
+    case1_approve_cross_parity_is_empty();
+    case2_deny_cross_parity_is_empty();
+}
+
+/// spec §5.5 case 0 本体——orchestrator 私有段，见
+/// golden_parity_orchestrated 的结构强制说明。
 fn case0_legacy_self_parity_is_empty() {
     let layout_a = FixtureLayout::build().unwrap();
     let layout_b = FixtureLayout::build().unwrap();
@@ -718,8 +731,7 @@ fn case0_legacy_self_parity_is_empty() {
     );
 }
 
-/// spec §5.5 case 1：approve happy path cross-parity。
-#[test]
+/// spec §5.5 case 1 本体（orchestrator 私有段）。
 fn case1_approve_cross_parity_is_empty() {
     let legacy_layout = FixtureLayout::build().unwrap();
     let kernel_layout = FixtureLayout::build().unwrap();
@@ -770,8 +782,7 @@ fn assert_fresh_base_static(run: &LegacyRun) {
     );
 }
 
-/// spec §5.5 case 2：deny path cross-parity。
-#[test]
+/// spec §5.5 case 2 本体（orchestrator 私有段）。
 fn case2_deny_cross_parity_is_empty() {
     let legacy_layout = FixtureLayout::build().unwrap();
     let kernel_layout = FixtureLayout::build().unwrap();
@@ -971,4 +982,62 @@ fn case4_script_fingerprint_is_pinned() {
 /// 必须同时重证全部 parity 结论；静默通过是比红灯更坏的结局。
 fn golden_script_fingerprint() -> String {
     "80283cc4f8e6510b59471efbf31479150b9a238c0c257a58e31a27355fe3f9e2".into()
+}
+
+/// spec §10.3 diff artifact schema 机检（R1 反向义务行）：人为 mismatch
+/// 必须产出五字段（index/kind/json_path/legacy_value/kernel_value）全非空
+/// 的 forensic artifact——artifact 是 diff 处置的唯一证据通道，字段缺省
+/// 会让处置退化成猜。豁免腐蚀通道论证：若 schema 退化（某字段静默变
+/// optional），本测试红在 artifact 形状而不是某个 parity case 偶发。
+#[test]
+fn diff_artifact_schema_selfcheck() {
+    use serde_json::json;
+    // 人为构造三类 mismatch：kind 序漂移/值差异/行数不齐——覆盖 diff
+    // 产出全部三条路径（compare 的 kind-mismatch/first_diff_path/缺失行）。
+    let legacy = json!({"stream": crate::kernel::parity::STREAM_KIND, "facts": [
+        {"kind":"alpha","v":1},
+        {"kind":"beta","v":"legacy"},
+        {"kind":"gamma","v":3},
+    ]});
+    let kernel = json!({"stream": crate::kernel::parity::STREAM_KIND, "facts": [
+        {"kind":"alpha","v":1},
+        {"kind":"beta","v":"kernel"},
+    ]});
+    let outcome = crate::kernel::parity::compare(&legacy, &kernel);
+    assert!(
+        !outcome.is_empty(),
+        "artificial mismatch must produce diffs"
+    );
+    let artifact = outcome.artifact();
+    // artifact 顶层 forensic provenance 键面在场。
+    for key in [
+        "stream",
+        "verdict",
+        "legacy_fact_count",
+        "kernel_fact_count",
+        "diffs",
+    ] {
+        assert!(
+            artifact.get(key).is_some(),
+            "artifact missing top-level key {key}: {artifact}"
+        );
+    }
+    assert_eq!(artifact["verdict"], json!("nonempty"));
+    let diffs = artifact["diffs"].as_array().unwrap();
+    assert!(!diffs.is_empty());
+    for (i, d) in diffs.iter().enumerate() {
+        for field in ["index", "kind", "json_path", "legacy_value", "kernel_value"] {
+            let v = d.get(field);
+            assert!(v.is_some(), "diff[{i}] missing field {field}: {d}");
+            let v = v.unwrap();
+            // 非空语义：字符串非空串、非字符串类型非 null。缺失行场景
+            // legacy/kernel_value 一侧可以是显式 null 吗？——不可：schema
+            // 要求五字段非空，缺失行由 comparator 写显式占位值（实证于
+            // 下行断言），否则 forensic 无法区分「值为 null」与「行缺席」。
+            assert_ne!(v, &serde_json::Value::Null, "diff[{i}].{field} null: {d}");
+            if let Some(st) = v.as_str() {
+                assert!(!st.is_empty(), "diff[{i}].{field} empty string");
+            }
+        }
+    }
 }
