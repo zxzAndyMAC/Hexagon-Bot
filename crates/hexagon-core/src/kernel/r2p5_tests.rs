@@ -55,9 +55,12 @@ fn start_runtime(layout: &FixtureLayout) -> KernelRuntime {
             .execute_batch("INSERT OR IGNORE INTO projects(id,dir,name,mode) VALUES('p_kernel_r1','fixture','fixture','pack');")
             .unwrap();
     }
-    let provider = Arc::new(ScriptedProvider::new(vec![crate::turn::text_response(
-        crate::kernel::FINAL_TEXT,
-    )]));
+    // 两响应：多 turn 测试（crash-replay 等）第二回合不被耗尽——
+    // 单 turn 测试多余响应无害（不消费即不存在）。
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        crate::turn::text_response(crate::kernel::FINAL_TEXT),
+        crate::turn::text_response(crate::kernel::FINAL_TEXT),
+    ]));
     let mut providers: HashMap<String, Arc<dyn crate::provider::ModelProvider>> = HashMap::new();
     providers.insert("default".into(), provider);
     KernelRuntime::start(RuntimeConfig {
@@ -753,6 +756,99 @@ fn exporter_translates_turn_messages_with_source_marking() {
         .unwrap();
     assert_eq!(keyed, 2, "every translated event carries causal key");
     rt.shutdown();
+}
+
+/// exporter lag 崩溃重放剧本（spec §10.5 验收行 R2C-EXPORTER-LAG）：
+/// turn1 drain 后 turn2 未 drain 即「崩溃」（runtime shutdown 不补
+/// drain）——崩溃中点的部分导出态=部分 outbox 行已盖章部分未盖，
+/// 与真实 mid-drain crash 因果同构。恢复后 drain 必须：turn1 行零
+/// 双写（因果键幂等）+turn2 行补齐（lag 恢复）——exactly-once 的
+/// 崩溃不变量钉死。
+#[test]
+fn exporter_crash_replay_recovers_lag_exactly_once() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    assert_eq!(
+        configure(&rt, production_evidence(&layout)).status,
+        ReceiptStatus::Accepted
+    );
+    let db_path = layout.root.join(".hexagon/state.db");
+    // turn1：跑完+drain（崩溃前已导出部分）。
+    let r1 = rt.submit(
+        super::CMD_SUBMIT_TURN,
+        "crash-turn-1".into(),
+        json!({
+            "agent_id": "agent-prod",
+            "instruction": "before crash",
+            "initial_request": production_request(1),
+        }),
+    );
+    assert_eq!(r1.status, ReceiptStatus::Accepted);
+    assert_eq!(wait_terminal_outcome(&db_path), "finished");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let _ = super::exporter::drain(&conn, "p_kernel_r1").unwrap();
+    let pre_crash_msgs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE project_id='p_kernel_r1' AND source='kernel'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(pre_crash_msgs >= 2, "turn1 exported before crash");
+    // turn2：跑完不 drain——lag 在途时「崩溃」（shutdown 的终扫是
+    // runtime 内部扫描不是 exporter drain；exporter lag 原样遗留）。
+    let r2 = rt.submit(
+        super::CMD_SUBMIT_TURN,
+        "crash-turn-2".into(),
+        json!({
+            "agent_id": "agent-prod",
+            "instruction": "during crash window",
+            "initial_request": production_request(1),
+        }),
+    );
+    assert_eq!(r2.status, ReceiptStatus::Accepted);
+    assert_eq!(wait_terminal_outcome(&db_path), "finished");
+    rt.shutdown();
+    drop(conn);
+    // 「重启」：新连接 drain——恢复路径补 lag。
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let _ = super::exporter::drain(&conn, "p_kernel_r1").unwrap();
+    // 恢复后再重放一轮证幂等终态。
+    let replay = super::exporter::drain(&conn, "p_kernel_r1").unwrap();
+    assert_eq!(replay, 0, "post-recovery replay must be a no-op");
+    // exactly-once 不变量：两 turn 的 instruction 各一行无双写。
+    let instructions: Vec<String> = conn
+        .prepare(
+            "SELECT body FROM messages WHERE project_id='p_kernel_r1' AND author='owner' AND source='kernel' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        instructions,
+        vec!["before crash", "during crash window"],
+        "both eras exactly once, causal order: {instructions:?}"
+    );
+    // lag 补齐实证：turn2 的 assistant 行在崩溃前未导出、恢复后在场。
+    let answers: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE project_id='p_kernel_r1' AND author='agent-prod' AND source='kernel'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(answers, 2, "both turns' answers present after recovery");
+    // events 面同律：两 turn 生命周期各一组无重复。
+    let started: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE project_id='p_kernel_r1' AND source='kernel' AND kind='turn_started'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(started, 2, "turn_started per turn exactly once");
 }
 
 /// fallback 幽灵预占自然层（spec §4.2 三层触发 (a)）：runtime shutdown

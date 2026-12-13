@@ -628,3 +628,84 @@ fn p105_materialized_context_canonical_parity() {
         );
     }
 }
+
+/// spec §10.5 分项「切回 legacy 后 legacy turn 能看到 kernel 时代消息」：
+/// kernel 纪元产出经 exporter 翻译落 legacy messages 后，flip off 切回，
+/// legacy turn 在 kernel 纪元导出行的在场下全链绿——混合纪元集成实证
+///（导出行不破坏 legacy admission/brief/执行路径）。连续性本身=导出
+/// 行 faithful 在场（承重墙单测钉内容，本测钉 operational 共存）。
+#[test]
+fn p105_switchback_legacy_operational_with_kernel_era_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbench::open(
+        dir.path(),
+        "t",
+        &[("a0".to_string(), "dev".to_string())],
+        None,
+    )
+    .unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        crate::turn::text_response("kernel era answer"),
+        crate::turn::text_response("legacy era answer"),
+    ]));
+    wb.register_provider("default", provider.clone());
+    wb.db
+        .conn()
+        .execute(
+            "INSERT INTO kernel_runtime_modes(project_id,mode,mode_r2,updated_by,updated_wall_ms)
+             VALUES('p1','off','internal_kernel','test',0)",
+            [],
+        )
+        .unwrap();
+    // kernel 纪元：跑 turn → terminal → 确定性 drain。
+    let outcome = wb.run_instance("a0", "kernel era probe").unwrap();
+    assert_eq!(outcome, crate::turn::TurnOutcome::Finished);
+    let conn = rusqlite::Connection::open(dir.path().join(".hexagon/state.db")).unwrap();
+    let _ = crate::kernel::exporter::drain(&conn, "p1").unwrap();
+    let kernel_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE project_id='p1' AND source='kernel'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        kernel_rows >= 2,
+        "kernel era instruction+answer must export before switchback: {kernel_rows}"
+    );
+    // 切回 legacy（owner flip off——维护 reconcile 路径已在专测钉死，
+    // 本测只关导出行共存面）。
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE kernel_runtime_modes SET mode_r2='off' WHERE project_id='p1'",
+            [],
+        )
+        .unwrap();
+    // legacy 纪元：kernel 纪元导出行在场下 turn 全链绿——admission
+    // inflight 扫描/brief 构建/历史装载不被 source='kernel' 行绊住。
+    let outcome = wb.run_instance("a0", "legacy era followup").unwrap();
+    assert_eq!(
+        outcome,
+        crate::turn::TurnOutcome::Finished,
+        "legacy turn must complete with kernel-era exported rows present"
+    );
+    // 连续性实证：legacy 时间线读面（messages 按 id 序）同时见两纪元——
+    // kernel 纪元行在前、legacy 纪元行在后，序列不断裂不失忆。
+    let timeline: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT author, COALESCE(source,'legacy') FROM messages WHERE project_id='p1' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let kernel_pos = timeline.iter().position(|(_, s)| s == "kernel");
+    let legacy_pos = timeline.iter().rposition(|(_, s)| s != "kernel");
+    assert!(
+        kernel_pos.is_some() && legacy_pos.is_some() && kernel_pos < legacy_pos,
+        "both eras continuous in one timeline: {timeline:?}"
+    );
+}
