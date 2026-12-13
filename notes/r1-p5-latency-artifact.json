@@ -10,69 +10,100 @@
     "os": "ProductName:\t\tmacOS; ProductVersion:\t\t26.6.2; BuildVersion:\t\t25G83; ",
     "profile": "release"
   },
-  "scan_rows_excluded": 20,
+  "scan_rows_excluded": 40,
   "spans": {
+    "CancelTurn": {
+      "count": 50,
+      "max_ms": 2.3089579999999996,
+      "p50_ms": 0.229334,
+      "p95_ms": 0.635375,
+      "p99_ms": 2.3089579999999996
+    },
+    "CommitStreamCheckpoint": {
+      "count": 105,
+      "max_ms": 4.738834,
+      "p50_ms": 0.211333,
+      "p95_ms": 1.614708,
+      "p99_ms": 2.681167
+    },
     "CompleteEffect": {
-      "count": 420,
-      "max_ms": 4.061042,
-      "p50_ms": 0.37887499999999996,
-      "p95_ms": 0.6677919999999999,
-      "p99_ms": 1.074167
+      "count": 215,
+      "max_ms": 10.856833,
+      "p50_ms": 0.505958,
+      "p95_ms": 2.259208,
+      "p99_ms": 4.0040830000000005
+    },
+    "ExpireLeaseScan": {
+      "count": 70,
+      "max_ms": 10.316208,
+      "note": "expire workload ScanRecovery; startup scan noise 1/11 per episode sits at distribution bottom, p95 unaffected",
+      "p50_ms": 0.832541,
+      "p95_ms": 2.3845,
+      "p99_ms": 10.316208
     },
     "HeartbeatEffect": {
       "count": 60,
-      "max_ms": 0.14750000000000002,
-      "p50_ms": 0.097458,
-      "p95_ms": 0.11875,
-      "p99_ms": 0.14750000000000002
+      "max_ms": 3.619625,
+      "p50_ms": 0.106792,
+      "p95_ms": 2.118708,
+      "p99_ms": 3.619625
     },
     "LeaseEffect": {
-      "count": 420,
-      "max_ms": 1.918917,
-      "p50_ms": 0.234125,
-      "p95_ms": 0.37074999999999997,
-      "p99_ms": 1.12225
+      "count": 215,
+      "max_ms": 13.24025,
+      "p50_ms": 0.26675,
+      "p95_ms": 1.963041,
+      "p99_ms": 3.93325
     },
     "MarkEffectStarted": {
-      "count": 420,
-      "max_ms": 3.184542,
-      "p50_ms": 0.16958399999999998,
-      "p95_ms": 0.279708,
-      "p99_ms": 0.83475
+      "count": 215,
+      "max_ms": 27.148792,
+      "p50_ms": 0.186541,
+      "p95_ms": 1.1189170000000002,
+      "p99_ms": 10.588833000000001
     },
     "ResolvePermission": {
-      "count": 105,
-      "max_ms": 4.521916,
-      "p50_ms": 0.22995900000000002,
-      "p95_ms": 0.469167,
-      "p99_ms": 0.730333
+      "count": 55,
+      "max_ms": 12.356083,
+      "p50_ms": 0.236875,
+      "p95_ms": 1.399792,
+      "p99_ms": 12.356083
     },
     "SubmitTurn": {
       "count": 105,
-      "max_ms": 0.720209,
-      "p50_ms": 0.28687500000000005,
-      "p95_ms": 0.387125,
-      "p99_ms": 0.481375
+      "max_ms": 10.538792,
+      "p50_ms": 0.299875,
+      "p95_ms": 2.062459,
+      "p99_ms": 5.401833
     },
     "aggregate": {
-      "count": 1530,
-      "max_ms": 4.521916,
-      "p50_ms": 0.242416,
-      "p95_ms": 0.478708,
-      "p99_ms": 0.9808749999999999
+      "count": 1020,
+      "max_ms": 27.148792,
+      "p50_ms": 0.27295800000000003,
+      "p95_ms": 1.83225,
+      "p99_ms": 5.262667
     }
   },
+  "streaming_aggregate": {
+    "checkpoint_commit_count": 105,
+    "checkpoint_count_share": 0.1,
+    "checkpoint_time_ms_total": 47.705957,
+    "checkpoint_time_share": 0.0788784099045315,
+    "commit_time_ms_total": 604.8037359999993,
+    "note": "checkpoint kind enters the gate itself (no high-frequency exemption); this section reports its aggregate footprint under streaming workload",
+    "total_commit_count": 1050
+  },
   "write_amplification": {
-    "command_payload_bytes_total": 621725,
-    "db_bytes_total": 9744384,
+    "command_payload_bytes_total": 1823825,
+    "db_bytes_total": 14135296,
     "row_counts_final_project": {
-      "kernel_commands": 282,
-      "kernel_effect_attempts": 80,
-      "kernel_effects": 80,
-      "kernel_events": 601
+      "kernel_commands": 182,
+      "kernel_effect_attempts": 40,
+      "kernel_effects": 50,
+      "kernel_events": 411
     },
-    "wal_bytes_total": 21255240,
-    "wal_checkpoint_log_frames": 4251,
-    "wal_checkpointed_frames": 4251
+    "wal_bytes_total": 21481840,
+    "wal_checkpoint_log_frames": 3493,
+    "wal_checkpointed_frames": 3493
   }
 }
