@@ -28,8 +28,13 @@
 
 ## 3. 恢复矩阵（spec §10.4）
 
-- 结论：【待填——三轮零 flake 跑器结果】
-- artifact：`scripts/r2-crash-matrix.sh`+`/tmp/r2-crash-matrix/results.jsonl`
+- 结论：**PASS 三轮零 flake**——五模块超集三连全绿（72 测试/轮：
+  p4=15/r2p4=19/r2p1=6/r2p5=17/seam=15）；覆盖自查修正捕获：R2 8
+  mandatory 行承载分布四文件（EXPORTER-LAG=r2p5/EPOCH-INFLIGHT=
+  seam/MIDSTREAM 两=r2p1/CANCEL+EXPIRY+CLOCK 四=r2p4），初版跑器
+  漏两文件已修
+- artifact：`scripts/r2-crash-matrix.sh`+`/tmp/r2-crash-matrix2/results.jsonl`
+  （三轮全 pass）+per-round logs 同目录
 - 诚实清单：t2_remembered_allow 负载 flake 裁决待定（PM 在案）；
   R2C-CRASH-MIDSTREAM 等注入点确定性论证在 crash_hooks.rs 注释
 
@@ -42,15 +47,21 @@
 
 ## 5. latency（spec §10.2）
 
-- 结论：【待填——release 正式 artifact】
-- artifact：`notes/r1-p5-latency-artifact.json`（release 重产后更新）+
-  `/tmp/r2-latency-release.log`
+- 结论：**PASS**——release aggregate n=1020 p95 1.832ms（闸 10ms，
+  5 倍余量；R1 0.479ms→R2 1.832ms 的成本增长=command kind 翻倍+
+  streaming checkpoint 真实计价）；三新 kind 全绿：checkpoint n=105
+  p95 1.615ms（高频进闸无豁免）/cancel n=50 p95 0.635ms/expire scan
+  n=70 p95 2.385ms；streaming aggregate checkpoint count share 10.0%/
+  time share 7.9%
+- artifact：`notes/r1-p5-latency-artifact.json`（release 正式版，
+  83c7bf5）+`/tmp/r2-latency-release.log`
 - 覆盖：R1 六 kind+CommitStreamCheckpoint（高频进闸无豁免）+CancelTurn+
   ExpireLeaseScan（expire 负载 scan，spec §5 并入决议的测量解读）+
   streaming aggregate 单列+WAL/写放大
 - 诚实清单：expire episodes startup scan 噪声 1/11/episode 在分布底部
   不污染 p95（report 内声明）；lease 过期墙钟等待是 workload 构造
-  非断言同步
+  非断言同步；max 长尾存在（MarkEffectStarted max 27.1ms/LeaseEffect
+  13.2ms）——闸是 p95 不是 max，artifact 全列无隐藏
 
 ## 6. strangler 墙钟（spec §10.7）
 
@@ -63,10 +74,21 @@
 
 ## §12 三假设证伪状态
 
-1. **复杂度可控假设**：walkthrough 闸是执行机制——【待填双红判据结果】
-2. **strangler 成本假设**：+2.9% 实证支持（≤15% 闸内）；kernel-split
-   +59s 绝对成本存在但占比小——证伪方向未触发
-3. **【第三假设待核 spec §12 原文——收口时补】**
+1. **假设 1（exporter 单向上泵撑上下文连续+谓词清单可控）：已证伪
+   （成立方向）**——P5 集成矩阵全绿+扫描闸 enumeration 机检 CI 化
+   （builder 调用点+字面量两类清单，动态拼装人工审计零残余）+indexer
+   混线真修。spec 预警「清单漏一处即混线」由静态闸兜底，降级路径
+   未触发。
+2. **假设 2（usage/budget admission 语义与 legacy 请求边界等价）：
+   证伪触发设计修正，修正后闭环**——原假设不成立（时序并发面不
+   等价），spec 级回改为统一账本（union+per-agent 串行）；修正后
+   语义由 MIXED-CAP/waterline/admit-snapshot/FLIPFLOP-BUDGET 四行
+   钉死。**P6 新证据**：pricing evidence 失明真缺陷的抓获证明
+   hardening 期仍在该假设修正面的余震区——测试驱动真实消费是
+   唯一可信验证方式，投影行构造不够。
+3. **假设 3（bash 保守 ask-only 是 owner 可接受过渡代价）：未证伪，
+   不可实验室证伪（spec 原文）**——dogfood 计划待 owner 排期：
+   kernel mode 真实项目一周审批密度监测。
 
 ## 分歧册（批次累计）
 
