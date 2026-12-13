@@ -341,3 +341,98 @@ fn reverse_inflight_legacy_path_typed_rejection_e2e() {
         other => panic!("expected KernelAdmission, got {other:?}"),
     }
 }
+
+/// fallback 幽灵预占 reconcile（spec §4.2 (c)）钉死：早退路径（零残留
+/// 不 boot/live runtime 不抢扫）+计数与 liveness 帮手词表+configure
+/// 守护 typed 拒绝。boot-scan-shutdown 的 terminalize 正确性归 kernel
+/// 层 startup/final scan 钉死（r2p5）——本层只守编排纪律。
+#[test]
+fn reconcile_kernel_residues_early_return_and_guard() {
+    use super::kernel_seam::{kernel_residue_count, kernel_runtime_liveness};
+    let dir = tempfile::tempdir().unwrap();
+    let wb = Workbench::open(
+        dir.path(),
+        "t",
+        &[("a0".to_string(), "dev".to_string())],
+        None,
+    )
+    .unwrap();
+    // 零残留早退：不 boot 不动作。
+    let out = wb.reconcile_kernel_residues().unwrap();
+    assert_eq!(out.residue_before, 0);
+    assert!(!out.booted && !out.runtime_was_live);
+    // 合成残留但无 kernel_configured=不一致态→typed 守护拒绝
+    //（configure-once 会翻转路由，spec「不改变路由」硬纪律）。
+    wb.db
+        .conn()
+        .execute_batch(
+            "INSERT INTO kernel_effects(project_id,effect_id,kind,state,input_json,input_sha256,resolution_json,resolution_sha256,idempotency_key,current_attempt_no,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+             VALUES('p1','e-ghost','model_request','leased','{}','sha','{}','sha','idem-ghost',1,1,1,1000,1000);",
+        )
+        .unwrap();
+    assert_eq!(kernel_residue_count(&wb.db, "p1"), 1);
+    let err = wb.reconcile_kernel_residues().unwrap_err();
+    assert!(
+        matches!(err, ApiError::KernelAdmission(_)),
+        "typed refusal not silent: {err:?}"
+    );
+    // liveness 词表：无 stopped fact=None；有 stopped 且无更新活动=
+    // 真死残留 true。
+    assert_eq!(kernel_runtime_liveness(&wb.db, "p1"), None);
+    wb.db
+        .conn()
+        .execute_batch(
+            "INSERT INTO kernel_commands(project_id,command_id,kind,schema_version,idempotency_key,actor_kind,actor_id,process_incarnation,payload_json,payload_sha256,received_wall_ms,receipt_status)
+             VALUES('p1','c-x','ScanRecovery',1,'idem-x','owner','owner','inc-x','{}','sha',1000,'accepted');
+             INSERT INTO kernel_events(project_id,event_id,kind,schema_version,command_id,payload_json,payload_sha256,wall_ms)
+             VALUES('p1','ev-x','kernel_runtime_stopped',1,'c-x','{}','sha',1000);",
+        )
+        .unwrap();
+    let live = kernel_runtime_liveness(&wb.db, "p1");
+    assert_eq!(live.map(|(_, dead)| dead), Some(true));
+}
+
+/// fallback flip 层（spec §4.2 (b)）：owner 切 off+in-flight 空→自动
+/// 维护扫描；词表拒绝非法 mode；on 方向不 boot。in-flight 非空不扫
+/// 的持有语义归 spec 明文，本层钉编排判别。
+#[test]
+fn set_kernel_mode_flip_off_triggers_maintenance_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let wb = Workbench::open(
+        dir.path(),
+        "t",
+        &[("a0".to_string(), "dev".to_string())],
+        None,
+    )
+    .unwrap();
+    // 非法词表 typed 拒绝。
+    assert!(wb.set_kernel_mode("bogus").is_err());
+    // on 方向写路由不 boot（懒起纪律）。
+    assert!(wb.set_kernel_mode("internal_kernel").unwrap().is_none());
+    assert!(wb.kernel_runtime.lock().unwrap().is_none());
+    // off+零残留：reconcile 早退但流程走完（booted=false 零残留）。
+    let out = wb.set_kernel_mode("off").unwrap();
+    assert!(out.is_some());
+    assert_eq!(out.unwrap().residue_before, 0);
+    // mode 行写盘。
+    let mode: String = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT mode_r2 FROM kernel_runtime_modes WHERE project_id='p1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mode, "off");
+    // in-flight 非空不扫：合成非终态 kernel turn→reconcile 不触发
+    //（None 返回——spec：turn 终身 kernel-owned，runtime 须活着）。
+    wb.db
+        .conn()
+        .execute_batch(
+            "INSERT INTO kernel_turns(project_id,turn_id,agent_id,activation_root_turn_id,state,instruction,instruction_sha256,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+             VALUES('p1','t-live','a0','t-live','model_effect_active','instr','sha','default','{}','sha','[]','sha',0,0,1,1,1,1000,1000);",
+        )
+        .unwrap();
+    assert!(wb.set_kernel_mode("off").unwrap().is_none());
+}

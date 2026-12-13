@@ -209,6 +209,30 @@ impl KernelRuntime {
     }
 
     pub fn shutdown(&self) {
+        // spec §4.2 幽灵预占自然层：runtime 停止流程强制最终
+        // ScanRecovery 再退出——death 瞬间 started/leased effect 的
+        // outstanding reservation 在此 terminalize（started 无 winner
+        // →outcome_unknown settle；leased 未 start→supersede+voided），
+        // 并写 kernel_runtime_stopped fact（会计展示面区分活跃/残留
+        // 的最强证据）。同步 submit 完成才停线程——writer 还活着是
+        // 前提，故必须先于 writer.shutdown()。失败不阻断停止流程：
+        // 停止是 owner/进程生命周期动作不可 veto，残留由下次 boot 的
+        // startup scan 或 reconcile 维护动作兜底（scan 幂等同构）。
+        let final_key = format!(
+            "scan:{}:{}:final",
+            self.project_id, self.process_incarnation
+        );
+        let env = CommandEnvelope::new(
+            super::CMD_SCAN_RECOVERY,
+            final_key,
+            serde_json::json!({
+                "process_incarnation": self.process_incarnation,
+                "final": true,
+            }),
+            self.clock.now_ms(),
+        )
+        .with_incarnation(&self.process_incarnation);
+        let _ = self.writer.submit(env);
         let _ = self.dispatcher_stop.send(());
         let _ = self.exporter_stop.send(());
         self.writer.shutdown();

@@ -414,3 +414,180 @@ fn narrow_tool_defs(registry: &crate::tools::Registry) -> serde_json::Value {
         .collect();
     serde_json::to_value(defs).unwrap_or(serde_json::Value::Array(vec![]))
 }
+
+// ---------- fallback 幽灵预占 reconcile（spec §4.2 三层触发 (c)）----------
+
+/// 幽灵残留计数：outstanding kernel reservation（state='reserved'）
+/// +leased/running 态 effect 数。runtime 死亡后这些行无人 terminalize
+/// ——union 记账全额计入是有意保守方向（spec 裁决：假拒绝激励 owner
+/// reconcile 自愈合），本函数是会计展示面「分开显示」的数据源。
+pub fn kernel_residue_count(db: &crate::db::Db, project_id: &str) -> i64 {
+    let reserved: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_usage_entries WHERE project_id=?1 AND state='reserved'",
+            [project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let inflight: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_effects WHERE project_id=?1 AND state IN ('leased','running')",
+            [project_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    reserved + inflight
+}
+
+/// runtime 死活证据：最近一次 kernel_runtime_stopped 的 seq 与之后是否
+/// 还有 kernel 活动。stopped 后无新事件=真死残留；无 stopped 或有
+/// 更新事件=runtime 活跃或从未停止（残留归活跃不归幽灵）。
+pub fn kernel_runtime_liveness(db: &crate::db::Db, project_id: &str) -> Option<(i64, bool)> {
+    let stopped: Option<i64> = db
+        .conn()
+        .query_row(
+            "SELECT MAX(seq) FROM kernel_events WHERE project_id=?1 AND kind='kernel_runtime_stopped'",
+            [project_id],
+            |r| r.get(0),
+        )
+        .ok();
+    stopped.map(|s| {
+        let newer: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM kernel_events WHERE project_id=?1 AND seq>?2",
+                rusqlite::params![project_id, s],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (s, newer == 0)
+    })
+}
+
+#[derive(Debug)]
+pub struct ReconcileOutcome {
+    pub residue_before: i64,
+    pub residue_after: i64,
+    pub runtime_was_live: bool,
+    pub booted: bool,
+}
+
+impl super::Workbench {
+    /// owner 显式层 reconcile（spec §4.2 (c)）：按需 boot kernel runtime
+    /// 跑 ScanRecovery 后关闭——**不翻 mode、不产生新 turn、不改变
+    /// 路由**，是维护操作不是 routing 变更。boot 的 startup scan 即
+    /// terminalize pass（跨 incarnation 全量分类）；shutdown 终扫写
+    /// stopped fact 完成死亡证明。runtime 活着则什么都不用做——live
+    /// 周期扫描本就在处理（报告活跃态让 owner 区分）。
+    ///
+    /// 收敛语义注释：boot 重派 pending effect 后即刻 shutdown 的新
+    /// lease 在终扫中因未过期不分类——但 runtime 已死，下次 boot 的
+    /// startup scan 按跨 incarnation 全量分类收治，残留逐轮收敛不
+    /// 积聚（spec 自愈合设计；不是 hole 是收敛节奏）。
+    pub fn reconcile_kernel_residues(&self) -> Result<ReconcileOutcome, ApiError> {
+        let before = kernel_residue_count(&self.db, &self.project_id);
+        let was_live = self
+            .kernel_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if before == 0 || was_live {
+            return Ok(ReconcileOutcome {
+                residue_before: before,
+                residue_after: before,
+                runtime_was_live: was_live,
+                booted: false,
+            });
+        }
+        // 守护：residue 存在但 kernel_configured 缺席=不一致态——boot
+        // 会经 configure-once 写 mode_r2 翻转路由，违背「不改变路由」
+        // 纪律（spec §4.2 (c) 明文）。typed 拒绝不 silent：正常因果链
+        // 下 residue 蕴涵已 configure，此分支只在事实面损毁时到达。
+        let configured: bool = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM kernel_events WHERE project_id=?1 AND kind='kernel_configured'",
+                [&self.project_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        if !configured {
+            return Err(ApiError::KernelAdmission(
+                "reconcile_without_configure: residue implies past configure; refusing to flip routing via maintenance boot".into(),
+            ));
+        }
+        // boot-scan-shutdown：startup scan 在 KernelRuntime::start 内
+        // 同步完成（writer submit assert）——start 返回时 terminalize
+        // 已 commit。shutdown 终扫+stopped fact。
+        let rt = self.ensure_kernel_runtime()?;
+        rt.shutdown();
+        // 维护 boot 不留 runtime 常驻——reconcile 是一次性动作。
+        *self
+            .kernel_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let after = kernel_residue_count(&self.db, &self.project_id);
+        Ok(ReconcileOutcome {
+            residue_before: before,
+            residue_after: after,
+            runtime_was_live: false,
+            booted: true,
+        })
+    }
+}
+
+impl super::Workbench {
+    /// owner 手动 flip（spec §4.2 触发条件 1+三层触发 (b)）：写 mode_r2
+    /// 是 owner 路由动作的唯一形状（kernel_runtime_modes 是共享配置面
+    /// 不是 kernel writer 私产——COALESCE 纪律即为此共存设计）。
+    /// 切 off 且 kernel in-flight 已空（纯残留场景）时自动做
+    /// boot-scan-shutdown 维护扫描一次性 terminalize 残留；in-flight
+    /// 非空不做（turn 终身 kernel-owned 继续跑，runtime 须活着服务
+    /// 它们——spec 明文）。on 方向只写路由不 boot（懒起纪律：
+    /// 首个 kernel-routed admission 才启动 runtime）。
+    pub fn set_kernel_mode(&self, mode_r2: &str) -> Result<Option<ReconcileOutcome>, ApiError> {
+        if !matches!(mode_r2, "off" | "internal_kernel" | "shadow_fixture") {
+            return Err(ApiError::KernelAdmission(format!(
+                "unknown_kernel_mode:{mode_r2}"
+            )));
+        }
+        self.db
+            .conn()
+            .execute(
+                "INSERT INTO kernel_runtime_modes(project_id,mode,mode_r2,updated_by,updated_wall_ms)
+                 VALUES(?1,'off',?2,'owner',?3)
+                 ON CONFLICT(project_id) DO UPDATE SET mode_r2=excluded.mode_r2,updated_by='owner',updated_wall_ms=excluded.updated_wall_ms",
+                rusqlite::params![
+                    self.project_id,
+                    mode_r2,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0),
+                ],
+            )
+            .map_err(|e| ApiError::KernelAdmission(format!("mode_write:{e}")))?;
+        if mode_r2 != "off" {
+            return Ok(None);
+        }
+        // flip 层 (b)：in-flight 空才维护扫描——in-flight inflight 判别
+        // 同源 kernel_turns 非 terminal（turn 终身 kernel-owned）。
+        let inflight: i64 = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM kernel_turns WHERE project_id=?1 AND state!='terminal'",
+                [&self.project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if inflight > 0 {
+            return Ok(None);
+        }
+        self.reconcile_kernel_residues().map(Some)
+    }
+}

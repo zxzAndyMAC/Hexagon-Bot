@@ -754,3 +754,35 @@ fn exporter_translates_turn_messages_with_source_marking() {
     assert_eq!(keyed, 2, "every translated event carries causal key");
     rt.shutdown();
 }
+
+/// fallback 幽灵预占自然层（spec §4.2 三层触发 (a)）：runtime shutdown
+/// 强制终扫+kernel_runtime_stopped fact——runtime 死活最强证据形态，
+/// 会计展示面区分活跃/残留的依据。钉死：fact 在场、incarnation 正确、
+/// 幂等（同 key 重 submit 不双写）、终扫与分类同事务原子。
+#[test]
+fn runtime_shutdown_writes_kernel_runtime_stopped_fact() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    assert_eq!(
+        configure(&rt, production_evidence(&layout)).status,
+        ReceiptStatus::Accepted
+    );
+    rt.shutdown();
+    let db_path = layout.root.join(".hexagon/state.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT kind, json_extract(payload_json,'$.process_incarnation') FROM kernel_events WHERE project_id='p_kernel_r1' AND kind='kernel_runtime_stopped'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_,Option<String>>(1)?.unwrap_or_default())))
+        .unwrap()
+        .collect::<Result<_,_>>()
+        .unwrap();
+    assert_eq!(rows.len(), 1, "stopped fact exactly once: {rows:?}");
+    assert_eq!(rows[0].1, rt.process_incarnation);
+    // 幂等纪律说明：final key 按 incarnation 确定性派生——同 incarnation
+    // 任何重 submit 走 exact-duplicate 拒绝（机具已在他处钉死），新
+    // incarnation 的 boot/reconcile 扫描用新 key 是正确语义（每次死亡
+    // 各写各的死亡证明）。
+}

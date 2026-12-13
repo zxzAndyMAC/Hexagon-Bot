@@ -3389,6 +3389,21 @@ fn decide_scan_recovery(
             _ => {}
         }
     }
+    // spec §4.2 幽灵预占自然层：final 终扫写 kernel_runtime_stopped
+    // fact——runtime 死活的最强证据形态，会计展示面区分活跃/残留
+    // 的依据。终扫的分类事件与 stopped fact 同 batch 同事务：残骸
+    // terminalize 与死亡证明原子——重启扫描永远不会把已终扫的
+    // 残留再当幽灵（分类后无 leased/running 行剩存）。
+    if cmd.payload.get("final").and_then(|v| v.as_bool()) == Some(true) {
+        events.push(NewEvent {
+            kind: super::EV_KERNEL_RUNTIME_STOPPED.into(),
+            turn_id: None,
+            payload: json!({
+                "process_incarnation": incarnation,
+                "classified_effects": mutations.len(),
+            }),
+        });
+    }
     DecisionBatch::accepted(events, mutations)
 }
 
