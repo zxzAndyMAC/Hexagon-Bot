@@ -609,7 +609,31 @@ impl KernelWriter {
                 for row in rows {
                     let row =
                         row.expect("usage pending row decode—schema drift, never drop silently");
-                    blocking.push(serde_json::json!({"rowid": row.0, "request_id": row.1}));
+                    blocking.push(
+                        serde_json::json!({"rowid": row.0, "request_id": row.1, "source": "usage"}),
+                    );
+                }
+            }
+        }
+        // image_dispatches 镜像覆盖（walkthrough 受试者键外发现核验属实，
+        // R2-P6 封口前修复）：静窗承重语义=pre-epoch usage-bearing 行全
+        // terminal，而 image 行在 legacy admission union（usage.rs:265）
+        // 同型属会计面在飞使用——decider snapshot loader 已全覆盖
+        // （schema.rs 保守方向注释），writer 权威复核不镜像则留竞态洞：
+        // snapshot 后新开的 image 生成可穿过写锁内复核，epoch 在
+        // usage-bearing 行在飞时建立=双计/漏计洞。两侧覆盖必须一致——
+        // 不一致本身即缺陷，与 image 是否入会计面的裁量无关。
+        if let Ok(mut st2) = self.conn.prepare(
+            "SELECT rowid, COALESCE(timing_key,'') FROM image_dispatches
+             WHERE project_id=?1 AND timing_key IS NOT NULL",
+        ) {
+            if let Ok(rows) = st2.query_map([&self.project_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows {
+                    let row =
+                        row.expect("image_dispatches row decode—schema drift, never drop silently");
+                    blocking.push(serde_json::json!({"rowid": row.0, "request_id": row.1, "source": "image_dispatches"}));
                 }
             }
         }
@@ -1327,4 +1351,90 @@ fn patch_usage_reserved_projection(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    //! epoch 静窗 writer 权威复核的覆盖对称性回归（walkthrough 受试者
+    //! 键外发现核验属实修复——image_dispatches 镜像）。竞态窗集成的
+    //! 构造健全性在批次复审已核验，缺陷纯在本函数覆盖面，故决定性
+    //! 测试层级=函数直测：竞态编排驱动测试恰恰是本批次钉死的
+    //! 「保险非同步机制」反模式族。
+
+    /// image-only 在飞行必须触发复核 diverge——修复前镜像缺失时
+    /// 本测试翻红（blocking 为空返回 None=epoch 放行洞）。
+    #[test]
+    fn epoch_recheck_covers_image_dispatches_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        // 迁移后经独立裸连接构造 writer（与生产 spawn 同型）。
+        {
+            let _db = crate::db::Db::open(&db_path).unwrap();
+        }
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        // 只插 image 在飞行（无 usage pending）——覆盖判别面：
+        // 修复前 blocking 空=静窗假开。
+        conn.execute(
+            "INSERT INTO image_dispatches(project_id,event,request_id,timing_key,proposal,model) VALUES('p','gen','r1','tk-1','{}','m')",
+            [],
+        )
+        .unwrap();
+        let writer = super::KernelWriter {
+            conn,
+            project_id: "p".into(),
+        };
+        let batch = super::super::decider::DecisionBatch {
+            receipt_status: super::super::cmd::ReceiptStatus::Accepted,
+            receipt_error_code: None,
+            receipt_notice: None,
+            events: vec![super::super::decider::NewEvent {
+                kind: super::super::EV_KERNEL_EPOCH_COMMITTED.into(),
+                turn_id: None,
+                payload: serde_json::json!({}),
+            }],
+            mutations: Vec::new(),
+            write_command_row: true,
+            echoed_receipt: None,
+        };
+        let diverged = writer.epoch_quiet_window_recheck(&batch);
+        let batch = diverged.expect("image-only in-flight row must close quiet window");
+        assert_eq!(
+            batch.receipt_error_code.as_deref(),
+            Some("epoch_quiet_window_required")
+        );
+        let notice = batch.receipt_notice.unwrap_or_default();
+        assert!(
+            notice.contains("image_dispatches"),
+            "blocking row must name image source: {notice}"
+        );
+    }
+
+    /// 干净面不回弹：无 usage pending 无 image 在飞=复核放行（None）。
+    #[test]
+    fn epoch_recheck_passes_when_truly_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        {
+            let _db = crate::db::Db::open(&db_path).unwrap();
+        }
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let writer = super::KernelWriter {
+            conn,
+            project_id: "p".into(),
+        };
+        let batch = super::super::decider::DecisionBatch {
+            receipt_status: super::super::cmd::ReceiptStatus::Accepted,
+            receipt_error_code: None,
+            receipt_notice: None,
+            events: vec![super::super::decider::NewEvent {
+                kind: super::super::EV_KERNEL_EPOCH_COMMITTED.into(),
+                turn_id: None,
+                payload: serde_json::json!({}),
+            }],
+            mutations: Vec::new(),
+            write_command_row: true,
+            echoed_receipt: None,
+        };
+        assert!(writer.epoch_quiet_window_recheck(&batch).is_none());
+    }
 }

@@ -393,6 +393,44 @@ fn epoch_quiet_window_blocks_on_pending_rows() {
     assert_eq!(epoch_count, 0);
 }
 
+/// image-only 在飞行的端到端静窗阻塞（walkthrough 受试者键外发现
+/// 核验修复的集成面）：image 行在 legacy admission union（usage.rs:265）
+/// 同型属会计面——decider snapshot 全覆盖语义的行为端证据。writer
+/// 竞态窗镜像的函数级钉死在 writer.rs 单元测试。
+#[test]
+fn epoch_quiet_window_blocks_on_image_dispatches() {
+    let layout = FixtureLayout::build().unwrap();
+    let rt = start_runtime(&layout);
+    let db_path = layout.root.join(".hexagon/state.db");
+    // 只插 image 在飞行（无 usage pending）——静窗必须未开。
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO image_dispatches(project_id,event,request_id,timing_key,proposal,model) VALUES('p_kernel_r1','gen','r1','tk-1','{}','m')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let receipt = configure(&rt, production_evidence(&layout));
+    assert_eq!(receipt.status, ReceiptStatus::Rejected);
+    assert_eq!(
+        receipt.error_code.as_deref(),
+        Some("epoch_quiet_window_required"),
+        "image-only in-flight must close quiet window: {:?}",
+        receipt.error_code
+    );
+    // 拒绝不产生半 import。
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let epoch_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_events WHERE kind='kernel_epoch_committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(epoch_count, 0);
+    rt.shutdown();
+}
+
 #[test]
 fn epoch_reentry_typed_rejection() {
     let layout = FixtureLayout::build().unwrap();
