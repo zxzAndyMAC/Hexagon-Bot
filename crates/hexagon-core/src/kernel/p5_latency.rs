@@ -7,10 +7,14 @@
 //! cargo test --release -p hexagon-core kernel::p5_latency -- --test-threads=1
 //! ```
 //!
-//! workload（spec §7.2）：文件 backed 临时项目、WAL、真实 rusqlite；
-//! 5 warmup turns 丢弃 + 5 独立 project × 20 turns canonical approve
-//! fixture；heartbeat 样本用 blocking provider barrier 构造不靠 sleep
-//! 凑数；每核心 command kind + aggregate 的 kernel.commit_lock
+//! workload（spec §7.2+R2 §10.2）：文件 backed 临时项目、WAL、真实
+//! rusqlite；5 warmup turns 丢弃 + 5 独立 project × 20 turns（10
+//! canonical approve+10 cancel——script 对齐纪律见 project_script）；
+//! 响应文本 12KB+chunked streaming(512B) 构造 checkpoint 真实样本
+//! （spec §10.2 高频单列不得豁免）；heartbeat 样本用 blocking provider
+//! barrier 构造不靠 sleep 凑数；ExpireLeaseScan=expire 负载下的
+//! ScanRecovery（spec §5 行冻结=并入 ScanRecovery 的决议）独立 episode
+//! 构造；每核心 command kind+三新 kind+aggregate 的 kernel.commit_lock
 //! nearest-rank p95 <10ms。artifact 写 notes/r1-p5-latency-artifact.json。
 
 use super::fixture::FixtureLayout;
@@ -20,13 +24,19 @@ use crate::provider::{ChatRequest, ChatResponse, ModelProvider, ScriptedProvider
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const GATE_KINDS: [&str; 6] = [
+// spec §10.2：R1 六 kind+CommitStreamCheckpoint（高频单列进闸不得
+/// 豁免）+CancelTurn。ExpireLeaseScan 不在本表——它是 expire 负载下
+/// 的 ScanRecovery（spec §5 并入决议），command 词同名不能按词分流，
+/// 样本从 expire episode 专项目录采集单列单闸。
+const GATE_KINDS: [&str; 8] = [
     "SubmitTurn",
     "LeaseEffect",
     "MarkEffectStarted",
     "HeartbeatEffect",
     "CompleteEffect",
     "ResolvePermission",
+    "CommitStreamCheckpoint",
+    "CancelTurn",
 ];
 
 // ---------- blocking barrier provider（heartbeat 样本构造，spec §7.2） ----------
@@ -62,6 +72,19 @@ pub(crate) fn open_latency_runtime(
     script: Vec<ChatResponse>,
     barrier: Option<std::path::PathBuf>,
 ) -> Arc<KernelRuntime> {
+    open_latency_runtime_tuned(layout, script, barrier, 30_000, None)
+}
+
+/// 参数化变体：chunked streaming（512B 块——checkpoint size 触发器的
+/// 真实多 delta 构造）+lease/heartbeat 可调（expire episode 需要短租约
+/// +长心跳间隔防延展）。
+pub(crate) fn open_latency_runtime_tuned(
+    layout: &FixtureLayout,
+    script: Vec<ChatResponse>,
+    barrier: Option<std::path::PathBuf>,
+    lease_duration_ms: u64,
+    heartbeat_interval_ms: Option<u64>,
+) -> Arc<KernelRuntime> {
     let db_path = layout.root.join(".hexagon/state.db");
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     {
@@ -75,7 +98,7 @@ pub(crate) fn open_latency_runtime(
             inner: ScriptedProvider::new(script),
             barrier: b,
         }),
-        None => Arc::new(ScriptedProvider::new(script)),
+        None => Arc::new(ScriptedProvider::chunked(script, 512)),
     };
     let mut providers: std::collections::HashMap<String, Arc<dyn ModelProvider>> =
         std::collections::HashMap::new();
@@ -85,7 +108,7 @@ pub(crate) fn open_latency_runtime(
             project_id: crate::kernel::FIXTURE_PROJECT_ID.into(),
             db_path: db_path.clone(),
             providers,
-            lease_duration_ms: 30_000,
+            lease_duration_ms: lease_duration_ms as i64,
             process_incarnation: "latency-inc".into(),
             tool_exec: Some(ToolExecConfig {
                 repo_root: layout.root.clone(),
@@ -94,7 +117,7 @@ pub(crate) fn open_latency_runtime(
             }),
             token_log_path: Some(layout.token_log_path()),
             clock: None,
-            heartbeat_interval_ms: None,
+            heartbeat_interval_ms,
         })
         .unwrap(),
     )
@@ -140,12 +163,34 @@ pub(crate) fn initial_request() -> Value {
     })
 }
 
-/// 一个 project 的 script：golden 单 turn 对（batch+final）按 turn 数
-/// 倍增——scripted provider 每 pop 消费一条，20 turns 需要 40 条。
-fn project_script(turns: usize) -> Vec<ChatResponse> {
+/// 一个 project 的 script：approve 段=golden 单 turn 对（batch+final）
+/// 倍增；cancel 段=纯 batch 响应（cancel 在 permission_wait 终局，
+/// final 模型调用永不发生——混排会让 final 文本错位进下一 turn 的
+/// batch 槽，对齐纪律是 script 构造的第一约束）。响应文本 padding 到
+/// ~12KB：配合 chunked streaming 每 final 触发 3+ 次 size checkpoint
+/// （spec §10.2 checkpoint 高频真实样本构造，不是 DIRECT INSERT 伪造）。
+fn project_script(approve_turns: usize, cancel_turns: usize) -> Vec<ChatResponse> {
+    fn padded(pair: Vec<ChatResponse>) -> Vec<ChatResponse> {
+        pair.into_iter()
+            .map(|mut r| {
+                for block in r.content.iter_mut() {
+                    if let crate::provider::ContentBlock::Text { text, .. } = block {
+                        while text.len() < 12_000 {
+                            text.push_str(" checkpoint-workload-padding-segment-0123456789abcdef");
+                        }
+                    }
+                }
+                r
+            })
+            .collect()
+    }
     let mut out = Vec::new();
-    for _ in 0..turns {
-        out.extend(golden_script());
+    for _ in 0..approve_turns {
+        out.extend(padded(golden_script()));
+    }
+    for _ in 0..cancel_turns {
+        let pair = golden_script();
+        out.extend(padded(vec![pair[0].clone()]));
     }
     out
 }
@@ -240,12 +285,48 @@ fn drive_approve_turn(rt: &KernelRuntime, db_path: &std::path::Path, n: usize) {
     wait_turn_load(db_path, &turn_id, "terminal");
 }
 
+/// cancel turn（spec §10.2 受测 kind）：submit → permission_wait 挂起
+/// →CancelTurn→terminal。挂起态取消是 cancel 状态机最有信息量的路径
+/// （permwait writes 是 walkthrough 考点），且 SQL 条件同步零时序假设。
+fn drive_cancel_turn(rt: &KernelRuntime, db_path: &std::path::Path, n: usize) {
+    let submit_key = format!("lat-cancel-{n}");
+    let turn_id = super::decider::turn_id_of(crate::kernel::FIXTURE_PROJECT_ID, &submit_key);
+    let receipt = rt.submit(
+        super::CMD_SUBMIT_TURN,
+        submit_key,
+        json!({
+            "agent_id": crate::kernel::FIXTURE_AGENT_ID,
+            "instruction": crate::kernel::FIXTURE_INSTRUCTION,
+            "initial_request": initial_request(),
+        }),
+    );
+    assert_eq!(
+        receipt.status,
+        super::cmd::ReceiptStatus::Accepted,
+        "submit cancel-turn {n}: {:?}",
+        receipt.error_code
+    );
+    wait_turn_load(db_path, &turn_id, "permission_wait");
+    let receipt = rt.submit(
+        super::CMD_CANCEL_TURN,
+        format!("lat-cancel-cmd-{n}"),
+        json!({"turn_id": turn_id, "reason": "latency_workload"}),
+    );
+    assert_eq!(
+        receipt.status,
+        super::cmd::ReceiptStatus::Accepted,
+        "cancel turn {n}: {:?}",
+        receipt.error_code
+    );
+    wait_turn_load(db_path, &turn_id, "terminal");
+}
+
 /// heartbeat episode：barrier provider 把 model worker 停在 started 态，
 /// harness 对同一 attempt 打 count 个严格 seq+1 heartbeat，然后放行。
 fn heartbeat_episode(project_tag: usize, count: usize) {
     let layout = FixtureLayout::build_internal_tmp().unwrap();
     let barrier = layout.instrumentation.join("hb_barrier");
-    let rt = open_latency_runtime(&layout, project_script(1), Some(barrier.clone()));
+    let rt = open_latency_runtime(&layout, project_script(1, 0), Some(barrier.clone()));
     configure(
         &rt,
         &format!("hb{project_tag}"),
@@ -335,6 +416,80 @@ fn heartbeat_episode(project_tag: usize, count: usize) {
     rt.shutdown();
 }
 
+/// ExpireLeaseScan episode（spec §10.2）：spec §5 行冻结=expire 分类
+/// 并入 ScanRecovery——受测 kind 本体是「expire 负载下的 scan commit」。
+/// 真实构造非 SQL 伪造：短租约(150ms)+长心跳间隔(60s 防延展)+barrier
+/// worker 停 started 态→lease 真过期→scan 做真 outcome_unknown 分类。
+/// 残余随迭代累积=scan 成本含真实扫描面增长。每 episode 10 迭代。
+fn expire_scan_episode(project_tag: usize, iterations: usize) {
+    let layout = FixtureLayout::build_internal_tmp().unwrap();
+    let barrier = layout.instrumentation.join("exp_barrier");
+    let rt = open_latency_runtime_tuned(
+        &layout,
+        project_script(1, 0),
+        Some(barrier.clone()),
+        150,
+        Some(60_000),
+    );
+    configure(
+        &rt,
+        &format!("exp{project_tag}"),
+        layout.precondition_evidence(),
+    );
+    let db_path = layout.root.join(".hexagon/state.db");
+    for iter in 0..iterations {
+        let key = format!("exp{project_tag}-turn-{iter}");
+        let receipt = rt.submit(
+            super::CMD_SUBMIT_TURN,
+            key,
+            json!({
+                "agent_id": crate::kernel::FIXTURE_AGENT_ID,
+                "instruction": crate::kernel::FIXTURE_INSTRUCTION,
+                "initial_request": initial_request(),
+            }),
+        );
+        assert_eq!(receipt.status, super::cmd::ReceiptStatus::Accepted);
+        // 等 attempt started（barrier 内阻塞）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Ok(conn) = rusqlite::Connection::open(&db_path) {
+                let n: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM kernel_effect_attempts WHERE project_id='p_kernel_r1' AND state='started'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if n > iter as i64 {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expire episode attempt never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // 租约真过期：lease 150ms+margin。墙钟等待是 workload 构造
+        // （非断言同步）——scan 的 expire 分类条件是时间事实不是状态。
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let receipt = rt.submit(
+            super::CMD_SCAN_RECOVERY,
+            format!("exp{project_tag}-scan-{iter}"),
+            json!({}),
+        );
+        assert_eq!(
+            receipt.status,
+            super::cmd::ReceiptStatus::Accepted,
+            "expire scan {iter}: {:?}",
+            receipt.error_code
+        );
+    }
+    // 收尾：放行 barrier 让 worker 退出，不给 shutdown 留债务。
+    std::fs::write(&barrier, b"go").unwrap();
+    rt.shutdown();
+}
+
 // ---------- 分析 ----------
 
 fn nearest_rank(sorted: &[f64], pct: f64) -> f64 {
@@ -411,7 +566,7 @@ fn r1p5_commit_latency_gate() {
     // warmup（spec §7.2：至少 5 turns 丢弃——独立目录即结构性丢弃）。
     {
         let layout = FixtureLayout::build_internal_tmp().unwrap();
-        let rt = open_latency_runtime(&layout, project_script(5), None);
+        let rt = open_latency_runtime(&layout, project_script(5, 0), None);
         configure(&rt, "warm", layout.precondition_evidence());
         let db_path = layout.root.join(".hexagon/state.db");
         for n in 0..5 {
@@ -432,11 +587,16 @@ fn r1p5_commit_latency_gate() {
     for project in 0..5 {
         rotate(&artifact_root.join(format!("proj{project}")));
         let layout = FixtureLayout::build_internal_tmp().unwrap();
-        let rt = open_latency_runtime(&layout, project_script(20), None);
+        let rt = open_latency_runtime(&layout, project_script(10, 10), None);
         configure(&rt, &format!("p{project}"), layout.precondition_evidence());
         let db_path = layout.root.join(".hexagon/state.db");
-        for n in 0..20 {
+        // spec §10.2 workload：10 approve+10 cancel——cancel 样本是
+        // 真实状态机驱动（permission_wait 挂起态取消），非命令重放。
+        for n in 0..10 {
             drive_approve_turn(&rt, &db_path, project * 100 + n);
+        }
+        for n in 10..20 {
+            drive_cancel_turn(&rt, &db_path, project * 100 + n);
         }
         // WAL/写放大面在 shutdown checkpoint 前采样（spec §7.2 同步报告）。
         let wal = db_path.parent().unwrap().join("state.db-wal");
@@ -488,11 +648,23 @@ fn r1p5_commit_latency_gate() {
         heartbeat_episode(project, 12);
     }
 
-    // ---- 分析（spec §7.2 gate + 行数不足即失败） ----
+    // ExpireLeaseScan 样本：5 episodes × 10 scans（spec §10.2 受测
+    // kind——expire 负载真实构造，独立目录采集防 ScanRecovery 词
+    // 与 startup/shutdown scan 混流）。
+    rotate(&artifact_root.join("expire_scans"));
+    for project in 0..5 {
+        expire_scan_episode(project, 10);
+    }
+
+    // ---- 分析（spec §7.2+R2 §10.2 gate + 行数不足即失败） ----
     let mut rows = Vec::new();
     for phase in ["proj0", "proj1", "proj2", "proj3", "proj4", "heartbeats"] {
         rows.extend(measure_lines(&artifact_root.join(phase)));
     }
+    // ExpireLeaseScan 样本独立采集：expire episodes 目录内全部
+    // ScanRecovery commit 行（startup scan 噪声占比 1/11/episode——
+    // nearest-rank 高位分位不受底部快样本污染，report 诚实声明）。
+    let expire_rows = measure_lines(&artifact_root.join("expire_scans"));
     let mut per_kind: std::collections::HashMap<String, Vec<f64>> =
         std::collections::HashMap::new();
     let mut scan_rows = 0usize;
@@ -545,6 +717,70 @@ fn r1p5_commit_latency_gate() {
             "p50_ms": p50, "p95_ms": p95, "p99_ms": p99, "max_ms": max,
         });
     }
+    // ExpireLeaseScan 闸（spec §10.2 新增受测 kind）：expire 负载下
+    // 的 ScanRecovery——p95<10ms 同标准入闸，无「scan 一次性」豁免
+    // （R1 豁免的是 startup scan 一次性面；expire 分类是 steady-state
+    // 恢复路径成本，spec 明列受测）。
+    let mut expire_samples: Vec<f64> = expire_rows
+        .iter()
+        .filter(|row| {
+            row["kind"].as_str() == Some(crate::measure::KIND_KERNEL)
+                && row["name"].as_str() == Some("kernel.commit_lock")
+                && kv_command(row).as_deref() == Some("ScanRecovery")
+        })
+        .filter_map(|row| row["dur_ms"].as_f64())
+        .collect();
+    expire_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if expire_samples.len() < 50 {
+        failures.push(format!(
+            "ExpireLeaseScan: row count {} < 50 (gate failure per spec §7.2)",
+            expire_samples.len()
+        ));
+    }
+    let exp_p95 = nearest_rank(&expire_samples, 95.0);
+    if exp_p95 >= 10.0 {
+        failures.push(format!(
+            "ExpireLeaseScan: commit_lock p95 {exp_p95:.3}ms >= 10ms"
+        ));
+    }
+    report["spans"]["ExpireLeaseScan"] = json!({
+        "count": expire_samples.len(),
+        "p50_ms": nearest_rank(&expire_samples, 50.0),
+        "p95_ms": exp_p95,
+        "p99_ms": nearest_rank(&expire_samples, 99.0),
+        "max_ms": expire_samples.last().copied().unwrap_or(f64::NAN),
+        "note": "expire workload ScanRecovery; startup scan noise 1/11 per episode sits at distribution bottom, p95 unaffected",
+    });
+    // streaming aggregate（spec §10.2 单列）：checkpoint 在 streaming
+    // workload 下的 aggregate 影响——count/time 占比实证，不得用
+    // 「高频所以不算」豁免。
+    let ckpt_samples = per_kind_removed_checkpoint_samples(rows.iter());
+    let total_rows: usize = rows
+        .iter()
+        .filter(|row| {
+            row["kind"].as_str() == Some(crate::measure::KIND_KERNEL)
+                && row["name"].as_str() == Some("kernel.commit_lock")
+        })
+        .count();
+    let ckpt_count = ckpt_samples.len();
+    let ckpt_time: f64 = ckpt_samples.iter().sum();
+    let total_time: f64 = rows
+        .iter()
+        .filter(|row| {
+            row["kind"].as_str() == Some(crate::measure::KIND_KERNEL)
+                && row["name"].as_str() == Some("kernel.commit_lock")
+        })
+        .filter_map(|row| row["dur_ms"].as_f64())
+        .sum();
+    report["streaming_aggregate"] = json!({
+        "checkpoint_commit_count": ckpt_count,
+        "total_commit_count": total_rows,
+        "checkpoint_count_share": if total_rows > 0 { ckpt_count as f64 / total_rows as f64 } else { 0.0 },
+        "checkpoint_time_ms_total": ckpt_time,
+        "commit_time_ms_total": total_time,
+        "checkpoint_time_share": if total_time > 0.0 { ckpt_time / total_time } else { 0.0 },
+        "note": "checkpoint kind enters the gate itself (no high-frequency exemption); this section reports its aggregate footprint under streaming workload",
+    });
     aggregate.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let agg_p95 = nearest_rank(&aggregate, 95.0);
     if agg_p95 >= 10.0 {
@@ -592,6 +828,18 @@ fn r1p5_commit_latency_gate() {
         "latency gate failures: {}",
         serde_json::to_string_pretty(&report["gate"]["failures"]).unwrap()
     );
+}
+
+/// streaming aggregate 用 checkpoint 样本重取（per_kind 按 kind 分流
+/// 后原 rows 仍在——独立扫描不改主分析面）。
+fn per_kind_removed_checkpoint_samples<'a>(rows: impl Iterator<Item = &'a Value>) -> Vec<f64> {
+    rows.filter(|row| {
+        row["kind"].as_str() == Some(crate::measure::KIND_KERNEL)
+            && row["name"].as_str() == Some("kernel.commit_lock")
+            && kv_command(row).as_deref() == Some("CommitStreamCheckpoint")
+    })
+    .filter_map(|row| row["dur_ms"].as_f64())
+    .collect()
 }
 
 fn machine_info() -> Value {
