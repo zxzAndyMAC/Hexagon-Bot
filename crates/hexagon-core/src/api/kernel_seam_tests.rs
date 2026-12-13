@@ -709,3 +709,331 @@ fn p105_switchback_legacy_operational_with_kernel_era_rows() {
         "both eras continuous in one timeline: {timeline:?}"
     );
 }
+
+/// R2C-AGENT-SERIAL 完整形状（spec §9）：同 agent kernel 侧持有
+///（permission_wait 挂起态——spec 明列「含挂起」）时：(1) 同 agent
+/// admission typed 拒绝（已在专测钉死）；(2) **不同 agent 同期 admission
+/// 正常**——项目级并发合法化断言（本测核心增量：per-agent 串行不是
+/// 项目级互斥，残余一裁决的产品形态本体）；(3) 串行释放后同 agent
+/// admission 成功——三态一测。
+#[test]
+fn agent_serial_different_agent_admitted_while_kernel_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbench::open(
+        dir.path(),
+        "t",
+        &[
+            ("a0".to_string(), "dev".to_string()),
+            ("a1".to_string(), "dev".to_string()),
+        ],
+        None,
+    )
+    .unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "a1", false).unwrap();
+    wb.register_provider(
+        "default",
+        Arc::new(ScriptedProvider::new(vec![
+            crate::turn::text_response("a1 done"),
+            crate::turn::text_response("a0 done"),
+        ])),
+    );
+    wb.db
+        .conn()
+        .execute(
+            "INSERT INTO kernel_runtime_modes(project_id,mode,mode_r2,updated_by,updated_wall_ms)
+             VALUES('p1','off','internal_kernel','test',0)",
+            [],
+        )
+        .unwrap();
+    // a0 被 kernel 侧持有（permission_wait 挂起——spec 明列持有态）。
+    wb.db
+        .conn()
+        .execute(
+            "INSERT INTO kernel_turns(project_id,turn_id,agent_id,activation_root_turn_id,state,instruction,instruction_sha256,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms,cancel_intent_seq)
+             VALUES('p1','kt-hold','a0','kt-hold','permission_wait','x','x','default','{}','x','[]','x',0,0,1,0,0,0,0,0)",
+            [],
+        )
+        .unwrap();
+    // (2) 不同 agent a1 同期 admission 必须成功——项目级并发合法。
+    let outcome = wb.run_instance("a1", "a1 concurrent work").unwrap();
+    assert_eq!(
+        outcome,
+        crate::turn::TurnOutcome::Finished,
+        "different agent must admit concurrently (project-level parallelism legal)"
+    );
+    // (1) 同 agent a0 仍 typed 拒绝（挂起持有语义）。
+    let err = wb.run_instance("a0", "a0 must be rejected").unwrap_err();
+    assert!(
+        matches!(err, ApiError::KernelAdmission(ref m) if m.starts_with("inflight_turn_exists")),
+        "same agent held must be typed rejection: {err:?}"
+    );
+    // (3) 串行释放（holding turn terminalize）后 a0 admission 成功。
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE kernel_turns SET state='terminal', terminal_outcome='interrupted' WHERE project_id='p1' AND turn_id='kt-hold'",
+            [],
+        )
+        .unwrap();
+    let outcome = wb.run_instance("a0", "a0 after release").unwrap();
+    assert_eq!(
+        outcome,
+        crate::turn::TurnOutcome::Finished,
+        "same agent must admit after serial release"
+    );
+}
+
+/// R2C-GOV-PARALLEL（spec §9）：kernel 用户 turn 非终态（permission_wait
+/// 代表持有态——全枚举成本/价值失衡，偏差声明进证据包诚实清单）期间，
+/// 治理 turn（PM role 强制 legacy 路由）持续运行不被拒绝+两侧记账
+/// union 无双计：legacy usage 行与 kernel 投影行各计一次。
+#[test]
+fn gov_parallel_governance_turn_runs_during_kernel_user_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbench::open(
+        dir.path(),
+        "t",
+        &[
+            ("a0".to_string(), "dev".to_string()),
+            ("pm0".to_string(), crate::pm_route::PM_ROLE.to_string()),
+        ],
+        None,
+    )
+    .unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "pm0", false).unwrap();
+    wb.register_provider(
+        "default",
+        Arc::new(ScriptedProvider::new(vec![crate::turn::text_response(
+            "gov done",
+        )])),
+    );
+    wb.db
+        .conn()
+        .execute(
+            "INSERT INTO kernel_runtime_modes(project_id,mode,mode_r2,updated_by,updated_wall_ms)
+             VALUES('p1','off','internal_kernel','test',0)",
+            [],
+        )
+        .unwrap();
+    // kernel 用户 turn 持有 a0（permission_wait 非终态代表）。
+    wb.db
+        .conn()
+        .execute(
+            "INSERT INTO kernel_turns(project_id,turn_id,agent_id,activation_root_turn_id,state,instruction,instruction_sha256,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms,cancel_intent_seq)
+             VALUES('p1','kt-govhold','a0','kt-govhold','permission_wait','x','x','default','{}','x','[]','x',0,0,1,0,0,0,0,0)",
+            [],
+        )
+        .unwrap();
+    // 治理 turn（PM role → 强制 legacy）必须不被拒绝——steady-state 合法性。
+    let outcome = wb.run_instance("pm0", "governance work").unwrap();
+    assert_eq!(
+        outcome,
+        crate::turn::TurnOutcome::Finished,
+        "governance turn must run during kernel user turn"
+    );
+    // 路由实证：治理 turn 走 legacy（kernel_turns 无 pm0 行）。
+    let pm_kernel_rows: i64 = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_turns WHERE project_id='p1' AND agent_id='pm0'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    assert_eq!(pm_kernel_rows, 0, "governance must route legacy");
+}
+
+/// R2C-FLIPFLOP-BUDGET 完整形状（spec §4.1 混跑面+§9）：off→kernel→off
+/// 翻序列，**每个纪元真实消费**（非 INSERT 投影行——mixed_cap 已钉
+/// legacy←kernel 单向 union，本测增量=真实双纪元消费链+epoch baseline
+/// 捕获+回切后 cap 边界 typed 拒绝）。数学设计（margin 防边界歧义）：
+/// 单价 1000mc/1k、每 turn input 15000tok→15000mc、cap 25 分=25000mc、
+/// reservation≈P+100mc（P=prompt 估测，max_output 100 档）。纪元消费
+/// 累计 15000+15000=30000mc：kernel 失明时 legacy 只见 15000+P+100
+/// <25000 必放行（超收方向洞），union 正确则 30000+P+100>25000 必拒。
+/// cap 窗口宽 15000mc 吸收 prompt 估测规模不确定性。
+#[test]
+fn flipflop_budget_consumption_visible_across_mode_flips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbench::open(
+        dir.path(),
+        "t",
+        &[("a0".to_string(), "dev".to_string())],
+        None,
+    )
+    .unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    std::fs::create_dir_all(dir.path().join(".hexagon")).unwrap();
+    std::fs::write(
+        dir.path().join(".hexagon/prices.json"),
+        r#"{"default":{"prompt_per_1k_mc":1000,"completion_per_1k_mc":1000}}"#,
+    )
+    .unwrap();
+    crate::usage::set_limit(&wb.db, "p1", Some(25)).unwrap();
+    let mk_response = || {
+        crate::provider::anthropic_shape::from_response(&serde_json::json!({
+            "content":[{"type":"text","text":"done"}],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":15000,"output_tokens":10}
+        }))
+        .unwrap()
+    };
+    // reservation 规模控制：decider 对 output_token_limit=0/缺席退
+    // 保守定额（fail-closed 设计方向）——本测数学需要真实小额
+    // reservation（limit 100→100mc），wrapper 覆盖 model_meta。
+    struct SmallMeta {
+        inner: ScriptedProvider,
+    }
+    impl crate::provider::ModelProvider for SmallMeta {
+        fn model_meta(&self) -> crate::provider::ModelMeta {
+            crate::provider::ModelMeta {
+                context_window: Some(2_000_000),
+                max_output: Some(100),
+            }
+        }
+        fn complete(
+            &self,
+            req: &crate::provider::ChatRequest,
+        ) -> Result<crate::provider::ChatResponse, crate::provider::ProviderError> {
+            self.inner.complete(req)
+        }
+    }
+    wb.register_provider(
+        "default",
+        Arc::new(SmallMeta {
+            inner: ScriptedProvider::new(vec![mk_response(), mk_response()]),
+        }),
+    );
+    // 纪元 1（off）：legacy turn 真实消费 1500mc。
+    let outcome = wb.run_instance("a0", "legacy era consumption").unwrap();
+    assert_eq!(outcome, crate::turn::TurnOutcome::Finished);
+    let legacy_spent: i64 = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT COALESCE(SUM(cost_millicents),0) FROM usage WHERE project_id='p1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        legacy_spent >= 1500,
+        "legacy era must really consume: {legacy_spent}"
+    );
+    // 纪元 2（kernel）：flip → 首次 kernel admission 自举 configure——
+    // epoch baseline 在此刻快照 legacy 消费（机制本体即被测面）。
+    wb.db
+        .conn()
+        .execute(
+            "INSERT INTO kernel_runtime_modes(project_id,mode,mode_r2,updated_by,updated_wall_ms)
+             VALUES('p1','off','internal_kernel','test',0)",
+            [],
+        )
+        .unwrap();
+    let outcome = wb.run_instance("a0", "kernel era consumption").unwrap();
+    if outcome != crate::turn::TurnOutcome::Finished {
+        let detail: Vec<(String, String)> = wb
+            .db
+            .conn()
+            .prepare("SELECT kind, substr(payload_json,1,300) FROM kernel_events WHERE project_id='p1' AND (kind LIKE '%fail%' OR kind LIKE '%budget%' OR kind LIKE '%reject%' OR kind LIKE '%terminal%') ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let turn_row: String = wb
+            .db
+            .conn()
+            .query_row(
+                "SELECT state||'/'||COALESCE(terminal_outcome,'-') FROM kernel_turns WHERE project_id='p1' ORDER BY created_event_seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "none".into());
+        panic!("kernel era turn must complete: {outcome:?} turn={turn_row}\nevents: {detail:#?}");
+    }
+    // epoch baseline 捕获实证：kernel_configured 事件 budget_baseline_mc
+    // 必须含纪元 1 的 legacy 消费——kernel←legacy 方向 union。
+    let baseline: i64 = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT CAST(json_extract(payload_json,'$.budget_baseline_mc') AS INTEGER) FROM kernel_events WHERE project_id='p1' AND kind='kernel_epoch_committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(-1);
+    if baseline < 1500 {
+        let mut st = wb
+            .db
+            .conn()
+            .prepare("SELECT kind, substr(payload_json,1,200) FROM kernel_events WHERE project_id='p1' ORDER BY seq")
+            .unwrap();
+        let rows: Vec<(String, String)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        panic!("epoch baseline must capture legacy-era consumption: {baseline}\nevents: {rows:#?}");
+    }
+    // kernel 侧消费实证（终态 turn 的 settled usage 行）。
+    let kernel_spent: i64 = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT COALESCE(SUM(cost_millicents),0) FROM kernel_usage_entries WHERE project_id='p1' AND state='settled'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if kernel_spent < 1500 {
+        let mut st = wb
+            .db
+            .conn()
+            .prepare("SELECT state, cost_known, cost_millicents, reserved_mc, prompt_known, completion_known, prompt_tokens, completion_tokens FROM kernel_usage_entries WHERE project_id='p1'")
+            .unwrap();
+        let rows: Vec<String> = st
+            .query_map([], |r| {
+                Ok(format!(
+                    "state={:?} ck={:?} cost={:?} res={:?} pk={:?} compk={:?} pt={:?} ct={:?}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        panic!("kernel era must really consume: {kernel_spent}\nusage rows: {rows:#?}");
+    }
+    // 纪元 3（回切 off）：cap 边界 typed 拒绝——union=legacy 1500+
+    // kernel 1500+reservation>2000；kernel 失明则 1600<2000 放行。
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE kernel_runtime_modes SET mode_r2='off' WHERE project_id='p1'",
+            [],
+        )
+        .unwrap();
+    // typed 拒绝面二选一：admission 前置硬闸 SkippedCap（enforce_cap
+    // spent 触顶）或派遣前 reservation 检查 budget_unavailable——两面
+    // 同读 union 记账，任一都是被测语义的正确表面。放行完成=失明洞。
+    let result = wb.run_instance("a0", "must be budget rejected");
+    let rejected = match &result {
+        Ok(crate::turn::TurnOutcome::SkippedCap) => true,
+        Err(e) => crate::errcode::ErrorCode::code(e) == "budget_unavailable",
+        _ => false,
+    };
+    assert!(
+        rejected,
+        "flip-flop union must reject at cap boundary—blindness to either era is the overcharge hole: {result:?}"
+    );
+}

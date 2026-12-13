@@ -221,6 +221,46 @@ impl super::Workbench {
                     rows.collect::<Result<Vec<_>, _>>()
                 })
                 .unwrap_or_default();
+            // pricing evidence（FLIPFLOP-BUDGET 测试抓获的真缺陷：
+            // 缺席时 kernel 全纪元 cost_known=0——usage 记账失明、
+            // budget admission 退保守定额）。epoch frozen 语义=configure
+            // 时刻快照，与 epoch baseline 同时钟因果一致。槽枚举=
+            // providers map（测试 ScriptedProvider 注册面即运行面）；
+            // 价目缺席槽写 null——decider 对 Null 退保守方向（fail-closed
+            // 是既有语义不编造价格）。
+            let pricing_slots: serde_json::Map<String, Value> = self
+                .providers
+                .iter()
+                .map(|(slot, provider)| {
+                    let price = crate::usage::price_for(&self.repo_root, slot)
+                        .map(|p| {
+                            json!({
+                                "prompt_per_1k_mc": p.prompt_per_1k_mc,
+                                "completion_per_1k_mc": p.completion_per_1k_mc,
+                            })
+                        })
+                        .unwrap_or(Value::Null);
+                    let output_limit = provider.model_meta().max_output.unwrap_or(0);
+                    (
+                        slot.clone(),
+                        json!({
+                            "output_token_limit": output_limit,
+                            "price": price,
+                        }),
+                    )
+                })
+                .collect();
+            let budget_cap_mc: Value = self
+                .db
+                .conn()
+                .query_row(
+                    "SELECT usage_limit_cents FROM projects WHERE id=?1",
+                    [&self.project_id],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .unwrap_or(None)
+                .map(|c| json!(c * 1000))
+                .unwrap_or(Value::Null);
             let receipt = rt.submit(
                 crate::kernel::CMD_CONFIGURE_KERNEL,
                 format!("cfg-{}-{}", self.project_id, nanos),
@@ -232,6 +272,10 @@ impl super::Workbench {
                         "provider_kind": "live",
                         "owned_globs": owned_globs,
                         "legacy_rules": legacy_rules,
+                        "pricing": {
+                            "slots": pricing_slots,
+                            "budget_cap_mc": budget_cap_mc,
+                        },
                     },
                 }),
             );
