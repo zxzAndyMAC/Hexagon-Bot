@@ -411,3 +411,54 @@ fn qa_linked_source_metadata_only() -> Test {
     assert_eq!(d.client()?.call(switch(&id))?, Err(ErrorCode::Unauthorized));
     d.stop()
 }
+
+#[test]
+fn qa_preview_does_not_request_execution_consent_for_unpicked_tree() -> Test {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let h = home()?;
+    let main = repo(h.path())?;
+    let root = h.path().join(".hexagon/v2");
+    fs::create_dir_all(&root)?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let mut host = Host::start(
+        &root.join("run"),
+        HostServices::default().with_review(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        }),
+    )?;
+    let scope = bind(&mut host.client()?, &main)?;
+    let A::WorktreeCreated { worktree } = host.client()?.cmd(C::CreateManagedWorktree {
+        workspace_scope_id: scope,
+        branch_name: "qa-review".into(),
+        base_ref: None,
+        account_scope: None,
+    })?
+    else {
+        return Err("create".into());
+    };
+    let A::ScmHookPlanPrepared { plan, .. } = host.client()?.cmd(C::PrepareScmHookPlan {
+        worktree_id: worktree.worktree_id,
+        action: ScmHookActionKind::WorktreeSetup {
+            setup_label: worktree.display_label,
+        },
+        hooks_enabled_by_user: true,
+    })?
+    else {
+        return Err("plan".into());
+    };
+    let execute = C::ExecuteApprovedScmHook {
+        plan_id: plan.plan_id,
+        worktree_id: plan.worktree_id,
+        expected_combined_digest: plan.combined_digest,
+        verified_identities: plan.hooks.into_iter().map(|h| h.identity).collect(),
+        hooks_enabled_by_user: true,
+    };
+    assert_eq!(host.client()?.call(execute)?, Err(ErrorCode::Unauthorized));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    host.stop()
+}

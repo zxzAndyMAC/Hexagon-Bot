@@ -112,6 +112,14 @@ impl Active {
             .map(|(shot, _)| shot.id)
             .ok_or(Error::Stale)
     }
+    // Only the engine can invalidate the matching current frame. A
+    // delayed wire ID fails frame() first, and Busy is transient.
+    fn observed(&mut self, error: B) -> Error {
+        if matches!(error, B::StaleFrame) {
+            self.latest = None;
+        }
+        map(error)
+    }
     fn summary(&self) -> Option<BrowserFrameSummary> {
         self.latest.as_ref().map(|(_, f)| f.clone())
     }
@@ -586,7 +594,7 @@ impl Active {
                         Ok(())
                     }
                 }
-                .map_err(map)?;
+                .map_err(|error| self.observed(error))?;
                 self.latest = None;
                 Ok(A::BrowserNavigated {
                     session_id,
@@ -647,7 +655,7 @@ impl Active {
                 let a = self
                     .engine
                     .annotate(self.frame(&frame_id)?, point(p), &user_note)
-                    .map_err(map)?;
+                    .map_err(|error| self.observed(error))?;
                 let v = a.core;
                 let b = v.bbox;
                 let bbox = ViewportBbox {
@@ -707,7 +715,7 @@ impl Active {
                         self.engine.insert_text(key, br::TextInput::new(text))
                     }
                 }
-                .map_err(map)?;
+                .map_err(|error| self.observed(error))?;
                 self.latest = None;
                 Ok(A::BrowserInputDispatched {
                     session_id,

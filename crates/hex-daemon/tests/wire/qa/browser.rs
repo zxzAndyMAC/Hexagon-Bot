@@ -27,6 +27,31 @@ fn open(d: &Daemon, id: &SessionId, v: BrowserViewport) -> Test {
     );
     Ok(())
 }
+// Chromium can preconnect or fragment header fields. Never reply to
+// a prefix. Bound both the header bytes and the entire read deadline.
+fn request_path(io: &mut std::net::TcpStream, until: Instant) -> Option<String> {
+    let mut data = [0; 8192];
+    let mut n = 0;
+    while n < data.len() {
+        let remaining = until.checked_duration_since(Instant::now())?;
+        io.set_read_timeout(Some(remaining)).ok()?;
+        let more = io.read(&mut data[n..]).ok()?;
+        if more == 0 {
+            return None;
+        }
+        n += more;
+        if data[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+            return std::str::from_utf8(&data[..n])
+                .ok()?
+                .lines()
+                .next()?
+                .strip_prefix("GET ")?
+                .strip_suffix(" HTTP/1.1")
+                .map(str::to_owned);
+        }
+    }
+    None
+}
 fn page(d: &Daemon, id: &SessionId) -> Test {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
@@ -36,12 +61,9 @@ fn page(d: &Daemon, id: &SessionId) -> Test {
         while start.elapsed() < Duration::from_secs(4) {
             if let Ok((mut io, _)) = listener.accept() {
                 io.set_nonblocking(false)?;
-                io.set_read_timeout(Some(Duration::from_millis(300)))?;
-                let mut buf = [0; 8192];
-                if io
-                    .read(&mut buf)
-                    .is_ok_and(|n| buf[..n].starts_with(b"GET /demo-app "))
-                {
+                let cutoff = (start + Duration::from_secs(4))
+                    .min(Instant::now() + Duration::from_millis(300));
+                if request_path(&mut io, cutoff).as_deref() == Some("/demo-app") {
                     let mut body="<!doctype html><title>Offline QA</title><button>Review local draft</button><button>Inspect draft</button><h1>Release review</h1>".to_owned();
                     for n in 0..130 {
                         body.push_str(&format!("Review line {n} | ABC xyz {} ", n * n));
@@ -328,7 +350,7 @@ fn check_frame(d: &Daemon, frame: &BrowserFrameSummary) -> Test {
         "{width}x{height} png={total} chunks={} JSON={largest}",
         pieces.len()
     )?;
-    assert!(pieces.len() > 1 && largest < 65536);
+    assert!(pieces.len() > 1 && largest <= 52 * 1024);
     use proptest::{
         strategy::{Strategy, ValueTree},
         test_runner::{Config, RngSeed, TestRunner},
@@ -344,7 +366,7 @@ fn check_frame(d: &Daemon, frame: &BrowserFrameSummary) -> Test {
             .map_err(|e| e.to_string())?
             .current();
         let reply = query_frame(d, chunk(id, seq, off, max)?)?;
-        assert!(serde_json::to_vec(&reply)?.len() < 65536);
+        assert!(serde_json::to_vec(&reply)?.len() <= 52 * 1024);
         let ServerFrame::QueryResult {
             result:
                 R::BrowserFrameChunk {
@@ -560,11 +582,9 @@ fn qa_browser_lost_navigation_receipt() -> Test {
         assert!(start.elapsed() < Duration::from_secs(2));
         if let Ok((mut io, _)) = listener.accept() {
             io.set_nonblocking(false)?;
-            io.set_read_timeout(Some(Duration::from_millis(200)))?;
-            let mut buf = [0; 4096];
-            let got = io
-                .read(&mut buf)
-                .is_ok_and(|n| buf[..n].starts_with(b"GET /hang "));
+            let cutoff =
+                (start + Duration::from_secs(2)).min(Instant::now() + Duration::from_millis(200));
+            let got = request_path(&mut io, cutoff).as_deref() == Some("/hang");
             streams.push(io);
             if got {
                 break;
@@ -589,4 +609,169 @@ fn qa_browser_lost_navigation_receipt() -> Test {
     );
     c.cmd(C::CloseBrowserSession { session_id: id })?;
     host.stop()
+}
+
+// Keep the original document in place until after the capture. The second
+// document acknowledges its own load over HTTP, without a daemon command.
+fn self_navigate(d: &Daemon, id: &SessionId) -> Test<BrowserFrameSummary> {
+    use std::sync::mpsc;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}/first", listener.local_addr()?);
+    let (release, ready) = mpsc::channel();
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        let end = Instant::now() + Duration::from_secs(8);
+        let mut second = false;
+        while Instant::now() < end {
+            let Ok((mut io, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            io.set_nonblocking(false)?;
+            let Some(path) = request_path(
+                &mut io,
+                end.min(Instant::now() + Duration::from_millis(300)),
+            ) else {
+                continue;
+            };
+            let body = match path.as_str() {
+                "/first" => {
+                    r#"<!doctype html><button>First</button><script nonce="qa">window.onload=()=>fetch('/release').then(()=>location.replace('/second'))</script>"#
+                }
+                "/release" => {
+                    ready
+                        .recv_timeout(Duration::from_secs(4))
+                        .map_err(|_| std::io::ErrorKind::TimedOut)?;
+                    "go"
+                }
+                "/second" => {
+                    second = true;
+                    r#"<!doctype html><button>Second</button><script nonce="qa">window.onload=()=>fetch('/loaded')</script>"#
+                }
+                "/loaded" if second => "ack",
+                _ => continue,
+            };
+            write!(
+                io,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: default-src 'none'; script-src 'nonce-qa'; connect-src 'self'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )?;
+            if path == "/loaded" {
+                return Ok(());
+            }
+        }
+        Err(std::io::ErrorKind::TimedOut.into())
+    });
+    let shot = (|| -> Test<BrowserFrameSummary> {
+        d.client()?.cmd(C::NavigateBrowser {
+            session_id: id.clone(),
+            action: BrowserNavigationAction::Navigate { url },
+        })?;
+        let shot = capture(d, id)?;
+        d.client()?
+            .query(chunk(id, shot.frame_id.sequence, 0, 1)?)?;
+        release.send(())?;
+        Ok(shot)
+    })();
+    server.join().map_err(|_| "server")??;
+    shot
+}
+#[test]
+fn qa_autonomous_navigation() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let h = home()?;
+    let root = h.path().join(".hexagon/v2");
+    fs::create_dir_all(&root)?;
+    std::os::unix::fs::symlink(app, root.join("Google Chrome for Testing.app"))?;
+    let d = desktop(h.path())?;
+    let id = d.client()?.direct()?;
+    let v = BrowserViewport::default();
+    open(&d, &id, v)?;
+    let mut direct_reads = vec![];
+    for first in ["chunk", "annotation", "summary"] {
+        let frame = self_navigate(&d, &id)?;
+        let old = chunk(&id, frame.frame_id.sequence, 0, 1)?;
+        let annotate = C::AnnotateBrowserElement {
+            session_id: id.clone(),
+            frame_id: frame.frame_id.clone(),
+            point: ImagePoint {
+                x: 12.,
+                y: 12.,
+                width: v.width.into(),
+                height: v.height.into(),
+            },
+            user_note: String::new(),
+        };
+        let status = || -> Test<bool> {
+            Ok(matches!(
+                d.client()?.query(Q::GetBrowserFrameSummary {
+                    session_id: id.clone()
+                })?,
+                R::BrowserFrameSummary {
+                    frame: None,
+                    state: BrowserSessionLifecycleState::Ready,
+                    ..
+                }
+            ))
+        };
+        let blocked = || -> Test<bool> {
+            match query_frame(&d, old.clone())? {
+                ServerFrame::Error { error, .. }
+                    if error.code == ErrorCode::NotFound && !error.retryable =>
+                {
+                    Ok(true)
+                }
+                ServerFrame::QueryResult {
+                    result:
+                        R::BrowserFrameChunk {
+                            sequence,
+                            data_base64,
+                            ..
+                        },
+                    ..
+                } if sequence == frame.frame_id.sequence && !data_base64.is_empty() => Ok(false),
+                _ => Err("unexpected frame response".into()),
+            }
+        };
+        let direct = match first {
+            "chunk" => blocked()?,
+            "summary" => status()?,
+            _ => true,
+        };
+        let stale = d.client()?.call(annotate.clone())?.err();
+        let empty = status()?;
+        let denied = blocked()?;
+        writeln!(
+            std::io::stderr(),
+            "GET /second + /loaded first={first} stale_read_blocked_or_summary_empty={direct} annotate={stale:?} after_empty={empty} after_denied={denied}"
+        )?;
+        assert_eq!(stale, Some(ErrorCode::Conflict));
+        assert!(empty && denied);
+        direct_reads.push((first, direct));
+        let fresh = capture(&d, &id)?;
+        assert_ne!(fresh.frame_id.document_epoch, frame.frame_id.document_epoch);
+        assert_eq!(d.client()?.call(annotate)?, Err(ErrorCode::Conflict));
+        refused(&d, old, ErrorCode::NotFound)?;
+        d.client()?
+            .query(chunk(&id, fresh.frame_id.sequence, 0, 1)?)?;
+    }
+    let final_frame = capture(&d, &id)?;
+    d.stop()?;
+    let d = desktop(h.path())?;
+    open(&d, &id, v)?;
+    let fresh = capture(&d, &id)?;
+    assert!(fresh.frame_id.sequence > final_frame.frame_id.sequence);
+    refused(
+        &d,
+        chunk(&id, final_frame.frame_id.sequence, 0, 1)?,
+        ErrorCode::NotFound,
+    )?;
+    d.client()?
+        .query(chunk(&id, fresh.frame_id.sequence, 0, 1)?)?;
+    d.stop()?;
+    assert!(direct_reads.iter().all(|(_, ok)| *ok), "{direct_reads:?}");
+    Ok(())
 }

@@ -123,7 +123,18 @@ impl Kernel {
         for path in paths {
             // A checkout can have been reclaimed or replaced since selection.
             // Never follow an alias or transfer a grant to a new inode.
-            if path.canonicalize().ok().as_ref() != Some(&path) || !workspace::allowed(&path)? {
+            let meta = match path.symlink_metadata() {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                result => result?,
+            };
+            if !meta.is_dir() || path.canonicalize()? != path || !workspace::allowed(&path)? {
                 continue;
             }
             let fingerprint = workspace::fingerprint(&path)?;

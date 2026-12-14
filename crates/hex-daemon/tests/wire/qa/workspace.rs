@@ -257,3 +257,172 @@ fn qa_skill_manifest_links_and_permissions() -> Test {
     assert!(skills(&d, Some(scope), None).is_err());
     d.stop()
 }
+
+#[test]
+fn qa_skill_restart_requires_new_native_pick() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    let d = desktop(h.path())?;
+    skill(&h.path().join(".hexagon/v2"), "qa-shared")?;
+    skill(&main.join(".hexagon"), "qa-local")?;
+    let w = pick(&d, &main)?;
+    let id = w.scope_id().ok_or("scope")?;
+    assert_eq!(skills(&d, None, None)?.len(), 2);
+    assert_eq!(skills(&d, Some(id), None)?.len(), 2);
+    d.stop()?;
+    let d = desktop(h.path())?;
+    let R::BoundWorkspaces { workspaces } = d.client()?.query(Q::ListBoundWorkspaces)? else {
+        return Err("registry".into());
+    };
+    assert_eq!(workspaces, vec![w.clone()]);
+    let global = skills(&d, None, None)?;
+    assert_eq!(global.len(), 1);
+    assert_eq!(global[0].name, "qa-shared");
+    refused(
+        &d,
+        Q::ListSkills {
+            workspace_scope_id: Some(id.clone()),
+            bot_id: None,
+        },
+        ErrorCode::Unauthorized,
+    )?;
+    assert_eq!(pick(&d, &main)?, w);
+    for scope in [None, Some(id)] {
+        let list = skills(&d, scope, None)?;
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|item| item.name == "qa-local"));
+    }
+    d.stop()
+}
+
+// The same tracked file can be present in two separately picked checkouts
+// sharing one Git scope. A working-copy edit must not silently win by order.
+#[test]
+fn qa_equivalent_skills() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    let original = skill(&main.join(".hexagon"), "qa-tracked")?;
+    git(&main, &["add", ".hexagon/skills"])?;
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "track skill",
+        ],
+    )?;
+    let d = desktop(h.path())?;
+    let bot = d.client()?.bots()?.remove(0).bot_id;
+    let w = pick(&d, &main)?;
+    let scope = w.scope_id().ok_or("main")?;
+    create_tree(&d, scope)?;
+    let path = fs::read_dir(h.path().join(".hexagon-worktrees"))?
+        .next()
+        .ok_or("tree")??
+        .path();
+    let copy = path.join(original.strip_prefix(&main)?);
+    let data = fs::read(&original)?;
+    assert_eq!(fs::read(&copy)?, data);
+    let single = skills(&d, Some(scope), Some(&bot))?;
+    assert_eq!(single.len(), 1);
+    assert_eq!(
+        single[0].content_digest.as_str(),
+        hex_core::sha256(&data).to_hex()
+    );
+    assert_eq!(pick(&d, &path)?.scope_id(), Some(scope));
+    let copies = skills(&d, Some(scope), Some(&bot))?;
+    let attach = |digest| C::BindBotSkill {
+        bot_id: bot.clone(),
+        workspace_scope_id: Some(scope.clone()),
+        skill_name: "qa-tracked".into(),
+        content_digest: digest,
+        credential_ref: None,
+    };
+    let bind = d.client()?.call(attach(single[0].content_digest.clone()))?;
+    writeln!(
+        std::io::stderr(),
+        "picked copies={} bind={:?}",
+        copies.len(),
+        bind.as_ref().err()
+    )?;
+    assert_eq!(copies, single);
+    assert_eq!(skills(&d, None, None)?, single);
+    assert!(matches!(bind,Ok(A::BotSkillBindingUpdated{binding}) if binding.enabled));
+    let catalog = Q::ListSkills {
+        workspace_scope_id: Some(scope.clone()),
+        bot_id: Some(bot.clone()),
+    };
+    let enabled = || -> Test<bool> {
+        let R::SkillCatalog { bindings, .. } = d.client()?.query(catalog.clone())? else {
+            return Err("catalog".into());
+        };
+        Ok(bindings.len() == 1 && bindings[0].enabled)
+    };
+    assert!(enabled()?);
+    let changed = [data.as_slice(), b"\nChanged"].concat();
+    fs::write(&copy, &changed)?;
+    refused(&d, catalog.clone(), ErrorCode::Unauthorized)?;
+    for digest in [
+        single[0].content_digest.clone(),
+        hex_core::sha256(&changed).to_hex().into(),
+    ] {
+        assert_eq!(
+            d.client()?.call(attach(digest))?,
+            Err(ErrorCode::Unauthorized)
+        );
+    }
+    fs::write(&original, &changed)?;
+    assert!(!enabled()?);
+    fs::write(&original, &data)?;
+    fs::write(&copy, &data)?;
+    assert!(enabled()?);
+    let other = project(&h)?;
+    skill(&other.join(".hexagon"), "qa-tracked")?;
+    let separate = pick(&d, &other)?;
+    assert_ne!(separate.scope_id(), Some(scope));
+    assert_eq!(skills(&d, None, None)?.len(), 2);
+    d.client()?.cmd(C::UnbindWorkspace {
+        workspace_scope_id: scope.clone(),
+    })?;
+    refused(&d, catalog.clone(), ErrorCode::Unauthorized)?;
+    assert_eq!(skills(&d, None, None)?.len(), 1);
+    assert_eq!(pick(&d, &main)?, w);
+    assert!(!enabled()?);
+    d.stop()
+}
+#[test]
+fn qa_replaced_directory_is_not_a_catalog() -> Test {
+    let h = home()?;
+    let d = desktop(h.path())?;
+    skill(&h.path().join(".hexagon/v2"), "qa-shared")?;
+    let other = project(&h)?;
+    let main = repo(h.path())?;
+    skill(&other.join(".hexagon"), "qa-gone")?;
+    skill(&main.join(".hexagon"), "qa-live")?;
+    let dead = pick(&d, &other)?;
+    pick(&d, &main)?;
+    assert_eq!(skills(&d, None, None)?.len(), 3);
+    fs::rename(&other, h.path().join("previous"))?;
+    fs::write(&other, "no directory")?;
+    let remaining = skills(&d, None, None)?;
+    assert_eq!(remaining.len(), 2);
+    assert!(
+        remaining
+            .iter()
+            .all(|m| matches!(m.name.as_str(), "qa-live" | "qa-shared"))
+    );
+    refused(
+        &d,
+        Q::ListSkills {
+            workspace_scope_id: dead.scope_id().cloned(),
+            bot_id: None,
+        },
+        ErrorCode::Unauthorized,
+    )?;
+    d.stop()
+}

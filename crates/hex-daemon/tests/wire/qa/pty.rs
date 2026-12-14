@@ -42,11 +42,16 @@ fn qa_osc_done() -> Test {
 fn qa_pty_exit() -> Test {
     let h = home()?;
     let d = desktop(h.path())?;
+    let marker = h.path().join("trapped");
+    let trap = format!(
+        "trap 'printf trapped > \"{}\"; exit 0' TERM; sleep 90\n",
+        marker.display()
+    );
     for (script, expected) in [
         ("exit 0\n", Some(0)),
         ("exit 7\n", Some(7)),
         ("sleep 90\n", None),
-        ("trap 'exit 0' TERM; sleep 90\n", None),
+        (trap.as_str(), None),
     ] {
         let id = terminal(&mut d.client()?, Some(d.client()?.direct()?), None)?;
         let mut p = output(&d, &id)?;
@@ -79,6 +84,11 @@ fn qa_pty_exit() -> Test {
             ));
             assert!(begin.elapsed() < Duration::from_secs(2));
             gone(&group, &h.path().join(".hexagon/v2/run"))?;
+            if script == trap {
+                assert_eq!(fs::read_to_string(&marker)?, "trapped");
+            } else {
+                assert!(!marker.exists());
+            }
         }
         let event = pty_event(&mut p, 1)?;
         writeln!(std::io::stderr(), "{}", serde_json::to_string(&event)?)?;

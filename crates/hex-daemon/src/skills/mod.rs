@@ -199,8 +199,25 @@ impl<'a> Catalog<'a> {
                 },
             )
         });
+        // Each source passed the same ownership, no-follow and digest
+        // checks. Within one context, equal names in a layer are adjacent.
+        // Equivalent Git copies are one skill. A divergent working copy
+        // must not win by traversal order, even during later consumption.
+        let mut unique: Vec<(Summary, String)> = Vec::with_capacity(found.len());
+        for entry in found {
+            if let Some((prev, _)) = unique.last()
+                && prev.manifest.scope() == entry.0.manifest.scope()
+                && prev.manifest.name() == entry.0.manifest.name()
+            {
+                if prev.manifest.content_digest() != entry.0.manifest.content_digest() {
+                    return Err(Error::Denied);
+                }
+                continue;
+            }
+            unique.push(entry);
+        }
         self.check()?;
-        Ok(found)
+        Ok(unique)
     }
     pub fn discover(&self, c: &SkillResolutionContext) -> Result<Vec<Summary>> {
         Ok(self.scan(c)?.into_iter().map(|(s, _)| s).collect())

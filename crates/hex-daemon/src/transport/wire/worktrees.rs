@@ -475,6 +475,16 @@ impl Kernel {
                     }
                     plans.remove(&plan_id).ok_or(Error::Denied)?
                 };
+                // A delegated inventory is not consent to run a command
+                // in the checkout. Reject before prompting a human. The
+                // executor repeats both checks after the prompt.
+                git.verify(&tree.checkout)?;
+                if !git.selected(&tree.checkout)? {
+                    return Err(Error::Public(
+                        ErrorCode::Unauthorized,
+                        "Select this checkout before requesting hook execution.",
+                    ));
+                }
                 self.host
                     .confirm(&HumanReview::Hook {
                         application: tree.owner.app,
