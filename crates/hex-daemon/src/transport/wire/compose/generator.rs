@@ -101,6 +101,7 @@ pub(in crate::transport::wire) fn cancel(db: &Connection, id: &DraftId) -> Resul
 }
 
 pub(super) fn finish(db: &Connection, row: &mut Draft, error: ErrorCode) -> Result<()> {
+    turns::admission::release(db, &turns::admission::draft_key(&row.draft_id))?;
     let cancelled = error == ErrorCode::UserCancelled;
     require(
         row.confirmed.is_none()

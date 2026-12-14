@@ -111,6 +111,7 @@ impl Grant {
             at: now()?,
             input: SafeU64::ZERO,
             output: SafeU64::ZERO,
+            speed_output: Some(SafeU64::ZERO),
             active: SafeU64::ZERO,
             ttft: SafeU64::ZERO,
         };

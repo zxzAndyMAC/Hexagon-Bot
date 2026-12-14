@@ -178,6 +178,7 @@ impl Lane {
             at,
             input: safe(self.text.split_whitespace().count() as u64)?,
             output: output_tokens,
+            speed_output: Some(output_tokens),
             active: active_generation_ms,
             ttft: safe(self.meter.ttft_ms().unwrap_or(0))?,
         }

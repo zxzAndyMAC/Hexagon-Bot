@@ -1,6 +1,10 @@
 use super::*;
 impl Lane {
     pub(super) fn check(&self, db: &Connection) -> Result<()> {
+        admission::open(
+            db,
+            &admission::owner_key(&self.active.turn_id, self.draft.is_some()),
+        )?;
         if let Some(id) = &self.draft {
             return compose::online::check(db, id).map(|_| ());
         }
@@ -79,6 +83,7 @@ impl Host {
                             input_delta: outcome.billable_input_delta,
                             output_delta: outcome.billable_output_delta,
                             inclusive: measured.cache_read_included_in_input,
+                            late,
                             cache_read: measured.cache_read.map(safe).transpose()?,
                             cache_write: measured.cache_write.map(safe).transpose()?,
                             source: match delta.measurement_source {
@@ -169,6 +174,7 @@ impl Host {
                             .saturating_add(normalized.cache_write.unwrap_or(0)),
                     )?,
                     output: safe(normalized.output_total.unwrap_or(0))?,
+                    speed_output: Some(safe(normalized.output_total.unwrap_or(0))?),
                     active: if late { SafeU64::ZERO } else { active },
                     ttft: if late { SafeU64::ZERO } else { ttft },
                     ..origin

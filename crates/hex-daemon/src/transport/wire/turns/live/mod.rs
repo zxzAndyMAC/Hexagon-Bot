@@ -59,9 +59,6 @@ impl Workers {
             token.cancel()
         }
     }
-    pub(super) fn contains(&self, id: &TurnId) -> bool {
-        self.0.contains_key(id)
-    }
     pub(super) fn collect(&mut self) {
         self.0.retain(|_, (_, worker)| !worker.is_finished())
     }
@@ -71,7 +68,8 @@ impl Workers {
         let ack = rt.store.db.write(move |db| {
             let mut active = Active::get(db, &turn_id)?;
             require(
-                active.session_id == session_id
+                active.online
+                    && active.session_id == session_id
                     && active.summary.state != TurnState::PausedUnknownSideEffect,
             )?;
             if active.preserve_terminal(db)? {
@@ -120,6 +118,7 @@ impl Runtime {
             let saved = Active::get(db, &lane.active.turn_id)?;
             require(saved.summary.state != TurnState::PausedUnknownSideEffect)?;
             // The revoker owns the cancellation terminal once Closing wins.
+            admission::open(db, &admission::owner_key(&saved.turn_id, false))?;
             let session = SessionSummary::get(db, &saved.session_id)?;
             if let Some(id) = session.workspace.scope_id() {
                 admission::check_bind(db, id)?;

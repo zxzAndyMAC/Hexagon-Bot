@@ -5,7 +5,7 @@ use crate::telemetry_store::Telemetry;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Sample {
     pub attempt: String,
     #[serde(default)]
@@ -19,11 +19,14 @@ pub(super) struct Sample {
     pub at: SafeU64,
     pub input: SafeU64,
     pub output: SafeU64,
+    // Older snapshots lack a separate numerator. Never infer speed from a late bill.
+    #[serde(default)]
+    pub speed_output: Option<SafeU64>,
     pub active: SafeU64,
     pub ttft: SafeU64,
 }
 record!(Sample, String, attempt);
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Point {
     pub attempt_id: uuid::Uuid,
     pub request_id: uuid::Uuid,
@@ -33,6 +36,8 @@ pub(super) struct Point {
     pub output_delta: i64,
     #[serde(default)]
     pub inclusive: bool,
+    #[serde(default)]
+    pub late: bool,
     pub cache_read: Option<SafeU64>,
     pub cache_write: Option<SafeU64>,
     pub source: MeasurementSource,
@@ -123,6 +128,8 @@ fn drain(store: &Store, db: &mut Connection) -> Result<()> {
 }
 #[derive(Default)]
 struct Sum {
+    generated: u64,
+    has_window: bool,
     input: u64,
     output: u64,
     active: u64,
@@ -143,6 +150,8 @@ impl Sum {
         };
         self.input = add(self.input, r.input)?;
         self.output = add(self.output, r.output)?;
+        self.generated = add(self.generated, r.generated())?;
+        self.has_window |= r.active != SafeU64::ZERO || r.point.as_ref().is_none_or(|p| !p.late);
         self.active = add(self.active, r.active)?;
         self.ttft = add(self.ttft, r.ttft)?;
         if let Some(p) = &r.point {
@@ -168,7 +177,7 @@ impl Sum {
         if self.active == 0 {
             0.
         } else {
-            self.output as f64 * 1000. / self.active as f64
+            self.generated as f64 * 1000. / self.active as f64
         }
     }
 }
@@ -279,7 +288,11 @@ impl Kernel {
             let mut series = vec![];
             let mut spark = vec![];
             for (start, sum) in time {
-                spark.push(sum.speed());
+                // A bucket containing only post-fence corrections contributes
+                // tokens to the series but never creates a synthetic speed.
+                if sum.has_window {
+                    spark.push(sum.speed());
+                }
                 series.push(UsageSeriesPoint {
                     bucket_start_ms: safe(start)?,
                     input_tokens: safe(sum.input)?,
@@ -431,6 +444,13 @@ impl Kernel {
 }
 
 impl Sample {
+    fn generated(&self) -> SafeU64 {
+        if self.active == SafeU64::ZERO {
+            SafeU64::ZERO
+        } else {
+            self.speed_output.unwrap_or(self.output)
+        }
+    }
     pub(super) fn reservation(db: &Connection, request: &str, attempt: &str) -> Result<Self> {
         decode(db.query_row(
             "SELECT origin FROM live_grants WHERE request=? AND attempt=?",
@@ -533,10 +553,12 @@ impl Telemetry {
                 input_delta: input.get() as i64 - sample.input.get() as i64,
                 output_delta: output.get() as i64 - sample.output.get() as i64,
                 inclusive: counts.cache_read_included_in_input,
+                late: true,
                 cache_read: counts.cache_read.map(safe).transpose()?,
                 cache_write: counts.cache_write.map(safe).transpose()?,
                 source: MeasurementSource::Exact,
             };
+            sample.speed_output = Some(sample.generated());
             sample.input = input;
             sample.output = output;
             sample.attempt = point.key();
@@ -561,7 +583,29 @@ fn write_sample(tx: &Connection, sample: &Sample) -> Result<bool> {
     } else {
         sample.attempt.clone()
     };
+    // A late event may enter through either the reducer or the collector.
+    // Keep the original timing and numerator, even for a new billing revision.
+    let mut projection;
+    let snapshot = if sample.point.as_ref().is_some_and(|p| p.late) {
+        use rusqlite::OptionalExtension;
+        let previous = tx
+            .query_row("SELECT body FROM wire_usage WHERE attempt=?", [&key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .map(decode::<Sample>)
+            .transpose()?;
+        projection = sample.clone();
+        projection.speed_output = Some(previous.as_ref().map_or(SafeU64::ZERO, Sample::generated));
+        if let Some(prior) = previous {
+            projection.active = prior.active;
+            projection.ttft = prior.ttft;
+        }
+        &projection
+    } else {
+        sample
+    };
     tx.execute("INSERT INTO wire_usage VALUES(?,?,?) ON CONFLICT(attempt) DO UPDATE SET ts=excluded.ts,body=excluded.body WHERE json_extract(excluded.body,'$.point.seq')>json_extract(wire_usage.body,'$.point.seq')",
-            rusqlite::params![key, sample.at.get() as i64, json(sample)?])?;
+            rusqlite::params![key, snapshot.at.get() as i64, json(snapshot)?])?;
     Ok(true)
 }

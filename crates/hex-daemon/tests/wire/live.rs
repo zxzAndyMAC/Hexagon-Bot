@@ -1998,7 +1998,22 @@ fn revision_history_long_visible_range_or_explicit_refusal() -> Test {
     let bot_id = c.bots()?.remove(0).bot_id;
     let mut p = d.client()?;
     p.sub("long", timeline(&id), None)?;
-    let mut n = 1;
+    c.chat(&id, "Original")?;
+    let mut first = accept(&a)?;
+    headers(&mut first)?;
+    delta(&mut first, json!({"content":"anchor"}))?;
+    done(&mut first)?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    let backend = uuid::Uuid::parse_str(list[0]["id"].as_str().ok_or("id")?)?;
+    let synced = || {
+        db.query_row(
+            "SELECT synced_through_seq FROM backend_bindings WHERE backend_id=?",
+            [backend],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    let mut n = 1 + p.turn("long", 1)?.len() as u64;
+    assert_eq!(synced()?, 2);
     for i in 0..66 {
         let mut cmd = send_text(&id, "Question");
         if let C::SendMessage {
@@ -2041,13 +2056,22 @@ fn revision_history_long_visible_range_or_explicit_refusal() -> Test {
     })?;
     c.chat(&id, "Back")?;
     let (mut io, body) = accept_body(&a)?;
-    for value in ["first-answer", "second-answer", "-large", "reply-65"] {
+    assert_eq!(synced()?, 2);
+    for value in [
+        "anchor",
+        "first-answer",
+        "second-answer",
+        "-large",
+        "reply-65",
+    ] {
         assert!(body.contains(value));
     }
     headers(&mut io)?;
     delta(&mut io, json!({"content":"finish"}))?;
     done(&mut io)?;
     p.turn("long", n)?;
+    assert_eq!(synced()?, 136);
+    drop(db);
     d.stop()
 }
 #[test]
@@ -2142,8 +2166,31 @@ fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() 
     let mut io = accept(&b)?;
     headers(&mut io)?;
     delta(&mut io, json!({"content":"answer"}))?;
+    for seq in 1..=3 {
+        p.event("retry", seq)?;
+    }
+    assert!(matches!(
+        p.event("retry", 4)?,
+        StreamPayload::SessionDelta {
+            delta: StreamDeltaEvent::TextDelta { .. }
+        }
+    ));
+    std::thread::sleep(Duration::from_millis(70));
     done(&mut io)?;
-    p.turn("retry", 1)?;
+    p.turn("retry", 5)?;
+    let before = totals(&mut c)?;
+    let t = before.total_active_generation_ms.get();
+    assert!(t > 0);
+    assert_eq!(before.total_output_tokens.get(), 4);
+    let speed = 4000. / t as f64;
+    assert_eq!(
+        before
+            .live_tok_per_sec_sparkline
+            .iter()
+            .copied()
+            .sum::<f64>(),
+        speed
+    );
     let root = h.path().join(".hexagon/v2");
     let db = rusqlite::Connection::open(root.join("db/main.sqlite"))?;
     let ids = db
@@ -2203,8 +2250,32 @@ fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() 
         ),
         (30, 16, 6, 2)
     );
+    assert_eq!(k.live_tok_per_sec, 0.);
+    assert_eq!(
+        k.live_tok_per_sec_sparkline.iter().copied().sum::<f64>(),
+        speed
+    );
+    assert_eq!(k.total_active_generation_ms.get(), t);
+    assert_eq!(
+        before.live_tok_per_sec_sparkline,
+        k.live_tok_per_sec_sparkline
+    );
+    // Make the late-only bucket distinct and simulate an older row for B.
+    assert_eq!(accounting.execute("UPDATE wire_usage SET ts=ts-120000, body=json_set(body,'$.at',ts-120000) WHERE json_extract(body,'$.point.late')=1",[])?,2);
+    assert_eq!(accounting.execute("UPDATE wire_usage SET body=json_remove(body,'$.speed_output') WHERE json_extract(body,'$.point.late')=0",[])?,1);
+    let old = totals(&mut c)?;
+    assert_eq!(old.total_output_tokens.get(), 16);
+    assert_eq!(old.live_tok_per_sec_sparkline, k.live_tok_per_sec_sparkline);
     assert!(a.accept().is_err() && b.accept().is_err());
     drop((accounting, ledger, db));
+    d.stop()?;
+    let d = boot(h.path(), json!(list))?;
+    let final_kpi = totals(&mut d.client()?)?;
+    assert_eq!(final_kpi.total_output_tokens.get(), 16);
+    assert_eq!(
+        final_kpi.live_tok_per_sec_sparkline,
+        k.live_tok_per_sec_sparkline
+    );
     d.stop()
 }
 
@@ -2272,6 +2343,9 @@ fn revision_loopback_entry() -> Test {
     let root = home.join(".hexagon/v2/run");
     let hook = Arc::new(move |stage| {
         let stage = format!("{stage:?}");
+        if stage == "Stopping" {
+            std::fs::write(home.join("stopping"), [])?;
+        }
         if stage == "Closing" {
             std::fs::write(home.join("closing"), [])?;
         }
@@ -2620,6 +2694,25 @@ fn revision_oversize_visible_history_never_advertises_success() -> Test {
             .get::<_, i64>(0))?,
         1
     );
+    let synced = || {
+        db.query_row("SELECT synced_through_seq FROM backend_bindings", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    assert_eq!(synced()?, 8);
+    let bot_id = c.bots()?.remove(0).bot_id;
+    assert_eq!(
+        c.call(C::SwitchTurnBackend {
+            session_id: id.clone(),
+            bot_id,
+            turn_id: None,
+            policy: MidTurnSwitchPolicy::NextTurnOnly,
+            target_backend_id: BackendId::new(list[0]["id"].as_str().ok_or("id")?),
+            target_model_id: "demo-chat".into()
+        })?,
+        Err(ErrorCode::BackendUnavailable)
+    );
+    assert_eq!(synced()?, 8);
     assert!(l.accept().is_err());
     drop(db);
     d.stop()
@@ -2661,5 +2754,209 @@ fn revision_acp_unbind_reaps_before_reply_without_followup_writes() -> Test {
     drop(db);
     owner.bind(&dir)?;
     assert!(c.load(&id)?.active_turns.is_empty());
+    d.stop()
+}
+#[test]
+fn final_explicit_cancellation_waits_for_held_permit() -> Test {
+    for draft in [false, true] {
+        for bound in [false, true] {
+            let h = tempfile::tempdir()?;
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            l.set_nonblocking(true)?;
+            let list = vec![direct(&l)?];
+            let d = observed(h.path(), &list, "Admitted")?;
+            let mut c = d.client()?;
+            let mut owner = d.client()?;
+            let id = configure(&mut c, &list)?;
+            let scope = if bound {
+                let dir = h.path().join("workspace");
+                std::fs::create_dir(&dir)?;
+                let w = owner.bind(&dir)?;
+                c.cmd(C::BindWorkspace {
+                    session_id: id.clone(),
+                    workspace: w.clone(),
+                })?;
+                Some(w)
+            } else {
+                None
+            };
+            let cancel = if draft {
+                let request = ComposeDraftRequest {
+                    prompt: "Start".into(),
+                    preferred_kind: Some(ComposeDraftKind::Bot),
+                    workspace_scope_id: scope.as_ref().and_then(|w| w.scope_id().cloned()),
+                    preferred_backend_id: None,
+                };
+                let A::ComposeDraftStarted { draft_id } =
+                    c.cmd(C::StartComposeDraft { request })?
+                else {
+                    return Err("draft".into());
+                };
+                C::CancelComposerDraft { draft_id }
+            } else {
+                C::CancelTurn {
+                    session_id: id.clone(),
+                    turn_id: c.chat(&id, "Hold")?.remove(0),
+                }
+            };
+            barrier(h.path(), "blocked")?;
+            let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+            let revoking = scope.map(|w| std::thread::spawn(move || owner.unbind(&w).is_ok()));
+            if bound {
+                barrier(h.path(), "closing")?;
+            }
+            let old = cancel.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cancel_thread = std::thread::spawn(move || {
+                let result = c.call(cancel);
+                let _ = tx.send(matches!(result, Ok(Ok(_))));
+            });
+            barrier(h.path(), "stopping")?;
+            assert!(
+                matches!(
+                    rx.recv_timeout(Duration::from_millis(200)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "early cancel ack"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM live_grants WHERE phase='dispatched'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            assert_eq!(db.query_row("SELECT count(*) FROM wire_log WHERE body LIKE '%TurnCancelled%' OR body LIKE '%UserCancelled%'",[],|r|r.get::<_,i64>(0))?,0);
+            if let Some(ref j) = revoking {
+                assert!(!j.is_finished());
+            }
+            std::fs::write(h.path().join("release"), "99")?;
+            let ack = rx.recv_timeout(Duration::from_secs(3))?;
+            assert!(ack || bound && !draft);
+            cancel_thread.join().map_err(|_| "join")?;
+            if let Some(j) = revoking {
+                assert!(j.join().map_err(|_| "unbind")?);
+            }
+            let mut p = d.client()?;
+            if draft {
+                p.cmd(old)?;
+            } else {
+                p.sub("cancel", timeline(&id), None)?;
+                assert!(matches!(
+                    p.turn("cancel", 1)?.as_slice(),
+                    [
+                        StreamDeltaEvent::TurnStarted { .. },
+                        StreamDeltaEvent::TurnCancelled { .. }
+                    ]
+                ));
+                assert!(p.call(old)?.is_err());
+            }
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM live_grants WHERE phase='closed'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            drop(db);
+            d.stop()?;
+            assert!(l.accept().is_err());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn final_explicit_timeout_retains_a_retryable_stop() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    l.set_nonblocking(true)?;
+    let list = vec![direct(&l)?];
+    let d = observed(h.path(), &list, "Admitted")?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let cancel = C::CancelTurn {
+        session_id: id.clone(),
+        turn_id: c.chat(&id, "timeout")?.remove(0),
+    };
+    barrier(h.path(), "blocked")?;
+    assert!(c.call(cancel.clone())?.is_err());
+    assert!(c.load(&id)?.summary.is_running);
+    std::fs::write(h.path().join("release"), "99")?;
+    barrier(h.path(), "resumed")?;
+    c.cmd(cancel)?;
+    assert!(!c.load(&id)?.summary.is_running);
+    d.stop()?;
+    assert!(l.accept().is_err());
+    Ok(())
+}
+
+#[test]
+fn final_explicit_stop_never_interrupts_another_member_or_later_turn() -> Test {
+    let h = tempfile::tempdir()?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&a)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    configure(&mut c, &list)?;
+    let id = pair(&mut c)?;
+    p.sub("team", timeline(&id), None)?;
+    c.chat(&id, "team question")?;
+    let (mut left, body) = accept_body(&a)?;
+    let mut right = accept(&a)?;
+    if !body.contains("Plan checks") {
+        std::mem::swap(&mut left, &mut right);
+    }
+    let bot = c
+        .bots()?
+        .into_iter()
+        .find(|b| b.display_name == "Analyst")
+        .ok_or("bot")?
+        .bot_id;
+    let turn = c
+        .load(&id)?
+        .active_turns
+        .into_iter()
+        .find(|t| t.bot_id == bot)
+        .ok_or("turn")?
+        .turn_id;
+    let cancel = C::CancelTurn {
+        session_id: id.clone(),
+        turn_id: turn.clone(),
+    };
+    c.cmd(cancel.clone())?;
+    closed(&mut left)?;
+    headers(&mut right)?;
+    delta(&mut right, json!({"content":"still here"}))?;
+    done(&mut right)?;
+    let mut events = p.turn("team", 1)?;
+    events.extend(p.turn("team", events.len() as u64 + 1)?);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,StreamDeltaEvent::TurnCancelled{turn_id,..} if *turn_id==turn))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,StreamDeltaEvent::TurnCompleted{bot_id,..} if *bot_id!=bot))
+    );
+    let mut cmd = send_text(&id, "again");
+    if let C::SendMessage { mentions, .. } = &mut cmd {
+        mentions.push(bot);
+    }
+    c.cmd(cmd)?;
+    let mut next = accept(&a)?;
+    assert!(c.call(cancel)?.is_err());
+    headers(&mut next)?;
+    delta(&mut next, json!({"content":"new generation"}))?;
+    done(&mut next)?;
+    assert!(matches!(
+        p.turn("team", events.len() as u64 + 1)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    assert!(a.accept().is_err());
     d.stop()
 }

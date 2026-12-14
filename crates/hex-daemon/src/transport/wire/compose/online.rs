@@ -139,6 +139,7 @@ impl Online {
 fn failed(store: &Store, id: &DraftId) {
     let id = id.clone();
     let _ = store.db.write(move |db| {
+        turns::admission::open(db, &turns::admission::draft_key(&id))?;
         generator::finish(db, &mut Draft::get(db, &id)?, ErrorCode::BackendUnavailable)
     });
 }
@@ -241,6 +242,7 @@ impl Work {
     }
 }
 pub(in crate::transport::wire) fn check(db: &Connection, id: &DraftId) -> Result<Draft> {
+    turns::admission::open(db, &turns::admission::draft_key(id))?;
     let row = Draft::get(db, id)?;
     require(row.status == Status::Generating)?;
     if let Some(scope) = &row.scope {
@@ -267,4 +269,8 @@ pub(in crate::transport::wire) fn preview(
             complete: false,
         },
     )
+}
+
+pub(in crate::transport::wire) fn generating(db: &Connection, id: &DraftId) -> Result<bool> {
+    Ok(Draft::get(db, id)?.status == Status::Generating)
 }

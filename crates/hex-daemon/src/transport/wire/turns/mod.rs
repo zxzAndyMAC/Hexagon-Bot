@@ -102,7 +102,8 @@ impl Engine {
                                 session_id,
                                 turn_id,
                             } = &cmd
-                                && running.contains(turn_id)
+                                && !lanes.contains_key(turn_id)
+                                && runtime.providers.registry().is_some()
                             {
                                 let _ =
                                     response.send(running.cancel(&runtime, session_id, turn_id));
@@ -256,6 +257,7 @@ impl Active {
     fn finish(&self, db: &Connection) -> Result<SessionSummary> {
         if self.online {
             live::journal::finish(db, self)?;
+            admission::release(db, &admission::owner_key(&self.turn_id, false))?;
         }
         usage::stop(db, &self.turn_id)?;
         Active::remove(db, &self.turn_id)?;
@@ -274,6 +276,7 @@ impl Active {
             )? != 0
         {
             usage::stop(db, &self.turn_id)?;
+            admission::release(db, &admission::owner_key(&self.turn_id, false))?;
             self.pause_unknown(db)?;
             return Ok(true);
         }

@@ -69,6 +69,7 @@ pub enum LoopbackStage {
     Dequeued,
     Admitted,
     Closing,
+    Stopping,
     Manual,
 }
 pub struct LoopbackControls {

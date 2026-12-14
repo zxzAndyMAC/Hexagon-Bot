@@ -368,7 +368,16 @@ impl Kernel {
     }
     fn command(&self, s: &Session, c: C) -> Result<A> {
         match c {
+            C::CancelTurn {
+                ref session_id,
+                ref turn_id,
+            } => {
+                self.providers
+                    .stop_turn(&self.store, session_id.clone(), turn_id.clone())?;
+                return self.turns.command(c);
+            }
             C::CancelComposerDraft { draft_id } => {
+                self.providers.stop_draft(&self.store, draft_id.clone())?;
                 let id = draft_id.clone();
                 self.store.db.write(move |db| compose::cancel(db, &id))?;
                 if let Some(online) = &self.online {
@@ -461,10 +470,7 @@ impl Kernel {
             }
             _ => {}
         }
-        if matches!(
-            c,
-            C::SendMessage { .. } | C::CancelTurn { .. } | C::SwitchTurnBackend { .. }
-        ) {
+        if matches!(c, C::SendMessage { .. } | C::SwitchTurnBackend { .. }) {
             return self.turns.command(c);
         }
         let providers = self.providers.clone();
