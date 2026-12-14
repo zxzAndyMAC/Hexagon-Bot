@@ -23,7 +23,12 @@ impl Lane {
         if self.receipt.is_none() {
             self.analyze(db)?;
             self.meter.generation_started(self.clock());
-            self.due = Instant::now() + Duration::from_millis(180);
+            self.due = Instant::now()
+                + if self.fault {
+                    Duration::from_millis(180)
+                } else {
+                    TICK
+                };
             return Ok(());
         }
         if self.fault {
@@ -78,7 +83,10 @@ impl Lane {
                 safe(text.split_whitespace().count() as u64)?,
                 safe(self.meter.active_generation_ms_at(clock))?,
             )?;
-            self.due = Instant::now() + Duration::from_millis(120);
+            // Keep the original 400 ms interaction window for cancellation
+            // and handoff, outside generation time and after useful output.
+            self.due = (self.start + Duration::from_millis(400))
+                .max(Instant::now() + Duration::from_millis(120));
             return Ok(());
         }
         let text = self.sent.clone().ok_or(Error::Invalid)?;

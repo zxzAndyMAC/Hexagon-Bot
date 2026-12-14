@@ -3250,3 +3250,76 @@ fn active_shortcut_expiry_reissues_challenge_without_renewing_old_permission() -
     server.join().map_err(|_| "shutdown")??;
     Ok(())
 }
+
+#[test]
+fn offline_text_follows_committed_count_and_leaves_time_to_switch() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = c.direct()?;
+    let slot = c.chains()?.remove(0).slots.remove(1);
+    p.sub("early", timeline(&id), None)?;
+    p.epoch()?;
+    let start = Instant::now();
+    let turn = c.chat(&id, "red blue")?.remove(0);
+    let StreamPayload::SessionDelta {
+        delta:
+            StreamDeltaEvent::TurnStarted {
+                bot_id,
+                turn_id,
+                attempt_epoch,
+                ..
+            },
+    } = p.event("early", 1)?
+    else {
+        return Err("start".into());
+    };
+    assert_eq!(turn_id, turn);
+    let StreamPayload::SessionDelta {
+        delta: StreamDeltaEvent::ToolEvent { receipt, .. },
+    } = p.event("early", 2)?
+    else {
+        return Err("receipt".into());
+    };
+    assert_eq!(receipt.status, ToolExecutionStatus::Committed);
+    assert_eq!(receipt.summary, "2 words · 8 characters");
+    let StreamPayload::SessionDelta {
+        delta: StreamDeltaEvent::TextDelta { delta, .. },
+    } = p.event("early", 3)?
+    else {
+        return Err("text".into());
+    };
+    let elapsed = start.elapsed();
+    assert!(delta.contains(&receipt.summary));
+    // Catch either old simulation delay even in debug builds. The strict
+    // 10 ms P95 is measured separately on the release binary.
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "first text at {elapsed:?}"
+    );
+    std::thread::sleep(Duration::from_millis(160));
+    c.cmd(C::SwitchTurnBackend {
+        session_id: id.clone(),
+        turn_id: Some(turn.clone()),
+        bot_id,
+        target_backend_id: slot.backend_id,
+        target_model_id: slot.model_id,
+        policy: MidTurnSwitchPolicy::AbortAndHandoff,
+    })?;
+    let rest = p.turn("early", 4)?;
+    assert!(
+        matches!(rest.first(), Some(StreamDeltaEvent::Switchover { trace, .. })
+        if trace.turn_id == turn && trace.from_attempt_epoch == attempt_epoch)
+    );
+    assert!(
+        !rest
+            .iter()
+            .any(|e| matches!(e, StreamDeltaEvent::ToolEvent { .. }))
+    );
+    assert!(
+        matches!(rest.last(), Some(StreamDeltaEvent::TurnCompleted {attempt_epoch: next, ..})
+        if *next > attempt_epoch)
+    );
+    d.stop()
+}

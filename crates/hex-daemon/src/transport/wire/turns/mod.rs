@@ -12,6 +12,9 @@ use std::{
 };
 mod driver;
 mod handoff;
+// The speed meter resolves milliseconds. Separate dispatch, the committed
+// tool result and visible generation by one real clock tick each.
+const TICK: Duration = Duration::from_millis(1);
 type Lanes = HashMap<TurnId, Lane>;
 type Job = (C, mpsc::SyncSender<Result<A>>);
 pub(in crate::transport) struct Engine {
@@ -480,7 +483,7 @@ impl Lane {
             state,
             active,
             text,
-            due: start + Duration::from_millis(100),
+            due: start + TICK,
             start,
             meter: core::SpeedMeter::new(LogicalTime::new(0)),
             receipt: None,
