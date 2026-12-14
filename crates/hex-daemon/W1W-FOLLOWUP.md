@@ -1,3 +1,38 @@
+# W1W-DAEMON 草稿失步与双订阅回归（1223b85f 后）
+
+本轮在 `w1w/hex-daemon-wire` 修正了 `tests/wire.rs::generator_lost_framing_disables_adapter_for_queued_jobs` 对跨订阅顺序的错误假设。只改测试和验证记录。原始失败见下文离线首正文复验的首次全量记录，退出 101，wire 为 46/47。原客户端收到 queued 后立即返回，不能据此断定当时另一帧丢失或已投递。
+
+## 契约及可控复现
+
+- 冻结 [frames.rs](../hex-protocol/src/frames.rs) 的 StreamDeliveryMode、StreamTopic 和 ClientFrame::Subscribe 规定按日志连续回放，ComposeDraft 的主题包含 draft_id，游标属于各自订阅。[bot_group.rs](../hex-protocol/src/bot_group.rs) 的 DraftFailed 也携带该草稿的 seq。[streams.rs](src/transport/wire/streams.rs) 按 (topic, seq) 存储，每次 pump 取一条待处理订阅再放回队尾。两条独立日志都可以从 1 开始。没有跨主题全局排序保证。
+- 在同一真实进程的合成宿主上保留旧的 current → queued 固定读取断言。用观察订阅等到 queued 的失败已提交，再用独立 UDS 从 None 先回放 queued，后回放 current。执行下方定向命令两次，均在第一帧得到 `queued / seq=1 / DraftFailed / inner seq=1 / BackendUnavailable`，退出 101。只调换回放顺序，原断言通过。该对照重现了错误预期，未模拟更改生产投递顺序。
+- 最终夹具在宿主实际收到并核对 current 的请求后扣住应答，才发起 queued 并等到命令回执。两个实时订阅先通过协议查询与 Ping 屏障。用独立越界游标触发 ResyncRequired，核对两份已存在的日志头都为 0，宿主 socket 非阻塞窥读为 EAGAIN。[串行生成器](src/transport/wire/compose/generator.rs) 入队失败会在回执之前写入失败终态。因此注入 65537 字节长度头时，前者仍在等待，后者已入队且未派发。
+- 实时接收按 subscription_id 从待收集合中移除唯一项，逐帧核对 epoch、draft_id、内外 seq 都为 1 及精确错误码 BackendUnavailable。未知、重复、缺失、串台、增量或成功均失败。宿主收到 EOF，之后新增第三个请求仍失败。三份日志头最终均为 1，原连接再次通过查询和 Ping。两条原日志在新认证连接上分别按正反顺序回放，借助 MSG_PEEK 确认第一帧已到达才订第二条，复用实时校验函数并断言实际顺序。未添加睡眠、重试或延长超时。
+
+## 验证结果
+
+沿用下文 D08 环境及相同的格式、Python、连续五轮和四门禁命令。定向命令如下。
+
+```sh
+nice -n 15 cargo test -p hex-daemon --test wire --locked -- generator_lost_framing --test-threads=6
+```
+
+最终夹具定向连续 10/10 通过，每次含一次实时双订阅及两种确定性回放。各次测试耗时 1.27、1.41、1.26、1.26、1.39、1.24、1.38、1.29、1.38、1.25 秒。禁增量 daemon 五轮均用六线程，首轮命中已有产物，未重编译生产代码。
+
+| 六线程轮次 | 构建秒 | 测试秒 | 墙钟秒 | 通过数 | 退出码 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.09 | 5.74 | 5.87 | 24/24 | 0 |
+| 2 | 0.10 | 5.02 | 5.17 | 24/24 | 0 |
+| 3 | 0.10 | 5.14 | 5.28 | 24/24 | 0 |
+| 4 | 0.10 | 5.23 | 5.36 | 24/24 | 0 |
+| 5 | 0.10 | 5.28 | 5.42 | 24/24 | 0 |
+
+定向 fmt 及 fixture rustfmt、Python 判定 4/4、workspace check、workspace clippy 和 DAG 均退出 0，墙钟分别为 0.17、0.03、0.05、0.86、0.70、0.32 秒。全量 `nice -n 15 cargo test -p hex-daemon --locked -- --test-threads=6` 连续两次均 110/110，含 wire 47/47，无忽略，退出 0，墙钟分别为 42.26、41.36 秒。
+
+`git diff --exit-code 96e29110 HEAD -- crates/hex-daemon/src crates/hex-daemon/Cargo.toml Cargo.lock crates/hex-daemon/benches/chat.py crates/hex-daemon/benches/daemon.py` 无差异。生产源码树均为 `4020c156215b8b363c2c17586004a6749c27d680`。未重新链接 release，复核原二进制 SHA-256 仍为 `8215ba1b64ecbdd53e44b33e8da9da9a4c53a102391cee6b74de7028599f9fc2`。下方 96e29110 的性能数据继续适用，包括正文 P95 5.097 ms、两种首启超标和部分 RSS 样本低于历史区间。此次未重测性能。
+
+---
+
 # W1W-DAEMON 离线聊天首正文复验（e60bce5d 后）
 
 分支 `w1w/hex-daemon-wire`，基线 `68145423324c52725fcc557ab8819a5b51d9a645`，本轮从 `e60bce5dcc4bd3a617b088b71b5b523869b65145` 继续。源码与测试提交 `96e29110f90e720616e70684956bc33548770de1`。只调整离线聊天调度并新增真实 UDS 回归，下文保留旧版实测及可复测命令。

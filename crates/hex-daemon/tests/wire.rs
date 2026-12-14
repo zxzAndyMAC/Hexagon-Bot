@@ -3067,27 +3067,136 @@ fn late_generator_after_timeout_does_not_poison_next_job() -> Test {
     late_generator_frame(true)
 }
 
+fn draft_topic(id: &DraftId) -> StreamTopic {
+    StreamTopic::ComposeDraft {
+        draft_id: id.clone(),
+    }
+}
+
+// A cursor beyond the log returns its committed head without consuming a
+// live event. Check the head separately so extra rows cannot hide behind Ping.
+fn assert_draft_head(c: &mut Peer, draft: &DraftId, expected: u32) -> Test {
+    let id = next_id();
+    c.sub(&id, draft_topic(draft), Some(SafeU64::MAX))?;
+    let ServerFrame::ResyncRequired {
+        subscription_id,
+        current_head_seq,
+        ..
+    } = c.read()?
+    else {
+        return Err("expected draft head".into());
+    };
+    assert_eq!(subscription_id.as_str(), id);
+    assert_eq!(current_head_seq, SafeU64::from(expected));
+    Ok(())
+}
+
+// Sequence numbers belong to one ComposeDraft log. Across logs the next
+// frame must match a still-outstanding subscription and its exact draft.
+fn draft_failures(p: &mut Peer, epoch: SafeU64, jobs: &[(&str, &DraftId)]) -> Test<Vec<String>> {
+    let mut pending = jobs.to_vec();
+    let mut order = Vec::new();
+    while !pending.is_empty() {
+        let ServerFrame::StreamEvent {
+            subscription_id,
+            daemon_instance_epoch,
+            seq,
+            payload:
+                StreamPayload::ComposeDraft {
+                    event:
+                        ComposeDraftStreamEvent::DraftFailed {
+                            draft_id,
+                            seq: inner,
+                            error,
+                        },
+                },
+        } = p.read()?
+        else {
+            return Err("expected only DraftFailed".into());
+        };
+        let index = pending
+            .iter()
+            .position(|(id, _)| *id == subscription_id.as_str())
+            .ok_or("duplicate or unknown draft subscription")?;
+        let (label, expected) = pending.swap_remove(index);
+        assert_eq!(daemon_instance_epoch, epoch);
+        assert_eq!(&draft_id, expected);
+        assert_eq!(seq, SafeU64::from(1));
+        assert_eq!(inner, seq);
+        assert_eq!(error.code, ErrorCode::BackendUnavailable);
+        order.push(label.to_owned());
+    }
+    assert_eq!(p.epoch()?, epoch);
+    Ok(order)
+}
+
 #[test]
 fn generator_lost_framing_disables_adapter_for_queued_jobs() -> Test {
+    use nix::sys::socket::{MsgFlags, recv};
+    use std::os::fd::AsRawFd;
     let h = home()?;
     let (d, mut adapter) = composer_daemon(h.path())?;
     let mut c = d.client()?;
     let mut p = d.client()?;
-    for label in ["current", "queued"] {
+    let start = |c: &mut Peer, label: &str| -> Test<DraftId> {
         let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request(label))? else {
             return Err("start".into());
         };
-        p.sub(label, StreamTopic::ComposeDraft { draft_id }, None)?;
-    }
-    let _: serde_json::Value = adapter.read()?;
+        Ok(draft_id)
+    };
+    let current = start(&mut c, "current")?;
+    p.sub("current", draft_topic(&current), None)?;
+    // Hold the serial worker at its first response. Only submit B after
+    // the real adapter has received A. A rejected enqueue would already
+    // have committed DraftFailed by the time B's start ACK arrives.
+    let job: serde_json::Value = adapter.read()?;
+    assert_eq!(job["draft_id"], current.as_str());
+    assert_eq!(job["prompt"], "current");
+    let queued = start(&mut c, "queued")?;
+    assert_ne!(current, queued);
+    p.sub("queued", draft_topic(&queued), None)?;
+    let epoch = p.epoch()?;
+    assert_draft_head(&mut c, &current, 0)?;
+    assert_draft_head(&mut c, &queued, 0)?;
+    assert_eq!(
+        recv(
+            adapter.0.as_raw_fd(),
+            &mut [0],
+            MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT
+        ),
+        Err(nix::errno::Errno::EAGAIN)
+    );
+
     adapter.0.write_all(&65537u32.to_be_bytes())?;
-    for label in ["current", "queued"] {
-        assert!(
-            matches!(p.event(label,1)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftFailed{error,..}} if error.code==ErrorCode::BackendUnavailable)
+    let jobs = [("current", &current), ("queued", &queued)];
+    draft_failures(&mut p, epoch, &jobs)?;
+    // No byte of B reached the adapter before shutdown.
+    assert_eq!(adapter.0.read(&mut [0u8])?, 0);
+    let later = start(&mut c, "after shutdown")?;
+    assert_ne!(later, current);
+    assert_ne!(later, queued);
+    p.sub("later", draft_topic(&later), None)?;
+    draft_failures(&mut p, epoch, &[("later", &later)])?;
+    for draft in [&current, &queued, &later] {
+        assert_draft_head(&mut c, draft, 1)?;
+    }
+
+    // With both logs committed, choose the first replay explicitly. Drive
+    // both orders through the same reader used above for live delivery.
+    for [first, second] in [jobs, [jobs[1], jobs[0]]] {
+        let mut replay = d.client()?;
+        replay.sub(first.0, draft_topic(first.1), None)?;
+        // Observe the first frame on the socket without consuming it.
+        // Do not assume the server polls two subscriptions in FIFO order.
+        assert_eq!(recv(replay.0.as_raw_fd(), &mut [0], MsgFlags::MSG_PEEK)?, 1);
+        replay.sub(second.0, draft_topic(second.1), None)?;
+        assert_eq!(
+            draft_failures(&mut replay, epoch, &jobs)?,
+            [first.0, second.0]
         );
     }
-    assert_eq!(adapter.0.read(&mut [0u8])?, 0);
-    c.epoch()?;
+    assert_eq!(p.epoch()?, epoch);
+    assert_eq!(c.epoch()?, epoch);
     d.stop()
 }
 
