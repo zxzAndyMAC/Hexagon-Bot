@@ -201,7 +201,11 @@
     "targetNewSessionTag": "New session",
     "copyMessage": "Copy message",
     "retryMessage": "Retry turn",
-    "codePlainText": "Plain text"
+    "codePlainText": "Plain text",
+    "countWordOne": "{{count}} word",
+    "countWordOther": "{{count}} words",
+    "countCharOne": "{{count}} character",
+    "countCharOther": "{{count}} characters"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -442,7 +446,15 @@
     "consoleSourceApi": "Console",
     "consoleSourceBrowser": "Browser",
     "networkOriginOnly": "Origin-only summary",
-    "annotatedPinLabel": "Pin #{{n}}"
+    "annotatedPinLabel": "Pin #{{n}}",
+    "noSessionTitle": "Select or start a conversation first",
+    "noSessionHint": "The built-in browser binds to an active conversation. Select an existing chat or start a new one to enable browsing.",
+    "startChatAction": "New Chat",
+    "reopenAction": "Reopen Browser",
+    "closedEmptyHint": "The built-in browser session is currently closed.",
+    "frameLoading": "Loading live page frame…",
+    "frameLoadFailed": "Could not load the latest browser frame. Please try again.",
+    "frameEmpty": "No page frame captured yet."
   },
   "cua": {
     "targetBrowser": "Built-in Browser",
@@ -534,7 +546,7 @@
     "reclaimAction": "Reclaim",
     "reclaimConfirm": "Confirm cleanup",
     "reclaimBlockedShared": "Cleanup blocked: this is your primary working checkout and cannot be reclaimed automatically.",
-    "reclaimBlockedActiveTurns": "Cleanup blocked: {{count}} active turn is still using this worktree. Wait for it to finish first.",
+    "reclaimBlockedActiveTurns": "Cleanup blocked: {{count}} active turns are still using this worktree. Wait for them to finish first.",
     "reclaimBlockedGates": "Cleanup blocked by safety checks ({{count}} pending items).",
     "reclaimBlockedCrossVolume": "Cleanup blocked: moving across volumes failed safely and was rolled back.",
     "reclaimOutcomeUnknown": "Cleanup status could not be confirmed automatically. Inspect the directory before retrying.",
@@ -563,7 +575,9 @@
     "hookFileSha256": "File SHA-256",
     "hookApproveRun": "Approve & Run Hook",
     "hookExecutedToast": "Approved hook executed safely",
-    "hookRejectedToast": "Hook execution was blocked because verification did not match"
+    "hookRejectedToast": "Hook execution was blocked because verification did not match",
+    "reclaimBlockedActiveTurnsOne": "Cleanup blocked: {{count}} active turn is still using this worktree. Wait for it to finish first.",
+    "reclaimBlockedGatesOne": "Cleanup blocked by safety checks ({{count}} pending item)."
   },
   "mcp": {
     "sectionTitle": "Centralized MCP Multiplexer",
@@ -580,7 +594,8 @@
     "actionStop": "Stop",
     "actionReclaim": "Reclaim",
     "actionDoneToast": "Updated MCP server {{name}}",
-    "empty": "No MCP servers configured"
+    "empty": "No MCP servers configured",
+    "cachedToolsOne": "{{count}} cached tool"
   },
   "skills": {
     "sectionTitle": "Registered Skills",
@@ -610,7 +625,8 @@
     "oscExitErr": "Command failed · exit {{code}}",
     "oscRunning": "Command status: {{status}}",
     "backpressureWarn": "Output truncated under heavy load ({{bytes}} dropped)",
-    "emptyOutput": "Terminal ready. Enter a command below to stream output."
+    "emptyOutput": "Terminal ready. Enter a command below to stream output.",
+    "oscCompleted": "Command finished"
   },
   "recovery": {
     "bannerTitle": "Interrupted action needs your confirmation",
@@ -637,7 +653,41 @@
     "precheckOk": "Snapshot precheck verified",
     "lastChecked": "Checked {{time}}",
     "checkNow": "Check Updates",
-    "pendingRecoveryNote": "{{count}} interrupted task(s) waiting for confirmation",
-    "inspectRecovery": "Review Recovery Tasks"
+    "pendingRecoveryNote": "{{count}} interrupted tasks waiting for confirmation",
+    "inspectRecovery": "Review Recovery Tasks",
+    "pendingRecoveryNoteOne": "{{count}} interrupted task waiting for confirmation"
+  },
+  "errors": {
+    "sharedCheckoutProtected": "This primary working checkout is protected and cannot be reclaimed. Select a managed worktree branch instead.",
+    "hookApprovalInvalid": "Hook confirmation expired or file fingerprint changed. Please review and approve the hook plan again.",
+    "browserViewportLimit": "Requested browser viewport exceeded the 4,000,000-pixel engine limit and was adjusted.",
+    "browserSessionClosed": "The built-in browser session is closed. Open or reopen the browser panel first.",
+    "unauthorized": "This action requires desktop host authorization or an active authorized session.",
+    "validationFailed": "The submitted parameters could not be validated. Check your input and try again.",
+    "conflict": "Another operation updated this item first, or a duplicate request is already running.",
+    "notFound": "The requested item could not be found. Refresh and try again.",
+    "rateLimited": "Rate limit reached. Wait a moment and try again.",
+    "quotaExhausted": "Engine quota has been exhausted. Switch engines or wait for quota reset.",
+    "authExpired": "Sign-in session expired. Please sign in again in Engines & Usage.",
+    "backendUnavailable": "The local service or selected engine is temporarily unavailable. Please try again shortly.",
+    "backendBlocked": "This engine binary is blocked by signature verification. Review it in Engines & Usage.",
+    "backendAmbiguous": "Multiple engine binaries were detected. Pin the trusted binary path in Engines & Usage.",
+    "contextOverflow": "The conversation exceeded the engine context window. Start a new chat or switch engines.",
+    "unknownSideEffect": "An in-flight write action could not be verified. Inspect the timeline card before retrying.",
+    "policyHardRefusal": "This action is blocked by safety policy.",
+    "permissionDenied": "Action was cancelled because permission was not granted.",
+    "userCancelled": "Operation was cancelled.",
+    "staleAttempt": "This request was superseded by a newer attempt.",
+    "unboundWorkspaceMemory": "Bind a working directory first before editing workspace memory.",
+    "secretRedactionBlocked": "Sensitive data redaction failed; export was blocked to protect your secrets.",
+    "maxBotHops": "Group conversation reached the maximum Bot handoff limit.",
+    "cuaUnsupported": "Background automation is not supported in the current environment.",
+    "cuaPermissionMissing": "Required macOS Accessibility or Screen Recording permission is missing.",
+    "cuaFocusLost": "Automation paused because window focus changed.",
+    "browserUnavailable": "Built-in browser runtime is currently unavailable. Check your local browser package and retry.",
+    "protocolVersionMismatch": "Desktop app and local service versions do not match. Please restart Hexagon.",
+    "invalidFrame": "Received an invalid message from the local service. Please try again.",
+    "unsupported": "This operation is not supported in the current mode.",
+    "internal": "Something went wrong while completing this request. Please try again."
   }
 }

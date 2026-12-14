@@ -201,7 +201,11 @@
     "targetNewSessionTag": "新会话",
     "copyMessage": "复制消息",
     "retryMessage": "重试本轮",
-    "codePlainText": "纯文本"
+    "codePlainText": "纯文本",
+    "countWordOne": "{{count}} 个词",
+    "countWordOther": "{{count}} 个词",
+    "countCharOne": "{{count}} 个字符",
+    "countCharOther": "{{count}} 个字符"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -442,7 +446,15 @@
     "consoleSourceApi": "控制台",
     "consoleSourceBrowser": "浏览器日志",
     "networkOriginOnly": "仅保留来源摘要",
-    "annotatedPinLabel": "标注 #{{n}}"
+    "annotatedPinLabel": "标注 #{{n}}",
+    "noSessionTitle": "请先选择或新建对话",
+    "noSessionHint": "内置浏览器会绑定到当前活动对话。请先选择已有对话或新建对话以启用内置浏览器。",
+    "startChatAction": "新建对话",
+    "reopenAction": "重新打开浏览器",
+    "closedEmptyHint": "内置浏览器会话当前已关闭。",
+    "frameLoading": "正在加载实时页面画面…",
+    "frameLoadFailed": "无法加载最新的浏览器画面，请重试。",
+    "frameEmpty": "尚未捕获页面画面。"
   },
   "cua": {
     "targetBrowser": "内置浏览器",
@@ -534,8 +546,8 @@
     "reclaimAction": "清理回收",
     "reclaimConfirm": "确认清理",
     "reclaimBlockedShared": "已阻止清理：这是你的主工作目录，无法自动回收。",
-    "reclaimBlockedActiveTurns": "已阻止清理：仍有 {{count}} 个进行中的对话回合在使用该工作树，请等待完成后重试。",
-    "reclaimBlockedGates": "已阻止清理：安全守门检测到 {{count}} 项未完成状态。",
+    "reclaimBlockedActiveTurns": "无法清理：仍有 {{count}} 个进行中的回合正在使用该工作树，请等待完成后重试。",
+    "reclaimBlockedGates": "安全检查未通过，已阻止清理（尚有 {{count}} 项待处理）。",
     "reclaimBlockedCrossVolume": "已阻止清理：跨卷移动未通过校验，已安全回滚原目录。",
     "reclaimOutcomeUnknown": "无法自动确认清理结果，请先人工核查目录后再重试。",
     "worktreeCreatedToast": "已为分支 {{branch}} 创建独立工作树",
@@ -563,7 +575,9 @@
     "hookFileSha256": "文件 SHA-256",
     "hookApproveRun": "确认并执行钩子",
     "hookExecutedToast": "已通过核验并安全执行仓库钩子",
-    "hookRejectedToast": "钩子校验未通过，已阻止执行"
+    "hookRejectedToast": "钩子校验未通过，已阻止执行",
+    "reclaimBlockedActiveTurnsOne": "无法清理：仍有 {{count}} 个进行中的回合正在使用该工作树，请等待完成后重试。",
+    "reclaimBlockedGatesOne": "安全检查未通过，已阻止清理（尚有 {{count}} 项待处理）。"
   },
   "mcp": {
     "sectionTitle": "集中式 MCP 复用器",
@@ -580,7 +594,8 @@
     "actionStop": "停止",
     "actionReclaim": "回收",
     "actionDoneToast": "已更新 MCP 服务 {{name}}",
-    "empty": "尚未配置任何 MCP 服务"
+    "empty": "尚未配置任何 MCP 服务",
+    "cachedToolsOne": "{{count}} 个已缓存工具"
   },
   "skills": {
     "sectionTitle": "已注册 Skills 能力索引",
@@ -610,7 +625,8 @@
     "oscExitErr": "命令执行失败 · 退出码 {{code}}",
     "oscRunning": "命令状态：{{status}}",
     "backpressureWarn": "高负载下输出已截断（已丢弃 {{bytes}}）",
-    "emptyOutput": "受管终端已就绪，在下方输入命令即可实时流式查看输出。"
+    "emptyOutput": "受管终端已就绪，在下方输入命令即可实时流式查看输出。",
+    "oscCompleted": "命令已完成"
   },
   "recovery": {
     "bannerTitle": "重启前有中断操作需要你确认",
@@ -637,7 +653,41 @@
     "precheckOk": "升级前数据库快照校验通过",
     "lastChecked": "检查于 {{time}}",
     "checkNow": "检查更新",
-    "pendingRecoveryNote": "当前有 {{count}} 项重启恢复任务待确认",
-    "inspectRecovery": "查看恢复任务"
+    "pendingRecoveryNote": "有 {{count}} 项中断任务等待确认",
+    "inspectRecovery": "查看恢复任务",
+    "pendingRecoveryNoteOne": "有 {{count}} 项中断任务等待确认"
+  },
+  "errors": {
+    "sharedCheckoutProtected": "当前主工作目录受保护，无法直接回收；请改选受管工作树分支。",
+    "hookApprovalInvalid": "确认已过期或脚本指纹已变化，请重新检查并批准钩子计划。",
+    "browserViewportLimit": "请求的浏览器视口超过了 4,000,000 像素引擎上限，已自动调整。",
+    "browserSessionClosed": "内置浏览器会话尚未打开或已关闭，请先打开或重新开启浏览器面板。",
+    "unauthorized": "此操作需要桌面宿主授权或有效的已授权会话。",
+    "validationFailed": "提交的参数未通过校验，请检查输入后重试。",
+    "conflict": "已有其他操作抢先更新了该条目，或存在重复请求正在执行。",
+    "notFound": "未找到对应条目，请刷新后重试。",
+    "rateLimited": "已触发频率限制，请稍后再试。",
+    "quotaExhausted": "引擎额度已用尽，请切换备用引擎或等待额度恢复。",
+    "authExpired": "登录状态已过期，请前往「引擎与用量」重新登录。",
+    "backendUnavailable": "本地服务或所选引擎暂时不可用，请稍后重试。",
+    "backendBlocked": "该引擎程序未通过签名校验，已被阻止。请在「引擎与用量」中查看。",
+    "backendAmbiguous": "检测到多个同名引擎程序，请在「引擎与用量」中指定可信路径。",
+    "contextOverflow": "当前对话超出了引擎上下文上限，请新建对话或切换引擎。",
+    "unknownSideEffect": "有正在进行的写入操作结果尚未确认，请在时间线卡片中核查后再重试。",
+    "policyHardRefusal": "该操作已被安全策略拦截。",
+    "permissionDenied": "未获得所需权限，操作已取消。",
+    "userCancelled": "操作已取消。",
+    "staleAttempt": "该请求已被更新的尝试取代。",
+    "unboundWorkspaceMemory": "请先绑定工作目录，再编辑工作区记忆。",
+    "secretRedactionBlocked": "敏感信息脱敏失败，已阻止导出以保护密钥安全。",
+    "maxBotHops": "群聊已达到 Bot 接力次数上限。",
+    "cuaUnsupported": "当前环境不支持后台自动化操控。",
+    "cuaPermissionMissing": "缺少 macOS 辅助功能或屏幕录制权限。",
+    "cuaFocusLost": "窗口焦点已变化，自动化操控已暂停。",
+    "browserUnavailable": "内置浏览器运行环境暂不可用，请检查本地浏览器包后重试。",
+    "protocolVersionMismatch": "桌面应用与本地服务版本不一致，请重启 Hexagon。",
+    "invalidFrame": "收到来自本地服务的无效消息，请重试。",
+    "unsupported": "当前模式不支持此操作。",
+    "internal": "完成此请求时遇到异常，请稍后重试。"
   }
 }

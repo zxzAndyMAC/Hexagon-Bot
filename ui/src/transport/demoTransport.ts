@@ -2,6 +2,7 @@
 // Exercises all Views 1-4 contracts directly against @hexagon/protocol-ts types.
 import {
   assertSafeU64,
+  MAX_BROWSER_FRAME_CHUNK_BYTES,
   MAX_SAFE_JS_INTEGER,
   MEMORY_UNDO_WINDOW_MS,
   MIN_SUPPORTED_PROTOCOL_VERSION,
@@ -59,6 +60,11 @@ import {
   type WorkspaceScope,
   type WorktreeSummary,
 } from '@hexagon/protocol-ts'
+import {
+  browserPhysicalPixels,
+  DEFAULT_BROWSER_VIEWPORT,
+  MAX_BROWSER_PHYSICAL_PIXELS,
+} from '@/lib/browserViewport'
 import {
   makeDemoWorkspaceFromPath,
   type BoundWorkspaceScope,
@@ -136,7 +142,126 @@ interface DemoBrowserSessionState {
 }
 
 const DEMO_DEFAULT_BROWSER_URL = 'http://localhost:1420/demo-app'
-const DEMO_DEFAULT_VIEWPORT: BrowserViewport = { width: 1280, height: 800, dpr_milli: 2000 }
+const DEMO_DEFAULT_VIEWPORT: BrowserViewport = { ...DEFAULT_BROWSER_VIEWPORT }
+
+function crc32(bytes: Uint8Array): number {
+  let c = 0xffffffff
+  for (let i = 0; i < bytes.length; i += 1) {
+    c ^= bytes[i]
+    for (let k = 0; k < 8; k += 1) {
+      c = (c >>> 1) ^ (0xedb88320 & -(c & 1))
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0
+}
+
+function makePngChunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length)
+  const view = new DataView(out.buffer)
+  view.setUint32(0, data.length, false)
+  for (let i = 0; i < 4; i += 1) {
+    out[4 + i] = type.charCodeAt(i)
+  }
+  out.set(data, 8)
+  const crc = crc32(out.subarray(4, 8 + data.length))
+  view.setUint32(8 + data.length, crc, false)
+  return out
+}
+
+/**
+ * Builds a standards-compliant 1x1 PNG with an ancillary `tEXt` metadata chunk sized above
+ * `MAX_BROWSER_FRAME_CHUNK_BYTES` (32 KiB) so DemoTransport & Vitest exercise multi-chunk
+ * `read_browser_frame_chunk` -> `Uint8Array` -> `Blob` -> `URL.createObjectURL` end-to-end.
+ */
+function buildDemoMultiChunkPng(): Uint8Array {
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const ihdr = makePngChunk(
+    'IHDR',
+    new Uint8Array([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]),
+  )
+  // Valid zlib stream for 1x1 RGBA pixel (filter byte 0 + #e5e7ebff)
+  const idat = makePngChunk(
+    'IDAT',
+    new Uint8Array([0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff]),
+  )
+  const textPayload = new Uint8Array(36_000)
+  const prefix = 'Comment\0Hexagon Demo Frame '
+  for (let i = 0; i < prefix.length; i += 1) {
+    textPayload[i] = prefix.charCodeAt(i)
+  }
+  textPayload.fill(0x2e, prefix.length)
+  const textChunk = makePngChunk('tEXt', textPayload)
+  const iend = makePngChunk('IEND', new Uint8Array(0))
+
+  const total = sig.length + ihdr.length + idat.length + textChunk.length + iend.length
+  const png = new Uint8Array(total)
+  let offset = 0
+  for (const part of [sig, ihdr, idat, textChunk, iend]) {
+    png.set(part, offset)
+    offset += part.length
+  }
+  return png
+}
+
+const DEMO_FRAME_PNG_BYTES = buildDemoMultiChunkPng()
+
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+function bytesToBase64(bytes: Uint8Array): string {
+  if (typeof btoa === 'function') {
+    let bin = ''
+    const step = 0x4000
+    for (let i = 0; i < bytes.length; i += step) {
+      const slice = bytes.subarray(i, Math.min(bytes.length, i + step))
+      bin += String.fromCharCode(...slice)
+    }
+    return btoa(bin)
+  }
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0
+    const triple = (b0 << 16) | (b1 << 8) | b2
+    out += BASE64_ALPHABET[(triple >> 18) & 0x3f]
+    out += BASE64_ALPHABET[(triple >> 12) & 0x3f]
+    out += i + 1 < bytes.length ? BASE64_ALPHABET[(triple >> 6) & 0x3f] : '='
+    out += i + 2 < bytes.length ? BASE64_ALPHABET[triple & 0x3f] : '='
+  }
+  return out
+}
+
+/**
+ * Truncates an auto-generated Bot/Group/Session title on clean clause, whitespace, or CJK
+ * punctuation boundaries without ever slicing ASCII words (e.g. `"thre"`) or CJK phrases
+ * (e.g. `"三位成"`) mid-word.
+ */
+export function formatDraftTitle(prompt: string, maxLen = 48): string {
+  const normalized = prompt.replace(/\s+/g, ' ').trim()
+  if (!normalized) return 'Custom Specialist'
+  const chars = Array.from(normalized)
+  if (chars.length <= maxLen) return normalized
+
+  const slice = chars.slice(0, maxLen).join('')
+  const minClausePos = Math.max(10, Math.floor(maxLen * 0.45))
+
+  // 1. Prefer clean clause punctuation boundaries (`:`, `：`, `,`, `，`, `。`, `;`, `；`, `—`).
+  for (let i = slice.length - 1; i >= minClausePos; i -= 1) {
+    if (/[：:，,。.;；—–]/.test(slice[i])) {
+      const candidate = slice.slice(0, i).trim()
+      if (candidate.length >= minClausePos) return candidate
+    }
+  }
+
+  // 2. Next prefer whitespace word boundaries for Latin/spaced scripts so no word is cut in half.
+  const lastSpace = slice.lastIndexOf(' ')
+  if (lastSpace >= minClausePos) {
+    return slice.slice(0, lastSpace).replace(/[：:，,。.;；—–-]+$/, '').trim()
+  }
+
+  // 3. For unbroken CJK strings exceeding maxLen, fall back cleanly on code-point boundary.
+  return slice.replace(/[：:，,。.;；—–-]+$/, '').trim() || 'Custom Specialist'
+}
 
 function extractSafeOrigin(rawUrl: string): string {
   try {
@@ -1319,7 +1444,7 @@ export class DemoTransport implements HexClient {
       viewport: { ...bs.viewport },
       viewport_box: { x: 0, y: 0, width: bs.viewport.width, height: bs.viewport.height },
       origin: extractSafeOrigin(bs.url),
-      png_byte_len: 48_240,
+      png_byte_len: DEMO_FRAME_PNG_BYTES.byteLength,
       captured_at_ms: ts,
     }
     bs.latestFrame = frame
@@ -1549,6 +1674,42 @@ export class DemoTransport implements HexClient {
           session_id: req.session_id,
           state: bs?.state ?? 'closed',
           frame: bs?.latestFrame ? { ...bs.latestFrame } : null,
+        }
+      }
+
+      case 'read_browser_frame_chunk': {
+        const bs = this.browserSessions.get(req.session_id)
+        if (!bs || bs.state !== 'ready' || !bs.latestFrame || bs.latestFrame.frame_id.sequence !== req.sequence) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: 'Browser frame sequence not found',
+            retryable: false,
+            recovery_action: { kind: 'retry' },
+          })
+        }
+        const totalBytes = DEMO_FRAME_PNG_BYTES.byteLength
+        const maxBytes = Math.min(req.max_bytes, MAX_BROWSER_FRAME_CHUNK_BYTES)
+        if (maxBytes <= 0 || req.offset < 0 || req.offset >= totalBytes) {
+          throw new ProtocolErrorException({
+            code: 'validation_failed',
+            message: 'Invalid browser frame chunk offset or max_bytes',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const end = Math.min(totalBytes, req.offset + maxBytes)
+        const slice = DEMO_FRAME_PNG_BYTES.subarray(req.offset, end)
+        const done = end >= totalBytes
+        return {
+          op: 'browser_frame_chunk',
+          session_id: req.session_id,
+          sequence: req.sequence,
+          mime_type: 'image/png',
+          total_bytes: totalBytes,
+          offset: req.offset,
+          data_base64: bytesToBase64(slice),
+          next_offset: done ? null : end,
+          done,
         }
       }
 
@@ -1823,7 +1984,7 @@ export class DemoTransport implements HexClient {
         snap.summary.last_seq = userSeq
         snap.summary.updated_at_ms = ts
         if (snap.entries.length === 0 && req.text.trim()) {
-          snap.summary.title = req.text.trim().slice(0, 42)
+          snap.summary.title = formatDraftTitle(req.text, 48)
         }
         snap.entries.push({
           seq: userSeq,
@@ -2094,8 +2255,8 @@ export class DemoTransport implements HexClient {
               ? false
               : /group|squad|team|群|チーム|equipo|équipe/i.test(req.request.prompt)
         const wantsThreeMembers =
-          wantsGroup && /\b3\b|3\s*(members?|bots?|位|名|人|miembros|membres|membros)/i.test(req.request.prompt)
-        const cleanTitle = req.request.prompt.trim().slice(0, 28) || 'Custom Specialist'
+          wantsGroup && /\b3\b|three|三位|三名|三人|3\s*(members?|bots?|位|名|人|miembros|membres|membros)/i.test(req.request.prompt)
+        const cleanTitle = formatDraftTitle(req.request.prompt, 48)
         const readyCount = this.backends.filter((b) => b.ui_status.primary === 'ready').length
         const draftBots = wantsGroup
           ? [
@@ -2715,6 +2876,14 @@ export class DemoTransport implements HexClient {
       }
 
       case 'open_browser_session': {
+        if (req.viewport && browserPhysicalPixels(req.viewport) > MAX_BROWSER_PHYSICAL_PIXELS) {
+          throw new ProtocolErrorException({
+            code: 'validation_failed',
+            message: 'Browser viewport exceeds 4,000,000 physical pixel limit',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
         const bs = this.ensureDemoBrowserSession(req.session_id, req.viewport)
         if (req.viewport) bs.viewport = { ...req.viewport }
         bs.state = 'ready'
@@ -2784,6 +2953,14 @@ export class DemoTransport implements HexClient {
         } else if (req.action.kind === 'reload') {
           bs.docEpoch += 1
         } else if (req.action.kind === 'set_viewport') {
+          if (browserPhysicalPixels(req.action.viewport) > MAX_BROWSER_PHYSICAL_PIXELS) {
+            throw new ProtocolErrorException({
+              code: 'validation_failed',
+              message: 'Browser viewport exceeds 4,000,000 physical pixel limit',
+              retryable: false,
+              recovery_action: { kind: 'none' },
+            })
+          }
           bs.viewport = { ...req.action.viewport }
         }
         bs.frameSeq += 1
@@ -2828,8 +3005,8 @@ export class DemoTransport implements HexClient {
 
       case 'annotate_browser_element': {
         const bs = this.ensureDemoBrowserSession(req.session_id)
-        const px = Math.round(req.point.x ?? 64)
-        const py = Math.round(req.point.y ?? 120)
+        const px = Math.floor(req.point.x ?? 64)
+        const py = Math.floor(req.point.y ?? 120)
         const matched =
           py < 105
             ? {

@@ -10,6 +10,7 @@ import type {
   WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -31,9 +32,13 @@ function formatReclaimNotice(outcome: WorktreeReclaimOutcome, t: (k: string, opt
     case 'rejected_shared_checkout':
       return t('git.reclaimBlockedShared')
     case 'rejected_active_turns':
-      return t('git.reclaimBlockedActiveTurns', { count: outcome.active_turns })
+      return outcome.active_turns === 1
+        ? t('git.reclaimBlockedActiveTurnsOne', { count: outcome.active_turns })
+        : t('git.reclaimBlockedActiveTurns', { count: outcome.active_turns })
     case 'rejected_gates_failed':
-      return t('git.reclaimBlockedGates', { count: outcome.failures.length })
+      return outcome.failures.length === 1
+        ? t('git.reclaimBlockedGatesOne', { count: outcome.failures.length })
+        : t('git.reclaimBlockedGates', { count: outcome.failures.length })
     case 'cross_volume_rename_blocked':
       return t('git.reclaimBlockedCrossVolume')
     case 'outcome_unknown':
@@ -185,13 +190,25 @@ export function WorktreeGitHubPanel({
 
   const gitWorkspace = workspace.kind === 'git_repo' ? workspace : null
   const scopeId = gitWorkspace?.scope_id ?? null
-  const repoSlug = gitWorkspace ? `hexagon-org/${gitWorkspace.display_name}` : ''
+  const safeRepoName = gitWorkspace
+    ? readableWorkspaceName(gitWorkspace, t('chat.workspaceBoundLabel'))
+    : ''
+  const repoSlug = gitWorkspace ? `hexagon-org/${safeRepoName}` : ''
 
   useEffect(() => {
+    // W2-QA-FIX-UI (B2): clear stale local branch-switch/create drafts and any reclaim notice
+    // belonging to a different workspace scope whenever `scopeId` changes, then refresh worktrees.
+    setSwitchingId(null)
+    setSwitchBranchDraft('')
+    setNewBranch('')
+    const notice = useAppStore.getState().worktreeReclaimNotice
+    if (notice && notice.workspaceScopeId !== scopeId) {
+      clearWorktreeReclaimNotice()
+    }
     if (!scopeId) return
     void refreshWorktrees(scopeId)
     void fetchGitHubSummary(scopeId, repoSlug)
-  }, [scopeId, repoSlug, refreshWorktrees, fetchGitHubSummary])
+  }, [scopeId, repoSlug, refreshWorktrees, fetchGitHubSummary, clearWorktreeReclaimNotice])
 
   // Hard progressive-disclosure guard: 100% hidden when workspace is not a Git repo!
   if (!gitWorkspace || !scopeId) {
@@ -200,8 +217,12 @@ export function WorktreeGitHubPanel({
 
   const worktrees: WorktreeSummary[] = worktreesByScope[scopeId] ?? []
   const githubSummary = githubSummaryByScope[scopeId] ?? null
-  const reclaimText = worktreeReclaimNotice
-    ? formatReclaimNotice(worktreeReclaimNotice.outcome, t)
+  const scopedReclaimNotice =
+    worktreeReclaimNotice && worktreeReclaimNotice.workspaceScopeId === scopeId
+      ? worktreeReclaimNotice
+      : null
+  const reclaimText = scopedReclaimNotice
+    ? formatReclaimNotice(scopedReclaimNotice.outcome, t)
     : null
 
   const primaryWorktree = worktrees[0] ?? null
