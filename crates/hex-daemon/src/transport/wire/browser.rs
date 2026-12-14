@@ -460,6 +460,52 @@ impl Kernel {
         }
         result
     }
+    // Caller holds the exclusive slot, from matching the wire frame through
+    // copying the response. Only the stored engine ID names the observation.
+    // A read can lose its link without proving that cleanup ever happened.
+    fn validate_snapshot(&self, active: &mut Active, key: br::FrameId) -> Result<()> {
+        active.engine.check_ready(&core(&active.id)?).map_err(map)?;
+        match active.engine.validate_frame(key) {
+            Ok(()) => Ok(()),
+            Err(B::StaleFrame) => {
+                active.latest = None;
+                self.resources
+                    .browser
+                    .publish(&active.owner, State::Ready, None, None)?;
+                self.changes.notify();
+                Ok(())
+            }
+            Err(e) => Err(map(e)),
+        }
+    }
+    pub(super) fn frame_summary(&self, s: &Session, id: SessionId) -> Result<R> {
+        let (_, mut event) = self.browser_status(s, &id)?;
+        // Opening and Closing, and subscriptions to lifecycle changes, must
+        // remain observable while a command holds the driver.
+        if let Some(frame) = &event.latest_frame {
+            let owner = self.browser_owner(s, &id)?;
+            let mut slot = self
+                .resources
+                .browser
+                .slot
+                .try_lock()
+                .map_err(|_| Error::Stale)?;
+            let active = slot
+                .active
+                .as_mut()
+                .filter(|a| a.owner == owner)
+                .ok_or(Error::Stale)?;
+            let key = active.frame(&frame.frame_id)?;
+            self.validate_snapshot(active, key)?;
+            event.latest_frame = active.summary();
+            require(self.browser_owner(s, &id)? == owner)?;
+        }
+        Ok(R::BrowserFrameSummary {
+            session_id: id,
+            state: event.state,
+            frame: event.latest_frame,
+        })
+    }
     pub(super) fn frame_chunk(
         &self,
         s: &Session,
@@ -470,7 +516,7 @@ impl Kernel {
     ) -> Result<R> {
         let owner = self.browser_owner(s, &id)?;
         valid((1..=MAX_BROWSER_FRAME_CHUNK_BYTES).contains(&max.get()))?;
-        let slot = self
+        let mut slot = self
             .resources
             .browser
             .slot
@@ -485,20 +531,24 @@ impl Kernel {
         if slot.driver.is_none() && slot.verification.is_none() {
             return Err(Error::Rpc(ErrorCode::BrowserUnavailable));
         }
+        // Close takes the active session out of the slot before draining.
+        // Never ask a closed engine to validate an old snapshot.
         let active = slot
             .active
-            .as_ref()
+            .as_mut()
             .filter(|a| a.owner == owner)
             .ok_or_else(missing)?;
-        active.engine.check_ready(&core(&id)?).map_err(map)?;
-        let (shot, frame) = active
+        let (shot, _) = active
             .latest
             .as_ref()
             .filter(|(_, f)| f.frame_id.sequence == sequence)
             .ok_or_else(missing)?;
-        let png = shot.host_png();
         let start = usize::try_from(offset.get()).map_err(|_| Error::Invalid)?;
-        valid(start <= png.len())?;
+        valid(start <= shot.host_png().len())?;
+        let key = shot.id;
+        self.validate_snapshot(active, key)?;
+        let (shot, frame) = active.latest.as_ref().ok_or_else(missing)?;
+        let png = shot.host_png();
         let end = png.len().min(start + max.get() as usize);
         let done = end == png.len();
         let data_base64 = base64(&png[start..end]);

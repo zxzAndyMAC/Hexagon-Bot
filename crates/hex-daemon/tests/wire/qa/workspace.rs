@@ -395,6 +395,19 @@ fn qa_equivalent_skills() -> Test {
     assert!(!enabled()?);
     d.stop()
 }
+fn assert_surviving_roots(d: &Daemon, live: &WorkspaceScope) -> Test {
+    let manifests = skills(d, None, None)?;
+    assert_eq!(manifests.len(), 2);
+    assert!(
+        manifests
+            .iter()
+            .any(|m| m.name == "qa-shared" && m.scope == SkillScope::Global)
+    );
+    assert!(manifests.iter().any(|m| m.name == "qa-live"
+        && matches!(&m.scope, SkillScope::Workspace {workspace_scope_id} if Some(workspace_scope_id) == live.scope_id())));
+    Ok(())
+}
+
 #[test]
 fn qa_replaced_directory_is_not_a_catalog() -> Test {
     let h = home()?;
@@ -405,17 +418,11 @@ fn qa_replaced_directory_is_not_a_catalog() -> Test {
     skill(&other.join(".hexagon"), "qa-gone")?;
     skill(&main.join(".hexagon"), "qa-live")?;
     let dead = pick(&d, &other)?;
-    pick(&d, &main)?;
+    let live = pick(&d, &main)?;
     assert_eq!(skills(&d, None, None)?.len(), 3);
     fs::rename(&other, h.path().join("previous"))?;
     fs::write(&other, "no directory")?;
-    let remaining = skills(&d, None, None)?;
-    assert_eq!(remaining.len(), 2);
-    assert!(
-        remaining
-            .iter()
-            .all(|m| matches!(m.name.as_str(), "qa-live" | "qa-shared"))
-    );
+    assert_surviving_roots(&d, &live)?;
     refused(
         &d,
         Q::ListSkills {
@@ -451,17 +458,11 @@ fn qa_broken_linked_checkout_is_not_a_catalog() -> Test {
     skill(&other.join(".hexagon"), "qa-live")?;
     skill(&linked.join(".hexagon"), "qa-orphan")?;
     let dead = pick(&d, &linked)?;
-    pick(&d, &other)?;
+    let live = pick(&d, &other)?;
     assert_eq!(skills(&d, None, None)?.len(), 3);
     fs::rename(&main, h.path().join("moved-repo"))?;
     assert!(linked.join(".git").is_file());
-    let visible = skills(&d, None, None)?;
-    assert_eq!(visible.len(), 2);
-    assert!(
-        visible
-            .iter()
-            .all(|m| matches!(m.name.as_str(), "qa-live" | "qa-shared"))
-    );
+    assert_surviving_roots(&d, &live)?;
     refused(
         &d,
         Q::ListSkills {

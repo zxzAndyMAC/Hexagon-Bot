@@ -351,14 +351,7 @@ impl Kernel {
                 offset,
                 max_bytes,
             } => self.frame_chunk(s, session_id, sequence, offset, max_bytes),
-            Q::GetBrowserFrameSummary { session_id } => {
-                let (_, event) = self.browser_status(s, &session_id)?;
-                Ok(R::BrowserFrameSummary {
-                    session_id,
-                    state: event.state,
-                    frame: event.latest_frame,
-                })
-            }
+            Q::GetBrowserFrameSummary { session_id } => self.frame_summary(s, session_id),
             Q::GetBrowserDiagnostics { session_id, limit } => {
                 self.diagnostics(s, session_id, limit)
             }
