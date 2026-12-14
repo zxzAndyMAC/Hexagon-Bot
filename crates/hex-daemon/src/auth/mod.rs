@@ -64,9 +64,12 @@ pub struct Session {
     gate: Uuid,
     id: Uuid,
     local: bool,
-    generation: Mutex<Option<u64>>,
+    generation: Arc<Mutex<Option<u64>>>,
 }
 impl Session {
+    pub(crate) fn lifetime(&self) -> std::sync::Weak<Mutex<Option<u64>>> {
+        Arc::downgrade(&self.generation)
+    }
     pub fn subject(&self) -> Uuid {
         self.id
     }
@@ -106,7 +109,7 @@ impl AuthGate {
             gate: self.id,
             id: Uuid::now_v7(),
             local,
-            generation: Mutex::new(Some(0)),
+            generation: Arc::new(Mutex::new(Some(0))),
         }
     }
     /// Reservation for a paired remote transport. No P1 machine privileges.

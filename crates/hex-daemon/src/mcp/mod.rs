@@ -128,6 +128,8 @@ pub fn process_rss(pid: u32) -> Result<u64> {
         .ok_or(Error::Invalid)
 }
 struct Slot {
+    lifetime: std::sync::Weak<Mutex<Option<u64>>>,
+    generation: u64,
     fsm: McpServerFsm,
     worker: Option<stdio::Worker>,
 }
@@ -150,6 +152,16 @@ impl Pool {
         let now = self.now();
         for slot in self.slots.values_mut() {
             let Some(w) = &slot.worker else { continue };
+            // A closed or rotated principal may no longer keep its process
+            // (and the credential in that process) alive until idle expiry.
+            let live = slot
+                .lifetime
+                .upgrade()
+                .is_some_and(|g| g.lock().is_ok_and(|v| *v == Some(slot.generation)));
+            if !live {
+                slot.stop(now);
+                continue;
+            }
             if w.finished() {
                 slot.stop(now);
                 continue;
@@ -380,6 +392,8 @@ impl Client<'_> {
                 cached_tool_index: tools.iter().map(Tool::summary).collect::<Result<_>>()?,
             };
             let slot = p.slots.entry(self.key.clone()).or_insert_with(|| Slot {
+                lifetime: self.s.lifetime(),
+                generation: self.generation,
                 fsm: McpServerFsm::new(spec),
                 worker: None,
             });

@@ -236,3 +236,26 @@ fn seventeenth_call_hits_backpressure_while_active_calls_survive_idle_deadline()
     })?;
     Ok(())
 }
+
+#[test]
+fn session_rotation_reaps_only_the_revoked_identity() -> Test {
+    let d = tempfile::tempdir()?;
+    let db = Store::open(d.path())?;
+    let (gate, a) = host()?;
+    let challenge = gate.challenge()?;
+    let proof = AppKey::new([11; 32]).prove(challenge.bytes());
+    let b = gate.accept(challenge, &proof)?;
+    let cfg = config();
+    let first = db.mcp(&gate, &a, &cfg)?;
+    let second = db.mcp(&gate, &b, &cfg)?;
+    first.cache(index())?;
+    assert!(second.tools()?.is_empty());
+    second.cache(index())?;
+    let old = first.call("run", json!("pid"))?.as_u64().ok_or("pid")? as u32;
+    let kept = second.call("run", json!("pid"))?;
+    gate.rotate(&a)?;
+    db.sample_mcp()?;
+    assert!(process_rss(old).is_err());
+    assert_eq!(second.call("run", json!("pid"))?, kept);
+    Ok(())
+}
