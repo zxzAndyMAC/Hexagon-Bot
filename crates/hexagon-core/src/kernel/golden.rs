@@ -318,8 +318,9 @@ pub fn extract_legacy_stream_at(run: &LegacyRun, approve: bool, root: &str) -> V
     // pending_questions 的 rowid 形状是字符串主键 id（qid）——该表以
     // TEXT id 为行键，provenance 的 rowid 槽填行键原值（数值 rowid 只
     // 在 INTEGER-PK 表使用；直查数值 rowid 要绕 cards.rs 属主读路径，
-    // 被否决——D04 纪律 cfg(test) 不豁免）。
-    prov.push(json!({"table": "pending_questions", "rowid": run.permission_qid}));
+    // 被否决——D04 纪律 cfg(test) 不豁免）。表名引用属主单源常量
+    // （D04 字面扫描对齐——check-arch 自捕修复，门禁误伤面归零）。
+    prov.push(json!({"table": crate::cards::TABLE_PENDING_QUESTIONS, "rowid": run.permission_qid}));
     // permission_resolved：driver decision record（第 4 级 oracle）。
     facts.push(json!({
         "kind": "permission_resolved",

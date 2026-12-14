@@ -126,6 +126,11 @@ impl CardState {
     }
 }
 
+/// 表名单源（D04 门禁对齐）：pending_questions 的物理表名只许在属主
+/// 模块字面量出现——引用方（如 golden forensic provenance）一律用本常量，
+/// 不得在己侧重写字面量（重写=写路径门禁的误伤面+改名时的漂移洞）。
+pub(crate) const TABLE_PENDING_QUESTIONS: &str = "pending_questions";
+
 /// 一行卡的读取视图。
 #[derive(Debug, Clone)]
 pub struct Card {
