@@ -4,12 +4,14 @@ import { createRoot, type Root } from 'react-dom/client'
 import type {
   CuaEmergencyStopAck,
   DebugLogStatus,
+  QueryRequest,
   ServerFrame,
   SessionSummary,
   StreamPayload,
   WorkspaceScope,
 } from '@hexagon/protocol-ts'
 import { TauriTransport, type TauriBridge } from './tauriTransport'
+import { DemoTransport } from './demoTransport'
 import { ProtocolErrorException } from './client'
 import { makeDemoWorkspaceFromPath, WORKSPACE_SCOPE_ID_RE } from '@/lib/workspaceScope'
 import { App } from '@/App'
@@ -1955,5 +1957,27 @@ describe('TauriTransport locked IPC contract & W1W resync/security guardrails', 
 
     await act(async () => root.unmount())
     host.remove()
+  })
+
+  it('DemoTransport.query fails closed with ProtocolErrorException on unknown query op', async () => {
+    const demo = new DemoTransport()
+    try {
+      let caught: unknown = null
+      try {
+        await demo.query({ op: 'unknown_future_query_op' } as unknown as QueryRequest)
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(ProtocolErrorException)
+      const protoErr = (caught as ProtocolErrorException).protocolError
+      expect(protoErr).toEqual({
+        code: 'unsupported',
+        message: 'Unsupported query op in DemoTransport: unknown_future_query_op',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    } finally {
+      demo.dispose()
+    }
   })
 })
