@@ -70,14 +70,17 @@ impl Transport for UnixStream {
         Ok(buf)
     }
     fn transmit(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > MAX_FRAME {
-            return Err(Error::Invalid);
-        }
-        let mut data = zeroize::Zeroizing::new(Vec::with_capacity(4 + bytes.len()));
-        data.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        data.extend_from_slice(bytes);
-        Ok(self.write_all(&data)?)
+        Ok(self.write_all(&encode_frame(bytes)?)?)
     }
+}
+fn encode_frame(bytes: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    if bytes.len() > MAX_FRAME {
+        return Err(Error::Invalid);
+    }
+    let mut data = zeroize::Zeroizing::new(Vec::with_capacity(4 + bytes.len()));
+    data.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    data.extend_from_slice(bytes);
+    Ok(data)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -772,10 +775,13 @@ impl Request {
             | Undo(f, ..)
             | Search(f, _)
             | Intent(f, _)
-            | Receipt(f, ..)
             | Resume(f)
             | Cancel(f)
             | Switch(f, _) => Some(f.session),
+            // An authenticated attempt-scoped write may reconcile a prior
+            // intent after revocation. Store::receipt checks the full fence,
+            // key and digest in one UPDATE, without any directory access.
+            Receipt(..) => None,
             // Historical event reads confer no execution.
             _ => None,
         }

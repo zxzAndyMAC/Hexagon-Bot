@@ -118,6 +118,50 @@ fn cancel_blocked_and_queued_interrupts_host_before_next_job_even_mid_frame() ->
 }
 
 #[test]
+fn saturated_host_cannot_block_writer_or_reuse_a_poisoned_stream() -> Test {
+    let h = home()?;
+    let (host, mut child) = UnixStream::pair()?;
+    // Fill only the daemon-to-host direction before handing off the FD.
+    // The host never drains it until after the failure and the next request.
+    child.set_nonblocking(true)?;
+    let mut filled = 0;
+    loop {
+        match child.write(&[0; 4096]) {
+            Ok(0) => return Err("closed pair".into()),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    assert!(filled > 0);
+    child.set_nonblocking(false)?;
+    let ready = serde_json::json!({"type":"ready","version":1,"offline_fallback":true});
+    let (d, mut host) = composer_pair(h.path(), Some(ready), (host, child))?;
+    let mut c = d.client()?;
+    let mut other = d.client()?;
+    let at = Instant::now();
+    let id = start(&mut c, "blocked")?;
+    c.sub("blocked", draft_topic(&id), None)?;
+    other.query(Q::ListBoundWorkspaces)?;
+    assert!(matches!(c.event("blocked",1)?,StreamPayload::ComposeDraft{
+        event:ComposeDraftStreamEvent::DraftFailed{draft_id,error,..}
+    } if draft_id==id && error.code==ErrorCode::BackendUnavailable));
+    assert!(at.elapsed() < Duration::from_secs(2));
+    let draft = other.draft(ComposeDraftKind::Bot)?;
+    assert_eq!(draft.rationale, "Offline template · no model connected");
+    let mut remaining = Vec::new();
+    host.0.read_to_end(&mut remaining)?;
+    assert!(remaining.len() <= filled + 65540);
+    assert!(
+        !remaining
+            .windows(draft.draft_id.as_str().len())
+            .any(|w| w == draft.draft_id.as_str().as_bytes())
+    );
+    assert_draft_head(&mut c, &id, 1)?;
+    d.stop()
+}
+
+#[test]
 fn opt_in_disconnect_or_framing_loss_fails_current_then_labels_offline() -> Test {
     let h = home()?;
     for disconnect in [false, true] {
@@ -196,13 +240,25 @@ fn unbind_cancels_scoped_proposals_and_stops_generator() -> Test {
     let A::ComposeDraftStarted { draft_id: b } = c.cmd(request())? else {
         return Err("start".into());
     };
-    let _: serde_json::Value = host.read()?;
+    assert_eq!(host.read::<serde_json::Value>()?["draft_id"], b.as_str());
+    let t = Instant::now();
     d.client()?.unbind(&scope)?;
     assert_eq!(
         host.read::<serde_json::Value>()?,
         serde_json::json!({"type":"cancel","draft_id":b})
     );
+    assert!(t.elapsed() < Duration::from_secs(2));
     host.send(&serde_json::json!({"type":"cancelled","draft_id":b}))?;
+    host.send(&answer(&b, "delta"))?;
+    host.send(&answer(&b, "ready"))?;
+    let next = start(&mut c, "unrelated")?;
+    assert_eq!(host.read::<serde_json::Value>()?["draft_id"], next.as_str());
+    host.send(&answer(&next, "ready"))?;
+    c.sub("next", draft_topic(&next), None)?;
+    assert!(
+        matches!(c.event("next",1)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftReady{draft_id,..}} if draft_id==next)
+    );
+    c.unsub("next")?;
     cancelled(&mut c, &a, 2)?;
     cancelled(&mut c, &b, 1)?;
     assert_eq!(

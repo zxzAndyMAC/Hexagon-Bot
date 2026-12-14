@@ -89,6 +89,10 @@ impl Line {
         Ok(bytes)
     }
 }
+enum Source<'a> {
+    Wire(Option<&'a hex_protocol::WorkspaceScopeId>),
+    Native(Fence),
+}
 #[derive(Clone)]
 pub(super) struct Logs {
     path: std::path::PathBuf,
@@ -193,7 +197,7 @@ impl Logs {
             failure: error.map(Failure::from),
             marks_us: Some(marks),
         };
-        let _ = self.write(row, None);
+        let _ = self.write(row, Source::Native(f));
     }
     pub(super) fn trace(
         &self,
@@ -223,6 +227,9 @@ impl Logs {
             failure: None,
             marks_us: None,
         };
-        let _ = self.write(row, session.and_then(|s| s.workspace.scope_id()));
+        let _ = self.write(
+            row,
+            Source::Wire(session.and_then(|s| s.workspace.scope_id())),
+        );
     }
 }

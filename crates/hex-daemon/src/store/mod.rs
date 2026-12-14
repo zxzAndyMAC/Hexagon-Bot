@@ -263,7 +263,9 @@ impl Store {
         self.db.write(move |db| {
             if db.execute(
                 "UPDATE effects SET status='Committed',digest=?1 WHERE turn_id=?2 AND
-                 attempt_id=?3 AND action_key=?4 AND (digest IS NULL OR digest=?1) AND
+                 attempt_id=?3 AND action_key=?4 AND
+                 ((status='OutcomeUnknown' AND digest IS NULL) OR
+                  (status='Committed' AND digest=?1)) AND
                  EXISTS(SELECT 1 FROM turns t JOIN attempts a ON a.turn_id=t.id WHERE
                  t.id=?2 AND a.id=?3 AND t.session_id=?5 AND t.bot_id=?6 AND
                  a.attempt_epoch=?7 AND a.backend_id=?8)",

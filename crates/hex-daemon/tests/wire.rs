@@ -25,6 +25,15 @@ impl Daemon {
         Self::configured(home, debug, false, None)
     }
     fn configured(home: &Path, debug: bool, staged: bool, search: Option<&Path>) -> Test<Self> {
+        Self::in_directory(home, home, debug, staged, search)
+    }
+    fn in_directory(
+        home: &Path,
+        cwd: &Path,
+        debug: bool,
+        staged: bool,
+        search: Option<&Path>,
+    ) -> Test<Self> {
         let root = home.join(".hexagon/v2/run");
         std::fs::create_dir_all(root.parent().ok_or("root")?)?;
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hex-daemon"));
@@ -42,7 +51,7 @@ impl Daemon {
             cmd.env("PATH", path);
         }
         let mut child = cmd
-            .current_dir(home)
+            .current_dir(cwd)
             .env("HOME", home)
             .env("HEX_DEBUG", if debug { "1" } else { "0" })
             .stdin(Stdio::piped())
@@ -2423,10 +2432,16 @@ fn composer_daemon(h: &Path) -> Test<(Daemon, Peer)> {
     composer_ready(h, Some(serde_json::json!({"type":"ready","version":1})))
 }
 fn composer_ready(h: &Path, ready: Option<serde_json::Value>) -> Test<(Daemon, Peer)> {
+    composer_pair(h, ready, UnixStream::pair()?)
+}
+fn composer_pair(
+    h: &Path,
+    ready: Option<serde_json::Value>,
+    (host, child): (UnixStream, UnixStream),
+) -> Test<(Daemon, Peer)> {
     use std::os::fd::OwnedFd;
     let root = h.join(".hexagon/v2/run");
     std::fs::create_dir_all(root.parent().ok_or("root")?)?;
-    let (host, child) = UnixStream::pair()?;
     host.set_read_timeout(Some(Duration::from_secs(4)))?;
     let child = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
         .arg(&root)
@@ -3461,3 +3476,5 @@ fn offline_text_follows_committed_count_and_leaves_time_to_switch() -> Test {
 mod bindings;
 #[path = "wire/cancel.rs"]
 mod cancel;
+#[path = "wire/native.rs"]
+mod native;

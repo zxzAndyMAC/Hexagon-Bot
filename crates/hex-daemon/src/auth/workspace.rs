@@ -27,20 +27,38 @@ pub(crate) struct Selection {
 
 impl AuthGate {
     pub(crate) fn select(&self, session: &Session, raw: &str) -> Result<Selection> {
+        self.select_with(session, raw, |path| Resolved::resolve(Some(path)))
+    }
+    fn select_with(
+        &self,
+        session: &Session,
+        raw: &str,
+        resolve: impl FnOnce(&Path) -> Result<Resolved>,
+    ) -> Result<Selection> {
         // The local application key proves the host, not a picker gesture.
         // Renderer isolation belongs to the native host before this RPC.
-        let permit = self.issue(session, session.id, Op::Write, Duration::from_secs(1))?;
+        // Discovery has its own two-second deadline. Verify the caller
+        // before probing, but never hold a lock or spend a write permit
+        // while Git runs. A rotated session must start a fresh selection.
+        let generation = self.state(session)?.ok_or(Error::Denied)?;
+        if !session.local {
+            return Err(Error::Denied);
+        }
         let path = Path::new(raw);
         if !path.is_absolute() || raw.chars().any(char::is_control) {
             return Err(Error::Invalid);
         }
         let selected = path.canonicalize().map_err(|_| Error::Invalid)?;
         let directory = fingerprint(&selected).map_err(|_| Error::Invalid)?;
-        let resolved = Resolved::resolve(Some(&selected)).map_err(|_| Error::Invalid)?;
+        let resolved = resolve(&selected).map_err(|_| Error::Invalid)?;
         if path.canonicalize()? != selected || directory != fingerprint(&selected)? {
             return Err(Error::Denied);
         }
         let id = resolved.id().ok_or(Error::Invalid)?;
+        let permit = self.issue(session, session.id, Op::Write, Duration::from_secs(1))?;
+        if permit.generation != generation {
+            return Err(Error::Denied);
+        }
         self.consume(session, session.id, Op::Write, permit)?;
         Ok(Selection {
             directory,
@@ -237,4 +255,66 @@ pub(crate) fn native(store: &Store, session: SessionId) -> Result<Option<String>
         return Err(Error::Denied);
     }
     Ok(scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_discovery_preserves_the_one_second_write_budget() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let path = tmp.path().to_str().ok_or(Error::Invalid)?;
+        let gate = AuthGate::new([42; 32]);
+        let challenge = gate.challenge()?;
+        let proof = AppKey::new([42; 32]).prove(challenge.bytes());
+        let session = gate.accept(challenge, &proof)?;
+        let initial = gate.issue(&session, session.id, Op::Write, Duration::from_secs(1))?;
+        let selection = gate.select_with(&session, path, |path| {
+            let result = Resolved::resolve(Some(path))?;
+            // Simulate discovery taking longer than the permit but less than
+            // the Git deadline. No race or inter-thread ordering is involved.
+            std::thread::sleep(Duration::from_millis(1100));
+            Ok(result)
+        });
+        assert!(
+            gate.consume(&session, session.id, Op::Write, initial)
+                .is_err()
+        );
+        assert!(selection?.id()?.as_str().starts_with("dir-"));
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_requires_the_same_live_local_generation() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let path = tmp.path().to_str().ok_or(Error::Invalid)?;
+        let gate = AuthGate::new([42; 32]);
+        let session = gate.session(true);
+        let remote = gate.remote();
+        let reject = |s: &Session| {
+            let invoked = std::cell::Cell::new(false);
+            assert!(matches!(
+                gate.select_with(s, path, |_| {
+                    invoked.set(true);
+                    Err(Error::Invalid)
+                }),
+                Err(Error::Denied)
+            ));
+            assert!(!invoked.get());
+        };
+        reject(&remote);
+        reject(&AuthGate::new([42; 32]).session(true));
+        for change in [AuthGate::rotate, AuthGate::revoke] {
+            assert!(matches!(
+                gate.select_with(&session, path, |path| {
+                    change(&gate, &session)?;
+                    Resolved::resolve(Some(path))
+                }),
+                Err(Error::Denied)
+            ));
+        }
+        reject(&session);
+        Ok(())
+    }
 }

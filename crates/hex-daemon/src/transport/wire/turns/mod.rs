@@ -80,8 +80,8 @@ impl Engine {
                         let importing = lane.pending.is_some();
                         let started = Instant::now();
                         match store.db.write(move |db| {
-                            // Unbind may already have terminated this lane between ticks.
-                            Active::get(db, &lane.active.turn_id)?;
+                            // advance first checks this exact lane against the
+                            // live row, including revocations between ticks.
                             lane.advance(db)?;
                             let s = if enabled {
                                 Some(SessionSummary::get(db, &lane.active.session_id)?)

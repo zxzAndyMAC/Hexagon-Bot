@@ -2,6 +2,8 @@
 //! Its output is a proposal only. It cannot select paths, tools, permissions,
 //! backend identifiers or run actions. One bounded request at a time.
 use super::*;
+#[cfg(test)]
+mod races;
 use crate::transport::send;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -240,13 +242,47 @@ impl Adapter {
                 continue;
             }
             let mut buf = zeroize::Zeroizing::new([0; 4096]);
-            let n = self
+            let n = match self
                 .io
-                .read(&mut buf[..(need - self.partial.len()).min(4096)])?;
+                .read(&mut buf[..(need - self.partial.len()).min(4096)])
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                result => result?,
+            };
             if n == 0 {
                 return Err(Error::Eof);
             }
             self.partial.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    fn deliver(&mut self, job: &Job, store: &Store) -> Result<bool> {
+        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(job).map_err(|_| Error::Invalid)?);
+        let frame = crate::transport::encode_frame(&bytes)?;
+        let mut io = self.io.try_clone()?;
+        let id = job.draft_id.clone();
+        // Cancel and unbind commit on this same writer. Keep the final
+        // check and first delivery in one turn, without taking a queue lock
+        // or waiting for the host. A short write poisons the entire stream.
+        enum Delivery {
+            Revoked,
+            Sent,
+            Broken,
+        }
+        let delivery = store.db.call(move |db| {
+            if Draft::get(db, &id)?.status != Status::Generating {
+                return Ok(Delivery::Revoked);
+            }
+            if matches!(io.write(&frame), Ok(n) if n == frame.len()) {
+                Ok(Delivery::Sent)
+            } else {
+                Ok(Delivery::Broken)
+            }
+        })?;
+        match delivery {
+            Delivery::Revoked => Ok(false),
+            Delivery::Sent => Ok(true),
+            Delivery::Broken => self.disable(),
         }
     }
 
@@ -255,8 +291,12 @@ impl Adapter {
             return Err(Error::Exhausted);
         }
         self.retired.retain(|_, until| Instant::now() < *until);
-        if self.retired.len() >= 8 || send(&mut self.io, job).is_err() {
+        if self.retired.len() >= 8 {
             return self.disable();
+        }
+        if !self.deliver(job, store)? {
+            // Revoked before first delivery. There is no host job to retire.
+            return Ok(());
         }
         // A terminal envelope removes the ID even on validation failure.
         self.retired
@@ -336,10 +376,8 @@ impl Adapter {
                 }
                 continue;
             };
-            // The row is authoritative even when cancellation beat enqueue.
-            if !generating(&store, &job.draft_id)? {
-                continue;
-            }
+            #[cfg(test)]
+            races::dequeued(&job.prompt);
             let result = self.generate(&job, &store, &listener);
             if let Some(until) = self.retired.get_mut(&job.draft_id) {
                 *until = Instant::now() + RESPONSE;
@@ -445,6 +483,10 @@ impl Generator {
             return Ok(None);
         };
         io.set_write_timeout(Some(Duration::from_secs(2)))?;
+        // On Darwin a full socketpair can block send(MSG_DONTWAIT).
+        // Set O_NONBLOCK on the shared file description after the bounded
+        // handshake. Reads already poll the socket and the wake channel.
+        io.set_nonblocking(true)?;
         let disabled = Arc::new(AtomicBool::new(false));
         let offline = fallback.then(|| disabled.clone());
         let (wake, control) = UnixStream::pair()?;
