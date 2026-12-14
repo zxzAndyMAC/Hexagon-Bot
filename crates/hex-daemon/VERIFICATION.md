@@ -425,3 +425,109 @@ components of this launch. All 30 observations in order, in milliseconds
 8.174584 6.971542 6.685292 6.885458 7.366209 7.451291
 7.004916 7.209500 7.106000 6.854542 6.825500 8.661416
 ```
+
+## Follow-up after 604bc19f · cancellation, batch ownership and quotas
+
+The locked release was built from clean commit
+`72deb7ea54fe103659aadb9b97e5c7e0e8fb3f34` on `w1a/hex-daemon`, directly
+after `604bc19f387a5bfd031b2fd81f26bdfa378d6ecf`. Paths in the review index
+are relative to crates/hex-daemon. The procedure at the top still applies.
+
+### Regression index
+
+| Public behavior | Initial failure | Fix and retained evidence |
+| --- | --- | --- |
+| Revoke after independent cancellation | tests/daemon.rs 1096. After an injected cancellation write failure, another authenticated client cancelled the original attempt and began a new turn. Revoke still returned pending=true | src/store/mod.rs 284 and src/transport/onboarding.rs 243. The writer checks the session, turn, bot, epoch, attempt and backend, both cancelled statuses and the attempt fence in one immediate transaction. Proven cancellation produces no second event. An independent switch, even followed by cancelling the successor, does not prove the old cancellation. The successor accepts a write, and the unproven account stays unavailable. Ordinary Cancel retains its stale check |
+| Mixed synchronous and async Delta | tests/daemon.rs 1171 and 1199. With a shared successful commit, the first async acknowledgement contained ordinal 3 instead of 1. A stale rejection also lost the pending ordinals and returned the peer fence | src/transport/mod.rs 240. Only the requested ordinal is removed. Other members retain the fence, result and order in the bounded client queue. The successful case requires exactly one event with both text fragments at seq 2. The interleaved case checks both peer and stale memberships, including two noncontiguous ordinals per fence |
+| Same-batch rejection | tests/daemon.rs 1241 adds a deterministic negative control | An isolated SQLite trigger rejects only the joined text. A split would commit the synchronous fragment and fail the test. The synchronous call receives rejection, ordinal 1 remains available through batch_ack, and the next acknowledgement is ordinal 3. Only the marker appears in the event stream |
+| Local quota data | tests/store.rs 256 initially failed with E0609 and E0308 against the placeholder provider snapshot | src/telemetry_store.rs 34 and 97. Telemetry::latest returns StoredQuota with account UUID, remaining units, source and the local exact-source flag. The test reopens the ledger, checks two accounts, zero and u32::MAX, all three sources, a later estimate and a missing account. No provider scope or window is fabricated |
+
+The cancellation and batch cases use actual authenticated Unix sockets.
+Only synthetic credentials and private test stores are involved. The
+fault triggers inject failures. All assertions about cancellation, writes
+and acknowledgements observe public responses. The four targeted tests
+passed three successive runs in 3.41, 1.79 and 1.70 wall seconds.
+
+```sh
+# Use the exported environment from the top of this file.
+nice -n 15 cargo test --locked -p hex-daemon --test daemon -- legacy_delta_consumes rejected_mixed_batch rejection_of_a_joined synthetic_keychain --test-threads=6
+nice -n 15 cargo test --locked -p hex-daemon --test store -- latest_quota late_usage
+```
+
+### Integration with 22863387cb48
+
+Read-only comparison used git show at
+`22863387cb48676dfb72b969770d192e5cb274a5`. No combined build, rebase or
+merge was performed. During integration keep that revision's entire
+`crates/hex-daemon/src/lib.rs` codec module at lines 14–34, including
+the imports at 15–17 and the Unsupported response at 27–31. Keep this
+branch's external module declarations. The incoming ClientFrame in
+`crates/hex-protocol/src/frames.rs` lines 362–382 adds Query, Command,
+Subscribe and Unsubscribe. Taking the old Ping-only match wholesale
+would be non-exhaustive. The codec block on this branch remains identical
+to the original 5b2ada02 block. No additional protocol is implemented.
+The new `crates/hex-telemetry/src/quota.rs` lines 64–82 lack provider_id
+and remaining_units. The stored projection no longer constructs that type.
+The original store::is_authoritative function still reads the authoritative
+field common to both versions. StoredQuota only describes a local observation.
+It does not grant permission to enforce a provider quota.
+
+### Local gates on 72deb7ea
+
+All checks below exited 0. Wall seconds include lock waits.
+
+| Command | Result | Seconds |
+| --- | --- | ---: |
+| Targeted cargo fmt check | hex-daemon | 0.10 |
+| Standalone rustfmt check | tests/fixture/agent.rs | 0.03 |
+| Python benchmark decision tests | 4 passed | 0.11 |
+| Workspace check | 8 packages, all targets | 1.55 |
+| Workspace Clippy | All targets, warnings denied | 1.41 |
+| Workspace Clippy locked | Same with locked resolution | 0.21 |
+| Workspace DAG | workspace policy OK, resolved graph OK | 0.38 |
+| Package tests | 61 passed, zero failed, ignored or filtered | 16.31 |
+
+Cargo counts 1 crash, 1 auth, 22 daemon, 7 memory, 7 platform, 4 property,
+11 store and 8 compile-fail tests. The Python suite also runs inside one
+daemon test.
+
+### Release benchmark on 72deb7ea
+
+The workspace was `/Users/andyzheng/orca/workspaces/hexagon/w1a-daemon-impl`.
+The fresh release build took 4.50 seconds. The measured binary was
+`/Volumes/HexagonBuildCache/cargo-target/release/hex-daemon`. This path
+is shared and mutable. Use the commands at the top to check the digest.
+The same Mac, environment, empty run directories, authenticated proof
+endpoint, nearest-rank calculation and idle sampling procedure were used.
+No launch was discarded. The first process took 1.265833 ms in Popen,
+462.335792 ms between Popen return and connection, and 0.133875 ms to
+verify the server proof. The middle interval includes OS and application
+work. This release did not instrument main entry.
+
+| Metric | N | Min | P50 | P95 | P99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Process to verified readiness, ms | 30 | 6.5988 | 6.9048 | 18.9105 | 463.7355 | 463.7355 |
+| Popen, ms | 30 | 0.9608 | 1.1302 | 2.6931 | 5.0474 | 5.0474 |
+| Popen return to connect, ms | 30 | 5.4272 | 5.7256 | 15.7545 | 462.3358 | 462.3358 |
+| Connect to verified proof, ms | 30 | 0.0772 | 0.0906 | 0.2205 | 2.1192 | 2.1192 |
+| Authenticated Ping, ms | 10000 | 0.0116 | 0.0153 | 0.0206 | 0.0254 | 0.1020 |
+| Idle RSS, decimal MB | 480 | 6.6355 | 6.6355 | 6.6519 | 6.6519 | 6.6519 |
+
+The SHA-256 before and after measurement was
+`e579633bc7fa8a9c6d5591a85803604a9b0a5644ac1fcc63c10270b07a414e3e`.
+The benchmark exited **1** in 180.82 seconds. All 30 processes reached
+readiness and exited after Shutdown. The first exceeded 100 ms and the
+other 29 passed. Ping P99 was below 1 ms. Every RSS sample fell below
+10 MB, outside the 10–25 MB range. No padding was added. Temporary
+directories were scoped to their runs. The final process check found no
+matching daemon or fixture.
+
+External readiness observations in acquisition order, milliseconds
+
+```text
+463.735500 6.682667 6.763833 6.893125 6.930292 6.942041
+7.013375 6.808541 6.770125 6.889417 6.717041 6.598833
+6.754417 6.637000 18.910541 18.141208 15.894750 13.819166
+7.995625 7.961458 8.009625 8.167709 7.351250 6.904792
+6.752875 6.861416 6.927083 6.832708 7.503750 6.830417
+```
