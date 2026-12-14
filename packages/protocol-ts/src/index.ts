@@ -46,11 +46,13 @@ export function getStreamDeliveryMode(topic: StreamTopic): StreamDeliveryMode {
   switch (topic.kind) {
     case "session_timeline":
     case "compose_draft":
+    case "pty_output":
       return "append_only_log";
     case "backend_status":
     case "usage_micro_card":
     case "cua_status":
     case "cua_global_status":
+    case "browser_status":
       return "snapshot";
   }
 }
@@ -189,8 +191,23 @@ export function encodeClientFrame(frame: ClientFrame): string {
   if (frame.type === "subscribe" && frame.since_seq !== undefined && frame.since_seq !== null) {
     assertSafeU64(frame.since_seq, "since_seq");
   }
-  if (frame.type === "command" && frame.command.op === "ack_cua_shortcut_ready") {
-    assertSafeU64(frame.command.instance_epoch, "instance_epoch");
+  if (frame.type === "command") {
+    if (frame.command.op === "ack_cua_shortcut_ready") {
+      assertSafeU64(frame.command.instance_epoch, "instance_epoch");
+    } else if (frame.command.op === "annotate_browser_element") {
+      assertSafeU64(frame.command.frame_id.target_generation, "frame_id.target_generation");
+      assertSafeU64(frame.command.frame_id.document_epoch, "frame_id.document_epoch");
+      assertSafeU64(frame.command.frame_id.sequence, "frame_id.sequence");
+    } else if (frame.command.op === "dispatch_browser_input") {
+      assertSafeU64(frame.command.action.frame_id.target_generation, "action.frame_id.target_generation");
+      assertSafeU64(frame.command.action.frame_id.document_epoch, "action.frame_id.document_epoch");
+      assertSafeU64(frame.command.action.frame_id.sequence, "action.frame_id.sequence");
+    } else if (frame.command.op === "execute_approved_scm_hook") {
+      for (const identity of frame.command.verified_identities) {
+        assertSafeU64(identity.device_id, "verified_identities.device_id");
+        assertSafeU64(identity.inode, "verified_identities.inode");
+      }
+    }
   }
   return JSON.stringify(frame);
 }

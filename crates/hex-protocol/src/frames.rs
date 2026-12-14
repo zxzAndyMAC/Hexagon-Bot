@@ -14,16 +14,32 @@ use crate::bot_group::{
     SoulPolishMode, SoulPolishResult, ToolPermissionProfile,
 };
 use crate::cua_browser::{
-    CuaControlAction, CuaEmergencyStopAck, CuaGlobalSnapshot, CuaRunSnapshot,
+    BrowserAnnotationDraft, BrowserDiagnosticsSnapshot, BrowserFrameSummary, BrowserInputAction,
+    BrowserNavigationAction, BrowserSessionLifecycleState, BrowserStatusEvent, BrowserViewport,
+    CuaControlAction, CuaEmergencyStopAck, CuaGlobalSnapshot, CuaRunSnapshot, FrameId, ImagePoint,
+};
+use crate::harness_mcp::{
+    McpServerControlAction, McpServerSummary, SecretRefDescriptor, SkillBindingSummary,
+    SkillManifestSummary,
 };
 use crate::primitives::{
-    BackendId, BotId, CredentialHandleId, CuaRunId, DraftId, ExecutionHostId, FallbackChainId,
-    GroupId, MemoryId, ProcessCleanupStatus, ProtocolError, ProtocolVersionInfo, RequestId,
-    SafeU64, SessionId, SubscriptionId, TurnId, WorkspaceScopeId,
+    ActionId, BackendId, BotId, CommandId, CredentialHandleId, CuaRunId, DraftId, ExecutionHostId,
+    FallbackChainId, GroupId, HookPlanId, McpServerId, MemoryId, ProcessCleanupStatus,
+    ProtocolError, ProtocolVersionInfo, PtySessionId, RequestId, SafeU64, SessionId, Sha256Hex,
+    SubscriptionId, TurnId, WorkspaceScopeId, WorktreeId,
+};
+use crate::pty_terminal::{PtyDimensions, PtyInputLane, PtySessionSummary, PtyStreamEvent};
+use crate::scm_github::{
+    GitHubQueryKind, GitHubSummaryPage, HookApprovalRequestSummary, HookExecutionOutcome,
+    HookFileIdentity, ScmAccountScope, ScmHookActionKind, ScmRequestPriority,
+    WorktreeReclaimOutcome, WorktreeReclaimStage, WorktreeSummary,
 };
 use crate::session::{
     CanonicalSessionSnapshot, MessageAttachment, MidTurnSwitchPolicy, SessionSummary,
     SessionTarget, StreamDeltaEvent, WorkspaceScope,
+};
+use crate::upgrade_recovery::{
+    RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot, UpgradeStatusSnapshot,
 };
 
 /// Read-only `Query` channel requests across Views 1-4.
@@ -71,6 +87,41 @@ pub enum QueryRequest {
     },
     CuaGlobalSnapshot,
     DebugLogStatus,
+
+    // Wave 2A: Built-in Debug & CSP-Immune Annotation Browser (`hex-browser`)
+    GetBrowserFrameSummary {
+        session_id: SessionId,
+    },
+    GetBrowserDiagnostics {
+        session_id: SessionId,
+        limit: Option<u32>,
+    },
+
+    // D16/D18: Git Worktree Lifecycle & GitHub Ecosystem (`hex-daemon::scm`)
+    ListWorktrees {
+        workspace_scope_id: WorkspaceScopeId,
+    },
+    FetchGitHubSummary {
+        account_scope: ScmAccountScope,
+        repository: String,
+        query: GitHubQueryKind,
+        priority: ScmRequestPriority,
+    },
+
+    // D18/D19: Centralized MCP Multiplexer & Layered Skills (`hex-daemon::mcp` & `skills`)
+    ListMcpServers {
+        workspace_scope_id: Option<WorkspaceScopeId>,
+    },
+    ListSkills {
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        bot_id: Option<BotId>,
+    },
+
+    // D21: Hot-Upgrade Snapshot Status & Restart Self-Recovery Queue (`hex-daemon::upgrade`)
+    GetUpgradeStatus,
+    ListRecoveryCheckpoints {
+        include_terminal: bool,
+    },
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -125,6 +176,34 @@ pub enum QueryResponse {
     },
     DebugLogStatus {
         status: DebugLogStatus,
+    },
+    BrowserFrameSummary {
+        session_id: SessionId,
+        state: BrowserSessionLifecycleState,
+        frame: Option<BrowserFrameSummary>,
+    },
+    BrowserDiagnostics {
+        diagnostics: BrowserDiagnosticsSnapshot,
+    },
+    WorktreeList {
+        workspace_scope_id: WorkspaceScopeId,
+        worktrees: Vec<WorktreeSummary>,
+    },
+    GitHubSummary {
+        summary: Box<GitHubSummaryPage>,
+    },
+    McpServerList {
+        servers: Vec<McpServerSummary>,
+    },
+    SkillCatalog {
+        manifests: Vec<SkillManifestSummary>,
+        bindings: Vec<SkillBindingSummary>,
+    },
+    UpgradeStatus {
+        status: UpgradeStatusSnapshot,
+    },
+    RecoveryCheckpointList {
+        queue: RecoveryQueueSnapshot,
     },
 }
 
@@ -292,6 +371,117 @@ pub enum CommandRequest {
     ClearDebugLogs {
         workspace_scope_id: Option<WorkspaceScopeId>,
     },
+
+    // Wave 2A: Built-in Debug & CSP-Immune Annotation Browser (`hex-browser`)
+    OpenBrowserSession {
+        session_id: SessionId,
+        viewport: Option<BrowserViewport>,
+    },
+    CloseBrowserSession {
+        session_id: SessionId,
+    },
+    NavigateBrowser {
+        session_id: SessionId,
+        action: BrowserNavigationAction,
+    },
+    CaptureBrowserFrame {
+        session_id: SessionId,
+    },
+    AnnotateBrowserElement {
+        session_id: SessionId,
+        frame_id: FrameId,
+        point: ImagePoint,
+        user_note: String,
+    },
+    DispatchBrowserInput {
+        session_id: SessionId,
+        action: BrowserInputAction,
+    },
+
+    // D16/D18: Git Worktree Lifecycle & Human-Confirmed Push/Setup Hook TOCTOU Gate
+    CreateManagedWorktree {
+        workspace_scope_id: WorkspaceScopeId,
+        branch_name: String,
+        base_ref: Option<String>,
+        account_scope: Option<ScmAccountScope>,
+    },
+    SwitchWorktreeBranch {
+        worktree_id: WorktreeId,
+        branch_name: String,
+    },
+    /// Two-stage managed worktree reclaim transition.
+    ///
+    /// Contract invariant: `hex-daemon::scm` MUST refuse `CheckoutKind::SharedCheckout` and
+    /// any worktree with active turns fail-closed.
+    ReclaimManagedWorktree {
+        worktree_id: WorktreeId,
+        stage: WorktreeReclaimStage,
+    },
+    PrepareScmHookPlan {
+        worktree_id: WorktreeId,
+        action: ScmHookActionKind,
+        hooks_enabled_by_user: bool,
+    },
+    /// Triggers Push or Worktree Setup execution after human review of `(device_id, inode, sha256)`
+    /// hook identities.
+    ///
+    /// Security boundary: NEVER carries a serialized `Authorized<HumanPrincipal, ApproveOp>`;
+    /// `hex-daemon::auth` mints and consumes the native human permit internally and rescans files.
+    ExecuteApprovedScmHook {
+        plan_id: HookPlanId,
+        worktree_id: WorktreeId,
+        expected_combined_digest: Sha256Hex,
+        verified_identities: Vec<HookFileIdentity>,
+        hooks_enabled_by_user: bool,
+    },
+
+    // D18/D19: Centralized MCP Multiplexer & Bot Skill Bindings
+    ControlMcpServer {
+        server_id: McpServerId,
+        action: McpServerControlAction,
+    },
+    BindBotSkill {
+        bot_id: BotId,
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        skill_name: String,
+        content_digest: Sha256Hex,
+        credential_ref: Option<SecretRefDescriptor>,
+    },
+    UnbindBotSkill {
+        bot_id: BotId,
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        skill_name: String,
+    },
+
+    // D18: Pure-Rust PTY & Express Lane Input
+    StartPtySession {
+        session_id: Option<SessionId>,
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        dimensions: PtyDimensions,
+        initial_label: Option<String>,
+    },
+    WritePtyInput {
+        pty_session_id: PtySessionId,
+        data: String,
+        lane: PtyInputLane,
+    },
+    ResizePtySession {
+        pty_session_id: PtySessionId,
+        dimensions: PtyDimensions,
+    },
+    TerminatePtySession {
+        pty_session_id: PtySessionId,
+        force: bool,
+    },
+
+    // D21: One-Click Human Resolution for `OutcomeUnknown` / `PendingHumanApproval` Checkpoints
+    ResolveRecoveryCheckpoint {
+        command_id: CommandId,
+        action_id: ActionId,
+        decision: RecoveryHumanDecision,
+        /// Fresh command identifier supplied when confirming a post-human-review resume.
+        new_command_id: Option<CommandId>,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -406,6 +596,76 @@ pub enum CommandResponse {
     DebugLogsCleared {
         freed_bytes: SafeU64,
     },
+    BrowserSessionOpened {
+        session_id: SessionId,
+        state: BrowserSessionLifecycleState,
+        viewport: BrowserViewport,
+    },
+    BrowserSessionClosed {
+        session_id: SessionId,
+        state: BrowserSessionLifecycleState,
+        cleanup: ProcessCleanupStatus,
+    },
+    BrowserNavigated {
+        session_id: SessionId,
+        viewport: BrowserViewport,
+        outcome_unknown: bool,
+    },
+    BrowserFrameCaptured {
+        frame: BrowserFrameSummary,
+    },
+    BrowserElementAnnotated {
+        draft: Box<BrowserAnnotationDraft>,
+    },
+    BrowserInputDispatched {
+        session_id: SessionId,
+        frame_id: FrameId,
+        dispatched: bool,
+        outcome_unknown: bool,
+    },
+    WorktreeCreated {
+        worktree: WorktreeSummary,
+    },
+    WorktreeSwitched {
+        worktree: WorktreeSummary,
+    },
+    WorktreeReclaimed {
+        worktree_id: WorktreeId,
+        outcome: WorktreeReclaimOutcome,
+    },
+    ScmHookPlanPrepared {
+        plan: HookApprovalRequestSummary,
+        requires_human_approval: bool,
+    },
+    ScmHookExecuted {
+        outcome: HookExecutionOutcome,
+    },
+    McpServerUpdated {
+        server: McpServerSummary,
+    },
+    BotSkillBindingUpdated {
+        binding: SkillBindingSummary,
+    },
+    PtySessionStarted {
+        pty: PtySessionSummary,
+    },
+    PtyInputAccepted {
+        pty_session_id: PtySessionId,
+        accepted_bytes: SafeU64,
+        lane: PtyInputLane,
+    },
+    PtySessionResized {
+        pty_session_id: PtySessionId,
+        dimensions: PtyDimensions,
+    },
+    PtySessionTerminated {
+        pty_session_id: PtySessionId,
+        cleanup: ProcessCleanupStatus,
+    },
+    RecoveryCheckpointResolved {
+        entry: RecoveryCheckpointSummary,
+        applied_decision: RecoveryHumanDecision,
+    },
 }
 
 /// Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.
@@ -433,6 +693,8 @@ pub enum StreamTopic {
     UsageMicroCard,
     CuaStatus { session_id: Option<SessionId> },
     CuaGlobalStatus,
+    BrowserStatus { session_id: SessionId },
+    PtyOutput { pty_session_id: PtySessionId },
 }
 
 impl StreamTopic {
@@ -441,13 +703,14 @@ impl StreamTopic {
     #[must_use]
     pub const fn delivery_mode(&self) -> StreamDeliveryMode {
         match self {
-            Self::SessionTimeline { .. } | Self::ComposeDraft { .. } => {
+            Self::SessionTimeline { .. } | Self::ComposeDraft { .. } | Self::PtyOutput { .. } => {
                 StreamDeliveryMode::AppendOnlyLog
             }
             Self::BackendStatus
             | Self::UsageMicroCard
             | Self::CuaStatus { .. }
-            | Self::CuaGlobalStatus => StreamDeliveryMode::Snapshot,
+            | Self::CuaGlobalStatus
+            | Self::BrowserStatus { .. } => StreamDeliveryMode::Snapshot,
         }
     }
 }
@@ -462,6 +725,8 @@ pub enum StreamPayload {
     UsageMicroCard { tick: UsageMicroCardTick },
     CuaUpdated { snapshot: CuaRunSnapshot },
     CuaGlobalStatus { snapshot: CuaGlobalSnapshot },
+    BrowserStatus { event: BrowserStatusEvent },
+    PtyOutput { event: PtyStreamEvent },
 }
 
 /// Top-level client-to-server wire frame (`Ping` + `Query` / `Command` / `Stream`).

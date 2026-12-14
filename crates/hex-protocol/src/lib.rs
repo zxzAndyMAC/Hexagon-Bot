@@ -14,15 +14,23 @@ pub mod backend_telemetry;
 pub mod bot_group;
 pub mod cua_browser;
 pub mod frames;
+pub mod harness_mcp;
 pub mod primitives;
+pub mod pty_terminal;
+pub mod scm_github;
 pub mod session;
+pub mod upgrade_recovery;
 
 pub use backend_telemetry::*;
 pub use bot_group::*;
 pub use cua_browser::*;
 pub use frames::*;
+pub use harness_mcp::*;
 pub use primitives::*;
+pub use pty_terminal::*;
+pub use scm_github::*;
 pub use session::*;
+pub use upgrade_recovery::*;
 
 /// Deterministic header prepended to generated `@hexagon/protocol-ts` bindings.
 pub const TYPESCRIPT_BINDINGS_HEADER: &str = "\

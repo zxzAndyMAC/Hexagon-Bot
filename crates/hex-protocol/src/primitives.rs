@@ -258,6 +258,30 @@ define_string_id!(
     /// Opaque reference to a credential stored in OS Keychain; NEVER holds secret plaintext.
     CredentialHandleId
 );
+define_string_id!(
+    /// Nominal identifier for a tracked Git checkout or managed worktree (`UuidV7`).
+    WorktreeId
+);
+define_string_id!(
+    /// Single-use identifier for a scanned Push/Setup hook approval plan (`UuidV7`).
+    HookPlanId
+);
+define_string_id!(
+    /// Opaque identifier for a centrally multiplexed MCP server slot.
+    McpServerId
+);
+define_string_id!(
+    /// Nominal identifier for a daemon-managed pure-Rust PTY session (`UuidV7`).
+    PtySessionId
+);
+define_string_id!(
+    /// Global idempotency command identifier for restart recovery checkpoints (`UuidV7`).
+    CommandId
+);
+define_string_id!(
+    /// Turn-scoped action identifier paired with [`CommandId`] in restart checkpoints (`UuidV7`).
+    ActionId
+);
 
 /// Logical execution host identity (Phase 2 seam; always `LocalHost` in Phase 1).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
@@ -336,12 +360,25 @@ pub enum ErrorCode {
 pub enum ErrorRecoveryAction {
     None,
     Retry,
-    RetryAfterMs { delay_ms: SafeU64 },
-    OpenEngineCenter { backend_id: Option<BackendId> },
-    SwitchBackend { session_id: SessionId },
-    InspectUnknownSideEffect { session_id: SessionId, turn_id: TurnId },
-    Reauthenticate { backend_id: BackendId },
-    RequestOsPermission { permission: OsPermissionKind },
+    RetryAfterMs {
+        delay_ms: SafeU64,
+    },
+    OpenEngineCenter {
+        backend_id: Option<BackendId>,
+    },
+    SwitchBackend {
+        session_id: SessionId,
+    },
+    InspectUnknownSideEffect {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+    Reauthenticate {
+        backend_id: BackendId,
+    },
+    RequestOsPermission {
+        permission: OsPermissionKind,
+    },
 }
 
 /// Structured protocol error payload carrying machine-readable code and recovery guidance.
