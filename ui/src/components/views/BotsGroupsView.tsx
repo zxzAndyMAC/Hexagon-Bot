@@ -24,6 +24,7 @@ import {
   type MemoryScope,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { bindingFor } from '@/keymap'
 import { toastOk, toastUndo } from '@/toast'
 import { iconKeyForBackend } from '@/providerIcons'
@@ -261,6 +262,7 @@ export function BotsGroupsView() {
   const saveGroup = useAppStore((s) => s.saveGroup)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const skillManifests = useAppStore((s) => s.skillManifests)
+  const hasWorkspaceSkills = skillManifests.some((sk) => sk.scope.kind === 'workspace')
   const skillBindings = useAppStore((s) => s.skillBindings)
   const skillUpdatingKey = useAppStore((s) => s.skillUpdatingKey)
   const bindBotSkill = useAppStore((s) => s.bindBotSkill)
@@ -1308,6 +1310,14 @@ export function BotsGroupsView() {
                         })}
                       </div>
                     )}
+                    {(skillManifests.length === 0 || !hasWorkspaceSkills) && (
+                      <p
+                        data-skills-workspace-rebind-hint
+                        className="text-[11.5px] text-ink-3"
+                      >
+                        {t('skills.workspaceReselectHint')}
+                      </p>
+                    )}
                   </div>
                 </CardContent>
               </Card>
@@ -1559,7 +1569,7 @@ export function BotsGroupsView() {
                     <SegmentedItem value="workspace">
                       {t('bots.memoryTabWorkspace')}
                       {activeWorkspaceScope && activeWorkspaceScope.kind !== 'unbound'
-                        ? ` (${activeWorkspaceScope.display_name})`
+                        ? ` (${readableWorkspaceName(activeWorkspaceScope, t('chat.workspaceBoundLabel'))})`
                         : ''}
                     </SegmentedItem>
                     <SegmentedItem value="global">{t('bots.memoryTabGlobal')}</SegmentedItem>

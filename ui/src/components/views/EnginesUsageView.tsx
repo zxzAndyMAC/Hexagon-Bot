@@ -24,6 +24,7 @@ import type {
   UsageWindow,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { readableWorkspaceDisplayName } from '@/lib/workspaceScope'
 import { toastOk } from '@/toast'
 import { formatBytes } from '@/lib/formatBytes'
 import { iconKeyForBackend } from '@/providerIcons'
@@ -237,6 +238,7 @@ export function EnginesUsageView() {
   const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
   const controlMcpServer = useAppStore((s) => s.controlMcpServer)
   const skillManifests = useAppStore((s) => s.skillManifests)
+  const hasWorkspaceSkills = skillManifests.some((sk) => sk.scope.kind === 'workspace')
   const refreshSkills = useAppStore((s) => s.refreshSkills)
 
   const [guideTarget, setGuideTarget] = useState<AgentBackendStatus | null>(null)
@@ -959,7 +961,9 @@ export function EnginesUsageView() {
                                 <span className="font-medium text-ink">{row.label}</span>
                               )}
                               {row.workspace_display_name && (
-                                <Badge variant="line">{row.workspace_display_name}</Badge>
+                                <Badge variant="line">
+                                  {readableWorkspaceDisplayName(row.workspace_display_name, t('chat.workspaceBoundLabel'))}
+                                </Badge>
                               )}
                             </div>
                           </td>
@@ -1051,7 +1055,9 @@ export function EnginesUsageView() {
 
                     <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-2">
                       <Badge variant="line" data-mcp-tool-count>
-                        {t('mcp.cachedTools', { count: srv.cached_tool_count })}
+                        {srv.cached_tool_count === 1
+                          ? t('mcp.cachedToolsOne', { count: srv.cached_tool_count })
+                          : t('mcp.cachedTools', { count: srv.cached_tool_count })}
                       </Badge>
                       <span className="font-mono tabular-nums" data-mcp-rss>
                         {t('mcp.rssMemory', {
@@ -1136,6 +1142,14 @@ export function EnginesUsageView() {
                     </div>
                   ))}
                 </div>
+              )}
+              {(skillManifests.length === 0 || !hasWorkspaceSkills) && (
+                <p
+                  data-skills-workspace-rebind-hint
+                  className="mt-2 text-[11.5px] text-ink-3"
+                >
+                  {t('skills.workspaceReselectHint')}
+                </p>
               )}
             </CardContent>
           </Card>

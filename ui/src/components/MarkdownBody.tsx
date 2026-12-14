@@ -1,11 +1,11 @@
-// P1-2: Markdown renderer with Shiki syntax-highlighted fenced code blocks,
-// localized language header, and 1-click Copy button aligned with Hexagon OKLCH tokens.
-// Renders synchronous styled fallback immediately so initial frames and Vitest/happy-dom
-// never blank out or fail on async WASM loading.
+// W2-QA-FIX-UI (A3c · P0 Visual): Zero-WASM synchronous Shiki syntax-highlighted Markdown renderer
+// using pure React spans mapped to static Hexagon OKLCH CSS classes (`.hx-tk-*`).
+// Zero WASM, zero Workers, zero inline `style="color:..."`, zero `dangerouslySetInnerHTML`.
 import {
   isValidElement,
   memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactElement,
@@ -14,124 +14,20 @@ import {
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { createHighlighter, type Highlighter } from 'shiki'
 import { Icon } from '@/components/Icon'
-
-const SUPPORTED_LANGS = [
-  'ts',
-  'tsx',
-  'js',
-  'jsx',
-  'rust',
-  'python',
-  'bash',
-  'json',
-  'css',
-  'html',
-  'toml',
-  'yaml',
-  'markdown',
-  'diff',
-  'sql',
-  'text',
-]
-
-const LANG_ALIASES: Record<string, string> = {
-  typescript: 'ts',
-  javascript: 'js',
-  rs: 'rust',
-  py: 'python',
-  sh: 'bash',
-  shell: 'bash',
-  zsh: 'bash',
-  yml: 'yaml',
-  md: 'markdown',
-  plaintext: 'text',
-  txt: 'text',
-}
-
-let highlighterPromise: Promise<Highlighter> | null = null
-const highlightCache = new Map<string, string>()
-const HIGHLIGHT_CACHE_CAP = 400
-
-function getHighlighter(): Promise<Highlighter> {
-  highlighterPromise ??= createHighlighter({
-    themes: ['github-light', 'github-dark'],
-    langs: SUPPORTED_LANGS,
-  })
-  return highlighterPromise
-}
-
-function normalizeLang(raw?: string): string | null {
-  if (!raw) return null
-  const lower = raw.trim().toLowerCase()
-  if (!lower) return null
-  return LANG_ALIASES[lower] ?? lower
-}
-
-function useDocumentTheme(): 'light' | 'dark' {
-  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
-    typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light'
-      ? 'light'
-      : 'dark',
-  )
-  useEffect(() => {
-    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return
-    const sync = () =>
-      setTheme(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark')
-    const observer = new MutationObserver(sync)
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    })
-    return () => observer.disconnect()
-  }, [])
-  return theme
-}
+import { normalizeCodeLang, tokenizeCode } from '@/lib/codeHighlight'
 
 export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
   const { t } = useTranslation()
-  const theme = useDocumentTheme()
-  const normalized = normalizeLang(lang)
+  const normalized = normalizeCodeLang(lang)
   const cleanCode = code.replace(/\n$/, '')
-  const cacheKey = `${theme}|${normalized ?? 'text'}|${cleanCode}`
 
-  const [html, setHtml] = useState<string | null>(() => highlightCache.get(cacheKey) ?? null)
+  const tokenizedLines = useMemo(
+    () => tokenizeCode(cleanCode, normalized ?? undefined),
+    [cleanCode, normalized],
+  )
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  useEffect(() => {
-    const cached = highlightCache.get(cacheKey) ?? null
-    setHtml(cached)
-    if (cached) return
-    // Skip heavy async WASM highlighter in Vitest unit tests so synchronous fallback stays deterministic.
-    if (import.meta.env?.MODE === 'test') return
-
-    let active = true
-    void getHighlighter()
-      .then((hl) => {
-        if (!active) return
-        const loaded = hl.getLoadedLanguages()
-        const resolvedLang = normalized && loaded.includes(normalized) ? normalized : 'text'
-        const out = hl.codeToHtml(cleanCode, {
-          lang: resolvedLang,
-          theme: theme === 'dark' ? 'github-dark' : 'github-light',
-        })
-        if (highlightCache.size >= HIGHLIGHT_CACHE_CAP) {
-          for (const k of [...highlightCache.keys()].slice(0, HIGHLIGHT_CACHE_CAP / 2)) {
-            highlightCache.delete(k)
-          }
-        }
-        highlightCache.set(cacheKey, out)
-        if (active) setHtml(out)
-      })
-      .catch(() => {
-        // Keep synchronous plaintext fallback on highlighter errors.
-      })
-    return () => {
-      active = false
-    }
-  }, [cacheKey, cleanCode, normalized, theme])
 
   useEffect(
     () => () => {
@@ -166,8 +62,27 @@ export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
           <span>{copied ? t('common.copied') : t('common.copy')}</span>
         </button>
       </div>
-      {html ? (
-        <div className="shiki-wrap" dangerouslySetInnerHTML={{ __html: html }} />
+      {tokenizedLines ? (
+        <div className="shiki-wrap">
+          <pre className="hx-shiki mono">
+            <code>
+              {tokenizedLines.map((line, lineIdx) => (
+                <span key={lineIdx} className="hx-shiki-line">
+                  {line.map((span, spanIdx) =>
+                    span.className ? (
+                      <span key={spanIdx} className={span.className}>
+                        {span.text}
+                      </span>
+                    ) : (
+                      span.text
+                    ),
+                  )}
+                  {lineIdx < tokenizedLines.length - 1 ? '\n' : null}
+                </span>
+              ))}
+            </code>
+          </pre>
+        </div>
       ) : (
         <pre className="mono shiki-fallback">
           <code>{cleanCode}</code>

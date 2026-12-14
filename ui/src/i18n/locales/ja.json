@@ -201,7 +201,11 @@
     "targetNewSessionTag": "新規セッション",
     "copyMessage": "メッセージをコピー",
     "retryMessage": "このターンを再試行",
-    "codePlainText": "プレーンテキスト"
+    "codePlainText": "プレーンテキスト",
+    "countWordOne": "{{count}} 語",
+    "countWordOther": "{{count}} 語",
+    "countCharOne": "{{count}} 文字",
+    "countCharOther": "{{count}} 文字"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -442,7 +446,15 @@
     "consoleSourceApi": "コンソール",
     "consoleSourceBrowser": "ブラウザログ",
     "networkOriginOnly": "オリジン要約のみ",
-    "annotatedPinLabel": "ピン #{{n}}"
+    "annotatedPinLabel": "ピン #{{n}}",
+    "noSessionTitle": "先に会話を選択または作成してください",
+    "noSessionHint": "内蔵ブラウザはアクティブな会話に紐づきます。既存の会話を選ぶか、新しい会話を開始して有効化してください。",
+    "startChatAction": "新しいチャット",
+    "reopenAction": "ブラウザを再開",
+    "closedEmptyHint": "内蔵ブラウザセッションは現在閉じています。",
+    "frameLoading": "ページフレームを読み込み中…",
+    "frameLoadFailed": "最新のブラウザフレームを読み込めませんでした。もう一度お試しください。",
+    "frameEmpty": "ページフレームはまだ取得されていません。"
   },
   "cua": {
     "targetBrowser": "内蔵ブラウザ",
@@ -534,8 +546,8 @@
     "reclaimAction": "回収",
     "reclaimConfirm": "回収を確定",
     "reclaimBlockedShared": "回収をブロックしました：メイン作業ディレクトリは自動回収できません。",
-    "reclaimBlockedActiveTurns": "回収をブロックしました：{{count}} 件の実行中ターンがこのワークツリーを使用中です。完了をお待ちください。",
-    "reclaimBlockedGates": "安全チェックにより回収をブロックしました（保留 {{count}} 件）。",
+    "reclaimBlockedActiveTurns": "クリーンアップできません：{{count}} 件の実行中ターンがこのワークツリーを使用中です。完了までお待ちください。",
+    "reclaimBlockedGates": "安全チェックによりクリーンアップが保留されました（未完了 {{count}} 件）。",
     "reclaimBlockedCrossVolume": "別ボリューム間の移動が安全に中断され、元の状態へロールバックされました。",
     "reclaimOutcomeUnknown": "回収結果を自動確認できませんでした。再試行前にディレクトリを確認してください。",
     "worktreeCreatedToast": "ブランチ {{branch}} 用の分離ワークツリーを作成しました",
@@ -563,7 +575,9 @@
     "hookFileSha256": "ファイル SHA-256",
     "hookApproveRun": "承認してフックを実行",
     "hookExecutedToast": "承認済みフックを安全に実行しました",
-    "hookRejectedToast": "検証が一致しなかったためフック実行をブロックしました"
+    "hookRejectedToast": "検証が一致しなかったためフック実行をブロックしました",
+    "reclaimBlockedActiveTurnsOne": "クリーンアップできません：{{count}} 件の実行中ターンがこのワークツリーを使用中です。完了までお待ちください。",
+    "reclaimBlockedGatesOne": "安全チェックによりクリーンアップが保留されました（未完了 {{count}} 件）。"
   },
   "mcp": {
     "sectionTitle": "集中型 MCP マルチプレクサ",
@@ -580,7 +594,8 @@
     "actionStop": "停止",
     "actionReclaim": "回収",
     "actionDoneToast": "MCP サーバー {{name}} を更新しました",
-    "empty": "MCP サーバーは未設定です"
+    "empty": "MCP サーバーは未設定です",
+    "cachedToolsOne": "キャッシュ済みツール {{count}} 件"
   },
   "skills": {
     "sectionTitle": "登録済み Skills",
@@ -592,7 +607,8 @@
     "botStripHint": "クリックしてこの Bot の Skill を有効 / 無効化します",
     "boundToast": "Skill をアタッチしました：{{name}}",
     "unboundToast": "Skill を解除しました：{{name}}",
-    "empty": "検出された Skills はありません"
+    "empty": "検出された Skills はありません",
+    "workspaceReselectHint": "ワークスペースのスキルが見つからない場合は、作業フォルダを選び直して更新してください"
   },
   "pty": {
     "title": "管理ターミナル",
@@ -610,7 +626,8 @@
     "oscExitErr": "コマンド失敗 · 終了コード {{code}}",
     "oscRunning": "コマンド状態：{{status}}",
     "backpressureWarn": "高負荷により出力が省略されました（{{bytes}} を破棄）",
-    "emptyOutput": "ターミナルの準備ができました。下からコマンドを入力してください。"
+    "emptyOutput": "ターミナルの準備ができました。下からコマンドを入力してください。",
+    "oscCompleted": "コマンド完了"
   },
   "recovery": {
     "bannerTitle": "中断された操作の確認が必要です",
@@ -637,7 +654,41 @@
     "precheckOk": "スナップショット事前検証済み",
     "lastChecked": "確認時刻 {{time}}",
     "checkNow": "アップデートを確認",
-    "pendingRecoveryNote": "確認待ちの復旧タスクが {{count}} 件あります",
-    "inspectRecovery": "復旧タスクを確認"
+    "pendingRecoveryNote": "確認待ちの中断タスクが {{count}} 件あります",
+    "inspectRecovery": "復旧タスクを確認",
+    "pendingRecoveryNoteOne": "確認待ちの中断タスクが {{count}} 件あります"
+  },
+  "errors": {
+    "sharedCheckoutProtected": "メインの作業チェックアウトは保護されているため回収できません。管理されたワークツリーブランチを選択してください。",
+    "hookApprovalInvalid": "確認の有効期限が切れたか、ファイルのハッシュが変更されました。フック実行計画を再度確認して承認してください。",
+    "browserViewportLimit": "要求されたブラウザ解像度が 4,000,000 ピクセル上限を超えたため自動調整されました。",
+    "browserSessionClosed": "内蔵ブラウザセッションは閉じています。先にブラウザパネルを開くか再開してください。",
+    "unauthorized": "この操作にはデスクトップホストの認可または有効な認可済みセッションが必要です。",
+    "validationFailed": "送信されたパラメータを検証できませんでした。入力内容を確認して再試行してください。",
+    "conflict": "別の操作によって先に更新されたか、重複するリクエストが実行中です。",
+    "notFound": "指定された項目が見つかりませんでした。更新してから再試行してください。",
+    "rateLimited": "レート制限に達しました。しばらく待ってから再試行してください。",
+    "quotaExhausted": "エンジンのクォータを使い切りました。エンジンを切り替えるか回復をお待ちください。",
+    "authExpired": "サインインの有効期限が切れました。エンジンと使用量から再サインインしてください。",
+    "backendUnavailable": "ローカルサービスまたは選択したエンジンが一時的に利用できません。しばらくして再試行してください。",
+    "backendBlocked": "署名検証によりこのエンジンバイナリはブロックされています。エンジンと使用量で確認してください。",
+    "backendAmbiguous": "複数のエンジンバイナリが検出されました。エンジンと使用量で信頼するパスを固定してください。",
+    "contextOverflow": "会話がエンジンのコンテキスト上限を超えました。新しいチャットを開くかエンジンを切り替えてください。",
+    "unknownSideEffect": "実行中の書き込み結果を自動確認できませんでした。再試行前にタイムラインのカードを確認してください。",
+    "policyHardRefusal": "この操作は安全ポリシーにより拒否されました。",
+    "permissionDenied": "権限が許可されなかったため操作を中止しました。",
+    "userCancelled": "操作はキャンセルされました。",
+    "staleAttempt": "このリクエストはより新しい試行に置き換えられました。",
+    "unboundWorkspaceMemory": "ワークスペースメモリを編集する前に作業ディレクトリを紐づけてください。",
+    "secretRedactionBlocked": "機密情報のマスク処理に失敗したため、保護のためエクスポートを中止しました。",
+    "maxBotHops": "グループ会話の Bot 連携上限に達しました。",
+    "cuaUnsupported": "現在の環境ではバックグラウンド自動操作はサポートされていません。",
+    "cuaPermissionMissing": "macOS のアクセシビリティまたは画面収録の権限が不足しています。",
+    "cuaFocusLost": "ウィンドウのフォーカスが移動したため自動操作を一時停止しました。",
+    "browserUnavailable": "内蔵ブラウザのランタイムを利用できません。ローカルのブラウザパッケージを確認して再試行してください。",
+    "protocolVersionMismatch": "デスクトップアプリとローカルサービスのバージョンが一致しません。Hexagon を再起動してください。",
+    "invalidFrame": "ローカルサービスから無効なメッセージを受信しました。もう一度お試しください。",
+    "unsupported": "現在のモードではこの操作はサポートされていません。",
+    "internal": "リクエストの処理中に問題が発生しました。もう一度お試しください。"
   }
 }

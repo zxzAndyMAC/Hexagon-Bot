@@ -13,9 +13,9 @@ const DropdownMenuTrigger = MenuPrimitive.Trigger
 const DropdownMenuGroup = MenuPrimitive.Group
 const DropdownMenuRadioGroup = MenuPrimitive.RadioGroup
 
-/** 弹层外壳（菜单与 Popover 共用）。 */
+/** 弹层外壳（菜单、Popover、Select 共用；W2-QA-FIX-UI 37-hook.png：移除 fade-in-0/fade-out-0 透明过渡，确保 100% 不透明实底）。 */
 const popSurface =
-  "z-20 min-w-[220px] overflow-y-auto rounded-[12px] bg-surface p-[5px] text-ink shadow-[var(--shadow-overlay)] data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0"
+  "z-20 min-w-[220px] overflow-y-auto rounded-[12px] border border-line-strong bg-surface p-[5px] text-ink opacity-100 shadow-[var(--shadow-overlay)]"
 
 function DropdownMenuContent({ className, sideOffset = 6, ...props }: React.ComponentProps<typeof MenuPrimitive.Content>) {
   const z = useFloatingZ("pop")

@@ -2,6 +2,7 @@
 // Directly consumes zero-drift types from @hexagon/protocol-ts; only transient UI state is defined locally.
 import { create } from 'zustand'
 import {
+  MAX_BROWSER_FRAME_CHUNK_BYTES,
   MEMORY_UNDO_WINDOW_MS,
   type ActionId as ProtocolActionId,
   type AgentBackendStatus,
@@ -89,11 +90,14 @@ import {
   type WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import i18n from './i18n'
+import { clampBrowserViewport } from './lib/browserViewport'
 import { formatBytes } from './lib/formatBytes'
+import { formatProtocolErrorMessage } from './lib/formatProtocolError'
 import {
   collectTrustedWorkspaces,
   dedupeBoundWorkspaces,
   isTrustedDaemonWorkspace,
+  readableWorkspaceDisplayName,
   type BoundWorkspaceScope,
 } from './lib/workspaceScope'
 import { themeSlice, type ThemeSlice } from './storeTheme'
@@ -274,12 +278,21 @@ export interface AppState extends ThemeSlice {
   browserSessionId: SessionId | null
   browserLifecycle: BrowserSessionLifecycleState
   browserFrame: BrowserFrameSummary | null
+  browserFrameBlobUrl: string | null
+  browserFrameLoading: boolean
+  browserFrameError: string | null
+  browserLastOpenError: string | null
+  browserFrameResetSeq: number
   browserDiagnostics: BrowserDiagnosticsSnapshot | null
   browserLastDraft: BrowserAnnotationDraft | null
 
   // D16/D18 Git Worktree, GitHub PR & SCM Hooks state
   worktreesByScope: Record<WorkspaceScopeId, WorktreeSummary[]>
-  worktreeReclaimNotice: { worktreeId: WorktreeId; outcome: WorktreeReclaimOutcome } | null
+  worktreeReclaimNotice: {
+    workspaceScopeId: WorkspaceScopeId
+    worktreeId: WorktreeId
+    outcome: WorktreeReclaimOutcome
+  } | null
   githubSummaryByScope: Record<WorkspaceScopeId, GitHubSummaryPage | null>
   githubLoading: boolean
   pendingHookPlan: HookApprovalRequestSummary | null
@@ -392,6 +405,7 @@ export interface AppState extends ThemeSlice {
   closeBrowserSession: (sessionId?: SessionId | null) => Promise<void>
   navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<void>
   captureBrowserFrame: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
+  fetchBrowserFrameBlob: (sessionId: SessionId, frame: BrowserFrameSummary) => Promise<string | null>
   refreshBrowserDiagnostics: (sessionId: SessionId) => Promise<void>
   annotateBrowserElement: (
     sessionId: SessionId,
@@ -555,6 +569,59 @@ export interface AppState extends ThemeSlice {
 
 let toastSeq = 1
 let sessionLoadToken = 0
+let browserOpenGen = 0
+let browserOpGen = 0
+let browserFrameFetchToken = 0
+let activeBrowserFrameFetchKey: string | null = null
+const MAX_BROWSER_FRAME_TOTAL_BYTES = 16 * 1024 * 1024
+const ERROR_TOAST_DURATION_MS = 4000
+
+function revokeBrowserBlobUrl(url: string | null | undefined): void {
+  if (!url) return
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try {
+      URL.revokeObjectURL(url)
+    } catch {
+      // Best-effort Blob URL cleanup.
+    }
+  }
+}
+
+function browserFrameKey(openGen: number, frame: BrowserFrameSummary): string {
+  const id = frame.frame_id
+  return `${openGen}|${id.session_id}|${id.target_generation}|${id.document_epoch}|${id.sequence}`
+}
+
+function isSameFrameId(a: FrameId | null | undefined, b: FrameId | null | undefined): boolean {
+  if (!a || !b) return false
+  return (
+    a.session_id === b.session_id &&
+    a.target_generation === b.target_generation &&
+    a.document_epoch === b.document_epoch &&
+    a.sequence === b.sequence
+  )
+}
+
+function decodeBase64Strict(raw: string): Uint8Array | null {
+  if (typeof raw !== 'string') return null
+  if (raw.length === 0) return new Uint8Array(0)
+  if (raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) {
+    return null
+  }
+  try {
+    if (typeof atob === 'function') {
+      const bin = atob(raw)
+      const out = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i += 1) {
+        out[i] = bin.charCodeAt(i)
+      }
+      return out
+    }
+    return null
+  } catch {
+    return null
+  }
+}
 const subRegistry: SubscriptionRegistry = {
   global: [],
   sessionSub: null,
@@ -586,6 +653,40 @@ async function cleanupSubscriptions(): Promise<void> {
 }
 
 export const useAppStore = create<AppState>((set, get) => {
+  const pushErrorToast = (error: ProtocolError): number =>
+    get().pushToast({
+      tone: 'err',
+      text: formatProtocolErrorMessage(error),
+      code: error.code,
+      durationMs: ERROR_TOAST_DURATION_MS,
+    })
+
+  const invalidateBrowserSurface = (opts?: {
+    clearFrame?: boolean
+    clearOpenError?: boolean
+    bumpOpenGen?: boolean
+    bumpResetSeq?: boolean
+  }) => {
+    browserFrameFetchToken += 1
+    activeBrowserFrameFetchKey = null
+    if (opts?.bumpOpenGen) {
+      browserOpenGen += 1
+      browserOpGen += 1
+    }
+    const prevUrl = get().browserFrameBlobUrl
+    if (prevUrl) {
+      revokeBrowserBlobUrl(prevUrl)
+    }
+    set((s) => ({
+      browserFrameBlobUrl: null,
+      browserFrameLoading: false,
+      browserFrameError: null,
+      browserFrame: opts?.clearFrame ? null : s.browserFrame,
+      browserLastOpenError: opts?.clearOpenError ? null : s.browserLastOpenError,
+      browserFrameResetSeq: opts?.bumpResetSeq ? s.browserFrameResetSeq + 1 : s.browserFrameResetSeq,
+    }))
+  }
+
   const applyCuaGlobalSnapshot = (snapshot: CuaGlobalSnapshot) => {
     set((s) => {
       const preferred =
@@ -640,6 +741,8 @@ export const useAppStore = create<AppState>((set, get) => {
   const bindClientHandlers = (client: HexClient) => {
     client.setResyncHandler(async (notice: ResyncNotice) => {
       if (get().client !== client) return
+      // Invalidate any in-flight browser chunk reads & revoke previous Blob URL on resync/epoch change.
+      invalidateBrowserSurface({ clearFrame: true, bumpOpenGen: true, bumpResetSeq: true })
       const activeSessionId = get().activeSessionId
       const [boundWsRes, sessRes, backendsRes, debugRes, cuaGlobalRes, chainsRes, botsRes, activeSessRes] = await Promise.all([
         client.query({ op: 'list_bound_workspaces' }).catch(() => null),
@@ -725,7 +828,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return
       }
       set({ hostAlert: { error, requestId } })
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     })
 
     client.setHostCommandAckHandler((result) => {
@@ -775,6 +878,11 @@ export const useAppStore = create<AppState>((set, get) => {
   browserSessionId: null,
   browserLifecycle: 'closed',
   browserFrame: null,
+  browserFrameBlobUrl: null,
+  browserFrameLoading: false,
+  browserFrameError: null,
+  browserLastOpenError: null,
+  browserFrameResetSeq: 0,
   browserDiagnostics: null,
   browserLastDraft: null,
 
@@ -860,6 +968,7 @@ export const useAppStore = create<AppState>((set, get) => {
     confirmReq: null,
 
     setClient: async (client) => {
+      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
       await cleanupSubscriptions()
       const prevClient = get().client
       prevClient.setResyncHandler(null)
@@ -919,6 +1028,10 @@ export const useAppStore = create<AppState>((set, get) => {
         browserSessionId: null,
         browserLifecycle: 'closed',
         browserFrame: null,
+        browserFrameBlobUrl: null,
+        browserFrameLoading: false,
+        browserFrameError: null,
+        browserLastOpenError: null,
         browserDiagnostics: null,
         browserLastDraft: null,
         worktreesByScope: {},
@@ -1113,6 +1226,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     disposeTransport: async () => {
+      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
       await cleanupSubscriptions()
       const client = get().client
       client.setResyncHandler(null)
@@ -1124,7 +1238,11 @@ export const useAppStore = create<AppState>((set, get) => {
 
     clearHostAlert: () => set({ hostAlert: null }),
 
-  setActiveView: (activeView) => set({ activeView }),
+  setActiveView: (activeView) =>
+    set((s) => ({
+      activeView,
+      toasts: s.toasts.filter((x) => x.tone !== 'err'),
+    })),
   setSidebarWidth: (sidebarWidth) => set({ sidebarWidth }),
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
@@ -1175,17 +1293,37 @@ export const useAppStore = create<AppState>((set, get) => {
   setSidecarTab: (sidecarTab) => set({ sidecarTab }),
 
   openBrowserSession: async (sessionId, viewport = null) => {
-    const { client, browserSessionId } = get()
-    if (browserSessionId && browserSessionId !== sessionId) {
-      await get().closeBrowserSession(browserSessionId)
-    }
+    if (!sessionId || !sessionId.trim()) return
+    const { client, browserSessionId: prevSessionId } = get()
+    // Monotonic open generation fences out any delayed responses/errors from previous sessions or reopens.
+    browserOpenGen += 1
+    browserOpGen += 1
+    const openGen = browserOpenGen
+
+    // Revoke any previous Blob URL & cancel in-flight chunk reads immediately before switching/reopening.
+    invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
+
     if (subRegistry.browserSub && subRegistry.browserSubSessionId !== sessionId) {
       const prev = subRegistry.browserSub
       subRegistry.browserSub = null
       subRegistry.browserSubSessionId = null
       await prev.unsubscribe().catch(() => {})
     }
-    set({ browserSessionId: sessionId, browserLifecycle: 'opening' })
+    if (prevSessionId && prevSessionId !== sessionId) {
+      // Best-effort close of the previous session without perturbing our new openGen.
+      await client.command({ op: 'close_browser_session', session_id: prevSessionId }).catch(() => {})
+    }
+    if (openGen !== browserOpenGen || get().client !== client) return
+
+    const clampedViewport = viewport ? clampBrowserViewport(viewport) : null
+    set({
+      browserSessionId: sessionId,
+      browserLifecycle: 'opening',
+      browserLastOpenError: null,
+      browserLastDraft: null,
+      browserDiagnostics: prevSessionId && prevSessionId !== sessionId ? null : get().browserDiagnostics,
+    })
+
     try {
       if (!subRegistry.browserSub) {
         const sub = await client.subscribe(
@@ -1193,50 +1331,101 @@ export const useAppStore = create<AppState>((set, get) => {
           {
             onEvent: (payload) => {
               if (payload.channel !== 'browser_status') return
-              if (payload.event.session_id !== get().browserSessionId) return
-              set((s) => ({
-                browserLifecycle: payload.event.state,
-                browserFrame: payload.event.latest_frame ?? (payload.event.state === 'closed' ? null : s.browserFrame),
-              }))
+              if (openGen !== browserOpenGen || get().browserSessionId !== sessionId) return
+              if (payload.event.session_id !== sessionId) return
+              const ev = payload.event
+              const prevFrame = get().browserFrame
+              const isInactive =
+                ev.state === 'closed' ||
+                ev.state === 'closing' ||
+                ev.state === 'quarantined_cleanup_unconfirmed'
+              if (isInactive) {
+                invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
+                set({ browserLifecycle: ev.state })
+                return
+              }
+              const nextFrame = ev.latest_frame ?? prevFrame
+              set({
+                browserLifecycle: ev.state,
+                browserFrame: nextFrame,
+              })
+              if (
+                ev.state === 'ready' &&
+                nextFrame &&
+                nextFrame.png_byte_len > 0 &&
+                (!isSameFrameId(prevFrame?.frame_id, nextFrame.frame_id) ||
+                  (!get().browserFrameBlobUrl && !get().browserFrameLoading))
+              ) {
+                void get().fetchBrowserFrameBlob(sessionId, nextFrame)
+              }
             },
           },
           { sinceSeq: null },
         )
+        if (openGen !== browserOpenGen || get().client !== client) {
+          await sub.unsubscribe().catch(() => {})
+          return
+        }
         subRegistry.browserSub = sub
         subRegistry.browserSubSessionId = sessionId
       }
+
       const openRes = await client.command({
         op: 'open_browser_session',
         session_id: sessionId,
-        viewport,
+        viewport: clampedViewport,
       })
+      if (openGen !== browserOpenGen || get().client !== client) return
       if (openRes.op === 'browser_session_opened') {
-        set({ browserLifecycle: openRes.state })
+        set({ browserLifecycle: openRes.state, browserLastOpenError: null })
       }
+      if (get().browserLifecycle !== 'ready') return
+
       const [frameRes, diagRes] = await Promise.all([
         client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
         client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
       ])
-      let nextFrame = frameRes && frameRes.op === 'browser_frame_summary' ? frameRes.frame ?? null : null
-      if (!nextFrame) {
+      if (openGen !== browserOpenGen || get().client !== client) return
+
+      let nextFrame = frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? null) : null
+      if (!nextFrame && get().browserLifecycle === 'ready') {
         const capRes = await client.command({ op: 'capture_browser_frame', session_id: sessionId }).catch(() => null)
+        if (openGen !== browserOpenGen || get().client !== client) return
         if (capRes && capRes.op === 'browser_frame_captured') {
           nextFrame = capRes.frame
         }
       }
+      const prevFrame = get().browserFrame
       set({
-        browserFrame: nextFrame,
-        browserDiagnostics: diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : get().browserDiagnostics,
+        browserFrame: nextFrame ?? prevFrame,
+        browserDiagnostics:
+          diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : get().browserDiagnostics,
       })
+      const targetFrame = nextFrame ?? prevFrame
+      if (targetFrame && targetFrame.png_byte_len > 0 && get().browserLifecycle === 'ready') {
+        const key = browserFrameKey(openGen, targetFrame)
+        if (activeBrowserFrameFetchKey !== key && !(isSameFrameId(prevFrame?.frame_id, targetFrame.frame_id) && get().browserFrameBlobUrl)) {
+          void get().fetchBrowserFrameBlob(sessionId, targetFrame)
+        }
+      }
     } catch (err) {
+      if (openGen !== browserOpenGen || get().client !== client) return
       const error = normalizeProtocolError(err)
-      set({ browserLifecycle: 'closed' })
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
+      set({
+        browserLifecycle: 'closed',
+        browserLastOpenError: formatProtocolErrorMessage(error),
+      })
+      pushErrorToast(error)
     }
   },
 
   closeBrowserSession: async (explicitSessionId = null) => {
     const targetSessionId = explicitSessionId ?? get().browserSessionId
+    const matchesCurrent = !explicitSessionId || get().browserSessionId === explicitSessionId
+    if (matchesCurrent) {
+      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
+    }
     if (subRegistry.browserSub && (!targetSessionId || subRegistry.browserSubSessionId === targetSessionId)) {
       const prev = subRegistry.browserSub
       subRegistry.browserSub = null
@@ -1245,7 +1434,13 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     if (!targetSessionId) return
     if (get().browserSessionId === targetSessionId) {
-      set({ browserSessionId: null, browserLifecycle: 'closed', browserFrame: null, browserLastDraft: null })
+      set({
+        browserSessionId: null,
+        browserLifecycle: 'closed',
+        browserFrame: null,
+        browserLastDraft: null,
+        browserDiagnostics: null,
+      })
     }
     try {
       await get().client.command({ op: 'close_browser_session', session_id: targetSessionId })
@@ -1254,41 +1449,228 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   },
 
-  navigateBrowser: async (sessionId, action) => {
+  fetchBrowserFrameBlob: async (sessionId, frame) => {
+    const state = get()
+    const client = state.client
+    if (
+      state.browserLifecycle !== 'ready' ||
+      state.browserSessionId !== sessionId ||
+      frame.frame_id.session_id !== sessionId ||
+      frame.png_byte_len <= 0
+    ) {
+      return null
+    }
+    const openGen = browserOpenGen
+    const epoch = state.daemonInstanceEpoch
+    const fetchKey = browserFrameKey(openGen, frame)
+    browserFrameFetchToken += 1
+    const fetchToken = browserFrameFetchToken
+    activeBrowserFrameFetchKey = fetchKey
+
+    const prevUrl = state.browserFrameBlobUrl
+    if (prevUrl) {
+      revokeBrowserBlobUrl(prevUrl)
+    }
+    set({
+      browserFrameBlobUrl: null,
+      browserFrameLoading: true,
+      browserFrameError: null,
+    })
+
+    const isFenceValid = () => {
+      const cur = get()
+      return (
+        fetchToken === browserFrameFetchToken &&
+        openGen === browserOpenGen &&
+        cur.client === client &&
+        cur.browserSessionId === sessionId &&
+        cur.browserLifecycle === 'ready' &&
+        cur.daemonInstanceEpoch === epoch &&
+        isSameFrameId(cur.browserFrame?.frame_id, frame.frame_id)
+      )
+    }
+
+    const chunks: Uint8Array[] = []
+    let offset = 0
+    let assembledBytes = 0
+    let expectedTotal: number | null = null
+    const maxIterations = Math.ceil(MAX_BROWSER_FRAME_TOTAL_BYTES / MAX_BROWSER_FRAME_CHUNK_BYTES) + 2
+
     try {
-      await get().client.command({ op: 'navigate_browser', session_id: sessionId, action })
+      for (let iter = 0; iter < maxIterations; iter += 1) {
+        if (!isFenceValid()) return null
+        const res = await client.query({
+          op: 'read_browser_frame_chunk',
+          session_id: sessionId,
+          sequence: frame.frame_id.sequence,
+          offset,
+          max_bytes: MAX_BROWSER_FRAME_CHUNK_BYTES,
+        })
+        if (!isFenceValid()) return null
+
+        if (
+          res.op !== 'browser_frame_chunk' ||
+          res.mime_type !== 'image/png' ||
+          res.session_id !== sessionId ||
+          res.sequence !== frame.frame_id.sequence ||
+          res.offset !== offset ||
+          !Number.isInteger(res.total_bytes) ||
+          res.total_bytes <= 0 ||
+          res.total_bytes > MAX_BROWSER_FRAME_TOTAL_BYTES
+        ) {
+          throw new Error(i18n.t('browser.frameLoadFailed'))
+        }
+        if (expectedTotal === null) {
+          expectedTotal = res.total_bytes
+        } else if (res.total_bytes !== expectedTotal) {
+          throw new Error(i18n.t('browser.frameLoadFailed'))
+        }
+
+        const bytes = decodeBase64Strict(res.data_base64)
+        if (!bytes) {
+          throw new Error(i18n.t('browser.frameLoadFailed'))
+        }
+        chunks.push(bytes)
+        assembledBytes += bytes.byteLength
+        if (assembledBytes > expectedTotal) {
+          throw new Error(i18n.t('browser.frameLoadFailed'))
+        }
+
+        if (res.done) {
+          if (assembledBytes !== expectedTotal) {
+            throw new Error(i18n.t('browser.frameLoadFailed'))
+          }
+          if (!isFenceValid()) return null
+          const blob = new Blob(chunks as BlobPart[], { type: 'image/png' })
+          const blobUrl = URL.createObjectURL(blob)
+          if (!isFenceValid()) {
+            revokeBrowserBlobUrl(blobUrl)
+            return null
+          }
+          const latestPrev = get().browserFrameBlobUrl
+          if (latestPrev && latestPrev !== blobUrl) {
+            revokeBrowserBlobUrl(latestPrev)
+          }
+          if (activeBrowserFrameFetchKey === fetchKey) {
+            activeBrowserFrameFetchKey = null
+          }
+          set({
+            browserFrameBlobUrl: blobUrl,
+            browserFrameLoading: false,
+            browserFrameError: null,
+          })
+          return blobUrl
+        }
+
+        if (
+          typeof res.next_offset !== 'number' ||
+          !Number.isInteger(res.next_offset) ||
+          res.next_offset <= offset ||
+          res.next_offset > expectedTotal ||
+          res.next_offset !== assembledBytes
+        ) {
+          throw new Error(i18n.t('browser.frameLoadFailed'))
+        }
+        offset = res.next_offset
+      }
+      throw new Error(i18n.t('browser.frameLoadFailed'))
+    } catch (err) {
+      if (activeBrowserFrameFetchKey === fetchKey) {
+        activeBrowserFrameFetchKey = null
+      }
+      // Fail-silent when superseded by navigation, close, reopen, session switch, or epoch resync
+      // (e.g. daemon returns NotFound for an evicted old sequence after reopen).
+      if (!isFenceValid()) return null
+      const msg =
+        err instanceof Error && err.message === i18n.t('browser.frameLoadFailed')
+          ? err.message
+          : formatProtocolErrorMessage(normalizeProtocolError(err))
+      const curPrev = get().browserFrameBlobUrl
+      if (curPrev) {
+        revokeBrowserBlobUrl(curPrev)
+      }
+      set({
+        browserFrameBlobUrl: null,
+        browserFrameLoading: false,
+        browserFrameError: msg,
+      })
+      return null
+    }
+  },
+
+  navigateBrowser: async (sessionId, action) => {
+    const state = get()
+    // Closed-session guard: NEVER dispatch navigate_browser when session is not ready.
+    if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return
+    const client = state.client
+    const openGen = browserOpenGen
+    browserOpGen += 1
+    const opGen = browserOpGen
+
+    // Immediately invalidate old Blob URL & overlay pins at navigation start.
+    invalidateBrowserSurface({ clearFrame: false, bumpResetSeq: true })
+
+    const safeAction: BrowserNavigationAction =
+      action.kind === 'set_viewport'
+        ? { kind: 'set_viewport', viewport: clampBrowserViewport(action.viewport) }
+        : action
+
+    try {
+      await client.command({ op: 'navigate_browser', session_id: sessionId, action: safeAction })
+      if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
       const [frameRes, diagRes] = await Promise.all([
-        get().client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
-        get().client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
+        client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
+        client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
       ])
+      if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
+      const nextFrame =
+        frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? get().browserFrame) : get().browserFrame
       set((s) => ({
-        browserFrame: frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? s.browserFrame) : s.browserFrame,
+        browserFrame: nextFrame,
         browserDiagnostics: diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : s.browserDiagnostics,
       }))
+      if (nextFrame && nextFrame.png_byte_len > 0 && get().browserLifecycle === 'ready') {
+        const key = browserFrameKey(openGen, nextFrame)
+        if (activeBrowserFrameFetchKey !== key && !get().browserFrameBlobUrl) {
+          void get().fetchBrowserFrameBlob(sessionId, nextFrame)
+        }
+      }
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      if (openGen !== browserOpenGen || get().client !== client) return
+      pushErrorToast(normalizeProtocolError(err))
     }
   },
 
   captureBrowserFrame: async (sessionId) => {
+    const state = get()
+    if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return null
+    const client = state.client
+    const openGen = browserOpenGen
     try {
-      const res = await get().client.command({ op: 'capture_browser_frame', session_id: sessionId })
+      const res = await client.command({ op: 'capture_browser_frame', session_id: sessionId })
+      if (openGen !== browserOpenGen || get().client !== client) return null
       if (res.op === 'browser_frame_captured') {
         set({ browserFrame: res.frame })
+        if (res.frame.png_byte_len > 0 && get().browserLifecycle === 'ready') {
+          void get().fetchBrowserFrameBlob(sessionId, res.frame)
+        }
         return res.frame
       }
       return null
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      if (openGen !== browserOpenGen || get().client !== client) return null
+      pushErrorToast(normalizeProtocolError(err))
       return null
     }
   },
 
   refreshBrowserDiagnostics: async (sessionId) => {
+    if (!sessionId || get().browserLifecycle !== 'ready' || get().browserSessionId !== sessionId) return
+    const client = get().client
+    const openGen = browserOpenGen
     try {
-      const res = await get().client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 })
+      const res = await client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 })
+      if (openGen !== browserOpenGen || get().client !== client) return
       if (res.op === 'browser_diagnostics') {
         set({ browserDiagnostics: res.diagnostics })
       }
@@ -1298,40 +1680,50 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   annotateBrowserElement: async (sessionId, frameId, point, userNote) => {
+    const state = get()
+    if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return null
+    const client = state.client
+    const openGen = browserOpenGen
     try {
-      const res = await get().client.command({
+      const res = await client.command({
         op: 'annotate_browser_element',
         session_id: sessionId,
         frame_id: frameId,
         point,
         user_note: userNote,
       })
+      if (openGen !== browserOpenGen || get().client !== client) return null
       if (res.op === 'browser_element_annotated') {
         set({ browserLastDraft: res.draft })
         return res.draft
       }
       return null
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      if (openGen !== browserOpenGen || get().client !== client) return null
+      pushErrorToast(normalizeProtocolError(err))
       return null
     }
   },
 
   dispatchBrowserInput: async (sessionId, action) => {
+    const state = get()
+    if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return false
+    const client = state.client
+    const openGen = browserOpenGen
     try {
-      const res = await get().client.command({
+      const res = await client.command({
         op: 'dispatch_browser_input',
         session_id: sessionId,
         action,
       })
+      if (openGen !== browserOpenGen || get().client !== client) return false
       if (res.op === 'browser_input_dispatched') {
         return res.dispatched
       }
       return false
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      if (openGen !== browserOpenGen || get().client !== client) return false
+      pushErrorToast(normalizeProtocolError(err))
       return false
     }
   },
@@ -1348,7 +1740,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return []
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return []
     }
   },
@@ -1376,7 +1768,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -1403,7 +1795,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -1416,7 +1808,7 @@ export const useAppStore = create<AppState>((set, get) => {
         stage,
       })
       if (res.op === 'worktree_reclaimed') {
-        set({ worktreeReclaimNotice: { worktreeId, outcome: res.outcome } })
+        set({ worktreeReclaimNotice: { workspaceScopeId, worktreeId, outcome: res.outcome } })
         if (res.outcome.kind === 'transitioned') {
           await get().refreshWorktrees(workspaceScopeId)
         }
@@ -1425,7 +1817,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -1459,7 +1851,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       set({ githubLoading: false })
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -1479,7 +1871,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -1506,7 +1898,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -1524,7 +1916,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -1549,7 +1941,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       set({ mcpControllingId: null })
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -1566,7 +1958,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -1597,7 +1989,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       set({ skillUpdatingKey: null })
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -1627,7 +2019,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       set({ skillUpdatingKey: null })
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -1688,9 +2080,15 @@ export const useAppStore = create<AppState>((set, get) => {
                 }))
               } else if (ev.kind === 'exited') {
                 if (ev.pty_session_id !== get().ptySession?.pty_session_id) return
+                // W2-QA-FIX-UI (B4b/B4c): exit_code == null represents active termination / signal abort
+                // and MUST NEVER be coerced to 0; clear stale OSC completion events on termination.
+                const hasNumericExit = ev.exit_code != null
                 set((s) => ({
-                  ptySession: s.ptySession ? { ...s.ptySession, state: 'exited' } : null,
+                  ptySession: s.ptySession
+                    ? { ...s.ptySession, state: hasNumericExit ? 'exited' : 'terminated' }
+                    : null,
                   ptyExited: { exit_code: ev.exit_code ?? null, cleanup: ev.cleanup },
+                  ptyOscEvents: hasNumericExit ? s.ptyOscEvents : [],
                 }))
               }
             },
@@ -1704,7 +2102,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -1722,7 +2120,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return res.op === 'pty_input_accepted'
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -1745,7 +2143,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return false
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -1766,16 +2164,19 @@ export const useAppStore = create<AppState>((set, get) => {
         await prev.unsubscribe().catch(() => {})
       }
       if (res.op === 'pty_session_terminated') {
+        // W2-QA-FIX-UI (B4c): voluntary termination has NO numeric exit code (never fabricate exit 0)
+        // and clears historical OSC completion badges so "Terminated" never coexists with "exit 0".
         set((s) => ({
           ptySession: s.ptySession ? { ...s.ptySession, state: 'terminated' } : null,
-          ptyExited: { exit_code: 0, cleanup: res.cleanup },
+          ptyExited: { exit_code: null, cleanup: res.cleanup },
+          ptyOscEvents: [],
         }))
         return true
       }
       return false
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -1837,7 +2238,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       set({ resolvingCheckpointKey: null })
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -1945,7 +2346,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -2023,7 +2424,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -2085,7 +2486,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -2150,7 +2551,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       set({ pickingWorkspace: false })
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -2235,7 +2636,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // Honest failure: keep boundWorkspaces, sessions, snapshots & debugLogStatus untouched.
       set({ unbindingWorkspaceId: null })
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -2258,6 +2659,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (res.op === 'workspace_updated') {
         const loadRes = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
         if (loadRes.op === 'session_loaded') {
+          const nextScopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
           set((s) => ({
             boundWorkspaces:
               workspace.kind !== 'unbound'
@@ -2265,12 +2667,21 @@ export const useAppStore = create<AppState>((set, get) => {
                 : s.boundWorkspaces,
             snapshots: { ...s.snapshots, [sessionId]: loadRes.snapshot },
             sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
+            worktreeReclaimNotice:
+              s.worktreeReclaimNotice && s.worktreeReclaimNotice.workspaceScopeId === nextScopeId
+                ? s.worktreeReclaimNotice
+                : null,
           }))
+        }
+        // W2-QA-FIX-UI (B2): always refresh worktree list after binding/switching to a git_repo
+        // so branch switch / hook / reclaim actions never reference stale worktree_ids.
+        if (workspace.kind === 'git_repo') {
+          await get().refreshWorktrees(workspace.scope_id)
         }
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -2289,7 +2700,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -2362,7 +2773,7 @@ export const useAppStore = create<AppState>((set, get) => {
       await get().client.command({ op: 'cancel_turn', session_id: sessionId, turn_id: live.turn_id })
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -2388,7 +2799,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }))
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -2732,7 +3143,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       const error = normalizeProtocolError(err)
       set({ composeCancelling: false, composeError: error })
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -2827,7 +3238,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return true
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -2866,7 +3277,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return false
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -2879,7 +3290,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -2909,7 +3320,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -2939,7 +3350,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return false
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -2973,7 +3384,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -3001,7 +3412,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -3028,7 +3439,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -3057,7 +3468,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return false
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -3092,7 +3503,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -3119,7 +3530,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -3154,7 +3565,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -3189,7 +3600,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -3220,7 +3631,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return false
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -3238,7 +3649,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -3265,7 +3676,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -3279,7 +3690,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -3293,7 +3704,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return false
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return false
     }
   },
@@ -3308,7 +3719,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -3340,7 +3751,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       const error = normalizeProtocolError(err)
       set({ probingBackends: false })
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -3361,11 +3772,11 @@ export const useAppStore = create<AppState>((set, get) => {
         retryable: false,
         recovery_action: { kind: 'none' },
       }
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return { ok: false, error }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return { ok: false, error }
     }
   },
@@ -3380,7 +3791,7 @@ export const useAppStore = create<AppState>((set, get) => {
         retryable: false,
         recovery_action: { kind: 'none' },
       }
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return { ok: false, error }
     }
     try {
@@ -3397,7 +3808,7 @@ export const useAppStore = create<AppState>((set, get) => {
           retryable: false,
           recovery_action: { kind: 'none' },
         }
-        get().pushToast({ tone: 'err', text: error.message, code: error.code })
+        pushErrorToast(error)
         return { ok: false, error }
       }
       const listRes = await get().client.query({ op: 'list_backends', kind_filter: null }).catch(() => null)
@@ -3407,7 +3818,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return { ok: true }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return { ok: false, error }
     }
   },
@@ -3430,7 +3841,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -3448,7 +3859,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     } catch (err) {
       const error = normalizeProtocolError(err)
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -3580,7 +3991,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       const error = normalizeProtocolError(err)
       set({ debugLogLoading: false })
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -3606,7 +4017,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       const error = normalizeProtocolError(err)
       set({ debugLogToggling: false })
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
     }
   },
 
@@ -3674,7 +4085,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       const error = normalizeProtocolError(err)
       set({ debugLogExporting: null })
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -3695,8 +4106,11 @@ export const useAppStore = create<AppState>((set, get) => {
         return null
       }
     }
-    const workspaceName = workspaceScopeId
+    const rawWorkspaceName = workspaceScopeId
       ? status?.workspaces.find((w) => w.workspace_scope_id === workspaceScopeId)?.display_name
+      : null
+    const workspaceName = workspaceScopeId
+      ? readableWorkspaceDisplayName(rawWorkspaceName, i18n.t('chat.workspaceBoundLabel'))
       : null
     const key = workspaceScopeId ?? 'all'
     set({ debugLogClearing: key })
@@ -3730,7 +4144,7 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       const error = normalizeProtocolError(err)
       set({ debugLogClearing: null })
-      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      pushErrorToast(error)
       return null
     }
   },
@@ -3738,8 +4152,16 @@ export const useAppStore = create<AppState>((set, get) => {
   clearDebugBundleEmptyNotice: () => set({ debugBundleEmptyNotice: false }),
 
   pushToast: (t) => {
+    // Deduplicate active identical error toasts so repeated failures do not stack endlessly.
+    if (t.tone === 'err') {
+      const existing = get().toasts.find(
+        (x) => x.tone === 'err' && x.text === t.text && x.code === t.code,
+      )
+      if (existing) return existing.id
+    }
     const id = toastSeq++
-    set((s) => ({ toasts: [...s.toasts.slice(-4), { ...t, id }] }))
+    const durationMs = t.durationMs ?? (t.tone === 'err' ? ERROR_TOAST_DURATION_MS : undefined)
+    set((s) => ({ toasts: [...s.toasts.slice(-4), { ...t, durationMs, id }] }))
     return id
   },
 

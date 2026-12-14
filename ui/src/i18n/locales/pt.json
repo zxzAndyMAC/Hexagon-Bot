@@ -201,7 +201,11 @@
     "targetNewSessionTag": "Nova sessão",
     "copyMessage": "Copiar mensagem",
     "retryMessage": "Tentar novamente",
-    "codePlainText": "Texto simples"
+    "codePlainText": "Texto simples",
+    "countWordOne": "{{count}} palavra",
+    "countWordOther": "{{count}} palavras",
+    "countCharOne": "{{count}} caractere",
+    "countCharOther": "{{count}} caracteres"
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -442,7 +446,15 @@
     "consoleSourceApi": "Console",
     "consoleSourceBrowser": "Navegador",
     "networkOriginOnly": "Resumo apenas de origem",
-    "annotatedPinLabel": "Marca #{{n}}"
+    "annotatedPinLabel": "Marca #{{n}}",
+    "noSessionTitle": "Selecione ou inicie uma conversa primeiro",
+    "noSessionHint": "O navegador integrado vincula-se a uma conversa ativa. Selecione um chat ou inicie um novo para ativá-lo.",
+    "startChatAction": "Novo chat",
+    "reopenAction": "Reabrir navegador",
+    "closedEmptyHint": "A sessão do navegador integrado está fechada no momento.",
+    "frameLoading": "Carregando quadro da página…",
+    "frameLoadFailed": "Não foi possível carregar o quadro mais recente do navegador. Tente novamente.",
+    "frameEmpty": "Nenhum quadro da página foi capturado ainda."
   },
   "cua": {
     "targetBrowser": "Navegador integrado",
@@ -534,8 +546,8 @@
     "reclaimAction": "Limpar",
     "reclaimConfirm": "Confirmar limpeza",
     "reclaimBlockedShared": "Limpeza bloqueada: este é o seu diretório principal de trabalho e não pode ser removido automaticamente.",
-    "reclaimBlockedActiveTurns": "Limpeza bloqueada: {{count}} turno ativo ainda usa este worktree. Aguarde a conclusão.",
-    "reclaimBlockedGates": "Limpeza bloqueada por verificações de segurança ({{count}} pendências).",
+    "reclaimBlockedActiveTurns": "Limpeza bloqueada: {{count}} turnos ativos ainda usam esta árvore de trabalho. Aguarde a conclusão.",
+    "reclaimBlockedGates": "Limpeza bloqueada pelas verificações de segurança ({{count}} itens pendentes).",
     "reclaimBlockedCrossVolume": "Limpeza bloqueada: a movimentação entre volumes foi revertida com segurança.",
     "reclaimOutcomeUnknown": "Não foi possível confirmar a limpeza automaticamente. Inspecione o diretório antes de tentar novamente.",
     "worktreeCreatedToast": "Worktree isolado criado na branch {{branch}}",
@@ -563,7 +575,9 @@
     "hookFileSha256": "SHA-256 do arquivo",
     "hookApproveRun": "Aprovar e executar hook",
     "hookExecutedToast": "Hook aprovado executado com segurança",
-    "hookRejectedToast": "Execução do hook bloqueada porque a verificação não correspondeu"
+    "hookRejectedToast": "Execução do hook bloqueada porque a verificação não correspondeu",
+    "reclaimBlockedActiveTurnsOne": "Limpeza bloqueada: {{count}} turno ativo ainda usa esta árvore de trabalho. Aguarde a conclusão.",
+    "reclaimBlockedGatesOne": "Limpeza bloqueada pelas verificações de segurança ({{count}} item pendente)."
   },
   "mcp": {
     "sectionTitle": "Multiplexador MCP centralizado",
@@ -580,7 +594,8 @@
     "actionStop": "Parar",
     "actionReclaim": "Liberar",
     "actionDoneToast": "Servidor MCP atualizado: {{name}}",
-    "empty": "Nenhum servidor MCP configurado"
+    "empty": "Nenhum servidor MCP configurado",
+    "cachedToolsOne": "{{count}} ferramenta em cache"
   },
   "skills": {
     "sectionTitle": "Skills registradas",
@@ -592,7 +607,8 @@
     "botStripHint": "Clique para ativar ou desativar Skills para este Bot",
     "boundToast": "Skill anexada: {{name}}",
     "unboundToast": "Skill removida: {{name}}",
-    "empty": "Nenhuma Skill descoberta ainda"
+    "empty": "Nenhuma Skill descoberta ainda",
+    "workspaceReselectHint": "Se as habilidades do espaço de trabalho não aparecerem, selecione novamente a pasta de trabalho e atualize"
   },
   "pty": {
     "title": "Terminal gerenciado",
@@ -610,7 +626,8 @@
     "oscExitErr": "Comando falhou · saída {{code}}",
     "oscRunning": "Status do comando: {{status}}",
     "backpressureWarn": "Saída truncada sob alta carga ({{bytes}} descartados)",
-    "emptyOutput": "Terminal pronto. Digite um comando abaixo para ver a saída em tempo real."
+    "emptyOutput": "Terminal pronto. Digite um comando abaixo para ver a saída em tempo real.",
+    "oscCompleted": "Comando concluído"
   },
   "recovery": {
     "bannerTitle": "Uma ação interrompida precisa da sua confirmação",
@@ -637,7 +654,41 @@
     "precheckOk": "Pré-verificação do instantâneo aprovada",
     "lastChecked": "Verificado {{time}}",
     "checkNow": "Verificar atualizações",
-    "pendingRecoveryNote": "{{count}} tarefa(s) interrompida(s) aguardando confirmação",
-    "inspectRecovery": "Revisar recuperação"
+    "pendingRecoveryNote": "{{count}} tarefas interrompidas aguardando confirmação",
+    "inspectRecovery": "Revisar recuperação",
+    "pendingRecoveryNoteOne": "{{count}} tarefa interrompida aguardando confirmação"
+  },
+  "errors": {
+    "sharedCheckoutProtected": "Este checkout principal está protegido e não pode ser recuperado. Selecione uma ramificação de worktree gerenciada.",
+    "hookApprovalInvalid": "A confirmação expirou ou a impressão digital do arquivo mudou. Revise e aprove o plano de hooks novamente.",
+    "browserViewportLimit": "O tamanho solicitado do navegador excedeu o limite de 4.000.000 pixels e foi ajustado.",
+    "browserSessionClosed": "A sessão do navegador integrado está fechada. Abra ou reabra o painel do navegador primeiro.",
+    "unauthorized": "Esta ação exige autorização do aplicativo de desktop ou uma sessão autorizada ativa.",
+    "validationFailed": "Os parâmetros enviados não puderam ser validados. Verifique os dados e tente novamente.",
+    "conflict": "Outra operação atualizou este item primeiro ou uma solicitação duplicada já está em andamento.",
+    "notFound": "O item solicitado não foi encontrado. Atualize e tente novamente.",
+    "rateLimited": "Limite de taxa atingido. Aguarde um momento e tente novamente.",
+    "quotaExhausted": "A cota do mecanismo foi esgotada. Troque de mecanismo ou aguarde a renovação.",
+    "authExpired": "Sua sessão expirou. Faça login novamente em Mecanismos e uso.",
+    "backendUnavailable": "O serviço local ou o mecanismo selecionado está temporariamente indisponível. Tente novamente em instantes.",
+    "backendBlocked": "Este binário do mecanismo foi bloqueado pela verificação de assinatura. Revise em Mecanismos e uso.",
+    "backendAmbiguous": "Vários binários do mecanismo foram encontrados. Fixe o caminho confiável em Mecanismos e uso.",
+    "contextOverflow": "A conversa excedeu a janela de contexto do mecanismo. Inicie um novo chat ou troque de mecanismo.",
+    "unknownSideEffect": "Não foi possível confirmar uma gravação em andamento. Inspecione o cartão na linha do tempo antes de tentar novamente.",
+    "policyHardRefusal": "Esta ação foi bloqueada pela política de segurança.",
+    "permissionDenied": "A operação foi cancelada porque a permissão não foi concedida.",
+    "userCancelled": "Operação cancelada.",
+    "staleAttempt": "Esta solicitação foi substituída por uma tentativa mais recente.",
+    "unboundWorkspaceMemory": "Vincule primeiro um diretório de trabalho antes de editar a memória do espaço.",
+    "secretRedactionBlocked": "Falha ao ocultar dados sensíveis; a exportação foi bloqueada para proteger seus segredos.",
+    "maxBotHops": "A conversa em grupo atingiu o limite máximo de repasses entre Bots.",
+    "cuaUnsupported": "A automação em segundo plano não é compatível com o ambiente atual.",
+    "cuaPermissionMissing": "Faltam permissões de Acessibilidade ou Gravação de Tela no macOS.",
+    "cuaFocusLost": "A automação foi pausada porque o foco da janela mudou.",
+    "browserUnavailable": "O runtime do navegador integrado está indisponível. Verifique o pacote local e tente novamente.",
+    "protocolVersionMismatch": "As versões do aplicativo e do serviço local não coincidem. Reinicie o Hexagon.",
+    "invalidFrame": "Mensagem inválida recebida do serviço local. Tente novamente.",
+    "unsupported": "Esta operação não é suportada no modo atual.",
+    "internal": "Ocorreu um erro ao concluir esta solicitação. Tente novamente."
   }
 }

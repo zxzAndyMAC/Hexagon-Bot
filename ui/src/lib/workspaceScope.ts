@@ -14,9 +14,47 @@ import type {
 } from '@hexagon/protocol-ts'
 
 export const WORKSPACE_SCOPE_ID_RE = /^(git|dir)-[0-9a-f]{64}$/
+export const RAW_WORKSPACE_HASH_LABEL_RE = /^(git|dir)-[0-9a-f]{8,}$/i
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
 export type BoundWorkspaceScope = Exclude<WorkspaceScope, { kind: 'unbound' }>
+
+/**
+ * Formats any raw workspace display_name string safely for UI surfaces.
+ * Rejects empty strings and raw `git-<8+ hex>` / `dir-<8+ hex>` scope hashes so users
+ * always see a clean folder/repository name or localized fallback label.
+ */
+export function readableWorkspaceDisplayName(
+  rawDisplayName: string | null | undefined,
+  fallbackLabel: string,
+): string {
+  const raw = (rawDisplayName ?? '').trim()
+  if (!raw || RAW_WORKSPACE_HASH_LABEL_RE.test(raw)) {
+    return fallbackLabel
+  }
+  const normalized = raw.replace(/\/+$/, '')
+  if (!normalized || RAW_WORKSPACE_HASH_LABEL_RE.test(normalized)) {
+    return fallbackLabel
+  }
+  const lastSegment = normalized.includes('/')
+    ? (normalized.split('/').filter(Boolean).pop() ?? normalized)
+    : normalized
+  if (!lastSegment || RAW_WORKSPACE_HASH_LABEL_RE.test(lastSegment)) {
+    return fallbackLabel
+  }
+  return lastSegment
+}
+
+/**
+ * Unified workspace display-name resolver across ChatView, AppShell, CommandPalette,
+ * BrowserCuaSidecar, GlobalSettingsDialog, and WorktreeGitHubPanel.
+ */
+export function readableWorkspaceName(
+  workspace: BoundWorkspaceScope | { display_name?: string | null },
+  fallbackLabel: string,
+): string {
+  return readableWorkspaceDisplayName(workspace.display_name, fallbackLabel)
+}
 
 /**
  * Deterministic 64-char lowercase hex digest for offline/demo workspace path binding ONLY.

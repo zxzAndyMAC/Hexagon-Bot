@@ -333,9 +333,18 @@ body {
 ::-webkit-scrollbar-thumb:hover { background: var(--ink-3); border: 2px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-corner { background: transparent; }
 
-.shiki-wrap pre.shiki { background: transparent !important; margin: 0; white-space: pre-wrap; word-break: break-word; }
+.shiki-wrap pre.shiki,
+.shiki-wrap pre.hx-shiki { background: transparent !important; margin: 0; white-space: pre-wrap; word-break: break-word; }
 .shiki-wrap code { font-family: var(--mono); font-size: 12px; line-height: 1.55; }
 .shiki-fallback { margin: 0; white-space: pre-wrap; word-break: break-word; }
+/* W2-QA-FIX-UI (A3c · P0 Visual): Static Hexagon OKLCH syntax token classes for pure-JS Shiki
+   (zero WASM, zero inline style="color:...", auto-adapts across light and dark themes). */
+.hx-tk-k { color: var(--tk-k); font-weight: 500; }
+.hx-tk-s { color: var(--tk-s); }
+.hx-tk-f { color: var(--tk-f); }
+.hx-tk-n { color: var(--orange-ink); }
+.hx-tk-t { color: var(--red-ink); }
+.hx-tk-c { color: var(--tk-c); font-style: italic; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation: none !important;
@@ -347,9 +356,25 @@ body {
 .dim { color: var(--ink-2); }
 .dim3 { color: var(--ink-3); }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-sm); }
-/* 设计规范（workbench-polish 01，owner 多次回归报告）：浮出层一律 .panel-float 不透明底。
-   票 15：旧 --popover → --surface + --shadow-overlay（foundations §4）。 */
-.panel-float { background: var(--surface); box-shadow: var(--shadow-overlay); }
+/* 设计规范（workbench-polish 01，owner 多次回归报告；W2-QA-FIX-UI 37-hook.png）：
+   浮出层一律 100% 不透明实底（--surface）+ 1px --line-strong 边框 + --shadow-overlay + isolation: isolate；
+   Radix Popper 的 wrapper 带内联 transform 创建独立层叠上下文，需在 wrapper 自身抬高 z-index 避免正文穿透。 */
+[data-radix-popper-content-wrapper] {
+  z-index: 40 !important;
+}
+.panel-float,
+[data-slot="popover-content"],
+[data-slot="dropdown-menu-content"],
+[data-slot="select-content"],
+[data-slot="dialog-content"],
+[data-slot="mention-popover"],
+[data-slot="path-popover"] {
+  background-color: var(--surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-overlay);
+  opacity: 1;
+  isolation: isolate;
+}
 .row-line { border-bottom: 1px solid var(--line); }
 .chip {
   display: inline-flex; align-items: center; gap: 4px;

@@ -51,6 +51,7 @@ function ToastPill({ tone, icon, text, code, action, onAction, className }: {
     <div
       data-slot="toast"
       data-tone={tone}
+      data-toast-code={code}
       role={tone === "err" ? "alert" : "status"}
       className={cn(
         "pointer-events-auto inline-flex min-h-[38px] max-w-[min(560px,80vw)] animate-hx-jumpin items-center gap-2 rounded-[19px] bg-tooltip py-2 pr-3.5 pl-3 text-[13px] leading-[18px] text-tooltip-fg shadow-[var(--shadow-lg)]",
@@ -58,10 +59,7 @@ function ToastPill({ tone, icon, text, code, action, onAction, className }: {
       )}
     >
       {glyph && <span className="flex shrink-0">{glyph}</span>}
-      <span className="min-w-0 whitespace-pre-line">
-        {text}
-        {code && <span className="ml-1 font-mono text-[12px] opacity-60">（{code}）</span>}
-      </span>
+      <span className="min-w-0 whitespace-pre-line">{text}</span>
       {action && (
         <button
           type="button"

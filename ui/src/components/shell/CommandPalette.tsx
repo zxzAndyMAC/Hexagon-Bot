@@ -1,6 +1,7 @@
 // Global Command Palette (mod+K) reusing shared Dialog + Command (cmdk).
 import { useTranslation } from 'react-i18next'
 import { useAppStore } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { bindingFor } from '@/keymap'
 import { LOCALE_LABELS, SUPPORTED, setLang } from '@/i18n'
 import { Icon } from '@/components/Icon'
@@ -286,7 +287,9 @@ export function CommandPalette() {
                     <Icon name="message" size={14} className="text-ink-3" />
                     <span className="flex-1 truncate">{sess.title}</span>
                     {sess.workspace.kind !== 'unbound' && (
-                      <span className="font-mono text-[11px] text-ink-3">{sess.workspace.display_name}</span>
+                      <span className="font-mono text-[11px] text-ink-3" data-palette-workspace-name>
+                        {readableWorkspaceName(sess.workspace, t('chat.workspaceBoundLabel'))}
+                      </span>
                     )}
                   </CommandItem>
                 ))}

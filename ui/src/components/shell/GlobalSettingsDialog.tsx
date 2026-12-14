@@ -7,7 +7,7 @@ import type { UpgradePhase } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
 import { formatBytes } from '@/lib/formatBytes'
-import { collectTrustedWorkspaces } from '@/lib/workspaceScope'
+import { collectTrustedWorkspaces, readableWorkspaceDisplayName } from '@/lib/workspaceScope'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -365,9 +365,9 @@ export function GlobalSettingsDialog() {
                           <div
                             className="truncate text-[12.5px] font-medium text-ink"
                             data-debug-workspace-name
-                            title={ws.display_name}
+                            title={ws.workspace_scope_id}
                           >
-                            {ws.display_name}
+                            {readableWorkspaceDisplayName(ws.display_name, t('chat.workspaceBoundLabel'))}
                           </div>
                           {!isActiveBound && (
                             <Badge variant="neutral" data-debug-workspace-unbound>
@@ -533,7 +533,11 @@ export function GlobalSettingsDialog() {
                     data-slot="settings-recovery-link"
                     className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-orange-tint px-3 py-2 text-[12px] text-orange-ink"
                   >
-                    <span>{t('updates.pendingRecoveryNote', { count: unresolvedRecoveryCount })}</span>
+                    <span>
+                      {unresolvedRecoveryCount === 1
+                        ? t('updates.pendingRecoveryNoteOne', { count: unresolvedRecoveryCount })
+                        : t('updates.pendingRecoveryNote', { count: unresolvedRecoveryCount })}
+                    </span>
                     <Button
                       size="xs"
                       variant="primary"

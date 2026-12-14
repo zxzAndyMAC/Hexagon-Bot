@@ -7,11 +7,31 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { App } from '@/App'
+import { MarkdownBody } from '@/components/MarkdownBody'
 import { ToastHost } from '@/components/ToastHost'
+import { ToastPill } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { DemoTransport } from '@/transport/demoTransport'
+import { DemoTransport, formatDraftTitle } from '@/transport/demoTransport'
+import { ProtocolErrorException, type HexClient } from '@/transport/client'
+import type { SkillManifestSummary } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { makeDemoWorkspaceFromPath, SHA256_HEX_RE, WORKSPACE_SCOPE_ID_RE } from '@/lib/workspaceScope'
+import {
+  browserPhysicalPixels,
+  clampBrowserViewport,
+  DEFAULT_BROWSER_VIEWPORT,
+  mapOverlayClickToCssPixel,
+  mapOverlayClickToImagePoint,
+  MAX_BROWSER_PHYSICAL_PIXELS,
+} from '@/lib/browserViewport'
+import { SUPPORTED_LANGS, tokenizeCode } from '@/lib/codeHighlight'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import {
+  makeDemoWorkspaceFromPath,
+  readableWorkspaceDisplayName,
+  readableWorkspaceName,
+  SHA256_HEX_RE,
+  WORKSPACE_SCOPE_ID_RE,
+} from '@/lib/workspaceScope'
 import '@/i18n'
 import i18n from '@/i18n'
 
@@ -2481,5 +2501,818 @@ describe('W15-W2A-UI (Wave 1.5 + Wave 2A · 5 Super-Subsystems Behavioral Covera
     expect(querySpy.mock.calls.some(([q]) => q.op === 'get_upgrade_status')).toBe(true)
     expect(querySpy.mock.calls.some(([q]) => q.op === 'list_recovery_checkpoints')).toBe(true)
     expect(useAppStore.getState().settingsOpen).toBe(true)
+  })
+})
+
+describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
+  function setInputValue(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
+    const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!
+    setter.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
+  it('Defect 1 (A3c): Zero-WASM JS Shiki renders Rust with static .hx-tk-* classes and tokenizes all 15 languages cleanly', async () => {
+    const rustSnippet = [
+      '```rust',
+      'fn main() {',
+      '    // Hexagon zero-WASM syntax check',
+      '    let count = 42;',
+      '    println!("Hello, Hexagon! {}", count);',
+      '}',
+      '```',
+    ].join('\n')
+
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    await act(async () => {
+      root!.render(<MarkdownBody>{rustSnippet}</MarkdownBody>)
+    })
+
+    const codeBlock = host.querySelector('[data-slot="code-block"]')!
+    expect(codeBlock).not.toBeNull()
+    expect(codeBlock.querySelector('.shiki-fallback')).toBeNull()
+    expect(codeBlock.querySelector('pre.hx-shiki')).not.toBeNull()
+    // Multiple distinct static OKLCH token classes rendered synchronously with zero inline style color
+    expect(codeBlock.querySelectorAll('.hx-tk-k').length).toBeGreaterThan(0)
+    expect(codeBlock.querySelectorAll('.hx-tk-f').length).toBeGreaterThan(0)
+    expect(codeBlock.querySelectorAll('.hx-tk-s').length).toBeGreaterThan(0)
+    expect(codeBlock.querySelectorAll('.hx-tk-n').length).toBeGreaterThan(0)
+    expect(codeBlock.querySelectorAll('.hx-tk-c').length).toBeGreaterThan(0)
+    const tokenSpans = [...codeBlock.querySelectorAll<HTMLElement>('[class^="hx-tk-"]')]
+    expect(tokenSpans.every((s) => !s.getAttribute('style'))).toBe(true)
+
+    // Verify all 15 non-text languages in SUPPORTED_LANGS tokenize cleanly without throwing
+    const langSamples: Record<string, string> = {
+      ts: 'export const n: number = 7; // comment\nfunction greet(s: string) { return `hi ${s}`; }',
+      tsx: 'export function App() { return <button className="ok">{42}</button>; }',
+      js: 'const ok = true; function run() { return "ready"; }',
+      jsx: 'const card = <section id="main">{"hello"}</section>;',
+      rust: 'fn main() { let x = 1; println!("ok {}", x); }',
+      python: 'def run(name):\n    # comment\n    return f"hi {name}" if True else 0',
+      bash: '#!/usr/bin/env bash\necho "hello" && exit 0',
+      json: '{"name": "hexagon", "count": 3, "ok": true}',
+      css: '/* comment */\n.btn { color: red; padding: 4px; }',
+      html: '<div id="root">Hello <!-- note --></div>',
+      toml: '[package]\nname = "hexagon"\nversion = 1',
+      yaml: '# config\nname: hexagon\nenabled: true',
+      markdown: '# Title\n\n**bold** `inline`',
+      diff: '--- a/file\n+++ b/file\n-old line\n+new line',
+      sql: 'SELECT id, name FROM bots WHERE active = 1; -- query',
+    }
+    const nonTextLangs = SUPPORTED_LANGS.filter((l) => l !== 'text')
+    expect(nonTextLangs.length).toBe(15)
+    for (const lang of nonTextLangs) {
+      const lines = tokenizeCode(langSamples[lang], lang)
+      expect(lines, `language ${lang} must tokenize`).not.toBeNull()
+      const coloredSpans = lines!.flat().filter((s) => s.className !== null)
+      expect(coloredSpans.length, `language ${lang} must emit colored spans`).toBeGreaterThan(0)
+    }
+  })
+
+  it('Defect 2 (37-hook.png): workspace-popover and overlays use 100% opaque solid surface without fade translucency and lift Radix popper z-index', async () => {
+    const el = await mountApp()
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-composer-attach-btn]')!.click()
+    })
+    await flush()
+    const attachPopover = document.querySelector<HTMLElement>('[data-slot="attach-popover"]')!
+    expect(attachPopover).not.toBeNull()
+    expect(attachPopover.className).toContain('bg-surface')
+    expect(attachPopover.className).toContain('opacity-100')
+    expect(attachPopover.className).not.toContain('fade-in-0')
+
+    await act(async () => {
+      attachPopover.querySelector<HTMLButtonElement>('[data-attach-bind-dir]')!.click()
+    })
+    await flush()
+
+    const popover = document.querySelector<HTMLElement>('[data-slot="workspace-popover"]')!
+    expect(popover).not.toBeNull()
+    expect(popover.className).toContain('bg-surface')
+    expect(popover.className).toContain('border-line-strong')
+    expect(popover.className).toContain('opacity-100')
+    expect(popover.className).not.toContain('fade-in-0')
+    expect(popover.className).not.toContain('fade-out-0')
+    expect(popover.className).not.toContain('animate-in')
+    expect(popover.className).not.toContain('animate-out')
+
+    // Verify stylesheet source lifts Radix Popper wrapper stacking & enforces opaque surfaces
+    const nodeFsSpec = `${'node:'}fs`
+    const fsModule = (await import(/* @vite-ignore */ nodeFsSpec)) as {
+      readFileSync: (path: string, encoding: string) => string
+    }
+    const indexCssSource = fsModule.readFileSync('src/index.css', 'utf8')
+    expect(indexCssSource).toContain('[data-radix-popper-content-wrapper]')
+    expect(indexCssSource).toMatch(/\[data-radix-popper-content-wrapper\][\s\S]*z-index:\s*40\s*!important/)
+    expect(indexCssSource).toContain('[data-slot="popover-content"]')
+    expect(indexCssSource).toContain('isolation: isolate;')
+  })
+
+  it('Defect 3A (B1): bans sess-browser-default when activeSessionId is null, clamps oversized viewports <= 4M px, and isolates session switches', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const subSpy = vi.spyOn(demo, 'subscribe')
+
+    // Viewport clamp math guarantees <= 4,000,000 physical pixels
+    expect(browserPhysicalPixels(DEFAULT_BROWSER_VIEWPORT)).toBe(3_840_000)
+    expect(browserPhysicalPixels(DEFAULT_BROWSER_VIEWPORT)).toBeLessThanOrEqual(MAX_BROWSER_PHYSICAL_PIXELS)
+    const clampedOld = clampBrowserViewport({ width: 1280, height: 800, dpr_milli: 2000 })
+    expect(browserPhysicalPixels(clampedOld)).toBeLessThanOrEqual(MAX_BROWSER_PHYSICAL_PIXELS)
+    const clamped4k = clampBrowserViewport({ width: 3840, height: 2160, dpr_milli: 2000 })
+    expect(browserPhysicalPixels(clamped4k)).toBeLessThanOrEqual(MAX_BROWSER_PHYSICAL_PIXELS)
+
+    // (a) activeSessionId === null -> opening BrowserCuaSidecar makes 0 browser_status / open_browser_session RPCs
+    await act(async () => {
+      useAppStore.setState({ activeSessionId: null, sidecarOpen: true, sidecarTab: 'browser' })
+    })
+    await flush()
+
+    expect(el.querySelector('[data-slot="browser-no-session"]')).not.toBeNull()
+    expect(subSpy.mock.calls.some(([topic]) => topic.kind === 'browser_status')).toBe(false)
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'open_browser_session')).toBe(false)
+
+    // (b) Switching to real activeSessionId subscribes & opens with 1280x750@2x
+    const firstSessionId = useAppStore.getState().sessions[0].session_id
+    await act(async () => {
+      useAppStore.setState({ activeSessionId: firstSessionId })
+    })
+    await flush()
+
+    const openCall = cmdSpy.mock.calls.find(([c]) => c.op === 'open_browser_session')
+    expect(openCall).toBeDefined()
+    if (openCall && openCall[0].op === 'open_browser_session') {
+      expect(openCall[0].session_id).toBe(firstSessionId)
+      expect(openCall[0].session_id).not.toBe('sess-browser-default')
+      expect(openCall[0].viewport).toEqual({ width: 1280, height: 750, dpr_milli: 2000 })
+    }
+    expect(subSpy.mock.calls.some(([t]) => t.kind === 'browser_status' && t.session_id === firstSessionId)).toBe(true)
+
+    // (c) Switching to a second session while an earlier open response is delayed discards the stale response
+    const created = await useAppStore.getState().createNewSession()
+    expect(created).not.toBeNull()
+    const secondSessionId = created!.session_id
+    await flush()
+    expect(useAppStore.getState().browserSessionId).toBe(secondSessionId)
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'close_browser_session' && c.session_id === firstSessionId)).toBe(true)
+  })
+
+  it('Defect 3B (B1b/B1c): reads multi-chunk PNG via ReadBrowserFrameChunk into Blob URL, revokes on reopen/nav/close/resync/error, rejects non-PNG, guards Closed navigate, and hides fake checkout in Tauri mode', async () => {
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+    let urlCounter = 0
+    const origCreate = URL.createObjectURL
+    const origRevoke = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn(() => {
+      urlCounter += 1
+      const u = `blob:hexagon-test-${urlCounter}`
+      createdUrls.push(u)
+      return u
+    })
+    URL.revokeObjectURL = vi.fn((u: string) => {
+      revokedUrls.push(u)
+    })
+
+    try {
+      const el = await mountApp()
+      const querySpy = vi.spyOn(demo, 'query')
+      const cmdSpy = vi.spyOn(demo, 'command')
+
+      await act(async () => {
+        useAppStore.getState().setSidecarOpen(true)
+      })
+      await flush()
+
+      // Multi-chunk (>= 2) read_browser_frame_chunk assembled into real Blob URL bound to <img data-browser-frame-img>
+      const chunkCalls = querySpy.mock.calls.filter(([q]) => q.op === 'read_browser_frame_chunk')
+      expect(chunkCalls.length).toBeGreaterThanOrEqual(2)
+      const img = el.querySelector<HTMLImageElement>('[data-browser-frame-img]')!
+      expect(img).not.toBeNull()
+      expect(img.getAttribute('src')).toBe(createdUrls[0])
+
+      // Pin an element, then navigate -> old Blob URL revoked AND old overlay pins cleared
+      await act(async () => {
+        useAppStore.getState().setBrowserAnnotateMode(true)
+      })
+      const overlay = el.querySelector<SVGSVGElement>('[data-slot="browser-overlay"]')!
+      expect(overlay.getAttribute('viewBox')).toBe('0 0 1280 750')
+      await act(async () => {
+        overlay.dispatchEvent(new MouseEvent('click', { clientX: 120, clientY: 132, bubbles: true }))
+      })
+      await flush()
+      expect(el.querySelectorAll('[data-overlay-pin]').length).toBe(1)
+
+      const urlInput = el.querySelector<HTMLInputElement>('[data-browser-url-input]')!
+      await act(async () => {
+        setInputValue(urlInput, 'https://example.test/page-2')
+        urlInput.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+      await flush()
+      expect(revokedUrls).toContain(createdUrls[0])
+      expect(el.querySelectorAll('[data-overlay-pin]').length).toBe(0)
+      expect(el.querySelector<HTMLImageElement>('[data-browser-frame-img]')?.getAttribute('src')).toBe(createdUrls[createdUrls.length - 1])
+
+      // Non-PNG MIME must fail closed (no Blob URL created, error + Retry button rendered)
+      const latestUrlBeforeBadMime = createdUrls.length
+      const origQuery = demo.query.bind(demo)
+      querySpy.mockImplementationOnce(async (req) => {
+        if (req.op === 'read_browser_frame_chunk') {
+          return {
+            op: 'browser_frame_chunk',
+            session_id: req.session_id,
+            sequence: req.sequence,
+            mime_type: 'text/html',
+            total_bytes: 12,
+            offset: 0,
+            data_base64: 'PGh0bWw+PC9odG1s',
+            next_offset: null,
+            done: true,
+          }
+        }
+        return origQuery(req)
+      })
+      const activeSid = useAppStore.getState().activeSessionId!
+      const curFrame = useAppStore.getState().browserFrame!
+      await act(async () => {
+        await useAppStore.getState().fetchBrowserFrameBlob(activeSid, curFrame)
+      })
+      await flush()
+      expect(createdUrls.length).toBe(latestUrlBeforeBadMime)
+      expect(el.querySelector('[data-slot="browser-frame-error"]')).not.toBeNull()
+      expect(el.querySelector('[data-browser-retry-btn]')).not.toBeNull()
+
+      // Closing sidecar revokes Blob URL & sets closed; navigating while closed reopens first (and blocks raw navigate if open fails)
+      await act(async () => {
+        await useAppStore.getState().closeBrowserSession(activeSid)
+      })
+      await flush()
+      expect(useAppStore.getState().browserLifecycle).toBe('closed')
+      expect(el.querySelector('[data-slot="browser-empty-state"]')).not.toBeNull()
+      expect(el.querySelector('[data-browser-reopen-btn]')).not.toBeNull()
+      expect(el.textContent).not.toContain('Receipt Email Field')
+      expect(el.textContent).not.toContain('Primary Checkout CTA')
+
+      const origCmd = demo.command.bind(demo)
+      cmdSpy.mockImplementationOnce(async (req) => {
+        if (req.op === 'open_browser_session') {
+          throw new ProtocolErrorException({
+            code: 'browser_unavailable',
+            message: 'Chrome missing',
+            retryable: true,
+            recovery_action: { kind: 'retry' },
+          })
+        }
+        return origCmd(req)
+      })
+      const navCountBefore = cmdSpy.mock.calls.filter(([c]) => c.op === 'navigate_browser').length
+      await act(async () => {
+        setInputValue(urlInput, 'https://example.test/blocked-while-closed')
+        urlInput.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+      await flush()
+      // Open failed -> MUST NOT dispatch raw navigate_browser while closed!
+      expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'navigate_browser').length).toBe(navCountBefore)
+
+      // Real Tauri mode (`client.mode === 'tauri'`) NEVER renders hardcoded fake checkout elements even when ready
+      const tauriProxy: HexClient = {
+        mode: 'tauri',
+        query: (req) => demo.query(req),
+        command: (req) => demo.command(req),
+        pickAndBindWorkspace: () => demo.pickAndBindWorkspace(),
+        subscribe: (topic, handlers, opts) => demo.subscribe(topic, handlers, opts),
+        unsubscribe: (id) => demo.unsubscribe(id),
+        setResyncHandler: (h) => demo.setResyncHandler(h),
+        setHostErrorHandler: (h) => demo.setHostErrorHandler(h),
+        setHostCommandAckHandler: (h) => demo.setHostCommandAckHandler(h),
+        setWorkspaceBoundHandler: (h) => demo.setWorkspaceBoundHandler(h),
+        getDaemonInstanceEpoch: () => demo.getDaemonInstanceEpoch(),
+        dispose: async () => {},
+      }
+      await act(async () => {
+        useAppStore.setState({ client: tauriProxy })
+        await useAppStore.getState().openBrowserSession(activeSid, DEFAULT_BROWSER_VIEWPORT)
+      })
+      await flush()
+      expect(useAppStore.getState().browserLifecycle).toBe('ready')
+      expect(el.querySelector('[data-browser-frame-img]')).not.toBeNull()
+      expect(el.querySelector('[data-preview-element]')).toBeNull()
+      expect(el.textContent).not.toContain('Receipt Email Field')
+      expect(el.textContent).not.toContain('Primary Checkout CTA')
+      expect(el.textContent).not.toContain('Payment Validation Alert')
+    } finally {
+      URL.createObjectURL = origCreate
+      URL.revokeObjectURL = origRevoke
+    }
+  })
+
+  it('Defect 3C (B1c): mapOverlayClickToImagePoint strips object-fit letterboxing, rejects boundaries, sends cssPixel+0.5 wire coordinates, and preserves integer UI pins', async () => {
+    const vp = { width: 1280, height: 750 }
+
+    // 1. Equal-ratio scaling away from origin (1280x750 scaled into 640x375 at offset left=100, top=50)
+    const scaledRect = { left: 100, top: 50, width: 640, height: 375 }
+    const scaledPt = mapOverlayClickToImagePoint(100 + 400, 50 + 250, scaledRect, vp)
+    expect(scaledPt).toEqual({ x: 800.5, y: 500.5, width: 1280, height: 750 })
+
+    // 2. IEEE-754 drift elimination on 750-high viewport at cssY = 27
+    const fullRect = { left: 0, top: 0, width: 1280, height: 750 }
+    const driftHit = mapOverlayClickToCssPixel(100.2, 27.1, fullRect, vp)
+    expect(driftHit).toEqual({ cssX: 100, cssY: 27, width: 1280, height: 750 })
+    const driftPt = mapOverlayClickToImagePoint(100.2, 27.1, fullRect, vp)!
+    expect(driftPt).toEqual({ x: 100.5, y: 27.5, width: 1280, height: 750 })
+    expect(Math.floor((driftPt.y! / driftPt.height!) * 750)).toBe(27)
+
+    // 3. Horizontal letterboxing rejection (wide 1000x375 container -> contentW=640, left bar=180px, right bar=180px)
+    const wideRect = { left: 20, top: 10, width: 1000, height: 375 }
+    expect(mapOverlayClickToImagePoint(20 + 100, 10 + 180, wideRect, vp)).toBeNull() // left bar
+    expect(mapOverlayClickToImagePoint(20 + 850, 10 + 180, wideRect, vp)).toBeNull() // right bar
+
+    // 4. Vertical letterboxing rejection (tall 640x600 container -> contentH=375, top bar=112.5px, bottom bar=112.5px)
+    const tallRect = { left: 0, top: 0, width: 640, height: 600 }
+    expect(mapOverlayClickToImagePoint(320, 50, tallRect, vp)).toBeNull() // top bar
+    expect(mapOverlayClickToImagePoint(320, 550, tallRect, vp)).toBeNull() // bottom bar
+
+    // 5. Bottom-right last valid pixel (contentLeft + contentW - 0.01, contentTop + contentH - 0.01)
+    const lastValidPt = mapOverlayClickToImagePoint(100 + 640 - 0.01, 50 + 375 - 0.01, scaledRect, vp)!
+    expect(lastValidPt).toEqual({ x: 1279.5, y: 749.5, width: 1280, height: 750 })
+    expect(Math.floor((lastValidPt.x! / lastValidPt.width!) * 1280)).toBe(1279)
+    expect(Math.floor((lastValidPt.y! / lastValidPt.height!) * 750)).toBe(749)
+
+    // 6. Right/bottom exclusive boundary and just-outside points strictly rejected (null)
+    expect(mapOverlayClickToImagePoint(100 + 640, 50 + 100, scaledRect, vp)).toBeNull() // localX === contentW
+    expect(mapOverlayClickToImagePoint(100 + 100, 50 + 375, scaledRect, vp)).toBeNull() // localY === contentH
+    expect(mapOverlayClickToImagePoint(100 - 0.01, 50 + 100, scaledRect, vp)).toBeNull() // localX === -0.01
+    expect(mapOverlayClickToImagePoint(100 + 640 + 0.01, 50 + 100, scaledRect, vp)).toBeNull() // localX === contentW + 0.01
+
+    // 7. End-to-end overlay click: letterbox click dispatches 0 RPCs; valid click sends +0.5 wire coords & renders integer pin
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+      useAppStore.getState().setBrowserAnnotateMode(true)
+    })
+    await flush()
+
+    const overlay = el.querySelector<SVGSVGElement>('[data-slot="browser-overlay"]')!
+    overlay.getBoundingClientRect = () => ({
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 375,
+      width: 1000,
+      height: 375,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+
+    // Click inside left horizontal letterbox bar (x=50 < 180) -> strictly 0 annotate_browser_element calls!
+    await act(async () => {
+      overlay.dispatchEvent(new MouseEvent('click', { clientX: 50, clientY: 180, bubbles: true }))
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'annotate_browser_element')).toBe(false)
+
+    // Valid click inside content box (contentLeft=180, localX=320 -> cssX=640; localY=13.7 -> cssY=27)
+    await act(async () => {
+      overlay.dispatchEvent(new MouseEvent('click', { clientX: 180 + 320, clientY: 13.7, bubbles: true }))
+    })
+    await flush()
+    const annotateCall = cmdSpy.mock.calls.find(([c]) => c.op === 'annotate_browser_element')
+    expect(annotateCall).toBeDefined()
+    if (annotateCall && annotateCall[0].op === 'annotate_browser_element') {
+      expect(annotateCall[0].point).toEqual({ x: 640.5, y: 27.5, width: 1280, height: 750 })
+    }
+    const pinEl = el.querySelector<SVGGElement>('[data-overlay-pin="1"]')!
+    expect(pinEl).not.toBeNull()
+    expect(Number.isInteger(Number(pinEl.getAttribute('data-pin-x')))).toBe(true)
+    expect(Number.isInteger(Number(pinEl.getAttribute('data-pin-y')))).toBe(true)
+  })
+
+  it('Defect 4 (P1 UX): formats ProtocolErrors in plain language without raw code suffix, deduplicates active error toasts, and clears them on view switch', async () => {
+    await i18n.changeLanguage('en')
+    const valMsg = formatProtocolErrorMessage({
+      code: 'validation_failed',
+      message: 'ValidationFailed',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+    expect(valMsg).not.toContain('ValidationFailed')
+    expect(valMsg).not.toContain('validation_failed')
+
+    const unauthMsg = formatProtocolErrorMessage({
+      code: 'unauthorized',
+      message: 'Unauthorized',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+    expect(unauthMsg).not.toContain('Unauthorized')
+    expect(unauthMsg).not.toContain('unauthorized')
+
+    const sharedMsg = formatProtocolErrorMessage({
+      code: 'validation_failed',
+      message: 'Cannot reclaim SharedCheckout primary tree',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+    expect(sharedMsg).not.toContain('SharedCheckout')
+    expect(sharedMsg.toLowerCase()).toContain('protected')
+
+    // ToastPill hides raw `（code）` text while preserving `data-toast-code`
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    await act(async () => {
+      root!.render(<ToastPill tone="err" text={valMsg} code="validation_failed" />)
+    })
+    const pill = host.querySelector('[data-slot="toast"]')!
+    expect(pill.getAttribute('data-toast-code')).toBe('validation_failed')
+    expect(pill.textContent).toBe(valMsg)
+    expect(pill.textContent).not.toContain('（validation_failed）')
+
+    // Deduplication & view-switch cleanup
+    useAppStore.setState({ toasts: [], activeView: 'chat' })
+    const id1 = useAppStore.getState().pushToast({ tone: 'err', text: unauthMsg, code: 'unauthorized' })
+    const id2 = useAppStore.getState().pushToast({ tone: 'err', text: unauthMsg, code: 'unauthorized' })
+    expect(id2).toBe(id1)
+    expect(useAppStore.getState().toasts.length).toBe(1)
+
+    useAppStore.getState().pushToast({ tone: 'ok', text: 'Saved cleanly' })
+    expect(useAppStore.getState().toasts.length).toBe(2)
+
+    useAppStore.getState().setActiveView('bots')
+    expect(useAppStore.getState().toasts.some((x) => x.tone === 'err')).toBe(false)
+    expect(useAppStore.getState().toasts.some((x) => x.tone === 'ok')).toBe(true)
+  })
+
+  it('Defect 5 (B4b/B4c): PTY Terminated never shows exit 0, null exited maps to terminated, and bare OSC 7501 done shows neutral completion badge', async () => {
+    const el = await mountApp()
+    await act(async () => {
+      await useAppStore.getState().startPtySession({ cols: 100, rows: 24 })
+    })
+    await flush()
+
+    const ptyId = useAppStore.getState().ptySession!.pty_session_id
+    const drawer = el.querySelector('[data-slot="pty-drawer"]')!
+
+    // 1. Bare OSC 7501 `done` with `exit_code: null` renders neutral completion badge (NO fabricated exit 0!)
+    await act(async () => {
+      demo.emitPtyEvent(ptyId, {
+        kind: 'osc7501',
+        seq: 10,
+        event: {
+          pty_session_id: ptyId,
+          phase: 'command_completed',
+          status_text: 'done',
+          truncated: false,
+          exit_code: null,
+          command_label: 'printf ok',
+          duration_ms: 12,
+          observed_at_ms: Date.now(),
+        },
+      })
+    })
+    await flush()
+    const doneBadge = drawer.querySelector('[data-pty-exit-badge="done"]')!
+    expect(doneBadge).not.toBeNull()
+    expect(doneBadge.textContent).toBe('Command finished')
+    expect(doneBadge.textContent).not.toContain('exit 0')
+
+    // 2. Run a command producing exit 0, then voluntarily terminate -> ONLY Terminated, zero exit 0!
+    await act(async () => {
+      await useAppStore.getState().writePtyInput('echo hi\n', 'standard')
+    })
+    await flush()
+    expect(drawer.querySelector('[data-pty-exit-badge="0"]')).not.toBeNull()
+
+    await act(async () => {
+      await useAppStore.getState().terminatePtySession(false)
+    })
+    await flush()
+    expect(drawer.querySelector('[data-pty-state="terminated"]')).not.toBeNull()
+    expect(drawer.querySelector('[data-pty-exit-badge]')).toBeNull()
+    expect(drawer.querySelector('[data-pty-exited-line]')).toBeNull()
+    expect(drawer.textContent).not.toContain('exit 0')
+    expect(useAppStore.getState().ptyExited?.exit_code).toBeNull()
+
+    // 3. Streamed `exited` event with `exit_code: null` maps to `terminated` (never `exited` / `0`)
+    await act(async () => {
+      await useAppStore.getState().startPtySession({ cols: 100, rows: 24 })
+    })
+    await flush()
+    const ptyId2 = useAppStore.getState().ptySession!.pty_session_id
+    await act(async () => {
+      demo.emitPtyEvent(ptyId2, {
+        kind: 'exited',
+        seq: 99,
+        pty_session_id: ptyId2,
+        exit_code: null,
+        cleanup: 'confirmed',
+        timestamp_ms: Date.now(),
+      })
+    })
+    await flush()
+    expect(useAppStore.getState().ptySession?.state).toBe('terminated')
+    expect(useAppStore.getState().ptyExited?.exit_code).toBeNull()
+    expect(drawer.querySelector('[data-pty-state="terminated"]')).not.toBeNull()
+    expect(drawer.querySelector('[data-pty-exited-line]')).toBeNull()
+  })
+
+  it('Defect 6 (A2b/A2c/A3b): readableWorkspaceName guards raw 8+ hex scope IDs everywhere, count read chip pluralizes 1 word vs 2 words, and auto group naming avoids mid-word truncation', async () => {
+    // A2b: raw 8-char & 64-char scope hashes fall back cleanly while preserving readable names
+    expect(readableWorkspaceDisplayName('dir-6b80396a', 'Bound directory')).toBe('Bound directory')
+    expect(readableWorkspaceDisplayName('git-742ebc07', 'Bound directory')).toBe('Bound directory')
+    expect(readableWorkspaceDisplayName('plain-notes/', 'Bound directory')).toBe('plain-notes')
+    const rawHashWs = {
+      kind: 'directory' as const,
+      scope_id: `dir-${'6b80396a'.repeat(8)}`,
+      dir_hash: '6b80396a'.repeat(8),
+      display_name: 'dir-6b80396a',
+    }
+    expect(readableWorkspaceName(rawHashWs, 'Bound directory')).toBe('Bound directory')
+
+    const el = await mountApp()
+    const activeSid = useAppStore.getState().activeSessionId!
+    const snap = useAppStore.getState().snapshots[activeSid]
+    await act(async () => {
+      useAppStore.setState({
+        sessions: useAppStore.getState().sessions.map((s) =>
+          s.session_id === activeSid ? { ...s, workspace: rawHashWs } : s,
+        ),
+        snapshots: {
+          ...useAppStore.getState().snapshots,
+          [activeSid]: {
+            ...snap,
+            summary: { ...snap.summary, workspace: rawHashWs },
+            entries: [
+              ...snap.entries,
+              {
+                seq: snap.head_seq + 1,
+                session_id: activeSid,
+                timestamp_ms: Date.now(),
+                kind: {
+                  kind: 'assistant_message',
+                  turn_id: 'turn-count-singular',
+                  bot_id: 'bot-architect',
+                  attempt_epoch: 1,
+                  backend_id: 'claude-code',
+                  model_id: 'claude-sonnet-4-5',
+                  text: 'Unchanged prose saying 1 words verbatim.',
+                  reasoning_summary: null,
+                  tool_receipts: [
+                    {
+                      call_id: 'call-count-1',
+                      tool_name: 'count',
+                      tier: 'read_chip',
+                      status: 'committed',
+                      summary: '1 words · 1 characters',
+                      affected_target: null,
+                    },
+                    {
+                      call_id: 'call-count-2',
+                      tool_name: 'count',
+                      tier: 'read_chip',
+                      status: 'committed',
+                      summary: '2 words · 5 characters',
+                      affected_target: null,
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      })
+    })
+    await flush()
+
+    // Sidebar and workspace capsule both show fallback instead of raw `dir-6b80396a`
+    expect(el.querySelector('[data-sidebar-workspace-name]')!.textContent).toBe('Bound directory')
+    expect(el.querySelector('[data-workspace-display-name]')!.textContent).toBe('Bound directory')
+
+    // A2c: `count` read chips render grammatical singular/plural while assistant prose stays untouched
+    const chipsText = [...el.querySelectorAll('[data-tier="read_chip"] [data-slot="code-chip"]')].map(
+      (n) => n.textContent ?? '',
+    )
+    expect(chipsText).toContain('count · 1 word · 1 character')
+    expect(chipsText).toContain('count · 2 words · 5 characters')
+    expect(el.textContent).toContain('Unchanged prose saying 1 words verbatim.')
+
+    // A3b: Auto group naming never truncates "三位成" or "thre" mid-word
+    const zhTitle = formatDraftTitle('创建一个群组，包含产品经理、开发和测试三位成员')
+    expect(zhTitle).toBe('创建一个群组，包含产品经理、开发和测试三位成员')
+    expect(zhTitle).not.toMatch(/三位成$/)
+
+    const enTitle = formatDraftTitle(
+      'Create a group of three Bots for a release review: writer, reviewer, and QA.',
+    )
+    expect(enTitle).not.toMatch(/\bthre$/)
+    expect(enTitle).toContain('three Bots')
+  })
+
+  it('Handoff 3 (B2/B2d): switching Git workspace auto-refreshes list_worktrees, isolates reclaim notices, and strictly distinguishes rejected_shared_checkout from unauthorized', async () => {
+    const el = await mountApp()
+    const querySpy = vi.spyOn(demo, 'query')
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const activeSid = useAppStore.getState().activeSessionId!
+
+    // Switch to a second Git repository workspace -> bindWorkspace must auto-refresh list_worktrees(scopeB)
+    const repoB = makeDemoWorkspaceFromPath('/Users/demo/second-git-repo')
+    expect(repoB.kind).toBe('git_repo')
+    if (repoB.kind !== 'git_repo') return
+
+    // Seed a stale reclaim notice from repo A before switching to repo B
+    useAppStore.setState({
+      worktreeReclaimNotice: {
+        workspaceScopeId: 'git-' + '0'.repeat(64),
+        worktreeId: 'wt-stale-a',
+        outcome: { kind: 'rejected_shared_checkout' },
+      },
+    })
+
+    await act(async () => {
+      await useAppStore.getState().bindWorkspace(activeSid, repoB)
+    })
+    await flush()
+
+    // Auto-refreshed list_worktrees for repo B AND cleared stale reclaim notice from repo A
+    expect(
+      querySpy.mock.calls.some(([q]) => q.op === 'list_worktrees' && q.workspace_scope_id === repoB.scope_id),
+    ).toBe(true)
+    expect(useAppStore.getState().worktreeReclaimNotice).toBeNull()
+    const repoBWorktrees = useAppStore.getState().worktreesByScope[repoB.scope_id] ?? []
+    expect(repoBWorktrees.length).toBeGreaterThan(0)
+
+    // Open sidecar Git tab and verify branch switch uses repo B's refreshed worktree_id
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+      useAppStore.getState().setSidecarTab('git')
+    })
+    await flush()
+
+    const wtIdB = repoBWorktrees[0].worktree_id
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>(`[data-worktree-switch-trigger="${wtIdB}"]`)!.click()
+    })
+    const switchInput = el.querySelector<HTMLInputElement>(`[data-worktree-switch-input="${wtIdB}"]`)!
+    await act(async () => {
+      setInputValue(switchInput, 'qa-second')
+      switchInput.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await flush()
+    expect(
+      cmdSpy.mock.calls.some(
+        ([c]) => c.op === 'switch_worktree_branch' && c.worktree_id === wtIdB && c.branch_name === 'qa-second',
+      ),
+    ).toBe(true)
+
+    // Reclaiming primary shared checkout -> rejected_shared_checkout renders protected notice (NOT unauthorized)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>(`[data-worktree-reclaim-btn="${wtIdB}"]`)!.click()
+    })
+    await flush()
+    const reclaimBanner = el.querySelector('[data-slot="worktree-reclaim-notice"]')!
+    expect(reclaimBanner).not.toBeNull()
+    expect(reclaimBanner.textContent).toContain('primary working checkout')
+
+    // Genuine Unauthorized error displays plain-language unauthorized toast (NEVER misreported as shared checkout!)
+    const origCmd = demo.command.bind(demo)
+    cmdSpy.mockImplementationOnce(async (req) => {
+      if (req.op === 'reclaim_managed_worktree') {
+        throw new ProtocolErrorException({
+          code: 'unauthorized',
+          message: 'Unauthorized: missing desktop host authorization for SharedCheckout',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return origCmd(req)
+    })
+    useAppStore.setState({ toasts: [] })
+    await act(async () => {
+      await useAppStore.getState().reclaimManagedWorktree(wtIdB, repoB.scope_id, 'tombstone_to_trash')
+    })
+    await flush()
+    const errToast = useAppStore.getState().toasts.find((x) => x.tone === 'err')!
+    expect(errToast).toBeDefined()
+    expect(errToast.code).toBe('unauthorized')
+    expect(errToast.text.toLowerCase()).toContain('authorization')
+    expect(errToast.text.toLowerCase()).not.toContain('primary working checkout')
+  })
+
+  it('B3d: EnginesUsageView and BotsGroupsView show neutral workspace skills rebind hint when empty or global-only, hide when workspace skills exist, with zero error toasts or auto-rebind', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const pickSpy = vi.spyOn(demo, 'pickAndBindWorkspace')
+
+    const expectedHint = 'If workspace skills are missing, re-select the working folder and refresh'
+    const globalSkill: SkillManifestSummary = {
+      name: 'global-lint',
+      trigger_description: 'Global style check',
+      scope: { kind: 'global' },
+      content_digest: 'a'.repeat(64),
+      revision: 1,
+      slash_command: null,
+      lifecycle_hook: null,
+    }
+    const workspaceSkill: SkillManifestSummary = {
+      name: 'workspace-deploy',
+      trigger_description: 'Workspace deploy helper',
+      scope: { kind: 'workspace', workspace_scope_id: `git-${'b'.repeat(64)}` },
+      content_digest: 'b'.repeat(64),
+      revision: 1,
+      slash_command: null,
+      lifecycle_hook: null,
+    }
+
+    const assertNoErrorOrAutoRebind = () => {
+      expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+      expect(pickSpy).not.toHaveBeenCalled()
+      expect(
+        cmdSpy.mock.calls.some(
+          ([c]) =>
+            c.op === 'bind_workspace' ||
+            c.op === 'switch_workspace' ||
+            c.op === 'bind_workspace_path',
+        ),
+      ).toBe(false)
+    }
+
+    const assertNeutralHint = (hintEl: Element | null) => {
+      expect(hintEl).not.toBeNull()
+      expect(hintEl!.textContent).toBe(expectedHint)
+      expect(hintEl!.className).toContain('text-[11.5px]')
+      expect(hintEl!.className).toContain('text-ink-3')
+      expect(hintEl!.className).not.toMatch(/\b(text-err|text-warn|bg-err|bg-warn|text-red)\b/)
+    }
+
+    // 1. Empty skillManifests ([]) -> both views show neutral muted hint
+    await act(async () => {
+      useAppStore.setState({ skillManifests: [], toasts: [] })
+      useAppStore.getState().setActiveView('usage')
+    })
+    await flush()
+    assertNeutralHint(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
+    )
+
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+    await flush()
+    assertNeutralHint(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-skills-workspace-rebind-hint]'),
+    )
+    assertNoErrorOrAutoRebind()
+
+    // 2. Global-only skillManifests -> both views render global skill AND neutral muted hint
+    await act(async () => {
+      useAppStore.setState({ skillManifests: [globalSkill], toasts: [] })
+      useAppStore.getState().setActiveView('usage')
+    })
+    await flush()
+    expect(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skill-manifest="global-lint"]'),
+    ).not.toBeNull()
+    assertNeutralHint(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
+    )
+
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+    await flush()
+    expect(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-bot-skill="global-lint"]'),
+    ).not.toBeNull()
+    assertNeutralHint(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-skills-workspace-rebind-hint]'),
+    )
+    assertNoErrorOrAutoRebind()
+
+    // 3. Workspace-scoped skill present -> both views hide the hint
+    await act(async () => {
+      useAppStore.setState({ skillManifests: [globalSkill, workspaceSkill], toasts: [] })
+      useAppStore.getState().setActiveView('usage')
+    })
+    await flush()
+    expect(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skill-manifest="workspace-deploy"]'),
+    ).not.toBeNull()
+    expect(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
+    ).toBeNull()
+
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+    await flush()
+    expect(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-bot-skill="workspace-deploy"]'),
+    ).not.toBeNull()
+    expect(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-skills-workspace-rebind-hint]'),
+    ).toBeNull()
+    assertNoErrorOrAutoRebind()
   })
 })
