@@ -382,12 +382,22 @@ pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
     lock.try_lock().map_err(|_| Error::Denied)?;
     locked(run, Arc::new(lock), observer, |_| Ok(())).map(|(store, ())| store)
 }
+// Release the advisory lock explicitly after the last writer has joined.
+// Waiting for the last descriptor close can couple immediate reopen to a
+// concurrent fork's inherited descriptor during the pre-exec window.
+pub(crate) struct Lease(Arc<File>);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 pub(crate) fn locked<T>(
     run: &Path,
     lock: Arc<File>,
     observer: &dyn Observer,
     activate: impl FnOnce(&Store) -> Result<T>,
 ) -> Result<(Store, T)> {
+    let lock = Arc::new(Lease(lock));
     let state = run.join("upgrade-state.json");
     let root = data_root(run);
     let modern = root.join("db");
@@ -503,6 +513,7 @@ pub(crate) fn locked<T>(
                 )?;
                 observer.reached(Window::Committed)?
             }
+            store.recover_moves()?;
             resume::recover(&store, observer)?;
             Ok((store, ready))
         }

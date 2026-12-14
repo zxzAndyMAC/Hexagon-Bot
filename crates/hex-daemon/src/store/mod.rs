@@ -19,7 +19,7 @@ pub struct Store {
     pub(crate) db: Actor,
     pub(crate) mcp: std::sync::Arc<crate::mcp::Hub>,
     pub(crate) scm: std::sync::Arc<crate::scm::Registry>,
-    _lease: std::sync::Arc<std::fs::File>,
+    _lease: std::sync::Arc<crate::upgrade::Lease>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fence {
@@ -96,7 +96,7 @@ impl Store {
     pub(crate) fn start(
         root: &Path,
         db_root: &Path,
-        lease: std::sync::Arc<std::fs::File>,
+        lease: std::sync::Arc<crate::upgrade::Lease>,
     ) -> Result<Self> {
         let store = Self {
             mcp: Default::default(),

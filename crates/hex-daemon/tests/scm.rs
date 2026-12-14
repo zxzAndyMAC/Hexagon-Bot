@@ -91,27 +91,36 @@ fn rename_failure_releases_leases_and_reap_rejects_replacement() -> Test {
     let root = d.path().canonicalize()?;
     let main = root.join("repo");
     repo(&main)?;
-    let db = Store::open(&root)?;
+    let db = Store::open(&root).map_err(|e| format!("open {e:?}"))?;
     let (gate, s) = host()?;
     let git = db.worktrees(&gate, &s);
-    let shared = git.select(&main)?;
+    let shared = git.select(&main).map_err(|e| format!("select {e:?}"))?;
     let path = root.join("trees/a");
-    git.create(&shared, &path, "topic")?;
-    let c = git.select(&path)?;
-    let guard = git.turn(&c)?;
+    git.create(&shared, &path, "topic")
+        .map_err(|e| format!("create {e:?}"))?;
+    let c = git.select(&path).map_err(|e| format!("tree {e:?}"))?;
+    let guard = git.turn(&c).map_err(|e| format!("turn {e:?}"))?;
     assert!(git.reclaim(&c, Default::default()).is_err());
     drop(guard);
     assert!(matches!(
         git.reclaim_observed(&c, Default::default(), &Fault(true)),
         Err(hex_daemon::Error::CrossVolumeRenameBlocked)
     ));
-    assert_eq!(git.list(&c)?.len(), 2);
-    let tomb = git.reclaim_observed(&c, Default::default(), &Fault(false))?;
+    assert_eq!(git.list(&c).map_err(|e| format!("list {e:?}"))?.len(), 2);
+    let tomb = git
+        .reclaim_observed(&c, Default::default(), &Fault(false))
+        .map_err(|e| format!("rename {e:?}"))?;
     assert!(tomb.starts_with(root.join("trees/.hex-trash")));
     fs::rename(&tomb, root.join("saved"))?;
     fs::create_dir(&tomb)?;
     drop(db);
-    assert_eq!(Store::open(&root)?.reap_worktrees(1)?, 0);
+    assert_eq!(
+        Store::open(&root)
+            .map_err(|e| format!("reopen {e:?}"))?
+            .reap_worktrees(1)
+            .map_err(|e| format!("reap {e:?}"))?,
+        0
+    );
     assert!(tomb.exists());
     Ok(())
 }
@@ -259,4 +268,52 @@ proptest! {
  prop_assert!(git.list(&c).is_err());
  prop_assert!(path.exists());
  }
+}
+
+#[test]
+fn crash_between_git_renames_restores_original_and_releases_lease() -> Test {
+    struct Die;
+    impl RenameObserver for Die {
+        fn moved(&self) {
+            std::process::exit(72)
+        }
+    }
+    if let Some(dir) = std::env::var_os("HX_TEST_GIT_ROOT") {
+        let root = Path::new(&dir);
+        let db = Store::open(root)?;
+        let (gate, s) = host()?;
+        let scm = db.worktrees(&gate, &s);
+        let c = scm.select(&root.join("trees/topic"))?;
+        scm.reclaim_observed(&c, Default::default(), &Die)?;
+        return Err("no crash".into());
+    }
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    let db = Store::open(&root)?;
+    let (gate, s) = host()?;
+    let scm = db.worktrees(&gate, &s);
+    let shared = scm.select(&main)?;
+    let path = root.join("trees/topic");
+    scm.create(&shared, &path, "topic")?;
+    drop(db);
+    let code = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "crash_between_git_renames_restores_original_and_releases_lease",
+        ])
+        .env("HX_TEST_GIT_ROOT", &root)
+        .status()?
+        .code();
+    assert_eq!(code, Some(72));
+    assert!(!path.exists());
+    let db = Store::open(&root)?;
+    assert!(path.is_dir());
+    let scm = db.worktrees(&gate, &s);
+    let c = scm.select(&path)?;
+    assert_eq!(scm.list(&c)?.len(), 2);
+    let tomb = scm.reclaim(&c, Default::default())?;
+    assert!(tomb.exists());
+    Ok(())
 }
