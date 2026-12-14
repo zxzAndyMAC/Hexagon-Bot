@@ -68,6 +68,22 @@ enum Phase {
     Retired,
 }
 
+impl Registry {
+    // W15-W2A: navigation may win the biased cancellation select after the
+    // peer has already been lost. Both removal paths decide retirement under
+    // this lock, from the owning peer, before any ID can be admitted again.
+    fn finish(&mut self, id: SubscriptionId, peer: &Peer, phase: Phase) -> Phase {
+        if *peer.ended.borrow() == Some(wire::End::Lost)
+            || matches!(phase, Phase::Retired | Phase::DeliveringError)
+        {
+            self.retired.insert(id);
+            Phase::Retired
+        } else {
+            Phase::Done
+        }
+    }
+}
+
 struct Active {
     peer: Arc<Peer>,
     topic: StreamTopic,
@@ -118,9 +134,7 @@ impl Streams {
         if registry.page != page {
             registry.page = page;
             for (id, old) in std::mem::take(&mut registry.active) {
-                if !old.peer.live() || *old.phase.borrow() != Phase::Live {
-                    registry.retired.insert(id);
-                }
+                registry.finish(id, &old.peer, *old.phase.borrow());
             }
         }
         Ok(registry)
@@ -224,7 +238,7 @@ impl Streams {
                         _ = document.changed() => (),
                     }
                 };
-                let end = stream.run(&bound, cancel, &progress, &sockets).await;
+                let mut end = stream.run(&bound, cancel, &progress, &sockets).await;
                 // Remove only this task, after its synchronous terminal emit.
                 // The notification and registry update share one lock so a
                 // woken waiter cannot reuse an ID before retirement.
@@ -236,9 +250,7 @@ impl Streams {
                         .is_some_and(|a| a.task.id() == tokio::task::id())
                     {
                         registry.active.remove(&key);
-                        if end == Phase::Retired {
-                            registry.retired.insert(key);
-                        }
+                        end = registry.finish(key, &bound, end);
                     }
                     progress.send_replace(end);
                 } else {
@@ -259,6 +271,17 @@ impl Streams {
             );
             return Ok(id);
         }
+    }
+
+    // Capture the current task's completion before racing loss against
+    // navigation. Channel closure alone can precede the registry update.
+    #[cfg(test)]
+    pub async fn completion(
+        &self,
+        id: &SubscriptionId,
+    ) -> Option<impl Future<Output = Result<()>> + use<>> {
+        let registry = self.registry.lock().await;
+        Some(finished(registry.active.get(id)?.phase.clone()))
     }
 
     #[cfg(test)]

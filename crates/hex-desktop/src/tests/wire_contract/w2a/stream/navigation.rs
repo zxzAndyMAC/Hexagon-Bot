@@ -291,3 +291,101 @@ async fn reused_callback_is_fenced_at_registration_and_script_execution() -> Tes
         serde_json::to_string(&[events::DOCUMENT, &queued, &fresh])?,
     )
 }
+
+// Neither test yields between end and navigate. In the page-first case,
+// even the new page's admission must finish in the same poll.
+#[tokio::test(flavor = "current_thread")]
+async fn lost_before_navigation_task_cleans_first() -> Test {
+    lost_before_navigation(true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lost_before_navigation_page_detaches_first() -> Test {
+    lost_before_navigation(false).await
+}
+
+async fn lost_before_navigation(task_first: bool) -> Test {
+    for topic in [browser(), pty()] {
+        let m = mock()?;
+        let next = mock()?;
+        let d = desktop(&m);
+        let mut old = Pipe::open(&m, &d, topic.clone(), "lost", Some(91.into())).await?;
+        let done = d.streams.completion(&old.id).await.ok_or("old task")?;
+        tokio::pin!(done);
+
+        m.peer.end(wire::End::Lost);
+        d.navigate();
+        if task_first {
+            assert_eq!(timeout(wire::LIMIT, &mut done).await?, Ok(()));
+        }
+        // Inject a fresh peer at the same daemon epoch. A connection change
+        // alone must retire the ID, even when the daemon did not restart.
+        d.host.ready.send_replace(Some(next.peer.clone()));
+        let reuse = d.streams.subscribe(
+            d.host.clone(),
+            Arc::new(|_| Ok(())),
+            Some(topic.clone()),
+            None,
+            Some(old.id.clone()),
+        );
+        tokio::select! {
+            biased;
+            result = reuse => assert_eq!(result.map_err(|e| e.code), Err(ErrorCode::Conflict)),
+            _ = std::future::ready(()) => return Err("unexpected wait for old task".into()),
+        }
+        let (id, rx) = tokio::select! {
+            biased;
+            result = start(&d, topic.clone(), Some("fresh".into()), None) => result?,
+            _ = std::future::ready(()) => return Err("new admission yielded".into()),
+        };
+        if !task_first {
+            assert_eq!(timeout(wire::LIMIT, done).await?, Ok(()));
+        }
+        assert!(timeout(wire::LIMIT, old.rx.recv()).await?.is_none());
+        assert_eq!(timeout(wire::LIMIT, old.io.read(&mut [0])).await??, 0);
+        retired(&d, &old.id, &topic).await;
+        let mut fresh = Pipe::accept(&next, id, rx, topic.clone(), None).await?;
+        // First submission must be the new frame, with no prior error and
+        // no filtering by the old stream's much larger initial cursor.
+        fresh.deliver(&sample(&topic, "fresh", 1)).await?;
+        fresh.cancel(&d).await?;
+        assert!(next.peer.live());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn loss_after_detach_cannot_retire_a_reused_id() -> Test {
+    for topic in [browser(), pty()] {
+        let m = mock()?;
+        let next = mock()?;
+        let d = desktop(&m);
+        let mut old = Pipe::open(&m, &d, topic.clone(), "same", Some(91.into())).await?;
+        let done = d.streams.completion(&old.id).await.ok_or("old task")?;
+        d.navigate();
+        // The old peer is still healthy at the point of removal. Detach
+        // synchronously, then lose it before its task can finish cleanup.
+        tokio::select! {
+            biased;
+            result = d.streams.unsubscribe_on(d.page(), None) => assert_eq!(result, Ok(())),
+            _ = std::future::ready(()) => return Err("detach yielded".into()),
+        }
+        m.peer.end(wire::End::Lost);
+        d.host.ready.send_replace(Some(next.peer.clone()));
+        let (id, rx) = tokio::select! {
+            biased;
+            result = start(&d, topic.clone(), Some(old.id.clone()), None) => result?,
+            _ = std::future::ready(()) => return Err("replacement yielded".into()),
+        };
+        assert_eq!(timeout(wire::LIMIT, done).await?, Ok(()));
+        assert!(timeout(wire::LIMIT, old.rx.recv()).await?.is_none());
+        let mut current = Pipe::accept(&next, id, rx, topic.clone(), None).await?;
+        current.deliver(&sample(&topic, "same", 1)).await?;
+        current.cancel(&d).await?;
+        // A stale tombstone would survive the normal cancellation.
+        let mut again = Pipe::open(&next, &d, topic.clone(), "same", None).await?;
+        again.deliver(&sample(&topic, "same", 1)).await?;
+        again.cancel(&d).await?;
+    }
+    Ok(())
+}

@@ -1,6 +1,6 @@
 # W15-W2A 桌面三通道验收
 
-分支 `w15/w2a-desktop`，基点 `0ff1b219f7f90d279bef63e63168cfea36ad1597`。初版 `29347ec8` 的 `crates/hex-desktop/src` 树为 `182a289ad4f78a6cfb94f39f36059b17eab1062d`。追加修复的源码树、门禁与实测见文末「换页复核」。冻结协议树为 `087e0e676b115a2838f85751ad89e0126c189435`。只改 L3 桌面，工作区内唯一依赖仍为 hex-protocol。未新增能力、命令入口、依赖或服务。
+分支 `w15/w2a-desktop`，基点 `0ff1b219f7f90d279bef63e63168cfea36ad1597`。初版 `29347ec8` 的 `crates/hex-desktop/src` 树为 `182a289ad4f78a6cfb94f39f36059b17eab1062d`。两次追加修复分别见「换页复核」与文末「失联与换页并发复核」，以最后一节的源码树、门禁与实测为准。冻结协议树为 `087e0e676b115a2838f85751ad89e0126c189435`。只改 L3 桌面，工作区内唯一依赖仍为 hex-protocol。未新增能力、命令入口、依赖或服务。
 
 ## 问题与取舍
 
@@ -121,7 +121,7 @@ for data in (pathlib.Path("crates/hex-desktop/icons/icon.png").read_bytes(), byt
 
 ## 换页复核
 
-2026-12-14，在 `29347ec80dd72d14a08d54025e4846ed5f373438` 上追加修复。终验 `git rev-parse HEAD:crates/hex-desktop/src` 为 `01e644271e0eeca5743701e73e8bece3c7845a4f`。原实现换页只清监听，静默流留在活动表，同主题匿名重订会取回旧页 ID，满 12 条会拒绝新页。
+2026-12-14，在 `29347ec80dd72d14a08d54025e4846ed5f373438` 上追加修复。该版 `git rev-parse d16c5e5f:crates/hex-desktop/src` 为 `01e644271e0eeca5743701e73e8bece3c7845a4f`。原实现换页只清监听，静默流留在活动表，同主题匿名重订会取回旧页 ID，满 12 条会拒绝新页。
 
 - 可信 invoke 入口在异步调度前捕获宿主页代。页面参数不能覆盖它。主窗导航回调同步递增代号、唤醒 UI 任务并清除至多 64 条监听，主线程不等 UDS、WebView 回执或任务退出。首次共享 Host 启动仍可完成，入表前及每次同 ID 等待后重新核对页代。旧页的取消请求也必须匹配页代。
 - 所有 UI 主题和终止投递均绑定文档。换页唤醒等待读取、鉴权、连接许可或脚本回执的任务。已订阅的连接尽力写 Unsubscribe，最多等 150 ms，随后关闭。无新调用也会收回静默流。新页首个请求只摘下旧表，立即可分配 12 个槽。新旧任务共用 12 个连接许可，接纳成功与后端收帧之间仍有异步建连。旧任务只按任务身份清理，宿主私有 CUA Feed 不在表中。
@@ -167,3 +167,43 @@ for data in (pathlib.Path("crates/hex-desktop/icons/icon.png").read_bytes(), byt
 - 从冻结源码重新构建，daemon 源树前后同初版。重建前缓存二进制为初版摘要，重建后产物摘要有变化。新产物 inode 1860423，独立 0700 副本 inode 1860811，均为单链接、36,964,856 字节。复制前的重建产物、复制后和实跑后两文件 SHA-256 均为 `e70fa866c97b34131489981040edf5a982b18eef325f7e356e600672be389778`，cmp 相同。HEX_TEST_DAEMON 仅指向副本，临时 HOME、短运行目录及新库隔离。已核清自有进程，删除该副本及临时 HOME。
 - frames.txt、summary.txt 与初版逐字节一致。相同负载 512 × 8,192 字节，138.533 ms，回调注入至 Mock 解码 32 次，最近秩 p50 / p95 / 最大为 595 / 678 / 681 微秒。并发只读 32 次为 369 / 408 / 410 微秒。无实机尾延迟承诺。前端仍需按 ID 过滤和重订，后端仍需控制 UTF-8 JSON 整帧上限并提供丢失后的权威恢复信息。
 - 原始证据位于 `/Volumes/HexagonBuildCache/tmp/w15-w2a-desktop-6a69/`，evidence.sha256 的 SHA-256 为 `d028c5e909404a0e1819e8c37fcfb280ba43ab890770fd869b1f602ce121d51e`。中间定向编译 targeted3.log 退出 101，Tauri handler 推断缺少类型，显式指定 Wry 后 targeted4.log 退出 0、22 项通过。复现脚本测试时先把 HEX_W2A_REPORT_DIR 指向新建私有目录，运行上表普通测试生成 navigation.json，再用相同环境运行 Node 命令。
+
+## 失联与换页并发复核
+
+2026-12-14，在 `d16c5e5ff3d5179fe8073bc278fa71ffb12f2f6d` 上追加修复。终验 `git rev-parse HEAD:crates/hex-desktop/src` 为 `1e5bada8f14f83495f66db9f0de8d56981de8d79`。本次只改 [streams.rs](src/streams.rs)、[navigation.rs](src/tests/wire_contract/w2a/stream/navigation.rs) 和本报告。
+
+旧实现中，连接已失联又收到换页信号时，订阅任务优先处理取消并返回 Done。若任务先移除自己，旧 ID 漏退役。若新页先摘表，同一 ID 则被退役。现在两处都在注册表锁内调用 Registry::finish，核对原连接已经记录的 End::Lost 与终态。换页可阻止旧错误跨页投递，已经失联的 ID 仍在宿主内永久退役。正常取消与 Shutdown 不产生失联。旧任务只有仍拥有该 ID 时才能移除和退役，健康连接摘表后才发生的失联不会追溯影响替代流。
+
+### 可复现顺序
+
+每项分别覆盖 BrowserStatus、PtyOutput。单线程 Tokio 上按实际任务完成信号设屏障，不用睡眠或仅依赖通道关闭。先通过鉴权 UDS 打开游标为 91 的静默流。前两项不让出执行权，连续执行 `peer.end(End::Lost)` 和 `navigate()`，向同一 Host 注入相同 epoch 的新 Mock Peer，在新连接上重新鉴权。实际 Host 重连及首个 CUA 快照仍由原 epoch_or_eof 用例覆盖。
+
+| 新增用例 | 关键断言 |
+| --- | --- |
+| lost_before_navigation_task_cleans_first | 等旧任务完成登记表更新再更换 Peer。修复前重订返回 Ok(SubscriptionId("lost"))，修复后返回 Conflict |
+| lost_before_navigation_page_detaches_first | 同一次轮询内由新页尝试旧 ID 并申请新 ID，随后才允许旧任务清理。修复前后均拒绝旧 ID |
+| loss_after_detach_cannot_retire_a_reused_id | 健康连接先摘表，旧连接随后失联，旧任务清理前已用同 ID 注册替代流。替代流可收帧、正常取消，且可在同页再用同 ID 收帧 |
+
+前两种顺序均断言旧投递队列无错误、旧连接 EOF、清理后再次重订旧 ID 仍被拒。新 ID 的 Subscribe 游标为空，首个收到的事件为新 ID 的 seq 1。此前的 12 槽回收、私有 CUA 监视、脚本执行隔离及在途竞态断言全部保留。
+
+### 命令与实测
+
+| 命令 | 退出码 | 秒 | 结果与日志 |
+| --- | ---: | ---: | --- |
+| `nice -n 15 cargo test -p hex-desktop --locked lost_before_navigation -- --test-threads=6` | 101 | 8.267 | 仅加用例和观测屏障，任务先清失败，摘表先行通过，red.log |
+| 同上，修复后 | 0 | 7.629 | 两项通过，green.log |
+| `nice -n 15 cargo test -p hex-desktop --locked w2a::stream::navigation -- --test-threads=6` | 0 | 8.922 | 全部 10 项通过，navigation.log |
+| 在桌面包目录用上行产出的测试二进制执行 `w2a::stream::navigation --test-threads=6`，nice 15，串行 50 轮 | 0 | 1.393 | 500 次通过，repeat.log |
+| `nice -n 15 cargo check --workspace --all-targets --locked` | 0 | 4.890 | 工作区全部目标，check.log |
+| `nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | 4.251 | 工作区全部目标，无警告，clippy.log |
+| `nice -n 15 python3 scripts/check-workspace-dag.py` | 0 | 0.549 | workspace policy OK、resolved graph OK，dag.log |
+| `nice -n 15 cargo test -p hex-desktop --locked -- --test-threads=6` | 0 | 4.042 | 88 通过、0 失败、8 忽略，test.log |
+| `nice -n 15 cargo fmt -p hex-desktop -- --check` | 0 | 0.163 | fmt.log |
+| `nice -n 15 node crates/hex-desktop/tests/navigation.mjs` | 0 | 0.065 | 实际生成脚本的 VM 断言通过，js-final.log |
+| `nice -n 15 cargo build -p hex-daemon --bin hex-daemon --locked` | 0 | 0.273 | 冻结 daemon，build.log |
+| `nice -n 15 cargo test -p hex-desktop --locked -- --ignored --test-threads=6` | 0 | 3.199 | 独立副本 8 通过、0 失败、88 过滤，isolated-final.log |
+
+- 普通测试的混合负载窗口为 197.093 ms，512 × 8,192 字节。最近秩 p50 / p95 / 最大值，回调注入到 Mock 解码 32 次为 714 / 1,716 / 2,103 微秒，并发只读 32 次为 439 / 1,025 / 1,834 微秒。frames.txt、summary.txt、navigation.json 与 d16c5e5f 的证据逐字节相同。按全名比对，63、78、85 项历次普通用例都保留，8 项实进程名单一致。
+- 沿用上文 D08 的本地忽略配置及摘要、外盘 target 和 TMPDIR、jobs 5、`/Users/andyzheng/.local/bin/sccache` 与三个强制变量。全程 nice 15、RUST_TEST_THREADS=6、Cargo 离线。内盘 Mozilla.sccache 构建前后均存在，12 文件、3,038,830 字节，增量 0。共享服务与构建缓存保留。
+- daemon 源码树仍为 `c68b0dd492c90e6cee58d6cff01ee3edce28080e`。源产物在构建前后、实跑后及私有副本在实跑前后的 SHA-256 均为 `e70fa866c97b34131489981040edf5a982b18eef325f7e356e600672be389778`。源 inode 1874342，副本 inode 1874345，链接数各 1，各 36,964,856 字节，实跑前后 cmp 相同。仅向 HEX_TEST_DAEMON 提供 0700 私有副本，临时 HOME、短运行目录和新库隔离。自有进程已退出，副本和临时 HOME 已删除。
+- 原始证据位于 `/Volumes/HexagonBuildCache/tmp/w15-w2a-desktop-a0b0/`，evidence.sha256 的 SHA-256 为 `df8f5c23a51c4d8e944b8827e83c1f52748b3b08a667e05e118c5eb4ed4cadcf`。测试限桌面包，未运行全工作区测试或 UI 门禁。新增接口限离线 Mock UDS，脚本限 Node VM。未实测 WKWebView、物理按键或进程冻结。
