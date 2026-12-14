@@ -104,8 +104,23 @@ export function AppShell({ children }: { children: ReactNode }) {
         style={{ width: effectiveSidebarW }}
         className="flex h-full shrink-0 flex-col bg-sidebar select-none"
       >
-        {/* Top brand + New Chat + Collapse */}
-        <div className="flex h-12 shrink-0 items-center gap-2 px-2.5">
+        {/* P1-1: Native macOS Overlay titlebar traffic-light safe area (36px drag strip) */}
+        <div
+          data-tauri-drag-region=""
+          data-slot="macos-titlebar-safe-area"
+          aria-hidden="true"
+          className="h-9 w-full shrink-0"
+        />
+
+        {/* Top brand + Collapse positioned cleanly below macOS traffic lights in both expanded & collapsed states */}
+        <div
+          data-slot="sidebar-brand-row"
+          className={
+            sidebarCollapsed
+              ? 'flex shrink-0 flex-col items-center gap-1.5 px-2 pb-1.5'
+              : 'flex h-10 shrink-0 items-center gap-2 px-2.5'
+          }
+        >
           <span
             className="grid size-7 shrink-0 place-items-center rounded-[var(--r-sm)] bg-ink text-page"
             aria-hidden

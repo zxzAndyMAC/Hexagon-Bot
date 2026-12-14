@@ -401,7 +401,11 @@ export function EnginesUsageView() {
     const payload = await exportUsageReport(format)
     if (!payload) return
     triggerFileDownload(payload.filename, payload.mime_type, payload.content)
-    toastOk(t('engines.exportDone', { filename: payload.filename, count: payload.row_count }))
+    toastOk(
+      payload.row_count === 1
+        ? t('engines.exportDoneOne', { filename: payload.filename, count: payload.row_count })
+        : t('engines.exportDone', { filename: payload.filename, count: payload.row_count }),
+    )
   }
 
   const chartConfig: ChartConfig = {

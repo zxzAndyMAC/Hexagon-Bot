@@ -12,9 +12,11 @@ import type {
   MidTurnSwitchPolicy,
   ProtocolError,
   ReasoningFold,
+  SwitchoverReason,
   SwitchoverTraceEvent,
   TimelineEntry,
   ToolReceiptSummary,
+  WorkspaceScope,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
@@ -35,6 +37,44 @@ import { Input } from '@/components/ui/input'
 import { PixelGrid, Shimmer } from '@/components/ui/spinner'
 import { InlineError } from '@/components/ui/inline-error'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+
+const RAW_SCOPE_ID_RE = /^(git|dir)-[0-9a-f]{16,}$/i
+
+function readableWorkspaceName(
+  workspace: Exclude<WorkspaceScope, { kind: 'unbound' }>,
+  fallbackLabel: string,
+): string {
+  const raw = workspace.display_name.trim()
+  if (!raw || RAW_SCOPE_ID_RE.test(raw)) {
+    return fallbackLabel
+  }
+  const normalized = raw.replace(/\/+$/, '')
+  const lastSegment = normalized.includes('/') ? normalized.split('/').filter(Boolean).pop() ?? raw : normalized
+  if (!lastSegment || RAW_SCOPE_ID_RE.test(lastSegment)) {
+    return fallbackLabel
+  }
+  return lastSegment
+}
+
+function switchoverReasonKey(reason: SwitchoverReason, handoffUsed: boolean): string {
+  switch (reason) {
+    case 'quota_exhausted':
+      return handoffUsed ? 'chat.switchoverQuotaExhausted' : 'chat.switchoverDirectQuotaExhausted'
+    case 'rate_limited':
+      return handoffUsed ? 'chat.switchoverRateLimited' : 'chat.switchoverDirectRateLimited'
+    case 'auth_expired':
+      return handoffUsed ? 'chat.switchoverAuthExpired' : 'chat.switchoverDirectAuthExpired'
+    case 'backend_unavailable':
+      return handoffUsed ? 'chat.switchoverBackendUnavailable' : 'chat.switchoverDirectBackendUnavailable'
+    case 'context_overflow':
+      return handoffUsed ? 'chat.switchoverContextOverflow' : 'chat.switchoverDirectContextOverflow'
+    case 'manual_switch':
+      return handoffUsed ? 'chat.switchoverManualSwitch' : 'chat.switchoverDirectManualSwitch'
+    case 'primary_recovered':
+      return handoffUsed ? 'chat.switchoverPrimaryRecovered' : 'chat.switchoverDirectPrimaryRecovered'
+  }
+}
 
 const COMPOSER_MIN_HEIGHT = 44 // ~2 lines at 14px / 1.55
 const COMPOSER_MAX_HEIGHT = 176 // ~8 lines before internal scroll
@@ -192,17 +232,31 @@ function ToolReceiptList({
   )
 }
 
-function SwitchoverBanner({ trace }: { trace: SwitchoverTraceEvent }) {
+function SwitchoverBanner({
+  trace,
+  botLabel,
+  targetBackendLabel,
+}: {
+  trace: SwitchoverTraceEvent
+  botLabel: string
+  targetBackendLabel: string
+}) {
   const { t } = useTranslation()
+  const message = t(switchoverReasonKey(trace.reason, trace.handoff_used), {
+    bot: botLabel,
+    backend: targetBackendLabel,
+  })
   return (
     <div
       data-slot="switchover-trace"
+      data-switchover-reason={trace.reason}
       className="my-2 flex flex-wrap items-center gap-2 rounded-[var(--r-card)] bg-accent-tint px-3 py-2 text-[12px] text-ink"
     >
-      <Icon name="bolt" size={14} className="text-accent-ink" />
+      <Icon name="bolt" size={14} className="shrink-0 text-accent-ink" />
       <span className="font-medium text-accent-ink">{t('chat.switchoverLabel')}</span>
-      <span className="text-ink-2">{trace.summary}</span>
-      {trace.handoff_used && <Badge variant="info">{t('chat.switchoverHandoff')}</Badge>}
+      <span className="text-ink-2" data-switchover-message>
+        {message}
+      </span>
     </div>
   )
 }
@@ -255,7 +309,7 @@ function AttachmentCard({
         )}
       </div>
       <div className="text-[11.5px] text-ink-2">{ann.user_note}</div>
-      <div className="flex items-center justify-between gap-2 text-[11px] text-ink-3">
+      <div className="flex items-center justify-between gap-2 text-[11px] text-ink-2">
         <span className="truncate font-mono">{ann.url}</span>
         <span>{t('chat.untrustedNotice')}</span>
       </div>
@@ -369,6 +423,7 @@ export function ChatView() {
   const [selectedMentions, setSelectedMentions] = useState<BotId[]>([])
   const [forcedExpandedCalls, setForcedExpandedCalls] = useState<Record<string, boolean>>({})
   const [highlightedCallId, setHighlightedCallId] = useState<string | null>(null)
+  const [sendSeq, setSendSeq] = useState(0)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -399,14 +454,16 @@ export function ChatView() {
   const isTauriMode = clientMode === 'tauri'
   const isColdStart = entries.length === 0 && !liveTurn
 
-  // P0-1: Stick-to-bottom tracking across committed entries and live streaming deltas.
-  const { scrollRef, showScrollButton, hasNewContent, onScroll, scrollToBottom } = useStickToBottom([
-    activeSessionId,
-    entries.length,
-    liveTurn?.text.length ?? 0,
-    liveTurn?.reasoning.length ?? 0,
-    liveTurn?.tool_receipts.length ?? 0,
-  ])
+  // P0-1 & P1-4: Stick-to-bottom tracking across committed entries, sends, and live streaming deltas.
+  const { scrollRef, showScrollButton, hasNewContent, onScroll, scrollToBottom, pinToBottom, cancelPin } =
+    useStickToBottom([
+      activeSessionId,
+      sendSeq,
+      entries.length,
+      liveTurn?.text.length ?? 0,
+      liveTurn?.reasoning.length ?? 0,
+      liveTurn?.tool_receipts.length ?? 0,
+    ])
 
   // P0-1: Auto-focus composer textarea on cold start and after Cmd+N / session creation (when no modal is open).
   useEffect(() => {
@@ -563,7 +620,12 @@ export function ChatView() {
     setSelectedMentions([])
     setMentionQuery(null)
     setPathQuery(null)
+    // P1-4: Force-pin timeline to bottom across long-message height/reflow jumps so the
+    // "Scroll to bottom" pill never spuriously appears right after sending a message.
+    pinToBottom()
+    setSendSeq((n) => n + 1)
     await sendMessage(activeSessionId, explicitText, mentions)
+    pinToBottom()
   }
 
   const handleDropFolder = async (e: React.DragEvent) => {
@@ -738,17 +800,26 @@ export function ChatView() {
         </div>
       )}
 
-      {/* Timeline / Cold-Start Scroll Region */}
+      {/* Timeline / Cold-Start Scroll Region (P1-4: pb-14 >= 56px bottom clearance for floating pill) */}
       <div
         ref={scrollRef}
         onScroll={onScroll}
+        onWheel={cancelPin}
+        onPointerDown={cancelPin}
         data-slot="chat-scroll-region"
-        className="flex-1 overflow-y-auto px-6 pt-8 pb-6"
+        className="flex-1 overflow-y-auto px-6 pt-8 pb-14"
         style={{ scrollPaddingBottom: 180 }}
       >
-        <div className="mx-auto flex w-full flex-col gap-4" style={{ maxWidth: 'var(--col-w)' }}>
+        <div
+          className={
+            isColdStart
+              ? 'mx-auto flex min-h-full w-full flex-col justify-center gap-4'
+              : 'mx-auto flex w-full flex-col gap-4'
+          }
+          style={{ maxWidth: 'var(--col-w)' }}
+        >
           {isColdStart ? (
-            <div data-slot="cold-start" className="my-12 flex flex-col items-center text-center">
+            <div data-slot="cold-start" className="my-auto flex flex-col items-center py-6 text-center">
               <span className="mb-4 grid size-10 place-items-center rounded-[12px] bg-ink text-page">
                 <Icon name="hex" size={20} />
               </span>
@@ -812,10 +883,13 @@ export function ChatView() {
                 }
 
                 if (k.kind === 'switchover_notice') {
+                  const targetBackendId = k.trace.to_backend_id ?? k.trace.from_backend_id
                   return (
                     <SwitchoverBanner
                       key={`sw-${k.trace.turn_id}-${k.trace.from_attempt_epoch}-${k.trace.to_attempt_epoch}`}
                       trace={k.trace}
+                      botLabel={botName(k.trace.bot_id)}
+                      targetBackendLabel={backendDisplayName(targetBackendId)}
                     />
                   )
                 }
@@ -1059,7 +1133,7 @@ export function ChatView() {
                   )
                 })
               )}
-              <div className="border-t border-line-soft px-2 pt-1.5 pb-0.5 text-[11px] text-ink-3">
+              <div className="border-t border-line-soft px-2 pt-1.5 pb-0.5 text-[11px] text-ink-2">
                 {t('chat.popoverKeyboardHint')}
               </div>
             </div>
@@ -1077,7 +1151,7 @@ export function ChatView() {
                 <div className="flex flex-col gap-2 p-2" data-slot="path-unbound-guide">
                   <p className="text-[12px] leading-[1.45] text-ink-2">{t('chat.pathUnboundHint')}</p>
                   {!isTauriMode && (
-                    <p className="text-[11px] text-ink-3" data-slot="path-demo-hint">
+                    <p className="text-[11px] text-ink-2" data-slot="path-demo-hint">
                       {t('chat.pathDemoModeHint')}
                     </p>
                   )}
@@ -1102,13 +1176,13 @@ export function ChatView() {
                   {!isTauriMode && (
                     <div
                       data-slot="path-demo-hint"
-                      className="mb-1 rounded-[var(--r-xs)] bg-inset px-2 py-1 text-[11px] text-ink-3"
+                      className="mb-1 rounded-[var(--r-xs)] bg-inset px-2 py-1 text-[11px] text-ink-2"
                     >
                       {t('chat.pathDemoModeHint')}
                     </div>
                   )}
                   {pathOptions.length === 0 ? (
-                    <div className="px-2.5 py-2 text-[12px] text-ink-3">{t('chat.pathBoundEmptyHint')}</div>
+                    <div className="px-2.5 py-2 text-[12px] text-ink-2">{t('chat.pathBoundEmptyHint')}</div>
                   ) : (
                     pathOptions.map((opt, idx) => {
                       if (opt.kind !== 'path') return null
@@ -1136,7 +1210,7 @@ export function ChatView() {
                   )}
                 </>
               )}
-              <div className="border-t border-line-soft px-2 pt-1.5 pb-0.5 text-[11px] text-ink-3">
+              <div className="border-t border-line-soft px-2 pt-1.5 pb-0.5 text-[11px] text-ink-2">
                 {t('chat.popoverKeyboardHint')}
               </div>
             </div>
@@ -1165,7 +1239,7 @@ export function ChatView() {
                 onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
               >
                 {!isColdStart && (
-                  <div className="mb-1 rounded-[var(--r-xs)] bg-inset px-2 py-1 text-[11px] text-ink-3">
+                  <div className="mb-1 rounded-[var(--r-xs)] bg-inset px-2 py-1 text-[11px] text-ink-2">
                     {t('chat.targetNewSessionHint')}
                   </div>
                 )}
@@ -1234,7 +1308,7 @@ export function ChatView() {
               </PopoverContent>
             </Popover>
 
-            {/* WorkspaceScope Capsule */}
+            {/* WorkspaceScope Capsule (P1-2: readable display_name on face, technical scope_id tucked in Tooltip) */}
             <Popover
               open={openComposerPopover === 'workspace'}
               onOpenChange={(open) =>
@@ -1243,29 +1317,46 @@ export function ChatView() {
                 )
               }
             >
-              <PopoverTrigger asChild>
-                <Button size="xs" variant="quiet" data-workspace-capsule>
-                  <Icon name="folder" size={12} />
-                  {workspace.kind === 'unbound' ? (
+              {workspace.kind === 'unbound' ? (
+                <PopoverTrigger asChild>
+                  <Button size="xs" variant="quiet" data-workspace-capsule>
+                    <Icon name="folder" size={12} />
                     <span>{t('chat.workspaceUnbound')}</span>
-                  ) : (
-                    <>
-                      <span className="font-mono">{workspace.display_name}</span>
-                      {workspace.kind === 'git_repo' && workspace.branch && (
-                        <span className="inline-flex items-center gap-0.5 font-mono text-[11px] text-ink-3">
-                          <Icon name="branch" size={11} />
-                          {workspace.branch}
+                  </Button>
+                </PopoverTrigger>
+              ) : (
+                <Tooltip open={openComposerPopover === 'workspace' ? false : undefined}>
+                  <TooltipTrigger asChild>
+                    <PopoverTrigger asChild>
+                      <Button size="xs" variant="quiet" data-workspace-capsule>
+                        <Icon name="folder" size={12} />
+                        <span className="font-mono" data-workspace-display-name>
+                          {readableWorkspaceName(workspace, t('chat.workspaceBoundLabel'))}
                         </span>
-                      )}
-                      {workspace.kind === 'git_repo' && workspace.dirty_count > 0 && (
-                        <span className="text-[11px] text-orange-ink">
-                          {t('chat.workspaceDirty', { count: workspace.dirty_count })}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </Button>
-              </PopoverTrigger>
+                        {workspace.kind === 'git_repo' && workspace.branch && (
+                          <span className="inline-flex items-center gap-0.5 font-mono text-[11px] text-ink-2">
+                            <Icon name="branch" size={11} />
+                            {workspace.branch}
+                          </span>
+                        )}
+                        {workspace.kind === 'git_repo' && workspace.dirty_count > 0 && (
+                          <span className="text-[11px] text-orange-ink">
+                            {workspace.dirty_count === 1
+                              ? t('chat.workspaceDirtyOne', { count: workspace.dirty_count })
+                              : t('chat.workspaceDirty', { count: workspace.dirty_count })}
+                          </span>
+                        )}
+                      </Button>
+                    </PopoverTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent data-workspace-scope-tooltip>
+                    {t('chat.workspaceScopeTooltip', {
+                      name: readableWorkspaceName(workspace, t('chat.workspaceBoundLabel')),
+                      scopeId: workspace.scope_id,
+                    })}
+                  </TooltipContent>
+                </Tooltip>
+              )}
               <PopoverContent
                 align="start"
                 className="w-80 p-3"
@@ -1274,11 +1365,6 @@ export function ChatView() {
               >
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <span className="text-[12.5px] font-medium text-ink">{t('chat.workspaceBindPrompt')}</span>
-                  {!isTauriMode && (
-                    <Badge variant="neutral" data-slot="workspace-demo-badge">
-                      {t('chat.workspaceDemoBadge')}
-                    </Badge>
-                  )}
                 </div>
 
                 <div className="flex flex-col gap-2.5">
@@ -1300,16 +1386,17 @@ export function ChatView() {
                   </Button>
 
                   <div className="flex flex-col gap-1" data-slot="trusted-workspace-list">
-                    <div className="text-[11px] font-medium text-ink-3">
+                    <div className="text-[11px] font-medium text-ink-2">
                       {t('chat.workspaceTrustedHeading')}
                     </div>
                     {trustedWorkspaces.length === 0 ? (
-                      <div className="rounded-[var(--r-xs)] bg-inset px-2.5 py-2 text-[11.5px] text-ink-3">
+                      <div className="rounded-[var(--r-xs)] bg-inset px-2.5 py-2 text-[11.5px] text-ink-2">
                         {t('chat.workspaceEmptyTrusted')}
                       </div>
                     ) : (
                       trustedWorkspaces.map((ws) => {
                         const isCurrent = workspace.kind !== 'unbound' && workspace.scope_id === ws.scope_id
+                        const label = readableWorkspaceName(ws, t('chat.workspaceBoundLabel'))
                         return (
                           <div
                             key={ws.scope_id}
@@ -1326,14 +1413,14 @@ export function ChatView() {
                               className="hx-focus flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[12px] text-ink"
                             >
                               <Icon name="folder" size={13} className="shrink-0 text-ink-2" />
-                              <span className="min-w-0 flex-1 truncate font-mono">{ws.display_name}</span>
+                              <span className="min-w-0 flex-1 truncate font-mono">{label}</span>
                               {ws.kind === 'git_repo' && ws.branch && (
-                                <span className="font-mono text-[11px] text-ink-3">{ws.branch}</span>
+                                <span className="font-mono text-[11px] text-ink-2">{ws.branch}</span>
                               )}
                               {isCurrent && <Icon name="check" size={12} className="shrink-0 text-accent-ink" />}
                             </button>
                             <IconButton
-                              label={t('chat.workspaceUnbindPersistentAria', { name: ws.display_name })}
+                              label={t('chat.workspaceUnbindPersistentAria', { name: label })}
                               size="sm"
                               loading={unbindingWorkspaceId === ws.scope_id}
                               disabled={unbindingWorkspaceId !== null}

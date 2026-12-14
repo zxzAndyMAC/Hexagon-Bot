@@ -1,8 +1,10 @@
-// P0-1: Lightweight stick-to-bottom scroll hook for streaming chat timelines.
+// P0-1 & P1-4: Lightweight stick-to-bottom scroll hook for streaming chat timelines.
 // - Auto-follows streaming output when within `<= thresholdPx` (default 48px) of bottom.
 // - Immediately detaches when the user scrolls up; NEVER fights the user's scrollbar.
-// - Exposes `showScrollButton`, `hasNewContent`, and `scrollToBottom()` for the floating pill.
-import { useCallback, useEffect, useRef, useState } from 'react'
+// - `pinToBottom()` force-pins through layout/height jumps when the user sends a long message
+//   so the floating "Scroll to bottom" pill never spuriously flashes on send, while yielding
+//   immediately on genuine user scroll intent (`cancelPin`).
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 export interface StickToBottomResult {
   scrollRef: React.RefObject<HTMLDivElement | null>
@@ -11,6 +13,8 @@ export interface StickToBottomResult {
   hasNewContent: boolean
   onScroll: () => void
   scrollToBottom: () => void
+  pinToBottom: () => void
+  cancelPin: () => void
 }
 
 export function useStickToBottom(
@@ -19,6 +23,9 @@ export function useStickToBottom(
 ): StickToBottomResult {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const isAtBottomRef = useRef(true)
+  const pinnedPendingRef = useRef(false)
+  const pinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const rafRef = useRef<number | null>(null)
   const prevDepSigRef = useRef<string>('')
   const [isAtBottom, setIsAtBottom] = useState(true)
   const [hasNewContent, setHasNewContent] = useState(false)
@@ -31,9 +38,28 @@ export function useStickToBottom(
     [thresholdPx],
   )
 
+  const cancelPin = useCallback(() => {
+    pinnedPendingRef.current = false
+    if (pinTimerRef.current) {
+      clearTimeout(pinTimerRef.current)
+      pinTimerRef.current = null
+    }
+    if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+  }, [])
+
   const onScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
+    if (pinnedPendingRef.current) {
+      el.scrollTop = el.scrollHeight
+      isAtBottomRef.current = true
+      setIsAtBottom(true)
+      setHasNewContent(false)
+      return
+    }
     const near = checkNearBottom(el)
     isAtBottomRef.current = near
     setIsAtBottom(near)
@@ -58,15 +84,53 @@ export function useStickToBottom(
     el.scrollTop = el.scrollHeight
   }, [])
 
+  const pinToBottom = useCallback(() => {
+    pinnedPendingRef.current = true
+    isAtBottomRef.current = true
+    setIsAtBottom(true)
+    setHasNewContent(false)
+    const el = scrollRef.current
+    if (el) {
+      el.scrollTop = el.scrollHeight
+    }
+    if (pinTimerRef.current) clearTimeout(pinTimerRef.current)
+    pinTimerRef.current = setTimeout(() => {
+      pinnedPendingRef.current = false
+      pinTimerRef.current = null
+    }, 250)
+  }, [])
+
+  useEffect(
+    () => () => {
+      cancelPin()
+    },
+    [cancelPin],
+  )
+
   const depSig = deps.map((d) => String(d ?? '')).join('|')
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const changed = prevDepSigRef.current !== '' && prevDepSigRef.current !== depSig
     prevDepSigRef.current = depSig
     const el = scrollRef.current
     if (!el) return
-    if (isAtBottomRef.current) {
+    if (isAtBottomRef.current || pinnedPendingRef.current) {
       el.scrollTop = el.scrollHeight
+      isAtBottomRef.current = true
+      setIsAtBottom(true)
+      setHasNewContent(false)
+      if (pinnedPendingRef.current && typeof requestAnimationFrame === 'function') {
+        if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafRef.current)
+        }
+        rafRef.current = requestAnimationFrame(() => {
+          rafRef.current = null
+          const target = scrollRef.current
+          if (target && (isAtBottomRef.current || pinnedPendingRef.current)) {
+            target.scrollTop = target.scrollHeight
+          }
+        })
+      }
     } else if (changed) {
       setHasNewContent(true)
     }
@@ -79,5 +143,7 @@ export function useStickToBottom(
     hasNewContent,
     onScroll,
     scrollToBottom,
+    pinToBottom,
+    cancelPin,
   }
 }

@@ -1596,3 +1596,365 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
     expect(tip.textContent).toContain('unbound')
   })
 })
+
+describe('W1-DEMO-P1-UI (Real-Device QA 5 P1 Polish Behavioral Coverage)', () => {
+  const setInputValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!
+    setter.call(el, value)
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
+  it('P1-1: reserves macOS traffic-light safe area (data-tauri-drag-region) at top of sidebar in both expanded and collapsed states', async () => {
+    const el = await mountApp()
+    const sidebar = el.querySelector<HTMLElement>('[data-slot="sidebar"]')!
+    expect(sidebar.getAttribute('data-collapsed')).toBe('false')
+
+    const safeArea = sidebar.querySelector<HTMLElement>('[data-tauri-drag-region]')!
+    const brandRow = sidebar.querySelector<HTMLElement>('[data-slot="sidebar-brand-row"]')!
+    expect(safeArea).not.toBeNull()
+    expect(brandRow).not.toBeNull()
+    // Safe area must be the first child above brand icon/title/collapse button
+    expect(sidebar.firstElementChild).toBe(safeArea)
+    expect(safeArea.className).toContain('h-9')
+
+    // Cold-start wrapper balances greeting vertically above composer
+    const coldStart = el.querySelector<HTMLElement>('[data-slot="cold-start"]')!
+    expect(coldStart).not.toBeNull()
+    expect(coldStart.parentElement?.className).toContain('min-h-full')
+
+    // Collapsed 56px sidebar retains the exact same traffic-light safe area above brand & expand button
+    await act(async () => {
+      useAppStore.getState().setSidebarCollapsed(true)
+    })
+    expect(sidebar.getAttribute('data-collapsed')).toBe('true')
+    const collapsedSafeArea = sidebar.querySelector<HTMLElement>('[data-tauri-drag-region]')!
+    expect(collapsedSafeArea).not.toBeNull()
+    expect(sidebar.firstElementChild).toBe(collapsedSafeArea)
+    expect(sidebar.querySelector('[data-slot="sidebar-brand-row"]')).not.toBeNull()
+  })
+
+  it('P1-2: renders plain-language switchover banners without enum/capsule jargon, readable workspace capsule with hash in tooltip, and accurate 1 word vs 2 words pluralization', async () => {
+    const el = await mountApp()
+    await act(async () => {
+      await useAppStore.getState().selectSession('sess-demo-repo')
+    })
+
+    // Inject a quota_exhausted switchover trace whose raw daemon summary intentionally contains leaked jargon
+    const snap = useAppStore.getState().snapshots['sess-demo-repo']!
+    await act(async () => {
+      useAppStore.setState({
+        snapshots: {
+          ...useAppStore.getState().snapshots,
+          'sess-demo-repo': {
+            ...snap,
+            entries: [
+              ...snap.entries,
+              {
+                seq: 50,
+                session_id: 'sess-demo-repo',
+                timestamp_ms: Date.now(),
+                kind: {
+                  kind: 'switchover_notice',
+                  trace: {
+                    session_id: 'sess-demo-repo',
+                    turn_id: 'turn-quota-50',
+                    bot_id: 'bot-architect',
+                    from_attempt_epoch: 1,
+                    to_attempt_epoch: 2,
+                    from_backend_id: 'anthropic-api',
+                    from_model_id: 'claude-sonnet-4-5',
+                    to_backend_id: 'claude-code',
+                    to_model_id: 'claude-sonnet-4-5',
+                    reason: 'quota_exhausted',
+                    handoff_used: true,
+                    synced_through_seq: 3,
+                    timestamp_ms: Date.now(),
+                    summary: 'QuotaExhausted -> Handoff capsule applied',
+                  },
+                },
+              },
+            ],
+          },
+        },
+      })
+    })
+
+    // Verify natural English prose + zero QuotaExhausted / Handoff capsule applied anywhere in timeline
+    const quotaBanner = el.querySelector('[data-slot="switchover-trace"][data-switchover-reason="quota_exhausted"]')!
+    expect(quotaBanner).not.toBeNull()
+    expect(quotaBanner.textContent).toContain('Architect')
+    expect(quotaBanner.textContent).toContain('Claude Code CLI')
+    expect(quotaBanner.textContent).toContain('context preserved')
+    expect(el.textContent).not.toContain('QuotaExhausted')
+    expect(el.textContent).not.toContain('Handoff capsule applied')
+
+    // Switch to zh-CN and verify idiomatic Chinese switchover prose
+    await act(async () => {
+      await i18n.changeLanguage('zh-CN')
+    })
+    expect(quotaBanner.textContent).toContain('Architect 额度已用完，已无缝切到 Claude Code CLI 并保留上下文')
+
+    await act(async () => {
+      await i18n.changeLanguage('en')
+    })
+
+    // Bound workspace capsule: bind a directory workspace (dir-<64hex>) and verify face shows display_name only, hash only in tooltip
+    const dirScope = useAppStore.getState().boundWorkspaces.find((w) => w.kind === 'directory')!
+    expect(dirScope.scope_id.startsWith('dir-')).toBe(true)
+    await act(async () => {
+      await useAppStore.getState().bindWorkspace('sess-demo-repo', dirScope)
+    })
+    const wsCapsule = el.querySelector<HTMLButtonElement>('[data-workspace-capsule]')!
+    expect(wsCapsule.textContent).toContain('billing-service')
+    expect(wsCapsule.textContent).not.toContain('dir-')
+
+    await act(async () => {
+      wsCapsule.focus()
+    })
+    const wsTooltip = await vi.waitFor(() => {
+      const node = document.querySelector('[data-workspace-scope-tooltip]')
+      if (!node) throw new Error('workspace tooltip not mounted')
+      return node
+    })
+    expect(wsTooltip.textContent).toContain(dirScope.scope_id)
+
+    // Singular/plural: Soul word counter in BotsGroupsView renders "1 word" vs "2 words" (zero "1 words")
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+    const soulTextarea = el.querySelector<HTMLTextAreaElement>('[data-bot-card="identity"] textarea')!
+    await act(async () => {
+      setInputValue(soulTextarea, 'Hello')
+    })
+    const wordCounter = el.querySelector('[data-soul-word-count]')!
+    expect(wordCounter.textContent).toBe('1 word')
+    expect(wordCounter.textContent).not.toContain('1 words')
+
+    await act(async () => {
+      setInputValue(soulTextarea, 'Hello world')
+    })
+    expect(wordCounter.textContent).toBe('2 words')
+  })
+
+  it('P1-4 (Fallback Pointer Drag): reorders Ordered Fallback Chain slots via Pointer Events with --accent drop indicator and aria-live announcement', async () => {
+    const el = await mountApp()
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+
+    const slots = el.querySelectorAll<HTMLLIElement>('[data-fallback-slot]')
+    expect(slots.length).toBeGreaterThanOrEqual(2)
+    // Must use Pointer Events instead of HTML5 draggable
+    expect(slots[0].getAttribute('draggable')).toBeNull()
+    expect(slots[0].getAttribute('data-slot-backend')).toBe('claude-code')
+    expect(slots[1].getAttribute('data-slot-backend')).toBe('codex-acp')
+
+    // Stub predictable vertical geometry for slot rows
+    slots.forEach((slotEl, i) => {
+      slotEl.getBoundingClientRect = () =>
+        ({
+          top: 100 + i * 48,
+          bottom: 140 + i * 48,
+          left: 0,
+          right: 400,
+          width: 400,
+          height: 40,
+          x: 0,
+          y: 100 + i * 48,
+          toJSON: () => ({}),
+        }) as DOMRect
+    })
+
+    // Drag slot 0 (y=120) down over slot 1 (y=168) -> indicator appears -> pointerup commits reorder
+    await act(async () => {
+      slots[0].dispatchEvent(
+        new PointerEvent('pointerdown', { pointerId: 1, button: 0, clientY: 120, bubbles: true }),
+      )
+    })
+    await act(async () => {
+      slots[0].dispatchEvent(
+        new PointerEvent('pointermove', { pointerId: 1, button: 0, clientY: 168, bubbles: true }),
+      )
+    })
+
+    const indicator = el.querySelector('[data-drop-indicator="1"]')
+    expect(indicator).not.toBeNull()
+    expect(indicator!.className).toContain('bg-[var(--accent)]')
+
+    await act(async () => {
+      slots[0].dispatchEvent(
+        new PointerEvent('pointerup', { pointerId: 1, button: 0, clientY: 168, bubbles: true }),
+      )
+    })
+    await flush()
+
+    expect(el.querySelector('[data-drop-indicator]')).toBeNull()
+    const afterSlots = el.querySelectorAll<HTMLLIElement>('[data-fallback-slot]')
+    expect(afterSlots[0].getAttribute('data-slot-backend')).toBe('codex-acp')
+    expect(afterSlots[1].getAttribute('data-slot-backend')).toBe('claude-code')
+    expect(el.querySelector('[data-fallback-live]')!.textContent).toContain('2')
+  })
+
+  it('P1-4 (Long-Message Auto Stick-to-Bottom & pb-14): stays pinned to bottom without scroll-to-bottom pill after sending a 45-line message', async () => {
+    const el = await mountApp()
+    await act(async () => {
+      await useAppStore.getState().selectSession('sess-demo-repo')
+    })
+
+    const scroller = el.querySelector<HTMLDivElement>('[data-slot="chat-scroll-region"]')!
+    // Generous bottom clearance (>= 56px via pb-14) prevents floating pill from covering last message footer
+    expect(scroller.className).toContain('pb-14')
+
+    let currentScrollHeight = 800
+    Object.defineProperty(scroller, 'scrollHeight', {
+      get: () => currentScrollHeight,
+      configurable: true,
+    })
+    Object.defineProperty(scroller, 'clientHeight', { value: 420, configurable: true })
+    scroller.scrollTop = 380
+
+    const long45LineMsg = Array.from({ length: 45 }, (_, i) => `Line ${i + 1}: verifying long message stick-to-bottom`).join('\n')
+    const textarea = el.querySelector<HTMLTextAreaElement>('[data-composer-input]')!
+    await act(async () => {
+      setInputValue(textarea, long45LineMsg)
+    })
+
+    // Simulate height jump + layout reflow scroll event when sending the 45-line message
+    const sendBtn = el.querySelector<HTMLButtonElement>('[data-send-btn]')!
+    await act(async () => {
+      sendBtn.click()
+      currentScrollHeight = 2400
+      scroller.dispatchEvent(new Event('scroll'))
+    })
+    await flush()
+
+    expect(scroller.scrollTop).toBe(2400)
+    expect(el.querySelector('[data-slot="scroll-to-bottom-pill"]')).toBeNull()
+  })
+
+  it('P1-5: shows Probe All Engines summary Toast from Cmd+K and neutral empty-log notice on 0 B export (preserving green banner when bytes > 0)', async () => {
+    const el = await mountApp()
+
+    // 1. Trigger Probe All Engines from Cmd+K -> localized summary Toast with ready & sign-in counts
+    await act(async () => {
+      useAppStore.getState().setCommandPaletteOpen(true)
+    })
+    const probeItem = document.querySelector<HTMLElement>('[data-slot="command-palette"] [data-cmd-probe-engines]')!
+    await act(async () => {
+      probeItem.click()
+    })
+    await flush()
+
+    const probeToast = useAppStore
+      .getState()
+      .toasts.find((toastItem) => toastItem.text.includes('Engine check complete'))
+    expect(probeToast).toBeDefined()
+    expect(probeToast!.text).toContain('1 ready')
+    expect(probeToast!.text).toContain('1 need sign-in')
+
+    // 2. Open Settings with bytes > 0 -> export renders green banner + copy button
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-open-settings-btn]')!.click()
+    })
+    await flush()
+    const dialog = document.querySelector('[data-slot="global-settings-dialog"]')!
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-debug-export-all]')!.click()
+    })
+    await flush()
+    expect(dialog.querySelector('[data-slot="debug-last-export"]')).not.toBeNull()
+    expect(dialog.querySelector('[data-debug-copy-export-path]')).not.toBeNull()
+    expect(dialog.querySelector('[data-slot="debug-empty-export-notice"]')).toBeNull()
+
+    // 3. Clear all logs to 0 B -> click Export -> neutral empty-log notice shown, NO green "Exported 0 B" banner!
+    await act(async () => {
+      await useAppStore.getState().clearDebugLogs(null)
+    })
+    expect(useAppStore.getState().debugLogStatus?.total_bytes).toBe(0)
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-debug-export-all]')!.click()
+    })
+    await flush()
+
+    expect(dialog.querySelector('[data-slot="debug-last-export"]')).toBeNull()
+    const emptyNotice = dialog.querySelector('[data-slot="debug-empty-export-notice"]')!
+    expect(emptyNotice).not.toBeNull()
+    expect(emptyNotice.textContent).toContain('No debug logs yet')
+  })
+
+  it('P1-3: supports explicit Single-Bot / Multi-Bot Group mode toggle and 1-click member chip add/remove on compose drafts before confirming into View 1', async () => {
+    const el = await mountApp()
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+
+    const composeInput = el.querySelector<HTMLInputElement>('[data-ai-compose-input]')!
+
+    // 1. Explicitly select Single Bot even with "team" in prompt -> generates single Bot draft
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-compose-mode="bot"]')!.click()
+      setInputValue(composeInput, 'Review code for my team')
+    })
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-ai-compose-submit]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().composeDraft?.kind).toBe('bot')
+    expect(useAppStore.getState().composeDraft?.bots).toHaveLength(1)
+    // Minimum 1 member enforced: remove button is hidden when only 1 member exists
+    expect(el.querySelector('[data-compose-remove-member]')).toBeNull()
+
+    // 2. Add a member chip right on the draft card -> promotes to multi-member draft & allows editing + removing
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-compose-add-member]')!.click()
+    })
+    expect(useAppStore.getState().composeDraft?.bots).toHaveLength(2)
+    expect(useAppStore.getState().composeDraft?.group).not.toBeNull()
+    expect(el.querySelectorAll('[data-compose-member-chip]')).toHaveLength(2)
+    expect(el.querySelectorAll('[data-compose-remove-member]')).toHaveLength(2)
+
+    // Remove the newly added member -> returns cleanly to 1 member
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-compose-remove-member="1"]')!.click()
+    })
+    expect(useAppStore.getState().composeDraft?.bots).toHaveLength(1)
+
+    // 3. Switch to Multi-Bot Group with 3-member preset -> generates 3 members, add/edit/confirm into View 1
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-compose-mode="group"]')!.click()
+    })
+    const size3Btn = el.querySelector<HTMLButtonElement>('[data-compose-size="3"]')!
+    expect(size3Btn).not.toBeNull()
+    await act(async () => {
+      size3Btn.click()
+      setInputValue(composeInput, 'Release readiness audit')
+    })
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-ai-compose-submit]')!.click()
+    })
+    await flush()
+
+    expect(useAppStore.getState().composeDraft?.kind).toBe('group')
+    expect(useAppStore.getState().composeDraft?.bots).toHaveLength(3)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-compose-add-member]')!.click()
+    })
+    expect(useAppStore.getState().composeDraft?.bots).toHaveLength(4)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-compose-remove-member="3"]')!.click()
+    })
+    expect(useAppStore.getState().composeDraft?.bots).toHaveLength(3)
+
+    // Confirm cleanly into View 1
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-compose-confirm]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().activeView).toBe('chat')
+    expect(useAppStore.getState().groups.some((g) => g.member_bot_ids.length === 3)).toBe(true)
+  })
+})
