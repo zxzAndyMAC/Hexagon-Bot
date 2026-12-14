@@ -6,14 +6,14 @@ import ApplicationServices
 func emit(_ line: String) { FileHandle.standardOutput.write(Data((line + "\n").utf8)) }
 enum Failure: String, Error {
   case permission, identity, bounds, offline, unsupported, role, subrole, focus, sensitive,
-    disturbed, drift, disabled, timeout, ax, malformed
+    disturbed, drift, disabled, timeout, cannotComplete, ax, malformed
 }
 func check(_ result: AXError, _ missing: Failure = .ax) throws {
   switch result {
   case .success: return
   case .notImplemented: throw Failure.unsupported
   case .apiDisabled: throw Failure.permission
-  case .cannotComplete: throw Failure.timeout
+  case .cannotComplete: throw Failure.cannotComplete
   case .invalidUIElement: throw Failure.offline
   case .noValue, .attributeUnsupported: throw missing
   default: throw Failure.ax
@@ -61,32 +61,93 @@ final class Desktop {
   var focus: AXUIElement?
   var samples = 0, completed = 0, maxGap: UInt64 = 0, last: UInt64?
   var trusted = false, stable = true
+  // The first sample contains only fixed stage codes, AXError raw values
+  // (or "-" where no AX message is sent) and monotonic durations.
+  private var trace: [String] = []
+  func preflight() throws {
+    defer { emit("preflight \(completed == 1) " + trace.joined(separator: " ")) }
+    try measured("budget") { code in
+      code = AXUIElementSetMessagingTimeout(system, 0.25)
+      guard let code else { throw Failure.ax }
+      try check(code)
+    }
+    try sample()
+  }
+  private func measured<T>(_ stage: String, _ work: (inout AXError?) throws -> T) rethrows -> T {
+    let start = DispatchTime.now().uptimeNanoseconds
+    var code: AXError?
+    defer {
+      if completed == 0 {
+        let duration = (DispatchTime.now().uptimeNanoseconds - start) / 1000
+        let ax = code.map { String($0.rawValue) } ?? "-"
+        trace.append("\(stage),\(ax),\(duration)")
+      }
+    }
+    return try work(&code)
+  }
+  private func reference(_ stage: String, _ key: String) throws -> AXUIElement {
+    try measured(stage) { code in
+      var value: CFTypeRef?
+      let result = AXUIElementCopyAttributeValue(system, key as CFString, &value)
+      code = result
+      try check(result, .focus)
+      guard let value else { throw Failure.focus }
+      return try element(value, .focus)
+    }
+  }
+  private func owner(_ stage: String, _ e: AXUIElement) throws {
+    try measured(stage) { code in
+      var id: pid_t = 0
+      let result = AXUIElementGetPid(e, &id)
+      code = result
+      try check(result)
+      guard id > 0, id == front else {
+        stable = false
+        throw Failure.disturbed
+      }
+    }
+  }
   func sample() throws {
     let now = DispatchTime.now().uptimeNanoseconds
     if let last { maxGap = max(maxGap, now - last) }
     last = now
     samples += 1
-    let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-    trusted = AXIsProcessTrustedWithOptions([prompt: false] as CFDictionary)
-    guard trusted else { throw Failure.permission }
-    guard let f = NSWorkspace.shared.frontmostApplication?.processIdentifier, f > 0,
-      let c = CGEvent(source: nil)?.location, c.x.isFinite, c.y.isFinite,
-      front == nil || front == f, cursor == nil || cursor == c
-    else {
-      stable = false
-      throw Failure.disturbed
+    try measured("trust") { _ in
+      let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+      trusted = AXIsProcessTrustedWithOptions([prompt: false] as CFDictionary)
+      guard trusted else { throw Failure.permission }
     }
-    front = f
-    cursor = c
+    try measured("front") { _ in
+      guard let f = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+        f > 0, front == nil || front == f
+      else {
+        stable = false
+        throw Failure.disturbed
+      }
+      front = f
+    }
+    try measured("cursor") { _ in
+      guard let c = CGEvent(source: nil)?.location, c.x.isFinite, c.y.isFinite,
+        cursor == nil || cursor == c
+      else {
+        stable = false
+        throw Failure.disturbed
+      }
+      cursor = c
+    }
     // Opaque references only. Never inspect attributes of the user's
     // focused element, its ancestors, text, titles or children.
-    let a = try element(attr(system, kAXFocusedApplicationAttribute, .focus), .focus)
-    let target = try element(attr(system, kAXFocusedUIElementAttribute, .focus), .focus)
-    guard try pid(a) == f, try pid(target) == f, focus.map({ CFEqual($0, target) }) ?? true else {
-      stable = false
-      throw Failure.disturbed
+    let a = try reference("appRef", kAXFocusedApplicationAttribute)
+    try owner("appOwner", a)
+    let target = try reference("focusRef", kAXFocusedUIElementAttribute)
+    try owner("focusOwner", target)
+    try measured("pin") { _ in
+      if let focus, !CFEqual(focus, target) {
+        stable = false
+        throw Failure.disturbed
+      }
+      focus = target
     }
-    focus = target
     completed += 1
   }
 }
@@ -99,12 +160,14 @@ final class Child {
   let process = Process(), input = Pipe(), output = Pipe()
   var identity: Identity?
   var started = false
+  var launchAttempted = false
   func start(_ swift: Bool) throws {
     guard let own = Bundle.main.executableURL else { throw Failure.identity }
     process.executableURL = own
     process.arguments = ["host", swift ? "swift" : "kit"]
     process.standardInput = input
     process.standardOutput = output
+    launchAttempted = true
     try process.run()
     started = true
     _ = try state(initial: true)
@@ -114,7 +177,8 @@ final class Child {
     if let cmd { try input.fileHandleForWriting.write(contentsOf: Data((cmd + "\n").utf8)) }
     let file = output.fileHandleForReading
     var p = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
-    guard poll(&p, 1, cmd == nil ? 800 : 250) > 0 else { throw Failure.timeout }
+    let ready = poll(&p, 1, cmd == nil ? 800 : 250)
+    guard ready > 0 else { throw ready == 0 ? Failure.timeout : Failure.offline }
     let data = file.availableData
     guard process.isRunning, data.count <= 256, data.last == 10,
       let line = String(data: data.dropLast(), encoding: .utf8)
@@ -133,7 +197,7 @@ final class Child {
     return n
   }
   func close() -> Bool {
-    guard started else { return true }
+    guard started else { return !launchAttempted }
     try? input.fileHandleForWriting.close()
     for _ in 0..<80 {
       if !process.isRunning {
@@ -158,8 +222,7 @@ final class Adapter {
   init(swift: Bool) { self.swift = swift }
 
   func start() throws {
-    try check(AXUIElementSetMessagingTimeout(desktop.system, 0.25))
-    try desktop.sample()
+    try desktop.preflight()
     try child.start(swift)
     try desktop.sample()
   }
@@ -227,7 +290,8 @@ final class Adapter {
     else { throw Failure.role }
     let sub = try attr(e, kAXSubroleAttribute, .subrole) as? String
     if sub == kAXSecureTextFieldSubrole { throw Failure.sensitive }
-    guard let sub, sub == (kind == .button ? "HexActionButton" : "HexPlainText") else {
+    let expected: FixtureRole = kind == .field ? .plain : (swift ? .swiftButton : .kitButton)
+    guard let sub, sub == expected.rawValue else {
       throw Failure.subrole
     }
     let focused = try boolean(e, kAXFocusedAttribute, .focus)
@@ -284,9 +348,20 @@ final class Adapter {
     } else if line == "prepare" {
       let e = try inspect(kind).element
       emit("ready")
-      guard let go = readLine() else { return }
-      try desktop.sample()
-      guard child.process.isRunning else { throw Failure.offline }
+      guard let request = readLine() else { return }
+      let sequence = dispatches + 1
+      let prefix = "\(sequence) "
+      guard request.hasPrefix(prefix) else { throw Failure.malformed }
+      let go = String(request.dropFirst(prefix.count))
+      // The only negative acknowledgement is before either AX write call.
+      // Stop the command loop after this proof, including on focus loss.
+      do {
+        try desktop.sample()
+        guard child.process.isRunning else { throw Failure.offline }
+      } catch let refusal as Failure {
+        emit("unsent \(sequence) \(refusal.rawValue)")
+        throw End.refused
+      }
       selected = nil
       let code: AXError
       if kind == .button && go == "press" {
@@ -295,7 +370,8 @@ final class Adapter {
       } else if kind == .field && !swift && go.hasPrefix("set ") && go.utf8.count <= 516 {
         dispatches += 1
         code = AXUIElementSetAttributeValue(
-          e, kAXValueAttribute as CFString, String(go.dropFirst(4)) as CFString)
+          e, kAXValueAttribute as CFString,
+          String(decoding: go.utf8.dropFirst(4), as: UTF8.self) as CFString)
       } else {
         throw Failure.malformed
       }
@@ -303,18 +379,23 @@ final class Adapter {
       // a new observation and an independent business-side confirmation.
       do {
         try check(code)
-        emit("sent")
-      } catch let error as Failure { emit("error \(error.rawValue)") }
+        emit("sent \(sequence) ok")
+      } catch let error as Failure { emit("sent \(sequence) \(error.rawValue)") }
     } else {
       throw Failure.malformed
     }
   }
+  private enum End: Error { case refused }
   func run() {
     do {
       try start()
       emit("opened")
       while let cmd = readLine(), cmd != "close" { try command(cmd) }
-    } catch let error as Failure { emit("error \(error.rawValue)") } catch { emit("error offline") }
+    } catch End.refused {
+      // Negative dispatch receipt already emitted.
+    } catch let error as Failure {
+      emit("error \(error.rawValue)")
+    } catch { emit("error offline") }
     let closed = child.close()
     emit(
       "closed \(closed) \(child.started) \(desktop.trusted) \(desktop.focus != nil) \(desktop.front != nil) \(desktop.cursor != nil) \(desktop.stable) \(desktop.samples) \(desktop.completed) \(desktop.maxGap/1000) \(dispatches)"
@@ -324,6 +405,10 @@ final class Adapter {
 
 signal(SIGPIPE, SIG_IGN)
 let args = CommandLine.arguments
+if args.count == 2 && args[1] == "contract" {
+  for item in FixtureRole.allCases { emit("\(item.role.rawValue) \(item.rawValue)") }
+  exit(0)
+}
 guard args.count == 3, ["swift", "kit"].contains(args[2]) else { exit(1) }
 let swift = args[2] == "swift"
 switch args[1] {

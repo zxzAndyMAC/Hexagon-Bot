@@ -42,6 +42,9 @@ pub struct Snapshot {
     pub key: Option<RunKey>,
     pub phase: Phase,
     pub in_flight: bool,
+    /// Native command has crossed the IPC boundary without proof of delivery.
+    /// Treat as a possible write for stop, disconnect and replay purposes.
+    pub dispatch_pending: bool,
     pub issued: bool,
 }
 impl Snapshot {
@@ -110,7 +113,7 @@ impl State {
     }
     fn fail_pending(&mut self, reason: Denial) {
         if let Some(tx) = self.reply.take() {
-            let result = if self.view.issued {
+            let result = if self.view.issued || self.view.dispatch_pending {
                 StepResult::OutcomeUnknown(reason)
             } else {
                 StepResult::Rejected(reason)
@@ -233,6 +236,7 @@ impl Registry {
             }
         }
         s.view.in_flight = false;
+        s.view.dispatch_pending = false;
         s.view.issued = false;
         s.publish();
         self.wake();
@@ -251,6 +255,7 @@ impl Registry {
         let mut s = self.lock();
         if s.view.generation == g && s.view.phase == Phase::Draining {
             s.view.in_flight = false;
+            s.view.dispatch_pending = false;
             s.view.issued = false;
             s.terminal(clean);
             self.wake();
@@ -328,12 +333,38 @@ pub struct Dispatch<'a> {
 }
 impl Dispatch<'_> {
     pub fn issue(&mut self) -> Result<(), Denial> {
+        self.begin(false)
+    }
+    fn begin(&mut self, pending: bool) -> Result<(), Denial> {
         let mut s = self.registry.lock();
         s.check(self.g)?;
-        if s.view.issued || !s.issued.insert(self.id) {
+        if s.view.issued || s.view.dispatch_pending || !s.issued.insert(self.id) {
             return Err(Denial::Replay);
         }
-        s.view.issued = true;
+        s.view.dispatch_pending = pending;
+        s.view.issued = !pending;
+        s.publish();
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reserve_native(&mut self) -> Result<(), Denial> {
+        self.begin(true)
+    }
+
+    // Only a sequenced reply on the private pipe may settle the reservation.
+    // If the watchdog or stop already decided Unknown, never retract it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn settle_native(&mut self, issued: bool) -> Result<(), Denial> {
+        let mut s = self.registry.lock();
+        s.check(self.g)?;
+        if !s.view.dispatch_pending || s.reply.is_none() {
+            return Err(Denial::PlatformFault);
+        }
+        if !issued {
+            s.issued.remove(&self.id);
+        }
+        s.view.dispatch_pending = false;
+        s.view.issued = issued;
         s.publish();
         Ok(())
     }
@@ -359,6 +390,7 @@ impl Controller {
                     key: None,
                     phase: Phase::Idle,
                     in_flight: false,
+                    dispatch_pending: false,
                     issued: false,
                 },
                 work: None,
@@ -427,7 +459,7 @@ impl Controller {
             .spawn(move || monitor.watch(g))
             .map_err(|_| Denial::PlatformFault)?;
         let worker = self.0.clone();
-        thread::Builder::new()
+        let _worker_thread = thread::Builder::new()
             .spawn(move || worker.run(g, Box::new(platform)))
             .map_err(|_| Denial::PlatformFault)?;
         s.view = Snapshot {
@@ -436,11 +468,14 @@ impl Controller {
             key: Some(key),
             phase: Phase::Running,
             in_flight: false,
+            dispatch_pending: false,
             issued: false,
         };
         s.frozen = Duration::ZERO;
         s.publish();
         Ok(CuaLeaseGuard {
+            #[cfg(test)]
+            worker_thread: Some(_worker_thread),
             controller: self.clone(),
             generation: g,
             redactor,
@@ -486,11 +521,21 @@ impl Controller {
 /// The sole admission capability. No Clone, Default, public fields or serde.
 #[must_use = "dropping the lease revokes the generation"]
 pub struct CuaLeaseGuard {
+    #[cfg(test)]
+    worker_thread: Option<thread::JoinHandle<()>>,
     controller: Controller,
     generation: Generation,
     redactor: SecretRedactor,
 }
 impl CuaLeaseGuard {
+    #[cfg(test)]
+    pub(crate) fn join_worker(&mut self) -> Result<(), Denial> {
+        self.worker_thread
+            .take()
+            .ok_or(Denial::Offline)?
+            .join()
+            .map_err(|_| Denial::PlatformFault)
+    }
     pub fn generation(&self) -> Generation {
         self.generation
     }

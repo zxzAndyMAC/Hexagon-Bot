@@ -2,6 +2,67 @@
 import AppKit
 import SwiftUI
 
+// Shared between the publisher, host readback and the AX client. Never
+// infer one of these subroles when the observed attribute is missing.
+enum FixtureRole: String, CaseIterable {
+  case kitButton = "HexActionButton"
+  case swiftButton = "HexSwiftActionButton"
+  case plain = "HexPlainText"
+  var role: NSAccessibility.Role { self == .plain ? .textField : .button }
+  var subrole: NSAccessibility.Subrole { .init(rawValue: rawValue) }
+  func matches(_ view: NSView, _ identifier: String) -> Bool {
+    view.isAccessibilityElement() && view.accessibilityIdentifier() == identifier
+      && view.accessibilityRole() == role && view.accessibilitySubrole() == subrole
+  }
+}
+
+// Only the representation is custom. This view has no target/action or
+// access to the counter. AXPress invokes the SwiftUI Button configuration.
+final class PressSurface: NSView {
+  var trigger: (() -> Void)?
+  override func accessibilityPerformPress() -> Bool {
+    guard let trigger, let window, !window.isKeyWindow, window.ignoresMouseEvents,
+      !NSApp.isActive, isAccessibilityEnabled(), !isAccessibilityFocused()
+    else { return false }
+    trigger()
+    return true
+  }
+}
+final class SurfaceRef {
+  weak var view: PressSurface?
+}
+struct PressRepresentation: NSViewRepresentable {
+  let identifier: String
+  let surface: SurfaceRef
+  let configuration: PrimitiveButtonStyleConfiguration
+  func makeNSView(context: Context) -> PressSurface {
+    let view = PressSurface()
+    view.setAccessibilityElement(true)
+    view.setAccessibilityIdentifier(identifier)
+    view.setAccessibilityRole(FixtureRole.swiftButton.role)
+    view.setAccessibilitySubrole(FixtureRole.swiftButton.subrole)
+    view.setAccessibilityLabel("Fixture")
+    return view
+  }
+  func updateNSView(_ view: PressSurface, context: Context) {
+    surface.view = view
+    view.setAccessibilityEnabled(context.environment.isEnabled)
+    view.trigger = { configuration.trigger() }
+  }
+  static func dismantleNSView(_ view: PressSurface, coordinator: ()) {
+    view.trigger = nil
+  }
+}
+struct FixtureStyle: PrimitiveButtonStyle {
+  let identifier: String
+  let surface: SurfaceRef
+  func makeBody(configuration: Configuration) -> some View {
+    PressRepresentation(identifier: identifier, surface: surface, configuration: configuration)
+      .frame(width: 200, height: 32)
+      .overlay(configuration.label.accessibilityHidden(true))
+  }
+}
+
 final class Model: NSObject, ObservableObject {
   @Published var counter: UInt64 = 0
   @objc func press() { counter += 1 }
@@ -9,14 +70,18 @@ final class Model: NSObject, ObservableObject {
 struct SwiftButton: View {
   @ObservedObject var model: Model
   let identifier: String
+  let surface: SurfaceRef
   var body: some View {
-    Button("Fixture") { model.press() }.accessibilityIdentifier(identifier)
+    Button("Fixture") { model.press() }.buttonStyle(
+      FixtureStyle(identifier: identifier, surface: surface))
   }
 }
 
 final class Host {
   let app = NSApplication.shared
   let model = Model()
+  let surface = SurfaceRef()
+  weak var kitButton: NSButton?
   let panel: NSPanel
   let field = NSTextField()
   let swift: Bool
@@ -44,7 +109,7 @@ final class Host {
     panel.setAccessibilityIdentifier("panel-\(token)")
     if swift {
       panel.contentView = NSHostingView(
-        rootView: SwiftButton(model: model, identifier: "button-\(buttonId)"))
+        rootView: SwiftButton(model: model, identifier: "button-\(buttonId)", surface: surface))
     } else {
       let button = NSButton(frame: NSRect(x: 48, y: 85, width: 200, height: 32))
       button.title = "Fixture"
@@ -53,10 +118,11 @@ final class Host {
       button.setAccessibilityIdentifier("button-\(buttonId)")
       // Explicit app-defined subroles. Roles, focused, enabled, actions
       // and the value setter remain the framework's implementations.
-      button.setAccessibilitySubrole(.init(rawValue: "HexActionButton"))
+      button.setAccessibilitySubrole(FixtureRole.kitButton.subrole)
+      kitButton = button
       field.frame = NSRect(x: 14, y: 20, width: 272, height: 28)
       field.setAccessibilityIdentifier("field-\(fieldId)")
-      field.setAccessibilitySubrole(.init(rawValue: "HexPlainText"))
+      field.setAccessibilitySubrole(FixtureRole.plain.subrole)
       panel.contentView?.addSubview(button)
       panel.contentView?.addSubview(field)
     }
@@ -71,14 +137,23 @@ final class Host {
   }
   func respond(_ cmd: String) {
     guard safe(), panel.isVisible else { exit(2) }
+    // Re-read the actual published properties of the mounted view. An
+    // absent or stale representation cannot complete the host handshake.
+    let button: NSView? = swift ? surface.view : kitButton
+    let contract: FixtureRole = swift ? .swiftButton : .kitButton
+    guard let button, button.window === panel,
+      contract.matches(button, "button-\(buttonId)"),
+      !swift || surface.view?.trigger != nil,
+      swift || FixtureRole.plain.matches(field, "field-\(fieldId)")
+    else { exit(7) }
     if cmd == "state" {
       emit("\(getpid()) \(token) \(panel.windowNumber) \(buttonId) \(fieldId) \(model.counter)")
     } else if !swift, cmd.hasPrefix("equal "), field.isEditable,
-      field.accessibilitySubrole()?.rawValue == "HexPlainText"
+      FixtureRole.plain.matches(field, "field-\(fieldId)")
     {
       // The sole value read. No secure or user-controlled field exists
       // in this fixture. Return only exact UTF-8 equality, never text.
-      emit(field.stringValue.utf8.elementsEqual(cmd.dropFirst(6).utf8) ? "yes" : "no")
+      emit(field.stringValue.utf8.elementsEqual(cmd.utf8.dropFirst(6)) ? "yes" : "no")
     } else {
       exit(3)
     }

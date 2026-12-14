@@ -171,6 +171,7 @@ pub enum Denial {
     Timeout,
     Unconfirmed,
     AxError,
+    CannotComplete,
     AlreadyApplied,
     PlatformFault,
 }

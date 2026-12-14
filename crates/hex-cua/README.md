@@ -28,11 +28,20 @@ The original CuaBackend::check_ready tests session admission only.
 | --- | --- | --- | --- |
 | AppKit | AXButton | AXPress | host counter increases by exactly one |
 | AppKit | AXTextField | AXValue setter | host UTF-8 equality changes from false to true |
-| SwiftUI | AXButton | AXPress | host counter increases by exactly one |
+| SwiftUI with FixtureStyle | AXButton / HexSwiftActionButton | AXPress | host counter increases by exactly one |
 
 AppKit publishes application-defined HexActionButton and HexPlainText subroles.
-SwiftUI supplies its own attributes and may lack the required button subrole.
-Unknown or missing subroles always deny. No focused flag or action is synthesized.
+The SwiftUI case covers only the owned Button with FixtureStyle. Its
+PrimitiveButtonStyle mounts an NSViewRepresentable whose PressSurface is a
+custom NSView accessibility element with subrole HexSwiftActionButton.
+AXPress calls accessibilityPerformPress, which invokes SwiftUI's
+[configuration.trigger()](https://developer.apple.com/documentation/swiftui/primitivebuttonstyleconfiguration/trigger()).
+Only the Button action updates the separately inspected model. PressSurface has
+no NSButton, target/action or counter access. The host reads the mounted
+view's role, subrole and ID back on every state response. The external client
+must independently see matching AX attributes. Missing, generic, cross-host
+or unknown subroles deny, including unqualified stock SwiftUI buttons.
+Neither representation overrides focus.
 The system focus check uses opaque AX references and PID equality only. No
 attributes of a user's focused control are inspected. Foreground, focus and cursor
 are sampled at boundaries. Transient changes between samples can escape detection.
@@ -71,8 +80,12 @@ Only closed outcomes and redactor-approved diagnostics belong in a transcript.
    stopped as aborted with cleanup confirmed. Retain the actual current state on
    rejection. Global scope also requires the daemon to revoke browser writes and
    aggregate their acknowledgements independently.
-4. The same mutex linearizes Dispatch::issue and revocation. After issue, an AX
-   error, lost reply, drift, takeover or failed confirmation yields OutcomeUnknown.
+4. The same mutex linearizes dispatch reservations and revocation.
+   dispatch_pending means a native write may have been delivered. A matching
+   private-pipe sent receipt sets issued. Only a sequenced unsent proof before
+   an AX call, received while still live, can release the reservation as Rejected.
+   A lost or malformed reply, AX error after issue, drift, takeover or failed
+   confirmation yields OutcomeUnknown. Late proofs never retract that result.
    Never retry or compensate automatically. Persist the corresponding hex-core
    ActionState against a stable ActionKey and require reconciliation. This process
    remembers issued ActionIds across generations. The daemon owns durable deduplication
@@ -82,19 +95,32 @@ Only closed outcomes and redactor-approved diagnostics belong in a transcript.
    post-observation each have a one-second budget. A watchdog revokes timed-out
    work and starts a two-second drain. No platform call or callback holds the
    admission mutex. Keep the process alive through cleanup even after guard Drop.
+   The reader and pipe are created before launch. After launch, cleanup requires
+   explicit host closure, controller success, clean pipe EOF and private directory
+   removal. Missing proof latches quarantine. AX cannotComplete denotes messaging
+   failure. Timeout requires a measured deadline or an expired wait.
 
 ## Verification
 
-Run `cargo test -p hex-cua --locked` offline. The explicit macOS probe requires
-an existing private fixture directory on the designated external volume, with
-the project build environment configured. Set HEX_CUA_FIXTURE_DIR to that
-directory, then run the following only during an authorized window.
+Run `cargo test -p hex-cua --locked` offline. The compiled Swift contract
+test exits before creating an AX client or NSApplication. Synthetic pipe tests
+have no desktop access. They do not qualify real AX behavior.
+
+For an independently authorized real pass, set HEX_CUA_FIXTURE_DIR to a
+private directory on the designated external volume. Choose one mode per
+authorized window. Strict acceptance requires three Verified results,
+two dispatches on AppKit and one on SwiftUI, a unit increase for each button,
+the text equality transition, zero forbidden dispatches, complete stable
+samples and confirmed cleanup.
 
 ```sh
-HEX_CUA_NATIVE=owned-offscreen-only nice -n 15 cargo test -p hex-cua --locked \
-  macos::tests::real_macos -- --ignored --exact --nocapture --test-threads=1
+HEX_CUA_NATIVE=owned-offscreen-strict nice -n 15 cargo test -p hex-cua --locked \
+  macos::tests::real_macos_strict -- --ignored --exact --nocapture --test-threads=1
 ```
 
-A passing probe can mean safe refusal. Inspect the per-action results, dispatched
-count, completed samples and terminal state. The probe stops on the first failed
-positive-path attempt. Do not retry automatically or change permissions.
+For diagnostic observation only, the separate mode `owned-offscreen-probe`
+and test `macos::tests::real_macos_probe` can pass on safe refusal.
+Both stop at the first failed positive-path attempt. Do not switch modes,
+retry automatically or change permissions. The first preflight emits ordered
+stage codes, AX error categories and microseconds, without PID, coordinate,
+element or application data. Incomplete samples cannot establish stability.

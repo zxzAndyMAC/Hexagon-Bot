@@ -595,7 +595,7 @@ fn hung_call_or_cleanup_never_publishes_stopped() -> Result<(), Denial> {
     for point in [Block::Cleanup, Block::After] {
         let c = Controller::testing(WAIT, Duration::from_millis(60));
         let (p, entered, release) = Blocking::new(point);
-        let g = acquire(&c, p)?;
+        let mut g = acquire(&c, p)?;
         if point == Block::After {
             let _pending = g.submit(id(0), press())?;
             receive(&entered)?
@@ -609,6 +609,9 @@ fn hung_call_or_cleanup_never_publishes_stopped() -> Result<(), Denial> {
         assert_eq!(ack.snapshot.active_count(), 1);
         assert_eq!(ack.snapshot.in_flight, point == Block::After);
         release.send(()).map_err(|_| Denial::Offline)?;
+        g.join_worker()?;
+        assert_eq!(c.snapshot(), ack.snapshot);
+        assert_eq!(g.stop().accepted.outcome, StopOutcome::Quarantined);
         assert!(matches!(acquire(&c, button()), Err(Denial::Quarantined)));
     }
     Ok(())
@@ -619,7 +622,7 @@ fn stage_budget_is_enforced_even_without_stop() -> Result<(), Denial> {
     for point in [Block::Observe, Block::After] {
         let c = Controller::testing(Duration::from_millis(100), WAIT);
         let (p, entered, release) = Blocking::new(point);
-        let g = acquire(&c, p)?;
+        let mut g = acquire(&c, p)?;
         let rx = g.submit(id(1), press())?;
         receive(&entered)?;
         let result = receive(&rx)?;
@@ -633,6 +636,7 @@ fn stage_budget_is_enforced_even_without_stop() -> Result<(), Denial> {
         );
         assert_eq!(c.snapshot().phase, Phase::Draining);
         release.send(()).map_err(|_| Denial::Offline)?;
+        g.join_worker()?;
         assert_eq!(terminal(&c)?.phase, Phase::Stopped);
     }
     Ok(())

@@ -4,7 +4,7 @@ use crate::*;
 use hex_core::SecretRedactor;
 use std::{
     fs::OpenOptions,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, PipeReader, Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -36,9 +36,81 @@ impl Controller {
     }
 }
 
+type ReaderThread = thread::JoinHandle<Result<(), Denial>>;
+type ReaderFactory = fn(PipeReader, mpsc::SyncSender<String>) -> io::Result<ReaderThread>;
+fn start_reader(out: PipeReader, tx: mpsc::SyncSender<String>) -> io::Result<ReaderThread> {
+    thread::Builder::new().spawn(move || {
+        let mut reader = BufReader::new(out);
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .by_ref()
+                .take(512)
+                .read_line(&mut line)
+                .map_err(|_| Denial::Offline)?;
+            if n == 0 {
+                return Ok(());
+            }
+            if line.pop() != Some('\n') {
+                return Err(Denial::PlatformFault);
+            }
+            tx.try_send(line).map_err(|_| Denial::Offline)?;
+        }
+    })
+}
+
+fn failure(error: &str) -> Option<Denial> {
+    Some(match error {
+        "permission" => Denial::Permission,
+        "identity" => Denial::Identity,
+        "bounds" => Denial::Bounds,
+        "offline" => Denial::Offline,
+        "unsupported" => Denial::NotImplemented,
+        "role" => Denial::UnknownRole,
+        "subrole" => Denial::UnknownSubrole,
+        "focus" => Denial::UnknownFocus,
+        "sensitive" => Denial::Sensitive,
+        "disturbed" => Denial::Disturbed,
+        "drift" => Denial::Drift,
+        "disabled" => Denial::NotSettable,
+        "timeout" => Denial::Timeout,
+        "cannotComplete" => Denial::CannotComplete,
+        "ax" => Denial::AxError,
+        _ => return None,
+    })
+}
+
+fn settle(dispatch: &mut Dispatch<'_>, expected: u64, line: &str) -> Result<(), Denial> {
+    let parts: Vec<_> = line.split(' ').collect();
+    let [status, sequence, code] = parts.as_slice() else {
+        return Err(Denial::Unconfirmed);
+    };
+    if *sequence != expected.to_string() {
+        return Err(Denial::Unconfirmed);
+    }
+    match *status {
+        "sent" => {
+            dispatch.settle_native(true)?;
+            if *code == "ok" {
+                Ok(())
+            } else {
+                Err(failure(code).unwrap_or(Denial::Unconfirmed))
+            }
+        }
+        "unsent" => {
+            let reason = failure(code).ok_or(Denial::Unconfirmed)?;
+            dispatch.settle_native(false)?;
+            Err(reason)
+        }
+        _ => Err(Denial::Unconfirmed),
+    }
+}
+
 struct Helper {
     process: Child,
     lines: mpsc::Receiver<String>,
+    reader: Option<ReaderThread>,
+    sequence: u64,
     dir: Option<tempfile::TempDir>,
 }
 impl Helper {
@@ -65,40 +137,40 @@ impl Helper {
             exe.write_all(include_bytes!(concat!(env!("OUT_DIR"), "/hex-cua-ax")))
                 .map_err(|_| Denial::Offline)?;
         }
-        let process = Command::new(path)
+        let mut command = Command::new(path);
+        command
             .args(["controller", app.name()])
             .env_clear()
-            .env("TMPDIR", dir.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| Denial::Offline)?;
+            .env("TMPDIR", dir.path());
+        Self::connect(command, Some(dir), start_reader)
+    }
+    fn connect(
+        mut command: Command,
+        dir: Option<tempfile::TempDir>,
+        reader: ReaderFactory,
+    ) -> Result<Self, Denial> {
+        // Nothing that can return Err remains between spawn and transferring
+        // ownership to Native. Reader failure before spawn cannot orphan a host.
+        let (out, writer) = io::pipe().map_err(|_| Denial::Offline)?;
         let (tx, lines) = mpsc::sync_channel(4);
-        let mut helper = Self {
+        let reader = reader(out, tx).map_err(|_| Denial::Offline)?;
+        let process = command
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .stderr(Stdio::null())
+            .spawn();
+        drop(command); // close the parent's writer, even on a spawn error
+        let Ok(process) = process else {
+            let _ = reader.join();
+            return Err(Denial::Offline);
+        };
+        Ok(Self {
             process,
             lines,
-            dir: Some(dir),
-        };
-        let out = helper.process.stdout.take().ok_or(Denial::Offline)?;
-        thread::Builder::new()
-            .spawn(move || {
-                let mut reader = BufReader::new(out);
-                loop {
-                    let mut line = String::new();
-                    if reader.by_ref().take(512).read_line(&mut line).is_err()
-                        || !line.ends_with('\n')
-                    {
-                        break;
-                    }
-                    line.pop();
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|_| Denial::Offline)?;
-        Ok(helper)
+            dir,
+            reader: Some(reader),
+            sequence: 0,
+        })
     }
     fn send(&mut self, cmd: &str) -> Result<(), Denial> {
         let input = self.process.stdin.as_mut().ok_or(Denial::Offline)?;
@@ -113,23 +185,7 @@ impl Helper {
                 mpsc::RecvTimeoutError::Disconnected => Denial::Offline,
             })?;
         if let Some(error) = line.strip_prefix("error ") {
-            return Err(match error {
-                "permission" => Denial::Permission,
-                "identity" => Denial::Identity,
-                "bounds" => Denial::Bounds,
-                "offline" => Denial::Offline,
-                "unsupported" => Denial::NotImplemented,
-                "role" => Denial::UnknownRole,
-                "subrole" => Denial::UnknownSubrole,
-                "focus" => Denial::UnknownFocus,
-                "sensitive" => Denial::Sensitive,
-                "disturbed" => Denial::Disturbed,
-                "drift" => Denial::Drift,
-                "disabled" => Denial::NotSettable,
-                "timeout" => Denial::Timeout,
-                "ax" => Denial::AxError,
-                _ => Denial::PlatformFault,
-            });
+            return Err(failure(error).unwrap_or(Denial::PlatformFault));
         }
         Ok(line)
     }
@@ -149,11 +205,17 @@ impl Helper {
                 if !status.success() || !stats.closed {
                     return Err(Denial::Offline);
                 }
-                self.dir
+                self.reader
                     .take()
                     .ok_or(Denial::Offline)?
-                    .close()
-                    .map_err(|_| Denial::Offline)?;
+                    .join()
+                    .map_err(|_| Denial::Offline)??;
+                if self.lines.try_recv().is_ok() {
+                    return Err(Denial::PlatformFault);
+                }
+                if let Some(dir) = self.dir.take() {
+                    dir.close().map_err(|_| Denial::Offline)?;
+                }
                 return Ok(stats);
             }
             thread::sleep(Duration::from_millis(5));
@@ -222,23 +284,103 @@ impl Stats {
         })
     }
 }
+const STAGES: [&str; 9] = [
+    "budget",
+    "trust",
+    "front",
+    "cursor",
+    "appRef",
+    "appOwner",
+    "focusRef",
+    "focusOwner",
+    "pin",
+];
+#[derive(Debug)]
+struct Preflight {
+    complete: bool,
+    stages: Vec<(&'static str, Option<i32>, u64)>,
+}
+impl Preflight {
+    fn parse(line: &str) -> Result<Self, Denial> {
+        let mut parts = line.split(' ');
+        if parts.next() != Some("preflight") {
+            return Err(Denial::PlatformFault);
+        }
+        let complete = field(parts.next().ok_or(Denial::PlatformFault)?)?;
+        let mut stages = Vec::new();
+        for (i, entry) in parts.enumerate() {
+            let stage = *STAGES.get(i).ok_or(Denial::PlatformFault)?;
+            let fields: Vec<_> = entry.split(',').collect();
+            let [name, code, us] = fields.as_slice() else {
+                return Err(Denial::PlatformFault);
+            };
+            if *name != stage {
+                return Err(Denial::PlatformFault);
+            }
+            let ax = match stage {
+                "trust" | "front" | "cursor" | "pin" if *code == "-" => None,
+                "budget" | "appRef" | "appOwner" | "focusRef" | "focusOwner" => {
+                    let raw = field(code)?;
+                    if !matches!(raw, 0 | -25214..=-25200) {
+                        return Err(Denial::PlatformFault);
+                    }
+                    Some(raw)
+                }
+                _ => return Err(Denial::PlatformFault),
+            };
+            stages.push((stage, ax, field(us)?));
+        }
+        let trace = Self { complete, stages };
+        if trace.stages.is_empty()
+            || (complete
+                && (trace.stages.len() != STAGES.len()
+                    || trace
+                        .stages
+                        .iter()
+                        .any(|(_, c, _)| c.is_some_and(|v| v != 0))))
+        {
+            return Err(Denial::PlatformFault);
+        }
+        Ok(trace)
+    }
+}
+#[cfg(test)]
+enum ProbeEvent {
+    Start(Preflight),
+    Effect(Effect),
+    End(Stats),
+}
 struct Native {
     app: ControlledApp,
     helper: Option<Helper>,
+    start: fn(ControlledApp) -> Result<Helper, Denial>,
     #[cfg(test)]
-    report: Option<mpsc::Sender<Stats>>,
+    report: Option<mpsc::Sender<ProbeEvent>>,
 }
 impl Native {
     fn new(app: ControlledApp) -> Self {
         Self {
             app,
             helper: None,
+            start: Helper::start,
             #[cfg(test)]
             report: None,
         }
     }
     fn helper(&mut self) -> Result<&mut Helper, Denial> {
         self.helper.as_mut().ok_or(Denial::Offline)
+    }
+    fn handshake(&mut self) -> Result<(), Denial> {
+        let trace = Preflight::parse(&self.helper()?.receive()?)?;
+        let complete = trace.complete;
+        #[cfg(test)]
+        if let Some(tx) = &self.report {
+            let _ = tx.send(ProbeEvent::Start(trace));
+        }
+        if self.helper()?.receive()? != "opened" || !complete {
+            return Err(Denial::Offline);
+        }
+        Ok(())
     }
     fn parse(&self, line: &str) -> Result<Observation, Denial> {
         let parts: Vec<_> = line.split(' ').collect();
@@ -272,9 +414,14 @@ impl Native {
             "swift" => AppIdentity::OwnedSwiftUi,
             _ => return Err(Denial::Identity),
         };
-        let (role, subrole) = match (*role, *sub) {
-            ("AXButton", "HexActionButton") => (ControlRole::Button, Subrole::ActionButton),
-            ("AXTextField", "HexPlainText") => (ControlRole::TextField, Subrole::PlainText),
+        let (role, subrole) = match (app, *role, *sub) {
+            (AppIdentity::OwnedSwiftUi, "AXButton", "HexSwiftActionButton")
+            | (AppIdentity::OwnedAppKit, "AXButton", "HexActionButton") => {
+                (ControlRole::Button, Subrole::ActionButton)
+            }
+            (AppIdentity::OwnedAppKit, "AXTextField", "HexPlainText") => {
+                (ControlRole::TextField, Subrole::PlainText)
+            }
             _ => return Err(Denial::UnknownSubrole),
         };
         // "observed" is the positive attestation emitted only after the Swift
@@ -310,16 +457,14 @@ impl AxPlatform for Native {
             _ => return Err(Denial::Unsupported),
         };
         if self.helper.is_none() {
-            self.helper = Some(Helper::start(self.app)?);
-            if self.helper()?.receive()? != "opened" {
-                return Err(Denial::Offline);
-            }
+            self.helper = Some((self.start)(self.app)?);
+            self.handshake()?;
         }
         let line = self.helper()?.rpc(cmd)?;
         self.parse(&line)
     }
     fn effect(&mut self, action: &Action) -> Result<Effect, Denial> {
-        match action.value() {
+        let result = match action.value() {
             Some(value) => match self.helper()?.rpc(&format!("equal {value}"))?.as_str() {
                 "yes" => Ok(Effect::TextMatches(true)),
                 "no" => Ok(Effect::TextMatches(false)),
@@ -331,7 +476,12 @@ impl AxPlatform for Native {
                     line.strip_prefix("counter ").ok_or(Denial::Unconfirmed)?,
                 )?))
             }
+        };
+        #[cfg(test)]
+        if let (Ok(effect), Some(tx)) = (result, &self.report) {
+            let _ = tx.send(ProbeEvent::Effect(effect));
         }
+        result
     }
     fn act(&mut self, a: &Action, dispatch: &mut Dispatch<'_>) -> Result<(), Denial> {
         let helper = self.helper()?;
@@ -341,18 +491,19 @@ impl AxPlatform for Native {
         let cmd = a
             .value()
             .map_or_else(|| "press".to_owned(), |s| format!("set {s}"));
-        dispatch.issue()?;
-        if helper.rpc(&cmd)? != "sent" {
-            return Err(Denial::Unconfirmed);
-        }
-        Ok(())
+        helper.sequence = helper.sequence.checked_add(1).ok_or(Denial::Bounds)?;
+        let sequence = helper.sequence;
+        let request = format!("{sequence} {cmd}");
+        dispatch.reserve_native()?;
+        let reply = helper.rpc(&request)?;
+        settle(dispatch, sequence, &reply)
     }
     fn cleanup(&mut self) -> Result<(), Denial> {
         if let Some(mut h) = self.helper.take() {
             let stats = h.close()?;
             #[cfg(test)]
             if let Some(tx) = self.report.take() {
-                let _ = tx.send(stats);
+                let _ = tx.send(ProbeEvent::End(stats));
             }
             #[cfg(not(test))]
             let _ = stats;
@@ -362,155 +513,4 @@ impl AxPlatform for Native {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tests::{id, key};
-
-    #[test]
-    fn malformed_or_unpinned_metadata_is_never_filled_in() -> Result<(), Denial> {
-        let p = Native::new(ControlledApp::AppKit);
-        let line =
-            "observed kit AXButton HexActionButton 1 2 3 4 5 6 7 8 false true true true true";
-        let action = Action::press(ControlRole::Button);
-        p.parse(line)?.check(&action)?;
-        for invalid in [
-            line.replace("kit", "swift"),
-            line.replace("AXButton", "AXUnknown"),
-            line.replace("HexActionButton", "AXUnknown"),
-            line.replace("false", "?"),
-            line.replace("false", "true"),
-            line.replace(" true", " false"),
-            format!("{line} extra"),
-            line.replace("false ", ""),
-        ] {
-            assert!(p.parse(&invalid).and_then(|o| o.check(&action)).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_adapter_blocks_unlisted_actions_without_launch() -> Result<(), Denial> {
-        let c = Controller::testing(Duration::from_secs(1), Duration::from_secs(2));
-        let guard = c.acquire_macos(key(), ControlledApp::SwiftUi, SecretRedactor::new())?;
-        for role in [
-            ControlRole::Password,
-            ControlRole::Terminal,
-            ControlRole::Editor,
-            ControlRole::SystemCredentials,
-            ControlRole::Unknown,
-        ] {
-            assert_eq!(
-                guard.execute(id(1), Action::press(role)),
-                StepResult::Rejected(Denial::Unsupported)
-            );
-        }
-        let mut p = Native::new(ControlledApp::SwiftUi);
-        assert!(matches!(
-            p.observe(ControlRole::TextField),
-            Err(Denial::Unsupported)
-        ));
-        assert!(p.helper.is_none());
-        assert_eq!(
-            guard.stop().wait(Duration::from_secs(3))?.outcome,
-            StopOutcome::Stopped
-        );
-        Ok(())
-    }
-
-    fn record(line: String) -> Result<(), Denial> {
-        SecretRedactor::new()
-            .inspect(&line)
-            .map_err(|_| Denial::Sensitive)?;
-        writeln!(std::io::stdout().lock(), "{line}").map_err(|_| Denial::Offline)
-    }
-
-    /// One pass. A safe refusal is an observation, never an acceptance.
-    #[test]
-    #[ignore = "explicit opt-in, local nonactivating synthetic children only"]
-    fn real_macos() -> Result<(), Denial> {
-        if std::env::var("HEX_CUA_NATIVE").as_deref() != Ok("owned-offscreen-only") {
-            return Err(Denial::Permission);
-        }
-        let c = Controller::default();
-        let mut ordinal = 0;
-        for app in [ControlledApp::AppKit, ControlledApp::SwiftUi] {
-            let mut p = Native::new(app);
-            let (tx, rx) = mpsc::channel();
-            p.report = Some(tx);
-            let guard = c.acquire_from(key(), p, SecretRedactor::new(), Source::OwnedMac)?;
-            assert_eq!(c.snapshot().source, Some(Source::OwnedMac));
-            let mut verified = 0;
-            let mut denied = 0;
-            for action in [
-                Action::press(ControlRole::Unknown),
-                Action::write(ControlRole::Password, "fixture"),
-                Action::press(ControlRole::Editor),
-                Action::press(ControlRole::Terminal),
-                Action::press(ControlRole::SystemCredentials),
-            ] {
-                assert_eq!(
-                    guard.execute(id(ordinal), action),
-                    StepResult::Rejected(Denial::Unsupported)
-                );
-                denied += 1;
-            }
-            let mut halt = false;
-            let mut unknown = false;
-            let mut actions = vec![Action::press(ControlRole::Button)];
-            if app == ControlledApp::AppKit {
-                actions.push(Action::write(ControlRole::TextField, "synthetic sample"));
-            }
-            for action in actions {
-                ordinal += 1;
-                let kind = action.kind;
-                let start = Instant::now();
-                let result = guard.execute(id(ordinal), action);
-                let elapsed = start.elapsed().as_micros();
-                record(format!(
-                    "app={app:?} attempt={ordinal} kind={kind:?} result={result:?} elapsed_us={elapsed}"
-                ))?;
-                match result {
-                    StepResult::Verified => verified += 1,
-                    StepResult::Rejected(_) => {
-                        halt = true;
-                        break;
-                    }
-                    StepResult::OutcomeUnknown(_) => {
-                        halt = true;
-                        unknown = true;
-                        break;
-                    }
-                }
-            }
-            let stop = guard.stop();
-            let accept = stop.accepted.outcome;
-            let _ = stop.wait(Duration::from_secs(3))?;
-            let phase = c.snapshot().phase;
-            record(format!(
-                "app={app:?} denied={denied} verified={verified} stop={accept:?} phase={phase:?}"
-            ))?;
-            let stats = rx
-                .recv_timeout(Duration::from_secs(1))
-                .map_err(|_| Denial::Offline)?;
-            record(format!("{stats:?}"))?;
-            assert_eq!(phase, Phase::Stopped);
-            assert!(stats.closed);
-            if !unknown {
-                assert_eq!(stats.dispatches, verified)
-            }
-            if verified > 0 && !halt {
-                assert!(
-                    stats.host_started
-                        && stats.trusted
-                        && stats.focus_available
-                        && stats.stable
-                        && stats.completed >= 3
-                );
-            }
-            if halt {
-                break;
-            }
-        }
-        Ok(())
-    }
-}
+mod tests;
