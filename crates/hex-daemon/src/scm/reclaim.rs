@@ -6,11 +6,22 @@ pub trait RenameObserver {
         false
     }
     fn moved(&self) {}
+    fn before_admin_rename(&self) -> std::io::Result<()> {
+        Ok(())
+    }
     fn before_rename(&self) -> std::io::Result<()> {
         Ok(())
     }
 }
 impl RenameObserver for () {}
+// On macOS locked tempfile 3.27 uses renameatx_np(RENAME_EXCL).
+// Cleanup must stay disabled even on error. On a filesystem without
+// exclusive rename, its hard-link fallback cannot link directories.
+fn move_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
+    let mut owned = tempfile::TempPath::try_from_path(source)?;
+    owned.disable_cleanup(true);
+    owned.persist_noclobber(target).map_err(|e| e.error)
+}
 fn outside_git(path: &Path) -> Result<()> {
     for parent in path.ancestors() {
         match parent.join(".git").symlink_metadata() {
@@ -147,6 +158,15 @@ impl Worktrees<'_> {
         validate_stage()?;
         let stage_identity = identity(&dest)?;
         let trash = dest.join(&id);
+        let check_target = || -> Result<()> {
+            match missing(&trash) {
+                Ok(true) => Ok(()),
+                _ if cross => Err(Error::CrossVolumeRenameBlocked),
+                Ok(false) => Err(Error::Denied),
+                Err(e) => Err(e),
+            }
+        };
+        check_target()?;
         // Retain per-tree reflogs and private refs. Moving just this registration
         // frees the branch without pruning unrelated, possibly offline worktrees.
         let archive = common.join("hex-retired");
@@ -161,8 +181,7 @@ impl Worktrees<'_> {
             || fs::read_to_string(admin.join("gitdir"))?.trim_end() != text(&path.join(".git"))?
             || admin.join("locked").try_exists()?
             || admin.join("index.lock").try_exists()?
-            || archive.try_exists()?
-            || trash.try_exists()?
+            || !missing(&archive)?
         {
             return Err(Error::Denied);
         }
@@ -202,14 +221,21 @@ impl Worktrees<'_> {
                 return Err(Error::Denied);
             }
             validate_stage()?;
-            if identity(&dest)? != stage_identity || trash.try_exists()? {
+            check_target()?;
+            if identity(&dest)? != stage_identity {
                 return Err(if cross {
                     Error::CrossVolumeRenameBlocked
                 } else {
                     Error::Denied
                 });
             }
-            fs::rename(path, &trash)?;
+            move_exclusive(path, &trash).map_err(|e| {
+                if cross && e.kind() == std::io::ErrorKind::AlreadyExists {
+                    Error::CrossVolumeRenameBlocked
+                } else {
+                    Error::Io(e)
+                }
+            })?;
             observer.moved();
             Ok(())
         })();
@@ -224,15 +250,47 @@ impl Worktrees<'_> {
         }
         // Re-check both objects after the namespace change. Never mark a swapped
         // directory reapable. A failed metadata move must not strand the branch.
-        if identity(&trash)? != (dev, ino) {
+        let original = (dev, ino);
+        let intact = || {
+            identity(&trash).is_ok_and(|observed| observed == original)
+                && workspace::fingerprint(&admin).is_ok_and(|s| s == admin_id)
+        };
+        if !intact() {
             return Err(Error::OutcomeUnknown);
         }
-        if workspace::fingerprint(&admin)? != admin_id || fs::rename(&admin, &archive).is_err() {
-            if missing(path)? {
-                fs::rename(&trash, path)?;
-                self.db.forget_move(id)?;
-            }
-            return Err(Error::OutcomeUnknown);
+        let moved = observer
+            .before_admin_rename()
+            .and_then(|_| move_exclusive(&admin, &archive));
+        if let Err(error) = moved {
+            // Only a fully proven rollback can be reported as a retryable
+            // cross-device failure. Preserve the pending row on ambiguity.
+            let rollback = || -> Result<()> {
+                if !intact() || !missing(path)? || !missing(&archive)? {
+                    return Err(Error::OutcomeUnknown);
+                }
+                move_exclusive(&trash, path)?;
+                for dir in [parent, &dest] {
+                    fs::File::open(dir)?.sync_all()?;
+                }
+                if identity(path)? != original
+                    || !missing(&trash)?
+                    || workspace::fingerprint(&admin)? != admin_id
+                    || git(path, &["rev-parse", "--absolute-git-dir"])? != text(&admin)?
+                    || fs::read_to_string(admin.join("gitdir"))?.trim_end()
+                        != text(&path.join(".git"))?
+                    || git(path, &["rev-parse", "HEAD"])? != head
+                    || git(path, &["symbolic-ref", "--short", "HEAD"])? != branch
+                {
+                    return Err(Error::OutcomeUnknown);
+                }
+                self.db.forget_move(id.clone())
+            };
+            rollback().map_err(|_| Error::OutcomeUnknown)?;
+            return Err(if error.raw_os_error() == Some(nix::libc::EXDEV) {
+                Error::CrossVolumeRenameBlocked
+            } else {
+                Error::Io(error)
+            });
         }
         for dir in [
             parent,
@@ -240,9 +298,11 @@ impl Worktrees<'_> {
             archive.parent().ok_or(Error::Invalid)?,
             admin.parent().ok_or(Error::Invalid)?,
         ] {
-            fs::File::open(dir)?.sync_all()?;
+            fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(|_| Error::OutcomeUnknown)?;
         }
-        self.db.finish_move(id)?;
+        self.db.finish_move(id).map_err(|_| Error::OutcomeUnknown)?;
         Ok(trash)
     }
 }
@@ -341,7 +401,10 @@ impl Store {
                 )?)
             })?;
             if missing(&job.trash)? {
-                if identity(&job.source).ok() == Some((job.dev, job.ino)) {
+                if identity(&job.source).ok() == Some((job.dev, job.ino))
+                    && workspace::fingerprint(&job.admin).is_ok_and(|v| v == pin)
+                    && missing(&job.archive)?
+                {
                     self.forget_move(job.id)?;
                 }
                 continue;
@@ -376,7 +439,9 @@ impl Store {
                 if parent.canonicalize()? != parent {
                     continue;
                 }
-                fs::rename(&job.trash, &job.source)?;
+                move_exclusive(&job.trash, &job.source)?;
+                fs::File::open(parent)?.sync_all()?;
+                fs::File::open(job.trash.parent().ok_or(Error::Invalid)?)?.sync_all()?;
                 self.forget_move(job.id)?;
             }
         }

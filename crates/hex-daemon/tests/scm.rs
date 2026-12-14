@@ -504,3 +504,128 @@ fn unsafe_cross_volume_stage_preserves_registration_and_both_leases() -> Test {
     );
     Ok(())
 }
+
+fn rollback_fixture(fault: &dyn RenameObserver, occupied: bool) -> Test {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    fs::write(main.join("saved"), b"committed contents")?;
+    git(&main, &["add", "saved"])?;
+    git(&main, &["commit", "-qm", "fixture"])?;
+    let (gate, s) = host()?;
+    let db = Store::open(&root)?;
+    let ctl = db.worktrees(&gate, &s);
+    let shared = ctl.select(&main)?;
+    let tree = root.join("managed/topic");
+    ctl.create(&shared, &tree, "topic")?;
+    let c = ctl.select(&tree)?;
+    let meta = fs::read_to_string(tree.join(".git"))?;
+    let admin = Path::new(meta.trim().strip_prefix("gitdir: ").ok_or("gitdir")?);
+    let original = (tree.metadata()?.ino(), admin.metadata()?.ino());
+    let stage = root.join("managed/.hex-trash");
+    let dest = stage.join(c.spec().worktree_id().to_string());
+    if occupied {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dest)?;
+        fs::write(dest.join("protect"), b"prior occupant")?;
+    }
+    let result = ctl.reclaim_observed(&c, Default::default(), fault);
+    assert!(
+        matches!(result, Err(hex_daemon::Error::CrossVolumeRenameBlocked)),
+        "{result:?}"
+    );
+    if occupied {
+        assert_eq!(fs::read(dest.join("protect"))?, b"prior occupant");
+        fs::rename(&dest, root.join("preserved"))?;
+        std::os::unix::fs::symlink("absent", &dest)?;
+        assert!(matches!(
+            ctl.reclaim_observed(&c, Default::default(), fault),
+            Err(hex_daemon::Error::CrossVolumeRenameBlocked)
+        ));
+        assert!(dest.symlink_metadata()?.is_symlink());
+        fs::remove_file(dest)?;
+    }
+    assert_eq!(original, (tree.metadata()?.ino(), admin.metadata()?.ino()));
+    assert_eq!(fs::read(tree.join("saved"))?, b"committed contents");
+    assert_eq!(fs::read_to_string(tree.join(".git"))?, meta);
+    assert_eq!(
+        fs::read_to_string(admin.join("HEAD"))?.trim(),
+        "ref: refs/heads/topic"
+    );
+    assert!(ctl.list(&shared)?.contains(&tree));
+    assert_eq!(ctl.lifecycle(&c)?, hex_core::WorktreeLifecycle::Active);
+    let q = rusqlite::Connection::open(root.join("main.sqlite"))?;
+    assert_eq!(
+        q.query_row(
+            "SELECT (SELECT count(*) FROM worktree_trash)+(SELECT count(*) FROM worktree_history)",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    drop(q);
+    ctl.switch(&shared, "main")?;
+    ctl.switch(&c, "topic")?;
+    drop(ctl.turn(&c)?);
+    let tomb = ctl.reclaim_observed(&c, Default::default(), &Fault(false))?;
+    assert_eq!(fs::read(tomb.join("saved"))?, b"committed contents");
+    Ok(())
+}
+#[test]
+fn occupied_fallback_target_is_preserved() -> Test {
+    rollback_fixture(&Fault(false), true)
+}
+
+struct AdminFailure(Option<std::path::PathBuf>);
+impl RenameObserver for AdminFailure {
+    fn cross_volume(&self) -> bool {
+        true
+    }
+    fn before_admin_rename(&self) -> std::io::Result<()> {
+        if let Some(path) = &self.0 {
+            fs::create_dir(path)?;
+            fs::write(path.join("occupant"), b"mine")?;
+        }
+        Err(std::io::Error::from_raw_os_error(nix::libc::EXDEV))
+    }
+}
+#[test]
+fn metadata_exdev_can_only_report_blocked_after_proven_rollback() -> Test {
+    rollback_fixture(&AdminFailure(None), false)
+}
+#[test]
+fn occupied_original_after_metadata_exdev_stays_pending_and_never_reaped() -> Test {
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    let (gate, s) = host()?;
+    let db = Store::open(&root)?;
+    let ctl = db.worktrees(&gate, &s);
+    let shared = ctl.select(&main)?;
+    let tree = root.join("managed/topic");
+    ctl.create(&shared, &tree, "topic")?;
+    let c = ctl.select(&tree)?;
+    let dest = root
+        .join("managed/.hex-trash")
+        .join(c.spec().worktree_id().to_string());
+    let meta = fs::read(tree.join(".git"))?;
+    assert!(matches!(
+        ctl.reclaim_observed(&c, Default::default(), &AdminFailure(Some(tree.clone()))),
+        Err(hex_daemon::Error::OutcomeUnknown)
+    ));
+    drop(db);
+    let db = Store::open(&root)?;
+    assert_eq!(db.reap_worktrees(1)?, 0);
+    assert_eq!(fs::read(dest.join(".git"))?, meta);
+    assert_eq!(fs::read(tree.join("occupant"))?, b"mine");
+    assert_eq!(
+        db.worktrees(&gate, &s).lifecycle(&c)?,
+        hex_core::WorktreeLifecycle::Quiescing
+    );
+    Ok(())
+}
