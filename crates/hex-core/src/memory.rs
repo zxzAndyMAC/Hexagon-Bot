@@ -6,9 +6,11 @@
 //!   `CurrentInstruction > BotSoul > WorkspaceMemory > GroupConvention > BotExperience > UserPreference`
 //!   with deterministic intra-layer tiebreaking (`pinned > verified > recency > id`).
 //! - Hardened fail-closed `SecretRedactor` rejecting API keys (`sk-`, `sk-ant-`, `sk-proj-`, `AIza`,
-//!   `ghp_`, `gho_`, `github_pat_`, `ghs_`, `xoxb-`, `xoxp-`, `glpat-`, `AKIA`, `ASIA`), raw JWTs,
-//!   Bearer tokens, case-insensitive PEM private keys, JSON/YAML/env credential assignments,
-//!   URL userinfo & secret query params, Base64/high-entropy credentials, and synthetic canaries.
+//!   `ghp_`, `gho_`, `github_pat_`, `ghs_`, `ghu_`, `ghr_`, `xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`,
+//!   `xoxs-`, `glpat-`, `AKIA`, `ASIA`), raw JWTs, Bearer/Basic auth credentials, case-insensitive
+//!   PEM private keys, JSON/YAML/env/header credential assignments (including escaped quotes and
+//!   multiline scalars), URL userinfo, query & fragment credentials, Base64/high-entropy credentials
+//!   (including URL path/query/fragment segments), and zeroized synthetic canaries.
 //! - `Unbound` sessions reject workspace reads/writes (never falling back to global memory).
 //! - Duplicate active ID rejection, same-scope `supersedes` enforcement, instant tombstone
 //!   invisibility with non-extendable closed-interval 5000 ms undo window, anti-resurrection, and CAS.
@@ -292,9 +294,35 @@ pub enum SecretFinding {
 ///
 /// Therefore any detected pattern, URL credential, JWT, PEM key, or high-entropy token
 /// rejects persistence completely (0 bytes stored).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SecretRedactor {
-    canaries: Vec<String>,
+    canaries: Vec<Vec<u8>>,
+}
+
+impl fmt::Debug for SecretRedactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretRedactor")
+            .field("canary_count", &self.canaries.len())
+            .finish()
+    }
+}
+
+impl Drop for SecretRedactor {
+    fn drop(&mut self) {
+        for canary in &mut self.canaries {
+            zeroize_bytes(canary.as_mut_slice());
+        }
+        self.canaries.clear();
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    let _ = core::hint::black_box(buf);
+}
+
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 impl SecretRedactor {
@@ -306,16 +334,19 @@ impl SecretRedactor {
     }
 
     pub fn register_canary(&mut self, marker: impl Into<String>) {
-        let marker = marker.into();
-        if !marker.is_empty() && !self.canaries.contains(&marker) {
-            self.canaries.push(marker);
+        let mut marker = marker.into().into_bytes();
+        if marker.is_empty() || self.canaries.iter().any(|existing| existing == &marker) {
+            zeroize_bytes(marker.as_mut_slice());
+            return;
         }
+        self.canaries.push(marker);
     }
 
     /// Inspects UTF-8 text and returns `Err(SecretFinding)` if any secret pattern or canary is detected.
     pub fn inspect(&self, text: &str) -> Result<(), SecretFinding> {
+        let text_bytes = text.as_bytes();
         for canary in &self.canaries {
-            if text.contains(canary.as_str()) {
+            if bytes_contains(text_bytes, canary) {
                 return Err(SecretFinding::CanaryMarker);
             }
         }
@@ -355,8 +386,7 @@ impl SecretRedactor {
     /// occurrences of registered canaries AND lossy UTF-8 text inspection (P0-3).
     pub fn inspect_bytes(&self, bytes: &[u8]) -> Result<(), SecretFinding> {
         for canary in &self.canaries {
-            let needle = canary.as_bytes();
-            if !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle) {
+            if bytes_contains(bytes, canary) {
                 return Err(SecretFinding::CanaryMarker);
             }
         }
@@ -369,8 +399,10 @@ impl SecretRedactor {
     pub fn redact_for_diagnostic(&self, text: &str) -> String {
         let mut sanitized = text.to_owned();
         for canary in &self.canaries {
-            if sanitized.contains(canary.as_str()) {
-                sanitized = sanitized.replace(canary.as_str(), "[REDACTED]");
+            if let Ok(canary_str) = core::str::from_utf8(canary)
+                && sanitized.contains(canary_str)
+            {
+                sanitized = sanitized.replace(canary_str, "[REDACTED]");
             }
         }
         if self.inspect(&sanitized).is_ok() {
@@ -408,8 +440,13 @@ fn detect_known_key_prefix(text: &str) -> Option<&'static str> {
         "ghp_",
         "gho_",
         "ghs_",
+        "ghu_",
+        "ghr_",
         "xoxb-",
         "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
         "glpat-",
         "AKIA",
         "ASIA",
@@ -461,37 +498,211 @@ fn contains_jwt_token(text: &str) -> bool {
 
 fn contains_bearer_token(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+
+    // 1. Bearer\s+<token> (one or more ASCII whitespace characters: ' ', '\t', '\r', '\n')
     let mut start = 0usize;
-    while let Some(rel) = lower[start..].find("bearer ") {
+    while let Some(rel) = lower[start..].find("bearer") {
         let pos = start + rel;
         let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
-        let after = text[pos + "bearer ".len()..].trim_start();
-        let tok_len = after
-            .bytes()
-            .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';'))
-            .count();
-        if boundary_ok && tok_len >= 8 {
-            return true;
+        let after_kw = &text[pos + "bearer".len()..];
+        let has_ws = after_kw
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_whitespace);
+        if boundary_ok && has_ws {
+            let after = after_kw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let tok_len = after
+                .bytes()
+                .take_while(|b| {
+                    !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';' | b'\\')
+                })
+                .count();
+            if tok_len >= 8 {
+                return true;
+            }
         }
-        start = pos + "bearer ".len();
+        start = pos + "bearer".len();
+    }
+
+    // 2. Basic\s+<base64> (RFC 7617 userid:password or Authorization: Basic <valid-base64>)
+    let mut basic_start = 0usize;
+    while let Some(rel) = lower[basic_start..].find("basic") {
+        let pos = basic_start + rel;
+        let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let after_kw = &text[pos + "basic".len()..];
+        let has_ws = after_kw
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_whitespace);
+        if boundary_ok && has_ws {
+            let after = after_kw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let tok_end = after
+                .bytes()
+                .take_while(|b| {
+                    !b.is_ascii_whitespace()
+                        && !matches!(b, b'"' | b'\'' | b',' | b';' | b'\\' | b')' | b'}' | b']')
+                })
+                .count();
+            let candidate = &after[..tok_end];
+            if candidate.len() >= 4
+                && let Some(decoded) = decode_base64_standard(candidate)
+            {
+                let has_rfc7617_pair = decoded.len() >= 3
+                    && core::str::from_utf8(&decoded).is_ok_and(|s| {
+                        !s.bytes().any(|b| b.is_ascii_control())
+                            && s.split_once(':')
+                                .is_some_and(|(u, p)| !u.is_empty() || !p.is_empty())
+                    });
+                let after_auth_header =
+                    candidate.len() >= 8 && is_preceded_by_authorization_header(&lower, pos);
+                if has_rfc7617_pair || after_auth_header {
+                    return true;
+                }
+            }
+        }
+        basic_start = pos + "basic".len();
+    }
+
+    false
+}
+
+fn is_preceded_by_authorization_header(lower: &str, pos: usize) -> bool {
+    let prefix = lower[..pos].trim_end_matches([' ', '\t', '\r', '\n', '"', '\'', '\\']);
+    let Some(before_colon) = prefix.strip_suffix(':') else {
+        return false;
+    };
+    let key_part = before_colon.trim_end_matches([' ', '\t', '"', '\'', '\\']);
+    let Some(before_key) = key_part.strip_suffix("authorization") else {
+        return false;
+    };
+    before_key
+        .as_bytes()
+        .last()
+        .is_none_or(|b| !b.is_ascii_alphanumeric())
+}
+
+fn decode_base64_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 4 || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let has_padding = bytes.contains(&b'=');
+    if has_padding && !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let unpadded = if let Some(stripped) = bytes.strip_suffix(b"==") {
+        stripped
+    } else if let Some(stripped) = bytes.strip_suffix(b"=") {
+        stripped
+    } else {
+        bytes
+    };
+    if unpadded.contains(&b'=') || unpadded.len() % 4 == 1 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((unpadded.len() * 3) / 4);
+    let (chunks, remainder) = unpadded.as_chunks::<4>();
+    for chunk in chunks {
+        let a = decode_base64_char(chunk[0])?;
+        let b = decode_base64_char(chunk[1])?;
+        let c = decode_base64_char(chunk[2])?;
+        let d = decode_base64_char(chunk[3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+    match remainder {
+        [] => {}
+        [c0, c1] => {
+            let a = decode_base64_char(*c0)?;
+            let b = decode_base64_char(*c1)?;
+            out.push((a << 2) | (b >> 4));
+        }
+        [c0, c1, c2] => {
+            let a = decode_base64_char(*c0)?;
+            let b = decode_base64_char(*c1)?;
+            let c = decode_base64_char(*c2)?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn contains_sensitive_kv_pairs(part: &str) -> bool {
+    const SENSITIVE_PARAM_KEYS: &[&str] = &[
+        "token",
+        "access_token",
+        "access-token",
+        "api_key",
+        "apikey",
+        "api-key",
+        "secret",
+        "key",
+        "password",
+        "passwd",
+        "pwd",
+        "auth",
+        "x-amz-signature",
+        "x-amz-security-token",
+        "x-amz-credential",
+        "sig",
+        "signature",
+        "session",
+        "session_id",
+        "sessionid",
+        "session-id",
+        "jwt",
+        "id_token",
+        "id-token",
+        "refresh_token",
+        "refresh-token",
+        "client_secret",
+        "client-secret",
+        "private_key",
+        "private-key",
+        "access_key",
+        "access-key",
+        "bearer",
+    ];
+    let lower = part.to_ascii_lowercase();
+    for section in lower.split('?') {
+        for pair in section.split('&') {
+            let Some((raw_key, raw_val)) = pair.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim_start_matches(['!', '/']);
+            let val = raw_val.trim_end_matches('\\');
+            if val.len() >= 3 && SENSITIVE_PARAM_KEYS.contains(&key) {
+                return true;
+            }
+        }
     }
     false
 }
 
 fn contains_url_credential(text: &str) -> bool {
-    const SENSITIVE_PARAMS: &[&str] = &[
-        "token=",
-        "api_key=",
-        "apikey=",
-        "secret=",
-        "key=",
-        "password=",
-        "access_token=",
-        "auth=",
-    ];
-    for raw in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>')
+    for raw_part in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
     }) {
+        let raw = raw_part.trim_end_matches('\\');
         let Some(scheme_pos) = raw.find("://") else {
             continue;
         };
@@ -506,51 +717,311 @@ fn contains_url_credential(text: &str) -> bool {
                 return true;
             }
         }
-        if let Some(q_pos) = after_scheme.find('?') {
-            let query = after_scheme[q_pos + 1..]
-                .split('#')
-                .next()
-                .unwrap_or("");
-            let lower_q = query.to_ascii_lowercase();
-            for pair in lower_q.split('&') {
-                for &param in SENSITIVE_PARAMS {
-                    if let Some(val) = pair.strip_prefix(param)
-                        && val.len() >= 3
-                    {
-                        return true;
-                    }
-                }
-            }
+        // Inspect BOTH `?query` AND `#fragment` (never discard `#fragment`; catches OAuth implicit
+        // flow `#access_token=...`, combined `?query#fragment`, and hash-router `#/cb?token=...`).
+        let (before_frag, fragment) = match after_scheme.split_once('#') {
+            Some((head, frag)) => (head, Some(frag)),
+            None => (after_scheme, None),
+        };
+        if let Some((_, query)) = before_frag.split_once('?')
+            && contains_sensitive_kv_pairs(query)
+        {
+            return true;
+        }
+        if let Some(frag) = fragment
+            && contains_sensitive_kv_pairs(frag)
+        {
+            return true;
         }
     }
     false
 }
 
+fn strip_optional_quote_token(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(['"', '\'']) {
+        return rest;
+    }
+    let bs_count = s.bytes().take_while(|&b| b == b'\\').count();
+    if bs_count > 0 {
+        let after_bs = &s[bs_count..];
+        if let Some(rest) = after_bs.strip_prefix(['"', '\'']) {
+            return rest;
+        }
+    }
+    s
+}
+
+fn skip_yaml_block_scalar_header(s: &str) -> Option<&str> {
+    let after_indicator = s.strip_prefix(['|', '>'])?;
+    let mut rest =
+        after_indicator.trim_start_matches(|c: char| matches!(c, '-' | '+') || c.is_ascii_digit());
+    rest = rest.trim_start_matches([' ', '\t']);
+    rest.strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+        .or_else(|| rest.strip_prefix('\r'))
+}
+
+fn extract_quoted_value(s: &str) -> Option<(&str, &str)> {
+    // Handle escaped quotes (`\"`, `\'`, `\\\"`, `\\\'`) inside JSON / JSON-in-JSON strings.
+    let bs_count = s.bytes().take_while(|&b| b == b'\\').count();
+    if bs_count > 0 {
+        let after_bs = &s[bs_count..];
+        let quote = after_bs.as_bytes().first().copied()?;
+        if matches!(quote, b'"' | b'\'') {
+            let content = &after_bs[1..];
+            let end = content
+                .find([quote as char, '\r', '\n'])
+                .unwrap_or(content.len());
+            let raw_val = &content[..end];
+            let val = raw_val.trim_end_matches('\\');
+            let rest = content.get(end + 1..).unwrap_or(&content[end..]);
+            return Some((val, rest));
+        }
+        return None;
+    }
+
+    // Handle plain single/double quoted string literals.
+    let quote = s.as_bytes().first().copied()?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    let content = &s[1..];
+    let mut escaped = false;
+    let mut end = content.len();
+    for (idx, ch) in content.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote as char || ch == '\r' || ch == '\n' {
+            end = idx;
+            break;
+        }
+    }
+    let val = &content[..end];
+    let rest = content.get(end + 1..).unwrap_or(&content[end..]);
+    Some((val, rest))
+}
+
+fn is_benign_null_or_bool(val: &str) -> bool {
+    matches!(
+        val.to_ascii_lowercase().as_str(),
+        "none" | "null" | "nil" | "undefined" | "true" | "false"
+    )
+}
+
+fn is_benign_type_annotation(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "bool"
+            | "boolean"
+            | "str"
+            | "string"
+            | "char"
+            | "byte"
+            | "bytes"
+            | "int"
+            | "integer"
+            | "float"
+            | "double"
+            | "number"
+            | "usize"
+            | "isize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "f32"
+            | "f64"
+            | "any"
+            | "unknown"
+            | "never"
+            | "void"
+            | "object"
+            | "unit"
+            | "self"
+    ) {
+        return true;
+    }
+    // Reference/slice type syntax (`&str`, `&[u8]`)
+    if let Some(after_ref) = val.strip_prefix('&')
+        && !after_ref.is_empty()
+        && after_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'[' | b']' | b'_' | b':'))
+    {
+        return true;
+    }
+    // Generic type syntax (`Option<String>`, `Vec<u8>`, `Result<String`, `std::option::Option<String>`)
+    if let Some((head, _)) = val.split_once('<')
+        && !head.is_empty()
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'))
+        && (head.as_bytes()[0].is_ascii_uppercase() || head.contains("::"))
+    {
+        return true;
+    }
+    // Single PascalCase ASCII type identifier (`String`, `AuthState`, `HeaderValue`)
+    val.len() <= 32
+        && val.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && val.bytes().all(|b| b.is_ascii_alphabetic())
+        && val.bytes().any(|b| b.is_ascii_lowercase())
+}
+
 fn detect_credential_assignment(text: &str) -> Option<&'static str> {
-    const KEYS: &[&str] = &["api_key", "apikey", "password", "passwd", "secret", "token"];
+    // Ordered longest/most-specific first so returned key is maximally descriptive.
+    const KEYS: &[&str] = &[
+        "aws_secret_access_key",
+        "client_secret",
+        "client-secret",
+        "refresh_token",
+        "refresh-token",
+        "authorization",
+        "access_token",
+        "access-token",
+        "private_key",
+        "private-key",
+        "access_key",
+        "access-key",
+        "secret_key",
+        "secret-key",
+        "auth_token",
+        "auth-token",
+        "set-cookie",
+        "set_cookie",
+        "password",
+        "api_key",
+        "api-key",
+        "apikey",
+        "passwd",
+        "cookie",
+        "secret",
+        "token",
+        "pwd",
+    ];
     let lower = text.to_ascii_lowercase();
     for &key in KEYS {
         let mut start = 0usize;
         while let Some(rel) = lower[start..].find(key) {
             let pos = start + rel;
-            let boundary_ok = pos == 0
-                || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let key_quoted = pos > 0 && matches!(text.as_bytes()[pos - 1], b'"' | b'\'');
             let after_key = &text[pos + key.len()..];
-            // Allow optional closing quote (JSON `"api_key": "..."`), optional whitespace,
-            // then `=` or `:`, then optional whitespace and opening quote.
-            let mut rest = after_key.trim_start_matches(['"', '\'']);
+            // Allow optional closing quote (JSON `"api_key"`, escaped `\"api_key\"`, double-escaped `\\\"api_key\\\"`),
+            // optional horizontal whitespace, then `=` or `:`.
+            let mut rest = strip_optional_quote_token(after_key);
             rest = rest.trim_start_matches([' ', '\t']);
-            if let Some(after_sep) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) {
-                let val_trimmed = after_sep.trim_start_matches([' ', '\t', '"', '\'']);
-                let value_len = val_trimmed
+            let sep = if let Some(after_colon) = rest.strip_prefix(':') {
+                if after_colon.starts_with(':') {
+                    None
+                } else {
+                    Some((true, after_colon))
+                }
+            } else if let Some(after_eq) = rest.strip_prefix('=') {
+                if after_eq.starts_with(['=', '>']) {
+                    None
+                } else {
+                    Some((false, after_eq))
+                }
+            } else {
+                None
+            };
+
+            if boundary_ok && let Some((is_colon, after_sep)) = sep {
+                let mut val_start = after_sep.trim_start_matches([' ', '\t']);
+                let mut crossed_newline = false;
+                if is_colon && let Some(after_block) = skip_yaml_block_scalar_header(val_start) {
+                    val_start = after_block;
+                    crossed_newline = true;
+                }
+                let before_nl_skip = val_start;
+                val_start = val_start.trim_start_matches([' ', '\t', '\r', '\n']);
+                if before_nl_skip[..before_nl_skip.len() - val_start.len()]
                     .bytes()
-                    .take_while(|b| {
-                        !b.is_ascii_whitespace()
-                            && !matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']' | b')')
-                    })
-                    .count();
-                if boundary_ok && value_len >= 3 {
-                    return Some(key);
+                    .any(|b| matches!(b, b'\r' | b'\n'))
+                {
+                    crossed_newline = true;
+                }
+
+                // Skip container/delimiter tokens (`{`, `[`, `}`, `]`, `,`, `;`, `)`).
+                if val_start
+                    .as_bytes()
+                    .first()
+                    .is_none_or(|b| matches!(b, b'{' | b'[' | b'}' | b']' | b',' | b';' | b')'))
+                {
+                    start = pos + key.len();
+                    continue;
+                }
+
+                let (val, after_val, val_quoted) =
+                    if let Some((quoted, tail)) = extract_quoted_value(val_start) {
+                        (quoted, tail, true)
+                    } else {
+                        let end = val_start
+                            .bytes()
+                            .take_while(|b| {
+                                !b.is_ascii_whitespace()
+                                    && !matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']' | b')')
+                            })
+                            .count();
+                        let raw_val = &val_start[..end];
+                        let trimmed = raw_val.trim_end_matches('\\');
+                        (trimmed, &val_start[end..], false)
+                    };
+
+                if val.len() >= 3 {
+                    // Reject unquoted nested YAML map keys after a newline (e.g. `token:\n  type: bearer`).
+                    let nested_yaml_key = crossed_newline && !val_quoted && val.ends_with(':');
+                    // Reject benign unquoted null/bool literals (`token = None`, `"secret": null`).
+                    let benign_literal = !val_quoted && is_benign_null_or_bool(val);
+                    // Reject single-line unquoted code type annotations (`api_key: Option<String>`,
+                    // `password: String`, `cookie: bool`, `authorization: AuthState`).
+                    let next_after_val = after_val
+                        .trim_start_matches([' ', '\t'])
+                        .as_bytes()
+                        .first()
+                        .copied();
+                    let single_token_expr = next_after_val.is_none_or(|b| {
+                        matches!(
+                            b,
+                            b'\r'
+                                | b'\n'
+                                | b','
+                                | b')'
+                                | b'}'
+                                | b']'
+                                | b';'
+                                | b'='
+                                | b'{'
+                                | b'/'
+                                | b'|'
+                                | b'&'
+                                | b'?'
+                                | b'-'
+                        )
+                    });
+                    let benign_type = is_colon
+                        && !key_quoted
+                        && !val_quoted
+                        && !crossed_newline
+                        && single_token_expr
+                        && is_benign_type_annotation(val);
+
+                    if !nested_yaml_key && !benign_literal && !benign_type {
+                        return Some(key);
+                    }
                 }
             }
             start = pos + key.len();
@@ -559,12 +1030,111 @@ fn detect_credential_assignment(text: &str) -> Option<&'static str> {
     None
 }
 
+fn is_high_entropy_candidate(segment: &str, min_mixed_len: usize, allow_hex: bool) -> bool {
+    let token = segment.trim_matches(|c: char| matches!(c, '.' | ':' | '=' | '\\'));
+    if !token.is_ascii() || token.len() < min_mixed_len {
+        return false;
+    }
+    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    let all_hex = token.bytes().all(|b| b.is_ascii_hexdigit());
+    let looks_like_secret_charset = (has_upper && has_lower && has_digit)
+        || (allow_hex && all_hex && token.len() >= 32 && has_digit && (has_lower || has_upper));
+    looks_like_secret_charset && shannon_entropy_bits(token.as_bytes()) >= 3.8
+}
+
+fn is_vcs_hex_parent_segment(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "commit"
+            | "commits"
+            | "tree"
+            | "blob"
+            | "raw"
+            | "compare"
+            | "archive"
+            | "objects"
+            | "sha"
+            | "sha256"
+    )
+}
+
+fn url_contains_high_entropy_secret(url: &str) -> bool {
+    let Some(scheme_pos) = url.find("://") else {
+        return false;
+    };
+    let after_scheme = &url[scheme_pos + 3..];
+    // Strip ONLY `scheme://host[:port]` authority prefix; inspect path, query, and fragment!
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let rest = &after_scheme[authority_end..];
+    if rest.is_empty() {
+        return false;
+    }
+
+    let (before_frag, fragment) = match rest.split_once('#') {
+        Some((head, frag)) => (head, Some(frag)),
+        None => (rest, None),
+    };
+    let (path, query) = match before_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_frag, None),
+    };
+
+    // 1. Inspect each `/` path segment individually (catches webhook secret path segments & presigned path keys).
+    // Allow Git commit/object hex hashes under VCS parent segments without false positives.
+    let mut prev_seg = "";
+    for seg in path.split('/') {
+        if !seg.is_empty() {
+            let allow_hex = !is_vcs_hex_parent_segment(prev_seg);
+            if is_high_entropy_candidate(seg, 22, allow_hex) {
+                return true;
+            }
+            prev_seg = seg;
+        }
+    }
+
+    // 2. Inspect each `?query` parameter value (split on `&`, taking value after `=`).
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            let val = pair.split_once('=').map_or(pair, |(_, v)| v);
+            if is_high_entropy_candidate(val, 22, true) {
+                return true;
+            }
+        }
+    }
+
+    // 3. Inspect each `#fragment` segment / parameter value (both raw fragment and value after `=`).
+    if let Some(frag) = fragment {
+        for section in frag.split('?') {
+            for pair in section.split('&') {
+                if is_high_entropy_candidate(pair, 22, true) {
+                    return true;
+                }
+                if let Some((_, val)) = pair.split_once('=')
+                    && is_high_entropy_candidate(val, 22, true)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn contains_high_entropy_token(text: &str) -> bool {
     for raw in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
     }) {
-        let token = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '='));
-        if token.len() < 28 || !token.is_ascii() {
+        let token = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '=' | '\\'));
+        if !token.is_ascii() {
             continue;
         }
         // Only skip explicit filesystem path prefixes (so Base64 secrets containing `/`
@@ -576,21 +1146,15 @@ fn contains_high_entropy_token(text: &str) -> bool {
         {
             continue;
         }
-        // Benign URLs without credentials (already checked by `contains_url_credential`) are skipped
-        // here only if they have a scheme prefix and no high-entropy query/fragment token.
+        // For URLs, strip only `scheme://host[:port]` and inspect path segments, `?query` values,
+        // and `#fragment` segments/values individually (P1-2).
         if token.contains("://") {
+            if url_contains_high_entropy_secret(token) {
+                return true;
+            }
             continue;
         }
-        let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
-        let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
-        let has_digit = token.bytes().any(|b| b.is_ascii_digit());
-        let all_hex = token.bytes().all(|b| b.is_ascii_hexdigit());
-        let looks_like_secret_charset = (has_upper && has_lower && has_digit)
-            || (all_hex && token.len() >= 32 && has_digit && (has_lower || has_upper));
-        if !looks_like_secret_charset {
-            continue;
-        }
-        if shannon_entropy_bits(token.as_bytes()) >= 3.8 {
+        if is_high_entropy_candidate(token, 28, true) {
             return true;
         }
     }
@@ -1052,6 +1616,227 @@ mod tests {
                 .redact_for_diagnostic("err HEX-CANARY-9942")
                 .contains("HEX-CANARY-9942")
         );
+    }
+
+    #[test]
+    fn redactor_p1_2_closes_url_fragment_query_and_high_entropy_path_bypasses() {
+        let redactor = SecretRedactor::new();
+
+        // 1. OAuth implicit-flow & fragment credentials
+        let fragment_vectors = [
+            "https://app.example.com/cb#access_token=tok_live_9x8y7z6w5v4u&token_type=bearer",
+            "https://app.example.com/cb#id_token=id_live_abcdef123456",
+            "https://app.example.com/cb#jwt=part1_abcdef123456",
+            "https://app.example.com/cb#sig=sig_live_9876543210",
+            "https://app.example.com/cb?page=1#refresh_token=ref_9876543210ab",
+            "https://app.example.com/#/callback?access_token=tok_hash_router_99",
+        ];
+        for vec in fragment_vectors {
+            assert_eq!(
+                redactor.inspect(vec),
+                Err(SecretFinding::UrlCredential),
+                "expected UrlCredential rejection for {vec}"
+            );
+        }
+
+        // 2. AWS presigned query credentials & expanded query keys (case-insensitive)
+        let query_vectors = [
+            "https://bucket.s3.amazonaws.com/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abcdef0123456789abcdef0123456789&X-Amz-Security-Token=IQoJb3JpZ2luX2Vj1234",
+            "https://bucket.s3.amazonaws.com/obj?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request",
+            "https://api.example.com/dl?SIG=9a8b7c6d5e4f",
+            "https://api.example.com/dl?Signature=abcdef123456",
+            "https://api.example.com/dl?Session=sess_9x8y7z6w",
+            "https://api.example.com/dl?session_id=sid_9x8y7z6w",
+            "https://api.example.com/dl?sessionid=sid_9x8y7z6w",
+            "https://api.example.com/dl?JWT=tok_abcdef1234",
+            "https://api.example.com/dl?Client_Secret=cs_live_123456",
+            "https://api.example.com/dl?private_key=pk_live_123456",
+            "https://api.example.com/dl?access_key=ak_live_123456",
+            "https://api.example.com/dl?api-key=key_live_123456",
+            "https://api.example.com/dl?bearer=tok_live_123456",
+            // Authority userinfo still works when `@` appears in query/path
+            "https://alice:hunter2@api.example.com/users/bob@example.com?page=1",
+        ];
+        for vec in query_vectors {
+            assert!(
+                redactor.inspect(vec).is_err(),
+                "expected URL credential rejection for {vec}"
+            );
+        }
+
+        // 3. High-entropy webhook / presigned URL path, query, and fragment segments
+        let entropy_url_vectors = [
+            "https://hooks.slack.com/services/T00000000/B00000000/X9kLm2PqR7vW4nZ8yT1cB6dF",
+            "https://example.com/hook/aB9xK2mN7pQ4rS8tU1vW5yZ3",
+            "https://cdn.example.com/dl?s=aB9xK2mN7pQ4rS8tU1vW5yZ3",
+            "https://cdn.example.com/dl#X9kLm2PqR7vW4nZ8yT1cB6dF",
+            "https://cdn.example.com/dl#p=aB9xK2mN7pQ4rS8tU1vW5yZ3",
+        ];
+        for vec in entropy_url_vectors {
+            assert_eq!(
+                redactor.inspect(vec),
+                Err(SecretFinding::HighEntropyToken),
+                "expected HighEntropyToken rejection for {vec}"
+            );
+        }
+    }
+
+    #[test]
+    fn redactor_p1_2_closes_escaped_json_multiline_yaml_headers_auth_and_prefix_bypasses() {
+        let redactor = SecretRedactor::new();
+
+        // 4. Escaped JSON & double-escaped JSON-in-JSON assignments
+        let escaped_json_vectors = [
+            r#"{\"api_key\": \"live_9x8y7z6w5v4u3t2s\"}"#,
+            r#"\"private_key\":\"priv_live_9876543210\""#,
+            r#"\"access_key\": \"acc_live_9876543210\""#,
+            r#"\\\"password\\\": \\\"nested_secret_99\\\""#,
+            r#"{\'client_secret\': \'cs_single_quote_99\'}"#,
+            r#"{"aws_secret_access_key": "raw_aws_val_9988"}"#,
+        ];
+        for vec in escaped_json_vectors {
+            assert!(
+                matches!(
+                    redactor.inspect(vec),
+                    Err(SecretFinding::CredentialAssignment(_))
+                ),
+                "expected CredentialAssignment rejection for {vec}"
+            );
+        }
+
+        // 5. Multiline YAML / JSON assignments & YAML block scalars
+        let multiline_vectors = [
+            "api_key:\n  live_9x8y7z6w5v4u3t2s",
+            "password:\r\n  SuperSecretPass99!",
+            "api-key: |\n  secret_value_12345",
+            "api-key: >\n  secret_value_12345",
+            "api-key: |-\n  secret_value_12345",
+            "\"client_secret\":\n  \"cs_live_9876543210ab\"",
+            "refresh_token:\n  rt_live_9876543210",
+        ];
+        for vec in multiline_vectors {
+            assert!(
+                matches!(
+                    redactor.inspect(vec),
+                    Err(SecretFinding::CredentialAssignment(_))
+                ),
+                "expected CredentialAssignment rejection for {vec}"
+            );
+        }
+
+        // 6. HTTP headers & Bearer/Basic auth schemes
+        assert!(matches!(
+            redactor.inspect("Cookie: session=abc123def456ghi789"),
+            Err(SecretFinding::CredentialAssignment("cookie"))
+        ));
+        assert!(matches!(
+            redactor.inspect("Set-Cookie: sid=xyz987uvw654rst321; HttpOnly"),
+            Err(SecretFinding::CredentialAssignment("set-cookie"))
+        ));
+        assert_eq!(
+            redactor.inspect("Authorization: Bearer   \t my_token_value_12345"),
+            Err(SecretFinding::BearerToken)
+        );
+        assert_eq!(
+            redactor.inspect("Bearer\nmy_token_value_12345"),
+            Err(SecretFinding::BearerToken)
+        );
+        assert_eq!(
+            redactor.inspect("Authorization: Basic dXNlcjpzZWNyZXRwYXNz"),
+            Err(SecretFinding::BearerToken)
+        );
+        assert_eq!(
+            redactor.inspect("Basic dXNlcjpzZWNyZXRwYXNz"),
+            Err(SecretFinding::BearerToken)
+        );
+        assert_eq!(
+            redactor.inspect("basic\t\ndXNlcjpzZWNyZXRwYXNz"),
+            Err(SecretFinding::BearerToken)
+        );
+        assert_eq!(
+            redactor.inspect("Authorization: Basic dG9rZW5vbmx5MTIzNA=="),
+            Err(SecretFinding::BearerToken)
+        );
+
+        // 7. Newly added known key prefixes matching hex-daemon parity
+        let prefix_vectors = [
+            ("ghu_", "token ghu_1234567890abcdef"),
+            ("ghr_", "token ghr_1234567890abcdef"),
+            ("xoxa-", "slack xoxa-1234567890-abcdef"),
+            ("xoxr-", "slack xoxr-1234567890-abcdef"),
+            ("xoxs-", "slack xoxs-1234567890-abcdef"),
+        ];
+        for (expected_prefix, vec) in prefix_vectors {
+            assert_eq!(
+                redactor.inspect(vec),
+                Err(SecretFinding::KnownKeyPrefix(expected_prefix)),
+                "expected KnownKeyPrefix({expected_prefix}) for {vec}"
+            );
+        }
+    }
+
+    #[test]
+    fn redactor_zero_false_positives_on_benign_urls_prose_and_code() {
+        let redactor = SecretRedactor::new();
+
+        let benign_samples = [
+            "https://docs.rs/proptest/latest/proptest/",
+            "https://github.com/rust-lang/rust/blob/main/library/core/src/lib.rs",
+            "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise",
+            "https://github.com/owner/repo/commit/3e8c3cad692c6d8fadb32d9307f783bfad98239e",
+            "https://example.com/docs?page=2&lang=en#install-guide",
+            "https://example.com/guide?tab=overview#section-install",
+            "https://example.com/file.rs#L123",
+            "Basic concepts of Rust ownership",
+            "basic authentication guide",
+            "Basic math and algebra notes",
+            "fn foo(api_key: Option<String>, password: String, cookie: bool) -> Result<(), Error>",
+            "let token = None; let secret = \"\";",
+            "authorization: AuthState",
+            "use crate::auth::Authorization;",
+            r#"{"api_key": "", "token": null, "cookie": false}"#,
+            r#"{\"secret\": \"\"}"#,
+        ];
+
+        for sample in benign_samples {
+            assert_eq!(
+                redactor.inspect(sample),
+                Ok(()),
+                "unexpected false positive on benign sample: {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn redactor_p2_2a_canary_byte_detection_debug_redaction_and_safe_zeroization() {
+        let canary = "HEX-ZEROIZE-CANARY-7731";
+        let mut redactor = SecretRedactor::new();
+        redactor.register_canary(canary);
+        // Duplicate registration is deduplicated cleanly
+        redactor.register_canary(canary);
+
+        // Debug MUST NEVER dump canary contents
+        let debug_repr = format!("{redactor:?}");
+        assert!(!debug_repr.contains(canary));
+        assert_eq!(debug_repr, "SecretRedactor { canary_count: 1 }");
+
+        // Raw byte detection works inside non-UTF-8 binary buffers
+        let mut raw_buf = vec![0xFFu8, 0xFE, 0x00, 0x80];
+        raw_buf.extend_from_slice(canary.as_bytes());
+        raw_buf.extend_from_slice(&[0xC0, 0xAF, 0x01]);
+        assert_eq!(
+            redactor.inspect_bytes(&raw_buf),
+            Err(SecretFinding::CanaryMarker)
+        );
+
+        // Safe-Rust zeroization helper wipes every byte in-place to zero
+        let mut canary_bytes = canary.as_bytes().to_vec();
+        assert!(canary_bytes.iter().any(|&b| b != 0));
+        zeroize_bytes(canary_bytes.as_mut_slice());
+        assert!(canary_bytes.iter().all(|&b| b == 0));
+
+        // Dropping SecretRedactor runs Drop cleanly without panic
+        drop(redactor);
     }
 
     #[test]
