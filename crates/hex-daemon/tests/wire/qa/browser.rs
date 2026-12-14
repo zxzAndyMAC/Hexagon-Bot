@@ -613,7 +613,7 @@ fn qa_browser_lost_navigation_receipt() -> Test {
 
 // Keep the original document in place until after the capture. The second
 // document acknowledges its own load over HTTP, without a daemon command.
-fn self_navigate(d: &Daemon, id: &SessionId) -> Test<BrowserFrameSummary> {
+fn self_navigate(d: &Daemon, id: &SessionId, late_route: bool) -> Test<BrowserFrameSummary> {
     use std::sync::mpsc;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
@@ -622,6 +622,7 @@ fn self_navigate(d: &Daemon, id: &SessionId) -> Test<BrowserFrameSummary> {
     let server = std::thread::spawn(move || -> std::io::Result<()> {
         let end = Instant::now() + Duration::from_secs(8);
         let mut second = false;
+        let mut loaded = false;
         while Instant::now() < end {
             let Ok((mut io, _)) = listener.accept() else {
                 std::thread::sleep(Duration::from_millis(2));
@@ -646,9 +647,30 @@ fn self_navigate(d: &Daemon, id: &SessionId) -> Test<BrowserFrameSummary> {
                 }
                 "/second" => {
                     second = true;
-                    r#"<!doctype html><button>Second</button><script nonce="qa">window.onload=()=>fetch('/loaded')</script>"#
+                    // Starting a fetch inside onload proves arrival, not a
+                    // stable capture. Wait for the response and a frame
+                    // boundary. The extra case exercises a real async route
+                    // change and acknowledges only after its hashchange.
+                    r#"<!doctype html><button>Second</button><script nonce="qa">
+                    const settled = () => requestAnimationFrame(() => fetch('/settled'));
+                    window.onload = async () => {
+                        const mode = await (await fetch('/loaded')).text();
+                        requestAnimationFrame(() => requestAnimationFrame(() => {
+                            if (mode === 'route') {
+                                window.onhashchange = settled;
+                                location.hash = 'ready';
+                            } else {
+                                settled();
+                            }
+                        }));
+                    };
+                    </script>"#
                 }
-                "/loaded" if second => "ack",
+                "/loaded" if second => {
+                    loaded = true;
+                    if late_route { "route" } else { "ack" }
+                }
+                "/settled" if loaded => "ack",
                 _ => continue,
             };
             write!(
@@ -657,25 +679,40 @@ fn self_navigate(d: &Daemon, id: &SessionId) -> Test<BrowserFrameSummary> {
                 body.len(),
                 body
             )?;
-            if path == "/loaded" {
+            if path == "/settled" {
                 return Ok(());
             }
         }
         Err(std::io::ErrorKind::TimedOut.into())
     });
     let shot = (|| -> Test<BrowserFrameSummary> {
-        d.client()?.cmd(C::NavigateBrowser {
-            session_id: id.clone(),
-            action: BrowserNavigationAction::Navigate { url },
-        })?;
-        let shot = capture(d, id)?;
         d.client()?
-            .query(chunk(id, shot.frame_id.sequence, 0, 1)?)?;
+            .cmd(C::NavigateBrowser {
+                session_id: id.clone(),
+                action: BrowserNavigationAction::Navigate { url },
+            })
+            .map_err(|e| format!("navigate to first document: {e}"))?;
+        let shot = capture(d, id).map_err(|e| format!("capture first document: {e}"))?;
+        d.client()?
+            .query(chunk(id, shot.frame_id.sequence, 0, 1)?)
+            .map_err(|e| {
+                format!(
+                    "read first document seq={}: {e}",
+                    shot.frame_id.sequence.get()
+                )
+            })?;
         release.send(())?;
         Ok(shot)
     })();
-    server.join().map_err(|_| "server")??;
-    shot
+    let loaded = server.join().map_err(|_| "navigation server")?;
+    let frame = shot?;
+    loaded.map_err(|e| {
+        format!(
+            "second document load seq={}: {e}",
+            frame.frame_id.sequence.get()
+        )
+    })?;
+    Ok(frame)
 }
 #[test]
 fn qa_autonomous_navigation() -> Test {
@@ -689,10 +726,23 @@ fn qa_autonomous_navigation() -> Test {
     let d = desktop(h.path())?;
     let id = d.client()?.direct()?;
     let v = BrowserViewport::default();
-    open(&d, &id, v)?;
+    open(&d, &id, v).map_err(|e| format!("initial open: {e}"))?;
     let mut direct_reads = vec![];
-    for first in ["chunk", "annotation", "summary"] {
-        let frame = self_navigate(&d, &id)?;
+    for (first, late_route) in [
+        ("chunk", false),
+        ("annotation", false),
+        ("summary", false),
+        ("chunk", true),
+    ] {
+        let frame = self_navigate(&d, &id, late_route)
+            .map_err(|e| format!("first={first} late_route={late_route} {e}"))?;
+        let context = |step: &str, e: Box<dyn std::error::Error>| {
+            format!(
+                "first={first} late_route={late_route} old_seq={} {step}: {e}",
+                frame.frame_id.sequence.get()
+            )
+        };
+        let seq = frame.frame_id.sequence.get();
         let old = chunk(&id, frame.frame_id.sequence, 0, 1)?;
         let annotate = C::AnnotateBrowserElement {
             session_id: id.clone(),
@@ -737,32 +787,50 @@ fn qa_autonomous_navigation() -> Test {
             }
         };
         let direct = match first {
-            "chunk" => blocked()?,
-            "summary" => status()?,
+            "chunk" => blocked().map_err(|e| context("direct read", e))?,
+            "summary" => status().map_err(|e| context("direct summary", e))?,
             _ => true,
         };
-        let stale = d.client()?.call(annotate.clone())?.err();
-        let empty = status()?;
-        let denied = blocked()?;
+        let stale = d
+            .client()?
+            .call(annotate.clone())
+            .map_err(|e| context("stale annotation", e))?
+            .err();
+        let empty = status().map_err(|e| context("post-annotation summary", e))?;
+        let denied = blocked().map_err(|e| context("post-annotation read", e))?;
         writeln!(
             std::io::stderr(),
-            "GET /second + /loaded first={first} stale_read_blocked_or_summary_empty={direct} annotate={stale:?} after_empty={empty} after_denied={denied}"
+            "GET /second + /loaded + /settled first={first} late_route={late_route} old_seq={seq} stale_read_blocked_or_summary_empty={direct} annotate={stale:?} after_empty={empty} after_denied={denied}"
         )?;
         assert_eq!(stale, Some(ErrorCode::Conflict));
         assert!(empty && denied);
         direct_reads.push((first, direct));
-        let fresh = capture(&d, &id)?;
+        let fresh = capture(&d, &id).map_err(|e| context("recapture second document", e))?;
+        writeln!(
+            std::io::stderr(),
+            "first={first} late_route={late_route} old_seq={seq} fresh_seq={} epoch={}->{}",
+            fresh.frame_id.sequence.get(),
+            frame.frame_id.document_epoch.get(),
+            fresh.frame_id.document_epoch.get()
+        )?;
         assert_ne!(fresh.frame_id.document_epoch, frame.frame_id.document_epoch);
         assert_eq!(d.client()?.call(annotate)?, Err(ErrorCode::Conflict));
-        refused(&d, old, ErrorCode::NotFound)?;
+        refused(&d, old, ErrorCode::NotFound)
+            .map_err(|e| context("read old after recapture", e))?;
         d.client()?
-            .query(chunk(&id, fresh.frame_id.sequence, 0, 1)?)?;
+            .query(chunk(&id, fresh.frame_id.sequence, 0, 1)?)
+            .map_err(|e| {
+                format!(
+                    "first={first} read fresh seq={}: {e}",
+                    fresh.frame_id.sequence.get()
+                )
+            })?;
     }
-    let final_frame = capture(&d, &id)?;
-    d.stop()?;
+    let final_frame = capture(&d, &id).map_err(|e| format!("last pre-restart capture: {e}"))?;
+    d.stop().map_err(|e| format!("stop before restart: {e}"))?;
     let d = desktop(h.path())?;
-    open(&d, &id, v)?;
-    let fresh = capture(&d, &id)?;
+    open(&d, &id, v).map_err(|e| format!("restart open: {e}"))?;
+    let fresh = capture(&d, &id).map_err(|e| format!("post-restart capture: {e}"))?;
     assert!(fresh.frame_id.sequence > final_frame.frame_id.sequence);
     refused(
         &d,
