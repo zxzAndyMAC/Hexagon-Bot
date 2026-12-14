@@ -92,6 +92,12 @@ echo "── D10 (info): System subkind literals emitted inline（登记由测�
 rg -n 'json!\(\{"kind":' crates/hexagon-core/src \
   | rg -v 'tests\.rs|:[0-9]+:\s*//' | sed 's/^/    /'
 
+# crash 矩阵 manifest 双向对齐机检（spec v1.10/QA remediation）——
+# spec 有行必有条目、class 一致、测试实存、triple 模块跑器全覆盖。
+if ! bash scripts/check-crash-manifest.sh; then
+  fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "check-arch FAILED"; exit 1
 fi
