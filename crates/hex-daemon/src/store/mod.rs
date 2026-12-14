@@ -193,11 +193,7 @@ impl Store {
         })
     }
     pub fn append(&self, f: Fence, body: &str) -> Result<i64> {
-        let text = body.to_owned();
-        self.db.write(move |db| {
-            check(db, f)?;
-            emit(db, f, "message", &text)
-        })
+        self.append_once(f, ActionId::fresh(), body)
     }
     pub fn current(&self, s: SessionId, t: TurnId, b: BotId) -> Result<Fence> {
         self.db.call(move |db| current(db, s, t, b))
@@ -365,6 +361,12 @@ pub(crate) fn revoke_native(db: &Connection, scope: &str) -> Result<()> {
         .query_map([scope], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (session, turn, bot) in live {
+        // Revocation invalidates authority. It is not a user cancellation
+        // receipt for a previously accepted command.
+        db.execute(
+            "UPDATE resume_checkpoints SET state='review' WHERE turn=? AND state='queued'",
+            [turn],
+        )?;
         fence_cancelled(db, current(db, session, turn, bot)?)?;
     }
     Ok(())

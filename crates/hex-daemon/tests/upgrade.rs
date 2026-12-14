@@ -265,6 +265,14 @@ fn actual_daemon_consumes_safe_checkpoint_before_serving() -> Test {
             .iter()
             .filter(|e| e.body == "recover locally")
             .count();
+        let Reply::Committed(seq) = client.request(&Request::Delta(f, "native batch".into()))?
+        else {
+            return Err("batch".into());
+        };
+        let conn = Connection::open(d.path().join("db/main.sqlite"))?;
+        assert_eq!(conn.query_row("SELECT count(*) FROM command_receipts r JOIN outbox_effects o USING(command)
+            JOIN resume_checkpoints c USING(command) WHERE r.session=? AND r.seq=? AND o.kind='index_message' AND c.turn=?",
+            rusqlite::params![s,seq,f.turn],|r|r.get::<_,i64>(0))?,1);
         if !matches!(client.request(&Request::Shutdown)?, Reply::Ok) || notes != 1 {
             return Err("recovery".into());
         }
