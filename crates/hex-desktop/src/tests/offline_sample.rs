@@ -1,5 +1,6 @@
 //! Opt-in, real child in a disposable HOME. Exercises the desktop transport
 //! independently of CUA availability. Never publish this peer to a WebView.
+mod d20;
 use super::*;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 

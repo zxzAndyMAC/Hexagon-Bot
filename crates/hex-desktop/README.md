@@ -37,18 +37,19 @@
 | `error`，空 subscription_id、宿主 request_id、`cua_unsupported` | 热键不可用或确认异常。提醒用户，保留按钮途径。释放不确定时不要推断系统已归还按键 |
 | 原生急停的 `command_ack` 或 `error` | 检查结果与作用域。页面按钮由 `hex_command` Promise 返回，不重复发令 |
 
-重同步和失联退役的 ID 在当前宿主内不可重用。普通退订与单个订阅的终止性拒绝仍遵循原有按 ID 屏障。宿主只自动恢复内部全局观察，受管子进程仍在时复用其私有身份，每次重连都建立新连接、重新双向鉴权、重核代际。失联即取消旧代任务。没有写请求重放。
+重同步、失联、远端 `backend_unavailable` 和宿主投递失败都会让对应 ID 在当前宿主内永久退役。任务在终止投递返回后按任务身份移除活跃项，无须等下次订阅。单流远端错误和投递失败不会关停其他流。投递失败时错误通知本身也可能无法送达，UI 重建订阅时应换新 ID。普通退订与其他终止性拒绝仍遵循原有按 ID 屏障。宿主只自动恢复内部全局观察，受管子进程仍在时复用其私有身份，每次重连都建立新连接、重新双向鉴权、重核代际。失联即取消旧代任务。没有写请求重放。
 
 ## 宿主热键与急停
 
 1. 私有 UDS 依次 Ping、Query CuaGlobalSnapshot、Query ProtocolInfo，再用新 UUIDv7 字符串 S 订阅 CuaGlobalStatus，since_seq 为 None。预览查询不触发注册。校验 Pong、ProtocolInfo、事件外层与快照内层代际。原子挂接后的首帧必须包含最新状态，含空闲。缺失、超时、错配均不发布就绪。
 2. 只按宿主专用流的 `active_run_count > 0` 在 AppKit 主线程注册 Shift+Cmd+.，不依赖 WebView、焦点或单会话的 CuaStatus。只处理递增 seq。持续活跃复用同一系统注册，每个新活动请求重新确认。内外请求 ID 均为 `S:seq`，序号用无前导零的十进制。注册失败回 `registered=false` 并告警。ACK 与快照事件共用这条双工连接，校验外层 ID 和 CuaShortcutAcked 的代际、ID、布尔值。页面无权发送 AckCuaShortcutReady。
 3. 空闲只注销，不发 ACK。空闲、失联、换代和进程退出立即使旧回调无效并安排注销，不等未决 ACK。注销失败后停用后续注册并告警，避免把库内记录消失误判为系统已释放。状态接口的 `shortcut_registered` 表示本地当前有效的注册，`shortcut_warning` 保留本次运行内的异常。
-4. 原生回调起 200 ms 内完成调度、认证和写入，另等最多 3 秒回执。急停不冷启、不排普通队列。全局请求的 session_id 为空，scope 为 `local_cua_and_browser_write_leases`。会话请求必须匹配 session_id 和 `session_only`。核对关联后按原帧传递全部结果。仅 `stopped` 可在对应范围确认已停。`draining`、`quarantined`、`rejected`、超时、拒绝和失联均不能。冻结耗时与清理结果分别查看，写完一帧不证明已冻结。
+4. 状态查询和原生回调可同时读取注册绑定。按键捕获当时的连接和连续活跃期，每段非阻塞写入前都在同一临界区核对有效性。等待握手或回执时如转为空闲，即使同代再次活跃，也不能迟发旧指令或采信过期回执。
+5. 原生回调起 200 ms 内完成调度、认证和写入，另等最多 3 秒回执。急停不冷启、不排普通队列。全局请求的 session_id 为空，scope 为 `local_cua_and_browser_write_leases`。会话请求必须匹配 session_id 和 `session_only`。核对关联后按原帧传递全部结果。仅 `stopped` 可在对应范围确认已停。`draining`、`quarantined`、`rejected`、超时、拒绝和失联均不能。冻结耗时与清理结果分别查看，写完一帧不证明已冻结。
 
 ## D20
 
-`DebugLogStatus` 走查询通道，`SetDebugLogging`、`ExportDebugBundle`、`ClearDebugLogs` 走命令通道。核对请求 ID、响应类型、开关回显和导出脱敏标记。壳不读写日志、不派生目录哈希。已有 WorkspaceScope 字段的回显比对无法证明路径授权，可信目录入口归 W1W-SCOPE。
+`DebugLogStatus` 走查询通道，`SetDebugLogging`、`ExportDebugBundle`、`ClearDebugLogs` 走命令通道。核对请求 ID、响应类型、开关回显和导出脱敏标记。壳不读写日志、不派生目录哈希。已有 WorkspaceScope 字段的回显比对无法证明路径授权，可信目录入口归 W1W-SCOPE。只有按需启用的 `full_host_idle_and_d20` 测试会用两个自建非 Git 临时目录的规范路径计算夹具哈希，并在会话和日志状态都回显两组 ID 后验证定向导出与清理。
 
 ## 选择与边界
 

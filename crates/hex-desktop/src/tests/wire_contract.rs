@@ -414,6 +414,13 @@ async fn reconnect_reauthenticates_and_child_exit_invalidates_again() -> Test {
         assert_eq!(timeout(wire::LIMIT, socket.read(&mut [0])).await??, 0);
     }
     assert!(rx.try_recv().is_err());
+    for id in [&a, &b] {
+        streams
+            .unsubscribe(Some(id.clone()))
+            .await
+            .map_err(|_| "lost cleanup")?;
+        assert!(streams.retired(id).await);
+    }
     let delayed = first.actions.try_recv()?;
     assert!(matches!(delayed, Action::Release(_)));
     let (new, server) = tokio::join!(host.peer(), async {
@@ -439,7 +446,7 @@ async fn reconnect_reauthenticates_and_child_exit_invalidates_again() -> Test {
     } if instance_epoch.get()==3 && request_id==format!("{id}:1")));
     assert!(key.apply(delayed).is_none());
     m.peer.end(wire::End::Lost);
-    assert!(key.bound().is_some_and(|p| Arc::ptr_eq(&p, &new)));
+    assert!(key.bound().is_some_and(|p| Arc::ptr_eq(&p.peer, &new)));
     assert!(matches!(
         streams
             .subscribe(host.clone(), emit.clone(), None, Some(7.into()), Some(a))
@@ -522,6 +529,8 @@ async fn ui_resync_is_verbatim_terminal_and_retires_one_id() -> Test {
     send(&mut io, &frame).await?;
     assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(frame));
     assert_eq!(io.read(&mut [0]).await?, 0);
+    assert_eq!(streams.unsubscribe(Some(id.clone())).await, Ok(()));
+    assert!(streams.retired(&id).await);
     assert!(matches!(
         streams
             .subscribe(
@@ -1004,5 +1013,273 @@ async fn main_thread_timeout_sends_negative_ack_and_late_callback_is_inert() -> 
     m.peer.end(wire::End::Shutdown);
     w.apply(&key).await?;
     w.task.await?;
+    Ok(())
+}
+
+fn native_press(
+    key: &Shortcut,
+    slots: &Arc<Semaphore>,
+) -> tokio::sync::oneshot::Receiver<ServerFrame> {
+    let (send, rx) = tokio::sync::oneshot::channel();
+    key.on_event(
+        Instant::now(),
+        global_hotkey::GlobalHotKeyEvent {
+            id: shortcut::chord().id(),
+            state: global_hotkey::HotKeyState::Pressed,
+        },
+        slots,
+        move |_, reply| {
+            let _ = send.send(reply);
+        },
+    );
+    rx
+}
+
+#[tokio::test]
+async fn status_reader_does_not_drop_a_native_press() -> Test {
+    let m = mock()?;
+    let mut w = watch(&m, 0, 1).await?;
+    let key = Arc::new(Shortcut::mock(|_| true));
+    w.apply(&key).await?;
+    let ack = w.ack(17, true).await?;
+    send(&mut w.io, &ack).await?;
+    let (held, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let reader = key.clone();
+    let task = tokio::task::spawn_blocking(move || -> Test {
+        let status = reader.hold_status_read().ok_or("status reader")?;
+        assert!(status.as_ref().is_some_and(|l| l.active()));
+        held.send(()).map_err(|_| "ready")?;
+        wait.recv_timeout(wire::LIMIT)?;
+        Ok(())
+    });
+    timeout(wire::LIMIT, ready).await??;
+    let pending = native_press(&key, &Arc::new(Semaphore::new(1)));
+    let mut io = m.accept(true).await?;
+    let ClientFrame::Command {
+        request_id,
+        command: CommandRequest::EmergencyStopCua { session_id: None },
+    } = read(&mut io).await?
+    else {
+        return Err("native press".into());
+    };
+    let reply = outcome(request_id, CuaStopOutcome::Stopped);
+    send(&mut io, &reply).await?;
+    assert_eq!(timeout(wire::LIMIT, pending).await??, reply);
+    release.send(())?;
+    task.await??;
+    m.peer.end(wire::End::Shutdown);
+    w.apply(&key).await?;
+    w.task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_press_cannot_cross_idle_during_proof_or_reply() -> Test {
+    let m = mock()?;
+    let mut w = watch(&m, 1, 1).await?;
+    let key = Shortcut::mock(|_| true);
+    let slots = Arc::new(Semaphore::new(1));
+    w.apply(&key).await?;
+    let ack = w.ack(17, true).await?;
+    send(&mut w.io, &ack).await?;
+    for (seq, delay_proof) in [(18, true), (20, false)] {
+        let pending = native_press(&key, &slots);
+        let (mut socket, proof) = m.pending_proof(true).await?;
+        let late = if delay_proof {
+            proof
+        } else {
+            socket.write_all(&proof).await?;
+            let ClientFrame::Command { request_id, .. } = read(&mut socket).await? else {
+                return Err("command".into());
+            };
+            wire::encode(&outcome(request_id, CuaStopOutcome::Stopped)).map_err(|_| "encode")?
+        };
+        w.event(seq, 0).await?;
+        w.apply(&key).await?;
+        w.event(seq + 1, 1).await?;
+        w.apply(&key).await?;
+        let fresh = w.ack(seq + 1, true).await?;
+        send(&mut w.io, &fresh).await?;
+        let _ = socket.write_all(&late).await;
+        assert!(matches!(
+            timeout(wire::LIMIT, pending).await??,
+            ServerFrame::Error {
+                error: ProtocolError {
+                    code: ErrorCode::UnknownSideEffectInFlight,
+                    ..
+                },
+                ..
+            }
+        ));
+        match timeout(wire::LIMIT, socket.read(&mut [0])).await? {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            other => return Err(format!("unexpected stale socket read {other:?}").into()),
+        }
+        assert!(m.peer.live() && key.bound().is_some());
+        assert_eq!(slots.available_permits(), 1);
+    }
+    let new = native_press(&key, &slots);
+    let mut io = m.accept(true).await?;
+    let ClientFrame::Command { request_id, .. } = read(&mut io).await? else {
+        return Err("fresh command".into());
+    };
+    let response = outcome(request_id, CuaStopOutcome::Draining);
+    send(&mut io, &response).await?;
+    assert_eq!(timeout(wire::LIMIT, new).await??, response);
+    m.peer.end(wire::End::Shutdown);
+    w.apply(&key).await?;
+    w.task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalidation_excludes_each_nonblocking_fragment_without_blocking_queries() -> Test {
+    for by_cycle in [false, true] {
+        let m = mock()?;
+        let cycle = Arc::new(wire::Cycle::new());
+        let peer = m.peer.clone();
+        let ticket = cycle.clone();
+        let (socket, mut reader) = UnixStream::pair()?;
+        socket.writable().await?;
+        let (inside, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let writer = tokio::task::spawn_blocking(move || -> Test<UnixStream> {
+            let written = peer
+                .try_live_write(Some(&ticket), || {
+                    inside
+                        .send(())
+                        .map_err(|_| std::io::Error::other("reader"))?;
+                    resume
+                        .recv_timeout(wire::LIMIT)
+                        .map_err(std::io::Error::other)?;
+                    socket.try_write(&[0, 0])
+                })
+                .ok_or("first fragment")??;
+            assert_eq!(written, 2);
+            Ok(socket)
+        });
+        timeout(wire::LIMIT, started).await??;
+        // A concurrent ordinary query may finish inside the writer barrier.
+        let reply = ServerFrame::QueryResult {
+            request_id: "read".into(),
+            result: QueryResponse::BotList { bots: vec![] },
+        };
+        assert_eq!(
+            timeout(
+                Duration::from_secs(1),
+                exchange(&m, Lane::Query, &query(), &reply)
+            )
+            .await??,
+            Ok(reply)
+        );
+        let (attempt, entered) = tokio::sync::oneshot::channel();
+        let closing = m.peer.clone();
+        let activity = cycle.clone();
+        let mut end = tokio::task::spawn_blocking(move || {
+            let _ = attempt.send(());
+            if by_cycle {
+                activity.retire();
+            } else {
+                closing.end(wire::End::Lost);
+            }
+        });
+        timeout(wire::LIMIT, entered).await??;
+        assert!(timeout(Duration::from_millis(30), &mut end).await.is_err());
+        release.send(())?;
+        let socket = writer.await??;
+        end.await?;
+        assert!(
+            m.peer
+                .try_live_write(Some(&cycle), || socket.try_write(&[0, 1, 42]))
+                .is_none()
+        );
+        drop(socket);
+        let mut bytes = Vec::new();
+        timeout(wire::LIMIT, reader.read_to_end(&mut bytes)).await??;
+        assert_eq!(bytes, [0, 0]);
+        assert_eq!(m.peer.live(), by_cycle);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_unavailable_retires_only_its_id_and_drops_tail() -> Test {
+    let m = mock()?;
+    let streams = streams::Streams::default();
+    let (tx, mut rx) = unbounded_channel();
+    let emit = Arc::new(move |f: &ServerFrame| tx.send(f.clone()).map_err(|_| unavailable()));
+    let id = SubscriptionId::from("unavailable");
+    assert_eq!(
+        streams
+            .subscribe(m.clone(), emit.clone(), None, None, Some(id.clone()))
+            .await,
+        Ok(id.clone())
+    );
+    let mut io = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
+    let error = ServerFrame::Error {
+        request_id: None,
+        subscription_id: Some(id.clone()),
+        error: ProtocolError::new(ErrorCode::BackendUnavailable, "remote busy"),
+    };
+    let mut data = wire::encode(&error).map_err(|_| "error frame")?;
+    data.extend(wire::encode(&tick(&id, 1)).map_err(|_| "tail")?);
+    io.write_all(&data).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(error));
+    assert_eq!(streams.unsubscribe(Some(id.clone())).await, Ok(()));
+    assert!(m.peer.live() && streams.retired(&id).await && rx.try_recv().is_err());
+    assert!(matches!(
+        streams
+            .subscribe(m.clone(), emit.clone(), None, None, Some(id))
+            .await,
+        Err(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    let new = SubscriptionId::from("replacement");
+    assert_eq!(
+        streams
+            .subscribe(m.clone(), emit, None, None, Some(new.clone()))
+            .await,
+        Ok(new.clone())
+    );
+    let mut fresh = subscribed(&m, &new, StreamTopic::UsageMicroCard, None).await?;
+    send(&mut fresh, &tick(&new, 1)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&new, 1)));
+    assert_eq!(streams.unsubscribe(Some(new)).await, Ok(()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_warning_keeps_history_and_shutdown_interrupts_backoff() -> Test {
+    let m = mock()?;
+    let other = mock()?;
+    let host = Host::new(PathBuf::new(), PathBuf::new());
+    host.ready.send_replace(Some(other.peer.clone()));
+    let key = Shortcut::default();
+    let stale = Action::Warning(monitor::Lease::test(m.peer.clone()), "old");
+    assert!(key.suppress_stale_warning(&stale, &host));
+    assert!(key.failed.load(Ordering::Acquire));
+    let host = Arc::new(Host::new(PathBuf::new(), PathBuf::new()));
+    let mut attempts = host.ready.subscribe();
+    let client = host.clone();
+    let worker = tokio::spawn(async move {
+        client.supervise().await;
+    });
+    // Each bootstrap attempt on this invalid home reports None. After the
+    // fourth, the normal backoff would be 400ms.
+    for _ in 0..4 {
+        timeout(wire::LIMIT, attempts.changed()).await??;
+    }
+    assert_eq!(host.stop().await, Ok(()));
+    timeout(Duration::from_millis(150), worker).await??;
     Ok(())
 }

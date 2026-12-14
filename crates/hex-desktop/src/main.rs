@@ -198,7 +198,7 @@ async fn hex_connection_status(state: State<'_, Desktop>) -> Result<Status> {
                 status.shortcut_registered = state
                     .shortcut
                     .bound()
-                    .is_some_and(|p| Arc::ptr_eq(&p, &peer));
+                    .is_some_and(|p| Arc::ptr_eq(&p.peer, &peer));
                 status.rtt_ms = Some(elapsed.as_secs_f64() * 1000.);
             }
         },

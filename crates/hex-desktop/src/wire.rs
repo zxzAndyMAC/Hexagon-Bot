@@ -63,6 +63,29 @@ pub fn verify_peer(uid: u32, pid: Option<i32>, owner: u32) -> Result<()> {
     Ok(())
 }
 
+// One uninterrupted period of activity. New requests during that period
+// keep the same cycle, whereas idle permanently retires it.
+pub struct Cycle(tokio::sync::watch::Sender<bool>);
+
+impl Cycle {
+    pub fn new() -> Self {
+        Self(tokio::sync::watch::channel(true).0)
+    }
+
+    pub fn active(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub fn retire(&self) -> bool {
+        self.0.send_replace(false)
+    }
+
+    pub async fn retired(&self) {
+        let mut state = self.0.subscribe();
+        let _ = state.wait_for(|active| !*active).await;
+    }
+}
+
 pub struct Peer {
     pub run: std::path::PathBuf,
     pub pid: u32,
@@ -114,6 +137,41 @@ impl Peer {
                 return End::Shutdown;
             }
         }
+    }
+
+    // The watch read guards exclude end()/retire() for exactly one
+    // nonblocking system call. Never carry a guard across a readiness wait.
+    // Recheck on *each* fragment. None means the right to write was lost.
+    pub fn try_live_write(
+        &self,
+        cycle: Option<&Cycle>,
+        write: impl FnOnce() -> std::io::Result<usize>,
+    ) -> Option<std::io::Result<usize>> {
+        let generation = self.ended.borrow();
+        let activity = cycle.map(|c| c.0.borrow());
+        if generation.is_some() || activity.as_deref() == Some(&false) {
+            return None;
+        }
+        Some(write())
+    }
+
+    pub async fn send(&self, io: &UnixStream, frame: &ClientFrame) -> Result<()> {
+        let data = encode(frame)?;
+        timeout(LIMIT, async {
+            let mut remaining = data.as_slice();
+            while !remaining.is_empty() {
+                io.writable().await.map_err(|_| unavailable())?;
+                match self.try_live_write(None, || io.try_write(remaining)) {
+                    Some(Ok(0)) | None => return Err(unavailable()),
+                    Some(Ok(n)) => remaining = &remaining[n..],
+                    Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Some(Err(_)) => return Err(unavailable()),
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| unavailable())?
     }
 
     pub fn check_epoch(&self, epoch: SafeU64) -> Result<()> {

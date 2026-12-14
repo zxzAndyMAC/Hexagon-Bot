@@ -4,6 +4,13 @@ use hex_protocol::{
     GuideResult as R, QueryRequest as Q, QueryResponse as S, TimelineEntryKind, WorkspaceScope,
 };
 
+pub fn local_snapshot(snapshot: &hex_protocol::CuaGlobalSnapshot) -> bool {
+    snapshot
+        .active_runs
+        .iter()
+        .all(|run| run.host_id.is_local())
+}
+
 pub fn query(q: &Q, s: &S) -> bool {
     match (q, s) {
         (Q::ProtocolInfo, S::ProtocolInfo { host, info }) => {
@@ -29,10 +36,7 @@ pub fn query(q: &Q, s: &S) -> bool {
                     .as_ref()
                     .is_none_or(|r| r.host_id.is_local() && session_id == &r.session_id)
         }
-        (Q::CuaGlobalSnapshot, S::CuaGlobalSnapshot { snapshot }) => snapshot
-            .active_runs
-            .iter()
-            .all(|run| run.host_id.is_local()),
+        (Q::CuaGlobalSnapshot, S::CuaGlobalSnapshot { snapshot }) => local_snapshot(snapshot),
         (Q::DebugLogStatus, S::DebugLogStatus { .. })
         | (Q::ListBots, S::BotList { .. })
         | (Q::ListGroups, S::GroupList { .. })

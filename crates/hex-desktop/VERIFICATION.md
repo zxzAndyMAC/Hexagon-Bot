@@ -2,7 +2,67 @@
 
 2026-12-14，分支 `w1w/hex-desktop-wire`，基点 `68145423324c52725fcc557ab8819a5b51d9a645`。macOS 26.6.2 (25G83)，Rust 1.98.1，Python 3.12.9。下方 W1B 为历史结果。W1W 取消断线续用旧订阅和空闲占键，调用方以 [README](README.md) 为准。
 
-## 结论
+## 复核修复与冻结实物复测
+
+在 `6a2e52fbb3c3e3090fca3a4955b173c531041b64` 上追加修复。变更限于桌面，保留 D08 的外盘目标目录、5 个构建任务和 sccache。含 build/dev 的依赖树中，唯一其他工作区包为 hex-protocol。以下结果取自修复后最后一轮。
+
+| 检查 | 退出码 | 结果 |
+| --- | --- | --- |
+| cargo fmt -p hex-desktop -- --check | 0 | 通过 |
+| cargo check --workspace --all-targets --locked | 0 | 通过 |
+| cargo clippy --workspace --all-targets --locked -- -D warnings | 0 | 通过 |
+| python3 scripts/check-workspace-dag.py | 0 | workspace policy OK，resolved graph OK |
+| cargo test -p hex-desktop --locked -- --test-threads=6 | 0 | 48 通过，0 失败，4 项实物默认忽略 |
+| 并发与退役回归 | 0 | 10 项连续 5 轮全部通过 |
+| cargo test -p hex-desktop --locked -- --ignored --test-threads=6 | 0 | 4 项实物通过，0 失败 |
+
+### 并发反例与证据
+
+除注明外，测试在 `src/tests/wire_contract.rs`，使用独立临时目录、Mock UDS 和假热键注册器。
+
+1. `status_reader_does_not_drop_a_native_press` 在另一线程持有状态读锁期间进入实际回调入口 `Shortcut::on_event`，Mock 收到全局急停，核对回执后才放开读锁。状态与按键共享读取绑定，消除原 try_lock 失败丢键。
+2. `native_press_cannot_cross_idle_during_proof_or_reply` 分别延迟服务端证明和 Stopped 回执，同实例经历活跃 → 空闲 → 活跃。旧连接在证明后无写入，旧成功回执不生效，下一轮可发新急停并收到 Draining。连续活跃的新 seq 共用同一活动期。
+3. `invalidation_excludes_each_nonblocking_fragment_without_blocking_queries` 分别让代际失效和活动期结束与首段写入竞争。普通 ListBots 在屏障内完成，失效须等本次非阻塞调用结束，接收端只读到前两个字节。每段写入均在 `Peer::try_live_write` 内核验，不跨 await 持有读锁。就绪 ACK 短写直接终止连接，不重放。
+4. `src/tests.rs` 的 `delivery_failure_ends_only_one_stream_and_rejection_is_terminal` 与 `remote_unavailable_retires_only_its_id_and_drops_tail` 同批注入尾帧。失败流终止后按任务身份立即移出活跃表，尾帧被丢弃，旧 ID 冲突，新 ID 可以恢复。另验断连、原始 ResyncRequired 退役和普通取消屏障。
+5. `stale_warning_keeps_history_and_shutdown_interrupts_backoff` 检查换代过滤告警时仍保留历史标志，并在第四次启动失败的 400 ms 退避中关闭，监督任务在 150 ms 内返回。预览、内部首帧和 UI 全局快照共用 `pair::local_snapshot`。
+6. 50 次慢写期间注入回调至 Mock 收到完整请求，P50/P95/最大值 185/390.5/486.042 µs。100 次连接内 Ping P50/P99 为 23.792/28.5 µs。未计入物理按键与真实冻结耗时。
+
+### 冻结实物 e6d6ff4b
+
+后端提供的 `68145423` 加 `w1w/hex-daemon-wire` 未提交 debug 样本，按二进制摘要标识。源复制前后及独立可执行私有副本 SHA-256 均为 `e6d6ff4bbe4c517549780b0d0c266ddc3a7f20c3780c1cba3b057deab006e9dd`，副本运行后复核一致。只从 0700 私有目录运行，独立临时 HOME 和 run，cwd 为副本目录，清空继承环境，私有 stdin 双向鉴权。修复前先用同一副本验证，修复后复跑无协议不符。下文旧开发样本的 Unsupported 仅属历史。
+
+- `src/tests.rs::real_sidecar` 10 轮完整宿主启动。Ping → CuaGlobalSnapshot → ProtocolInfo → 全新 CuaGlobalStatus(None) 首帧均同代，空闲无热键动作。独立 UI 流亦为 0 和空列表。10 次全局急停均收到 Rejected，影响 0。保留非受管实例、错误证明和退出检查。
+- 修复前首次就绪 401.271 ms，等待 386.389 ms。修复后末轮 10 次就绪为 19.649–323.713 ms，3 次超过 100 ms，最慢一轮等待子进程 322.243 ms。1000 次连接内 Ping P50/P95/P99 为 31.75/78.583/197.083 µs。未证明冷启动稳定低于 100 ms。
+- `src/tests/offline_sample/d20.rs::full_host_idle_and_d20` 走完整宿主。末轮 epoch 1797249419848，另订全局首帧 seq 1，内外代际一致，0 和空列表。零活跃急停为 Rejected，Idle，原因 `No managed run in scope`。DebugLogStatus 和 SetDebugLogging 确认关闭 → 开启 → 关闭，关闭后再次查询 Bot 无增量。
+- 仅该忽略测试以自建的两个私有非 Git 目录规范路径取 SHA-256 构造 Directory。会话及日志状态回显均与两个夹具匹配后才定向操作。末轮全局 1833 字节，A 949，B 950。两个导出均在临时 HOME 的 exports 内，redacted 为真，文件大小匹配响应，包含各自会话 ID，未见另一区或全局会话 ID。清 A 后剩 2783 字节，B 和全局不变，最后清空测试日志为 0。字节数仅为观察值。此例验证分区透传和隔离，未验证可信路径授权或完整脱敏效果。
+- `src/tests/offline_sample.rs` 两项低层离线实物复测通过。LocalHost，协议版本及最低版本均为 1，预览成功。聊天回放接实时 4+4 帧，原始 ResyncRequired 的 head 为 8。草稿回放、编辑及跨重启幂等确认通过。
+- 活跃时同连接 S:seq ACK、Draining、Stopped、Quarantined 仍仅由 Mock 覆盖。未使用真实用户数据、外部模型、系统按键或真实 CUA，未测正式 UI 和签名包。测试子进程、临时会话、日志、导出及私有副本均在本轮回收，保留共享缓存。
+
+## 重跑 W1W
+
+仓库根目录使用 D08 本地配置。实物命令只对可信、离线的 W1W 开发实物执行。将 `HEX_TEST_DAEMON` 指向三次摘要核对通过的私有副本绝对路径，副本放在独立的 0700 目录中。可选 `HEX_WIRE_REPORT`、`HEX_TIMINGS`、`HEX_D20_REPORT`、`HEX_MOCK_TIMINGS` 指定四个不同的私有输出路径。
+
+```sh
+set -e
+export PATH="/Users/andyzheng/miniconda3/bin:$PATH"
+export TMPDIR=/Volumes/HexagonBuildCache/tmp RUST_TEST_THREADS=6
+export SCCACHE_DIR=/Volumes/HexagonBuildCache/sccache SCCACHE_SERVER_UDS="$TMPDIR/hex-sccache.sock"
+nice -n 15 cargo fmt -p hex-desktop -- --check
+nice -n 15 cargo check --workspace --all-targets --locked
+nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings
+nice -n 15 python3 scripts/check-workspace-dag.py
+nice -n 15 cargo test -p hex-desktop --locked -- --test-threads=6
+test -x "${HEX_TEST_DAEMON:?请先设置已核验的私有副本绝对路径}"
+nice -n 15 cargo test -p hex-desktop --locked -- --ignored --test-threads=6
+for round in 1 2 3 4 5; do
+  nice -n 15 cargo test -p hex-desktop --locked --quiet -- --test-threads=6 status_reader_does native_press_cannot invalidation_excludes remote_unavailable stale_warning_keeps delivery_failure_ terminal_ ui_resync_ reconnect_reauthenticates
+  echo "round $round passed"
+done
+```
+
+## 历史记录 · 6a2e52fb 与此前三个开发样本
+
+### 当时结论
 
 | 检查 | 退出码 | 结果 |
 | --- | --- | --- |
@@ -16,7 +76,7 @@
 
 外盘挂载点 `/Volumes/HexagonBuildCache`，本地 Cargo 配置未提交。cargo metadata 解析为 `/Volumes/HexagonBuildCache/targets/w1w-desktop`，详细构建输出确认 `/Users/andyzheng/.local/bin/sccache` 包装 rustc，NUM_JOBS=5。检查串行。未清缓存。
 
-## Mock 与反例
+### Mock 与反例
 
 - `src/tests/wire_contract.rs` 新增 15 项，与 `src/tests.rs` 的独立临时目录、真实 UDS 和独立服务端 HMAC 共用夹具。空闲预览接活跃首帧及反方向均覆盖。首帧缺失不能就绪。用假注册器驱动与生产相同的请求处理逻辑，不操作系统键。
 - `atomic_first_event_and_interleaved_ack_on_same_socket` 在同一连接读回 S:seq。重复、倒序、连续活跃、无操作空闲、跨轮迟到回执均不重复注册或误恢复。还覆盖半帧时主线程回调、错内外 ID、错代际、错布尔值、注册失败、主线程超时回 false、回执缺失、释放失败和快速重入。注销失败保持告警并停用注册，因为 global-hotkey 0.11.0 的 macOS 实现在调用系统注销前已经移除本地记录。
@@ -24,7 +84,7 @@
 - `native_and_button_preserve_all_outcomes_and_session_scope` 对原生回调及会话按钮逐帧比较四态。错作用域、伪造宿主就绪、超时、明确拒绝和断连均不确认成功或重发。D20 仅验证查询在慢写期间完成、RPC 类型与回显匹配。不访问真实日志，不证明目录授权。
 - 最终默认测试里，慢写未结束时注入 50 次原生回调到 Mock 解码全帧 P50/P95/最大值为 318.542/459.958/629.625 µs，100 次连接内 Ping P50/P99 为 37.625/57.667 µs。没有测量物理按键到冻结。
 
-## 真实开发样本
+### 真实开发样本
 
 从指定的 `/Volumes/HexagonBuildCache/targets/w1w-daemon/debug/hex-daemon` 只读取样。各次源复制前、复制后与独立 inode 私有副本 SHA-256 三者一致才运行，运行后复查副本。一次重链窗口内源路径短暂不存在，未能取得复制前摘要，该次副本已弃用。未将可重链的开发文件归因于未经核对的 git SHA。
 
@@ -39,24 +99,7 @@
 1. ListBots 首 Bot → CreateSession(DirectBot, Unbound) → LoadSession(head=0) → UUIDv7 订阅 SessionTimeline(None) → SendMessage。核对 MessageAccepted、turn_id、订阅 ID、会话、代际、连续序号、已提交工具事件、离线文本和完成速率。新 ID 从 None 回放第一轮，接收第二轮实时流，共 4+4 帧。超前游标收到原始 ResyncRequired，head=8。退出并重启，epoch 改变，4 条会话记录和两轮回放一致。
 2. StartComposeDraft(Group) 后订阅回放，核对增量和完整草稿。编辑首个 Bot 名再确认，返回两个 Bot、Group 与会话。认证退出并重启，对已知成功的同一草稿以新请求 ID 显式复验幂等，回执相同，Bot 数量净增 2。没有自动重放未确认写入。
 
-尚未验证完整 W1W daemon 的全局首帧、真实快捷键注册回执、真实 D20、/demo 429、系统按键、真实 CUA、冻结时延、正式 UI 或签名包。未调用外部模型或触碰真实用户会话。更新后的可选 `tests/embedded.py` 已做 Python 语法检查，未启动 WKWebView。
-
-## 重跑 W1W
-
-仓库根目录使用 D08 本地配置。实物命令只对可信、离线的 W1W 开发实物执行。将 `HEX_TEST_DAEMON` 指向三次摘要核对通过的私有副本绝对路径，副本放在独立的 0700 目录中。可选 `HEX_WIRE_REPORT`、`HEX_TIMINGS`、`HEX_MOCK_TIMINGS` 指定三个不同的私有输出路径。
-
-```sh
-export PATH="/Users/andyzheng/miniconda3/bin:$PATH"
-export TMPDIR=/Volumes/HexagonBuildCache/tmp RUST_TEST_THREADS=6
-export SCCACHE_DIR=/Volumes/HexagonBuildCache/sccache SCCACHE_SERVER_UDS="$TMPDIR/hex-sccache.sock"
-nice -n 15 cargo fmt -p hex-desktop -- --check
-nice -n 15 cargo check --workspace --all-targets --locked
-nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings
-nice -n 15 python3 scripts/check-workspace-dag.py
-nice -n 15 cargo test -p hex-desktop --locked -- --test-threads=6
-nice -n 15 cargo test -p hex-desktop --locked offline_sample -- --ignored --test-threads=1
-nice -n 15 cargo test -p hex-desktop --locked real_sidecar -- --ignored --test-threads=6
-```
+当时尚未验证完整 W1W daemon 的全局首帧、真实快捷键注册回执、真实 D20、/demo 429、系统按键、真实 CUA、冻结时延、正式 UI 或签名包。未调用外部模型或触碰真实用户会话。更新后的可选 `tests/embedded.py` 已做 Python 语法检查，未启动 WKWebView。
 
 ---
 

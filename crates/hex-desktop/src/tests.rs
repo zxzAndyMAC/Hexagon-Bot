@@ -12,7 +12,14 @@ async fn real_sidecar() -> Test {
     for i in 0..10 {
         let home = tempfile::tempdir()?;
         let root = home.path().canonicalize()?;
-        let host = Arc::new(Host::new(root.clone(), binary.clone()));
+        let (action, mut actions) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(Host::with_driver(
+            root.clone(),
+            binary.clone(),
+            Arc::new(move |a| {
+                let _ = action.send(a);
+            }),
+        ));
         let start = Instant::now();
         let (first, second) = tokio::join!(host.peer(), host.peer());
         let peer = first.map_err(|e| format!("{e:?}"))?;
@@ -74,13 +81,16 @@ async fn real_sidecar() -> Test {
         ));
         let stop = Lane::Command.call(&peer, &bridge::emergency()).await;
         report.push(format!("idle stop {stop:?}"));
-        assert!(matches!(
-            stop,
-            Ok(ServerFrame::CommandAck {
-                result: CommandResponse::CuaEmergencyStopped { .. },
-                ..
-            })
-        ));
+        assert!(
+            matches!(
+                stop,
+                Ok(ServerFrame::CommandAck {
+                    result: CommandResponse::CuaEmergencyStopped { ref ack },
+                    ..
+                }) if ack.outcome == CuaStopOutcome::Rejected && ack.affected_run_count == 0
+            ),
+            "unexpected idle response {stop:?}"
+        );
         let streams = streams::Streams::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let emit =
@@ -98,12 +108,17 @@ async fn real_sidecar() -> Test {
         assert!(
             matches!(timeout(wire::LIMIT,rx.recv()).await?,Some(ServerFrame::StreamEvent{
             subscription_id:key,daemon_instance_epoch,payload:StreamPayload::CuaGlobalStatus{snapshot},..})
-            if key==id && daemon_instance_epoch==peer.epoch && snapshot.active_run_count==0)
+            if key==id && daemon_instance_epoch==peer.epoch && snapshot.instance_epoch==peer.epoch
+                && snapshot.active_run_count==0 && snapshot.active_runs.is_empty())
         );
         assert_eq!(streams.unsubscribe(Some(id)).await, Ok(()));
         streams.close().await;
         host.stop().await.map_err(|e| format!("{e:?}"))?;
         assert!(!peer.run.join("daemon.sock").exists());
+        assert!(
+            actions.try_recv().is_err(),
+            "idle monitor dispatched a shortcut action"
+        );
     }
     samples.sort();
     report.push(format!(
@@ -166,6 +181,11 @@ fn mock() -> Test<Arc<Mock>> {
 
 impl Mock {
     async fn accept(&self, valid: bool) -> Test<UnixStream> {
+        let (mut io, proof) = self.pending_proof(valid).await?;
+        io.write_all(&proof).await?;
+        Ok(io)
+    }
+    async fn pending_proof(&self, valid: bool) -> Test<(UnixStream, Vec<u8>)> {
         let (mut io, _) = timeout(wire::LIMIT, self.listener.accept()).await??;
         let nonce = getrandom::u64()
             .map_err(|_| "nonce")?
@@ -187,8 +207,7 @@ impl Mock {
         if !valid {
             tag[0] ^= 1;
         }
-        io.write_all(&tag).await?;
-        Ok(io)
+        Ok((io, tag.to_vec()))
     }
 }
 
@@ -635,11 +654,27 @@ async fn delivery_failure_ends_only_one_stream_and_rejection_is_terminal() -> Te
         .map_err(|_| "subscribe")?;
     let mut io = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
     send(&mut io, &tick(&id, 1)).await?;
-    send(&mut io, &tick(&id, 2)).await?;
+    let mut batch = wire::encode(&tick(&id, 2)).map_err(|_| "failed delivery")?;
+    batch.extend(wire::encode(&tick(&id, 3)).map_err(|_| "tail")?);
+    io.write_all(&batch).await?;
     assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&id, 1)));
     assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(lost(&id)));
     assert!(m.peer.live());
     let emit = Arc::new(move |f: &ServerFrame| tx2.send(f.clone()).map_err(|_| unavailable()));
+    // No subsequent subscribe may be required to reap the failed task.
+    assert_eq!(streams.unsubscribe(Some(id.clone())).await, Ok(()));
+    assert!(streams.retired(&id).await);
+    assert!(rx.try_recv().is_err());
+    assert!(matches!(
+        streams
+            .subscribe(m.clone(), emit.clone(), None, None, Some(id.clone()))
+            .await,
+        Err(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    assert_eq!(timeout(wire::LIMIT, io.read(&mut [0])).await??, 0);
     let id = streams
         .subscribe(
             m.clone(),
@@ -651,6 +686,9 @@ async fn delivery_failure_ends_only_one_stream_and_rejection_is_terminal() -> Te
         .await
         .map_err(|_| "replacement")?;
     let mut resumed = subscribed(&m, &id, StreamTopic::UsageMicroCard, Some(1.into())).await?;
+    send(&mut resumed, &tick(&id, 1)).await?;
+    send(&mut resumed, &tick(&id, 3)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&id, 3)));
     send(&mut resumed, &"Rejected").await?;
     assert!(
         matches!(timeout(wire::LIMIT,rx.recv()).await?,Some(ServerFrame::Error{
@@ -812,7 +850,7 @@ fn press_with_slot(
             id: shortcut::chord().id(),
             state: global_hotkey::HotKeyState::Pressed,
         },
-        host.current().ok(),
+        host.current().ok().map(monitor::Lease::test),
         slots,
         move |started, frame| {
             let _ = tx.send((started, frame));
@@ -824,7 +862,7 @@ fn press_with_slot(
             id: shortcut::chord().id(),
             state: global_hotkey::HotKeyState::Released,
         },
-        host.current().ok(),
+        host.current().ok().map(monitor::Lease::test),
         slots,
         |_, _| {},
     );

@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::{
     net::UnixStream,
-    sync::Mutex,
+    sync::{Mutex, watch},
     time::{sleep, timeout},
 };
 
@@ -31,7 +31,7 @@ pub struct Host {
     home: PathBuf,
     binary: PathBuf,
     managed: Mutex<Option<Managed>>,
-    closing: AtomicBool,
+    closing: watch::Sender<bool>,
     initialized: AtomicBool,
     // Published after mutual proof, version/epoch checks and the first global event.
     pub ready: tokio::sync::watch::Sender<Option<Arc<Peer>>>,
@@ -135,7 +135,7 @@ impl Host {
             home,
             binary,
             managed: Mutex::new(None),
-            closing: AtomicBool::new(false),
+            closing: watch::channel(false).0,
             initialized: AtomicBool::new(false),
             ready: tokio::sync::watch::channel(None).0,
         }
@@ -188,7 +188,7 @@ impl Host {
             .write_all(owned.peer.key.as_ref())
             .map_err(|_| unavailable())?;
         loop {
-            if self.closing.load(Ordering::Acquire)
+            if *self.closing.borrow()
                 || owned.child.try_wait().map_err(|_| unavailable())?.is_some()
             {
                 return Err(unavailable());
@@ -251,7 +251,7 @@ impl Host {
     // Only creation/reaping is serialized. No RPC or stream holds this lock.
     pub async fn peer(&self) -> Result<Arc<Peer>> {
         let mut slot = self.managed.lock().await;
-        if self.closing.load(Ordering::Acquire) {
+        if *self.closing.borrow() {
             return Err(unavailable());
         }
         let feed = if let Some(m) = slot.as_mut()
@@ -278,7 +278,7 @@ impl Host {
             *slot = Some(managed);
             feed
         };
-        if self.closing.load(Ordering::Acquire) {
+        if *self.closing.borrow() {
             return Err(unavailable());
         }
         let peer = slot.as_ref().ok_or_else(unavailable)?.peer.clone();
@@ -308,8 +308,17 @@ impl Host {
     }
 
     pub async fn supervise(&self) {
+        let mut shutdown = self.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|closing|*closing) => (),
+            _ = self.reconnect_loop() => (),
+        }
+    }
+
+    async fn reconnect_loop(&self) {
         let mut delay = 50;
-        while !self.closing.load(Ordering::Acquire) {
+        loop {
             if let Ok(peer) = self.peer().await {
                 let since = Instant::now();
                 loop {
@@ -365,7 +374,7 @@ impl Host {
     }
 
     pub fn begin_close(&self) {
-        self.closing.store(true, Ordering::Release);
+        self.closing.send_replace(true);
         if let Some(peer) = self.ready.borrow().as_ref() {
             peer.end(wire::End::Shutdown);
         }

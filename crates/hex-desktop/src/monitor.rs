@@ -2,7 +2,7 @@
 //! stream event and its successors can request the native shortcut.
 use crate::{
     Result, host, invalid, pair, unavailable,
-    wire::{self, End, Peer},
+    wire::{self, Cycle, End, Peer},
 };
 use hex_protocol::{
     ClientFrame, CommandRequest, ErrorCode, ProtocolError, QueryRequest, QueryResponse, RequestId,
@@ -21,12 +21,21 @@ use tokio::{
 pub struct Lease {
     pub peer: Arc<Peer>,
     pub id: RequestId,
-    pub cycle: Arc<AtomicBool>,
+    pub cycle: Arc<Cycle>,
     cancelled: AtomicBool,
 }
 impl Lease {
+    #[cfg(test)]
+    pub fn test(peer: Arc<Peer>) -> Arc<Self> {
+        Arc::new(Self {
+            peer,
+            id: "test-cycle".into(),
+            cycle: Arc::new(Cycle::new()),
+            cancelled: AtomicBool::new(false),
+        })
+    }
     pub fn active(&self) -> bool {
-        self.peer.live() && self.cycle.load(Ordering::Acquire)
+        self.peer.live() && self.cycle.active()
     }
     pub fn valid(&self) -> bool {
         self.active() && !self.cancelled.load(Ordering::Acquire)
@@ -95,10 +104,7 @@ fn event(frame: ServerFrame, id: &SubscriptionId, epoch: SafeU64) -> Result<(Saf
         } if &subscription_id == id
             && daemon_instance_epoch == epoch
             && snapshot.instance_epoch == epoch
-            && snapshot
-                .active_runs
-                .iter()
-                .all(|run| run.host_id.is_local()) =>
+            && pair::local_snapshot(&snapshot) =>
         {
             Ok((seq, snapshot.active_run_count > 0))
         }
@@ -182,7 +188,18 @@ impl Feed {
                     };
                     state.registration = None;
                     let bytes = wire::encode(&state.ack(registered)?)?;
-                    if !state.peer.live() || writer.try_write(&bytes).ok() != Some(bytes.len()) {
+                    // A negative ACK deliberately follows local deactivation.
+                    let cycle = state
+                        .lease
+                        .as_ref()
+                        .filter(|_| registered)
+                        .map(|lease| lease.cycle.as_ref());
+                    if state
+                        .peer
+                        .try_live_write(cycle, || writer.try_write(&bytes))
+                        .and_then(std::result::Result::ok)
+                        != Some(bytes.len())
+                    {
                         return Err(unavailable());
                     }
                     state.deadline = Some(Instant::now() + wire::LIMIT);
@@ -240,7 +257,7 @@ struct Monitor {
 impl Monitor {
     fn cancel(&mut self) {
         if let Some(lease) = self.lease.take()
-            && lease.cycle.swap(false, Ordering::AcqRel)
+            && lease.cycle.retire()
         {
             (self.driver)(Action::Release(lease));
         }
@@ -262,7 +279,7 @@ impl Monitor {
             old.cancelled.store(true, Ordering::Release);
             old.cycle.clone()
         } else {
-            Arc::new(AtomicBool::new(true))
+            Arc::new(Cycle::new())
         };
         let lease = Arc::new(Lease {
             cycle,
@@ -291,7 +308,7 @@ impl Monitor {
         };
         self.command = Some(command.clone());
         if !registered {
-            lease.cycle.store(false, Ordering::Release);
+            lease.cycle.retire();
             (self.driver)(Action::Warning(
                 lease.clone(),
                 "Global shortcut registration failed",

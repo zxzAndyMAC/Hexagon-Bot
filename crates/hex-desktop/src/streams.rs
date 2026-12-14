@@ -32,7 +32,7 @@ impl Source for Host {
 type Emit = Arc<dyn Fn(&ServerFrame) -> Result<()> + Send + Sync>;
 
 #[derive(Default)]
-pub struct Streams(Mutex<Registry>);
+pub struct Streams(Arc<Mutex<Registry>>);
 
 #[derive(Default)]
 struct Registry {
@@ -91,22 +91,10 @@ impl Streams {
             if registry.closed || !peer.live() {
                 return Err(unavailable());
             }
-            let Registry {
-                active: map,
-                retired,
-                ..
-            } = &mut *registry;
-            map.retain(|key, a| match *a.phase.borrow() {
-                Phase::Retired => {
-                    retired.insert(key.clone());
-                    false
-                }
-                Phase::Done => false,
-                _ => !a.task.is_finished(),
-            });
-            if retired.contains(&id) {
+            if registry.retired.contains(&id) {
                 return Err(conflict());
             }
+            let map = &mut registry.active;
             let existing = if anonymous {
                 map.iter().find(|(_, a)| a.anonymous && a.topic == topic)
             } else {
@@ -140,9 +128,29 @@ impl Streams {
                 emit,
             };
             let bound = peer.clone();
+            let weak = Arc::downgrade(&self.0);
+            let key = id.clone();
             let task = tokio::spawn(async move {
                 let end = stream.run(&bound, rx, &progress).await;
-                progress.send_replace(end);
+                // Remove only this task, after its synchronous terminal emit.
+                // The notification and registry update share one lock so a
+                // woken waiter cannot reuse an ID before retirement.
+                if let Some(registry) = weak.upgrade() {
+                    let mut registry = registry.lock().await;
+                    if registry
+                        .active
+                        .get(&key)
+                        .is_some_and(|a| a.task.id() == tokio::task::id())
+                    {
+                        registry.active.remove(&key);
+                        if end == Phase::Retired {
+                            registry.retired.insert(key);
+                        }
+                    }
+                    progress.send_replace(end);
+                } else {
+                    progress.send_replace(end);
+                }
             });
             map.insert(
                 id.clone(),
@@ -158,6 +166,12 @@ impl Streams {
             );
             return Ok(id);
         }
+    }
+
+    #[cfg(test)]
+    pub async fn retired(&self, id: &SubscriptionId) -> bool {
+        let registry = self.0.lock().await;
+        !registry.active.contains_key(id) && registry.retired.contains(id)
     }
 
     pub async fn unsubscribe(&self, id: Option<SubscriptionId>) -> Result<()> {
@@ -214,12 +228,12 @@ struct Subscription {
 
 impl Subscription {
     async fn open(&self, peer: &Peer) -> Result<UnixStream> {
-        let mut io = peer.connect().await?;
+        let io = peer.connect().await?;
         if !peer.live() {
             return Err(unavailable());
         }
-        wire::send(
-            &mut io,
+        peer.send(
+            &io,
             &ClientFrame::Subscribe {
                 subscription_id: self.id.clone(),
                 topic: self.topic.clone(),
@@ -245,7 +259,7 @@ impl Subscription {
                     biased;
                     _ = &mut cancel => {
                         let frame = ClientFrame::Unsubscribe{subscription_id:self.id.clone()};
-                        let _ = timeout(Duration::from_millis(150),wire::send(&mut io,&frame)).await;
+                        let _ = timeout(Duration::from_millis(150),peer.send(&io,&frame)).await;
                         return Phase::Done;
                     }
                     _ = peer.ended() => Err(unavailable()),
@@ -266,11 +280,17 @@ impl Subscription {
         } else {
             match terminal {
                 Ok(resync) => (resync, Phase::Retired),
+                Err(e) if e.code == ErrorCode::BackendUnavailable => {
+                    (self.error(e), Phase::Retired)
+                }
                 Err(e) => (self.error(e), Phase::Done),
             }
         };
-        let _ = (self.emit)(&frame);
-        phase
+        if (self.emit)(&frame).is_err() {
+            Phase::Retired
+        } else {
+            phase
+        }
     }
 
     fn error(&self, error: ProtocolError) -> ServerFrame {
@@ -301,7 +321,7 @@ impl Subscription {
                     if self.cursor.is_some_and(|last| *seq <= last) {
                         continue;
                     }
-                    (self.emit)(&frame)?;
+                    (self.emit)(&frame).map_err(|_| unavailable())?;
                     self.cursor = Some(*seq);
                 }
                 ServerFrame::ResyncRequired {
@@ -324,10 +344,9 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload) -> bool {
     match (topic, payload) {
         (StreamTopic::UsageMicroCard, StreamPayload::UsageMicroCard { .. })
         | (StreamTopic::BackendStatus, StreamPayload::BackendUpdated { .. }) => true,
-        (StreamTopic::CuaGlobalStatus, StreamPayload::CuaGlobalStatus { snapshot }) => snapshot
-            .active_runs
-            .iter()
-            .all(|run| run.host_id.is_local()),
+        (StreamTopic::CuaGlobalStatus, StreamPayload::CuaGlobalStatus { snapshot }) => {
+            crate::pair::local_snapshot(snapshot)
+        }
         (StreamTopic::CuaStatus { session_id }, StreamPayload::CuaUpdated { snapshot }) => {
             snapshot.host_id.is_local()
                 && session_id
