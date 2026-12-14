@@ -2,11 +2,11 @@
 > Works in ANY agent: read ONLY this file + the single `.progress/tasks/<id>.md` you resume + its `./contracts/` pointer. Remove cleanly (`git rm -r .progress`) before merging `zero-base/v2` into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (HEAD anchor `1bc2fdc4071857184799e20ee4d84ed2c5e57d08` after `W2-QA-FIX-DESKTOP` merge + `.progress` refresh; base `main @ 00455b24` untouched; Step B `5b2ada02`)
-- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2A-BROWSER` + `W2B-CUA` (default-deny) + `W2-MACOS-RELEASE` + `W2-SEC-FIX` (2/2) + `W2-QA-FIX-PROTO`/`UI`/`DESKTOP` + `W2-BROWSER-VALIDATE-FRAME` + `W2-UI-SKILLS-REBIND-HINT` MERGED.
-  - **Latest merged**: **`W2-QA-FIX-DESKTOP` MERGED @ `1bc2fdc4`** (`w2/qa-fix-desktop @ cbabdf1a`, 15 files in `crates/hex-desktop/**`, `hex-desktop` 113/113 + 8/8 real-process).
-  - **Baseline**: 全栈安全审计 P0-1/P1-1/P1-2/P2-1/P2-2a/P2-3 清零；8/8 crates implemented；cumulative **`745 Rust + 8 实进程 + 195 Vitest = 948` 项（`7 语种 × 646 键`）**。
-  - **Upcoming W2**: `W2-QA-FIX-DAEMON` + `W2-UI-MARKDOWN-COMPOSER`; `Demo v2` untouched (pending v2.1).
+- branch: `zero-base/v2` (HEAD anchor `5ba0c3d780c0f3184226219124186833896743f3` after `W2-QA-FIX-DAEMON` merge + `.progress` refresh; base `main @ 00455b24` untouched; Step B `5b2ada02`)
+- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2A-BROWSER` + `W2B-CUA` (default-deny) + `W2-MACOS-RELEASE` + `W2-SEC-FIX` (2/2) + `W2-QA-FIX-PROTO`/`UI`/`DESKTOP`/`DAEMON` + `W2-BROWSER-VALIDATE-FRAME` + `W2-UI-SKILLS-REBIND-HINT` MERGED.
+  - **Latest merged**: **`W2-QA-FIX-DAEMON` MERGED @ `5ba0c3d7`** (`w2/qa-fix-daemon @ dbec051f`, 21 files in `crates/hex-daemon/**`, `hex-daemon` 334/334 + `daemon` 24/24 + `hex-desktop` 8/8 real-process).
+  - **Baseline**: 全栈安全审计 P0-1/P1-1/P1-2/P2-1/P2-2a/P2-3 清零；8/8 crates implemented；cumulative **`770 Rust + 8 实进程 + 195 Vitest = 973` 项（`7 语种 × 646 键`）**。
+  - **Upcoming W2**: `W2-UI-MARKDOWN-COMPOSER`; `Demo v2` untouched at `/Volumes/HexagonBuildCache/releases/demo-v2/`, awaiting `W2-UI-MARKDOWN-COMPOSER` for final Demo v2.1.
   - **Open verifications**: D25 真机 `deepseek-flash` HTTP 200 & `agy` ACP exit 0 通过，Codex 宽限期退出待追加 1 次复验；真实 macOS `appRef -25204` 及 7 项独占校验未过，`W2B-CUA` 维持 default-deny。
 - build_env: `.cargo/config.toml` (`target-dir = "/Volumes/HexagonBuildCache/targets/zero-base-v2"`, `jobs = 5`, `SCCACHE_SERVER_UDS=/Volumes/HexagonBuildCache/tmp/hex-sccache.sock`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`
 - standard_gates: `cargo check --workspace --all-targets --locked` | `cargo clippy --workspace --all-targets --locked -- -D warnings` | `python3 scripts/check-workspace-dag.py` | `cargo test --workspace --locked -- --test-threads=6` | `node ui/scripts/check-tokens.mjs` | `node ui/scripts/check-i18n.mjs` | `npm --prefix ui run build` | `npm --prefix ui test -- --maxWorkers=4`
@@ -30,8 +30,8 @@
 | W2-QA-FIX-UI | `w2/qa-fix-ui` | MERGED @ `110cdfec` | `ui/src/**` | src `56cd8ba4`; 6 UI QA fixes, zero-WASM Shiki, live frame preview, 194/194 Vitest |
 | W2-BROWSER-VALIDATE-FRAME | `w2/browser-validate-frame` | MERGED @ `647cde9d` | `crates/hex-browser/src/{engine,tests}.rs` | src `835548b6`; `BrowserSession::validate_frame` (`hex-browser` 25/25), unblocks daemon B1c |
 | W2-UI-SKILLS-REBIND-HINT | `w2/ui-skills-rebind-hint` | MERGED @ `83bfaeac` | `ui/src/**` | src `86310744`; 7 语种 × 646 键 Skills rebind guidance, 142/142 tokens, 195/195 Vitest |
-| W2-QA-FIX-DESKTOP | `w2/qa-fix-desktop` | MERGED @ `1bc2fdc4` | `crates/hex-desktop/**` | src `cbabdf1a`; PNG slice validation, browser reply budget, workspace/SCM label hardening (`hex-desktop` 113/113 + 8/8 实进程; cumulative **745 Rust + 8 实进程 + 195 Vitest = 948**) |
-| W2-QA-FIX-DAEMON | `w2/qa-fix-daemon` | UPCOMING | `crates/hex-daemon/**` | Pending integration before Demo v2.1 |
+| W2-QA-FIX-DESKTOP | `w2/qa-fix-desktop` | MERGED @ `1bc2fdc4` | `crates/hex-desktop/**` | src `cbabdf1a`; PNG slice validation, browser reply budget, workspace/SCM label hardening (`hex-desktop` 113/113 + 8/8 实进程) |
+| W2-QA-FIX-DAEMON | `w2/qa-fix-daemon` | MERGED @ `5ba0c3d7` | `crates/hex-daemon/**` | src `dbec051f`; scoped browser frames, SCM grant validation, workspace/skills/PTY fixes (`hex-daemon` 334/334 + `daemon` 24/24 + 8/8 实进程; cumulative **770 Rust + 8 实进程 + 195 Vitest = 973**) |
 | W2-UI-MARKDOWN-COMPOSER | `w2/ui-markdown-composer` | UPCOMING | `ui/src/**` | Pending integration before Demo v2.1 |
 
 ## PORTABLE CONTRACTS (Read Only What Your Task Needs)
