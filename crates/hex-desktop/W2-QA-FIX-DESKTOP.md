@@ -2,7 +2,7 @@
 
 2026-12-14，美东时间，macOS 26.6.2 (25G83) arm64，Rust/Cargo 1.98.1。分支 `w2/qa-fix-desktop`，基点 `aae829f9d64d482b3829e336bb2d97373e2bd3e2`。首轮门禁源码树（不含本报告）`0889ac601588264badda56d366dd80e206fdc6c0`。仅桌面 crate，未改清单、锁、协议、权限、CSP、daemon 或 UI。
 
-> 前两轮保留 `8d556da6` 与 `9afa6550` 的复现实录。最新结果见文末「第二次复验与字段校验」，含启动取消复查和部署盘首启交接。冻结 UI 的 WKWebView 实测见上一轮「冻结 UI 联测」。
+> 最新结果见文末「第三次复验与结构化展示名」。本轮撤销了上一轮对独立展示名 `raw_path` 的保留字假设。历史证据保留，启动取消复查和部署盘首启交接见「第二次复验与字段校验」，WKWebView 实测见「冻结 UI 联测」。
 
 ## 首轮结论与交接
 
@@ -158,7 +158,7 @@ daemon 源树前后均为 `ea9bf6e1ac27d9e3be01d81d901435667e2595d6`，Cargo.loc
 - **分支和相对标签**。本机 `/usr/bin/git check-ref-format --branch` 接受 `fix/raw_path+1`、`fix/raw_path+2`、`fix/raw_path@v2`、`raw_path+v3`，拒绝 `dev/../unsafe`。对照 daemon 的 scm/mod.rs、transport/wire/worktrees.rs 与 [workspace.rs](src/workspace.rs)，取消由字段名触发的额外字符限制。检查相对组件、转义、赋值及 Git 引用禁用语法。独立展示文本仍按原诊断规则检查，仅当 display_label 与已校验的分支相同才可复用分支语法。[review.rs](src/tests/wire_contract/w2a/review.rs) 中 `review_branch_labels_in_list`、`review_branch_labels_after_switch` 各复用同一条双向鉴权 UDS 连续五次，逐帧相等，Peer 保持存活。绝对路径、遍历、file URL、敏感赋值、控制符和编码分隔符分别在新连接检验，读拒绝、写保留未知结果。
 - **Hook 标识**。[pair.rs](src/pair.rs) 继续按种类、前缀、后缀和两段摘要配对。自定义配置名限定非空 ASCII 字母、数字、下划线和连字符，保留疑似密钥前缀拦截。标识内的 api-key、API_KEY 不等同于携带值的赋值。`review_generated_inventory_reuses_authenticated_writer` 在同一写连接比较五次完整非空回执，覆盖 check-api-key、lint_API_KEY 和 raw_path。空名、额外点号、斜杠、赋值、凭据前缀和控制字符仍拒绝。UI `56cd8ba4` 的 WorktreeGitHubPanel.tsx:107–113、321–334、488 展示相对标签和分支，将 display_label 用作 setup_label。只读核对 `7b980c0d` 的 transport/wire/worktrees.rs:380–391，当前分支名走 ReviewSetup。`review_branch_as_setup_label` 以 `fix/raw_path+2` 和非空 Git 清单核验该 DTO，未把分支当作可执行文件。
 - **真实 Git 与计划**。[D20](src/tests/offline_sample/d20.rs) 仍由本工作区冻结 daemon 签发绑定和工作树 ID。在私有仓内真实切换 `fix/raw_path`、`fix/raw_path+1`、`fix/raw_path+2`，逐次断言回执与重新列树一致。所有切换结束后才添加无事件的自定义配置，文件无执行位，仅 Prepare。实收两个条目的计划，强制人工审批，校验自定义标签、路径字节摘要和文件 SHA-256，序列化不含临时父目录标记。未批准、执行脚本或推送。
-- **展示名**。只读 Git 对象 `7b980c0de40fcd1d6f30859e3944cc50bb11f479` 的 auth/workspace.rs:102–141、156–158、204–225 从规范路径取末段，按绑定代保存并在名单中重验，不合格时回退摘要。账号、HOME、private 及内容检查由 daemon 执行，桌面不读取本机用户资料。UI 的 workspaceScope.ts 用 display_name 或本地化回退。桌面检查非空、最多 64 UTF-8 字节、无首尾空白、非点开头、无 .env 后缀及末段字符集。保留既有中点展示形式、独立字面量 `raw_path` 和疑似密钥前缀的隐私边界。后者可能比生产者更严格，例如单独名为 `raw_path` 的目录仍会拒绝，名称中出现该子串不再触发拒绝。自由文本、标识 ID、同主体与摘要比对、原生入口以及未知写不重放规则不变。
+- **展示名**。只读 Git 对象 `7b980c0de40fcd1d6f30859e3944cc50bb11f479` 的 auth/workspace.rs:102–141、156–158、204–225 从规范路径取末段，按绑定代保存并在名单中重验，不合格时回退摘要。账号、HOME、private 及内容检查由 daemon 执行，桌面不读取本机用户资料。UI 的 workspaceScope.ts 用 display_name 或本地化回退。桌面检查非空、最多 64 UTF-8 字节、无首尾空白、非点开头、无 .env 后缀及末段字符集。此轮保留既有中点展示形式和疑似密钥前缀检查，仍拒绝独立的 `raw_path`，允许名称中出现该子串。独立字面量的误拒已在第三次复验修复。自由文本、标识 ID、同主体与摘要比对、原生入口以及未知写不重放规则不变。
 - [scope.rs](src/tests/scope.rs) 的 `review_workspace_leaf_binding_and_registry_reuse` 在同一条绑定连接和同一条名单连接逐次 Ping、绑定和复核，四次 Tauri 返回保留 draw_path、draw_path lib、研发 draw_path.2 和 normal，未带父目录。绑定回执含敏感赋值或随后名单含 file URL 时均关闭，错误不含标记。`review_workspace_leaf_registry` 另测 GitRepo 名单的成功与不安全字段。此处使用按新规则构造的 Mock DTO，未构建或运行 `7b980c0d`，未触及其他工作区。未重跑上轮 UI 夹具。
 
 ### 最终门禁与启动取消复查
@@ -181,3 +181,45 @@ daemon 源树前后均为 `ea9bf6e1ac27d9e3be01d81d901435667e2595d6`，Cargo.loc
 **下次打包 QA** 应在实际部署盘测单实例首次启动与同 HOME 重启，分别记录进程启动、首次读取、认证完成、数据库初始化、浏览器预验和后续就绪阶段，保留原有启动诊断与 3 秒认证预算。浏览器 Open、Navigate、Capture 的 30、10、15 秒仅为 RPC 等回包预算。后端独立外盘新 inode 对照由协调方转述，含浏览器包单实例认证 2.802 秒，同 HOME 重启 16.42 毫秒。四路无包并发冷启到 3 秒均未首次读取，约 3.79 秒完成认证，延迟在数据库及浏览器预验之前。这组数据不能推断部署包耗时、旧 ENOENT 或上述测试超时根因。
 
 daemon 源树前后均为 `ea9bf6e1ac27d9e3be01d81d901435667e2595d6`。源和私有副本 inode 分别为 2438442、2438444，均 57,164,808 B，执行前后 SHA-256 均为 `8cf8881ea43cb1677223a86d69e9e16c45339f181e199625650c45e58dc51fa9`。实物只运行私有副本，临时 HOME、CFFIXED_USER_HOME、独立短 run、新库，未接触外部凭据。已清理自有进程、临时副本及目录，保留共享缓存。Mozilla.sccache 首尾均为 12 文件、3,038,830 B，增量 0 B。格式、diff、范围检查通过，.cargo/config.toml 已忽略且未跟踪。
+
+## 第三次复验与结构化展示名
+
+本轮从 `0b69e2dd98effdecd36062aadaa28a66712c9b9a` 追加，门禁对应 Git 树 `7ca14d0b706abd8319b8c4b89ee77fde2d56850e`（报告更新前）。[README.md](README.md) 第 38 行要求保留安全展示名。上轮误将协议字段名当作保留目录名，导致合法绑定回执和含该项的整份名单无法通过配对。现在 [workspace.rs](src/workspace.rs) 的 display_name 仅删除该字面量否决，保留长度、末段字符、点开头、.env、控制符和疑似密钥检查。原生选目录入口、页面直绑拒绝、主体、ID、摘要及复核流程原样保留。public_text 对自由文本的限制未变。
+
+### 签发规则与证据范围
+
+只读比对 `a42a17197d0d7e3d3b0779186a35458a66e9dd13` 与 `7b980c0de40fcd1d6f30859e3944cc50bb11f479`。两者的 daemon auth/workspace.rs、memory/redact.rs 及 hex-core/src/memory.rs 分别为相同 Git 对象。以下行号按 a42a1719。
+
+- daemon src/transport/wire/mod.rs:551–572 经 select、注册、名单容量检查和绑定代记录后返回 WorkspaceBound。auth/workspace.rs:79–105 要求输入绝对路径、无控制符，规范化后核对权限、目录指纹和代，再取末段。直接传相对路径 `raw_path` 失败。合规绝对目录的末段可以是 `raw_path`。
+- auth/workspace.rs:117–141 允许最多 64 UTF-8 字节的字母数字、空格、点、下划线、连字符。首尾无空白，首字符非点，不含 private，无 .env 后缀。须能查得有效用户，转小写后不能含用户名或可取的 HOME 末段，还须通过 memory::validate。195–226 按绑定代保存首次 PickedLeaf，冲突不覆盖。名单和 current（257–266）都经 named（146–163）重验。对合法 ID，叶名缺失、为空值或不通过时，显示 dir- 或 git- 加摘要前八位。非法 ID 仍报错。
+- daemon src/memory/redact.rs:5–81 先调用 SecretRedactor，再检查折叠大小写、去空白前后的子串，另查长串与熵。含 sk-、ghp_、github_pat_、xox（含 xoxb-、xoxp-）、akia、glpat- 等即不能签发原叶名，短尾也回退。hex-core/src/memory.rs:347–360、440–480 的已知前缀检测单独要求大小写匹配、位于开头或前一字节非 ASCII 字母数字、连续尾随至少四个 ASCII 字母数字或 `-_.` 字符。例如单独的 AIza 或 ASIA 不满足该尾长，也没有对应的 daemon 子串规则，仍可能通过其余检查。不能把所有前缀都推定为必然回退。
+- 本轮仅运行原基点 aae829f9 的实物。它在 auth/workspace.rs:103–125 只生成摘要标签。新版展示名按冻结源码构造 DTO，以持久双向鉴权 Mock UDS、Desktop 和 Tauri 序列化验证。未构建或运行新版 daemon，未重测前端。
+
+### 账户归属和回归
+
+`ScmAccountScope.account_id` 是可选工作树元数据的一部分。hex-protocol/src/scm_github.rs:18–22 定义 host 与 account_id，hex-core/src/scm_worktree.rs:59–88 对账户标识去首尾空白，要求非空、无控制符，保留大小写和内部空格。a42a1719 的 transport/wire/worktrees.rs:203–226 对可选字段调用 records.rs:21–23 的 clean，随后经 managed_summary（136–161）返回。列树（165–194）可以传 None，不保证持久回显。旧版 worktrees.rs:186–217 也在创建时回传。UI 56cd8ba4 的 store.ts:1748–1756 创建时传 null，本次使用协议直接构造。
+
+[pair.rs](src/pair.rs) 仅在 public_tree 的账户标识位置使用独立校验，host 校验和创建回执的完整账户、工作区、分支及类型匹配不变。未变更 GitHub 账户选择逻辑。接受 draw_path，保留路径、遍历、编码分隔符、敏感赋值、疑似密钥、控制符等拒绝条件。未向其他自由文本开放该规则。
+
+- **先红**。17:54:01 测试代码先行，4 项中 3 项失败，退出 101。独立展示名被判 false，原生绑定未返回 Bound，账户创建回执变为 UnknownSideEffectInFlight。17:54:36 独立混合名单回归返回 InvalidFrame，退出 101。实物 17:54:12 首次 D20 在 3.00 s 时 bootstrap 返回 BackendUnavailable，未到达账户断言。17:54:25 同一私有副本换新 HOME，3.08 s 明确在 account echo 处报 UnknownSideEffectInFlight，两次退出均为 101。首启原因未定，沿用上一节部署盘复验要求，保留 3 秒认证预算。
+- **再绿**。17:55:01 四项通过，17:55:06 单独 D20 通过（3.22 s）。[scope.rs](src/tests/scope.rs) 的 review_workspace_leaf_binding_and_registry_reuse 使用一条绑定连接和一条名单连接逐次加入 draw_path、draw_path lib、研发 draw_path.2、normal、raw_path。五次绑定返回精确 Tauri JSON，均无标记父目录。随后经 Desktop 先后切换到 raw_path、normal，按名单替换页面提供的展示名，两次收到准确回执，原连接再取完整名单，Peer 存活。
+- [review.rs](src/tests/wire_contract/w2a/review.rs) 的 review_workspace_leaf_registry 混合 Directory 与 GitRepo，含非法字段的名单仍拒绝。account_identifier_is_data_only_in_worktree_scope 覆盖创建与列表、账户错配及 14 个不安全或畸形值。[d20.rs](src/tests/offline_sample/d20.rs) 的 full_host_idle_and_d20 在隔离本地仓库确认实物创建托管工作树原样返回 offline.invalid / draw_path，未请求远端或使用凭据。
+
+### 本轮门禁与清理
+
+2026-12-14 美东时间，墙钟以整数秒采样。D08 外盘 target、TMPDIR 与 sccache，离线执行，RUST_TEST_THREADS=6。
+
+| 开始 | 命令 | 退出 | 墙钟 | 结果 |
+| --- | --- | ---: | ---: | --- |
+| 17:52:44 | `nice -n 15 cargo build -p hex-daemon --bin hex-daemon --locked` | 0 | 1 s | 原冻结版缓存命中，Cargo 0.54 s |
+| 17:57:19 | `nice -n 15 cargo test -p hex-desktop --locked -- bound_workspace_labels review_workspace_leaf account_identifier bind_requires_proof session_uses_only native_binding renderer_cannot_grant workspace_replies_bind --test-threads=6` | 0 | 11 s | 9/9 |
+| 17:57:30 | `nice -n 15 cargo fmt -p hex-desktop -- --check` | 0 | <1 s | 通过 |
+| 17:57:31 | `nice -n 15 cargo check --workspace --all-targets --locked` | 0 | 7 s | Cargo 7.78 s |
+| 17:57:38 | `nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | 3 s | Cargo 2.44 s |
+| 17:57:41 | `nice -n 15 python3 scripts/check-workspace-dag.py` | 0 | <1 s | workspace policy 与 resolved graph 均 OK |
+| 17:57:41 | `nice -n 15 cargo test -p hex-desktop --locked -- --test-threads=6` | 0 | 12 s | 113 通过，0 失败，8 忽略，含启动取消 |
+| 17:57:55 | `nice -n 15 cargo test -p hex-desktop --locked -- --ignored --test-threads=6` | 0 | 6 s | 隔离实物 8/8，测试本身 4.19 s |
+
+全量后首次调用隔离包装函数时，当前 shell 未定义该函数，退出 127，未执行 Cargo。加载同一隔离函数后完成表中实物运行。分块并发样本各 36 个，原生急停回调至 Mock UDS 收帧最近秩 p50/p95/max 为 397/1360/1607 µs，普通查询为 113/357/579 µs，最大 JSON 43,979 B，含前缀 43,983 B。
+
+daemon 源树首尾均为 `ea9bf6e1ac27d9e3be01d81d901435667e2595d6`，原件与私有副本 inode 2461777、2461779，各 57,164,808 B，执行前后 SHA-256 均为 `8cf8881ea43cb1677223a86d69e9e16c45339f181e199625650c45e58dc51fa9`，末次逐字节比较一致。HEX_TEST_DAEMON 仅指向私有副本，每次新临时 HOME 和 CFFIXED_USER_HOME、短 run、新库。无本轮残留进程，已删除自建临时目录与副本，保留共享缓存。内盘 Mozilla.sccache 首尾 12 文件、3,038,830 B，增量 0 B。清单、锁、协议、daemon、UI 未改，.cargo/config.toml 已忽略且未跟踪。

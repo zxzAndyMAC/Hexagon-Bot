@@ -365,6 +365,26 @@ async fn scm_plan(s: &Sample, home: &Path) -> Test {
         assert_eq!(worktrees, [worktree]);
     }
 
+    // The optional account tag is local metadata. This operation only
+    // creates a sibling checkout inside the sample's disposable HOME.
+    let account = ScmAccountScope {
+        host: "offline.invalid".into(),
+        account_id: "draw_path".into(),
+    };
+    let CommandResponse::WorktreeCreated { worktree } = s
+        .command(CommandRequest::CreateManagedWorktree {
+            workspace_scope_id: scope.scope_id().ok_or("scope")?.clone(),
+            branch_name: "account-check".into(),
+            base_ref: Some("main".into()),
+            account_scope: Some(account.clone()),
+        })
+        .await
+        .map_err(|e| format!("account echo: {e}"))?
+    else {
+        return Err("managed checkout".into());
+    };
+    assert_eq!(worktree.account_scope, Some(account));
+
     // Inventory only, after every checkout mutation. No event, executable
     // bit, hook execution, approval or remote operation in this fixture.
     let custom = root.join("checks/offline");

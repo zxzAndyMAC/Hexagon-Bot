@@ -507,13 +507,20 @@ async fn review_branch_labels_after_switch() -> Test {
 #[tokio::test]
 async fn review_workspace_leaf_registry() -> Test {
     let list = |label: &str| S::BoundWorkspaces {
-        workspaces: vec![WorkspaceScope::GitRepo {
-            scope_id: format!("git-{}", "b".repeat(64)).into(),
-            common_dir_hash: "b".repeat(64).into(),
-            display_name: label.into(),
-            branch: None,
-            dirty_count: 0,
-        }],
+        workspaces: vec![
+            WorkspaceScope::Directory {
+                scope_id: format!("dir-{}", "a".repeat(64)).into(),
+                dir_hash: "a".repeat(64).into(),
+                display_name: "raw_path".into(),
+            },
+            WorkspaceScope::GitRepo {
+                scope_id: format!("git-{}", "b".repeat(64)).into(),
+                common_dir_hash: "b".repeat(64).into(),
+                display_name: label.into(),
+                branch: None,
+                dirty_count: 0,
+            },
+        ],
     };
     rpc::query_pair(
         Q::ListBoundWorkspaces,
@@ -532,6 +539,83 @@ async fn review_workspace_leaf_registry() -> Test {
             "sk-example-test-only",
         ]
         .map(list),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn account_identifier_is_data_only_in_worktree_scope() -> Test {
+    let tree = |id: &str| WorktreeSummary {
+        kind: CheckoutKind::ManagedWorktree,
+        account_scope: Some(ScmAccountScope {
+            host: "offline.invalid".into(),
+            account_id: id.into(),
+        }),
+        ..shared_tree("topic")
+    };
+    let create = |id: &str| ClientFrame::Command {
+        request_id: "create".into(),
+        command: C::CreateManagedWorktree {
+            workspace_scope_id: "scope".into(),
+            branch_name: "topic".into(),
+            base_ref: None,
+            account_scope: tree(id).account_scope,
+        },
+    };
+    let ack = |id: &str| ServerFrame::CommandAck {
+        request_id: "create".into(),
+        result: A::WorktreeCreated { worktree: tree(id) },
+    };
+    let list = |id: &str| S::WorktreeList {
+        workspace_scope_id: "scope".into(),
+        worktrees: vec![tree(id)],
+    };
+    let valid = "draw_path";
+    rpc::leg(
+        Lane::Command,
+        &create(valid),
+        Some(&ack(valid)),
+        Ok(ack(valid)),
+    )
+    .await?;
+    rpc::leg(
+        Lane::Command,
+        &create(valid),
+        Some(&ack("other")),
+        Err(bridge::unconfirmed()),
+    )
+    .await?;
+    let bad = [
+        "",
+        ".",
+        "..",
+        "raw_path:parent",
+        "raw_path %3Dparent",
+        "raw_path%2fparent",
+        "api_key",
+        "/private/parent",
+        "../file",
+        "file:///private/parent",
+        "raw_path=parent",
+        "token=value",
+        "sk-example-test-only",
+        "test\rname",
+    ];
+    for id in bad {
+        rpc::leg(
+            Lane::Command,
+            &create(id),
+            Some(&ack(id)),
+            Err(bridge::unconfirmed()),
+        )
+        .await?;
+    }
+    rpc::query_pair(
+        Q::ListWorktrees {
+            workspace_scope_id: "scope".into(),
+        },
+        list(valid),
+        bad.map(list),
     )
     .await
 }

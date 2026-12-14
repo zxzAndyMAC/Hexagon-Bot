@@ -247,7 +247,7 @@ fn public_tree(tree: &hex_protocol::WorktreeSummary) -> bool {
         && tree
             .account_scope
             .as_ref()
-            .is_none_or(|a| public_text(&a.host) && public_text(&a.account_id))
+            .is_none_or(|a| public_text(&a.host) && crate::workspace::scm_account_id(&a.account_id))
 }
 
 fn sha256_hex(text: &str) -> bool {

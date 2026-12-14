@@ -133,18 +133,34 @@ fn safe_component(lower: &str) -> bool {
 }
 
 // auth/workspace.rs publishes a bounded basename or a hash label. The
-// daemon owns account-specific filtering. Keep the existing middle-dot
-// display form and reserve the standalone native field name.
+// daemon owns account-specific filtering. A basename can spell a wire
+// field name without carrying that field's value.
 pub(crate) fn display_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     (1..=64).contains(&name.len())
         && name.trim() == name
         && !name.starts_with('.')
         && !lower.ends_with(".env")
-        && lower != "raw_path"
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || " ._-·".contains(c))
+        && safe_component(&lower)
+}
+
+// A managed checkout may echo an optional SCM account. AccountScope
+// preserves case and internal spaces. Check the wire value without
+// normalizing it or interpreting identifier text as a native path field.
+pub(crate) fn scm_account_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    !matches!(id, "" | "." | "..")
+        && id.trim() == id
+        && !id.contains('=')
+        && !["%2e", "%3d", "api_key", "api-key"]
+            .iter()
+            .any(|m| lower.contains(m))
+        && !lower
+            .match_indices(':')
+            .any(|(i, _)| lower[..i].trim_end().ends_with("raw_path"))
         && safe_component(&lower)
 }
 

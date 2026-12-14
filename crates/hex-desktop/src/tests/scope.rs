@@ -1079,12 +1079,17 @@ fn bound_workspace_labels_reject_encoded_paths_and_preserve_unicode() -> Test {
         "%252Fprivate%252Fparent",
         "/private/parent",
         "raw_path",
+        "raw_path=parent",
+        "raw_path:parent",
         "sk-example-test-only",
     ] {
         if let WorkspaceScope::Directory { display_name, .. } = &mut scope {
             *display_name = name.into();
         }
-        assert_eq!(pair::bound(&scope), name == "研发 · task-a");
+        assert_eq!(
+            pair::bound(&scope),
+            matches!(name, "研发 · task-a" | "raw_path")
+        );
         if pair::bound(&scope) {
             let response: Result<_> = Ok(workspace::Selection::Bound {
                 scope: scope.clone(),
@@ -1106,12 +1111,39 @@ fn bound_workspace_labels_reject_encoded_paths_and_preserve_unicode() -> Test {
 // The native path, bound DTO and registry entry travel over distinct routes.
 #[tokio::test]
 async fn review_workspace_leaf_binding_and_registry_reuse() -> Test {
+    async fn registry(io: &mut UnixStream, scopes: &[WorkspaceScope]) -> Test {
+        let ClientFrame::Query {
+            request_id,
+            query: QueryRequest::ListBoundWorkspaces,
+        } = timeout(wire::LIMIT, read(io)).await??
+        else {
+            return Err("registry".into());
+        };
+        send(
+            io,
+            &ServerFrame::QueryResult {
+                request_id,
+                result: QueryResponse::BoundWorkspaces {
+                    workspaces: scopes.to_vec(),
+                },
+            },
+        )
+        .await
+    }
+
+    let mut scopes = Vec::new();
     let m = mock()?;
     let (mut writes, mut reads) = (None, None);
     let parent = m.peer.run.join("unique-parent-W2");
-    for (index, name) in ["draw_path", "draw_path lib", "研发 draw_path.2", "normal"]
-        .into_iter()
-        .enumerate()
+    for (index, name) in [
+        "draw_path",
+        "draw_path lib",
+        "研发 draw_path.2",
+        "normal",
+        "raw_path",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let dir = parent.join(name);
         fs::create_dir_all(&dir)?;
@@ -1121,6 +1153,7 @@ async fn review_workspace_leaf_binding_and_registry_reuse() -> Test {
             dir_hash: hash.into(),
             display_name: name.into(),
         };
+        scopes.push(scope.clone());
         let (result, server) = tokio::join!(
             workspace::selected(Ok(m.peer.clone()), Some(dir.clone()), || true),
             async {
@@ -1151,23 +1184,7 @@ async fn review_workspace_leaf_binding_and_registry_reuse() -> Test {
                     Some(io) => io,
                     None => reads.insert(m.accept(true).await?),
                 };
-                let ClientFrame::Query {
-                    request_id,
-                    query: QueryRequest::ListBoundWorkspaces,
-                } = read(io).await?
-                else {
-                    return Err("registry".into());
-                };
-                send(
-                    io,
-                    &ServerFrame::QueryResult {
-                        request_id,
-                        result: QueryResponse::BoundWorkspaces {
-                            workspaces: vec![scope.clone()],
-                        },
-                    },
-                )
-                .await
+                registry(io, &scopes).await
             }
         );
         use tauri::ipc::{InvokeResponse, InvokeResponseBody};
@@ -1181,5 +1198,64 @@ async fn review_workspace_leaf_binding_and_registry_reuse() -> Test {
         assert!(!payload.to_string().contains("unique-parent-W2"));
         assert!(m.peer.live());
     }
+    // Switch both ways using the same registry reader. The page cannot
+    // substitute a display name, even when it supplies a correct identity.
+    let state = desktop(&m);
+    let mut reader = reads.ok_or("registry reader")?;
+    let mut writer = None;
+    for (n, scope) in scopes.iter().rev().take(2).enumerate() {
+        let mut supplied = scope.clone();
+        if let WorkspaceScope::Directory { display_name, .. } = &mut supplied {
+            *display_name = "renderer name".into();
+        }
+        let request_id = RequestId::new(format!("switch-{n}"));
+        let switch = |workspace| ClientFrame::Command {
+            request_id: request_id.clone(),
+            command: CommandRequest::SwitchWorkspace {
+                session_id: "session".into(),
+                workspace,
+            },
+        };
+        let reply = ServerFrame::CommandAck {
+            request_id: request_id.clone(),
+            result: CommandResponse::WorkspaceUpdated {
+                session_id: "session".into(),
+                workspace: scope.clone(),
+                seq: (n as u32 + 1).into(),
+            },
+        };
+        let (result, server) =
+            tokio::join!(state.request(Lane::Command, switch(supplied)), async {
+                registry(&mut reader, &scopes).await?;
+                let io = match &mut writer {
+                    Some(io) => io,
+                    None => writer.insert(m.accept(true).await?),
+                };
+                assert_eq!(
+                    timeout(wire::LIMIT, read(io)).await??,
+                    switch(scope.clone())
+                );
+                send(io, &reply).await
+            });
+        server?;
+        assert_eq!(result, Ok(reply));
+    }
+    let list = ClientFrame::Query {
+        request_id: "after".into(),
+        query: QueryRequest::ListBoundWorkspaces,
+    };
+    let (result, server) = tokio::join!(
+        state.request(Lane::Query, list),
+        registry(&mut reader, &scopes)
+    );
+    server?;
+    assert_eq!(
+        result,
+        Ok(ServerFrame::QueryResult {
+            request_id: "after".into(),
+            result: QueryResponse::BoundWorkspaces { workspaces: scopes }
+        })
+    );
+    assert!(m.peer.live());
     Ok(())
 }
