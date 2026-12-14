@@ -94,7 +94,16 @@ pub(crate) fn diagnostic(
 // branch may have slash-separated components; free-form diagnostics may not.
 pub(crate) fn public_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    !lower.contains("raw_path") && safe_component(&lower)
+    !["raw_path", "api_key", "api-key"]
+        .iter()
+        .any(|key| lower.contains(key))
+        && safe_component(&lower)
+}
+
+fn credential_prefix(word: &str) -> bool {
+    ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-"]
+        .iter()
+        .any(|p| word.starts_with(p))
 }
 
 fn safe_component(lower: &str) -> bool {
@@ -103,11 +112,7 @@ fn safe_component(lower: &str) -> bool {
     }
     if lower
         .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
-        .any(|word| {
-            ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-"]
-                .iter()
-                .any(|p| word.starts_with(p))
-        })
+        .any(credential_prefix)
     {
         return false;
     }
@@ -121,28 +126,50 @@ fn safe_component(lower: &str) -> bool {
         "token=",
         "password=",
         "secret=",
-        "api_key",
-        "api-key",
         "-----begin ",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
 }
 
-// In a structured label, raw_path can form part of an identifier. Keep
-// rejecting assignments, prose and path escapes carrying that field name.
+// auth/workspace.rs publishes a bounded basename or a hash label. The
+// daemon owns account-specific filtering. Keep the existing middle-dot
+// display form and reserve the standalone native field name.
+pub(crate) fn display_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (1..=64).contains(&name.len())
+        && name.trim() == name
+        && !name.starts_with('.')
+        && !lower.ends_with(".env")
+        && lower != "raw_path"
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-·".contains(c))
+        && safe_component(&lower)
+}
+
+// Git config supplies a subsection identifier, never a path, value or
+// diagnostic. Match the alphabet in scm/hooks.rs before accepting it.
+pub(crate) fn hook_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && !credential_prefix(&name.to_ascii_lowercase())
+}
+
+// A ref or setup component can include punctuation (e.g. '+' and '@').
+// The daemon rejects assignments in both fields before invoking Git. Check
+// the syntax directly, independently of the spelling of the identifier.
 pub(crate) fn relative_label(text: &str) -> bool {
     text.split('/').all(|part| {
         let lower = part.to_ascii_lowercase();
         !matches!(part, "" | "." | "..")
             && !part.starts_with('~')
-            && !part.contains(':')
+            && !part.contains([':', '='])
             && !lower.contains("%2e")
+            && !lower.contains("%3d")
             && safe_component(&lower)
-            && (!lower.contains("raw_path")
-                || part
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
     })
 }
 

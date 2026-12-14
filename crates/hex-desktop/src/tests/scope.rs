@@ -95,7 +95,18 @@ async fn ping(io: &mut UnixStream, epoch: u32) -> Test {
 #[tokio::test]
 async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosure() -> Test {
     for case in [
-        "ok", "epoch", "reloaded", "unbound", "digest", "label", "id", "registry", "error", "eof",
+        "ok",
+        "epoch",
+        "reloaded",
+        "unbound",
+        "digest",
+        "label",
+        "assignment",
+        "id",
+        "registry",
+        "registry-label",
+        "error",
+        "eof",
     ] {
         let m = mock()?;
         let root = m.peer.run.clone();
@@ -158,6 +169,9 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
                     if case == "label" {
                         *display_name = raw_path;
                     }
+                    if case == "assignment" {
+                        *display_name = "raw_path=parent-W2".into();
+                    }
                 }
                 if case == "unbound" {
                     scope = WorkspaceScope::Unbound;
@@ -178,7 +192,7 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
                     },
                 )
                 .await?;
-                if matches!(case, "ok" | "registry" | "reloaded") {
+                if matches!(case, "ok" | "registry" | "registry-label" | "reloaded") {
                     let mut list = m.accept(true).await?;
                     let ClientFrame::Query {
                         request_id: id,
@@ -188,10 +202,16 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
                         return Err("list".into());
                     };
                     assert_ne!(id, request_id);
+                    let mut entry = directory();
+                    if case == "registry-label"
+                        && let WorkspaceScope::Directory { display_name, .. } = &mut entry
+                    {
+                        *display_name = "file:///private/parent-W2".into();
+                    }
                     let workspaces = if case == "registry" {
                         vec![]
                     } else {
-                        vec![directory()]
+                        vec![entry]
                     };
                     send(
                         &mut list,
@@ -229,7 +249,8 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
         } else {
             let error = result.err().ok_or("unexpected grant")?;
             assert!(!serde_json::to_string(&error)?.contains(root.to_str().ok_or("utf8")?));
-            if case == "eof" || case == "reloaded" {
+            assert!(!serde_json::to_string(&error)?.contains("parent-W2"));
+            if matches!(case, "eof" | "reloaded" | "assignment" | "registry-label") {
                 assert_eq!(error.code, ErrorCode::UnknownSideEffectInFlight);
             }
         }
@@ -1077,6 +1098,88 @@ fn bound_workspace_labels_reject_encoded_paths_and_preserve_unicode() -> Test {
                 json!({"status":"bound","scope":scope})
             );
         }
+    }
+    Ok(())
+}
+
+// Model the canonical basenames returned by auth/workspace.rs in 7b980c0d.
+// The native path, bound DTO and registry entry travel over distinct routes.
+#[tokio::test]
+async fn review_workspace_leaf_binding_and_registry_reuse() -> Test {
+    let m = mock()?;
+    let (mut writes, mut reads) = (None, None);
+    let parent = m.peer.run.join("unique-parent-W2");
+    for (index, name) in ["draw_path", "draw_path lib", "研发 draw_path.2", "normal"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = parent.join(name);
+        fs::create_dir_all(&dir)?;
+        let hash = format!("{index:064x}");
+        let scope = WorkspaceScope::Directory {
+            scope_id: format!("dir-{hash}").into(),
+            dir_hash: hash.into(),
+            display_name: name.into(),
+        };
+        let (result, server) = tokio::join!(
+            workspace::selected(Ok(m.peer.clone()), Some(dir.clone()), || true),
+            async {
+                let io = match &mut writes {
+                    Some(io) => io,
+                    None => writes.insert(m.accept(true).await?),
+                };
+                ping(io, 0).await?;
+                let ClientFrame::Command {
+                    request_id,
+                    command: CommandRequest::BindWorkspacePath { raw_path },
+                } = read(io).await?
+                else {
+                    return Err("bind".into());
+                };
+                assert_eq!(PathBuf::from(raw_path), dir);
+                send(
+                    io,
+                    &ServerFrame::CommandAck {
+                        request_id,
+                        result: CommandResponse::WorkspaceBound {
+                            scope: scope.clone(),
+                        },
+                    },
+                )
+                .await?;
+                let io = match &mut reads {
+                    Some(io) => io,
+                    None => reads.insert(m.accept(true).await?),
+                };
+                let ClientFrame::Query {
+                    request_id,
+                    query: QueryRequest::ListBoundWorkspaces,
+                } = read(io).await?
+                else {
+                    return Err("registry".into());
+                };
+                send(
+                    io,
+                    &ServerFrame::QueryResult {
+                        request_id,
+                        result: QueryResponse::BoundWorkspaces {
+                            workspaces: vec![scope.clone()],
+                        },
+                    },
+                )
+                .await
+            }
+        );
+        use tauri::ipc::{InvokeResponse, InvokeResponseBody};
+        let InvokeResponse::Ok(InvokeResponseBody::Json(body)) = InvokeResponse::from(result)
+        else {
+            return Err("expected a bound workspace".into());
+        };
+        let payload: Value = serde_json::from_str(&body)?;
+        server?;
+        assert_eq!(payload, json!({"status":"bound","scope":scope}));
+        assert!(!payload.to_string().contains("unique-parent-W2"));
+        assert!(m.peer.live());
     }
     Ok(())
 }

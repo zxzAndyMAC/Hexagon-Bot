@@ -283,6 +283,8 @@ async fn scm_plan(s: &Sample, home: &Path) -> Test {
             "fixture",
         ],
         &["branch", "fix/raw_path"],
+        &["branch", "fix/raw_path+1"],
+        &["branch", "fix/raw_path+2"],
     ] {
         let output = std::process::Command::new("/usr/bin/git")
             .env_clear()
@@ -344,20 +346,71 @@ async fn scm_plan(s: &Sample, home: &Path) -> Test {
         assert_eq!(digest, hex(file.as_os_str().as_encoded_bytes()));
         assert!(!serde_json::to_string(&plan)?.contains("w2-parent-"));
     }
-    let CommandResponse::WorktreeSwitched { worktree } = s
-        .command(CommandRequest::SwitchWorktreeBranch {
+    for name in ["fix/raw_path", "fix/raw_path+1", "fix/raw_path+2"] {
+        let CommandResponse::WorktreeSwitched { worktree } = s
+            .command(CommandRequest::SwitchWorktreeBranch {
+                worktree_id: id.clone(),
+                branch_name: name.into(),
+            })
+            .await
+            .map_err(|e| format!("switch {name}: {e}"))?
+        else {
+            return Err("switch".into());
+        };
+        assert_eq!(worktree.branch_name, name);
+        assert_eq!(worktree.display_label, name);
+        let QueryResponse::WorktreeList { worktrees, .. } = s.query(list.clone()).await? else {
+            return Err("relist".into());
+        };
+        assert_eq!(worktrees, [worktree]);
+    }
+
+    // Inventory only, after every checkout mutation. No event, executable
+    // bit, hook execution, approval or remote operation in this fixture.
+    let custom = root.join("checks/offline");
+    fs::create_dir(root.join("checks"))?;
+    fs::write(&custom, b"inventory")?;
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(".git/config"))?;
+    writeln!(
+        config,
+        r#"[hook "check-api-key"]
+    command = checks/offline"#
+    )?;
+    drop(config);
+    let CommandResponse::ScmHookPlanPrepared {
+        plan,
+        requires_human_approval: true,
+    } = s
+        .command(CommandRequest::PrepareScmHookPlan {
             worktree_id: id,
-            branch_name: "fix/raw_path".into(),
+            action: ScmHookActionKind::WorktreeSetup {
+                setup_label: "setup.sh".into(),
+            },
+            hooks_enabled_by_user: true,
         })
-        .await?
+        .await
+        .map_err(|e| format!("custom plan: {e}"))?
     else {
-        return Err("switch".into());
+        return Err("custom plan".into());
     };
-    assert_eq!(worktree.branch_name, "fix/raw_path");
-    assert_eq!(worktree.display_label, "fix/raw_path");
-    let QueryResponse::WorktreeList { worktrees, .. } = s.query(list).await? else {
-        return Err("relist".into());
-    };
-    assert_eq!(worktrees, [worktree]);
+    assert_eq!(plan.hooks.len(), 2);
+    let hook = plan
+        .hooks
+        .iter()
+        .find(|h| h.kind == ScmHookKind::CustomConfigHook)
+        .ok_or("custom hook")?;
+    let (label, path_hash) = hook.relative_label.split_once(':').ok_or("custom digest")?;
+    assert_eq!(
+        label
+            .strip_prefix("hook.check-api-key.command/")
+            .ok_or("custom name")?
+            .len(),
+        64
+    );
+    assert_eq!(path_hash, hex(custom.as_os_str().as_encoded_bytes()));
+    assert_eq!(hook.identity.sha256.as_str(), hex(b"inventory"));
+    assert!(!serde_json::to_string(&plan)?.contains("w2-parent-"));
     Ok(())
 }

@@ -10,13 +10,18 @@ fn prepare(plan: &HookApprovalRequestSummary) -> C {
 }
 
 fn inventory() -> HookApprovalRequestSummary {
+    inventory_with("Demo_2-qa")
+}
+
+fn inventory_with(name: &str) -> HookApprovalRequestSummary {
     use ScmHookKind::*;
+    let key = format!("hook.{name}.command");
     let tag = "a".repeat(64);
     let hooks = [
         (PrePush, "0/pre-push"),
         (PostCheckout, "12/post-checkout"),
         (ReferenceTransaction, "1/reference-transaction"),
-        (CustomConfigHook, "hook.Demo_2-qa.command"),
+        (CustomConfigHook, key.as_str()),
         (WorktreeSetup, "setup"),
     ]
     .into_iter()
@@ -52,34 +57,94 @@ fn prepared(plan: HookApprovalRequestSummary) -> A {
     }
 }
 
-#[tokio::test]
-async fn review_generated_inventory_reuses_authenticated_writer() -> Test {
+// Reuse one authenticated socket per lane. A false rejection would retire
+// the peer before the following RPC, even with a fresh request ID.
+async fn consecutive(
+    lane: Lane,
+    calls: impl IntoIterator<Item = (ClientFrame, ServerFrame)>,
+) -> Test {
     let m = mock()?;
     let state = desktop(&m);
     let mut socket = None;
-    for id in ["first", "second"] {
-        let plan = inventory();
-        let frame = ClientFrame::Command {
-            request_id: id.into(),
-            command: prepare(&plan),
-        };
-        let ack = ServerFrame::CommandAck {
-            request_id: id.into(),
-            result: prepared(plan),
-        };
-        let (result, server) = tokio::join!(state.request(Lane::Command, frame.clone()), async {
+    for (frame, reply) in calls {
+        let (result, server) = tokio::join!(state.request(lane, frame.clone()), async {
             let io = match &mut socket {
                 Some(io) => io,
                 None => socket.insert(m.accept(true).await?),
             };
             assert_eq!(timeout(wire::LIMIT, read(io)).await??, frame);
-            send(io, &ack).await
+            send(io, &reply).await
         });
         server?;
-        assert_eq!(result, Ok(ack));
+        assert_eq!(result, Ok(reply));
         assert!(m.peer.live());
     }
     Ok(())
+}
+
+fn hook_call(name: &str) -> (ClientFrame, ServerFrame) {
+    let plan = inventory_with(name);
+    let request_id = RequestId::new(uuid::Uuid::now_v7().to_string());
+    (
+        ClientFrame::Command {
+            request_id: request_id.clone(),
+            command: prepare(&plan),
+        },
+        ServerFrame::CommandAck {
+            request_id,
+            result: prepared(plan),
+        },
+    )
+}
+
+#[tokio::test]
+async fn review_generated_inventory_reuses_authenticated_writer() -> Test {
+    consecutive(
+        Lane::Command,
+        [
+            "Demo_2-qa",
+            "check-api-key",
+            "lint_API_KEY",
+            "raw_path",
+            "Demo_2-qa",
+        ]
+        .map(hook_call),
+    )
+    .await?;
+    for name in [
+        "",
+        "bad.name",
+        "bad/name",
+        "bad=secret",
+        "ghp_example",
+        "file:",
+        "bad\\name",
+        "bad\nname",
+    ] {
+        let (req, ack) = hook_call(name);
+        rpc::leg(Lane::Command, &req, Some(&ack), Err(bridge::unconfirmed())).await?;
+    }
+    Ok(())
+}
+
+// The frozen sidecar uses the live branch as setup_label. 7b980c0d
+// inventories Git hooks in that case without inventing a setup script.
+#[tokio::test]
+async fn review_branch_as_setup_label() -> Test {
+    let mut plan = inventory_with("check-api-key");
+    plan.action = ScmHookActionKind::WorktreeSetup {
+        setup_label: "fix/raw_path+2".into(),
+    };
+    plan.hooks.retain(|h| h.kind != ScmHookKind::WorktreeSetup);
+    let req = ClientFrame::Command {
+        request_id: "review".into(),
+        command: prepare(&plan),
+    };
+    let ack = ServerFrame::CommandAck {
+        request_id: "review".into(),
+        result: prepared(plan),
+    };
+    rpc::leg(Lane::Command, &req, Some(&ack), Ok(ack.clone())).await
 }
 
 #[test]
@@ -92,7 +157,16 @@ fn review_only_structured_labels_can_contain_separators() {
     assert!(accepts(short));
     assert!(workspace::branch("fix/raw_path"));
     assert!(workspace::branch("功能/修复-raw_path-2"));
-    assert!(!workspace::public_text("raw_path=private"));
+    for text in [
+        "raw_path=private",
+        "draw_path",
+        "check-api-key",
+        "lint_API_KEY",
+    ] {
+        assert!(!workspace::public_text(text));
+    }
+    assert!(workspace::display_name(&"界".repeat(21)));
+    assert!(!workspace::display_name(&"界".repeat(22)));
     for bad in [
         "/Users/parent-W2",
         "C:/Users/parent-W2",
@@ -161,21 +235,25 @@ fn review_only_structured_labels_can_contain_separators() {
     assert!(!workspace::public_text("fix/raw_path"));
 }
 
-#[tokio::test]
-async fn review_git_ref_round_trips_list_and_switch() -> Test {
-    let tree = WorktreeSummary {
+fn shared_tree(name: &str) -> WorktreeSummary {
+    WorktreeSummary {
         worktree_id: "tree".into(),
         workspace_scope_id: "scope".into(),
         kind: CheckoutKind::SharedCheckout,
-        branch_name: "fix/raw_path".into(),
-        display_label: "fix/raw_path".into(),
+        branch_name: name.into(),
+        display_label: name.into(),
         head_oid: None,
         lifecycle: WorktreeLifecycle::Active,
         active_turn_count: 0,
         destructive_git_blocked: false,
         active_leases: vec![],
         account_scope: None,
-    };
+    }
+}
+
+#[tokio::test]
+async fn review_git_ref_round_trips_list_and_switch() -> Test {
+    let tree = shared_tree("fix/raw_path");
     let list = Q::ListWorktrees {
         workspace_scope_id: tree.workspace_scope_id.clone(),
     };
@@ -346,4 +424,114 @@ async fn review_zero_bytes_on_parked_writer() -> Test {
             .is_err()
     );
     Ok(())
+}
+
+fn branch_call(lane: Lane, name: &str) -> (ClientFrame, ServerFrame) {
+    let worktree = shared_tree(name);
+    let id = RequestId::new(uuid::Uuid::now_v7().to_string());
+    match lane {
+        Lane::Query => (
+            ClientFrame::Query {
+                request_id: id.clone(),
+                query: Q::ListWorktrees {
+                    workspace_scope_id: "scope".into(),
+                },
+            },
+            ServerFrame::QueryResult {
+                request_id: id,
+                result: S::WorktreeList {
+                    workspace_scope_id: "scope".into(),
+                    worktrees: vec![worktree],
+                },
+            },
+        ),
+        Lane::Command => (
+            ClientFrame::Command {
+                request_id: id.clone(),
+                command: C::SwitchWorktreeBranch {
+                    worktree_id: "tree".into(),
+                    branch_name: name.into(),
+                },
+            },
+            ServerFrame::CommandAck {
+                request_id: id,
+                result: A::WorktreeSwitched { worktree },
+            },
+        ),
+    }
+}
+
+async fn branch_labels(lane: Lane) -> Test {
+    consecutive(
+        lane,
+        [
+            "fix/raw_path+1",
+            "fix/raw_path+2",
+            "fix/raw_path@v2",
+            "draw_path+v3",
+            "main",
+        ]
+        .map(|name| branch_call(lane, name)),
+    )
+    .await?;
+    for name in [
+        "/private/parent",
+        "../bad",
+        "file:///private/parent",
+        "x/raw_path=private",
+        "x/api-key=value",
+        "x/\nparent",
+        "x/%2fprivate",
+    ] {
+        let (req, reply) = branch_call(lane, name);
+        let error = if lane == Lane::Command {
+            bridge::unconfirmed()
+        } else {
+            invalid()
+        };
+        rpc::leg(lane, &req, Some(&reply), Err(error)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_branch_labels_in_list() -> Test {
+    branch_labels(Lane::Query).await
+}
+
+#[tokio::test]
+async fn review_branch_labels_after_switch() -> Test {
+    branch_labels(Lane::Command).await
+}
+
+#[tokio::test]
+async fn review_workspace_leaf_registry() -> Test {
+    let list = |label: &str| S::BoundWorkspaces {
+        workspaces: vec![WorkspaceScope::GitRepo {
+            scope_id: format!("git-{}", "b".repeat(64)).into(),
+            common_dir_hash: "b".repeat(64).into(),
+            display_name: label.into(),
+            branch: None,
+            dirty_count: 0,
+        }],
+    };
+    rpc::query_pair(
+        Q::ListBoundWorkspaces,
+        list("draw_path"),
+        [
+            "/Users/parent",
+            "..",
+            "file:///private",
+            "raw_path=private",
+            "api-key=value",
+            "x\nname",
+            "x\\name",
+            ".hidden",
+            "secrets.env",
+            " trailing ",
+            "sk-example-test-only",
+        ]
+        .map(list),
+    )
+    .await
 }

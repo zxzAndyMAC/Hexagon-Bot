@@ -2,7 +2,7 @@
 
 2026-12-14，美东时间，macOS 26.6.2 (25G83) arm64，Rust/Cargo 1.98.1。分支 `w2/qa-fix-desktop`，基点 `aae829f9d64d482b3829e336bb2d97373e2bd3e2`。首轮门禁源码树（不含本报告）`0889ac601588264badda56d366dd80e206fdc6c0`。仅桌面 crate，未改清单、锁、协议、权限、CSP、daemon 或 UI。
 
-> 前半部分保留首轮 `8d556da6` 的复现实录。交付结论以文末「独立复核后的追加验证」为准，已补非空计划、Git 切换、写入判定和冻结 UI 的 WKWebView 实测。
+> 前两轮保留 `8d556da6` 与 `9afa6550` 的复现实录。最新结果见文末「第二次复验与字段校验」，含启动取消复查和部署盘首启交接。冻结 UI 的 WKWebView 实测见上一轮「冻结 UI 联测」。
 
 ## 首轮结论与交接
 
@@ -147,3 +147,37 @@ read us [68, 69, 69, 71, 71, 72, 73, 75, 78, 78, 80, 81, 82, 82, 83, 83, 85, 85,
 daemon 源树前后均为 `ea9bf6e1ac27d9e3be01d81d901435667e2595d6`，Cargo.lock 哈希与首轮一致。源、私有 HEX_TEST_DAEMON 副本、测试壳邻接副本 inode 分别为 2333937、2333948、2401499，均为 57,164,808 B，源和私有副本运行前后、壳副本的 SHA-256 均为 `8cf8881ea43cb1677223a86d69e9e16c45339f181e199625650c45e58dc51fa9`。实物仅使用私有副本、空继承环境、临时 HOME 与 CFFIXED_USER_HOME，每个宿主单独短 run 和新库。
 
 `git diff --check` 及范围检查通过。已清理本轮私有壳、Git 检出、UI 副本、临时 HOME 和可执行副本，无自有进程或套接字遗留。保留共享缓存与已忽略的 .cargo/config.toml。Mozilla.sccache 首尾均为 12 文件、3,038,830 B，增量 0 B。
+
+## 第二次复验与字段校验
+
+2026-12-14 美东时间。父提交 `9afa6550b1926c0b209b8e13b4c45a11715947d8`，本轮门禁源码树 `8e24c3fc93835099fbda690c31cb22ae01806711`（含上轮报告，不含本节）。本轮仅改桌面两处生产文件、三处测试及本报告。所有测试使用原 D08 的外盘、离线工具链、5 jobs、6 测试线程及 nice 15。
+
+### 复现与修复证据
+
+- 17:43:21 在原实现上运行 `cargo test -p hex-desktop --locked review_ -- --test-threads=6`，11 秒退出 101。七项通过，五项失败。列树和名单返回 InvalidFrame，分支切换、非空 Hook 计划和原生绑定返回 UnknownSideEffectInFlight。17:43:50 实物 D20 在 `fix/raw_path+1` 切换应答处失败，11 秒退出 101。只改相对标签校验后，17:44:21 实物切换和回列全部通过，继续到 `hook.check-api-key.command` 计划处再次报未知写，12 秒退出 101。完成字段拆分后，17:45:00 同一过滤词 12 项均通过，其中一项由 preview_ 命中。17:45:11 D20 退出 0。
+- **分支和相对标签**。本机 `/usr/bin/git check-ref-format --branch` 接受 `fix/raw_path+1`、`fix/raw_path+2`、`fix/raw_path@v2`、`raw_path+v3`，拒绝 `dev/../unsafe`。对照 daemon 的 scm/mod.rs、transport/wire/worktrees.rs 与 [workspace.rs](src/workspace.rs)，取消由字段名触发的额外字符限制。检查相对组件、转义、赋值及 Git 引用禁用语法。独立展示文本仍按原诊断规则检查，仅当 display_label 与已校验的分支相同才可复用分支语法。[review.rs](src/tests/wire_contract/w2a/review.rs) 中 `review_branch_labels_in_list`、`review_branch_labels_after_switch` 各复用同一条双向鉴权 UDS 连续五次，逐帧相等，Peer 保持存活。绝对路径、遍历、file URL、敏感赋值、控制符和编码分隔符分别在新连接检验，读拒绝、写保留未知结果。
+- **Hook 标识**。[pair.rs](src/pair.rs) 继续按种类、前缀、后缀和两段摘要配对。自定义配置名限定非空 ASCII 字母、数字、下划线和连字符，保留疑似密钥前缀拦截。标识内的 api-key、API_KEY 不等同于携带值的赋值。`review_generated_inventory_reuses_authenticated_writer` 在同一写连接比较五次完整非空回执，覆盖 check-api-key、lint_API_KEY 和 raw_path。空名、额外点号、斜杠、赋值、凭据前缀和控制字符仍拒绝。UI `56cd8ba4` 的 WorktreeGitHubPanel.tsx:107–113、321–334、488 展示相对标签和分支，将 display_label 用作 setup_label。只读核对 `7b980c0d` 的 transport/wire/worktrees.rs:380–391，当前分支名走 ReviewSetup。`review_branch_as_setup_label` 以 `fix/raw_path+2` 和非空 Git 清单核验该 DTO，未把分支当作可执行文件。
+- **真实 Git 与计划**。[D20](src/tests/offline_sample/d20.rs) 仍由本工作区冻结 daemon 签发绑定和工作树 ID。在私有仓内真实切换 `fix/raw_path`、`fix/raw_path+1`、`fix/raw_path+2`，逐次断言回执与重新列树一致。所有切换结束后才添加无事件的自定义配置，文件无执行位，仅 Prepare。实收两个条目的计划，强制人工审批，校验自定义标签、路径字节摘要和文件 SHA-256，序列化不含临时父目录标记。未批准、执行脚本或推送。
+- **展示名**。只读 Git 对象 `7b980c0de40fcd1d6f30859e3944cc50bb11f479` 的 auth/workspace.rs:102–141、156–158、204–225 从规范路径取末段，按绑定代保存并在名单中重验，不合格时回退摘要。账号、HOME、private 及内容检查由 daemon 执行，桌面不读取本机用户资料。UI 的 workspaceScope.ts 用 display_name 或本地化回退。桌面检查非空、最多 64 UTF-8 字节、无首尾空白、非点开头、无 .env 后缀及末段字符集。保留既有中点展示形式、独立字面量 `raw_path` 和疑似密钥前缀的隐私边界。后者可能比生产者更严格，例如单独名为 `raw_path` 的目录仍会拒绝，名称中出现该子串不再触发拒绝。自由文本、标识 ID、同主体与摘要比对、原生入口以及未知写不重放规则不变。
+- [scope.rs](src/tests/scope.rs) 的 `review_workspace_leaf_binding_and_registry_reuse` 在同一条绑定连接和同一条名单连接逐次 Ping、绑定和复核，四次 Tauri 返回保留 draw_path、draw_path lib、研发 draw_path.2 和 normal，未带父目录。绑定回执含敏感赋值或随后名单含 file URL 时均关闭，错误不含标记。`review_workspace_leaf_registry` 另测 GitRepo 名单的成功与不安全字段。此处使用按新规则构造的 Mock DTO，未构建或运行 `7b980c0d`，未触及其他工作区。未重跑上轮 UI 夹具。
+
+### 最终门禁与启动取消复查
+
+| 开始 | 命令 | 退出 | 墙钟 | 结果 |
+| --- | --- | ---: | ---: | --- |
+| 17:42:26 | `nice -n 15 cargo build -p hex-daemon --bin hex-daemon --locked` | 0 | <1 s | 原冻结版，Cargo 0.73 s |
+| 17:46:48 | `nice -n 15 cargo test -p hex-desktop --locked -- ::review bind_requires_proof bound_workspace_labels cancel_during_bootstrap --test-threads=6` | 0 | 9 s | 15/15 |
+| 17:47:15 | `nice -n 15 cargo fmt -p hex-desktop -- --check` | 0 | 1 s | 通过 |
+| 17:47:16 | `nice -n 15 cargo check --workspace --all-targets --locked` | 0 | 2 s | Cargo 2.14 s |
+| 17:47:18 | `nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | <1 s | Cargo 0.26 s |
+| 17:47:18 | `nice -n 15 python3 scripts/check-workspace-dag.py` | 0 | <1 s | workspace policy OK，resolved graph OK |
+| 17:47:18 | `nice -n 15 cargo test -p hex-desktop --locked -- --test-threads=6` | 0 | 12 s | 原 107 加 5，112 通过，0 失败，8 忽略 |
+| 17:47:30 | `nice -n 15 cargo test -p hex-desktop --locked -- --ignored --test-threads=6` | 0 | 3 s | 私有 HEX_TEST_DAEMON 8/8 通过 |
+
+首次定向命令将多个过滤词放在 Cargo 参数区，退出 1，未执行测试。上表已改由测试程序接收。末轮分块在途时各采 36 次，原生急停回调至 Mock UDS 收帧最近秩 p50/p95/max 为 184/314/447 µs，普通查询为 80/121/144 µs。最大 JSON 43,979 B，含前缀 43,983 B。
+
+上轮 17:35:27 全量仅 `cancel_during_bootstrap_reaps_only_owned_child` 在等临时脚本创建 started 标记时 Elapsed，之后单测和两轮六线程全量通过。本轮 17:47:10 用本次编译的测试二进制按 `--exact tests::cancel_during_bootstrap_reaps_only_owned_child --test-threads=6` 连续启动 20 个独立进程，串行 20/20 通过。单调时钟统计整个测试进程，最近秩 p50/p95/max 为 258/430/449 ms。本轮定向及全量也通过。该脚本写标记后运行 sleep，测取消和回收，未测真实 daemon 的认证耗时。首次超时原因仍未确定。
+
+**下次打包 QA** 应在实际部署盘测单实例首次启动与同 HOME 重启，分别记录进程启动、首次读取、认证完成、数据库初始化、浏览器预验和后续就绪阶段，保留原有启动诊断与 3 秒认证预算。浏览器 Open、Navigate、Capture 的 30、10、15 秒仅为 RPC 等回包预算。后端独立外盘新 inode 对照由协调方转述，含浏览器包单实例认证 2.802 秒，同 HOME 重启 16.42 毫秒。四路无包并发冷启到 3 秒均未首次读取，约 3.79 秒完成认证，延迟在数据库及浏览器预验之前。这组数据不能推断部署包耗时、旧 ENOENT 或上述测试超时根因。
+
+daemon 源树前后均为 `ea9bf6e1ac27d9e3be01d81d901435667e2595d6`。源和私有副本 inode 分别为 2438442、2438444，均 57,164,808 B，执行前后 SHA-256 均为 `8cf8881ea43cb1677223a86d69e9e16c45339f181e199625650c45e58dc51fa9`。实物只运行私有副本，临时 HOME、CFFIXED_USER_HOME、独立短 run、新库，未接触外部凭据。已清理自有进程、临时副本及目录，保留共享缓存。Mozilla.sccache 首尾均为 12 文件、3,038,830 B，增量 0 B。格式、diff、范围检查通过，.cargo/config.toml 已忽略且未跟踪。

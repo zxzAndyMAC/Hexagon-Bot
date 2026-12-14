@@ -231,9 +231,9 @@ pub fn bound(scope: &WorkspaceScope) -> bool {
             (scope_id, common_dir_hash, display_name)
         }
     };
-    let safe = |s: &str| !s.is_empty() && public_text(s);
-    safe(id.as_str())
-        && safe(label)
+    !id.as_str().is_empty()
+        && public_text(id.as_str())
+        && crate::workspace::display_name(label)
         && digest.as_str().len() == 64
         && digest.as_str().bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -282,13 +282,7 @@ fn hook_label(kind: hex_protocol::ScmHookKind, label: &str) -> bool {
                 && origin
                     .strip_prefix("hook.")
                     .and_then(|s| s.strip_suffix(".command"))
-                    .is_some_and(|name| {
-                        !name.is_empty()
-                            && name
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                            && crate::workspace::relative_label(name)
-                    });
+                    .is_some_and(crate::workspace::hook_name);
         }
         PrePush => "pre-push",
         PostCheckout => "post-checkout",
