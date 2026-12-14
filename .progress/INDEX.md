@@ -4,8 +4,8 @@
 > Remove cleanly (`git rm -r .progress`) before merging `zero-base/v2` into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (base `main @ 00455b24` untouched; Step B `5b2ada02` -> W1A-PROTO `a3af217f` -> W1A-AGENT `9a6442ea` -> W1B-UI `7715ee52` -> W1A-CORE `dfe7b547` -> W1B-DESKTOP `b50791df`)
-- wave: `W1` Rolling Pipeline (5/6 merged: `W1A-PROTO`, `W1A-AGENT`, `W1B-UI`, `W1A-CORE` & `W1B-DESKTOP` MERGED; only `W1A-DAEMON` remains before `W1-WIRE`)
+- branch: `zero-base/v2` (base `main @ 00455b24` untouched; Step B `5b2ada02` -> W1A-PROTO `a3af217f` -> W1A-AGENT `9a6442ea` -> W1B-UI `7715ee52` -> W1A-CORE `dfe7b547` -> W1B-DESKTOP `b50791df` -> W1A-DAEMON `b28a4e29`)
+- wave: `W1` Rolling Pipeline (**6/6 tracks all merged into `zero-base/v2`**: `W1A-PROTO`, `W1A-AGENT`, `W1B-UI`, `W1A-CORE`, `W1B-DESKTOP`, `W1A-DAEMON`; transitioning into `W1-WIRE` — first runnable macOS Demo)
 - build_env: `.cargo/config.toml` (`target-dir = "/Volumes/HexagonBuildCache/cargo-target"`, `jobs = 5`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`, `CARGO_HTTP_CAINFO="$CURL_CA_BUNDLE"`
 - standard_gates:
   - `nice -n 15 cargo check --workspace --all-targets --locked`
@@ -23,7 +23,7 @@
 |---|---|---|---|---|---|
 | W1A-CORE | `w1a/hex-core` | MERGED @ dfe7b547905236998cb549126335fc38855cb33c | `crates/hex-core/**` | 已合入（`w1a/hex-core @ 59680271363b` + `w1a/agent-core-adapt @ 13ed9bd59f8d` 适配 4 下游测试文件；165/165 Rust tests 绿）；`W1-WIRE` 前仅余 `W1A-DAEMON` | `./tasks/w1a-core.md` |
 | W1A-AGENT | `w1a/hex-agent` | MERGED @ 9a6442eacd982c503001f429dab331602c5b19fd | `crates/hex-agent/**`, `crates/hex-telemetry/**` | 已合入（源 `0296d5ed`；4 下游测试已随 `W1A-CORE` 适配）；待 `W1A-DAEMON` 合入后进入 `W1-WIRE` | `./tasks/w1a-agent.md` |
-| W1A-DAEMON | `w1a/hex-daemon` | RUNNING | `crates/hex-daemon/**` | SQLite WAL单写者 + UDS(<1ms) + AuthGate + macOS platform | `./tasks/w1a-daemon.md` |
+| W1A-DAEMON | `w1a/hex-daemon` | MERGED @ b28a4e29 | `crates/hex-daemon/**` | 已合入（源 `w1a/hex-daemon @ 3a5c661a443616648573e6c35e95ff27564e3212`；merge `b28a4e294ad60783b4efc21203bde3e8e5ebc80d`）；Wave 1 6/6 全量合入，进入 `W1-WIRE` 首个可运行 macOS Demo | `./tasks/w1a-daemon.md` |
 | W1B-UI | `w1b/ui` | MERGED @ 7715ee52d2d621afa956f66caba03025a00c2d15 | `ui/**` | 已合入（源 `9057a29a`；7语种×309键、145/145 vitest、4视图极简壳）；待 `W1A-DAEMON` 合入后与 `W1B-DESKTOP` 进入 `W1-WIRE` 联调 | `./tasks/w1b-ui.md` |
 | W1B-DESKTOP | `w1b/hex-desktop` | MERGED @ b50791df | `crates/hex-desktop/**` | 已合入（源 `w1b/hex-desktop @ b9ecabda920289544a07ff109c314574c48e8902`；merge `b50791df6e7026cbb8e046818f3285c71c0da524`）；`W1-WIRE` 前仅余 `W1A-DAEMON` | `./tasks/w1b-desktop.md` |
 
