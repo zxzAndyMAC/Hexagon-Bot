@@ -31,6 +31,7 @@ use crate::session::{
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum QueryRequest {
     ProtocolInfo,
+    ListBoundWorkspaces,
     ListSessions {
         search: Option<String>,
         limit: Option<u32>,
@@ -79,6 +80,9 @@ pub enum QueryResponse {
     ProtocolInfo {
         info: ProtocolVersionInfo,
         host: ExecutionHostId,
+    },
+    BoundWorkspaces {
+        workspaces: Vec<WorkspaceScope>,
     },
     SessionList {
         sessions: Vec<SessionSummary>,
@@ -131,6 +135,20 @@ pub enum QueryResponse {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CommandRequest {
     // View 1: Instant Chat & Workspace Binding
+    /// Host-trusted directory binding (D04 / W1-02 security boundary).
+    ///
+    /// Security constraint: MUST ONLY be invoked by the trusted desktop Rust host after an
+    /// explicit macOS native folder picker or OS drag-and-drop gesture. NEVER trust renderer
+    /// code to forge filesystem paths or hashed scope identifiers; `hex-daemon` canonicalizes
+    /// `raw_path`, derives the `git-common-dir` SHA-256 scope identifier, and mints the
+    /// authoritative `AuthGate` workspace binding.
+    BindWorkspacePath {
+        raw_path: String,
+    },
+    /// Releases/cancels a host-bound workspace authorization by its derived scope identifier.
+    UnbindWorkspace {
+        workspace_scope_id: WorkspaceScopeId,
+    },
     CreateSession {
         target: SessionTarget,
         workspace: WorkspaceScope,
@@ -214,6 +232,10 @@ pub enum CommandRequest {
     ConfirmComposeDraft {
         request: ConfirmDraftRequest,
     },
+    /// Idempotently cancels an in-flight or awaiting-confirmation compose draft.
+    CancelComposerDraft {
+        draft_id: DraftId,
+    },
     UpsertMemory {
         memory_id: Option<MemoryId>,
         scope: MemoryScope,
@@ -276,6 +298,12 @@ pub enum CommandRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CommandResponse {
+    WorkspaceBound {
+        scope: WorkspaceScope,
+    },
+    WorkspaceUnbound {
+        workspace_scope_id: WorkspaceScopeId,
+    },
     SessionCreated {
         session: SessionSummary,
     },
@@ -332,6 +360,9 @@ pub enum CommandResponse {
         created_bots: Vec<Bot>,
         created_group: Option<Group>,
         started_session: Option<SessionSummary>,
+    },
+    ComposerDraftCancelled {
+        draft_id: DraftId,
     },
     MemorySaved {
         entry: MemoryEntry,
