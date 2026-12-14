@@ -109,6 +109,11 @@ pub mod session;
 pub mod switchover;
 pub mod telemetry;
 pub mod time;
+pub mod autonomy_hooks;
+pub mod harness_primitives;
+pub mod prompt_trigger;
+pub mod scm_worktree;
+pub mod upgrade_recovery;
 
 pub use auth::{
     AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
@@ -169,3 +174,44 @@ pub use telemetry::{
     UsageIngestOutcome, UsageLedger, UsageRecord, evaluate_probe_request,
 };
 pub use time::{Clock, Entropy, LogicalTime, SeededEntropy, TimestampMs, VirtualClock};
+pub use autonomy_hooks::{
+    AgentPrincipal, ApproveOp, AutonomyError, AutonomyLevel, AutonomyPolicy,
+    ConsumedHumanApproval, DISABLED_HOOKS_GIT_ARG, FileIdentity, HookGateDecision, HookGateError,
+    HookInventory, HookKind, HookSnapshot, HookVerifyError, HumanApprovalAuthority,
+    HumanApprovalPair, HumanApprovalRequest, HumanApprovalVerifier, HumanApprovalVerifyCtx,
+    HumanOnlyPrincipal, HumanPrincipal, McpPrincipal, PushHookApproval, PushHookGate,
+    TrustSuggestion,
+};
+pub use harness_primitives::{
+    DEFAULT_MCP_IDLE_TIMEOUT_MS, EffectiveSkill, HarnessSpecError, HookExitPolicy, HookExitVerdict,
+    HookSpec, LifecycleHookEvent, McpEffect, McpEvent, McpMultiplexKey, McpRejectReason,
+    McpServerFsm, McpServerSpec, McpServerState, McpToolSummary, McpTripReason,
+    ResolvedSecretSlot, SecretRef, SecretRefError, SecretRefIssuer, SecretRefPair,
+    SecretRefResolverGate, SecretRefScheme, SkillBinding, SkillBindingTarget, SkillManifest,
+    SkillResolutionContext, SkillScope, SlashCommandSpec, SlashCommandTarget, evaluate_hook_exit,
+    resolve_effective_skills,
+};
+pub use prompt_trigger::{
+    AppendOnlyEntry, CacheRegressionSignal, CitationError, CompactionAnchor, ComposerCitation,
+    DEFAULT_COALESCE_WINDOW_MS, DEFAULT_REPLAY_TTL_MS, L0Frozen, L1VersionedMemory, L2AppendOnly,
+    L3Volatile, MAX_ELEMENT_HTML_CHARS, MAX_PREVIEW_ANNOTATIONS, MAX_PROGRAM_STATUS_CHARS,
+    MAX_REVIEW_DIFF_CHARS, MAX_TERMINAL_CHARS, MAX_TRIGGER_DEPTH, PayloadTrust,
+    ProgramStatusUpdate, PromptCacheKey, PromptEnvelope, PromptEnvelopeError, StartedTrigger,
+    Trigger, TriggerDecision, TriggerError, TriggerScheduler, TriggerSource, TriggerTarget,
+    detect_cache_regression,
+};
+pub use scm_worktree::{
+    AccountQuotaSnapshot, AccountScope, ActiveTurnGuard, ActiveTurnGuardError,
+    ApiResponseDisposition, CheckRunSample, CheckRunStatus, CheckoutKind,
+    DEFAULT_RESERVE_RATIO_BPS, GitMutationKind, LeaseError, LeaseLevel, LeaseTarget, LeaseToken,
+    QuotaDenyReason, QuotaGateDecision, QuotaReserveGate, ReclaimBlockedReason, ReclaimGateFailure,
+    ReclaimPrecheck, RequestPriority, ScmScopeError, WorktreeId, WorktreeLeaseManager,
+    WorktreeLeaseSlot, WorktreeLifecycle, WorktreeSpec, WorktreeStateMachine,
+    dedupe_superseded_check_runs,
+};
+pub use upgrade_recovery::{
+    CheckpointPhase, DEFAULT_MAX_RECOVERY_ATTEMPTS, HumanReviewReason, RecoveryAction,
+    RecoveryReducer, ResumeCheckpoint, SnapshotObservedFiles, SnapshotPrecheck,
+    SnapshotPrecheckError, SnapshotPrecheckProof, SqliteSnapshotManifest, UpgradeError,
+    UpgradeEvent, UpgradeFsm, UpgradePhase, UpgradeRollbackReason,
+};
