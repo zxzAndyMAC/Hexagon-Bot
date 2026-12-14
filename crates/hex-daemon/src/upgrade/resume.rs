@@ -16,11 +16,15 @@ pub enum RecoveryStatus {
     Review,
     Halted,
 }
+pub(super) fn old_outbox(db: &Connection) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+        AND name='outbox_effects' AND (instr(sql,'live_start')=0 OR instr(sql,'live_switch')=0 OR instr(sql,'live_cancel')=0))",[],|r|r.get(0))?)
+}
 pub(super) fn schema(db: &Connection) -> Result<()> {
     crate::auth::workspace::init(db)?;
     // The old outbox CHECK has only local work. Rebuild inside the boot
     // transaction, preserving every existing command and foreign key.
-    let old:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox_effects' AND instr(sql,'live_start')=0)",[],|r|r.get(0))?;
+    let old = old_outbox(db)?;
     if old {
         db.execute_batch("ALTER TABLE outbox_effects RENAME TO previous_outbox")?;
     }

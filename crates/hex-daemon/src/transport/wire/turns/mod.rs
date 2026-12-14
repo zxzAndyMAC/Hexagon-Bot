@@ -19,7 +19,10 @@ mod handoff;
 // tool result and visible generation by one real clock tick each.
 const TICK: Duration = Duration::from_millis(1);
 type Lanes = HashMap<TurnId, Lane>;
-type Job = (C, mpsc::SyncSender<Result<A>>);
+enum Job {
+    Command(C, mpsc::SyncSender<Result<A>>),
+    Revoke(Vec<TurnId>),
+}
 pub(in crate::transport) struct Engine {
     queue: Option<mpsc::SyncSender<Job>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -60,7 +63,14 @@ impl Engine {
                     };
                     match msg {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Ok((cmd, response)) => {
+                        Ok(Job::Revoke(ids)) => {
+                            for id in ids {
+                                running.interrupt(&id);
+                                lanes.remove(&id);
+                            }
+                            continue;
+                        }
+                        Ok(Job::Command(cmd, response)) => {
                             // Acquire outside the SQLite actor. A checkout mutation
                             // may itself be waiting on a read from that actor.
                             let _admission = if matches!(cmd, C::SendMessage { .. }) {
@@ -73,6 +83,14 @@ impl Engine {
                                 None
                             };
                             running.collect();
+                            match running.manual(&runtime, &cmd, &response) {
+                                Ok(true) => continue,
+                                Err(e) => {
+                                    let _ = response.send(Err(e));
+                                    continue;
+                                }
+                                Ok(false) => {}
+                            }
                             if let C::CancelTurn {
                                 session_id,
                                 turn_id,
@@ -184,12 +202,19 @@ impl Engine {
             worker: Some(worker),
         })
     }
+    pub(super) fn interrupt(&self, ids: Vec<TurnId>) -> Result<()> {
+        self.queue
+            .as_ref()
+            .ok_or(Error::Stopped)?
+            .send(Job::Revoke(ids))
+            .map_err(|_| Error::Stopped)
+    }
     pub(super) fn command(&self, c: C) -> Result<A> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.queue
             .as_ref()
             .ok_or(Error::Stopped)?
-            .send((c, tx))
+            .send(Job::Command(c, tx))
             .map_err(|_| Error::Stopped)?;
         rx.recv().map_err(|_| Error::Stopped)?
     }
@@ -248,16 +273,18 @@ impl Active {
         })
     }
 }
-pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
+pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<Vec<TurnId>> {
+    let mut ids = vec![];
     for a in Active::all(db)? {
         let session = SessionSummary::get(db, &a.session_id)?;
         if session.workspace.scope_id() == Some(id)
             && a.summary.state != TurnState::PausedUnknownSideEffect
         {
             a.cancelled(db)?;
+            ids.push(a.turn_id);
         }
     }
-    Ok(())
+    Ok(ids)
 }
 pub(super) fn prepare(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -383,8 +410,16 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
                     && l.active.summary.bot_id == bot_id
                     && turn_id.as_ref().is_none_or(|t| t == &l.active.turn_id)
             });
-            if turn_id.is_some() {
-                require(lane.is_some())?;
+            if let Some(id) = &turn_id
+                && lane.is_none()
+            {
+                let live = Active::get(db, id)?;
+                require(
+                    live.online
+                        && live.session_id == session_id
+                        && live.summary.bot_id == bot_id
+                        && policy == MidTurnSwitchPolicy::NextTurnOnly,
+                )?;
             }
             let new_attempt_epoch = match policy {
                 MidTurnSwitchPolicy::NextTurnOnly => {
@@ -395,9 +430,12 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
                             x.backend_id == target_backend_id
                                 && x.model_id == target_model_id
                                 && x.health == FallbackSlotHealth::Ready
-                        }) && catalog::demo_slots(db)?.iter().any(|x| {
-                            x.backend_id == target_backend_id && x.model_id == target_model_id
-                        }),
+                        }) && (providers
+                            .route(&target_backend_id)
+                            .is_some_and(|r| r.model == target_model_id)
+                            || catalog::demo_slots(db)?.iter().any(|x| {
+                                x.backend_id == target_backend_id && x.model_id == target_model_id
+                            })),
                     )?;
                     Choice {
                         id: format!("{session_id}/{bot_id}"),

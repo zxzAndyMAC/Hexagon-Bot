@@ -162,6 +162,14 @@ impl Sum {
         self.n += 1;
         Ok(())
     }
+    fn hit_ratio(&self) -> f64 {
+        let eligible = self.input.saturating_sub(self.write);
+        if eligible == 0 {
+            0.
+        } else {
+            self.read as f64 / eligible as f64
+        }
+    }
     fn speed(&self) -> f64 {
         if self.active == 0 {
             0.
@@ -187,12 +195,52 @@ fn key(s: &Sample, d: UsageAttributionDimension) -> String {
         ),
     }
 }
+#[derive(Serialize)]
+struct Unpriced {
+    row_key: String,
+    input_tokens: SafeU64,
+    output_tokens: SafeU64,
+    cache_read_tokens: SafeU64,
+    cache_write_tokens: SafeU64,
+    active_generation_ms: SafeU64,
+    avg_tok_per_sec: f64,
+    source: MeasurementSource,
+    billing: &'static str,
+    usd: Option<f64>,
+}
 impl Kernel {
+    pub(super) fn live_meter(&self) -> Result<(UsageMicroCardTick, Option<QuotaSnapshot>)> {
+        // Read each actor separately. Never wait on telemetry from a main DB transaction.
+        let mut current = self.store.db.call(|db| tick(db))?;
+        let route = match &current.primary_backend_id {
+            Some(id) => self.providers.route(id),
+            None => self.providers.all().first(),
+        };
+        let Some(route) = route else {
+            return Ok((current, None));
+        };
+        let quota = self.quota_for(route)?;
+        if let Some(q) = &quota {
+            current.primary_backend_id = Some(route.id.clone());
+            current.primary_backend_name = Some(route.model.clone());
+            current.primary_remaining_percent = q.remaining_percent;
+            current.timestamp_ms = current.timestamp_ms.max(q.freshness_at_ms);
+        }
+        Ok((current, quota))
+    }
     pub(super) fn usage(
         &self,
         window: UsageWindow,
         dimension: UsageAttributionDimension,
     ) -> Result<UsageReport> {
+        Ok(self.report(window, dimension)?.0)
+    }
+    fn report(
+        &self,
+        window: UsageWindow,
+        dimension: UsageAttributionDimension,
+    ) -> Result<(UsageReport, Vec<Unpriced>)> {
+        let (current, primary_quota) = self.live_meter()?;
         let store = self.store.clone();
         let generated_at_ms = now()?;
         let hours = match window {
@@ -211,7 +259,7 @@ impl Kernel {
             drain(&store, db)?;
             let mut all = Sum::default();
             let mut time = BTreeMap::<u64, Sum>::new();
-            let mut rows = BTreeMap::<String, (Sample, Sum)>::new();
+            let mut rows = BTreeMap::<(String, bool), (Sample, Sum)>::new();
             if db.table_exists(None, "wire_usage")? {
                 let mut stmt = db.prepare(
                     "SELECT body FROM wire_usage WHERE ts BETWEEN ? AND ? ORDER BY ts,rowid",
@@ -224,7 +272,7 @@ impl Kernel {
                     time.entry(sample.at.get() / bucket * bucket)
                         .or_default()
                         .add(&sample)?;
-                    let key = key(&sample, dimension);
+                    let key = (key(&sample, dimension), sample.point.is_some());
                     if let Some((_, sum)) = rows.get_mut(&key) {
                         sum.add(&sample)?;
                     } else {
@@ -247,7 +295,32 @@ impl Kernel {
                 });
             }
             let mut attribution = vec![];
-            for (row_key, (r, sum)) in rows {
+            let mut unpriced = vec![];
+            for ((row_key, unknown), (r, sum)) in rows {
+                let source = if sum.estimated {
+                    MeasurementSource::Estimated
+                } else if sum.observed {
+                    MeasurementSource::ObservedLocal
+                } else {
+                    MeasurementSource::Exact
+                };
+                // BillingMode in the frozen wire schema lacks UnknownPricing.
+                // Include unpriced requests in totals and lossless exports.
+                if unknown {
+                    unpriced.push(Unpriced {
+                        row_key,
+                        input_tokens: safe(sum.input)?,
+                        output_tokens: safe(sum.output)?,
+                        cache_read_tokens: safe(sum.read)?,
+                        cache_write_tokens: safe(sum.write)?,
+                        active_generation_ms: safe(sum.active)?,
+                        avg_tok_per_sec: sum.speed(),
+                        source,
+                        billing: "unknown_pricing",
+                        usd: None,
+                    });
+                    continue;
+                }
                 let by_session = dimension == UsageAttributionDimension::SessionWorkspace;
                 let by_backend = dimension == UsageAttributionDimension::BackendModel;
                 attribution.push(UsageAttributionRow {
@@ -264,23 +337,17 @@ impl Kernel {
                     input_tokens: safe(sum.input)?,
                     output_tokens: safe(sum.output)?,
                     cache_read_tokens: safe(sum.read)?,
-                    cache_hit_ratio: 0.,
+                    cache_hit_ratio: sum.hit_ratio(),
                     avg_tok_per_sec: sum.speed(),
                     active_generation_ms: safe(sum.active)?,
                     billing: BillingMode::SubscriptionIncluded {
-                        estimated_usd: r.point.is_none().then_some(0.),
+                        estimated_usd: Some(0.),
                     },
-                    source: if sum.estimated {
-                        MeasurementSource::Estimated
-                    } else if sum.observed {
-                        MeasurementSource::ObservedLocal
-                    } else {
-                        MeasurementSource::Exact
-                    },
+                    source,
                 });
             }
             let kpi = UsageKpiSummary {
-                live_tok_per_sec: store.db.call(|db| tick(db))?.live_tok_per_sec,
+                live_tok_per_sec: current.live_tok_per_sec,
                 live_tok_per_sec_sparkline: spark,
                 total_input_tokens: safe(all.input)?,
                 total_output_tokens: safe(all.output)?,
@@ -289,17 +356,20 @@ impl Kernel {
                 total_cache_write_tokens: safe(all.write)?,
                 estimated_cost_usd: 0.,
                 cost_source: MeasurementSource::Estimated,
-                primary_quota: None,
-                cache_hit_ratio: 0.,
+                primary_quota,
+                cache_hit_ratio: all.hit_ratio(),
                 avg_ttft_ms: safe(all.ttft.checked_div(all.n).unwrap_or(0))?,
             };
-            Ok(UsageReport {
-                window,
-                generated_at_ms,
-                kpi,
-                series,
-                attribution,
-            })
+            Ok((
+                UsageReport {
+                    window,
+                    generated_at_ms,
+                    kpi,
+                    series,
+                    attribution,
+                },
+                unpriced,
+            ))
         })
     }
     pub(super) fn export_usage(
@@ -307,16 +377,23 @@ impl Kernel {
         window: UsageWindow,
         format: UsageExportFormat,
     ) -> Result<UsageExportPayload> {
-        let report = self.usage(window, UsageAttributionDimension::BackendModel)?;
+        let (report, unpriced) = self.report(window, UsageAttributionDimension::BackendModel)?;
         let (ext, mime, content) = match format {
-            UsageExportFormat::Json => ("json", "application/json", json(&report)?),
+            UsageExportFormat::Json => {
+                let mut value = serde_json::to_value(&report).map_err(|_| Error::Invalid)?;
+                if !unpriced.is_empty() {
+                    value["unpriced"] =
+                        serde_json::to_value(&unpriced).map_err(|_| Error::Invalid)?;
+                }
+                ("json", "application/json", json(&value)?)
+            }
             UsageExportFormat::Csv => {
                 let mut text = String::from(
-                    "backend_model,input_tokens,output_tokens,active_generation_ms,avg_tok_per_sec,source\r\n",
+                    "backend_model,input_tokens,output_tokens,active_generation_ms,avg_tok_per_sec,source,billing,usd\r\n",
                 );
                 for r in &report.attribution {
                     text.push_str(&format!(
-                        "\"{}\",{},{},{},{},{}\r\n",
+                        "\"{}\",{},{},{},{},{},included,0\r\n",
                         r.row_key.replace('"', "\"\""),
                         r.input_tokens,
                         r.output_tokens,
@@ -329,6 +406,22 @@ impl Kernel {
                         }
                     ));
                 }
+                for r in &unpriced {
+                    let source = match r.source {
+                        MeasurementSource::Exact => "exact",
+                        MeasurementSource::ObservedLocal => "observed_local",
+                        MeasurementSource::Estimated => "estimated",
+                    };
+                    text.push_str(&format!(
+                        "\"{}\",{},{},{},{},{},unknown_pricing,\r\n",
+                        r.row_key.replace('"', "\"\""),
+                        r.input_tokens,
+                        r.output_tokens,
+                        r.active_generation_ms,
+                        r.avg_tok_per_sec,
+                        source
+                    ));
+                }
                 ("csv", "text/csv", text)
             }
         };
@@ -338,7 +431,7 @@ impl Kernel {
             filename: format!("usage.{ext}"),
             mime_type: mime.into(),
             content,
-            row_count: report.attribution.len() as u32,
+            row_count: (report.attribution.len() + unpriced.len()) as u32,
         })
     }
 }

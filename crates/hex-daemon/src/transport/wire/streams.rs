@@ -247,6 +247,22 @@ impl Listener {
         subs: &mut Streams,
         timeout: Option<Duration>,
     ) -> Result<bool> {
+        // Expiration is a state change even when there is no traffic.
+        let metered = |s: &Sub| {
+            matches!(
+                s.topic,
+                StreamTopic::UsageMicroCard | StreamTopic::BackendStatus
+            )
+        };
+        let timeout = if subs.0.iter().any(metered) {
+            Some(
+                timeout
+                    .unwrap_or(Duration::MAX)
+                    .min(Duration::from_millis(500)),
+            )
+        } else {
+            timeout
+        };
         let ms = if subs.pending() {
             PollTimeout::ZERO
         } else {
@@ -259,6 +275,13 @@ impl Listener {
             PollFd::new(self.read.as_fd(), PollFlags::POLLIN),
         ];
         match poll(&mut fds, ms) {
+            Ok(0) if ms != PollTimeout::ZERO => {
+                for sub in &mut subs.0 {
+                    if metered(sub) {
+                        sub.dirty = true;
+                    }
+                }
+            }
             Ok(_) => {}
             Err(nix::errno::Errno::EINTR) => return Ok(false),
             Err(_) => return Err(Error::Stopped),
@@ -288,7 +311,7 @@ impl Sub {
             StreamTopic::UsageMicroCard => (
                 None,
                 vec![StreamPayload::UsageMicroCard {
-                    tick: k.store.db.call(|db| usage::tick(db))?,
+                    tick: k.live_meter()?.0,
                 }],
             ),
             StreamTopic::CuaGlobalStatus => {

@@ -102,7 +102,14 @@ impl Telemetry {
     pub(crate) fn fresh_subscription(&self, pool: Uuid) -> Result<Option<Subscription>> {
         let time = clock()? as i64;
         self.0.call(move |db| {
-            if !db.table_exists(None,"subscription_samples")? {
+            // A separate authorized collector may have created this table
+            // since this connection last ran a statement. Read the schema
+            // through SQLite so the connection refreshes its schema cookie.
+            let available: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='subscription_samples')",
+                [],|r|r.get(0),
+            )?;
+            if !available {
                 return Ok(None);
             }
             Ok(db.query_row(

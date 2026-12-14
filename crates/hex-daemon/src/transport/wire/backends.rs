@@ -159,11 +159,47 @@ impl Kernel {
         ));
         platform::inspect(a, &self.home()?, &path, profile, 1, pin)
     }
+    pub(super) fn quota_for(
+        &self,
+        route: &turns::providers::Route,
+    ) -> Result<Option<QuotaSnapshot>> {
+        if let Some(sample) = self
+            .telemetry
+            .fresh_subscription(uuid::Uuid::parse_str(&route.pool).map_err(|_| Error::Invalid)?)?
+        {
+            let reset_at_ms = sample.reset_ms.map(safe).transpose()?;
+            return Ok(Some(QuotaSnapshot {
+                backend_id: route.id.clone(),
+                host_id: ExecutionHostId::local(),
+                status: if sample.hard_skip {
+                    QuotaStatus::Exhausted { reset_at_ms }
+                } else if sample.remaining_bps < 1000 {
+                    QuotaStatus::Low
+                } else {
+                    QuotaStatus::Available
+                },
+                remaining_percent: Some(f32::from(sample.remaining_bps) / 100.),
+                remaining_units: None,
+                reset_at_ms,
+                source: MeasurementSource::Exact,
+                authoritative: true,
+                freshness_at_ms: safe(sample.observed_ms)?,
+            }));
+        }
+        Ok(None)
+    }
     pub(super) fn backends(&self, refresh: bool) -> Result<Vec<AgentBackendStatus>> {
         if !refresh {
             let cache = self.backends.lock().map_err(|_| Error::Stopped)?;
             if !cache.list.is_empty() {
-                return Ok(cache.list.clone());
+                let mut list = cache.list.clone();
+                drop(cache);
+                for backend in &mut list {
+                    if let Some(route) = self.providers.route(&backend.backend_id) {
+                        backend.quota = self.quota_for(route)?;
+                    }
+                }
+                return Ok(list);
             }
         }
         self.scan(None)
@@ -219,28 +255,7 @@ impl Kernel {
                             ProtocolState::Cli
                         };
                     }
-                    if let Some(sample) = self.telemetry.fresh_subscription(
-                        uuid::Uuid::parse_str(&route.pool).map_err(|_| Error::Invalid)?,
-                    )? {
-                        let reset_at_ms = sample.reset_ms.map(safe).transpose()?;
-                        b.quota = Some(QuotaSnapshot {
-                            backend_id: b.backend_id.clone(),
-                            host_id: b.host_id.clone(),
-                            status: if sample.hard_skip {
-                                QuotaStatus::Exhausted { reset_at_ms }
-                            } else if sample.remaining_bps < 1000 {
-                                QuotaStatus::Low
-                            } else {
-                                QuotaStatus::Available
-                            },
-                            remaining_percent: Some(f32::from(sample.remaining_bps) / 100.),
-                            remaining_units: None,
-                            reset_at_ms,
-                            source: MeasurementSource::Exact,
-                            authoritative: true,
-                            freshness_at_ms: safe(sample.observed_ms)?,
-                        });
-                    }
+                    b.quota = self.quota_for(route)?;
                     b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
                     b.capabilities.streaming = true;
                     b.capabilities.cancel_inflight = true;

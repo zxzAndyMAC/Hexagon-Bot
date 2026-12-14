@@ -12,6 +12,7 @@ use hex_agent::{
 use hex_telemetry::{timing::Generation, usage::UsageProjector};
 use std::collections::VecDeque;
 use uuid::Uuid;
+mod manual;
 mod port;
 mod project;
 mod tool;
@@ -24,7 +25,10 @@ pub(in crate::transport::wire) struct Runtime {
     pub providers: Providers,
 }
 #[derive(Clone, Default)]
-struct Control(std::sync::Arc<std::sync::Mutex<TurnCancel>>);
+struct Control(
+    std::sync::Arc<std::sync::Mutex<TurnCancel>>,
+    manual::Mailbox,
+);
 impl Control {
     fn cancel(&self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).cancel()
@@ -49,6 +53,11 @@ impl Drop for Workers {
     }
 }
 impl Workers {
+    pub(super) fn interrupt(&self, id: &TurnId) {
+        if let Some((token, _)) = self.0.get(id) {
+            token.cancel()
+        }
+    }
     pub(super) fn contains(&self, id: &TurnId) -> bool {
         self.0.contains_key(id)
     }
@@ -131,6 +140,7 @@ struct Host {
     cwd: Option<tempfile::TempDir>,
     counts: core::TokenCounts,
     completed: bool,
+    imported: Option<core::HandoffCapsule>,
 }
 struct Entropy([u8; 32]);
 impl core::Entropy for Entropy {
@@ -169,6 +179,7 @@ impl Host {
             projector: Default::default(),
             counts: Default::default(),
             completed: false,
+            imported: None,
         }
     }
     fn execute(&mut self) -> Result<()> {
@@ -178,16 +189,14 @@ impl Host {
             .map_err(|_| Error::Denied)?;
         let mut prompt = self.prompt(None)?;
         loop {
-            let stop = self.request(&mut runtime, prompt.clone())?;
-            if stop == agent::Stop::Completed {
+            let stop = self.request(&mut runtime, prompt.clone());
+            if !self.manual(&mut runtime)? && stop? == agent::Stop::Completed {
                 // A transport return cannot authorize completion. Require the
                 // reducer's committed outcome and, for native, the exit proof.
                 require(self.completed)?;
                 return self.complete();
             }
-            require(
-                self.output.is_empty() && self.reasoning.is_empty() && self.lane.receipt.is_none(),
-            )?;
+            require(self.output.is_empty() && self.lane.receipt.is_none())?;
             self.token = self.control.renew()?;
             self.bound = None;
             self.queue.clear();
@@ -221,22 +230,24 @@ impl Host {
                     },
                 )
                 .map_err(|_| Error::Stale)?;
-            let mut lane = self.lane.clone();
-            let token = self.token.clone();
-            (self.lane, prompt) = self.rt.store.db.write(move |db| {
-                lane.check(db)?;
-                require(!token.is_cancelled())?;
-                let capsule = lane.import_live(db)?;
-                journal::settle(db, &lane)?;
-                Ok((lane, capsule))
-            })?;
+            // Activate commits the import, watermark and next Start together.
             runtime
                 .control(self, Input::Activate)
                 .map_err(|_| Error::Stale)?;
+            prompt = self.imported.take().ok_or(Error::Stale)?;
         }
     }
     fn prompt(&self, kind: Option<DraftKind>) -> Result<core::HandoffCapsule> {
         let state = &self.lane.state;
+        let (through, timeline_digest) = if kind.is_none() {
+            let lane = self.lane.clone();
+            self.rt
+                .store
+                .db
+                .call(move |db| handoff::history(db, &lane))?
+        } else {
+            (0, String::new())
+        };
         Ok(core::HandoffCapsule::build(core::HandoffCapsuleInput {
             capsule_id: core::CapsuleId::from_uuid(uid()),
             session_id: state.session_id(),
@@ -244,7 +255,7 @@ impl Host {
             turn_id: state.turn_id(),
             source_epoch: state.epoch(),
             group_id: None,
-            high_watermark: core::Seq::ZERO,
+            high_watermark: core::Seq::new(through),
             policy_revision: core::Revision::initial(),
             goal: self.lane.text.clone(),
             constraints: vec![kind.map_or("Read only", DraftKind::instruction).into()],
@@ -258,7 +269,7 @@ impl Host {
             decisions: vec![],
             completed_tool_receipts: vec![],
             pending_effects: vec![],
-            timeline_digest: String::new(),
+            timeline_digest,
             identity_header: self.lane.identity.clone(),
             payload_bytes: vec![],
         }))
@@ -481,7 +492,10 @@ pub(in crate::transport::wire) fn generate(
     let mut host = Host::new(
         rt,
         lane,
-        Control(std::sync::Arc::new(std::sync::Mutex::new(token))),
+        Control(
+            std::sync::Arc::new(std::sync::Mutex::new(token)),
+            Default::default(),
+        ),
     );
     let mut runtime = agent::TurnRuntime::new(host.lane.state.clone());
     runtime

@@ -390,13 +390,14 @@ impl Kernel {
                 let _native = self.native.barrier.write().map_err(|_| Error::Denied)?;
                 let scope = workspace_scope_id.clone();
                 let _guard = self.logs.binding_change(None)?;
-                let (ack, interrupt) = self.store.db.write(move |db| {
+                let (ack, interrupt, turns) = self.store.db.write(move |db| {
                     workspace::revoke(db, &workspace_scope_id)?;
-                    turns::revoke(db, &workspace_scope_id)?;
+                    let turns = turns::revoke(db, &workspace_scope_id)?;
                     let ids = compose::revoke(db, &workspace_scope_id)?;
-                    Ok((A::WorkspaceUnbound { workspace_scope_id }, ids))
+                    Ok((A::WorkspaceUnbound { workspace_scope_id }, ids, turns))
                 })?;
                 drop(_guard);
+                self.turns.interrupt(turns)?;
                 self.native.stop(scope.as_str());
                 if let Some(online) = &self.online {
                     for id in &interrupt {

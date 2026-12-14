@@ -79,6 +79,8 @@ impl Decoder {
                     Plain
                 }
                 (Osc, 27) => Terminator,
+                // ESC followed by BEL invalidates this OSC but still ends it.
+                (Terminator, 7) => Plain,
                 (Terminator, _) => {
                     self.payload.clear();
                     self.payload.push(0);

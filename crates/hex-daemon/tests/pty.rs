@@ -193,3 +193,27 @@ fn raw_probe_replies_once_and_tail_rejects_cross_block_secrets() -> Test {
     assert!(tail.text.contains("okay") && !tail.text.contains("synthetic"));
     Ok(())
 }
+
+#[test]
+fn review_osc_invalid_escape_recovers_and_limits_whole_frames() {
+    let broken = b"\x1b]7501;state=done\x1b\x07visible\x1b]7501;state=working\x07";
+    let mut d = Decoder::default();
+    let mut text = vec![];
+    let mut events = vec![];
+    for byte in broken {
+        let f = d.feed(&[*byte], LogicalTime::new(0));
+        text.extend(f.text);
+        events.extend(f.events);
+    }
+    assert_eq!(text, b"visible");
+    assert!(matches!(events.as_slice(),[Event::Status(s)] if s.state=="working"));
+    for end in ["\x07", "\x1b\\"] {
+        for n in [4096, 4097] {
+            let start = "\x1b]7501;state=working:progress=";
+            let raw = format!("{start}{}{end}ok", "0".repeat(n - start.len() - end.len()));
+            let f = Decoder::default().feed(raw.as_bytes(), LogicalTime::new(1));
+            assert_eq!(f.events.len(), usize::from(n == 4096));
+            assert_eq!(f.text, b"ok");
+        }
+    }
+}

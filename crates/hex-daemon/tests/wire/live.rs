@@ -87,6 +87,9 @@ fn configure(c: &mut Peer, list: &[Value]) -> Test<SessionId> {
     c.direct()
 }
 fn accept(listener: &TcpListener) -> Test<TcpStream> {
+    Ok(accept_body(listener)?.0)
+}
+fn accept_body(listener: &TcpListener) -> Test<(TcpStream, String)> {
     listener.set_nonblocking(true)?;
     let start = Instant::now();
     let mut io = loop {
@@ -115,7 +118,7 @@ fn accept(listener: &TcpListener) -> Test<TcpStream> {
         .parse::<usize>()?;
     let mut buf = vec![0; n];
     io.read_exact(&mut buf)?;
-    Ok(io)
+    Ok((io, String::from_utf8(buf)?))
 }
 fn headers(io: &mut TcpStream) -> Test {
     io.write_all(
@@ -423,6 +426,7 @@ fn partial_duplicate_usage_then_cancelled_draft_is_billed_once() -> Test {
         ),
         (8, 3, 5)
     );
+    assert_eq!(kpi.cache_hit_ratio, 0.625);
     assert_eq!(kpi.live_tok_per_sec, 0.);
     d.stop()?;
     let d = Daemon::launch(h.path(), false)?;
@@ -1077,4 +1081,312 @@ fn old_draft_and_outbox_upgrade_without_fabricating_a_provider() -> Test {
     )?;
     assert!(upgraded && db.table_exists(None, "live_starts")?);
     Ok(())
+}
+
+#[test]
+fn review_thinking_then_structured_quota_activates_successor_only() -> Test {
+    let h = tempfile::tempdir()?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&a)?, direct(&b)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("think", timeline(&id), None)?;
+    c.chat(&id, "Please think")?;
+    let mut io = accept(&a)?;
+    headers(&mut io)?;
+    delta(&mut io, json!({"reasoning_content":"thinking"}))?;
+    io.write_all(b"data: {\"type\":\"error\",\"error\":{\"code\":\"insufficient_quota\"}}\n\n")?;
+    drop(io);
+    let mut next = accept(&b)?;
+    headers(&mut next)?;
+    delta(&mut next, json!({"content":"ready"}))?;
+    done(&mut next)?;
+    let events = p.turn("think", 1)?;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            StreamDeltaEvent::TurnStarted { .. },
+            StreamDeltaEvent::ReasoningDelta { .. },
+            StreamDeltaEvent::Switchover { .. },
+            StreamDeltaEvent::TurnStarted { .. },
+            StreamDeltaEvent::TextDelta { .. },
+            StreamDeltaEvent::TurnCompleted { .. }
+        ]
+    ));
+    d.stop()
+}
+
+#[test]
+fn review_revoke_interrupts_silent_live_and_rebind_never_restarts_it() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut owner = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let dir = h.path().join("workspace");
+    std::fs::create_dir(&dir)?;
+    let w = owner.bind(&dir)?;
+    c.cmd(C::BindWorkspace {
+        session_id: id.clone(),
+        workspace: w.clone(),
+    })?;
+    c.chat(&id, "Wait")?;
+    let mut io = accept(&l)?;
+    owner.unbind(&w)?;
+    closed(&mut io)?;
+    owner.bind(&dir)?;
+    assert!(c.load(&id)?.active_turns.is_empty());
+    assert!(l.accept().is_err());
+    d.stop()
+}
+
+#[test]
+fn review_second_start_failure_never_publishes_switch_or_watermark() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("activation", timeline(&id), None)?;
+    c.chat(&id, "Switch")?;
+    let mut io = accept(&l)?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    db.execute_batch("CREATE TRIGGER reject_start BEFORE INSERT ON live_starts BEGIN SELECT RAISE(ABORT,'injected'); END")?;
+    quota(&mut io, 429)?;
+    assert!(matches!(
+        p.turn("activation", 1)?.as_slice(),
+        [
+            StreamDeltaEvent::TurnStarted { .. },
+            StreamDeltaEvent::TurnFailed { .. }
+        ]
+    ));
+    for table in ["wire_imports_v1", "backend_bindings"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    db.execute_batch("DROP TRIGGER reject_start")?;
+    drop(db);
+    d.stop()?;
+    let d = boot(h.path(), json!(list))?;
+    assert!(!d.client()?.load(&id)?.summary.is_running);
+    d.stop()?;
+    assert!(l.accept().is_err());
+    Ok(())
+}
+
+#[test]
+fn review_manual_switch_and_next_turn_return_with_visible_history() -> Test {
+    let h = tempfile::tempdir()?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&a)?, direct(&b)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let bot = c.bots()?.remove(0).bot_id;
+    let switch = |turn_id, index: usize, policy| C::SwitchTurnBackend {
+        session_id: id.clone(),
+        bot_id: bot.clone(),
+        turn_id,
+        policy,
+        target_backend_id: BackendId::new(list[index]["id"].as_str().unwrap_or_default()),
+        target_model_id: "demo-chat".into(),
+    };
+    p.sub("switch", timeline(&id), None)?;
+    let t = c.chat(&id, "Question one")?.remove(0);
+    let mut first = accept(&a)?;
+    headers(&mut first)?;
+    delta(&mut first, json!({"reasoning_content":"thinking"}))?;
+    p.event("switch", 1)?;
+    p.event("switch", 2)?;
+    let ack = c.cmd(switch(
+        Some(t.clone()),
+        1,
+        MidTurnSwitchPolicy::AbortAndHandoff,
+    ))?;
+    assert!(matches!(
+        ack,
+        A::TurnBackendSwitched {
+            new_attempt_epoch: Some(_),
+            ..
+        }
+    ));
+    closed(&mut first)?;
+    let mut second = accept(&b)?;
+    assert!(
+        c.call(switch(
+            Some(t.clone()),
+            0,
+            MidTurnSwitchPolicy::AbortAndHandoff
+        ))?
+        .is_err()
+    );
+    assert!(a.accept().is_err());
+    c.cmd(switch(
+        Some(t.clone()),
+        1,
+        MidTurnSwitchPolicy::NextTurnOnly,
+    ))?;
+    headers(&mut second)?;
+    delta(&mut second, json!({"content":"Answer-one"}))?;
+    done(&mut second)?;
+    let events = p.turn("switch", 3)?;
+    assert!(
+        matches!(events.as_slice(),[StreamDeltaEvent::Switchover{trace,..},StreamDeltaEvent::TurnStarted{..},StreamDeltaEvent::TextDelta{..},StreamDeltaEvent::TurnCompleted{..}] if trace.reason==SwitchoverReason::ManualSwitch)
+    );
+    let t2 = c.chat(&id, "Question two")?.remove(0);
+    assert_ne!(t, t2);
+    let mut io = accept(&b)?;
+    headers(&mut io)?;
+    delta(&mut io, json!({"content":"Answer-two"}))?;
+    done(&mut io)?;
+    p.turn("switch", 7)?;
+    c.cmd(switch(None, 0, MidTurnSwitchPolicy::NextTurnOnly))?;
+    assert_ne!(c.chat(&id, "Question three")?.remove(0), t2);
+    let (mut io, body) = accept_body(&a)?;
+    assert!(body.contains("Answer-one") && body.contains("Answer-two"));
+    assert!(!body.contains("thinking"));
+    headers(&mut io)?;
+    delta(&mut io, json!({"content":"Answer-three"}))?;
+    done(&mut io)?;
+    assert!(matches!(
+        p.turn("switch", 10)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    d.stop()
+}
+
+#[test]
+fn review_unknown_billing_is_in_totals_and_exports_without_invented_subscription() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let mut p = d.client()?;
+    p.sub("mixed", timeline(&id), None)?;
+    assert_eq!(totals(&mut c)?.cache_hit_ratio, 0.);
+    c.chat(&id, "Never export this prompt")?;
+    let mut io = accept(&l)?;
+    headers(&mut io)?;
+    delta(&mut io, json!({"content":"unknown-cost"}))?;
+    done(&mut io)?;
+    let n = p.turn("mixed", 1)?.len() as u64;
+    for known in [false, true] {
+        if known {
+            c.chat(&id, "/demo code")?;
+            p.turn("mixed", n + 1)?;
+        }
+        let window = UsageWindow::OneHour;
+        let R::UsageReport { report } = c.query(Q::GetUsageReport {
+            window,
+            dimension: UsageAttributionDimension::BackendModel,
+        })?
+        else {
+            return Err("report".into());
+        };
+        assert_eq!(report.attribution.len(), usize::from(known));
+        assert_eq!(report.kpi.cost_source, MeasurementSource::Estimated);
+        assert_eq!(
+            report.kpi.total_output_tokens.get(),
+            4 + report
+                .attribution
+                .iter()
+                .map(|r| r.output_tokens.get())
+                .sum::<u64>()
+        );
+        assert_eq!(
+            report
+                .series
+                .iter()
+                .map(|p| p.output_tokens.get())
+                .sum::<u64>(),
+            report.kpi.total_output_tokens.get()
+        );
+        for format in [UsageExportFormat::Csv, UsageExportFormat::Json] {
+            let R::UsageExport { export } = c.query(Q::ExportUsageReport { window, format })?
+            else {
+                return Err("export".into());
+            };
+            assert_eq!(export.row_count, 1 + u32::from(known));
+            assert!(!export.content.contains("Never export"));
+            assert!(
+                export.content.contains("unknown_pricing") && export.content.contains("demo-chat")
+            );
+            if format == UsageExportFormat::Json {
+                let j: Value = serde_json::from_str(&export.content)?;
+                assert_eq!(j["unpriced"][0]["usd"], Value::Null);
+                assert_eq!(j["unpriced"][0]["output_tokens"], 4);
+            }
+        }
+    }
+    d.stop()
+}
+
+#[test]
+fn review_authoritative_quota_is_scoped_and_expires_in_query_and_subscription() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    configure(&mut c, &list)?;
+    let mut p = d.client()?;
+    p.sub("account", StreamTopic::UsageMicroCard, None)?;
+    let tick = |p: &mut Peer, n| -> Test<_> {
+        let StreamPayload::UsageMicroCard { tick } = p.event("account", n)? else {
+            return Err("tick".into());
+        };
+        Ok(tick.primary_remaining_percent)
+    };
+    assert!(tick(&mut p, 1)?.is_none());
+    let ledger = hex_daemon::telemetry_store::Telemetry::open(&h.path().join(".hexagon/v2/run"))?;
+    let gate = AuthGate::new([3; 32]);
+    let challenge = gate.challenge()?;
+    let proof = AppKey::new([3; 32]).prove(challenge.bytes());
+    let session = gate.accept(challenge, &proof)?;
+    let submit = |i: usize, sample: Value| -> Test {
+        let id = uuid::Uuid::parse_str(list[i]["id"].as_str().ok_or("id")?)?;
+        let token = gate.issue(&session, id, Op::Write, Duration::from_secs(1))?;
+        assert!(ledger.observe_subscription(
+            &gate,
+            &session,
+            token,
+            id,
+            hex_telemetry::quota::Source::AppServer,
+            &sample
+        )?);
+        Ok(())
+    };
+    submit(1, json!({"primary":{"usedPercent":80}}))?;
+    assert!(totals(&mut c)?.primary_quota.is_none());
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        + 3;
+    submit(0, json!({"primary":{"usedPercent":22.5,"resetsAt":reset}}))?;
+    assert!(
+        totals(&mut c)?.primary_quota.is_some(),
+        "missing query immediately after sample"
+    );
+    assert_eq!(tick(&mut p, 2).map_err(|_| "no fresh tick")?, Some(77.5));
+    let primary = totals(&mut c)?.primary_quota.ok_or("missing quota")?;
+    assert!(primary.authoritative && primary.backend_id.as_str() == list[0]["id"]);
+    assert_eq!(primary.remaining_percent, Some(77.5));
+    assert!(tick(&mut p, 3).map_err(|_| "no expiry tick")?.is_none());
+    assert!(totals(&mut c)?.primary_quota.is_none());
+    drop(ledger);
+    d.stop()
 }

@@ -44,6 +44,8 @@ impl Host {
         effects: &[Effect],
         event: Option<&agent::Event>,
     ) -> Result<()> {
+        let mailbox = self.control.1.clone();
+        let mut owner = mailbox.lock().map_err(|_| Error::Stopped)?;
         let tool = self.tool(event)?;
         let clock = self.now();
         let mut sample = None;
@@ -120,12 +122,14 @@ impl Host {
                     _ => SwitchoverReason::BackendUnavailable,
                 }
             }
+            None => SwitchoverReason::ManualSwitch,
             _ => SwitchoverReason::BackendUnavailable,
         };
         let notify = sample.is_some();
         let run = self.run.to_string();
         let stop = self.token.clone();
-        self.lane = self.rt.store.db.write(move |db| {
+        let (saved, imported) = self.rt.store.db.write(move |db| {
+            let mut imported = None;
             let a = &lane.active;
             let t = &a.summary;
             if let Some(point) = sample {
@@ -165,7 +169,7 @@ impl Host {
                 }
                 .save(db)?;
                 if stop.is_cancelled() || lane.check(db).is_err() {
-                    return Ok(lane);
+                    return Ok((lane, imported));
                 }
             }
             lane.check(db)?;
@@ -174,7 +178,7 @@ impl Host {
                 if matches!(effects.as_slice(), [Effect::StartAttempt { .. }]) {
                     compose::online::preview(db, id.clone(), "Generating draft".into())?;
                 }
-                return Ok(lane);
+                return Ok((lane, imported));
             }
             if let [
                 Effect::StartAttempt {
@@ -183,6 +187,11 @@ impl Host {
             ] = effects.as_slice()
             {
                 require(epoch.get() == t.attempt_epoch.get())?;
+                if lane.pending.is_some() {
+                    imported = Some(lane.import_live(db)?);
+                    journal::settle(db, &lane)?;
+                }
+                let a = &lane.active;
                 let command = journal::command(db, &lane, "live_start")?;
                 db.execute(
                     "INSERT INTO live_starts VALUES(?,0,?,?,?,?)",
@@ -195,6 +204,7 @@ impl Host {
                 )? {
                     lane.started(db)?;
                 }
+                return Ok((lane, imported));
             }
             if matches!(
                 effects.as_slice(),
@@ -206,11 +216,11 @@ impl Host {
                 let old = t.attempt_epoch.get();
                 lane.drain(db, effects, reason)?;
                 journal::switch(db, &mut lane, old)?;
-                return Ok(lane);
+                return Ok((lane, imported));
             }
             if let Some(tool) = tool {
                 lane.observe_tool(db, tool)?;
-                return Ok(lane);
+                return Ok((lane, imported));
             }
             if let Some(delta) = thinking {
                 a.emit(db, |seq| StreamDeltaEvent::ReasoningDelta {
@@ -248,8 +258,16 @@ impl Host {
                     },
                 )?;
             }
-            Ok(lane)
+            Ok((lane, imported))
         })?;
+        self.lane = saved;
+        if self.lane.draft.is_none() {
+            owner.lane = Some(self.lane.clone());
+        }
+        drop(owner);
+        if imported.is_some() {
+            self.imported = imported;
+        }
         self.completed |= completed;
         if self.lane.active.summary.state == TurnState::PausedUnknownSideEffect {
             self.token.cancel()

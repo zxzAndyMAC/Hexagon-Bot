@@ -109,6 +109,8 @@ struct Transfer {
     trace: SwitchoverTraceEvent,
     source_attempt: String,
     through: SafeU64,
+    #[serde(default)]
+    history: String,
     group: Option<GroupId>,
     workspace: WorkspaceScope,
     goal: String,
@@ -155,7 +157,11 @@ impl Transfer {
             decisions: vec![],
             completed_tool_receipts: receipts,
             pending_effects: vec![],
-            timeline_digest: format!("Through entry {}", self.through),
+            timeline_digest: if self.history.is_empty() {
+                format!("Through entry {}", self.through)
+            } else {
+                self.history.clone()
+            },
             identity_header: core::CapsuleIdentityHeader {
                 bot_id,
                 soul_rev: core::SoulRev::new(self.soul_rev),
@@ -290,6 +296,11 @@ impl Lane {
         let persisted = Active::get(db, &self.active.turn_id)?;
         require(persisted.summary == self.active.summary && persisted.session_id == s.session_id)?;
         let target = self.state.chain().slot(*slot_index).ok_or(Error::Invalid)?;
+        let history = if self.online {
+            history(db, self)?.1
+        } else {
+            String::new()
+        };
         let t = &mut self.active.summary;
         let trace = SwitchoverTraceEvent {
             session_id: s.session_id.clone(),
@@ -316,6 +327,7 @@ impl Lane {
             trace: trace.clone(),
             source_attempt: self.attempt.clone(),
             through: s.last_seq,
+            history,
             group: match s.target {
                 SessionTarget::GroupChat { group_id } => Some(group_id),
                 _ => None,
@@ -444,4 +456,42 @@ impl Lane {
         self.active.save(db)?;
         Ok(capsule)
     }
+}
+
+// Each HTTP request is stateless. Rebuild only this bot's committed exchanges,
+// excluding raw reasoning, receipts and messages addressed to another member.
+pub(super) fn history(db: &Connection, lane: &Lane) -> Result<(u64, String)> {
+    let a = &lane.active;
+    let s = SessionSummary::get(db, &a.session_id)?;
+    let mut q =
+        db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC LIMIT 128")?;
+    let mut lines = vec![];
+    let mut bytes = 0;
+    let mut own = false;
+    for row in q.query_map([a.session_id.as_str()], |r| r.get(0))? {
+        let entry: TimelineEntry = decode(row?)?;
+        let text = match entry.kind {
+            TimelineEntryKind::AssistantMessage { bot_id, text, .. }
+                if bot_id == a.summary.bot_id =>
+            {
+                own = true;
+                format!("assistant {text}")
+            }
+            TimelineEntryKind::UserMessage { text, mentions, .. }
+                if own && (mentions.is_empty() || mentions.contains(&a.summary.bot_id)) =>
+            {
+                own = false;
+                format!("user {text}")
+            }
+            TimelineEntryKind::WorkspaceChanged { .. } => break,
+            _ => continue,
+        };
+        bytes += text.len() + 1;
+        if bytes > 8192 {
+            break;
+        }
+        lines.push(text);
+    }
+    lines.reverse();
+    Ok((s.last_seq.get(), lines.join("\n")))
 }

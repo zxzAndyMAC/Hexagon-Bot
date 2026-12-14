@@ -436,3 +436,55 @@ fn message_cursor_cannot_skip_a_pending_earlier_projection() -> Test {
     assert!(db.indexed_messages(f.session, b)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn review_old_nonempty_outbox_alone_requires_trial_and_rollback() -> Test {
+    struct Reject(std::cell::Cell<bool>);
+    impl Observer for Reject {
+        fn reached(&self, w: Window) -> hex_daemon::Result<()> {
+            if w == Window::Prepared {
+                self.0.set(true);
+            }
+            if w == Window::Validated {
+                return Err(hex_daemon::Error::Denied);
+            }
+            Ok(())
+        }
+    }
+    for reject in [true, false] {
+        let d = tempfile::tempdir()?;
+        let db = Store::open(d.path())?;
+        let f = start(&db)?;
+        db.append(f, "keep")?;
+        drop(db);
+        let path = d.path().join("main.sqlite");
+        let c = rusqlite::Connection::open(&path)?;
+        assert!(c.table_exists(None, "live_starts")?);
+        c.execute_batch("ALTER TABLE outbox_effects RENAME TO newer;
+        CREATE TABLE outbox_effects(command BLOB PRIMARY KEY REFERENCES command_receipts(command) NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('index_message','append_note')));
+        INSERT INTO outbox_effects SELECT * FROM newer; DROP TABLE newer;")?;
+        let command: Vec<u8> =
+            c.query_row("SELECT command FROM outbox_effects", [], |r| r.get(0))?;
+        drop(c);
+        if reject {
+            let observer = Reject(std::cell::Cell::new(false));
+            assert!(upgrade::open(d.path(), &observer).is_err());
+            assert!(observer.0.get());
+        } else {
+            drop(Store::open(d.path())?);
+        }
+        assert!(std::fs::read_dir(d.path().join("snapshots"))?.count() >= 1);
+        let c = rusqlite::Connection::open(path)?;
+        assert_eq!(
+            c.query_row(
+                "SELECT instr(sql,'live_switch')>0 FROM sqlite_schema WHERE name='outbox_effects'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?,
+            !reject
+        );
+        assert_eq!(c.query_row("SELECT count(*) FROM outbox_effects JOIN command_receipts USING(command) WHERE command=? AND kind='index_message'",[command],|r|r.get::<_,i64>(0))?,1);
+    }
+    Ok(())
+}
