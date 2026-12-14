@@ -16,11 +16,12 @@ pub fn query(q: &Q, s: &S) -> bool {
         (Q::ProtocolInfo, S::ProtocolInfo { host, info }) => {
             host.is_local() && info.protocol_version == hex_protocol::PROTOCOL_VERSION
         }
-        (Q::ListSessions { .. }, S::SessionList { sessions }) => {
-            sessions.iter().all(|s| s.host_id.is_local())
-        }
+        (Q::ListSessions { .. }, S::SessionList { sessions }) => sessions
+            .iter()
+            .all(|s| s.host_id.is_local() && (s.workspace.is_unbound() || bound(&s.workspace))),
         (Q::LoadSession { session_id, .. }, S::SessionLoaded { snapshot }) => {
             snapshot.summary.host_id.is_local()
+                && (snapshot.summary.workspace.is_unbound() || bound(&snapshot.summary.workspace))
                 && session_id == &snapshot.summary.session_id
                 && snapshot.entries.iter().all(|entry| {
                     session_id == &entry.session_id
@@ -37,6 +38,7 @@ pub fn query(q: &Q, s: &S) -> bool {
                     .is_none_or(|r| r.host_id.is_local() && session_id == &r.session_id)
         }
         (Q::CuaGlobalSnapshot, S::CuaGlobalSnapshot { snapshot }) => local_snapshot(snapshot),
+        (Q::ListBoundWorkspaces, S::BoundWorkspaces { workspaces }) => workspaces.iter().all(bound),
         (Q::DebugLogStatus, S::DebugLogStatus { .. })
         | (Q::ListBots, S::BotList { .. })
         | (Q::ListGroups, S::GroupList { .. })
@@ -78,7 +80,39 @@ fn guide(id: &BackendId, g: &G, r: &R) -> bool {
     }
 }
 
-fn same_scope(a: &WorkspaceScope, b: &WorkspaceScope) -> bool {
+pub fn bound(scope: &WorkspaceScope) -> bool {
+    let (id, digest, label) = match scope {
+        WorkspaceScope::Unbound => return false,
+        WorkspaceScope::Directory {
+            scope_id,
+            dir_hash,
+            display_name,
+        } => (scope_id, dir_hash, display_name),
+        WorkspaceScope::GitRepo {
+            scope_id,
+            common_dir_hash,
+            display_name,
+            branch,
+            ..
+        } => {
+            if branch
+                .as_deref()
+                .is_some_and(|s| s.starts_with('/') || s.chars().any(char::is_control))
+            {
+                return false;
+            }
+            (scope_id, common_dir_hash, display_name)
+        }
+    };
+    let safe =
+        |s: &str| !s.is_empty() && !s.contains(['/', '\\']) && !s.chars().any(char::is_control);
+    safe(id.as_str())
+        && safe(label)
+        && digest.as_str().len() == 64
+        && digest.as_str().bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn same_scope(a: &WorkspaceScope, b: &WorkspaceScope) -> bool {
     use WorkspaceScope::*;
     match (a, b) {
         (Unbound, Unbound) => true,
@@ -105,13 +139,23 @@ fn same_scope(a: &WorkspaceScope, b: &WorkspaceScope) -> bool {
                 dir_hash: y,
                 ..
             },
-        ) => lhs == rhs && x == y,
+        ) => lhs == rhs && x == y && bound(b),
         _ => false,
     }
 }
 
 pub fn command(c: &C, a: &A) -> bool {
     match (c, a) {
+        (C::BindWorkspacePath { .. }, A::WorkspaceBound { scope }) => bound(scope),
+        (
+            C::UnbindWorkspace { workspace_scope_id },
+            A::WorkspaceUnbound {
+                workspace_scope_id: id,
+            },
+        ) => workspace_scope_id == id,
+        (C::CancelComposerDraft { draft_id }, A::ComposerDraftCancelled { draft_id: id }) => {
+            draft_id == id
+        }
         (
             C::CreateSession {
                 target, workspace, ..

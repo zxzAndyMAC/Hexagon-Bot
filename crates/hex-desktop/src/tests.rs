@@ -1,4 +1,5 @@
 mod offline_sample;
+mod scope;
 mod wire_contract;
 use super::*;
 use std::{path::PathBuf, time::Instant};
@@ -149,6 +150,7 @@ use wire::Peer;
 type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 struct Mock {
+    held: tokio::sync::Mutex<Vec<UnixStream>>,
     _temp: tempfile::TempDir,
     listener: UnixListener,
     peer: Arc<Peer>,
@@ -173,6 +175,7 @@ fn mock() -> Test<Arc<Mock>> {
         wire::random().map_err(|_| "rng")?,
     ));
     Ok(Arc::new(Mock {
+        held: Default::default(),
         _temp: temp,
         listener,
         peer,
@@ -360,9 +363,10 @@ async fn slow_write_does_not_block_query_or_emergency() -> Test {
                 result: QueryResponse::BotList { bots: vec![] },
             },
         )
-        .await
+        .await?;
+        Test::Ok(io)
     });
-    server?;
+    let _reader = server?;
     assert!(matches!(res, Ok(ServerFrame::QueryResult { .. })));
     let mut times = Vec::new();
     let host = Host::new(PathBuf::new(), PathBuf::new());
@@ -440,8 +444,8 @@ async fn slow_write_does_not_block_query_or_emergency() -> Test {
 
 #[tokio::test]
 async fn rejects_mismatched_or_oversized_replies() -> Test {
-    let m = mock()?;
     for n in [0, 65537, 1] {
+        let m = mock()?;
         let frame = query();
         let (res, server) = tokio::join!(Lane::Query.call(&m.peer, &frame), async {
             let mut io = m.accept(true).await?;
@@ -923,7 +927,6 @@ async fn no_cold_start_or_late_delivery_on_key() -> Test {
 
 #[tokio::test]
 async fn correlation_requires_matching_operation_and_entity() -> Test {
-    let m = mock()?;
     let stale = stop_ack("old-session".into(), CuaRunState::PausedForDecision);
     let mut wrong_scope = stop_ack("stop".into(), CuaRunState::PausedForDecision);
     if let ServerFrame::CommandAck {
@@ -988,14 +991,15 @@ async fn correlation_requires_matching_operation_and_entity() -> Test {
         } else {
             (Lane::Command, ErrorCode::UnknownSideEffectInFlight)
         };
+        let m = mock()?;
         let reply = exchange(&m, lane, &frame, &wrong).await?;
         assert_eq!(reply.err().map(|e| e.code), Some(code));
+        assert!(
+            timeout(Duration::from_millis(50), m.listener.accept())
+                .await
+                .is_err()
+        );
     }
-    assert!(
-        timeout(Duration::from_millis(50), m.listener.accept())
-            .await
-            .is_err()
-    );
     Ok(())
 }
 
@@ -1387,7 +1391,9 @@ async fn exchange(
     let (reply, server) = tokio::join!(lane.call(&m.peer, frame), async {
         let mut io = m.accept(true).await?;
         assert_eq!(&read(&mut io).await?, frame);
-        send(&mut io, response).await
+        send(&mut io, response).await?;
+        m.held.lock().await.push(io);
+        Test::Ok(())
     });
     server?;
     Ok(reply)
@@ -1412,7 +1418,6 @@ fn summary(workspace: WorkspaceScope) -> SessionSummary {
 
 #[tokio::test]
 async fn workspace_replies_bind_immutable_hashes_not_display_metadata() -> Test {
-    let m = mock()?;
     let repo = |hash: &str, dirty| WorkspaceScope::GitRepo {
         scope_id: "scope".into(),
         common_dir_hash: Sha256Hex::new(hash.repeat(64)),
@@ -1471,7 +1476,7 @@ async fn workspace_replies_bind_immutable_hashes_not_display_metadata() -> Test 
                     request_id: "bind".into(),
                     result,
                 };
-                let reply = exchange(&m, Lane::Command, &frame, &ack).await?;
+                let reply = exchange(mock()?.as_ref(), Lane::Command, &frame, &ack).await?;
                 if valid {
                     assert_eq!(reply, Ok(ack));
                 } else {
@@ -1491,7 +1496,6 @@ async fn workspace_replies_bind_immutable_hashes_not_display_metadata() -> Test 
 
 #[tokio::test]
 async fn load_session_checks_every_entry_and_nested_trace() -> Test {
-    let m = mock()?;
     let summary = summary(WorkspaceScope::Unbound);
     let frame = ClientFrame::Query {
         request_id: "load".into(),
@@ -1554,7 +1558,7 @@ async fn load_session_checks_every_entry_and_nested_trace() -> Test {
             request_id: "load".into(),
             result: QueryResponse::SessionLoaded { snapshot },
         };
-        let reply = exchange(&m, Lane::Query, &frame, &response).await?;
+        let reply = exchange(mock()?.as_ref(), Lane::Query, &frame, &response).await?;
         if valid {
             assert_eq!(reply, Ok(response));
         } else {

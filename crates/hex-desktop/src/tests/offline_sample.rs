@@ -1,6 +1,7 @@
 //! Opt-in, real child in a disposable HOME. Exercises the desktop transport
 //! independently of CUA availability. Never publish this peer to a WebView.
 mod d20;
+mod scope;
 use super::*;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -53,7 +54,7 @@ impl Sample {
         let ServerFrame::QueryResult { result, .. } = Lane::Query
             .call(&self.peer, &frame)
             .await
-            .map_err(|e| format!("{frame:?}: {e:?}"))?
+            .map_err(|e| format!("RPC error: {:?}", e.code))?
         else {
             return Err("query mismatch".into());
         };
@@ -64,10 +65,11 @@ impl Sample {
             request_id: request_id(),
             command,
         };
-        let ServerFrame::CommandAck { result, .. } = Lane::Command
-            .call(&self.peer, &frame)
-            .await
-            .map_err(|e| format!("{frame:?}: {e:?}"))?
+        let ServerFrame::CommandAck { result, .. } =
+            Lane::Command
+                .call(&self.peer, &frame)
+                .await
+                .map_err(|e| format!("RPC error: {:?}", e.code))?
         else {
             return Err("command mismatch".into());
         };
@@ -302,6 +304,7 @@ async fn group_draft_replay_edit_and_confirm_across_restart() -> Test {
         }
     };
     assert!(n >= 2 && edited_draft.complete);
+    assert!(sample.host.provider.is_none());
     assert_eq!(edited_draft.bots.len(), 2);
     edited_draft.bots[0].display_name = "Desktop edit".into();
     let confirm = CommandRequest::ConfirmComposeDraft {

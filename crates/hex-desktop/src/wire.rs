@@ -91,7 +91,8 @@ pub struct Peer {
     pub pid: u32,
     pub key: Secret,
     pub epoch: SafeU64,
-    ended: tokio::sync::watch::Sender<Option<End>>,
+    pub(crate) ended: tokio::sync::watch::Sender<Option<End>>,
+    pub links: crate::links::Links,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +108,7 @@ impl Peer {
             pid,
             key,
             epoch: SafeU64::ZERO,
+            links: Default::default(),
             ended: tokio::sync::watch::channel(None).0,
         }
     }
@@ -156,9 +158,15 @@ impl Peer {
     }
 
     pub async fn send(&self, io: &UnixStream, frame: &ClientFrame) -> Result<()> {
-        let data = encode(frame)?;
+        self.send_value(io, frame).await
+    }
+
+    pub(crate) async fn send_value(&self, io: &UnixStream, value: &impl Serialize) -> Result<()> {
+        self.send_bytes(io, &encode(value)?).await
+    }
+    pub(crate) async fn send_bytes(&self, io: &UnixStream, data: &[u8]) -> Result<()> {
         timeout(LIMIT, async {
-            let mut remaining = data.as_slice();
+            let mut remaining = data;
             while !remaining.is_empty() {
                 io.writable().await.map_err(|_| unavailable())?;
                 match self.try_live_write(None, || io.try_write(remaining)) {
@@ -266,7 +274,7 @@ pub async fn send(io: &mut UnixStream, frame: &ClientFrame) -> Result<()> {
         .map_err(|_| unavailable())?
 }
 
-async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
+pub(crate) async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
     // An idle subscription may be silent. Bound time from the first byte onward.
     let first = io.read_u8().await.map_err(|_| unavailable())?;
     timeout(LIMIT, async {
