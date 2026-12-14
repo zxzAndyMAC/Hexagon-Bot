@@ -117,20 +117,35 @@ impl Worktrees<'_> {
         let path = &c.path;
         let parent = path.parent().ok_or(Error::Invalid)?;
         let (dev, ino) = identity(path)?;
-        private(parent)?;
-        outside_git(parent)?;
         let base = data_root(&self.db.root).canonicalize()?.join("trash");
         private(&base)?;
         let mut dest = base.join("worktrees");
         private(&dest)?;
-        if observer.cross_volume() || dest.metadata()?.dev() != path.metadata()?.dev() {
+        let cross = observer.cross_volume() || dest.metadata()?.dev() != path.metadata()?.dev();
+        if cross {
             dest = parent.join(".hex-trash");
-            private(&dest).map_err(|_| Error::CrossVolumeRenameBlocked)?;
         }
-        outside_git(&dest)?;
-        if dest.metadata()?.dev() != path.metadata()?.dev() {
-            return Err(Error::CrossVolumeRenameBlocked);
-        }
+        let validate_stage = || -> Result<()> {
+            let validate = || -> Result<()> {
+                private(parent)?;
+                outside_git(parent)?;
+                private(&dest)?;
+                outside_git(&dest)?;
+                if dest.canonicalize()? != dest || dest.metadata()?.dev().to_string() != dev {
+                    return Err(Error::CrossVolumeRenameBlocked);
+                }
+                Ok(())
+            };
+            validate().map_err(|e| {
+                if cross {
+                    Error::CrossVolumeRenameBlocked
+                } else {
+                    e
+                }
+            })
+        };
+        validate_stage()?;
+        let stage_identity = identity(&dest)?;
         let trash = dest.join(&id);
         // Retain per-tree reflogs and private refs. Moving just this registration
         // frees the branch without pruning unrelated, possibly offline worktrees.
@@ -185,6 +200,14 @@ impl Worktrees<'_> {
                 || self.busy(c)?
             {
                 return Err(Error::Denied);
+            }
+            validate_stage()?;
+            if identity(&dest)? != stage_identity || trash.try_exists()? {
+                return Err(if cross {
+                    Error::CrossVolumeRenameBlocked
+                } else {
+                    Error::Denied
+                });
             }
             fs::rename(path, &trash)?;
             observer.moved();

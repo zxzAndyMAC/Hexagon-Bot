@@ -27,6 +27,8 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS managed_worktrees(
  id TEXT PRIMARY KEY, directory TEXT UNIQUE NOT NULL, admin TEXT NOT NULL,
  admin_identity TEXT NOT NULL,head TEXT NOT NULL,branch TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS shared_checkouts(
+ directory TEXT PRIMARY KEY NOT NULL, id TEXT UNIQUE NOT NULL);
  CREATE TABLE IF NOT EXISTS worktree_trash(
  id TEXT PRIMARY KEY,trash_path TEXT UNIQUE NOT NULL, dev TEXT NOT NULL,ino TEXT NOT NULL,
  original TEXT NOT NULL,admin TEXT NOT NULL,archive TEXT NOT NULL,ready INTEGER NOT NULL DEFAULT 0);
@@ -106,7 +108,6 @@ fn branch(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 struct State {
-    ids: HashMap<String, WorktreeId>,
     retired: HashMap<WorktreeId, WorktreeStateMachine>,
     leases: WorktreeLeaseManager,
     active: ActiveTurnGuard,
@@ -122,7 +123,6 @@ impl Default for Registry {
             reaper: Mutex::new(()),
             admission: Default::default(),
             state: Mutex::new(State {
-                ids: HashMap::new(),
                 retired: HashMap::new(),
                 leases: WorktreeLeaseManager::new(uuid()),
                 active: ActiveTurnGuard::new(),
@@ -191,6 +191,12 @@ impl<'a> Worktrees<'a> {
         )
     }
     pub fn select(&self, path: &Path) -> Result<Checkout> {
+        let _admission = self
+            .db
+            .scm
+            .admission
+            .try_read()
+            .map_err(|_| Error::Denied)?;
         self.local()?;
         if !path.is_absolute()
             || path.canonicalize()?.as_os_str() != path.as_os_str()
@@ -210,31 +216,28 @@ impl<'a> Worktrees<'a> {
         );
         let identity = workspace::fingerprint(path)?;
         let dir = identity.clone();
-        let (generation, managed) = self.db.db.write(move |db| {
+        let (generation, key, kind) = self.db.db.write(move |db| {
             selection.register(db)?;
             let key = db
                 .query_row(
                     "SELECT id FROM managed_worktrees WHERE directory=?",
-                    [dir],
+                    [&dir],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?;
-            Ok((workspace::generation(db, &id)?, key))
+            // Persist the ID with the device, inode and canonical path.
+            // A still-authorized handle can survive a writer reopen.
+            let (key,kind)=match key {
+                Some(key)=>(key,CheckoutKind::ManagedWorktree),
+                None=>{
+                    db.execute("INSERT INTO shared_checkouts VALUES(?,?) ON CONFLICT(directory) DO NOTHING",
+                        [&dir,&WorktreeId::from_uuid(uuid()).to_string()])?;
+                    (db.query_row("SELECT id FROM shared_checkouts WHERE directory=?",[dir],|r|r.get(0))?,CheckoutKind::SharedCheckout)
+                }
+            };
+            Ok((workspace::generation(db, &id)?, key,kind))
         })?;
-        let (key, kind) = match managed {
-            Some(s) => (
-                s.parse().map_err(|_| Error::Invalid)?,
-                CheckoutKind::ManagedWorktree,
-            ),
-            None => (
-                *self
-                    .state()?
-                    .ids
-                    .entry(identity.clone())
-                    .or_insert_with(|| WorktreeId::from_uuid(uuid())),
-                CheckoutKind::SharedCheckout,
-            ),
-        };
+        let key = key.parse().map_err(|_| Error::Invalid)?;
         let spec = WorktreeSpec::new(
             key,
             scope,
@@ -265,10 +268,15 @@ impl<'a> Worktrees<'a> {
         }
         let g = c.generation.clone();
         let dir = c.identity.clone();
+        let id = c.spec.worktree_id().to_string();
+        let managed = c.spec.kind() == CheckoutKind::ManagedWorktree;
         self.db.db.call(move |db| {
             if !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_paths WHERE generation=? AND directory=?)",
-                params![g, dir],
+                "SELECT EXISTS(SELECT 1 FROM workspace_paths WHERE generation=?1 AND directory=?2)
+                 AND CASE WHEN ?3 THEN (SELECT id FROM managed_worktrees WHERE directory=?2)=?4
+                 ELSE NOT EXISTS(SELECT 1 FROM managed_worktrees WHERE directory=?2)
+                  AND (SELECT id FROM shared_checkouts WHERE directory=?2)=?4 END",
+                params![g, dir, managed, id],
                 |r| r.get::<_, bool>(0),
             )? {
                 return Err(Error::Denied);
@@ -284,6 +292,12 @@ impl<'a> Worktrees<'a> {
             .collect())
     }
     pub fn turn(&self, c: &Checkout) -> Result<Active<'a>> {
+        let _admission = self
+            .db
+            .scm
+            .admission
+            .try_read()
+            .map_err(|_| Error::Denied)?;
         self.verify(c)?;
         let mut state = self.state()?;
         let id = c.spec.worktree_id();
@@ -354,7 +368,10 @@ impl<'a> Worktrees<'a> {
         st.active
             .check_git_mutation(id, c.spec.kind(), kind)
             .map_err(|_| Error::Denied)?;
-        if self.busy(c)? {
+        // The core guard enforces shared checkout policy. TurnStart and
+        // GitMutate are distinct lease slots, so enforce the physical
+        // checkout invariant for managed worktrees under the same lock.
+        if kind.is_destructive() && (st.active.active_turn_count(id) > 0 || self.busy(c)?) {
             return Err(Error::Denied);
         }
         let common = st

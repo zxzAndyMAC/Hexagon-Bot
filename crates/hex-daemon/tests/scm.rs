@@ -399,3 +399,108 @@ fn switched_branch_moved_head_and_external_checkout_are_preserved() -> Test {
     assert!(path.is_dir() && unmanaged.is_dir());
     Ok(())
 }
+
+#[test]
+fn reopened_shared_checkout_cannot_split_identity_or_active_lease() -> Test {
+    use hex_core::scm_worktree::GitMutationKind::*;
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let repo_path = root.join("repo");
+    repo(&repo_path)?;
+    let (gate, s) = host()?;
+    let db = Store::open(&root)?;
+    let old = db.worktrees(&gate, &s).select(&repo_path)?;
+    drop(db);
+    let db = Store::open(&root)?;
+    let git = db.worktrees(&gate, &s);
+    let current = git.select(&repo_path)?;
+    for (a, b) in [(&old, &current), (&current, &old)] {
+        let active = git.turn(a)?;
+        assert!(git.switch(b, "main").is_err());
+        for kind in [CheckoutBranch, Rebase, Rollback, Reset] {
+            assert!(git.check_mutation(b, kind).is_err());
+        }
+        drop(active);
+        git.switch(b, "main")?;
+    }
+    assert_eq!(old.spec().worktree_id(), current.spec().worktree_id());
+    Ok(())
+}
+
+#[test]
+fn managed_active_and_real_session_turn_fence_each_checkout() -> Test {
+    use hex_core::scm_worktree::GitMutationKind::*;
+    use hex_daemon::{ids::BackendId, memory::WorkspaceScope, store::Target};
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    let (gate, s) = host()?;
+    let db = Store::open(&root)?;
+    let git = db.worktrees(&gate, &s);
+    let shared = git.select(&main)?;
+    let tree = root.join("managed/topic");
+    git.create(&shared, &tree, "topic")?;
+    for (dir, name) in [(&tree, "topic"), (&main, "main")] {
+        let one = git.select(dir)?;
+        let two = git.select(dir)?;
+        let a = git.turn(&one)?;
+        let check = || -> Test {
+            assert!(git.switch(&two, name).is_err());
+            for kind in [CheckoutBranch, Rebase, Rollback, Reset] {
+                assert!(git.check_mutation(&two, kind).is_err());
+            }
+            Ok(())
+        };
+        check()?;
+        drop(a);
+        git.switch(&two, name)?;
+        let bot = db.bot(&[BackendId::fresh()])?;
+        let session = db.session(
+            Target::Direct(bot),
+            Some(WorkspaceScope::resolve(Some(dir))?),
+        )?;
+        let f = db.begin(session, bot)?;
+        check()?;
+        db.cancel(f)?;
+        for kind in [CheckoutBranch, Rebase, Rollback, Reset] {
+            git.check_mutation(&two, kind)?;
+        }
+        git.switch(&two, name)?;
+    }
+    Ok(())
+}
+#[test]
+fn unsafe_cross_volume_stage_preserves_registration_and_both_leases() -> Test {
+    use std::os::unix::fs::DirBuilderExt;
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    let (gate, s) = host()?;
+    let db = Store::open(&root)?;
+    let git = db.worktrees(&gate, &s);
+    let shared = git.select(&main)?;
+    let tree = root.join("managed/topic");
+    git.create(&shared, &tree, "topic")?;
+    let c = git.select(&tree)?;
+    let stage = root.join("managed/.hex-trash");
+    fs::DirBuilder::new().mode(0o700).create(&stage)?;
+    fs::write(stage.join(".git"), "unsafe")?;
+    assert!(matches!(
+        git.reclaim_observed(&c, Default::default(), &Fault(false)),
+        Err(hex_daemon::Error::CrossVolumeRenameBlocked)
+    ));
+    assert_eq!(git.lifecycle(&c)?, hex_core::WorktreeLifecycle::Active);
+    assert!(tree.join(".git").is_file());
+    assert!(git.list(&shared)?.contains(&tree));
+    git.switch(&c, "topic")?;
+    git.switch(&shared, "main")?;
+    drop(git.turn(&c)?);
+    fs::remove_file(stage.join(".git"))?;
+    assert!(
+        git.reclaim_observed(&c, Default::default(), &Fault(false))?
+            .is_dir()
+    );
+    Ok(())
+}

@@ -128,3 +128,38 @@ fn scoped_revalidation_and_quota_under_real_loopback_http() -> Test {
     assert_eq!(runs[0].status, CheckRunStatus::InProgress);
     Ok(())
 }
+
+#[test]
+fn a_queued_successor_without_a_timestamp_supersedes_old_cancelled_in_any_order() -> Test {
+    struct Rows(Vec<serde_json::Value>);
+    impl Http for Rows {
+        async fn send(&self, _: HttpRequest) -> ApiResult<HttpResponse> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({"check_runs":self.0}).to_string().into_bytes(),
+            })
+        }
+    }
+    let account = AccountScope::new("api.github.com", "fixture")?;
+    let mut rows = vec![
+        json!({"id":7,"name":"build","workflow_id":42,"run_attempt":2,"event":"push","started_at":"2026-09-01T12:00:00Z","status":"completed","conclusion":"cancelled"}),
+        json!({"id":8,"name":"build","workflow_id":42,"run_attempt":2,"event":"push","status":"queued","started_at":null}),
+        json!({"id":88,"name":"build","workflow_id":42,"run_attempt":1,"event":"push","status":"completed"}),
+        json!({"id":9,"name":"lint","workflow_id":42,"event":"push","started_at":"2026-09-01T13:00:00Z","status":"completed","conclusion":"cancelled"}),
+        json!({"id":11,"name":"lint","workflow_id":42,"event":"push","started_at":"2026-09-01T12:00:00Z","status":"in_progress"}),
+    ];
+    rows.push(rows[1].clone());
+    for _ in 0..2 {
+        let mut api = GitHub::new(Rows(rows.clone()));
+        let runs = run(api.checks(&account, "o/r", "deadbeef", UserInitiated))?;
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.run_id, r.status))
+                .collect::<Vec<_>>(),
+            [(8, CheckRunStatus::Queued), (9, CheckRunStatus::Cancelled)]
+        );
+        rows.reverse();
+    }
+    Ok(())
+}

@@ -225,6 +225,15 @@ impl<T: Http + Send> GitHub<T> {
         priority: RequestPriority,
     ) -> ApiResult<Vec<CheckRunSample>> {
         let mut runs = vec![];
+        let mut missing = std::collections::BTreeSet::new();
+        let group = |r: &CheckRunSample| {
+            (
+                r.pipeline_id.clone(),
+                r.trigger_event.clone(),
+                r.check_name.clone(),
+                r.attempt,
+            )
+        };
         for page in 1..=32 {
             let v = self
                 .fetch(
@@ -266,8 +275,8 @@ impl<T: Http + Send> GitHub<T> {
                             .parse()
                             .ok()
                     })
-                    .unwrap_or(run_id);
-                runs.push(CheckRunSample {
+                    .unwrap_or_default();
+                let sample = CheckRunSample {
                     run_id,
                     pipeline_id: pipeline,
                     trigger_event: row["event"].as_str().unwrap_or("unknown").into(),
@@ -279,13 +288,25 @@ impl<T: Http + Send> GitHub<T> {
                         .map_err(|_| ApiError::Malformed)?,
                     started_at: LogicalTime::new(started),
                     status,
-                });
+                };
+                if started == 0 {
+                    missing.insert(group(&sample));
+                }
+                runs.push(sample);
             }
             if rows.len() < 100
                 || v["total_count"]
                     .as_u64()
                     .is_some_and(|n| n <= runs.len() as u64)
             {
+                // Never rank an ISO timestamp against a run ID. Only for
+                // incomplete groups tie the time rank of this attempt, so
+                // core's run_id tie-break applies independent of page order.
+                for sample in &mut runs {
+                    if missing.contains(&group(sample)) {
+                        sample.started_at = LogicalTime::new(0);
+                    }
+                }
                 return Ok(dedupe_superseded_check_runs(&runs));
             }
         }
