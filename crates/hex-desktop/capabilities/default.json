@@ -1,11 +1,14 @@
 {
   "identifier": "default",
   "description": "Default capability for the main desktop window",
-  "windows": [
+  "local": true,
+  "webviews": [
     "main"
   ],
   "permissions": [
-    "core:default",
+    "allow-desktop",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-start-dragging"
   ]
 }

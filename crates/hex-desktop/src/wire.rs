@@ -1,0 +1,187 @@
+//! P1 mutual authentication and framing. No frame leaves the host before server proof.
+use crate::{Result, denied, invalid, unavailable};
+use hex_protocol::{ClientFrame, ErrorCode, ProtocolError, ServerFrame};
+use hmac::{Hmac, KeyInit, Mac};
+use nix::unistd::geteuid;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::{
+    fs::{self, Metadata},
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::Path,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    time::timeout,
+};
+use zeroize::Zeroizing;
+
+pub const LIMIT: Duration = Duration::from_secs(3);
+const MAX: usize = 65536;
+pub type Secret = Zeroizing<[u8; 32]>;
+
+pub fn random() -> Result<Secret> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    getrandom::fill(bytes.as_mut()).map_err(|_| denied())?;
+    Ok(bytes)
+}
+
+pub fn metadata(path: &Path) -> Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_symlink() && m.uid() == geteuid().as_raw() => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(denied()),
+    }
+}
+
+// Reject aliases at any depth, including a link above the final run directory.
+pub fn endpoint(run: &Path) -> Result<Option<(u64, u64)>> {
+    let Some(dir) = metadata(run)? else {
+        return Ok(None);
+    };
+    if !dir.is_dir()
+        || dir.mode() & 0o7777 != 0o700
+        || run.canonicalize().map_err(|_| denied())? != run
+    {
+        return Err(denied());
+    }
+    let Some(m) = metadata(&run.join("daemon.sock"))? else {
+        return Ok(None);
+    };
+    if !m.file_type().is_socket() || m.mode() & 0o7777 != 0o600 || m.nlink() != 1 {
+        return Err(denied());
+    }
+    Ok(Some((m.dev(), m.ino())))
+}
+
+pub fn verify_peer(uid: u32, pid: Option<i32>, owner: u32) -> Result<()> {
+    if uid != geteuid().as_raw() || pid.and_then(|p| u32::try_from(p).ok()) != Some(owner) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub struct Peer {
+    pub run: std::path::PathBuf,
+    pub pid: u32,
+    pub key: Secret,
+}
+
+impl Peer {
+    pub async fn connect(&self) -> Result<UnixStream> {
+        timeout(LIMIT, async {
+            let id = endpoint(&self.run)?.ok_or_else(unavailable)?;
+            let mut io = UnixStream::connect(self.run.join("daemon.sock"))
+                .await
+                .map_err(|_| unavailable())?;
+            // Tokio on Darwin calls LOCAL_PEEREPID and getpeereid on this exact fd.
+            let peer = io.peer_cred().map_err(|_| denied())?;
+            verify_peer(peer.uid(), peer.pid(), self.pid)?;
+            if endpoint(&self.run)? != Some(id) {
+                return Err(denied());
+            }
+            self.authenticate(&mut io).await?;
+            Ok(io)
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    async fn authenticate(&self, io: &mut UnixStream) -> Result<()> {
+        let mut nonce = [0; 32];
+        io.read_exact(&mut nonce).await.map_err(|_| unavailable())?;
+        let mac = Hmac::<Sha256>::new_from_slice(self.key.as_ref()).map_err(|_| denied())?;
+        let mut proof = mac.clone();
+        proof.update(&nonce);
+        let challenge = random()?;
+        let mut response = Zeroizing::new([0u8; 64]);
+        response[..32].copy_from_slice(&proof.finalize().into_bytes());
+        response[32..].copy_from_slice(challenge.as_ref());
+        io.write_all(response.as_ref())
+            .await
+            .map_err(|_| unavailable())?;
+        let mut tag = [0; 32];
+        io.read_exact(&mut tag).await.map_err(|_| unavailable())?;
+        let mut server = mac;
+        server.update(b"ready");
+        server.update(challenge.as_ref());
+        server.update(&nonce);
+        server.verify_slice(&tag).map_err(|_| denied())
+    }
+}
+
+// Only the lifecycle exchange accepts the legacy Ok response.
+#[derive(Serialize)]
+pub enum Control {
+    Shutdown,
+}
+#[derive(Deserialize)]
+enum ControlReply {
+    Ok,
+    Rejected,
+}
+
+pub fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut data = vec![0; 4];
+    serde_json::to_writer(&mut data, value).map_err(|_| invalid())?;
+    let len = data.len() - 4;
+    if !(1..=MAX).contains(&len) {
+        return Err(invalid());
+    }
+    data[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    Ok(data)
+}
+
+async fn write(io: &mut UnixStream, value: &impl Serialize) -> Result<()> {
+    io.write_all(&encode(value)?)
+        .await
+        .map_err(|_| unavailable())
+}
+
+pub async fn send(io: &mut UnixStream, frame: &ClientFrame) -> Result<()> {
+    timeout(LIMIT, write(io, frame))
+        .await
+        .map_err(|_| unavailable())?
+}
+
+async fn read(io: &mut UnixStream) -> Result<Vec<u8>> {
+    // An idle subscription may be silent. Bound time from the first byte onward.
+    let first = io.read_u8().await.map_err(|_| unavailable())?;
+    timeout(LIMIT, async {
+        let mut prefix = [first; 4];
+        io.read_exact(&mut prefix[1..])
+            .await
+            .map_err(|_| unavailable())?;
+        let len = u32::from_be_bytes(prefix) as usize;
+        if !(1..=MAX).contains(&len) {
+            return Err(invalid());
+        }
+        let mut bytes = vec![0; len];
+        io.read_exact(&mut bytes).await.map_err(|_| unavailable())?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+pub async fn receive(io: &mut UnixStream) -> Result<ServerFrame> {
+    let data = read(io).await?;
+    if let Ok(ControlReply::Rejected) = serde_json::from_slice(&data) {
+        return Err(ProtocolError::new(
+            ErrorCode::Unsupported,
+            "Daemon rejected frame",
+        ));
+    }
+    serde_json::from_slice(&data).map_err(|_| invalid())
+}
+
+pub async fn shutdown(peer: &Peer) -> Result<()> {
+    let mut io = peer.connect().await?;
+    write(&mut io, &Control::Shutdown).await?;
+    match serde_json::from_slice(&read(&mut io).await?) {
+        Ok(ControlReply::Ok) => Ok(()),
+        _ => Err(invalid()),
+    }
+}

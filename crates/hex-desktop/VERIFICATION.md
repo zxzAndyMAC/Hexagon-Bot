@@ -1,0 +1,166 @@
+# W1B-DESKTOP 本机验证
+
+2026-12-14，macOS 26.6.2 (25G83)，arm64，Rust 1.98.1。分支 `w1b/hex-desktop`，基点 `e35aeb872baedcda2e80633d4e4dcd0e03710acd`。D08 的本地配置将 target-dir 指向外盘 cargo-target，jobs 为 5。未清共享缓存。共享目录曾命中只有 Ping 的旧协议编译产物，以下运行用 CARGO_INCREMENTAL=0 使 Cargo 重新检查本工作区的 hex-protocol。系统未设置 CURL_CA_BUNDLE，使用系统 CA。DAG 用带 tomllib 的 Python 3.12.9。
+
+## 重跑
+
+从仓库根目录串行执行。实物步骤默认使用本轮 `43bc8ca6` 的 release 文件。重跑历史 `be6f1fac` 时须同时切换为对应可信实物与摘要 `c8c0a9ace9f80d0ca9940da27291215df5e714d0358bcedb779e518aabe7d117`。不可用共享路径当前内容自行生成预期值。
+
+```sh
+set -e
+export CURL_CA_BUNDLE="${CURL_CA_BUNDLE:-/etc/ssl/cert.pem}"
+export TMPDIR=/Volumes/HexagonBuildCache/tmp RUST_TEST_THREADS=6 CARGO_HTTP_CAINFO="$CURL_CA_BUNDLE"
+export PATH="/Users/andyzheng/miniconda3/bin:$PATH" CARGO_INCREMENTAL=0
+work=$(mktemp -d "$TMPDIR/dsk.XXXXXX")
+export HEX_MOCK_TIMINGS="$work/mock" HEX_TIMINGS="$work/real" HEX_TEST_DAEMON="$work/hex-daemon"
+nice -n 15 cargo fmt -p hex-desktop -- --check
+nice -n 15 cargo build -p hex-desktop --locked
+nice -n 15 cargo check --workspace --all-targets
+nice -n 15 cargo clippy --workspace --all-targets -- -D warnings
+nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings
+nice -n 15 python3 scripts/check-workspace-dag.py
+nice -n 15 cargo test -p hex-desktop -- --test-threads=6
+nice -n 15 cargo tree --locked -p hex-desktop --edges normal,build,dev --prefix none | grep '^hex-' | sort -u
+for i in 1 2 3 4 5; do
+  nice -n 15 cargo test -p hex-desktop terminal_ -- --test-threads=6
+done
+source_bin=/Volumes/HexagonBuildCache/cargo-target/release/hex-daemon
+digest=5b5a77f425c261b4728fb3f0b265015471231187530652b918de7e0f3259691e
+verify_desktop_artifact() {
+  test -f "$1" && test ! -L "$1" || return 1
+  test "$(nice -n 15 shasum -a 256 "$1" | cut -d' ' -f1)" = "$digest"
+}
+verify_desktop_artifact "$source_bin"
+nice -n 15 cp -p "$source_bin" "$HEX_TEST_DAEMON"
+verify_desktop_artifact "$source_bin"
+verify_desktop_artifact "$HEX_TEST_DAEMON"
+test "$(stat -f '%i' "$HEX_TEST_DAEMON")" != "$(stat -f '%i' "$source_bin")"
+rc=0
+nice -n 15 cargo test -p hex-desktop real_sidecar -- --ignored --test-threads=6 || rc=$?
+verify_desktop_artifact "$source_bin"
+verify_desktop_artifact "$HEX_TEST_DAEMON"
+test "$rc" = 0
+cat "$HEX_MOCK_TIMINGS"
+echo
+cat "$HEX_TIMINGS"
+# 可选的历史嵌入模式抽查，另需相应的可信实物
+# HEX_BUNDLED_DAEMON_SHA256="$digest" nice -n 15 python3 crates/hex-desktop/tests/embedded.py
+# nice -n 15 cargo build -p hex-desktop --locked
+unlink "$HEX_TEST_DAEMON"
+unlink "$HEX_MOCK_TIMINGS"
+unlink "$HEX_TIMINGS"
+rmdir "$work"
+```
+
+初版 d12944d 的 format、build、check、两次 Clippy、DAG、默认测试和单独实物测试均退出 0。DAG 的 workspace policy 与 resolved graph 均 OK。依赖树中工作区成员只有 hex-desktop 和 hex-protocol。Cargo.lock 原有包版本无变化。默认离线 13 通过，0 失败，1 个实物测试隔离。实物单跑 1 通过。
+
+## 初版实物与计时
+
+用 git show 只读对照 `be6f1fac31fe71da74327d183d9a7182bbb9827a` 的 hex-daemon main、transport、auth、tests/daemon.rs、benches/daemon.py 和 VERIFICATION.md。上方 SHA-256 来自该验证记录，外盘已有 release 文件及私有副本测试前后匹配。没有重新链接。桌面测试使用 debug 客户端，每轮新建临时 HOME 和空存储。计时从并发获取两次 peer 前起，到完成创建目录、派生进程、密钥交付、握手、首个 Ping 校验且两次调用均返回为止。每轮验证只得到同一自有实例，第二宿主无权接管或关闭，错误密钥被拒，原宿主仍能 Ping。真实订阅和全局急停均为 Unsupported。Shutdown 获 Ok、Child 退出、socket 消失。客户端没有使用私有 Since。
+
+| 采样 | 首样本 ms | 其余 9 次按顺序 ms | Ping N | P50 / P95 / P99 ms |
+| --- | ---: | --- | ---: | --- |
+| 候选副本第一次运行 | 142.086 | 45.375, 34.798, 33.223, 31.057, 37.804, 38.182, 31.218, 34.652, 34.769 | 1000 | 0.013792 / 0.024667 / 0.035334 |
+| 最终复跑 | 99.247 | 31.524, 27.976, 31.385, 30.300, 30.847, 31.256, 31.403, 30.247, 31.399 | 1000 | 0.013459 / 0.019458 / 0.028375 |
+
+单次启动 <100 ms 的目标有一次未达标，原因未拆分。每轮另开一条认证连接，连续 100 次从编码发出 Ping 前到解码校验 Pong 完成，排位取 ceil(N × q)。之前另一个开发中 debug 实物的首次副本曾为 1786 ms，第二次 95 ms，不并入候选统计。
+
+## 初版离线反例
+
+- Mock 使用临时 0700 目录、真实 macOS UDS 及独立服务端握手逻辑。100 次连接内 Ping P50 0.019500 ms，P99 0.109292 ms。保持慢命令未返回，同时让查询完成，再发 50 次急停。从创建请求前到 Mock 解码完整请求，含连接和握手，P50 0.107834 ms，P95 0.379417 ms，最大 0.447583 ms。未测物理按键至冻结。
+- 验证通道饱和、错误类型和关联 ID、错误证明后零帧、超长或空帧、权限与链接、UID 不匹配判断、外部 socket 与锁、启动取消。真实同 UID 走系统调用，异 UID 用注入值测试判定。拒绝、未知字符串、超时及断线均不重发写请求。
+- 两个 ID 独立恢复到 7 和 12，续订重复序号丢弃。默认取消不影响显式订阅。投递 2 失败仍从 1 续订。错误 ID 或载荷主题、永久拒绝都终止该流。
+
+## 初版 macOS 桥接抽查
+
+用仅本机回环的临时页面和独立标识，通过 TAURI_CONFIG 覆盖开发端口。将构建的 debug 桌面壳与已核验 release sidecar 并置在私有临时目录，HOME 和 CFFIXED_USER_HOME 指向其中的空目录。页面用 Tauri invoke 和事件监听依次调用状态、错路由 Ping、ListBots、全局急停、带 ID 的订阅与取消。两次启动均返回 connected、shortcut_registered=true，错路由 invalid_frame，查询与命令 unsupported，hex://server-frame 回传同 ID 的 unsupported 错误。仅观测到一个直接子进程 hex-daemon，两次均通过 NSRunningApplication 请求自有 PID 退出，退出 0，未留 socket。进程启动至页面上报状态为 3066 和 446 ms，含测试 HTTP 往返，不能作为正式 UI 首交互时延。
+
+进程定向合成按键未观察到 Carbon 全局回调。未向其他应用或系统全局投键，未验证物理按键、后台焦点或真实冻结。正式 ui/dist、视觉首帧、发布签名和整机内存仍待集成。真实 Query、Command、Stream 成功路径与急停生效由 W1-WIRE 验收。本票需要复审的边界为原生快捷键、可信同目录可执行文件、私有管道和退出归属，无协议类型变更。
+
+## 第一轮复核修复 b019dbf
+
+基于 `d12944d848fc8676724a226836e3a77540cb0c3d` 追加，未改协议、锁文件或打包凭证。上面的重跑命令包含新增的嵌入抽查。以下均为本次修复的结果。
+
+| 最终门禁 | 退出码 | 结果 |
+| --- | ---: | --- |
+| cargo fmt、cargo build --locked | 0、0 | 仅 hex-desktop |
+| cargo check --workspace --all-targets | 0 | 全工作区 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 未压制告警 |
+| 同一 Clippy 加 --locked | 0 | 锁定依赖 |
+| python3 scripts/check-workspace-dag.py | 0 | workspace policy 与 resolved graph 均 OK，cargo tree 含 build/dev 也只有 hex-protocol 一个工作区依赖 |
+| cargo test -p hex-desktop -- --test-threads=6 | 0 | 23 通过，0 失败，1 实物测试隔离 |
+| real_sidecar 单跑 | 0 | 1 通过，含错误密钥拒绝、外部实例隔离、真实拒绝及退出回收 |
+| tests/embedded.py | 0 | 两轮 WKWebView 退出 0，socket 均消失 |
+
+### 反例与修复
+
+1. 原先同 request_id 可错配结果。现在对照 frames.rs 逐个配对操作与结果，只比较可回显的实体与范围。ListBots 收 GroupList、异会话 GetCuaRun、DeleteBot 收 GroupDeleted 或异 ID BotDeleted、旧会话 CancelTurn、旧运行 CUA 控制和过期急停回执均被拒绝。错读为 InvalidFrame，已发写入的未知或错配结果为 UnknownSideEffectInFlight，明确拒绝保留错误。拒绝、断线、未知回执和超时都不重放。
+2. 原先握手 EOF 被当成证明错误。现在断线重新建立连接并全程双向认证，测试中断在收到客户端证明后，重连只续订到已投递的 42。完整错误 MAC 立即拒绝且不发请求。错误密钥时真实服务端可直接关连接，EOF 本身不证明身份。终止标记在错误投递前可见，测试阻塞旧任务的错误回调并立即用同 ID 新订阅，后者仍可独立取消。匿名按主窗和主题幂等，变更初始游标冲突，未知主题由强类型反序列化拒绝。最多 12 条流，每条串行读一帧并同步提交，不另建无界宿主队列。第 13 条被拒，投递失败不前移游标。JS 消费确认不在当前契约内。
+3. 原先急停可等待启动锁。现在原生回调首行取时间，捕获已验证实例，按钮、原生键各自预留一个名额。异步排队、连接、握手和完整写入共享 200 ms 预算，超时立即停止继续写入并告警。慢命令保持未完成时，50 次注入 Pressed 和 Released 经过与原生回调相同的 on_key、调度与握手，到 Mock 解码完帧，P50 / P95 / 最大值为 0.267750 / 0.471958 / 0.771333 ms。额外 60 ms 握手延迟计入预算，未收到第二帧。阻塞握手用尽预算后无业务帧，已超时调度不连接，未就绪按键不会迟发给新实例。Mock 连接内 100 次 Ping P50 / P99 为 0.044792 / 0.089083 ms。
+4. 原先自定义入口与随包二进制缺少显式约束。新增本地能力清单与主窗来源检查，导航和事件发送也复用相同条件。托盘和页面加载共用就绪判断。开发端口、嵌入 scheme、错误端口、错误标签、外部域名及凭据 URL 均有单测。嵌入和发布模式只认应用目录内、与编译期可信摘要匹配的实物，校验类型、属主、权限、路径、SHA-256，并在启动前后检查文件身份。测试缺 pin、内容替换、目录不符与链接均被拒。
+5. 发现启动轮询有固定的 2 ms 休眠，已调为请求 100 µs，实际精度受 Tokio 与调度影响。没有提前结束计时，也没有清系统缓存。新采样如下。
+
+### 同口径实物复测
+
+仍使用历史 be6f1fac 的 release 候选和同一 SHA-256，副本为新复制、非新链接。每次新建 HOME 和空存储，从首次并发获取 peer 前到两次均返回且首个认证 Ping 验证完成。每组 10 次，首个样本保留。各轮另测 100 次连接内 Ping，合计每组 1,000 次。
+
+| 轮次 | 首次 ms | 后续 9 次 ms（采集顺序） | Ping P50 / P95 / P99 ms |
+| --- | ---: | --- | --- |
+| 新副本 | 635.778 | 44.373, 51.893, 46.718, 47.386, 46.965, 47.291, 37.614, 37.421, 44.336 | 0.013667 / 0.022208 / 0.031292 |
+| 最终复跑 | 168.981 | 94.201, 45.839, 46.229, 43.739, 38.248, 46.217, 44.802, 44.526, 26.473 | 0.013584 / 0.021375 / 0.031292 |
+
+| 首样本分段 ms | 目录与预检 | spawn | 交付密钥至 socket 可用 | 连接与双向证明 | 首个 Ping |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 新副本 | 0.416 | 1.530 | 625.865 | 1.716 | 6.077 |
+| 最终复跑 | 0.167 | 0.652 | 167.860 | 0.143 | 0.120 |
+
+总时间另含锁获取、发布 peer 等少量开销。原 142.086 ms 首样本及本次两轮首样本均超 100 ms。等待阶段占本次两轮首样本的 98% 以上，其中包含系统装载、后端初始化、轮询与调度，未进一步归因。上述客户端为 debug 测试程序，嵌入发布的摘要计算没有混入此口径。
+
+### 嵌入抽查与未证边界
+
+独立脚本只在临时目录产生页面与应用布局，使用 debug + custom-protocol 和真实 WKWebView。临时 TAURI_CONFIG 更改页面目录与应用标识，为本机随机端口的结果收集器加一条 connect-src。主窗实际调用协议版本、状态、订阅、取消、急停。合法实物就绪后组合键注册成功，真实订阅事件和急停明确 unsupported，未知主题被拒。尝试跨源导航未到达收集器，原页面仍可调用本地命令。第二轮以同名、同属主的另一可执行文件替换副本，返回 unauthorized，未注册快捷键。未改正式签名，未用正式 UI。发布管线须为最终签名实物提供可信摘要，正式签名包及系统级装载验证仍需集成验收。
+
+**全局活动契约仍有缺口。** 当前协议没有包含全部 CUA 运行的权威初始快照、代际、同步屏障和开始前确认。CuaEmergencyStopAck 也不回显 session_id。不能把单个运行 Idle、流失联或拒绝当作全局空闲。当前在自有 daemon 鉴权并通过 Ping 后注册，确认 Child 退出或宿主退出后释放，受管进程内空闲时仍可能占键。建议通过 W1-WIRE 提供全局活动代际和启动前注册确认，见 README。物理组合键、真实冻结、正式 UI 和真实后端三通道成功仍未验证。
+
+## 第二轮复核修复与 43bc8ca6 实物复测
+
+追加于 `b019dbfaad1c14758b60adb2f0e8e8b79aab3c6b`。沿用 D08 环境和上方命令，重型检查串行。工作区、协议和依赖边界不变。
+
+| 检查 | 退出码 | 结果 |
+| --- | ---: | --- |
+| cargo fmt -p hex-desktop -- --check 与 cargo build -p hex-desktop --locked | 0、0 | 通过 |
+| cargo check --workspace --all-targets | 0 | 通过 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 通过 |
+| 同一 Clippy 增加 --locked | 0 | 通过 |
+| python3 scripts/check-workspace-dag.py | 0 | workspace policy 和 resolved graph 均 OK，含测试和构建依赖的工作区树只有 hex-desktop 与 hex-protocol |
+| cargo test -p hex-desktop -- --test-threads=6 | 0 | 28 通过，0 失败，实物 1 项隔离 |
+| terminal_ 定向串行重跑 | 0 | 5 轮，每轮 2 项通过 |
+| real_sidecar -- --ignored --test-threads=6 | 0 | 1 通过，28 项过滤 |
+
+### 终止、取消与 ID 复用
+
+第一轮只覆盖回调已经送出错误后停住的场景。旧任务在投递前标记终止时，其他订阅可能提前清掉该条目。现在每次订阅独享完成通知。进入错误投递后仍保留原条目，直到宿主 emit 返回且收发循环结束。同 ID 的取消或复用仅等待这次任务，等待时不持有订阅表锁，旧等待者恢复后也不按 ID 删除条目。
+
+- `terminal_before_delivery_fences_cancel_and_reuse_per_id` 阻塞在错误入队前。先订阅其他 ID，再使旧 ID 取消与重订都进入等待，验证其他 ID 仍可接收和取消。放行后新订阅才返回，延迟完成的旧取消不影响新订阅收发与取消。
+- `terminal_notification_allows_immediate_id_reuse` 在模拟入队后、宿主回调返回前阻塞，收到通知即可发起重订。重订等宿主返回后才完成，不等待 JS 响应。Tauri 的 emit_to 返回不保证 WebView 已消费事件。UI 若需跨队列隔离，须使用不同 ID 并过滤旧事件。
+
+### 关联校验与并发急停
+
+按冻结的 session.rs 和 bot_group.rs 比较身份字段。创建、绑定和切换工作区时，同 scope_id 异 common_dir_hash 或 dir_hash 的回执均返回 UnknownSideEffectInFlight，显示名或脏文件数变化仍接受。LoadSession 逐条校验 entries 和 SwitchoverNotice.trace 的 session_id，异会话返回 InvalidFrame。DraftDelta.partial 和 DraftReady.draft 的 draft_id 必须同时匹配事件外层与订阅主题。UDS 测试先投递 seq 1，再对 seq 2 分别注入内层错、外层错、两层同错，均拒绝且游标停在 1。
+
+同一原生急停名额保持首个回执未决，第二次按下立即返回 RateLimited，无第二条连接或延后重放，首次回执后名额释放。慢写期间 50 次注入快捷键回调到 Mock 解码完成的 P50 / P95 / 最大值为 0.125625 / 0.149250 / 0.161375 ms。Mock 连接内 100 次 Ping P50 / P99 为 0.017750 / 0.026583 ms。
+
+### 新候选独立样本
+
+后端实测源 `43bc8ca69c8b6bdf31a756058052cc1880400a54`，文档提交 `f7a4714b8eef2ebca3c3cf59948d04cf2e106413` 仅变更后端说明和验证记录。预期 SHA-256 为 `5b5a77f425c261b4728fb3f0b265015471231187530652b918de7e0f3259691e`。共享 release 源复制前、复制后、测试后和私有运行副本复制后、测试后共五次核对全部一致，副本与源 inode 不同。本次为已链接实物的新副本，未重新链接、未清缓存。
+
+与历史桌面样本同口径。每轮全新临时 HOME 和存储，从两次并发获取 peer 前到验证首次 Pong 且两次获取均返回。每轮另开认证连接做 100 次 Ping，10 轮合计 1,000 次。两版本分列，不合并统计。
+
+| 桌面新副本 | 首次就绪 ms | 后续 9 次就绪 ms（采集顺序） | Ping P50 / P95 / P99 ms |
+| --- | ---: | --- | --- |
+| be6f1fac 第一轮分段测试（历史） | 635.778 | 44.373, 51.893, 46.718, 47.386, 46.965, 47.291, 37.614, 37.421, 44.336 | 0.013667 / 0.022208 / 0.031292 |
+| 43bc8ca6 本轮 | 570.379 | 27.186, 22.309, 24.650, 23.272, 31.245, 25.414, 15.840, 17.021, 26.465 | 0.020875 / 0.136375 / 0.237541 |
+
+本轮首样本按毫秒拆分为预检 0.840209、spawn 4.004333、密钥交付至 socket 可用 558.553542、连接及双向握手 1.417541、首个 Ping 5.358542。总时长 570.379250 ms 还包括锁获取和发布等开销，等待占 97.93%。首次仍超过 100 ms，后续 9 次中位数 24.650458 ms，均低于 100 ms。Ping 最大 0.507750 ms，P99 满足 1 ms 目标。原始 142.086 ms 及各轮超标样本均保留，冷首启交由后端与集成继续排查。
+
+每轮核对同一受管进程、外部宿主拒绝接管、错误密钥无法认证、正确密钥双向握手及 Ping、默认订阅和全局急停真实 Unsupported、Shutdown 返回 Ok、自有 Child 退出并删除 socket。测试后检查 10 个采样 PID 均已退出。临时目录及私有副本已清理。未增加 W1-WIRE 成功路径。本轮沿用已接受的受管实例鉴权后注册与确认退出释放例外，不声称验证了物理按键、真实冻结、正式 UI 或发布签名包。

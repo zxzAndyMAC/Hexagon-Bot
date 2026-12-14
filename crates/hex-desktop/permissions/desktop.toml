@@ -1,0 +1,7 @@
+[[permission]]
+identifier = "allow-desktop"
+description = "Main local WebView protocol operations"
+commands.allow = [
+  "protocol_version", "hex_connection_status", "hex_query", "hex_command",
+  "hex_stream_subscribe", "hex_stream_unsubscribe"
+]
