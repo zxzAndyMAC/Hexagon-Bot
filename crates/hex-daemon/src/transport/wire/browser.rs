@@ -64,8 +64,22 @@ pub(in crate::transport) struct Browser {
 }
 #[derive(Default)]
 struct Slot {
+    verification: Option<std::thread::JoinHandle<Option<br::BrowserDriver>>>,
     driver: Option<br::BrowserDriver>,
     active: Option<Active>,
+}
+impl Slot {
+    fn finish_verification(&mut self) {
+        if let Some(worker) = self.verification.take() {
+            // Failed verification or a failed worker disables only browsing.
+            self.driver = worker.join().ok().flatten();
+        }
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.finish_verification();
+    }
 }
 struct Active {
     owner: Owner,
@@ -94,8 +108,18 @@ impl Browser {
         let app = crate::upgrade::data_root(root).join("Google Chrome for Testing.app");
         // Installation is optional. Keep the launch gate (or its absence)
         // for this entire daemon epoch, including after a failed cleanup.
-        self.slot.lock().map_err(|_| Error::Stopped)?.driver =
-            br::BrowserDriver::verify(&app, root).ok();
+        // Resolve the installation once, before publishing the endpoint.
+        // A large pinned bundle can exceed the desktop bootstrap budget.
+        // Start verification now, independently of any future RPC, without
+        // holding up authentication, SQLite, or other service channels.
+        if let Ok(app) = app.canonicalize() {
+            let root = root.to_owned();
+            self.slot.lock().map_err(|_| Error::Stopped)?.verification =
+                std::thread::Builder::new()
+                    .name("browser-verify".into())
+                    .spawn(move || br::BrowserDriver::verify(&app, &root).ok())
+                    .ok();
+        }
         Ok(())
     }
     fn publish(
@@ -266,6 +290,8 @@ impl Kernel {
             browser.publish(&owner, State::Opening, None, None)?;
             self.changes.notify();
             let opened = (|| {
+                slot.finish_verification();
+                require(self.browser_owner(s, &id)? == owner)?;
                 let driver = slot
                     .driver
                     .as_ref()

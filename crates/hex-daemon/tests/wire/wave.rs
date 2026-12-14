@@ -391,8 +391,20 @@ fn wave_browser_lifecycle_and_csp() -> Test {
         h.path().join(".hexagon/v2/Google Chrome for Testing.app"),
     )?;
     d.stop()?;
+    let started = Instant::now();
     let d = Daemon::launch(h.path(), false)?;
     let mut stream = d.client()?;
+    stream.epoch()?;
+    let elapsed = started.elapsed();
+    writeln!(
+        std::io::stderr(),
+        "HEX_WAVE_BROWSER authenticated boot {elapsed:?}"
+    )?;
+    // The desktop bootstrap budget includes authentication. Hashing the
+    // optional browser installation must not withhold all other channels.
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(children(d.0.id())?.is_empty());
+    gone(&[], &root)?;
     stream.sub(
         "browser",
         StreamTopic::BrowserStatus {
