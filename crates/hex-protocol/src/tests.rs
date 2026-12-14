@@ -11,8 +11,7 @@ use crate::*;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn bindings_ts_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/protocol-ts/src/bindings.ts")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/protocol-ts/src/bindings.ts")
 }
 
 fn roundtrip<T>(value: &T) -> Result<String, Box<dyn std::error::Error>>
@@ -29,7 +28,10 @@ where
 fn typescript_bindings_zero_drift() -> TestResult {
     let first = export_typescript()?;
     let second = export_typescript()?;
-    assert_eq!(first, second, "TypeScript export must be byte-deterministic");
+    assert_eq!(
+        first, second,
+        "TypeScript export must be byte-deterministic"
+    );
 
     assert!(first.starts_with(TYPESCRIPT_BINDINGS_HEADER));
     assert!(first.contains("export type ClientFrame ="));
@@ -195,7 +197,9 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
 
     let mut total_bytes = 0_usize;
     total_bytes += roundtrip(&send_frame)?.len();
-    for frame in [&ack_frame, &started, &tool_read, &delta_1, &delta_2, &completed] {
+    for frame in [
+        &ack_frame, &started, &tool_read, &delta_1, &delta_2, &completed,
+    ] {
         total_bytes += roundtrip(frame)?.len();
     }
 
@@ -351,10 +355,12 @@ fn d09_three_axis_orthogonal_state_derives_four_ui_primary_states() -> TestResul
 #[test]
 fn three_channel_frames_and_phase2_seams_roundtrip() -> TestResult {
     assert!(ExecutionHostId::local().is_local());
-    assert!(!ExecutionHostId::RemoteHost {
-        host_id: "mac-studio-01".to_owned()
-    }
-    .is_local());
+    assert!(
+        !ExecutionHostId::RemoteHost {
+            host_id: "mac-studio-01".to_owned()
+        }
+        .is_local()
+    );
 
     let ts = SafeU64::new(1_765_700_000_000)?;
     let session_id = SessionId::new("01960c1a-0000-7000-8000-000000000001");
@@ -615,7 +621,10 @@ fn cua_global_epoch_four_state_stop_resync_and_debug_log_rpcs_roundtrip() -> Tes
     // 1. Daemon instance epoch on ProtocolVersionInfo, Pong, and StreamEvent
     let proto_info = ProtocolVersionInfo::for_instance(epoch);
     assert_eq!(proto_info.daemon_instance_epoch, epoch);
-    assert_eq!(ProtocolVersionInfo::current().daemon_instance_epoch, SafeU64::ZERO);
+    assert_eq!(
+        ProtocolVersionInfo::current().daemon_instance_epoch,
+        SafeU64::ZERO
+    );
     let _ = roundtrip(&ServerFrame::QueryResult {
         request_id: RequestId::new("q-proto"),
         result: QueryResponse::ProtocolInfo {
@@ -975,6 +984,10 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "bot_group.rs",
         "backend_telemetry.rs",
         "cua_browser.rs",
+        "scm_github.rs",
+        "harness_mcp.rs",
+        "pty_terminal.rs",
+        "upgrade_recovery.rs",
         "frames.rs",
     ] {
         let content = fs::read_to_string(src_dir.join(file_name))?;
@@ -987,8 +1000,8 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
     }
 
     // Also audit `packages/protocol-ts/src/index.ts` for blacklisted terms and duplicate type definitions.
-    let ts_index_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/protocol-ts/src/index.ts");
+    let ts_index_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/protocol-ts/src/index.ts");
     let ts_index = fs::read_to_string(&ts_index_path)?;
     assert!(
         ts_index.contains("export type * from \"./bindings\";"),
@@ -1005,5 +1018,1059 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn w2a_builtin_browser_rpc_and_stream_roundtrip() -> TestResult {
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e10");
+    let epoch = SafeU64::from_u32(2);
+    let ts = SafeU64::new(1_765_700_100_000)?;
+    let viewport = BrowserViewport {
+        width: 1280,
+        height: 800,
+        dpr_milli: 2_000,
+    };
+    let frame_id = FrameId {
+        session_id: session_id.clone(),
+        target_generation: SafeU64::from_u32(1),
+        document_epoch: SafeU64::from_u32(3),
+        sequence: SafeU64::from_u32(7),
+    };
+    let point = ImagePoint {
+        x: 320.5,
+        y: 180.25,
+        width: 1280.0,
+        height: 800.0,
+    };
+    let frame_summary = BrowserFrameSummary {
+        frame_id: frame_id.clone(),
+        viewport,
+        viewport_box: ViewportBbox {
+            x: 0.0,
+            y: 48.0,
+            width: 1280.0,
+            height: 800.0,
+        },
+        origin: "http://127.0.0.1:4173".to_owned(),
+        png_byte_len: SafeU64::from_u32(84_210),
+        captured_at_ms: ts,
+    };
+
+    // Open & Close session
+    let open_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-browser-open"),
+        command: CommandRequest::OpenBrowserSession {
+            session_id: session_id.clone(),
+            viewport: Some(viewport),
+        },
+    })?;
+    assert!(open_json.contains("\"op\":\"open_browser_session\""));
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-browser-open"),
+        result: CommandResponse::BrowserSessionOpened {
+            session_id: session_id.clone(),
+            state: BrowserSessionLifecycleState::Ready,
+            viewport,
+        },
+    })?;
+
+    // Navigate / Reload / Back / Forward / SetViewport
+    for action in [
+        BrowserNavigationAction::Navigate {
+            url: "http://127.0.0.1:4173/dashboard".to_owned(),
+        },
+        BrowserNavigationAction::Reload,
+        BrowserNavigationAction::Back,
+        BrowserNavigationAction::Forward,
+        BrowserNavigationAction::SetViewport { viewport },
+    ] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-browser-nav"),
+            command: CommandRequest::NavigateBrowser {
+                session_id: session_id.clone(),
+                action,
+            },
+        })?;
+    }
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-browser-nav"),
+        result: CommandResponse::BrowserNavigated {
+            session_id: session_id.clone(),
+            viewport,
+            outcome_unknown: false,
+        },
+    })?;
+
+    // On-demand PNG frame capture (summary only; no raw PNG bytes over wire)
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-browser-cap"),
+        command: CommandRequest::CaptureBrowserFrame {
+            session_id: session_id.clone(),
+        },
+    })?;
+    let cap_json = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-browser-cap"),
+        result: CommandResponse::BrowserFrameCaptured {
+            frame: frame_summary.clone(),
+        },
+    })?;
+    assert!(cap_json.contains("\"op\":\"browser_frame_captured\""));
+
+    // Pure-CDP visual annotation from ImagePoint -> untrusted ElementAnnotation draft
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-browser-ann"),
+        command: CommandRequest::AnnotateBrowserElement {
+            session_id: session_id.clone(),
+            frame_id: frame_id.clone(),
+            point,
+            user_note: "Button alignment shifted".to_owned(),
+        },
+    })?;
+    let draft = BrowserAnnotationDraft {
+        trust: ContentTrust::UntrustedWebContent,
+        annotation: ElementAnnotation::untrusted(
+            "http://127.0.0.1:4173",
+            "button",
+            None,
+            "button Submit",
+            ViewportBbox {
+                x: 300.0,
+                y: 160.0,
+                width: 96.0,
+                height: 36.0,
+            },
+            2.0,
+            None,
+            "Button alignment shifted",
+            SafeU64::from_u32(3),
+            SafeU64::from_u32(7),
+        ),
+        frame_id: frame_id.clone(),
+        timestamp_ms: ts,
+        page_x: 320,
+        page_y: 228,
+        tag: "button".to_owned(),
+        attributes: vec![BrowserAttributePair {
+            name: "type".to_owned(),
+            value: "button".to_owned(),
+        }],
+        role: Some("button".to_owned()),
+        name: Some("Submit".to_owned()),
+        requires_human_confirmation: true,
+    };
+    let ann_json = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-browser-ann"),
+        result: CommandResponse::BrowserElementAnnotated {
+            draft: Box::new(draft),
+        },
+    })?;
+    assert!(ann_json.contains("\"trust\":\"untrusted_web_content\""));
+
+    // CDP Click / InsertText / Scroll
+    for action in [
+        BrowserInputAction::Click {
+            frame_id: frame_id.clone(),
+            point,
+        },
+        BrowserInputAction::InsertText {
+            frame_id: frame_id.clone(),
+            text: "hello".to_owned(),
+        },
+        BrowserInputAction::Scroll {
+            frame_id: frame_id.clone(),
+            point,
+            delta_x: 0,
+            delta_y: 240,
+        },
+    ] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-browser-input"),
+            command: CommandRequest::DispatchBrowserInput {
+                session_id: session_id.clone(),
+                action,
+            },
+        })?;
+    }
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-browser-input"),
+        result: CommandResponse::BrowserInputDispatched {
+            session_id: session_id.clone(),
+            frame_id,
+            dispatched: true,
+            outcome_unknown: false,
+        },
+    })?;
+
+    // Queries: frame summary & bounded redacted diagnostics
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-browser-frame"),
+        query: QueryRequest::GetBrowserFrameSummary {
+            session_id: session_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-browser-frame"),
+        result: QueryResponse::BrowserFrameSummary {
+            session_id: session_id.clone(),
+            state: BrowserSessionLifecycleState::Ready,
+            frame: Some(frame_summary.clone()),
+        },
+    })?;
+
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-browser-diag"),
+        query: QueryRequest::GetBrowserDiagnostics {
+            session_id: session_id.clone(),
+            limit: Some(64),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-browser-diag"),
+        result: QueryResponse::BrowserDiagnostics {
+            diagnostics: BrowserDiagnosticsSnapshot {
+                session_id: session_id.clone(),
+                console: vec![
+                    BrowserConsoleEntry {
+                        trust: ContentTrust::UntrustedWebContent,
+                        level: "info".to_owned(),
+                        text: "ready".to_owned(),
+                        source: BrowserConsoleSource::ConsoleApi,
+                        category: None,
+                        timestamp_ms: ts,
+                    },
+                    BrowserConsoleEntry {
+                        trust: ContentTrust::UntrustedWebContent,
+                        level: "warning".to_owned(),
+                        text: "Message omitted".to_owned(),
+                        source: BrowserConsoleSource::BrowserLog,
+                        category: Some("security".to_owned()),
+                        timestamp_ms: ts,
+                    },
+                ],
+                network: vec![BrowserNetworkEntry {
+                    trust: ContentTrust::UntrustedWebContent,
+                    request_id: "r1".to_owned(),
+                    method: "GET".to_owned(),
+                    origin: "http://127.0.0.1:4173".to_owned(),
+                    status: Some(200),
+                    mime: Some("text/html".to_owned()),
+                    elapsed_ms: Some(SafeU64::from_u32(14)),
+                    failed_error: None,
+                }],
+                console_capacity: 128,
+                network_capacity: 128,
+            },
+        },
+    })?;
+
+    // Close & stream status topic
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-browser-close"),
+        command: CommandRequest::CloseBrowserSession {
+            session_id: session_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-browser-close"),
+        result: CommandResponse::BrowserSessionClosed {
+            session_id: session_id.clone(),
+            state: BrowserSessionLifecycleState::Closed,
+            cleanup: ProcessCleanupStatus::Confirmed,
+        },
+    })?;
+
+    let topic = StreamTopic::BrowserStatus {
+        session_id: session_id.clone(),
+    };
+    assert_eq!(topic.delivery_mode(), StreamDeliveryMode::Snapshot);
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-browser-1"),
+        topic,
+        since_seq: None,
+    })?;
+    let _ = roundtrip(&ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-browser-1"),
+        daemon_instance_epoch: epoch,
+        seq: SafeU64::from_u32(1),
+        payload: StreamPayload::BrowserStatus {
+            event: BrowserStatusEvent {
+                session_id,
+                state: BrowserSessionLifecycleState::QuarantinedCleanupUnconfirmed,
+                latest_frame: Some(frame_summary),
+                cleanup: Some(ProcessCleanupStatus::Unknown),
+                reason: Some("process group still active after 2s drain".to_owned()),
+                updated_at_ms: ts,
+            },
+        },
+    })?;
+    Ok(())
+}
+
+#[test]
+fn d16_d18_worktree_github_and_hook_toctou_roundtrip() -> TestResult {
+    let ws_scope_id = WorkspaceScopeId::new("git-0123456789abcdef");
+    let wt_shared = WorktreeId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e20");
+    let wt_managed = WorktreeId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e21");
+    let plan_id = HookPlanId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e22");
+    let ts = SafeU64::new(1_765_700_200_000)?;
+    let digest = Sha256Hex::new("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    let account = ScmAccountScope {
+        host: "github.com".to_owned(),
+        account_id: "alice".to_owned(),
+    };
+
+    let shared_wt = WorktreeSummary {
+        worktree_id: wt_shared,
+        workspace_scope_id: ws_scope_id.clone(),
+        kind: CheckoutKind::SharedCheckout,
+        branch_name: "main".to_owned(),
+        head_oid: Some("0528fbeb11b6c7b10ad323fcb7c3927ae8544979".to_owned()),
+        display_label: "hexagon (shared)".to_owned(),
+        lifecycle: WorktreeLifecycle::Active,
+        active_turn_count: 1,
+        destructive_git_blocked: true,
+        active_leases: vec![WorktreeLeaseSummary {
+            slot: WorktreeLeaseSlot::TurnStart,
+            level: LeaseLevel::CheckoutRead,
+            active_count: 1,
+        }],
+        account_scope: Some(account.clone()),
+    };
+    let managed_wt = WorktreeSummary {
+        worktree_id: wt_managed.clone(),
+        workspace_scope_id: ws_scope_id.clone(),
+        kind: CheckoutKind::ManagedWorktree,
+        branch_name: "w15/w2a-proto".to_owned(),
+        head_oid: Some("0528fbeb11b6c7b10ad323fcb7c3927ae8544979".to_owned()),
+        display_label: "w15-w2a-proto".to_owned(),
+        lifecycle: WorktreeLifecycle::Active,
+        active_turn_count: 0,
+        destructive_git_blocked: false,
+        active_leases: Vec::new(),
+        account_scope: Some(account.clone()),
+    };
+
+    // Query: ListWorktrees
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-wt-list"),
+        query: QueryRequest::ListWorktrees {
+            workspace_scope_id: ws_scope_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-wt-list"),
+        result: QueryResponse::WorktreeList {
+            workspace_scope_id: ws_scope_id.clone(),
+            worktrees: vec![shared_wt, managed_wt.clone()],
+        },
+    })?;
+
+    // Query: FetchGitHubSummary (PullRequests, Issues, CheckRuns, BatchByNumber)
+    for query in [
+        GitHubQueryKind::PullRequests { page: 1 },
+        GitHubQueryKind::Issues { page: 1 },
+        GitHubQueryKind::CheckRuns {
+            commit_oid: "0528fbeb11b6c7b10ad323fcb7c3927ae8544979".to_owned(),
+            page: 1,
+        },
+        GitHubQueryKind::BatchByNumber { number: 82 },
+    ] {
+        let _ = roundtrip(&ClientFrame::Query {
+            request_id: RequestId::new("q-gh-summary"),
+            query: QueryRequest::FetchGitHubSummary {
+                account_scope: account.clone(),
+                repository: "hexagon/hexagon".to_owned(),
+                query,
+                priority: ScmRequestPriority::UserInitiated,
+            },
+        })?;
+    }
+    let gh_json = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-gh-summary"),
+        result: QueryResponse::GitHubSummary {
+            summary: Box::new(GitHubSummaryPage {
+                account_scope: account.clone(),
+                repository: "hexagon/hexagon".to_owned(),
+                etag_cache_hit: true,
+                not_modified_304: true,
+                quota: Some(ScmQuotaReserveSnapshot {
+                    limit: 5_000,
+                    remaining: 4_250,
+                    remaining_percent: 85.0,
+                    reserve_ratio_bps: 1_000,
+                    background_poll_allowed: true,
+                    reset_at_ms: SafeU64::new(1_765_703_600_000)?,
+                    updated_at_ms: ts,
+                }),
+                pull_requests: vec![GitHubPullRequestSummary {
+                    number: 82,
+                    title: "W15-W2A protocol contracts".to_owned(),
+                    state: "open".to_owned(),
+                    draft: false,
+                    head_ref: Some("w15/w2a-proto".to_owned()),
+                    base_ref: Some("main".to_owned()),
+                    author_login: Some("alice".to_owned()),
+                    updated_at_ms: Some(ts),
+                }],
+                issues: vec![GitHubIssueSummary {
+                    number: 82,
+                    title: "Protocol zero-drift bindings".to_owned(),
+                    state: "open".to_owned(),
+                    author_login: Some("alice".to_owned()),
+                    labels: vec!["protocol".to_owned()],
+                    updated_at_ms: Some(ts),
+                }],
+                check_runs: vec![GitHubCheckRunSummary {
+                    run_id: SafeU64::from_u32(9_001),
+                    pipeline_id: "ci".to_owned(),
+                    trigger_event: "pull_request".to_owned(),
+                    check_name: "clippy".to_owned(),
+                    attempt: 2,
+                    started_at_ms: ts,
+                    status: CheckRunStatus::Completed,
+                }],
+                has_next_page: false,
+            }),
+        },
+    })?;
+    assert!(gh_json.contains("\"etag_cache_hit\":true"));
+    assert!(gh_json.contains("\"remaining_percent\":85"));
+
+    // Commands: Create / Switch / Two-stage Reclaim managed worktree
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-wt-create"),
+        command: CommandRequest::CreateManagedWorktree {
+            workspace_scope_id: ws_scope_id,
+            branch_name: "w15/w2a-proto".to_owned(),
+            base_ref: Some("main".to_owned()),
+            account_scope: Some(account),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-wt-create"),
+        result: CommandResponse::WorktreeCreated {
+            worktree: managed_wt.clone(),
+        },
+    })?;
+
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-wt-switch"),
+        command: CommandRequest::SwitchWorktreeBranch {
+            worktree_id: wt_managed.clone(),
+            branch_name: "w15/w2a-proto-v2".to_owned(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-wt-switch"),
+        result: CommandResponse::WorktreeSwitched {
+            worktree: managed_wt,
+        },
+    })?;
+
+    for stage in [
+        WorktreeReclaimStage::BeginQuiesce,
+        WorktreeReclaimStage::AbortQuiesce,
+        WorktreeReclaimStage::TombstoneToTrash,
+        WorktreeReclaimStage::CompleteReap,
+    ] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-wt-reclaim"),
+            command: CommandRequest::ReclaimManagedWorktree {
+                worktree_id: wt_managed.clone(),
+                stage,
+            },
+        })?;
+    }
+    for outcome in [
+        WorktreeReclaimOutcome::Transitioned {
+            lifecycle: WorktreeLifecycle::TombstonedInTrash {
+                tombstoned_at_ms: ts,
+            },
+        },
+        WorktreeReclaimOutcome::Transitioned {
+            lifecycle: WorktreeLifecycle::Reaped { reaped_at_ms: ts },
+        },
+        WorktreeReclaimOutcome::RejectedSharedCheckout,
+        WorktreeReclaimOutcome::RejectedActiveTurns { active_turns: 2 },
+        WorktreeReclaimOutcome::RejectedGatesFailed {
+            failures: vec![
+                WorktreeReclaimGateFailure::PendingWriteEffects { count: 1 },
+                WorktreeReclaimGateFailure::SymlinkTargetRejected,
+            ],
+        },
+        WorktreeReclaimOutcome::CrossVolumeRenameBlocked {
+            detail: "EXDEV rollback verified".to_owned(),
+        },
+        WorktreeReclaimOutcome::OutcomeUnknown {
+            detail: "metadata archive interrupted".to_owned(),
+        },
+    ] {
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-wt-reclaim"),
+            result: CommandResponse::WorktreeReclaimed {
+                worktree_id: wt_managed.clone(),
+                outcome,
+            },
+        })?;
+    }
+
+    // Push / Setup Hook plan & (device_id, inode, sha256) TOCTOU verification
+    let file_identity = HookFileIdentity {
+        device_id: SafeU64::from_u32(16_777_234),
+        inode: SafeU64::new(98_765_432_100)?,
+        sha256: digest.clone(),
+    };
+    let hook_plan = HookApprovalRequestSummary {
+        plan_id: plan_id.clone(),
+        worktree_id: wt_managed.clone(),
+        action: ScmHookActionKind::Push {
+            remote: "origin".to_owned(),
+        },
+        combined_digest: digest.clone(),
+        hooks: vec![HookFileSnapshotSummary {
+            kind: ScmHookKind::PrePush,
+            relative_label: "0/pre-push".to_owned(),
+            preview_summary: "#!/bin/sh\ncargo test".to_owned(),
+            identity: file_identity.clone(),
+        }],
+        hooks_enabled_by_user: true,
+        expires_at_ms: Some(SafeU64::new(1_765_700_230_000)?),
+    };
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-hook-plan"),
+        command: CommandRequest::PrepareScmHookPlan {
+            worktree_id: wt_managed.clone(),
+            action: ScmHookActionKind::WorktreeSetup {
+                setup_label: "setup.sh".to_owned(),
+            },
+            hooks_enabled_by_user: true,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-hook-plan"),
+        result: CommandResponse::ScmHookPlanPrepared {
+            plan: hook_plan.clone(),
+            requires_human_approval: true,
+        },
+    })?;
+    let exec_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-hook-exec"),
+        command: CommandRequest::ExecuteApprovedScmHook {
+            plan_id: plan_id.clone(),
+            worktree_id: wt_managed,
+            expected_combined_digest: digest.clone(),
+            verified_identities: vec![file_identity],
+            hooks_enabled_by_user: true,
+        },
+    })?;
+    assert!(exec_json.contains("\"device_id\":16777234"));
+    assert!(exec_json.contains("\"inode\":98765432100"));
+    for outcome in [
+        HookExecutionOutcome::PendingHumanApproval { summary: hook_plan },
+        HookExecutionOutcome::ExecutedWithHooksDisabled,
+        HookExecutionOutcome::ExecutedApproved {
+            plan_id,
+            combined_digest: digest,
+        },
+        HookExecutionOutcome::RejectedToctouMismatch {
+            detail: "inode changed after approval".to_owned(),
+        },
+        HookExecutionOutcome::Denied {
+            reason: "human session revoked".to_owned(),
+        },
+        HookExecutionOutcome::OutcomeUnknown {
+            detail: "hook process interrupted".to_owned(),
+        },
+    ] {
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-hook-exec"),
+            result: CommandResponse::ScmHookExecuted { outcome },
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn d18_d19_mcp_multiplexer_and_layered_skills_roundtrip() -> TestResult {
+    let ws_scope_id = WorkspaceScopeId::new("git-0123456789abcdef");
+    let bot_id = BotId::new("01960c1a-7b01-7a11-8f30-1a2b3c4d5e30");
+    let server_id = McpServerId::new("01960c1a-7b02-7a11-8f30-1a2b3c4d5e31");
+    let digest = Sha256Hex::new("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+    let ts = SafeU64::new(1_765_700_300_000)?;
+    let secret_ref = SecretRefDescriptor {
+        scheme: SecretRefScheme::Keychain,
+        redacted_label: "keychain:github-mcp".to_owned(),
+        credential_handle_id: Some(CredentialHandleId::new("kc-handle-mcp-01")),
+    };
+
+    let states = [
+        McpServerState::Dormant,
+        McpServerState::Starting { started_at_ms: ts },
+        McpServerState::Warm {
+            last_active_at_ms: ts,
+            active_calls: 2,
+            observed_rss_bytes: SafeU64::from_u32(14_467_072),
+        },
+        McpServerState::Draining {
+            drain_started_at_ms: ts,
+        },
+        McpServerState::Tripped {
+            reason: McpTripReason::RssLimitExceeded {
+                observed_bytes: SafeU64::from_u32(536_870_912),
+                max_bytes: SafeU64::from_u32(268_435_456),
+            },
+            tripped_at_ms: ts,
+            cooldown_until_ms: SafeU64::new(1_765_700_330_000)?,
+        },
+    ];
+
+    let servers: Vec<McpServerSummary> = states
+        .into_iter()
+        .map(|state| McpServerSummary {
+            server_id: server_id.clone(),
+            name: "filesystem-mcp".to_owned(),
+            server_fingerprint: digest.clone(),
+            workspace_scope_id: Some(ws_scope_id.clone()),
+            enabled: true,
+            shared_across_sessions: true,
+            state,
+            cached_tool_count: 1,
+            cached_tools: vec![McpToolSummary {
+                name: "search_symbols".to_owned(),
+                description: "Search indexed symbols".to_owned(),
+                schema_digest: digest.clone(),
+                minimum_autonomy: AutonomyTier::L0,
+            }],
+            idle_timeout_ms: SafeU64::from_u32(300_000),
+            scale_to_zero_remaining_ms: Some(SafeU64::from_u32(240_000)),
+            observed_rss_bytes: SafeU64::from_u32(14_467_072),
+            max_rss_bytes: SafeU64::from_u32(268_435_456),
+            spawn_count: SafeU64::from_u32(1),
+            secret_refs: vec![secret_ref.clone()],
+        })
+        .collect();
+
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-mcp-list"),
+        query: QueryRequest::ListMcpServers {
+            workspace_scope_id: Some(ws_scope_id.clone()),
+        },
+    })?;
+    let mcp_json = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-mcp-list"),
+        result: QueryResponse::McpServerList {
+            servers: servers.clone(),
+        },
+    })?;
+    assert!(mcp_json.contains("\"scale_to_zero_remaining_ms\":240000"));
+    assert!(mcp_json.contains("\"observed_rss_bytes\":14467072"));
+
+    for action in [
+        McpServerControlAction::Enable {
+            secret_ref: Some(secret_ref.clone()),
+        },
+        McpServerControlAction::Disable,
+        McpServerControlAction::Wake,
+        McpServerControlAction::Reclaim,
+    ] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-mcp-ctrl"),
+            command: CommandRequest::ControlMcpServer {
+                server_id: server_id.clone(),
+                action,
+            },
+        })?;
+    }
+    if let Some(first_server) = servers.into_iter().next() {
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-mcp-ctrl"),
+            result: CommandResponse::McpServerUpdated {
+                server: first_server,
+            },
+        })?;
+    }
+
+    // Layered Skills: Global / Workspace / Bot discovery & binding
+    let manifests = vec![
+        SkillManifestSummary {
+            name: "review-diff".to_owned(),
+            trigger_description: "Inspect git diff".to_owned(),
+            scope: SkillScope::Global,
+            content_digest: digest.clone(),
+            revision: SafeU64::from_u32(1),
+            slash_command: Some(SlashCommandSummary {
+                command: "/review".to_owned(),
+                description: "Run diff review".to_owned(),
+                target: SlashCommandTarget::Skill {
+                    skill_name: "review-diff".to_owned(),
+                },
+                min_autonomy: AutonomyTier::L0,
+            }),
+            lifecycle_hook: Some(LifecycleHookSpecSummary {
+                hook_id: "pre-tool-check".to_owned(),
+                event: LifecycleHookEvent::PreTool,
+                timeout_ms: SafeU64::from_u32(5_000),
+                on_nonzero_exit: HookExitPolicy::FailClosed,
+            }),
+        },
+        SkillManifestSummary {
+            name: "repo-check".to_owned(),
+            trigger_description: "Workspace lint helper".to_owned(),
+            scope: SkillScope::Workspace {
+                workspace_scope_id: ws_scope_id.clone(),
+            },
+            content_digest: digest.clone(),
+            revision: SafeU64::from_u32(2),
+            slash_command: None,
+            lifecycle_hook: None,
+        },
+        SkillManifestSummary {
+            name: "bot-notes".to_owned(),
+            trigger_description: "Bot local conventions".to_owned(),
+            scope: SkillScope::Bot {
+                bot_id: bot_id.clone(),
+            },
+            content_digest: digest.clone(),
+            revision: SafeU64::from_u32(3),
+            slash_command: None,
+            lifecycle_hook: None,
+        },
+    ];
+    let binding = SkillBindingSummary {
+        target: SkillBindingTarget::Bot {
+            bot_id: bot_id.clone(),
+        },
+        skill_name: "review-diff".to_owned(),
+        content_digest: digest.clone(),
+        enabled: true,
+        credential_ref: Some(secret_ref.clone()),
+    };
+
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-skills"),
+        query: QueryRequest::ListSkills {
+            workspace_scope_id: Some(ws_scope_id.clone()),
+            bot_id: Some(bot_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-skills"),
+        result: QueryResponse::SkillCatalog {
+            manifests,
+            bindings: vec![binding.clone()],
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-skill-bind"),
+        command: CommandRequest::BindBotSkill {
+            bot_id: bot_id.clone(),
+            workspace_scope_id: Some(ws_scope_id.clone()),
+            skill_name: "review-diff".to_owned(),
+            content_digest: digest,
+            credential_ref: Some(secret_ref),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-skill-unbind"),
+        command: CommandRequest::UnbindBotSkill {
+            bot_id,
+            workspace_scope_id: Some(ws_scope_id),
+            skill_name: "review-diff".to_owned(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-skill-bind"),
+        result: CommandResponse::BotSkillBindingUpdated { binding },
+    })?;
+    Ok(())
+}
+
+#[test]
+fn d18_pty_express_lane_and_osc7501_stream_roundtrip() -> TestResult {
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e40");
+    let ws_scope_id = WorkspaceScopeId::new("git-0123456789abcdef");
+    let pty_id = PtySessionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e41");
+    let dims = PtyDimensions {
+        cols: 120,
+        rows: 36,
+    };
+    let epoch = SafeU64::from_u32(3);
+    let ts = SafeU64::new(1_765_700_400_000)?;
+
+    // Start / Write (Express Lane) / Resize / Terminate PTY
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-pty-start"),
+        command: CommandRequest::StartPtySession {
+            session_id: Some(session_id.clone()),
+            workspace_scope_id: Some(ws_scope_id.clone()),
+            dimensions: dims,
+            initial_label: Some("cargo test".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-pty-start"),
+        result: CommandResponse::PtySessionStarted {
+            pty: PtySessionSummary {
+                pty_session_id: pty_id.clone(),
+                session_id: Some(session_id),
+                workspace_scope_id: Some(ws_scope_id),
+                dimensions: dims,
+                state: PtySessionState::Running,
+                started_at_ms: ts,
+            },
+        },
+    })?;
+
+    let express_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-pty-write"),
+        command: CommandRequest::WritePtyInput {
+            pty_session_id: pty_id.clone(),
+            data: "\u{3}".to_owned(),
+            lane: PtyInputLane::Express,
+        },
+    })?;
+    assert!(express_json.contains("\"lane\":\"express\""));
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-pty-write"),
+        result: CommandResponse::PtyInputAccepted {
+            pty_session_id: pty_id.clone(),
+            accepted_bytes: SafeU64::from_u32(1),
+            lane: PtyInputLane::Express,
+        },
+    })?;
+
+    let resized = PtyDimensions {
+        cols: 160,
+        rows: 48,
+    };
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-pty-resize"),
+        command: CommandRequest::ResizePtySession {
+            pty_session_id: pty_id.clone(),
+            dimensions: resized,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-pty-resize"),
+        result: CommandResponse::PtySessionResized {
+            pty_session_id: pty_id.clone(),
+            dimensions: resized,
+        },
+    })?;
+
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-pty-term"),
+        command: CommandRequest::TerminatePtySession {
+            pty_session_id: pty_id.clone(),
+            force: false,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-pty-term"),
+        result: CommandResponse::PtySessionTerminated {
+            pty_session_id: pty_id.clone(),
+            cleanup: ProcessCleanupStatus::Confirmed,
+        },
+    })?;
+
+    // StreamTopic::PtyOutput (AppendOnlyLog) + OutputChunk (backpressure) + OSC 7501 + Exited
+    let topic = StreamTopic::PtyOutput {
+        pty_session_id: pty_id.clone(),
+    };
+    assert_eq!(topic.delivery_mode(), StreamDeliveryMode::AppendOnlyLog);
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-pty-1"),
+        topic,
+        since_seq: Some(SafeU64::ZERO),
+    })?;
+
+    let events = [
+        PtyStreamEvent::OutputChunk {
+            pty_session_id: pty_id.clone(),
+            seq: SafeU64::from_u32(1),
+            data: "test result: ok.\r\n".to_owned(),
+            backpressure: Some(PtyBackpressureNotice {
+                dropped_bytes: SafeU64::from_u32(4_096),
+                truncated: true,
+                coalesced_chunks: 6,
+            }),
+            timestamp_ms: ts,
+        },
+        PtyStreamEvent::Osc7501 {
+            seq: SafeU64::from_u32(2),
+            event: Osc7501Event {
+                pty_session_id: pty_id.clone(),
+                phase: Osc7501CommandPhase::CommandCompleted,
+                status_text: "cargo test passed".to_owned(),
+                truncated: false,
+                exit_code: Some(0),
+                command_label: Some("cargo test -p hex-protocol".to_owned()),
+                duration_ms: Some(SafeU64::from_u32(1_420)),
+                observed_at_ms: ts,
+            },
+        },
+        PtyStreamEvent::Exited {
+            pty_session_id: pty_id,
+            seq: SafeU64::from_u32(3),
+            exit_code: Some(0),
+            cleanup: ProcessCleanupStatus::Confirmed,
+            timestamp_ms: ts,
+        },
+    ];
+    for (idx, event) in events.into_iter().enumerate() {
+        let seq = SafeU64::from_u32((idx + 1) as u32);
+        let _ = roundtrip(&ServerFrame::StreamEvent {
+            subscription_id: SubscriptionId::new("sub-pty-1"),
+            daemon_instance_epoch: epoch,
+            seq,
+            payload: StreamPayload::PtyOutput { event },
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn d21_upgrade_phase_and_restart_recovery_roundtrip() -> TestResult {
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e50");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e51");
+    let cmd_safe = CommandId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e52");
+    let cmd_review = CommandId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e53");
+    let cmd_retry = CommandId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e54");
+    let action_id = ActionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e55");
+    let digest = Sha256Hex::new("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let ts = SafeU64::new(1_765_700_500_000)?;
+
+    // All 6 UpgradePhase states
+    let phases = [
+        UpgradePhase::Idle,
+        UpgradePhase::Downloading {
+            target_version: "0.2.0".to_owned(),
+            started_at_ms: ts,
+        },
+        UpgradePhase::StagedVerified {
+            target_version: "0.2.0".to_owned(),
+            binary_digest: digest.clone(),
+        },
+        UpgradePhase::TrialBoot {
+            target_version: "0.2.0".to_owned(),
+            trial_started_at_ms: ts,
+            activation_gate_ready: true,
+        },
+        UpgradePhase::Committed {
+            active_version: "0.2.0".to_owned(),
+            committed_at_ms: ts,
+        },
+        UpgradePhase::RolledBack {
+            restored_version: "0.1.0".to_owned(),
+            reason: UpgradeRollbackReason::TrialTimedOut {
+                elapsed_ms: SafeU64::from_u32(15_000),
+                timeout_ms: SafeU64::from_u32(15_000),
+            },
+            rolled_back_at_ms: ts,
+        },
+    ];
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-upgrade"),
+        query: QueryRequest::GetUpgradeStatus,
+    })?;
+    for phase in phases {
+        let _ = roundtrip(&ServerFrame::QueryResult {
+            request_id: RequestId::new("q-upgrade"),
+            result: QueryResponse::UpgradeStatus {
+                status: UpgradeStatusSnapshot {
+                    current_version: "0.1.0".to_owned(),
+                    phase,
+                    trial_timeout_ms: SafeU64::from_u32(15_000),
+                    snapshot_precheck: Some(UpgradeSnapshotPrecheckSummary {
+                        verified: true,
+                        main_db_bytes: SafeU64::from_u32(1_048_576),
+                        required_disk_bytes: SafeU64::from_u32(2_621_440),
+                        available_disk_bytes: SafeU64::from_u32(100_000_000),
+                        main_sha256: Some(digest.clone()),
+                        has_wal_digest: true,
+                        has_shm_digest: false,
+                    }),
+                    updated_at_ms: ts,
+                },
+            },
+        })?;
+    }
+
+    // Recovery queue separating auto-resume safe vs OutcomeUnknown / PendingHumanApproval
+    let safe_entry = RecoveryCheckpointSummary {
+        command_id: cmd_safe,
+        action_id: action_id.clone(),
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        attempt_count: 1,
+        max_recovery_attempts: 3,
+        status: RecoveryCheckpointStatus::Queued,
+        disposition: RecoveryDispositionKind::AutoResumeSafe { next_attempt: 2 },
+        has_unknown_external_write: false,
+        has_pending_human_approval: false,
+        idempotent_safe: true,
+        summary: "Rebuild local message index".to_owned(),
+    };
+    let review_entry = RecoveryCheckpointSummary {
+        command_id: cmd_review.clone(),
+        action_id: action_id.clone(),
+        session_id,
+        turn_id,
+        attempt_count: 1,
+        max_recovery_attempts: 3,
+        status: RecoveryCheckpointStatus::Review,
+        disposition: RecoveryDispositionKind::OutcomeUnknownReview {
+            reasons: vec![
+                RecoveryHumanReviewReason::UnknownExternalWrite,
+                RecoveryHumanReviewReason::PendingHumanApproval,
+            ],
+        },
+        has_unknown_external_write: true,
+        has_pending_human_approval: true,
+        idempotent_safe: false,
+        summary: "Unconfirmed external write requires human review".to_owned(),
+    };
+
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-recovery"),
+        query: QueryRequest::ListRecoveryCheckpoints {
+            include_terminal: false,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-recovery"),
+        result: QueryResponse::RecoveryCheckpointList {
+            queue: RecoveryQueueSnapshot {
+                auto_resume_safe_count: 1,
+                human_review_required_count: 1,
+                halted_count: 0,
+                entries: vec![safe_entry, review_entry.clone()],
+            },
+        },
+    })?;
+
+    // One-click human resolution: ConfirmResume & Abandon
+    for (decision, next_cmd) in [
+        (RecoveryHumanDecision::ConfirmResume, Some(cmd_retry)),
+        (RecoveryHumanDecision::Abandon, None),
+    ] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-recovery-resolve"),
+            command: CommandRequest::ResolveRecoveryCheckpoint {
+                command_id: cmd_review.clone(),
+                action_id: action_id.clone(),
+                decision,
+                new_command_id: next_cmd,
+            },
+        })?;
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-recovery-resolve"),
+            result: CommandResponse::RecoveryCheckpointResolved {
+                entry: review_entry.clone(),
+                applied_decision: decision,
+            },
+        })?;
+    }
     Ok(())
 }
