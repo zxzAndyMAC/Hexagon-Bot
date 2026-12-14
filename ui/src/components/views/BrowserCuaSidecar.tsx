@@ -1,12 +1,12 @@
 // View 4: Wave 2A Built-in Debugging & CSP-Immune Visual Annotation Browser + Non-Preemptive CUA Sidecar
-// (interaction.md §3.4 + UX-AUDIT-DEMO §3).
+// (interaction.md §3.4 + UX-AUDIT-DEMO §3 + W2-QA-FIX-UI B1b/B1c).
 // - Strict 48px (h-12) minimalist top bar: Back / Forward / Reload + URL + Annotate (alt+mod+E) +
 //   DevTools diagnostics (alt+mod+I) + Full-width + Close (always calls close_browser_session).
-// - Host-side transparent <svg data-slot="browser-overlay"> over captured frame summary:
-//   annotate mode clicks compute ImagePoint -> annotate_browser_element -> human confirmation popover ->
-//   inserts untrusted web reference into View 1 composer (NEVER auto-sends).
-//   Interactive mode clicks/input dispatch dispatch_browser_input.
-// - Diagnostics drawer renders live Console / Network / Elements from get_browser_diagnostics.
+// - Never fabricates a fake session ID ('sess-browser-default' is banned): pauses all browser RPCs
+//   when no active real session exists.
+// - Fetches real PNG frames via bounded `read_browser_frame_chunk` -> Blob URL bound exclusively to
+//   `<img data-browser-frame-img>`, with 1:1 CSS viewport `<svg data-slot="browser-overlay">` projection.
+// - Never renders hardcoded demo checkout previews in real Tauri mode or when session is closed/errored.
 // - Optional secondary Git & PR tab ONLY when workspace.kind === 'git_repo' (100% hidden otherwise).
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -20,6 +20,12 @@ import type {
 import { useAppStore } from '@/store'
 import { bindingFor, isComposingEvent } from '@/keymap'
 import { toastOk } from '@/toast'
+import {
+  DEFAULT_BROWSER_VIEWPORT,
+  frameCssDimensions,
+  mapOverlayClickToCssPixel,
+} from '@/lib/browserViewport'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -30,10 +36,11 @@ import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
 import { Dot } from '@/components/ui/dot'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { InlineError } from '@/components/ui/inline-error'
+import { Spinner } from '@/components/ui/spinner'
 import { CuaStopAckStrip } from './CuaStopAckStrip'
 import { WorktreeGitHubPanel } from './WorktreeGitHubPanel'
 
-interface PreviewElement {
+interface DemoPreviewElement {
   id: string
   label: string
   cssSelector: string
@@ -43,13 +50,18 @@ interface PreviewElement {
 
 interface OverlayPin {
   id: number
+  /** Discrete integer CSS pixel index on the current frame (`[0, frameW - 1]`). */
   x: number
+  /** Discrete integer CSS pixel index on the current frame (`[0, frameH - 1]`). */
   y: number
   bbox: { x: number; y: number; width: number; height: number }
   selector: string
+  domSnippet: string
 }
 
-const PREVIEW_ELEMENTS: PreviewElement[] = [
+// Offline DemoTransport interactive target helpers ONLY (STRICTLY never rendered in real Tauri mode
+// or when browserLifecycle !== 'ready').
+const DEMO_PREVIEW_ELEMENTS: DemoPreviewElement[] = [
   {
     id: 'email-input',
     label: 'Receipt Email Field',
@@ -93,6 +105,7 @@ function lifecycleBadgeMeta(
 
 export function BrowserCuaSidecar() {
   const { t } = useTranslation()
+  const clientMode = useAppStore((s) => s.client.mode)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const snapshots = useAppStore((s) => s.snapshots)
   const sidecarTab = useAppStore((s) => s.sidecarTab)
@@ -109,16 +122,23 @@ export function BrowserCuaSidecar() {
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
   const browserLifecycle = useAppStore((s) => s.browserLifecycle)
   const browserFrame = useAppStore((s) => s.browserFrame)
+  const browserFrameBlobUrl = useAppStore((s) => s.browserFrameBlobUrl)
+  const browserFrameLoading = useAppStore((s) => s.browserFrameLoading)
+  const browserFrameError = useAppStore((s) => s.browserFrameError)
+  const browserLastOpenError = useAppStore((s) => s.browserLastOpenError)
+  const browserFrameResetSeq = useAppStore((s) => s.browserFrameResetSeq)
   const browserDiagnostics = useAppStore((s) => s.browserDiagnostics)
   const openBrowserSession = useAppStore((s) => s.openBrowserSession)
   const closeBrowserSession = useAppStore((s) => s.closeBrowserSession)
   const navigateBrowser = useAppStore((s) => s.navigateBrowser)
   const captureBrowserFrame = useAppStore((s) => s.captureBrowserFrame)
+  const fetchBrowserFrameBlob = useAppStore((s) => s.fetchBrowserFrameBlob)
   const refreshBrowserDiagnostics = useAppStore((s) => s.refreshBrowserDiagnostics)
   const annotateBrowserElement = useAppStore((s) => s.annotateBrowserElement)
   const dispatchBrowserInput = useAppStore((s) => s.dispatchBrowserInput)
   const attachElementAnnotation = useAppStore((s) => s.attachElementAnnotation)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
+  const createNewSession = useAppStore((s) => s.createNewSession)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const cuaSnapshot = useAppStore((s) => s.cuaSnapshot)
   const cuaError = useAppStore((s) => s.cuaError)
@@ -129,10 +149,13 @@ export function BrowserCuaSidecar() {
   const clearCuaError = useAppStore((s) => s.clearCuaError)
   const clearLastCuaStopAck = useAppStore((s) => s.clearLastCuaStopAck)
 
-  const workspace = activeSessionId ? (snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const }) : { kind: 'unbound' as const }
+  const workspace = activeSessionId
+    ? (snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const })
+    : { kind: 'unbound' as const }
   const isGitRepo = workspace.kind === 'git_repo'
   const effectiveTab: 'browser' | 'git' = isGitRepo ? sidecarTab : 'browser'
-  const sessionKey = activeSessionId ?? 'sess-browser-default'
+  const isReady = Boolean(activeSessionId) && browserLifecycle === 'ready'
+  const isDemoMode = clientMode === 'demo'
 
   const [history, setHistory] = useState<string[]>([browserUrl])
   const [historyIdx, setHistoryIdx] = useState(0)
@@ -140,115 +163,153 @@ export function BrowserCuaSidecar() {
   const [loading, setLoading] = useState(false)
   const [stoppingCua, setStoppingCua] = useState(false)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
-  const [selectedEl, setSelectedEl] = useState<PreviewElement | null>(null)
+  const [selectedEl, setSelectedEl] = useState<DemoPreviewElement | null>(null)
   const [pendingDraft, setPendingDraft] = useState<BrowserAnnotationDraft | null>(null)
   const [pins, setPins] = useState<OverlayPin[]>([])
   const [note, setNote] = useState('')
   const [pageInputDraft, setPageInputDraft] = useState('')
   const [devTab, setDevTab] = useState<'console' | 'network' | 'elements'>('console')
 
-  // Lifecycle invariant: open managed browser session on mount/session switch, and ALWAYS
-  // dispatch close_browser_session on unmount or session switch so 0 lingering processes remain.
+  // Lifecycle invariant (W2-QA-FIX-UI B1):
+  // - NEVER fabricate a fake session ID ('sess-browser-default' is banned by daemon UUIDv7 validation).
+  // - When activeSessionId is null, pause ALL browser subscriptions/RPCs and close any prior session.
+  // - When activeSessionId is valid, open with clamped 1280x750@2x (3,840,000 <= 4,000,000 px) and
+  //   ALWAYS close_browser_session on unmount or session switch.
   useEffect(() => {
-    void openBrowserSession(sessionKey, { width: 1280, height: 800, dpr_milli: 2000 })
+    if (!activeSessionId) {
+      void closeBrowserSession()
+      return
+    }
+    void openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)
     return () => {
-      void closeBrowserSession(sessionKey)
+      void closeBrowserSession(activeSessionId)
     }
-  }, [sessionKey, openBrowserSession, closeBrowserSession])
+  }, [activeSessionId, openBrowserSession, closeBrowserSession])
+
+  // Clear local overlay pins & pending annotation drafts whenever navigation, reopen, close,
+  // or session switch invalidates the previous frame surface.
+  useEffect(() => {
+    setPins([])
+    setPendingDraft(null)
+    setSelectedEl(null)
+    setNote('')
+  }, [browserFrameResetSeq, activeSessionId])
 
   useEffect(() => {
-    if (devToolsOpen) {
-      void refreshBrowserDiagnostics(sessionKey)
+    if (devToolsOpen && activeSessionId && browserLifecycle === 'ready') {
+      void refreshBrowserDiagnostics(activeSessionId)
     }
-  }, [devToolsOpen, sessionKey, refreshBrowserDiagnostics])
+  }, [devToolsOpen, activeSessionId, browserLifecycle, refreshBrowserDiagnostics])
 
-  const currentFrameId = (): FrameId =>
-    browserFrame?.frame_id ?? {
-      session_id: sessionKey,
-      target_generation: 1,
-      document_epoch: 1,
-      sequence: 1,
+  const { width: viewportWidth, height: viewportHeight } = frameCssDimensions(browserFrame)
+
+  const activeFrameId = (): FrameId | null => browserFrame?.frame_id ?? null
+
+  const ensureReadySession = async (): Promise<boolean> => {
+    if (!activeSessionId) return false
+    const cur = useAppStore.getState()
+    if (cur.browserLifecycle === 'ready' && cur.browserSessionId === activeSessionId) {
+      return true
     }
-
-  const viewportWidth = browserFrame?.viewport.width ?? 1280
-  const viewportHeight = browserFrame?.viewport.height ?? 800
+    await openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)
+    const after = useAppStore.getState()
+    return after.browserLifecycle === 'ready' && after.browserSessionId === activeSessionId
+  }
 
   const navigate = async (raw: string) => {
+    if (!activeSessionId) return
     const nextUrl = raw.trim() || 'http://localhost:1420/demo-app'
-    const nextHist = [...history.slice(0, historyIdx + 1), nextUrl]
-    setHistory(nextHist)
-    setHistoryIdx(nextHist.length - 1)
     setBrowserUrl(nextUrl)
     setUrlDraft(nextUrl)
     setLoading(true)
     try {
-      await navigateBrowser(sessionKey, { kind: 'navigate', url: nextUrl })
+      const ready = await ensureReadySession()
+      if (!ready) return
+      const nextHist = [...history.slice(0, historyIdx + 1), nextUrl]
+      setHistory(nextHist)
+      setHistoryIdx(nextHist.length - 1)
+      await navigateBrowser(activeSessionId, { kind: 'navigate', url: nextUrl })
     } finally {
       setLoading(false)
     }
   }
 
   const goBack = async () => {
-    if (historyIdx <= 0) return
+    if (!activeSessionId || !isReady || historyIdx <= 0) return
     const next = historyIdx - 1
     setHistoryIdx(next)
     setBrowserUrl(history[next])
     setUrlDraft(history[next])
-    await navigateBrowser(sessionKey, { kind: 'back' })
+    await navigateBrowser(activeSessionId, { kind: 'back' })
   }
 
   const goForward = async () => {
-    if (historyIdx >= history.length - 1) return
+    if (!activeSessionId || !isReady || historyIdx >= history.length - 1) return
     const next = historyIdx + 1
     setHistoryIdx(next)
     setBrowserUrl(history[next])
     setUrlDraft(history[next])
-    await navigateBrowser(sessionKey, { kind: 'forward' })
+    await navigateBrowser(activeSessionId, { kind: 'forward' })
   }
 
   const reload = async () => {
+    if (!activeSessionId) return
     setLoading(true)
     try {
-      await navigateBrowser(sessionKey, { kind: 'reload' })
+      const ready = await ensureReadySession()
+      if (!ready) return
+      await navigateBrowser(activeSessionId, { kind: 'reload' })
     } finally {
       setLoading(false)
     }
   }
 
-  const recordPinFromDraft = (draft: BrowserAnnotationDraft) => {
+  const recordPinFromDraft = (draft: BrowserAnnotationDraft, fallbackCssX: number, fallbackCssY: number) => {
     const b = draft.annotation.bbox
+    const pinX = Math.max(0, Math.min(viewportWidth - 1, Math.floor(Number.isFinite(draft.page_x) ? draft.page_x : fallbackCssX)))
+    const pinY = Math.max(0, Math.min(viewportHeight - 1, Math.floor(Number.isFinite(draft.page_y) ? draft.page_y : fallbackCssY)))
     setPins((prev) => [
       ...prev.slice(-8),
       {
         id: prev.length + 1,
-        x: draft.page_x,
-        y: draft.page_y,
+        x: pinX,
+        y: pinY,
         bbox: {
-          x: b.x ?? Math.max(0, draft.page_x - 40),
-          y: b.y ?? Math.max(0, draft.page_y - 16),
+          x: b.x ?? Math.max(0, pinX - 40),
+          y: b.y ?? Math.max(0, pinY - 16),
           width: b.width ?? 120,
           height: b.height ?? 36,
         },
         selector: draft.annotation.css_selector,
+        domSnippet: draft.annotation.dom_snippet,
       },
     ])
   }
 
   const handleOverlayClick = async (e: React.MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-    const boxW = rect.width > 0 ? rect.width : 400
-    const boxH = rect.height > 0 ? rect.height : 240
-    const relX = rect.width > 0 ? Math.max(0, Math.min(boxW, e.clientX - rect.left)) : 120
-    const relY = rect.height > 0 ? Math.max(0, Math.min(boxH, e.clientY - rect.top)) : 132
+    const frameId = activeFrameId()
+    if (!activeSessionId || !isReady || !frameId) return
+
+    const hit = mapOverlayClickToCssPixel(
+      e.clientX,
+      e.clientY,
+      e.currentTarget.getBoundingClientRect(),
+      { width: viewportWidth, height: viewportHeight },
+    )
+    // Strictly reject letterboxing, out-of-bounds, and right/bottom boundary clicks (0 RPCs).
+    if (!hit) return
+
+    // Wire ImagePoint uses pixel-center (+0.5) to eliminate IEEE-754 downward floor drift
+    // in `hex-browser/src/engine.rs`, while UI pins retain discrete integer CSS pixel indices.
     const point: ImagePoint = {
-      x: Math.round(relX),
-      y: Math.round(relY),
-      width: Math.round(boxW),
-      height: Math.round(boxH),
+      x: hit.cssX + 0.5,
+      y: hit.cssY + 0.5,
+      width: hit.width,
+      height: hit.height,
     }
 
     if (annotateMode) {
-      const draft = await annotateBrowserElement(sessionKey, currentFrameId(), point, note)
+      const draft = await annotateBrowserElement(activeSessionId, frameId, point, note)
       if (draft) {
         setPendingDraft(draft)
         setSelectedEl({
@@ -257,44 +318,47 @@ export function BrowserCuaSidecar() {
           cssSelector: draft.annotation.css_selector,
           domSnippet: draft.annotation.dom_snippet,
           bbox: {
-            x: draft.annotation.bbox.x ?? point.x ?? 48,
-            y: draft.annotation.bbox.y ?? point.y ?? 120,
+            x: draft.annotation.bbox.x ?? hit.cssX,
+            y: draft.annotation.bbox.y ?? hit.cssY,
             width: draft.annotation.bbox.width ?? 180,
             height: draft.annotation.bbox.height ?? 38,
           },
         })
         setNote('')
-        recordPinFromDraft(draft)
+        recordPinFromDraft(draft, hit.cssX, hit.cssY)
       }
     } else {
-      await dispatchBrowserInput(sessionKey, {
+      await dispatchBrowserInput(activeSessionId, {
         kind: 'click',
-        frame_id: currentFrameId(),
+        frame_id: frameId,
         point,
       })
     }
   }
 
-  const handlePreviewElementClick = async (el: PreviewElement) => {
+  const handleDemoElementClick = async (el: DemoPreviewElement) => {
+    const frameId = activeFrameId()
+    if (!activeSessionId || !isReady || !frameId || !isDemoMode) return
+    const cssX = Math.max(0, Math.min(viewportWidth - 1, Math.floor(el.bbox.x + el.bbox.width / 2)))
+    const cssY = Math.max(0, Math.min(viewportHeight - 1, Math.floor(el.bbox.y + el.bbox.height / 2)))
     const point: ImagePoint = {
-      x: el.bbox.x + Math.round(el.bbox.width / 2),
-      y: el.bbox.y + Math.round(el.bbox.height / 2),
-      width: 400,
-      height: 240,
+      x: cssX + 0.5,
+      y: cssY + 0.5,
+      width: viewportWidth,
+      height: viewportHeight,
     }
     if (annotateMode) {
-      // Open popover immediately while requesting CDP-backed BrowserAnnotationDraft.
       setSelectedEl(el)
       setNote('')
-      const draft = await annotateBrowserElement(sessionKey, currentFrameId(), point, '')
+      const draft = await annotateBrowserElement(activeSessionId, frameId, point, '')
       if (draft) {
         setPendingDraft(draft)
-        recordPinFromDraft(draft)
+        recordPinFromDraft(draft, cssX, cssY)
       }
     } else {
-      await dispatchBrowserInput(sessionKey, {
+      await dispatchBrowserInput(activeSessionId, {
         kind: 'click',
-        frame_id: currentFrameId(),
+        frame_id: frameId,
         point,
       })
     }
@@ -302,6 +366,7 @@ export function BrowserCuaSidecar() {
 
   const insertAnnotation = () => {
     if (!selectedEl && !pendingDraft) return
+    const frameId = activeFrameId()
     const annotation: ElementAnnotation = pendingDraft
       ? {
           ...pendingDraft.annotation,
@@ -317,8 +382,8 @@ export function BrowserCuaSidecar() {
           viewport_dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
           cropped_png_ref: null,
           user_note: note.trim() || selectedEl!.label,
-          document_epoch: currentFrameId().document_epoch,
-          frame_seq: currentFrameId().sequence,
+          document_epoch: frameId?.document_epoch ?? 1,
+          frame_seq: frameId?.sequence ?? 1,
         }
     // Strictly inserts untrusted web reference into View 1 composer; NEVER auto-sends.
     attachElementAnnotation(annotation)
@@ -331,6 +396,7 @@ export function BrowserCuaSidecar() {
   }
 
   const sendDevToolsToAgent = (summary: string, selector: string, snippet: string) => {
+    const frameId = activeFrameId()
     const annotation: ElementAnnotation = {
       trust: 'untrusted_web_content',
       url: browserUrl,
@@ -341,8 +407,8 @@ export function BrowserCuaSidecar() {
       viewport_dpr: 1,
       cropped_png_ref: null,
       user_note: summary,
-      document_epoch: currentFrameId().document_epoch,
-      frame_seq: currentFrameId().sequence,
+      document_epoch: frameId?.document_epoch ?? 1,
+      frame_seq: frameId?.sequence ?? 1,
     }
     attachElementAnnotation(annotation)
     insertComposerText(t('browser.diagnosePrefix', { summary }))
@@ -369,18 +435,29 @@ export function BrowserCuaSidecar() {
         data-slot="browser-topbar"
         className="flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-surface px-2.5"
       >
-        <IconButton label={t('browser.back')} size="sm" disabled={historyIdx <= 0} onClick={() => void goBack()}>
+        <IconButton
+          label={t('browser.back')}
+          size="sm"
+          disabled={!isReady || historyIdx <= 0}
+          onClick={() => void goBack()}
+        >
           <Icon name="arrow-left" size={14} />
         </IconButton>
         <IconButton
           label={t('browser.forward')}
           size="sm"
-          disabled={historyIdx >= history.length - 1}
+          disabled={!isReady || historyIdx >= history.length - 1}
           onClick={() => void goForward()}
         >
           <Icon name="arrow-right" size={14} />
         </IconButton>
-        <IconButton label={t('browser.reload')} size="sm" loading={loading} onClick={() => void reload()}>
+        <IconButton
+          label={t('browser.reload')}
+          size="sm"
+          disabled={!activeSessionId}
+          loading={loading}
+          onClick={() => void reload()}
+        >
           <Icon name="refresh" size={14} />
         </IconButton>
 
@@ -394,6 +471,7 @@ export function BrowserCuaSidecar() {
           <Input
             data-browser-url-input
             aria-label={t('browser.urlPlaceholder')}
+            disabled={!activeSessionId}
             value={urlDraft}
             onChange={(e) => setUrlDraft(e.target.value)}
             placeholder={t('browser.urlPlaceholder')}
@@ -406,6 +484,7 @@ export function BrowserCuaSidecar() {
           action="toggleElementAnnotate"
           size="sm"
           on={annotateMode}
+          disabled={!isReady}
           data-browser-annotate-toggle
           onClick={toggleAnnotate}
         >
@@ -416,6 +495,7 @@ export function BrowserCuaSidecar() {
           action="toggleDevTools"
           size="sm"
           on={devToolsOpen}
+          disabled={!activeSessionId}
           data-browser-devtools-toggle
           onClick={toggleDevTools}
         >
@@ -459,7 +539,9 @@ export function BrowserCuaSidecar() {
               {t('browser.tabGit')}
             </SegmentedItem>
           </Segmented>
-          <span className="truncate font-mono text-[11px] text-ink-3">{workspace.display_name}</span>
+          <span className="truncate font-mono text-[11px] text-ink-3" data-sidecar-workspace-name>
+            {readableWorkspaceName(workspace, t('chat.workspaceBoundLabel'))}
+          </span>
         </div>
       )}
 
@@ -582,6 +664,35 @@ export function BrowserCuaSidecar() {
         <div className="min-h-0 flex-1 overflow-auto p-4">
           <WorktreeGitHubPanel workspace={workspace} />
         </div>
+      ) : !activeSessionId ? (
+        /* W2-QA-FIX-UI (B1): No active real session — pause all browser RPCs & show honest prompt */
+        <div className="flex min-h-0 flex-1 items-center justify-center p-6" data-slot="browser-no-session">
+          <Card className="flex max-w-[360px] flex-col items-center gap-3 p-5 text-center">
+            <span className="grid size-10 place-items-center rounded-[var(--r-card)] bg-inset text-ink-2">
+              <Icon name="web" size={18} />
+            </span>
+            <div className="text-[13.5px] font-semibold text-ink">{t('browser.noSessionTitle')}</div>
+            <p className="text-[12px] leading-[1.5] text-ink-2">{t('browser.noSessionHint')}</p>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <Button
+                size="xs"
+                variant="primary"
+                data-browser-start-chat-btn
+                onClick={() => void createNewSession()}
+              >
+                <Icon name="plus" size={12} />
+                {t('browser.startChatAction')}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => setActiveView('chat')}
+              >
+                {t('sidebar.navChat')}
+              </Button>
+            </div>
+          </Card>
+        </div>
       ) : (
         <>
           {/* Browser Frame & Host-Side Transparent SVG Overlay */}
@@ -592,7 +703,7 @@ export function BrowserCuaSidecar() {
                 <Badge variant={lifecycleMeta.variant} data-browser-lifecycle={browserLifecycle}>
                   {lifecycleMeta.label}
                 </Badge>
-                {browserFrame && (
+                {browserFrame && isReady && (
                   <span className="font-mono text-[11px] text-ink-3 tabular-nums" data-browser-frame-meta>
                     {t('browser.frameInfo', {
                       width: viewportWidth,
@@ -603,20 +714,33 @@ export function BrowserCuaSidecar() {
                 )}
               </span>
               <div className="flex items-center gap-1.5">
-                {annotateMode && <Badge variant="info">{t('browser.annotateActive')}</Badge>}
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  data-browser-capture-btn
-                  onClick={() => void captureBrowserFrame(sessionKey)}
-                >
-                  <Icon name="refresh" size={11} />
-                  {t('browser.captureFrame')}
-                </Button>
+                {annotateMode && isReady && <Badge variant="info">{t('browser.annotateActive')}</Badge>}
+                {isReady ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    data-browser-capture-btn
+                    onClick={() => void captureBrowserFrame(activeSessionId)}
+                  >
+                    <Icon name="refresh" size={11} />
+                    {t('browser.captureFrame')}
+                  </Button>
+                ) : (
+                  <Button
+                    size="xs"
+                    variant="default"
+                    data-browser-reopen-btn
+                    disabled={browserLifecycle === 'opening' || browserLifecycle === 'closing'}
+                    onClick={() => void openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)}
+                  >
+                    <Icon name="refresh" size={11} />
+                    {t('browser.reopenAction')}
+                  </Button>
+                )}
               </div>
             </div>
 
-            {annotateMode && (
+            {annotateMode && isReady && (
               <p className="mb-3 text-[12px] text-accent-ink">{t('browser.overlayHint')}</p>
             )}
 
@@ -630,171 +754,257 @@ export function BrowserCuaSidecar() {
                 </Badge>
               </div>
 
-              {/* Captured Browser Frame Surface + Host-Side Transparent CSP-Immune SVG Overlay */}
-              <div className="relative rounded-[var(--r-sm)] bg-canvas p-3 ring-1 ring-line">
-                <div className="flex flex-col gap-2.5">
-                  {PREVIEW_ELEMENTS.map((el) => {
-                    const isHovered = annotateMode && hoveredId === el.id
-                    const isSelected = selectedEl?.id === el.id
-                    return (
-                      <button
-                        key={el.id}
-                        type="button"
-                        data-preview-element={el.id}
-                        onMouseEnter={() => setHoveredId(el.id)}
-                        onMouseLeave={() => setHoveredId((prev) => (prev === el.id ? null : prev))}
-                        onClick={() => void handlePreviewElementClick(el)}
+              {!isReady ? (
+                /* Honest non-ready state: zero hardcoded checkout previews, clear Reopen/Retry action */
+                <div
+                  data-slot="browser-empty-state"
+                  className="flex min-h-[200px] flex-col items-center justify-center gap-2.5 rounded-[var(--r-sm)] bg-canvas px-4 py-8 text-center ring-1 ring-line"
+                >
+                  {browserLifecycle === 'opening' ? (
+                    <>
+                      <Spinner size={18} />
+                      <div className="text-[13px] font-medium text-ink">{t('browser.stateOpening')}</div>
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="web" size={20} className="text-ink-3" />
+                      <div className="text-[13px] font-medium text-ink">
+                        {browserLastOpenError ?? t('browser.closedEmptyHint')}
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        data-browser-reopen-btn
+                        onClick={() => void openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)}
+                      >
+                        <Icon name="refresh" size={12} />
+                        {t('browser.reopenAction')}
+                      </Button>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {/* Captured Real PNG Frame + 1:1 CSS Viewport Host-Side Transparent SVG Overlay */}
+                  <div
+                    data-slot="browser-frame-stage"
+                    style={{ aspectRatio: `${viewportWidth} / ${viewportHeight}` }}
+                    className="relative w-full overflow-hidden rounded-[var(--r-sm)] bg-canvas ring-1 ring-line"
+                  >
+                    {browserFrameBlobUrl ? (
+                      <img
+                        data-browser-frame-img
+                        src={browserFrameBlobUrl}
+                        alt={browserFrame?.origin ?? browserUrl}
+                        draggable={false}
+                        className="block h-full w-full object-contain select-none"
+                      />
+                    ) : browserFrameLoading ? (
+                      <div
+                        data-slot="browser-frame-loading"
+                        className="flex h-full w-full flex-col items-center justify-center gap-2 text-[12px] text-ink-2"
+                      >
+                        <Spinner size={18} />
+                        <span>{t('browser.frameLoading')}</span>
+                      </div>
+                    ) : browserFrameError ? (
+                      <div
+                        data-slot="browser-frame-error"
+                        className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center text-[12px] text-red-ink"
+                      >
+                        <Icon name="warn" size={18} />
+                        <span>{browserFrameError}</span>
+                        {browserFrame && (
+                          <Button
+                            size="xs"
+                            variant="default"
+                            data-browser-retry-btn
+                            onClick={() => void fetchBrowserFrameBlob(activeSessionId, browserFrame)}
+                          >
+                            {t('common.retry')}
+                          </Button>
+                        )}
+                      </div>
+                    ) : (
+                      <div
+                        data-slot="browser-frame-empty"
+                        className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center text-[12px] text-ink-3"
+                      >
+                        <span>{t('browser.frameEmpty')}</span>
+                        <Button
+                          size="xs"
+                          variant="default"
+                          onClick={() => void captureBrowserFrame(activeSessionId)}
+                        >
+                          {t('browser.captureFrame')}
+                        </Button>
+                      </div>
+                    )}
+
+                    {/* Transparent Host-Side SVG Annotation Overlay (strictly aligned with current frame CSS bounds) */}
+                    {browserFrame && (
+                      <svg
+                        data-slot="browser-overlay"
+                        data-annotate-active={annotateMode ? 'true' : 'false'}
+                        viewBox={`0 0 ${viewportWidth} ${viewportHeight}`}
+                        preserveAspectRatio="xMidYMid meet"
+                        role="img"
+                        aria-label={t('browser.overlayHint')}
+                        onClick={(e) => void handleOverlayClick(e)}
                         className={[
-                          'hx-focus relative z-10 flex flex-col items-start gap-1 rounded-[var(--r-sm)] bg-surface px-3 py-2 text-left transition-colors',
-                          annotateMode ? 'cursor-crosshair' : 'cursor-pointer',
-                          isHovered || isSelected ? 'ring-2 ring-primary' : 'ring-1 ring-line',
+                          'absolute inset-0 h-full w-full',
+                          annotateMode ? 'z-20 cursor-crosshair' : 'z-10 cursor-pointer',
                         ].join(' ')}
                       >
-                        <span className="text-[13px] font-medium text-ink">{el.label}</span>
-                        <code className="font-mono text-[11.5px] text-ink-3">{el.cssSelector}</code>
-                      </button>
-                    )
-                  })}
-                </div>
-
-                {/* Transparent Host-Side SVG Annotation Overlay (CSP-immune; renders bounding boxes & numbered pins) */}
-                <svg
-                  data-slot="browser-overlay"
-                  data-annotate-active={annotateMode ? 'true' : 'false'}
-                  viewBox="0 0 400 240"
-                  role="img"
-                  aria-label={t('browser.overlayHint')}
-                  onClick={(e) => void handleOverlayClick(e)}
-                  className={[
-                    'absolute inset-0 h-full w-full rounded-[var(--r-sm)]',
-                    annotateMode ? 'z-20 cursor-crosshair' : 'z-0 pointer-events-auto cursor-pointer',
-                  ].join(' ')}
-                >
-                  {PREVIEW_ELEMENTS.map((el) => (
-                    <rect
-                      key={`box-${el.id}`}
-                      x={el.bbox.x}
-                      y={el.bbox.y}
-                      width={Math.min(el.bbox.width, 340)}
-                      height={el.bbox.height}
-                      rx={6}
-                      fill="none"
-                      stroke="var(--accent)"
-                      strokeOpacity={annotateMode ? 0.55 : 0.12}
-                      strokeWidth={1.5}
-                      strokeDasharray="4 3"
-                    />
-                  ))}
-                  {pins.map((pin) => (
-                    <g key={pin.id} data-overlay-pin={pin.id}>
-                      <rect
-                        x={pin.bbox.x}
-                        y={pin.bbox.y}
-                        width={Math.min(pin.bbox.width, 340)}
-                        height={pin.bbox.height}
-                        rx={6}
-                        fill="var(--accent-tint)"
-                        fillOpacity={0.35}
-                        stroke="var(--accent)"
-                        strokeWidth={2}
-                      />
-                      <circle cx={pin.x} cy={pin.y} r={10} fill="var(--accent-strong)" />
-                      <text
-                        x={pin.x}
-                        y={pin.y + 3.5}
-                        textAnchor="middle"
-                        fontSize={10}
-                        fontWeight={600}
-                        fill="white"
-                      >
-                        {pin.id}
-                      </text>
-                    </g>
-                  ))}
-                </svg>
-              </div>
-
-              {/* Interactive text input dispatch (active when not annotating) */}
-              {!annotateMode && (
-                <form
-                  className="flex items-center gap-1.5"
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    const text = pageInputDraft.trim()
-                    if (!text) return
-                    void dispatchBrowserInput(sessionKey, {
-                      kind: 'insert_text',
-                      frame_id: currentFrameId(),
-                      text,
-                    })
-                    setPageInputDraft('')
-                  }}
-                >
-                  <Input
-                    data-browser-text-input
-                    value={pageInputDraft}
-                    onChange={(e) => setPageInputDraft(e.target.value)}
-                    placeholder={t('browser.inputPlaceholder')}
-                    aria-label={t('browser.inputPlaceholder')}
-                    className="h-7 flex-1 text-[12px]"
-                  />
-                  <Button size="xs" type="submit" disabled={!pageInputDraft.trim()} data-browser-text-submit>
-                    {t('browser.sendInput')}
-                  </Button>
-                </form>
-              )}
-
-              {annotateMode && (selectedEl || pendingDraft) && (
-                <div
-                  data-slot="annotate-popover"
-                  className="mt-2 flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-overlay)]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <Badge variant="warn">{t('chat.untrustedBadge')}</Badge>
-                    <span className="truncate font-mono text-[11.5px] text-ink-2">
-                      {pendingDraft?.annotation.css_selector ?? selectedEl?.cssSelector}
-                    </span>
+                        {pins.map((pin) => (
+                          <g
+                            key={pin.id}
+                            data-overlay-pin={pin.id}
+                            data-pin-x={pin.x}
+                            data-pin-y={pin.y}
+                          >
+                            <rect
+                              x={pin.bbox.x}
+                              y={pin.bbox.y}
+                              width={Math.min(pin.bbox.width, Math.max(1, viewportWidth - pin.bbox.x))}
+                              height={Math.min(pin.bbox.height, Math.max(1, viewportHeight - pin.bbox.y))}
+                              rx={6}
+                              fill="var(--accent-tint)"
+                              fillOpacity={0.35}
+                              stroke="var(--accent)"
+                              strokeWidth={2}
+                            />
+                            <circle cx={pin.x} cy={pin.y} r={12} fill="var(--accent-strong)" />
+                            <text
+                              x={pin.x}
+                              y={pin.y + 4}
+                              textAnchor="middle"
+                              fontSize={11}
+                              fontWeight={600}
+                              fill="white"
+                            >
+                              {pin.id}
+                            </text>
+                          </g>
+                        ))}
+                      </svg>
+                    )}
                   </div>
-                  <pre className="overflow-x-auto rounded-[var(--r-xs)] bg-inset p-2 font-mono text-[11px] text-ink-2">
-                    {pendingDraft?.annotation.dom_snippet ?? selectedEl?.domSnippet}
-                  </pre>
-                  <Input
-                    autoFocus
-                    data-annotate-note-input
-                    value={note}
-                    onChange={(e) => setNote(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (isComposingEvent(e)) return
-                      if (e.key === 'Enter' && !e.shiftKey) {
+
+                  {/* Offline DemoTransport interactive element targets ONLY (NEVER rendered in real Tauri mode) */}
+                  {isDemoMode && browserFrame && (
+                    <div
+                      data-slot="demo-preview-targets"
+                      className="flex flex-col gap-2 rounded-[var(--r-sm)] bg-inset p-2.5"
+                    >
+                      {DEMO_PREVIEW_ELEMENTS.map((el) => {
+                        const isHovered = annotateMode && hoveredId === el.id
+                        const isSelected = selectedEl?.id === el.id
+                        return (
+                          <button
+                            key={el.id}
+                            type="button"
+                            data-preview-element={el.id}
+                            onMouseEnter={() => setHoveredId(el.id)}
+                            onMouseLeave={() => setHoveredId((prev) => (prev === el.id ? null : prev))}
+                            onClick={() => void handleDemoElementClick(el)}
+                            className={[
+                              'hx-focus flex flex-col items-start gap-0.5 rounded-[var(--r-sm)] bg-surface px-3 py-1.5 text-left transition-colors',
+                              annotateMode ? 'cursor-crosshair' : 'cursor-pointer',
+                              isHovered || isSelected ? 'ring-2 ring-primary' : 'ring-1 ring-line',
+                            ].join(' ')}
+                          >
+                            <span className="text-[12.5px] font-medium text-ink">{el.label}</span>
+                            <code className="font-mono text-[11px] text-ink-3">{el.cssSelector}</code>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  {/* Interactive text input dispatch (active when ready and not annotating) */}
+                  {!annotateMode && browserFrame && (
+                    <form
+                      className="flex items-center gap-1.5"
+                      onSubmit={(e) => {
                         e.preventDefault()
-                        insertAnnotation()
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        setSelectedEl(null)
-                        setPendingDraft(null)
-                        setNote('')
-                      }
-                    }}
-                    placeholder={t('browser.annotateNotePlaceholder')}
-                    aria-label={t('browser.annotateNotePlaceholder')}
-                  />
-                  <div className="flex justify-end gap-2">
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => {
-                        setSelectedEl(null)
-                        setPendingDraft(null)
+                        const text = pageInputDraft.trim()
+                        if (!text) return
+                        void dispatchBrowserInput(activeSessionId, {
+                          kind: 'insert_text',
+                          frame_id: browserFrame.frame_id,
+                          text,
+                        })
+                        setPageInputDraft('')
                       }}
                     >
-                      {t('common.cancel')}
-                    </Button>
-                    <Button size="xs" variant="primary" data-annotate-insert onClick={insertAnnotation}>
-                      {t('browser.annotateInsert')}
-                    </Button>
-                  </div>
-                </div>
+                      <Input
+                        data-browser-text-input
+                        value={pageInputDraft}
+                        onChange={(e) => setPageInputDraft(e.target.value)}
+                        placeholder={t('browser.inputPlaceholder')}
+                        aria-label={t('browser.inputPlaceholder')}
+                        className="h-7 flex-1 text-[12px]"
+                      />
+                      <Button size="xs" type="submit" disabled={!pageInputDraft.trim()} data-browser-text-submit>
+                        {t('browser.sendInput')}
+                      </Button>
+                    </form>
+                  )}
+
+                  {annotateMode && (selectedEl || pendingDraft) && (
+                    <div
+                      data-slot="annotate-popover"
+                      className="mt-2 flex flex-col gap-2.5 rounded-[var(--r-card)] border border-line-strong bg-surface p-3 shadow-[var(--shadow-overlay)]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <Badge variant="warn">{t('chat.untrustedBadge')}</Badge>
+                        <span className="truncate font-mono text-[11.5px] text-ink-2">
+                          {pendingDraft?.annotation.css_selector ?? selectedEl?.cssSelector}
+                        </span>
+                      </div>
+                      <pre className="overflow-x-auto rounded-[var(--r-xs)] bg-inset p-2 font-mono text-[11px] text-ink-2">
+                        {pendingDraft?.annotation.dom_snippet ?? selectedEl?.domSnippet}
+                      </pre>
+                      <Input
+                        autoFocus
+                        data-annotate-note-input
+                        value={note}
+                        onChange={(e) => setNote(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isComposingEvent(e)) return
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault()
+                            insertAnnotation()
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setSelectedEl(null)
+                            setPendingDraft(null)
+                            setNote('')
+                          }
+                        }}
+                        placeholder={t('browser.annotateNotePlaceholder')}
+                        aria-label={t('browser.annotateNotePlaceholder')}
+                      />
+                      <div className="flex justify-end gap-2">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => {
+                            setSelectedEl(null)
+                            setPendingDraft(null)
+                          }}
+                        >
+                          {t('common.cancel')}
+                        </Button>
+                        <Button size="xs" variant="primary" data-annotate-insert onClick={insertAnnotation}>
+                          {t('browser.annotateInsert')}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </Card>
           </div>
@@ -819,7 +1029,8 @@ export function BrowserCuaSidecar() {
                   <IconButton
                     label={t('common.refresh')}
                     size="sm"
-                    onClick={() => void refreshBrowserDiagnostics(sessionKey)}
+                    disabled={!isReady}
+                    onClick={() => void refreshBrowserDiagnostics(activeSessionId)}
                   >
                     <Icon name="refresh" size={13} />
                   </IconButton>
@@ -908,20 +1119,47 @@ export function BrowserCuaSidecar() {
 
                 {devTab === 'elements' && (
                   <div className="flex flex-col gap-2">
-                    {PREVIEW_ELEMENTS.map((el) => (
-                      <div
-                        key={el.id}
-                        className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
-                      >
-                        <span className="truncate text-ink-2">{el.domSnippet}</span>
-                        <Button
-                          size="xs"
-                          onClick={() => sendDevToolsToAgent(el.label, el.cssSelector, el.domSnippet)}
+                    {pins.length > 0 ? (
+                      pins.map((pin) => (
+                        <div
+                          key={pin.id}
+                          className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
                         >
-                          {t('browser.sendToAgent')}
-                        </Button>
+                          <span className="truncate text-ink-2">{pin.domSnippet || pin.selector}</span>
+                          <Button
+                            size="xs"
+                            onClick={() =>
+                              sendDevToolsToAgent(
+                                t('browser.annotatedPinLabel', { n: pin.id }),
+                                pin.selector,
+                                pin.domSnippet,
+                              )
+                            }
+                          >
+                            {t('browser.sendToAgent')}
+                          </Button>
+                        </div>
+                      ))
+                    ) : isDemoMode && isReady ? (
+                      DEMO_PREVIEW_ELEMENTS.map((el) => (
+                        <div
+                          key={el.id}
+                          className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
+                        >
+                          <span className="truncate text-ink-2">{el.domSnippet}</span>
+                          <Button
+                            size="xs"
+                            onClick={() => sendDevToolsToAgent(el.label, el.cssSelector, el.domSnippet)}
+                          >
+                            {t('browser.sendToAgent')}
+                          </Button>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="py-3 text-center font-sans text-[12px] text-ink-3">
+                        {t('browser.diagnosticsEmpty')}
                       </div>
-                    ))}
+                    )}
                   </div>
                 )}
               </div>

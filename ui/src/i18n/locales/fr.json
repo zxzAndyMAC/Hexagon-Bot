@@ -201,7 +201,11 @@
     "targetNewSessionTag": "Nouvelle session",
     "copyMessage": "Copier le message",
     "retryMessage": "Réessayer le tour",
-    "codePlainText": "Texte brut"
+    "codePlainText": "Texte brut",
+    "countWordOne": "{{count}} mot",
+    "countWordOther": "{{count}} mots",
+    "countCharOne": "{{count}} caractère",
+    "countCharOther": "{{count}} caractères"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -442,7 +446,15 @@
     "consoleSourceApi": "Console",
     "consoleSourceBrowser": "Navigateur",
     "networkOriginOnly": "Résumé par origine uniquement",
-    "annotatedPinLabel": "Repère #{{n}}"
+    "annotatedPinLabel": "Repère #{{n}}",
+    "noSessionTitle": "Sélectionnez ou démarrez une conversation",
+    "noSessionHint": "Le navigateur intégré est lié à une conversation active. Sélectionnez une discussion ou créez-en une nouvelle pour l’activer.",
+    "startChatAction": "Nouvelle discussion",
+    "reopenAction": "Rouvrir le navigateur",
+    "closedEmptyHint": "La session du navigateur intégré est actuellement fermée.",
+    "frameLoading": "Chargement de l’image de la page…",
+    "frameLoadFailed": "Impossible de charger la dernière capture du navigateur. Veuillez réessayer.",
+    "frameEmpty": "Aucune capture de page pour le moment."
   },
   "cua": {
     "targetBrowser": "Navigateur intégré",
@@ -534,8 +546,8 @@
     "reclaimAction": "Nettoyer",
     "reclaimConfirm": "Confirmer le nettoyage",
     "reclaimBlockedShared": "Nettoyage bloqué : il s'agit de votre copie de travail principale et elle ne peut pas être nettoyée automatiquement.",
-    "reclaimBlockedActiveTurns": "Nettoyage bloqué : {{count}} tour actif utilise encore ce worktree. Attendez sa fin.",
-    "reclaimBlockedGates": "Nettoyage bloqué par les garde-fous de sécurité ({{count}} éléments en attente).",
+    "reclaimBlockedActiveTurns": "Nettoyage bloqué : {{count}} tours actifs utilisent encore cet arbre de travail. Attendez leur fin.",
+    "reclaimBlockedGates": "Nettoyage bloqué par les contrôles de sécurité ({{count}} éléments en attente).",
     "reclaimBlockedCrossVolume": "Nettoyage bloqué : le déplacement entre volumes a été annulé en toute sécurité.",
     "reclaimOutcomeUnknown": "Le nettoyage n'a pas pu être confirmé automatiquement. Vérifiez le dossier avant de réessayer.",
     "worktreeCreatedToast": "Worktree isolé créé sur la branche {{branch}}",
@@ -563,7 +575,9 @@
     "hookFileSha256": "SHA-256 du fichier",
     "hookApproveRun": "Approuver et exécuter",
     "hookExecutedToast": "Hook approuvé exécuté en toute sécurité",
-    "hookRejectedToast": "Exécution du hook bloquée suite à une non-concordance de vérification"
+    "hookRejectedToast": "Exécution du hook bloquée suite à une non-concordance de vérification",
+    "reclaimBlockedActiveTurnsOne": "Nettoyage bloqué : {{count}} tour actif utilise encore cet arbre de travail. Attendez sa fin.",
+    "reclaimBlockedGatesOne": "Nettoyage bloqué par les contrôles de sécurité ({{count}} élément en attente)."
   },
   "mcp": {
     "sectionTitle": "Multiplexeur MCP centralisé",
@@ -580,7 +594,8 @@
     "actionStop": "Arrêter",
     "actionReclaim": "Libérer",
     "actionDoneToast": "Serveur MCP mis à jour : {{name}}",
-    "empty": "Aucun serveur MCP configuré"
+    "empty": "Aucun serveur MCP configuré",
+    "cachedToolsOne": "{{count}} outil en cache"
   },
   "skills": {
     "sectionTitle": "Skills enregistrées",
@@ -610,7 +625,8 @@
     "oscExitErr": "Commande en échec · code {{code}}",
     "oscRunning": "État de la commande : {{status}}",
     "backpressureWarn": "Sortie tronquée sous forte charge ({{bytes}} ignorés)",
-    "emptyOutput": "Terminal prêt. Saisissez une commande ci-dessous pour afficher la sortie en direct."
+    "emptyOutput": "Terminal prêt. Saisissez une commande ci-dessous pour afficher la sortie en direct.",
+    "oscCompleted": "Commande terminée"
   },
   "recovery": {
     "bannerTitle": "Une action interrompue attend votre confirmation",
@@ -637,7 +653,41 @@
     "precheckOk": "Pré-vérification d'instantané validée",
     "lastChecked": "Vérifié {{time}}",
     "checkNow": "Vérifier les mises à jour",
-    "pendingRecoveryNote": "{{count}} tâche(s) interrompue(s) en attente de confirmation",
-    "inspectRecovery": "Examiner la reprise"
+    "pendingRecoveryNote": "{{count}} tâches interrompues en attente de confirmation",
+    "inspectRecovery": "Examiner la reprise",
+    "pendingRecoveryNoteOne": "{{count}} tâche interrompue en attente de confirmation"
+  },
+  "errors": {
+    "sharedCheckoutProtected": "Cette copie de travail principale est protégée et ne peut pas être récupérée. Choisissez plutôt un arbre géré.",
+    "hookApprovalInvalid": "La confirmation a expiré ou l’empreinte du fichier a changé. Veuillez vérifier et approuver à nouveau le plan de hooks.",
+    "browserViewportLimit": "La taille demandée du navigateur dépasse la limite de 4 000 000 pixels et a été ajustée.",
+    "browserSessionClosed": "La session du navigateur intégré est fermée. Ouvrez ou rouvrez d’abord le panneau du navigateur.",
+    "unauthorized": "Cette action nécessite une autorisation de l’hôte de bureau ou une session active autorisée.",
+    "validationFailed": "Les paramètres envoyés n’ont pas pu être validés. Vérifiez votre saisie et réessayez.",
+    "conflict": "Une autre opération a modifié cet élément avant vous, ou une requête identique est déjà active.",
+    "notFound": "L’élément demandé est introuvable. Actualisez et réessayez.",
+    "rateLimited": "Limite de requêtes atteinte. Patientez un instant avant de réessayer.",
+    "quotaExhausted": "Le quota du moteur est épuisé. Changez de moteur ou attendez la réinitialisation.",
+    "authExpired": "Votre connexion a expiré. Reconnectez-vous dans Moteurs et usage.",
+    "backendUnavailable": "Le service local ou le moteur sélectionné est momentanément indisponible. Réessayez bientôt.",
+    "backendBlocked": "Ce binaire moteur est bloqué par la vérification de signature. Vérifiez-le dans Moteurs et usage.",
+    "backendAmbiguous": "Plusieurs binaires moteur ont été détectés. Épinglez le chemin fiable dans Moteurs et usage.",
+    "contextOverflow": "La conversation a dépassé la limite de contexte du moteur. Démarrez une nouvelle discussion ou changez de moteur.",
+    "unknownSideEffect": "Une écriture en cours n’a pas pu être vérifiée. Inspectez la carte chronologique avant de réessayer.",
+    "policyHardRefusal": "Cette action est bloquée par la politique de sécurité.",
+    "permissionDenied": "Action annulée car l’autorisation n’a pas été accordée.",
+    "userCancelled": "Opération annulée.",
+    "staleAttempt": "Cette requête a été remplacée par une tentative plus récente.",
+    "unboundWorkspaceMemory": "Liez d’abord un dossier de travail avant de modifier la mémoire de l’espace.",
+    "secretRedactionBlocked": "L’anonymisation des données sensibles a échoué ; l’export a été bloqué pour protéger vos secrets.",
+    "maxBotHops": "La discussion de groupe a atteint le nombre maximal de relais entre Bots.",
+    "cuaUnsupported": "L’automatisation en arrière-plan n’est pas prise en charge dans cet environnement.",
+    "cuaPermissionMissing": "Les autorisations macOS d’Accessibilité ou d’Enregistrement d’écran sont manquantes.",
+    "cuaFocusLost": "L’automatisation a été mise en pause car le focus de la fenêtre a changé.",
+    "browserUnavailable": "Le moteur du navigateur intégré est indisponible. Vérifiez votre paquet local et réessayez.",
+    "protocolVersionMismatch": "Les versions de l’application et du service local ne correspondent pas. Redémarrez Hexagon.",
+    "invalidFrame": "Message invalide reçu du service local. Veuillez réessayer.",
+    "unsupported": "Cette opération n’est pas prise en charge dans le mode actuel.",
+    "internal": "Une erreur s’est produite lors du traitement de cette requête. Veuillez réessayer."
   }
 }

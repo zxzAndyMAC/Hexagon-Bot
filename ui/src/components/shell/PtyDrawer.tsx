@@ -31,7 +31,8 @@ export function PtyDrawer() {
   if (!open) return null
 
   const isRunning = ptySession?.state === 'running'
-  const latestOsc = ptyOscEvents[ptyOscEvents.length - 1] ?? null
+  const isTerminated = ptySession?.state === 'terminated'
+  const latestOsc = !isTerminated ? (ptyOscEvents[ptyOscEvents.length - 1] ?? null) : null
 
   const handleRun = async () => {
     const line = cmdInput.trim()
@@ -73,16 +74,24 @@ export function PtyDrawer() {
             </span>
           )}
 
-          {/* Human-readable command completion & exit code badge from OSC 7501 */}
-          {latestOsc && latestOsc.phase === 'command_completed' && latestOsc.exit_code != null && (
-            <Badge
-              variant={latestOsc.exit_code === 0 ? 'ok' : 'err'}
-              data-pty-exit-badge={latestOsc.exit_code}
-            >
-              {latestOsc.exit_code === 0
-                ? t('pty.oscExitOk', { code: latestOsc.exit_code })
-                : t('pty.oscExitErr', { code: latestOsc.exit_code })}
-            </Badge>
+          {/* Human-readable command completion & exit code badge from OSC 7501.
+              W2-QA-FIX-UI (B4b/B4c): strictly hidden when session is terminated (never coexist with "Terminated");
+              bare OSC 7501 "done" without numeric exit_code renders a neutral completion badge without fabricating exit 0. */}
+          {!isTerminated && latestOsc && latestOsc.phase === 'command_completed' && (
+            latestOsc.exit_code != null ? (
+              <Badge
+                variant={latestOsc.exit_code === 0 ? 'ok' : 'err'}
+                data-pty-exit-badge={latestOsc.exit_code}
+              >
+                {latestOsc.exit_code === 0
+                  ? t('pty.oscExitOk', { code: latestOsc.exit_code })
+                  : t('pty.oscExitErr', { code: latestOsc.exit_code })}
+              </Badge>
+            ) : (
+              <Badge variant="neutral" data-pty-exit-badge="done">
+                {t('pty.oscCompleted')}
+              </Badge>
+            )
           )}
 
           {/* Visible localized warning badge when backpressure / output truncation is reported */}
@@ -149,7 +158,7 @@ export function PtyDrawer() {
         ) : (
           <pre className="m-0 whitespace-pre-wrap break-words">{ptyChunks.join('')}</pre>
         )}
-        {ptyExited && ptyExited.exit_code != null && (
+        {!isTerminated && ptyExited && ptyExited.exit_code != null && (
           <div className="mt-1 text-[11px] text-ink-3" data-pty-exited-line>
             {ptyExited.exit_code === 0
               ? t('pty.oscExitOk', { code: ptyExited.exit_code })

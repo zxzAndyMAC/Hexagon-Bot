@@ -16,11 +16,14 @@ import type {
   SwitchoverTraceEvent,
   TimelineEntry,
   ToolReceiptSummary,
-  WorkspaceScope,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
-import { collectTrustedWorkspaces, makeDemoWorkspaceFromPath } from '@/lib/workspaceScope'
+import {
+  collectTrustedWorkspaces,
+  makeDemoWorkspaceFromPath,
+  readableWorkspaceName,
+} from '@/lib/workspaceScope'
 import { isComposingEvent } from '@/keymap'
 import { iconKeyForBackend } from '@/providerIcons'
 import { useStickToBottom } from '@/hooks/useStickToBottom'
@@ -40,22 +43,31 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { WorktreeGitHubPanel } from './WorktreeGitHubPanel'
 
-const RAW_SCOPE_ID_RE = /^(git|dir)-[0-9a-f]{16,}$/i
+const COUNT_RECEIPT_RE = /^(\d+)\s+words?\s*·\s*(\d+)\s+characters?$/i
 
-function readableWorkspaceName(
-  workspace: Exclude<WorkspaceScope, { kind: 'unbound' }>,
-  fallbackLabel: string,
+function formatReadChipSummary(
+  receipt: ToolReceiptSummary,
+  t: (key: string, opts?: Record<string, unknown>) => string,
 ): string {
-  const raw = workspace.display_name.trim()
-  if (!raw || RAW_SCOPE_ID_RE.test(raw)) {
-    return fallbackLabel
+  // W2-QA-FIX-UI (A2c): localize singular/plural counts ONLY on structured `count` tool read chips;
+  // never mutate user messages or assistant prose (D19).
+  if (receipt.tool_name === 'count') {
+    const match = COUNT_RECEIPT_RE.exec(receipt.summary.trim())
+    if (match) {
+      const words = Number(match[1])
+      const chars = Number(match[2])
+      const wordLabel =
+        words === 1
+          ? t('chat.countWordOne', { count: words })
+          : t('chat.countWordOther', { count: words })
+      const charLabel =
+        chars === 1
+          ? t('chat.countCharOne', { count: chars })
+          : t('chat.countCharOther', { count: chars })
+      return `${wordLabel} · ${charLabel}`
+    }
   }
-  const normalized = raw.replace(/\/+$/, '')
-  const lastSegment = normalized.includes('/') ? normalized.split('/').filter(Boolean).pop() ?? raw : normalized
-  if (!lastSegment || RAW_SCOPE_ID_RE.test(lastSegment)) {
-    return fallbackLabel
-  }
-  return lastSegment
+  return receipt.summary
 }
 
 function switchoverReasonKey(reason: SwitchoverReason, handoffUsed: boolean): string {
@@ -148,7 +160,7 @@ function ToolReceiptList({
         <div className="flex flex-wrap items-center gap-1.5" data-tier="read_chip">
           {readChips.map((r) => (
             <CodeChip key={r.call_id} file={Boolean(r.affected_target)}>
-              {`${r.tool_name} · ${r.summary}`}
+              {`${r.tool_name} · ${formatReadChipSummary(r, t)}`}
             </CodeChip>
           ))}
         </div>
@@ -349,7 +361,7 @@ function MessageActionBar({
   return (
     <div
       data-slot="message-actions"
-      className="flex items-center gap-0.5 rounded-[var(--r-sm)] bg-surface/90 p-0.5 opacity-0 shadow-[var(--shadow-xs)] ring-1 ring-line transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
+      className="flex items-center gap-0.5 rounded-[var(--r-sm)] bg-surface p-0.5 opacity-0 shadow-[var(--shadow-xs)] ring-1 ring-line transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
     >
       <IconButton
         label={copied ? t('common.copied') : t('chat.copyMessage')}
@@ -908,7 +920,7 @@ export function ChatView() {
                   const label =
                     k.current.kind === 'unbound'
                       ? t('chat.workspaceDetach')
-                      : `${t('chat.workspaceBindApply')}: ${k.current.display_name}`
+                      : `${t('chat.workspaceBindApply')}: ${readableWorkspaceName(k.current, t('chat.workspaceBoundLabel'))}`
                   return (
                     <div key={entry.seq} className="sysrow justify-center text-[11.5px] text-ink-3">
                       <Icon name="folder" size={12} />
@@ -1115,7 +1127,7 @@ export function ChatView() {
               role="listbox"
               data-slot="mention-popover"
               aria-label={t('chat.attachMention')}
-              className="absolute bottom-full left-3 z-20 mb-2 w-64 rounded-[12px] bg-surface p-1.5 shadow-[var(--shadow-overlay)]"
+              className="absolute bottom-full left-3 z-40 mb-2 w-64 rounded-[12px] border border-line-strong bg-surface p-1.5 opacity-100 shadow-[var(--shadow-overlay)]"
             >
               {filteredMentions.length === 0 ? (
                 <div className="px-2.5 py-2 text-[12px] text-ink-3">{t('chat.mentionEmpty')}</div>
@@ -1155,7 +1167,7 @@ export function ChatView() {
               role="listbox"
               data-slot="path-popover"
               aria-label={t('chat.attachPath')}
-              className="absolute bottom-full left-3 z-20 mb-2 w-80 rounded-[12px] bg-surface p-1.5 shadow-[var(--shadow-overlay)]"
+              className="absolute bottom-full left-3 z-40 mb-2 w-80 rounded-[12px] border border-line-strong bg-surface p-1.5 opacity-100 shadow-[var(--shadow-overlay)]"
             >
               {workspace.kind === 'unbound' ? (
                 <div className="flex flex-col gap-2 p-2" data-slot="path-unbound-guide">
@@ -1266,7 +1278,7 @@ export function ChatView() {
                       onClick={() => handleTargetPick({ kind: 'direct_bot', bot_id: b.bot_id }, b.display_name)}
                       className={[
                         'flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] hover:bg-hover',
-                        isCurrent ? 'bg-hover/70 font-medium text-ink' : 'text-ink-2 hover:text-ink',
+                        isCurrent ? 'bg-hover font-medium text-ink' : 'text-ink-2 hover:text-ink',
                       ].join(' ')}
                     >
                       <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
@@ -1567,7 +1579,7 @@ export function ChatView() {
                                 onClick={() => void handleBackendSelect(b.backend_id, model, 'next_turn_only')}
                                 className={[
                                   'hx-focus flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2 text-left text-[12px] hover:bg-hover',
-                                  isActive ? 'bg-hover/70 font-medium text-ink' : 'text-ink-2 hover:text-ink',
+                                  isActive ? 'bg-hover font-medium text-ink' : 'text-ink-2 hover:text-ink',
                                 ].join(' ')}
                               >
                                 <span className="truncate font-mono">{model}</span>
@@ -1582,7 +1594,7 @@ export function ChatView() {
                               data-active-model={isActive ? 'true' : undefined}
                               className={[
                                 'flex items-center justify-between gap-2 rounded-[7px] px-2 py-1.5',
-                                isActive ? 'bg-hover/70' : 'hover:bg-hover',
+                                isActive ? 'bg-hover' : 'hover:bg-hover',
                               ].join(' ')}
                             >
                               <div className="flex min-w-0 items-center gap-1.5">

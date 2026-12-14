@@ -24,6 +24,7 @@ import {
   type MemoryScope,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { bindingFor } from '@/keymap'
 import { toastOk, toastUndo } from '@/toast'
 import { iconKeyForBackend } from '@/providerIcons'
@@ -1559,7 +1560,7 @@ export function BotsGroupsView() {
                     <SegmentedItem value="workspace">
                       {t('bots.memoryTabWorkspace')}
                       {activeWorkspaceScope && activeWorkspaceScope.kind !== 'unbound'
-                        ? ` (${activeWorkspaceScope.display_name})`
+                        ? ` (${readableWorkspaceName(activeWorkspaceScope, t('chat.workspaceBoundLabel'))})`
                         : ''}
                     </SegmentedItem>
                     <SegmentedItem value="global">{t('bots.memoryTabGlobal')}</SegmentedItem>

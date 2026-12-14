@@ -1,20 +1,29 @@
 // Toast helper facade wrapping the Zustand toast queue (components A18).
 import { MEMORY_UNDO_WINDOW_MS } from '@hexagon/protocol-ts'
 import type { ProtocolError } from '@hexagon/protocol-ts'
+import { formatProtocolErrorMessage } from './lib/formatProtocolError'
+import { normalizeProtocolError, ProtocolErrorException } from './transport/client'
 import { useAppStore } from './store'
 
 export function extractErrorMessage(err: unknown): { text: string; code?: string } {
+  if (err instanceof ProtocolErrorException) {
+    return {
+      text: formatProtocolErrorMessage(err.protocolError),
+      code: err.protocolError.code,
+    }
+  }
   if (err && typeof err === 'object') {
     const maybe = err as Partial<ProtocolError> & { message?: string }
-    if (typeof maybe.code === 'string' && typeof maybe.message === 'string') {
-      return { text: maybe.message, code: maybe.code }
+    if (typeof maybe.code === 'string') {
+      const normalized = normalizeProtocolError(err)
+      return { text: formatProtocolErrorMessage(normalized), code: normalized.code }
     }
     if (typeof maybe.message === 'string') {
       return { text: maybe.message }
     }
   }
   if (typeof err === 'string') return { text: err }
-  return { text: 'Unexpected error' }
+  return { text: formatProtocolErrorMessage(normalizeProtocolError(err)), code: 'internal' }
 }
 
 export function toastOk(text: string, action?: { label: string; run: () => unknown | Promise<unknown> }): number {

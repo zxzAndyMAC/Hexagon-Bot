@@ -6,6 +6,7 @@
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAppStore, type MainView } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { bindingFor, formatBinding } from '@/keymap'
 import {
   SIDEBAR_COLLAPSED_WIDTH,
@@ -81,7 +82,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   const filteredSessions = sessions.filter((s) => {
     const q = sessionSearch.trim().toLowerCase()
     if (!q) return true
-    const ws = s.workspace.kind !== 'unbound' ? s.workspace.display_name.toLowerCase() : ''
+    const ws =
+      s.workspace.kind !== 'unbound'
+        ? readableWorkspaceName(s.workspace, t('chat.workspaceBoundLabel')).toLowerCase()
+        : ''
     return s.title.toLowerCase().includes(q) || ws.includes(q)
   })
 
@@ -292,7 +296,9 @@ export function AppShell({ children }: { children: ReactNode }) {
                         {sess.workspace.kind !== 'unbound' && (
                           <div className="flex items-center gap-1 text-[11px] text-ink-3">
                             <Icon name="folder" size={11} />
-                            <span className="truncate font-mono">{sess.workspace.display_name}</span>
+                            <span className="truncate font-mono" data-sidebar-workspace-name>
+                              {readableWorkspaceName(sess.workspace, t('chat.workspaceBoundLabel'))}
+                            </span>
                           </div>
                         )}
                       </button>
