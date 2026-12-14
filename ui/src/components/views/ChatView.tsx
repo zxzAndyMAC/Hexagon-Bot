@@ -3,7 +3,7 @@
 // pill, 2-8 line auto-growing composer with auto-focus, keyboard-navigable @/# popovers without
 // hardcoded paths, honest Target & Engine/Model selection, Codex/Claude reading canvas polish,
 // and real `inspect_unknown_side_effect` scroll/highlight/expand recovery.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import type {
@@ -38,6 +38,8 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 
 const COMPOSER_MIN_HEIGHT = 44 // ~2 lines at 14px / 1.55
 const COMPOSER_MAX_HEIGHT = 176 // ~8 lines before internal scroll
+
+type ComposerPopover = 'target' | 'workspace' | 'backend' | 'attach' | null
 
 function ReasoningBlock({
   summary,
@@ -357,11 +359,10 @@ export function ChatView() {
   const setBrowserAnnotateMode = useAppStore((s) => s.setBrowserAnnotateMode)
 
   const [dragOver, setDragOver] = useState(false)
-  const [workspacePopoverOpen, setWorkspacePopoverOpen] = useState(false)
+  const [openComposerPopover, setOpenComposerPopoverState] = useState<ComposerPopover>(null)
+  const openComposerPopoverRef = useRef<ComposerPopover>(null)
+  const suppressCloseAutoFocusRef = useRef(false)
   const [workspaceInput, setWorkspaceInput] = useState('')
-  const [targetPopoverOpen, setTargetPopoverOpen] = useState(false)
-  const [backendPopoverOpen, setBackendPopoverOpen] = useState(false)
-  const [attachMenuOpen, setAttachMenuOpen] = useState(false)
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   const [pathQuery, setPathQuery] = useState<string | null>(null)
   const [popoverActiveIndex, setPopoverActiveIndex] = useState(0)
@@ -370,6 +371,20 @@ export function ChatView() {
   const [highlightedCallId, setHighlightedCallId] = useState<string | null>(null)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  const setComposerPopover = useCallback((next: ComposerPopover) => {
+    openComposerPopoverRef.current = next
+    setOpenComposerPopoverState(next)
+  }, [])
+
+  // Prevent unmounting Radix FocusScope's delayed setTimeout(0) focus restoration from
+  // stealing focus from an immediately-opened sibling Popover or the composer textarea.
+  const handleComposerPopoverCloseAutoFocus = useCallback((e: Event) => {
+    if (openComposerPopoverRef.current !== null || suppressCloseAutoFocusRef.current) {
+      suppressCloseAutoFocusRef.current = false
+      e.preventDefault()
+    }
+  }, [])
 
   const snapshot = activeSessionId ? snapshots[activeSessionId] : undefined
   const liveTurn = activeSessionId ? liveTurns[activeSessionId] : undefined
@@ -628,7 +643,7 @@ export function ChatView() {
         )
       case 'switch_backend':
         return (
-          <Button size="xs" variant="primary" onClick={() => setBackendPopoverOpen(true)}>
+          <Button size="xs" variant="primary" onClick={() => setComposerPopover('backend')}>
             <Icon name="bolt" size={12} />
             {t('chat.errorSwitchBackend')}
           </Button>
@@ -665,7 +680,7 @@ export function ChatView() {
   }
 
   const handleTargetPick = (nextTarget: { kind: 'direct_bot'; bot_id: BotId } | { kind: 'group_chat'; group_id: string }, title: string) => {
-    setTargetPopoverOpen(false)
+    setComposerPopover(null)
     if (isColdStart && activeSessionId) {
       void switchEmptySessionTarget(activeSessionId, nextTarget, title)
     } else {
@@ -675,7 +690,7 @@ export function ChatView() {
 
   const handleBackendSelect = async (backendId: string, modelId: string, policy: MidTurnSwitchPolicy) => {
     if (!activeSessionId) return
-    setBackendPopoverOpen(false)
+    setComposerPopover(null)
     if (liveTurn) {
       await switchTurnBackend(activeSessionId, liveTurn.bot_id, backendId, modelId, policy)
     } else {
@@ -1130,7 +1145,12 @@ export function ChatView() {
           {/* Top Inline Capsule Row: Target + WorkspaceScope + Engine */}
           <div className="flex flex-wrap items-center gap-1.5">
             {/* Target Bot/Group Capsule */}
-            <Popover open={targetPopoverOpen} onOpenChange={setTargetPopoverOpen}>
+            <Popover
+              open={openComposerPopover === 'target'}
+              onOpenChange={(open) =>
+                setComposerPopover(open ? 'target' : openComposerPopoverRef.current === 'target' ? null : openComposerPopoverRef.current)
+              }
+            >
               <PopoverTrigger asChild>
                 <Button size="xs" variant="quiet" data-target-capsule>
                   <Icon name={target?.kind === 'group_chat' ? 'users' : 'bot'} size={12} />
@@ -1138,7 +1158,12 @@ export function ChatView() {
                   <Icon name="chevron-down" size={11} className="text-ink-3" />
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="start" className="w-64 p-1.5" data-slot="target-popover">
+              <PopoverContent
+                align="start"
+                className="w-64 p-1.5"
+                data-slot="target-popover"
+                onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
+              >
                 {!isColdStart && (
                   <div className="mb-1 rounded-[var(--r-xs)] bg-inset px-2 py-1 text-[11px] text-ink-3">
                     {t('chat.targetNewSessionHint')}
@@ -1210,7 +1235,14 @@ export function ChatView() {
             </Popover>
 
             {/* WorkspaceScope Capsule */}
-            <Popover open={workspacePopoverOpen} onOpenChange={setWorkspacePopoverOpen}>
+            <Popover
+              open={openComposerPopover === 'workspace'}
+              onOpenChange={(open) =>
+                setComposerPopover(
+                  open ? 'workspace' : openComposerPopoverRef.current === 'workspace' ? null : openComposerPopoverRef.current,
+                )
+              }
+            >
               <PopoverTrigger asChild>
                 <Button size="xs" variant="quiet" data-workspace-capsule>
                   <Icon name="folder" size={12} />
@@ -1234,7 +1266,12 @@ export function ChatView() {
                   )}
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="start" className="w-80 p-3">
+              <PopoverContent
+                align="start"
+                className="w-80 p-3"
+                data-slot="workspace-popover"
+                onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
+              >
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <span className="text-[12.5px] font-medium text-ink">{t('chat.workspaceBindPrompt')}</span>
                   {!isTauriMode && (
@@ -1253,7 +1290,7 @@ export function ChatView() {
                     onClick={async () => {
                       const res = await pickAndBindWorkspace(activeSessionId)
                       if (res?.status === 'bound') {
-                        setWorkspacePopoverOpen(false)
+                        setComposerPopover(null)
                       }
                     }}
                     className="w-full justify-center"
@@ -1284,7 +1321,7 @@ export function ChatView() {
                               onClick={() => {
                                 if (!activeSessionId) return
                                 void bindWorkspace(activeSessionId, ws)
-                                setWorkspacePopoverOpen(false)
+                                setComposerPopover(null)
                               }}
                               className="hx-focus flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[12px] text-ink"
                             >
@@ -1319,7 +1356,7 @@ export function ChatView() {
                       data-workspace-unbind-btn
                       onClick={() => {
                         void detachWorkspace(activeSessionId)
-                        setWorkspacePopoverOpen(false)
+                        setComposerPopover(null)
                       }}
                     >
                       <Icon name="close" size={12} />
@@ -1343,7 +1380,7 @@ export function ChatView() {
                         if (!activeSessionId || !workspaceInput.trim()) return
                         void bindWorkspace(activeSessionId, makeDemoWorkspaceFromPath(workspaceInput))
                         setWorkspaceInput('')
-                        setWorkspacePopoverOpen(false)
+                        setComposerPopover(null)
                       }}
                     >
                       <Input
@@ -1374,7 +1411,12 @@ export function ChatView() {
             )}
 
             {/* Engine / Model Capsule (P0-4: 1-step direct model select when idle, 2-option mid-turn switch only when streaming) */}
-            <Popover open={backendPopoverOpen} onOpenChange={setBackendPopoverOpen}>
+            <Popover
+              open={openComposerPopover === 'backend'}
+              onOpenChange={(open) =>
+                setComposerPopover(open ? 'backend' : openComposerPopoverRef.current === 'backend' ? null : openComposerPopoverRef.current)
+              }
+            >
               <PopoverTrigger asChild>
                 <Button size="xs" variant="quiet" className="ml-auto" data-backend-capsule>
                   <ProviderIcon iconKey={iconKeyForBackend(activeBackend?.backend_id)} size={16} />
@@ -1384,7 +1426,12 @@ export function ChatView() {
                   <Icon name="chevron-down" size={11} className="text-ink-3" />
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="end" className="max-h-[360px] w-80 overflow-y-auto p-2" data-slot="backend-popover">
+              <PopoverContent
+                align="end"
+                className="max-h-[360px] w-80 overflow-y-auto p-2"
+                data-slot="backend-popover"
+                onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
+              >
                 <div className="mb-1.5 px-1.5 text-[11.5px] font-medium text-ink-2">
                   {t('chat.backendSwitchTitle')}
                 </div>
@@ -1571,17 +1618,28 @@ export function ChatView() {
 
           {/* Bottom Composer Controls (clean: single + menu, zero duplicate icons, zero fake context %) */}
           <div className="flex items-center gap-1.5" data-slot="composer-bottom-bar">
-            <Popover open={attachMenuOpen} onOpenChange={setAttachMenuOpen}>
+            <Popover
+              open={openComposerPopover === 'attach'}
+              onOpenChange={(open) =>
+                setComposerPopover(open ? 'attach' : openComposerPopoverRef.current === 'attach' ? null : openComposerPopoverRef.current)
+              }
+            >
               <PopoverTrigger asChild>
                 <IconButton label={t('chat.attachMenu')} size="sm" data-composer-attach-btn>
                   <Icon name="plus" size={15} />
                 </IconButton>
               </PopoverTrigger>
-              <PopoverContent align="start" className="w-56 p-1.5">
+              <PopoverContent
+                align="start"
+                className="w-56 p-1.5"
+                data-slot="attach-popover"
+                onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
+              >
                 <button
                   type="button"
                   onClick={() => {
-                    setAttachMenuOpen(false)
+                    suppressCloseAutoFocusRef.current = true
+                    setComposerPopover(null)
                     setPathQuery('')
                     textareaRef.current?.focus()
                   }}
@@ -1593,7 +1651,8 @@ export function ChatView() {
                 <button
                   type="button"
                   onClick={() => {
-                    setAttachMenuOpen(false)
+                    suppressCloseAutoFocusRef.current = true
+                    setComposerPopover(null)
                     setMentionQuery('')
                     textareaRef.current?.focus()
                   }}
@@ -1604,9 +1663,9 @@ export function ChatView() {
                 </button>
                 <button
                   type="button"
+                  data-attach-bind-dir
                   onClick={() => {
-                    setAttachMenuOpen(false)
-                    setWorkspacePopoverOpen(true)
+                    setComposerPopover('workspace')
                   }}
                   className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
                 >
@@ -1616,7 +1675,7 @@ export function ChatView() {
                 <button
                   type="button"
                   onClick={() => {
-                    setAttachMenuOpen(false)
+                    setComposerPopover(null)
                     setSidecarOpen(true)
                     setBrowserAnnotateMode(true)
                   }}

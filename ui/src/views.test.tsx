@@ -1151,11 +1151,13 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
       el.querySelector<HTMLButtonElement>('[data-target-capsule]')!.click()
     })
 
-    // Engine/Model capsule when idle: shows concrete available_models, 1-step direct selection, NO mid-turn abort/next buttons
+    // Engine/Model capsule when idle: rapid adjacent transition from closing target-popover must NOT flash-close after FocusScope's setTimeout(0)
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-backend-capsule]')!.click()
     })
+    await flush()
     const backendPop = document.querySelector('[data-slot="backend-popover"]')!
+    expect(backendPop).not.toBeNull()
     expect(backendPop.querySelector('[data-midturn-switch-actions]')).toBeNull()
     const opusBtn = backendPop.querySelector<HTMLButtonElement>('[data-select-model="claude-code:claude-opus-4-1"]')!
     expect(opusBtn).not.toBeNull()
@@ -1165,6 +1167,22 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
     expect(useAppStore.getState().overrideBackendBySession['sess-demo-repo']).toEqual({
       backend_id: 'claude-code',
       model_id: 'claude-opus-4-1',
+    })
+
+    // Attach menu -> Bind working directory must hand off directly to workspace-popover without flash-closing after FocusScope's setTimeout(0)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-composer-attach-btn]')!.click()
+    })
+    const attachPop = document.querySelector('[data-slot="attach-popover"]')!
+    expect(attachPop).not.toBeNull()
+    await act(async () => {
+      attachPop.querySelector<HTMLButtonElement>('[data-attach-bind-dir]')!.click()
+    })
+    await flush()
+    expect(document.querySelector('[data-slot="attach-popover"]')).toBeNull()
+    expect(document.querySelector('[data-slot="workspace-popover"]')).not.toBeNull()
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-workspace-capsule]')!.click()
     })
 
     // While liveTurn is streaming, Engine/Model capsule reveals compact 2-option mid-turn switch choices
@@ -1184,6 +1202,7 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-backend-capsule]')!.click()
     })
+    await flush()
     expect(document.querySelector('[data-slot="backend-popover"] [data-switch-now="codex-acp:gpt-5-codex"]')).not.toBeNull()
     expect(document.querySelector('[data-slot="backend-popover"] [data-switch-next="codex-acp:gpt-5-codex"]')).not.toBeNull()
   })
