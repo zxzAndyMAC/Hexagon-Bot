@@ -1,3 +1,65 @@
+# W1W-DESKTOP 本机验证
+
+2026-12-14，分支 `w1w/hex-desktop-wire`，基点 `68145423324c52725fcc557ab8819a5b51d9a645`。macOS 26.6.2 (25G83)，Rust 1.98.1，Python 3.12.9。下方 W1B 为历史结果。W1W 取消断线续用旧订阅和空闲占键，调用方以 [README](README.md) 为准。
+
+## 结论
+
+| 检查 | 退出码 | 结果 |
+| --- | --- | --- |
+| cargo fmt -p hex-desktop -- --check | 0 | 通过 |
+| cargo check --workspace --all-targets --locked | 0 | 通过 |
+| cargo clippy --workspace --all-targets --locked -- -D warnings | 0 | 通过 |
+| python3 scripts/check-workspace-dag.py | 0 | workspace policy OK，resolved graph OK。含 build/dev 的工作区依赖只有 hex-protocol |
+| cargo test -p hex-desktop --locked -- --test-threads=6 | 0 | 43 通过，0 失败，3 项真实 daemon 测试按需启用 |
+| offline_sample 单跑 | 0 | 各样本 2 通过。真实子进程，桌面低层强类型通道，未发布宿主就绪 |
+| real_sidecar 单跑 | 101 | 完整宿主首个 Ping 成功后 Query CuaGlobalSnapshot 返回 Unsupported，拒绝就绪 |
+
+外盘挂载点 `/Volumes/HexagonBuildCache`，本地 Cargo 配置未提交。cargo metadata 解析为 `/Volumes/HexagonBuildCache/targets/w1w-desktop`，详细构建输出确认 `/Users/andyzheng/.local/bin/sccache` 包装 rustc，NUM_JOBS=5。检查串行。未清缓存。
+
+## Mock 与反例
+
+- `src/tests/wire_contract.rs` 新增 15 项，与 `src/tests.rs` 的独立临时目录、真实 UDS 和独立服务端 HMAC 共用夹具。空闲预览接活跃首帧及反方向均覆盖。首帧缺失不能就绪。用假注册器驱动与生产相同的请求处理逻辑，不操作系统键。
+- `atomic_first_event_and_interleaved_ack_on_same_socket` 在同一连接读回 S:seq。重复、倒序、连续活跃、无操作空闲、跨轮迟到回执均不重复注册或误恢复。还覆盖半帧时主线程回调、错内外 ID、错代际、错布尔值、注册失败、主线程超时回 false、回执缺失、释放失败和快速重入。注销失败保持告警并停用注册，因为 global-hotkey 0.11.0 的 macOS 实现在调用系统注销前已经移除本地记录。
+- `reconnect_reauthenticates_and_child_exit_invalidates_again` 在双 UI 流和慢写并存时断掉宿主流。两个旧 ID 各收一次本地错误，旧写结果未知。重新双向鉴权，预览、版本核对和新 S 首帧后，旧注销回调不会卸载新键。子进程退出用可控的 /bin/cat 句柄注入 reaper，UDS 对端仍是测试进程。另验相同 epoch 重连、正常退出静默、UI 流 EOF、RPC EOF、Pong/ProtocolInfo/流错代和 daemon 原始 ResyncRequired。保留 W1B 双屏障测试。
+- `native_and_button_preserve_all_outcomes_and_session_scope` 对原生回调及会话按钮逐帧比较四态。错作用域、伪造宿主就绪、超时、明确拒绝和断连均不确认成功或重发。D20 仅验证查询在慢写期间完成、RPC 类型与回显匹配。不访问真实日志，不证明目录授权。
+- 最终默认测试里，慢写未结束时注入 50 次原生回调到 Mock 解码全帧 P50/P95/最大值为 318.542/459.958/629.625 µs，100 次连接内 Ping P50/P99 为 37.625/57.667 µs。没有测量物理按键到冻结。
+
+## 真实开发样本
+
+从指定的 `/Volumes/HexagonBuildCache/targets/w1w-daemon/debug/hex-daemon` 只读取样。各次源复制前、复制后与独立 inode 私有副本 SHA-256 三者一致才运行，运行后复查副本。一次重链窗口内源路径短暂不存在，未能取得复制前摘要，该次副本已弃用。未将可重链的开发文件归因于未经核对的 git SHA。
+
+| 私有副本 SHA-256 | 首次聊天进程 epoch 示例 | 低层聊天及草稿 | 完整宿主 |
+| --- | --- | --- | --- |
+| `7787813eebb94a2bc101c6089ecbf898524543708acc8c7e6e1e2cf32ad5d76f` | 1797248308282 | 2/2 | Unsupported |
+| `7b284b2b58a14bdf6b17e55a4105b54399096822304c642a0c9030896be4f432` | 1797248332306 | 2/2 | Unsupported |
+| `08dad0a7c1f7a2a0d65044092108ae08269c2a385a7641a9d76e99acb8c4cd46` | 1797248598630（最终复跑） | 2/2 | Unsupported |
+
+`src/tests/offline_sample.rs` 使用生产启动和认证、Lane、Streams、帧配对及关停代码。仅测试编译允许 Ping 后独立测试传输，不设置应用 ready。每例为空 HOME 和私有 cwd，独立运行目录、stdin 密钥和双向证明。ProtocolInfo 为 LocalHost，协议版本及最低版本均为 1，安全整数上限 9007199254740991。首个未支持请求为 `QueryRequest::CuaGlobalSnapshot`，返回 `ErrorCode::Unsupported`，retryable=false。最终低层探测 request_id 为 `01a2745d-44c2-7754-9053-d3d35f931f34`。完整宿主不绕过该门槛。
+
+1. ListBots 首 Bot → CreateSession(DirectBot, Unbound) → LoadSession(head=0) → UUIDv7 订阅 SessionTimeline(None) → SendMessage。核对 MessageAccepted、turn_id、订阅 ID、会话、代际、连续序号、已提交工具事件、离线文本和完成速率。新 ID 从 None 回放第一轮，接收第二轮实时流，共 4+4 帧。超前游标收到原始 ResyncRequired，head=8。退出并重启，epoch 改变，4 条会话记录和两轮回放一致。
+2. StartComposeDraft(Group) 后订阅回放，核对增量和完整草稿。编辑首个 Bot 名再确认，返回两个 Bot、Group 与会话。认证退出并重启，对已知成功的同一草稿以新请求 ID 显式复验幂等，回执相同，Bot 数量净增 2。没有自动重放未确认写入。
+
+尚未验证完整 W1W daemon 的全局首帧、真实快捷键注册回执、真实 D20、/demo 429、系统按键、真实 CUA、冻结时延、正式 UI 或签名包。未调用外部模型或触碰真实用户会话。更新后的可选 `tests/embedded.py` 已做 Python 语法检查，未启动 WKWebView。
+
+## 重跑 W1W
+
+仓库根目录使用 D08 本地配置。实物命令只对可信、离线的 W1W 开发实物执行。将 `HEX_TEST_DAEMON` 指向三次摘要核对通过的私有副本绝对路径，副本放在独立的 0700 目录中。可选 `HEX_WIRE_REPORT`、`HEX_TIMINGS`、`HEX_MOCK_TIMINGS` 指定三个不同的私有输出路径。
+
+```sh
+export PATH="/Users/andyzheng/miniconda3/bin:$PATH"
+export TMPDIR=/Volumes/HexagonBuildCache/tmp RUST_TEST_THREADS=6
+export SCCACHE_DIR=/Volumes/HexagonBuildCache/sccache SCCACHE_SERVER_UDS="$TMPDIR/hex-sccache.sock"
+nice -n 15 cargo fmt -p hex-desktop -- --check
+nice -n 15 cargo check --workspace --all-targets --locked
+nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings
+nice -n 15 python3 scripts/check-workspace-dag.py
+nice -n 15 cargo test -p hex-desktop --locked -- --test-threads=6
+nice -n 15 cargo test -p hex-desktop --locked offline_sample -- --ignored --test-threads=1
+nice -n 15 cargo test -p hex-desktop --locked real_sidecar -- --ignored --test-threads=6
+```
+
+---
+
 # W1B-DESKTOP 本机验证
 
 2026-12-14，macOS 26.6.2 (25G83)，arm64，Rust 1.98.1。分支 `w1b/hex-desktop`，基点 `e35aeb872baedcda2e80633d4e4dcd0e03710acd`。D08 的本地配置将 target-dir 指向外盘 cargo-target，jobs 为 5。未清共享缓存。共享目录曾命中只有 Ping 的旧协议编译产物，以下运行用 CARGO_INCREMENTAL=0 使 Cargo 重新检查本工作区的 hex-protocol。系统未设置 CURL_CA_BUNDLE，使用系统 CA。DAG 用带 tomllib 的 Python 3.12.9。

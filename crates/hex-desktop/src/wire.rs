@@ -1,6 +1,6 @@
 //! P1 mutual authentication and framing. No frame leaves the host before server proof.
 use crate::{Result, denied, invalid, unavailable};
-use hex_protocol::{ClientFrame, ErrorCode, ProtocolError, ServerFrame};
+use hex_protocol::{ClientFrame, ErrorCode, ProtocolError, SafeU64, ServerFrame};
 use hmac::{Hmac, KeyInit, Mac};
 use nix::unistd::geteuid;
 use serde::{Deserialize, Serialize};
@@ -67,9 +67,71 @@ pub struct Peer {
     pub run: std::path::PathBuf,
     pub pid: u32,
     pub key: Secret,
+    pub epoch: SafeU64,
+    ended: tokio::sync::watch::Sender<Option<End>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Lost,
+    Shutdown,
 }
 
 impl Peer {
+    pub fn new(run: std::path::PathBuf, pid: u32, key: Secret) -> Self {
+        Self {
+            run,
+            pid,
+            key,
+            epoch: SafeU64::ZERO,
+            ended: tokio::sync::watch::channel(None).0,
+        }
+    }
+
+    // Each authenticated generation owns a one-way cancellation signal. A late
+    // failure on an old socket can never invalidate its replacement.
+    pub fn end(&self, why: End) {
+        self.ended.send_if_modified(|state| {
+            if state.is_some() {
+                return false;
+            }
+            *state = Some(why);
+            true
+        });
+    }
+
+    pub fn live(&self) -> bool {
+        self.ended.borrow().is_none()
+    }
+
+    pub async fn ended(&self) -> End {
+        let mut state = self.ended.subscribe();
+        loop {
+            if let Some(reason) = *state.borrow_and_update() {
+                return reason;
+            }
+            if state.changed().await.is_err() {
+                return End::Shutdown;
+            }
+        }
+    }
+
+    pub fn check_epoch(&self, epoch: SafeU64) -> Result<()> {
+        if epoch != self.epoch {
+            self.end(End::Lost);
+            return Err(invalid());
+        }
+        self.live().then_some(()).ok_or_else(unavailable)
+    }
+
+    pub fn transport<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(&result, Err(e) if matches!(e.code, ErrorCode::BackendUnavailable | ErrorCode::Unauthorized))
+        {
+            self.end(End::Lost);
+        }
+        result
+    }
+
     pub async fn connect(&self) -> Result<UnixStream> {
         timeout(LIMIT, async {
             let id = endpoint(&self.run)?.ok_or_else(unavailable)?;
@@ -146,7 +208,7 @@ pub async fn send(io: &mut UnixStream, frame: &ClientFrame) -> Result<()> {
         .map_err(|_| unavailable())?
 }
 
-async fn read(io: &mut UnixStream) -> Result<Vec<u8>> {
+async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
     // An idle subscription may be silent. Bound time from the first byte onward.
     let first = io.read_u8().await.map_err(|_| unavailable())?;
     timeout(LIMIT, async {
@@ -166,7 +228,7 @@ async fn read(io: &mut UnixStream) -> Result<Vec<u8>> {
     .map_err(|_| unavailable())?
 }
 
-pub async fn receive(io: &mut UnixStream) -> Result<ServerFrame> {
+pub async fn receive(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<ServerFrame> {
     let data = read(io).await?;
     if let Ok(ControlReply::Rejected) = serde_json::from_slice(&data) {
         return Err(ProtocolError::new(

@@ -2,6 +2,7 @@
 
 mod bridge;
 mod host;
+mod monitor;
 mod pair;
 mod shortcut;
 mod streams;
@@ -72,7 +73,7 @@ impl Desktop {
             loaded: AtomicBool::new(false),
             streams: Default::default(),
             // W1A accepts 32 connections. Leave space for 12 streams,
-            // two urgent calls, shutdown and one draining connection.
+            // two urgent calls, the internal watch and shutdown.
             queries: Semaphore::new(8),
             commands: Semaphore::new(8),
             emergencies: Semaphore::new(1),
@@ -98,10 +99,10 @@ impl Desktop {
         lane.validate(&frame)?;
         let _permit = self.permit(&frame)?;
         if bridge::urgent(&frame) {
-            let peer = self.host.ready.borrow().clone().ok_or_else(unavailable)?;
+            let peer = self.host.current()?;
             return shortcut::dispatch(&peer, &frame, started).await;
         }
-        let peer = self.host.peer().await?;
+        let peer = self.host.bound().await?;
         lane.call(&peer, &frame).await
     }
 }
@@ -167,6 +168,7 @@ async fn hex_stream_unsubscribe(
 struct Status {
     state: &'static str,
     daemon_pid: Option<u32>,
+    daemon_instance_epoch: Option<SafeU64>,
     rtt_ms: Option<f64>,
     shortcut_registered: bool,
     shortcut_warning: bool,
@@ -179,9 +181,10 @@ async fn hex_connection_status(state: State<'_, Desktop>) -> Result<Status> {
     let mut status = Status {
         state: "disconnected",
         daemon_pid: None,
+        daemon_instance_epoch: None,
         rtt_ms: None,
-        shortcut_registered: state.shortcut.registered.load(Ordering::Acquire),
-        shortcut_warning: state.shortcut.failed.load(Ordering::Acquire),
+        shortcut_registered: false,
+        shortcut_warning: false,
         error: None,
     };
     match state.host.peer().await {
@@ -191,10 +194,16 @@ async fn hex_connection_status(state: State<'_, Desktop>) -> Result<Status> {
             Ok(elapsed) => {
                 status.state = "connected";
                 status.daemon_pid = Some(peer.pid);
+                status.daemon_instance_epoch = Some(peer.epoch);
+                status.shortcut_registered = state
+                    .shortcut
+                    .bound()
+                    .is_some_and(|p| Arc::ptr_eq(&p, &peer));
                 status.rtt_ms = Some(elapsed.as_secs_f64() * 1000.);
             }
         },
     }
+    status.shortcut_warning = state.shortcut.failed.load(Ordering::Acquire);
     Ok(status)
 }
 
@@ -241,7 +250,11 @@ fn main() -> tauri::Result<()> {
         })
         .setup(|app| {
             let binary = std::env::current_exe()?.with_file_name("hex-daemon");
-            let host = Arc::new(Host::new(app.path().home_dir()?, binary));
+            let host = Arc::new(Host::with_driver(
+                app.path().home_dir()?,
+                binary,
+                shortcut::driver(app.handle().clone()),
+            ));
             let shortcut = Shortcut::new();
             let mut tray = TrayIconBuilder::with_id("main");
             if let Some(icon) = app.default_window_icon() {
@@ -255,10 +268,7 @@ fn main() -> tauri::Result<()> {
             .build(app)?;
             let state = Desktop::new(host.clone(), shortcut);
             app.manage(state);
-            shortcut::install(app.handle().clone(), host.clone());
-            drop(tauri::async_runtime::spawn(async move {
-                let _ = host.peer().await;
-            }));
+            shortcut::install(app.handle().clone(), host);
             Ok(())
         })
         .on_page_load(|view, payload| {
@@ -277,6 +287,7 @@ fn main() -> tauri::Result<()> {
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 let state = app.state::<Desktop>();
+                state.host.begin_close();
                 state.shortcut.release(app);
                 tauri::async_runtime::block_on(async {
                     // Never wait indefinitely for a WebView callback while exiting AppKit.

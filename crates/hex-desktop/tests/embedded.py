@@ -23,12 +23,15 @@ const wait = () => new Promise(resolve=>setTimeout(resolve,300));
   await send({state:status.state,code:status.error?.code,key:status.shortcut_registered});
   if (status.state === 'connected') {
     await invoke('plugin:event|listen', {event:'hex://server-frame',target:{kind:'Any'},
-      handler:transformCallback(e=>send({stream:e.payload.error?.code,id:e.payload.subscription_id}))});
-    await invoke('hex_stream_subscribe',{subscriptionId:'fixture',sinceSeq:0});
+      handler:transformCallback(e=>send({stream:e.payload.payload?.channel ?? e.payload.error?.code,id:e.payload.subscription_id}))});
+    await invoke('hex_stream_subscribe',{subscriptionId:'fixture',topic:{kind:'cua_global_status'}});
     try {await invoke('hex_stream_subscribe',{topic:{kind:'unknown'}})}
     catch {await send({unknown:'rejected'})}
-    try {await invoke('hex_command',{frame:{type:'command',request_id:'probe',
-      command:{op:'emergency_stop_cua',session_id:null}}})}
+    try {
+      const reply = await invoke('hex_command',{frame:{type:'command',request_id:'probe',
+        command:{op:'emergency_stop_cua',session_id:null}}});
+      await send({command:reply.result.ack.outcome});
+    }
     catch(e){await send({command:e.code})}
     await wait();
     await invoke('hex_stream_unsubscribe',{subscriptionId:'fixture'});
@@ -100,14 +103,15 @@ def run(root, server):
     subprocess.run(["cargo", "build", "-p", "hex-desktop", "--locked", "--features", "custom-protocol"],
                    env=dict(os.environ, TAURI_CONFIG=json.dumps(overlay)), check=True)
     desktop = app / "hex-desktop"
-    shutil.copy2(Path(os.environ["TMPDIR"]).parent / "cargo-target/debug/hex-desktop", desktop)
+    metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"])
+    shutil.copy2(Path(json.loads(metadata)["target_directory"]) / "debug/hex-desktop", desktop)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         valid = launch(server, desktop, root / "a")
-        assert {"state": "connected", "key": True} in valid, valid
-        assert {"stream": "unsupported", "id": "fixture"} in valid, valid
+        assert {"state": "connected", "key": False} in valid, valid
+        assert {"stream": "cua_global_status", "id": "fixture"} in valid, valid
         assert {"unknown": "rejected"} in valid, valid
-        assert {"command": "unsupported"} in valid, valid
+        assert any(row.get("command") in {"draining", "stopped", "quarantined", "rejected"} for row in valid), valid
         daemon.unlink()
         shutil.copyfile("/usr/bin/false", daemon)
         daemon.chmod(0o700)

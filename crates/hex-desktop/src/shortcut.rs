@@ -3,19 +3,21 @@ use crate::{
     bridge::{self, Lane},
     busy,
     host::Host,
+    monitor::{self, Action, Driver, Lease},
     unavailable,
+    wire::Peer,
 };
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
 };
-use hex_protocol::{ClientFrame, ServerFrame};
+use hex_protocol::{ClientFrame, CommandResponse, CuaStopOutcome, ServerFrame};
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tauri::{AppHandle, Manager};
 use tokio::sync::Semaphore;
@@ -24,37 +26,110 @@ pub fn chord() -> HotKey {
     HotKey::new(Some(Modifiers::SHIFT | Modifiers::META), Code::Period)
 }
 
+trait Native: Send + Sync {
+    fn change(&self, register: bool) -> bool;
+}
+impl Native for GlobalHotKeyManager {
+    fn change(&self, register: bool) -> bool {
+        if register {
+            self.register(chord())
+        } else {
+            self.unregister(chord())
+        }
+        .is_ok()
+    }
+}
+
+#[derive(Default)]
 pub struct Shortcut {
-    pub manager: Option<GlobalHotKeyManager>,
-    pub registered: AtomicBool,
+    manager: Option<Box<dyn Native>>,
+    owner: Mutex<Option<Arc<Lease>>>,
     pub failed: AtomicBool,
+    // global-hotkey removes its Carbon handle before returning an unregister
+    // error. A second "successful" no-op cannot establish release.
+    release_failed: AtomicBool,
 }
 
 impl Shortcut {
     pub fn new() -> Self {
         Self {
-            manager: GlobalHotKeyManager::new().ok(),
-            registered: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
+            manager: GlobalHotKeyManager::new()
+                .ok()
+                .map(|m| Box::new(m) as Box<dyn Native>),
+            ..Self::default()
         }
     }
 
-    fn update(&self, app: &AppHandle, active: bool) {
-        if active == self.registered.load(Ordering::Acquire) {
-            return;
-        }
-        let changed = self.manager.as_ref().is_some_and(|m| {
-            if active {
-                m.register(chord())
-            } else {
-                m.unregister(chord())
+    #[cfg(test)]
+    pub fn mock(change: impl Fn(bool) -> bool + Send + Sync + 'static) -> Self {
+        struct Fake<F>(F);
+        impl<F: Fn(bool) -> bool + Send + Sync> Native for Fake<F> {
+            fn change(&self, v: bool) -> bool {
+                (self.0)(v)
             }
-            .is_ok()
-        });
-        if changed {
-            self.registered.store(active, Ordering::Release);
-        } else {
-            self.warn(app);
+        }
+        Self {
+            manager: Some(Box::new(Fake(change))),
+            ..Self::default()
+        }
+    }
+
+    pub fn bound(&self) -> Option<Arc<Peer>> {
+        let owner = self.owner.try_lock().ok()?;
+        owner
+            .as_ref()
+            .filter(|l| l.active())
+            .map(|l| l.peer.clone())
+    }
+
+    fn unregister(&self, lease: Arc<Lease>) -> Option<ServerFrame> {
+        if self.manager.as_ref().is_some_and(|m| m.change(false)) {
+            return None;
+        }
+        self.release_failed.store(true, Ordering::Release);
+        self.failed.store(true, Ordering::Release);
+        Some(monitor::warning(
+            lease.id.clone(),
+            "Shortcut release unconfirmed",
+        ))
+    }
+
+    // Only called on AppKit's main thread. Never hold the owner lock across
+    // a WebView emit or UDS operation.
+    pub fn apply(&self, action: Action) -> Option<ServerFrame> {
+        match action {
+            Action::Warning(lease, message) => Some(monitor::warning(lease.id.clone(), message)),
+            Action::Release(lease) => {
+                let mut owner = self.owner.lock().ok()?;
+                if owner
+                    .as_ref()
+                    .is_some_and(|o| Arc::ptr_eq(&o.cycle, &lease.cycle))
+                {
+                    return self.unregister(owner.take()?);
+                }
+                None
+            }
+            Action::Register(lease, tx) => {
+                if !lease.valid() {
+                    return None;
+                }
+                let mut owner = self.owner.lock().ok()?;
+                let mut warning = None;
+                if owner
+                    .as_ref()
+                    .is_some_and(|o| !Arc::ptr_eq(&o.cycle, &lease.cycle))
+                {
+                    warning = self.unregister(owner.take()?);
+                }
+                let ok = lease.valid()
+                    && !self.release_failed.load(Ordering::Acquire)
+                    && (owner.is_some() || self.manager.as_ref().is_some_and(|m| m.change(true)));
+                if ok {
+                    *owner = Some(lease.clone());
+                }
+                let _ = tx.send(ok && lease.valid());
+                warning
+            }
         }
     }
 
@@ -66,22 +141,71 @@ impl Shortcut {
     }
 
     pub fn release(&self, app: &AppHandle) {
-        self.update(app, false);
+        let lease = self.owner.lock().ok().and_then(|mut o| o.take());
+        if let Some(lease) = lease
+            && let Some(frame) = self.unregister(lease)
+        {
+            self.warn(app);
+            let _ = crate::emit(app, &frame);
+        }
     }
 }
 
+pub fn driver(app: AppHandle) -> Driver {
+    Arc::new(move |action| {
+        let handle = app.clone();
+        let warning = match &action {
+            Action::Release(lease) => {
+                Some((lease.id.clone(), "Shortcut release could not be scheduled"))
+            }
+            Action::Warning(lease, message) => Some((lease.id.clone(), *message)),
+            Action::Register(..) => None, // Dropped sender causes a negative ACK.
+        };
+        if app
+            .run_on_main_thread(move || {
+                let state = handle.state::<crate::Desktop>();
+                if let Action::Warning(lease, _) = &action
+                    && state
+                        .host
+                        .current()
+                        .is_ok_and(|peer| !Arc::ptr_eq(&peer, &lease.peer))
+                {
+                    return;
+                }
+                if let Some(frame) = state.shortcut.apply(action) {
+                    state.shortcut.warn(&handle);
+                    let _ = crate::emit(&handle, &frame);
+                }
+            })
+            .is_err()
+        {
+            app.state::<crate::Desktop>()
+                .shortcut
+                .failed
+                .store(true, Ordering::Release);
+            if let Some((id, message)) = warning {
+                let _ = crate::emit(&app, &monitor::warning(id, message));
+            }
+        }
+    })
+}
+
+pub fn stopped(frame: &ServerFrame) -> bool {
+    matches!(frame,ServerFrame::CommandAck{result:CommandResponse::CuaEmergencyStopped{ack},..}
+        if ack.outcome==CuaStopOutcome::Stopped)
+}
+
 pub fn install(app: AppHandle, host: Arc<Host>) {
-    // Reserve the native slot even when a button press is still awaiting an ACK.
     let slots = Arc::new(Semaphore::new(1));
-    let mut ready = host.ready.subscribe();
-    let handle = app.clone();
-    let source = host.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
         let started = Instant::now();
-        on_key(started, event, &source, &slots, {
-            let handle = handle.clone();
+        let Some(peer) = app.state::<crate::Desktop>().shortcut.bound() else {
+            return;
+        };
+        on_key(started, event, Some(peer), &slots, {
+            let handle = app.clone();
             move |_, frame| {
-                if matches!(frame, ServerFrame::Error { .. }) {
+                if !stopped(&frame) {
                     handle.state::<crate::Desktop>().shortcut.warn(&handle);
                 }
                 let _ = crate::emit(&handle, &frame);
@@ -89,23 +213,7 @@ pub fn install(app: AppHandle, host: Arc<Host>) {
         });
     }));
     drop(tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::select! {
-                result=ready.changed()=>if result.is_err(){break;},
-                _=tokio::time::sleep(Duration::from_secs(1))=>{host.reap();continue;},
-            }
-            let handle = app.clone();
-            if app
-                .run_on_main_thread(move || {
-                    let state = handle.state::<crate::Desktop>();
-                    let active = state.host.ready.borrow().is_some();
-                    state.shortcut.update(&handle, active);
-                })
-                .is_err()
-            {
-                break;
-            }
-        }
+        host.supervise().await;
     }));
 }
 
@@ -114,7 +222,7 @@ pub fn install(app: AppHandle, host: Arc<Host>) {
 pub fn on_key(
     started: Instant,
     event: GlobalHotKeyEvent,
-    host: &Host,
+    peer: Option<Arc<Peer>>,
     slots: &Arc<Semaphore>,
     done: impl FnOnce(Instant, ServerFrame) + Send + 'static,
 ) {
@@ -122,17 +230,17 @@ pub fn on_key(
         return;
     }
     let frame = bridge::emergency();
-    let peer = host.ready.borrow().clone();
     let permit = slots.clone().try_acquire_owned();
     drop(tauri::async_runtime::spawn(async move {
         let result = async {
             let _permit = permit.map_err(|_| busy())?;
-            let peer = peer.ok_or_else(unavailable)?;
-            dispatch(&peer, &frame, started).await
+            let peer = peer.as_ref().ok_or_else(unavailable)?;
+            dispatch(peer, &frame, started).await
         }
         .await;
         let response = match result {
-            Ok(r) => r,
+            Ok(r) if peer.is_some_and(|p| p.live()) => r,
+            Ok(_) => bridge::error_frame(&frame, bridge::unconfirmed()),
             Err(e) => bridge::error_frame(&frame, e),
         };
         done(started, response);
