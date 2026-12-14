@@ -379,13 +379,20 @@ pub(crate) fn migrate(tx: &Connection) -> Result<()> {
     }
     resume::schema(tx)
 }
-pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
+fn validate_run(run: &Path) -> Result<()> {
     let path = run.canonicalize()?;
     // A direct path (including an alias) to db/ must never acquire its
     // own independent lock around the same production database.
-    if path.ends_with("db") || path.ends_with("run") != run.ends_with("run") {
+    if !run.symlink_metadata()?.is_dir()
+        || path.ends_with("db")
+        || path.ends_with("run") != run.ends_with("run")
+    {
         return Err(Error::Denied);
     }
+    Ok(())
+}
+pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
+    validate_run(run)?;
     let lock = File::options()
         .write(true)
         .create(true)
@@ -413,11 +420,7 @@ pub(crate) struct Boot {
 }
 
 pub(crate) fn database_dir(run: &Path) -> Result<std::path::PathBuf> {
-    if run.canonicalize()?.ends_with("db")
-        || run.canonicalize()?.ends_with("run") != run.ends_with("run")
-    {
-        return Err(Error::Denied);
-    }
+    validate_run(run)?;
     if !run.ends_with("run") {
         return Ok(run.to_owned());
     }
@@ -428,7 +431,19 @@ pub(crate) fn database_dir(run: &Path) -> Result<std::path::PathBuf> {
         let mut present = false;
         for base in ["main.sqlite", "telemetry.sqlite"] {
             for suffix in ["", "-wal", "-shm"] {
-                present |= checked(&dir.join(format!("{base}{suffix}")))?.is_some();
+                // Telemetry may ask while the main actor is live. Avoid
+                // opening and closing a second descriptor to a locked DB.
+                match dir.join(format!("{base}{suffix}")).symlink_metadata() {
+                    Ok(m)
+                        if m.is_file()
+                            && m.nlink() == 1
+                            && m.uid() == nix::unistd::geteuid().as_raw() =>
+                    {
+                        present = true
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => (),
+                    _ => return Err(Error::Denied),
+                }
             }
         }
         Ok(present)
@@ -450,6 +465,9 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
     let root = data_root(run);
     let dir = database_dir(run)?;
     let db = dir.as_path();
+    // A previous rollback still requires the original DB to exist, but
+    // only a matching committed candidate authorizes business recovery.
+    let mut committed = false;
     let mut initialized = checked(&state)?.is_some();
     if initialized {
         let previous: State = serde_json::from_slice(&read(&state)?).map_err(|_| Error::Invalid)?;
@@ -471,7 +489,8 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
             Phase::Committed { active_ver, .. } if version(&active_ver)? > version(VERSION)? => {
                 return Err(Error::Denied);
             }
-            _ => (),
+            Phase::Committed { active_ver, .. } => committed = active_ver == VERSION,
+            Phase::Idle { .. } => (),
         }
     }
     let path = db.join(FILES[0]);
@@ -548,7 +567,7 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
         // A healthy SQLite file can still have an incompatible wire schema.
         // The socket, command workers and recovery outbox remain closed.
         crate::transport::wire::prepare(&store)?;
-        if trial {
+        if trial || (existing && !committed) {
             // Preparing SQL cannot detect a runtime trigger failure. Exercise
             // the identical SQLite-only transaction against an isolated copy.
             // No callbacks, outbox dispatch or writes to the live DB here.
@@ -571,7 +590,7 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
     })();
     match result {
         Ok((store, telemetry)) => {
-            if trial || !initialized {
+            if trial || !committed {
                 save(
                     run,
                     Phase::Committed {

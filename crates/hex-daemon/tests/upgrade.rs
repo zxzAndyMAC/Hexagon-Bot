@@ -546,3 +546,61 @@ fn executable_wire_gate_rejects_epoch_trigger_before_commit() -> Test {
     assert_eq!(bytes, fs::read(file)?);
     Ok(())
 }
+
+#[test]
+fn different_candidate_after_rollback_commits_before_recovery_and_missing_main_stays_closed() -> Test
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    drop(Store::open(root)?);
+    let state = root.join("upgrade-state.json");
+    let previous=br#"{"schema_version":1,"phase":"Idle","last_outcome":{"outcome":"RolledBack","failed_target_ver":"0.0.0","snapshot_dir":"v0-7","reason":"aborted"}}"#;
+    fs::write(&state, previous)?;
+    drop(Store::open(root)?);
+    let current: serde_json::Value = serde_json::from_slice(&fs::read(&state)?)?;
+    assert_eq!(current["phase"], "Committed");
+    assert_eq!(current["active_ver"], env!("CARGO_PKG_VERSION"));
+    fs::write(&state, previous)?;
+    fs::rename(root.join("main.sqlite"), root.join("preserved"))?;
+    assert!(Store::open(root).is_err());
+    assert!(!root.join("main.sqlite").exists());
+    Ok(())
+}
+
+#[test]
+fn last_writer_retains_lock_across_processes_and_run_aliases_cannot_fork_layout() -> Test {
+    if let Some(run) = std::env::var_os("HX_TRY_LOCK") {
+        match Store::open(Path::new(&run)) {
+            Err(hex_daemon::Error::Denied) => std::process::exit(72),
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let run = run_dir(&tmp)?;
+    let db = Store::open(&run)?;
+    let b = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
+    let s = db.session(hex_daemon::store::Target::Direct(b), None)?;
+    let writer = db.memory(s, b)?;
+    drop(db);
+    let attempt = || -> Result<_, Box<dyn std::error::Error>> {
+        let _exec = DAEMON_EXEC.lock().map_err(|_| "exec")?;
+        Ok(std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "last_writer_retains_lock_across_processes_and_run_aliases_cannot_fork_layout",
+            ])
+            .env("HX_TRY_LOCK", &run)
+            .status()?
+            .code())
+    };
+    assert_eq!(attempt()?, Some(72));
+    drop(writer);
+    assert_eq!(attempt()?, Some(0));
+    let alias = tmp.path().join("other");
+    fs::create_dir(&alias)?;
+    std::os::unix::fs::symlink(&run, alias.join("run"))?;
+    assert!(Store::open(&alias.join("run")).is_err());
+    assert!(!alias.join("db").exists());
+    Ok(())
+}
