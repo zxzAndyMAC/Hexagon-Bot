@@ -1,4 +1,4 @@
-//! Single-request transport. Run on a Tokio I/O + time enabled runtime.
+//! Single-request transport. Run on a dedicated synchronous worker or a Tokio runtime.
 //! Host callbacks are synchronous, bounded transactions. They never perform transport I/O.
 use super::*;
 use std::{
@@ -10,6 +10,8 @@ use std::{
 };
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
+mod composer;
+pub use composer::*;
 #[cfg(unix)]
 mod native;
 #[cfg(unix)]
@@ -159,7 +161,7 @@ impl TurnRuntime {
 }
 impl<H: LiveHost> Drop for LiveTurn<'_, H> {
     fn drop(&mut self) {
-        if !self.settled {
+        if !self.settled && self.session.terminal().is_none() {
             self.cancel.cancel();
             let _ = self
                 .lane
@@ -173,7 +175,12 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         {
             return Err(Stale);
         }
-        self.session.spec.verify(self.host)
+        self.session.spec.verify(self.host)?;
+        // A bounded host check can itself race a stop tombstone.
+        if self.cancel.is_cancelled() {
+            return Err(Stale);
+        }
+        Ok(())
     }
     fn take(&mut self) -> Result<Option<Outbound>> {
         self.check()?;
@@ -188,6 +195,24 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         self.check()?;
         self.session.eof(&mut self.lane.port(self.host))
     }
+    /// Drive this turn on the caller's dedicated synchronous worker. The host
+    /// and lane stay on this thread. Inside Tokio use [Self::run] instead.
+    pub fn run_blocking(self, observed: &mut Observation) -> Result<Stop> {
+        *observed = Observation::default();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(AgentError::Incompatible);
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| Unavailable)?;
+        let result = runtime.block_on(self.run(observed));
+        // A system DNS lookup already running in Tokio's blocking pool cannot
+        // be interrupted. Never let runtime destruction wait indefinitely.
+        runtime.shutdown_timeout(Duration::from_millis(100));
+        result
+    }
+
     pub async fn run(mut self, observed: &mut Observation) -> Result<Stop> {
         *observed = Observation::default();
         let cancel = self.cancel.clone();
@@ -210,8 +235,21 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                 Stop::Interrupted
             };
             self.session.abort(&mut self.lane.port(self.host), stop)?;
+        } else if result.is_err() && self.lane.port(self.host).current(self.session.dispatch()) {
+            // A rejected payload (e.g. a native Composer tool observation)
+            // can close the parser before the reducer sees a terminal.
+            self.lane
+                .control(self.host, hex_core::DecisionInput::Cancel)?;
         }
         self.settled = true;
+        // A native protocol terminal may already have committed before a
+        // cancellation or deadline interrupted the bounded pipe drain.
+        if (cancel.is_cancelled()
+            || (result == Err(AgentError::Timeout) && self.lane.draft.is_none()))
+            && let Some(stop) = self.session.terminal().filter(|s| **s != Stop::Interrupted)
+        {
+            return Ok(stop.clone());
+        }
         if cancel.is_cancelled() {
             return Ok(Stop::Cancelled);
         }
@@ -221,6 +259,9 @@ impl<H: LiveHost> LiveTurn<'_, H> {
     async fn transfer(&mut self, observed: &mut Observation) -> Result<()> {
         self.check()?;
         let binding = self.host.bind(&self.session.spec)?;
+        if let Some(draft) = &mut self.lane.draft {
+            draft.bind(&binding);
+        }
         let first = self.take()?.ok_or(Denied)?;
         match (binding, first, &self.session.protocol) {
             (Transport::Http(binding), Outbound::Http(req), Protocol::Api(api))
@@ -299,6 +340,11 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable)? {
             self.feed(&chunk)?;
             if self.session.terminal().is_some() {
+                if let Some(draft) = &mut self.lane.draft
+                    && let Protocol::Api(stream) = &mut self.session.protocol
+                {
+                    draft.echo_guard = stream.echo_guard.take();
+                }
                 return Ok(());
             }
             tokio::task::yield_now().await;

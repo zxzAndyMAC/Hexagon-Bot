@@ -6,6 +6,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
+mod blocking;
 mod d25;
 const GREETING: &str = "Reply only Hi. Do not use tools, read files, or make changes.";
 fn uid(n: u16) -> UuidV7 {
@@ -20,6 +21,7 @@ struct Host {
     start: Instant,
     claimed: Option<TurnDispatch>,
     events: Vec<Payload>,
+    committed: Option<std::sync::mpsc::Sender<Payload>>,
     ledger: c::UsageLedger,
     billable: (i64, i64),
     visible: Arc<Notify>,
@@ -134,6 +136,9 @@ impl RuntimeHost for Host {
                 }
             } else {
                 self.events.push(e.payload.clone());
+                if let Some(sender) = &self.committed {
+                    let _ = sender.send(e.payload.clone());
+                }
             }
         }
         Ok(())
@@ -186,6 +191,7 @@ fn setup(
         start: Instant::now(),
         claimed: None,
         events: vec![],
+        committed: None,
         ledger: Default::default(),
         billable: (0, 0),
         visible: Default::default(),

@@ -484,7 +484,21 @@ impl Session {
     pub fn terminal(&self) -> Option<&Stop> {
         self.terminal.as_ref()
     }
-    fn emit(&mut self, h: &mut dyn AgentHostPort, payload: Payload) -> Result<()> {
+    fn emit(&mut self, h: &mut dyn AgentHostPort, mut payload: Payload) -> Result<()> {
+        // A host callback may cancel while processing one frame of a batch.
+        // In particular a flush error must not publish Interrupted or trigger
+        // failover in place of the already requested cancellation.
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(live::TurnCancel::is_cancelled)
+        {
+            if matches!(payload, Payload::Terminal(_)) {
+                payload = Payload::Terminal(Stop::Cancelled);
+            } else {
+                return Err(AgentError::Stale);
+            }
+        }
         let stale = self.terminal.is_some() || !h.current(&self.spec.fence);
         if stale && self.terminal.is_none() && matches!(payload, Payload::Terminal(_)) {
             self.terminal = Some(Stop::Interrupted)
@@ -591,6 +605,10 @@ impl Session {
                 if let Some(io) = next
                     && self.terminal.is_none()
                     && h.current(&self.spec.fence)
+                    && !self
+                        .cancel
+                        .as_ref()
+                        .is_some_and(live::TurnCancel::is_cancelled)
                 {
                     self.send(h, io)?
                 }
