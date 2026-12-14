@@ -141,10 +141,76 @@ fn push<T>(ring: &mut VecDeque<T>, value: T) {
     ring.push_back(value);
 }
 
+// A CDP requestId spans a redirect chain. Only the most recent hop can
+// receive updates. Dropping a ring entry drops its correlation state too.
+struct Hop {
+    key: u64,
+    started: f64,
+    last: f64,
+    terminal: bool,
+    entry: NetworkEntry,
+}
+
+impl Hop {
+    fn advance(&mut self, time: f64) {
+        self.last = time;
+        self.entry.elapsed_ms = Some(((time - self.started) * 1000.0).round() as u64);
+    }
+
+    fn response(&mut self, filter: &Filter, response: &Value) {
+        self.entry.status = response["status"]
+            .as_u64()
+            .filter(|s| (100..=599).contains(s))
+            .map(|v| v as u16);
+        self.entry.mime = response["mimeType"].as_str().and_then(|s| filter.text(s));
+    }
+}
+
+// No remote property reads, previews, descriptions, stack traces or formatting
+// substitutions. Reject the whole message on an ambiguous or sensitive part.
+fn console_text(filter: &Filter, args: &Value) -> Option<String> {
+    let args = args
+        .as_array()
+        .filter(|items| (1..=16).contains(&items.len()))?;
+    let mut joined = String::new();
+    let mut compact = String::new();
+    for arg in args {
+        let value = &arg["value"];
+        let part = match arg["type"].as_str()? {
+            "string" => filter.text(value.as_str()?)?,
+            "boolean" => value.as_bool()?.to_string(),
+            "number" if value.is_number() => value.to_string(),
+            "number" => match arg["unserializableValue"].as_str()? {
+                s @ ("NaN" | "Infinity" | "-Infinity" | "-0") => s.to_owned(),
+                _ => return None,
+            },
+            "object" if arg["subtype"] == "null" && arg.get("value") == Some(&Value::Null) => {
+                "null".into()
+            }
+            "undefined" => "undefined".into(),
+            _ => return None,
+        };
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(&part);
+        if joined.len() > 1024 {
+            return None;
+        }
+        compact.push_str(part.trim());
+    }
+    // Both the rendered message and the same pieces without separators must
+    // pass, including credentials/canaries split over several arguments.
+    if !filter.safe(&compact) {
+        return None;
+    }
+    filter.text(&joined)
+}
+
 #[derive(Default)]
 pub(super) struct Rings {
     console: VecDeque<ConsoleEntry>,
-    network: VecDeque<(u64, f64, NetworkEntry)>,
+    network: VecDeque<Hop>,
     hash: RandomState,
     sequence: u64,
 }
@@ -164,19 +230,15 @@ impl Rings {
                 );
             }
             "Runtime.consoleAPICalled" => {
-                // Never inspect remote objects or join split arguments.
-                if let Some([arg]) = params["args"].as_array().map(Vec::as_slice)
-                    && arg["type"] == "string"
-                {
-                    self.log(
-                        filter,
-                        ConsoleSource::ConsoleApi,
-                        &params["type"],
-                        &arg["value"],
-                        &params["timestamp"],
-                        None,
-                    );
-                }
+                let message = console_text(filter, &params["args"]);
+                self.log(
+                    filter,
+                    ConsoleSource::ConsoleApi,
+                    &params["type"],
+                    &Value::String(message.unwrap_or_else(|| "Message omitted".to_owned())),
+                    &params["timestamp"],
+                    None,
+                );
             }
             "Network.requestWillBeSent"
             | "Network.responseReceived"
@@ -232,51 +294,76 @@ impl Rings {
         // Chromium document IDs often resemble high-entropy tokens. Correlate
         // privately and expose only a ring-local ordinal.
         let key = self.hash.hash_one(id);
-        if method == "Network.requestWillBeSent" {
-            self.sequence = self.sequence.saturating_add(1);
-            let Some(alias) = f.text(&format!("r{}", self.sequence)) else {
+        if !time.is_finite() || time < 0.0 {
+            return;
+        }
+        let previous = self.network.iter_mut().rev().find(|hop| hop.key == key);
+        if method != "Network.requestWillBeSent" {
+            let Some(hop) = previous else {
                 return;
             };
-            let req = &p["request"];
-            let Some(verb) = req["method"].as_str().and_then(|s| f.text(s)) else {
+            if hop.terminal || time < hop.last {
                 return;
-            };
-            let url = f.origin(req["url"].as_str().unwrap_or_default());
-            push(
-                &mut self.network,
-                (
-                    key,
-                    time,
-                    NetworkEntry {
-                        request_id: alias,
-                        method: verb,
-                        url,
-                        status: None,
-                        mime: None,
-                        elapsed_ms: None,
-                        failed_error: None,
-                    },
-                ),
-            );
-        } else if let Some((_, start, entry)) = self
-            .network
-            .iter_mut()
-            .rev()
-            .find(|(hash, _, _)| *hash == key)
-        {
-            entry.elapsed_ms = Some(((time - *start) * 1000.0) as u64);
+            }
+            hop.advance(time);
             match method {
-                "Network.responseReceived" => {
-                    let res = &p["response"];
-                    entry.status = res["status"].as_u64().and_then(|v| v.try_into().ok());
-                    entry.mime = res["mimeType"].as_str().and_then(|s| f.text(s));
-                }
+                "Network.responseReceived" => hop.response(f, &p["response"]),
                 "Network.loadingFailed" => {
-                    entry.failed_error = p["errorText"].as_str().and_then(|s| f.text(s))
+                    hop.terminal = true;
+                    hop.entry.failed_error = p["errorText"]
+                        .as_str()
+                        .and_then(|s| f.text(s))
+                        .or_else(|| f.text("Details omitted"));
                 }
+                "Network.loadingFinished" => hop.terminal = true,
                 _ => {}
             }
+            return;
         }
+
+        if let Some(hop) = previous {
+            // A duplicate start, late response or a stale redirect must never
+            // mutate a newer request bearing the same ID.
+            if hop.terminal
+                || time <= hop.started
+                || time < hop.last
+                || !p["redirectResponse"].is_object()
+            {
+                return;
+            }
+            hop.response(f, &p["redirectResponse"]);
+            hop.advance(time);
+            hop.terminal = true;
+        }
+        // Even if the next method fails validation the last hop stays sealed.
+        // An evicted predecessor does not stop us recording the new request.
+        self.sequence = self.sequence.saturating_add(1);
+        let Some(alias) = f.text(&format!("r{}", self.sequence)) else {
+            return;
+        };
+        let req = &p["request"];
+        let Some(verb) = req["method"].as_str().and_then(|s| f.text(s)) else {
+            return;
+        };
+        let url = f.origin(req["url"].as_str().unwrap_or_default());
+        push(
+            &mut self.network,
+            Hop {
+                key,
+                started: time,
+                last: time,
+                terminal: false,
+                entry: NetworkEntry {
+                    request_id: alias,
+                    method: verb,
+                    url,
+                    status: None,
+                    mime: None,
+                    elapsed_ms: None,
+                    failed_error: None,
+                },
+            },
+        );
     }
 
     pub fn export(&self, f: &Filter) -> Diagnostics {
@@ -294,7 +381,7 @@ impl Rings {
             network: self
                 .network
                 .iter()
-                .map(|(_, _, e)| e)
+                .map(|hop| &hop.entry)
                 .filter(|e| {
                     f.safe(&e.request_id)
                         && f.safe(&e.method)

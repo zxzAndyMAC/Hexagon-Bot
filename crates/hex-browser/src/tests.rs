@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     diagnostics::{CAPACITY, Filter, Rings},
-    transport::{CdpTransport, Link},
+    transport::{CdpTransport, Gate, Link, Opening},
 };
 use BrowserError as Error;
 use base64::prelude::*;
@@ -43,6 +43,12 @@ enum Mode {
     Dirty,
     FailedCleanup,
     DeniedProtocol,
+    SameDocument,
+    OldLoader,
+    EarlyLoad,
+    ChildLoad,
+    WrongLoad,
+    HistoryFragment,
 }
 
 #[derive(Default)]
@@ -55,6 +61,7 @@ struct Fake {
     height: u32,
     lost: bool,
     history: usize,
+    refreshed: bool,
 }
 
 fn filter() -> Filter {
@@ -73,9 +80,9 @@ fn point() -> ImagePoint {
         height: 1200.0,
     }
 }
-fn launch(fake: Fake, gate: Arc<AtomicBool>) -> Result<BrowserSession> {
+fn launch(fake: Fake, gate: Arc<Gate>) -> Result<BrowserSession> {
     let cancel = fake.token.clone();
-    let link = Link::start(move || Ok(fake), filter(), &cancel, gate)?;
+    let link = Link::start(move |_| Ok(fake), filter(), Opening::new(&cancel), gate)?;
     BrowserSession::attach(link, id(1))
 }
 fn open(mode: Mode) -> Result<(BrowserSession, Arc<Trace>)> {
@@ -167,7 +174,7 @@ impl CdpTransport for Fake {
                 json!({})
             }
             "Page.getFrameTree" => {
-                json!({"frameTree":{"frame":{"id":"main","loaderId":"L","url":"https://example.test/hidden?q=1"}}})
+                json!({"frameTree":{"frame":{"id":"main","loaderId":if self.refreshed {"new"} else {"L"},"url":"https://example.test/hidden?q=1"}}})
             }
             "Page.getLayoutMetrics" => {
                 json!({"cssVisualViewport":{"offsetX":0,"offsetY":0,"scale":1},"cssLayoutViewport":{"pageX":4,"pageY":self.trace.scroll.load(Ordering::Acquire)}})
@@ -231,14 +238,23 @@ impl CdpTransport for Fake {
                 if mode == Mode::Timeout {
                     return Ok(());
                 }
-                self.event(
-                    "Page.frameNavigated",
-                    json!({"frame":{"id":"main","loaderId":"L"}}),
-                );
-                self.event(
-                    "Page.lifecycleEvent",
-                    json!({"name":"load","loaderId":"L","frameId":"main"}),
-                );
+                if mode == Mode::SameDocument || mode == Mode::HistoryFragment {
+                    self.event("Page.navigatedWithinDocument", json!({"frameId":"main"}));
+                } else {
+                    self.refreshed = method == "Page.reload" && mode != Mode::OldLoader;
+                    let loader = if self.refreshed { "new" } else { "L" };
+                    let load = json!({"name":"load","loaderId":if mode==Mode::WrongLoad {"L"}else{loader},"frameId":if mode==Mode::ChildLoad {"child"} else {"main"}});
+                    if mode == Mode::EarlyLoad {
+                        self.event("Page.lifecycleEvent", load.clone());
+                    }
+                    self.event(
+                        "Page.frameNavigated",
+                        json!({"frame":{"id":"main","loaderId":loader}}),
+                    );
+                    if mode != Mode::EarlyLoad {
+                        self.event("Page.lifecycleEvent", load);
+                    }
+                }
                 json!({"loaderId":"L","frameId":"main"})
             }
             _ => return Err(Error::Denied),
@@ -547,7 +563,10 @@ fn cleanup_failure_keeps_driver_quarantined() -> Result<()> {
         Some(Error::Busy)
     );
     assert_eq!(live.close(), Err(Error::CleanupUnconfirmed));
-    assert_eq!(launch(Fake::default(), gate).err(), Some(Error::Busy));
+    assert_eq!(
+        launch(Fake::default(), gate).err(),
+        Some(Error::CleanupUnconfirmed)
+    );
     Ok(())
 }
 
@@ -561,4 +580,310 @@ fn precancel_and_protocol_errors_are_opaque() -> Result<()> {
     let (mut b, _) = open(Mode::DeniedProtocol)?;
     assert_eq!(b.capture().err(), Some(Error::Protocol));
     Ok(())
+}
+
+#[test]
+fn regression_reload_requires_a_new_commit_and_matching_load() -> Result<()> {
+    for mode in [
+        Mode::SameDocument,
+        Mode::OldLoader,
+        Mode::EarlyLoad,
+        Mode::ChildLoad,
+        Mode::WrongLoad,
+    ] {
+        let (mut b, trace) = open(mode)?;
+        assert_eq!(b.reload(), Err(Error::OutcomeUnknown));
+        assert_eq!(b.reload(), Err(Error::Disconnected));
+        assert_eq!(
+            trace
+                .methods
+                .lock()
+                .map_err(|_| Error::Protocol)?
+                .iter()
+                .filter(|s| s.as_str() == "Page.reload")
+                .count(),
+            1
+        );
+    }
+    let (mut b, _) = open(Mode::HistoryFragment)?;
+    b.forward()?;
+    b.back()?;
+    Ok(())
+}
+
+#[test]
+fn regression_redirects_close_each_hop_before_reusing_id() {
+    let f = filter();
+    let mut rings = Rings::default();
+    let mut event = |method: &str, p: Value| rings.collect(&f, method, &p);
+    let send = "Network.requestWillBeSent";
+    event(
+        send,
+        json!({"requestId":"A","timestamp":1,"request":{"url":"https://one.test/path","method":"POST"}}),
+    );
+    for (time, status, mime) in [(2, 302, "text/html"), (3, 307, "fixture-marker")] {
+        event(
+            send,
+            json!({"requestId":"A","timestamp":time,"redirectResponse":{"status":status,"mimeType":mime,"headers":{"Authorization":"fixture-marker"}},"request":{"url":"https://two.test/?token=x","method":"GET"}}),
+        );
+    }
+    event(
+        "Network.responseReceived",
+        json!({"requestId":"A","timestamp":2.5,"response":{"status":222}}),
+    );
+    event(
+        "Network.loadingFailed",
+        json!({"requestId":"A","timestamp":3.5,"errorText":"aborted"}),
+    );
+    event(
+        "Network.responseReceived",
+        json!({"requestId":"A","timestamp":4,"response":{"status":200}}),
+    );
+    let entries = rings.export(&Filter(SecretRedactor::new())).network;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].status, Some(302));
+    assert_eq!(entries[0].mime.as_deref(), Some("text/html"));
+    assert_eq!(entries[0].elapsed_ms, Some(1000));
+    assert_eq!(entries[1].status, Some(307));
+    assert_eq!(entries[1].mime, None);
+    assert_eq!(entries[1].elapsed_ms, Some(1000));
+    assert_eq!(entries[2].status, None);
+    assert_eq!(entries[2].failed_error.as_deref(), Some("aborted"));
+    assert_eq!(entries[2].elapsed_ms, Some(500));
+    assert!(entries[2].url.is_empty());
+}
+
+#[test]
+fn regression_console_primitives_and_split_secrets() {
+    let f = filter();
+    let mut rings = Rings::default();
+    for args in [
+        json!([{"type":"string","value":"items"},{"type":"number","value":4},{"type":"boolean","value":true},{"type":"object","subtype":"null","value":null},{"type":"undefined"}]),
+        json!([{"type":"string","value":"fixture-"},{"type":"string","value":"marker"}]),
+        json!([{"type":"string","value":"Bea"},{"type":"string","value":"rer abc"}]),
+        json!([{"type":"object","description":"fixture-marker","value":{"other":"fixture-marker"}}]),
+    ] {
+        rings.collect(
+            &f,
+            "Runtime.consoleAPICalled",
+            &json!({"timestamp":42,"type":"log","args":args}),
+        );
+    }
+    let entries = rings.export(&Filter(SecretRedactor::new())).console;
+    assert_eq!(
+        entries.front().map(|e| e.text.as_str()),
+        Some("items 4 true null undefined")
+    );
+    assert!(entries.iter().skip(1).all(|e| e.text == "Message omitted"));
+}
+
+#[test]
+fn regression_deadline_does_not_wait_on_blocked_preparation() -> Result<()> {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let (resume, wait) = mpsc::channel();
+    let (late, seen) = mpsc::channel();
+    let gate = Arc::<Gate>::default();
+    let mut opening = Opening::new(&OpenCancel::default());
+    let start = Instant::now();
+    opening.until = start + Duration::from_millis(250);
+    let answer = Link::start(
+        move |budget| {
+            wait.recv().map_err(|_| Error::Disconnected)?;
+            budget.spawn(|| {
+                let _ = late.send(());
+                Ok(Fake::default())
+            })
+        },
+        filter(),
+        opening,
+        gate.clone(),
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(answer.err(), Some(Error::Timeout));
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "drain extended open deadline"
+    );
+    assert_eq!(
+        launch(Fake::default(), gate.clone()).err(),
+        Some(Error::Busy)
+    );
+    resume.send(()).map_err(|_| Error::Disconnected)?;
+    gate.confirm()?;
+    assert!(seen.try_recv().is_err(), "spawn after timeout");
+    launch(Fake::default(), gate)?.close()?;
+    Ok(())
+}
+
+#[test]
+fn regression_plain_text_box_rejects_sensitive_text() -> Result<()> {
+    let (mut browser, trace) = open(Mode::Normal)?;
+    let frame = browser.capture()?;
+    for secret in [
+        "fixture-marker",
+        "Bearer abc",
+        "password=foo",
+        "123456",
+        "api_key=foo",
+        "Cookie: sid",
+    ] {
+        assert_eq!(
+            browser.insert_text(frame.id, TextInput::new(secret.to_owned())),
+            Err(Error::Denied)
+        );
+    }
+    browser.insert_text(frame.id, TextInput::new("ordinary".into()))?;
+    assert_eq!(
+        trace
+            .methods
+            .lock()
+            .map_err(|_| Error::Protocol)?
+            .iter()
+            .filter(|s| s.as_str() == "Input.insertText")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn regression_redirect_eviction_duplicate_and_unsafe_next_request() {
+    let filter = filter();
+    let mut r = Rings::default();
+    let start = "Network.requestWillBeSent";
+    let first = json!({"requestId":"chain","timestamp":0,"request":{"method":"GET","url":"https://one.test/"}});
+    r.collect(&filter, start, &first);
+    for i in 0..CAPACITY {
+        r.collect(
+            &filter,
+            start,
+            &json!({"requestId":i.to_string(),"timestamp":0,"request":{"method":"GET"}}),
+        );
+    }
+    r.collect(
+        &filter,
+        "Network.loadingFailed",
+        &json!({"requestId":"chain","timestamp":1,"errorText":"orphan"}),
+    );
+    let next = json!({"requestId":"chain","timestamp":2,"request":{"method":"GET","url":"https://two.test/"},
+        "redirectResponse":{"status":301,"mimeType":"text/html"}});
+    r.collect(&filter, start, &next);
+    r.collect(&filter, start, &next);
+    r.collect(&filter,start,&json!({"requestId":"chain","timestamp":1,"redirectResponse":{"status":303},"request":{"method":"POST"}}));
+    r.collect(&filter,start,&json!({"requestId":"chain","timestamp":3,"redirectResponse":{"status":308},"request":{"method":"fixture-marker"}}));
+    r.collect(
+        &filter,
+        "Network.loadingFailed",
+        &json!({"requestId":"chain","timestamp":4,"errorText":"late"}),
+    );
+    let entries = r.export(&Filter(SecretRedactor::new())).network;
+    assert_eq!(entries.len(), CAPACITY);
+    let last = &entries[CAPACITY - 1];
+    assert_eq!(last.request_id, format!("r{}", CAPACITY + 2));
+    assert_eq!(last.status, Some(308));
+    assert_eq!(last.elapsed_ms, Some(1000));
+    assert!(entries.iter().all(|e| e.failed_error.is_none()));
+    assert!(
+        entries
+            .iter()
+            .take(CAPACITY - 1)
+            .all(|e| e.status.is_none())
+    );
+}
+
+#[test]
+fn regression_claim_timeout_retains_worker_until_shutdown_is_confirmed() -> Result<()> {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    struct Stalled {
+        request: mpsc::Sender<()>,
+        finish: mpsc::Receiver<Result<()>>,
+    }
+    impl CdpTransport for Stalled {
+        fn send(&mut self, _packet: Value) -> Result<()> {
+            self.request.send(()).map_err(|_| Error::Disconnected)
+        }
+        fn receive(&mut self) -> Result<Option<Value>> {
+            thread::sleep(Duration::from_millis(1));
+            Ok(None)
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            self.finish.recv().map_err(|_| Error::CleanupUnconfirmed)?
+        }
+    }
+    for outcome in [Ok(()), Err(Error::CleanupUnconfirmed)] {
+        let gate = Arc::<Gate>::default();
+        let (tx, rx) = mpsc::channel();
+        let (release, finish) = mpsc::channel();
+        let mut opening = Opening::new(&OpenCancel::default());
+        let start = Instant::now();
+        opening.until = start + Duration::from_millis(250);
+        let link = Link::start(
+            move |_| {
+                Ok(Stalled {
+                    request: tx,
+                    finish,
+                })
+            },
+            filter(),
+            opening,
+            gate.clone(),
+        )?;
+        assert_eq!(
+            BrowserSession::attach(link, id(1)).err(),
+            Some(Error::Timeout)
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(
+            launch(Fake::default(), gate.clone()).err(),
+            Some(Error::Busy)
+        );
+        release.send(outcome).map_err(|_| Error::Disconnected)?;
+        assert_eq!(gate.confirm(), outcome);
+        assert_eq!(launch(Fake::default(), gate).err(), outcome.err());
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_cancel_while_preparing_prevents_spawn() -> Result<()> {
+    use std::sync::mpsc;
+    let signal = OpenCancel::default();
+    let opening = Opening::new(&signal);
+    let (begun, started) = mpsc::channel();
+    let (resume, waiting) = mpsc::channel();
+    let (attempt, seen) = mpsc::channel();
+    let gate = Arc::<Gate>::default();
+    let controller = gate.clone();
+    let handle = thread::spawn(move || {
+        Link::start(
+            move |budget| {
+                begun.send(()).map_err(|_| Error::Disconnected)?;
+                waiting.recv().map_err(|_| Error::Disconnected)?;
+                budget.spawn(|| {
+                    let _ = attempt.send(());
+                    Ok(Fake::default())
+                })
+            },
+            filter(),
+            opening,
+            controller,
+        )
+        .err()
+    });
+    started.recv().map_err(|_| Error::Disconnected)?;
+    signal.cancel();
+    resume.send(()).map_err(|_| Error::Disconnected)?;
+    assert_eq!(
+        handle.join().map_err(|_| Error::Disconnected)?,
+        Some(Error::Cancelled)
+    );
+    assert!(seen.try_recv().is_err());
+    gate.confirm()
 }

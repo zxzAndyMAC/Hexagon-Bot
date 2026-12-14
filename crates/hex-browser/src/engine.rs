@@ -2,7 +2,7 @@ use crate::{
     Annotation, BrowserBackend, BrowserError as Error, Diagnostics, FrameId, ImagePoint, Result,
     Snapshot, TextInput, Viewport,
     diagnostics::Filter,
-    transport::{ACTION, Link},
+    transport::{ACTION, Commit, Events, Link},
 };
 use base64::prelude::*;
 use hex_core::{CssBoundingBox, ElementAnnotation, ElementAnnotationInput, SessionId};
@@ -28,6 +28,40 @@ struct Observation {
     epoch: u64,
     x: i64,
     y: i64,
+}
+
+enum Navigation<'a> {
+    Navigate(Option<&'a str>),
+    Reload(&'a Document),
+    History,
+}
+
+impl Navigation<'_> {
+    fn ready(&self, events: &Events, prior: u64) -> bool {
+        if events.committed <= prior || events.navigating || !events.loaded {
+            return false;
+        }
+        let Some(loader) = events.loader.as_deref() else {
+            return false;
+        };
+        match self {
+            Self::Reload(old) => {
+                events.kind == Commit::Document
+                    && events.main.as_deref() == Some(&old.frame)
+                    && loader != old.loader
+            }
+            Self::Navigate(Some(expected)) => {
+                loader == *expected && events.kind == Commit::Document
+            }
+            Self::Navigate(None) => events.kind == Commit::SameDocument,
+            // Fragment and BFCache history moves need not emit load. The
+            // destination entry ID is independently checked after this wait.
+            Self::History => matches!(
+                events.kind,
+                Commit::Document | Commit::Restored | Commit::SameDocument
+            ),
+        }
+    }
 }
 
 pub struct BrowserSession {
@@ -96,7 +130,8 @@ impl BrowserSession {
             let mut events = session.link.shared.events()?;
             if events.main.is_none() {
                 events.main = Some(initial.frame);
-                events.loaded = Some(initial.loader);
+                events.loader = Some(initial.loader);
+                events.loaded = true;
             }
         }
         session.link.ready()?;
@@ -185,14 +220,14 @@ impl BrowserSession {
         {
             return self.unknown();
         }
-        self.wait_navigation(epoch, result["loaderId"].as_str())
+        self.wait_navigation(epoch, Navigation::Navigate(result["loaderId"].as_str()))
     }
 
     pub fn reload(&mut self) -> Result<()> {
         let epoch = self.link.shared.events()?.epoch;
         let doc = self.document()?;
         self.write("Page.reload", json!({"loaderId":doc.loader}), Some(epoch))?;
-        self.wait_navigation(epoch, None)
+        self.wait_navigation(epoch, Navigation::Reload(&doc))
     }
 
     pub fn back(&mut self) -> Result<()> {
@@ -220,7 +255,7 @@ impl BrowserSession {
             json!({"entryId":id}),
             Some(epoch),
         )?;
-        self.wait_navigation(epoch, None)?;
+        self.wait_navigation(epoch, Navigation::History)?;
         // History IDs, unlike URLs, distinguish repeated visits to one page.
         if let Ok(now) = self.link.call("Page.getNavigationHistory", json!({}), None)
             && now["currentIndex"].as_u64() == Some(index as u64)
@@ -231,24 +266,29 @@ impl BrowserSession {
         self.unknown()
     }
 
-    fn wait_navigation(&mut self, prior: u64, loader: Option<&str>) -> Result<()> {
+    fn wait_navigation(&mut self, prior: u64, navigation: Navigation<'_>) -> Result<()> {
         let end = Instant::now() + ACTION;
-        while Instant::now() < end {
-            if self.link.check().is_err() {
-                break;
-            }
-            let changed = {
-                let events = self.link.shared.events()?;
-                events.committed > prior
-                    && !events.navigating
-                    && loader.is_none_or(|l| events.loaded.as_deref() == Some(l))
+        while Instant::now() < end && self.link.check().is_ok() {
+            let expected = match self.link.shared.events() {
+                Ok(events) => navigation.ready(&events, prior).then_some(events.committed),
+                Err(_) => break,
             };
-            if changed
-                && let Ok(doc) = self.document()
-                && loader.is_none_or(|l| doc.loader == l)
-                && self.link.shared.events()?.loaded.as_deref() == Some(&doc.loader)
-            {
-                return Ok(());
+            if let Some(epoch) = expected {
+                let Ok(doc) = self.document() else {
+                    break;
+                };
+                let Ok(events) = self.link.shared.events() else {
+                    break;
+                };
+                if Instant::now() < end
+                    && events.committed == epoch
+                    && navigation.ready(&events, prior)
+                    && events.main.as_deref() == Some(&doc.frame)
+                    && events.loader.as_deref() == Some(&doc.loader)
+                {
+                    return Ok(());
+                }
+                break;
             }
             thread::sleep(Duration::from_millis(4));
         }

@@ -28,12 +28,23 @@ pub(super) trait CdpTransport: Send + 'static {
     fn shutdown(&mut self) -> Result<()>;
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) enum Commit {
+    #[default]
+    Initial,
+    Document,
+    Restored,
+    SameDocument,
+}
+
 #[derive(Default)]
 pub(super) struct Events {
     pub epoch: u64,
     pub committed: u64,
     pub main: Option<String>,
-    pub loaded: Option<String>,
+    pub loader: Option<String>,
+    pub loaded: bool,
+    pub kind: Commit,
     pub navigating: bool,
     pub rings: Rings,
     pub dead: bool,
@@ -58,28 +69,133 @@ struct Request {
     answer: SyncSender<Result<Value>>,
 }
 
+/// One monotonic budget from driver entry through target acknowledgement.
+#[derive(Clone)]
+pub(super) struct Opening {
+    pub until: Instant,
+    cancel: OpenCancel,
+}
+
+impl Opening {
+    pub fn new(cancel: &OpenCancel) -> Self {
+        Self {
+            until: Instant::now() + OPEN,
+            cancel: cancel.clone(),
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.cancel.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if Instant::now() >= self.until {
+            return Err(Error::Timeout);
+        }
+        Ok(())
+    }
+
+    // Cancellation either wins before this critical section or observes an
+    // already started spawn. No filesystem preparation inside the section.
+    pub fn spawn<T>(&self, create: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = self.cancel.spawning.lock().map_err(|_| Error::Cancelled)?;
+        self.check()?;
+        create()
+    }
+}
+
+type Worker = thread::JoinHandle<Result<()>>;
+
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Idle,
+    Active,
+    Draining(Worker),
+    Failed,
+}
+
+/// An open timeout transfers the join handle, never cleanup authority. A new
+/// claim must first observe successful shutdown on the previous worker.
+#[derive(Default)]
+pub(super) struct Gate(Mutex<Slot>);
+impl Gate {
+    fn inspect(&self, claim: bool) -> Result<()> {
+        let mut slot = self.0.lock().map_err(|_| Error::CleanupUnconfirmed)?;
+        if let Slot::Draining(handle) = &*slot {
+            if !handle.is_finished() {
+                return Err(Error::Busy);
+            }
+            if let Slot::Draining(handle) = std::mem::replace(&mut *slot, Slot::Failed)
+                && matches!(handle.join(), Ok(Ok(())))
+            {
+                *slot = Slot::Idle;
+            }
+        }
+        match *slot {
+            Slot::Idle => {
+                if claim {
+                    *slot = Slot::Active;
+                }
+                Ok(())
+            }
+            Slot::Failed => Err(Error::CleanupUnconfirmed),
+            _ => Err(Error::Busy),
+        }
+    }
+
+    fn release(&self, state: Slot) -> Result<()> {
+        *self.0.lock().map_err(|_| Error::CleanupUnconfirmed)? = state;
+        Ok(())
+    }
+
+    pub fn confirm(&self) -> Result<()> {
+        let limit = Instant::now() + DRAIN;
+        loop {
+            match self.inspect(false) {
+                Err(Error::Busy) if Instant::now() < limit => {
+                    thread::sleep(Duration::from_millis(1))
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn finish(&self, worker: Worker, until: Instant) -> Result<()> {
+        while !worker.is_finished() {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.release(Slot::Draining(worker))?;
+                return Err(Error::CleanupUnconfirmed);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+        if matches!(worker.join(), Ok(Ok(()))) {
+            self.release(Slot::Idle)
+        } else {
+            self.release(Slot::Failed)?;
+            Err(Error::CleanupUnconfirmed)
+        }
+    }
+}
+
 pub(super) struct Link {
     pub shared: Arc<Shared>,
     commands: SyncSender<Request>,
-    done: Receiver<Result<()>>,
+    worker: Option<Worker>,
+    gate: Arc<Gate>,
     closed: Option<Result<()>>,
-    opening: Option<(Instant, OpenCancel)>,
+    opening: Option<Opening>,
 }
 
 impl Link {
     pub fn start<T: CdpTransport>(
-        launch: impl FnOnce() -> Result<T> + Send + 'static,
+        launch: impl FnOnce(&Opening) -> Result<T> + Send + 'static,
         filter: Filter,
-        cancel: &OpenCancel,
-        busy: Arc<AtomicBool>,
+        opening: Opening,
+        gate: Arc<Gate>,
     ) -> Result<Self> {
-        let until = Instant::now() + OPEN;
-        if cancel.cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if busy.swap(true, Ordering::AcqRel) {
-            return Err(Error::Busy);
-        }
+        opening.check()?;
+        gate.inspect(true)?;
         let shared = Arc::new(Shared {
             events: Mutex::default(),
             filter,
@@ -87,15 +203,14 @@ impl Link {
         });
         let state = shared.clone();
         let (commands, requests) = mpsc::sync_channel(1);
-        let (finish, done) = mpsc::sync_channel(1);
         let (notify, ready) = mpsc::sync_channel(1);
-        let gate = busy.clone();
+        let budget = opening.clone();
         let worker = thread::Builder::new()
             .name("hex-browser-pipe".into())
-            .spawn(move || {
-                let cleanup = match launch() {
+            .spawn(
+                move || match budget.check().and_then(|()| launch(&budget)) {
                     Ok(mut io) => {
-                        if notify.send(Ok(())).is_ok() {
+                        if budget.check().is_ok() && notify.send(Ok(())).is_ok() {
                             let _ = Pump::default().run(&mut io, &state, requests);
                         }
                         if let Ok(mut events) = state.events() {
@@ -111,25 +226,28 @@ impl Link {
                             Ok(())
                         }
                     }
-                };
-                // A timeout never grants write authority to a new controller.
-                if cleanup.is_ok() {
-                    gate.store(false, Ordering::Release);
-                }
-                let _ = finish.send(cleanup);
-            });
-        if worker.is_err() {
-            busy.store(false, Ordering::Release);
+                },
+            );
+        let Ok(worker) = worker else {
+            gate.release(Slot::Idle)?;
             return Err(Error::Disconnected);
-        }
-        let link = Self {
+        };
+        let until = opening.until;
+        let mut link = Self {
             shared,
             commands,
-            done,
+            worker: Some(worker),
+            gate,
             closed: None,
-            opening: Some((until, cancel.clone())),
+            opening: Some(opening),
         };
-        link.wait(&ready, until)?;
+        if let Err(error) = link.wait(&ready, until) {
+            let cleanup = link.close();
+            if error != Error::Timeout {
+                cleanup?;
+            }
+            return Err(error);
+        }
         Ok(link)
     }
 
@@ -140,13 +258,8 @@ impl Link {
     }
 
     pub fn check(&self) -> Result<()> {
-        if let Some((until, cancel)) = &self.opening {
-            if cancel.cancelled() {
-                return Err(Error::Cancelled);
-            }
-            if Instant::now() >= *until {
-                return Err(Error::Timeout);
-            }
+        if let Some(opening) = &self.opening {
+            opening.check()?;
         }
         if self.shared.stop.load(Ordering::Acquire) || self.shared.events()?.dead {
             return Err(Error::Disconnected);
@@ -162,8 +275,18 @@ impl Link {
                 return Err(Error::Timeout);
             }
             match answers.recv_timeout(TICK.min(left)) {
-                Ok(answer) => return answer,
-                Err(RecvTimeoutError::Disconnected) => return Err(Error::Disconnected),
+                Ok(answer) => {
+                    if let Some(opening) = &self.opening {
+                        opening.check()?;
+                    }
+                    return answer;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Some(opening) = &self.opening {
+                        opening.check()?;
+                    }
+                    return Err(Error::Disconnected);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
@@ -188,7 +311,7 @@ impl Link {
         let end = self
             .opening
             .as_ref()
-            .map_or_else(|| Instant::now() + ACTION, |(until, _)| *until);
+            .map_or_else(|| Instant::now() + ACTION, |opening| opening.until);
         let result = self.wait(&answers, end);
         if matches!(
             result,
@@ -204,10 +327,12 @@ impl Link {
             return result;
         }
         self.shared.stop.store(true, Ordering::Release);
-        let result = self
-            .done
-            .recv_timeout(DRAIN)
-            .unwrap_or(Err(Error::CleanupUnconfirmed));
+        let mut until = Instant::now() + DRAIN;
+        if let Some(opening) = &self.opening {
+            until = until.min(opening.until);
+        }
+        let worker = self.worker.take().ok_or(Error::CleanupUnconfirmed)?;
+        let result = self.gate.finish(worker, until);
         self.closed = Some(result);
         result
     }
@@ -330,7 +455,8 @@ impl Pump {
             | "DOM.documentUpdated"
             | "Page.frameResized" => {
                 events.epoch = events.epoch.checked_add(1).ok_or(Error::Protocol)?;
-                let main = params["frameId"].as_str() == events.main.as_deref();
+                let main =
+                    events.main.is_some() && params["frameId"].as_str() == events.main.as_deref();
                 match method {
                     "Page.frameStartedNavigating" if main => events.navigating = true,
                     "Page.frameNavigated" if params["frame"].get("parentId").is_none() => {
@@ -340,13 +466,27 @@ impl Pump {
                         events.navigating = false;
                         // BFCache restores a previously loaded document without
                         // necessarily emitting a fresh load lifecycle event.
-                        events.loaded = if params["type"] == "BackForwardCacheRestore" {
-                            frame["loaderId"].as_str().map(str::to_owned)
+                        let restored = params["type"] == "BackForwardCacheRestore";
+                        events.kind = if restored {
+                            Commit::Restored
                         } else {
-                            None
+                            Commit::Document
                         };
+                        events.loader = Some(
+                            frame["loaderId"]
+                                .as_str()
+                                .filter(|id| !id.is_empty())
+                                .ok_or(Error::Protocol)?
+                                .to_owned(),
+                        );
+                        events.loaded = restored;
+                    }
+                    "Page.frameDetached" if main => {
+                        events.loaded = false;
+                        events.loader = None;
                     }
                     "Page.navigatedWithinDocument" if main => {
+                        events.kind = Commit::SameDocument;
                         events.committed = events.epoch;
                         events.navigating = false;
                     }
@@ -358,9 +498,11 @@ impl Pump {
             }
             "Page.lifecycleEvent"
                 if params["name"] == "load"
-                    && params["frameId"].as_str() == events.main.as_deref() =>
+                    && events.loader.is_some()
+                    && params["frameId"].as_str() == events.main.as_deref()
+                    && params["loaderId"].as_str() == events.loader.as_deref() =>
             {
-                events.loaded = params["loaderId"].as_str().map(str::to_owned);
+                events.loaded = true;
             }
             _ => events.rings.collect(&shared.filter, method, params),
         }

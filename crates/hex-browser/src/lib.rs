@@ -57,13 +57,19 @@ pub trait BrowserBackend {
 
 /// Single-use cancellation signal for open, including the interval after spawn.
 #[derive(Clone, Default)]
-pub struct OpenCancel(Arc<AtomicBool>);
+pub struct OpenCancel {
+    cancelled: Arc<AtomicBool>,
+    // Serializes cancellation with the launcher's final check and OS spawn.
+    // The caller enforcing the absolute deadline never waits on this mutex.
+    spawning: Arc<std::sync::Mutex<()>>,
+}
 impl OpenCancel {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        let _guard = self.spawning.lock().unwrap_or_else(|p| p.into_inner());
+        self.cancelled.store(true, Ordering::Release);
     }
     fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
     }
 }
 

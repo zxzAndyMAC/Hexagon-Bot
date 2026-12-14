@@ -4,7 +4,7 @@
 use crate::{
     BrowserError as Error, BrowserSession, OpenCancel, Result,
     diagnostics::Filter,
-    transport::{CdpTransport, Link},
+    transport::{CdpTransport, Gate, Link, Opening},
 };
 use command_fds::{CommandFdExt, FdMapping};
 use hex_core::{SecretRedactor, SessionId};
@@ -29,7 +29,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -128,7 +128,7 @@ impl Bundle {
 pub struct BrowserDriver {
     bundle: Arc<Bundle>,
     temp_root: PathBuf,
-    busy: Arc<AtomicBool>,
+    gate: Arc<Gate>,
 }
 impl BrowserDriver {
     pub fn verify(app: &Path, temp_root: &Path) -> Result<Self> {
@@ -136,7 +136,7 @@ impl BrowserDriver {
         Ok(Self {
             bundle: Arc::new(bundle),
             temp_root: temp_root.canonicalize().map_err(|_| Error::InvalidInput)?,
-            busy: Arc::default(),
+            gate: Arc::default(),
         })
     }
 
@@ -146,17 +146,21 @@ impl BrowserDriver {
         redactor: SecretRedactor,
         cancel: &OpenCancel,
     ) -> Result<BrowserSession> {
+        let opening = Opening::new(cancel);
         let config = self.clone();
         let link = Link::start(
-            {
-                let opening = cancel.clone();
-                move || Pipe::launch(&config, &opening)
-            },
+            move |budget| Pipe::launch(&config, budget),
             Filter(redactor),
-            cancel,
-            self.busy.clone(),
+            opening,
+            self.gate.clone(),
         )?;
         BrowserSession::attach(link, session)
+    }
+
+    /// Confirm completion after an open or drain timeout. Busy means the
+    /// controller still owns a live or retiring worker. Never bypass its gate.
+    pub fn wait_for_cleanup(&self) -> Result<()> {
+        self.gate.confirm()
     }
 }
 
@@ -171,6 +175,12 @@ impl Owner {
         let Some(profile) = self.profile.take() else {
             return Ok(());
         };
+        let terminated = self.terminate();
+        profile.close().map_err(|_| Error::CleanupUnconfirmed)?;
+        terminated
+    }
+
+    fn terminate(&mut self) -> Result<()> {
         // Never reap before the last signal. The unreaped leader pins its PID.
         // Do not signal a stored PGID after wait, even on repeated close.
         let owns = self.group.as_raw() > 1 && getpgid(Some(self.group)) == Ok(self.group);
@@ -188,7 +198,7 @@ impl Owner {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        profile.close().map_err(|_| Error::CleanupUnconfirmed)
+        Ok(())
     }
 }
 impl Drop for Owner {
@@ -206,9 +216,88 @@ struct Pipe {
     scanned: usize,
 }
 
+// Keep ownership of the dedicated directory through all fallible pre-spawn
+// steps. A failed close takes precedence over the original launch error.
+fn start_owned(
+    profile: TempDir,
+    opening: &Opening,
+    configure: impl FnOnce(&Path) -> Result<Command>,
+    close: impl FnOnce(TempDir) -> io::Result<()>,
+) -> Result<Owner> {
+    let prepared = opening.check().and_then(|()| configure(profile.path()));
+    let started = prepared
+        .and_then(|mut command| opening.spawn(|| command.spawn().map_err(|_| Error::Disconnected)));
+    let child = match started {
+        Ok(child) => child,
+        Err(error) => {
+            close(profile).map_err(|_| Error::CleanupUnconfirmed)?;
+            return Err(error);
+        }
+    };
+    let group = Pid::from_raw(child.id() as i32);
+    let mut owner = Owner {
+        child,
+        profile: Some(profile),
+        group,
+    };
+    if group.as_raw() <= 1 || getpgid(Some(group)) != Ok(group) {
+        owner.reap()?;
+        return Err(Error::Disconnected);
+    }
+    Ok(owner)
+}
+
+fn browser_command(exe: PathBuf, path: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .env_clear()
+        .env("HOME", path)
+        .env("TMPDIR", path)
+        .current_dir(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--remote-debugging-pipe",
+            "--incognito",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-crashpad-for-testing",
+            "--disable-breakpad",
+            "--disable-crash-reporter",
+            "--disable-default-apps",
+            "--disable-domain-reliability",
+            // A single on-demand target does not need a speculative spare
+            // renderer. Site isolation and the sandbox remain enabled.
+            "--disable-features=MediaRouter,OptimizationHints,SpareRendererForSitePerProcess",
+            "--password-store=basic",
+            "--use-mock-keychain",
+            "--disk-cache-size=1",
+            "--window-size=800,600",
+        ])
+        .arg({
+            let mut arg = std::ffi::OsString::from("--user-data-dir=");
+            arg.push(path);
+            arg
+        });
+    #[cfg(test)]
+    command
+        .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
+        .arg("--no-proxy-server");
+    command
+}
+
 impl Pipe {
-    fn launch(driver: &BrowserDriver, cancel: &OpenCancel) -> Result<Self> {
+    fn launch(driver: &BrowserDriver, opening: &Opening) -> Result<Self> {
         let exe = driver.bundle.executable()?;
+        opening.check()?;
         let (input, writer) = io::pipe().map_err(|_| Error::Disconnected)?;
         let (reader, output) = io::pipe().map_err(|_| Error::Disconnected)?;
         fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|_| Error::Disconnected)?;
@@ -217,78 +306,28 @@ impl Pipe {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&driver.temp_root)
             .map_err(|_| Error::Denied)?;
-        let path = profile.path();
-        let mut command = Command::new(exe);
-        command
-            .env_clear()
-            .env("HOME", path)
-            .env("TMPDIR", path)
-            .current_dir(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--remote-debugging-pipe",
-                "--incognito",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-sync",
-                "--disable-extensions",
-                "--disable-crashpad-for-testing",
-                "--disable-breakpad",
-                "--disable-crash-reporter",
-                "--disable-default-apps",
-                "--disable-domain-reliability",
-                // A single on-demand target does not need a speculative spare
-                // renderer. Site isolation and the sandbox remain enabled.
-                "--disable-features=MediaRouter,OptimizationHints,SpareRendererForSitePerProcess",
-                "--password-store=basic",
-                "--use-mock-keychain",
-                "--disk-cache-size=1",
-                "--window-size=800,600",
-            ])
-            .arg({
-                let mut arg = std::ffi::OsString::from("--user-data-dir=");
-                arg.push(path);
-                arg
-            });
-        #[cfg(test)]
-        command
-            .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
-            .arg("--no-proxy-server");
-        command
-            .arg("about:blank")
-            .fd_mappings(vec![
-                FdMapping {
-                    parent_fd: input.into(),
-                    child_fd: 3,
-                },
-                FdMapping {
-                    parent_fd: output.into(),
-                    child_fd: 4,
-                },
-            ])
-            .map_err(|_| Error::Disconnected)?;
-        if cancel.cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let child = command.spawn().map_err(|_| Error::Disconnected)?;
-        drop(command);
-        let group = Pid::from_raw(child.id() as i32);
-        let mut owner = Owner {
-            child,
-            profile: Some(profile),
-            group,
-        };
-        if group.as_raw() <= 1 || getpgid(Some(group)) != Ok(group) {
-            owner.reap()?;
-            return Err(Error::Disconnected);
-        }
+        let owner = start_owned(
+            profile,
+            opening,
+            |path| {
+                let mut command = browser_command(exe, path);
+                command
+                    .arg("about:blank")
+                    .fd_mappings(vec![
+                        FdMapping {
+                            parent_fd: input.into(),
+                            child_fd: 3,
+                        },
+                        FdMapping {
+                            parent_fd: output.into(),
+                            child_fd: 4,
+                        },
+                    ])
+                    .map_err(|_| Error::Disconnected)?;
+                Ok(command)
+            },
+            TempDir::close,
+        )?;
         Ok(Self {
             owner,
             reader,
@@ -377,3 +416,95 @@ impl CdpTransport for Pipe {
 
 #[cfg(test)]
 mod live;
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn profile_is_explicitly_closed_on_every_start_failure()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::var_os("HEX_BROWSER_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let sandbox = tempfile::tempdir_in(root)?;
+        for expected in [
+            Error::Protocol,
+            Error::Cancelled,
+            Error::Timeout,
+            Error::Disconnected,
+        ] {
+            let profile = tempfile::tempdir_in(sandbox.path())?;
+            let path = profile.path().to_owned();
+            let signal = OpenCancel::default();
+            let mut opening = Opening::new(&signal);
+            if expected == Error::Timeout {
+                opening.until = Instant::now();
+            }
+            let closed = AtomicBool::new(false);
+            let result = start_owned(
+                profile,
+                &opening,
+                |dir| {
+                    if expected == Error::Protocol {
+                        return Err(Error::Protocol);
+                    }
+                    if expected == Error::Cancelled {
+                        signal.cancel();
+                    }
+                    Ok(Command::new(dir.join("missing-test-executable")))
+                },
+                |profile| {
+                    closed.store(true, Ordering::Release);
+                    profile.close()
+                },
+            );
+            assert_eq!(result.err(), Some(expected));
+            assert!(closed.load(Ordering::Acquire) && !path.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_profile_removal_quarantines_original_launch_error()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::var_os("HEX_BROWSER_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let sandbox = tempfile::tempdir_in(root)?;
+        let profile = tempfile::tempdir_in(sandbox.path())?;
+        let path = profile.path().to_owned();
+        let gate = Arc::<Gate>::default();
+        let open = Opening::new(&OpenCancel::default());
+        let result = Link::start(
+            move |budget| -> Result<Pipe> {
+                let _owner = start_owned(
+                    profile,
+                    budget,
+                    |_| Err(Error::Protocol),
+                    |dir| {
+                        let _path = dir.keep();
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    },
+                )?;
+                Err(Error::Protocol)
+            },
+            Filter(SecretRedactor::new()),
+            open,
+            gate.clone(),
+        );
+        assert_eq!(result.err(), Some(Error::CleanupUnconfirmed));
+        assert!(path.exists());
+        assert_eq!(gate.confirm(), Err(Error::CleanupUnconfirmed));
+        let next = Link::start(
+            |_| -> Result<Pipe> { Err(Error::Protocol) },
+            Filter(SecretRedactor::new()),
+            Opening::new(&OpenCancel::default()),
+            gate,
+        );
+        assert_eq!(next.err(), Some(Error::CleanupUnconfirmed));
+        sandbox.close()?;
+        Ok(())
+    }
+}

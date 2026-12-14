@@ -4,7 +4,11 @@ use crate::{ConsoleSource, ImagePoint, Viewport};
 use hex_core::{ContentTrust, DeterministicIdGen};
 use serde_json::json;
 use std::{
-    error::Error as StdError, fs::OpenOptions, io::Cursor, net::TcpListener, sync::atomic::Ordering,
+    error::Error as StdError,
+    fs::OpenOptions,
+    io::Cursor,
+    net::TcpListener,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 type Test<T = ()> = std::result::Result<T, Box<dyn StdError>>;
@@ -52,6 +56,20 @@ fn fixture() -> Test<Fixture> {
                 }
             }
             if header[..read].ends_with(b"\r\n\r\n") {
+                let redirect = if header.starts_with(b"GET /fixture/start ") {
+                    Some(("302 Found", "/fixture/middle"))
+                } else if header.starts_with(b"GET /fixture/middle ") {
+                    Some(("307 Temporary Redirect", "/fixture"))
+                } else {
+                    None
+                };
+                if let Some((status, next)) = redirect {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nLocation: {next}\r\nContent-Type: text/html\r\nContent-Security-Policy: default-src 'none'; script-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    continue;
+                }
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: default-src 'none'; script-src 'none'\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
@@ -209,11 +227,14 @@ fn nonblank(bytes: &[u8]) -> Test<bool> {
     let mut buf = vec![0; reader.output_buffer_size().ok_or("invalid PNG")?];
     let info = reader.next_frame(&mut buf)?;
     let channels = info.color_type.samples();
+    if channels < 3 {
+        return Err("unexpected PNG color format".into());
+    }
     // Require visible dark text in the button and in the synthetic paragraphs.
     let mut dark = [0; 2];
     for (i, pixel) in buf[..info.buffer_size()].chunks_exact(channels).enumerate() {
-        let x = i % (info.width as usize);
-        let y = i / (info.width as usize);
+        let x = (i % (info.width as usize)) * 800 / info.width as usize;
+        let y = (i / (info.width as usize)) * 600 / info.height as usize;
         if x < 60 && pixel[..3].iter().all(|v| *v < 160) {
             if y < 32 {
                 dark[0] += 1;
@@ -306,6 +327,7 @@ fn pair() -> Test {
         let end = Instant::now();
         browser.close()?;
         let close_ms = end.elapsed().as_millis();
+        driver.wait_for_cleanup()?;
         idle(profiles.path(), group, &pids)?;
         record(
             &report,
@@ -372,16 +394,16 @@ fn lifecycle() -> Test {
         let trigger = cancel.then(|| signal.clone());
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let link = Link::start(
-            move || {
+            move |opening| {
                 Ok(Interruption {
-                    pipe: Pipe::launch(&copy, &OpenCancel::default())?,
+                    pipe: Pipe::launch(&copy, opening)?,
                     cancel: trigger,
                     spawned: tx,
                 })
             },
             Filter(SecretRedactor::new()),
-            &signal,
-            driver.busy.clone(),
+            Opening::new(&signal),
+            driver.gate.clone(),
         )?;
         let start = Instant::now();
         let session = BrowserSession::attach(link, id());
@@ -402,6 +424,7 @@ fn lifecycle() -> Test {
             pids.dedup();
             pids
         };
+        driver.wait_for_cleanup()?;
         idle(profiles.path(), group, &pids)?;
         record(
             &report,
@@ -409,7 +432,22 @@ fn lifecycle() -> Test {
         )?;
     }
     let mut browser = driver.open(id(), SecretRedactor::new(), &OpenCancel::default())?;
-    browser.navigate(&fixture.url)?;
+    browser.navigate(&format!("{}/start", fixture.url))?;
+    let diagnostics = browser.diagnostics()?;
+    let redirects = diagnostics
+        .network
+        .iter()
+        .filter(|e| matches!(e.status, Some(302 | 307)))
+        .collect::<Vec<_>>();
+    assert_eq!(redirects.len(), 2);
+    assert!(
+        redirects
+            .iter()
+            .all(|e| e.elapsed_ms.is_some() && e.mime.as_deref() == Some("text/html"))
+    );
+    let redirect_statuses = redirects.iter().map(|e| e.status).collect::<Vec<_>>();
+    assert_eq!(redirect_statuses, [Some(302), Some(307)]);
+    assert!(diagnostics.network.iter().any(|e| e.status == Some(200)));
     browser.set_viewport(Viewport {
         dpr_milli: 2000,
         ..Viewport::default()
@@ -427,11 +465,18 @@ fn lifecycle() -> Test {
     assert_eq!(browser.annotate(initial.id, text_point, "")?.tag, "input");
     browser.click(initial.id, text_point)?;
     let focused = browser.capture()?;
+    assert_eq!(
+        browser.insert_text(focused.id, crate::TextInput::new("Bearer fixture".into())),
+        Err(Error::Denied)
+    );
     browser
         .insert_text(focused.id, crate::TextInput::new("fixture".into()))
         .map_err(|e| format!("input {e}"))?;
     let typed = browser.capture()?;
-    assert_ne!(focused.host_png(), typed.host_png());
+    assert!(
+        focused.host_png() != typed.host_png(),
+        "input produced no visible change"
+    );
     browser.scroll(typed.id, point(2.0), 0, 204)?;
     let deadline = Instant::now() + Duration::from_secs(2);
     let scrolled = loop {
@@ -463,15 +508,24 @@ fn lifecycle() -> Test {
     );
     browser.back().map_err(|e| format!("back {e}"))?;
     browser.forward().map_err(|e| format!("forward {e}"))?;
+    let before_reload = browser.capture()?;
     browser.reload().map_err(|e| format!("reload {e}"))?;
+    let refreshed = browser.capture()?;
+    assert!(refreshed.id.document_epoch() > before_reload.id.document_epoch());
+    assert!(nonblank(refreshed.host_png())?);
+    assert_eq!(
+        browser.annotate(before_reload.id, point(2.0), "").err(),
+        Some(Error::StaleFrame)
+    );
     let group = own_group()?;
     let pids = members(group)?;
     tcp(&pids)?;
     drop(browser);
+    driver.wait_for_cleanup()?;
     idle(profiles.path(), group, &pids)?;
     record(
         &report,
-        json!({"case":"drop","group":group,"pids":pids,"idle_processes":0,"profiles_left":0,"no_tcp":true,"dpr":2,"hit_y":mark.page_y,"scroll_y":scrolled.page_y,"stale_rejected":true,"history":true,"input_ack":true}),
+        json!({"case":"drop","group":group,"pids":pids,"idle_processes":0,"profiles_left":0,"no_tcp":true,"dpr":2,"hit_y":mark.page_y,"scroll_y":scrolled.page_y,"stale_rejected":true,"history":true,"input_ack":true,"plain_rejected":true,"redirects":redirect_statuses,"reload_new_frame":true}),
     )?;
     Ok(())
 }
