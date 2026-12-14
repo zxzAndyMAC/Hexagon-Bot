@@ -1155,6 +1155,19 @@ export class DemoTransport implements HexClient {
             workspaces: this.debugLogStatus.workspaces.map((w) => ({ ...w })),
           },
         }
+
+      default: {
+        // Fail-closed: reject unsupported/unknown query ops rather than falling off the switch.
+        // Uses a narrow cast so TypeScript compiles cleanly both when all QueryRequest variants
+        // are handled above (`never`) and when newer protocol unions add additional query ops.
+        const op = (req as { op?: string }).op ?? 'unknown'
+        throw new ProtocolErrorException({
+          code: 'unsupported',
+          message: `Unsupported query op in DemoTransport: ${op}`,
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
     }
   }
 
