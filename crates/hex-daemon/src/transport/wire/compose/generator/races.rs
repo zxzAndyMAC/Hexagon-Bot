@@ -55,6 +55,33 @@ fn start(c: &mut Client, label: &str, scope: Option<WorkspaceScopeId>) -> Test<D
     };
     Ok(draft_id)
 }
+// Use a dedicated authenticated control connection so early assertion
+// failures and half-read application frames cannot prevent shutdown.
+struct TestServer {
+    host: UnixStream,
+    control: Option<Client>,
+    finished: Receiver<Result<()>>,
+}
+impl TestServer {
+    fn stop(&mut self) -> Test {
+        if let Some(mut client) = self.control.take() {
+            let reply = client.request(&Request::Shutdown)?;
+            if !matches!(reply, Reply::Ok) {
+                return Err("shutdown rejected".into());
+            }
+        }
+        self.finished.recv_timeout(Duration::from_secs(4))??;
+        Ok(())
+    }
+}
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.host.shutdown(std::net::Shutdown::Both);
+        if self.control.is_some() {
+            let _ = self.stop();
+        }
+    }
+}
 fn race(unbind: bool) -> Test {
     let tmp = tempfile::tempdir_in("/tmp")?;
     let root = tmp.path().join("run");
@@ -62,16 +89,25 @@ fn race(unbind: bool) -> Test {
     let (mut host, child) = UnixStream::pair()?;
     host.set_read_timeout(Some(Duration::from_secs(3)))?;
     send(&mut host, &serde_json::json!({"type":"ready","version":1}))?;
-    let daemon = thread::spawn(move || serve_with_composer(&root, [42; 32], child));
+    let (finished, done) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = finished.send(serve_with_composer(&root, [42; 32], child));
+    });
     let key = AppKey::new([42; 32]);
     let deadline = Instant::now() + Duration::from_secs(4);
-    let mut c = loop {
+    let control = loop {
         match Client::connect(&path, &key) {
             Ok(c) => break c,
             Err(_) if Instant::now() < deadline => thread::yield_now(),
             Err(e) => return Err(e.into()),
         }
     };
+    let mut server = TestServer {
+        host,
+        control: Some(control),
+        finished: done,
+    };
+    let mut c = Client::connect(&path, &key)?;
     let mut other = Client::connect(&path, &key)?;
     let label = if unbind {
         "work proposal"
@@ -118,7 +154,7 @@ fn race(unbind: bool) -> Test {
     );
     release.send(())?;
     let next = start(&mut c, "next proposal", None)?;
-    let first: serde_json::Value = recv(&mut host)?;
+    let first: serde_json::Value = recv(&mut server.host)?;
     let subscribe = |since_seq| ClientFrame::Subscribe {
         subscription_id: fresh().into(),
         topic: StreamTopic::ComposeDraft {
@@ -128,8 +164,7 @@ fn race(unbind: bool) -> Test {
     };
     let head = other.ping(subscribe(Some(SafeU64::MAX)))?;
     let replay = other.ping(subscribe(None))?;
-    assert!(matches!(c.request(&Request::Shutdown)?, Reply::Ok));
-    daemon.join().map_err(|_| "daemon")??;
+    server.stop()?;
     assert_eq!(
         first["draft_id"],
         next.as_str(),

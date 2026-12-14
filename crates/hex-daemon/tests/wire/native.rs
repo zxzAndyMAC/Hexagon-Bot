@@ -343,3 +343,123 @@ fn exact_receipt_after_revoke_is_reconciliation_only() -> Test {
     ));
     d.stop()
 }
+
+#[test]
+fn seven_legacy_segments_preserve_history_and_business_until_offline_relocation() -> Test {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let h = home()?;
+    let d = Daemon::launch(h.path(), true)?;
+    let mut c = d.client()?;
+    let scope = c.bind(h.path())?;
+    d.stop()?;
+
+    // Only synthetic files inside this test's private HOME, with no live
+    // writer. Seven tiny segments exhaust file count, not the byte limit.
+    let global = h.path().join(".hexagon/v2/logs/global");
+    let current = global.join("current.jsonl");
+    let mut row: serde_json::Value = serde_json::from_str(
+        fs::read_to_string(&current)?
+            .lines()
+            .next()
+            .ok_or("template")?,
+    )?;
+    row["component"] = "dispatch".into();
+    let mut originals = Vec::new();
+    for i in 0..7 {
+        row["session_id"] = uuid::Uuid::now_v7().to_string().into();
+        let bytes = format!("{row}\n").into_bytes();
+        fs::write(&current, &bytes)?;
+        if i != 6 {
+            fs::copy(
+                &current,
+                global.join(format!("part-{}.jsonl", uuid::Uuid::now_v7())),
+            )?;
+        }
+        originals.push(bytes);
+    }
+    let d = Daemon::launch(h.path(), true)?;
+    let mut c = d.client()?;
+    let mut observer = d.client()?;
+    let verify = |c: &mut Peer| -> Test {
+        let status = c.logs()?;
+        assert!(status.enabled);
+        assert_eq!(status.max_bytes.get(), 50_000_000);
+        assert_eq!(status.total_bytes.get(), 0);
+        assert!(export(c, None)?.is_empty());
+        assert!(export(c, scope.scope_id().cloned())?.is_empty());
+        assert!(!current.exists());
+        Ok(())
+    };
+    verify(&mut c)?;
+    c.unbind(&scope)?;
+    assert_eq!(c.bind(h.path())?, scope);
+    let A::DebugLogsCleared { freed_bytes } = c.cmd(C::ClearDebugLogs {
+        workspace_scope_id: None,
+    })?
+    else {
+        return Err("clear".into());
+    };
+    assert_eq!(freed_bytes.get(), 0);
+    let id = c.direct()?;
+    c.cmd(C::BindWorkspace {
+        session_id: id.clone(),
+        workspace: scope.clone(),
+    })?;
+    observer.sub("active", timeline(&id), None)?;
+    c.chat(&id, "continue working")?;
+    assert!(matches!(
+        observer.turn("active", 1)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    let snapshot = c.load(&id)?;
+    let [binding, messages @ ..] = snapshot.entries.as_slice() else {
+        return Err("empty session".into());
+    };
+    assert!(
+        matches!(&binding.kind,TimelineEntryKind::WorkspaceChanged{current,..} if *current==scope)
+    );
+    assert_eq!(messages.len(), 2);
+    assert!(
+        matches!(&messages[0].kind, TimelineEntryKind::UserMessage{text,..} if text=="continue working")
+    );
+    assert!(
+        matches!(&messages[1].kind, TimelineEntryKind::AssistantMessage{text,..} if !text.is_empty())
+    );
+    verify(&mut c)?;
+    d.stop()?;
+
+    // Simulate explicitly authorized offline preservation, never deletion.
+    let preserved = h.path().join("offline-preservation");
+    fs::DirBuilder::new().mode(0o700).create(&preserved)?;
+    let mut moved = Vec::new();
+    for entry in fs::read_dir(&global)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        assert!(name.to_str().is_some_and(|s| s.starts_with("legacy-")));
+        let bytes = fs::read(entry.path())?;
+        let i = originals
+            .iter()
+            .position(|expected| *expected == bytes)
+            .ok_or("modified history")?;
+        originals.swap_remove(i);
+        let dest = preserved.join(name);
+        fs::rename(entry.path(), &dest)?;
+        moved.push((dest, bytes));
+    }
+    assert!(originals.is_empty());
+    assert_eq!(moved.len(), 7);
+    let d = Daemon::launch(h.path(), true)?;
+    let mut c = d.client()?;
+    assert_eq!(c.load(&id)?.entries, snapshot.entries);
+    c.query(Q::ListBots)?;
+    assert!(c.logs()?.global_bytes.get() > 0);
+    let active = export(&mut c, None)?;
+    assert!(active.contains("query"));
+    assert!(!active.contains("dispatch"));
+    d.stop()?;
+    for (file, bytes) in moved {
+        assert_eq!(fs::read(file)?, bytes);
+    }
+    Ok(())
+}
