@@ -4,17 +4,17 @@
 //! Enforces Z0-SPEC, Z0-INV INV-04, Z0-QA P05, and Z0-AGENT A04 / T01–T15:
 //! - `UsageDedupeKey(attempt_id, request_id, accounting_domain, sample_id)` distinct from `ActionKey`.
 //! - Missing stable identity marked `Uncertain` (never fabricates random keys).
-//! - Cumulative high-water diffing, Delta one-time summation, Final replacement, signed
-//!   `InvoiceAdjustment` (`T01`), mutually exclusive token bucket normalization (`T02`),
-//!   isolated unattributed prior history (`T10`), native final replacing temporary observed (`T11`),
-//!   Replay == 0 billable (`A04`), truncated partial preserving known input 21 and `Unknown` output (`P05`).
+//! - Cumulative high-water diffing, Delta one-time summation, Final replacement (preserving
+//!   known partial counts and fidelity precedence so `ObservedLocal`/`Estimated` NEVER overwrites
+//!   finalized `Exact` records), signed `InvoiceAdjustment` (`T01`), mutually exclusive token
+//!   bucket normalization (`T02`), real account attribution vs isolated unattributed history (`T10`),
+//!   native final replacing temporary observed (`T11`), Replay == 0 billable (`A04`), truncated
+//!   partial preserving known input 21 and `Unknown` output (`P05`).
 //! - `SpeedMeter` driven exclusively by monotonic [`LogicalTime`] (immune to wall-clock rollback),
-//!   deduplicating blocking pause reasons while preserving parallel non-blocking tool overlap (`T03`, `T04`, `T09`, `T12`),
-//!   plus local timed-sample rate estimator (`T14`).
-//! - `QuotaTracker` separating authoritative vs estimated snapshots (`T05`, `T13`), hysteresis
-//!   `<= 1000 bps` low / `> 1500 bps` clear without interrupting active safe runs (`T06`),
-//!   post-reset `Unknown` with `auto_resume = false` (`T07`), atomic pool reservations (`T08`),
-//!   and probe side-effect rejection (`T15`).
+//!   deduplicating blocking pause reasons while explicitly tracking non-blocking parallel tool overlap (`T12`).
+//! - `QuotaTracker` requiring BOTH `authoritative == true` AND `MeasurementSource::Exact` for
+//!   authoritative storage / `hard_skip`, hiding stale percentages (`None`) once post-reset `Unknown`
+//!   (`T05`, `T06`, `T07`, `T13`), atomic pool reservations (`T08`), and probe side-effect rejection (`T15`).
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,6 +164,23 @@ impl TokenCounts {
         let denom = uncached.saturating_add(cache_read).max(1);
         Some(cache_read as f64 / denom as f64)
     }
+
+    /// Merges a partial incoming final/adjustment onto an existing snapshot, NEVER erasing
+    /// an already-known `Some(n)` count with `None` (P1-3).
+    #[must_use]
+    fn merge_preserving_known(existing: Self, incoming: Self) -> Self {
+        Self {
+            input: incoming.input.or(existing.input),
+            output: incoming.output.or(existing.output),
+            cache_read: incoming.cache_read.or(existing.cache_read),
+            cache_write: incoming.cache_write.or(existing.cache_write),
+            reasoning: incoming.reasoning.or(existing.reasoning),
+            cache_read_included_in_input: incoming.cache_read_included_in_input
+                || existing.cache_read_included_in_input,
+            reasoning_included_in_output: incoming.reasoning_included_in_output
+                || existing.reasoning_included_in_output,
+        }
+    }
 }
 
 /// Incoming usage observation delivered to [`UsageLedger`].
@@ -180,6 +197,8 @@ pub struct UsageDelta {
     pub backend_id: BackendId,
     pub model_id: String,
     pub accounting_domain: String,
+    /// Optional verified billing account identity (`None` isolates usage in unattributed bucket; `T10`).
+    pub attributed_account: Option<String>,
     pub workspace_scope_id: Option<WorkspaceScopeId>,
     pub host_id: ExecutionHostId,
     pub origin: UsageEventOrigin,
@@ -205,6 +224,7 @@ pub struct UsageRecord {
     pub backend_id: BackendId,
     pub model_id: String,
     pub accounting_domain: String,
+    pub attributed_account: Option<String>,
     pub workspace_scope_id: Option<WorkspaceScopeId>,
     pub host_id: ExecutionHostId,
     pub measurement_source: MeasurementSource,
@@ -258,7 +278,8 @@ impl UsageLedger {
     }
 
     /// Ingests a usage delta with strict deduplication, replay exclusion, cumulative high-water
-    /// tracking, final replacement, and signed invoice adjustment.
+    /// tracking, fidelity-preserving final replacement, signed invoice adjustment, and real
+    /// account attribution vs unattributed isolation.
     pub fn ingest(&mut self, delta: UsageDelta) -> UsageIngestOutcome {
         // A04: Replay events NEVER contribute billable usage.
         if delta.origin == UsageEventOrigin::Replay {
@@ -283,6 +304,7 @@ impl UsageLedger {
                 backend_id: delta.backend_id,
                 model_id: delta.model_id,
                 accounting_domain: delta.accounting_domain,
+                attributed_account: delta.attributed_account,
                 workspace_scope_id: delta.workspace_scope_id,
                 host_id: delta.host_id,
                 measurement_source: delta.measurement_source,
@@ -309,7 +331,15 @@ impl UsageLedger {
         };
 
         if let Some(slot) = self.slots.get_mut(&key) {
-            return apply_to_existing_slot(slot, delta, sample_id);
+            let outcome = apply_to_existing_slot(slot, delta, sample_id);
+            let account = slot.record.attributed_account.clone();
+            apply_account_delta(
+                &mut self.account_attributed_tokens,
+                &mut self.unattributed_history_tokens,
+                account.as_deref(),
+                outcome.billable_output_delta,
+            );
+            return outcome;
         }
 
         let initial_out = delta.counts.output.unwrap_or(0);
@@ -333,6 +363,7 @@ impl UsageLedger {
             CounterBasis::Delta => None,
         };
 
+        let account_opt = delta.attributed_account.clone();
         let record = UsageRecord {
             record_id: delta.record_id,
             session_id: delta.session_id,
@@ -344,6 +375,7 @@ impl UsageLedger {
             backend_id: delta.backend_id,
             model_id: delta.model_id,
             accounting_domain: delta.accounting_domain,
+            attributed_account: delta.attributed_account,
             workspace_scope_id: delta.workspace_scope_id,
             host_id: delta.host_id,
             measurement_source: delta.measurement_source,
@@ -370,8 +402,16 @@ impl UsageLedger {
             },
         );
 
+        let out_delta = i64::try_from(initial_out).unwrap_or(i64::MAX);
+        apply_account_delta(
+            &mut self.account_attributed_tokens,
+            &mut self.unattributed_history_tokens,
+            account_opt.as_deref(),
+            out_delta,
+        );
+
         UsageIngestOutcome {
-            billable_output_delta: i64::try_from(initial_out).unwrap_or(i64::MAX),
+            billable_output_delta: out_delta,
             billable_input_delta: i64::try_from(initial_in).unwrap_or(i64::MAX),
             deduplicated: false,
             marked_uncertain: false,
@@ -448,11 +488,52 @@ impl UsageLedger {
     }
 }
 
+fn apply_account_delta(
+    attributed: &mut BTreeMap<String, u64>,
+    unattributed: &mut u64,
+    account: Option<&str>,
+    delta: i64,
+) {
+    if delta == 0 {
+        return;
+    }
+    match account {
+        Some(acct) => {
+            let entry = attributed.entry(acct.to_owned()).or_insert(0);
+            if delta > 0 {
+                *entry = entry.saturating_add(delta.unsigned_abs());
+            } else {
+                *entry = entry.saturating_sub(delta.unsigned_abs());
+            }
+        }
+        None => {
+            if delta > 0 {
+                *unattributed = unattributed.saturating_add(delta.unsigned_abs());
+            } else {
+                *unattributed = unattributed.saturating_sub(delta.unsigned_abs());
+            }
+        }
+    }
+}
+
 fn apply_to_existing_slot(
     slot: &mut RequestLedgerSlot,
     delta: UsageDelta,
     sample_id: SampleId,
 ) -> UsageIngestOutcome {
+    // P1-3: Lower-fidelity source (ObservedLocal/Estimated) NEVER overwrites an already-finalized Exact record.
+    if slot.finalized
+        && slot.record.measurement_source == MeasurementSource::Exact
+        && delta.measurement_source != MeasurementSource::Exact
+    {
+        return UsageIngestOutcome {
+            billable_output_delta: 0,
+            billable_input_delta: 0,
+            deduplicated: true,
+            marked_uncertain: false,
+        };
+    }
+
     match delta.basis {
         CounterBasis::Delta => {
             if slot.finalized || !slot.delta_samples_seen.insert(sample_id) {
@@ -539,8 +620,9 @@ fn apply_to_existing_slot(
         }
 
         CounterBasis::Final => {
-            // Replayed identical final is idempotent (T01, T11).
-            if slot.finalized && slot.record.counts == delta.counts {
+            // P1-3: Preserve any existing `Some(n)` count if the incoming partial final omits it (`None`).
+            let merged_counts = TokenCounts::merge_preserving_known(slot.record.counts, delta.counts);
+            if slot.finalized && slot.record.counts == merged_counts {
                 return UsageIngestOutcome {
                     billable_output_delta: 0,
                     billable_input_delta: 0,
@@ -550,8 +632,8 @@ fn apply_to_existing_slot(
             }
             let prev_out = slot.record.counts.output.unwrap_or(0);
             let prev_in = slot.record.counts.input.unwrap_or(0);
-            let new_out = delta.counts.output.unwrap_or(prev_out);
-            let new_in = delta.counts.input.unwrap_or(prev_in);
+            let new_out = merged_counts.output.unwrap_or(0);
+            let new_in = merged_counts.input.unwrap_or(0);
 
             let out_diff = i64::try_from(new_out)
                 .unwrap_or(i64::MAX)
@@ -560,7 +642,7 @@ fn apply_to_existing_slot(
                 .unwrap_or(i64::MAX)
                 .saturating_sub(i64::try_from(prev_in).unwrap_or(i64::MAX));
 
-            slot.record.counts = delta.counts;
+            slot.record.counts = merged_counts;
             slot.record.measurement_source = delta.measurement_source;
             slot.record.billing_mode = delta.billing_mode;
             slot.record.incomplete = delta.incomplete;
@@ -578,11 +660,12 @@ fn apply_to_existing_slot(
         }
 
         CounterBasis::InvoiceAdjustment => {
-            // T01: Signed adjustment relative to previously recorded total (e.g. 18 -> 17 => -1).
+            // T01 + P1-3: Merge preserving known fields and compute exact signed adjustment.
+            let merged_counts = TokenCounts::merge_preserving_known(slot.record.counts, delta.counts);
             let prev_out = slot.record.counts.output.unwrap_or(0);
             let prev_in = slot.record.counts.input.unwrap_or(0);
-            let new_out = delta.counts.output.unwrap_or(prev_out);
-            let new_in = delta.counts.input.unwrap_or(prev_in);
+            let new_out = merged_counts.output.unwrap_or(0);
+            let new_in = merged_counts.input.unwrap_or(0);
 
             let out_diff = i64::try_from(new_out)
                 .unwrap_or(i64::MAX)
@@ -600,7 +683,7 @@ fn apply_to_existing_slot(
                 };
             }
 
-            slot.record.counts = delta.counts;
+            slot.record.counts = merged_counts;
             slot.record.measurement_source = MeasurementSource::Exact;
             slot.record.incomplete = false;
             slot.record.last_adjustment_output = out_diff;
@@ -621,7 +704,8 @@ fn apply_to_existing_slot(
 /// Blocking pause reasons subtracted from `active_generation_ms` in [`SpeedMeter`].
 ///
 /// Deduplicated as a set so nested or repeated pauses compute the exact interval union.
-/// Parallel non-blocking tools (`T12`) do NOT enter this set.
+/// Parallel non-blocking tools (`T12`) are tracked separately via [`SpeedMeter::parallel_tool_started`]
+/// / [`SpeedMeter::parallel_tool_ended`] and NEVER enter this set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PauseReason {
     PermissionPending,
@@ -642,6 +726,8 @@ pub struct SpeedMeter {
     first_visible_tokens: Option<u64>,
     first_visible_active_ms: Option<u64>,
     active_pause_reasons: BTreeSet<PauseReason>,
+    active_parallel_tools: u32,
+    parallel_tools_observed: u32,
     active_segment_start: Option<LogicalTime>,
     accumulated_active_ms: u64,
     last_active_timestamp: LogicalTime,
@@ -660,6 +746,8 @@ impl SpeedMeter {
             first_visible_tokens: None,
             first_visible_active_ms: None,
             active_pause_reasons: BTreeSet::new(),
+            active_parallel_tools: 0,
+            parallel_tools_observed: 0,
             active_segment_start: None,
             accumulated_active_ms: 0,
             last_active_timestamp: dispatch_at,
@@ -710,6 +798,37 @@ impl SpeedMeter {
         {
             self.active_segment_start = Some(at);
         }
+    }
+
+    /// Records the start of a non-blocking parallel tool overlapping with generation (`T12`).
+    /// Does NOT close or subtract from the active generation interval.
+    pub fn parallel_tool_started(&mut self, at: LogicalTime) {
+        if self.stopped_at.is_some() {
+            return;
+        }
+        self.active_parallel_tools = self.active_parallel_tools.saturating_add(1);
+        self.parallel_tools_observed = self.parallel_tools_observed.saturating_add(1);
+        self.last_active_timestamp = self.last_active_timestamp.max(at);
+    }
+
+    /// Records the end of a non-blocking parallel tool overlapping with generation (`T12`).
+    /// Does NOT subtract tool wall duration from `active_generation_ms`.
+    pub fn parallel_tool_ended(&mut self, at: LogicalTime) {
+        if self.stopped_at.is_some() {
+            return;
+        }
+        self.active_parallel_tools = self.active_parallel_tools.saturating_sub(1);
+        self.last_active_timestamp = self.last_active_timestamp.max(at);
+    }
+
+    #[must_use]
+    pub const fn parallel_tools_observed(&self) -> u32 {
+        self.parallel_tools_observed
+    }
+
+    #[must_use]
+    pub const fn active_parallel_tools(&self) -> u32 {
+        self.active_parallel_tools
     }
 
     /// Records a cumulative visible output token count at monotonic time `at` (`T03`, `T09`, `T12`).
@@ -942,10 +1061,13 @@ impl QuotaTracker {
 
     /// Ingests a [`QuotaSnapshot`].
     ///
-    /// - Estimated snapshots are stored separately and NEVER overwrite authoritative snapshots (`T13`).
-    /// - Out-of-order older revisions are ignored.
+    /// P1-5: A snapshot is stored in authoritative state ONLY when BOTH `snapshot.authoritative == true`
+    /// AND `snapshot.measurement_source == MeasurementSource::Exact`. Non-exact or non-authoritative
+    /// snapshots are isolated in `estimated` and NEVER overwrite authoritative data or trigger `hard_skip`.
     pub fn ingest_snapshot(&mut self, snapshot: QuotaSnapshot) -> bool {
-        let store = if snapshot.authoritative {
+        let truly_authoritative =
+            snapshot.authoritative && snapshot.measurement_source == MeasurementSource::Exact;
+        let store = if truly_authoritative {
             &mut self.authoritative
         } else {
             &mut self.estimated
@@ -965,9 +1087,11 @@ impl QuotaTracker {
     }
 
     /// Evaluates routing skip, low-quota hysteresis, and post-reset status for `scope` at `now`.
+    ///
+    /// P1-5: When a window transitions to `QuotaFreshness::Unknown` (past `reset_at`), reports
+    /// `None` in `remaining_percents` instead of leaking stale pre-reset percentages.
     pub fn evaluate(&mut self, scope: &BillingScope, now: LogicalTime) -> QuotaEvaluation {
         let Some(auth) = self.authoritative.get(scope) else {
-            // Estimated-only or foreign-host snapshots NEVER trigger hard_skip (T05, T13).
             return QuotaEvaluation {
                 hard_skip: false,
                 low_quota_warning: false,
@@ -986,6 +1110,13 @@ impl QuotaTracker {
         for w in &auth.windows {
             let freshness = w.effective_freshness(now);
             window_freshness.push(freshness);
+
+            if freshness == QuotaFreshness::Unknown {
+                // P1-5: Post-reset Unknown window MUST NOT leak stale pre-reset percentage.
+                remaining_percents.push(None);
+                continue;
+            }
+
             let rem_bps = w.remaining_bps();
             remaining_percents.push(rem_bps.map(BasisPoints::whole_percent_floor));
 
@@ -1015,9 +1146,7 @@ impl QuotaTracker {
         QuotaEvaluation {
             hard_skip,
             low_quota_warning: next_low,
-            // T06: low quota NEVER interrupts an active safe run.
             interrupt_active_run: false,
-            // T07: post-reset expiry NEVER auto-resumes paused tasks.
             auto_resume: false,
             remaining_percents,
             window_freshness,
@@ -1183,6 +1312,7 @@ pub const fn evaluate_probe_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::DeterministicIdGen;
 
     #[test]
     fn token_counts_normalize_t02_and_cache_hit_ratio() {
@@ -1202,21 +1332,186 @@ mod tests {
     }
 
     #[test]
-    fn speed_meter_excludes_blocking_pauses_and_keeps_parallel_tools() {
+    fn speed_meter_excludes_blocking_pauses_and_tracks_parallel_tools() {
         let mut meter = SpeedMeter::new(LogicalTime::new(0));
         meter.generation_started(LogicalTime::new(250));
         meter.record_visible_output(1, LogicalTime::new(300));
         meter.record_visible_output(11, LogicalTime::new(800));
         meter.enter_pause(PauseReason::BlockingToolWait, LogicalTime::new(800));
         meter.exit_pause(PauseReason::BlockingToolWait, LogicalTime::new(1_800));
+        meter.parallel_tool_started(LogicalTime::new(1_900));
+        meter.parallel_tool_ended(LogicalTime::new(2_100));
         meter.record_visible_output(21, LogicalTime::new(2_300));
 
         assert_eq!(meter.ttft_ms(), Some(300));
         assert_eq!(meter.active_generation_ms_at(LogicalTime::new(2_300)), 1_050);
+        assert_eq!(meter.parallel_tools_observed(), 1);
         assert_eq!(meter.live_tok_per_sec(LogicalTime::new(2_300)), Some(20.0));
         assert_eq!(
             meter.visible_tok_per_sec(LogicalTime::new(2_300)),
             Some(20.0)
         );
+    }
+
+    #[test]
+    fn usage_ledger_preserves_partial_final_fidelity_and_real_account_attribution() {
+        let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 77);
+        let session = SessionId::generate(&mut id_gen);
+        let turn = TurnId::generate(&mut id_gen);
+        let attempt = AttemptId::generate(&mut id_gen);
+        let req = RequestId::generate(&mut id_gen);
+        let bot = BotId::generate(&mut id_gen);
+        let backend = BackendId::generate(&mut id_gen);
+
+        let mut ledger = UsageLedger::new();
+        // Initial cumulative with known input 50 and output 10 for account "acct-1"
+        let _ = ledger.ingest(UsageDelta {
+            record_id: UsageRecordId::generate(&mut id_gen),
+            session_id: session,
+            turn_id: turn,
+            attempt_id: attempt,
+            attempt_epoch: ExecutionEpoch::new(1),
+            request_id: req,
+            sample_id: Some(SampleId::new("c1")),
+            bot_id: bot,
+            backend_id: backend,
+            model_id: "m".to_owned(),
+            accounting_domain: "dom".to_owned(),
+            attributed_account: Some("acct-1".to_owned()),
+            workspace_scope_id: None,
+            host_id: ExecutionHostId::local_host(),
+            origin: UsageEventOrigin::Live,
+            measurement_source: MeasurementSource::Exact,
+            basis: CounterBasis::Cumulative,
+            scope: CounterScope::Request,
+            billing_mode: BillingMode::UnknownPricing,
+            counts: TokenCounts {
+                input: Some(50),
+                output: Some(10),
+                ..TokenCounts::default()
+            },
+            incomplete: false,
+            observed_at: TimestampMs::new(1),
+        });
+
+        // Partial Exact Final with output=15 and input=None MUST keep input=Some(50) (P1-3)
+        let fin = ledger.ingest(UsageDelta {
+            record_id: UsageRecordId::generate(&mut id_gen),
+            session_id: session,
+            turn_id: turn,
+            attempt_id: attempt,
+            attempt_epoch: ExecutionEpoch::new(1),
+            request_id: req,
+            sample_id: Some(SampleId::new("f1")),
+            bot_id: bot,
+            backend_id: backend,
+            model_id: "m".to_owned(),
+            accounting_domain: "dom".to_owned(),
+            attributed_account: Some("acct-1".to_owned()),
+            workspace_scope_id: None,
+            host_id: ExecutionHostId::local_host(),
+            origin: UsageEventOrigin::Live,
+            measurement_source: MeasurementSource::Exact,
+            basis: CounterBasis::Final,
+            scope: CounterScope::Request,
+            billing_mode: BillingMode::UnknownPricing,
+            counts: TokenCounts {
+                input: None,
+                output: Some(15),
+                ..TokenCounts::default()
+            },
+            incomplete: false,
+            observed_at: TimestampMs::new(2),
+        });
+        assert_eq!(fin.billable_output_delta, 5);
+        assert_eq!(ledger.total_input_tokens(), 50);
+        assert_eq!(ledger.total_output_tokens(), 15);
+        assert_eq!(ledger.attributed_tokens_for_account("acct-1"), 15);
+
+        // Lower-fidelity Estimated Final MUST NOT overwrite finalized Exact record (P1-3)
+        let downgraded = ledger.ingest(UsageDelta {
+            record_id: UsageRecordId::generate(&mut id_gen),
+            session_id: session,
+            turn_id: turn,
+            attempt_id: attempt,
+            attempt_epoch: ExecutionEpoch::new(1),
+            request_id: req,
+            sample_id: Some(SampleId::new("est")),
+            bot_id: bot,
+            backend_id: backend,
+            model_id: "m".to_owned(),
+            accounting_domain: "dom".to_owned(),
+            attributed_account: Some("acct-1".to_owned()),
+            workspace_scope_id: None,
+            host_id: ExecutionHostId::local_host(),
+            origin: UsageEventOrigin::Reconcile,
+            measurement_source: MeasurementSource::Estimated,
+            basis: CounterBasis::Final,
+            scope: CounterScope::Request,
+            billing_mode: BillingMode::UnknownPricing,
+            counts: TokenCounts {
+                input: Some(999),
+                output: Some(999),
+                ..TokenCounts::default()
+            },
+            incomplete: false,
+            observed_at: TimestampMs::new(3),
+        });
+        assert!(downgraded.deduplicated);
+        assert_eq!(ledger.total_output_tokens(), 15);
+        assert_eq!(ledger.attributed_tokens_for_account("acct-1"), 15);
+    }
+
+    #[test]
+    fn quota_tracker_requires_exact_for_authoritative_and_hides_post_reset_pct() {
+        let scope = BillingScope {
+            host_id: ExecutionHostId::local_host(),
+            provider: "openai".to_owned(),
+            account_key: "acct".to_owned(),
+            pool_id: PoolId::new("p1"),
+        };
+        let mut tracker = QuotaTracker::new();
+        // authoritative=true but Estimated -> NOT treated as authoritative, hard_skip stays false (P1-5)
+        tracker.ingest_snapshot(QuotaSnapshot {
+            scope: scope.clone(),
+            revision: Revision::new(1),
+            measurement_source: MeasurementSource::Estimated,
+            authoritative: true,
+            windows: vec![RateLimitWindow {
+                window_id: "5h".to_owned(),
+                duration_secs: Some(18_000),
+                used_bps: Some(BasisPoints::FULL),
+                remaining_units: Some(0),
+                reset_at: Some(LogicalTime::new(200)),
+                observed_at: LogicalTime::new(100),
+                valid_until: LogicalTime::new(150),
+                enforcement: RateLimitEnforcement::HardStop,
+            }],
+            observed_at: LogicalTime::new(100),
+        });
+        assert!(tracker.authoritative_snapshot(&scope).is_none());
+        assert!(!tracker.evaluate(&scope, LogicalTime::new(100)).hard_skip);
+
+        // Exact + authoritative past reset_at -> Unknown with remaining_percents == [None] (P1-5)
+        tracker.ingest_snapshot(QuotaSnapshot {
+            scope: scope.clone(),
+            revision: Revision::new(2),
+            measurement_source: MeasurementSource::Exact,
+            authoritative: true,
+            windows: vec![RateLimitWindow {
+                window_id: "5h".to_owned(),
+                duration_secs: Some(18_000),
+                used_bps: BasisPoints::from_percent(95),
+                remaining_units: Some(0),
+                reset_at: Some(LogicalTime::new(110)),
+                observed_at: LogicalTime::new(100),
+                valid_until: LogicalTime::new(150),
+                enforcement: RateLimitEnforcement::HardStop,
+            }],
+            observed_at: LogicalTime::new(100),
+        });
+        let eval = tracker.evaluate(&scope, LogicalTime::new(111));
+        assert_eq!(eval.window_freshness, vec![QuotaFreshness::Unknown]);
+        assert_eq!(eval.remaining_percents, vec![None]);
     }
 }

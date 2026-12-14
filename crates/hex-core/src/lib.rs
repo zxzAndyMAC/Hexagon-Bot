@@ -4,7 +4,7 @@
 //!
 //! Contains the 6 domain primitives (`AgentBackend`, `FallbackChain`, `Bot`, `Group`,
 //! `CanonicalSession`, `UsageTelemetry`), deterministic `UuidV7` & FIPS 180-4 SHA-256,
-//! L1 unforgeable capability/handle types, `FocusGuard`, dual-layer `MemoryLedger`,
+//! L1 paired-bootstrap capability/handle types, `FocusGuard`, dual-layer `MemoryLedger`,
 //! and pure `SwitchoverFsm` + `ActionLedger` + `GroupTurnCoordinator`.
 //!
 //! # L1 Compile-Time Guard Doctests & Adjacent Positive Controls
@@ -29,14 +29,17 @@
 //! assert_eq!(take_group(group), group);
 //! ```
 //!
-//! ## 2. `Authorized<Scope, Op>` single-use consumption + positive control
+//! ## 2. `Authorized<Scope, Op>` paired-bootstrap single-use consumption + positive control
 //!
-//! Positive control (single consumption with matching verification context succeeds):
+//! Positive control (paired issuer + verifier consumption succeeds once):
 //! ```
-//! use hex_core::{AuthVerifyContext, AuthorityIssuer, BotId, DeterministicIdGen, LogicalTime};
+//! use hex_core::{
+//!     AuthVerifyContext, AuthorityPair, BotId, DeterministicIdGen, LogicalTime, SeededEntropy,
+//! };
 //! let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 2);
+//! let mut entropy = SeededEntropy::from_seed(2);
+//! let (issuer, verifier) = AuthorityPair::bootstrap(&mut entropy);
 //! let bot = BotId::generate(&mut id_gen);
-//! let issuer = AuthorityIssuer::composition_root();
 //! let permit = issuer.issue(
 //!     bot,
 //!     "ws-a",
@@ -54,21 +57,27 @@
 //!         expected_fencing: None,
 //!         min_revocation_epoch: 1,
 //!     };
-//!     assert!(p.consume(&ctx).is_ok());
+//!     assert!(verifier.verify_and_consume(p, &ctx).is_ok());
 //! }
 //! ```
 //!
 //! ## 3. Secret/runtime handles (`SecretHandle`, `CredentialRef`, `RunRef`) positive controls
 //!
-//! While `Debug` and `Display` fail to compile (`E0277`, tested on each struct), opaque
-//! non-secret metadata getters compile cleanly:
+//! While `Debug` and `Display` fail to compile (`E0277`, tested on each struct), paired
+//! verification and opaque non-secret metadata getters compile cleanly:
 //! ```
-//! use hex_core::{BackendId, DeterministicIdGen, ExecutionHostId, IdGen, PlatformHandleIssuer};
+//! use hex_core::{
+//!     BackendId, DeterministicIdGen, ExecutionHostId, IdGen, PlatformHandlePair, SeededEntropy,
+//! };
 //! let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 3);
-//! let issuer = PlatformHandleIssuer::composition_root();
+//! let mut entropy = SeededEntropy::from_seed(3);
+//! let (issuer, verifier) = PlatformHandlePair::bootstrap(&mut entropy);
 //! let secret = issuer.mint_secret_handle("keychain:openai-1");
 //! let cred = issuer.mint_credential_ref("cred-ref-1", BackendId::generate(&mut id_gen));
 //! let run = issuer.mint_run_ref(id_gen.next_uuid_v7(), ExecutionHostId::local_host());
+//! assert!(verifier.verify_secret_handle(&secret).is_ok());
+//! assert!(verifier.verify_credential_ref(&cred).is_ok());
+//! assert!(verifier.verify_run_ref(&run).is_ok());
 //! assert_eq!(secret.key_id(), "keychain:openai-1");
 //! assert_eq!(cred.ref_id(), "cred-ref-1");
 //! assert!(run.host_id().is_local());
@@ -102,8 +111,9 @@ pub mod telemetry;
 pub mod time;
 
 pub use auth::{
-    AuthError, AuthVerifyContext, AuthorityIssuer, Authorized, ConsumedPermit, CredentialRef,
-    FencingToken, PlatformHandleIssuer, RunRef, SecretHandle,
+    AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
+    ConsumedPermit, CredentialRef, FencingToken, PlatformHandleIssuer, PlatformHandlePair,
+    PlatformHandleVerifier, RunRef, SecretHandle,
 };
 pub use backend::{
     AbnormalBadge, AgentBackend, AuthAxis, BackendObservation, BackendTransport, BackendUiStatus,
@@ -111,8 +121,8 @@ pub use backend::{
     View3BackendState,
 };
 pub use cua::{
-    ContentTrust, CssBoundingBox, CuaRun, CuaState, CuaTarget, ElementAnnotation, FocusError,
-    FocusGuard, FocusTicket,
+    ContentTrust, CssBoundingBox, CuaRun, CuaState, CuaTarget, ElementAnnotation,
+    ElementAnnotationInput, FocusError, FocusGuard, FocusTicket,
 };
 pub use fallback::{
     CandidateRequirements, CandidateSelection, ChainConfigState, ChainError, DataEgressScope,
@@ -140,15 +150,15 @@ pub use memory::{
 pub use session::{
     ActiveTurn, BackendBinding, CAPSULE_SCHEMA_VERSION, CanonicalSession, CapsuleBudgetError,
     CapsuleIdentityHeader, CapsuleManifest, CapsulePendingEffect, CapsuleToolReceipt,
-    CapsuleVerifyError, EntryAuthor, EntryRole, FinalizedTurn, HandoffCapsule, RebuildReason,
-    ResumeDecision, SessionError, SessionSnapshot, SessionTarget, SupersededPartial,
+    CapsuleVerifyError, EntryAuthor, EntryRole, FinalizedTurn, HandoffCapsule, HandoffCapsuleInput,
+    RebuildReason, ResumeDecision, SessionError, SessionSnapshot, SessionTarget, SupersededPartial,
     SupersededPartialPolicy, TimelineEntry, TurnTerminalOutcome, WorkspaceSnapshot, verify_capsule,
 };
 pub use switchover::{
     ActionFingerprint, ActionKey, ActionLedger, ActionLedgerError, ActionOwner,
     ActionProposalOutcome, ActionState, DecisionInput, DomainEffect, EffectReceipt,
-    GroupTurnCoordinator, NotAppliedProof, RunState, SwitchoverFsm, SwitchoverOutcome,
-    SwitchoverPauseReason, SwitchoverState,
+    GroupTurnCoordinator, NotAppliedProof, RunState, StagedSwitchTx, SwitchTxError, SwitchoverFsm,
+    SwitchoverOutcome, SwitchoverPauseReason, SwitchoverState,
 };
 pub use telemetry::{
     BillingMode, BillingScope, CounterBasis, CounterScope, IdentityConfidence, LOW_QUOTA_CLEAR_BPS,

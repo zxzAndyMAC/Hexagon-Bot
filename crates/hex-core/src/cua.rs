@@ -2,7 +2,8 @@
 //!
 //! Enforces Z0-INV INV-08 (`model.py` focus model) & Z0-SPEC W2-01/W2-03:
 //! - `FocusGuard` validates BOTH `window_id` AND `focus_epoch` AND `permit_active`,
-//!   eliminating the `A -> B -> A` (`id_only`) focus-return resurrection bug.
+//!   eliminating the `A -> B -> A` (`id_only`) focus-return resurrection bug while clearing
+//!   stale pending slots on focus move / permit revocation to prevent deadlock.
 //! - `ElementAnnotation` strictly carries `ContentTrust::UntrustedWebContent` and is
 //!   NEVER auto-sent or auto-authorized.
 
@@ -202,21 +203,29 @@ impl FocusGuard {
         self.committed_count
     }
 
-    /// Moves focus to `next_window` and unconditionally increments `focus_epoch`.
+    /// Moves focus to `next_window`, increments `focus_epoch`, and clears any stale pending
+    /// slot so newly focused windows never deadlock on `TicketAlreadyPending` (P2-1).
     pub fn move_focus(&mut self, next_window: WindowId) {
         self.active_window = next_window;
         self.focus_epoch = self.focus_epoch.saturating_add(1);
+        self.pending = None;
     }
 
-    /// Revokes the active CUA permit and increments `focus_epoch` so any queued ticket is invalidated.
+    /// Revokes the active CUA permit, increments `focus_epoch`, and clears any pending slot (P2-1).
     pub fn revoke_permit(&mut self) {
         self.permit_active = false;
         self.focus_epoch = self.focus_epoch.saturating_add(1);
+        self.pending = None;
     }
 
     /// Grants the CUA permit (does NOT re-validate tickets queued at earlier epochs).
     pub fn grant_permit(&mut self) {
         self.permit_active = true;
+    }
+
+    /// Explicitly discards an abandoned pending ticket without advancing focus.
+    pub fn discard_pending(&mut self) {
+        self.pending = None;
     }
 
     /// Queues a single action bound to the current `(active_window, focus_epoch)`.
@@ -235,24 +244,31 @@ impl FocusGuard {
         Ok(ticket)
     }
 
-    /// Validates `ticket` against BOTH `active_window` AND `focus_epoch` AND `permit_active`,
-    /// clearing the pending slot regardless of outcome.
+    /// Validates `ticket` against `permit_active`, `active_window`, AND `focus_epoch`
+    /// BEFORE checking the pending slot so stale `A -> B -> A` tickets always fail with
+    /// `FocusError::StaleFocusEpoch` without disturbing any newer queued ticket.
     pub fn commit_action(&mut self, ticket: FocusTicket) -> Result<u64, FocusError> {
-        let Some((pending_win, pending_epoch)) = self.pending.take() else {
-            return Err(FocusError::NoPendingTicket);
-        };
         if !self.permit_active {
             return Err(FocusError::PermitInactive);
         }
-        if ticket.window_id != self.active_window || pending_win != self.active_window {
+        if ticket.window_id != self.active_window {
             return Err(FocusError::WindowMismatch {
                 ticket_window: ticket.window_id,
                 active_window: self.active_window,
             });
         }
-        if ticket.focus_epoch != self.focus_epoch || pending_epoch != self.focus_epoch {
+        if ticket.focus_epoch != self.focus_epoch {
             return Err(FocusError::StaleFocusEpoch {
                 ticket_epoch: ticket.focus_epoch,
+                active_epoch: self.focus_epoch,
+            });
+        }
+        let Some((pending_win, pending_epoch)) = self.pending.take() else {
+            return Err(FocusError::NoPendingTicket);
+        };
+        if pending_win != self.active_window || pending_epoch != self.focus_epoch {
+            return Err(FocusError::StaleFocusEpoch {
+                ticket_epoch: pending_epoch,
                 active_epoch: self.focus_epoch,
             });
         }
@@ -276,6 +292,19 @@ pub struct CssBoundingBox {
     pub height_milli_px: u64,
 }
 
+/// Parameter bundle for [`ElementAnnotation::new`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElementAnnotationInput {
+    pub url: String,
+    pub css_selector: String,
+    pub fallback_locator: Option<String>,
+    pub dom_snippet: String,
+    pub bbox: CssBoundingBox,
+    pub viewport_dpr_milli: u32,
+    pub cropped_png_ref: String,
+    pub user_note: String,
+}
+
 /// Built-in browser element annotation payload (`Z0-SPEC` W2-03, `Z0-ARCH` Decision A).
 ///
 /// Always carries `ContentTrust::UntrustedWebContent`; inserted into composer only and
@@ -294,28 +323,18 @@ pub struct ElementAnnotation {
 }
 
 impl ElementAnnotation {
-    #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub fn new(
-        url: impl Into<String>,
-        css_selector: impl Into<String>,
-        fallback_locator: Option<String>,
-        dom_snippet: impl Into<String>,
-        bbox: CssBoundingBox,
-        viewport_dpr_milli: u32,
-        cropped_png_ref: impl Into<String>,
-        user_note: impl Into<String>,
-    ) -> Self {
+    pub fn new(input: ElementAnnotationInput) -> Self {
         Self {
             trust: ContentTrust::UntrustedWebContent,
-            url: url.into(),
-            css_selector: css_selector.into(),
-            fallback_locator,
-            dom_snippet: dom_snippet.into(),
-            bbox,
-            viewport_dpr_milli,
-            cropped_png_ref: cropped_png_ref.into(),
-            user_note: user_note.into(),
+            url: input.url,
+            css_selector: input.css_selector,
+            fallback_locator: input.fallback_locator,
+            dom_snippet: input.dom_snippet,
+            bbox: input.bbox,
+            viewport_dpr_milli: input.viewport_dpr_milli,
+            cropped_png_ref: input.cropped_png_ref,
+            user_note: input.user_note,
         }
     }
 
@@ -341,8 +360,8 @@ mod tests {
     use crate::id::DeterministicIdGen;
 
     #[test]
-    fn focus_guard_rejects_stale_ticket_after_a_b_a_return() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn focus_guard_rejects_stale_a_b_a_and_allows_queue_without_deadlock()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 8);
         let win_a = WindowId::generate(&mut id_gen);
         let win_b = WindowId::generate(&mut id_gen);
@@ -352,6 +371,8 @@ mod tests {
         guard.move_focus(win_b);
         guard.move_focus(win_a);
 
+        // Fresh ticket can be queued immediately without deadlock even before stale is discarded
+        let fresh_ticket = guard.queue_action()?;
         assert_eq!(
             guard.commit_action(stale_ticket),
             Err(FocusError::StaleFocusEpoch {
@@ -360,8 +381,6 @@ mod tests {
             })
         );
         assert_eq!(guard.committed_count(), 0);
-
-        let fresh_ticket = guard.queue_action()?;
         assert_eq!(guard.commit_action(fresh_ticket)?, 1);
         Ok(())
     }

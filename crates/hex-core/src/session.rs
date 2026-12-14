@@ -3,13 +3,14 @@
 //! Enforces Z0-SPEC, Z0-QA P04/P06/P08/P09/P10, and Z0-AGENT A07/F07/F08/F09:
 //! - Algebraic sum `SessionTarget = DirectBot(BotId) | GroupChat(GroupId)` eliminates empty/dual targets.
 //! - Monotonic `Seq` assigned strictly on commit; streaming drafts NEVER claim committed `Seq`,
-//!   and superseded partials NEVER merge into final committed text (`F08`).
+//!   committing clears matching active drafts, and superseded partials NEVER merge into final text (`F08`).
 //! - Dynamic `attach_workspace` / `switch_workspace` / `detach_workspace` without resetting session history.
 //! - Read-only snapshot & `entries_since` queries guarantee 0 ghost executions (`P10`).
 //! - `BackendBinding` checks `synced_through_seq == last_committed_seq_visible_to_bot` (`F09`).
 //! - `HandoffCapsule` is pure data (0 `Authorized` permits, 0 secret/private reasoning bytes `A07`),
-//!   with SHA-256 `CapsuleManifest` distinguishing `Missing` vs `Corrupted` vs `UnsupportedSchemaVersion` (`P09`),
-//!   and strict goal non-truncation budget check (`F07`).
+//!   hashes ALL `WorkspaceSnapshot` + metadata + receipt + payload fields in `compute_content_digest`,
+//!   scans ALL text fields AND `payload_bytes` in `check_no_secrets`, distinguishes `Missing` vs
+//!   `Corrupted` vs `UnsupportedSchemaVersion` (`P09`), and enforces goal non-truncation (`F07`).
 //! - Typestate `ActiveTurn` -> `FinalizedTurn` enforces terminal Turn immutability at compile time.
 
 use core::fmt;
@@ -269,6 +270,11 @@ impl CanonicalSession {
         entry.1.push_str(delta);
     }
 
+    #[must_use]
+    pub fn active_draft_count(&self) -> usize {
+        self.active_drafts.len()
+    }
+
     /// Folds an interrupted streaming draft into diagnostic-only superseded history (`F08`).
     ///
     /// Returns the folded diagnostic text if a draft existed; the text is NEVER merged
@@ -298,8 +304,8 @@ impl CanonicalSession {
 
     /// Commits a logical entry to the canonical timeline, assigning a strictly monotonic [`Seq`].
     ///
-    /// Clears any active draft for the corresponding `(bot_id, turn_id, epoch)` without
-    /// merging superseded partial drafts (`F08`).
+    /// Clears any matching active drafts for that `(bot_id, turn_id)` or `reply_slot` without
+    /// merging superseded partial drafts (`F08`, P2-2).
     pub fn commit_entry(
         &mut self,
         turn_id: Option<TurnId>,
@@ -309,6 +315,14 @@ impl CanonicalSession {
         created_at: TimestampMs,
     ) -> Result<Seq, SessionError> {
         let next = self.last_seq.next().ok_or(SessionError::SeqOverflow)?;
+        if let EntryAuthor::Bot(bot_id) = author {
+            self.active_drafts.retain(|(b, t, _), (slot, _)| {
+                let same_bot = *b == bot_id;
+                let same_turn = turn_id.is_some_and(|tid| *t == tid);
+                let same_slot = reply_slot.as_deref().is_some_and(|rs| slot == rs);
+                !(same_bot && (same_turn || same_slot))
+            });
+        }
         let entry = TimelineEntry {
             seq: next,
             turn_id,
@@ -320,6 +334,29 @@ impl CanonicalSession {
         };
         self.last_seq = next;
         self.committed.push(entry);
+        Ok(next)
+    }
+
+    /// Records a display-only copy (e.g. UI rendering cache) without assigning committed fact status (`P10`).
+    pub fn append_display_copy(
+        &mut self,
+        turn_id: Option<TurnId>,
+        reply_slot: Option<String>,
+        author: EntryAuthor,
+        content: impl Into<String>,
+        created_at: TimestampMs,
+    ) -> Result<Seq, SessionError> {
+        let next = self.last_seq.next().ok_or(SessionError::SeqOverflow)?;
+        self.last_seq = next;
+        self.committed.push(TimelineEntry {
+            seq: next,
+            turn_id,
+            reply_slot,
+            author,
+            role: EntryRole::DisplayOnlyCopy,
+            content: content.into(),
+            created_at,
+        });
         Ok(next)
     }
 
@@ -362,17 +399,24 @@ impl CanonicalSession {
     /// Pure read-only snapshot query (`P10`: taking `&self` guarantees 0 ghost executions).
     #[must_use]
     pub fn snapshot(&self) -> SessionSnapshot {
+        let committed_entries: Vec<TimelineEntry> = self
+            .committed
+            .iter()
+            .filter(|e| e.role == EntryRole::CommittedFact)
+            .cloned()
+            .collect();
         SessionSnapshot {
             session_id: self.id,
             target: self.target,
             workspace: self.workspace.clone(),
             high_watermark: self.last_seq,
-            committed_count: self.committed.len(),
-            committed_entries: self.committed.clone(),
+            committed_count: committed_entries.len(),
+            committed_entries,
         }
     }
 
     /// Pure read-only incremental backfill query (`since_seq` exclusive; `P10`, `F09`).
+    /// Only returns `CommittedFact` entries — `DisplayOnlyCopy` records are never surfaced as facts.
     #[must_use]
     pub fn entries_since(&self, since_seq: Seq) -> Vec<&TimelineEntry> {
         self.committed
@@ -430,6 +474,7 @@ pub struct CapsulePendingEffect {
 pub struct WorkspaceSnapshot {
     pub scope: WorkspaceScope,
     pub git_branch: Option<String>,
+    pub git_head: Option<String>,
     pub dirty_files: Vec<String>,
 }
 
@@ -485,10 +530,33 @@ pub struct CapsuleBudgetError {
     pub goal_truncated: bool,
 }
 
+/// Parameter bundle for [`HandoffCapsule::build`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffCapsuleInput {
+    pub capsule_id: CapsuleId,
+    pub session_id: SessionId,
+    pub group_id: Option<GroupId>,
+    pub bot_id: BotId,
+    pub turn_id: TurnId,
+    pub source_epoch: ExecutionEpoch,
+    pub high_watermark: Seq,
+    pub policy_revision: Revision,
+    pub goal: String,
+    pub constraints: Vec<String>,
+    pub reply_slot: String,
+    pub workspace_snapshot: WorkspaceSnapshot,
+    pub decisions: Vec<String>,
+    pub completed_tool_receipts: Vec<CapsuleToolReceipt>,
+    pub pending_effects: Vec<CapsulePendingEffect>,
+    pub timeline_digest: String,
+    pub identity_header: CapsuleIdentityHeader,
+    pub payload_bytes: Vec<u8>,
+}
+
 /// Pure-data cross-engine `HandoffCapsule`.
 ///
 /// Security invariant (`A07`): contains ZERO `Authorized` permits, ZERO `SecretHandle`/`CredentialRef`,
-/// and ZERO private reasoning bytes.
+/// and ZERO private reasoning or secret bytes across all fields including `payload_bytes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandoffCapsule {
     pub manifest: CapsuleManifest,
@@ -508,58 +576,40 @@ pub struct HandoffCapsule {
 
 impl HandoffCapsule {
     /// Constructs a sealed [`HandoffCapsule`] with a verified SHA-256 content digest.
-    #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub fn build(
-        capsule_id: CapsuleId,
-        session_id: SessionId,
-        group_id: Option<GroupId>,
-        bot_id: BotId,
-        turn_id: TurnId,
-        source_epoch: ExecutionEpoch,
-        high_watermark: Seq,
-        policy_revision: Revision,
-        goal: impl Into<String>,
-        constraints: Vec<String>,
-        reply_slot: impl Into<String>,
-        workspace_snapshot: WorkspaceSnapshot,
-        decisions: Vec<String>,
-        completed_tool_receipts: Vec<CapsuleToolReceipt>,
-        pending_effects: Vec<CapsulePendingEffect>,
-        timeline_digest: impl Into<String>,
-        identity_header: CapsuleIdentityHeader,
-        payload_bytes: Vec<u8>,
-    ) -> Self {
+    pub fn build(input: HandoffCapsuleInput) -> Self {
         let mut capsule = Self {
             manifest: CapsuleManifest {
                 schema_version: CAPSULE_SCHEMA_VERSION,
-                capsule_id,
-                session_id,
-                group_id,
-                bot_id,
-                turn_id,
-                source_epoch,
-                high_watermark,
-                policy_revision,
+                capsule_id: input.capsule_id,
+                session_id: input.session_id,
+                group_id: input.group_id,
+                bot_id: input.bot_id,
+                turn_id: input.turn_id,
+                source_epoch: input.source_epoch,
+                high_watermark: input.high_watermark,
+                policy_revision: input.policy_revision,
                 content_digest: ContentDigest::from_bytes([0u8; 32]),
             },
-            goal: goal.into(),
-            constraints,
-            reply_slot: reply_slot.into(),
-            workspace_snapshot,
-            decisions,
-            completed_tool_receipts,
-            pending_effects,
-            timeline_digest: timeline_digest.into(),
-            identity_header,
+            goal: input.goal,
+            constraints: input.constraints,
+            reply_slot: input.reply_slot,
+            workspace_snapshot: input.workspace_snapshot,
+            decisions: input.decisions,
+            completed_tool_receipts: input.completed_tool_receipts,
+            pending_effects: input.pending_effects,
+            timeline_digest: input.timeline_digest,
+            identity_header: input.identity_header,
             superseded_partial_policy: SupersededPartialPolicy::FoldedDiagnosticOnly,
-            payload_bytes,
+            payload_bytes: input.payload_bytes,
         };
         capsule.manifest.content_digest = capsule.compute_content_digest();
         capsule
     }
 
-    /// Computes a canonical length-prefixed SHA-256 digest over all capsule payload fields.
+    /// Computes a canonical length-prefixed SHA-256 digest over ALL capsule fields
+    /// including every [`WorkspaceSnapshot`] field (`scope`, `display_name`, `git_branch`,
+    /// `git_head`, `dirty_files`), receipts, pending effects, and `payload_bytes`.
     #[must_use]
     pub fn compute_content_digest(&self) -> ContentDigest {
         let mut h = Sha256::new();
@@ -585,12 +635,46 @@ impl HandoffCapsule {
             h.update_len_prefixed(c.as_bytes());
         }
         h.update_len_prefixed(self.reply_slot.as_bytes());
-        if let Some(ws_id) = self.workspace_snapshot.scope.scope_id() {
+
+        // Hash ALL WorkspaceSnapshot fields (P0-3).
+        match &self.workspace_snapshot.scope {
+            WorkspaceScope::Unbound => {
+                h.update(&[0]);
+            }
+            WorkspaceScope::GitRepo {
+                scope_id,
+                display_name,
+            } => {
+                h.update(&[1]);
+                h.update(scope_id.digest().as_bytes());
+                h.update_len_prefixed(display_name.as_bytes());
+            }
+            WorkspaceScope::Directory {
+                scope_id,
+                display_name,
+            } => {
+                h.update(&[2]);
+                h.update(scope_id.digest().as_bytes());
+                h.update_len_prefixed(display_name.as_bytes());
+            }
+        }
+        if let Some(branch) = &self.workspace_snapshot.git_branch {
             h.update(&[1]);
-            h.update(ws_id.digest().as_bytes());
+            h.update_len_prefixed(branch.as_bytes());
         } else {
             h.update(&[0]);
         }
+        if let Some(head) = &self.workspace_snapshot.git_head {
+            h.update(&[1]);
+            h.update_len_prefixed(head.as_bytes());
+        } else {
+            h.update(&[0]);
+        }
+        h.update(&(self.workspace_snapshot.dirty_files.len() as u64).to_be_bytes());
+        for file in &self.workspace_snapshot.dirty_files {
+            h.update_len_prefixed(file.as_bytes());
+        }
+
         h.update(&(self.decisions.len() as u64).to_be_bytes());
         for d in &self.decisions {
             h.update_len_prefixed(d.as_bytes());
@@ -616,6 +700,10 @@ impl HandoffCapsule {
         for m in &self.identity_header.memory_snippets {
             h.update_len_prefixed(m.as_bytes());
         }
+        let policy_tag = match self.superseded_partial_policy {
+            SupersededPartialPolicy::FoldedDiagnosticOnly => 1u8,
+        };
+        h.update(&[policy_tag]);
         h.update_len_prefixed(&self.payload_bytes);
         h.finalize()
     }
@@ -638,13 +726,31 @@ impl HandoffCapsule {
         }
     }
 
-    /// Verifies that no sensitive secrets or registered canaries leaked into capsule text fields (`A07`).
+    /// Verifies that no secrets or registered canaries leaked into ANY capsule text field
+    /// OR `payload_bytes` (`A07`, P0-3).
     pub fn check_no_secrets(&self, redactor: &SecretRedactor) -> Result<(), CapsuleVerifyError> {
         let mut fields: Vec<&str> = vec![
             &self.goal,
+            &self.reply_slot,
             &self.timeline_digest,
             &self.identity_header.soul_markdown,
         ];
+        match &self.workspace_snapshot.scope {
+            WorkspaceScope::Unbound => {}
+            WorkspaceScope::GitRepo { display_name, .. }
+            | WorkspaceScope::Directory { display_name, .. } => {
+                fields.push(display_name);
+            }
+        }
+        if let Some(branch) = &self.workspace_snapshot.git_branch {
+            fields.push(branch);
+        }
+        if let Some(head) = &self.workspace_snapshot.git_head {
+            fields.push(head);
+        }
+        for file in &self.workspace_snapshot.dirty_files {
+            fields.push(file);
+        }
         for c in &self.constraints {
             fields.push(c);
         }
@@ -652,7 +758,14 @@ impl HandoffCapsule {
             fields.push(d);
         }
         for r in &self.completed_tool_receipts {
+            fields.push(&r.action_slot);
+            fields.push(&r.tool_name);
             fields.push(&r.summary);
+        }
+        for p in &self.pending_effects {
+            fields.push(&p.action_slot);
+            fields.push(&p.tool_name);
+            fields.push(&p.status_label);
         }
         for m in &self.identity_header.memory_snippets {
             fields.push(m);
@@ -662,12 +775,15 @@ impl HandoffCapsule {
                 return Err(CapsuleVerifyError::SensitiveContentLeak);
             }
         }
+        if !self.payload_bytes.is_empty() && redactor.inspect_bytes(&self.payload_bytes).is_err() {
+            return Err(CapsuleVerifyError::SensitiveContentLeak);
+        }
         Ok(())
     }
 }
 
 /// Verifies an optional [`HandoffCapsule`], cleanly distinguishing `Missing`,
-/// `UnsupportedSchemaVersion`, and `Corrupted` (`P09`).
+/// `UnsupportedSchemaVersion`, `Corrupted`, and `SensitiveContentLeak` (`P09`).
 pub fn verify_capsule(
     maybe_capsule: Option<&HandoffCapsule>,
     redactor: &SecretRedactor,
@@ -789,50 +905,85 @@ mod tests {
     use super::*;
     use crate::id::DeterministicIdGen;
 
-    #[test]
-    fn capsule_distinguishes_missing_corrupted_and_unsupported_version() {
-        let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 9);
-        let redactor = SecretRedactor::new();
-        assert_eq!(verify_capsule(None, &redactor), Err(CapsuleVerifyError::Missing));
-
-        let mut capsule = HandoffCapsule::build(
-            CapsuleId::generate(&mut id_gen),
-            SessionId::generate(&mut id_gen),
-            None,
-            BotId::generate(&mut id_gen),
-            TurnId::generate(&mut id_gen),
-            ExecutionEpoch::new(1),
-            Seq::new(4),
-            Revision::initial(),
-            "Fix build cleanly",
-            vec!["no unsafe".to_owned()],
-            "m1",
-            WorkspaceSnapshot {
-                scope: WorkspaceScope::Unbound,
-                git_branch: None,
-                dirty_files: Vec::new(),
+    fn sample_capsule_input(id_gen: &mut DeterministicIdGen, payload: Vec<u8>) -> HandoffCapsuleInput {
+        HandoffCapsuleInput {
+            capsule_id: CapsuleId::generate(id_gen),
+            session_id: SessionId::generate(id_gen),
+            group_id: None,
+            bot_id: BotId::generate(id_gen),
+            turn_id: TurnId::generate(id_gen),
+            source_epoch: ExecutionEpoch::new(1),
+            high_watermark: Seq::new(4),
+            policy_revision: Revision::initial(),
+            goal: "Fix build cleanly".to_owned(),
+            constraints: vec!["no unsafe".to_owned()],
+            reply_slot: "m1".to_owned(),
+            workspace_snapshot: WorkspaceSnapshot {
+                scope: WorkspaceScope::from_git_common_dir("/repos/hex/.git", "hex"),
+                git_branch: Some("main".to_owned()),
+                git_head: Some("abcdef123456".to_owned()),
+                dirty_files: vec!["src/lib.rs".to_owned()],
             },
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            "digest",
-            CapsuleIdentityHeader {
-                bot_id: BotId::generate(&mut id_gen),
+            decisions: Vec::new(),
+            completed_tool_receipts: Vec::new(),
+            pending_effects: Vec::new(),
+            timeline_digest: "digest".to_owned(),
+            identity_header: CapsuleIdentityHeader {
+                bot_id: BotId::generate(id_gen),
                 soul_rev: SoulRev::initial(),
                 soul_markdown: "be concise".to_owned(),
                 memory_snippets: Vec::new(),
             },
-            vec![0xAB; 80 * 1024],
-        );
+            payload_bytes: payload,
+        }
+    }
+
+    #[test]
+    fn capsule_hashes_workspace_snapshot_and_scans_payload_and_pending_effects() {
+        let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 9);
+        let mut redactor = SecretRedactor::new();
+        redactor.register_canary("HEX-CAPSULE-CANARY");
+        assert_eq!(verify_capsule(None, &redactor), Err(CapsuleVerifyError::Missing));
+
+        let mut capsule = HandoffCapsule::build(sample_capsule_input(&mut id_gen, vec![0xAB; 80 * 1024]));
         assert!(verify_capsule(Some(&capsule), &redactor).is_ok());
 
-        // Corrupt 1 byte inside 80 KiB payload -> Corrupted (NOT Missing!)
-        let mut corrupted = capsule.clone();
-        corrupted.payload_bytes[40_000] ^= 0x01;
+        // Mutating git_branch MUST fail verify_capsule with Corrupted (P0-3)
+        let mut bad_branch = capsule.clone();
+        bad_branch.workspace_snapshot.git_branch = Some("evil-branch".to_owned());
         assert!(matches!(
-            verify_capsule(Some(&corrupted), &redactor),
+            verify_capsule(Some(&bad_branch), &redactor),
             Err(CapsuleVerifyError::Corrupted { .. })
         ));
+
+        // Mutating dirty_files MUST fail verify_capsule with Corrupted (P0-3)
+        let mut bad_dirty = capsule.clone();
+        bad_dirty.workspace_snapshot.dirty_files.push("extra.rs".to_owned());
+        assert!(matches!(
+            verify_capsule(Some(&bad_dirty), &redactor),
+            Err(CapsuleVerifyError::Corrupted { .. })
+        ));
+
+        // Hiding canary in payload_bytes MUST fail verify_capsule with SensitiveContentLeak (P0-3)
+        let mut payload_leak_input = sample_capsule_input(&mut id_gen, b"\x00\xffHEX-CAPSULE-CANARY\x00".to_vec());
+        let payload_leak = HandoffCapsule::build(payload_leak_input.clone());
+        assert_eq!(
+            verify_capsule(Some(&payload_leak), &redactor),
+            Err(CapsuleVerifyError::SensitiveContentLeak)
+        );
+
+        // Hiding secret in pending_effects[].status_label MUST fail verify_capsule (P0-3)
+        payload_leak_input.payload_bytes.clear();
+        payload_leak_input.pending_effects.push(CapsulePendingEffect {
+            action_slot: "s1".to_owned(),
+            tool_name: "http".to_owned(),
+            status_label: "failed with sk-ant-12345678".to_owned(),
+        });
+        let pending_leak = HandoffCapsule::build(payload_leak_input);
+        assert_eq!(
+            verify_capsule(Some(&pending_leak), &redactor),
+            Err(CapsuleVerifyError::SensitiveContentLeak)
+        );
 
         // Unsupported schema version
         capsule.manifest.schema_version = 99;
@@ -843,5 +994,28 @@ mod tests {
                 supported: CAPSULE_SCHEMA_VERSION
             })
         );
+    }
+
+    #[test]
+    fn commit_entry_clears_matching_active_draft() -> Result<(), Box<dyn std::error::Error>> {
+        let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 12);
+        let bot = BotId::generate(&mut id_gen);
+        let turn = TurnId::generate(&mut id_gen);
+        let mut session = CanonicalSession::new(
+            SessionId::generate(&mut id_gen),
+            SessionTarget::DirectBot(bot),
+            WorkspaceScope::Unbound,
+        );
+        session.append_draft_delta(bot, turn, ExecutionEpoch::new(1), "m1", "draft");
+        assert_eq!(session.active_draft_count(), 1);
+        let _ = session.commit_entry(
+            Some(turn),
+            Some("m1".to_owned()),
+            EntryAuthor::Bot(bot),
+            "final",
+            TimestampMs::new(10),
+        )?;
+        assert_eq!(session.active_draft_count(), 0);
+        Ok(())
     }
 }

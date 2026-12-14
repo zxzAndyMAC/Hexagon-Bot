@@ -2,13 +2,14 @@
 
 use hex_core::{
     ActionFingerprint, ActionId, ActionKey, ActionLedger, ActionOwner, ActionProposalOutcome,
-    AttemptId, BackendId, BillingMode, BotId, CapabilityMask, CounterBasis, CounterScope,
-    DataEgressScope, DecisionInput, DeterministicIdGen, DomainEffect, ExecutionEpoch,
-    ExecutionHostId, ExecutionMode, FailureSignal, FallbackChain, FallbackChainId, FallbackSlot,
-    FocusError, FocusGuard, GroupTurnCoordinator, LogicalTime, MeasurementSource, PoolId,
-    ProviderErrorCode, ProviderFamily, RequestId, Revision, RunState, SampleId, SessionId,
-    SignalOrigin, SwitchoverFsm, SwitchoverPolicy, SwitchoverState, TimestampMs, TokenCounts,
-    TurnId, UsageDelta, UsageEventOrigin, UsageRecordId, WindowId, WorkspaceScope, sha256,
+    AttemptId, AuthVerifyContext, AuthorityPair, BackendId, BillingMode, BotId, CapabilityMask,
+    ConsumedPermit, CounterBasis, CounterScope, DataEgressScope, DecisionInput, DeterministicIdGen,
+    DomainEffect, ExecutionEpoch, ExecutionHostId, ExecutionMode, FailureSignal, FallbackChain,
+    FallbackChainId, FallbackSlot, FocusError, FocusGuard, GroupTurnCoordinator, LogicalTime,
+    MeasurementSource, PoolId, ProviderErrorCode, ProviderFamily, RequestId, Revision, RunState,
+    SampleId, SeededEntropy, SessionId, SignalOrigin, SwitchoverFsm, SwitchoverPolicy,
+    SwitchoverState, TimestampMs, TokenCounts, TurnId, UsageDelta, UsageEventOrigin, UsageRecordId,
+    WindowId, WorkspaceScope, sha256,
 };
 
 fn slot(id_gen: &mut DeterministicIdGen, pool: &str) -> FallbackSlot {
@@ -37,6 +38,30 @@ fn quota_signal() -> FailureSignal {
         has_unknown_write_in_flight: false,
         display_locale_hint: None,
     }
+}
+
+fn mint_consumed_permit(
+    bot: BotId,
+    seed: u64,
+) -> Result<ConsumedPermit<&'static str, &'static str>, Box<dyn std::error::Error>> {
+    let mut ent = SeededEntropy::from_seed(seed);
+    let (issuer, verifier) = AuthorityPair::bootstrap(&mut ent);
+    let permit = issuer.issue(
+        bot,
+        "action",
+        "dispatch",
+        None,
+        LogicalTime::new(0),
+        LogicalTime::new(1_000),
+    )?;
+    let ctx = AuthVerifyContext {
+        now: LogicalTime::new(10),
+        expected_subject: bot,
+        expected_scope: &"action",
+        expected_fencing: None,
+        min_revocation_epoch: 1,
+    };
+    Ok(verifier.verify_and_consume(permit, &ctx)?)
 }
 
 /// Z0-INV `model.py` counterexample #1 (INV-03 / P04, kills `late` mutant):
@@ -70,10 +95,10 @@ fn inv03_p04_quota_handoff_emit_a_kills_late_mutant() {
         },
         LogicalTime::new(10),
     );
-    assert_eq!(state.epoch, ExecutionEpoch::new(2));
-    assert_eq!(state.run_state, RunState::Draining);
+    assert_eq!(state.epoch(), ExecutionEpoch::new(2));
+    assert_eq!(state.run_state(), &RunState::Draining);
 
-    // 2. handoff to B (CleanupConfirmed + Activate)
+    // 2. handoff to B (CleanupConfirmed -> Activate -> Opening -> Opened -> Running)
     let (state, _) = SwitchoverFsm::step(
         state,
         DecisionInput::CleanupConfirmed {
@@ -82,8 +107,17 @@ fn inv03_p04_quota_handoff_emit_a_kills_late_mutant() {
         LogicalTime::new(20),
     );
     let (state, _) = SwitchoverFsm::step(state, DecisionInput::Activate, LogicalTime::new(30));
-    assert_eq!(state.run_state, RunState::Running);
-    assert_eq!(state.active_slot_index, Some(1));
+    assert_eq!(state.run_state(), &RunState::Opening);
+    let (state, _) = SwitchoverFsm::step(
+        state,
+        DecisionInput::Opened {
+            attempt_id: AttemptId::generate(&mut id_gen),
+            epoch: ExecutionEpoch::new(2),
+        },
+        LogicalTime::new(35),
+    );
+    assert_eq!(state.run_state(), &RunState::Running);
+    assert_eq!(state.active_slot_index(), Some(1));
 
     // 3. emitA (stale epoch 1 text frame) -> MUST be dropped, visible delta == 0
     let (state, effects) = SwitchoverFsm::step(
@@ -94,8 +128,12 @@ fn inv03_p04_quota_handoff_emit_a_kills_late_mutant() {
         },
         LogicalTime::new(40),
     );
-    assert!(state.emitted_visible_text.is_empty());
-    assert!(effects.iter().all(|e| !matches!(e, DomainEffect::EmitVisibleText { .. })));
+    assert!(state.emitted_visible_text().is_empty());
+    assert!(
+        effects
+            .iter()
+            .all(|e| !matches!(e, DomainEffect::EmitVisibleText { .. }))
+    );
     assert!(effects.contains(&DomainEffect::DropStaleFrame {
         frame_epoch: ExecutionEpoch::new(1),
         current_epoch: ExecutionEpoch::new(2),
@@ -121,13 +159,14 @@ fn inv06_p01_send_a_restart_send_a_kills_forget_mutant() -> Result<(), Box<dyn s
         args_digest: sha256(b"title=build-fix"),
     };
 
-    // 1. sendA: persist intent, approve, begin_dispatch (external dispatch #1)
+    // 1. sendA: persist intent, verify permit & approve, begin_dispatch (external dispatch #1)
     let mut ledger = ActionLedger::new();
     assert_eq!(
         ledger.propose(key.clone(), fp.clone(), bot),
         ActionProposalOutcome::Proceed
     );
-    ledger.mark_approved(&key)?;
+    let permit = mint_consumed_permit(bot, 102)?;
+    ledger.mark_approved(&key, &permit)?;
     ledger.begin_dispatch(&key, ActionId::generate(&mut id_gen), ExecutionEpoch::new(1))?;
     assert_eq!(ledger.total_external_dispatches(), 1);
 
@@ -183,10 +222,8 @@ fn inv08_focus_queue_move_move_commit_kills_id_only_mutant()
 }
 
 /// Z0-QA P01/P04/P05 combined conflict scenario:
-/// Bot A switches after quota, B is active, A's late text + late usage arrive together:
-/// - P04 drops A's late text (0 visible delta)
-/// - P05 admits A's late usage exactly once (deduping duplicate arrival)
-/// - When A has an unknown in-flight write, switchover blocks in Reconciling (P01).
+/// Bot A commits action k / has unknown write -> blocks in Reconciling (P01);
+/// clean handoff + simultaneous late text (dropped by P04) & late usage (admitted once by P05).
 #[test]
 fn p01_p04_p05_combined_conflict_resolution() -> Result<(), Box<dyn std::error::Error>> {
     let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 104);
@@ -226,13 +263,10 @@ fn p01_p04_p05_combined_conflict_resolution() -> Result<(), Box<dyn std::error::
         target: "main.rs".to_owned(),
         args_digest: sha256(b"payload"),
     };
-    let _ = state_with_unknown.action_ledger.propose(key.clone(), fp, bot_a);
-    state_with_unknown.action_ledger.mark_approved(&key)?;
-    state_with_unknown.action_ledger.begin_dispatch(
-        &key,
-        ActionId::generate(&mut id_gen),
-        ExecutionEpoch::new(1),
-    )?;
+    let _ = state_with_unknown.propose_action(key.clone(), fp);
+    let permit = mint_consumed_permit(bot_a, 104)?;
+    state_with_unknown.approve_action(&key, &permit)?;
+    state_with_unknown.begin_action_dispatch(&key, ActionId::generate(&mut id_gen))?;
 
     let (paused_state, effects) = SwitchoverFsm::step(
         state_with_unknown,
@@ -243,9 +277,9 @@ fn p01_p04_p05_combined_conflict_resolution() -> Result<(), Box<dyn std::error::
         },
         LogicalTime::new(50),
     );
-    assert_eq!(paused_state.run_state, RunState::Reconciling);
+    assert_eq!(paused_state.run_state(), &RunState::Reconciling);
     assert!(effects.contains(&DomainEffect::RequestReadOnlyReconcile));
-    assert_eq!(paused_state.starts_emitted, 0);
+    assert_eq!(paused_state.starts_emitted(), 0);
 
     // Part 2: Clean handoff + simultaneous late text (dropped) & late usage (admitted once).
     let mut coord = GroupTurnCoordinator::new();
@@ -275,6 +309,14 @@ fn p01_p04_p05_combined_conflict_resolution() -> Result<(), Box<dyn std::error::
         LogicalTime::new(110),
     );
     let _ = coord.step_bot(bot_a, DecisionInput::Activate, LogicalTime::new(120));
+    let _ = coord.step_bot(
+        bot_a,
+        DecisionInput::Opened {
+            attempt_id: AttemptId::generate(&mut id_gen),
+            epoch: ExecutionEpoch::new(2),
+        },
+        LogicalTime::new(125),
+    );
 
     // Late text from epoch 1 -> DROPPED
     let _ = coord.step_bot(
@@ -298,6 +340,7 @@ fn p01_p04_p05_combined_conflict_resolution() -> Result<(), Box<dyn std::error::
         backend_id: backend_a,
         model_id: "m-p1".to_owned(),
         accounting_domain: "openai:p1".to_owned(),
+        attributed_account: Some("acct-a".to_owned()),
         workspace_scope_id: None,
         host_id: ExecutionHostId::local_host(),
         origin: UsageEventOrigin::Reconcile,
@@ -333,5 +376,6 @@ fn p01_p04_p05_combined_conflict_resolution() -> Result<(), Box<dyn std::error::
     assert!(coord.combined_visible_text().is_empty());
     assert_eq!(coord.usage_ledger().total_input_tokens(), 21);
     assert_eq!(coord.usage_ledger().total_output_tokens(), 9);
+    assert_eq!(coord.usage_ledger().attributed_tokens_for_account("acct-a"), 9);
     Ok(())
 }

@@ -1,25 +1,28 @@
 //! Comprehensive verification of core-applicable Z0-AGENT vectors (`z0-agent-vectors.json`):
-//! `A01`, `A02`, `A03`, `A04`, `A07`, `E01–E10`, `F01–F11`, `W01–W06`, `T01–T15`, `M01–M05`.
+//! `A01`, `A02`, `A03`, `A04`, `A07`, `E01–E10`, `F01–F11`, `W01–W06`, `T01–T15`, `M01–M05`,
+//! plus targeted regression tests for P0/P1/P2 audit fixes.
 
 use std::collections::BTreeSet;
 
 use hex_core::{
     ActionFingerprint, ActionId, ActionKey, ActionLedger, ActionOwner, ActionProposalOutcome,
-    ActionState, AgentBackend, AssemblyDraft, AttemptId, AuthAxis, BackendBinding, BackendId,
-    BackendObservation, BackendTransport, BasisPoints, BillingMode, BillingScope, BotHandoffDecision,
-    BotId, CanonicalSession, CapabilityMask, CapsuleId, CapsuleIdentityHeader, CapsuleVerifyError,
-    CounterBasis, CounterScope, DataEgressScope, DecisionInput, DeterministicIdGen, DomainEffect,
-    DraftBotSpec, EffectReceipt, EntryAuthor, ExecutionEpoch, ExecutionHostId, ExecutionMode,
-    FailureGate, FailureKind, FailureSignal, FallbackChain, FallbackChainId, FallbackSlot, Group,
-    GroupId, GroupPolicy, GroupTurnCoordinator, HandoffCapsule, IdGen, InstallationAxis,
-    LogicalTime, MeasurementSource, MemoryEntry, MemoryId, MemoryKind, MemoryLedger,
-    MemoryProvenance, MemoryQuery, MemoryScope, MemorySource, PauseReason, PoolBudget, PoolId,
-    ProbeBinding, ProbeRejectReason, ProtocolAxis, ProvenanceTrust, ProviderErrorCode,
-    ProviderFamily, QuotaFreshness, QuotaSnapshot, QuotaTracker, RateLimitDimension,
-    RateLimitEnforcement, RateLimitWindow, RequestId, ResumeDecision, Revision, RunState,
-    SampleId, SecretRedactor, Seq, SessionId, SessionReadyAxis, SessionTarget, SignalOrigin,
-    SoulRev, SpeedMeter, SpendLimitScope, SwitchoverFsm, SwitchoverOutcome, SwitchoverPauseReason,
-    SwitchoverPolicy, SwitchoverState, TimedOutputRateEstimator, TimestampMs, TokenCounts, TurnId,
+    ActionState, AgentBackend, AssemblyDraft, AttemptId, AuthAxis, AuthVerifyContext,
+    AuthorityPair, BackendBinding, BackendId, BackendObservation, BackendTransport, BasisPoints,
+    BillingMode, BillingScope, BotHandoffDecision, BotId, CanonicalSession, CapabilityMask,
+    CapsuleId, CapsuleIdentityHeader, CapsuleVerifyError, ConsumedPermit, CounterBasis,
+    CounterScope, DataEgressScope, DecisionInput, DeterministicIdGen, DomainEffect, DraftBotSpec,
+    EffectReceipt, EntryAuthor, ExecutionEpoch, ExecutionHostId, ExecutionMode, FailureGate,
+    FailureKind, FailureSignal, FallbackChain, FallbackChainId, FallbackSlot, Group, GroupId,
+    GroupPolicy, GroupTurnCoordinator, HandoffCapsule, HandoffCapsuleInput, HandoffRejectReason,
+    IdGen, InstallationAxis, LogicalTime, MeasurementSource, MemoryEntry, MemoryId, MemoryKind,
+    MemoryLedger, MemoryProvenance, MemoryQuery, MemoryScope, MemorySource, PauseReason,
+    PoolBudget, PoolId, ProbeBinding, ProbeRejectReason, ProtocolAxis, ProvenanceTrust,
+    ProviderErrorCode, ProviderFamily, QuotaFreshness, QuotaSnapshot, QuotaTracker,
+    RateLimitDimension, RateLimitEnforcement, RateLimitWindow, RequestId, ResumeDecision, Revision,
+    RouteDecision, RoutingMode, RunState, SampleId, SecretRedactor, SeededEntropy, Seq, SessionId,
+    SessionReadyAxis, SessionTarget, SignalOrigin, SoulRev, SpeedMeter, SpendLimitScope,
+    SwitchoverFsm, SwitchoverMode, SwitchoverOutcome, SwitchoverPauseReason, SwitchoverPolicy,
+    SwitchoverState, TimedOutputRateEstimator, TimestampMs, TokenCounts, TurnId, UnroutedReason,
     UsageDelta, UsageEventOrigin, UsageLedger, UsageRecordId, UserWave, WaveControl,
     WorkspaceScope, WorkspaceSnapshot, classify_failure, evaluate_probe_request, sha256,
     verify_capsule,
@@ -53,6 +56,30 @@ fn ctrl_signal(provider: ProviderFamily, code: ProviderErrorCode) -> FailureSign
     }
 }
 
+fn mint_consumed_permit(
+    bot: BotId,
+    seed: u64,
+) -> Result<ConsumedPermit<&'static str, &'static str>, Box<dyn std::error::Error>> {
+    let mut ent = SeededEntropy::from_seed(seed);
+    let (issuer, verifier) = AuthorityPair::bootstrap(&mut ent);
+    let permit = issuer.issue(
+        bot,
+        "action",
+        "dispatch",
+        None,
+        LogicalTime::new(0),
+        LogicalTime::new(1_000),
+    )?;
+    let ctx = AuthVerifyContext {
+        now: LogicalTime::new(10),
+        expected_subject: bot,
+        expected_scope: &"action",
+        expected_fencing: None,
+        min_revocation_epoch: 1,
+    };
+    Ok(verifier.verify_and_consume(permit, &ctx)?)
+}
+
 struct UsageCtx {
     session_id: SessionId,
     turn_id: TurnId,
@@ -61,6 +88,7 @@ struct UsageCtx {
     request_id: RequestId,
     bot_id: BotId,
     backend_id: BackendId,
+    attributed_account: Option<String>,
 }
 
 fn make_usage(
@@ -85,6 +113,7 @@ fn make_usage(
         backend_id: ctx.backend_id,
         model_id: "m".to_owned(),
         accounting_domain: domain.to_owned(),
+        attributed_account: ctx.attributed_account.clone(),
         workspace_scope_id: None,
         host_id: ExecutionHostId::local_host(),
         origin,
@@ -177,18 +206,82 @@ fn vector_a03_pty_display_429_is_unverified_and_no_auto_switch() {
     assert!(!res.auto_switch);
 }
 
+/// P1-6 strengthened A04: drives replay text, replay tool action, AND replay usage through
+/// production `SwitchoverFsm` + `GroupTurnCoordinator` + `UsageLedger` APIs.
 #[test]
 fn vector_a04_acp_replay_produces_zero_live_text_actions_and_billable_delta() {
     let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 4);
-    let mut ledger = UsageLedger::new();
+    let session = SessionId::generate(&mut id_gen);
+    let turn = TurnId::generate(&mut id_gen);
+    let bot = BotId::generate(&mut id_gen);
+    let s1 = slot(&mut id_gen, "p1", 128_000);
+    let backend = s1.backend_id;
+
+    let mut coord = GroupTurnCoordinator::new();
+    coord.register_lane(SwitchoverState::running_on(
+        session,
+        bot,
+        turn,
+        ExecutionEpoch::new(1),
+        FallbackChain::new(
+            FallbackChainId::generate(&mut id_gen),
+            Revision::initial(),
+            vec![s1],
+            SwitchoverPolicy::default(),
+        ),
+        ExecutionMode::HostMediated,
+        0,
+    ));
+
+    // 1. replay:text through SwitchoverFsm
+    let replay_text = coord.step_bot(
+        bot,
+        DecisionInput::ReplayText {
+            epoch: ExecutionEpoch::new(1),
+            text: "replayed history chunk".to_owned(),
+        },
+        LogicalTime::new(10),
+    );
+    assert!(replay_text.is_some());
+    if let Some((effs, _)) = replay_text {
+        assert!(effs.is_empty());
+    }
+
+    // 2. replay:tool through SwitchoverFsm
+    let replay_tool = coord.step_bot(
+        bot,
+        DecisionInput::ReplayToolIntent {
+            epoch: ExecutionEpoch::new(1),
+            key: ActionKey {
+                owner: ActionOwner::Bot(bot),
+                workspace: WorkspaceScope::Unbound,
+                logical_task: "replay".to_owned(),
+                action_slot: "tool-1".to_owned(),
+                ordinal: 1,
+            },
+            fingerprint: ActionFingerprint {
+                tool: "bash".to_owned(),
+                target: "ws".to_owned(),
+                args_digest: sha256(b"rm -rf"),
+            },
+        },
+        LogicalTime::new(11),
+    );
+    assert!(replay_tool.is_some());
+    if let Some((effs, _)) = replay_tool {
+        assert!(effs.is_empty());
+    }
+
+    // 3. replay:usage:100 through SwitchoverFsm -> GroupTurnCoordinator -> UsageLedger
     let ctx = UsageCtx {
-        session_id: SessionId::generate(&mut id_gen),
-        turn_id: TurnId::generate(&mut id_gen),
+        session_id: session,
+        turn_id: turn,
         attempt_id: AttemptId::generate(&mut id_gen),
         epoch: ExecutionEpoch::new(1),
         request_id: RequestId::generate(&mut id_gen),
-        bot_id: BotId::generate(&mut id_gen),
-        backend_id: BackendId::generate(&mut id_gen),
+        bot_id: bot,
+        backend_id: backend,
+        attributed_account: Some("acct-acp".to_owned()),
     };
     let delta = make_usage(
         &mut id_gen,
@@ -202,9 +295,29 @@ fn vector_a04_acp_replay_produces_zero_live_text_actions_and_billable_delta() {
             ..TokenCounts::default()
         },
     );
-    let outcome = ledger.ingest(delta);
-    assert_eq!(outcome.billable_output_delta, 0);
-    assert_eq!(ledger.total_output_tokens(), 0);
+    let replay_usage = coord.step_bot(
+        bot,
+        DecisionInput::LateUsage {
+            epoch: ExecutionEpoch::new(1),
+            delta,
+        },
+        LogicalTime::new(12),
+    );
+    assert!(replay_usage.is_some());
+    if let Some((_, outcomes)) = replay_usage {
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].billable_output_delta, 0);
+    }
+
+    assert!(coord.visible_stream_log().is_empty());
+    assert_eq!(coord.lane(bot).map(|l| l.accepted_tool_intents()), Some(0));
+    assert_eq!(
+        coord
+            .lane(bot)
+            .map(|l| l.action_ledger().total_external_dispatches()),
+        Some(0)
+    );
+    assert_eq!(coord.usage_ledger().total_output_tokens(), 0);
 }
 
 #[test]
@@ -213,66 +326,68 @@ fn vector_a07_capsule_contains_zero_private_reasoning_and_cancel_stops_late_args
     let mut redactor = SecretRedactor::new();
     redactor.register_canary("PRIVATE-THOUGHT-SIGNATURE");
 
-    let clean_capsule = HandoffCapsule::build(
-        CapsuleId::generate(&mut id_gen),
-        SessionId::generate(&mut id_gen),
-        None,
-        BotId::generate(&mut id_gen),
-        TurnId::generate(&mut id_gen),
-        ExecutionEpoch::new(1),
-        Seq::new(2),
-        Revision::initial(),
-        "Answer with citation",
-        Vec::new(),
-        "m1",
-        WorkspaceSnapshot {
+    let clean_capsule = HandoffCapsule::build(HandoffCapsuleInput {
+        capsule_id: CapsuleId::generate(&mut id_gen),
+        session_id: SessionId::generate(&mut id_gen),
+        group_id: None,
+        bot_id: BotId::generate(&mut id_gen),
+        turn_id: TurnId::generate(&mut id_gen),
+        source_epoch: ExecutionEpoch::new(1),
+        high_watermark: Seq::new(2),
+        policy_revision: Revision::initial(),
+        goal: "Answer with citation".to_owned(),
+        constraints: Vec::new(),
+        reply_slot: "m1".to_owned(),
+        workspace_snapshot: WorkspaceSnapshot {
             scope: WorkspaceScope::Unbound,
             git_branch: None,
+            git_head: None,
             dirty_files: Vec::new(),
         },
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        "citation summary",
-        CapsuleIdentityHeader {
+        decisions: Vec::new(),
+        completed_tool_receipts: Vec::new(),
+        pending_effects: Vec::new(),
+        timeline_digest: "citation summary".to_owned(),
+        identity_header: CapsuleIdentityHeader {
             bot_id: BotId::generate(&mut id_gen),
             soul_rev: SoulRev::initial(),
             soul_markdown: "helper".to_owned(),
             memory_snippets: Vec::new(),
         },
-        Vec::new(),
-    );
+        payload_bytes: Vec::new(),
+    });
     assert!(verify_capsule(Some(&clean_capsule), &redactor).is_ok());
 
-    let tainted = HandoffCapsule::build(
-        CapsuleId::generate(&mut id_gen),
-        SessionId::generate(&mut id_gen),
-        None,
-        BotId::generate(&mut id_gen),
-        TurnId::generate(&mut id_gen),
-        ExecutionEpoch::new(1),
-        Seq::new(2),
-        Revision::initial(),
-        "Answer",
-        Vec::new(),
-        "m1",
-        WorkspaceSnapshot {
+    let tainted = HandoffCapsule::build(HandoffCapsuleInput {
+        capsule_id: CapsuleId::generate(&mut id_gen),
+        session_id: SessionId::generate(&mut id_gen),
+        group_id: None,
+        bot_id: BotId::generate(&mut id_gen),
+        turn_id: TurnId::generate(&mut id_gen),
+        source_epoch: ExecutionEpoch::new(1),
+        high_watermark: Seq::new(2),
+        policy_revision: Revision::initial(),
+        goal: "Answer".to_owned(),
+        constraints: Vec::new(),
+        reply_slot: "m1".to_owned(),
+        workspace_snapshot: WorkspaceSnapshot {
             scope: WorkspaceScope::Unbound,
             git_branch: None,
+            git_head: None,
             dirty_files: Vec::new(),
         },
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        "leaked PRIVATE-THOUGHT-SIGNATURE",
-        CapsuleIdentityHeader {
+        decisions: Vec::new(),
+        completed_tool_receipts: Vec::new(),
+        pending_effects: Vec::new(),
+        timeline_digest: "leaked PRIVATE-THOUGHT-SIGNATURE".to_owned(),
+        identity_header: CapsuleIdentityHeader {
             bot_id: BotId::generate(&mut id_gen),
             soul_rev: SoulRev::initial(),
             soul_markdown: "helper".to_owned(),
             memory_snippets: Vec::new(),
         },
-        Vec::new(),
-    );
+        payload_bytes: Vec::new(),
+    });
     assert_eq!(
         verify_capsule(Some(&tainted), &redactor),
         Err(CapsuleVerifyError::SensitiveContentLeak)
@@ -315,15 +430,14 @@ fn vector_a07_capsule_contains_zero_private_reasoning_and_cancel_stops_late_args
         },
         LogicalTime::new(20),
     );
-    assert_eq!(state.accepted_tool_intents, 0);
-    assert_eq!(state.terminal_count, 1);
+    assert_eq!(state.accepted_tool_intents(), 0);
+    assert_eq!(state.terminal_count(), 1);
 }
 
 // ---------- E01–E10 ----------
 
 #[test]
 fn vectors_e01_through_e10_failure_classification() {
-    // E01
     let e01 = classify_failure(&ctrl_signal(
         ProviderFamily::OpenAi,
         ProviderErrorCode::CreditBalanceExhausted,
@@ -332,7 +446,6 @@ fn vectors_e01_through_e10_failure_classification() {
     assert_eq!(e01.gate, FailureGate::NextAuthorizedPool);
     assert!(e01.auto_switch);
 
-    // E02: spend cap -> QuotaExhausted + BudgetBlocked, NO auto-switch
     let e02 = classify_failure(&ctrl_signal(
         ProviderFamily::OpenAi,
         ProviderErrorCode::SpendLimitExceeded {
@@ -343,7 +456,6 @@ fn vectors_e01_through_e10_failure_classification() {
     assert_eq!(e02.gate, FailureGate::BudgetBlocked);
     assert!(!e02.auto_switch);
 
-    // E03: RPM with retry_after = 3s
     let mut sig_e03 = ctrl_signal(
         ProviderFamily::OpenAi,
         ProviderErrorCode::RateLimit {
@@ -355,7 +467,6 @@ fn vectors_e01_through_e10_failure_classification() {
     assert_eq!(e03.kind, FailureKind::RateLimited);
     assert_eq!(e03.gate, FailureGate::Cooldown { min_ms: 3_000 });
 
-    // E04: Claude unspecified rate_limit_error -> Ambiguous / ProbeOnly
     let e04 = classify_failure(&ctrl_signal(
         ProviderFamily::Claude,
         ProviderErrorCode::RateLimit { dimension: None },
@@ -364,7 +475,6 @@ fn vectors_e01_through_e10_failure_classification() {
     assert_eq!(e04.gate, FailureGate::ProbeOnly);
     assert!(!e04.auto_switch);
 
-    // E05: Platform auth expired -> AuthExpired / NoAutoLogin
     let e05 = classify_failure(&ctrl_signal(
         ProviderFamily::Platform,
         ProviderErrorCode::AuthTokenExpired,
@@ -373,7 +483,6 @@ fn vectors_e01_through_e10_failure_classification() {
     assert_eq!(e05.gate, FailureGate::NoAutoLogin);
     assert!(!e05.auto_login);
 
-    // E06: 401 unknown -> AuthRequired / NoAutoLogin / no auto-switch
     let e06 = classify_failure(&ctrl_signal(
         ProviderFamily::GenericApi,
         ProviderErrorCode::AuthUnknown401,
@@ -383,7 +492,6 @@ fn vectors_e01_through_e10_failure_classification() {
     assert!(!e06.auto_switch);
     assert!(!e06.auto_login);
 
-    // E07: 403 permission denied -> Denied / Stop
     let e07 = classify_failure(&ctrl_signal(
         ProviderFamily::GenericApi,
         ProviderErrorCode::PermissionDenied403,
@@ -392,7 +500,6 @@ fn vectors_e01_through_e10_failure_classification() {
     assert_eq!(e07.gate, FailureGate::Stop);
     assert!(!e07.auto_switch);
 
-    // E08: Gemini RESOURCE_EXHAUSTED no details -> Ambiguous / ProbeOnly
     let e08 = classify_failure(&ctrl_signal(
         ProviderFamily::Gemini,
         ProviderErrorCode::ResourceExhausted {
@@ -403,7 +510,6 @@ fn vectors_e01_through_e10_failure_classification() {
     assert_eq!(e08.gate, FailureGate::ProbeOnly);
     assert!(!e08.auto_switch);
 
-    // E09: 503 overloaded -> TransientError / BoundedRetry
     let e09 = classify_failure(&ctrl_signal(
         ProviderFamily::GenericApi,
         ProviderErrorCode::ServiceUnavailable503,
@@ -412,7 +518,6 @@ fn vectors_e01_through_e10_failure_classification() {
     assert_eq!(e09.gate, FailureGate::BoundedRetry);
     assert!(e09.allow_same_slot_retry);
 
-    // E10: bare 429 -> Ambiguous / ProbeOnly
     let e10 = classify_failure(&ctrl_signal(
         ProviderFamily::GenericApi,
         ProviderErrorCode::Bare429,
@@ -469,6 +574,14 @@ fn vector_f01_shared_pool_skip_and_epoch_fence() {
     let (state, _) = SwitchoverFsm::step(state, DecisionInput::Activate, LogicalTime::new(30));
     let (state, _) = SwitchoverFsm::step(
         state,
+        DecisionInput::Opened {
+            attempt_id: AttemptId::generate(&mut id_gen),
+            epoch: ExecutionEpoch::new(5),
+        },
+        LogicalTime::new(35),
+    );
+    let (state, _) = SwitchoverFsm::step(
+        state,
         DecisionInput::TextDelta {
             epoch: ExecutionEpoch::new(4),
             text: "late".to_owned(),
@@ -485,9 +598,9 @@ fn vector_f01_shared_pool_skip_and_epoch_fence() {
     );
 
     assert_eq!(state.active_backend_id(), Some(r3_id));
-    assert_eq!(state.epoch, ExecutionEpoch::new(5));
-    assert_eq!(state.emitted_visible_text, "ok");
-    assert_eq!(state.starts_emitted, 1);
+    assert_eq!(state.epoch(), ExecutionEpoch::new(5));
+    assert_eq!(state.emitted_visible_text(), "ok");
+    assert_eq!(state.starts_emitted(), 1);
 }
 
 #[test]
@@ -536,12 +649,12 @@ fn vector_f02_cancel_tombstone_blocks_redelivery_and_timers() {
     );
     let (state, _) = SwitchoverFsm::step(state, DecisionInput::Tick, LogicalTime::new(50));
 
-    assert_eq!(state.starts_emitted, 0);
+    assert_eq!(state.starts_emitted(), 0);
     assert_eq!(
-        state.run_state,
-        RunState::Finished(SwitchoverOutcome::Cancelled)
+        state.run_state(),
+        &RunState::Finished(SwitchoverOutcome::Cancelled)
     );
-    assert_eq!(state.terminal_count, 1);
+    assert_eq!(state.terminal_count(), 1);
 }
 
 #[test]
@@ -588,7 +701,6 @@ fn vector_f03_cas_and_outbox_redelivery_deduplication() {
         },
         LogicalTime::new(11),
     );
-    // Crash/restart preserves persisted state; cleanup confirms; outbox redelivered twice
     let restarted = state;
     let (restarted, _) = SwitchoverFsm::step(
         restarted,
@@ -614,13 +726,17 @@ fn vector_f03_cas_and_outbox_redelivery_deduplication() {
         LogicalTime::new(31),
     );
 
-    assert_eq!(restarted.epoch, ExecutionEpoch::new(3));
-    assert_eq!(restarted.start_intents_persisted, 1);
-    assert_eq!(restarted.starts_emitted, 1);
+    assert_eq!(restarted.epoch(), ExecutionEpoch::new(3));
+    assert_eq!(restarted.start_intents_persisted(), 1);
+    assert_eq!(restarted.starts_emitted(), 1);
 }
 
+/// P1-6 strengthened F04: genuinely stages a switchover transaction (`prepare_switch_tx`)
+/// and rolls it back (`rollback_switch_tx`), proving the staged epoch=8 & cancel/start
+/// intents are discarded while live state remains completely untouched at epoch=7 / r1.
 #[test]
-fn vector_f04_switch_tx_rollback_preserves_active_slot_and_epoch() {
+fn vector_f04_staged_switch_tx_rollback_preserves_active_slot_and_epoch()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 24);
     let r1 = slot(&mut id_gen, "p1", 128_000);
     let r1_id = r1.backend_id;
@@ -630,7 +746,7 @@ fn vector_f04_switch_tx_rollback_preserves_active_slot_and_epoch() {
         vec![r1, slot(&mut id_gen, "p2", 128_000)],
         SwitchoverPolicy::default(),
     );
-    let state = SwitchoverState::running_on(
+    let live_state = SwitchoverState::running_on(
         SessionId::generate(&mut id_gen),
         BotId::generate(&mut id_gen),
         TurnId::generate(&mut id_gen),
@@ -639,13 +755,24 @@ fn vector_f04_switch_tx_rollback_preserves_active_slot_and_epoch() {
         ExecutionMode::HostMediated,
         0,
     );
-    let (state, effects) =
-        SwitchoverFsm::step(state, DecisionInput::SwitchTxRollback, LogicalTime::new(10));
+
+    let staged_tx = SwitchoverFsm::prepare_switch_tx(
+        &live_state,
+        ExecutionEpoch::new(7),
+        Some(1),
+        LogicalTime::new(10),
+    )?;
+    assert_eq!(staged_tx.staged_epoch(), ExecutionEpoch::new(8));
+    assert!(!staged_tx.staged_effects().is_empty());
+
+    let (rolled_back, effects) = SwitchoverFsm::rollback_switch_tx(live_state, staged_tx);
     assert!(effects.is_empty());
-    assert_eq!(state.epoch, ExecutionEpoch::new(7));
-    assert_eq!(state.active_backend_id(), Some(r1_id));
-    assert_eq!(state.starts_emitted, 0);
-    assert!(!state.old_cancelled);
+    assert_eq!(rolled_back.epoch(), ExecutionEpoch::new(7));
+    assert_eq!(rolled_back.active_backend_id(), Some(r1_id));
+    assert_eq!(rolled_back.starts_emitted(), 0);
+    assert!(!rolled_back.old_cancelled());
+    assert_eq!(rolled_back.run_state(), &RunState::Running);
+    Ok(())
 }
 
 #[test]
@@ -674,11 +801,23 @@ fn vector_f05_bounded_retries_and_acyclic_exhaustion() {
         now,
     );
 
-    // Loop transient failures & timer drains until Paused(Exhausted).
-    for _ in 0..32 {
-        match state.run_state {
+    // Loop Opening/Running transient failures & timer drains until Paused(Exhausted).
+    for _ in 0..48 {
+        match state.run_state().clone() {
+            RunState::Opening => {
+                let epoch = state.epoch();
+                let (next, _) = SwitchoverFsm::step(
+                    state,
+                    DecisionInput::Opened {
+                        attempt_id: AttemptId::generate(&mut id_gen),
+                        epoch,
+                    },
+                    now,
+                );
+                state = next;
+            }
             RunState::Running => {
-                let epoch = state.epoch;
+                let epoch = state.epoch();
                 let (next, _) = SwitchoverFsm::step(
                     state,
                     DecisionInput::DriverFailed {
@@ -714,13 +853,13 @@ fn vector_f05_bounded_retries_and_acyclic_exhaustion() {
         }
     }
 
-    assert_eq!(state.attempted_slots.len(), 2);
+    assert_eq!(state.attempted_slots().len(), 2);
     assert!(matches!(
-        state.run_state,
+        state.run_state(),
         RunState::Paused(SwitchoverPauseReason::Exhausted { .. })
     ));
-    assert_eq!(state.wraps, 0);
-    assert_eq!(state.total_transport_requests, 6);
+    assert_eq!(state.wraps(), 0);
+    assert_eq!(state.total_transport_requests(), 6);
 }
 
 #[test]
@@ -801,6 +940,7 @@ fn vector_f06_group_per_bot_isolation_and_late_usage_dedupe() {
         request_id: req1,
         bot_id: bot_a,
         backend_id: backend_a1,
+        attributed_account: Some("acct-a".to_owned()),
     };
     let ctx_b = UsageCtx {
         session_id: session,
@@ -810,6 +950,7 @@ fn vector_f06_group_per_bot_isolation_and_late_usage_dedupe() {
         request_id: req1,
         bot_id: bot_b,
         backend_id: backend_b1,
+        attributed_account: Some("acct-b".to_owned()),
     };
     let usage_a = make_usage(
         &mut id_gen,
@@ -852,7 +993,6 @@ fn vector_f06_group_per_bot_isolation_and_late_usage_dedupe() {
         },
         LogicalTime::new(14),
     );
-    // Duplicate A late usage must be deduplicated
     let _ = coord.step_bot(
         bot_a,
         DecisionInput::LateUsage {
@@ -862,8 +1002,8 @@ fn vector_f06_group_per_bot_isolation_and_late_usage_dedupe() {
         LogicalTime::new(15),
     );
 
-    assert_eq!(coord.lane(bot_a).map(|l| l.epoch.get()), Some(2));
-    assert_eq!(coord.lane(bot_b).map(|l| l.epoch.get()), Some(1));
+    assert_eq!(coord.lane(bot_a).map(|l| l.epoch().get()), Some(2));
+    assert_eq!(coord.lane(bot_b).map(|l| l.epoch().get()), Some(1));
     assert_eq!(coord.combined_visible_text(), "b");
     assert_eq!(coord.usage_ledger().total_output_tokens(), 15);
 }
@@ -897,15 +1037,15 @@ fn vector_f07_capsule_budget_exceeded_pauses_without_goal_truncation() {
         LogicalTime::new(10),
     );
     assert!(matches!(
-        state.run_state,
+        state.run_state(),
         RunState::Paused(SwitchoverPauseReason::CapsuleBudgetExceeded {
             required_tokens: 700,
             available_budget: 600,
             goal_truncated: false
         })
     ));
-    assert!(!state.goal_truncated);
-    assert_eq!(state.starts_emitted, 0);
+    assert!(!state.goal_truncated());
+    assert_eq!(state.starts_emitted(), 0);
 }
 
 #[test]
@@ -972,21 +1112,43 @@ fn vector_f09_backend_binding_backfill_delta_and_ack() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn vector_f10_group_wave_hop_budget_returns_control_to_user() {
+fn vector_f10_group_wave_hop_budget_and_p2_group_checks() {
     let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 30);
     let a = BotId::generate(&mut id_gen);
     let b = BotId::generate(&mut id_gen);
+    let outsider = BotId::generate(&mut id_gen);
     let group = Group::new(
         GroupId::generate(&mut id_gen),
         "Collab",
         vec![a, b],
         GroupPolicy {
+            routing_mode: RoutingMode::LeadBot(a),
             max_bot_hops: 3,
-            ..GroupPolicy::default()
         },
+    );
+    let other_group = Group::new(
+        GroupId::generate(&mut id_gen),
+        "Other",
+        vec![a, b],
+        GroupPolicy::default(),
     );
     let mut wave = UserWave::start(&group, &mut id_gen);
     let mv = group.member_version;
+
+    // P2-3: Group mismatch rejected on both routing methods
+    assert_eq!(
+        wave.route_user_message(&other_group, &[a], &[]),
+        RouteDecision::Unrouted(UnroutedReason::GroupMismatch)
+    );
+    assert_eq!(
+        wave.route_bot_handoff(&other_group, a, b, other_group.member_version),
+        BotHandoffDecision::Rejected(HandoffRejectReason::GroupMismatch)
+    );
+    // P2-3: LeadBot mode with explicit non-member mention returns MentionedBotsNotMembers
+    assert_eq!(
+        wave.route_user_message(&group, &[outsider], &[]),
+        RouteDecision::Unrouted(UnroutedReason::MentionedBotsNotMembers)
+    );
 
     assert!(matches!(
         wave.route_bot_handoff(&group, a, b, mv),
@@ -1049,9 +1211,70 @@ fn vector_f11_mid_turn_manual_switch_preserves_turn_id() {
     );
     let (state, _) = SwitchoverFsm::step(state, DecisionInput::Activate, LogicalTime::new(30));
 
-    assert_eq!(state.epoch, ExecutionEpoch::new(2));
+    assert_eq!(state.epoch(), ExecutionEpoch::new(2));
     assert_eq!(state.active_backend_id(), Some(r2_id));
-    assert_eq!(state.turn_id, turn_id);
+    assert_eq!(state.turn_id(), turn_id);
+}
+
+/// P1-4 regression: ManualOnly mode still permits bounded same-slot retry BEFORE cross-slot
+/// policy check, and once retries exhaust pauses with `ManualSwitchRequired`.
+#[test]
+fn manual_only_policy_retries_same_slot_then_pauses_manual_switch_required() {
+    let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 32);
+    let chain = FallbackChain::new(
+        FallbackChainId::generate(&mut id_gen),
+        Revision::initial(),
+        vec![slot(&mut id_gen, "p1", 128_000), slot(&mut id_gen, "p2", 128_000)],
+        SwitchoverPolicy {
+            mode: SwitchoverMode::ManualOnly,
+            max_transport_retries_per_slot: 1,
+            ..SwitchoverPolicy::default()
+        },
+    );
+    let state = SwitchoverState::running_on(
+        SessionId::generate(&mut id_gen),
+        BotId::generate(&mut id_gen),
+        TurnId::generate(&mut id_gen),
+        ExecutionEpoch::new(1),
+        chain,
+        ExecutionMode::HostMediated,
+        0,
+    );
+
+    // 1st transient failure retries same slot via Cooling
+    let (state, _) = SwitchoverFsm::step(
+        state,
+        DecisionInput::DriverFailed {
+            epoch: ExecutionEpoch::new(1),
+            signal: ctrl_signal(
+                ProviderFamily::GenericApi,
+                ProviderErrorCode::ServiceUnavailable503,
+            ),
+            has_emitted_output: false,
+        },
+        LogicalTime::new(0),
+    );
+    assert!(matches!(state.run_state(), RunState::Cooling(_)));
+    let (state, _) = SwitchoverFsm::step(state, DecisionInput::Tick, LogicalTime::new(500));
+    assert_eq!(state.run_state(), &RunState::Opening);
+
+    // 2nd transient failure exhausts same-slot retries -> ManualSwitchRequired (NOT AmbiguousProbeOnly)
+    let (state, _) = SwitchoverFsm::step(
+        state,
+        DecisionInput::DriverFailed {
+            epoch: ExecutionEpoch::new(1),
+            signal: ctrl_signal(
+                ProviderFamily::GenericApi,
+                ProviderErrorCode::ServiceUnavailable503,
+            ),
+            has_emitted_output: false,
+        },
+        LogicalTime::new(600),
+    );
+    assert_eq!(
+        state.run_state(),
+        &RunState::Paused(SwitchoverPauseReason::ManualSwitchRequired)
+    );
 }
 
 // ---------- W01–W06 ----------
@@ -1062,6 +1285,7 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
     let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 40);
     let bot_a = BotId::generate(&mut id_gen);
     let bot_b = BotId::generate(&mut id_gen);
+    let permit_a = mint_consumed_permit(bot_a, 40)?;
     let key_x = ActionKey {
         owner: ActionOwner::Bot(bot_a),
         workspace: WorkspaceScope::Unbound,
@@ -1083,7 +1307,7 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
     // W01: Committed -> switch -> repropose same => reuse receipt, total writes == 1
     let mut ledger = ActionLedger::new();
     let _ = ledger.propose(key_x.clone(), fp_same.clone(), bot_a);
-    ledger.mark_approved(&key_x)?;
+    ledger.mark_approved(&key_x, &permit_a)?;
     let aid = ActionId::generate(&mut id_gen);
     ledger.begin_dispatch(&key_x, aid, ExecutionEpoch::new(1))?;
     let receipt = EffectReceipt {
@@ -1105,7 +1329,7 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
     );
     assert_eq!(ledger.total_external_dispatches(), 1);
 
-    // W02: Dispatching -> crash -> query unknown -> switch -> repropose => Uncertain, 0 extra writes, dependent writes disabled
+    // W02: Dispatching -> crash -> query unknown -> switch -> repropose => Uncertain
     let mut w02 = ActionLedger::new();
     let k2 = ActionKey {
         owner: ActionOwner::Bot(bot_a),
@@ -1115,10 +1339,13 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
         ordinal: 1,
     };
     let _ = w02.propose(k2.clone(), fp_same.clone(), bot_a);
-    w02.mark_approved(&k2)?;
+    w02.mark_approved(&k2, &permit_a)?;
     w02.begin_dispatch(&k2, ActionId::generate(&mut id_gen), ExecutionEpoch::new(1))?;
     w02.mark_outcome_unknown(&k2, "remote_query_unknown")?;
-    assert!(matches!(w02.state_of(&k2), Some(ActionState::OutcomeUnknown(_))));
+    assert!(matches!(
+        w02.state_of(&k2),
+        Some(ActionState::OutcomeUnknown(_))
+    ));
     assert!(!w02.dependent_writes_enabled());
     assert_eq!(
         w02.propose(k2, fp_same.clone(), bot_a),
@@ -1138,7 +1365,7 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
         bot_a,
         TurnId::generate(&mut id_gen),
         ExecutionEpoch::new(1),
-        chain.clone(),
+        chain,
         ExecutionMode::Opaque,
         0,
     );
@@ -1150,8 +1377,8 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
         },
         LogicalTime::new(20),
     );
-    assert!(!w04.auto_write_resume);
-    assert!(w04.action_ledger.requires_reconciliation());
+    assert!(!w04.auto_write_resume());
+    assert!(w04.action_ledger().requires_reconciliation());
 
     // W05: Shared cross-Bot task claim -> total writes == 1
     let mut w05 = ActionLedger::new();
@@ -1170,7 +1397,7 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
         w05.propose(shared_k.clone(), fp_same.clone(), bot_b),
         ActionProposalOutcome::AlreadyClaimedByPeer(bot_a)
     );
-    w05.mark_approved(&shared_k)?;
+    w05.mark_approved(&shared_k, &permit_a)?;
     let shared_aid = ActionId::generate(&mut id_gen);
     w05.begin_dispatch(&shared_k, shared_aid, ExecutionEpoch::new(1))?;
     let shared_rcpt = EffectReceipt {
@@ -1185,8 +1412,8 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
     );
     assert_eq!(w05.total_external_dispatches(), 1);
 
-    // W06: Dispatched at epoch 1 -> fenced to epoch 2 -> late receipt reconciles to Committed,
-    // while late permission request at epoch 1 is rejected (new_permissions == 0).
+    // W06: Dispatched at epoch 1 -> fenced via SwitchCas to epoch 2 -> late receipt reconciles
+    // to Committed, while late permission request at epoch 1 is rejected (new_permissions == 0).
     let mut w06 = SwitchoverState::running_on(
         SessionId::generate(&mut id_gen),
         bot_a,
@@ -1208,19 +1435,28 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
         action_slot: "x".to_owned(),
         ordinal: 1,
     };
-    let _ = w06.action_ledger.propose(k6.clone(), fp_same, bot_a);
-    w06.action_ledger.mark_approved(&k6)?;
+    let _ = w06.propose_action(k6.clone(), fp_same);
+    w06.approve_action(&k6, &permit_a)?;
     let aid6 = ActionId::generate(&mut id_gen);
-    w06.action_ledger
-        .begin_dispatch(&k6, aid6, ExecutionEpoch::new(1))?;
-    w06.epoch = ExecutionEpoch::new(2);
+    w06.begin_action_dispatch(&k6, aid6)?;
+
+    // SwitchCas while action is Dispatching transitions cleanly to Reconciling (without direct field mutation!)
+    let (w06, _) = SwitchoverFsm::step(
+        w06,
+        DecisionInput::SwitchCas {
+            expected_epoch: ExecutionEpoch::new(1),
+            target_slot_index: Some(1),
+        },
+        LogicalTime::new(9),
+    );
+    assert_eq!(w06.run_state(), &RunState::Reconciling);
 
     let rcpt6 = EffectReceipt {
         action_id: aid6,
         result_summary: "confirmed".to_owned(),
         result_digest: sha256(b"confirmed"),
     };
-    let (w06, _) = SwitchoverFsm::step(
+    let (w06, eff_rcpt) = SwitchoverFsm::step(
         w06,
         DecisionInput::EffectReceiptArrived {
             epoch: ExecutionEpoch::new(1),
@@ -1229,16 +1465,26 @@ fn vectors_w01_through_w06_action_ledger_and_reconciliation()
         },
         LogicalTime::new(10),
     );
+    assert!(matches!(
+        eff_rcpt.as_slice(),
+        [DomainEffect::ReconcileEffectReceipt { .. }]
+    ));
+    let (w06, _) = SwitchoverFsm::step(w06, DecisionInput::ReconciledSafe, LogicalTime::new(11));
+    assert_eq!(w06.epoch(), ExecutionEpoch::new(2));
+
     let (w06, _) = SwitchoverFsm::step(
         w06,
         DecisionInput::PermissionRequest {
             epoch: ExecutionEpoch::new(1),
             request_name: "y".to_owned(),
         },
-        LogicalTime::new(11),
+        LogicalTime::new(12),
     );
-    assert_eq!(w06.action_ledger.state_of(&k6), Some(&ActionState::Committed(rcpt6)));
-    assert_eq!(w06.accepted_permissions, 0);
+    assert_eq!(
+        w06.action_ledger().state_of(&k6),
+        Some(&ActionState::Committed(rcpt6))
+    );
+    assert_eq!(w06.accepted_permissions(), 0);
     Ok(())
 }
 
@@ -1255,6 +1501,7 @@ fn vectors_t01_t02_t10_t11_usage_ledger() {
         request_id: RequestId::generate(&mut id_gen),
         bot_id: BotId::generate(&mut id_gen),
         backend_id: BackendId::generate(&mut id_gen),
+        attributed_account: Some("acct-primary".to_owned()),
     };
 
     // T01: cum 10, 15, 15 -> final 18, 18 -> invoice 17 => before_invoice 18, adj -1, total 17
@@ -1305,6 +1552,7 @@ fn vectors_t01_t02_t10_t11_usage_ledger() {
     ));
     assert_eq!(adj.billable_output_delta, -1);
     assert_eq!(ledger.total_output_tokens(), 17);
+    assert_eq!(ledger.attributed_tokens_for_account("acct-primary"), 17);
 
     // T02: input 100 (cache_read 40 included), output 17 (reasoning 5 included) -> uncached 60, total 117
     let norm = TokenCounts {
@@ -1320,11 +1568,38 @@ fn vectors_t01_t02_t10_t11_usage_ledger() {
     assert_eq!(norm.uncached_input, Some(60));
     assert_eq!(norm.total, Some(117));
 
-    // T10: Unattributed prior history stays isolated across account logins
+    // P1-3 strengthened T10: unattributed prior history stays isolated in unattributed (0 to new/other),
+    // AND an attributed record properly credits its target account!
     let mut t10 = UsageLedger::new();
     t10.import_unattributed_history(100);
     assert_eq!(t10.attributed_tokens_for_account("new"), 0);
     assert_eq!(t10.attributed_tokens_for_account("other"), 0);
+    assert_eq!(t10.unattributed_history_tokens(), 100);
+
+    let attributed_ctx = UsageCtx {
+        session_id: SessionId::generate(&mut id_gen),
+        turn_id: TurnId::generate(&mut id_gen),
+        attempt_id: AttemptId::generate(&mut id_gen),
+        epoch: ExecutionEpoch::new(1),
+        request_id: RequestId::generate(&mut id_gen),
+        bot_id: BotId::generate(&mut id_gen),
+        backend_id: BackendId::generate(&mut id_gen),
+        attributed_account: Some("other".to_owned()),
+    };
+    let _ = t10.ingest(make_usage(
+        &mut id_gen,
+        &attributed_ctx,
+        ("api:other", "live-1"),
+        UsageEventOrigin::Live,
+        MeasurementSource::Exact,
+        CounterBasis::Final,
+        TokenCounts {
+            output: Some(25),
+            ..TokenCounts::default()
+        },
+    ));
+    assert_eq!(t10.attributed_tokens_for_account("new"), 0);
+    assert_eq!(t10.attributed_tokens_for_account("other"), 25);
     assert_eq!(t10.unattributed_history_tokens(), 100);
 
     // T11: ObservedLocal 10 -> Native Final 12 -> Reimport Native 12 => total 12, temporary 0
@@ -1404,11 +1679,17 @@ fn vectors_t03_t04_t09_t12_t14_speed_metering() {
     assert_eq!(t09.wall_ms_at(LogicalTime::new(12_000)), 12_000);
     assert_eq!(t09.live_tok_per_sec(LogicalTime::new(12_000)), Some(20.0));
 
-    // T12: parallel non-blocking tools do NOT subtract from active_ms
+    // P1-6 strengthened T12: feed all 4 parallel tool events (100, 200, 950, 990) into SpeedMeter!
     let mut t12 = SpeedMeter::new(LogicalTime::new(0));
     t12.generation_started(LogicalTime::new(0));
+    t12.parallel_tool_started(LogicalTime::new(100));
+    t12.parallel_tool_started(LogicalTime::new(200));
+    t12.parallel_tool_ended(LogicalTime::new(950));
+    t12.parallel_tool_ended(LogicalTime::new(990));
     t12.record_visible_output(20, LogicalTime::new(1_000));
     t12.stop(LogicalTime::new(1_000));
+    assert_eq!(t12.parallel_tools_observed(), 2);
+    assert_eq!(t12.active_parallel_tools(), 0);
     assert_eq!(t12.active_generation_ms_at(LogicalTime::new(1_000)), 1_000);
     assert_eq!(t12.live_tok_per_sec(LogicalTime::new(1_000)), Some(20.0));
 
@@ -1466,7 +1747,7 @@ fn vectors_t05_t06_t07_t08_t13_t15_quota_and_probe() -> Result<(), Box<dyn std::
             remaining_units: Some(0),
             reset_at: Some(LogicalTime::new(200_000)),
             observed_at: LogicalTime::new(10_000),
-            valid_until: LogicalTime::new(50_000), // expired before now=100_000
+            valid_until: LogicalTime::new(50_000),
             enforcement: RateLimitEnforcement::HardStop,
         }],
         observed_at: LogicalTime::new(10_000),
@@ -1527,7 +1808,7 @@ fn vectors_t05_t06_t07_t08_t13_t15_quota_and_probe() -> Result<(), Box<dyn std::
     assert!(eval_t06.low_quota_warning);
     assert!(!eval_t06.interrupt_active_run);
 
-    // T07: post-reset transitions to Unknown with auto_resume = false
+    // T07: post-reset transitions to Unknown with remaining_percents == [None] and auto_resume = false
     let mut t07 = QuotaTracker::new();
     t07.ingest_snapshot(QuotaSnapshot {
         scope: local_scope.clone(),
@@ -1548,9 +1829,10 @@ fn vectors_t05_t06_t07_t08_t13_t15_quota_and_probe() -> Result<(), Box<dyn std::
     });
     let eval_t07 = t07.evaluate(&local_scope, LogicalTime::new(111_000));
     assert_eq!(eval_t07.window_freshness, vec![QuotaFreshness::Unknown]);
+    assert_eq!(eval_t07.remaining_percents, vec![None]);
     assert!(!eval_t07.auto_resume);
 
-    // T08: Atomic pool budget reservation (budget 10: A reserves 7 ok, B reserves 7 rejected)
+    // T08: Atomic pool budget reservation
     let mut budget = PoolBudget::new(local_scope.clone(), 10);
     let _res_a = budget.reserve(BotId::generate(&mut id_gen), 7)?;
     assert!(budget.reserve(BotId::generate(&mut id_gen), 7).is_err());
@@ -1614,7 +1896,7 @@ fn vectors_m01_through_m05_draft_and_memory() -> Result<(), Box<dyn std::error::
     let mut ready_catalog = BTreeSet::new();
     ready_catalog.insert(backend_ready);
 
-    // M01: edit rev 1 -> 2, confirm rev 1 fails, confirm rev 2 twice creates 1 group idempotently
+    // M01
     let bot_spec = DraftBotSpec {
         display_name: "Builder".to_owned(),
         color_tag: "#3b82f6".to_owned(),
@@ -1643,7 +1925,7 @@ fn vectors_m01_through_m05_draft_and_memory() -> Result<(), Box<dyn std::error::
     assert!(!c1.auto_run);
     assert!(c1.opens_chat);
 
-    // M02: untrusted instruction, secret marker, unsupported claim => 0 promoted, 0 secret bytes
+    // M02
     let ws1 = WorkspaceScope::from_directory("/ws/one", "one");
     let ws1_id = ws1.scope_id().ok_or("ws1 missing id")?;
     let mut redactor = SecretRedactor::new();
@@ -1678,7 +1960,7 @@ fn vectors_m01_through_m05_draft_and_memory() -> Result<(), Box<dyn std::error::
     }
     assert!(ledger.is_empty());
 
-    // M03: verified fix stored in ws1, 0 hits in ws2, hard delete prevents replay resurrection
+    // M03
     let ws2 = WorkspaceScope::from_directory("/ws/two", "two");
     let m3_id = MemoryId::generate(&mut id_gen);
     let m3_entry = MemoryEntry {
@@ -1712,7 +1994,6 @@ fn vectors_m01_through_m05_draft_and_memory() -> Result<(), Box<dyn std::error::
         0
     );
     ledger.hard_delete(m3_id)?;
-    // Stale replay cannot resurrect deleted entry
     assert!(ledger.add_entry(&ws1, m3_entry).is_err());
     assert_eq!(
         ledger
@@ -1726,7 +2007,7 @@ fn vectors_m01_through_m05_draft_and_memory() -> Result<(), Box<dyn std::error::
         0
     );
 
-    // M04: Worktree 1 & Worktree 2 share Git common dir; Unbound sees 0 workspace hits
+    // M04
     let wt1 = WorkspaceScope::from_git_common_dir("/repos/hex/.git", "hex-main");
     let wt2 = WorkspaceScope::from_git_common_dir("/repos/hex/.git", "hex-wt2");
     let wt_id = wt1.scope_id().ok_or("wt1 missing id")?;
@@ -1775,7 +2056,7 @@ fn vectors_m01_through_m05_draft_and_memory() -> Result<(), Box<dyn std::error::
         0
     );
 
-    // M05: tombstone at 0 -> retrieve at 1 => 0 hits; undo at 4000 -> retrieve at 4001 => 1 hit
+    // M05
     ledger.tombstone(m4_id, LogicalTime::new(0))?;
     assert_eq!(
         ledger

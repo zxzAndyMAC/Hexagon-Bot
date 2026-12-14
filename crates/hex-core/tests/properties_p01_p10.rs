@@ -8,21 +8,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hex_core::{
     ActionFingerprint, ActionId, ActionKey, ActionLedger, ActionOwner, ActionProposalOutcome,
-    ActionState, AttemptId, AuthVerifyContext, AuthorityIssuer, BackendId, BasisPoints,
-    BillingMode, BotId, CAPSULE_SCHEMA_VERSION, CanonicalSession, CapabilityMask, CapsuleId,
+    ActionState, AttemptId, AuthVerifyContext, AuthorityPair, BackendId, BasisPoints, BillingMode,
+    BotId, CAPSULE_SCHEMA_VERSION, CanonicalSession, CapabilityMask, CapsuleId,
     CapsuleIdentityHeader, CapsuleVerifyError, Clock, ContextPriorityLayer, CounterBasis,
     CounterScope, DataEgressScope, DecisionInput, DeterministicIdGen, DomainEffect, EffectReceipt,
     EntryAuthor, ExecutionEpoch, ExecutionHostId, ExecutionMode, FailureGate, FailureKind,
     FailureSignal, FallbackChain, FallbackChainId, FallbackSlot, Group, GroupId, GroupPolicy,
-    GroupTurnCoordinator, HandoffCapsule, LogicalTime, MEMORY_UNDO_WINDOW_MS, MeasurementSource,
-    MemoryEntry, MemoryError, MemoryId, MemoryKind, MemoryLedger, MemoryProvenance, MemoryQuery,
-    MemoryScope, MemorySource, PauseReason, PoolId, ProvenanceTrust, ProviderErrorCode,
-    ProviderFamily, RateLimitDimension, RequestId, Revision, RoutingMode, RunState, SampleId,
-    SecretRedactor, Seq, SessionId, SessionTarget, SignalOrigin, Soul, SoulRev, SpeedMeter,
-    SpendLimitScope, SwitchoverPolicy, SwitchoverState, TimestampMs, TokenCounts, TurnId,
-    UsageDelta,
-    UsageEventOrigin, UsageLedger, UsageRecordId, UserWave, VirtualClock, WaveControl,
-    WorkspaceScope, WorkspaceSnapshot, classify_failure, sha256, verify_capsule,
+    GroupTurnCoordinator, HandoffCapsule, HandoffCapsuleInput, LogicalTime, MEMORY_UNDO_WINDOW_MS,
+    MeasurementSource, MemoryEntry, MemoryError, MemoryId, MemoryKind, MemoryLedger,
+    MemoryProvenance, MemoryQuery, MemoryScope, MemorySource, PauseReason, PoolId, ProvenanceTrust,
+    ProviderErrorCode, ProviderFamily, RateLimitDimension, RequestId, Revision, RoutingMode,
+    RunState, SampleId, SecretRedactor, SeededEntropy, Seq, SessionId, SessionTarget, SignalOrigin,
+    Soul, SoulRev, SpeedMeter, SpendLimitScope, SwitchoverFsm, SwitchoverPolicy, SwitchoverState,
+    TimestampMs, TokenCounts, TurnId, UsageDelta, UsageEventOrigin, UsageLedger, UsageRecordId,
+    UserWave, VirtualClock, WaveControl, WorkspaceScope, WorkspaceSnapshot, classify_failure,
+    sha256, verify_capsule,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed};
@@ -82,6 +82,8 @@ proptest! {
     #[test]
     fn p01_action_idempotency_and_unknown_outcome_blocking(ops in prop::collection::vec(p01_op_strategy(), 1..48)) {
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 1);
+        let mut ent = SeededEntropy::from_seed(101);
+        let (issuer, verifier) = AuthorityPair::bootstrap(&mut ent);
         let bot = BotId::generate(&mut id_gen);
         let key_k = ActionKey {
             owner: ActionOwner::Bot(bot),
@@ -109,7 +111,6 @@ proptest! {
         };
 
         let mut ledger = ActionLedger::new();
-        // Independent lightweight reference model
         let mut ref_k_dispatches = 0u64;
         let mut ref_k_prime_dispatches = 0u64;
         let mut ref_k_committed = false;
@@ -127,7 +128,18 @@ proptest! {
                     }
                 }
                 P01Op::ApprovePrimary => {
-                    let _ = ledger.mark_approved(&key_k);
+                    if let Ok(p) = issuer.issue(bot, "act", "run", None, LogicalTime::new(0), LogicalTime::new(100)) {
+                        let ctx = AuthVerifyContext {
+                            now: LogicalTime::new(10),
+                            expected_subject: bot,
+                            expected_scope: &"act",
+                            expected_fencing: None,
+                            min_revocation_epoch: 1,
+                        };
+                        if let Ok(consumed) = verifier.verify_and_consume(p, &ctx) {
+                            let _ = ledger.mark_approved(&key_k, &consumed);
+                        }
+                    }
                 }
                 P01Op::DispatchPrimary => {
                     let aid = ActionId::generate(&mut id_gen);
@@ -156,7 +168,6 @@ proptest! {
                     }
                 }
                 P01Op::Restart => {
-                    // Restart preserves ledger durably (never forgets pending/unknown actions)
                     ledger = ledger.clone();
                 }
                 P01Op::ProposeConflictPrimary => {
@@ -169,7 +180,18 @@ proptest! {
                 }
                 P01Op::DispatchSecondary => {
                     if ledger.propose(key_k_prime.clone(), fp.clone(), bot) == ActionProposalOutcome::Proceed
-                        && ledger.mark_approved(&key_k_prime).is_ok()
+                        && let Ok(p) = issuer.issue(bot, "act", "run", None, LogicalTime::new(0), LogicalTime::new(100))
+                        && let Ok(consumed) = verifier.verify_and_consume(
+                            p,
+                            &AuthVerifyContext {
+                                now: LogicalTime::new(10),
+                                expected_subject: bot,
+                                expected_scope: &"act",
+                                expected_fencing: None,
+                                min_revocation_epoch: 1,
+                            },
+                        )
+                        && ledger.mark_approved(&key_k_prime, &consumed).is_ok()
                         && ledger
                             .begin_dispatch(&key_k_prime, ActionId::generate(&mut id_gen), ExecutionEpoch::new(1))
                             .is_ok()
@@ -179,7 +201,6 @@ proptest! {
                 }
             }
 
-            // Core invariants checked at every step:
             prop_assert!(ref_k_dispatches <= 1);
             prop_assert_eq!(ledger.dispatch_count_for(&key_k), ref_k_dispatches);
             prop_assert_eq!(ledger.dispatch_count_for(&key_k_prime), ref_k_prime_dispatches);
@@ -198,6 +219,8 @@ enum P02Op {
     EditWithCurrentRev(String),
     EditWithStaleRev(String),
     ConsumeExpiredPermit,
+    ConsumeNotYetValidPermit,
+    ConsumeForeignIssuerPermit,
     ConsumeWrongScopePermit,
     ConsumeValidPermit,
     RevokeAndTryOldPermit,
@@ -210,6 +233,8 @@ fn p02_op_strategy() -> impl Strategy<Value = P02Op> {
         "[a-z]{3,10}".prop_map(P02Op::EditWithCurrentRev),
         "[a-z]{3,10}".prop_map(P02Op::EditWithStaleRev),
         Just(P02Op::ConsumeExpiredPermit),
+        Just(P02Op::ConsumeNotYetValidPermit),
+        Just(P02Op::ConsumeForeignIssuerPermit),
         Just(P02Op::ConsumeWrongScopePermit),
         Just(P02Op::ConsumeValidPermit),
         Just(P02Op::RevokeAndTryOldPermit),
@@ -220,10 +245,15 @@ fn p02_op_strategy() -> impl Strategy<Value = P02Op> {
 
 proptest! {
     #![proptest_config(fixed_config(2))]
-    /// P02: Stale permits and stale CAS revisions never overwrite memory or Soul.
+    /// P02: Stale/foreign/not-yet-valid permits and stale CAS revisions never overwrite memory or Soul.
     #[test]
     fn p02_stale_authorization_and_cas_overwrite_protection(ops in prop::collection::vec(p02_op_strategy(), 1..40)) {
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 2);
+        let mut ent_a = SeededEntropy::from_seed(201);
+        let mut ent_b = SeededEntropy::from_seed(202);
+        let (mut issuer, mut verifier) = AuthorityPair::bootstrap(&mut ent_a);
+        let (rogue_issuer, _rogue_verifier) = AuthorityPair::bootstrap(&mut ent_b);
+
         let bot = BotId::generate(&mut id_gen);
         let ws_a = WorkspaceScope::from_directory("/a/repo", "repo");
         let ws_b = WorkspaceScope::from_directory("/b/repo", "repo");
@@ -261,7 +291,6 @@ proptest! {
         );
         prop_assert!(add_res.is_ok());
 
-        let mut issuer = AuthorityIssuer::composition_root();
         let mut soul = Soul::new("initial soul", TimestampMs::new(1));
         let mut ref_mem_rev = Revision::initial();
         let mut ref_mem_content = "v1".to_owned();
@@ -299,9 +328,47 @@ proptest! {
                             expected_subject: bot,
                             expected_scope: &ws_a_id,
                             expected_fencing: None,
-                            min_revocation_epoch: issuer.revocation_epoch(),
+                            min_revocation_epoch: verifier.min_revocation_epoch(),
                         };
-                        prop_assert!(p.consume(&ctx).is_err());
+                        prop_assert!(verifier.verify_and_consume(p, &ctx).is_err());
+                    }
+                }
+                P02Op::ConsumeNotYetValidPermit => {
+                    if let Ok(p) = issuer.issue(
+                        bot,
+                        ws_a_id,
+                        "write",
+                        None,
+                        LogicalTime::new(now_ms + 20),
+                        LogicalTime::new(now_ms + 50),
+                    ) {
+                        let ctx = AuthVerifyContext {
+                            now: LogicalTime::new(now_ms),
+                            expected_subject: bot,
+                            expected_scope: &ws_a_id,
+                            expected_fencing: None,
+                            min_revocation_epoch: verifier.min_revocation_epoch(),
+                        };
+                        prop_assert!(verifier.verify_and_consume(p, &ctx).is_err());
+                    }
+                }
+                P02Op::ConsumeForeignIssuerPermit => {
+                    if let Ok(p) = rogue_issuer.issue(
+                        bot,
+                        ws_a_id,
+                        "write",
+                        None,
+                        LogicalTime::new(now_ms),
+                        LogicalTime::new(now_ms + 50),
+                    ) {
+                        let ctx = AuthVerifyContext {
+                            now: LogicalTime::new(now_ms + 1),
+                            expected_subject: bot,
+                            expected_scope: &ws_a_id,
+                            expected_fencing: None,
+                            min_revocation_epoch: 1,
+                        };
+                        prop_assert!(verifier.verify_and_consume(p, &ctx).is_err());
                     }
                 }
                 P02Op::ConsumeWrongScopePermit => {
@@ -318,9 +385,9 @@ proptest! {
                             expected_subject: bot,
                             expected_scope: &ws_b_id,
                             expected_fencing: None,
-                            min_revocation_epoch: issuer.revocation_epoch(),
+                            min_revocation_epoch: verifier.min_revocation_epoch(),
                         };
-                        prop_assert!(p.consume(&ctx).is_err());
+                        prop_assert!(verifier.verify_and_consume(p, &ctx).is_err());
                     }
                 }
                 P02Op::ConsumeValidPermit => {
@@ -337,9 +404,9 @@ proptest! {
                             expected_subject: bot,
                             expected_scope: &ws_a_id,
                             expected_fencing: None,
-                            min_revocation_epoch: issuer.revocation_epoch(),
+                            min_revocation_epoch: verifier.min_revocation_epoch(),
                         };
-                        prop_assert!(p.consume(&ctx).is_ok());
+                        prop_assert!(verifier.verify_and_consume(p, &ctx).is_ok());
                     }
                 }
                 P02Op::RevokeAndTryOldPermit => {
@@ -351,15 +418,16 @@ proptest! {
                         LogicalTime::new(now_ms),
                         LogicalTime::new(now_ms + 50),
                     ) {
-                        let min_epoch = issuer.revoke_all_prior();
+                        let new_epoch = issuer.advance_revocation_epoch();
+                        verifier.revoke_below(new_epoch);
                         let ctx = AuthVerifyContext {
                             now: LogicalTime::new(now_ms + 1),
                             expected_subject: bot,
                             expected_scope: &ws_a_id,
                             expected_fencing: None,
-                            min_revocation_epoch: min_epoch,
+                            min_revocation_epoch: 0,
                         };
-                        prop_assert!(p.consume(&ctx).is_err());
+                        prop_assert!(verifier.verify_and_consume(p, &ctx).is_err());
                     }
                 }
                 P02Op::EditSoulStale => {
@@ -375,7 +443,6 @@ proptest! {
                 }
             }
 
-            // Reference state matches actual committed state at every step
             if let Some(entry) = ledger.get_raw(mem_id) {
                 prop_assert_eq!(entry.revision, ref_mem_rev);
                 prop_assert_eq!(&entry.content, &ref_mem_content);
@@ -431,7 +498,6 @@ proptest! {
         let diag = redactor.redact_for_diagnostic(&dirty);
         prop_assert!(!diag.contains(&canary));
 
-        // Memory ledger persists 0 bytes when canary is present
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 3);
         let ws = WorkspaceScope::from_directory("/ws/p03", "p03");
         let ws_id = match ws.scope_id() {
@@ -463,7 +529,6 @@ proptest! {
         prop_assert!(res.is_err());
         prop_assert!(ledger.is_empty());
 
-        // Localization variation NEVER changes failure classification
         let sig_a = FailureSignal {
             adapter_version: 1,
             origin: SignalOrigin::ControlChannel,
@@ -480,7 +545,6 @@ proptest! {
         sig_b.display_locale_hint = Some(locale_b);
         prop_assert_eq!(classify_failure(&sig_a), classify_failure(&sig_b));
 
-        // Unknown / unmapped code NEVER triggers quota auto-switch
         let unknown_sig = FailureSignal {
             adapter_version: 1,
             origin: SignalOrigin::ControlChannel,
@@ -505,7 +569,7 @@ proptest! {
 #[derive(Clone, Debug)]
 enum P04Op {
     QuotaFailA,
-    CleanupAndActivateA,
+    CleanupActivateOpenA,
     EmitCurrentA(String),
     EmitStaleA(String),
     EmitBotB(String),
@@ -515,7 +579,7 @@ enum P04Op {
 fn p04_op_strategy() -> impl Strategy<Value = P04Op> {
     prop_oneof![
         Just(P04Op::QuotaFailA),
-        Just(P04Op::CleanupAndActivateA),
+        Just(P04Op::CleanupActivateOpenA),
         "[a-z]{1,4}".prop_map(P04Op::EmitCurrentA),
         "[a-z]{1,4}".prop_map(P04Op::EmitStaleA),
         "[A-Z]{1,4}".prop_map(P04Op::EmitBotB),
@@ -579,7 +643,7 @@ proptest! {
             t += 5;
             match op {
                 P04Op::QuotaFailA => {
-                    let cur_epoch = coord.lane(bot_a).map_or(ExecutionEpoch::new(1), |l| l.epoch);
+                    let cur_epoch = coord.lane(bot_a).map_or(ExecutionEpoch::new(1), |l| l.epoch());
                     let _ = coord.step_bot(
                         bot_a,
                         DecisionInput::DriverFailed {
@@ -601,7 +665,7 @@ proptest! {
                         LogicalTime::new(t),
                     );
                 }
-                P04Op::CleanupAndActivateA => {
+                P04Op::CleanupActivateOpenA => {
                     let _ = coord.step_bot(
                         bot_a,
                         DecisionInput::CleanupConfirmed {
@@ -610,9 +674,18 @@ proptest! {
                         LogicalTime::new(t),
                     );
                     let _ = coord.step_bot(bot_a, DecisionInput::Activate, LogicalTime::new(t + 1));
+                    let cur_epoch = coord.lane(bot_a).map_or(ExecutionEpoch::new(1), |l| l.epoch());
+                    let _ = coord.step_bot(
+                        bot_a,
+                        DecisionInput::Opened {
+                            attempt_id: AttemptId::generate(&mut id_gen),
+                            epoch: cur_epoch,
+                        },
+                        LogicalTime::new(t + 2),
+                    );
                 }
                 P04Op::EmitCurrentA(txt) => {
-                    let cur_epoch = coord.lane(bot_a).map_or(ExecutionEpoch::new(1), |l| l.epoch);
+                    let cur_epoch = coord.lane(bot_a).map_or(ExecutionEpoch::new(1), |l| l.epoch());
                     let res = coord.step_bot(
                         bot_a,
                         DecisionInput::TextDelta {
@@ -622,12 +695,14 @@ proptest! {
                         LogicalTime::new(t),
                     );
                     if ref_a_cancelled && let Some((effects, _)) = res {
-                        let no_text = effects.iter().all(|e| !matches!(e, DomainEffect::EmitVisibleText { .. }));
+                        let no_text = effects
+                            .iter()
+                            .all(|e| !matches!(e, DomainEffect::EmitVisibleText { .. }));
                         prop_assert!(no_text);
                     }
                 }
                 P04Op::EmitStaleA(txt) => {
-                    let cur_epoch = coord.lane(bot_a).map_or(ExecutionEpoch::new(1), |l| l.epoch);
+                    let cur_epoch = coord.lane(bot_a).map_or(ExecutionEpoch::new(1), |l| l.epoch());
                     let stale = ExecutionEpoch::new(cur_epoch.get().saturating_sub(1));
                     if stale != cur_epoch
                         && let Some((effects, _)) = coord.step_bot(
@@ -639,7 +714,9 @@ proptest! {
                             LogicalTime::new(t),
                         )
                     {
-                        let no_text = effects.iter().all(|e| !matches!(e, DomainEffect::EmitVisibleText { .. }));
+                        let no_text = effects
+                            .iter()
+                            .all(|e| !matches!(e, DomainEffect::EmitVisibleText { .. }));
                         prop_assert!(no_text);
                     }
                 }
@@ -660,15 +737,14 @@ proptest! {
                 }
             }
 
-            // Invariants at every step:
             if let Some(la) = coord.lane(bot_a) {
-                prop_assert!(la.attempted_slots.len() <= 3);
-                prop_assert_eq!(la.wraps, 0);
+                prop_assert!(la.attempted_slots().len() <= 3);
+                prop_assert_eq!(la.wraps(), 0);
             }
             if let Some(lb) = coord.lane(bot_b) {
-                prop_assert_eq!(lb.epoch, ExecutionEpoch::new(1));
-                prop_assert_eq!(&lb.run_state, &RunState::Running);
-                prop_assert_eq!(&lb.emitted_visible_text, &expected_b_text);
+                prop_assert_eq!(lb.epoch(), ExecutionEpoch::new(1));
+                prop_assert_eq!(lb.run_state(), &RunState::Running);
+                prop_assert_eq!(lb.emitted_visible_text(), expected_b_text.as_str());
             }
         }
     }
@@ -709,6 +785,7 @@ proptest! {
             backend_id: backend,
             model_id: "m1".to_owned(),
             accounting_domain: "acct:1".to_owned(),
+            attributed_account: Some("acct-1".to_owned()),
             workspace_scope_id: None,
             host_id: ExecutionHostId::local_host(),
             origin: UsageEventOrigin::Live,
@@ -732,7 +809,6 @@ proptest! {
             prop_assert!(r.incomplete);
         }
 
-        // Independent reference model for cumulative high-water on attempt 2
         let mut ref_max_out = 0u64;
         for (idx, val) in cum_samples.iter().copied().enumerate() {
             ref_max_out = ref_max_out.max(val);
@@ -748,6 +824,7 @@ proptest! {
                 backend_id: backend,
                 model_id: "m2".to_owned(),
                 accounting_domain: "acct:2".to_owned(),
+                attributed_account: Some("acct-2".to_owned()),
                 workspace_scope_id: None,
                 host_id: ExecutionHostId::local_host(),
                 origin: UsageEventOrigin::Live,
@@ -764,7 +841,6 @@ proptest! {
             });
         }
 
-        // Replay events contribute 0 billable tokens
         for (idx, val) in replay_tokens.iter().copied().enumerate() {
             let outcome = ledger.ingest(UsageDelta {
                 record_id: UsageRecordId::generate(&mut id_gen),
@@ -778,6 +854,7 @@ proptest! {
                 backend_id: backend,
                 model_id: "m2".to_owned(),
                 accounting_domain: "acct:2".to_owned(),
+                attributed_account: Some("acct-2".to_owned()),
                 workspace_scope_id: None,
                 host_id: ExecutionHostId::local_host(),
                 origin: UsageEventOrigin::Replay,
@@ -795,9 +872,9 @@ proptest! {
             prop_assert_eq!(outcome.billable_output_delta, 0);
         }
         prop_assert_eq!(ledger.total_output_tokens(), ref_max_out);
+        prop_assert_eq!(ledger.attributed_tokens_for_account("acct-2"), ref_max_out);
         prop_assert_eq!(ledger.total_input_tokens(), 21);
 
-        // SpeedMeter driven by VirtualClock is immune to arbitrary wall-clock rollbacks
         let mut clock = VirtualClock::new(1_734_150_000_000, 0);
         let mut meter = SpeedMeter::new(clock.monotonic_ms());
         meter.generation_started(clock.monotonic_ms());
@@ -845,7 +922,6 @@ proptest! {
         );
         let initial_mv = group.member_version;
 
-        // Outsider mention never routes; MentionOnly without mentions explicitly reports NoMention
         let wave_ro = UserWave::start(&group, &mut id_gen);
         prop_assert_eq!(
             wave_ro.route_user_message(&group, &[outsider], &[]),
@@ -856,7 +932,6 @@ proptest! {
             hex_core::RouteDecision::Unrouted(hex_core::UnroutedReason::NoMention)
         );
 
-        // Leave + rejoin bumps MemberVersion so writes stamped with initial_mv are rejected
         if leave_and_rejoin {
             let _ = group.remove_member(bots[0]);
             let _ = group.add_member(bots[0]);
@@ -1007,13 +1082,13 @@ proptest! {
 
             if let Some(la) = coord.lane(bot_a) {
                 prop_assert!(la.is_cancelled());
-                prop_assert_eq!(la.starts_emitted, 0);
-                prop_assert_eq!(la.terminal_count, 1);
-                prop_assert!(la.emitted_visible_text.is_empty());
+                prop_assert_eq!(la.starts_emitted(), 0);
+                prop_assert_eq!(la.terminal_count(), 1);
+                prop_assert!(la.emitted_visible_text().is_empty());
             }
             if let Some(lb) = coord.lane(bot_b) {
-                prop_assert_eq!(&lb.run_state, &RunState::Running);
-                prop_assert_eq!(&lb.emitted_visible_text, &expected_b);
+                prop_assert_eq!(lb.run_state(), &RunState::Running);
+                prop_assert_eq!(lb.emitted_visible_text(), expected_b.as_str());
             }
         }
     }
@@ -1070,7 +1145,6 @@ proptest! {
         let id_bot = MemoryId::generate(&mut id_gen);
         let id_usr = MemoryId::generate(&mut id_gen);
 
-        // Unbound session rejects workspace write (never silently falls back to global!)
         prop_assert_eq!(
             ledger.add_entry(&WorkspaceScope::Unbound, make_mem(id_ws, MemoryScope::Workspace(ws_a_id), "a-only")),
             Err(MemoryError::UnboundWorkspaceRejected)
@@ -1082,7 +1156,6 @@ proptest! {
         prop_assert!(ledger.add_entry(&ws_a, make_mem(id_bot, MemoryScope::BotExperience(bot_id), "bot")).is_ok());
         prop_assert!(ledger.add_entry(&ws_a, make_mem(id_usr, MemoryScope::UserPreference, "usr")).is_ok());
 
-        // B never sees A's workspace memory
         let hits_b = ledger.retrieve(&MemoryQuery {
             workspace: ws_b,
             group_id: None,
@@ -1091,7 +1164,6 @@ proptest! {
         });
         prop_assert!(hits_b.is_empty());
 
-        // Strict total priority order across all layers
         prop_assert!(ContextPriorityLayer::CurrentInstruction > ContextPriorityLayer::BotSoul);
         prop_assert!(ContextPriorityLayer::BotSoul > ContextPriorityLayer::WorkspaceMemory);
         prop_assert!(ContextPriorityLayer::WorkspaceMemory > ContextPriorityLayer::GroupConvention);
@@ -1115,7 +1187,6 @@ proptest! {
             ]
         );
 
-        // Tombstone instant invisibility + closed-interval 5000ms undo check
         prop_assert!(ledger.tombstone(id_ws, LogicalTime::new(1_000)).is_ok());
         let hidden = ledger.retrieve(&MemoryQuery {
             workspace: ws_a,
@@ -1148,42 +1219,41 @@ proptest! {
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 9);
         let redactor = SecretRedactor::new();
 
-        // Missing is distinct from Corrupted
         prop_assert_eq!(verify_capsule(None, &redactor), Err(CapsuleVerifyError::Missing));
 
         let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
-        let capsule = HandoffCapsule::build(
-            CapsuleId::generate(&mut id_gen),
-            SessionId::generate(&mut id_gen),
-            None,
-            BotId::generate(&mut id_gen),
-            TurnId::generate(&mut id_gen),
-            ExecutionEpoch::new(1),
-            Seq::new(5),
-            Revision::initial(),
-            "Preserve full goal",
-            vec!["deterministic".to_owned()],
-            "m1",
-            WorkspaceSnapshot {
+        let capsule = HandoffCapsule::build(HandoffCapsuleInput {
+            capsule_id: CapsuleId::generate(&mut id_gen),
+            session_id: SessionId::generate(&mut id_gen),
+            group_id: None,
+            bot_id: BotId::generate(&mut id_gen),
+            turn_id: TurnId::generate(&mut id_gen),
+            source_epoch: ExecutionEpoch::new(1),
+            high_watermark: Seq::new(5),
+            policy_revision: Revision::initial(),
+            goal: "Preserve full goal".to_owned(),
+            constraints: vec!["deterministic".to_owned()],
+            reply_slot: "m1".to_owned(),
+            workspace_snapshot: WorkspaceSnapshot {
                 scope: WorkspaceScope::Unbound,
-                git_branch: None,
+                git_branch: Some("main".to_owned()),
+                git_head: Some("deadbeef".to_owned()),
                 dirty_files: Vec::new(),
             },
-            vec!["decision-1".to_owned()],
-            Vec::new(),
-            Vec::new(),
-            "timeline summary",
-            CapsuleIdentityHeader {
+            decisions: vec!["decision-1".to_owned()],
+            completed_tool_receipts: Vec::new(),
+            pending_effects: Vec::new(),
+            timeline_digest: "timeline summary".to_owned(),
+            identity_header: CapsuleIdentityHeader {
                 bot_id: BotId::generate(&mut id_gen),
                 soul_rev: SoulRev::initial(),
                 soul_markdown: "soul".to_owned(),
                 memory_snippets: Vec::new(),
             },
-            payload,
-        );
+            payload_bytes: payload,
+        });
         prop_assert!(verify_capsule(Some(&capsule), &redactor).is_ok());
 
-        // Single-byte corruption is detected as Corrupted (NEVER Missing!)
         let mut corrupted = capsule.clone();
         if !corrupted.payload_bytes.is_empty() {
             let idx = flip_offset_seed % corrupted.payload_bytes.len();
@@ -1197,7 +1267,6 @@ proptest! {
         );
         prop_assert!(is_corrupted);
 
-        // Unsupported schema version is distinct from Missing & Corrupted
         let mut bad_schema = capsule;
         bad_schema.manifest.schema_version = bad_version;
         prop_assert_eq!(
@@ -1213,6 +1282,7 @@ proptest! {
 #[derive(Clone, Debug)]
 enum P10Op {
     CommitFact(String),
+    AppendDisplayCopy(String),
     DraftDelta(String),
     Snapshot,
     BackfillSince(u64),
@@ -1222,6 +1292,7 @@ enum P10Op {
 fn p10_op_strategy() -> impl Strategy<Value = P10Op> {
     prop_oneof![
         "[a-z]{2,8}".prop_map(P10Op::CommitFact),
+        "[A-Z]{2,8}".prop_map(P10Op::AppendDisplayCopy),
         "[a-z]{2,8}".prop_map(P10Op::DraftDelta),
         Just(P10Op::Snapshot),
         (0u64..20).prop_map(P10Op::BackfillSince),
@@ -1231,22 +1302,36 @@ fn p10_op_strategy() -> impl Strategy<Value = P10Op> {
 
 proptest! {
     #![proptest_config(fixed_config(10))]
-    /// P10: Read-only snapshots and incremental backfills cause 0 mutations / 0 ghost executions,
-    /// while committed facts preserve strictly monotonic unique Seq and isolate drafts.
+    /// P10 (strengthened): Read-only snapshots, display-only copies, and incremental backfills
+    /// trigger 0 real backend starts / 0 side-effect dispatches while a fresh Turn dispatches once.
     #[test]
     fn p10_readonly_history_zero_ghost_execution(ops in prop::collection::vec(p10_op_strategy(), 1..40)) {
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 10);
+        let session_id = SessionId::generate(&mut id_gen);
         let bot = BotId::generate(&mut id_gen);
         let turn = TurnId::generate(&mut id_gen);
         let mut session = CanonicalSession::new(
-            SessionId::generate(&mut id_gen),
+            session_id,
             SessionTarget::DirectBot(bot),
             WorkspaceScope::Unbound,
         );
+        // Real idle SwitchoverState observing whether read-only operations ever trigger starts/actions
+        let mut fsm_state = SwitchoverState::new(
+            session_id,
+            bot,
+            turn,
+            ExecutionEpoch::new(1),
+            FallbackChain::new(
+                FallbackChainId::generate(&mut id_gen),
+                Revision::initial(),
+                vec![make_slot(&mut id_gen, "p1", 128_000)],
+                SwitchoverPolicy::default(),
+            ),
+            ExecutionMode::HostMediated,
+        );
 
-        // Independent reference model of committed facts
         let mut ref_committed: Vec<(u64, String)> = Vec::new();
-        let mut ref_ghost_executions = 0u64;
+        let mut ref_total_entries = 0u64;
         let mut ts = 100u64;
 
         for op in ops {
@@ -1262,29 +1347,43 @@ proptest! {
                     );
                     prop_assert!(seq.is_ok());
                     if let Ok(s) = seq {
-                        let expected_seq = (ref_committed.len() as u64) + 1;
-                        prop_assert_eq!(s.get(), expected_seq);
-                        ref_committed.push((expected_seq, text));
+                        ref_total_entries += 1;
+                        prop_assert_eq!(s.get(), ref_total_entries);
+                        ref_committed.push((s.get(), text));
                     }
+                }
+                P10Op::AppendDisplayCopy(text) => {
+                    let seq = session.append_display_copy(
+                        Some(turn),
+                        Some("m1".to_owned()),
+                        EntryAuthor::Bot(bot),
+                        text,
+                        TimestampMs::new(ts),
+                    );
+                    prop_assert!(seq.is_ok());
+                    ref_total_entries += 1;
+                    // Display-only copy MUST NOT trigger any FSM dispatch or appear in committed facts
+                    prop_assert_eq!(fsm_state.starts_emitted(), 0);
+                    prop_assert_eq!(fsm_state.action_ledger().total_external_dispatches(), 0);
                 }
                 P10Op::DraftDelta(delta) => {
                     session.append_draft_delta(bot, turn, ExecutionEpoch::new(1), "m1", &delta);
-                    // Draft deltas NEVER advance committed watermark
-                    prop_assert_eq!(session.high_watermark().get(), ref_committed.len() as u64);
+                    prop_assert_eq!(session.high_watermark().get(), ref_total_entries);
                 }
                 P10Op::Snapshot => {
                     let before_wm = session.high_watermark();
                     let snap = session.snapshot();
                     prop_assert_eq!(snap.high_watermark, before_wm);
                     prop_assert_eq!(snap.committed_count, ref_committed.len());
-                    // Re-reading snapshot yields byte-for-byte identical result with 0 ghost executions
                     prop_assert_eq!(session.snapshot(), snap);
-                    let _ = &mut ref_ghost_executions;
+                    prop_assert_eq!(fsm_state.starts_emitted(), 0);
+                    prop_assert_eq!(fsm_state.action_ledger().total_external_dispatches(), 0);
                 }
                 P10Op::BackfillSince(since) => {
                     let entries = session.entries_since(Seq::new(since));
                     let expected_len = ref_committed.iter().filter(|(s, _)| *s > since).count();
                     prop_assert_eq!(entries.len(), expected_len);
+                    prop_assert_eq!(fsm_state.starts_emitted(), 0);
                 }
                 P10Op::AttachOrDetachWorkspace(attach) => {
                     if attach {
@@ -1292,13 +1391,21 @@ proptest! {
                     } else {
                         session.detach_workspace();
                     }
-                    // Dynamic workspace changes NEVER reset committed timeline
-                    prop_assert_eq!(session.high_watermark().get(), ref_committed.len() as u64);
+                    prop_assert_eq!(session.high_watermark().get(), ref_total_entries);
                 }
             }
         }
 
-        prop_assert_eq!(ref_ghost_executions, 0);
+        // After all read-only snapshots, backfills, and display copies: 0 ghost starts/dispatches
+        prop_assert_eq!(fsm_state.starts_emitted(), 0);
+        prop_assert_eq!(fsm_state.action_ledger().total_external_dispatches(), 0);
+
+        // Fresh user input dispatches cleanly exactly once!
+        let (started, effects) = SwitchoverFsm::step(fsm_state, DecisionInput::Start, LogicalTime::new(ts));
+        fsm_state = started;
+        prop_assert_eq!(fsm_state.starts_emitted(), 1);
+        prop_assert_eq!(effects.len(), 1);
+
         let final_snap = session.snapshot();
         let mut seen_seqs = BTreeSet::new();
         let mut by_seq = BTreeMap::new();

@@ -1,18 +1,28 @@
 //! L1 unforgeable capability permits and opaque secret/runtime handles.
 //!
 //! Security cost model (fail-closed):
-//! - False negative (rejecting an expired/mismatched permit): costs one re-authorization step.
+//! - False negative (rejecting an expired, not-yet-valid, or mismatched permit):
+//!   costs one re-authorization step.
 //! - False positive (accepting a forged, replayed, or cross-scope permit): causes an
 //!   unreviewed external side effect or credential leak.
 //!
-//! Therefore all constructors are sealed behind composition-root issuers, permits are
-//! linear (`!Clone`, `!Copy`) and consumed once against monotonic [`LogicalTime`], and
-//! secret/runtime handles omit `Debug` and `Display` so they cannot leak into logs.
+//! All capability issuers and verifiers are minted strictly as cryptographic pairs
+//! via [`AuthorityPair::bootstrap`] and [`PlatformHandlePair::bootstrap`] using injected
+//! [`Entropy`]. Each pair shares a private 256-bit seal (`!Clone`, `!Copy`, `!Debug`, `!Display`),
+//! so no caller can forge permits or platform handles without holding the paired issuer.
 
 use core::fmt;
 
 use crate::id::{BackendId, BotId, ExecutionEpoch, ExecutionHostId, SessionId, TurnId, UuidV7};
-use crate::time::LogicalTime;
+use crate::time::{Entropy, LogicalTime};
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
 
 /// Generation fence tying an execution attempt to a single `(session, bot, turn, epoch)` lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -40,9 +50,14 @@ impl FencingToken {
     }
 }
 
-/// Errors produced when verifying and consuming an [`Authorized`] permit.
+/// Errors produced when verifying and consuming an [`Authorized`] permit or platform handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthError {
+    UntrustedIssuer,
+    NotYetValid {
+        now: LogicalTime,
+        issued_at: LogicalTime,
+    },
     Expired {
         now: LogicalTime,
         expires_at: LogicalTime,
@@ -60,6 +75,10 @@ pub enum AuthError {
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UntrustedIssuer => f.write_str("permit or handle was not minted by trusted issuer"),
+            Self::NotYetValid { now, issued_at } => {
+                write!(f, "permit not yet valid (now={now} < issued_at={issued_at})")
+            }
             Self::Expired { now, expires_at } => {
                 write!(f, "permit expired at {expires_at} (now={now})")
             }
@@ -92,12 +111,13 @@ pub struct AuthVerifyContext<'a, Scope> {
 
 /// Single-use, unforgeable authorization permit (`!Clone`, `!Copy`).
 ///
-/// Cannot be constructed as a plain struct literal outside `hex_core::auth`:
+/// Cannot be constructed as a plain struct literal outside `hex_core::auth` (`E0451`):
 /// ```compile_fail,E0451
 /// use hex_core::{Authorized, BotId, DeterministicIdGen, LogicalTime};
 /// let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 1);
 /// let bot = BotId::generate(&mut id_gen);
 /// let _ = Authorized {
+///     seal: [0u8; 32],
 ///     subject: bot,
 ///     scope: "ws-a",
 ///     op: "write",
@@ -110,10 +130,13 @@ pub struct AuthVerifyContext<'a, Scope> {
 ///
 /// Cannot be reused after consumption (`E0382`):
 /// ```compile_fail,E0382
-/// use hex_core::{AuthVerifyContext, AuthorityIssuer, BotId, DeterministicIdGen, LogicalTime};
+/// use hex_core::{
+///     AuthVerifyContext, AuthorityPair, BotId, DeterministicIdGen, LogicalTime, SeededEntropy,
+/// };
 /// let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 1);
+/// let mut entropy = SeededEntropy::from_seed(1);
+/// let (issuer, verifier) = AuthorityPair::bootstrap(&mut entropy);
 /// let bot = BotId::generate(&mut id_gen);
-/// let issuer = AuthorityIssuer::composition_root();
 /// let permit = issuer
 ///     .issue(bot, "ws-a", "write", None, LogicalTime::new(0), LogicalTime::new(100))
 ///     .ok();
@@ -123,13 +146,28 @@ pub struct AuthVerifyContext<'a, Scope> {
 ///         expected_subject: bot,
 ///         expected_scope: &"ws-a",
 ///         expected_fencing: None,
-///         min_revocation_epoch: 0,
+///         min_revocation_epoch: 1,
 ///     };
-///     let _ = permit.consume(&ctx);
-///     let _ = permit.consume(&ctx);
+///     let _ = verifier.verify_and_consume(permit, &ctx);
+///     let _ = verifier.verify_and_consume(permit, &ctx);
 /// }
 /// ```
+///
+/// Intentionally `!Clone` (`E0277`):
+/// ```compile_fail,E0277
+/// use hex_core::Authorized;
+/// fn require_clone<T: Clone>() {}
+/// require_clone::<Authorized<&'static str, &'static str>>();
+/// ```
+///
+/// Intentionally `!Copy` (`E0277`):
+/// ```compile_fail,E0277
+/// use hex_core::Authorized;
+/// fn require_copy<T: Copy>() {}
+/// require_copy::<Authorized<&'static str, &'static str>>();
+/// ```
 pub struct Authorized<Scope, Op> {
+    seal: [u8; 32],
     subject: BotId,
     scope: Scope,
     op: Op,
@@ -175,48 +213,21 @@ impl<Scope, Op> Authorized<Scope, Op> {
         self.revocation_epoch
     }
 
-    /// Atomically verifies monotonic TTL, revocation epoch, subject, scope, and
-    /// fencing token, consuming `self` so the permit cannot be replayed.
-    pub fn consume(
+    /// Consumes `self` through the paired [`AuthVerifier`].
+    pub fn consume_with(
         self,
+        verifier: &AuthVerifier,
         ctx: &AuthVerifyContext<'_, Scope>,
     ) -> Result<ConsumedPermit<Scope, Op>, AuthError>
     where
         Scope: PartialEq,
     {
-        if ctx.now > self.expires_at {
-            return Err(AuthError::Expired {
-                now: ctx.now,
-                expires_at: self.expires_at,
-            });
-        }
-        if self.revocation_epoch < ctx.min_revocation_epoch {
-            return Err(AuthError::Revoked {
-                permit_epoch: self.revocation_epoch,
-                min_epoch: ctx.min_revocation_epoch,
-            });
-        }
-        if self.subject != ctx.expected_subject {
-            return Err(AuthError::SubjectMismatch);
-        }
-        if &self.scope != ctx.expected_scope {
-            return Err(AuthError::ScopeMismatch);
-        }
-        if self.fencing.as_ref() != ctx.expected_fencing {
-            return Err(AuthError::FenceMismatch);
-        }
-        Ok(ConsumedPermit {
-            subject: self.subject,
-            scope: self.scope,
-            op: self.op,
-            fencing: self.fencing,
-            consumed_at: ctx.now,
-        })
+        verifier.verify_and_consume(self, ctx)
     }
 }
 
-/// Proof returned after an [`Authorized`] permit passes runtime verification.
-/// Also `!Clone` and `!Copy` so downstream execution sinks receive linear ownership.
+/// Proof returned after an [`Authorized`] permit passes runtime verification against
+/// the paired [`AuthVerifier`]. Also `!Clone` and `!Copy`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ConsumedPermit<Scope, Op> {
     subject: BotId,
@@ -253,33 +264,49 @@ impl<Scope, Op> ConsumedPermit<Scope, Op> {
     }
 }
 
-/// Composition-root capability for issuing [`Authorized`] permits and advancing
-/// revocation epochs. Only `hex-daemon::auth` (or test harnesses) should hold this.
-#[derive(Debug)]
+/// Paired capability bootstrap creating a single [`AuthorityIssuer`] + [`AuthVerifier`]
+/// bound by a fresh private 256-bit seal drawn from injected [`Entropy`].
+pub struct AuthorityPair;
+
+impl AuthorityPair {
+    #[must_use]
+    pub fn bootstrap(entropy: &mut dyn Entropy) -> (AuthorityIssuer, AuthVerifier) {
+        let mut seal = [0u8; 32];
+        entropy.fill_bytes(&mut seal);
+        (
+            AuthorityIssuer {
+                seal,
+                revocation_epoch: 1,
+            },
+            AuthVerifier {
+                seal,
+                min_revocation_epoch: 1,
+            },
+        )
+    }
+}
+
+/// Sealed capability for issuing [`Authorized`] permits (`!Clone`, `!Copy`, `!Debug`, `!Display`).
 pub struct AuthorityIssuer {
+    seal: [u8; 32],
     revocation_epoch: u64,
 }
 
 impl AuthorityIssuer {
     #[must_use]
-    pub const fn composition_root() -> Self {
-        Self {
-            revocation_epoch: 1,
-        }
-    }
-
-    #[must_use]
     pub const fn revocation_epoch(&self) -> u64 {
         self.revocation_epoch
     }
 
-    /// Invalidates all previously minted permits by bumping the revocation epoch.
-    pub fn revoke_all_prior(&mut self) -> u64 {
+    /// Advances the issuer's revocation epoch so newly minted permits carry the higher epoch.
+    /// Pair with [`AuthVerifier::revoke_below`] to invalidate prior permits at verification time.
+    pub fn advance_revocation_epoch(&mut self) -> u64 {
         self.revocation_epoch = self.revocation_epoch.saturating_add(1);
         self.revocation_epoch
     }
 
-    /// Mints a single-use [`Authorized`] permit bound to monotonic expiry and current epoch.
+    /// Mints a single-use [`Authorized`] permit bound to the paired 256-bit seal,
+    /// monotonic validity interval `[issued_at, expires_at]`, and current revocation epoch.
     pub fn issue<Scope, Op>(
         &self,
         subject: BotId,
@@ -293,6 +320,7 @@ impl AuthorityIssuer {
             return Err(AuthError::InvalidTtl);
         }
         Ok(Authorized {
+            seal: self.seal,
             subject,
             scope,
             op,
@@ -304,22 +332,103 @@ impl AuthorityIssuer {
     }
 }
 
-/// Composition-root capability for minting opaque platform handles
-/// ([`SecretHandle`], [`CredentialRef`], [`RunRef`]).
-#[derive(Debug)]
+/// Paired verifier validating issuer seal, temporal validity, revocation floor,
+/// subject, scope, and fencing token before consuming an [`Authorized`] permit.
+pub struct AuthVerifier {
+    seal: [u8; 32],
+    min_revocation_epoch: u64,
+}
+
+impl AuthVerifier {
+    #[must_use]
+    pub const fn min_revocation_epoch(&self) -> u64 {
+        self.min_revocation_epoch
+    }
+
+    /// Monotonically raises the minimum accepted revocation epoch on the verifier side.
+    pub fn revoke_below(&mut self, new_min_epoch: u64) -> u64 {
+        if new_min_epoch > self.min_revocation_epoch {
+            self.min_revocation_epoch = new_min_epoch;
+        }
+        self.min_revocation_epoch
+    }
+
+    /// Atomically verifies seal, `[issued_at, expires_at]`, revocation floor, subject,
+    /// scope, and fencing token, consuming `permit` so it cannot be replayed.
+    pub fn verify_and_consume<Scope, Op>(
+        &self,
+        permit: Authorized<Scope, Op>,
+        ctx: &AuthVerifyContext<'_, Scope>,
+    ) -> Result<ConsumedPermit<Scope, Op>, AuthError>
+    where
+        Scope: PartialEq,
+    {
+        if !constant_time_eq_32(&permit.seal, &self.seal) {
+            return Err(AuthError::UntrustedIssuer);
+        }
+        if ctx.now < permit.issued_at {
+            return Err(AuthError::NotYetValid {
+                now: ctx.now,
+                issued_at: permit.issued_at,
+            });
+        }
+        if ctx.now > permit.expires_at {
+            return Err(AuthError::Expired {
+                now: ctx.now,
+                expires_at: permit.expires_at,
+            });
+        }
+        let effective_min_epoch = self.min_revocation_epoch.max(ctx.min_revocation_epoch);
+        if permit.revocation_epoch < effective_min_epoch {
+            return Err(AuthError::Revoked {
+                permit_epoch: permit.revocation_epoch,
+                min_epoch: effective_min_epoch,
+            });
+        }
+        if permit.subject != ctx.expected_subject {
+            return Err(AuthError::SubjectMismatch);
+        }
+        if &permit.scope != ctx.expected_scope {
+            return Err(AuthError::ScopeMismatch);
+        }
+        if permit.fencing.as_ref() != ctx.expected_fencing {
+            return Err(AuthError::FenceMismatch);
+        }
+        Ok(ConsumedPermit {
+            subject: permit.subject,
+            scope: permit.scope,
+            op: permit.op,
+            fencing: permit.fencing,
+            consumed_at: ctx.now,
+        })
+    }
+}
+
+/// Paired bootstrap for sealed opaque platform handles ([`SecretHandle`], [`CredentialRef`], [`RunRef`]).
+pub struct PlatformHandlePair;
+
+impl PlatformHandlePair {
+    #[must_use]
+    pub fn bootstrap(entropy: &mut dyn Entropy) -> (PlatformHandleIssuer, PlatformHandleVerifier) {
+        let mut seal = [0u8; 32];
+        entropy.fill_bytes(&mut seal);
+        (
+            PlatformHandleIssuer { seal },
+            PlatformHandleVerifier { seal },
+        )
+    }
+}
+
+/// Sealed capability for minting opaque platform handles (`!Clone`, `!Copy`, `!Debug`, `!Display`).
 pub struct PlatformHandleIssuer {
-    _private: (),
+    seal: [u8; 32],
 }
 
 impl PlatformHandleIssuer {
     #[must_use]
-    pub const fn composition_root() -> Self {
-        Self { _private: () }
-    }
-
-    #[must_use]
     pub fn mint_secret_handle(&self, key_id: impl Into<String>) -> SecretHandle {
         SecretHandle {
+            seal: self.seal,
             key_id: key_id.into(),
         }
     }
@@ -331,6 +440,7 @@ impl PlatformHandleIssuer {
         backend_id: BackendId,
     ) -> CredentialRef {
         CredentialRef {
+            seal: self.seal,
             ref_id: ref_id.into(),
             backend_id,
         }
@@ -338,30 +448,67 @@ impl PlatformHandleIssuer {
 
     #[must_use]
     pub fn mint_run_ref(&self, run_id: UuidV7, host_id: ExecutionHostId) -> RunRef {
-        RunRef { run_id, host_id }
+        RunRef {
+            seal: self.seal,
+            run_id,
+            host_id,
+        }
+    }
+}
+
+/// Paired verifier validating that platform handles were minted by the trusted [`PlatformHandleIssuer`].
+pub struct PlatformHandleVerifier {
+    seal: [u8; 32],
+}
+
+impl PlatformHandleVerifier {
+    pub fn verify_secret_handle(&self, handle: &SecretHandle) -> Result<(), AuthError> {
+        if constant_time_eq_32(&handle.seal, &self.seal) {
+            Ok(())
+        } else {
+            Err(AuthError::UntrustedIssuer)
+        }
+    }
+
+    pub fn verify_credential_ref(&self, cred: &CredentialRef) -> Result<(), AuthError> {
+        if constant_time_eq_32(&cred.seal, &self.seal) {
+            Ok(())
+        } else {
+            Err(AuthError::UntrustedIssuer)
+        }
+    }
+
+    pub fn verify_run_ref(&self, run: &RunRef) -> Result<(), AuthError> {
+        if constant_time_eq_32(&run.seal, &self.seal) {
+            Ok(())
+        } else {
+            Err(AuthError::UntrustedIssuer)
+        }
     }
 }
 
 /// Opaque handle referencing a credential stored outside core state (e.g. macOS Keychain).
 ///
-/// Intentionally omits `Debug` and `Display` and holds no plaintext secret so credentials
-/// cannot leak into logs, diagnostics, or wire frames:
+/// Intentionally omits `Debug`, `Display`, `Clone`, and `Copy`, and holds no plaintext secret:
 ///
 /// ```compile_fail,E0277
-/// use hex_core::PlatformHandleIssuer;
-/// let issuer = PlatformHandleIssuer::composition_root();
+/// use hex_core::{PlatformHandlePair, SeededEntropy};
+/// let mut entropy = SeededEntropy::from_seed(1);
+/// let (issuer, _verifier) = PlatformHandlePair::bootstrap(&mut entropy);
 /// let handle = issuer.mint_secret_handle("cred-1");
 /// let _ = format!("{handle:?}");
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use hex_core::PlatformHandleIssuer;
-/// let issuer = PlatformHandleIssuer::composition_root();
+/// use hex_core::{PlatformHandlePair, SeededEntropy};
+/// let mut entropy = SeededEntropy::from_seed(1);
+/// let (issuer, _verifier) = PlatformHandlePair::bootstrap(&mut entropy);
 /// let handle = issuer.mint_secret_handle("cred-1");
 /// let _ = format!("{handle}");
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 pub struct SecretHandle {
+    seal: [u8; 32],
     key_id: String,
 }
 
@@ -375,25 +522,28 @@ impl SecretHandle {
 
 /// Opaque handle referencing a backend credential binding minted by the platform layer.
 ///
-/// Intentionally omits `Debug` and `Display`:
+/// Intentionally omits `Debug`, `Display`, `Clone`, and `Copy`:
 ///
 /// ```compile_fail,E0277
-/// use hex_core::{BackendId, DeterministicIdGen, PlatformHandleIssuer};
+/// use hex_core::{BackendId, DeterministicIdGen, PlatformHandlePair, SeededEntropy};
 /// let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 7);
-/// let issuer = PlatformHandleIssuer::composition_root();
+/// let mut entropy = SeededEntropy::from_seed(7);
+/// let (issuer, _verifier) = PlatformHandlePair::bootstrap(&mut entropy);
 /// let cred = issuer.mint_credential_ref("ref-1", BackendId::generate(&mut id_gen));
 /// let _ = format!("{cred:?}");
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use hex_core::{BackendId, DeterministicIdGen, PlatformHandleIssuer};
+/// use hex_core::{BackendId, DeterministicIdGen, PlatformHandlePair, SeededEntropy};
 /// let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 7);
-/// let issuer = PlatformHandleIssuer::composition_root();
+/// let mut entropy = SeededEntropy::from_seed(7);
+/// let (issuer, _verifier) = PlatformHandlePair::bootstrap(&mut entropy);
 /// let cred = issuer.mint_credential_ref("ref-1", BackendId::generate(&mut id_gen));
 /// let _ = format!("{cred}");
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 pub struct CredentialRef {
+    seal: [u8; 32],
     ref_id: String,
     backend_id: BackendId,
 }
@@ -412,25 +562,28 @@ impl CredentialRef {
 
 /// Opaque handle referencing a platform-managed execution process/run.
 ///
-/// Intentionally omits `Debug` and `Display` and never exposes raw OS handles:
+/// Intentionally omits `Debug`, `Display`, `Clone`, and `Copy` and never exposes raw OS handles:
 ///
 /// ```compile_fail,E0277
-/// use hex_core::{DeterministicIdGen, ExecutionHostId, IdGen, PlatformHandleIssuer};
+/// use hex_core::{DeterministicIdGen, ExecutionHostId, IdGen, PlatformHandlePair, SeededEntropy};
 /// let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 9);
-/// let issuer = PlatformHandleIssuer::composition_root();
+/// let mut entropy = SeededEntropy::from_seed(9);
+/// let (issuer, _verifier) = PlatformHandlePair::bootstrap(&mut entropy);
 /// let run = issuer.mint_run_ref(id_gen.next_uuid_v7(), ExecutionHostId::local_host());
 /// let _ = format!("{run:?}");
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use hex_core::{DeterministicIdGen, ExecutionHostId, IdGen, PlatformHandleIssuer};
+/// use hex_core::{DeterministicIdGen, ExecutionHostId, IdGen, PlatformHandlePair, SeededEntropy};
 /// let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 9);
-/// let issuer = PlatformHandleIssuer::composition_root();
+/// let mut entropy = SeededEntropy::from_seed(9);
+/// let (issuer, _verifier) = PlatformHandlePair::bootstrap(&mut entropy);
 /// let run = issuer.mint_run_ref(id_gen.next_uuid_v7(), ExecutionHostId::local_host());
 /// let _ = format!("{run}");
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 pub struct RunRef {
+    seal: [u8; 32],
     run_id: UuidV7,
     host_id: ExecutionHostId,
 }
@@ -449,13 +602,22 @@ impl RunRef {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthError, AuthVerifyContext, AuthorityIssuer, FencingToken};
-    use crate::id::{BotId, DeterministicIdGen, ExecutionEpoch, SessionId, TurnId};
-    use crate::time::LogicalTime;
+    use super::{AuthError, AuthVerifyContext, AuthorityPair, FencingToken, PlatformHandlePair};
+    use crate::id::{
+        BackendId, BotId, DeterministicIdGen, ExecutionEpoch, ExecutionHostId, IdGen, SessionId,
+        TurnId,
+    };
+    use crate::time::{LogicalTime, SeededEntropy};
 
     #[test]
-    fn permit_verifies_ttl_revocation_scope_and_fence() -> Result<(), Box<dyn std::error::Error>> {
+    fn paired_bootstrap_rejects_foreign_issuer_and_not_yet_valid()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 11);
+        let mut ent_a = SeededEntropy::from_seed(101);
+        let mut ent_b = SeededEntropy::from_seed(202);
+        let (mut issuer_a, mut verifier_a) = AuthorityPair::bootstrap(&mut ent_a);
+        let (issuer_b, _verifier_b) = AuthorityPair::bootstrap(&mut ent_b);
+
         let bot_a = BotId::generate(&mut id_gen);
         let bot_b = BotId::generate(&mut id_gen);
         let fence = FencingToken::new(
@@ -464,10 +626,9 @@ mod tests {
             TurnId::generate(&mut id_gen),
             ExecutionEpoch::new(2),
         );
-        let mut issuer = AuthorityIssuer::composition_root();
 
-        // Valid consumption on exact expiry boundary (closed interval)
-        let permit = issuer.issue(
+        // Permit minted by issuer_b MUST be rejected by verifier_a with UntrustedIssuer
+        let foreign_permit = issuer_b.issue(
             bot_a,
             "scope-a",
             "write",
@@ -476,18 +637,56 @@ mod tests {
             LogicalTime::new(100),
         )?;
         let ctx = AuthVerifyContext {
+            now: LogicalTime::new(50),
+            expected_subject: bot_a,
+            expected_scope: &"scope-a",
+            expected_fencing: Some(&fence),
+            min_revocation_epoch: 1,
+        };
+        assert_eq!(
+            verifier_a.verify_and_consume(foreign_permit, &ctx),
+            Err(AuthError::UntrustedIssuer)
+        );
+
+        // Permit presented before issued_at MUST fail with NotYetValid
+        let future_permit = issuer_a.issue(
+            bot_a,
+            "scope-a",
+            "write",
+            Some(fence),
+            LogicalTime::new(60),
+            LogicalTime::new(100),
+        )?;
+        assert_eq!(
+            future_permit.consume_with(&verifier_a, &ctx),
+            Err(AuthError::NotYetValid {
+                now: LogicalTime::new(50),
+                issued_at: LogicalTime::new(60),
+            })
+        );
+
+        // Valid consumption on exact expiry boundary
+        let valid = issuer_a.issue(
+            bot_a,
+            "scope-a",
+            "write",
+            Some(fence),
+            LogicalTime::new(10),
+            LogicalTime::new(100),
+        )?;
+        let exact_ctx = AuthVerifyContext {
             now: LogicalTime::new(100),
             expected_subject: bot_a,
             expected_scope: &"scope-a",
             expected_fencing: Some(&fence),
             min_revocation_epoch: 1,
         };
-        let consumed = permit.consume(&ctx)?;
+        let consumed = verifier_a.verify_and_consume(valid, &exact_ctx)?;
         assert_eq!(consumed.subject(), bot_a);
         assert_eq!(consumed.consumed_at(), LogicalTime::new(100));
 
         // Expired at 101
-        let expired = issuer.issue(
+        let expired = issuer_a.issue(
             bot_a,
             "scope-a",
             "write",
@@ -503,12 +702,12 @@ mod tests {
             min_revocation_epoch: 1,
         };
         assert!(matches!(
-            expired.consume(&expired_ctx),
+            verifier_a.verify_and_consume(expired, &expired_ctx),
             Err(AuthError::Expired { .. })
         ));
 
-        // Revoked after epoch bump
-        let stale = issuer.issue(
+        // Verifier-side revocation floor blocks stale permit even if caller passes min_revocation_epoch=0
+        let stale = issuer_a.issue(
             bot_a,
             "scope-a",
             "write",
@@ -516,21 +715,25 @@ mod tests {
             LogicalTime::new(10),
             LogicalTime::new(200),
         )?;
-        let new_epoch = issuer.revoke_all_prior();
-        let revoked_ctx = AuthVerifyContext {
+        let new_epoch = issuer_a.advance_revocation_epoch();
+        verifier_a.revoke_below(new_epoch);
+        let bypass_ctx = AuthVerifyContext {
             now: LogicalTime::new(50),
             expected_subject: bot_a,
             expected_scope: &"scope-a",
             expected_fencing: Some(&fence),
-            min_revocation_epoch: new_epoch,
+            min_revocation_epoch: 0,
         };
-        assert!(matches!(
-            stale.consume(&revoked_ctx),
-            Err(AuthError::Revoked { .. })
-        ));
+        assert_eq!(
+            verifier_a.verify_and_consume(stale, &bypass_ctx),
+            Err(AuthError::Revoked {
+                permit_epoch: 1,
+                min_epoch: 2,
+            })
+        );
 
         // Subject mismatch rejected
-        let wrong_sub = issuer.issue(
+        let wrong_sub = issuer_a.issue(
             bot_a,
             "scope-a",
             "write",
@@ -543,9 +746,46 @@ mod tests {
             expected_subject: bot_b,
             expected_scope: &"scope-a",
             expected_fencing: None,
-            min_revocation_epoch: new_epoch,
+            min_revocation_epoch: 1,
         };
-        assert_eq!(wrong_sub.consume(&sub_ctx), Err(AuthError::SubjectMismatch));
+        assert_eq!(
+            verifier_a.verify_and_consume(wrong_sub, &sub_ctx),
+            Err(AuthError::SubjectMismatch)
+        );
         Ok(())
+    }
+
+    #[test]
+    fn platform_handle_pair_rejects_foreign_handles() {
+        let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 19);
+        let mut ent_a = SeededEntropy::from_seed(301);
+        let mut ent_b = SeededEntropy::from_seed(402);
+        let (issuer_a, verifier_a) = PlatformHandlePair::bootstrap(&mut ent_a);
+        let (issuer_b, _verifier_b) = PlatformHandlePair::bootstrap(&mut ent_b);
+
+        let sec_a = issuer_a.mint_secret_handle("k1");
+        let sec_b = issuer_b.mint_secret_handle("k1");
+        assert!(verifier_a.verify_secret_handle(&sec_a).is_ok());
+        assert_eq!(
+            verifier_a.verify_secret_handle(&sec_b),
+            Err(AuthError::UntrustedIssuer)
+        );
+
+        let backend = BackendId::generate(&mut id_gen);
+        let cred_a = issuer_a.mint_credential_ref("c1", backend);
+        let cred_b = issuer_b.mint_credential_ref("c1", backend);
+        assert!(verifier_a.verify_credential_ref(&cred_a).is_ok());
+        assert_eq!(
+            verifier_a.verify_credential_ref(&cred_b),
+            Err(AuthError::UntrustedIssuer)
+        );
+
+        let run_a = issuer_a.mint_run_ref(id_gen.next_uuid_v7(), ExecutionHostId::local_host());
+        let run_b = issuer_b.mint_run_ref(id_gen.next_uuid_v7(), ExecutionHostId::local_host());
+        assert!(verifier_a.verify_run_ref(&run_a).is_ok());
+        assert_eq!(
+            verifier_a.verify_run_ref(&run_b),
+            Err(AuthError::UntrustedIssuer)
+        );
     }
 }

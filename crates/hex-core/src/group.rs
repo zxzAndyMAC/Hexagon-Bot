@@ -170,6 +170,7 @@ impl Group {
 /// Explicit reason why a user message did not dispatch to any Bot (never silently dropped; `P06`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnroutedReason {
+    GroupMismatch,
     EmptyGroup,
     NoMention,
     MentionedBotsNotMembers,
@@ -197,6 +198,7 @@ pub enum WaveControl {
 /// Rejection reason for a bot-to-bot handoff mention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandoffRejectReason {
+    GroupMismatch,
     WaveReturnedToUser,
     SelfTriggerForbidden,
     StaleMemberVersion,
@@ -246,6 +248,9 @@ impl UserWave {
         explicit_mentions: &[BotId],
         smart_candidates: &[BotId],
     ) -> RouteDecision {
+        if group.id != self.group_id {
+            return RouteDecision::Unrouted(UnroutedReason::GroupMismatch);
+        }
         if group.members().is_empty() {
             return RouteDecision::Unrouted(UnroutedReason::EmptyGroup);
         }
@@ -267,14 +272,18 @@ impl UserWave {
                 }
             }
             RoutingMode::LeadBot(lead_id) => {
-                if !group.is_member(lead_id) {
-                    RouteDecision::Unrouted(UnroutedReason::LeadBotNotMember)
-                } else if !valid_mentions.is_empty() {
-                    RouteDecision::Dispatch {
-                        recipients: valid_mentions,
-                        member_version: group.member_version,
-                        via_explicit_mention: true,
+                if !explicit_mentions.is_empty() {
+                    if valid_mentions.is_empty() {
+                        RouteDecision::Unrouted(UnroutedReason::MentionedBotsNotMembers)
+                    } else {
+                        RouteDecision::Dispatch {
+                            recipients: valid_mentions,
+                            member_version: group.member_version,
+                            via_explicit_mention: true,
+                        }
                     }
+                } else if !group.is_member(lead_id) {
+                    RouteDecision::Unrouted(UnroutedReason::LeadBotNotMember)
                 } else {
                     RouteDecision::Dispatch {
                         recipients: vec![lead_id],
@@ -332,6 +341,9 @@ impl UserWave {
         target_bot: BotId,
         claimed_member_version: MemberVersion,
     ) -> BotHandoffDecision {
+        if group.id != self.group_id {
+            return BotHandoffDecision::Rejected(HandoffRejectReason::GroupMismatch);
+        }
         if self.control == WaveControl::ReturnedToUser {
             return BotHandoffDecision::Rejected(HandoffRejectReason::WaveReturnedToUser);
         }

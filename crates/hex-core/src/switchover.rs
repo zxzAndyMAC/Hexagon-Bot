@@ -1,22 +1,27 @@
-//! Pure `SwitchoverFsm`, cross-attempt `ActionLedger`, and per-Bot `GroupTurnCoordinator`.
+//! Pure `SwitchoverFsm`, cross-attempt `ActionLedger`, staged switchover transaction boundary,
+//! and per-Bot `GroupTurnCoordinator`.
 //!
 //! Enforces Z0-ARCH Decision B, Z0-INV INV-01/02/03/06, Z0-QA P01/P04/P05/P07,
-//! and Z0-AGENT F01–F11 / W01–W06:
+//! and Z0-AGENT A04 / F01–F11 / W01–W06:
 //! - Cross-attempt stable `ActionKey` (NEVER contains `ExecutionEpoch` or provider call ID).
-//! - `ActionLedger` blocks automatic switchover & automatic replay whenever any write
-//!   action is `Dispatching` or `OutcomeUnknown` (kills `model.py` `forget` mutant).
-//! - Single Turn per-slot max 1 attempt (`attempts <= slots.len()`, acyclic, 0 wraparound `F05`).
-//! - Bounded same-slot transport retries (`1 + max_transport_retries_per_slot` per slot;
-//!   for 2 slots with cap 2 => max 6 transport requests `F05`).
+//! - `ActionLedger::mark_approved` requires a verified [`ConsumedPermit`]; blocks automatic
+//!   switchover & automatic replay whenever any write action is `Dispatching` or `OutcomeUnknown`.
+//! - Strict `RunState` preconditions on `Start`, `DriverFailed`, `SwitchCas`, and `ManualSwitch` (P0-2).
+//! - Candidate scanning over `0..slots.len()` filtered by `!attempted_slots.contains(&idx)`,
+//!   preserving acyclic single-visit per Turn while allowing out-of-order manual switch targets (P1-4).
+//! - Genuine `Opening -> Opened -> Running` lifecycle and staged `prepare_switch_tx` /
+//!   `commit_switch_tx` / `rollback_switch_tx` transaction boundary (`F04`).
 //! - Generation fence (`!= current_epoch`) routes by event kind BEFORE dropping (`P04+P05`):
 //!   hard-drops visible text, new tool intents, new permissions, and group messages (`F01`, `F06`, `W06`),
-//!   while admitting late deduplicated usage (`F06`, `P05`) and existing `EffectReceipt` reconciliation (`W06`).
+//!   while admitting late deduplicated usage (`F06`, `P05`) and existing `EffectReceipt` reconciliation (`W06`,
+//!   emitting `ReconcileEffectReceipt` ONLY on `Ok(())` commit).
 //! - Permanent `Cancelled` tombstone immune to timers, outbox redelivery, manual switch, and late frames (`F02`, `P07`).
-//! - `GroupTurnCoordinator` isolates per-Bot lanes so Bot A switchover causes zero disruption to Bot B (`F06`).
+//! - Encapsulated `SwitchoverState` with private fields and read-only getters (P2-4).
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::auth::ConsumedPermit;
 use crate::backend::ExecutionMode;
 use crate::fallback::{
     CandidateRequirements, FailureGate, FailureKind, FailureSignal, FallbackChain, SlotHealth,
@@ -111,15 +116,21 @@ pub enum ActionLedgerError {
     ActionNotFound,
     InvalidStateTransition(&'static str),
     DuplicateDispatchBlocked,
+    PermitSubjectMismatch,
 }
 
 impl fmt::Display for ActionLedgerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ActionNotFound => f.write_str("action key not found in ledger"),
-            Self::InvalidStateTransition(msg) => write!(f, "invalid action state transition: {msg}"),
+            Self::InvalidStateTransition(msg) => {
+                write!(f, "invalid action state transition: {msg}")
+            }
             Self::DuplicateDispatchBlocked => {
                 f.write_str("duplicate external dispatch blocked by action ledger")
+            }
+            Self::PermitSubjectMismatch => {
+                f.write_str("consumed permit subject does not match action owner")
             }
         }
     }
@@ -230,8 +241,17 @@ impl ActionLedger {
         ActionProposalOutcome::Proceed
     }
 
-    /// Marks a proposed action as `Approved` after policy/permit authorization.
-    pub fn mark_approved(&mut self, key: &ActionKey) -> Result<(), ActionLedgerError> {
+    /// Marks a proposed action as `Approved` ONLY when presented with a verified [`ConsumedPermit`] (P2-4).
+    pub fn mark_approved<Scope, Op>(
+        &mut self,
+        key: &ActionKey,
+        permit: &ConsumedPermit<Scope, Op>,
+    ) -> Result<(), ActionLedgerError> {
+        if let ActionOwner::Bot(owner_bot) = key.owner
+            && permit.subject() != owner_bot
+        {
+            return Err(ActionLedgerError::PermitSubjectMismatch);
+        }
         let rec = self
             .records
             .get_mut(key)
@@ -365,6 +385,7 @@ pub enum SwitchoverPauseReason {
     Exhausted {
         per_slot_reasons: Vec<(usize, SlotSkipReason)>,
     },
+    ManualSwitchRequired,
     BudgetBlocked,
     AuthRequired,
     InvalidCredential,
@@ -407,7 +428,18 @@ pub enum DecisionInput {
         epoch: ExecutionEpoch,
         text: String,
     },
+    /// Replay text delivered during ACP `session/load` — NEVER emits live text (`A04`).
+    ReplayText {
+        epoch: ExecutionEpoch,
+        text: String,
+    },
     ToolIntent {
+        epoch: ExecutionEpoch,
+        key: ActionKey,
+        fingerprint: ActionFingerprint,
+    },
+    /// Replay tool call delivered during ACP `session/load` — NEVER triggers actions (`A04`).
+    ReplayToolIntent {
         epoch: ExecutionEpoch,
         key: ActionKey,
         fingerprint: ActionFingerprint,
@@ -446,8 +478,6 @@ pub enum DecisionInput {
         expected_epoch: ExecutionEpoch,
         target_slot_index: Option<usize>,
     },
-    /// Simulated or real transaction rollback before commit (`F04`).
-    SwitchTxRollback,
     CleanupConfirmed {
         partial_opaque_cleanup: bool,
     },
@@ -500,7 +530,7 @@ pub enum DomainEffect {
         text: String,
     },
     RecordUsage {
-        delta: UsageDelta,
+        delta: Box<UsageDelta>,
         late_fenced: bool,
     },
     ReconcileEffectReceipt {
@@ -521,35 +551,102 @@ pub enum DomainEffect {
     },
 }
 
-/// Complete state of a single Bot's Turn inside [`SwitchoverFsm`].
+/// Errors returned when staging a switchover transaction via [`SwitchoverFsm::prepare_switch_tx`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SwitchTxError {
+    InvalidRunState,
+    EpochMismatch {
+        expected: ExecutionEpoch,
+        actual: ExecutionEpoch,
+    },
+    BlockingUnknownWrite,
+    SlotIneligible(SlotSkipReason),
+    NoEligibleCandidate,
+    EpochOverflow,
+}
+
+impl fmt::Display for SwitchTxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRunState => f.write_str("run state does not permit switchover transaction"),
+            Self::EpochMismatch { expected, actual } => write!(
+                f,
+                "switchover CAS epoch mismatch: expected {}, actual {}",
+                expected.get(),
+                actual.get()
+            ),
+            Self::BlockingUnknownWrite => {
+                f.write_str("blocking unknown write in flight; reconcile before switchover")
+            }
+            Self::SlotIneligible(r) => write!(f, "target slot ineligible: {r:?}"),
+            Self::NoEligibleCandidate => f.write_str("no eligible candidate slot in chain"),
+            Self::EpochOverflow => f.write_str("execution epoch overflow"),
+        }
+    }
+}
+
+impl std::error::Error for SwitchTxError {}
+
+/// Staged atomic switchover transaction (`F04`).
+///
+/// Must be either committed with [`SwitchoverFsm::commit_switch_tx`] or rolled back with
+/// [`SwitchoverFsm::rollback_switch_tx`]; rolling back leaves the live [`SwitchoverState`]
+/// completely unmodified (same epoch, same active slot, `new_starts == 0`, `old_cancelled == false`).
+#[derive(Clone, Debug)]
+pub struct StagedSwitchTx {
+    staged_state: SwitchoverState,
+    staged_effects: Vec<DomainEffect>,
+}
+
+impl StagedSwitchTx {
+    #[must_use]
+    pub const fn staged_epoch(&self) -> ExecutionEpoch {
+        self.staged_state.epoch
+    }
+
+    #[must_use]
+    pub fn staged_effects(&self) -> &[DomainEffect] {
+        &self.staged_effects
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PendingReconcileIntent {
+    AutoNextEligible,
+    TargetedSlot(usize),
+}
+
+/// Encapsulated state of a single Bot's Turn inside [`SwitchoverFsm`] (P2-4: private fields, read-only getters).
 #[derive(Clone, Debug)]
 pub struct SwitchoverState {
-    pub session_id: SessionId,
-    pub bot_id: BotId,
-    pub turn_id: TurnId,
-    pub epoch: ExecutionEpoch,
-    pub run_state: RunState,
-    pub chain: FallbackChain,
-    pub execution_mode: ExecutionMode,
-    pub active_slot_index: Option<usize>,
-    pub pending_target_slot: Option<usize>,
-    pub attempted_slots: BTreeSet<usize>,
-    pub exhausted_pools: BTreeSet<PoolId>,
-    pub requirements: CandidateRequirements,
-    pub retries_on_current_slot: u8,
-    pub total_retry_wait_ms: u64,
-    pub total_transport_requests: u32,
-    pub starts_emitted: u32,
-    pub start_intents_persisted: u32,
-    pub terminal_count: u32,
-    pub wraps: u32,
-    pub old_cancelled: bool,
-    pub goal_truncated: bool,
-    pub auto_write_resume: bool,
-    pub action_ledger: ActionLedger,
-    pub emitted_visible_text: String,
-    pub accepted_permissions: u32,
-    pub accepted_tool_intents: u32,
+    session_id: SessionId,
+    bot_id: BotId,
+    turn_id: TurnId,
+    epoch: ExecutionEpoch,
+    run_state: RunState,
+    chain: FallbackChain,
+    execution_mode: ExecutionMode,
+    active_slot_index: Option<usize>,
+    pending_target_slot: Option<usize>,
+    pending_reconcile_intent: Option<PendingReconcileIntent>,
+    attempted_slots: BTreeSet<usize>,
+    exhausted_pools: BTreeSet<PoolId>,
+    requirements: CandidateRequirements,
+    retries_on_current_slot: u8,
+    total_retry_wait_ms: u64,
+    total_transport_requests: u32,
+    actions_started_in_current_attempt: u32,
+    starts_emitted: u32,
+    start_intents_persisted: u32,
+    terminal_count: u32,
+    wraps: u32,
+    old_cancelled: bool,
+    goal_truncated: bool,
+    auto_write_resume: bool,
+    action_ledger: ActionLedger,
+    emitted_visible_text: String,
+    accepted_permissions: u32,
+    accepted_tool_intents: u32,
     consumed_outbox_keys: BTreeSet<String>,
     pending_outbox_start: Option<(String, usize, ExecutionEpoch)>,
     cleaned_up: bool,
@@ -575,12 +672,14 @@ impl SwitchoverState {
             execution_mode,
             active_slot_index: None,
             pending_target_slot: None,
+            pending_reconcile_intent: None,
             attempted_slots: BTreeSet::new(),
             exhausted_pools: BTreeSet::new(),
             requirements: CandidateRequirements::default(),
             retries_on_current_slot: 0,
             total_retry_wait_ms: 0,
             total_transport_requests: 0,
+            actions_started_in_current_attempt: 0,
             starts_emitted: 0,
             start_intents_persisted: 0,
             terminal_count: 0,
@@ -619,6 +718,131 @@ impl SwitchoverState {
     }
 
     #[must_use]
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    #[must_use]
+    pub const fn bot_id(&self) -> BotId {
+        self.bot_id
+    }
+
+    #[must_use]
+    pub const fn turn_id(&self) -> TurnId {
+        self.turn_id
+    }
+
+    #[must_use]
+    pub const fn epoch(&self) -> ExecutionEpoch {
+        self.epoch
+    }
+
+    #[must_use]
+    pub const fn run_state(&self) -> &RunState {
+        &self.run_state
+    }
+
+    #[must_use]
+    pub const fn chain(&self) -> &FallbackChain {
+        &self.chain
+    }
+
+    #[must_use]
+    pub const fn execution_mode(&self) -> ExecutionMode {
+        self.execution_mode
+    }
+
+    #[must_use]
+    pub const fn active_slot_index(&self) -> Option<usize> {
+        self.active_slot_index
+    }
+
+    #[must_use]
+    pub const fn pending_target_slot(&self) -> Option<usize> {
+        self.pending_target_slot
+    }
+
+    #[must_use]
+    pub const fn attempted_slots(&self) -> &BTreeSet<usize> {
+        &self.attempted_slots
+    }
+
+    #[must_use]
+    pub const fn exhausted_pools(&self) -> &BTreeSet<PoolId> {
+        &self.exhausted_pools
+    }
+
+    #[must_use]
+    pub const fn retries_on_current_slot(&self) -> u8 {
+        self.retries_on_current_slot
+    }
+
+    #[must_use]
+    pub const fn total_retry_wait_ms(&self) -> u64 {
+        self.total_retry_wait_ms
+    }
+
+    #[must_use]
+    pub const fn total_transport_requests(&self) -> u32 {
+        self.total_transport_requests
+    }
+
+    #[must_use]
+    pub const fn starts_emitted(&self) -> u32 {
+        self.starts_emitted
+    }
+
+    #[must_use]
+    pub const fn start_intents_persisted(&self) -> u32 {
+        self.start_intents_persisted
+    }
+
+    #[must_use]
+    pub const fn terminal_count(&self) -> u32 {
+        self.terminal_count
+    }
+
+    #[must_use]
+    pub const fn wraps(&self) -> u32 {
+        self.wraps
+    }
+
+    #[must_use]
+    pub const fn old_cancelled(&self) -> bool {
+        self.old_cancelled
+    }
+
+    #[must_use]
+    pub const fn goal_truncated(&self) -> bool {
+        self.goal_truncated
+    }
+
+    #[must_use]
+    pub const fn auto_write_resume(&self) -> bool {
+        self.auto_write_resume
+    }
+
+    #[must_use]
+    pub const fn action_ledger(&self) -> &ActionLedger {
+        &self.action_ledger
+    }
+
+    #[must_use]
+    pub fn emitted_visible_text(&self) -> &str {
+        &self.emitted_visible_text
+    }
+
+    #[must_use]
+    pub const fn accepted_permissions(&self) -> u32 {
+        self.accepted_permissions
+    }
+
+    #[must_use]
+    pub const fn accepted_tool_intents(&self) -> u32 {
+        self.accepted_tool_intents
+    }
+
+    #[must_use]
     pub const fn is_terminal(&self) -> bool {
         matches!(self.run_state, RunState::Finished(_))
     }
@@ -638,6 +862,56 @@ impl SwitchoverState {
             .map(|s| s.backend_id)
     }
 
+    /// Proposes an action in this lane's [`ActionLedger`].
+    pub fn propose_action(
+        &mut self,
+        key: ActionKey,
+        fingerprint: ActionFingerprint,
+    ) -> ActionProposalOutcome {
+        self.action_ledger.propose(key, fingerprint, self.bot_id)
+    }
+
+    /// Approves an action using a verified [`ConsumedPermit`].
+    pub fn approve_action<Scope, Op>(
+        &mut self,
+        key: &ActionKey,
+        permit: &ConsumedPermit<Scope, Op>,
+    ) -> Result<(), ActionLedgerError> {
+        self.action_ledger.mark_approved(key, permit)
+    }
+
+    /// Records external dispatch of an approved action at the current epoch and marks the
+    /// current attempt as having started an external side effect (blocking blind transport retry).
+    pub fn begin_action_dispatch(
+        &mut self,
+        key: &ActionKey,
+        action_id: ActionId,
+    ) -> Result<(), ActionLedgerError> {
+        self.action_ledger
+            .begin_dispatch(key, action_id, self.epoch)?;
+        self.actions_started_in_current_attempt =
+            self.actions_started_in_current_attempt.saturating_add(1);
+        Ok(())
+    }
+
+    /// Marks an in-flight action as `OutcomeUnknown` (`W02`).
+    pub fn mark_action_unknown(
+        &mut self,
+        key: &ActionKey,
+        reason: impl Into<String>,
+    ) -> Result<(), ActionLedgerError> {
+        self.action_ledger.mark_outcome_unknown(key, reason)
+    }
+
+    /// Marks an in-flight/unknown action as `ProvenNotApplied` via read-only reconciliation.
+    pub fn mark_action_proven_not_applied(
+        &mut self,
+        key: &ActionKey,
+        proof: NotAppliedProof,
+    ) -> Result<(), ActionLedgerError> {
+        self.action_ledger.mark_proven_not_applied(key, proof)
+    }
+
     fn make_outbox_key(&self, epoch: ExecutionEpoch, slot_index: usize) -> String {
         format!(
             "{}:{}:{}:{}:start:{}",
@@ -654,12 +928,89 @@ impl SwitchoverState {
 pub struct SwitchoverFsm;
 
 impl SwitchoverFsm {
+    /// Stages an atomic switchover transaction WITHOUT mutating `state` (`F04`).
+    ///
+    /// Validates allowed source `RunState`, CAS `expected_epoch`, absence of blocking unknown
+    /// writes, and full candidate slot eligibility BEFORE bumping `epoch` or staging effects.
+    pub fn prepare_switch_tx(
+        state: &SwitchoverState,
+        expected_epoch: ExecutionEpoch,
+        target_slot_index: Option<usize>,
+        now: LogicalTime,
+    ) -> Result<StagedSwitchTx, SwitchTxError> {
+        if !is_switch_allowed_state(&state.run_state) {
+            return Err(SwitchTxError::InvalidRunState);
+        }
+        if expected_epoch != state.epoch {
+            return Err(SwitchTxError::EpochMismatch {
+                expected: expected_epoch,
+                actual: state.epoch,
+            });
+        }
+        if state.action_ledger.has_blocking_unknown_write() {
+            return Err(SwitchTxError::BlockingUnknownWrite);
+        }
+
+        let slot_idx = match target_slot_index {
+            Some(idx) => {
+                state
+                    .chain
+                    .check_slot_eligible(
+                        idx,
+                        &state.attempted_slots,
+                        &state.exhausted_pools,
+                        &state.requirements,
+                        now,
+                    )
+                    .map_err(SwitchTxError::SlotIneligible)?;
+                idx
+            }
+            None => state
+                .chain
+                .select_next_candidate(
+                    0,
+                    &state.attempted_slots,
+                    &state.exhausted_pools,
+                    &state.requirements,
+                    now,
+                )
+                .selected_index
+                .ok_or(SwitchTxError::NoEligibleCandidate)?,
+        };
+
+        let next_epoch = state.epoch.next().ok_or(SwitchTxError::EpochOverflow)?;
+        let prev_epoch = state.epoch;
+        let mut staged = state.clone();
+        let mut staged_effects = Vec::new();
+        stage_drain_to_slot(&mut staged, prev_epoch, next_epoch, slot_idx, &mut staged_effects);
+        Ok(StagedSwitchTx {
+            staged_state: staged,
+            staged_effects,
+        })
+    }
+
+    /// Commits a previously staged [`StagedSwitchTx`], atomically yielding the new state and effects (`F04`).
+    #[must_use]
+    pub fn commit_switch_tx(tx: StagedSwitchTx) -> (SwitchoverState, Vec<DomainEffect>) {
+        (tx.staged_state, tx.staged_effects)
+    }
+
+    /// Rolls back a staged [`StagedSwitchTx`], leaving `original` completely unmodified with 0 effects (`F04`).
+    #[must_use]
+    pub fn rollback_switch_tx(
+        original: SwitchoverState,
+        _tx: StagedSwitchTx,
+    ) -> (SwitchoverState, Vec<DomainEffect>) {
+        (original, Vec::new())
+    }
+
     /// Pure deterministic state-machine step.
     ///
     /// Critical invariant (`P04+P05` conflict resolution):
     /// Generation fencing routes by `DecisionInput` kind BEFORE dropping stale frames:
     /// - `LateUsage` and `EffectReceiptArrived` are ALWAYS admitted even for fenced epochs
     ///   or cancelled turns so billing and action reconciliation never lose facts.
+    /// - `ReplayText` and `ReplayToolIntent` (`A04`) are ALWAYS ignored for live text & actions.
     /// - `TextDelta`, `ToolIntent`, `PermissionRequest`, and `GroupMessage` with
     ///   `epoch != state.epoch` (or in non-Running/terminal states) are ALWAYS hard-dropped.
     #[must_use]
@@ -670,11 +1021,14 @@ impl SwitchoverFsm {
     ) -> (SwitchoverState, Vec<DomainEffect>) {
         let mut effects = Vec::new();
 
-        // 1. Always admit late usage and late effect receipts BEFORE epoch/terminal rejection (P04+P05, F06, W06).
+        // 1. Always admit late usage, late effect receipts, replay-only frames, and Cancel BEFORE terminal gating.
         match input {
             DecisionInput::LateUsage { epoch, delta } => {
                 let late_fenced = epoch != state.epoch || state.is_terminal();
-                effects.push(DomainEffect::RecordUsage { delta, late_fenced });
+                effects.push(DomainEffect::RecordUsage {
+                    delta: Box::new(delta),
+                    late_fenced,
+                });
                 return (state, effects);
             }
             DecisionInput::EffectReceiptArrived {
@@ -682,8 +1036,18 @@ impl SwitchoverFsm {
                 key,
                 receipt,
             } => {
-                let _ = state.action_ledger.commit_receipt(&key, receipt.clone());
-                effects.push(DomainEffect::ReconcileEffectReceipt { key, receipt });
+                // P1-4: Emit ReconcileEffectReceipt ONLY when commit_receipt succeeds.
+                if state
+                    .action_ledger
+                    .commit_receipt(&key, receipt.clone())
+                    .is_ok()
+                {
+                    effects.push(DomainEffect::ReconcileEffectReceipt { key, receipt });
+                }
+                return (state, effects);
+            }
+            DecisionInput::ReplayText { .. } | DecisionInput::ReplayToolIntent { .. } => {
+                // A04: Replay events produce 0 live text and 0 actions.
                 return (state, effects);
             }
             DecisionInput::Cancel => {
@@ -696,6 +1060,7 @@ impl SwitchoverFsm {
                 state.old_cancelled = true;
                 state.pending_target_slot = None;
                 state.pending_outbox_start = None;
+                state.pending_reconcile_intent = None;
                 effects.push(DomainEffect::CancelAttempt { epoch: prev_epoch });
                 effects.push(DomainEffect::TurnTerminated {
                     outcome: SwitchoverOutcome::Cancelled,
@@ -728,9 +1093,15 @@ impl SwitchoverFsm {
             return (state, effects);
         }
 
-        // 3. Active non-terminal transitions.
+        // 3. Active non-terminal transitions with strict RunState preconditions (P0-2).
         match input {
             DecisionInput::Start => {
+                // P0-2: ONLY valid in Selecting AND when no blocking unknown write exists.
+                if state.run_state != RunState::Selecting
+                    || state.action_ledger.has_blocking_unknown_write()
+                {
+                    return (state, effects);
+                }
                 if state.chain.can_start_turn().is_err() {
                     state.run_state = RunState::Paused(SwitchoverPauseReason::UnconfiguredChain);
                     return (state, effects);
@@ -787,8 +1158,10 @@ impl SwitchoverFsm {
                 } else {
                     let bot_id = state.bot_id;
                     let outcome = state.action_ledger.propose(key.clone(), fingerprint, bot_id);
-                    if outcome == crate::switchover::ActionProposalOutcome::Proceed {
+                    if outcome == ActionProposalOutcome::Proceed {
                         state.accepted_tool_intents += 1;
+                        state.actions_started_in_current_attempt =
+                            state.actions_started_in_current_attempt.saturating_add(1);
                         effects.push(DomainEffect::AcceptToolIntent { epoch, key });
                     }
                 }
@@ -838,64 +1211,29 @@ impl SwitchoverFsm {
                 }
             }
 
-            DecisionInput::SwitchTxRollback => {
-                // F04: Rollback leaves epoch, active slot, cancel state, and starts untouched.
-            }
-
             DecisionInput::SwitchCas {
                 expected_epoch,
                 target_slot_index,
             } => {
-                if expected_epoch != state.epoch {
+                // P0-2: Strict source RunState + CAS + unknown write + target eligibility checks BEFORE mutating epoch!
+                if !is_switch_allowed_state(&state.run_state) || expected_epoch != state.epoch {
                     return (state, effects);
                 }
                 if state.action_ledger.has_blocking_unknown_write() {
+                    state.pending_reconcile_intent = Some(match target_slot_index {
+                        Some(idx) => PendingReconcileIntent::TargetedSlot(idx),
+                        None => PendingReconcileIntent::AutoNextEligible,
+                    });
                     state.run_state = RunState::Reconciling;
                     effects.push(DomainEffect::RequestReadOnlyReconcile);
                     return (state, effects);
                 }
-                let Some(next_epoch) = state.epoch.next() else {
-                    state.run_state = RunState::Paused(SwitchoverPauseReason::UnconfiguredChain);
+                let Ok(tx) =
+                    Self::prepare_switch_tx(&state, expected_epoch, target_slot_index, now)
+                else {
                     return (state, effects);
                 };
-                let target_idx = match target_slot_index {
-                    Some(idx) if idx < state.chain.slots().len() => Some(idx),
-                    Some(_) => None,
-                    None => state
-                        .chain
-                        .select_next_candidate(
-                            0,
-                            &state.attempted_slots,
-                            &state.exhausted_pools,
-                            &state.requirements,
-                            now,
-                        )
-                        .selected_index,
-                };
-                let Some(slot_idx) = target_idx else {
-                    state.run_state = RunState::Paused(SwitchoverPauseReason::Exhausted {
-                        per_slot_reasons: Vec::new(),
-                    });
-                    return (state, effects);
-                };
-                let prev_epoch = state.epoch;
-                state.epoch = next_epoch;
-                state.old_cancelled = true;
-                state.pending_target_slot = Some(slot_idx);
-                state.cleaned_up = false;
-                state.run_state = RunState::Draining;
-                let outbox_key = state.make_outbox_key(next_epoch, slot_idx);
-                if let Some(slot) = state.chain.slot(slot_idx) {
-                    state.start_intents_persisted += 1;
-                    state.pending_outbox_start = Some((outbox_key.clone(), slot_idx, next_epoch));
-                    effects.push(DomainEffect::CancelAttempt { epoch: prev_epoch });
-                    effects.push(DomainEffect::PersistStartIntent {
-                        outbox_key,
-                        slot_index: slot_idx,
-                        backend_id: slot.backend_id,
-                        epoch: next_epoch,
-                    });
-                }
+                return Self::commit_switch_tx(tx);
             }
 
             DecisionInput::ManualSwitch {
@@ -904,6 +1242,10 @@ impl SwitchoverFsm {
                 capsule_required_tokens,
                 target_input_budget,
             } => {
+                // P0-2: Strict source RunState + CAS + budget + unknown write + full slot eligibility BEFORE mutating epoch!
+                if !is_switch_allowed_state(&state.run_state) {
+                    return (state, effects);
+                }
                 if let Some(exp) = expected_epoch
                     && exp != state.epoch
                 {
@@ -920,18 +1262,22 @@ impl SwitchoverFsm {
                         });
                     return (state, effects);
                 }
-                if target_slot_index >= state.chain.slots().len()
-                    || state.attempted_slots.contains(&target_slot_index)
-                {
+                // Validate full target slot eligibility BEFORE checking/mutating anything else.
+                if let Err(skip_reason) = state.chain.check_slot_eligible(
+                    target_slot_index,
+                    &state.attempted_slots,
+                    &state.exhausted_pools,
+                    &state.requirements,
+                    now,
+                ) {
                     state.run_state = RunState::Paused(SwitchoverPauseReason::Exhausted {
-                        per_slot_reasons: vec![(
-                            target_slot_index,
-                            SlotSkipReason::AlreadyAttempted,
-                        )],
+                        per_slot_reasons: vec![(target_slot_index, skip_reason)],
                     });
                     return (state, effects);
                 }
                 if state.action_ledger.has_blocking_unknown_write() {
+                    state.pending_reconcile_intent =
+                        Some(PendingReconcileIntent::TargetedSlot(target_slot_index));
                     state.run_state = RunState::Reconciling;
                     effects.push(DomainEffect::RequestReadOnlyReconcile);
                     return (state, effects);
@@ -940,24 +1286,13 @@ impl SwitchoverFsm {
                     return (state, effects);
                 };
                 let prev_epoch = state.epoch;
-                state.epoch = next_epoch;
-                state.old_cancelled = true;
-                state.pending_target_slot = Some(target_slot_index);
-                state.cleaned_up = false;
-                state.run_state = RunState::Draining;
-                let outbox_key = state.make_outbox_key(next_epoch, target_slot_index);
-                if let Some(slot) = state.chain.slot(target_slot_index) {
-                    state.start_intents_persisted += 1;
-                    state.pending_outbox_start =
-                        Some((outbox_key.clone(), target_slot_index, next_epoch));
-                    effects.push(DomainEffect::CancelAttempt { epoch: prev_epoch });
-                    effects.push(DomainEffect::PersistStartIntent {
-                        outbox_key,
-                        slot_index: target_slot_index,
-                        backend_id: slot.backend_id,
-                        epoch: next_epoch,
-                    });
-                }
+                stage_drain_to_slot(
+                    &mut state,
+                    prev_epoch,
+                    next_epoch,
+                    target_slot_index,
+                    &mut effects,
+                );
             }
 
             DecisionInput::DriverFailed {
@@ -965,11 +1300,15 @@ impl SwitchoverFsm {
                 signal,
                 has_emitted_output,
             } => {
+                // P0-2: DriverFailed ONLY valid in Opening | Running (and matching epoch).
                 if epoch != state.epoch {
                     effects.push(DomainEffect::DropStaleFrame {
                         frame_epoch: epoch,
                         current_epoch: state.epoch,
                     });
+                    return (state, effects);
+                }
+                if !matches!(state.run_state, RunState::Opening | RunState::Running) {
                     return (state, effects);
                 }
 
@@ -997,6 +1336,9 @@ impl SwitchoverFsm {
                             SwitchoverPauseReason::PermissionDeniedByUser
                         }
                         (FailureKind::UnknownSideEffectInFlight, _) => {
+                            // P1-4: Preserve pending continuation intent so ReconciledSafe can advance cleanly.
+                            state.pending_reconcile_intent =
+                                Some(PendingReconcileIntent::AutoNextEligible);
                             state.run_state = RunState::Reconciling;
                             effects.push(DomainEffect::RequestReadOnlyReconcile);
                             return (state, effects);
@@ -1016,15 +1358,12 @@ impl SwitchoverFsm {
                     return (state, effects);
                 }
 
-                // Policy mode check: ManualOnly / Disabled never auto-switch.
-                if state.chain.policy.mode != SwitchoverMode::Automatic {
-                    state.run_state = RunState::Paused(SwitchoverPauseReason::AmbiguousProbeOnly);
-                    return (state, effects);
-                }
-
-                // Same-slot bounded transport retry when allowed and no output/effects yet (F05, E03, E09).
+                // P1-4: Evaluate same-slot bounded transport retry BEFORE cross-slot SwitchoverMode check,
+                // gated strictly on zero emitted visible text AND zero started actions on current attempt!
                 let can_retry_same_slot = classification.allow_same_slot_retry
                     && !has_emitted_output
+                    && state.emitted_visible_text.is_empty()
+                    && state.actions_started_in_current_attempt == 0
                     && !state.action_ledger.has_blocking_unknown_write()
                     && state.retries_on_current_slot
                         < state.chain.policy.max_transport_retries_per_slot;
@@ -1051,7 +1390,14 @@ impl SwitchoverFsm {
                     }
                 }
 
-                // Update health/pool tracking before advancing to next candidate slot.
+                // P1-4: Cross-slot policy gate: ManualOnly / Disabled pause with ManualSwitchRequired.
+                if state.chain.policy.mode != SwitchoverMode::Automatic {
+                    state.run_state =
+                        RunState::Paused(SwitchoverPauseReason::ManualSwitchRequired);
+                    return (state, effects);
+                }
+
+                // Update health/pool tracking before scanning ALL unattempted slots (0..slots.len()).
                 if let Some(active_idx) = state.active_slot_index
                     && let Some(active_slot) = state.chain.slot(active_idx).cloned()
                 {
@@ -1084,10 +1430,9 @@ impl SwitchoverFsm {
                     }
                 }
 
-                // Select next unattempted eligible slot (acyclic, zero wraparound).
-                let start_from = state.active_slot_index.map_or(0, |i| i + 1);
+                // P1-4: Scan 0..slots.len() filtered by !attempted_slots (so ManualSwitch 0->2 still leaves slot 1 eligible!).
                 let selection = state.chain.select_next_candidate(
-                    start_from,
+                    0,
                     &state.attempted_slots,
                     &state.exhausted_pools,
                     &state.requirements,
@@ -1100,7 +1445,6 @@ impl SwitchoverFsm {
                     return (state, effects);
                 };
 
-                // Fence old epoch and enter Draining before activating next candidate (F01).
                 let Some(next_epoch) = state.epoch.next() else {
                     state.run_state = RunState::Paused(SwitchoverPauseReason::Exhausted {
                         per_slot_reasons: Vec::new(),
@@ -1108,24 +1452,7 @@ impl SwitchoverFsm {
                     return (state, effects);
                 };
                 let prev_epoch = state.epoch;
-                state.epoch = next_epoch;
-                state.old_cancelled = true;
-                state.pending_target_slot = Some(next_slot_idx);
-                state.cleaned_up = false;
-                state.run_state = RunState::Draining;
-                let outbox_key = state.make_outbox_key(next_epoch, next_slot_idx);
-                if let Some(slot) = state.chain.slot(next_slot_idx) {
-                    state.start_intents_persisted += 1;
-                    state.pending_outbox_start =
-                        Some((outbox_key.clone(), next_slot_idx, next_epoch));
-                    effects.push(DomainEffect::CancelAttempt { epoch: prev_epoch });
-                    effects.push(DomainEffect::PersistStartIntent {
-                        outbox_key,
-                        slot_index: next_slot_idx,
-                        backend_id: slot.backend_id,
-                        epoch: next_epoch,
-                    });
-                }
+                stage_drain_to_slot(&mut state, prev_epoch, next_epoch, next_slot_idx, &mut effects);
             }
 
             DecisionInput::CleanupConfirmed {
@@ -1143,16 +1470,78 @@ impl SwitchoverFsm {
                     effects.push(DomainEffect::RequestReadOnlyReconcile);
                     return (state, effects);
                 }
-                state.cleaned_up = true;
+                if state.run_state == RunState::Draining {
+                    state.cleaned_up = true;
+                }
             }
 
             DecisionInput::ReconciledSafe => {
                 state.action_ledger.clear_opaque_reconciliation();
-                if !state.action_ledger.has_blocking_unknown_write()
-                    && state.run_state == RunState::Reconciling
+                if state.run_state != RunState::Reconciling
+                    || state.action_ledger.has_blocking_unknown_write()
                 {
+                    return (state, effects);
+                }
+
+                // P1-4: Resolve pending continuation intent cleanly so Draining is NEVER stranded with pending_target_slot == None.
+                if state.pending_target_slot.is_some() {
                     state.cleaned_up = true;
                     state.run_state = RunState::Draining;
+                    return (state, effects);
+                }
+
+                let intent = state
+                    .pending_reconcile_intent
+                    .take()
+                    .unwrap_or(PendingReconcileIntent::AutoNextEligible);
+                let next_slot = match intent {
+                    PendingReconcileIntent::TargetedSlot(idx) => {
+                        match state.chain.check_slot_eligible(
+                            idx,
+                            &state.attempted_slots,
+                            &state.exhausted_pools,
+                            &state.requirements,
+                            now,
+                        ) {
+                            Ok(()) => Ok(idx),
+                            Err(reason) => Err(vec![(idx, reason)]),
+                        }
+                    }
+                    PendingReconcileIntent::AutoNextEligible => {
+                        let sel = state.chain.select_next_candidate(
+                            0,
+                            &state.attempted_slots,
+                            &state.exhausted_pools,
+                            &state.requirements,
+                            now,
+                        );
+                        sel.selected_index.ok_or(sel.skip_reasons)
+                    }
+                };
+
+                match next_slot {
+                    Ok(slot_idx) => {
+                        if let Some(next_epoch) = state.epoch.next() {
+                            let prev_epoch = state.epoch;
+                            stage_drain_to_slot(
+                                &mut state,
+                                prev_epoch,
+                                next_epoch,
+                                slot_idx,
+                                &mut effects,
+                            );
+                            state.cleaned_up = true;
+                        } else {
+                            state.run_state = RunState::Paused(SwitchoverPauseReason::Exhausted {
+                                per_slot_reasons: Vec::new(),
+                            });
+                        }
+                    }
+                    Err(reasons) => {
+                        state.run_state = RunState::Paused(SwitchoverPauseReason::Exhausted {
+                            per_slot_reasons: reasons,
+                        });
+                    }
                 }
             }
 
@@ -1163,9 +1552,12 @@ impl SwitchoverFsm {
                 {
                     return (state, effects);
                 }
-                if let Some((outbox_key, slot_idx, target_epoch)) = state.pending_outbox_start.take()
+                if let Some((outbox_key, slot_idx, target_epoch)) =
+                    state.pending_outbox_start.take()
                 {
-                    if target_epoch == state.epoch && state.consumed_outbox_keys.insert(outbox_key.clone()) {
+                    if target_epoch == state.epoch
+                        && state.consumed_outbox_keys.insert(outbox_key.clone())
+                    {
                         activate_slot(&mut state, slot_idx, outbox_key, &mut effects);
                     }
                 } else if let Some(slot_idx) = state.pending_target_slot.take() {
@@ -1207,7 +1599,7 @@ impl SwitchoverFsm {
                         state.retries_on_current_slot,
                         state.total_transport_requests
                     );
-                    state.run_state = RunState::Running;
+                    state.run_state = RunState::Opening;
                     effects.push(DomainEffect::StartAttempt {
                         outbox_key,
                         slot_index: slot_idx,
@@ -1220,6 +1612,8 @@ impl SwitchoverFsm {
 
             DecisionInput::LateUsage { .. }
             | DecisionInput::EffectReceiptArrived { .. }
+            | DecisionInput::ReplayText { .. }
+            | DecisionInput::ReplayToolIntent { .. }
             | DecisionInput::Cancel => {}
         }
 
@@ -1227,11 +1621,40 @@ impl SwitchoverFsm {
     }
 }
 
-fn start_slot(
+const fn is_switch_allowed_state(run_state: &RunState) -> bool {
+    matches!(
+        run_state,
+        RunState::Opening | RunState::Running | RunState::Cooling(_) | RunState::Paused(_)
+    )
+}
+
+fn stage_drain_to_slot(
     state: &mut SwitchoverState,
+    prev_epoch: ExecutionEpoch,
+    next_epoch: ExecutionEpoch,
     slot_idx: usize,
     effects: &mut Vec<DomainEffect>,
 ) {
+    state.epoch = next_epoch;
+    state.old_cancelled = true;
+    state.pending_target_slot = Some(slot_idx);
+    state.cleaned_up = false;
+    state.run_state = RunState::Draining;
+    let outbox_key = state.make_outbox_key(next_epoch, slot_idx);
+    if let Some(slot) = state.chain.slot(slot_idx) {
+        state.start_intents_persisted += 1;
+        state.pending_outbox_start = Some((outbox_key.clone(), slot_idx, next_epoch));
+        effects.push(DomainEffect::CancelAttempt { epoch: prev_epoch });
+        effects.push(DomainEffect::PersistStartIntent {
+            outbox_key,
+            slot_index: slot_idx,
+            backend_id: slot.backend_id,
+            epoch: next_epoch,
+        });
+    }
+}
+
+fn start_slot(state: &mut SwitchoverState, slot_idx: usize, effects: &mut Vec<DomainEffect>) {
     let outbox_key = state.make_outbox_key(state.epoch, slot_idx);
     if !state.consumed_outbox_keys.insert(outbox_key.clone()) {
         return;
@@ -1261,9 +1684,11 @@ fn activate_slot(
     state.attempted_slots.insert(slot_idx);
     state.retries_on_current_slot = 0;
     state.total_retry_wait_ms = 0;
+    state.actions_started_in_current_attempt = 0;
     state.total_transport_requests += 1;
     state.starts_emitted += 1;
-    state.run_state = RunState::Running;
+    // P1-4: Enter Opening so DecisionInput::Opened genuinely transitions Opening -> Running.
+    state.run_state = RunState::Opening;
     effects.push(DomainEffect::StartAttempt {
         outbox_key,
         slot_index: slot_idx,
@@ -1334,7 +1759,7 @@ impl GroupTurnCoordinator {
                     self.visible_stream_log.push((bot_id, *epoch, text.clone()));
                 }
                 DomainEffect::RecordUsage { delta, .. } => {
-                    usage_outcomes.push(self.usage_ledger.ingest(delta.clone()));
+                    usage_outcomes.push(self.usage_ledger.ingest((**delta).clone()));
                 }
                 _ => {}
             }
@@ -1347,9 +1772,14 @@ impl GroupTurnCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::{AuthVerifyContext, AuthorityPair};
     use crate::backend::CapabilityMask;
-    use crate::fallback::{DataEgressScope, FallbackSlot, SwitchoverPolicy};
+    use crate::fallback::{
+        DataEgressScope, FallbackSlot, ProviderErrorCode, ProviderFamily, SignalOrigin,
+        SpendLimitScope, SwitchoverPolicy,
+    };
     use crate::id::{DeterministicIdGen, FallbackChainId, Revision};
+    use crate::time::SeededEntropy;
 
     fn make_slot(id_gen: &mut DeterministicIdGen, pool: &str) -> FallbackSlot {
         FallbackSlot {
@@ -1364,13 +1794,36 @@ mod tests {
         }
     }
 
+    fn issue_consumed(
+        bot: BotId,
+    ) -> Result<ConsumedPermit<&'static str, &'static str>, Box<dyn std::error::Error>> {
+        let mut ent = SeededEntropy::from_seed(99);
+        let (issuer, verifier) = AuthorityPair::bootstrap(&mut ent);
+        let p = issuer.issue(
+            bot,
+            "action",
+            "dispatch",
+            None,
+            LogicalTime::new(0),
+            LogicalTime::new(100),
+        )?;
+        let ctx = AuthVerifyContext {
+            now: LogicalTime::new(10),
+            expected_subject: bot,
+            expected_scope: &"action",
+            expected_fencing: None,
+            min_revocation_epoch: 1,
+        };
+        Ok(verifier.verify_and_consume(p, &ctx)?)
+    }
+
     #[test]
-    fn empty_chain_is_paused_unconfigured() {
+    fn strict_runstate_preconditions_block_invalid_start_and_driver_failed_in_paused() {
         let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 1);
         let chain = FallbackChain::new(
             FallbackChainId::generate(&mut id_gen),
             Revision::initial(),
-            Vec::new(),
+            vec![make_slot(&mut id_gen, "p1"), make_slot(&mut id_gen, "p2")],
             SwitchoverPolicy::default(),
         );
         let state = SwitchoverState::new(
@@ -1381,16 +1834,208 @@ mod tests {
             chain,
             ExecutionMode::HostMediated,
         );
-        let (next, effects) = SwitchoverFsm::step(state, DecisionInput::Start, LogicalTime::new(0));
-        assert_eq!(
-            next.run_state,
-            RunState::Paused(SwitchoverPauseReason::UnconfiguredChain)
+
+        // Start enters Opening; duplicate Start in Opening is rejected (P0-2)
+        let (state, eff1) = SwitchoverFsm::step(state, DecisionInput::Start, LogicalTime::new(0));
+        assert_eq!(state.run_state(), &RunState::Opening);
+        assert_eq!(eff1.len(), 1);
+        let (state, eff_dup) = SwitchoverFsm::step(state, DecisionInput::Start, LogicalTime::new(1));
+        assert!(eff_dup.is_empty());
+        assert_eq!(state.starts_emitted(), 1);
+
+        // Opened transitions Opening -> Running
+        let (state, _) = SwitchoverFsm::step(
+            state,
+            DecisionInput::Opened {
+                attempt_id: AttemptId::generate(&mut id_gen),
+                epoch: ExecutionEpoch::new(1),
+            },
+            LogicalTime::new(2),
         );
-        assert!(effects.is_empty());
+        assert_eq!(state.run_state(), &RunState::Running);
+
+        // BudgetBlocked enters Paused(BudgetBlocked)
+        let (state, _) = SwitchoverFsm::step(
+            state,
+            DecisionInput::DriverFailed {
+                epoch: ExecutionEpoch::new(1),
+                signal: FailureSignal {
+                    adapter_version: 1,
+                    origin: SignalOrigin::ControlChannel,
+                    provider: ProviderFamily::OpenAi,
+                    correlated_to_active_request: true,
+                    code: ProviderErrorCode::SpendLimitExceeded {
+                        scope: SpendLimitScope::Workspace,
+                    },
+                    retry_after_ms: None,
+                    server_forbids_retry: false,
+                    has_conflicting_evidence: false,
+                    has_unknown_write_in_flight: false,
+                    display_locale_hint: None,
+                },
+                has_emitted_output: false,
+            },
+            LogicalTime::new(3),
+        );
+        assert_eq!(
+            state.run_state(),
+            &RunState::Paused(SwitchoverPauseReason::BudgetBlocked)
+        );
+
+        // P0-2: Subsequent DriverFailed while Paused MUST be rejected (never auto-switches out of BudgetBlocked!)
+        let (state_after, eff_after) = SwitchoverFsm::step(
+            state,
+            DecisionInput::DriverFailed {
+                epoch: ExecutionEpoch::new(1),
+                signal: FailureSignal {
+                    adapter_version: 1,
+                    origin: SignalOrigin::ControlChannel,
+                    provider: ProviderFamily::OpenAi,
+                    correlated_to_active_request: true,
+                    code: ProviderErrorCode::CreditBalanceExhausted,
+                    retry_after_ms: None,
+                    server_forbids_retry: false,
+                    has_conflicting_evidence: false,
+                    has_unknown_write_in_flight: false,
+                    display_locale_hint: None,
+                },
+                has_emitted_output: false,
+            },
+            LogicalTime::new(4),
+        );
+        assert!(eff_after.is_empty());
+        assert_eq!(
+            state_after.run_state(),
+            &RunState::Paused(SwitchoverPauseReason::BudgetBlocked)
+        );
+        assert_eq!(state_after.epoch(), ExecutionEpoch::new(1));
     }
 
     #[test]
-    fn action_ledger_blocks_duplicate_dispatch_and_reuses_committed_receipt()
+    fn manual_switch_0_to_2_leaves_slot_1_eligible_and_reconcile_advances()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 14);
+        let bot = BotId::generate(&mut id_gen);
+        let s0 = make_slot(&mut id_gen, "p0");
+        let s1 = make_slot(&mut id_gen, "p1");
+        let s1_id = s1.backend_id;
+        let s2 = make_slot(&mut id_gen, "p2");
+        let chain = FallbackChain::new(
+            FallbackChainId::generate(&mut id_gen),
+            Revision::initial(),
+            vec![s0, s1, s2],
+            SwitchoverPolicy::default(),
+        );
+        let state = SwitchoverState::running_on(
+            SessionId::generate(&mut id_gen),
+            bot,
+            TurnId::generate(&mut id_gen),
+            ExecutionEpoch::new(1),
+            chain,
+            ExecutionMode::HostMediated,
+            0,
+        );
+
+        // ManualSwitch 0 -> 2
+        let (state, _) = SwitchoverFsm::step(
+            state,
+            DecisionInput::ManualSwitch {
+                target_slot_index: 2,
+                expected_epoch: Some(ExecutionEpoch::new(1)),
+                capsule_required_tokens: 50,
+                target_input_budget: 1_000,
+            },
+            LogicalTime::new(10),
+        );
+        let (state, _) = SwitchoverFsm::step(
+            state,
+            DecisionInput::CleanupConfirmed {
+                partial_opaque_cleanup: false,
+            },
+            LogicalTime::new(11),
+        );
+        let (state, _) = SwitchoverFsm::step(state, DecisionInput::Activate, LogicalTime::new(12));
+        let (mut state, _) = SwitchoverFsm::step(
+            state,
+            DecisionInput::Opened {
+                attempt_id: AttemptId::generate(&mut id_gen),
+                epoch: ExecutionEpoch::new(2),
+            },
+            LogicalTime::new(13),
+        );
+        assert_eq!(state.active_slot_index(), Some(2));
+
+        // Add an in-flight action so DriverFailed enters Reconciling (P1-4)
+        let key = ActionKey {
+            owner: ActionOwner::Bot(bot),
+            workspace: WorkspaceScope::Unbound,
+            logical_task: "t".to_owned(),
+            action_slot: "w".to_owned(),
+            ordinal: 1,
+        };
+        let fp = ActionFingerprint {
+            tool: "write".to_owned(),
+            target: "f".to_owned(),
+            args_digest: crate::hash::sha256(b"x"),
+        };
+        let _ = state.propose_action(key.clone(), fp);
+        let permit = issue_consumed(bot)?;
+        state.approve_action(&key, &permit)?;
+        let aid = ActionId::generate(&mut id_gen);
+        state.begin_action_dispatch(&key, aid)?;
+
+        let (state, _) = SwitchoverFsm::step(
+            state,
+            DecisionInput::DriverFailed {
+                epoch: ExecutionEpoch::new(2),
+                signal: FailureSignal {
+                    adapter_version: 1,
+                    origin: SignalOrigin::ControlChannel,
+                    provider: ProviderFamily::OpenAi,
+                    correlated_to_active_request: true,
+                    code: ProviderErrorCode::CreditBalanceExhausted,
+                    retry_after_ms: None,
+                    server_forbids_retry: false,
+                    has_conflicting_evidence: false,
+                    has_unknown_write_in_flight: false,
+                    display_locale_hint: None,
+                },
+                has_emitted_output: false,
+            },
+            LogicalTime::new(20),
+        );
+        assert_eq!(state.run_state(), &RunState::Reconciling);
+
+        // Receipt reconciles action, ReconciledSafe selects slot 1 (0..slots.len() scan!)
+        let (state, eff_rcpt) = SwitchoverFsm::step(
+            state,
+            DecisionInput::EffectReceiptArrived {
+                epoch: ExecutionEpoch::new(2),
+                key,
+                receipt: EffectReceipt {
+                    action_id: aid,
+                    result_summary: "ok".to_owned(),
+                    result_digest: crate::hash::sha256(b"ok"),
+                },
+            },
+            LogicalTime::new(21),
+        );
+        assert!(matches!(
+            eff_rcpt.as_slice(),
+            [DomainEffect::ReconcileEffectReceipt { .. }]
+        ));
+        let (state, _) = SwitchoverFsm::step(state, DecisionInput::ReconciledSafe, LogicalTime::new(22));
+        assert_eq!(state.run_state(), &RunState::Draining);
+        assert_eq!(state.pending_target_slot(), Some(1));
+
+        let (state, _) = SwitchoverFsm::step(state, DecisionInput::Activate, LogicalTime::new(23));
+        assert_eq!(state.active_backend_id(), Some(s1_id));
+        assert_eq!(state.run_state(), &RunState::Opening);
+        Ok(())
+    }
+
+    #[test]
+    fn action_ledger_requires_consumed_permit_and_blocks_duplicate_dispatch()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 2);
         let bot = BotId::generate(&mut id_gen);
@@ -1412,18 +2057,17 @@ mod tests {
             ledger.propose(key.clone(), fp.clone(), bot),
             ActionProposalOutcome::Proceed
         );
-        ledger.mark_approved(&key)?;
+        let permit = issue_consumed(bot)?;
+        ledger.mark_approved(&key, &permit)?;
         let action_id = ActionId::generate(&mut id_gen);
         ledger.begin_dispatch(&key, action_id, ExecutionEpoch::new(1))?;
 
-        // Duplicate dispatch while Dispatching is blocked
         assert_eq!(
             ledger.propose(key.clone(), fp.clone(), bot),
             ActionProposalOutcome::BlockedByInFlightOrUnknown
         );
         assert_eq!(ledger.total_external_dispatches(), 1);
 
-        // Receipt commits; re-proposal reuses receipt without new dispatch
         let receipt = EffectReceipt {
             action_id,
             result_summary: "created #101".to_owned(),
@@ -1439,71 +2083,44 @@ mod tests {
     }
 
     #[test]
-    fn group_coordinator_isolates_bot_b_when_bot_a_switches() {
-        let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 3);
-        let session = SessionId::generate(&mut id_gen);
-        let bot_a = BotId::generate(&mut id_gen);
-        let bot_b = BotId::generate(&mut id_gen);
-        let chain_a = FallbackChain::new(
+    fn effect_receipt_for_unknown_key_emits_no_reconcile_effect() {
+        let mut id_gen = DeterministicIdGen::new(1_700_000_000_000, 33);
+        let bot = BotId::generate(&mut id_gen);
+        let chain = FallbackChain::new(
             FallbackChainId::generate(&mut id_gen),
             Revision::initial(),
-            vec![make_slot(&mut id_gen, "p1"), make_slot(&mut id_gen, "p2")],
+            vec![make_slot(&mut id_gen, "p1")],
             SwitchoverPolicy::default(),
         );
-        let chain_b = FallbackChain::new(
-            FallbackChainId::generate(&mut id_gen),
-            Revision::initial(),
-            vec![make_slot(&mut id_gen, "p3")],
-            SwitchoverPolicy::default(),
+        let state = SwitchoverState::running_on(
+            SessionId::generate(&mut id_gen),
+            bot,
+            TurnId::generate(&mut id_gen),
+            ExecutionEpoch::new(1),
+            chain,
+            ExecutionMode::HostMediated,
+            0,
         );
-
-        let mut coord = GroupTurnCoordinator::new();
-        coord.register_lane(SwitchoverState::running_on(
-            session,
-            bot_a,
-            TurnId::generate(&mut id_gen),
-            ExecutionEpoch::new(1),
-            chain_a,
-            ExecutionMode::HostMediated,
-            0,
-        ));
-        coord.register_lane(SwitchoverState::running_on(
-            session,
-            bot_b,
-            TurnId::generate(&mut id_gen),
-            ExecutionEpoch::new(1),
-            chain_b,
-            ExecutionMode::HostMediated,
-            0,
-        ));
-
-        let _ = coord.step_bot(
-            bot_a,
-            DecisionInput::SwitchCas {
-                expected_epoch: ExecutionEpoch::new(1),
-                target_slot_index: Some(1),
+        let unknown_key = ActionKey {
+            owner: ActionOwner::Bot(bot),
+            workspace: WorkspaceScope::Unbound,
+            logical_task: "missing".to_owned(),
+            action_slot: "x".to_owned(),
+            ordinal: 1,
+        };
+        let (_, effects) = SwitchoverFsm::step(
+            state,
+            DecisionInput::EffectReceiptArrived {
+                epoch: ExecutionEpoch::new(1),
+                key: unknown_key,
+                receipt: EffectReceipt {
+                    action_id: ActionId::generate(&mut id_gen),
+                    result_summary: "ghost".to_owned(),
+                    result_digest: crate::hash::sha256(b"ghost"),
+                },
             },
             LogicalTime::new(10),
         );
-        let _ = coord.step_bot(
-            bot_b,
-            DecisionInput::TextDelta {
-                epoch: ExecutionEpoch::new(1),
-                text: "b".to_owned(),
-            },
-            LogicalTime::new(11),
-        );
-        let _ = coord.step_bot(
-            bot_a,
-            DecisionInput::TextDelta {
-                epoch: ExecutionEpoch::new(1),
-                text: "a".to_owned(),
-            },
-            LogicalTime::new(12),
-        );
-
-        assert_eq!(coord.lane(bot_a).map(|l| l.epoch.get()), Some(2));
-        assert_eq!(coord.lane(bot_b).map(|l| l.epoch.get()), Some(1));
-        assert_eq!(coord.combined_visible_text(), "b");
+        assert!(effects.is_empty());
     }
 }

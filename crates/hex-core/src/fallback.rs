@@ -297,6 +297,66 @@ impl FallbackChain {
         }
     }
 
+    /// Validates whether a specific candidate slot `idx` satisfies acyclic single-visit,
+    /// pool health, capabilities, context window, data egress, and permission profile rules.
+    pub fn check_slot_eligible(
+        &self,
+        idx: usize,
+        attempted_indices: &BTreeSet<usize>,
+        exhausted_pools: &BTreeSet<PoolId>,
+        reqs: &CandidateRequirements,
+        now: LogicalTime,
+    ) -> Result<(), SlotSkipReason> {
+        let Some(slot) = self.slots.get(idx) else {
+            return Err(SlotSkipReason::Disabled);
+        };
+        if attempted_indices.contains(&idx) {
+            return Err(SlotSkipReason::AlreadyAttempted);
+        }
+        if exhausted_pools.contains(&slot.pool_id) {
+            return Err(SlotSkipReason::SharedPoolExhausted(slot.pool_id.clone()));
+        }
+        if let Some(h) = self.health.get(idx)
+            && !h.is_available(now)
+        {
+            let reason = match h {
+                SlotHealth::CoolingDown { .. } => SlotSkipReason::CoolingDown,
+                SlotHealth::AuthExpired => SlotSkipReason::AuthExpired,
+                SlotHealth::Disabled => SlotSkipReason::Disabled,
+                SlotHealth::Ready => SlotSkipReason::CoolingDown,
+            };
+            return Err(reason);
+        }
+        if !slot.capabilities.contains(reqs.required_capabilities) {
+            return Err(SlotSkipReason::MissingCapabilities(
+                reqs.required_capabilities,
+            ));
+        }
+        if slot.context_window_tokens < reqs.required_input_tokens {
+            return Err(SlotSkipReason::InsufficientContextWindow {
+                required: reqs.required_input_tokens,
+                available: slot.context_window_tokens,
+            });
+        }
+        if let Some(prev_window) = reqs.min_strictly_larger_window_than
+            && slot.context_window_tokens <= prev_window
+        {
+            return Err(SlotSkipReason::ContextNotStrictlyLarger {
+                previous: prev_window,
+                candidate: slot.context_window_tokens,
+            });
+        }
+        if !slot.allowed_data_egress.satisfies(reqs.required_data_egress) {
+            return Err(SlotSkipReason::DataEgressNotPermitted);
+        }
+        if let Some(required_prof) = &reqs.required_permission_profile
+            && slot.permission_profile.as_deref() != Some(required_prof.as_str())
+        {
+            return Err(SlotSkipReason::PermissionProfileMismatch);
+        }
+        Ok(())
+    }
+
     /// Selects the first eligible slot in user-defined order starting from `start_index`,
     /// enforcing acyclic single-visit per Turn, pool isolation, health, context window,
     /// capabilities, data egress, and permission profile.
@@ -310,70 +370,16 @@ impl FallbackChain {
         now: LogicalTime,
     ) -> CandidateSelection {
         let mut skip_reasons = Vec::new();
-        for (idx, slot) in self.slots.iter().enumerate().skip(start_index) {
-            if attempted_indices.contains(&idx) {
-                skip_reasons.push((idx, SlotSkipReason::AlreadyAttempted));
-                continue;
+        for idx in start_index..self.slots.len() {
+            match self.check_slot_eligible(idx, attempted_indices, exhausted_pools, reqs, now) {
+                Ok(()) => {
+                    return CandidateSelection {
+                        selected_index: Some(idx),
+                        skip_reasons,
+                    };
+                }
+                Err(reason) => skip_reasons.push((idx, reason)),
             }
-            if exhausted_pools.contains(&slot.pool_id) {
-                skip_reasons.push((idx, SlotSkipReason::SharedPoolExhausted(slot.pool_id.clone())));
-                continue;
-            }
-            if let Some(h) = self.health.get(idx)
-                && !h.is_available(now)
-            {
-                let reason = match h {
-                    SlotHealth::CoolingDown { .. } => SlotSkipReason::CoolingDown,
-                    SlotHealth::AuthExpired => SlotSkipReason::AuthExpired,
-                    SlotHealth::Disabled => SlotSkipReason::Disabled,
-                    SlotHealth::Ready => SlotSkipReason::CoolingDown,
-                };
-                skip_reasons.push((idx, reason));
-                continue;
-            }
-            if !slot.capabilities.contains(reqs.required_capabilities) {
-                skip_reasons.push((
-                    idx,
-                    SlotSkipReason::MissingCapabilities(reqs.required_capabilities),
-                ));
-                continue;
-            }
-            if slot.context_window_tokens < reqs.required_input_tokens {
-                skip_reasons.push((
-                    idx,
-                    SlotSkipReason::InsufficientContextWindow {
-                        required: reqs.required_input_tokens,
-                        available: slot.context_window_tokens,
-                    },
-                ));
-                continue;
-            }
-            if let Some(prev_window) = reqs.min_strictly_larger_window_than
-                && slot.context_window_tokens <= prev_window
-            {
-                skip_reasons.push((
-                    idx,
-                    SlotSkipReason::ContextNotStrictlyLarger {
-                        previous: prev_window,
-                        candidate: slot.context_window_tokens,
-                    },
-                ));
-                continue;
-            }
-            if !slot.allowed_data_egress.satisfies(reqs.required_data_egress) {
-                skip_reasons.push((idx, SlotSkipReason::DataEgressNotPermitted));
-                continue;
-            }
-            if let Some(required_prof) = &reqs.required_permission_profile
-                && slot.permission_profile.as_deref() != Some(required_prof.as_str())
-            {
-                skip_reasons.push((idx, SlotSkipReason::PermissionProfileMismatch));
-                continue;
-            }
-            return CandidateSelection {
-                selected_index: Some(idx),
-                skip_reasons,
-            };
         }
         CandidateSelection {
             selected_index: None,
