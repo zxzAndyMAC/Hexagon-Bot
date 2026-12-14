@@ -172,7 +172,7 @@ pub struct BatchAck {
     pub committed: Option<i64>,
 }
 impl BatchAck {
-    fn legacy(self) -> Reply {
+    fn legacy(&self) -> Reply {
         self.committed
             .map(Reply::Committed)
             .unwrap_or(Reply::BatchRejected)
@@ -209,14 +209,18 @@ impl Client {
         loop {
             let bytes = self.0.receive()?;
             if let Ok(Reply::Batch(ack)) = serde_json::from_slice::<Reply>(&bytes) {
-                if self.1.len() >= 256 {
-                    return Err(Error::Invalid);
-                }
-                self.1.push_back(ack);
+                self.queue_batch(ack)?;
                 continue;
             }
             return serde_json::from_slice(&bytes).map_err(|_| Error::Invalid);
         }
+    }
+    fn queue_batch(&mut self, ack: BatchAck) -> Result<()> {
+        if self.1.len() >= 256 {
+            return Err(Error::Invalid);
+        }
+        self.1.push_back(ack);
+        Ok(())
     }
     fn read_batch(&mut self) -> Result<BatchAck> {
         match recv(&mut self.0)? {
@@ -237,14 +241,20 @@ impl Client {
         if let Request::Delta(f, text) = r {
             let id = self.submit_delta(*f, text)?;
             loop {
-                let ack = self.read_batch()?;
-                if ack.fence == *f && ack.deltas.contains(&id) {
-                    return Ok(ack.legacy());
+                let mut ack = self.read_batch()?;
+                if ack.fence == *f
+                    && let Some(index) = ack.deltas.iter().position(|&n| n == id)
+                {
+                    // Only the synchronous ordinal belongs to this caller.
+                    // Its async siblings share the result and retain wire order.
+                    let reply = ack.legacy();
+                    ack.deltas.remove(index);
+                    if !ack.deltas.is_empty() {
+                        self.queue_batch(ack)?;
+                    }
+                    return Ok(reply);
                 }
-                if self.1.len() >= 256 {
-                    return Err(Error::Invalid);
-                }
-                self.1.push_back(ack);
+                self.queue_batch(ack)?;
             }
         }
         send(&mut self.0, r)?;

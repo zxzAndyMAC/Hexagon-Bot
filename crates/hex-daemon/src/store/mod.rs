@@ -278,7 +278,29 @@ impl Store {
         })
     }
     pub fn cancel(&self, f: Fence) -> Result<()> {
+        self.cancel_attempt(f, false)
+    }
+
+    pub(crate) fn retry_cancellation(&self, f: Fence) -> Result<()> {
+        self.cancel_attempt(f, true)
+    }
+
+    fn cancel_attempt(&self, f: Fence, retry: bool) -> Result<()> {
         self.db.write(move |db| {
+            // Another connection may have cancelled this exact generation.
+            // A switch, exhaustion or a later generation's cancel is not proof.
+            if retry
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turns t JOIN attempts a ON a.turn_id=t.id
+                 WHERE t.session_id=? AND t.id=? AND t.bot_id=? AND t.attempt_epoch=?
+                 AND a.attempt_epoch=t.attempt_epoch AND a.id=? AND a.backend_id=?
+                 AND t.status='cancelled' AND a.status='cancelled' AND a.fenced=1)",
+                    params![f.session, f.turn, f.bot, f.epoch, f.attempt, f.backend],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Ok(());
+            }
             check_identity(db, f)?;
             db.execute("UPDATE turns SET status='cancelled' WHERE id=?", [f.turn])?;
             db.execute(

@@ -240,7 +240,7 @@ impl Runtime<'_> {
         // to a saved PID. All consumers are owned by this connection.
         for (consumer, group) in report.consumers.iter_mut().zip(&groups) {
             if !consumer.cancelled {
-                consumer.cancelled = kernel.store.cancel(consumer.fence).is_ok()
+                consumer.cancelled = kernel.store.retry_cancellation(consumer.fence).is_ok()
             }
             if RunRef::group_absent(*group) {
                 consumer.stop.group_cleanup = crate::platform::Cleanup::Confirmed

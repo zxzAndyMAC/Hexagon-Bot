@@ -251,3 +251,33 @@ fn domain_ids_reject_wrong_version_and_variant_without_changing_wire_shape() -> 
     }
     Ok(())
 }
+
+#[test]
+fn latest_quota_preserves_local_account_amount_and_provenance_across_reopen() -> Test {
+    use hex_daemon::telemetry_store::{Source, Telemetry};
+    let dir = tempfile::tempdir()?;
+    let ledger = Telemetry::open(dir.path())?;
+    let account = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    ledger.quota(account, 11, Source::Exact)?;
+    ledger.quota(other, u32::MAX, Source::Exact)?;
+    ledger.quota(account, 0, Source::ObservedLocal)?;
+    drop(ledger);
+    let reopened = Telemetry::open(dir.path())?;
+    let local = reopened.latest(account)?;
+    assert_eq!(local.account, account);
+    assert_eq!(local.remaining_units, 0);
+    assert!(matches!(local.source, Source::ObservedLocal));
+    assert!(!local.authoritative);
+    let exact = reopened.latest(other)?;
+    assert_eq!(exact.account, other);
+    assert_eq!(exact.remaining_units, u32::MAX);
+    assert!(matches!(exact.source, Source::Exact));
+    assert!(exact.authoritative);
+    reopened.quota(other, 7, Source::Estimated)?;
+    let estimated = reopened.latest(other)?;
+    assert!(matches!(estimated.source, Source::Estimated));
+    assert!(!estimated.authoritative);
+    assert!(reopened.latest(Uuid::now_v7()).is_err());
+    Ok(())
+}

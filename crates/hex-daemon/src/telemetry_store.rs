@@ -2,7 +2,6 @@
 //! deliberately needs no join to the current attempt in the conversation DB.
 use crate::ids::{AttemptId, RequestId};
 use crate::{Result, store::actor::Actor};
-use hex_telemetry::QuotaSnapshot;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -28,6 +27,15 @@ pub struct Usage {
     pub input: u64,
     pub output: u64,
     pub source: Source,
+}
+
+/// Local ledger observation. This table has neither a provider billing
+/// scope nor a validity window, so it cannot reconstruct either one.
+pub struct StoredQuota {
+    pub account: Uuid,
+    pub remaining_units: u32,
+    pub source: Source,
+    pub authoritative: bool,
 }
 
 #[derive(Clone)]
@@ -86,17 +94,24 @@ impl Telemetry {
             Ok(())
         })
     }
-    pub fn latest(&self, account: Uuid) -> Result<QuotaSnapshot> {
+    pub fn latest(&self, account: Uuid) -> Result<StoredQuota> {
         self.0.call(move |db| {
             Ok(db.query_row(
-                "SELECT remaining,source=0 FROM quota_snapshots WHERE account=? ORDER BY
+                "SELECT remaining,source FROM quota_snapshots WHERE account=? ORDER BY
                  rowid DESC LIMIT 1",
                 [account],
                 |r| {
-                    Ok(QuotaSnapshot {
-                        provider_id: account.to_string(),
-                        remaining_units: Some(u64::from(r.get::<_, u32>(0)?)),
-                        authoritative: r.get(1)?,
+                    let source = match r.get::<_, i64>(1)? {
+                        0 => Source::Exact,
+                        1 => Source::ObservedLocal,
+                        2 => Source::Estimated,
+                        other => return Err(rusqlite::Error::IntegralValueOutOfRange(1, other)),
+                    };
+                    Ok(StoredQuota {
+                        account,
+                        remaining_units: r.get(0)?,
+                        source,
+                        authoritative: matches!(source, Source::Exact),
                     })
                 },
             )?)

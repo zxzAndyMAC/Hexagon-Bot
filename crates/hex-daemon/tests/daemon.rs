@@ -924,6 +924,8 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
     };
     assert!(again.deleted && !again.pending);
     assert_eq!(again.consumers[0].fence, probe);
+    revoke_after_independent_change(&dir, &mut client, &mut second, backend, false)?;
+    revoke_after_independent_change(&dir, &mut client, &mut second, backend, true)?;
     client.request(&Request::Shutdown)?;
     assert!(p.child.wait()?.success());
     Ok(())
@@ -1088,5 +1090,181 @@ fn rejected_overflow_cannot_steal_another_bots_ack() -> Test {
     };
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].body, "valid");
+    Ok(())
+}
+
+fn revoke_after_independent_change(
+    dir: &std::path::Path,
+    other: &mut Client,
+    owner: &mut Client,
+    backend: BackendId,
+    switch: bool,
+) -> Test {
+    use hex_daemon::platform::Mode;
+    let Reply::Started(old) = owner.request(&Request::Workspace {
+        backends: vec![backend, BackendId::fresh()],
+    })?
+    else {
+        return Err("workspace".into());
+    };
+    owner.save_secret(backend, &[42, 13, 8])?;
+    assert!(matches!(
+        owner.request(&Request::StartWithCredential(old, Mode::LocalUser))?,
+        Reply::Capabilities(_)
+    ));
+    let fault = rusqlite::Connection::open(dir.join("main.sqlite"))?;
+    fault.execute_batch(
+        "CREATE TRIGGER interrupt_revoke BEFORE UPDATE ON turns
+        BEGIN SELECT raise(ABORT,'fixture'); END;",
+    )?;
+    let Reply::Revoked(first) = owner.request(&Request::Revoke(backend))? else {
+        return Err("revoke".into());
+    };
+    assert!(first.deleted && first.pending && !first.consumers[0].cancelled);
+    fault.execute_batch("DROP TRIGGER interrupt_revoke;")?;
+    drop(fault);
+
+    // Independent authenticated work wins the race with the retry.
+    let successor = if switch {
+        other.request(&Request::Switch(old, Switch::RateLimited))?
+    } else {
+        assert!(matches!(other.request(&Request::Cancel(old))?, Reply::Ok));
+        other.request(&Request::Begin(old.session, old.bot))?
+    };
+    let Reply::Started(next) = successor else {
+        return Err("successor".into());
+    };
+    let Reply::Revoked(retried) = owner.request(&Request::Revoke(backend))? else {
+        return Err("retry".into());
+    };
+    assert_eq!(retried.consumers[0].fence, old);
+    assert!(retried.deleted);
+    assert_eq!(retried.pending, switch);
+    assert_eq!(retried.consumers[0].cancelled, !switch);
+    assert!(matches!(
+        other.request(&Request::Delta(next, "still live".into()))?,
+        Reply::Committed(_)
+    ));
+    let Reply::Events(events) = other.request(&Request::Since(old.session, 0))? else {
+        return Err("events".into());
+    };
+    let cancelled: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "cancel")
+        .map(|e| e.attempt)
+        .collect();
+    if switch {
+        assert!(cancelled.is_empty());
+        assert!(matches!(other.request(&Request::Cancel(next))?, Reply::Ok));
+        let Reply::Revoked(unproven) = owner.request(&Request::Revoke(backend))? else {
+            return Err("proof".into());
+        };
+        assert!(unproven.pending && !unproven.consumers[0].cancelled);
+        assert!(owner.save_secret(backend, &[42, 13, 8]).is_err());
+    } else {
+        assert_eq!(cancelled, [old.attempt]);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_delta_consumes_only_its_ordinal_in_a_committed_batch() -> Test {
+    let tmp = root()?;
+    let (_p, path) = launch(&tmp.path().join("run"))?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    let f = begin(&mut c)?;
+    assert_eq!(c.submit_delta(f, "one")?, 1);
+    assert!(matches!(
+        c.request(&Request::Delta(f, "two".into()))?,
+        Reply::Committed(2)
+    ));
+    // A single row with both parts rules out accidentally passing in two windows.
+    let Reply::Events(events) = c.request(&Request::Since(f.session, 1))? else {
+        return Err("events".into());
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, "onetwo");
+    assert_eq!(c.submit_delta(f, "marker")?, 3);
+    c.request(&Request::Since(f.session, 2))?;
+    for (ordinal, seq) in [(1, 2), (3, 3)] {
+        let ack = c.batch_ack()?;
+        assert_eq!(ack.fence, f);
+        assert_eq!(ack.deltas, [ordinal]);
+        assert_eq!(ack.committed, Some(seq));
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_mixed_batch_preserves_async_members_and_peer_order() -> Test {
+    let tmp = root()?;
+    let (_p, path) = launch(&tmp.path().join("run"))?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    let peer = begin(&mut c)?;
+    let stale = begin(&mut c)?;
+    assert!(matches!(c.request(&Request::Cancel(stale))?, Reply::Ok));
+    let first = c.submit_delta(peer, "left")?;
+    let old = c.submit_delta(stale, "refused")?;
+    let second = c.submit_delta(peer, "right")?;
+    let late = c.submit_delta(stale, "late")?;
+    assert!(matches!(
+        c.request(&Request::Delta(stale, "sync".into()))?,
+        Reply::BatchRejected
+    ));
+    let marker = c.submit_delta(peer, "marker")?;
+    let Reply::Events(events) = c.request(&Request::Since(peer.session, 1))? else {
+        return Err("events".into());
+    };
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].body, "leftright");
+    assert_eq!(events[1].body, "marker");
+    let Reply::Events(rejected) = c.request(&Request::Since(stale.session, 2))? else {
+        return Err("rejected".into());
+    };
+    assert!(rejected.is_empty());
+    for (fence, ids, seq) in [
+        (peer, vec![first, second], Some(2)),
+        (stale, vec![old, late], None),
+        (peer, vec![marker], Some(3)),
+    ] {
+        let ack = c.batch_ack()?;
+        assert_eq!(ack.fence, fence);
+        assert_eq!(ack.deltas, ids);
+        assert_eq!(ack.committed, seq);
+    }
+    Ok(())
+}
+
+// Reject only the complete joined payload. If a timer split these two
+// submissions, the synchronous part would commit and the test would fail.
+#[test]
+fn rejection_of_a_joined_payload_returns_each_ordinal_once() -> Test {
+    let tmp = root()?;
+    let dir = tmp.path().join("run");
+    let (_p, path) = launch(&dir)?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    let f = begin(&mut c)?;
+    let fault = rusqlite::Connection::open(dir.join("main.sqlite"))?;
+    fault.execute_batch(
+        "CREATE TRIGGER reject_joined BEFORE INSERT ON canonical_events
+         WHEN new.body='joined' BEGIN SELECT raise(ABORT,'fixture'); END;",
+    )?;
+    assert_eq!(c.submit_delta(f, "join")?, 1);
+    assert!(matches!(
+        c.request(&Request::Delta(f, "ed".into()))?,
+        Reply::BatchRejected
+    ));
+    assert_eq!(c.submit_delta(f, "after")?, 3);
+    let Reply::Events(events) = c.request(&Request::Since(f.session, 1))? else {
+        return Err("events".into());
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, "after");
+    for (ordinal, seq) in [(1, None), (3, Some(2))] {
+        let ack = c.batch_ack()?;
+        assert_eq!(ack.fence, f);
+        assert_eq!(ack.deltas, [ordinal]);
+        assert_eq!(ack.committed, seq);
+    }
     Ok(())
 }
