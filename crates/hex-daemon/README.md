@@ -28,8 +28,12 @@ not an extension of the exported TypeScript contract. See
    transfers. Send `{"type":"ping","seq":71}` and expect
    `{"type":"pong","seq":71,"protocol_version":1,"host":{"kind":"local_host"}}`.
    The sequence here is a u32 echo, independent of the conversation cursor.
-   A Ping bypasses the 50 ms delta timer. Read the batch reply before
-   issuing another synchronous command. Reuse the connection.
+   A Ping bypasses the 50 ms delta timer. Up to 16 fences have independent
+   queues per connection, each with a 16 KiB text limit. Other commands
+   flush pending batches first. On EOF only complete frames are committed.
+   The Rust client queues batch replies while waiting for Pong or control
+   replies. Drain these via `batch()` before switching from pipelined
+   `delta()` to synchronous Delta requests. Reuse the connection.
 5. The local control command `"Shutdown"` returns `"Ok"`, tears down client
    workers and removes the socket. Wait for the child to exit. Unexpected
    process death can leave the socket for the next lock owner. Reconnecting
@@ -47,7 +51,9 @@ event limit and the encoded frame budget.
 
 - One bounded actor owns each SQLite WAL connection. The main and telemetry
   files have different SQLite application IDs, independent queues and FULL
-  synchronous commits. Domain IDs are UUIDv7 blobs. Integer rowids only
+  synchronous commits. Session, bot, group, turn, attempt, backend, action
+  and request identities have distinct UUIDv7 types. They validate the
+  version and RFC variant at JSON and SQL boundaries. Integer rowids only
   support internal ordering and FTS. Each session has its own indexed,
   immutable, consecutive event history. A group has independent live turn
   slots per bot. Changing one slot leaves a peer's generation intact.
@@ -56,14 +62,24 @@ event limit and the encoded frame budget.
   the old attempt, freezes the structural capsule and writes the next
   attempt and event. No OS work runs in the transaction. Exhaustion commits
   a terminal event and frees the slot. The runtime stops a live predecessor
-  after commit and tries the explicitly bound successor. `Started` reports
-  the durable generation. Use `Running` to check the connection's managed
-  run registration. Failed initialization never rolls back a committed switch.
-- `Resume` offers a native ID only at the exact current cursor. Otherwise
-  the host gets a gap cursor and, on handoff, the frozen capsule. The
-  adapter should acknowledge the rebuilt head with `Synced` only after
-  applying it. The ACP host performs initialization only. No synthetic
-  vendor-specific prompt, native session or model output is generated.
+  after commit and requires group cleanup before spawning the successor.
+  For a managed switch, the new attempt starts in `sync_pending`.
+  `Suspended` returns its committed fence if launch or import fails.
+  A pending attempt refuses new writes and actions. Retry with `Start`
+  or cancel it. `Running` checks registration on this connection.
+- `Resume` offers a native ID only at the selected bot's exact current
+  cursor. A fresh process must establish its own context. With history
+  or a handoff, the ACP driver must advertise
+  `result.capabilities.experimental.hexagonRestore` during initialization.
+  The host sends a side-effect-free `_hexagon/restore` request with a
+  new native ID, frozen capsule when rebuilding, and only the bot's visible
+  messages. The host rejects more than 256 messages, over 60,000 bytes of
+  text or an encoded request over 65,535 bytes. There is no silent truncation.
+  The agent must affirm application and echo the attempt, watermark and
+  SHA-256 of the serialized payload. The writer checks the fence and cursor
+  again before recording sync. Client-supplied `Synced` is rejected.
+  This extension was exercised with an offline adapter. No commercial
+  agent compatibility or prompt execution is assumed.
 - Persist `intent` **before** external dispatch and commit a digest receipt
   before acknowledging completion. A write with no receipt is conservatively
   unknown across cancellation and restart. Only the matching attempt can
@@ -72,8 +88,10 @@ event limit and the encoded frame budget.
   sample ID. Usage is incremental. Quota observations have no authority
   unless their source is exact.
 - SQLite is the memory authority. `memory.md` is a read-only projection for
-  humans, regenerated atomically on changes and at startup. Edits to that
-  generated file are not imported. A crash between rename and SQL commit
+  humans. The daemon revalidates visible historical content on startup,
+  updates and undo before publishing Markdown or rebuilding FTS. It skips
+  writing an absent, empty projection or replacing an identical private copy.
+  Edits to the generated file are not imported. A crash between rename and SQL commit
   is repaired at reopen. One visibility predicate excludes both superseded
   and tombstoned records. Undo is allowed for elapsed milliseconds in
   `[0,5000)`. A clock rollback fails closed. Deletion hides content and
@@ -96,9 +114,11 @@ A normal agent runs with **local user privileges**. Working directory,
 bounded pipes, environment filtering and a process group are not a sandbox.
 Restricted mode is refused. `RunRef` retains the unreaped leader through
 the TERM grace period so the group number cannot be recycled before the
-second identity check. Confirmation covers the owned PGID. Detached
-descendants and shared services are outside that proof. Guide cleanup
-conservatively reports partial. ACP uses separate pipes, bounded frames
+second identity check. Cancelling a live run returns `Stopped` with
+`leaderExit`, `groupCleanup` and `cleanup`. Only the owned PGID can be
+confirmed. Overall cleanup stays unknown for an ordinary CLI, or partial
+for a guide or known incomplete group. Detached descendants and shared
+services are outside the PGID proof. ACP uses separate pipes, bounded frames
 and matching request IDs. No automatic CLI fallback occurs.
 
 Only a trusted launcher can additionally supply the three positional
@@ -113,6 +133,16 @@ a separate temporary PTY with fixed per-agent arguments. Use the client's
 guide methods for human interaction. No terminal history is stored.
 The secret adapter explicitly selects Data Protection Keychain and
 disables synchronisation. Missing entitlement or Keychain failure is
-terminal for that operation. Only synthetic adapters are exercised in tests.
+terminal for that operation. `SaveSecret` takes a separate binary frame.
+A session can opt in to `StartWithCredential` only for its own bound
+agent. A one-use grant is consumed after a fresh authorization check.
+Only use this mode with an adapter that accepts credentials on inherited
+FD 3. The anonymous pipe is separate from argv, environment and ACP.
+`RunCapabilities` reports the observed protocol, privilege mode and pipe
+selection. Authentication remains unknown without independent evidence.
+Deleting a handle stops attached consumers before Keychain removal.
+Disconnect discards in-memory grants and handles. It does not erase a
+Keychain item or confer read rights on a future connection. Only synthetic
+adapters are exercised in tests.
 
 See [verification evidence](VERIFICATION.md) for commands and measurement limits.

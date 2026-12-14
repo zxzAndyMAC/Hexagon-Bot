@@ -20,10 +20,15 @@ nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings
 PATH="/Users/andyzheng/miniconda3/bin:$PATH" nice -n 15 python3 scripts/check-workspace-dag.py
 nice -n 15 cargo test -p hex-daemon -- --test-threads=6
 nice -n 15 cargo build -p hex-daemon --release --locked
-nice -n 15 python3 crates/hex-daemon/benches/daemon.py /Volumes/HexagonBuildCache/cargo-target/release/hex-daemon
+bin=/Volumes/HexagonBuildCache/cargo-target/release/hex-daemon
+shasum -a 256 "$bin"
+result=0
+nice -n 15 python3 -B crates/hex-daemon/benches/daemon.py "$bin" || result=$?
+shasum -a 256 "$bin"
+echo "benchmark exit $result"
 ```
 
-## Representative test-first evidence
+## First candidate be6f1fac · historical test-first evidence
 
 | Seam | First observed failure | Retained check after correction |
 | --- | --- | --- |
@@ -48,7 +53,7 @@ The platform tests use an isolated temporary home. The binary tests use
 short-lived directories under /tmp for the macOS Unix socket path bound.
 Build intermediates use the external cache. No cache purge is needed.
 
-## Process benchmark
+## First candidate be6f1fac · historical process benchmark
 
 The release executable was linked immediately before measurement on the
 external build volume. The SHA-256 at launch was
@@ -94,7 +99,7 @@ windows. An initial optimized smoke run also had a slow first process
 pooled with the final series. This is not a comparison against another
 product or a measurement of a cold OS boot.
 
-## Final local gates
+## First candidate be6f1fac · historical local gates
 
 Measured with /usr/bin/time -p, wall seconds including lock waits. Commands
 above were run in sequence. All exited 0.
@@ -114,3 +119,195 @@ daemon process tests, 4 memory tests, 5 platform tests, 3 properties,
 9 store tests and 2 compile-fail doctests. The binary unit target has zero
 additional tests. The fixed property case counts are not counted as
 individual Cargo tests.
+
+## First-launch investigation before changes
+
+The original 482.248334 ms is an external total. That run did not record
+internal timestamps. The following measurements isolate plausible contributors
+without assigning invented durations to the original launch.
+
+The source was `be6f1fac31fe71da74327d183d9a7182bbb9827a`. The previously
+run release retained its recorded SHA-256 throughout. The diagnostic builds
+and run directories were private to the mounted build volume. In contrast,
+the external release benchmark creates fresh run directories under /tmp.
+Directory storage costs in these two series need not match.
+
+To repeat the diagnostic, use a private 0700 directory under TMPDIR. Extract
+the daemon sources with git archive at the above commit. Use the matching
+release dependencies and link the temporary probes serially with
+`nice -n 15 rustc --edition=2024 -C opt-level=3 -C embed-bitcode=no`,
+`-L dependency=/Volumes/HexagonBuildCache/cargo-target/release/deps` and
+the matching --extern paths. Embed a different inert build marker with
+`std::hint::black_box(env!("HX_BUILD_MARK"))` per new link. Use five matched
+pairs of the daemon and a minimal executable whose only other work is to
+capture and print its entry timestamp. No cache resets, protection changes,
+machine restarts or discarded first runs.
+
+Record parent time.time_ns and Rust SystemTime nanoseconds since UNIX_EPOCH.
+Buffer timestamps at main entry, after stdin, immediately before Store::open,
+after each store, after listener setup, before peer preparation and before
+challenge write. Print only numeric timings after the handshake. Record parent
+Popen entry and return and completion of server proof verification. Parent
+monotonic totals differed from wall-clock totals by at most 0.009 ms. Use
+the same 32-byte stdin pipe and 100 µs connect retry as the benchmark.
+Follow each first link with three alternating runs on fresh directories and
+three restarts with populated stores. Run each minimal control three times.
+All 77 daemon processes across these experiments verified Pong, Open and
+Since, a synthetic memory write and FTS lookup, deduplicated telemetry,
+Shutdown, exit and socket removal. The 15 minimal controls had no stores.
+
+First process of each new instrumented daemon, milliseconds. Pre-main
+includes Popen. Post-main includes everything from main entry to verified
+handshake. Overall is independently measured by the parent.
+
+| Run | Popen | Return to main | Pre-main | stdin | Dir, lock, gate | Store | Telemetry | Listen | Accept | Peer prep | Challenge to proof | Post-main | Overall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.868 | 574.219 | 578.087 | .057 | .224 | 110.529 | 8.233 | .097 | .087 | .013 | .065 | 119.305 | 697.384 |
+| 2 | 1.975 | 595.282 | 597.257 | .051 | .219 | 27.823 | 7.855 | .149 | .028 | .012 | .105 | 36.242 | 633.492 |
+| 3 | 1.971 | 572.557 | 574.528 | .048 | .206 | 24.394 | 6.239 | .091 | .055 | .011 | .072 | 31.116 | 605.637 |
+| 4 | 2.725 | 594.653 | 597.378 | .066 | .237 | 35.679 | 3.868 | .109 | .049 | .012 | .068 | 40.088 | 637.459 |
+| 5 | 2.942 | 695.640 | 698.582 | .052 | .255 | 111.432 | 38.526 | .133 | .062 | .009 | .181 | 150.650 | 849.224 |
+
+| Population in ms | N | Min | Median | Max |
+| --- | ---: | ---: | ---: | ---: |
+| First process per probe link | 5 | 605.637 | 637.459 | 849.224 |
+| Of which pre-main | 5 | 574.528 | 597.257 | 698.582 |
+| Of which post-main | 5 | 31.116 | 40.088 | 150.650 |
+| Same probes, new directories | 15 | 28.741 | 34.945 | 56.747 |
+| Same probes, populated directories | 15 | 25.122 | 28.458 | 34.839 |
+| Minimal program, repeat pre-main | 10 | 2.464 | 3.099 | 3.994 |
+| Previously executed unmodified release, new directories | 11 | 28.243 | 38.370 | 64.368 |
+| Same unmodified release, populated directories | 10 | 25.616 | 30.193 | 32.402 |
+
+Minimal programs on first launch took 464.372, 457.602, 455.443, 463.229
+and 1706.130 ms before main. The daemon's repeated pre-main medians were
+4.737 ms on fresh directories and 4.890 ms on populated ones. On first
+launch, 82–95% elapsed before daemon main. Main cannot remove that delay.
+These measurements do not identify a specific OS component. Measure a
+signed, notarized distribution separately on first use, including any
+copy step appropriate to the desktop. Do not substitute a reused executable
+for a new first launch.
+
+A sixth linked probe included timestamps around actor creation and
+Markdown sync_all. Of 658.710 ms total, 616.338 preceded main. Main Store
+took 39.201 ms including 6.067 for the actor and 32.828 for sync_all.
+Telemetry took 2.640 ms and the handshake took 0.085 ms. On ten fresh
+directories the medians were 34.578 total, 25.435 Store, 3.659 actor and
+21.491 sync_all. Ten populated restarts gave 26.875, 20.892, 0.594 and
+19.005 ms respectively. This motivated skipping empty absent or identical
+private Markdown projections after validation. Changed projections retain
+sync_all. Both SQLite actors still use FULL durability.
+
+The local ps manual specifies 1024-byte RSS units. The original 6384–6464
+KiB corresponds to 6.537216–6.619136 decimal MB or 6.234375–6.3125 MiB.
+On the eleventh new directory for the unmodified executable, RSS after
+10,000 Pings was 8608 KiB. After 60 seconds idle, 480 samples 250 ms apart
+spanned 119.773 seconds and ranged from 4352 to 4368 KiB, median 4368.
+That is 4.456448–4.472832 MB or 4.25–4.265625 MiB. After synthetic writes
+it was 7696 KiB. RSS varies with residency even at full readiness. The
+server opens and migrates both stores and validates memory before binding.
+No memory padding was used. The probes and private directories were removed.
+
+## Review fixes · source 43bc8ca69c8b6bdf31a756058052cc1880400a54
+
+| Review area | Reproduction before fix | Retained evidence |
+| --- | --- | --- |
+| Context restoration | Switchback lacked the fixture's import marker and refusal yielded no suspended fence | Real ACP fixture checks visible messages and receipt history. Wrong watermarks, refusal and missing capability leave writes blocked. Peer text and repeated action IDs are excluded |
+| Inspection and credentials | Discovery axes were null and the synthetic server composition was missing. Rebinding with a live handle succeeded | The synthetic UDS client verifies identity, private pipe delivery, capabilities, denied cross-session access, denied rebind and revocation |
+| Termination | Detached child survived despite a blanket Confirmed result | Separate group and overall status, leader exit, repeated stop and a short-lived detached fixture that finishes independently |
+| Memory | A poisoned historical body reached Markdown and a query returned it | Startup, search, replacement, failed projection and undo revalidate before exposure |
+| Batched streams | Interleaving two bots produced UnexpectedEof. Synchronous Delta later timed out with WouldBlock | One real connection exercises interleaving, Ping, switch barriers, EOF and synchronous acknowledgements |
+| Performance | No executable pass/fail predicate | Two Python tests run in the Rust suite, covering equality, overshoot, empty and invalid input and nearest rank |
+| Identity and schedules | Missing nominal identities. A shrinking schedule reduced peer cursor drift to [(0,0),(0,0)] with actual 6 versus expected 5 | SQL and JSON ingress checks, two E0308 examples and three E0277 RunRef examples. Per-bot watermarks survive virtual ticks, stale writes and delayed accounting |
+| Shared fixtures | Duplicate build functions in platform and daemon tests | Both use tests/common/mod.rs. The synthetic child has no real credentials, installations or vendor logins |
+
+The four property tests use fixed seed `0x8295_2026_1214` with 512, 512,
+32 and 32 cases respectively, plus retained regressions. The last schedule
+is sorted by virtual ticks and uses no wall-clock sleeps. Physical Keychain
+entitlements, real provider restore support and end-user installation remain
+untested. An ordinary process group cannot establish that every detached
+descendant or shared service has exited.
+
+## Review candidate · release benchmark and desktop reproduction
+
+The release was freshly linked from clean source
+`43bc8ca69c8b6bdf31a756058052cc1880400a54` in
+`/Users/andyzheng/orca/workspaces/hexagon/w1a-daemon-impl` on branch
+`w1a/hex-daemon`. Build wall time was 5.37 seconds. The measured executable
+was `/Volumes/HexagonBuildCache/cargo-target/release/hex-daemon`.
+This shared path can be overwritten. Check its digest immediately before
+and after use and distinguish copied or rebuilt binaries in any comparison.
+The commands at the top reproduce the build and benchmark. Running the
+benchmark again on an existing file does not reproduce its first execution.
+The readiness endpoint here is verified server proof. A desktop measurement
+through the first Pong includes additional work.
+
+The same external procedure and units as the historical release were used.
+No warmup, cache reset or dropped first observation. The client validated
+each Ping response on the thirtieth connection. The first process took
+1.697584 ms in Popen, 483.209833 ms until connect after Popen returned,
+and 0.110500 ms from connect to verified proof. That middle interval
+includes stdin delivery, loader and runtime work, database opening, socket
+startup and retry delay. Its components are not independently timed on
+this unmodified release. See the instrumented first-candidate runs above.
+
+| Metric | N | Min | P50 | P95 | P99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Process to authenticated readiness, ms | 30 | 5.9987 | 6.4568 | 9.3850 | 485.0179 | 485.0179 |
+| Popen, ms | 30 | 0.8607 | 1.0499 | 1.3865 | 1.6976 | 1.6976 |
+| Popen return to connect, ms | 30 | 5.0151 | 5.3355 | 7.8125 | 483.2098 | 483.2098 |
+| Connect to verified handshake, ms | 30 | 0.0649 | 0.0767 | 0.1318 | 0.2700 | 0.2700 |
+| Authenticated Ping, ms | 10000 | 0.0112 | 0.0143 | 0.0200 | 0.0238 | 0.0917 |
+| Idle RSS, decimal MB | 480 | 4.4564 | 4.5548 | 6.6028 | 6.6028 | 6.6028 |
+
+SHA-256 immediately before and after the run was identical,
+`5b5a77f425c261b4728fb3f0b265015471231187530652b918de7e0f3259691e`.
+All 30 launches reached verified readiness and shut down. One exceeded
+the strict per-launch limit of 100 ms. The other 29 were below 10 ms.
+Ping P99 passed the strict 1 ms threshold. Idle RSS was below the
+specified 10–25 MB interval throughout. No artificial allocation was
+made. The benchmark exited **1** after 180.79 seconds because the
+readiness gate failed. RSS is independently marked OUTSIDE.
+
+Cold observations in acquisition order, milliseconds
+
+```text
+485.017917 6.852584 6.838750 6.451291 6.128292 6.748833
+6.169709 6.305500 7.135334 6.340708 6.117291 6.456750
+6.860584 6.079459 7.793541 7.003625 6.723042 6.660625
+6.871917 6.076291 5.998667 6.239917 6.903875 6.517667
+9.385042 6.283167 6.883417 6.189083 6.272875 6.304250
+```
+
+## Review candidate · local gates
+
+The complete rerun used the commands above, on the unchanged release
+source commit with documentation edits only. All of these gates exited
+zero. The separate release performance failure remains as reported above.
+Times are /usr/bin/time -p wall seconds including shared target lock waits.
+
+| Gate | Coverage or output | Seconds |
+| --- | --- | ---: |
+| Targeted Cargo formatting | hex-daemon only | 0.12 |
+| Standalone rustfmt | tests/fixture/agent.rs | 0.02 |
+| Workspace check | 8 packages, all targets | 0.48 |
+| Workspace Clippy | 8 packages, all targets, warnings denied | 2.38 |
+| Workspace Clippy locked | Same gate with locked resolution | 0.21 |
+| Workspace DAG | workspace policy OK, resolved graph OK | 0.35 |
+| Package tests | 52 passed, zero failed, ignored or filtered | 11.31 |
+
+The breakdown is 1 library crash test, 1 auth test, 16 daemon tests,
+6 memory tests, 7 platform tests, 4 properties, 10 store tests and
+7 compile-fail doctests. Two Python threshold tests run inside one
+daemon test. The standalone binary test target has zero additional tests.
+
+On the first gate run the formatting, check, Clippy, locked Clippy and DAG
+steps passed in 0.31, 0.02, 5.09, 1.90, 0.27 and 0.39 seconds respectively.
+The package run exited 101 after 11.77 seconds. The test
+`temporary_guide_is_connection_private_and_has_no_transcript` reported
+`Stopped`. The isolated rerun passed in 1.62 seconds and the complete
+16-test daemon target passed in 2.41 seconds before the full rerun above.
+No timeout, assertion or source code was changed between those runs.
+The intermittent failure was not independently attributed.
+After the suite no matching daemon or fixture processes remained.
+The measured shared executable still had the same digest.
