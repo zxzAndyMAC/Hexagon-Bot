@@ -1325,6 +1325,7 @@ name = "hex-cua"
 version = "0.1.0"
 dependencies = [
  "hex-core",
+ "tempfile",
 ]
 
 [[package]]
