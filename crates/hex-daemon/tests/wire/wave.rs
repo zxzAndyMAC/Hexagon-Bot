@@ -2180,3 +2180,100 @@ fn wave_check_group_incomplete_time_orders_by_id() -> Test {
     }
     d.stop()
 }
+
+#[test]
+fn wave_viewport_update_failure_explicitly_drains_and_fences_replay() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let h = home()?;
+    let root = h.path().join(".hexagon/v2/run");
+    let d = Daemon::launch(h.path(), false)?;
+    let session_id = d.client()?.direct()?;
+    d.stop()?;
+    let file = h.path().join(".hexagon/v2/db/main.sqlite");
+    std::os::unix::fs::symlink(
+        app,
+        h.path().join(".hexagon/v2/Google Chrome for Testing.app"),
+    )?;
+    // Only the success receipt is faulted. A rejected viewport cannot
+    // trigger this fault and an INSERT must still complete before opening.
+    rusqlite::Connection::open(&file)?.execute_batch(
+        "CREATE TRIGGER deny_success BEFORE UPDATE OF state ON browser_dispatch
+         WHEN old.state='dispatching' AND new.state='dispatched'
+         BEGIN SELECT RAISE(ABORT,'fixture'); END",
+    )?;
+    let request = ClientFrame::Command {
+        request_id: "fault-after-resize".into(),
+        command: C::OpenBrowserSession {
+            session_id: session_id.clone(),
+            viewport: Some(BrowserViewport {
+                width: 900,
+                ..Default::default()
+            }),
+        },
+    };
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    c.0.set_read_timeout(Some(Duration::from_secs(15)))?;
+    assert!(children(d.0.id())?.is_empty());
+    c.send(&request)?;
+    let start = Instant::now();
+    let pids = loop {
+        let pids = children(d.0.id())?;
+        if !pids.is_empty() {
+            break pids;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("browser did not launch".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        std::fs::read_dir(&root)?
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("hex-cdp-"))
+    );
+    let reply: ServerFrame = c.read()?;
+    assert!(
+        matches!(reply,ServerFrame::Error{error,..} if error.code==ErrorCode::UnknownSideEffectInFlight)
+    );
+    gone(&pids, &root)?;
+    assert!(children(d.0.id())?.is_empty());
+    writeln!(
+        std::io::stderr(),
+        "HEX_WAVE_BROWSER UPDATE failed pids={pids:?} reaped, profiles=0"
+    )?;
+    // Snapshot revision 1 is initially Closed. Opening, explicit Closing
+    // and checked Closed each advance it. A drop-only path skips Closing.
+    let mut view = d.client()?;
+    view.sub("fault", StreamTopic::BrowserStatus { session_id }, None)?;
+    let status = view.event("fault", 4)?;
+    assert!(
+        matches!(status,StreamPayload::BrowserStatus{event} if event.state==BrowserSessionLifecycleState::Closed && event.cleanup==Some(ProcessCleanupStatus::Confirmed))
+    );
+    let replay = |mut c: Peer| -> Test {
+        c.send(&request)?;
+        assert!(
+            matches!(c.read()?,ServerFrame::Error{error,..} if error.code==ErrorCode::Conflict)
+        );
+        Ok(())
+    };
+    replay(d.client()?)?;
+    assert!(children(d.0.id())?.is_empty());
+    d.stop()?;
+    {
+        let db = rusqlite::Connection::open(&file)?;
+        assert_eq!(
+            db.query_row("SELECT state FROM browser_dispatch", [], |r| r
+                .get::<_, String>(0))?,
+            "dispatching"
+        );
+        db.execute_batch("DROP TRIGGER deny_success")?;
+    }
+    let d = Daemon::launch(h.path(), false)?;
+    replay(d.client()?)?;
+    assert!(children(d.0.id())?.is_empty());
+    gone(&pids, &root)?;
+    d.stop()
+}

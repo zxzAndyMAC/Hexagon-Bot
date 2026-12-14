@@ -129,19 +129,21 @@ impl Browser {
         let Some(mut active) = slot.active.take() else {
             return Err(Error::Stale);
         };
-        self.publish(&active.owner, State::Closing, None, None)?;
-        let clean = active.engine.close().is_ok()
-            && slot
-                .driver
-                .as_ref()
-                .is_some_and(|d| d.wait_for_cleanup().is_ok());
+        // Even if publication fails, a live engine is still ours to drain.
+        let closing = self.publish(&active.owner, State::Closing, None, None);
+        let closed = active.engine.close();
+        let retired = slot
+            .driver
+            .as_ref()
+            .is_some_and(|d| d.wait_for_cleanup().is_ok());
+        let clean = closed.is_ok() && retired;
         let (state, cleanup) = if clean {
             (State::Closed, Cleanup::Confirmed)
         } else {
             (State::QuarantinedCleanupUnconfirmed, Cleanup::Unknown)
         };
         self.publish(&active.owner, state, None, Some(cleanup))?;
-        Ok(cleanup)
+        closing.map(|_| cleanup)
     }
     pub(super) fn revoke(&self, id: &WorkspaceScopeId, generation: &str) -> Result<()> {
         let mut slot = self.slot.lock().map_err(|_| Error::Stopped)?;
@@ -268,13 +270,24 @@ impl Kernel {
                     .driver
                     .as_ref()
                     .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
-                let mut engine = driver
+                let engine = driver
                     .open(
                         core(&id)?,
                         hex_core::SecretRedactor::new(),
                         &br::OpenCancel::default(),
                     )
                     .map_err(map)?;
+                // Take ownership before any fallible setup. Every later
+                // error, including a lost UPDATE after a viewport write,
+                // follows the same checked close path as explicit shutdown.
+                slot.active = Some(Active {
+                    owner: owner.clone(),
+                    id: id.clone(),
+                    engine,
+                    viewport: requested,
+                    latest: None,
+                });
+                let engine = &mut slot.active.as_mut().ok_or(Error::Stopped)?.engine;
                 engine.check_ready(&core(&id)?).map_err(map)?;
                 if let Some(key) = resize {
                     require(self.browser_owner(s, &id)? == owner)?;
@@ -283,17 +296,17 @@ impl Kernel {
                     result?;
                 }
                 require(self.browser_owner(s, &id)? == owner)?;
-                Ok(Active {
-                    owner: owner.clone(),
-                    id: id.clone(),
-                    engine,
-                    viewport: requested,
-                    latest: None,
-                })
+                browser.publish(&owner, State::Ready, None, None)
             })();
-            match opened {
-                Ok(a) => slot.active = Some(a),
-                Err(e) => {
+            if let Err(e) = opened {
+                if slot.active.is_some() {
+                    // Cleanup evidence is independent of the original
+                    // dispatch outcome. An indeterminate close is published
+                    // as quarantined and never authorizes a new driver.
+                    browser
+                        .close(&mut slot)
+                        .map_err(|_| Error::OutcomeUnknown)?;
+                } else {
                     let ok = slot
                         .driver
                         .as_ref()
@@ -312,11 +325,10 @@ impl Kernel {
                             Cleanup::Unknown
                         }),
                     )?;
-                    self.changes.notify();
-                    return Err(e);
                 }
+                self.changes.notify();
+                return Err(e);
             }
-            browser.publish(&owner, State::Ready, None, None)?;
             self.changes.notify();
             return Ok(A::BrowserSessionOpened {
                 session_id: id,
