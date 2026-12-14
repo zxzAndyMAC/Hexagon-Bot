@@ -1,0 +1,1 @@
+{"sessionId":"s","messages":[{"type":"user","content":"PRIVATE_BODY"},{"type":"gemini","id":"g1","tokens":{"input":15,"cached":5,"thoughts":2,"output":3,"tool":0,"total":20}}]}
