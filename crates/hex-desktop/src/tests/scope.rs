@@ -885,7 +885,7 @@ async fn guide_owner_closes_on_consumer_completion_cancellation_and_timeout() ->
                 &m.peer,
                 Wait(case != "done"),
                 &mut done,
-                Duration::from_millis(50)
+                tokio::time::sleep(Duration::from_millis(50))
             ),
             async {
                 if case == "cancel" {
@@ -903,6 +903,76 @@ async fn guide_owner_closes_on_consumer_completion_cancellation_and_timeout() ->
         };
         assert_eq!(outcome.err().map(|e| e.code), expected);
         assert!(m.peer.live());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guide_deadline_preserves_an_unconfirmed_write_without_replay() -> Test {
+    struct Writer(tokio::sync::oneshot::Sender<()>);
+    impl onboard::Consumer for Writer {
+        async fn consume(self, guide: &mut onboard::Guide<'_>) -> Result<()> {
+            guide.write(b"fixture").await?;
+            let _ = self.0.send(());
+            std::future::pending().await
+        }
+    }
+
+    for reply in [None, Some("Ok"), Some("Rejected")] {
+        let m = mock()?;
+        let mut io = onboard_socket(&m).await?;
+        let (mut done, _caller) = tokio::sync::oneshot::channel();
+        let (ack, confirmed) = tokio::sync::oneshot::channel();
+        let (expire, timer) = tokio::sync::oneshot::channel();
+        // Arm only after the server has received both frames. For Ok, also
+        // wait for the consumer to observe the ACK before timing out idle.
+        let deadline = async {
+            if timer.await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            } else {
+                std::future::pending().await
+            }
+        };
+        let (result, server) = timeout(wire::LIMIT, async {
+            tokio::join!(
+                onboard::supervise(&m.peer, Writer(ack), &mut done, deadline),
+                async {
+                    assert_eq!(value(&mut io).await?, "WriteGuide");
+                    assert_eq!(
+                        wire::read(&mut io).await.map_err(|_| "chunk")?,
+                        b"fixture"
+                    );
+                    if let Some(reply) = reply {
+                        send(&mut io, &reply).await?;
+                        if reply == "Ok" {
+                            confirmed.await?;
+                            expire.send(()).map_err(|_| "deadline")?;
+                        }
+                        assert_eq!(value(&mut io).await?, "CloseGuide");
+                        send(&mut io, &"Ok").await?;
+                    } else {
+                        expire.send(()).map_err(|_| "deadline")?;
+                        // Any replay or CloseGuide on the old socket fails here.
+                        assert_eq!(io.read(&mut [0; 1]).await?, 0);
+                    }
+                    Test::Ok(())
+                }
+            )
+        })
+        .await?;
+        server?;
+        assert_eq!(m.peer.live(), reply.is_some());
+        let expected = match reply {
+            None => ErrorCode::UnknownSideEffectInFlight,
+            Some("Ok") => ErrorCode::BackendUnavailable,
+            Some(_) => ErrorCode::Unauthorized,
+        };
+        assert_eq!(result.err().map(|e| e.code), Some(expected));
+        assert!(
+            timeout(Duration::from_millis(20), m.listener.accept())
+                .await
+                .is_err()
+        );
     }
     Ok(())
 }

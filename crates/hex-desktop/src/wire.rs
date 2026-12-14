@@ -169,13 +169,28 @@ impl Peer {
         self.send_bytes(io, &encode(value)?).await
     }
     pub(crate) async fn send_bytes(&self, io: &UnixStream, data: &[u8]) -> Result<()> {
+        let mut started = false;
+        self.send_tracked(io, data, &mut started).await
+    }
+
+    // Record progress in the owner's state before yielding. Dropping the
+    // send future must not lose evidence of an already-started frame.
+    pub(crate) async fn send_tracked(
+        &self,
+        io: &UnixStream,
+        data: &[u8],
+        started: &mut bool,
+    ) -> Result<()> {
         timeout(LIMIT, async {
             let mut remaining = data;
             while !remaining.is_empty() {
                 io.writable().await.map_err(|_| unavailable())?;
                 match self.try_live_write(None, || io.try_write(remaining)) {
                     Some(Ok(0)) | None => return Err(unavailable()),
-                    Some(Ok(n)) => remaining = &remaining[n..],
+                    Some(Ok(n)) => {
+                        *started = true;
+                        remaining = &remaining[n..];
+                    }
                     Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                     Some(Err(_)) => return Err(unavailable()),
                 }

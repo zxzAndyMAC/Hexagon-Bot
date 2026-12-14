@@ -183,7 +183,13 @@ pub async fn login(peer: Arc<Peer>, backend_id: BackendId, consumer: impl Consum
                 return Err(cancelled());
             }
             bridge::open_guide(&peer, backend_id).await?;
-            supervise(&peer, consumer, &mut done, Duration::from_secs(300)).await
+            supervise(
+                &peer,
+                consumer,
+                &mut done,
+                tokio::time::sleep(Duration::from_secs(300)),
+            )
+            .await
         }
         .await;
         let _ = done.send(result);
@@ -211,17 +217,25 @@ pub(crate) async fn supervise(
     peer: &Peer,
     consumer: impl Consumer,
     done: &mut oneshot::Sender<Result<()>>,
-    limit: Duration,
+    deadline: impl Future<Output = ()>,
 ) -> Result<()> {
     let mut cleanup = Cleanup(Some(peer));
-    let mut guide = Guide { peer };
+    let mut guide = Guide {
+        peer,
+        write_pending: false,
+    };
     let result = tokio::select! {
         biased;
         _ = done.closed() => Err(cancelled()),
-        result = timeout(limit, consumer.consume(&mut guide)) =>
-            result.unwrap_or_else(|_| Err(unavailable())),
+        _ = deadline => Err(unavailable()),
+        result = consumer.consume(&mut guide) => result,
         _ = peer.ended() => Err(unavailable()),
     };
+    // The consumer can be dropped mid-write by the overall deadline or
+    // caller cancellation. Never send CloseGuide into a partial exchange.
+    if guide.write_pending {
+        return Err(unconfirmed());
+    }
     // A reusable socket must not retain an unconfirmed guide.
     if peer.live() {
         guide.control(None).await?;
@@ -235,11 +249,15 @@ pub(crate) async fn supervise(
 
 pub struct Guide<'a> {
     peer: &'a Peer,
+    write_pending: bool,
 }
 impl Guide<'_> {
     #[cfg(test)]
     pub(crate) fn fixture(peer: &Peer) -> Guide<'_> {
-        Guide { peer }
+        Guide {
+            peer,
+            write_pending: false,
+        }
     }
 
     pub async fn read(&mut self) -> Result<Read> {
@@ -287,7 +305,10 @@ impl Guide<'_> {
         let mut link = self.peer.guide_link().await?;
         let exchange = async {
             if let Some(input) = bytes {
-                self.peer.send_value(&link.io, &Request::WriteGuide).await?;
+                let header = wire::encode(&Request::WriteGuide)?;
+                self.peer
+                    .send_tracked(&link.io, &header, &mut self.write_pending)
+                    .await?;
                 let mut data = Zeroizing::new((input.len() as u32).to_be_bytes().to_vec());
                 data.extend_from_slice(input);
                 self.peer.send_bytes(&link.io, &data).await?;
@@ -298,19 +319,21 @@ impl Guide<'_> {
         };
         let reply = tokio::select! {
             biased;
-            _ = self.peer.ended() => return Err(unconfirmed()),
+            _ = self.peer.ended() => Err(unavailable()),
             value = timeout(wire::LIMIT, exchange) =>
-                value.map_err(|_| unconfirmed())?.map_err(|_| unconfirmed())?,
+                value.unwrap_or_else(|_| Err(unavailable())),
         };
         let result = match reply {
-            Reply::Ok => Ok(()),
-            Reply::Rejected => Err(denied()),
+            Ok(Reply::Ok) => Ok(()),
+            Ok(Reply::Rejected) => Err(denied()),
+            _ if bytes.is_some() && !self.write_pending => return Err(unavailable()),
             _ => return Err(unconfirmed()),
         };
         link.park();
         if !self.peer.live() {
             return Err(unconfirmed());
         }
+        self.write_pending = false;
         result
     }
 }
