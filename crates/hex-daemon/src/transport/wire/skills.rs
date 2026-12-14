@@ -163,6 +163,9 @@ impl Kernel {
             add(h::SkillScope::Global, root.join("skills"))?;
             if let Some(w) = context.workspace_scope_id {
                 picks = self.skill_paths(&owner)?;
+                if picks.is_empty() {
+                    return Err(Error::Denied);
+                }
                 for path in &picks {
                     add(h::SkillScope::Workspace(w), path.join(".hexagon/skills"))?;
                 }
@@ -199,11 +202,10 @@ impl Kernel {
                 let Some(w) = local.context.workspace_scope_id else {
                     return Err(Error::Denied);
                 };
-                let paths = match self.skill_paths(&local.owner) {
-                    Ok(paths) => paths,
-                    Err(Error::Denied) => continue,
-                    Err(e) => return Err(e),
-                };
+                let paths = self.skill_paths(&local.owner)?;
+                if paths.is_empty() {
+                    continue;
+                }
                 for path in &paths {
                     let root = path.join(".hexagon/skills");
                     if root.try_exists()? {

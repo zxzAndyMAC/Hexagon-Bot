@@ -426,3 +426,49 @@ fn qa_replaced_directory_is_not_a_catalog() -> Test {
     )?;
     d.stop()
 }
+
+// A linked checkout can lose its repository while its own directory and
+// inode remain unchanged. Its broken gitfile is never a plain-directory pick.
+#[test]
+fn qa_broken_linked_checkout_is_not_a_catalog() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    let linked = h.path().join("linked");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().ok_or("linked")?,
+        ],
+    )?;
+    let d = desktop(h.path())?;
+    skill(&h.path().join(".hexagon/v2"), "qa-shared")?;
+    let other = project(&h)?;
+    skill(&other.join(".hexagon"), "qa-live")?;
+    skill(&linked.join(".hexagon"), "qa-orphan")?;
+    let dead = pick(&d, &linked)?;
+    pick(&d, &other)?;
+    assert_eq!(skills(&d, None, None)?.len(), 3);
+    fs::rename(&main, h.path().join("moved-repo"))?;
+    assert!(linked.join(".git").is_file());
+    let visible = skills(&d, None, None)?;
+    assert_eq!(visible.len(), 2);
+    assert!(
+        visible
+            .iter()
+            .all(|m| matches!(m.name.as_str(), "qa-live" | "qa-shared"))
+    );
+    refused(
+        &d,
+        Q::ListSkills {
+            workspace_scope_id: dead.scope_id().cloned(),
+            bot_id: None,
+        },
+        ErrorCode::Unauthorized,
+    )?;
+    d.stop()
+}

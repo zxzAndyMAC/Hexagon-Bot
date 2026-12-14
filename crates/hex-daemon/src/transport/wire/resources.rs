@@ -139,20 +139,24 @@ impl Kernel {
             }
             let fingerprint = workspace::fingerprint(&path)?;
             let (id, g) = (scope.clone(), generation.clone());
-            if self
+            if !self
                 .store
                 .db
                 .call(move |db| workspace::selected(db, &id, &g, &fingerprint))?
-                && crate::memory::WorkspaceScope::resolve(Some(&path))?
-                    .id()
-                    .as_deref()
-                    == Some(scope.as_str())
             {
-                valid.push(path)
+                continue;
             }
-        }
-        if valid.is_empty() {
-            return Err(Error::Denied);
+            // A linked checkout can retain its inode after its common
+            // directory disappears. Drop just that invalid discovery.
+            // Do not downgrade a broken gitfile to a directory grant,
+            // or turn a storage, permission or timeout error into absence.
+            let resolved = match crate::memory::WorkspaceScope::resolve(Some(&path)) {
+                Err(Error::Invalid) => continue,
+                result => result?,
+            };
+            if resolved.id().as_deref() == Some(scope.as_str()) {
+                valid.push(path);
+            }
         }
         Ok(valid)
     }
