@@ -17,6 +17,59 @@ struct Picks {
     generation: String,
     directories: Vec<PathBuf>,
 }
+
+// Git discovery also reports Invalid for unreadable or malformed metadata.
+// Exclude a linked root only on positive evidence: its regular gitfile names
+// an admin directory in the selected repository, and that repository's
+// common directory is gone. An unknown error must not hide a skill conflict.
+fn missing_linked_repository(path: &std::path::Path, scope: &WorkspaceScopeId) -> Result<bool> {
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    };
+
+    let Some(expected) = scope.as_str().strip_prefix("git-") else {
+        return Ok(false);
+    };
+    let marker = path.join(".git");
+    let meta = marker.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return Ok(false);
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(marker)?;
+    let actual = file.metadata()?;
+    if !actual.is_file() || (meta.dev(), meta.ino()) != (actual.dev(), actual.ino()) {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    let Some(raw) = bytes
+        .strip_prefix(b"gitdir: ")
+        .and_then(|s| s.strip_suffix(b"\n"))
+    else {
+        return Ok(false);
+    };
+    if bytes.len() != meta.len() as usize || raw.iter().any(u8::is_ascii_control) {
+        return Ok(false);
+    }
+    let admin = std::path::Path::new(std::ffi::OsStr::from_bytes(raw));
+    let Some(common) = admin.parent().and_then(std::path::Path::parent) else {
+        return Ok(false);
+    };
+    if !admin.is_absolute()
+        || admin.file_name().is_none()
+        || admin.parent() != Some(common.join("worktrees").as_path())
+        || crate::memory::path_digest(common)?.to_hex() != expected
+    {
+        return Ok(false);
+    }
+    Ok(matches!(common.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound))
+}
+
 impl Resources {
     pub(super) fn remember(
         &self,
@@ -146,12 +199,8 @@ impl Kernel {
             {
                 continue;
             }
-            // A linked checkout can retain its inode after its common
-            // directory disappears. Drop just that invalid discovery.
-            // Do not downgrade a broken gitfile to a directory grant,
-            // or turn a storage, permission or timeout error into absence.
             let resolved = match crate::memory::WorkspaceScope::resolve(Some(&path)) {
-                Err(Error::Invalid) => continue,
+                Err(Error::Invalid) if missing_linked_repository(&path, &scope)? => continue,
                 result => result?,
             };
             if resolved.id().as_deref() == Some(scope.as_str()) {

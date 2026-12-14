@@ -538,13 +538,13 @@ impl Kernel {
             .as_mut()
             .filter(|a| a.owner == owner)
             .ok_or_else(missing)?;
-        let (shot, _) = active
+        let (shot, summary) = active
             .latest
             .as_ref()
             .filter(|(_, f)| f.frame_id.sequence == sequence)
             .ok_or_else(missing)?;
+        valid(offset.get() <= summary.png_byte_len.get())?;
         let start = usize::try_from(offset.get()).map_err(|_| Error::Invalid)?;
-        valid(start <= shot.host_png().len())?;
         let key = shot.id;
         self.validate_snapshot(active, key)?;
         let (shot, frame) = active.latest.as_ref().ok_or_else(missing)?;

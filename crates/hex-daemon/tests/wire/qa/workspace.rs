@@ -473,3 +473,89 @@ fn qa_broken_linked_checkout_is_not_a_catalog() -> Test {
     )?;
     d.stop()
 }
+
+// A malformed commondir does not prove the linked checkout disappeared.
+// Dropping it from discovery would silently resolve a real content conflict.
+#[test]
+fn qa_git_discovery_error_cannot_choose_one_skill_copy() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    let linked = h.path().join("linked");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().ok_or("linked")?,
+        ],
+    )?;
+    let first = skill(&main.join(".hexagon"), "qa-review")?;
+    let second = skill(&linked.join(".hexagon"), "qa-review")?;
+    let d = desktop(h.path())?;
+    let w = pick(&d, &main)?;
+    let scope = w.scope_id().ok_or("main")?;
+    let bot = d.client()?.bots()?.remove(0).bot_id;
+    let single = skills(&d, Some(scope), Some(&bot))?;
+    assert_eq!(single.len(), 1);
+    assert_eq!(pick(&d, &linked)?.scope_id(), Some(scope));
+    let bind = C::BindBotSkill {
+        bot_id: bot.clone(),
+        workspace_scope_id: Some(scope.clone()),
+        skill_name: single[0].name.clone(),
+        content_digest: single[0].content_digest.clone(),
+        credential_ref: None,
+    };
+    let filtered = Q::ListSkills {
+        workspace_scope_id: Some(scope.clone()),
+        bot_id: Some(bot),
+    };
+    let all = Q::ListSkills {
+        workspace_scope_id: None,
+        bot_id: None,
+    };
+    let body = fs::read(&first)?;
+    fs::write(&second, [body.as_slice(), b"\nDiverged"].concat())?;
+    refused(&d, filtered.clone(), ErrorCode::Unauthorized)?;
+    let admin = main.join(".git/worktrees/linked");
+    let meta = admin.join("commondir");
+    let original = fs::read(&meta)?;
+    fs::write(&meta, "unresolvable\n")?;
+    assert!(admin.is_dir() && linked.join(".git").is_file());
+    let results = [
+        query_frame(&d, all.clone())?,
+        query_frame(&d, filtered.clone())?,
+    ];
+    let during = d.client()?.call(bind.clone())?.err();
+    fs::write(&meta, original)?;
+    let read = |r| -> Test<Option<ErrorCode>> {
+        Ok(match r {
+            ServerFrame::Error { error, .. } => Some(error.code),
+            ServerFrame::QueryResult {
+                result: R::SkillCatalog { manifests, .. },
+                ..
+            } if manifests == single => None,
+            _ => return Err("unexpected catalog response".into()),
+        })
+    };
+    let [a, b] = results;
+    let reads = [read(a)?, read(b)?];
+    writeln!(
+        std::io::stderr(),
+        "unresolved single-copy reads={reads:?} bind={during:?}"
+    )?;
+    assert_eq!(reads, [Some(ErrorCode::ValidationFailed); 2]);
+    assert_eq!(during, Some(ErrorCode::ValidationFailed));
+    refused(&d, all, ErrorCode::Unauthorized)?;
+    refused(&d, filtered, ErrorCode::Unauthorized)?;
+    assert_eq!(
+        d.client()?.call(bind.clone())?,
+        Err(ErrorCode::Unauthorized)
+    );
+    fs::write(&second, &body)?;
+    assert_eq!(skills(&d, None, None)?, single);
+    d.client()?.cmd(bind)?;
+    d.stop()
+}
