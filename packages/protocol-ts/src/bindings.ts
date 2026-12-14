@@ -152,8 +152,10 @@ export type BrowserDiagnosticsSnapshot = {
 /**
  *  On-demand captured frame summary returned over the wire.
  * 
- *  Security boundary: raw PNG pixels stay in memory-only authorized host surfaces and are
- *  NEVER serialized into generic wire frames, persisted to disk, or forwarded to agents.
+ *  Security boundary: summary and status frames stay metadata-only (`png_byte_len`). Raw PNG
+ *  bytes stay in memory-only authorized host surfaces and are fetched on demand in bounded
+ *  slices via `QueryRequest::ReadBrowserFrameChunk` (`<= MAX_BROWSER_FRAME_CHUNK_BYTES`),
+ *  never persisted to disk or forwarded to agents.
  */
 export type BrowserFrameSummary = {
 	frame_id: FrameId,
@@ -729,6 +731,8 @@ export type Osc7501CommandPhase = "status_update" | "command_completed";
  *  Sanitized, length-bounded `OSC 7501` structured terminal event.
  * 
  *  Strictly untrusted terminal output: never grants execution authority or approvals.
+ *  For [`Osc7501CommandPhase::CommandCompleted`], `exit_code` MUST remain `None` when the
+ *  underlying OSC 7501 marker carries no numeric status code (never fabricated as `Some(0)`).
  */
 export type Osc7501Event = {
 	pty_session_id: PtySessionId,
@@ -787,7 +791,13 @@ export type PtyInputLane = "standard" | "express";
 /**  Nominal identifier for a daemon-managed pure-Rust PTY session (`UuidV7`). */
 export type PtySessionId = string;
 
-/**  Lifecycle state of a daemon-managed pure-Rust PTY session. */
+/**
+ *  Lifecycle state of a daemon-managed pure-Rust PTY session.
+ * 
+ *  `Exited` denotes normal child exit (numeric exit status); `Terminated` denotes active
+ *  termination (`TerminatePtySession`) or signal-induced abort and MUST NOT be conflated with
+ *  normal `exit_code: Some(0)`.
+ */
 export type PtySessionState = "running" | "exited" | "terminated";
 
 /**  Summary of an active or recently exited managed PTY session. */
@@ -801,13 +811,26 @@ export type PtySessionSummary = {
 };
 
 /**  Append-only stream events emitted for a subscribed managed PTY session. */
-export type PtyStreamEvent = { kind: "output_chunk"; pty_session_id: PtySessionId; seq: SafeU64; data: string; backpressure?: PtyBackpressureNotice | null; timestamp_ms: SafeU64 } | { kind: "osc7501"; seq: SafeU64; event: Osc7501Event } | { kind: "exited"; pty_session_id: PtySessionId; seq: SafeU64; exit_code?: number | null; cleanup: ProcessCleanupStatus; timestamp_ms: SafeU64 };
+export type PtyStreamEvent = { kind: "output_chunk"; pty_session_id: PtySessionId; seq: SafeU64; data: string; backpressure?: PtyBackpressureNotice | null; timestamp_ms: SafeU64 } | { kind: "osc7501"; seq: SafeU64; event: Osc7501Event } | 
+/**
+ *  Terminal lifecycle completion for a managed PTY session.
+ * 
+ *  `exit_code: Some(code)` represents normal process exit (e.g., `Some(0)` on clean exit),
+ *  whereas `exit_code: None` represents active termination or signal-induced abort and MUST
+ *  NEVER be coerced to `Some(0)`.
+ */
+{ kind: "exited"; pty_session_id: PtySessionId; seq: SafeU64; exit_code?: number | null; cleanup: ProcessCleanupStatus; timestamp_ms: SafeU64 };
 
 /**  Read-only `Query` channel requests across Views 1-4. */
-export type QueryRequest = { op: "protocol_info" } | { op: "list_bound_workspaces" } | { op: "list_sessions"; search?: string | null; limit?: number | null } | { op: "load_session"; session_id: SessionId; since_seq?: SafeU64 | null; limit?: number | null } | { op: "list_bots" } | { op: "get_bot"; bot_id: BotId } | { op: "list_groups" } | { op: "get_group"; group_id: GroupId } | { op: "list_fallback_chains" } | { op: "query_memories"; scope?: MemoryScope | null; search?: string | null; include_tombstoned: boolean } | { op: "list_backends"; kind_filter?: BackendKind | null } | { op: "get_usage_report"; window: UsageWindow; dimension: UsageAttributionDimension } | { op: "export_usage_report"; window: UsageWindow; format: UsageExportFormat } | { op: "get_cua_run"; session_id: SessionId } | { op: "cua_global_snapshot" } | { op: "debug_log_status" } | { op: "get_browser_frame_summary"; session_id: SessionId } | { op: "get_browser_diagnostics"; session_id: SessionId; limit?: number | null } | { op: "list_worktrees"; workspace_scope_id: WorkspaceScopeId } | { op: "fetch_git_hub_summary"; account_scope: ScmAccountScope; repository: string; query: GitHubQueryKind; priority: ScmRequestPriority } | { op: "list_mcp_servers"; workspace_scope_id?: WorkspaceScopeId | null } | { op: "list_skills"; workspace_scope_id?: WorkspaceScopeId | null; bot_id?: BotId | null } | { op: "get_upgrade_status" } | { op: "list_recovery_checkpoints"; include_terminal: boolean };
+export type QueryRequest = { op: "protocol_info" } | { op: "list_bound_workspaces" } | { op: "list_sessions"; search?: string | null; limit?: number | null } | { op: "load_session"; session_id: SessionId; since_seq?: SafeU64 | null; limit?: number | null } | { op: "list_bots" } | { op: "get_bot"; bot_id: BotId } | { op: "list_groups" } | { op: "get_group"; group_id: GroupId } | { op: "list_fallback_chains" } | { op: "query_memories"; scope?: MemoryScope | null; search?: string | null; include_tombstoned: boolean } | { op: "list_backends"; kind_filter?: BackendKind | null } | { op: "get_usage_report"; window: UsageWindow; dimension: UsageAttributionDimension } | { op: "export_usage_report"; window: UsageWindow; format: UsageExportFormat } | { op: "get_cua_run"; session_id: SessionId } | { op: "cua_global_snapshot" } | { op: "debug_log_status" } | { op: "get_browser_frame_summary"; session_id: SessionId } | 
+/**
+ *  Reads a bounded raw-byte slice (`max_bytes <= MAX_BROWSER_FRAME_CHUNK_BYTES`) of a
+ *  captured in-memory browser frame for authorized host preview rendering.
+ */
+{ op: "read_browser_frame_chunk"; session_id: SessionId; sequence: SafeU64; offset: SafeU64; max_bytes: SafeU64 } | { op: "get_browser_diagnostics"; session_id: SessionId; limit?: number | null } | { op: "list_worktrees"; workspace_scope_id: WorkspaceScopeId } | { op: "fetch_git_hub_summary"; account_scope: ScmAccountScope; repository: string; query: GitHubQueryKind; priority: ScmRequestPriority } | { op: "list_mcp_servers"; workspace_scope_id?: WorkspaceScopeId | null } | { op: "list_skills"; workspace_scope_id?: WorkspaceScopeId | null; bot_id?: BotId | null } | { op: "get_upgrade_status" } | { op: "list_recovery_checkpoints"; include_terminal: boolean };
 
 /**  Read-only `Query` channel responses paired 1:1 with [`QueryRequest`]. */
-export type QueryResponse = { op: "protocol_info"; info: ProtocolVersionInfo; host: ExecutionHostId } | { op: "bound_workspaces"; workspaces: WorkspaceScope[] } | { op: "session_list"; sessions: SessionSummary[] } | { op: "session_loaded"; snapshot: CanonicalSessionSnapshot } | { op: "bot_list"; bots: Bot[] } | { op: "bot_detail"; bot: Bot } | { op: "group_list"; groups: Group[] } | { op: "group_detail"; group: Group } | { op: "fallback_chain_list"; chains: FallbackChain[] } | { op: "memory_list"; entries: MemoryEntry[] } | { op: "backend_list"; backends: AgentBackendStatus[] } | { op: "usage_report"; report: UsageReport } | { op: "usage_export"; export: UsageExportPayload } | { op: "cua_run"; run?: CuaRunSnapshot | null } | { op: "cua_global_snapshot"; snapshot: CuaGlobalSnapshot } | { op: "debug_log_status"; status: DebugLogStatus } | { op: "browser_frame_summary"; session_id: SessionId; state: BrowserSessionLifecycleState; frame?: BrowserFrameSummary | null } | { op: "browser_diagnostics"; diagnostics: BrowserDiagnosticsSnapshot } | { op: "worktree_list"; workspace_scope_id: WorkspaceScopeId; worktrees: WorktreeSummary[] } | { op: "git_hub_summary"; summary: GitHubSummaryPage } | { op: "mcp_server_list"; servers: McpServerSummary[] } | { op: "skill_catalog"; manifests: SkillManifestSummary[]; bindings: SkillBindingSummary[] } | { op: "upgrade_status"; status: UpgradeStatusSnapshot } | { op: "recovery_checkpoint_list"; queue: RecoveryQueueSnapshot };
+export type QueryResponse = { op: "protocol_info"; info: ProtocolVersionInfo; host: ExecutionHostId } | { op: "bound_workspaces"; workspaces: WorkspaceScope[] } | { op: "session_list"; sessions: SessionSummary[] } | { op: "session_loaded"; snapshot: CanonicalSessionSnapshot } | { op: "bot_list"; bots: Bot[] } | { op: "bot_detail"; bot: Bot } | { op: "group_list"; groups: Group[] } | { op: "group_detail"; group: Group } | { op: "fallback_chain_list"; chains: FallbackChain[] } | { op: "memory_list"; entries: MemoryEntry[] } | { op: "backend_list"; backends: AgentBackendStatus[] } | { op: "usage_report"; report: UsageReport } | { op: "usage_export"; export: UsageExportPayload } | { op: "cua_run"; run?: CuaRunSnapshot | null } | { op: "cua_global_snapshot"; snapshot: CuaGlobalSnapshot } | { op: "debug_log_status"; status: DebugLogStatus } | { op: "browser_frame_summary"; session_id: SessionId; state: BrowserSessionLifecycleState; frame?: BrowserFrameSummary | null } | { op: "browser_frame_chunk"; session_id: SessionId; sequence: SafeU64; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "browser_diagnostics"; diagnostics: BrowserDiagnosticsSnapshot } | { op: "worktree_list"; workspace_scope_id: WorkspaceScopeId; worktrees: WorktreeSummary[] } | { op: "git_hub_summary"; summary: GitHubSummaryPage } | { op: "mcp_server_list"; servers: McpServerSummary[] } | { op: "skill_catalog"; manifests: SkillManifestSummary[]; bindings: SkillBindingSummary[] } | { op: "upgrade_status"; status: UpgradeStatusSnapshot } | { op: "recovery_checkpoint_list"; queue: RecoveryQueueSnapshot };
 
 /**  Aggregated quota snapshot driving the sidebar micro-card and `FallbackChain` cooldowns. */
 export type QuotaSnapshot = {

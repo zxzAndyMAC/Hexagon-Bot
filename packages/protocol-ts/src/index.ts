@@ -24,6 +24,9 @@ export const MAX_SAFE_JS_INTEGER = 9_007_199_254_740_991 as const;
 /** Default memory tombstone undo window in milliseconds (`5s`). */
 export const MEMORY_UNDO_WINDOW_MS = 5_000 as const;
 
+/** Maximum raw pixel payload bytes transferred per `BrowserFrameChunk` response (`32 KiB`). */
+export const MAX_BROWSER_FRAME_CHUNK_BYTES = 32_768 as const;
+
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
   "query",
@@ -190,6 +193,11 @@ export function isServerFrame(value: unknown): value is ServerFrame {
 export function encodeClientFrame(frame: ClientFrame): string {
   if (frame.type === "subscribe" && frame.since_seq !== undefined && frame.since_seq !== null) {
     assertSafeU64(frame.since_seq, "since_seq");
+  }
+  if (frame.type === "query" && frame.query.op === "read_browser_frame_chunk") {
+    assertSafeU64(frame.query.sequence, "sequence");
+    assertSafeU64(frame.query.offset, "offset");
+    assertSafeU64(frame.query.max_bytes, "max_bytes");
   }
   if (frame.type === "command") {
     if (frame.command.op === "ack_cua_shortcut_ready") {

@@ -22,6 +22,10 @@ pub enum PtyInputLane {
 }
 
 /// Lifecycle state of a daemon-managed pure-Rust PTY session.
+///
+/// `Exited` denotes normal child exit (numeric exit status); `Terminated` denotes active
+/// termination (`TerminatePtySession`) or signal-induced abort and MUST NOT be conflated with
+/// normal `exit_code: Some(0)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum PtySessionState {
@@ -60,6 +64,8 @@ pub enum Osc7501CommandPhase {
 /// Sanitized, length-bounded `OSC 7501` structured terminal event.
 ///
 /// Strictly untrusted terminal output: never grants execution authority or approvals.
+/// For [`Osc7501CommandPhase::CommandCompleted`], `exit_code` MUST remain `None` when the
+/// underlying OSC 7501 marker carries no numeric status code (never fabricated as `Some(0)`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct Osc7501Event {
     pub pty_session_id: PtySessionId,
@@ -87,6 +93,11 @@ pub enum PtyStreamEvent {
         seq: SafeU64,
         event: Osc7501Event,
     },
+    /// Terminal lifecycle completion for a managed PTY session.
+    ///
+    /// `exit_code: Some(code)` represents normal process exit (e.g., `Some(0)` on clean exit),
+    /// whereas `exit_code: None` represents active termination or signal-induced abort and MUST
+    /// NEVER be coerced to `Some(0)`.
     Exited {
         pty_session_id: PtySessionId,
         seq: SafeU64,
