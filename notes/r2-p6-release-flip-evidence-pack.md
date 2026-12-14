@@ -63,25 +63,35 @@
 - 诚实清单：pricing 缺席槽退保守定额是设计方向非缺陷；pre-13 行
   保守定额常数已入 epoch fact
 
-## 3. 恢复矩阵（spec §10.4）
+## 3. 恢复矩阵（spec §10.4，v1.10 覆盖形状）
 
-- 结论：**PASS 三轮零 flake**——五模块超集 73 测试/轮三连全绿
-- **权威证据（QA-B2 重跑，durable）**：最终 HEAD 1519f285 三轮 3/3 PASS，
-  raw 直落 durable root `/Volumes/HexagonBuildCache/r2-evidence/crash-rerun-final-*/`
-  （crash-rerun-final-20261213T221408Z/：HEAD.txt+results.jsonl+15 份
-  per-round 日志+driver.log）——逐轮逐模块 0 failed 机读在案（15 模块轮
-  合计 219 passed=73×3 精确吻合），mandatory 行逐名绿
-  （MIDSTREAM-DEATH/CRASH-MIDSTREAM 等）
-- 历史两度（freeze 前）：95c7161 3/3（72/轮）与 9d681db 3/3（73/轮）
-  ——**raw 已随 /tmp 灭失**，以批次 memory+原本节自述为证（B2 立法动因）
-- artifact：`scripts/r2-crash-matrix.sh`（跑器注释含行→文件映射登记制）
-- 覆盖自查修正捕获：R2 8 mandatory 行承载分布四文件（EXPORTER-LAG=
-  r2p5/EPOCH-INFLIGHT=seam/MIDSTREAM 两=r2p1/CANCEL+EXPIRY+CLOCK 四=
-  r2p4），初版跑器漏两文件已修
+- 结论：**PASS 三轮零 flake**——crash-triple 10 行口径六模块超集三连全绿
+- **覆盖形状（架构师 v1.10 重划）**：crash-triple 10 行=MIDSTREAM-DEATH/
+  CRASH-MIDSTREAM/CANCEL-STREAM/EXPIRY-RACE/CLOCK-SKEW/EXPORTER-LAG/
+  GHOST-RECONCILE/RUNTIME-STOP-SCAN/FLIPFLOP-BUDGET/LOSER-SETTLE
+  （verdict 依赖竞态/崩溃窗口/进程生死时序者）；single-pass 8 行
+  （CANCEL-PERMWAIT/EPOCH-INFLIGHT/AGENT-SERIAL/GOV-PARALLEL/EPOCH-QUIET/
+  UNION-PARTITION/ADMIT-SNAPSHOT/MIXED-CAP）不受三连纪律约束。
+  「R2 8 行」旧口径作废
+- **义务分解机械化（v1.10 裁决纳入 remediation）**：机读 manifest
+  `scripts/crash_matrix_manifest.json`（18 行 row id→test name+gate
+  class）+双向对齐机检 `scripts/check-crash-manifest.sh`（spec 有行必有
+  条目/manifest 有行必在 spec/class 一致/测试实存/triple 模块跑器全覆盖，
+  漂移即红，挂 check-arch 随 npm run check）——机检首战抓获跑器超集
+  漏 r2p2（LOSER-SETTLE 直接承载），牙实证删行即 RED
+- **FLIPFLOP-BUDGET 归类裁定**：维持 crash-triple 不申请重归类——
+  verdict 涉 flip drain/incarnation 切换+runtime 内部并发交错非纯确定性
+  会计；覆盖现状诚实注记（coverage_note 入 manifest）：未注入显式
+  kill/restart 编排，强化转化登记为候选
+- **权威证据（QA-B2 重跑，durable）**：最终 HEAD 见末节锚定表——
+  raw 直落 /Volumes/HexagonBuildCache/r2-evidence/crash-v110-final-*/
+  （HEAD.txt+dirty-count+results.jsonl+per-round 日志+driver.log）
+- 历史三度：95c7161/9d681db/1519f285 各 3/3——raw 前两度已随 /tmp
+  灭失（B2 立法动因）；1519f285 度为 v1.9 旧口径五模块超集
+- artifact：`scripts/r2-crash-matrix.sh`+manifest+机检器
 - 诚实清单：t2 衰变已机制级根因修复（标本 11，非 flake 归因）；
-  R2C-CRASH-MIDSTREAM 等注入点确定性论证在 crash_hooks.rs 注释；
-  cassette pin（1519f285）在重跑前排入最终 HEAD——矩阵行测试面变更
-  零容忍重跑纪律执行（铁律保守读）
+  注入点确定性论证在 crash_hooks.rs 注释；cassette pin（1519f285）与
+  D04 表名单源化（3e12bc13）均矩阵行测试面/生产面零容忍纪律内
 
 ## 4. walkthrough（spec §10.6）
 
@@ -241,7 +251,8 @@ e5f63fe1 test: R1-P0 kernel shadow foundation — schema, canon, fixture tool, n
 
 | 证据 | 位置 | SHA256 |
 |---|---|---|
-| crash 三轮 results.jsonl（最终 HEAD 1519f285） | /Volumes/HexagonBuildCache/r2-evidence/crash-rerun-final-20261213T221408Z/ | d229e709cdb29f2a7b55af32c40c7c8e124971bf5a0e9a2145b7d321a65b64b3 |
+| crash 三轮 results.jsonl（v1.10 口径最终 HEAD 3e12bc13，dirty=0） | /Volumes/HexagonBuildCache/r2-evidence/crash-v110-final-20261213T223045Z/ | 0c16a73a00a65efc3d08ffddef1d072b6be5699f98e4ec6e835073be68bf7a64 |
+| crash 三轮 results.jsonl（v1.9 旧口径 HEAD 1519f285，历史参考） | /Volumes/HexagonBuildCache/r2-evidence/crash-rerun-final-20261213T221408Z/ | d229e709cdb29f2a7b55af32c40c7c8e124971bf5a0e9a2145b7d321a65b64b3 |
 | golden diff artifact 真实样本 | notes/r2-b1-golden-diff-artifact-sample.json（双写外盘 r2-evidence/） | 416c35acc27d6d0d721c05983ebc99d2851cb7157d2ad469a8392147762cad66 |
 | exporter 防混线三类清单 | notes/r2-b3-exporter-anti-crosswire-enumeration.md（双写外盘 b3-enumeration/） | ffa7436788eb0d9c192144b2a8fb45cbe7bb4a3693cac3c7c3cf21e7c3185d3b |
 | QA 台账补项五件 | notes/r2-qa-remediation-ledger.md | d0f1ccd51dc4e23833c08605991fefa572f601c8b62b80ecd97ca6f98486caf4 |
