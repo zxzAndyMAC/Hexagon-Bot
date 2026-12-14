@@ -1,0 +1,104 @@
+// Transport-agnostic HexClient interface consuming @hexagon/protocol-ts zero-drift bindings.
+import type {
+  CommandRequest,
+  CommandResponse,
+  ProtocolError,
+  QueryRequest,
+  QueryResponse,
+  SafeU64,
+  StreamPayload,
+  StreamTopic,
+  SubscriptionId,
+} from '@hexagon/protocol-ts'
+import { isMac } from '@/keymap'
+
+export class ProtocolErrorException extends Error {
+  readonly protocolError: ProtocolError
+  readonly code: ProtocolError['code']
+  readonly retryable: boolean
+  readonly recovery_action: ProtocolError['recovery_action']
+
+  constructor(error: ProtocolError) {
+    super(error.message)
+    this.name = 'ProtocolErrorException'
+    this.protocolError = error
+    this.code = error.code
+    this.retryable = error.retryable
+    this.recovery_action = error.recovery_action
+  }
+}
+
+export function normalizeProtocolError(err: unknown): ProtocolError {
+  if (err instanceof ProtocolErrorException) {
+    return err.protocolError
+  }
+  if (err && typeof err === 'object') {
+    const e = err as Partial<ProtocolError>
+    if (
+      typeof e.code === 'string' &&
+      typeof e.message === 'string' &&
+      typeof e.retryable === 'boolean' &&
+      e.recovery_action &&
+      typeof e.recovery_action === 'object'
+    ) {
+      return e as ProtocolError
+    }
+    if (typeof e.message === 'string') {
+      return {
+        code: 'internal',
+        message: e.message,
+        retryable: true,
+        recovery_action: { kind: 'retry' },
+      }
+    }
+  }
+  return {
+    code: 'internal',
+    message: typeof err === 'string' ? err : 'Unexpected transport error',
+    retryable: true,
+    recovery_action: { kind: 'retry' },
+  }
+}
+
+export interface StreamHandlers {
+  onEvent: (payload: StreamPayload, seq: SafeU64) => void
+  onError?: (error: ProtocolError) => void
+}
+
+export interface SubscribeOptions {
+  subscriptionId?: SubscriptionId
+  sinceSeq?: SafeU64 | null
+}
+
+export interface StreamSubscriptionHandle {
+  readonly subscriptionId: SubscriptionId
+  readonly topic: StreamTopic
+  getLastSeq: () => SafeU64 | null
+  unsubscribe: () => Promise<void>
+}
+
+export interface HexClient {
+  readonly mode: 'tauri' | 'demo'
+  query(req: QueryRequest): Promise<QueryResponse>
+  command(req: CommandRequest): Promise<CommandResponse>
+  subscribe(
+    topic: StreamTopic,
+    handlers: StreamHandlers,
+    options?: SubscribeOptions,
+  ): Promise<StreamSubscriptionHandle>
+  unsubscribe(subscriptionId: SubscriptionId): Promise<void>
+  dispose(): Promise<void>
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+/**
+ * macOS Tauri desktop runtime detection.
+ * Locked with W1B-DESKTOP (msg_0ddba6755512): on macOS desktop shell, Shift+Cmd+.
+ * is captured globally by the Tauri host; the UI keydown listener skips duplicate dispatch.
+ */
+export function isMacDesktopTauri(macOverride = isMac): boolean {
+  return isTauriRuntime() && macOverride
+}

@@ -14,7 +14,12 @@
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",
     "noEmit": true,
-    "paths": { "@/*": ["./src/*"] },
+    "paths": {
+      "@/*": ["./src/*"],
+      "@hexagon/protocol-ts": ["../packages/protocol-ts/src/index.ts"],
+      "@hexagon/protocol-ts/*": ["../packages/protocol-ts/src/*"]
+    },
+    "resolveJsonModule": true,
     "jsx": "react-jsx",
 
     /* Linting */

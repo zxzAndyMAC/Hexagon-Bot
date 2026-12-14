@@ -1,4 +1,4 @@
-// 截图回归共用驱动（票 ui-redesign 17）。只走 dev mock（api.ts 的 ?mock* 旗标），不碰真宿主。
+// Visual regression test harness helpers (Playwright + Vite dev server).
 import { expect, type Page } from '@playwright/test'
 
 export type Theme = 'light' | 'dark'
