@@ -636,7 +636,7 @@ export class DemoTransport implements HexClient {
             handoff_used: true,
             synced_through_seq: 1,
             timestamp_ms: baseTs - 170_000,
-            summary: 'Anthropic API 429 → auto-switched to Claude Code CLI with HandoffCapsule',
+            summary: 'Rate limit reached — switched to Claude Code CLI with context preserved',
           },
         },
       },
@@ -1523,8 +1523,13 @@ export class DemoTransport implements HexClient {
       case 'start_compose_draft': {
         const draftId = this.nextId('draft')
         const wantsGroup =
-          req.request.preferred_kind === 'group' ||
-          /group|squad|team|群|チーム|equipo|équipe/i.test(req.request.prompt)
+          req.request.preferred_kind === 'group'
+            ? true
+            : req.request.preferred_kind === 'bot'
+              ? false
+              : /group|squad|team|群|チーム|equipo|équipe/i.test(req.request.prompt)
+        const wantsThreeMembers =
+          wantsGroup && /\b3\b|3\s*(members?|bots?|位|名|人|miembros|membres|membros)/i.test(req.request.prompt)
         const cleanTitle = req.request.prompt.trim().slice(0, 28) || 'Custom Specialist'
         const readyCount = this.backends.filter((b) => b.ui_status.primary === 'ready').length
         const draftBots = wantsGroup
@@ -1552,8 +1557,28 @@ export class DemoTransport implements HexClient {
                 ],
                 tool_permissions: { kind: 'standard_workspace' as const },
               },
+              ...(wantsThreeMembers
+                ? [
+                    {
+                      temp_id: 'tmp-bot-2',
+                      display_name: `${cleanTitle} Builder`,
+                      color_token: 'c3',
+                      soul_markdown: `# ${cleanTitle} Builder\n\nGoal: Implement and iterate cleanly for ${req.request.prompt.trim()}.`,
+                      recommended_slots: [
+                        {
+                          backend_id: 'claude-code',
+                          model_id: 'claude-sonnet-4-5',
+                          effort: 'medium',
+                          permission_profile: 'standard_workspace',
+                          health: { kind: 'ready' as const },
+                        },
+                      ],
+                      tool_permissions: { kind: 'standard_workspace' as const },
+                    },
+                  ]
+                : []),
               {
-                temp_id: 'tmp-bot-2',
+                temp_id: wantsThreeMembers ? 'tmp-bot-3' : 'tmp-bot-2',
                 display_name: `${cleanTitle} Reviewer`,
                 color_token: 'c4',
                 soul_markdown: `# ${cleanTitle} Reviewer\n\nGoal: Verify outputs, edge cases, and quality for ${req.request.prompt.trim()}.`,
@@ -2084,7 +2109,13 @@ export class DemoTransport implements HexClient {
         const targetWs = scopeId
           ? this.debugLogStatus.workspaces.find((w) => w.workspace_scope_id === scopeId)
           : null
-        const bytes = targetWs ? Math.max(1024, Math.round(targetWs.bytes * 0.4)) : Math.max(2048, Math.round(this.debugLogStatus.total_bytes * 0.4))
+        const sourceBytes = targetWs ? targetWs.bytes : this.debugLogStatus.total_bytes
+        const bytes =
+          sourceBytes === 0
+            ? 0
+            : targetWs
+              ? Math.max(1024, Math.round(sourceBytes * 0.4))
+              : Math.max(2048, Math.round(sourceBytes * 0.4))
         const suffix = targetWs ? targetWs.workspace_scope_id.slice(0, 16) : 'all'
         return {
           op: 'debug_bundle_exported',
@@ -2320,6 +2351,8 @@ export class DemoTransport implements HexClient {
             activeEpoch = 2
             activeBackend = nextSlot?.backend_id ?? 'codex-acp'
             activeModel = nextSlot?.model_id ?? 'gpt-5-codex'
+            const targetDisplayName =
+              this.backends.find((b) => b.backend_id === activeBackend)?.display_name ?? activeBackend
             const trace = {
               session_id: sessionId,
               turn_id: turnId,
@@ -2334,7 +2367,7 @@ export class DemoTransport implements HexClient {
               handoff_used: true,
               synced_through_seq: snap.head_seq,
               timestamp_ms: nowMs(),
-              summary: `${backendId} 429 → auto-switched to ${activeBackend} (${activeModel})`,
+              summary: `Rate limit reached — switched to ${targetDisplayName} with context preserved`,
             }
             const swSeq = snap.head_seq + 1
             snap.head_seq = swSeq

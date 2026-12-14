@@ -283,6 +283,7 @@ export interface AppState extends ThemeSlice {
   debugLogExporting: string | null
   debugLogClearing: string | null
   lastDebugBundleExport: { archive_path: string; bytes: SafeU64; redacted: boolean } | null
+  debugBundleEmptyNotice: boolean
 
   // Feedback queues
   toasts: Toast[]
@@ -366,7 +367,7 @@ export interface AppState extends ThemeSlice {
   undoDeleteMemory: (memoryId: MemoryId) => Promise<void>
 
   setBackendFilter: (kind: BackendKind | null) => void
-  probeAllBackends: () => Promise<void>
+  probeAllBackends: (options?: { notify?: boolean }) => Promise<AgentBackendStatus[] | null>
   guideBackend: (backendId: BackendId, action: GuideAction) => Promise<GuideBackendOutcome>
   bindBackendCredential: (backendId: BackendId, credentialHandleId: string, redactedFingerprint: string) => Promise<BindCredentialOutcome>
   setUsageWindow: (window: UsageWindow) => Promise<void>
@@ -389,6 +390,7 @@ export interface AppState extends ThemeSlice {
     workspaceScopeId?: WorkspaceScopeId | null,
   ) => Promise<{ archive_path: string; bytes: SafeU64; redacted: boolean } | null>
   clearDebugLogs: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<SafeU64 | null>
+  clearDebugBundleEmptyNotice: () => void
 
   pushToast: (t: Omit<Toast, 'id'>) => number
   dismissToast: (id: number) => void
@@ -656,6 +658,7 @@ export const useAppStore = create<AppState>((set, get) => {
     debugLogExporting: null,
     debugLogClearing: null,
     lastDebugBundleExport: null,
+    debugBundleEmptyNotice: false,
 
     toasts: [],
     confirmReq: null,
@@ -707,6 +710,7 @@ export const useAppStore = create<AppState>((set, get) => {
         debugLogExporting: null,
         debugLogClearing: null,
         lastDebugBundleExport: null,
+        debugBundleEmptyNotice: false,
         composeDraft: null,
         composeDraftId: null,
         composeLoading: false,
@@ -2376,7 +2380,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
   setBackendFilter: (backendFilter) => set({ backendFilter }),
 
-  probeAllBackends: async () => {
+  probeAllBackends: async (options) => {
+    const shouldNotify = options?.notify ?? true
     set({ probingBackends: true })
     try {
       const res = await get().client.command({
@@ -2385,13 +2390,24 @@ export const useAppStore = create<AppState>((set, get) => {
       })
       if (res.op === 'backends_probed') {
         set({ backends: res.backends, probingBackends: false })
+        if (shouldNotify) {
+          const ready = res.backends.filter((b) => b.ui_status.primary === 'ready').length
+          const needsAuth = res.backends.filter((b) => b.ui_status.primary === 'unauthenticated').length
+          get().pushToast({
+            tone: 'ok',
+            text: i18n.t('engines.probeCompleteToast', { ready, needsAuth }),
+          })
+        }
+        return res.backends
       } else {
         set({ probingBackends: false })
+        return null
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
       set({ probingBackends: false })
       get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
     }
   },
 
@@ -2676,20 +2692,35 @@ export const useAppStore = create<AppState>((set, get) => {
         return null
       }
     }
+    // P1-5: Pre-check empty 0 B debug log state -> show calm neutral notice instead of green "Exported 0 B".
+    const precheckBytes =
+      workspaceScopeId !== null
+        ? status?.workspaces.find((w) => w.workspace_scope_id === workspaceScopeId)?.bytes
+        : status?.total_bytes
+    if (status && precheckBytes === 0) {
+      set({ debugLogExporting: null, lastDebugBundleExport: null, debugBundleEmptyNotice: true })
+      get().pushToast({ tone: 'info', text: i18n.t('debugLogs.exportEmptyNotice') })
+      return null
+    }
     const key = workspaceScopeId ?? 'all'
-    set({ debugLogExporting: key })
+    set({ debugLogExporting: key, debugBundleEmptyNotice: false })
     try {
       const res = await get().client.command({
         op: 'export_debug_bundle',
         workspace_scope_id: workspaceScopeId,
       })
       if (res.op === 'debug_bundle_exported') {
+        if (res.bytes === 0) {
+          set({ debugLogExporting: null, lastDebugBundleExport: null, debugBundleEmptyNotice: true })
+          get().pushToast({ tone: 'info', text: i18n.t('debugLogs.exportEmptyNotice') })
+          return null
+        }
         const exported = {
           archive_path: res.archive_path,
           bytes: res.bytes,
           redacted: res.redacted,
         }
-        set({ debugLogExporting: null, lastDebugBundleExport: exported })
+        set({ debugLogExporting: null, lastDebugBundleExport: exported, debugBundleEmptyNotice: false })
         get().pushToast({
           tone: 'ok',
           text: res.redacted
@@ -2741,7 +2772,11 @@ export const useAppStore = create<AppState>((set, get) => {
         workspace_scope_id: workspaceScopeId,
       })
       if (res.op === 'debug_logs_cleared') {
-        set({ debugLogClearing: null })
+        set((s) => ({
+          debugLogClearing: null,
+          lastDebugBundleExport: workspaceScopeId === null ? null : s.lastDebugBundleExport,
+          debugBundleEmptyNotice: false,
+        }))
         await get().refreshDebugLogStatus()
         get().pushToast({
           tone: 'ok',
@@ -2765,6 +2800,8 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     }
   },
+
+  clearDebugBundleEmptyNotice: () => set({ debugBundleEmptyNotice: false }),
 
   pushToast: (t) => {
     const id = toastSeq++

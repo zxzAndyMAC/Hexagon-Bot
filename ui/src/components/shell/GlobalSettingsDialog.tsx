@@ -41,6 +41,8 @@ export function GlobalSettingsDialog() {
   const exporting = useAppStore((s) => s.debugLogExporting)
   const clearing = useAppStore((s) => s.debugLogClearing)
   const lastExport = useAppStore((s) => s.lastDebugBundleExport)
+  const debugBundleEmptyNotice = useAppStore((s) => s.debugBundleEmptyNotice)
+  const clearDebugBundleEmptyNotice = useAppStore((s) => s.clearDebugBundleEmptyNotice)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const boundWorkspacesLoaded = useAppStore((s) => s.boundWorkspacesLoaded)
   const sessions = useAppStore((s) => s.sessions)
@@ -85,7 +87,10 @@ export function GlobalSettingsDialog() {
   const progressTone = usagePct >= 90 ? 'cap' : usagePct >= 75 ? 'warn' : 'accent'
 
   const handleOpenChange = (next: boolean) => {
-    if (!next) setConfirmClearAll(false)
+    if (!next) {
+      setConfirmClearAll(false)
+      clearDebugBundleEmptyNotice()
+    }
     setOpen(next)
   }
 
@@ -196,7 +201,9 @@ export function GlobalSettingsDialog() {
                 {t('debugLogs.globalBytes', { size: formatBytes(globalBytes) })}
               </span>
               <span className="tabular-nums">
-                {t('debugLogs.workspaceCount', { count: workspaces.length })}
+                {workspaces.length === 1
+                  ? t('debugLogs.workspaceCountOne', { count: workspaces.length })
+                  : t('debugLogs.workspaceCount', { count: workspaces.length })}
               </span>
             </div>
 
@@ -266,8 +273,20 @@ export function GlobalSettingsDialog() {
             </div>
           </div>
 
-          {/* Last Exported Redacted Bundle Path (P1-5: Copy path button) */}
-          {lastExport && (
+          {/* P1-5: Neutral notice when logs are 0 B (never display green "Exported 0 B" success bar) */}
+          {debugBundleEmptyNotice && (!lastExport || lastExport.bytes === 0) && (
+            <div
+              role="status"
+              data-slot="debug-empty-export-notice"
+              className="flex items-center gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+            >
+              <Icon name="info" size={14} className="shrink-0 text-ink-2" />
+              <span>{t('debugLogs.exportEmptyNotice')}</span>
+            </div>
+          )}
+
+          {/* Last Exported Redacted Bundle Path (P1-5: Copy path button; strictly bytes > 0) */}
+          {lastExport && lastExport.bytes > 0 && (
             <div
               data-slot="debug-last-export"
               className="flex flex-wrap items-center gap-2 rounded-[var(--r-sm)] bg-green-tint px-3 py-2 text-[12px] text-green-ink"
@@ -326,10 +345,15 @@ export function GlobalSettingsDialog() {
                           )}
                         </div>
                         <div className="font-mono text-[11px] text-ink-3 tabular-nums">
-                          {t('debugLogs.workspaceMeta', {
-                            count: ws.file_count,
-                            size: formatBytes(ws.bytes),
-                          })}
+                          {ws.file_count === 1
+                            ? t('debugLogs.workspaceMetaOne', {
+                                count: ws.file_count,
+                                size: formatBytes(ws.bytes),
+                              })
+                            : t('debugLogs.workspaceMeta', {
+                                count: ws.file_count,
+                                size: formatBytes(ws.bytes),
+                              })}
                         </div>
                       </div>
                     </div>

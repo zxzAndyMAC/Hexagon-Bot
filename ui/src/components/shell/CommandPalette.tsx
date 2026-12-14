@@ -102,7 +102,7 @@ export function CommandPalette() {
                 keywords={['probe', 'engine', 'backend', 'check', 'refresh']}
                 onSelect={() =>
                   run(() => {
-                    void probeAllBackends()
+                    void probeAllBackends({ notify: true })
                   })
                 }
               >

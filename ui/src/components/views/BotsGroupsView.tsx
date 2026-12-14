@@ -12,7 +12,9 @@ import { useTranslation } from 'react-i18next'
 import {
   MEMORY_UNDO_WINDOW_MS,
   type Bot,
+  type BotDraft,
   type BotId,
+  type ComposeDraftKind,
   type FallbackSlot,
   type Group,
   type GroupId,
@@ -260,8 +262,18 @@ export function BotsGroupsView() {
   const createNewSession = useAppStore((s) => s.createNewSession)
 
   const [composePrompt, setComposePrompt] = useState('')
+  const [composeMode, setComposeMode] = useState<'auto' | ComposeDraftKind>('auto')
+  const [composeGroupSize, setComposeGroupSize] = useState<2 | 3>(2)
   const [selectedDraftBotIdx, setSelectedDraftBotIdx] = useState(0)
   const composeInputRef = useRef<HTMLInputElement>(null)
+  const slotListRef = useRef<HTMLOListElement>(null)
+  const pointerDragRef = useRef<{
+    pointerId: number
+    fromIdx: number
+    startY: number
+    active: boolean
+    targetIdx: number
+  } | null>(null)
 
   const [renamingTarget, setRenamingTarget] = useState<
     { kind: 'bot'; id: BotId } | { kind: 'group'; id: GroupId } | null
@@ -335,6 +347,104 @@ export function BotsGroupsView() {
     selectedBot && (nameDraft !== selectedBot.display_name || soulDraft !== selectedBot.soul.markdown),
   )
   const estimatedSoulTokens = Math.max(1, Math.ceil(soulDraft.trim().length / 4))
+  const soulWordCount = useMemo(() => {
+    const trimmed = soulDraft.trim()
+    return trimmed ? trimmed.split(/\s+/).length : 0
+  }, [soulDraft])
+
+  const computePointerDropTarget = (clientY: number, fallbackIdx: number): number => {
+    const items = slotListRef.current?.querySelectorAll<HTMLElement>('[data-fallback-slot]')
+    if (!items || items.length === 0) return fallbackIdx
+    const rects = [...items].map((el) => el.getBoundingClientRect())
+    for (let i = 0; i < rects.length; i += 1) {
+      const r = rects[i]
+      if (clientY >= r.top && clientY <= r.bottom) return i
+      if (clientY < r.top) return i
+    }
+    return rects.length - 1
+  }
+
+  const handleComposeSubmit = () => {
+    const trimmed = composePrompt.trim()
+    if (!trimmed) return
+    const preferredKind: ComposeDraftKind | null = composeMode === 'auto' ? null : composeMode
+    const effectivePrompt =
+      composeMode === 'group' && composeGroupSize === 3
+        ? `${trimmed} (${t('bots.composeGroupSizePromptHint', { count: 3 })})`
+        : trimmed
+    void startComposeDraft(effectivePrompt, preferredKind)
+  }
+
+  const handleAddDraftMember = () => {
+    if (!composeDraft) return
+    const nextOrdinal = composeDraft.bots.length + 1
+    let seq = nextOrdinal
+    const existingIds = new Set(composeDraft.bots.map((b) => b.temp_id))
+    while (existingIds.has(`tmp-bot-${seq}`)) seq += 1
+    const tempId = `tmp-bot-${seq}`
+    const defaultName = t('bots.composeDefaultMemberName', { n: nextOrdinal })
+    const palette = ['c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8']
+    const colorToken = palette[(nextOrdinal - 1) % palette.length]
+    const templateSlots = (composeDraft.bots[0]?.recommended_slots ?? []).map((s) => ({ ...s }))
+    const newMember: BotDraft = {
+      temp_id: tempId,
+      display_name: defaultName,
+      color_token: colorToken,
+      soul_markdown: t('bots.composeDefaultMemberSoul', { name: defaultName }),
+      recommended_slots: templateSlots,
+      tool_permissions: { kind: 'standard_workspace' },
+    }
+    const nextBots = [...composeDraft.bots, newMember]
+    const nextGroup = composeDraft.group
+      ? {
+          ...composeDraft.group,
+          member_temp_ids: nextBots.map((b) => b.temp_id),
+        }
+      : nextBots.length >= 2
+        ? {
+            display_name: composeDraft.bots[0]?.display_name || t('bots.newGroup'),
+            color_token: 'c6',
+            policy: {
+              routing_mode: { kind: 'smart_route' as const, max_active_bots: 2 },
+              max_bot_hops: 3,
+            },
+            member_temp_ids: nextBots.map((b) => b.temp_id),
+          }
+        : null
+    updateComposeDraft({
+      ...composeDraft,
+      kind: nextGroup ? 'group' : composeDraft.kind,
+      bots: nextBots,
+      group: nextGroup,
+    })
+    setSelectedDraftBotIdx(nextBots.length - 1)
+  }
+
+  const handleRemoveDraftMember = (removeIdx: number) => {
+    if (!composeDraft || composeDraft.bots.length <= 1) return
+    const removed = composeDraft.bots[removeIdx]
+    const nextBots = composeDraft.bots.filter((_, i) => i !== removeIdx)
+    let nextGroup = composeDraft.group
+    if (nextGroup) {
+      const nextMemberIds = nextBots.map((b) => b.temp_id)
+      const nextRouting =
+        nextGroup.policy.routing_mode.kind === 'lead_bot' &&
+        nextGroup.policy.routing_mode.lead_bot_id === removed?.temp_id
+          ? { kind: 'lead_bot' as const, lead_bot_id: nextBots[0]?.temp_id ?? 'tmp-bot-1' }
+          : nextGroup.policy.routing_mode
+      nextGroup = {
+        ...nextGroup,
+        member_temp_ids: nextMemberIds,
+        policy: { ...nextGroup.policy, routing_mode: nextRouting },
+      }
+    }
+    updateComposeDraft({
+      ...composeDraft,
+      bots: nextBots,
+      group: nextGroup,
+    })
+    setSelectedDraftBotIdx((cur) => Math.min(cur, nextBots.length - 1))
+  }
 
   const reorderSlot = async (fromIdx: number, toIdx: number) => {
     if (!currentChain) return
@@ -481,7 +591,7 @@ export function BotsGroupsView() {
           className="flex flex-wrap items-center gap-2"
           onSubmit={(e) => {
             e.preventDefault()
-            void startComposeDraft(composePrompt)
+            handleComposeSubmit()
           }}
         >
           <div className="min-w-[260px] flex-1">
@@ -497,6 +607,39 @@ export function BotsGroupsView() {
               trailing={<ShortcutKbd binding={bindingFor('aiCreateBotOrGroup')} />}
             />
           </div>
+          <Segmented
+            value={composeMode}
+            onValueChange={(v) => {
+              if (v === 'auto' || v === 'bot' || v === 'group') setComposeMode(v)
+            }}
+            aria-label={t('bots.composeModeLabel')}
+            data-slot="compose-mode-segmented"
+          >
+            <SegmentedItem value="auto" data-compose-mode="auto">
+              {t('bots.composeModeAuto')}
+            </SegmentedItem>
+            <SegmentedItem value="bot" data-compose-mode="bot">
+              {t('bots.composeModeBot')}
+            </SegmentedItem>
+            <SegmentedItem value="group" data-compose-mode="group">
+              {t('bots.composeModeGroup')}
+            </SegmentedItem>
+          </Segmented>
+          {composeMode === 'group' && (
+            <Segmented
+              value={String(composeGroupSize)}
+              onValueChange={(v) => setComposeGroupSize(v === '3' ? 3 : 2)}
+              aria-label={t('bots.composeGroupSizeLabel')}
+              data-slot="compose-group-size"
+            >
+              <SegmentedItem value="2" data-compose-size="2">
+                {t('bots.composeGroupSizeOption', { count: 2 })}
+              </SegmentedItem>
+              <SegmentedItem value="3" data-compose-size="3">
+                {t('bots.composeGroupSizeOption', { count: 3 })}
+              </SegmentedItem>
+            </Segmented>
+          )}
           <Button
             type="submit"
             size="sm"
@@ -570,7 +713,9 @@ export function BotsGroupsView() {
                   variant={composeDraft.ready_backend_count > 0 ? 'ok' : 'neutral'}
                   data-compose-ready-count={composeDraft.ready_backend_count}
                 >
-                  {t('bots.composeReadyBackends', { count: composeDraft.ready_backend_count })}
+                  {composeDraft.ready_backend_count === 1
+                    ? t('bots.composeReadyBackendsOne', { count: composeDraft.ready_backend_count })
+                    : t('bots.composeReadyBackends', { count: composeDraft.ready_backend_count })}
                 </Badge>
               </div>
               {/* Render verbatim rationale from daemon without inferring draft provenance or billing. */}
@@ -647,38 +792,72 @@ export function BotsGroupsView() {
                     </div>
                   </div>
                 </div>
+              </div>
+            )}
 
-                {/* All generated member chips (zero truncation) */}
-                {composeDraft.bots.length > 0 && (
-                  <div className="flex flex-col gap-1.5">
-                    <span className="text-[11.5px] text-ink-3">
-                      {t('bots.composeMembersHint', { count: composeDraft.bots.length })}
-                    </span>
-                    <div className="flex flex-wrap gap-1.5" data-slot="compose-member-chips">
-                      {composeDraft.bots.map((member, idx) => {
-                        const isSelected = idx === activeDraftBotIdx
-                        return (
+            {/* Editable member chips with 1-click Add / Remove across both online & offline (ready_backend_count === 0) drafts */}
+            {composeDraft.bots.length > 0 && (
+              <div className="flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset px-3 py-2.5 shadow-[inset_0_0_0_1px_var(--line-soft)]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11.5px] text-ink-2">
+                    {composeDraft.bots.length === 1
+                      ? t('bots.composeMembersHintOne', { count: composeDraft.bots.length })
+                      : t('bots.composeMembersHint', { count: composeDraft.bots.length })}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="default"
+                    data-compose-add-member
+                    onClick={handleAddDraftMember}
+                  >
+                    <Icon name="plus" size={12} />
+                    {t('bots.composeAddMember')}
+                  </Button>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5" data-slot="compose-member-chips">
+                  {composeDraft.bots.map((member, idx) => {
+                    const isSelected = idx === activeDraftBotIdx
+                    const canRemove = composeDraft.bots.length > 1
+                    return (
+                      <div
+                        key={member.temp_id}
+                        className={[
+                          'inline-flex items-center rounded-full transition-colors',
+                          isSelected
+                            ? 'bg-accent-tint text-accent-ink ring-1 ring-primary'
+                            : 'bg-surface text-ink-2 shadow-[var(--shadow-xs)] hover:bg-hover hover:text-ink',
+                        ].join(' ')}
+                      >
+                        <button
+                          type="button"
+                          data-compose-member-chip={idx}
+                          aria-pressed={isSelected}
+                          onClick={() => setSelectedDraftBotIdx(idx)}
+                          className={[
+                            'hx-focus hx-press inline-flex cursor-pointer items-center gap-1.5 rounded-full py-1 text-[12px]',
+                            canRemove ? 'pl-2.5 pr-1.5' : 'px-2.5',
+                            isSelected ? 'font-medium text-accent-ink' : 'text-inherit',
+                          ].join(' ')}
+                        >
+                          <Avatar agentId={member.temp_id} name={member.display_name} size={18} />
+                          <span>{member.display_name}</span>
+                        </button>
+                        {canRemove && (
                           <button
-                            key={member.temp_id}
                             type="button"
-                            data-compose-member-chip={idx}
-                            aria-pressed={isSelected}
-                            onClick={() => setSelectedDraftBotIdx(idx)}
-                            className={[
-                              'hx-focus hx-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] transition-colors',
-                              isSelected
-                                ? 'bg-accent-tint font-medium text-accent-ink ring-1 ring-primary'
-                                : 'bg-surface text-ink-2 shadow-[var(--shadow-xs)] hover:bg-hover hover:text-ink',
-                            ].join(' ')}
+                            data-compose-remove-member={idx}
+                            aria-label={t('bots.composeRemoveMember', { name: member.display_name })}
+                            onClick={() => handleRemoveDraftMember(idx)}
+                            className="hx-focus mr-1 inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-ink-3 hover:bg-hover-2 hover:text-ink"
                           >
-                            <Avatar agentId={member.temp_id} name={member.display_name} size={18} />
-                            <span>{member.display_name}</span>
+                            <Icon name="close" size={11} />
                           </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                )}
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
               </div>
             )}
 
@@ -955,11 +1134,19 @@ export function BotsGroupsView() {
                     <Avatar agentId={selectedBot.bot_id} name={selectedBot.display_name} size={30} />
                     <div>
                       <CardTitle>{t('bots.cardIdentityTitle')}</CardTitle>
-                      <div className="flex items-center gap-2 text-[11.5px] text-ink-3">
+                      <div className="flex items-center gap-2 text-[11.5px] text-ink-2">
                         <span className="font-mono">{t('bots.soulRev', { rev: selectedBot.soul.soul_rev })}</span>
                         <span>·</span>
+                        <span className="font-mono tabular-nums" data-soul-word-count>
+                          {soulWordCount === 1
+                            ? t('bots.soulWordsOne', { count: soulWordCount })
+                            : t('bots.soulWordsOther', { count: soulWordCount })}
+                        </span>
+                        <span>·</span>
                         <span className="font-mono tabular-nums">
-                          {t('bots.soulTokens', { count: estimatedSoulTokens })}
+                          {estimatedSoulTokens === 1
+                            ? t('bots.soulTokensOne', { count: estimatedSoulTokens })
+                            : t('bots.soulTokens', { count: estimatedSoulTokens })}
                         </span>
                         {soulDirty && <Badge variant="warn">{t('common.unsaved')}</Badge>}
                       </div>
@@ -1084,7 +1271,7 @@ export function BotsGroupsView() {
                   </div>
 
                   {currentChain && (
-                    <ol className="flex flex-col gap-1.5" data-fallback-list>
+                    <ol ref={slotListRef} className="flex flex-col gap-1.5" data-fallback-list>
                       {currentChain.slots.map((slot, idx) => {
                         const total = currentChain.slots.length
                         const engineLabel = backendDisplayName(slot.backend_id)
@@ -1109,30 +1296,67 @@ export function BotsGroupsView() {
                         return (
                           <li
                             key={`${slot.backend_id}-${slot.model_id}-${idx}`}
-                            draggable
                             tabIndex={0}
                             data-fallback-slot={idx}
                             data-slot-backend={slot.backend_id}
-                            onDragStart={() => {
-                              setDragIdx(idx)
-                              setDropIndicatorIdx(null)
-                            }}
-                            onDragOver={(e) => {
-                              e.preventDefault()
-                              if (dragIdx !== null && dragIdx !== idx) {
-                                setDropIndicatorIdx(idx)
+                            data-dragging={dragIdx === idx ? 'true' : undefined}
+                            onPointerDown={(e) => {
+                              if (e.button !== 0) return
+                              const targetEl = e.target as HTMLElement | null
+                              if (targetEl?.closest('button, input, select, textarea, a')) return
+                              pointerDragRef.current = {
+                                pointerId: e.pointerId,
+                                fromIdx: idx,
+                                startY: e.clientY,
+                                active: false,
+                                targetIdx: idx,
+                              }
+                              try {
+                                e.currentTarget.setPointerCapture?.(e.pointerId)
+                              } catch {
+                                // happy-dom/jsdom may not implement pointer capture
                               }
                             }}
-                            onDragLeave={() => {
-                              setDropIndicatorIdx((cur) => (cur === idx ? null : cur))
+                            onPointerMove={(e) => {
+                              const drag = pointerDragRef.current
+                              if (!drag || drag.pointerId !== e.pointerId) return
+                              const target = computePointerDropTarget(e.clientY, drag.fromIdx)
+                              if (!drag.active && (Math.abs(e.clientY - drag.startY) >= 4 || target !== drag.fromIdx)) {
+                                drag.active = true
+                              }
+                              if (drag.active) {
+                                drag.targetIdx = target
+                                setDragIdx(drag.fromIdx)
+                                setDropIndicatorIdx(target !== drag.fromIdx ? target : null)
+                              }
                             }}
-                            onDragEnd={() => {
+                            onPointerUp={(e) => {
+                              const drag = pointerDragRef.current
+                              if (!drag || drag.pointerId !== e.pointerId) return
+                              try {
+                                e.currentTarget.releasePointerCapture?.(e.pointerId)
+                              } catch {
+                                // ignore in synthetic environments
+                              }
+                              const finalTarget = drag.active
+                                ? computePointerDropTarget(e.clientY, drag.targetIdx)
+                                : drag.fromIdx
+                              pointerDragRef.current = null
                               setDragIdx(null)
                               setDropIndicatorIdx(null)
+                              if (drag.active && finalTarget !== drag.fromIdx) {
+                                void reorderSlot(drag.fromIdx, finalTarget)
+                              }
                             }}
-                            onDrop={(e) => {
-                              e.preventDefault()
-                              if (dragIdx != null) void reorderSlot(dragIdx, idx)
+                            onPointerCancel={(e) => {
+                              const drag = pointerDragRef.current
+                              if (!drag || drag.pointerId !== e.pointerId) return
+                              try {
+                                e.currentTarget.releasePointerCapture?.(e.pointerId)
+                              } catch {
+                                // ignore in synthetic environments
+                              }
+                              pointerDragRef.current = null
                               setDragIdx(null)
                               setDropIndicatorIdx(null)
                             }}
@@ -1146,7 +1370,7 @@ export function BotsGroupsView() {
                               }
                             }}
                             className={[
-                              'hx-focus relative flex flex-wrap items-center gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12.5px] shadow-[inset_0_0_0_1px_var(--line-soft)] transition-opacity',
+                              'hx-focus relative flex touch-none select-none flex-wrap items-center gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12.5px] shadow-[inset_0_0_0_1px_var(--line-soft)] transition-opacity',
                               dragIdx === idx ? 'opacity-60' : '',
                             ].join(' ')}
                           >
@@ -1154,7 +1378,10 @@ export function BotsGroupsView() {
                               <div
                                 data-drop-indicator={idx}
                                 aria-hidden
-                                className="pointer-events-none absolute -top-1 right-2 left-2 h-0.5 rounded-full bg-[var(--accent)]"
+                                className={[
+                                  'pointer-events-none absolute right-2 left-2 h-0.5 rounded-full bg-[var(--accent)]',
+                                  dragIdx !== null && idx > dragIdx ? '-bottom-1' : '-top-1',
+                                ].join(' ')}
                               />
                             )}
                             <span
