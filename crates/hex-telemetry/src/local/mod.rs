@@ -1,7 +1,46 @@
 //! Import only paths authorized by the host. There is deliberately no account
 //! parameter, login state, online probe or export of raw paths, IDs or content.
 mod format;
-use crate::usage::Counts;
+/// Uncached input, exclusive cache buckets, output including reasoning.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub input: u64,
+    pub output: u64,
+    pub read: u64,
+    pub write: u64,
+    pub reasoning: u64,
+}
+impl Counts {
+    pub fn inclusive(input: u64, read: u64, output: u64, reasoning: u64) -> Option<Self> {
+        if read > input || reasoning > output {
+            return None;
+        }
+        let buckets = hex_core::TokenCounts {
+            input: Some(input),
+            output: Some(output),
+            reasoning: Some(reasoning),
+            cache_read: Some(read),
+            cache_read_included_in_input: true,
+            reasoning_included_in_output: true,
+            ..Default::default()
+        }
+        .normalize();
+        Some(Self {
+            input: buckets.uncached_input?,
+            output,
+            read,
+            write: 0,
+            reasoning,
+        })
+    }
+    pub fn total(self) -> u128 {
+        [self.input, self.output, self.read, self.write]
+            .into_iter()
+            .map(u128::from)
+            .sum()
+    }
+}
+
 use format::{parse, sqlite_rows};
 use sha2::{Digest, Sha256};
 use std::{
@@ -41,6 +80,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub type DigestId = [u8; 32];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
+    pub measurement_source: hex_core::MeasurementSource,
     pub host: u64,
     pub source: Source,
     pub sample: DigestId,
@@ -280,6 +320,7 @@ impl Scanner {
             if previous != Some(counts) {
                 changes.push(Change {
                     entry: Entry {
+                        measurement_source: hex_core::MeasurementSource::ObservedLocal,
                         host: self.state.host,
                         source,
                         sample,

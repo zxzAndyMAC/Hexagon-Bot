@@ -1,7 +1,12 @@
-use hex_core::{AttemptEpoch, BotId, DeterministicIdGen, SessionId, TurnId};
+mod support;
+use hex_core::{AttemptId, DeterministicIdGen, ExecutionHostId, PoolId, UsageEventOrigin};
+use hex_core::{
+    BasisPoints, CounterBasis as Basis, MeasurementSource as SourceKind, Revision, SampleId,
+    TokenCounts,
+};
 use hex_telemetry::{
     local::*,
-    quota::{self, BillingScope, Enforcement, Freshness, Metric, QuotaBook, QuotaSnapshot, Window},
+    quota::{self, BillingScope, Enforcement, Freshness, Metric, QuotaBook, Window},
     timing::*,
     usage::*,
 };
@@ -11,6 +16,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
+use support::*;
 type Test = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
@@ -176,157 +182,141 @@ fn paired_zero_and_rollback() {
     }
 }
 fn identity() -> BillingScope {
-    BillingScope {
-        host: 10,
-        account_key: Some(2),
-        pool_kind: 3,
-        provider: 4,
-        model_set: 5,
-        project: 6,
-    }
+    scope("a")
 }
 #[test]
 fn provider_windows_are_independent_and_time_bounded() {
     let target = identity();
-    let claude = QuotaSnapshot::parse(
+    let claude = quota::parse(
         target.clone(),
         quota::Source::StatusLine,
         &json!({"rate_limits":{"five_hour":{"used_percentage":93.5,"resets_at":20}}}),
-        1,
-        60,
+        at(1),
+        hex_core::TimestampMs::new(1000),
+        60000,
+        Revision::new(1),
     );
-    assert_eq!(claude[0].window.duration_s, Some(18000));
-    assert_eq!(claude[0].window.remaining_bps, Some(650));
-    assert_eq!(claude[0].window.freshness(20), Freshness::Unknown);
-    let codex = QuotaSnapshot::parse(
+    assert_eq!(claude.windows[0].duration_secs, Some(18000));
+    assert_eq!(
+        claude.windows[0].remaining_bps().map(BasisPoints::as_u16),
+        Some(650)
+    );
+    assert_eq!(
+        quota::freshness(&claude.windows[0], at(20)),
+        Freshness::Unknown
+    );
+    let codex = quota::parse(
         target.clone(),
         quota::Source::AppServer,
         &json!({"primary":{"usedPercent":100},"secondary":{"usedPercent":2,"windowDurationMins":7}}),
-        3,
-        4,
+        at(3),
+        hex_core::TimestampMs::new(3000),
+        4000,
+        Revision::new(2),
     );
-    assert_eq!(codex[0].window.duration_s, None);
-    assert_eq!(codex[1].window.duration_s, Some(420));
+    assert_eq!(codex.windows[0].duration_secs, None);
+    assert_eq!(codex.windows[1].duration_secs, Some(420));
     let mut book = QuotaBook::default();
-    for s in codex {
-        book.ingest(s)
-    }
-    let v = book.view(&target, 4);
+    book.ingest(Metric::Subscription, codex);
+    let v = book.view(&target, at(4));
     assert!(v.low && !v.hard_skip);
-    assert!(!book.view(&target, 7).low);
+    assert!(!book.view(&target, at(7)).low);
 }
 #[test]
 fn hard_skip_needs_scope_enforcement_authority_and_freshness() {
     let target = identity();
     let mut book = QuotaBook::default();
     let window = Window {
-        id: 1,
-        metric: Metric::Tokens,
-        duration_s: None,
-        observed_s: 5,
-        valid_until_s: 10,
-        reset_s: None,
-        remaining_units: None,
-        remaining_bps: Some(0),
-        enforcement: Enforcement::ConfirmedHardStop,
+        valid_until: at(10),
+        used_bps: Some(BasisPoints::FULL),
+        enforcement: Enforcement::HardStop,
+        ..window(5)
     };
-    let estimated = QuotaSnapshot::new(target.clone(), quota::Source::Estimate, window.clone());
+    let estimated = snap(target.clone(), SourceKind::Estimated, window.clone());
     assert!(!estimated.authoritative);
-    book.ingest(estimated);
-    assert!(!book.view(&target, 6).hard_skip);
-    book.ingest(QuotaSnapshot::new(
-        target.clone(),
-        quota::Source::Provider,
-        window.clone(),
-    ));
-    assert!(book.view(&target, 6).hard_skip);
-    assert!(!book.view(&target, 10).hard_skip);
+    book.ingest(Metric::Tokens, estimated);
+    assert!(!book.view(&target, at(6)).hard_skip);
+    book.ingest(
+        Metric::Tokens,
+        snap(target.clone(), SourceKind::Exact, window.clone()),
+    );
+    assert!(book.view(&target, at(6)).hard_skip);
+    assert!(!book.view(&target, at(10)).hard_skip);
     for other in [
         BillingScope {
-            host: 2,
+            host_id: ExecutionHostId::remote("other"),
             ..identity()
         },
         BillingScope {
-            pool_kind: 4,
+            pool_id: PoolId::new("other"),
             ..identity()
         },
         BillingScope {
-            account_key: None,
+            account_key: String::new(),
             ..identity()
         },
         BillingScope {
-            account_key: Some(7),
+            account_key: "other".into(),
             ..identity()
         },
     ] {
-        assert!(!book.view(&other, 6).hard_skip);
+        assert!(!book.view(&other, at(6)).hard_skip);
     }
     let mut old = window;
-    old.observed_s = 4;
-    old.enforcement = Enforcement::Informational;
-    book.ingest(QuotaSnapshot::new(
-        target.clone(),
-        quota::Source::Provider,
-        old,
-    ));
-    assert!(book.view(&target, 7).hard_skip)
+    old.observed_at = at(4);
+    old.enforcement = Enforcement::SoftWarn;
+    book.ingest(Metric::Tokens, snap(target.clone(), SourceKind::Exact, old));
+    assert!(book.view(&target, at(7)).hard_skip)
 }
 #[test]
 fn accounting_replay_and_late_correction() {
     let mut meter = UsageProjector::default();
     let mut ids = DeterministicIdGen::new(1, 1);
-    let key = UsageRecord {
-        host: 1,
-        session_id: SessionId::generate(&mut ids),
-        bot_id: BotId::generate(&mut ids),
-        turn_id: TurnId::generate(&mut ids),
-        epoch: AttemptEpoch::initial(),
-        attempt: 1,
-        request: "r".into(),
-        counter_domain: 0,
-        billing_scope: 0,
+    let key = request("r");
+    let sample = |n: u64| UsageDelta {
+        sample_id: Some(SampleId::new(n.to_string())),
+        counts: TokenCounts {
+            output: Some(5),
+            ..Default::default()
+        },
+        ..key.clone()
     };
-    let s = Sample {
-        quality: Quality::Protocol,
-        source: 1,
-        seq: 5,
-        value: 5,
-        basis: Basis::Delta,
-        replay: false,
+    let mut add = |d| {
+        meter
+            .ingest(d)
+            .ok()
+            .filter(|o| !o.deduplicated)
+            .map(|o| o.billable_output_delta)
     };
-    assert_eq!(meter.ingest(&key, s), Some(5));
-    assert_eq!(meter.ingest(&key, s), None);
-    assert_eq!(meter.ingest(&key, Sample { seq: 4, ..s }), Some(5));
+    assert_eq!(add(sample(5)), Some(5));
+    assert_eq!(add(sample(5)), None);
+    assert_eq!(add(sample(4)), Some(5));
     assert_eq!(
-        meter.ingest(
-            &key,
-            Sample {
-                seq: 6,
-                replay: true,
-                ..s
-            }
-        ),
+        add(UsageDelta {
+            origin: UsageEventOrigin::Replay,
+            ..sample(6)
+        }),
         None
     );
     assert_eq!(
-        meter.ingest(
-            &key,
-            Sample {
-                seq: 7,
-                basis: Basis::Final,
-                value: 8,
-                ..s
-            }
-        ),
+        add(UsageDelta {
+            basis: Basis::Final,
+            counts: TokenCounts {
+                output: Some(8),
+                ..Default::default()
+            },
+            ..sample(7)
+        }),
         Some(-2)
     );
-    assert_eq!(meter.ingest(&key, Sample { seq: 8, ..s }), None);
-    assert_eq!(
-        meter.total(&UsageRecord {
-            attempt: 2,
-            ..key.clone()
-        }),
-        0
+    assert_eq!(add(sample(8)), None);
+    assert!(
+        meter
+            .record(&UsageDelta {
+                attempt_id: AttemptId::generate(&mut ids),
+                ..key.clone()
+            })
+            .is_none()
     );
     let mut session = SessionCounter::default();
     assert_eq!(session.delta(1, 1000), None);
@@ -372,4 +362,101 @@ fn changed_rows_replace_and_unchanged_rows_do_not_rebill() -> Test {
     assert_eq!(changes[0].previous.ok_or("prior")?.total(), 15);
     assert_eq!(s.unattributed(), 19);
     Ok(())
+}
+
+#[test]
+fn account_plane_rejects_false_authority_and_anchors_epoch_reset() {
+    let scope = identity();
+    let s = quota::parse(
+        scope.clone(),
+        quota::Source::AppServer,
+        &json!({"primary":{"usedPercent":100,"resetsAt":1700000001}}),
+        at(5),
+        hex_core::TimestampMs::new(1_700_000_000_000),
+        60_000,
+        Revision::new(1),
+    );
+    assert_eq!(s.windows[0].reset_at, Some(at(6)));
+    let mut book = QuotaBook::default();
+    for source in [SourceKind::Estimated, SourceKind::ObservedLocal] {
+        let mut row = s.clone();
+        row.measurement_source = source;
+        row.windows[0].enforcement = Enforcement::HardStop;
+        book.ingest(Metric::Tokens, row);
+        let v = book.view(&scope, at(5));
+        assert!(!v.hard_skip && !v.windows[0].snapshot.authoritative);
+        assert_eq!(v.windows[0].window().enforcement, Enforcement::SoftWarn);
+    }
+    book.ingest(Metric::Tokens, s);
+    assert!(!book.view(&scope, at(5)).hard_skip);
+    assert_eq!(
+        book.view(&scope, at(6)).windows[0].freshness,
+        Freshness::Unknown
+    );
+}
+
+#[test]
+fn usage_keeps_late_cost_on_original_request_and_rejects_scope_drift() {
+    let mut meter = UsageProjector::default();
+    let mut d = request("generation");
+    d.counts.output = Some(7);
+    d.basis = Basis::Cumulative;
+    d.measurement_source = SourceKind::ObservedLocal;
+    assert!(meter.ingest(d.clone()).is_ok());
+    assert_eq!(meter.ledger().total_temporary_observed_output(), 7);
+    d.origin = UsageEventOrigin::Reconcile;
+    d.basis = Basis::Final;
+    d.sample_id = Some(SampleId::new("final"));
+    d.counts.output = Some(6);
+    d.measurement_source = SourceKind::Exact;
+    assert_eq!(
+        meter.ingest(d.clone()).map(|o| o.billable_output_delta),
+        Ok(-1)
+    );
+    assert_eq!(meter.ledger().total_temporary_observed_output(), 0);
+    for variant in [
+        UsageDelta {
+            host_id: ExecutionHostId::remote("peer"),
+            ..d.clone()
+        },
+        UsageDelta {
+            attributed_account: Some("another".into()),
+            ..d.clone()
+        },
+        UsageDelta {
+            attempt_epoch: hex_core::ExecutionEpoch::new(2),
+            ..d.clone()
+        },
+    ] {
+        assert_eq!(meter.ingest(variant), Err(UsageError::IdentityConflict));
+    }
+    assert_eq!(
+        meter.ingest(UsageDelta {
+            scope: hex_core::CounterScope::Session,
+            ..d.clone()
+        }),
+        Err(UsageError::Scope)
+    );
+    assert_eq!(
+        meter.ingest(UsageDelta {
+            measurement_source: SourceKind::Estimated,
+            ..d.clone()
+        }),
+        Err(UsageError::UnsupportedCorrection)
+    );
+    assert_eq!(
+        meter.record(&d).map(|r| r.measurement_source),
+        Some(SourceKind::Exact)
+    );
+    assert_eq!(meter.ledger().total_output_tokens(), 6);
+    assert!(
+        meter
+            .ingest(UsageDelta {
+                sample_id: None,
+                ..d
+            })
+            .is_ok_and(|o| o.marked_uncertain)
+    );
+    assert_eq!(meter.ledger().uncertain_records().len(), 1);
+    assert_eq!(meter.ledger().total_output_tokens(), 6);
 }

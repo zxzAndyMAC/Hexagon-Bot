@@ -10,7 +10,7 @@ fn both_http_cassettes_at_multiple_fragment_sizes() -> Check {
     ] {
         for size in [1, 2, 3, 5, 7, 37, 16384] {
             let mut h = Host::default();
-            let mut s = api(provider).open(spec("A", 1), &mut h)?;
+            let mut s = api(provider).open(api_spec("A", 1), &mut h)?;
             let Some(Outbound::Http(req)) = h.sent.first() else {
                 return Err("request".into());
             };
@@ -54,7 +54,7 @@ fn http_error_body_and_retry_bound() -> Check {
         (
             429,
             json!({"error":{"code":"rate_limit_exceeded","type":"tokens"}}),
-            Gate::Cooldown(3),
+            Gate::Cooldown { min_ms: 3000 },
         ),
         (429, json!({}), Gate::ProbeOnly),
         (403, json!({}), Gate::Stop),
@@ -65,11 +65,11 @@ fn http_error_body_and_retry_bound() -> Check {
         ),
     ] {
         let mut h = Host::default();
-        let mut s = api(Api::OpenAiResponses).open(spec("A", 1), &mut h)?;
+        let mut s = api(Api::OpenAiResponses).open(api_spec("A", 1), &mut h)?;
         s.headers(status, Some(3))?;
         s.feed(&mut h, body.to_string().as_bytes())?;
         s.eof(&mut h)?;
-        assert!(matches!(s.terminal(),Some(Stop::Failed(f)) if f.gate==gate));
+        assert!(matches!(s.terminal(),Some(Stop::Failed(f)) if classify_failure(f).gate==gate));
     }
     Ok(())
 }
@@ -81,7 +81,7 @@ fn incomplete_and_misassociated_calls_fail_closed() -> Check {
         json!({"type":"response.output_text.delta","response_id":"other","item_id":"a","delta":"stale"}),
     ] {
         let mut h = Host::default();
-        let mut s = api(Api::OpenAiResponses).open(spec("A", 1), &mut h)?;
+        let mut s = api(Api::OpenAiResponses).open(api_spec("A", 1), &mut h)?;
         s.headers(200, None)?;
         sse(
             &mut s,
@@ -123,7 +123,7 @@ fn cli_uses_protocol_end_and_per_item_replacement() -> Check {
         ),
     ] {
         let mut h = Host::default();
-        let mut s = CliBackend(version).open(spec("A", 0), &mut h)?;
+        let mut s = CliBackend(version).open(cli_spec("A", 0), &mut h)?;
         assert!(!version.args().is_empty());
         for v in rows {
             for b in format!("{v}\n").as_bytes() {
@@ -137,7 +137,7 @@ fn cli_uses_protocol_end_and_per_item_replacement() -> Check {
         assert_eq!(h.charged.values().sum::<u64>(), 2);
     }
     let mut h = Host::default();
-    let mut s = CliBackend(CliVersion::CodexExecV1).open(spec("A", 0), &mut h)?;
+    let mut s = CliBackend(CliVersion::CodexExecV1).open(cli_spec("A", 0), &mut h)?;
     s.eof(&mut h)?;
     assert_eq!(s.terminal(), Some(&Stop::Interrupted));
     assert_eq!(readiness(Auth::Configured, true), Ready::Unknown);
@@ -150,7 +150,7 @@ fn acp_handshake_timeout_incompatibility_and_no_fallback() -> Check {
         load_session: None,
     };
     let mut h = Host::default();
-    let mut s = driver.open(spec("A", 1), &mut h)?;
+    let mut s = driver.open(acp_spec("A", 1), &mut h)?;
     line(
         &mut s,
         &mut h,
@@ -175,7 +175,7 @@ fn acp_handshake_timeout_incompatibility_and_no_fallback() -> Check {
         json!({"jsonrpc":"2.0","id":7,"result":{"protocolVersion":2}}),
     ] {
         let mut h = Host::default();
-        let mut s = driver.open(spec("A", 1), &mut h)?;
+        let mut s = driver.open(acp_spec("A", 1), &mut h)?;
         assert_eq!(line(&mut s, &mut h, v), Err(AgentError::Incompatible));
         assert_eq!(h.sent.len(), 1);
     }
@@ -188,7 +188,7 @@ fn acp_live_prompt_permission_and_cancel() -> Check {
         initialize_id: 1,
         load_session: None,
     }
-    .open(spec("A", 1), &mut h)?;
+    .open(acp_spec("A", 1), &mut h)?;
     for v in [
         json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
         json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}),
@@ -244,8 +244,12 @@ fn fake_cancel_late_cost_and_unknown_write() -> Check {
             (
                 3,
                 Payload::Usage {
-                    input: None,
-                    output: Some(7),
+                    counts: hex_core::TokenCounts {
+                        output: Some(7),
+                        ..Default::default()
+                    },
+                    basis: hex_core::CounterBasis::Final,
+                    source: hex_core::MeasurementSource::Exact,
                 },
             ),
             (4, Payload::Terminal(Stop::Completed)),
@@ -264,19 +268,27 @@ fn fake_cancel_late_cost_and_unknown_write() -> Check {
         unknown: true,
         ..Default::default()
     };
-    let mut s = FakeAgentBackend::write_unknown(1, 10).open(spec("A", 1), &mut h)?;
+    let key = action(1, "same").key;
+    let (mut lane, f, mut s) = start(
+        &mut h,
+        "A",
+        &FakeAgentBackend::write_unknown(key.clone(), 10),
+    )?;
     assert_eq!(
-        execute_once(&mut h, &f, action(1, "same")),
+        lane.execute_once(&mut h, &f, action(1, "same")),
         Err(AgentError::UnknownWrite)
     );
-    s.tick(&mut h, 10)?;
-    assert_eq!(h.ledger[&1].1, Receipt::Uncertain);
+    s.tick(&mut lane.port(&mut h), 10)?;
+    assert!(matches!(
+        lane.state().action_ledger().state_of(&key),
+        Some(hex_core::ActionState::OutcomeUnknown(_))
+    ));
     assert_eq!(
-        execute_once(&mut h, &f, action(1, "same")),
+        lane.execute_once(&mut h, &f, action(1, "same")),
         Err(AgentError::UnknownWrite)
     );
     assert_eq!(h.writes, 1);
-    assert!(!h.current(&f));
+    assert!(!lane.port(&mut h).current(&f));
     Ok(())
 }
 #[test]
@@ -321,20 +333,29 @@ fn structured_outputs_reject_excess_authority_and_noise() -> Check {
         "Bearer fake",
         "PATH=/bin",
     ] {
-        let capsule = HandoffCapsule {
-            goal: "x".into(),
-            facts: vec![secret.into()],
-            ..Default::default()
-        };
-        assert_eq!(capsule.render(), Err(AgentError::Denied))
+        let mut data = capsule(spec("A", 0).fence.token);
+        data.goal = "x".into();
+        data.decisions = vec![secret.into()];
+        assert_eq!(
+            render(
+                &HandoffCapsule::build(data),
+                &hex_core::SecretRedactor::new()
+            ),
+            Err(AgentError::Denied)
+        );
     }
+    let mut data = capsule(spec("A", 0).fence.token);
+    data.goal = "x".into();
+    data.pending_effects.push(hex_core::CapsulePendingEffect {
+        action_slot: "4".into(),
+        tool_name: "issue".into(),
+        status_label: "pending".into(),
+    });
     assert_eq!(
-        HandoffCapsule {
-            goal: "x".into(),
-            pending: vec![4],
-            ..Default::default()
-        }
-        .render(),
+        render(
+            &HandoffCapsule::build(data),
+            &hex_core::SecretRedactor::new()
+        ),
         Err(AgentError::UnknownWrite)
     );
     Ok(())
@@ -364,7 +385,7 @@ fn one_attempt_per_slot_even_after_start_failure() -> Check {
     ));
     for id in 2..=4 {
         let mut retry = spec("A", 0);
-        retry.fence.request = id;
+        retry.fence.request = request(id);
         assert_eq!(driver.open(retry, &mut h).is_ok(), id <= 3)
     }
     h.stopped = true;
@@ -391,7 +412,7 @@ fn no_tool_grant_from_stream_or_replay() -> Check {
     let mut h = Host::default();
     let mut driver = api(Api::AnthropicMessages);
     driver.tools.clear();
-    let mut run = driver.open(spec("A", 0), &mut h)?;
+    let mut run = driver.open(api_spec("A", 0), &mut h)?;
     run.headers(200, None)?;
     sse(
         &mut run,
@@ -407,8 +428,8 @@ fn no_tool_grant_from_stream_or_replay() -> Check {
         Err(AgentError::Denied)
     );
     assert_eq!(h.actions(), 0);
-    let mut driver = spec("A", 2);
-    driver.ready = false;
+    let mut driver = acp_spec("A", 2);
+    driver.backend.session_ready = Ready::Unknown;
     let mut run = AcpBackend {
         initialize_id: 1,
         load_session: None,
@@ -427,13 +448,13 @@ fn no_tool_grant_from_stream_or_replay() -> Check {
 #[test]
 fn framing_limits_and_gaps_are_terminal() -> Check {
     let mut h = Host::default();
-    let mut run = CliBackend(CliVersion::ClaudeStreamV1).open(spec("A", 0), &mut h)?;
+    let mut run = CliBackend(CliVersion::ClaudeStreamV1).open(cli_spec("A", 0), &mut h)?;
     assert_eq!(
         run.feed(&mut h, &vec![b'x'; 256 * 1024 + 1]),
         Err(AgentError::TooLarge)
     );
     assert_eq!(run.terminal(), Some(&Stop::Interrupted));
-    let mut run = api(Api::OpenAiResponses).open(spec("A", 1), &mut h)?;
+    let mut run = api(Api::OpenAiResponses).open(api_spec("A", 1), &mut h)?;
     run.headers(200, None)?;
     sse(
         &mut run,
@@ -478,7 +499,7 @@ fn strict_cli_selection_and_probe_evidence() {
 #[test]
 fn openai_stream_error_overrides_http_success() -> Check {
     let mut h = Host::default();
-    let mut s = api(Api::OpenAiResponses).open(spec("A", 1), &mut h)?;
+    let mut s = api(Api::OpenAiResponses).open(api_spec("A", 1), &mut h)?;
     s.headers(200, None)?;
     sse(
         &mut s,
@@ -490,13 +511,11 @@ fn openai_stream_error_overrides_http_success() -> Check {
         &mut h,
         json!({"type":"response.completed","response":{"id":"r","usage":{"output_tokens":3}}}),
     )?;
-    assert_eq!(
-        s.terminal(),
-        Some(&Stop::Failed(Fault {
-            failure: Failure::QuotaExhausted,
-            gate: Gate::NextAuthorizedPool
-        }))
-    );
+    let Some(Stop::Failed(f)) = s.terminal() else {
+        return Err("fault".into());
+    };
+    assert_eq!(classify_failure(f).kind, Failure::QuotaExhausted);
+    assert_eq!(classify_failure(f).gate, Gate::NextAuthorizedPool);
     assert_eq!(h.terminals(), 1);
     assert_eq!(h.late, 1);
     Ok(())

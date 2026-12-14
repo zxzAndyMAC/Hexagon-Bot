@@ -2,51 +2,89 @@
 //! One event-driven session per host-reserved attempt. No process, clock, storage
 //! or credential access. Drive on the host's ordered lane, including timer ticks.
 mod draft;
+mod fake;
 mod fault;
+mod runtime;
+pub use runtime::*;
 mod stream;
 mod wire;
 pub use draft::*;
 pub use fault::*;
-use hex_core::{AttemptEpoch, BotId, SecretHandle, SessionId, TurnId};
+use hex_core::{
+    ActionKey, AttemptId, BackendId, BackendTransport, FencingToken, LogicalTime, MemberVersion,
+    PlatformHandleVerifier, RequestId, SecretHandle, SecretRedactor,
+};
+pub use hex_core::{
+    AgentBackend, AuthAxis as Auth, EffectReceipt, ExecutionMode as Mode, HandoffCapsule, RunRef,
+    SessionReadyAxis as Ready, UsageEventOrigin as Origin,
+};
 use serde_json::Value;
 pub use stream::*;
 pub use wire::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TurnDispatch {
-    pub session_id: SessionId,
-    pub bot_id: BotId,
-    pub turn_id: TurnId,
-    pub epoch: AttemptEpoch,
-    pub slot: u64,
-    pub attempt: u64,
-    pub request: u64,
-    pub membership_revision: u64,
+    pub token: FencingToken,
+    pub backend_id: BackendId,
+    pub slot: usize,
+    pub attempt: AttemptId,
+    pub request: RequestId,
+    pub membership_revision: MemberVersion,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RunRef(pub u64);
+/// Opaque platform capabilities cannot be formatted or serialized.
+/// ```compile_fail,E0277
+/// fn persist<T: serde::Serialize>() {}
+/// persist::<hex_core::SecretHandle>();
+/// ```
+/// ```compile_fail,E0277
+/// fn log<T: std::fmt::Debug>() {}
+/// log::<hex_agent::OpenSpec>();
+/// ```
+/// ```compile_fail,E0277
+/// fn print_handle<T: std::fmt::Display>() {}
+/// print_handle::<hex_agent::OpenSpec>();
+/// ```
+/// ```compile_fail,E0277
+/// fn persist<T: serde::Serialize>() {}
+/// persist::<hex_agent::OpenSpec>();
+/// ```
 pub struct OpenSpec {
     pub fence: TurnDispatch,
     pub run: RunRef,
     pub credential_ref: Option<SecretHandle>,
     pub deadline_ms: u64,
-    pub ready: bool,
+    pub backend: AgentBackend,
     pub prompt: HandoffCapsule,
 }
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Auth {
-    SignedOut,
-    Unknown,
-    Configured,
-    Authenticated,
-    Expired,
-    NotRequired,
-}
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Ready {
-    Ready,
-    NotReady,
-    Unknown,
+impl OpenSpec {
+    fn verify(&self, host: &dyn AgentHostPort) -> Result<()> {
+        let verifier = host.verifier();
+        verifier
+            .verify_run_ref(&self.run)
+            .map_err(|_| AgentError::Denied)?;
+        if let Some(handle) = &self.credential_ref {
+            verifier
+                .verify_secret_handle(handle)
+                .map_err(|_| AgentError::Denied)?;
+        }
+        let m = &self.prompt.manifest;
+        let f = self.fence.token;
+        if self.backend.id != self.fence.backend_id
+            || self.run.host_id() != &self.backend.host_id
+            || m.session_id != f.session_id
+            || m.bot_id != f.bot_id
+            || m.turn_id != f.turn_id
+            || (m.source_epoch != f.epoch && m.source_epoch.next() != Some(f.epoch))
+            || self.prompt.identity_header.bot_id != f.bot_id
+            || !host.current(&self.fence)
+        {
+            return Err(AgentError::Denied);
+        }
+        if host.now().as_u64() >= self.deadline_ms {
+            return Err(AgentError::Timeout);
+        }
+        Ok(())
+    }
 }
 pub fn readiness(auth: Auth, session_verified: bool) -> Ready {
     match auth {
@@ -96,24 +134,21 @@ pub enum Payload {
     Snapshot(String, String),
     Citation(String),
     ToolObserved(String),
-    WriteUnknown(u64),
-    ReceiptConfirmed(u64),
+    WriteUnknown(ActionKey),
+    ReceiptConfirmed(ActionKey, EffectReceipt),
     Intent {
         call: String,
         name: String,
         args: Value,
     },
     Usage {
-        input: Option<u64>,
-        output: Option<u64>,
+        counts: hex_core::TokenCounts,
+        basis: hex_core::CounterBasis,
+        source: hex_core::MeasurementSource,
     },
+    Quota(hex_core::QuotaSnapshot),
     ContextUsed(u64),
     Terminal(Stop),
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    Live,
-    Reconcile,
 }
 pub struct Event {
     pub fence: TurnDispatch,
@@ -127,24 +162,6 @@ pub enum Outbound {
     Http(HttpRequest),
     Cancel,
 }
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Mode {
-    HostMediated,
-    Opaque,
-    EnforcedReadOnly,
-}
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Cleanup {
-    Confirmed,
-    Partial,
-    Unknown,
-}
-pub fn needs_reconciliation(mode: Mode, cleanup: Cleanup, unknown_write: bool) -> bool {
-    unknown_write
-        || mode == Mode::Opaque
-        || (cleanup != Cleanup::Confirmed && mode != Mode::EnforcedReadOnly)
-}
-
 pub fn read_scoped(
     host: &mut dyn AgentHostPort,
     fence: &TurnDispatch,
@@ -164,99 +181,39 @@ pub fn read_scoped(
     Ok(text)
 }
 
-pub struct ActionIntent {
-    pub action_ref: u64,
-    pub tool: String,
-    pub args: Value,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Receipt {
-    New,
-    Committed(u64),
-    Dispatching,
-    Uncertain,
-    ProvenNotApplied,
-}
-/// Host-minted single-use permit reference. Host must atomically validate binding,
-/// parameters, TTL, permission version, fence and pending ledger at consumption.
-pub struct ApprovedAction {
-    fence: TurnDispatch,
-    action: ActionIntent,
-    permit: u64,
-}
-impl ApprovedAction {
-    pub fn consume(self) -> (TurnDispatch, ActionIntent, u64) {
-        (self.fence, self.action, self.permit)
-    }
-}
 pub trait AgentHostPort: ResourcePort {
+    fn verifier(&self) -> &PlatformHandleVerifier;
+    fn redactor(&self) -> &SecretRedactor;
+    fn now(&self) -> LogicalTime;
     /// Atomically consume a pre-reserved start. One attempt per (lane, slot),
     /// including failed starts. Only bounded same-attempt transport retries
     /// may use another request ID. Never clear the reservation on cancellation.
-    fn claim_start(&mut self, fence: &TurnDispatch, run: RunRef) -> Result<()>;
+    /// Check capsule policy, visibility, watermark, budget, backend binding and
+    /// exact platform run/credential reservation in the same transaction.
+    fn claim_start(&mut self, spec: &OpenSpec) -> Result<()>;
     /// Only the platform-resolved workspace for this already authorized run.
-    fn workspace(&self, run: RunRef) -> Result<String>;
+    fn workspace(&self, run: &RunRef) -> Result<String>;
     /// Includes membership revision, tombstone and unknown-write checks.
     fn current(&self, fence: &TurnDispatch) -> bool;
     /// Recheck run binding and fence atomically at send. Cancel targets only the old run.
     fn send(
         &mut self,
-        run: RunRef,
+        run: &RunRef,
         fence: &TurnDispatch,
         credential: Option<&SecretHandle>,
         io: Outbound,
     ) -> Result<()>;
     /// Reject stale frames at commit. Reconcile only known costs and existing action refs.
     fn emit(&mut self, event: Event) -> Result<()>;
-    fn decide(&mut self, fence: &TurnDispatch, intent: &ActionIntent) -> Result<u64>;
-    fn execute(&mut self, permit: ApprovedAction) -> Result<Receipt>;
-    /// Resolve stable task/action slot, reject target or argument conflicts.
-    fn lookup(&self, fence: &TurnDispatch, intent: &ActionIntent) -> Result<Receipt>;
-    /// Read-only registered probe, never a model-supplied command.
-    fn reconcile(&mut self, fence: &TurnDispatch, action_ref: u64) -> Result<Receipt>;
-}
-/// Only for host-mediated calls after schema validation and mapping to a stable slot.
-/// Platform-owned tool notifications never enter this path.
-pub fn execute_once(
-    host: &mut dyn AgentHostPort,
-    fence: &TurnDispatch,
-    action: ActionIntent,
-) -> Result<u64> {
-    let mut state = host.lookup(fence, &action)?;
-    if matches!(state, Receipt::Dispatching | Receipt::Uncertain) {
-        state = host
-            .reconcile(fence, action.action_ref)
-            .map_err(|_| AgentError::UnknownWrite)?;
-        if !matches!(state, Receipt::Committed(_) | Receipt::ProvenNotApplied) {
-            return Err(AgentError::UnknownWrite);
-        }
-    }
-    if let Receipt::Committed(id) = state {
-        return Ok(id);
-    }
-    if !host.current(fence) || !action.args.is_object() {
-        return Err(AgentError::Denied);
-    }
-    let permit = host.decide(fence, &action)?;
-    if !host.current(fence) {
-        return Err(AgentError::Stale);
-    }
-    match host.execute(ApprovedAction {
-        fence: fence.clone(),
-        action,
-        permit,
-    }) {
-        Ok(Receipt::Committed(id)) => Ok(id),
-        Err(e @ (AgentError::Denied | AgentError::Stale | AgentError::Conflict)) => Err(e),
-        _ => Err(AgentError::UnknownWrite),
-    }
 }
 
-pub trait AgentBackend: Send + Sync {
+pub trait AgentDriver: Send + Sync {
+    fn model(&self) -> Option<&str> {
+        None
+    }
     fn mode(&self) -> Mode;
     fn open(&self, spec: OpenSpec, host: &mut dyn AgentHostPort) -> Result<Session>;
 }
-pub use AgentBackend as AgentDriver;
 
 impl std::fmt::Display for AgentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

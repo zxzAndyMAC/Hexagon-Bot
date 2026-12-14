@@ -5,10 +5,24 @@ use serde_json::json;
 pub(crate) fn string(v: &Value) -> Result<String> {
     v.as_str().map(String::from).ok_or(InvalidFrame)
 }
-pub(crate) fn usage(v: &Value) -> Payload {
+pub(crate) fn usage(v: &Value, basis: hex_core::CounterBasis) -> Payload {
+    let cache_read = v["input_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .or(v["cached_input_tokens"].as_u64());
     Payload::Usage {
-        input: v["input_tokens"].as_u64(),
-        output: v["output_tokens"].as_u64(),
+        counts: hex_core::TokenCounts {
+            input: v["input_tokens"].as_u64(),
+            output: v["output_tokens"].as_u64(),
+            cache_read: cache_read.or(v["cache_read_input_tokens"].as_u64()),
+            cache_read_included_in_input: cache_read.is_some(),
+            cache_write: v["cache_creation_input_tokens"].as_u64(),
+            reasoning: v["output_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .or(v["reasoning_output_tokens"].as_u64()),
+            reasoning_included_in_output: true,
+        },
+        basis,
+        source: hex_core::MeasurementSource::Exact,
     }
 }
 pub(crate) fn rpc(v: Value) -> Result<Outbound> {
@@ -25,7 +39,7 @@ pub struct AcpBackend {
     /// Set only after host verifies identical binding and transcript watermark.
     pub load_session: Option<String>,
 }
-impl AgentBackend for AcpBackend {
+impl AgentDriver for AcpBackend {
     fn mode(&self) -> Mode {
         Mode::Opaque
     }
@@ -35,7 +49,8 @@ impl AgentBackend for AcpBackend {
         let init = rpc(
             json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
         )?;
-        let cwd = host.workspace(spec.run)?;
+        spec.verify(host)?;
+        let cwd = host.workspace(&spec.run)?;
         Session::start(
             spec,
             host,
@@ -192,7 +207,7 @@ impl CliVersion {
     }
     fn provider(self) -> Provider {
         match self {
-            Self::ClaudeStreamV1 => Provider::Anthropic,
+            Self::ClaudeStreamV1 => Provider::Claude,
             Self::CodexExecV1 => Provider::OpenAi,
             Self::GeminiStreamV1 => Provider::Gemini,
         }
@@ -234,7 +249,7 @@ impl CliVersion {
             }
             (Self::ClaudeStreamV1, "result") => {
                 if v["usage"].is_object() {
-                    out.push(usage(&v["usage"]))
+                    out.push(usage(&v["usage"], hex_core::CounterBasis::Final))
                 }
                 if v["is_error"] == false && v["subtype"] == "success" {
                     if let Some(s) = v["result"].as_str() {
@@ -258,7 +273,7 @@ impl CliVersion {
             }
             (Self::CodexExecV1, "turn.completed") => {
                 if v["usage"].is_object() {
-                    out.push(usage(&v["usage"]))
+                    out.push(usage(&v["usage"], hex_core::CounterBasis::Final))
                 }
                 out.push(Terminal(Stop::Completed))
             }
@@ -276,7 +291,7 @@ impl CliVersion {
             }
             (Self::GeminiStreamV1, "result") => {
                 if v["stats"].is_object() {
-                    out.push(usage(&v["stats"]))
+                    out.push(usage(&v["stats"], hex_core::CounterBasis::Final))
                 }
                 out.push(if v["status"] == "success" {
                     Terminal(Stop::Completed)
@@ -291,12 +306,12 @@ impl CliVersion {
     }
 }
 pub struct CliBackend(pub CliVersion);
-impl AgentBackend for CliBackend {
+impl AgentDriver for CliBackend {
     fn mode(&self) -> Mode {
         Mode::Opaque
     }
     fn open(&self, spec: OpenSpec, host: &mut dyn AgentHostPort) -> Result<Session> {
-        let stdin = spec.prompt.render()?;
+        let stdin = render(&spec.prompt, host.redactor())?;
         Session::start(
             spec,
             host,
@@ -381,7 +396,10 @@ impl DirectLlmBackend {
         })
     }
 }
-impl AgentBackend for DirectLlmBackend {
+impl AgentDriver for DirectLlmBackend {
+    fn model(&self) -> Option<&str> {
+        Some(&self.model)
+    }
     fn mode(&self) -> Mode {
         Mode::HostMediated
     }
@@ -389,7 +407,7 @@ impl AgentBackend for DirectLlmBackend {
         if spec.credential_ref.is_none() {
             return Err(AgentError::Denied);
         }
-        let req = self.request(&spec.prompt.render()?)?;
+        let req = self.request(&render(&spec.prompt, host.redactor())?)?;
         Session::start(
             spec,
             host,
