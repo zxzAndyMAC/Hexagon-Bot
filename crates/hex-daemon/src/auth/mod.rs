@@ -215,6 +215,12 @@ impl hex_core::Entropy for EntropySource {
     }
 }
 impl AuthGate {
+    /// All successful local proofs on one gate authenticate the launcher's
+    /// application. This never replaces a connection ID in a permit.
+    pub(crate) fn application(&self, s: &Session) -> Result<Uuid> {
+        self.local_generation(s)?;
+        Ok(self.id)
+    }
     pub(crate) fn local_generation(&self, s: &Session) -> Result<u64> {
         if !s.local {
             return Err(Error::Denied);

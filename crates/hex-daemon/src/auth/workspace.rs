@@ -234,7 +234,13 @@ impl NativeGrant {
 }
 
 pub(crate) fn native(store: &Store, session: SessionId) -> Result<Option<String>> {
-    let (scope, directory) = store.db.call(move |db| {
+    native_db(&store.db, session)
+}
+pub(crate) fn native_db(
+    actor: &crate::store::actor::Actor,
+    session: SessionId,
+) -> Result<Option<String>> {
+    let (scope, directory) = actor.call(move |db| {
         db.query_row(
             "SELECT s.workspace_scope_id,p.directory FROM sessions s
           LEFT JOIN workspace_native p ON p.session=s.id

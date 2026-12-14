@@ -13,6 +13,7 @@ struct Job {
     id: u64,
     bytes: Vec<u8>,
     reply: Reply,
+    dispatch: Dispatch,
 }
 pub(super) struct Worker {
     run: RunRef,
@@ -27,7 +28,7 @@ impl Worker {
     pub fn finished(&self) -> bool {
         self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
-    pub fn spawn(server: &Server) -> Result<Self> {
+    pub fn spawn(server: &Server, secret: Option<Zeroizing<String>>) -> Result<Self> {
         let mut command = Command::new(&server.program);
         command
             .args(&server.args)
@@ -37,12 +38,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut redactor = SecretRedactor::new();
-        if let Some(c) = &server.credential {
-            let slot = c
-                .gate
-                .verify_for_last_hop(&c.reference)
-                .map_err(|_| Error::Denied)?;
-            let secret = (c.resolve)(slot).map_err(|_| Error::Denied)?;
+        if let Some(secret) = secret {
             if secret.is_empty() {
                 return Err(Error::Denied);
             }
@@ -66,7 +62,12 @@ impl Worker {
             seq: AtomicU64::new(1),
         })
     }
-    pub fn send(&self, name: &str, args: Value) -> Result<mpsc::Receiver<Result<Value>>> {
+    pub fn send(
+        &self,
+        name: &str,
+        args: Value,
+        dispatch: Dispatch,
+    ) -> Result<mpsc::Receiver<Result<Value>>> {
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
         let bytes = frame(
             json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
@@ -75,7 +76,12 @@ impl Worker {
         self.tx
             .as_ref()
             .ok_or(Error::Stopped)?
-            .try_send(Job { id, bytes, reply })
+            .try_send(Job {
+                id,
+                bytes,
+                reply,
+                dispatch,
+            })
             .map_err(|_| Error::Stopped)?;
         Ok(rx)
     }
@@ -125,6 +131,12 @@ fn drive(
         if cursor == bytes.len() && ready {
             match rx.try_recv() {
                 Ok(job) => {
+                    // Revocation or a policy/index change during the MCP
+                    // initialize handshake must fence even queued calls.
+                    if !job.dispatch.allowed() {
+                        let _ = job.reply.send(Err(Error::Denied));
+                        continue;
+                    }
                     pending.insert(job.id, job.reply);
                     bytes = job.bytes;
                     cursor = 0

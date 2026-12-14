@@ -15,7 +15,11 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -63,6 +67,20 @@ pub struct Server {
     pub policy: AutonomyPolicy,
     pub rss_limit: u64,
     pub credential: Option<Arc<Credential>>,
+}
+impl Server {
+    // Include the final path component and its target. Replacing a symlink
+    // during a secret callback must invalidate that launch, even when the
+    // replacement still names the same interpreter.
+    fn executable(&self) -> Result<[(u64, u64, i64, i64); 2]> {
+        use std::os::unix::fs::MetadataExt;
+        let path = self.program.symlink_metadata()?;
+        let target = self.program.metadata()?;
+        if !target.is_file() {
+            return Err(Error::Denied);
+        }
+        Ok([path, target].map(|m| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())))
+    }
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Tool {
@@ -127,58 +145,153 @@ pub fn process_rss(pid: u32) -> Result<u64> {
         .filter(|n| *n > 0)
         .ok_or(Error::Invalid)
 }
-struct Slot {
+#[derive(Clone)]
+struct Grant {
     lifetime: std::sync::Weak<Mutex<Option<u64>>>,
     generation: u64,
+}
+impl Grant {
+    fn live(&self) -> bool {
+        self.lifetime
+            .upgrade()
+            .is_some_and(|g| g.lock().is_ok_and(|v| *v == Some(self.generation)))
+    }
+}
+#[derive(Clone)]
+struct Dispatch {
+    grant: Grant,
+    revision: Arc<AtomicU64>,
+    expected: u64,
+    binding: Option<Binding>,
+}
+#[derive(Clone)]
+struct Binding {
+    actor: crate::store::actor::Actor,
+    business: crate::ids::SessionId,
+    workspace: Option<WorkspaceScopeId>,
+    generation: Option<String>,
+}
+impl Dispatch {
+    fn allowed(&self) -> bool {
+        let current = self.binding.as_ref().is_none_or(|b| {
+            Store::binding(&b.actor, b.business, b.workspace).is_ok_and(|v| v == b.generation)
+        });
+        current && self.live()
+    }
+    fn live(&self) -> bool {
+        self.grant.live() && self.revision.load(Ordering::Acquire) == self.expected
+    }
+}
+
+// A reservation lasts through child termination. A resolver that ignores
+// cancellation retains its reservation until it returns, bounding detached
+// callbacks even when all callers have timed out.
+struct Permit(Arc<AtomicUsize>);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+struct Running {
+    worker: stdio::Worker,
+    _permit: Arc<Permit>,
+}
+struct Slot {
+    grants: BTreeMap<Uuid, Grant>,
     fsm: McpServerFsm,
-    worker: Option<stdio::Worker>,
+    running: Option<Running>,
+    stopping: bool,
 }
 impl Slot {
-    fn stop(&mut self, now: LogicalTime) {
-        self.worker.take();
+    fn stop(&mut self, now: LogicalTime) -> Option<Running> {
         self.fsm.step(McpEvent::ProcessExited, now);
+        self.grants.clear();
+        self.stopping = self.running.is_some();
+        self.running.take()
+    }
+}
+struct Entry {
+    // One launcher per identity. Neither the monitor nor configuration
+    // invalidation needs this mutex, even during a slow keychain callback.
+    launch: Mutex<()>,
+    slot: Mutex<Slot>,
+    revision: Arc<AtomicU64>,
+}
+impl Entry {
+    fn slot(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
+        self.slot.lock().map_err(|_| Error::Stopped)
+    }
+    fn retire(&self, retired: Option<Running>) -> Result<()> {
+        if let Some(running) = retired {
+            // Maintain single-instance ownership until the old child has
+            // actually been reaped, including across a concurrent idle tick.
+            drop(running);
+            self.slot()?.stopping = false;
+        }
+        Ok(())
+    }
+    fn sample(&self, metrics: &dyn Metrics) -> Result<()> {
+        let (pid, serial) = {
+            let slot = self.slot()?;
+            let Some(w) = &slot.running else {
+                return Ok(());
+            };
+            (w.worker.pid(), slot.fsm.spawn_count())
+        };
+        // ps, process-group teardown and thread join can all block. Recheck
+        // the generation before applying a sample from outside the lock.
+        let rss = metrics.rss(pid);
+        let now = LogicalTime::new(metrics.now_ms());
+        let retired = {
+            let mut slot = self.slot()?;
+            if slot.fsm.spawn_count() != serial || slot.running.is_none() {
+                return Ok(());
+            }
+            slot.grants.retain(|_, g| g.live());
+            let stop = slot.grants.is_empty()
+                || slot.running.as_ref().is_some_and(|w| w.worker.finished())
+                || match rss {
+                    Ok(rss_bytes) => {
+                        !slot
+                            .fsm
+                            .step(McpEvent::RssObserved { rss_bytes }, now)
+                            .is_empty()
+                            || !slot.fsm.step(McpEvent::Tick, now).is_empty()
+                    }
+                    Err(_) => true,
+                };
+            if stop { slot.stop(now) } else { None }
+        };
+        self.retire(retired)
     }
 }
 struct Pool {
-    slots: BTreeMap<String, Slot>,
+    slots: BTreeMap<String, Arc<Entry>>,
     metrics: Arc<dyn Metrics>,
     cap: usize,
+    reserved: Arc<AtomicUsize>,
 }
 impl Pool {
-    fn now(&self) -> LogicalTime {
-        LogicalTime::new(self.metrics.now_ms())
+    fn reserve(&self) -> Result<Arc<Permit>> {
+        self.reserved
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.cap).then_some(n + 1)
+            })
+            .map_err(|_| Error::Exhausted)?;
+        Ok(Arc::new(Permit(self.reserved.clone())))
     }
-    fn sample(&mut self) {
-        let now = self.now();
-        for slot in self.slots.values_mut() {
-            let Some(w) = &slot.worker else { continue };
-            // A closed or rotated principal may no longer keep its process
-            // (and the credential in that process) alive until idle expiry.
-            let live = slot
-                .lifetime
-                .upgrade()
-                .is_some_and(|g| g.lock().is_ok_and(|v| *v == Some(slot.generation)));
-            if !live {
-                slot.stop(now);
-                continue;
-            }
-            if w.finished() {
-                slot.stop(now);
-                continue;
-            }
-            let Ok(rss_bytes) = self.metrics.rss(w.pid()) else {
-                slot.stop(now);
-                continue;
-            };
-            if !slot
-                .fsm
-                .step(McpEvent::RssObserved { rss_bytes }, now)
-                .is_empty()
-                || !slot.fsm.step(McpEvent::Tick, now).is_empty()
-            {
-                slot.stop(now)
-            }
+    fn sample(pool: &Mutex<Self>) -> Result<()> {
+        let (metrics, entries) = {
+            let p = pool.lock().map_err(|_| Error::Stopped)?;
+            (
+                p.metrics.clone(),
+                p.slots.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+        for entry in entries {
+            entry.sample(metrics.as_ref())?;
         }
+        Ok(())
     }
 }
 type Monitor = (mpsc::Sender<()>, thread::JoinHandle<()>);
@@ -193,6 +306,7 @@ impl Default for Hub {
                 slots: BTreeMap::new(),
                 metrics: Arc::new(Real(Instant::now())),
                 cap: 8,
+                reserved: Arc::new(AtomicUsize::new(0)),
             })),
             monitor: Mutex::new(None),
         }
@@ -211,8 +325,9 @@ impl Hub {
                         rx.recv_timeout(Duration::from_secs(1)),
                         Err(mpsc::RecvTimeoutError::Timeout)
                     ) {
-                        let Ok(mut p) = pool.lock() else { break };
-                        p.sample();
+                        if Pool::sample(&pool).is_err() {
+                            break;
+                        }
                     }
                 })?;
             *watch = Some((tx, h));
@@ -241,6 +356,7 @@ pub struct Client<'a> {
     key: String,
     server: &'a Server,
     mux: McpMultiplexKey,
+    business: Option<(crate::ids::SessionId, Option<String>)>,
 }
 impl Store {
     pub fn mcp_metrics(&self, metrics: Arc<dyn Metrics>, cap: usize) -> Result<()> {
@@ -253,14 +369,65 @@ impl Store {
         Ok(())
     }
     pub fn sample_mcp(&self) -> Result<()> {
-        self.mcp.pool.lock().map_err(|_| Error::Stopped)?.sample();
-        Ok(())
+        Pool::sample(&self.mcp.pool)
     }
     pub fn mcp<'a>(
         &'a self,
         gate: &'a AuthGate,
         s: &'a Session,
         server: &'a Server,
+    ) -> Result<Client<'a>> {
+        self.client(gate, s, server, None)
+    }
+    /// Host opt-in only for stateless, credential-free services. A launch
+    /// gate authenticates one app, not every app with the same key bytes.
+    pub fn shared_mcp<'a>(
+        &'a self,
+        gate: &'a AuthGate,
+        s: &'a Session,
+        business: crate::ids::SessionId,
+        server: &'a Server,
+    ) -> Result<Client<'a>> {
+        gate.local_generation(s)?;
+        if server.credential.is_some() {
+            return Err(Error::Denied);
+        }
+        let binding = Self::binding(&self.db, business, server.workspace)?;
+        self.client(gate, s, server, Some((business, binding)))
+    }
+    fn binding(
+        actor: &crate::store::actor::Actor,
+        id: crate::ids::SessionId,
+        workspace: Option<WorkspaceScopeId>,
+    ) -> Result<Option<String>> {
+        let scope = crate::auth::workspace::native_db(actor, id)?;
+        let (Some(expected), Some(actual)) = (workspace, scope.as_ref()) else {
+            return if workspace.is_none() && scope.is_none() {
+                Ok(None)
+            } else {
+                Err(Error::Denied)
+            };
+        };
+        let digest = expected.digest().to_hex();
+        if *actual != format!("git-{digest}") && *actual != format!("dir-{digest}") {
+            return Err(Error::Denied);
+        }
+        actor.call(move |db| {
+            let generation = db.query_row(
+                "SELECT n.generation || ':' || n.directory FROM workspace_native n
+                 JOIN workspace_bindings b USING(generation) WHERE n.session=? AND b.scope=?",
+                rusqlite::params![id, scope],
+                |r| r.get(0),
+            )?;
+            Ok(Some(generation))
+        })
+    }
+    fn client<'a>(
+        &'a self,
+        gate: &'a AuthGate,
+        s: &'a Session,
+        server: &'a Server,
+        business: Option<(crate::ids::SessionId, Option<String>)>,
     ) -> Result<Client<'a>> {
         let generation = gate.local_generation(s)?;
         if !server.program.is_absolute() || server.rss_limit == 0 {
@@ -276,8 +443,13 @@ impl Store {
         };
         let auth = sha256(
             &serde_json::to_vec(&(
-                s.subject(),
-                generation,
+                if business.is_some() {
+                    gate.application(s)?
+                } else {
+                    s.subject()
+                },
+                business.is_none().then_some(generation),
+                business.as_ref().map(|(_, binding)| binding),
                 server.policy.effective_level() as u8,
                 server.credential.as_ref().map(|c| c.id),
             ))
@@ -301,12 +473,20 @@ impl Store {
             key,
             server,
             mux,
+            business,
         })
     }
 }
 impl Client<'_> {
     fn check(&self) -> Result<()> {
-        if self.gate.local_generation(self.s)? != self.generation {
+        if self.gate.local_generation(self.s)? != self.generation
+            || match &self.business {
+                Some((id, binding)) => {
+                    Store::binding(&self.store.db, *id, self.server.workspace)? != *binding
+                }
+                None => false,
+            }
+        {
             return Err(Error::Denied);
         }
         Ok(())
@@ -325,8 +505,19 @@ impl Client<'_> {
         }
         let key = self.key.clone();
         let body = serde_json::to_string(&tools).map_err(|_| Error::Invalid)?;
+        let pool = self.store.mcp.pool.clone();
+        let grant = self.grant();
         self.store.db.write(move |db| {
-            db.execute("INSERT OR REPLACE INTO mcp_index VALUES(?,?)", [key, body])?;
+            if !grant.live() {
+                return Err(Error::Denied);
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO mcp_index VALUES(?,?)",
+                [&key, &body],
+            )?;
+            if let Some(e) = pool.lock().map_err(|_| Error::Stopped)?.slots.get(&key) {
+                e.revision.fetch_add(1, Ordering::AcqRel);
+            }
             Ok(())
         })
     }
@@ -347,7 +538,13 @@ impl Client<'_> {
         tools.retain(|t| t.minimum_tier <= self.server.policy.effective_level() as u8);
         Ok(tools)
     }
-    pub fn pid(&self) -> Result<Option<u32>> {
+    fn grant(&self) -> Grant {
+        Grant {
+            lifetime: self.s.lifetime(),
+            generation: self.generation,
+        }
+    }
+    fn entry(&self) -> Result<Option<Arc<Entry>>> {
         self.check()?;
         Ok(self
             .store
@@ -357,19 +554,69 @@ impl Client<'_> {
             .map_err(|_| Error::Stopped)?
             .slots
             .get(&self.key)
-            .and_then(|s| s.worker.as_ref().map(stdio::Worker::pid)))
+            .cloned())
+    }
+    pub fn pid(&self) -> Result<Option<u32>> {
+        let Some(entry) = self.entry()? else {
+            return Ok(None);
+        };
+        Ok(entry.slot()?.running.as_ref().map(|r| r.worker.pid()))
     }
     pub fn state(&self) -> Result<McpServerState> {
-        self.check()?;
-        Ok(self
-            .store
-            .mcp
-            .pool
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .slots
-            .get(&self.key)
-            .map_or(McpServerState::Dormant, |s| s.fsm.state()))
+        let Some(entry) = self.entry()? else {
+            return Ok(McpServerState::Dormant);
+        };
+        Ok(entry.slot()?.fsm.state())
+    }
+    fn authorize(&self, name: &str, dispatch: &Dispatch) -> Result<()> {
+        if !self.tools()?.iter().any(|t| t.name == name) || !dispatch.live() {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    fn start(&self, name: &str, dispatch: &Dispatch, permit: Arc<Permit>) -> Result<Running> {
+        let executable = self.server.executable()?;
+        let secret = if let Some(credential) = self.server.credential.clone() {
+            let slot = credential
+                .gate
+                .verify_for_last_hop(&credential.reference)
+                .map_err(|_| Error::Denied)?;
+            let (tx, rx) = mpsc::sync_channel(1);
+            let reservation = permit.clone();
+            let grant = dispatch.clone();
+            thread::Builder::new()
+                .name("mcp-resolve".into())
+                .spawn(move || {
+                    let _reservation = reservation;
+                    if grant.live() {
+                        let value = (credential.resolve)(slot).map_err(|_| Error::Denied);
+                        // A late return can only drop a zeroizing value. The
+                        // resolver never owns a Worker, a Store or a send path.
+                        let _ = tx.send(value);
+                    } else {
+                        let _ = tx.send(Err(Error::Denied));
+                    }
+                })?;
+            Some(
+                rx.recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| match e {
+                        mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+                        _ => Error::Stopped,
+                    })??,
+            )
+        } else {
+            None
+        };
+        self.authorize(name, dispatch)?;
+        if self.server.executable()? != executable || !dispatch.live() {
+            return Err(Error::Denied);
+        }
+        let running = Running {
+            worker: stdio::Worker::spawn(self.server, secret)?,
+            _permit: permit,
+        };
+        self.authorize(name, dispatch)?;
+        Ok(running)
     }
     pub fn call(&self, name: &str, args: Value) -> Result<Value> {
         let tools = self.tools()?;
@@ -378,80 +625,125 @@ impl Client<'_> {
         }
         let hub = &self.store.mcp;
         hub.watch()?;
-        let (rx, serial) = {
+        let spec = McpServerSpec {
+            name: "stdio".into(),
+            multiplex_key: self.mux,
+            idle_timeout_ms: DEFAULT_MCP_IDLE_TIMEOUT_MS,
+            max_rss_bytes: self.server.rss_limit,
+            trip_cooldown_ms: 30000,
+            cached_tool_index: tools.iter().map(Tool::summary).collect::<Result<_>>()?,
+        };
+        let (entry, metrics) = {
             let mut p = hub.pool.lock().map_err(|_| Error::Stopped)?;
-            self.check()?;
-            let now = p.now();
-            let full = p.slots.values().filter(|s| s.worker.is_some()).count() >= p.cap;
-            let spec = McpServerSpec {
-                name: "stdio".into(),
-                multiplex_key: self.mux,
-                idle_timeout_ms: DEFAULT_MCP_IDLE_TIMEOUT_MS,
-                max_rss_bytes: self.server.rss_limit,
-                trip_cooldown_ms: 30000,
-                cached_tool_index: tools.iter().map(Tool::summary).collect::<Result<_>>()?,
+            let entry = p
+                .slots
+                .entry(self.key.clone())
+                .or_insert_with(|| {
+                    Arc::new(Entry {
+                        launch: Mutex::new(()),
+                        revision: Arc::new(AtomicU64::new(0)),
+                        slot: Mutex::new(Slot {
+                            grants: BTreeMap::new(),
+                            fsm: McpServerFsm::new(spec),
+                            running: None,
+                            stopping: false,
+                        }),
+                    })
+                })
+                .clone();
+            (entry, p.metrics.clone())
+        };
+        let now = || LogicalTime::new(metrics.now_ms());
+        let (rx, serial) = {
+            let _launch = entry.launch.lock().map_err(|_| Error::Stopped)?;
+            let dispatch = Dispatch {
+                grant: self.grant(),
+                revision: entry.revision.clone(),
+                expected: entry.revision.load(Ordering::Acquire),
+                binding: self.business.as_ref().map(|(id, b)| Binding {
+                    actor: self.store.db.clone(),
+                    business: *id,
+                    workspace: self.server.workspace,
+                    generation: b.clone(),
+                }),
             };
-            let slot = p.slots.entry(self.key.clone()).or_insert_with(|| Slot {
-                lifetime: self.s.lifetime(),
-                generation: self.generation,
-                fsm: McpServerFsm::new(spec),
-                worker: None,
-            });
-            if (full && slot.worker.is_none())
-                || matches!(
-                    slot.fsm.state(),
-                    McpServerState::Warm {
-                        active_calls: 16..,
-                        ..
-                    }
-                )
-            {
+            self.authorize(name, &dispatch)?;
+            let time = now();
+            let mut slot = entry.slot()?;
+            if slot.stopping {
                 return Err(Error::Exhausted);
             }
-            let effects = slot.fsm.step(McpEvent::ToolCallRequested, now);
+            if matches!(
+                slot.fsm.state(),
+                McpServerState::Warm {
+                    active_calls: 16..,
+                    ..
+                }
+            ) {
+                return Err(Error::Exhausted);
+            }
+            let permit = if slot.running.is_none() {
+                Some(hub.pool.lock().map_err(|_| Error::Stopped)?.reserve()?)
+            } else {
+                None
+            };
+            let effects = slot.fsm.step(McpEvent::ToolCallRequested, time);
+            let serial = slot.fsm.spawn_count();
             match effects.first() {
-                Some(McpEffect::SpawnServer { .. }) => match stdio::Worker::spawn(self.server) {
-                    Ok(worker) => {
-                        slot.worker = Some(worker);
-                        slot.fsm.step(McpEvent::ServerReady, now);
+                Some(McpEffect::SpawnServer { .. }) => {
+                    drop(slot);
+                    let result = self.start(name, &dispatch, permit.ok_or(Error::Stopped)?);
+                    let ready = now();
+                    slot = entry.slot()?;
+                    if slot.fsm.spawn_count() != serial
+                        || !matches!(slot.fsm.state(), McpServerState::Starting { .. })
+                    {
+                        drop(slot);
+                        return Err(Error::Stopped);
                     }
-                    Err(e) => {
-                        slot.stop(now);
-                        return Err(e);
+                    match result {
+                        Ok(running) if dispatch.live() => {
+                            slot.running = Some(running);
+                            slot.fsm.step(McpEvent::ServerReady, ready);
+                        }
+                        result => {
+                            slot.fsm.step(McpEvent::ProcessExited, ready);
+                            drop(slot);
+                            return Err(result.err().unwrap_or(Error::Denied));
+                        }
                     }
-                },
+                }
                 Some(McpEffect::DispatchCall) => (),
                 _ => return Err(Error::Denied),
             }
-            let worker = slot.worker.as_ref().ok_or(Error::Stopped)?;
-            match worker.send(name, args) {
-                Ok(rx) => (rx, slot.fsm.spawn_count()),
+            slot.grants.insert(self.s.subject(), dispatch.grant.clone());
+            let worker = &slot.running.as_ref().ok_or(Error::Stopped)?.worker;
+            match worker.send(name, args, dispatch) {
+                Ok(rx) => (rx, serial),
                 Err(e) => {
-                    slot.fsm.step(McpEvent::ToolCallCompleted, now);
+                    slot.fsm.step(McpEvent::ToolCallCompleted, time);
                     return Err(e);
                 }
             }
         };
-        // Waiting outside the pool mutex permits out-of-order replies. An old
-        // timeout must never decrement a replacement process's active-call count.
         let reply = rx.recv_timeout(Duration::from_secs(15));
-        let mut p = hub.pool.lock().map_err(|_| Error::Stopped)?;
-        let now = p.now();
-        let slot = p.slots.get_mut(&self.key).ok_or(Error::Stopped)?;
-        if slot.fsm.spawn_count() != serial || slot.worker.is_none() {
+        let time = now();
+        let mut slot = entry.slot()?;
+        if slot.fsm.spawn_count() != serial || slot.running.is_none() {
             return Err(Error::Stopped);
         }
-        slot.fsm.step(McpEvent::ToolCallCompleted, now);
+        slot.fsm.step(McpEvent::ToolCallCompleted, time);
+        let retired = if reply.is_err() {
+            slot.stop(time)
+        } else {
+            None
+        };
+        drop(slot);
+        entry.retire(retired)?;
         self.check()?;
-        match reply {
-            Ok(result) => result,
-            Err(e) => {
-                slot.stop(now);
-                Err(match e {
-                    mpsc::RecvTimeoutError::Timeout => Error::Timeout,
-                    _ => Error::Stopped,
-                })
-            }
-        }
+        reply.map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+            _ => Error::Stopped,
+        })?
     }
 }
