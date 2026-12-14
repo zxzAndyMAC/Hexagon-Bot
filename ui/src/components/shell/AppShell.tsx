@@ -28,6 +28,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { BrowserCuaSidecar } from '@/components/views/BrowserCuaSidecar'
 import { CuaStatusCapsule } from '@/components/views/CuaStatusCapsule'
 import { CommandPalette } from './CommandPalette'
+import { GlobalSettingsDialog } from './GlobalSettingsDialog'
 
 const NAV_ITEMS: { id: MainView; icon: IconName; labelKey: string; action: 'viewChat' | 'viewBots' | 'viewUsage' }[] = [
   { id: 'chat', icon: 'message', labelKey: 'sidebar.navChat', action: 'viewChat' },
@@ -52,6 +53,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   const toggleSidecarFullWidth = useAppStore((s) => s.toggleSidecarFullWidth)
   const focusMode = useAppStore((s) => s.focusMode)
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen)
+  const settingsOpen = useAppStore((s) => s.settingsOpen)
+  const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
+  const debugLoggingEnabled = useAppStore((s) => Boolean(s.debugLogStatus?.enabled))
 
   const sessions = useAppStore((s) => s.sessions)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
@@ -308,6 +312,30 @@ export function AppShell({ children }: { children: ReactNode }) {
             </button>
           )}
 
+          {debugLoggingEnabled && (
+            <div className={sidebarCollapsed ? 'mb-1.5 flex justify-center' : 'mb-2'}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    data-slot="debug-log-indicator"
+                    aria-label={t('debugLogs.activeBadgeAria')}
+                    onClick={() => setSettingsOpen(true)}
+                    className={[
+                      'hx-focus hx-press inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full bg-orange-tint text-[11px] font-medium text-orange-ink [--hx-shadow:inset_0_0_0_1px_color-mix(in_oklch,var(--orange)_calc(30%*var(--tint-ring)),transparent)] hover:opacity-90',
+                      sidebarCollapsed ? 'size-6 p-0' : 'h-6 w-full px-2.5',
+                    ].join(' ')}
+                  >
+                    <Dot tone="warn" pulse />
+                    <Icon name="logs" size={12} />
+                    {!sidebarCollapsed && <span className="truncate">{t('debugLogs.activeBadge')}</span>}
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="right">{t('debugLogs.activeBadgeTooltip')}</TooltipContent>
+              </Tooltip>
+            </div>
+          )}
+
           <div className={`flex items-center ${sidebarCollapsed ? 'flex-col gap-1.5' : 'gap-1'}`}>
             <IconButton
               label={t('sidebar.openBrowser')}
@@ -336,13 +364,24 @@ export function AppShell({ children }: { children: ReactNode }) {
               <Icon name={themePref === 'light' ? 'sun' : themePref === 'dark' || themePref === 'night' ? 'moon' : 'computer'} size={15} />
             </IconButton>
 
+            <IconButton
+              label={t('settings.open')}
+              action="openSettings"
+              size="sm"
+              on={settingsOpen}
+              data-open-settings-btn
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Icon name="settings" size={15} />
+            </IconButton>
+
             {!sidebarCollapsed && (
-              <div className="ml-auto w-[92px]">
+              <div className="ml-auto w-[76px]">
                 <NativeSelect
                   aria-label={t('lang.label')}
                   value={(i18n.language as Locale) || 'en'}
                   onChange={(e) => void setLang(e.target.value as Locale)}
-                  className="h-7 px-2 text-[11.5px]"
+                  className="h-7 px-1.5 text-[11.5px]"
                 >
                   {SUPPORTED.map((loc) => (
                     <option key={loc} value={loc}>
@@ -437,6 +476,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       )}
 
       <CommandPalette />
+      <GlobalSettingsDialog />
     </div>
   )
 }

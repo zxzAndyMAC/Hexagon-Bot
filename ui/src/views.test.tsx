@@ -11,6 +11,7 @@ import { ToastHost } from '@/components/ToastHost'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { DemoTransport } from '@/transport/demoTransport'
 import { useAppStore } from '@/store'
+import { makeDemoWorkspaceFromPath, SHA256_HEX_RE, WORKSPACE_SCOPE_ID_RE } from '@/lib/workspaceScope'
 import '@/i18n'
 import i18n from '@/i18n'
 
@@ -60,7 +61,17 @@ afterEach(async () => {
     host = null
   }
   await useAppStore.getState().disposeTransport()
-  useAppStore.setState({ toasts: [], confirmReq: null, sidecarOpen: false, activeView: 'chat' })
+  useAppStore.setState({
+    toasts: [],
+    confirmReq: null,
+    sidecarOpen: false,
+    settingsOpen: false,
+    sidebarCollapsed: false,
+    hostAlert: null,
+    lastCuaStopAck: null,
+    lastCuaStopSource: null,
+    activeView: 'chat',
+  })
 })
 
 describe('View 1: Instant Chat, 3-Tier Streaming & Session Race Isolation', () => {
@@ -342,5 +353,226 @@ describe('View 4: Browser Annotate (UntrustedWebContent), DevTools & Fail-Closed
     expect(el2.querySelector('[data-cua-state="running_background"]')).not.toBeNull()
     expect(el2.querySelector('[data-cua-error]')).not.toBeNull()
     expect(el2.querySelector('[data-cua-live]')!.textContent).toContain('rejected')
+  })
+
+  it('displays all four CuaEmergencyStopAck outcomes (draining, stopped, quarantined, rejected) with scope and affected count in CuaStatusCapsule & BrowserCuaSidecar', async () => {
+    const el = await mountApp()
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+    })
+
+    // 1. Draining: NEVER marks paused/aborted
+    demo.emergencyStopAckOverride = {
+      outcome: 'draining',
+      scope: 'local_cua_and_browser_write_leases',
+      affected_run_count: 2,
+      frozen_within_ms: 18,
+      state: 'running_background',
+      cleanup: 'unknown',
+      reason: 'Draining browser write leases',
+    }
+    await act(async () => {
+      await useAppStore.getState().emergencyStopCua()
+    })
+    expect(useAppStore.getState().cuaSnapshot?.state).toBe('running_background')
+    expect(el.querySelectorAll('[data-cua-stop-outcome="draining"]').length).toBeGreaterThanOrEqual(2) // capsule + sidecar
+    expect(el.querySelector('[data-slot="sidecar-cua-bar"] [data-cua-stop-affected-label]')!.textContent).toContain('2')
+
+    // 2. Quarantined: NEVER marks ordinary paused
+    demo.emergencyStopAckOverride = {
+      outcome: 'quarantined',
+      scope: 'local_cua_and_browser_write_leases',
+      affected_run_count: 1,
+      frozen_within_ms: 35,
+      state: 'running_background',
+      cleanup: 'partial',
+      reason: 'Subprocess cleanup incomplete',
+    }
+    await act(async () => {
+      await useAppStore.getState().emergencyStopCua()
+    })
+    expect(useAppStore.getState().cuaSnapshot?.state).toBe('running_background')
+    expect(el.querySelector('[data-cua-state="paused_for_decision"]')).toBeNull()
+    expect(el.querySelectorAll('[data-cua-stop-outcome="quarantined"]').length).toBeGreaterThanOrEqual(2)
+    expect(el.querySelector('[data-slot="sidecar-cua-bar"] [data-cua-stop-reason]')!.textContent).toContain('Subprocess cleanup incomplete')
+
+    // 3. Rejected: strictly fail-closed keeps running_background + InlineError + assertive live
+    demo.emergencyStopAckOverride = {
+      outcome: 'rejected',
+      scope: 'session_only',
+      affected_run_count: 0,
+      frozen_within_ms: 0,
+      state: 'running_background',
+      cleanup: 'unknown',
+      reason: 'Policy denied emergency stop',
+    }
+    await act(async () => {
+      await useAppStore.getState().emergencyStopCua()
+    })
+    expect(useAppStore.getState().cuaSnapshot?.state).toBe('running_background')
+    expect(el.querySelectorAll('[data-cua-stop-outcome="rejected"]').length).toBeGreaterThanOrEqual(2)
+    expect(el.querySelector('[data-cua-error]')).not.toBeNull()
+    expect(el.querySelector('[data-sidecar-cua-error]')).not.toBeNull()
+    expect(el.querySelector('[data-cua-live]')!.textContent).toContain('Policy denied emergency stop')
+
+    // 4. Stopped: ONLY state that transitions to paused_for_decision
+    demo.emergencyStopAckOverride = {
+      outcome: 'stopped',
+      scope: 'session_only',
+      affected_run_count: 1,
+      frozen_within_ms: 21,
+      state: 'paused_for_decision',
+      cleanup: 'confirmed',
+      reason: null,
+    }
+    await act(async () => {
+      await useAppStore.getState().emergencyStopCua()
+    })
+    expect(useAppStore.getState().cuaSnapshot?.state).toBe('paused_for_decision')
+    expect(el.querySelector('[data-cua-state="paused_for_decision"]')).not.toBeNull()
+    expect(el.querySelectorAll('[data-cua-stop-outcome="stopped"]').length).toBeGreaterThanOrEqual(2)
+    expect(el.querySelector('[data-slot="sidecar-cua-bar"] [data-cua-stop-scope-label]')!.textContent).toContain('Current session only')
+  })
+})
+
+describe('D20 Global Settings Debug Logging UI, WorkspaceScope Format & /demo 429 Drill', () => {
+  it('hot-toggles debug logging with bottom-left badge, clears per-workspace/all using workspace_scope_id, and exports redacted bundle with Toast path', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    // Initially debug logging is off -> bottom-left indicator MUST NOT exist
+    expect(el.querySelector('[data-slot="debug-log-indicator"]')).toBeNull()
+
+    // Collapse sidebar to 56px rail -> Settings button still accessible!
+    await act(async () => {
+      useAppStore.getState().setSidebarCollapsed(true)
+    })
+    const settingsBtn = el.querySelector<HTMLButtonElement>('[data-open-settings-btn]')!
+    expect(settingsBtn).not.toBeNull()
+
+    // Open Global Settings dialog
+    await act(async () => {
+      settingsBtn.click()
+    })
+    await flush()
+
+    const dialog = document.querySelector('[data-slot="global-settings-dialog"]')!
+    expect(dialog).not.toBeNull()
+    expect(dialog.querySelector('[data-debug-total-usage]')!.textContent).toContain('50 MB')
+
+    // Verbatim workspace names must be displayed without translation
+    const wsNames = [...dialog.querySelectorAll('[data-debug-workspace-name]')].map((n) => n.textContent)
+    expect(wsNames).toContain('hexagon-app')
+    expect(wsNames).toContain('billing-service')
+
+    // Hot-toggle debug logging ON -> restrained bottom-left indicator appears!
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-debug-log-switch]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().debugLogStatus?.enabled).toBe(true)
+    expect(el.querySelector('[data-slot="debug-log-indicator"]')).not.toBeNull()
+
+    // Toggle OFF -> indicator disappears; toggle back ON
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-debug-log-switch]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().debugLogStatus?.enabled).toBe(false)
+    expect(el.querySelector('[data-slot="debug-log-indicator"]')).toBeNull()
+
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-debug-log-switch]')!.click()
+    })
+    await flush()
+    expect(el.querySelector('[data-slot="debug-log-indicator"]')).not.toBeNull()
+
+    // Per-workspace clear passes exact workspace_scope_id matching ^(git|dir)-[0-9a-f]{64}$ (never raw path)
+    const firstScopeId = useAppStore.getState().debugLogStatus!.workspaces[0].workspace_scope_id
+    expect(WORKSPACE_SCOPE_ID_RE.test(firstScopeId)).toBe(true)
+    const clearWsBtn = dialog.querySelector<HTMLButtonElement>(`[data-debug-clear-workspace="${firstScopeId}"]`)!
+    await act(async () => {
+      clearWsBtn.click()
+    })
+    await flush()
+    expect(cmdSpy).toHaveBeenCalledWith({ op: 'clear_debug_logs', workspace_scope_id: firstScopeId })
+    expect(useAppStore.getState().debugLogStatus!.workspaces.some((w) => w.workspace_scope_id === firstScopeId)).toBe(false)
+
+    // Export redacted diagnostic bundle -> Toast shows archive_path & explicit redacted marker
+    const exportAllBtn = dialog.querySelector<HTMLButtonElement>('[data-debug-export-all]')!
+    await act(async () => {
+      exportAllBtn.click()
+    })
+    await flush()
+    expect(cmdSpy).toHaveBeenCalledWith({ op: 'export_debug_bundle', workspace_scope_id: null })
+    const exportToast = useAppStore.getState().toasts.find((t) => t.text.includes('/tmp/hexagon-debug-'))
+    expect(exportToast).toBeDefined()
+    expect(exportToast!.text.toLowerCase()).toContain('redacted')
+    expect(dialog.querySelector('[data-slot="debug-last-export"]')).not.toBeNull()
+
+    // Clear all logs with inline safety confirmation
+    const clearAllBtn = dialog.querySelector<HTMLButtonElement>('[data-debug-clear-all]')!
+    await act(async () => {
+      clearAllBtn.click()
+    })
+    const confirmClearAllBtn = dialog.querySelector<HTMLButtonElement>('[data-debug-clear-all-confirm]')!
+    await act(async () => {
+      confirmClearAllBtn.click()
+    })
+    await flush()
+    expect(cmdSpy).toHaveBeenCalledWith({ op: 'clear_debug_logs', workspace_scope_id: null })
+    expect(useAppStore.getState().debugLogStatus?.total_bytes).toBe(0)
+    expect(dialog.querySelector('[data-debug-total-usage]')!.textContent).toContain('0 B / 50 MB')
+  })
+
+  it('validates git-/dir- WorkspaceScope format, runs /demo 429 first-Bot fallback drill, simulates resync/epoch, and never sends ack_cua_shortcut_ready', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    // Verify DemoTransport & makeDemoWorkspaceFromPath strictly produce ^(git|dir)-[0-9a-f]{64}$ (zero ws_*)
+    const gitScope = makeDemoWorkspaceFromPath('/Users/dev/hexagon-repo')
+    const dirScope = makeDemoWorkspaceFromPath('/Users/dev/notes-folder')
+    expect(gitScope.kind).toBe('git_repo')
+    if (gitScope.kind === 'git_repo') {
+      expect(WORKSPACE_SCOPE_ID_RE.test(gitScope.scope_id)).toBe(true)
+      expect(SHA256_HEX_RE.test(gitScope.common_dir_hash)).toBe(true)
+      expect(gitScope.scope_id).toBe(`git-${gitScope.common_dir_hash}`)
+    }
+    expect(dirScope.kind).toBe('directory')
+    if (dirScope.kind === 'directory') {
+      expect(WORKSPACE_SCOPE_ID_RE.test(dirScope.scope_id)).toBe(true)
+      expect(SHA256_HEX_RE.test(dirScope.dir_hash)).toBe(true)
+      expect(dirScope.scope_id).toBe(`dir-${dirScope.dir_hash}`)
+    }
+    for (const s of useAppStore.getState().sessions) {
+      if (s.workspace.kind !== 'unbound') {
+        expect(WORKSPACE_SCOPE_ID_RE.test(s.workspace.scope_id)).toBe(true)
+      }
+    }
+
+    // Send verbatim `/demo 429` -> triggers first Bot's 429 rate_limited fallback trace
+    const sid = useAppStore.getState().activeSessionId!
+    await act(async () => {
+      useAppStore.getState().setSessionDraft(sid, '/demo 429')
+    })
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-send-btn]')!.click()
+    })
+    await flush()
+
+    expect(
+      cmdSpy.mock.calls.some(([arg]) => arg.op === 'send_message' && arg.text === '/demo 429'),
+    ).toBe(true)
+    expect(el.querySelector('[data-slot="switchover-trace"]')).not.toBeNull()
+
+    // Exercise DemoTransport resync & daemon_instance_epoch change
+    await act(async () => {
+      await demo.simulateResyncRequired({ reason: 'demo_lag', currentHeadSeq: 99 })
+      await demo.simulateDaemonEpochChange(5)
+    })
+    expect(useAppStore.getState().daemonInstanceEpoch).toBe(5)
+
+    // Frontend MUST NEVER dispatch ack_cua_shortcut_ready
+    expect(cmdSpy.mock.calls.some(([arg]) => arg.op === 'ack_cua_shortcut_ready')).toBe(false)
   })
 })

@@ -1,0 +1,329 @@
+// Lightweight Global Settings dialog hosting D20 Debug Logging (hot-toggle JSONL logs,
+// rolling storage meter, per-workspace clear & redacted diagnostic bundle export)
+// without polluting the main workspace canvas.
+import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { useAppStore } from '@/store'
+import { formatBytes } from '@/lib/formatBytes'
+import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
+import { Icon } from '@/components/Icon'
+import { Button } from '@/components/ui/button'
+import { IconButton } from '@/components/ui/icon-button'
+import { Badge } from '@/components/ui/badge'
+import { Dot } from '@/components/ui/dot'
+import { Progress } from '@/components/ui/progress'
+import { Switch } from '@/components/ui/switch'
+import { NativeSelect } from '@/components/ui/native-select'
+import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogIcon,
+  DialogTitle,
+} from '@/components/ui/dialog'
+
+export function GlobalSettingsDialog() {
+  const { t, i18n } = useTranslation()
+  const open = useAppStore((s) => s.settingsOpen)
+  const setOpen = useAppStore((s) => s.setSettingsOpen)
+  const themePref = useAppStore((s) => s.themePref)
+  const setThemePref = useAppStore((s) => s.setThemePref)
+
+  const status = useAppStore((s) => s.debugLogStatus)
+  const loading = useAppStore((s) => s.debugLogLoading)
+  const toggling = useAppStore((s) => s.debugLogToggling)
+  const exporting = useAppStore((s) => s.debugLogExporting)
+  const clearing = useAppStore((s) => s.debugLogClearing)
+  const lastExport = useAppStore((s) => s.lastDebugBundleExport)
+
+  const refreshDebugLogStatus = useAppStore((s) => s.refreshDebugLogStatus)
+  const setDebugLogging = useAppStore((s) => s.setDebugLogging)
+  const exportDebugBundle = useAppStore((s) => s.exportDebugBundle)
+  const clearDebugLogs = useAppStore((s) => s.clearDebugLogs)
+
+  const [confirmClearAll, setConfirmClearAll] = useState(false)
+
+  const enabled = Boolean(status?.enabled)
+  const totalBytes = status?.total_bytes ?? 0
+  const maxBytes = status?.max_bytes ?? 50 * 1024 * 1024
+  const globalBytes = status?.global_bytes ?? 0
+  const workspaces = status?.workspaces ?? []
+  const usagePct = maxBytes > 0 ? Math.min(100, Math.round((totalBytes / maxBytes) * 100)) : 0
+  const progressTone = usagePct >= 90 ? 'cap' : usagePct >= 75 ? 'warn' : 'accent'
+
+  const handleOpenChange = (next: boolean) => {
+    if (!next) setConfirmClearAll(false)
+    setOpen(next)
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent
+        data-slot="global-settings-dialog"
+        className="w-[min(560px,calc(100vw-32px))] max-h-[85vh] overflow-y-auto"
+      >
+        <DialogHeader>
+          <DialogIcon tone="mute">
+            <Icon name="settings" size={16} />
+          </DialogIcon>
+          <div className="min-w-0 flex-1">
+            <DialogTitle>{t('settings.title')}</DialogTitle>
+            <DialogDescription>{t('settings.subtitle')}</DialogDescription>
+          </div>
+          <IconButton label={t('common.close')} size="sm" onClick={() => handleOpenChange(false)}>
+            <Icon name="close" size={14} />
+          </IconButton>
+        </DialogHeader>
+
+        {/* Compact General Preferences (Theme + Language) */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--r-card)] bg-inset px-3 py-2.5 shadow-[inset_0_0_0_1px_var(--line-soft)]">
+          <div className="flex items-center gap-2">
+            <span className="text-[12.5px] font-medium text-ink-2">{t('theme.label')}</span>
+            <Segmented
+              value={themePref === 'night' ? 'dark' : themePref}
+              onValueChange={(v) => {
+                if (v === 'light' || v === 'dark' || v === 'system') setThemePref(v)
+              }}
+              aria-label={t('theme.label')}
+            >
+              <SegmentedItem value="light">{t('theme.light')}</SegmentedItem>
+              <SegmentedItem value="dark">{t('theme.dark')}</SegmentedItem>
+              <SegmentedItem value="system">{t('theme.system')}</SegmentedItem>
+            </Segmented>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-[12.5px] font-medium text-ink-2">{t('lang.label')}</span>
+            <div className="w-[116px]">
+              <NativeSelect
+                aria-label={t('lang.label')}
+                value={(i18n.language as Locale) || 'en'}
+                onChange={(e) => void setLang(e.target.value as Locale)}
+                className="h-7 px-2 text-[12px]"
+              >
+                {SUPPORTED.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {LOCALE_LABELS[loc]}
+                  </option>
+                ))}
+              </NativeSelect>
+            </div>
+          </div>
+        </div>
+
+        {/* D20 Debug Logging Section */}
+        <section
+          data-slot="debug-logs-section"
+          aria-label={t('debugLogs.title')}
+          className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Icon name="logs" size={15} className="text-ink-2" />
+                <h3 className="text-[13.5px] font-semibold text-ink">{t('debugLogs.title')}</h3>
+                <Badge variant={enabled ? 'warn' : 'neutral'} data-debug-log-state={enabled ? 'on' : 'off'}>
+                  <Dot tone={enabled ? 'warn' : 'off'} pulse={enabled} />
+                  {enabled ? t('debugLogs.stateOn') : t('debugLogs.stateOff')}
+                </Badge>
+              </div>
+              <p className="mt-1 text-[12px] text-ink-2">{t('debugLogs.description')}</p>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2 pt-0.5">
+              <Switch
+                checked={enabled}
+                loading={toggling}
+                aria-label={t('debugLogs.toggleLabel')}
+                data-debug-log-switch
+                onCheckedChange={(checked) => void setDebugLogging(checked)}
+              />
+            </div>
+          </div>
+
+          {/* Storage Usage & Rolling Cap */}
+          <div className="flex flex-col gap-2 rounded-[var(--r-sm)] bg-inset p-3 shadow-[inset_0_0_0_1px_var(--line-soft)]">
+            <div className="flex items-center justify-between gap-2 text-[12px]">
+              <span className="font-medium text-ink-2">{t('debugLogs.storageLabel')}</span>
+              <span className="font-mono font-medium text-ink tabular-nums" data-debug-total-usage>
+                {formatBytes(totalBytes)} / {formatBytes(maxBytes)}
+              </span>
+            </div>
+
+            <Progress
+              value={usagePct}
+              tone={progressTone}
+              loading={loading && !status}
+              aria-label={t('debugLogs.storageUsageAria')}
+              data-debug-storage-progress
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-3">
+              <span className="font-mono tabular-nums">
+                {t('debugLogs.globalBytes', { size: formatBytes(globalBytes) })}
+              </span>
+              <span className="tabular-nums">
+                {t('debugLogs.workspaceCount', { count: workspaces.length })}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <Button
+                size="xs"
+                variant="default"
+                loading={exporting === 'all'}
+                disabled={exporting !== null}
+                data-debug-export-all
+                onClick={() => void exportDebugBundle(null)}
+              >
+                <Icon name="export" size={12} />
+                {t('debugLogs.exportAll')}
+              </Button>
+
+              {!confirmClearAll ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="text-red-ink"
+                  disabled={totalBytes === 0 || clearing !== null}
+                  data-debug-clear-all
+                  onClick={() => setConfirmClearAll(true)}
+                >
+                  <Icon name="trash" size={12} />
+                  {t('debugLogs.clearAll')}
+                </Button>
+              ) : (
+                <div
+                  data-slot="debug-clear-all-confirm"
+                  className="flex flex-wrap items-center gap-1.5 rounded-[var(--r-xs)] bg-red-tint px-2 py-1 text-[11.5px] text-red-ink"
+                >
+                  <span>{t('debugLogs.clearAllConfirmText')}</span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={clearing === 'all'}
+                    onClick={() => setConfirmClearAll(false)}
+                  >
+                    {t('common.cancel')}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="danger"
+                    loading={clearing === 'all'}
+                    data-debug-clear-all-confirm
+                    onClick={async () => {
+                      await clearDebugLogs(null)
+                      setConfirmClearAll(false)
+                    }}
+                  >
+                    {t('debugLogs.clearAllConfirmBtn')}
+                  </Button>
+                </div>
+              )}
+
+              <IconButton
+                label={t('common.refresh')}
+                size="sm"
+                loading={loading}
+                className="ml-auto"
+                onClick={() => void refreshDebugLogStatus()}
+              >
+                <Icon name="refresh" size={13} />
+              </IconButton>
+            </div>
+          </div>
+
+          {/* Last Exported Redacted Bundle Path */}
+          {lastExport && (
+            <div
+              data-slot="debug-last-export"
+              className="flex flex-wrap items-center gap-2 rounded-[var(--r-sm)] bg-green-tint px-3 py-2 text-[12px] text-green-ink"
+            >
+              <Badge variant="ok">
+                {lastExport.redacted ? t('debugLogs.redactedBadge') : t('debugLogs.unredactedBadge')}
+              </Badge>
+              <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]" title={lastExport.archive_path}>
+                {lastExport.archive_path}
+              </span>
+              <span className="font-mono text-[11.5px] tabular-nums">{formatBytes(lastExport.bytes)}</span>
+            </div>
+          )}
+
+          {/* Per-Workspace Debug Log Breakdown */}
+          <div className="flex flex-col gap-1.5" data-slot="debug-workspace-list">
+            <div className="text-[12px] font-medium text-ink-2">{t('debugLogs.workspacesHeading')}</div>
+            {workspaces.length === 0 ? (
+              <div className="rounded-[var(--r-sm)] bg-inset px-3 py-3 text-center text-[12px] text-ink-3">
+                {t('debugLogs.workspacesEmpty')}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {workspaces.map((ws) => (
+                  <div
+                    key={ws.workspace_scope_id}
+                    data-debug-workspace-row={ws.workspace_scope_id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <Icon name="folder" size={14} className="shrink-0 text-ink-2" />
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className="truncate text-[12.5px] font-medium text-ink"
+                          data-debug-workspace-name
+                          title={ws.display_name}
+                        >
+                          {ws.display_name}
+                        </div>
+                        <div className="font-mono text-[11px] text-ink-3 tabular-nums">
+                          {t('debugLogs.workspaceMeta', {
+                            count: ws.file_count,
+                            size: formatBytes(ws.bytes),
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        loading={exporting === ws.workspace_scope_id}
+                        disabled={exporting !== null}
+                        data-debug-export-workspace={ws.workspace_scope_id}
+                        onClick={() => void exportDebugBundle(ws.workspace_scope_id)}
+                      >
+                        <Icon name="export" size={12} />
+                        {t('debugLogs.exportWorkspace')}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="text-red-ink"
+                        loading={clearing === ws.workspace_scope_id}
+                        disabled={clearing !== null}
+                        data-debug-clear-workspace={ws.workspace_scope_id}
+                        onClick={() => void clearDebugLogs(ws.workspace_scope_id)}
+                      >
+                        <Icon name="trash" size={12} />
+                        {t('debugLogs.clearWorkspace')}
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        <DialogFooter>
+          <Button size="sm" variant="default" onClick={() => handleOpenChange(false)}>
+            {t('common.close')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}

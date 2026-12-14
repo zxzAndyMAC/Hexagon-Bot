@@ -12,7 +12,9 @@ import {
   type CanonicalSessionSnapshot,
   type ComposeDraftKind,
   type CuaControlAction,
+  type CuaEmergencyStopAck,
   type CuaRunSnapshot,
+  type DebugLogStatus,
   type ElementAnnotation,
   type FallbackChain,
   type FallbackChainId,
@@ -45,14 +47,20 @@ import {
   type UsageReport,
   type UsageWindow,
   type WorkspaceScope,
+  type WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
+import i18n from './i18n'
+import { formatBytes } from './lib/formatBytes'
+import { isTrustedDaemonWorkspace } from './lib/workspaceScope'
 import { themeSlice, type ThemeSlice } from './storeTheme'
 import type { ActionId } from './keymap'
 import type { ToastTone } from './components/ui/sonner'
 import {
   createHexClient,
   normalizeProtocolError,
+  type CuaStopTriggerSource,
   type HexClient,
+  type ResyncNotice,
   type StreamSubscriptionHandle,
 } from './transport'
 import { SIDEBAR_DEFAULT_WIDTH, SIDECAR_DEFAULT_WIDTH } from './layout'
@@ -117,6 +125,8 @@ export interface AppState extends ThemeSlice {
   connected: boolean
   connectionError: ProtocolError | null
   bootstrapping: boolean
+  daemonInstanceEpoch: SafeU64 | null
+  hostAlert: { error: ProtocolError; requestId: string | null } | null
 
   // Shell layout
   activeView: MainView
@@ -127,6 +137,7 @@ export interface AppState extends ThemeSlice {
   sidecarFullWidth: boolean
   focusMode: boolean
   commandPaletteOpen: boolean
+  settingsOpen: boolean
 
   // View 4 transient UI state
   browserAnnotateMode: boolean
@@ -167,6 +178,16 @@ export interface AppState extends ThemeSlice {
   cuaSnapshot: CuaRunSnapshot | null
   cuaError: ProtocolError | null
   cuaAnnouncement: string
+  lastCuaStopAck: CuaEmergencyStopAck | null
+  lastCuaStopSource: CuaStopTriggerSource | null
+
+  // D20 Debug Logging state
+  debugLogStatus: DebugLogStatus | null
+  debugLogLoading: boolean
+  debugLogToggling: boolean
+  debugLogExporting: string | null
+  debugLogClearing: string | null
+  lastDebugBundleExport: { archive_path: string; bytes: SafeU64; redacted: boolean } | null
 
   // Feedback queues
   toasts: Toast[]
@@ -176,6 +197,7 @@ export interface AppState extends ThemeSlice {
   setClient: (client: HexClient) => Promise<void>
   bootstrap: () => Promise<void>
   disposeTransport: () => Promise<void>
+  clearHostAlert: () => void
 
   setActiveView: (view: MainView) => void
   setSidebarWidth: (w: number) => void
@@ -187,6 +209,7 @@ export interface AppState extends ThemeSlice {
   toggleSidecarFullWidth: () => void
   toggleFocusMode: () => void
   setCommandPaletteOpen: (open: boolean) => void
+  setSettingsOpen: (open: boolean) => void
   toggleBrowserAnnotateMode: () => void
   setBrowserAnnotateMode: (on: boolean) => void
   toggleBrowserDevTools: () => void
@@ -241,9 +264,21 @@ export interface AppState extends ThemeSlice {
   refreshUsageReport: (window?: UsageWindow, dimension?: UsageAttributionDimension) => Promise<void>
   exportUsageReport: (format: UsageExportFormat) => Promise<UsageExportPayload | null>
 
-  emergencyStopCua: () => Promise<{ ok: boolean; frozenMs?: SafeU64; error?: ProtocolError }>
+  emergencyStopCua: () => Promise<{ ok: boolean; frozenMs?: SafeU64; ack?: CuaEmergencyStopAck; error?: ProtocolError }>
+  applyCuaEmergencyStopAck: (
+    ack: CuaEmergencyStopAck,
+    source: CuaStopTriggerSource,
+  ) => { ok: boolean; frozenMs?: SafeU64; ack: CuaEmergencyStopAck; error?: ProtocolError }
   controlCuaRun: (action: CuaControlAction) => Promise<void>
   clearCuaError: () => void
+  clearLastCuaStopAck: () => void
+
+  refreshDebugLogStatus: () => Promise<void>
+  setDebugLogging: (enabled: boolean) => Promise<void>
+  exportDebugBundle: (
+    workspaceScopeId?: WorkspaceScopeId | null,
+  ) => Promise<{ archive_path: string; bytes: SafeU64; redacted: boolean } | null>
+  clearDebugLogs: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<SafeU64 | null>
 
   pushToast: (t: Omit<Toast, 'id'>) => number
   dismissToast: (id: number) => void
@@ -271,25 +306,99 @@ async function cleanupSubscriptions(): Promise<void> {
   await Promise.allSettled(handles.map((h) => h.unsubscribe()))
 }
 
-export const useAppStore = create<AppState>((set, get) => ({
-  ...themeSlice(
-    (partial) => set(partial),
-    () => get().themePref,
-  ),
+export const useAppStore = create<AppState>((set, get) => {
+  const bindClientHandlers = (client: HexClient) => {
+    client.setResyncHandler(async (notice: ResyncNotice) => {
+      if (get().client !== client) return
+      const activeSessionId = get().activeSessionId
+      const [sessRes, backendsRes, debugRes, cuaGlobalRes, activeSessRes] = await Promise.all([
+        client.query({ op: 'list_sessions', search: null, limit: 100 }).catch(() => null),
+        client.query({ op: 'list_backends', kind_filter: null }).catch(() => null),
+        client.query({ op: 'debug_log_status' }).catch(() => null),
+        client.query({ op: 'cua_global_snapshot' }).catch(() => null),
+        activeSessionId
+          ? client.query({ op: 'load_session', session_id: activeSessionId, since_seq: null, limit: null }).catch(() => null)
+          : Promise.resolve(null),
+      ])
+      if (get().client !== client) return
 
-  client: createHexClient(),
-  connected: false,
-  connectionError: null,
-  bootstrapping: false,
+      set((s) => {
+        const nextSnapshots = { ...s.snapshots }
+        const nextLiveTurns = { ...s.liveTurns }
+        let nextCua = s.cuaSnapshot
+        if (activeSessionId && activeSessRes && activeSessRes.op === 'session_loaded') {
+          nextSnapshots[activeSessionId] = activeSessRes.snapshot
+          delete nextLiveTurns[activeSessionId]
+          if (activeSessRes.snapshot.active_cua !== undefined) {
+            nextCua = activeSessRes.snapshot.active_cua ?? nextCua
+          }
+        }
+        if (cuaGlobalRes && cuaGlobalRes.op === 'cua_global_snapshot') {
+          nextCua = cuaGlobalRes.snapshot.active_runs[0] ?? null
+        }
+        return {
+          daemonInstanceEpoch: notice.daemonInstanceEpoch ?? client.getDaemonInstanceEpoch(),
+          sessions: sessRes && sessRes.op === 'session_list' ? sessRes.sessions : s.sessions,
+          backends: backendsRes && backendsRes.op === 'backend_list' ? backendsRes.backends : s.backends,
+          debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
+          snapshots: nextSnapshots,
+          liveTurns: nextLiveTurns,
+          cuaSnapshot: nextCua,
+        }
+      })
+    })
 
-  activeView: 'chat',
-  sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
-  sidebarCollapsed: false,
-  sidecarOpen: false,
-  sidecarWidth: SIDECAR_DEFAULT_WIDTH,
-  sidecarFullWidth: false,
-  focusMode: false,
-  commandPaletteOpen: false,
+    client.setHostErrorHandler((error, requestId) => {
+      if (get().client !== client) return
+      if (error.code === 'cua_unsupported') {
+        const msg = i18n.t('cua.shortcutRegisterFailed', { message: error.message })
+        const enriched: ProtocolError = { ...error, message: msg }
+        // Fail-closed: NEVER alter cuaSnapshot.state when host reports shortcut registration failure!
+        set({
+          cuaError: enriched,
+          cuaAnnouncement: msg,
+          hostAlert: { error: enriched, requestId },
+        })
+        get().pushToast({ tone: 'err', text: msg, code: error.code })
+        return
+      }
+      set({ hostAlert: { error, requestId } })
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+    })
+
+    client.setHostCommandAckHandler((result) => {
+      if (get().client !== client) return
+      if (result.op === 'cua_emergency_stopped') {
+        get().applyCuaEmergencyStopAck(result.ack, 'host_hotkey')
+      }
+    })
+  }
+
+  const initialClient = createHexClient()
+  bindClientHandlers(initialClient)
+
+  return {
+    ...themeSlice(
+      (partial) => set(partial),
+      () => get().themePref,
+    ),
+
+    client: initialClient,
+    connected: false,
+    connectionError: null,
+    bootstrapping: false,
+    daemonInstanceEpoch: null,
+    hostAlert: null,
+
+    activeView: 'chat',
+    sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
+    sidebarCollapsed: false,
+    sidecarOpen: false,
+    sidecarWidth: SIDECAR_DEFAULT_WIDTH,
+    sidecarFullWidth: false,
+    focusMode: false,
+    commandPaletteOpen: false,
+    settingsOpen: false,
 
   browserAnnotateMode: false,
   browserDevToolsOpen: false,
@@ -325,155 +434,191 @@ export const useAppStore = create<AppState>((set, get) => ({
   usageMicroCard: null,
   lastExport: null,
 
-  cuaSnapshot: null,
-  cuaError: null,
-  cuaAnnouncement: '',
+    cuaSnapshot: null,
+    cuaError: null,
+    cuaAnnouncement: '',
+    lastCuaStopAck: null,
+    lastCuaStopSource: null,
 
-  toasts: [],
-  confirmReq: null,
+    debugLogStatus: null,
+    debugLogLoading: false,
+    debugLogToggling: false,
+    debugLogExporting: null,
+    debugLogClearing: null,
+    lastDebugBundleExport: null,
 
-  setClient: async (client) => {
-    await cleanupSubscriptions()
-    await get().client.dispose().catch(() => {})
-    sessionLoadToken += 1
-    set({
-      client,
-      connected: false,
-      connectionError: null,
-      sessions: [],
-      activeSessionId: null,
-      snapshots: {},
-      liveTurns: {},
-      sessionErrors: {},
-      draftsBySession: {},
-      attachmentsBySession: {},
-      overrideBackendBySession: {},
-      bots: [],
-      groups: [],
-      fallbackChains: [],
-      memories: [],
-      backends: [],
-      usageReport: null,
-      usageMicroCard: null,
-      cuaSnapshot: null,
-      cuaError: null,
-      cuaAnnouncement: '',
-      composeDraft: null,
-      composeError: null,
-      soulPolishPreview: null,
-    })
-  },
+    toasts: [],
+    confirmReq: null,
 
-  bootstrap: async () => {
-    const { client } = get()
-    set({ bootstrapping: true, connectionError: null })
-    try {
+    setClient: async (client) => {
       await cleanupSubscriptions()
-      // Connection readiness probe strictly via protocol_info (no undefined events).
-      await client.query({ op: 'protocol_info' })
-
-      // Subscribe global streams with explicit unique subscriptionIds.
-      const [usageSub, backendSub, cuaSub] = await Promise.all([
-        client.subscribe(
-          { kind: 'usage_micro_card' },
-          {
-            onEvent: (payload) => {
-              if (payload.channel === 'usage_micro_card') {
-                set({ usageMicroCard: payload.tick })
-              }
-            },
-          },
-          { subscriptionId: 'sub_global_usage_micro_card' },
-        ),
-        client.subscribe(
-          { kind: 'backend_status' },
-          {
-            onEvent: (payload) => {
-              if (payload.channel === 'backend_updated') {
-                set((s) => {
-                  const idx = s.backends.findIndex((b) => b.backend_id === payload.backend.backend_id)
-                  const next = [...s.backends]
-                  if (idx >= 0) next[idx] = payload.backend
-                  else next.push(payload.backend)
-                  return { backends: next }
-                })
-              }
-            },
-          },
-          { subscriptionId: 'sub_global_backend_status' },
-        ),
-        client.subscribe(
-          { kind: 'cua_status', session_id: null },
-          {
-            onEvent: (payload) => {
-              if (payload.channel === 'cua_updated') {
-                set({ cuaSnapshot: payload.snapshot })
-              }
-            },
-          },
-          { subscriptionId: 'sub_global_cua_status' },
-        ),
-      ])
-      subRegistry.global = [usageSub, backendSub, cuaSub]
-
-      const [sessRes, botsRes, groupsRes, chainsRes, backendsRes, memRes, usageRes] = await Promise.all([
-        client.query({ op: 'list_sessions', search: null, limit: 100 }),
-        client.query({ op: 'list_bots' }),
-        client.query({ op: 'list_groups' }),
-        client.query({ op: 'list_fallback_chains' }),
-        client.query({ op: 'list_backends', kind_filter: null }),
-        client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }),
-        client.query({
-          op: 'get_usage_report',
-          window: get().usageWindow,
-          dimension: get().usageDimension,
-        }),
-      ])
-
-      const sessions = sessRes.op === 'session_list' ? sessRes.sessions : []
-      const bots = botsRes.op === 'bot_list' ? botsRes.bots : []
-      const groups = groupsRes.op === 'group_list' ? groupsRes.groups : []
-      const fallbackChains = chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : []
-      const backends = backendsRes.op === 'backend_list' ? backendsRes.backends : []
-      const memories = memRes.op === 'memory_list' ? memRes.entries : []
-      const usageReport = usageRes.op === 'usage_report' ? usageRes.report : null
-
+      const prevClient = get().client
+      prevClient.setResyncHandler(null)
+      prevClient.setHostErrorHandler(null)
+      prevClient.setHostCommandAckHandler(null)
+      await prevClient.dispose().catch(() => {})
+      bindClientHandlers(client)
+      sessionLoadToken += 1
       set({
-        connected: true,
-        bootstrapping: false,
-        sessions,
-        bots,
-        groups,
-        fallbackChains,
-        backends,
-        memories,
-        usageReport,
-        selectedBotId: bots[0]?.bot_id ?? null,
-        selectedGroupId: null,
-      })
-
-      const initialSessionId = sessions[0]?.session_id
-      if (initialSessionId) {
-        await get().selectSession(initialSessionId)
-      } else {
-        const defaultTarget: SessionTarget = bots[0]
-          ? { kind: 'direct_bot', bot_id: bots[0].bot_id }
-          : { kind: 'direct_bot', bot_id: 'bot-architect' }
-        await get().createNewSession(defaultTarget, { kind: 'unbound' })
-      }
-    } catch (err) {
-      set({
+        client,
         connected: false,
-        bootstrapping: false,
-        connectionError: normalizeProtocolError(err),
+        connectionError: null,
+        daemonInstanceEpoch: null,
+        hostAlert: null,
+        sessions: [],
+        activeSessionId: null,
+        snapshots: {},
+        liveTurns: {},
+        sessionErrors: {},
+        draftsBySession: {},
+        attachmentsBySession: {},
+        overrideBackendBySession: {},
+        bots: [],
+        groups: [],
+        fallbackChains: [],
+        memories: [],
+        backends: [],
+        usageReport: null,
+        usageMicroCard: null,
+        cuaSnapshot: null,
+        cuaError: null,
+        cuaAnnouncement: '',
+        lastCuaStopAck: null,
+        lastCuaStopSource: null,
+        debugLogStatus: null,
+        debugLogLoading: false,
+        debugLogToggling: false,
+        debugLogExporting: null,
+        debugLogClearing: null,
+        lastDebugBundleExport: null,
+        composeDraft: null,
+        composeError: null,
+        soulPolishPreview: null,
       })
-    }
-  },
+    },
 
-  disposeTransport: async () => {
-    await cleanupSubscriptions()
-    await get().client.dispose().catch(() => {})
-  },
+    bootstrap: async () => {
+      const { client } = get()
+      bindClientHandlers(client)
+      set({ bootstrapping: true, connectionError: null })
+      try {
+        await cleanupSubscriptions()
+        // Connection readiness probe strictly via protocol_info (no undefined events).
+        const protoRes = await client.query({ op: 'protocol_info' })
+        const daemonEpoch = protoRes.op === 'protocol_info' ? protoRes.info.daemon_instance_epoch : null
+
+        // Subscribe global streams with monotonic never-reused subscriptionIds allocated by transport.
+        const [usageSub, backendSub, cuaSub] = await Promise.all([
+          client.subscribe(
+            { kind: 'usage_micro_card' },
+            {
+              onEvent: (payload) => {
+                if (payload.channel === 'usage_micro_card') {
+                  set({ usageMicroCard: payload.tick })
+                }
+              },
+            },
+            { sinceSeq: null },
+          ),
+          client.subscribe(
+            { kind: 'backend_status' },
+            {
+              onEvent: (payload) => {
+                if (payload.channel === 'backend_updated') {
+                  set((s) => {
+                    const idx = s.backends.findIndex((b) => b.backend_id === payload.backend.backend_id)
+                    const next = [...s.backends]
+                    if (idx >= 0) next[idx] = payload.backend
+                    else next.push(payload.backend)
+                    return { backends: next }
+                  })
+                }
+              },
+            },
+            { sinceSeq: null },
+          ),
+          client.subscribe(
+            { kind: 'cua_status', session_id: null },
+            {
+              onEvent: (payload) => {
+                if (payload.channel === 'cua_updated') {
+                  set({ cuaSnapshot: payload.snapshot })
+                }
+              },
+            },
+            { sinceSeq: null },
+          ),
+        ])
+        subRegistry.global = [usageSub, backendSub, cuaSub]
+
+        const [sessRes, botsRes, groupsRes, chainsRes, backendsRes, memRes, usageRes, debugRes] = await Promise.all([
+          client.query({ op: 'list_sessions', search: null, limit: 100 }),
+          client.query({ op: 'list_bots' }),
+          client.query({ op: 'list_groups' }),
+          client.query({ op: 'list_fallback_chains' }),
+          client.query({ op: 'list_backends', kind_filter: null }),
+          client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }),
+          client.query({
+            op: 'get_usage_report',
+            window: get().usageWindow,
+            dimension: get().usageDimension,
+          }),
+          client.query({ op: 'debug_log_status' }).catch(() => null),
+        ])
+
+        const sessions = sessRes.op === 'session_list' ? sessRes.sessions : []
+        const bots = botsRes.op === 'bot_list' ? botsRes.bots : []
+        const groups = groupsRes.op === 'group_list' ? groupsRes.groups : []
+        const fallbackChains = chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : []
+        const backends = backendsRes.op === 'backend_list' ? backendsRes.backends : []
+        const memories = memRes.op === 'memory_list' ? memRes.entries : []
+        const usageReport = usageRes.op === 'usage_report' ? usageRes.report : null
+        const debugLogStatus = debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : null
+
+        set({
+          connected: true,
+          bootstrapping: false,
+          daemonInstanceEpoch: daemonEpoch,
+          sessions,
+          bots,
+          groups,
+          fallbackChains,
+          backends,
+          memories,
+          usageReport,
+          debugLogStatus,
+          selectedBotId: bots[0]?.bot_id ?? null,
+          selectedGroupId: null,
+        })
+
+        const initialSessionId = sessions[0]?.session_id
+        if (initialSessionId) {
+          await get().selectSession(initialSessionId)
+        } else {
+          const defaultTarget: SessionTarget = bots[0]
+            ? { kind: 'direct_bot', bot_id: bots[0].bot_id }
+            : { kind: 'direct_bot', bot_id: 'bot-architect' }
+          await get().createNewSession(defaultTarget, { kind: 'unbound' })
+        }
+      } catch (err) {
+        set({
+          connected: false,
+          bootstrapping: false,
+          connectionError: normalizeProtocolError(err),
+        })
+      }
+    },
+
+    disposeTransport: async () => {
+      await cleanupSubscriptions()
+      const client = get().client
+      client.setResyncHandler(null)
+      client.setHostErrorHandler(null)
+      client.setHostCommandAckHandler(null)
+      await client.dispose().catch(() => {})
+    },
+
+    clearHostAlert: () => set({ hostAlert: null }),
 
   setActiveView: (activeView) => set({ activeView }),
   setSidebarWidth: (sidebarWidth) => set({ sidebarWidth }),
@@ -489,6 +634,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     })),
   toggleFocusMode: () => set((s) => ({ focusMode: !s.focusMode })),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+  setSettingsOpen: (settingsOpen) => {
+    set({ settingsOpen })
+    if (settingsOpen) {
+      void get().refreshDebugLogStatus()
+    }
+  },
   toggleBrowserAnnotateMode: () =>
     set((s) => ({
       sidecarOpen: true,
@@ -528,6 +679,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           cuaSnapshot: snap.active_cua ?? s.cuaSnapshot,
         }))
 
+        // SessionTimeline stream seq is independent from CanonicalSessionSnapshot.head_seq ledger space.
+        // Always subscribe with fresh monotonic subscriptionId and sinceSeq: null.
         const handle = await client.subscribe(
           { kind: 'session_timeline', session_id: sessionId },
           {
@@ -542,10 +695,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               }))
             },
           },
-          {
-            subscriptionId: `sub_session_${sessionId}`,
-            sinceSeq: snap.head_seq,
-          },
+          { sinceSeq: null },
         )
         if (token !== sessionLoadToken) {
           await handle.unsubscribe().catch(() => {})
@@ -565,7 +715,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   createNewSession: async (target, workspace = { kind: 'unbound' }, title) => {
-    const { client, bots } = get()
+    const { client, bots, sessions, snapshots } = get()
+    // Fail-closed trust boundary (W1W-DESKTOP msg_4207bc333f54):
+    // In real Tauri mode, never dispatch a frontend-derived WorkspaceScope not previously returned by daemon.
+    if (client.mode === 'tauri' && !isTrustedDaemonWorkspace(workspace, sessions, snapshots)) {
+      get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
+      return null
+    }
     const resolvedTarget: SessionTarget = target ?? {
       kind: 'direct_bot',
       bot_id: bots[0]?.bot_id ?? 'bot-architect',
@@ -643,7 +799,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     })),
 
   bindWorkspace: async (sessionId, workspace) => {
-    const { client, snapshots } = get()
+    const { client, sessions, snapshots } = get()
+    // Fail-closed trust boundary (W1W-DESKTOP msg_4207bc333f54):
+    // In real Tauri mode, only daemon-returned WorkspaceScopes (or unbound) may be bound.
+    if (client.mode === 'tauri' && !isTrustedDaemonWorkspace(workspace, sessions, snapshots)) {
+      get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
+      return
+    }
     const current = snapshots[sessionId]?.summary.workspace
     const op = current && current.kind !== 'unbound' ? 'switch_workspace' : 'bind_workspace'
     try {
@@ -779,19 +941,31 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((s) => {
         const snap = s.snapshots[sessionId]
         const nextSnapshots = { ...s.snapshots }
-        if (snap && !snap.entries.some((e) => e.seq === delta.seq)) {
-          nextSnapshots[sessionId] = {
-            ...snap,
-            head_seq: Math.max(snap.head_seq, delta.seq),
-            entries: [
-              ...snap.entries,
-              {
-                seq: delta.seq,
-                session_id: sessionId,
-                timestamp_ms: delta.trace.timestamp_ms,
-                kind: { kind: 'switchover_notice', trace: delta.trace },
-              },
-            ],
+        // Stream delta.seq is independent from ledger entry.seq; dedupe switchover notices by
+        // (turn_id, from_attempt_epoch, to_attempt_epoch) and do not mutate ledger head_seq.
+        if (snap) {
+          const alreadyRecorded = snap.entries.some(
+            (e) =>
+              e.kind.kind === 'switchover_notice' &&
+              e.kind.trace.turn_id === delta.trace.turn_id &&
+              e.kind.trace.from_attempt_epoch === delta.trace.from_attempt_epoch &&
+              e.kind.trace.to_attempt_epoch === delta.trace.to_attempt_epoch,
+          )
+          if (!alreadyRecorded) {
+            const nextDisplaySeq =
+              snap.entries.reduce((max, e) => (e.seq > max ? e.seq : max), snap.head_seq) + 1
+            nextSnapshots[sessionId] = {
+              ...snap,
+              entries: [
+                ...snap.entries,
+                {
+                  seq: nextDisplaySeq,
+                  session_id: sessionId,
+                  timestamp_ms: delta.trace.timestamp_ms,
+                  kind: { kind: 'switchover_notice', trace: delta.trace },
+                },
+              ],
+            }
           }
         }
         const existingLive = s.liveTurns[sessionId]
@@ -1006,7 +1180,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             },
             onError: (error) => set({ composeError: error, composeLoading: false }),
           },
-          { subscriptionId: `sub_draft_${draftId}` },
+          { sinceSeq: null },
         )
       }
     } catch (err) {
@@ -1394,6 +1568,76 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  applyCuaEmergencyStopAck: (ack, source) => {
+    const scopeLabel =
+      ack.scope === 'local_cua_and_browser_write_leases'
+        ? i18n.t('cua.scopeLocalAndBrowser')
+        : i18n.t('cua.scopeSessionOnly')
+
+    if (ack.outcome === 'stopped') {
+      // ONLY confirmed `stopped` transitions CUA run into paused_for_decision / aborted.
+      set((s) => ({
+        cuaError: null,
+        lastCuaStopAck: ack,
+        lastCuaStopSource: source,
+        cuaSnapshot: s.cuaSnapshot
+          ? { ...s.cuaSnapshot, state: ack.state }
+          : s.cuaSnapshot,
+        cuaAnnouncement: i18n.t('cua.stopAnnounce', {
+          ms: ack.frozen_within_ms,
+          scope: scopeLabel,
+          count: ack.affected_run_count,
+        }),
+      }))
+      return { ok: true, frozenMs: ack.frozen_within_ms, ack }
+    }
+
+    if (ack.outcome === 'draining') {
+      // Draining is strictly in-progress: NEVER transition cuaSnapshot.state to paused/aborted.
+      set({
+        cuaError: null,
+        lastCuaStopAck: ack,
+        lastCuaStopSource: source,
+        cuaAnnouncement: i18n.t('cua.stopDrainingAnnounce', {
+          scope: scopeLabel,
+          count: ack.affected_run_count,
+        }),
+      })
+      return { ok: true, frozenMs: ack.frozen_within_ms, ack }
+    }
+
+    if (ack.outcome === 'quarantined') {
+      // Quarantined requires manual verification: NEVER display ordinary paused state.
+      set({
+        cuaError: null,
+        lastCuaStopAck: ack,
+        lastCuaStopSource: source,
+        cuaAnnouncement: i18n.t('cua.stopQuarantinedAnnounce', {
+          scope: scopeLabel,
+          count: ack.affected_run_count,
+          reason: ack.reason ?? i18n.t('cua.outcomeQuarantined'),
+        }),
+      })
+      return { ok: false, frozenMs: ack.frozen_within_ms, ack }
+    }
+
+    // Fail-closed: `rejected` MUST keep the running CUA state untouched and surface explicit error + assertive live alert.
+    const reasonText = ack.reason || i18n.t('cua.outcomeRejected')
+    const error: ProtocolError = {
+      code: 'cua_unsupported',
+      message: reasonText,
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    }
+    set({
+      lastCuaStopAck: ack,
+      lastCuaStopSource: source,
+      cuaError: error,
+      cuaAnnouncement: i18n.t('cua.stopFailedAnnounce', { message: reasonText }),
+    })
+    return { ok: false, ack, error }
+  },
+
   emergencyStopCua: async () => {
     const { client, activeSessionId } = get()
     set({ cuaError: null })
@@ -1403,14 +1647,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         session_id: activeSessionId,
       })
       if (res.op === 'cua_emergency_stopped') {
-        set((s) => ({
-          cuaError: null,
-          cuaSnapshot: s.cuaSnapshot
-            ? { ...s.cuaSnapshot, state: res.ack.state }
-            : s.cuaSnapshot,
-          cuaAnnouncement: `CUA frozen in ${res.ack.frozen_within_ms}ms`,
-        }))
-        return { ok: true, frozenMs: res.ack.frozen_within_ms }
+        return get().applyCuaEmergencyStopAck(res.ack, 'ui_button')
       }
       return { ok: false }
     } catch (err) {
@@ -1418,7 +1655,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const error = normalizeProtocolError(err)
       set({
         cuaError: error,
-        cuaAnnouncement: `Emergency stop rejected: ${error.message}`,
+        cuaAnnouncement: i18n.t('cua.stopFailedAnnounce', { message: error.message }),
       })
       return { ok: false, error }
     }
@@ -1435,7 +1672,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         action,
       })
       if (res.op === 'cua_control_ack') {
-        set({ cuaSnapshot: res.snapshot })
+        set({ cuaSnapshot: res.snapshot, lastCuaStopAck: null, lastCuaStopSource: null })
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
@@ -1444,6 +1681,144 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   clearCuaError: () => set({ cuaError: null }),
+  clearLastCuaStopAck: () => set({ lastCuaStopAck: null, lastCuaStopSource: null }),
+
+  refreshDebugLogStatus: async () => {
+    set({ debugLogLoading: true })
+    try {
+      const res = await get().client.query({ op: 'debug_log_status' })
+      if (res.op === 'debug_log_status') {
+        set({ debugLogStatus: res.status, debugLogLoading: false })
+      } else {
+        set({ debugLogLoading: false })
+      }
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      set({ debugLogLoading: false })
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+    }
+  },
+
+  setDebugLogging: async (enabled) => {
+    set({ debugLogToggling: true })
+    try {
+      const res = await get().client.command({ op: 'set_debug_logging', enabled })
+      if (res.op === 'debug_logging_updated') {
+        set((s) => ({
+          debugLogToggling: false,
+          debugLogStatus: s.debugLogStatus
+            ? { ...s.debugLogStatus, enabled: res.enabled }
+            : s.debugLogStatus,
+        }))
+        await get().refreshDebugLogStatus()
+        get().pushToast({
+          tone: 'ok',
+          text: res.enabled ? i18n.t('debugLogs.toastEnabled') : i18n.t('debugLogs.toastDisabled'),
+        })
+      } else {
+        set({ debugLogToggling: false })
+      }
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      set({ debugLogToggling: false })
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+    }
+  },
+
+  exportDebugBundle: async (workspaceScopeId = null) => {
+    const status = get().debugLogStatus
+    // Strict scope_id passthrough: only pass workspace_scope_id listed by DebugLogStatus.workspaces[] or null.
+    if (
+      workspaceScopeId !== null &&
+      status &&
+      !status.workspaces.some((w) => w.workspace_scope_id === workspaceScopeId)
+    ) {
+      get().pushToast({ tone: 'err', text: i18n.t('debugLogs.invalidScopeError') })
+      return null
+    }
+    const key = workspaceScopeId ?? 'all'
+    set({ debugLogExporting: key })
+    try {
+      const res = await get().client.command({
+        op: 'export_debug_bundle',
+        workspace_scope_id: workspaceScopeId,
+      })
+      if (res.op === 'debug_bundle_exported') {
+        const exported = {
+          archive_path: res.archive_path,
+          bytes: res.bytes,
+          redacted: res.redacted,
+        }
+        set({ debugLogExporting: null, lastDebugBundleExport: exported })
+        get().pushToast({
+          tone: 'ok',
+          text: res.redacted
+            ? i18n.t('debugLogs.exportToastRedacted', {
+                path: res.archive_path,
+                size: formatBytes(res.bytes),
+              })
+            : i18n.t('debugLogs.exportToastUnredacted', {
+                path: res.archive_path,
+                size: formatBytes(res.bytes),
+              }),
+        })
+        return exported
+      }
+      set({ debugLogExporting: null })
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      set({ debugLogExporting: null })
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  clearDebugLogs: async (workspaceScopeId = null) => {
+    const status = get().debugLogStatus
+    if (
+      workspaceScopeId !== null &&
+      status &&
+      !status.workspaces.some((w) => w.workspace_scope_id === workspaceScopeId)
+    ) {
+      get().pushToast({ tone: 'err', text: i18n.t('debugLogs.invalidScopeError') })
+      return null
+    }
+    const workspaceName = workspaceScopeId
+      ? status?.workspaces.find((w) => w.workspace_scope_id === workspaceScopeId)?.display_name
+      : null
+    const key = workspaceScopeId ?? 'all'
+    set({ debugLogClearing: key })
+    try {
+      const res = await get().client.command({
+        op: 'clear_debug_logs',
+        workspace_scope_id: workspaceScopeId,
+      })
+      if (res.op === 'debug_logs_cleared') {
+        set({ debugLogClearing: null })
+        await get().refreshDebugLogStatus()
+        get().pushToast({
+          tone: 'ok',
+          text: workspaceName
+            ? i18n.t('debugLogs.clearWorkspaceToast', {
+                workspace: workspaceName,
+                size: formatBytes(res.freed_bytes),
+              })
+            : i18n.t('debugLogs.clearAllToast', {
+                size: formatBytes(res.freed_bytes),
+              }),
+        })
+        return res.freed_bytes
+      }
+      set({ debugLogClearing: null })
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      set({ debugLogClearing: null })
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
 
   pushToast: (t) => {
     const id = toastSeq++
@@ -1455,7 +1830,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   requestConfirm: (confirmReq) => set({ confirmReq }),
   clearConfirm: () => set({ confirmReq: null }),
-}))
+  }
+})
 
 export const useUiStore = useAppStore
 export { MEMORY_UNDO_WINDOW_MS }
