@@ -291,7 +291,7 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
-            db.execute("UPDATE resume_checkpoints SET state='completed',receipt=? WHERE command=? AND attempt=? AND operation='external'",params![digest,key,f.attempt])?;
+            db.execute("UPDATE resume_checkpoints SET state='completed',receipt=? WHERE action=? AND attempt=? AND operation='external'",params![digest,key,f.attempt])?;
             Ok(())
         })
     }

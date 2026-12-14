@@ -28,10 +28,10 @@ fn restart_completes_only_safe_work_once() -> Test {
     drop(db);
     {
         let db = Store::open(d.path())?;
-        assert_eq!(db.recovery(safe)?, (S::Completed, 1));
-        assert_eq!(db.recovery(pending)?, (S::Review, 0));
-        assert_eq!(db.recovery(cancelled)?, (S::Cancelled, 0));
-        assert_eq!(db.recovery(unknown)?, (S::Review, 0));
+        assert_eq!(db.recovery(f, safe)?, (S::Completed, 1));
+        assert_eq!(db.recovery(f, pending)?, (S::Review, 0));
+        assert_eq!(db.recovery(g, cancelled)?, (S::Cancelled, 0));
+        assert_eq!(db.recovery(h, unknown)?, (S::Review, 0));
         assert_eq!(
             db.since(f.session, 0)?
                 .iter()
@@ -46,10 +46,10 @@ fn restart_completes_only_safe_work_once() -> Test {
                 .any(|e| e.body == "cancelled")
         );
         db.receipt(h, unknown, [7; 32])?;
-        assert_eq!(db.recovery(unknown)?, (S::Completed, 0));
+        assert_eq!(db.recovery(h, unknown)?, (S::Completed, 0));
     }
     let db = Store::open(d.path())?;
-    assert_eq!(db.recovery(unknown)?, (S::Completed, 0));
+    assert_eq!(db.recovery(h, unknown)?, (S::Completed, 0));
     assert_eq!(
         db.since(f.session, 0)?
             .iter()
@@ -93,8 +93,27 @@ fn retry_budget_survives_process_death() -> Test {
     }
     for _ in 0..2 {
         let db = Store::open(d.path())?;
-        assert_eq!(db.recovery(id)?, (S::Halted, 3));
+        assert_eq!(db.recovery(f, id)?, (S::Halted, 3));
         assert_eq!(db.since(f.session, 0)?.len(), 1);
     }
+    Ok(())
+}
+
+#[test]
+fn commands_with_same_action_across_turns_are_distinct() -> Test {
+    let d = tempfile::tempdir()?;
+    let db = Store::open(d.path())?;
+    let a = start(&db)?;
+    let b = start(&db)?;
+    let key = ActionId::fresh();
+    db.intent(a, key)?;
+    db.intent(b, key)?;
+    db.receipt(a, key, [9; 32])?;
+    drop(db);
+    let db = Store::open(d.path())?;
+    assert_eq!(db.since(b.session, 0)?.len(), 1);
+    assert_eq!(db.recovery(a, key)?, (S::Completed, 0));
+    assert_eq!(db.recovery(b, key)?, (S::Review, 0));
+    db.receipt(b, key, [8; 32])?;
     Ok(())
 }
