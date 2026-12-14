@@ -1,6 +1,6 @@
 //! Local schema activation. Binary download and signature verification belong
 //! to the launcher. Never fabricate a DownloadVerified event for a DB change.
-mod resume;
+pub(crate) mod resume;
 use crate::{Error, Result, store::Store};
 use hex_core::{ContentDigest, sha256, upgrade_recovery::*};
 pub use resume::RecoveryStatus;
@@ -365,6 +365,8 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "worktree_trash",
         "worktree_history",
         "resume_checkpoints",
+        "recovery_resolutions",
+        "browser_dispatch",
         "command_heads",
         "command_receipts",
         "outbox_effects",
@@ -687,4 +689,33 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
             Err(e)
         }
     }
+}
+
+pub(crate) fn status(store: &Store) -> Result<hex_protocol::UpgradeStatusSnapshot> {
+    let state: State = serde_json::from_slice(&read(&store.root.join("upgrade-state.json"))?)
+        .map_err(|_| Error::Invalid)?;
+    // The socket is published only after commit. The launcher does not
+    // persist a trial timeout or disk precheck on a committed activation.
+    let Phase::Committed {
+        active_ver,
+        committed_at_ms,
+    } = state.phase
+    else {
+        return Err(Error::Stale);
+    };
+    if state.schema_version != 1 || active_ver != VERSION {
+        return Err(Error::Stale);
+    }
+    let committed_at_ms =
+        hex_protocol::SafeU64::new(committed_at_ms).map_err(|_| Error::Invalid)?;
+    Ok(hex_protocol::UpgradeStatusSnapshot {
+        current_version: VERSION.into(),
+        phase: hex_protocol::UpgradePhase::Committed {
+            active_version: active_ver,
+            committed_at_ms,
+        },
+        trial_timeout_ms: hex_protocol::SafeU64::ZERO,
+        snapshot_precheck: None,
+        updated_at_ms: committed_at_ms,
+    })
 }

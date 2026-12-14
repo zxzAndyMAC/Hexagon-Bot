@@ -80,7 +80,7 @@ fn cold_index_concurrent_reversed_responses_idle_and_rss() -> Test {
     let d = tempfile::tempdir()?;
     let (gate, s) = host()?;
     let db = Store::open(d.path())?;
-    let cfg = config();
+    let cfg = scoped_config(&db, &gate, &s, d.path())?;
     let host = db.mcp(&gate, &s, &cfg)?;
     host.cache(index())?;
     assert_eq!(host.pid()?, None);
@@ -148,7 +148,7 @@ fn isolated_bindings_and_crashes_fail_closed_without_echoes() -> Test {
             },
         )
     };
-    let mut a = config();
+    let mut a = scoped_config(&db, &gate, &s, d.path())?;
     a.credential = Some(Arc::new(bind()?));
     let c = db.mcp(&gate, &s, &a)?;
     c.cache(index())?;
@@ -160,14 +160,14 @@ fn isolated_bindings_and_crashes_fail_closed_without_echoes() -> Test {
         Err(hex_daemon::Error::Denied)
     ));
     assert_eq!(count.load(SeqCst), 1);
-    let mut b = config();
+    let mut b = scoped_config(&db, &gate, &s, d.path())?;
     b.credential = Some(Arc::new(bind()?));
     let second = db.mcp(&gate, &s, &b)?;
     assert!(second.tools()?.is_empty());
     second.cache(index())?;
     let pid = second.call("run", json!("pid"))?;
     assert_ne!(c.call("run", json!("pid"))?, pid);
-    let mut third = config();
+    let mut third = scoped_config(&db, &gate, &s, d.path())?;
     third.workspace = None;
     let other = db.mcp(&gate, &s, &third)?;
     other.cache(index())?;
@@ -179,7 +179,7 @@ fn isolated_bindings_and_crashes_fail_closed_without_echoes() -> Test {
     assert!(matches!(c.state()?, McpServerState::Tripped { .. }));
     assert_eq!(second.call("run", json!("pid"))?, pid);
     assert_ne!(other.call("run", json!("pid"))?, pid);
-    let mut lower = config();
+    let mut lower = scoped_config(&db, &gate, &s, d.path())?;
     lower.policy = AutonomyPolicy::new(L1, L3);
     let low = db.mcp(&gate, &s, &lower)?;
     low.cache(index())?;
@@ -198,7 +198,7 @@ fn seventeenth_call_hits_backpressure_while_active_calls_survive_idle_deadline()
     let (gate, s) = host()?;
     let meter = Arc::new(Meter::default());
     db.mcp_metrics(meter.clone(), 1)?;
-    let mut cfg = config();
+    let mut cfg = scoped_config(&db, &gate, &s, d.path())?;
     let ready = d.path().join("ready");
     let release = d.path().join("release");
     cfg.args
@@ -248,7 +248,7 @@ fn session_rotation_reaps_only_the_revoked_identity() -> Test {
     let challenge = gate.challenge()?;
     let proof = AppKey::new([11; 32]).prove(challenge.bytes());
     let b = gate.accept(challenge, &proof)?;
-    let cfg = config();
+    let cfg = scoped_config(&db, &gate, &a, d.path())?;
     let first = db.mcp(&gate, &a, &cfg)?;
     let second = db.mcp(&gate, &b, &cfg)?;
     first.cache(index())?;
@@ -287,12 +287,12 @@ fn blocked_start_cannot_hide_automatic_idle_or_rss_and_late_dispatch() -> Test {
         let meter = Arc::new(Meter::default());
         db.mcp_metrics(meter.clone(), 2)?;
         let (gate, a) = host()?;
-        let cfg = config();
+        let cfg = scoped_config(&db, &gate, &a, d.path())?;
         let first = db.mcp(&gate, &a, &cfg)?;
         first.cache(index())?;
         let pid = first.call("run", json!("pid"))?.as_u64().ok_or("pid")? as u32;
         let b = connection(&gate)?;
-        let mut second = config();
+        let mut second = scoped_config(&db, &gate, &a, d.path())?;
         let marker = d.path().join("dispatched");
         second.args[3] = SCRIPT.replace("  x=q", "  open(sys.argv[1],'w').close()\n  x=q");
         second.args.push(marker.display().to_string());
@@ -349,7 +349,7 @@ fn opt_in_shares_only_proven_app_identity_across_business_sessions() -> Test {
     let one = db.session(Target::Direct(bot), None)?;
     let two = db.session(Target::Direct(bot), None)?;
     assert_ne!(one, two);
-    let mut cfg = config();
+    let mut cfg = scoped_config(&db, &gate, &a, d.path())?;
     cfg.workspace = None;
     let first = db.shared_mcp(&gate, &a, one, &cfg)?;
     first.cache(index())?;
@@ -372,14 +372,14 @@ fn opt_in_shares_only_proven_app_identity_across_business_sessions() -> Test {
     assert!(other.tools()?.is_empty());
     other.cache(index())?;
     assert_ne!(other.call("run", json!("pid"))?, pid);
-    let mut low = config();
+    let mut low = scoped_config(&db, &gate, &a, d.path())?;
     low.workspace = None;
     low.policy = AutonomyPolicy::new(L1, L3);
     let low_client = db.shared_mcp(&gate, &a, one, &low)?;
     assert!(low_client.tools()?.is_empty());
     low_client.cache(index())?;
     assert!(low_client.call("run", json!("pid")).is_err());
-    let mut credential = config();
+    let mut credential = scoped_config(&db, &gate, &a, d.path())?;
     credential.workspace = None;
     credential.credential = Some(Arc::new(Credential::bind(
         hex_core::SecretRefScheme::Keychain,
@@ -387,7 +387,7 @@ fn opt_in_shares_only_proven_app_identity_across_business_sessions() -> Test {
         |_| Err(hex_daemon::Error::Denied),
     )?));
     assert!(db.shared_mcp(&gate, &b, two, &credential).is_err());
-    let scoped = config();
+    let scoped = scoped_config(&db, &gate, &a, d.path())?;
     assert!(db.shared_mcp(&gate, &b, two, &scoped).is_err());
     let private = db.mcp(&gate, &b, &cfg)?;
     private.cache(index())?;
@@ -413,7 +413,7 @@ fn starting_reservation_counts_against_cap_and_index_change_cancels_spawn() -> T
     let db = Store::open(d.path())?;
     db.mcp_metrics(Arc::new(Meter::default()), 1)?;
     let (gate, s) = host()?;
-    let mut cfg = config();
+    let mut cfg = scoped_config(&db, &gate, &s, d.path())?;
     let (ready, start) = mpsc::channel();
     let (go, wait) = mpsc::channel();
     let wait = Mutex::new(wait);
@@ -431,7 +431,7 @@ fn starting_reservation_counts_against_cap_and_index_change_cancels_spawn() -> T
     )?));
     let starting = db.mcp(&gate, &s, &cfg)?;
     starting.cache(index())?;
-    let other_cfg = config();
+    let other_cfg = scoped_config(&db, &gate, &s, d.path())?;
     let other = db.mcp(&gate, &s, &other_cfg)?;
     other.cache(index())?;
     std::thread::scope(|pool| -> Test {
@@ -491,7 +491,7 @@ fn timed_out_callback_cannot_spawn_or_free_capacity_early() -> Test {
     let db = Store::open(d.path())?;
     db.mcp_metrics(Arc::new(Meter::default()), 1)?;
     let (gate, s) = host()?;
-    let mut cfg = config();
+    let mut cfg = scoped_config(&db, &gate, &s, d.path())?;
     let (go, wait) = mpsc::channel();
     let wait = Mutex::new(wait);
     let (done, returned) = mpsc::channel();
@@ -509,7 +509,7 @@ fn timed_out_callback_cannot_spawn_or_free_capacity_early() -> Test {
     )?));
     let starting = db.mcp(&gate, &s, &cfg)?;
     starting.cache(index())?;
-    let other_cfg = config();
+    let other_cfg = scoped_config(&db, &gate, &s, d.path())?;
     let other = db.mcp(&gate, &s, &other_cfg)?;
     other.cache(index())?;
     assert!(matches!(
@@ -567,7 +567,7 @@ fn replacing_program_during_resolution_denies_launch() -> Test {
     let root = tempfile::tempdir()?;
     let db = Store::open(root.path())?;
     let (gate, s) = host()?;
-    let mut cfg = config();
+    let mut cfg = scoped_config(&db, &gate, &s, root.path())?;
     let program = root.path().join("server");
     symlink(&cfg.program, &program)?;
     cfg.program = program.clone();
@@ -800,4 +800,32 @@ fn last_grant_reaped_before_completion_preserves_delivery_and_successor() -> Tes
         })?;
     }
     Ok(())
+}
+#[test]
+fn scope_alone_cannot_mint_mcp_authority() -> Test {
+    let d = tempfile::tempdir()?;
+    let db = Store::open(d.path())?;
+    let (gate, s) = host()?;
+    assert!(db.mcp(&gate, &s, &config()).is_err());
+    Ok(())
+}
+
+fn scoped_config(
+    db: &Store,
+    gate: &AuthGate,
+    s: &Session,
+    path: &std::path::Path,
+) -> Result<Server, Box<dyn std::error::Error>> {
+    let w = db.bind_directory(gate, s, path)?;
+    let digest = w
+        .scope_id()
+        .ok_or("scope")?
+        .as_str()
+        .strip_prefix("dir-")
+        .ok_or("directory")?;
+    let mut cfg = config();
+    cfg.workspace = Some(WorkspaceScopeId::from_digest(
+        digest.parse().map_err(|_| "digest")?,
+    ));
+    Ok(cfg)
 }

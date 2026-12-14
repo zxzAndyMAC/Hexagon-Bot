@@ -21,10 +21,37 @@ pub(crate) fn fingerprint(path: &Path) -> Result<String> {
 }
 
 pub(crate) struct Selection {
+    pub(crate) path: std::path::PathBuf,
     scope: WorkspaceScope,
     directory: String,
 }
 
+// Compare canonical path components, not raw string prefixes: /var/folders
+// and names such as .ssh-project are ordinary project locations.
+fn permitted(path: &Path, home: &Path) -> bool {
+    path != home
+        && !["/", "/var", "/private/var"]
+            .iter()
+            .any(|p| path == Path::new(p))
+        && ![
+            "/System",
+            "/Library",
+            "/etc",
+            "/private/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/var/db",
+            "/var/root",
+            "/private/var/db",
+            "/private/var/root",
+        ]
+        .iter()
+        .any(|p| path.starts_with(p))
+        && ![".ssh", ".gnupg", ".aws", ".kube", ".hexagon"]
+            .iter()
+            .any(|p| path.starts_with(home.join(p)))
+}
 impl AuthGate {
     pub(crate) fn select(&self, session: &Session, raw: &str) -> Result<Selection> {
         self.select_with(session, raw, |path| Resolved::resolve(Some(path)))
@@ -49,6 +76,11 @@ impl AuthGate {
             return Err(Error::Invalid);
         }
         let selected = path.canonicalize().map_err(|_| Error::Invalid)?;
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or(Error::Denied)?)
+            .canonicalize()?;
+        if !permitted(&selected, &home) {
+            return Err(Error::Denied);
+        }
         let directory = fingerprint(&selected).map_err(|_| Error::Invalid)?;
         let resolved = resolve(&selected).map_err(|_| Error::Invalid)?;
         if path.canonicalize()? != selected || directory != fingerprint(&selected)? {
@@ -61,6 +93,7 @@ impl AuthGate {
         }
         self.consume(session, session.id, Op::Write, permit)?;
         Ok(Selection {
+            path: selected,
             directory,
             scope: describe(&id)?,
         })
@@ -142,6 +175,21 @@ pub(crate) fn generation(db: &Connection, id: &WorkspaceScopeId) -> Result<Strin
     Ok(db.query_row(
         "SELECT generation FROM workspace_bindings WHERE scope=?",
         [id.as_str()],
+        |r| r.get(0),
+    )?)
+}
+pub(crate) fn selected(
+    db: &Connection,
+    id: &WorkspaceScopeId,
+    expected: &str,
+    directory: &str,
+) -> Result<bool> {
+    if generation(db, id)? != expected {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_paths WHERE generation=? AND directory=?)",
+        [expected, directory],
         |r| r.get(0),
     )?)
 }
@@ -361,4 +409,177 @@ mod tests {
         reject(&session);
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod policy {
+    use super::*;
+    use proptest::prelude::*;
+    #[test]
+    fn component_boundaries() {
+        let home = Path::new("/Users/fixture");
+        for p in [
+            "/",
+            "/System",
+            "/Library/x",
+            "/usr",
+            "/etc/x",
+            "/private/etc/x",
+            "/bin",
+            "/sbin/foo",
+            "/var",
+            "/private/var",
+            "/var/db",
+            "/private/var/root/x",
+            "/Users/fixture",
+        ] {
+            assert!(!permitted(Path::new(p), home));
+        }
+        for p in [
+            "/var/folders/demo",
+            "/private/var/folders",
+            "/tmp",
+            "/Volumes",
+            "/Users/fixture/project",
+            "/usr2",
+            "/private/var/db2",
+        ] {
+            assert!(permitted(Path::new(p), home));
+        }
+    }
+    proptest! {
+        #![proptest_config(ProptestConfig{cases:64,rng_seed:proptest::test_runner::RngSeed::Fixed(0x21512026),..Default::default()})]
+        #[test]
+        fn home_alias_neighbours(prefix in prop::sample::select(vec![".ssh",".aws",".gnupg",".hexagon",".kube"]),suffix in "[a-z]{1,8}"){
+            let home=Path::new("/Users/fixture");
+            prop_assert!(!permitted(&home.join(prefix).join(&suffix),home));
+            let near=home.join(format!("{prefix}{suffix}"));prop_assert!(permitted(&near,home));
+        }
+    }
+}
+
+impl Store {
+    /// Trusted embedded hosts use the same selection and registration as
+    /// the native picker. A scope digest by itself never authorizes a path.
+    pub fn bind_directory(
+        &self,
+        gate: &AuthGate,
+        session: &Session,
+        path: &Path,
+    ) -> Result<WorkspaceScope> {
+        let selection = gate.select(session, path.to_str().ok_or(Error::Invalid)?)?;
+        self.db.write(move |db| selection.register(db))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_rebind_never_revives_memory_or_pool_clients() -> Result<()> {
+    use crate::{
+        ids::BackendId,
+        mcp::{Server, Tool},
+        memory::Domain::*,
+        store::Target,
+    };
+    use hex_core::{AutonomyLevel::*, AutonomyPolicy, sha256};
+    // The native shared API consumes an actual cwd grant. Isolate cwd from
+    // other tests (including parallel user-facing wire tests).
+    if std::env::var_os("HX_REBIND_FIXTURE").is_none() {
+        let home = tempfile::tempdir()?;
+        let work = home.path().join("work");
+        std::fs::create_dir(&work)?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .current_dir(work)
+            .env("HOME", home.path())
+            .env("HX_REBIND_FIXTURE", "1")
+            .args([
+                "--exact",
+                "auth::workspace::native_rebind_never_revives_memory_or_pool_clients",
+            ])
+            .status()?;
+        assert!(result.success());
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let store = Store::open(root.path())?;
+    let gate = AuthGate::new([7; 32]);
+    let s = gate.session(true);
+    let cwd = std::env::current_dir()?;
+    let scope = store.bind_directory(&gate, &s, &cwd)?;
+    let id = scope.scope_id().ok_or(Error::Invalid)?.clone();
+    let digest = id
+        .as_str()
+        .strip_prefix("dir-")
+        .ok_or(Error::Invalid)?
+        .parse()
+        .map_err(|_| Error::Invalid)?;
+    let bot = store.bot(&[BackendId::fresh()])?;
+    let grant = NativeGrant::cwd(&store)?;
+    let session = store.session(Target::Direct(bot), Some(Resolved::resolve(Some(&cwd))?))?;
+    grant.attach(&store, session)?;
+    let m = store.memory(session, bot)?;
+    let keep = m.save(Instruction, "keep", None)?;
+    let one = m.save(Workspace, "visible", None)?;
+    let two = m.save(Workspace, "deleted", None)?;
+    m.delete(Workspace, two)?;
+    let cfg=Server{program:"/usr/bin/python3".into(),args:vec!["-I".into(),"-u".into(),"-c".into(),r#"import sys,json,os
+for line in sys.stdin:
+ q=json.loads(line)
+ if "id" not in q:continue
+ v=dict(protocolVersion="2025-03-26",capabilities=dict(tools={}),serverInfo=dict(name="local",version="1")) if q['method']=='initialize' else os.getpid()
+ print(json.dumps(dict(jsonrpc="2.0",id=q["id"],result=v)),flush=True)"#.into()],workspace:Some(hex_core::WorkspaceScopeId::from_digest(digest)),policy:AutonomyPolicy::new(L3,L2),rss_limit:134217728,credential:None};
+    let clients = [
+        store.mcp(&gate, &s, &cfg)?,
+        store.shared_mcp(&gate, &s, session, &cfg)?,
+    ];
+    let launch = |client: &crate::mcp::Client<'_>| -> Result<_> {
+        client.cache(vec![Tool {
+            name: "run".into(),
+            description: "fixture".into(),
+            schema_sha256: sha256(b"{}").to_hex(),
+            minimum_tier: 2,
+        }])?;
+        client.call("run", serde_json::Value::Null)?;
+        client.pid()?.ok_or(Error::Stopped)
+    };
+    let pids = [launch(&clients[0])?, launch(&clients[1])?];
+    assert_ne!(pids[0], pids[1]);
+    let scope = id.clone();
+    let old = store.db.write(move |db| {
+        let g = generation(db, &scope)?;
+        revoke(db, &scope)?;
+        Ok(g)
+    })?;
+    let denied = || -> Result<()> {
+        for c in &clients {
+            assert!(c.tools().is_err());
+            assert!(c.call("run", serde_json::Value::Null).is_err());
+        }
+        assert!(m.save(Workspace, "late", None).is_err());
+        assert!(m.delete(Workspace, one).is_err());
+        assert!(m.undo(Workspace, two).is_err());
+        assert_eq!(
+            m.search(None)?
+                .into_iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>(),
+            [keep]
+        );
+        Ok(())
+    };
+    denied()?;
+    assert!(store.mcp(&gate, &s, &cfg).is_err());
+    assert!(store.shared_mcp(&gate, &s, session, &cfg).is_err());
+    store.bind_directory(&gate, &s, &cwd)?;
+    let new = store.mcp(&gate, &s, &cfg)?;
+    let fresh = launch(&new)?;
+    store.mcp.evict_workspace(id.as_str(), &old)?;
+    for pid in pids {
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+    assert_eq!(new.pid()?, Some(fresh));
+    denied()
 }

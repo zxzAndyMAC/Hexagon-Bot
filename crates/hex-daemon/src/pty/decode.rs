@@ -37,6 +37,9 @@ pub struct Decoder {
 }
 impl Decoder {
     pub fn feed(&mut self, bytes: &[u8], now: LogicalTime) -> Frame {
+        self.parse(bytes, now, false)
+    }
+    pub(super) fn parse(&mut self, bytes: &[u8], now: LogicalTime, wire: bool) -> Frame {
         use State::*;
         let mut out = Frame::default();
         for &b in bytes {
@@ -45,6 +48,11 @@ impl Decoder {
                 (Plain, b) => {
                     if b >= 32 && b != 127 || matches!(b, 9 | 10 | 13 | 8) {
                         self.screen.put(b, &mut out.text)
+                    } else if wire {
+                        // Preserve plain C0 data in the JSON stream. ESC, OSC
+                        // and CSI are parsed separately and never replayed.
+                        // The screen, Guide and persistent tail remain filtered.
+                        out.text.push(b);
                     }
                     Plain
                 }

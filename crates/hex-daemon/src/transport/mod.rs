@@ -277,6 +277,8 @@ use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
+    resources: wire::Resources,
+    host: HostServices,
     online: Option<wire::Online>,
     providers: wire::Providers,
     backends: std::sync::Mutex<wire::DiscoveryCache>,
@@ -313,6 +315,7 @@ impl Kernel {
         let mut client = [0; 32];
         socket.read_exact(&mut client)?;
         socket.write_all(self.gate.server_mac(&client, &nonce).as_ref())?;
+        let _connection = self.resources.browser.connected()?;
         let result = self.dispatch(socket, &session, &mut wake);
         self.cua.disconnect(session.subject(), None);
         self.gate.revoke(&session)?;
@@ -567,7 +570,20 @@ pub fn serve_observed_loopback(
         Some(LiveSource::Live(providers)),
     )
 }
+pub use wire::{HostServices, HumanReview};
+pub fn serve_host(root: &Path, key: [u8; 32], services: HostServices) -> Result<()> {
+    serve_configured(
+        root,
+        key,
+        None,
+        Box::new(crate::platform::Protected),
+        || true,
+        Default::default(),
+        Some(LiveSource::Host(Box::new(services))),
+    )
+}
 enum LiveSource {
+    Host(Box<HostServices>),
     Socket(UnixStream),
     Live(wire::Providers),
 }
@@ -580,6 +596,9 @@ fn serve_configured(
     cua: CuaSupervisor,
     generator: Option<LiveSource>,
 ) -> Result<()> {
+    // Parentage is a lifecycle signal only. Authority still comes from
+    // the application key and a successful challenge on every channel.
+    let launcher = nix::unistd::getppid();
     match fs::DirBuilder::new().mode(0o700).create(root) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}
@@ -612,7 +631,12 @@ fn serve_configured(
     let logs = logs::Logs::new(root, enabled, main.clone())?;
     let changes = wire::Changes::default();
     cua.attach(changes.clone())?;
+    let mut host = HostServices::default();
     let (generator, providers) = match generator {
+        Some(LiveSource::Host(services)) => {
+            host = *services;
+            (None, Default::default())
+        }
         Some(LiveSource::Live(p)) => (None, p),
         Some(LiveSource::Socket(s)) => (Some(s), Default::default()),
         None => (None, Default::default()),
@@ -624,6 +648,8 @@ fn serve_configured(
         .flatten();
     let _reaper = crate::scm::Reaper::start(main.clone())?;
     let kernel = Arc::new(Kernel {
+        resources: Default::default(),
+        host,
         epoch,
         backends: Default::default(),
         cua,
@@ -665,7 +691,11 @@ fn serve_configured(
             PollFd::new(listener.as_fd(), PollFlags::POLLIN),
             PollFd::new(stop.as_fd(), PollFlags::POLLIN),
         ];
-        match poll(&mut fds, PollTimeout::NONE) {
+        if nix::unistd::getppid() != launcher {
+            break;
+        }
+        match poll(&mut fds, 250_u16) {
+            Ok(0) => continue,
             Err(nix::errno::Errno::EINTR) => continue,
             Err(_) => return Err(Error::Stopped),
             Ok(_) => {}

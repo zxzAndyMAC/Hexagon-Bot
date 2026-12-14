@@ -13,6 +13,11 @@ type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
 fn home() -> Test<TempDir> {
     Ok(tempfile::tempdir_in("/tmp")?)
 }
+fn project(h: &TempDir) -> Test<PathBuf> {
+    let dir = h.path().join("work");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
 struct Daemon(Child, PathBuf);
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -381,7 +386,7 @@ fn logical_workspace_history_uses_common_dir_without_directory_authority() -> Te
     let mut c = d.client()?;
     let a = c.bind(&h.path().join("repo"))?;
     assert_eq!(a.scope_id(), logical.scope_id());
-    let b = c.bind(h.path())?;
+    let b = c.bind(&project(&h)?)?;
     let id = c.direct()?;
     assert!(
         matches!(c.query(Q::ListSessions{search:Some("demo".into()),limit:Some(1)})?,R::SessionList{sessions} if sessions[0].session_id==id)
@@ -470,7 +475,7 @@ fn shared_worktree_memory_tombstone_and_redaction() -> Test {
         Err(ErrorCode::UnboundWorkspaceMemoryDenied)
     );
     let repo = c.bind(&h.path().join("repo"))?;
-    let other = c.bind(h.path())?;
+    let other = c.bind(&project(&h)?)?;
     c.cmd(C::BindWorkspace {
         session_id: id.clone(),
         workspace: repo.clone(),
@@ -930,7 +935,7 @@ fn scoped_diagnostics_hot_switch_export_and_free() -> Test {
     let mut p = d.client()?;
     assert!(!c.logs()?.enabled);
     let id = c.direct()?;
-    let w = c.bind(h.path())?;
+    let w = c.bind(&project(&h)?)?;
     let scope = w.scope_id().cloned();
     c.cmd(C::BindWorkspace {
         session_id: id.clone(),
@@ -3482,3 +3487,5 @@ mod demo;
 mod live;
 #[path = "wire/native.rs"]
 mod native;
+#[path = "wire/wave.rs"]
+mod wave;

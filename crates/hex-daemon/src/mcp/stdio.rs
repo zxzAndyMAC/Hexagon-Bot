@@ -64,14 +64,17 @@ impl Worker {
     }
     pub fn send(
         &self,
-        name: &str,
+        name: Option<&str>,
         args: Value,
         dispatch: Dispatch,
     ) -> Result<mpsc::Receiver<Result<Value>>> {
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
-        let bytes = frame(
-            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
-        )?;
+        let bytes = frame(match name {
+            Some(name) => {
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})
+            }
+            None => json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}),
+        })?;
         let (reply, rx) = mpsc::channel();
         self.tx
             .as_ref()
@@ -125,7 +128,10 @@ fn deliver(
 ) -> Option<std::io::Result<usize>> {
     // Resolve Git and SQLite outside all short delivery locks. Recheck
     // on first byte, after pressure, and at the only executable boundary.
-    if recheck_scope && !dispatch.allowed() {
+    // A successful unbind must linearize outside an authorized pipe write.
+    // Do not hold a pool lock here or while consulting the writer.
+    let _boundary = dispatch.boundary.read().ok()?;
+    if (recheck_scope || dispatch.workspace.is_some()) && !dispatch.allowed() {
         return None;
     }
     #[cfg(test)]

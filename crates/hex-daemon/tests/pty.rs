@@ -29,7 +29,9 @@ use uuid::Uuid;
 type Test = Result<(), Box<dyn std::error::Error>>;
 #[test]
 fn real_pty_backpressure_express_keys_exit_and_restart() -> Test {
-    let dir = tempfile::tempdir()?;
+    let dir = tempfile::Builder::new()
+        .permissions(<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700))
+        .tempdir()?;
     let id = Uuid::now_v7();
     let gate = AuthGate::new([7; 32]);
     let c = gate.challenge()?;
@@ -66,7 +68,9 @@ fn real_pty_backpressure_express_keys_exit_and_restart() -> Test {
 }
 #[test]
 fn cancelled_or_disconnected_pty_reaps_term_resistant_descendant() -> Test {
-    let dir = tempfile::tempdir()?;
+    let dir = tempfile::Builder::new()
+        .permissions(<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700))
+        .tempdir()?;
     let gate = AuthGate::new([7; 32]);
     let c = gate.challenge()?;
     let proof = AppKey::new([7; 32]).prove(c.bytes());
@@ -156,7 +160,9 @@ proptest! {
 }
 #[test]
 fn raw_probe_replies_once_and_tail_rejects_cross_block_secrets() -> Test {
-    let dir = tempfile::tempdir()?;
+    let dir = tempfile::Builder::new()
+        .permissions(<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700))
+        .tempdir()?;
     let gate = AuthGate::new([7; 32]);
     let c = gate.challenge()?;
     let proof = AppKey::new([7; 32]).prove(c.bytes());
@@ -238,4 +244,36 @@ fn revision_invalid_double_escape_st_preserves_visible_suffix() {
         assert_eq!(text, b"visible");
         assert!(matches!(events.as_slice(),[Event::Status(s)] if s.state=="working"));
     }
+}
+
+#[test]
+fn history_checks_parent_mode_and_preserves_private_wal_on_reopen() -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("terminal.sqlite");
+    let gate = AuthGate::new([19; 32]);
+    let challenge = gate.challenge()?;
+    let proof = AppKey::new([19; 32]).prove(challenge.bytes());
+    let session = gate.accept(challenge, &proof)?;
+    let id = Uuid::now_v7();
+    let permit = || gate.issue(&session, id, Op::Run, Duration::from_secs(5));
+    for mode in [0o755, 0o700, 0o700] {
+        let db = Store::open(dir.path())?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode))?;
+        let terminal = Terminal::open(&db, &gate, &session, id, permit()?);
+        assert_eq!(dir.path().metadata()?.permissions().mode() & 0o777, mode);
+        if mode != 0o700 {
+            assert!(terminal.is_err() && !file.exists());
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        } else {
+            let mut terminal = terminal?;
+            assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+            let mode: String =
+                rusqlite::Connection::open(&file)?
+                    .query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            assert_eq!(mode, "wal");
+            terminal.stop()?;
+        }
+    }
+    Ok(())
 }

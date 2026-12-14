@@ -104,6 +104,16 @@ impl AuthGate {
         hmac::verify(&self.key.0, c.bytes(), proof).map_err(|_| Error::Denied)?;
         Ok(self.session(true))
     }
+    pub(crate) fn host_session(
+        &self,
+        s: &Session,
+        slot: &std::sync::OnceLock<Session>,
+    ) -> Result<()> {
+        self.application(s)?;
+        let app = slot.get_or_init(|| self.session(true));
+        self.application(app)?;
+        Ok(())
+    }
     fn session(&self, local: bool) -> Session {
         Session {
             gate: self.id,
@@ -271,5 +281,77 @@ impl AuthGate {
         .map_err(|_| Error::Denied)?;
         plan.accept(s.id, generation, proof)?;
         Ok(plan)
+    }
+}
+
+// This permit is local, short lived and consumed inside the writer after
+// comparing the reviewed native fence. It cannot authorize tool execution.
+pub(crate) struct ResolveRecoveryOp;
+pub(crate) struct RecoveryPermit {
+    permit: Authorized<Uuid, ResolveRecoveryOp>,
+    lifetime: std::sync::Weak<Mutex<Option<u64>>>,
+}
+impl AuthGate {
+    pub(crate) fn review_recovery(
+        &self,
+        s: &Session,
+        checkpoint: Uuid,
+        review: impl FnOnce() -> Result<()>,
+    ) -> Result<RecoveryPermit> {
+        let generation = self.local_generation(s)?;
+        review()?;
+        Ok(RecoveryPermit {
+            lifetime: s.lifetime(),
+            permit: Authorized {
+                subject: s.id,
+                generation,
+                scope: checkpoint,
+                op: ResolveRecoveryOp,
+                until: Instant::now() + Duration::from_secs(30),
+            },
+        })
+    }
+}
+impl RecoveryPermit {
+    pub(crate) fn consume(self, subject: Uuid, checkpoint: Uuid) -> Result<()> {
+        let live = self.lifetime.upgrade().ok_or(Error::Denied)?;
+        let p = self.permit;
+        if p.subject != subject
+            || p.scope != checkpoint
+            || Instant::now() >= p.until
+            || *live.lock().map_err(|_| Error::Denied)? != Some(p.generation)
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use proptest::prelude::*;
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x21_2026_1214),
+            failure_persistence: None,
+            ..Default::default()
+        })]
+        #[test]
+        fn checkpoint_requires_exact_principal_and_live_generation(
+            same_subject in any::<bool>(),same_target in any::<bool>(),
+            revoked in any::<bool>(),approved in any::<bool>()
+        ) {
+            let gate=AuthGate::new([29;32]);
+            let s=gate.session(true);
+            let target=Uuid::now_v7();
+            let token=gate.review_recovery(&s,target,||if approved{Ok(())}else{Err(Error::Denied)});
+            if revoked {prop_assert!(gate.revoke(&s).is_ok());}
+            let subject=if same_subject{s.subject()}else{gate.session(true).subject()};
+            let id=if same_target{target}else{Uuid::now_v7()};
+            prop_assert_eq!(token.and_then(|p|p.consume(subject,id)).is_ok(),
+                approved && same_target && same_subject && !revoked);
+        }
     }
 }
