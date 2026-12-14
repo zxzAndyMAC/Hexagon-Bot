@@ -1234,6 +1234,11 @@ fn open_project(
         )
     })
     .map_err(cmd_err)?;
+    // 发布翻转默认写行（R2-FLIP）：open_project 是生产打开漏斗之一
+    // （其余两处=core setup 创建收尾/open_existing）。壳层只转发调用，
+    // 策略本体在 core。写失败即打开失败——静默留在 legacy 使 owner
+    // 不知自己未在 dogfood  kernel，fail-closed 方向。
+    wb.apply_release_flip_default().map_err(cmd_err)?;
     let control = open_control_at_generation(&dir, &wb, generation)?;
     wb.tasks.set_diag_scope(control.diagnostic_scope());
     attach_delta_hook(&app, &wb, &control.identity());

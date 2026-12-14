@@ -97,12 +97,24 @@ pub fn classify_route(
 /// per-agent inflight 双向检查（spec §4.1）：任一侧持有即 typed 拒绝。
 /// legacy 侧=无收束 turn_started（execution.rs 同型 root_turn_id 关联）；
 /// kernel 侧=kernel_turns 非终态行。
+/// 防混线（spec §4.3，R2-FLIP 实证捕获）：events 扫描必须排除
+/// source='kernel' 投影行——exporter 翻译的 turn_started/turn_finished
+/// 是 UI 读模型不是 operational 对象：(a) 投影行永无 root_turn_id 收束链
+/// （execution_self 触发器只对 execution_facts 非空的 legacy 原生行点火），
+/// 不排除则 kernel turn 完成后投影 turn_started 永久无收束=幻影 inflight，
+/// 同 agent 此后一切 admission  typed 拒绝（flipback_midflight 测试红证据）；
+/// (b) kernel turn 的持有事实由 kernel_turns 非终态权威承载
+/// （kernel_inflight_only），投影行参与 operational 判别本身就是
+/// spec §4.3「legacy operational 不得把 kernel 来源行当操作对象」的
+/// READ 面穿越——B3 枚举原扫 UPDATE/DELETE 写面，本件是 admission
+/// operational read 面的同族新审计点。
 pub fn inflight_conflict(db: &crate::db::Db, project_id: &str, agent_id: &str) -> bool {
     let legacy_inflight: i64 = db
         .conn()
         .query_row(
             "SELECT COUNT(*) FROM events s
              WHERE s.project_id=?1 AND s.agent_id=?2 AND s.kind='turn_started'
+             AND (s.source IS NULL OR s.source!='kernel')
              AND NOT EXISTS (SELECT 1 FROM events c WHERE c.project_id=s.project_id
                              AND c.root_turn_id=s.id AND c.kind IN ('turn_finished','turn_failed'))",
             [project_id, agent_id],
@@ -714,5 +726,40 @@ impl super::Workbench {
             return Ok(None);
         }
         self.reconcile_kernel_residues().map(Some)
+    }
+
+    /// 发布翻转默认写行（rearch-r2-spec §194(b) 发布翻转施工，R2-FLIP 批次）：
+    /// 全项目/新项目默认 mode off→internal_kernel 的显式批量写行形态——
+    /// 「解释变更（无行即 kernel）」被否决（脆弱：INV-A11 absent=off 是安全
+    /// 方向纪律，缺行语义翻转使缺证据状态不再 fail-closed）；显式写行
+    /// 可审计（updated_by='release-flip' 与 owner 手动 flip 的 'owner'
+    /// 区分）可回滚（owner set_kernel_mode('off') 写行后即决——本函数
+    /// 只在**行缺席**时写，永不动既有行）。
+    /// 挂载点=生产漏斗三处：setup 创建收尾/open_existing/src-tauri
+    /// open_project——evaluation host/replay/scenario/for_test/裸 open()
+    /// 等 harness 构造路径不写（诊断打开真实项目不得有配置副作用，
+    /// 这是 open_scoped 全量写被否决的决定性论据）。逐项目独立 state.db
+    /// 架构下不存在一次性批量的物理时点，lazy-at-open 是唯一诚实形状。
+    /// 返回 true=本次写行（首开后翻转生效），false=行已在（幂等 no-op）。
+    pub fn apply_release_flip_default(&self) -> Result<bool, ApiError> {
+        // 单行 UPSERT 免 probe-write TOCTOU：并发双开同项目时裸 INSERT
+        // 主键冲突会把第二个 opener fail-closed 误伤（缺席探测+写两行
+        // 序的检查-写窗口真实存在）。DO NOTHING+影响行数返真——行已在
+        // （owner flip 过/前次已写/并发者先写）一律 no-op 不覆盖。
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let written = self
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO kernel_runtime_modes(project_id,mode,mode_r2,updated_by,updated_wall_ms)
+                 VALUES(?1,'off','internal_kernel','release-flip',?2)
+                 ON CONFLICT(project_id) DO NOTHING",
+                rusqlite::params![self.project_id, now_ms],
+            )
+            .map_err(|e| ApiError::KernelAdmission(format!("release_flip_write:{e}")))?;
+        Ok(written > 0)
     }
 }

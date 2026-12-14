@@ -1877,6 +1877,15 @@ where
         let rb = rollback.take().expect("rollback snapshot present");
         return Err(rollback_error(e.into(), rb));
     }
+    // 发布翻转（rearch-r2-spec §194(b)，R2-FLIP）：新项目创建默认
+    // internal_kernel——显式写行形态，可审计可回滚。行缺席是本路径
+    // 必然（新建库），写失败按 rollback 纪律整单拒绝：创建成功但路由
+    // 默认未生效是静默分叉，比拒绝更糟。
+    if let Err(e) = wb.apply_release_flip_default() {
+        drop(wb);
+        let rb = rollback.take().expect("rollback snapshot present");
+        return Err(rollback_error(e.into(), rb));
+    }
     // 工作台对象已经在手里。壳层随后才把它装进窗口；这一步失败则命令报错，
     // 界面不得因为本回调而进入工作台。
     on_step(CreateStep::OpenProject);
@@ -1907,7 +1916,12 @@ pub fn open_existing(dir: impl AsRef<Path>) -> Result<Workbench, SetupError> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("project");
-    Ok(Workbench::open(dir, name, &[], pack)?)
+    let wb = Workbench::open(dir, name, &[], pack)?;
+    // 发布翻转（R2-FLIP）：存量项目重开时 lazy 批量写行——逐项目独立
+    // state.db 架构下不存在一次性批量的物理时点。行已在（owner 手动
+    // flip 过或前次已写）即 no-op，owner 选择永不被覆盖。
+    wb.apply_release_flip_default()?;
+    Ok(wb)
 }
 
 /// 目录在成为项目之前就已经有条目，且还不是工作台。空目录、还不存在的

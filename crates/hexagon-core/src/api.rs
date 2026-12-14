@@ -2673,15 +2673,16 @@ impl Workbench {
                 return Err(ApiError::KernelAdmission(code.into()));
             }
             kernel_seam::KernelRoute::Legacy => {
-                // spec §4.1 line 188「反之亦然」：internal_kernel 项目里被
-                // 判别进 legacy 的 admission（PM/resume/continuation 类），
-                // kernel 侧非终态 turn 持有同 agent 同样 typed 拒绝——
-                // per-agent 串行双向同律。off 项目 kernel_turns 恒空检查
-                // 自然 vacuous，无需特判。
-                if kernel_seam::effective_kernel_mode(&self.db, &self.project_id)
-                    == "internal_kernel"
-                    && kernel_seam::kernel_inflight_only(&self.db, &self.project_id, aid)
-                {
+                // spec §4.1 line 188「反之亦然」：被判别进 legacy 的
+                // admission（PM/resume/continuation 类或 off 路由），kernel
+                // 侧非终态 turn 持有同 agent 同样 typed 拒绝——per-agent
+                // 串行双向同律。**mode guard 移除（R2-FLIP 实证捕获）**：
+                // flip off 不杀在飞 kernel turn（turn ownership freeze
+                // §4.1/§6.5）——off 不等于 kernel 侧无持有，guard 使
+                // flip-back 窗口同 agent 双侧并发成真洞（owner dogfood
+                // 保险丝面）。off 项目 kernel_turns 恒空检查自然 vacuous，
+                // 无条件读成本即零。
+                if kernel_seam::kernel_inflight_only(&self.db, &self.project_id, aid) {
                     return Err(ApiError::KernelAdmission(format!(
                         "inflight_turn_exists:{aid}"
                     )));

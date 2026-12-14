@@ -1037,3 +1037,284 @@ fn flipflop_budget_consumption_visible_across_mode_flips() {
         "flip-flop union must reject at cap boundary—blindness to either era is the overcharge hole: {result:?}"
     );
 }
+
+/// 发布翻转保险丝实证（spec §6.5「回退不可逆点：无」的产品兑现 + §4.1
+/// turn ownership freeze）。R2-FLIP 批次件 2：owner dogfood 的回退必须
+/// 有实证不是只有 spec 宣言。形状：kernel turn **真在飞**时 flip off——
+/// 翻转点由 provider 在模型 HTTP 调用体内执行（模型效应在飞正是崩溃/
+/// 翻转最关键窗口，比「turn 间隙翻转」严格更强）：
+/// (1) 在飞 kernel turn 不随开关迁移——终身 kernel-owned 跑完
+///     terminal/finished；
+/// (2) flip 后新 admission（不同 agent——per-agent 串行只锁同 agent，
+///     项目级并发合法）路由 legacy 不进 kernel 账本；
+/// (3) 再 flip on 重复进出自幂等（§6.5 明文：mode 切换不重置 epoch）——
+///     epoch 不重 commit；
+/// (4) 两纪元时间线连续（exporter drain 后同表见两纪元）。
+/// harness 注：Workbench 非 Sync（单连接 Db）不能跨线程共享跑并发
+/// turn——provider 内翻转反而更贴近真实时序。in-flight 非空不触发
+/// 维护扫描的编排判别已由 set_kernel_mode_flip_off_triggers_maintenance_reconcile
+/// 钉死（spec §4.2(b)），本测不重复。被否决的替代：permission_wait 挂起
+/// 作在飞态——P5a seam 同步轮询把持久 permission_wait 收敛 typed Failed
+/// （kernel_seam.rs:507 批次边界声明），挂起态在 seam 层不可继续，不是
+/// 本证据要的「跑到 finished」形状。
+#[test]
+fn flipback_midflight_kernel_turn_completes_and_reentry_idempotent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 首次调用时在模型效应在飞点执行 owner flip off（直写 SQL 同其他
+    // seam 测的 mode 写面纪律——set_kernel_mode 的维护扫描判别在专测），
+    // 之后所有调用立即返回文本。
+    struct FlipOffProvider {
+        db_path: std::path::PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::provider::ModelProvider for FlipOffProvider {
+        fn complete(
+            &self,
+            _req: &crate::provider::ChatRequest,
+        ) -> Result<crate::provider::ChatResponse, crate::provider::ProviderError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let conn = rusqlite::Connection::open(&self.db_path).unwrap();
+                // WAL 并发写：kernel writer BEGIN IMMEDIATE 短事务可能持锁，
+                // 无 busy_timeout 即 SQLITE_BUSY 假阳性——等待是测试姿态
+                // 不是生产语义改动。
+                conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+                let flipped = conn
+                    .execute(
+                        "UPDATE kernel_runtime_modes SET mode_r2='off', updated_by='owner' WHERE project_id='p1'",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(flipped, 1, "mid-flight flip must land");
+            }
+            Ok(crate::turn::text_response("post-flip answer"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbench::open(
+        dir.path(),
+        "t",
+        &[
+            ("a0".to_string(), "dev".to_string()),
+            ("a1".to_string(), "dev".to_string()),
+        ],
+        None,
+    )
+    .unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "a1", false).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    wb.register_provider(
+        "default",
+        Arc::new(FlipOffProvider {
+            db_path: dir.path().join(".hexagon/state.db"),
+            calls: calls.clone(),
+        }),
+    );
+    set_kernel_mode(&wb.db, "internal_kernel");
+
+    // kernel turn：模型效应在飞中 flip off 发生（provider 内）——
+    // (1) 终身 kernel-owned 跑完 terminal/finished。
+    let outcome = wb.run_instance("a0", "kernel inflight work").unwrap();
+    assert_eq!(
+        outcome,
+        crate::turn::TurnOutcome::Finished,
+        "in-flight kernel turn must complete kernel-owned despite mid-flight flip off"
+    );
+    let (state, term): (String, Option<String>) = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT state, terminal_outcome FROM kernel_turns WHERE project_id='p1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "terminal");
+    assert_eq!(term.as_deref(), Some("finished"));
+    // flip 写面证据：在飞翻转落盘。
+    let mode: String = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT COALESCE(mode_r2, mode) FROM kernel_runtime_modes WHERE project_id='p1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mode, "off", "mid-flight flip must persist");
+
+    // (2) flip 后新 admission 路由 legacy：a1 turn 完成全链且不进
+    // kernel 账本。
+    let outcome = wb.run_instance("a1", "legacy era work").unwrap();
+    assert_eq!(
+        outcome,
+        crate::turn::TurnOutcome::Finished,
+        "post-flip admission must route legacy"
+    );
+    let kernel_turn_rows: i64 = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_turns WHERE project_id='p1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        kernel_turn_rows, 1,
+        "legacy-routed turn must not enter kernel ledger: {kernel_turn_rows}"
+    );
+
+    // (3) 再 flip on——重复进出自幂等：新 turn 回 kernel 路由，epoch
+    // 不重 commit（§6.5：mode 切换不重置 epoch）。
+    wb.set_kernel_mode("internal_kernel").unwrap();
+    let outcome = wb.run_instance("a0", "kernel reentry work").unwrap();
+    assert_eq!(outcome, crate::turn::TurnOutcome::Finished);
+    let conn = rusqlite::Connection::open(dir.path().join(".hexagon/state.db")).unwrap();
+    let epochs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_events WHERE kind='kernel_epoch_committed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        epochs, 1,
+        "re-flip must not re-commit epoch—idempotent reentry (§6.5): {epochs}"
+    );
+    let kernel_turn_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_turns WHERE project_id='p1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kernel_turn_rows, 2, "re-flipped turn must route kernel again");
+
+    // (4) 两纪元时间线连续：exporter drain 后 legacy 读模型同表见两纪元。
+    let _ = crate::kernel::exporter::drain(&conn, "p1").unwrap();
+    let timeline: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT author, COALESCE(source,'legacy') FROM messages WHERE project_id='p1' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        timeline.iter().any(|(_, s)| s == "kernel") && timeline.iter().any(|(_, s)| s != "kernel"),
+        "both eras must be continuous in one timeline after mid-flight flipback: {timeline:?}"
+    );
+}
+
+/// 反向串行闸 mode guard 洞回归（R2-FLIP 实证捕获）：flip off 后
+/// kernel in-flight turn 终身 kernel-owned 继续跑——off 模式下同 agent
+/// legacy admission 仍必须 typed 拒绝（spec §4.1「反之亦然」双向同律）。
+/// 原实现在 legacy 分支以 effective_mode==internal_kernel 为 kernel 侧
+/// 检查前置——off 即跳过=同 agent 双侧并发真洞。本测钉修复后形状：
+/// 路由进 legacy（mode off）但串行闸照读 kernel_turns。
+#[test]
+fn off_mode_legacy_admission_still_blocked_by_kernel_inflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbench::open(
+        dir.path(),
+        "t",
+        &[("a0".to_string(), "dev".to_string())],
+        None,
+    )
+    .unwrap();
+    crate::orchestra::write_agent_status(&wb.db, "p1", "a0", false).unwrap();
+    wb.register_provider(
+        "default",
+        Arc::new(ScriptedProvider::new(vec![crate::turn::text_response(
+            "should never be consumed",
+        )])),
+    );
+    // mode off（缺行即 off——INV-A11 自然形态）+合成 kernel 非终态持有。
+    wb.db
+        .conn()
+        .execute_batch(
+            "INSERT INTO kernel_turns(project_id,turn_id,agent_id,activation_root_turn_id,state,instruction,instruction_sha256,model_slot,resolution_json,resolution_sha256,initial_tools_json,initial_tools_sha256,continuation_index,round,next_message_seq,created_event_seq,updated_event_seq,created_wall_ms,updated_wall_ms)
+             VALUES('p1','kt-mid','a0','kt-mid','model_effect_active','x','x','default','{}','x','[]','x',0,0,1,0,0,0,0);",
+        )
+        .unwrap();
+    let result = wb.run_instance("a0", "must be serial rejected");
+    let err = result.expect_err("kernel in-flight must block same-agent legacy admission even in off mode");
+    assert!(
+        err.to_string().contains("inflight_turn_exists"),
+        "typed serial rejection expected: {err}"
+    );
+}
+
+/// 发布翻转默认写行（apply_release_flip_default）单元面：
+/// (1) 行缺席→写 mode='off'/mode_r2='internal_kernel'/updated_by='release-flip'
+///     审计三元组，返 true；
+/// (2) 行已在→no-op 返 false 且**永不覆盖**——owner 手动 flip off 的
+///     选择在重开/重复调用后原样保留（可回滚承诺的机制本体）；
+/// (3) 幂等——第二次调用返 false，行数恒 1。
+#[test]
+fn release_flip_default_write_audit_noop_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let wb = Workbench::open(
+        dir.path(),
+        "t",
+        &[("a0".to_string(), "dev".to_string())],
+        None,
+    )
+    .unwrap();
+    // (1) 缺席→写。
+    assert!(wb.apply_release_flip_default().unwrap());
+    let (mode, mode_r2, updated_by): (String, String, String) = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT mode, mode_r2, updated_by FROM kernel_runtime_modes WHERE project_id='p1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(mode, "off");
+    assert_eq!(mode_r2, "internal_kernel");
+    assert_eq!(
+        updated_by, "release-flip",
+        "审计可区分 owner 手动 flip 与发布翻转批量写行"
+    );
+    // (3) 幂等。
+    assert!(!wb.apply_release_flip_default().unwrap());
+    let n: i64 = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM kernel_runtime_modes WHERE project_id='p1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    // (2) owner 手动 flip off 后——重调不写不覆盖。直写 SQL 模拟 owner
+    // 行（set_kernel_mode 真路径在空项目会触发维护扫描 boot 未配置
+    // 项目——那属于专测面，本测只钉「行已在即 no-op」）。
+    wb.db
+        .conn()
+        .execute(
+            "UPDATE kernel_runtime_modes SET mode_r2='off', updated_by='owner' WHERE project_id='p1'",
+            [],
+        )
+        .unwrap();
+    assert!(!wb.apply_release_flip_default().unwrap());
+    let (mode_r2, updated_by): (String, String) = wb
+        .db
+        .conn()
+        .query_row(
+            "SELECT mode_r2, updated_by FROM kernel_runtime_modes WHERE project_id='p1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(mode_r2, "off", "owner 选择永不被批量写行覆盖");
+    assert_eq!(updated_by, "owner");
+}
