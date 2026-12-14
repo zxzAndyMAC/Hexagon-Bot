@@ -195,3 +195,47 @@ fn projections_revalidate_undo_and_replacement_and_skip_clean_rewrites() -> Test
     assert_eq!(file.metadata()?.ino(), md.metadata()?.ino());
     Ok(())
 }
+
+#[test]
+fn bound_workspaces_remain_private_across_reopen_until_explicit_global_write() -> Test {
+    let dir = tempfile::tempdir()?;
+    let left = tempfile::tempdir()?;
+    let right = tempfile::tempdir()?;
+    let db = Store::open(dir.path())?;
+    let bot = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
+    let a = db.session(
+        Target::Direct(bot),
+        Some(WorkspaceScope::resolve(Some(left.path()))?),
+    )?;
+    let b = db.session(
+        Target::Direct(bot),
+        Some(WorkspaceScope::resolve(Some(right.path()))?),
+    )?;
+    let id = db
+        .memory(a, bot)?
+        .save(Domain::Workspace, "orchard", None)?;
+    db.memory(b, bot)?.save(Domain::Workspace, "coast", None)?;
+    assert!(
+        db.memory(a, bot)?
+            .save(Domain::UserPreference, "orchard", Some(id))
+            .is_err()
+    );
+    drop(db);
+    let db = Store::open(dir.path())?;
+    for (mine, local, hidden) in [(a, "orchard", "coast"), (b, "coast", "orchard")] {
+        let view = db.memory(mine, bot)?;
+        assert_eq!(view.search(None)?.len(), 1);
+        assert_eq!(view.search(Some(local))?[0].body, local);
+        assert!(view.search(Some(hidden))?.is_empty());
+    }
+    db.memory(a, bot)?
+        .save(Domain::UserPreference, "metric units", None)?;
+    drop(db);
+    let db = Store::open(dir.path())?;
+    for mine in [a, b] {
+        let view = db.memory(mine, bot)?;
+        assert_eq!(view.search(None)?.len(), 2);
+        assert_eq!(view.search(Some("metric"))?[0].body, "metric units");
+    }
+    Ok(())
+}

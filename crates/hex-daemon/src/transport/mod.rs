@@ -85,16 +85,18 @@ pub enum Request {
     Group(Vec<BotId>),
     WorkspaceGroup(Vec<BotId>),
     Begin(SessionId, BotId),
-    Login(Uuid),
+    Login(BackendId),
     PreviewInstall,
     Install(Uuid),
     CloseGuide,
+    GuideReport,
     ReadGuide,
     WriteGuide,
-    SaveSecret(Uuid),
-    DeleteSecret(Uuid),
-    Inspect(Agent, Uuid, bool),
-    Bind(Uuid, Pin),
+    SaveSecret(BackendId),
+    DeleteSecret(BackendId),
+    Revoke(BackendId),
+    Inspect(Agent, BackendId, bool),
+    Bind(BackendId, Pin),
     Start(Fence, Mode),
     StartWithCredential(Fence, Mode),
     RunCapabilities(Fence),
@@ -120,8 +122,11 @@ pub enum Request {
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     Stopped(Termination),
+    Revoked(Revocation),
     Capabilities(crate::platform::Capabilities),
     Pending,
+    GuideEof,
+    GuideError,
     InstallDetails {
         confirmation: Uuid,
         source: String,
@@ -137,9 +142,11 @@ pub enum Reply {
     Rejected,
     Started(Fence),
     Suspended(Fence),
+    CleanupPending(Fence),
     Events(Vec<Event>),
     Committed(i64),
     BatchRejected,
+    Batch(BatchAck),
 }
 fn send(io: &mut impl Transport, value: &impl Serialize) -> Result<()> {
     io.transmit(&serde_json::to_vec(value).map_err(|_| Error::Invalid)?)
@@ -156,7 +163,22 @@ fn prepare(socket: &UnixStream) -> Result<()> {
     Ok(())
 }
 use std::collections::VecDeque;
-pub struct Client(UnixStream, VecDeque<Reply>);
+/// Delta ordinals start at 1 on each authenticated connection. Explicit
+/// membership handles interleaving and rejected gaps in the same fence.
+#[derive(Serialize, Deserialize)]
+pub struct BatchAck {
+    pub fence: Fence,
+    pub deltas: Vec<u64>,
+    pub committed: Option<i64>,
+}
+impl BatchAck {
+    fn legacy(self) -> Reply {
+        self.committed
+            .map(Reply::Committed)
+            .unwrap_or(Reply::BatchRejected)
+    }
+}
+pub struct Client(UnixStream, VecDeque<BatchAck>, u64);
 impl Client {
     pub fn connect(path: &Path, key: &AppKey) -> Result<Self> {
         let mut socket = UnixStream::connect(path)?;
@@ -168,21 +190,25 @@ impl Client {
         let mut ack = [0; 32];
         socket.read_exact(&mut ack)?;
         key.verify_server(&client, &nonce, &ack)?;
-        Ok(Self(socket, VecDeque::new()))
+        Ok(Self(socket, VecDeque::new(), 0))
     }
     pub fn ping(&mut self, frame: ClientFrame) -> Result<ServerFrame> {
         send(&mut self.0, &frame)?;
         self.response()
     }
     pub fn delta(&mut self, f: Fence, text: &str) -> Result<()> {
-        send(&mut self.0, &Request::Delta(f, text.into()))
+        self.submit_delta(f, text).map(|_| ())
+    }
+    pub fn submit_delta(&mut self, f: Fence, text: &str) -> Result<u64> {
+        let id = self.2.checked_add(1).ok_or(Error::Invalid)?;
+        send(&mut self.0, &Request::Delta(f, text.into()))?;
+        self.2 = id;
+        Ok(id)
     }
     fn response<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
         loop {
             let bytes = self.0.receive()?;
-            if let Ok(ack @ (Reply::Committed(_) | Reply::BatchRejected)) =
-                serde_json::from_slice::<Reply>(&bytes)
-            {
+            if let Ok(Reply::Batch(ack)) = serde_json::from_slice::<Reply>(&bytes) {
                 if self.1.len() >= 256 {
                     return Err(Error::Invalid);
                 }
@@ -192,20 +218,37 @@ impl Client {
             return serde_json::from_slice(&bytes).map_err(|_| Error::Invalid);
         }
     }
-    pub fn batch(&mut self) -> Result<Reply> {
-        if let Some(reply) = self.1.pop_front() {
-            Ok(reply)
-        } else {
-            recv(&mut self.0)
+    fn read_batch(&mut self) -> Result<BatchAck> {
+        match recv(&mut self.0)? {
+            Reply::Batch(ack) => Ok(ack),
+            _ => Err(Error::Invalid),
         }
     }
-    pub fn request(&mut self, r: &Request) -> Result<Reply> {
-        send(&mut self.0, r)?;
-        if matches!(r, Request::Delta(..)) {
-            self.batch()
-        } else {
-            self.response()
+    pub fn batch_ack(&mut self) -> Result<BatchAck> {
+        match self.1.pop_front() {
+            Some(ack) => Ok(ack),
+            None => self.read_batch(),
         }
+    }
+    pub fn batch(&mut self) -> Result<Reply> {
+        Ok(self.batch_ack()?.legacy())
+    }
+    pub fn request(&mut self, r: &Request) -> Result<Reply> {
+        if let Request::Delta(f, text) = r {
+            let id = self.submit_delta(*f, text)?;
+            loop {
+                let ack = self.read_batch()?;
+                if ack.fence == *f && ack.deltas.contains(&id) {
+                    return Ok(ack.legacy());
+                }
+                if self.1.len() >= 256 {
+                    return Err(Error::Invalid);
+                }
+                self.1.push_back(ack);
+            }
+        }
+        send(&mut self.0, r)?;
+        self.response()
     }
 }
 
@@ -215,8 +258,9 @@ use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
+    cleanup_check: fn() -> bool,
     vault: crate::platform::Vault<crate::platform::LocalStore>,
-    accounts: std::sync::Mutex<std::collections::HashMap<Uuid, crate::platform::SecretHandle>>,
+    accounts: std::sync::Mutex<std::collections::HashMap<BackendId, onboarding::Account>>,
     installer: Option<Preview>,
     owners: Owners,
     gate: AuthGate,
@@ -246,13 +290,14 @@ impl Kernel {
     fn dispatch(&self, io: &mut impl Transport, s: &Session, wake: &mut impl Write) -> Result<()> {
         let mut runtime = Runtime::new(self, s);
         let mut batches = Batches::default();
+        let mut ordinal = 0_u64;
         // On EOF retain all complete deltas, never a partial wire frame.
         let result = (|| loop {
             batches.flush(self, s, io, false)?;
             let deadline = batches
                 .0
                 .front()
-                .map(|(at, ..)| at.saturating_duration_since(Instant::now()));
+                .map(|batch| batch.at.saturating_duration_since(Instant::now()));
             if !io.readable(deadline)? {
                 continue;
             }
@@ -277,8 +322,16 @@ impl Kernel {
                     return Ok(());
                 }
                 Ok(Request::Delta(f, part)) => {
-                    if batches.push(f, part).is_err() {
-                        send(io, &Reply::BatchRejected)?;
+                    ordinal = ordinal.checked_add(1).ok_or(Error::Invalid)?;
+                    if batches.push(f, part, ordinal).is_err() {
+                        send(
+                            io,
+                            &Reply::Batch(BatchAck {
+                                fence: f,
+                                deltas: vec![ordinal],
+                                committed: None,
+                            }),
+                        )?;
                     }
                 }
                 Ok(Request::ReadGuide) => runtime.read_guide(io)?,
@@ -299,13 +352,19 @@ impl Kernel {
 // Preserve first-arrival ordering between slots, and keep independent
 // deadlines. A slow sender cannot extend an existing window.
 #[derive(Default)]
-struct Batches(VecDeque<(Instant, Fence, String)>);
+struct Batches(VecDeque<PendingBatch>);
+struct PendingBatch {
+    at: Instant,
+    fence: Fence,
+    text: String,
+    deltas: Vec<u64>,
+}
 impl Batches {
-    fn push(&mut self, f: Fence, part: String) -> Result<()> {
-        let previous = self.0.iter_mut().find(|(_, active, _)| *active == f);
+    fn push(&mut self, f: Fence, part: String, id: u64) -> Result<()> {
+        let previous = self.0.iter_mut().find(|b| b.fence == f);
         let mut next = previous
             .as_ref()
-            .map(|row| row.2.clone())
+            .map(|row| row.text.clone())
             .unwrap_or_default();
         next.push_str(&part);
         if next.len() > 16384
@@ -314,10 +373,18 @@ impl Batches {
             return Err(Error::Invalid);
         }
         if let Some(row) = previous {
-            row.2 = next
+            if row.deltas.len() >= 256 {
+                return Err(Error::Invalid);
+            }
+            row.text = next;
+            row.deltas.push(id);
         } else if self.0.len() < 16 {
-            self.0
-                .push_back((Instant::now() + Duration::from_millis(50), f, next))
+            self.0.push_back(PendingBatch {
+                at: Instant::now() + Duration::from_millis(50),
+                fence: f,
+                text: next,
+                deltas: vec![id],
+            })
         } else {
             return Err(Error::Denied);
         }
@@ -328,14 +395,23 @@ impl Batches {
         while self
             .0
             .front()
-            .is_some_and(|(at, ..)| all || Instant::now() >= *at)
+            .is_some_and(|b| all || Instant::now() >= b.at)
         {
-            let (_, f, text) = self.0.pop_front().ok_or(Error::Invalid)?;
-            let ack = k
+            let PendingBatch {
+                fence: f,
+                text,
+                deltas,
+                ..
+            } = self.0.pop_front().ok_or(Error::Invalid)?;
+            let committed = k
                 .authorize(s, f.attempt.into(), Op::Write)
                 .and_then(|_| k.store.append(f, &text))
-                .map(Reply::Committed)
-                .unwrap_or(Reply::BatchRejected);
+                .ok();
+            let ack = Reply::Batch(BatchAck {
+                fence: f,
+                deltas,
+                committed,
+            });
             if delivery.is_ok() {
                 delivery = send(io, &ack);
             }
@@ -363,6 +439,19 @@ pub fn serve_with_store(
     installer: Option<Preview>,
     store: impl crate::platform::SecretStore + Send + Sync + 'static,
 ) -> Result<()> {
+    serve_configured(root, key, installer, Box::new(store), || true)
+}
+/// A trusted host may require extra evidence in addition to PGID disappearance.
+pub fn serve_with_cleanup_check(root: &Path, key: [u8; 32], check: fn() -> bool) -> Result<()> {
+    serve_configured(root, key, None, Box::new(crate::platform::Protected), check)
+}
+fn serve_configured(
+    root: &Path,
+    key: [u8; 32],
+    installer: Option<Preview>,
+    store: crate::platform::LocalStore,
+    cleanup_check: fn() -> bool,
+) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(root) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}
@@ -387,7 +476,8 @@ pub fn serve_with_store(
         fs::remove_file(&path)?;
     }
     let kernel = Arc::new(Kernel {
-        vault: crate::platform::Vault::new(Box::new(store)),
+        cleanup_check,
+        vault: crate::platform::Vault::new(store),
         accounts: Default::default(),
         installer,
         owners: Owners::default(),
@@ -457,8 +547,12 @@ impl Kernel {
             Request::Begin(session, bot) => Ok(Reply::Started(db.begin(session, bot)?)),
             Request::Inspect(agent, profile, system) => runtime.inspect(agent, profile, system),
             Request::Login(backend) => runtime.login(backend),
+            Request::GuideReport => Ok(Reply::Stopped(
+                runtime.guide_stop.take().ok_or(Error::Denied)?,
+            )),
             Request::CloseGuide => runtime.close_guide(),
-            Request::DeleteSecret(backend) => runtime.delete_secret(backend),
+            Request::DeleteSecret(backend) => runtime.delete_secret(backend, false),
+            Request::Revoke(backend) => runtime.delete_secret(backend, true),
             Request::PreviewInstall => runtime.preview(),
             Request::Install(id) => runtime.install(id),
             Request::Bind(backend, pin) => runtime.bind(backend, pin),
@@ -553,13 +647,14 @@ impl Request {
             | Undo(f, _, _) => (f.attempt.into(), Op::Write),
             Start(f, _) | StartWithCredential(f, _) => (f.attempt.into(), Op::Run),
             Account(u) => (u.attempt_id.into(), Op::Write),
-            Quota(id, _, _) | Bind(id, _) => (*id, Op::Write),
-            Inspect(_, id, _) => (*id, Op::Read),
-            Login(id) => (*id, Op::Login),
+            Quota(id, _, _) => (*id, Op::Write),
+            Bind(id, _) => ((*id).into(), Op::Write),
+            Inspect(_, id, _) => ((*id).into(), Op::Read),
+            Login(id) => ((*id).into(), Op::Login),
             Install(id) => (*id, Op::Install),
             PreviewInstall => (subject, Op::Install),
-            SaveSecret(id) | DeleteSecret(id) => (*id, Op::Keychain),
-            CloseGuide | WriteGuide | ReadGuide => (subject, Op::Login),
+            SaveSecret(id) | DeleteSecret(id) | Revoke(id) => ((*id).into(), Op::Keychain),
+            GuideReport | CloseGuide | WriteGuide | ReadGuide => (subject, Op::Login),
             Open { .. } | Workspace { .. } | Group(_) | WorkspaceGroup(_) | Shutdown => {
                 (subject, Op::Write)
             }
@@ -567,14 +662,17 @@ impl Request {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LeaderExit {
     pub code: Option<i32>,
     pub signal: Option<i32>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Termination {
+    pub reason: crate::platform::StopReason,
+    pub protocol_cancel: crate::platform::ProtocolCancel,
+    pub eof: bool,
     pub leader_exit: Option<LeaderExit>,
     pub group_cleanup: crate::platform::Cleanup,
     pub cleanup: crate::platform::Cleanup,
@@ -583,6 +681,9 @@ impl From<crate::platform::StopReport> for Termination {
     fn from(report: crate::platform::StopReport) -> Self {
         use std::os::unix::process::ExitStatusExt;
         Self {
+            reason: report.reason,
+            protocol_cancel: report.protocol_cancel,
+            eof: report.eof,
             leader_exit: report.leader_exit.map(|status| LeaderExit {
                 code: status.code(),
                 signal: status.signal(),
@@ -594,10 +695,27 @@ impl From<crate::platform::StopReport> for Termination {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Discovery {
+    pub observed_at: u64,
+    pub candidate_sources: Vec<crate::platform::CandidateSource>,
+    pub reason: crate::platform::InspectionReason,
     pub installation: Installation,
     pub auth: crate::platform::Auth,
     pub protocol: crate::platform::Protocol,
     pub profile: BackendId,
     pub adapter: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ConsumerStop {
+    pub fence: Fence,
+    pub cancelled: bool,
+    pub stop: Termination,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Revocation {
+    pub consumers: Vec<ConsumerStop>,
+    pub deleted: bool,
+    pub pending: bool,
 }

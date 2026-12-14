@@ -1,3 +1,4 @@
+use crate::ids::BackendId;
 use crate::{Error, Result};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -61,7 +62,7 @@ pub enum Protocol {
 pub struct Pin {
     fingerprint: [u8; 32],
     agent: Agent,
-    profile: Uuid,
+    profile: BackendId,
     adapter: u32,
 }
 pub struct AgentRef {
@@ -83,7 +84,26 @@ impl AgentRef {
         &self.path
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CandidateSource {
+    Path,
+    LocalBin,
+    Homebrew,
+    System,
+    UserTool,
+    Nvm,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InspectionReason {
+    PublisherUnverified,
+    NoCandidate,
+    SelectionRequired,
+    VerificationFailed,
+}
 pub struct Inspection {
+    pub observed_at: u64,
+    pub reason: InspectionReason,
+    pub candidate_sources: Vec<CandidateSource>,
     pub installation: Installation,
     pub auth: Auth,
     pub protocol: Protocol,
@@ -151,7 +171,7 @@ pub fn inspect(
     agent: Agent,
     home: &Path,
     path: &OsStr,
-    profile: Uuid,
+    profile: BackendId,
     adapter: u32,
     pin: Option<Pin>,
 ) -> Result<Inspection> {
@@ -159,6 +179,7 @@ pub fn inspect(
         return Err(Error::Invalid);
     }
     let mut dirs: Vec<_> = env::split_paths(path).filter(|p| p.is_absolute()).collect();
+    let path_len = dirs.len();
     dirs.extend(
         [
             ".local/bin",
@@ -180,7 +201,8 @@ pub fn inspect(
     let mut seen = HashSet::new();
     let mut candidates = vec![];
     let mut blocked = false;
-    for dir in dirs {
+    let mut candidate_sources = vec![];
+    for (index, dir) in dirs.into_iter().enumerate() {
         let Ok(path) = dir.join(agent.binary()).canonicalize() else {
             continue;
         };
@@ -196,6 +218,22 @@ pub fn inspect(
             blocked = true;
             continue;
         };
+        candidate_sources.push(if dir == Path::new("/opt/homebrew/bin") {
+            CandidateSource::Homebrew
+        } else if dir == Path::new("/usr/local/bin")
+            || dir == Path::new("/usr/bin")
+            || dir == Path::new("/bin")
+        {
+            CandidateSource::System
+        } else if index < path_len {
+            CandidateSource::Path
+        } else if dir == home.join(".local/bin") {
+            CandidateSource::LocalBin
+        } else if dir.starts_with(home.join(".nvm")) {
+            CandidateSource::Nvm
+        } else {
+            CandidateSource::UserTool
+        });
         candidates.push(AgentRef {
             path,
             pin: Pin {
@@ -219,6 +257,19 @@ pub fn inspect(
         _ => Installation::Ambiguous,
     };
     Ok(Inspection {
+        observed_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid)?
+            .as_millis()
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+        reason: match installation {
+            Installation::Available => InspectionReason::PublisherUnverified,
+            Installation::Missing => InspectionReason::NoCandidate,
+            Installation::Ambiguous => InspectionReason::SelectionRequired,
+            Installation::Blocked => InspectionReason::VerificationFailed,
+        },
+        candidate_sources,
         installation,
         auth: Auth::Unknown,
         protocol: Protocol::Unknown,
@@ -229,7 +280,7 @@ pub fn inspect(
 
 pub fn inspect_system(
     agent: Agent,
-    profile: Uuid,
+    profile: BackendId,
     adapter: u32,
     pin: Option<Pin>,
 ) -> Result<Inspection> {

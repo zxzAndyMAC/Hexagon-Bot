@@ -96,6 +96,14 @@ impl Store {
                 include_str!("main.sql"),
             )?,
         };
+        store.db.write(|db| {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cleanup_barriers(
+                id BLOB PRIMARY KEY NOT NULL,session_id BLOB NOT NULL,bot_id BLOB NOT NULL,
+                pgid INTEGER NOT NULL, UNIQUE(session_id,bot_id))",
+            )?;
+            Ok(())
+        })?;
         store.repair_memory()?;
         Ok(store)
     }

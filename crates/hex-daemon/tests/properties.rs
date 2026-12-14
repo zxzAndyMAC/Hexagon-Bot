@@ -130,15 +130,29 @@ proptest! {
         let mut seen=[false;2];
         let mut heads=[1,2];
         let request_id=RequestId::fresh();
+        let action=hex_daemon::ids::ActionId::fresh();
         let mut queue=schedule;
         // Equal virtual ticks execute in insertion order, without wall-clock sleeps.
-        queue.extend([(4,4),(5,0),(6,2),(6,3),(7,1)]);
+        queue.extend([(0,5),(1,6),(2,7),(3,8),(4,4),(5,0),(5,9),(6,2),(6,3),(7,1)]);
         queue.sort_by_key(|&(tick,_)|tick);
         for (tick,op) in queue{
             match op{
                 0 if tick<=4=>heads[0]=db.append(old,"before")?,
                 0=>prop_assert!(db.append(old,"stale").is_err()),
                 1=>heads[1]=db.append(peer,"peer")?,
+                5=>db.intent(old,action)?,
+                6=>db.intent(peer,action)?,
+                7=>{
+                    prop_assert!(db.receipt(peer,hex_daemon::ids::ActionId::fresh(),[1;32]).is_err());
+                    db.receipt(old,action,[1;32])?;
+                }
+                8=>db.receipt(peer,action,[2;32])?,
+                9=>{
+                    db.receipt(old,action,[1;32])?;
+                    prop_assert!(db.receipt(old,action,[2;32]).is_err());
+                    prop_assert!(db.intent(live,action).is_err());
+                    prop_assert_eq!(db.handoff(live.attempt)?.completed_tool_receipts,vec![(action,[1;32])]);
+                }
                 4=>{live=db.switch(old,Switch::RateLimited)?;heads[0]=db.since(s,0)?.last().ok_or(hex_daemon::Error::Invalid)?.seq;}
                 _=>{
                     let i=(op-2) as usize;
@@ -150,6 +164,8 @@ proptest! {
         }
         prop_assert_eq!(db.resume(live)?.through,heads[0]);
         prop_assert_eq!(db.resume(peer)?.through,heads[1]);
+        let other=db.switch(peer,Switch::RateLimited)?;
+        prop_assert_eq!(db.handoff(other.attempt)?.completed_tool_receipts,vec![(action,[2;32])]);
         for f in [old,peer]{prop_assert_eq!(ledger.output(f.attempt,Domain::Local)?,1);}
     }
 }

@@ -37,8 +37,23 @@ pub enum Cleanup {
     Partial,
     Unknown,
 }
+#[derive(PartialEq, Eq, Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum ProtocolCancel {
+    Unsupported,
+    NotRunning,
+}
+#[derive(PartialEq, Eq, Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum StopReason {
+    MayDetach,
+    UntrackedDescendants,
+    GroupUnconfirmed,
+    WaitFailed,
+}
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub struct StopReport {
+    pub protocol_cancel: ProtocolCancel,
+    pub reason: StopReason,
+    pub eof: bool,
     pub leader_exit: Option<ExitStatus>,
     /// Confirmation is limited to the owned process group. A process that
     /// creates another session cannot be tracked using a PGID.
@@ -79,6 +94,14 @@ impl RunRef {
             may_detach,
         })
     }
+    pub(crate) fn owned_group(&self) -> i32 {
+        self.group.as_raw()
+    }
+    // A persisted PGID is never authority to send a signal. Reuse may
+    // postpone a restart, but it cannot cause an unrelated process to die.
+    pub(crate) fn group_absent(group: i32) -> bool {
+        group > 1 && killpg(Pid::from_raw(group), None) == Err(Errno::ESRCH)
+    }
     pub fn mode(&self) -> Mode {
         Mode::LocalUser
     }
@@ -87,13 +110,40 @@ impl RunRef {
             && self.child.id() == self.group.as_raw() as u32
             && getpgid(Some(self.group)) == Ok(self.group)
     }
-    pub fn cancel(&mut self) -> StopReport {
-        self.stop()
+    /// No ACP target session or prompt is negotiated in this host. A
+    /// request-level cancel must never masquerade as terminating the CLI.
+    pub fn cancel(&mut self) -> ProtocolCancel {
+        if self.report.is_some() {
+            ProtocolCancel::NotRunning
+        } else {
+            ProtocolCancel::Unsupported
+        }
+    }
+    fn drain(&mut self, wait: Duration) -> bool {
+        let Some(output) = self.child.stdout.as_mut() else {
+            return false;
+        };
+        let until = Instant::now() + wait;
+        let mut scratch = zeroize::Zeroizing::new([0u8; 4096]);
+        loop {
+            match ready(output, PollFlags::POLLIN, until) {
+                Err(Error::Eof) => return true,
+                Err(_) => return false,
+                Ok(()) => match output.read(&mut *scratch) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                },
+            }
+        }
     }
     pub fn stop(&mut self) -> StopReport {
         if let Some(report) = self.report {
             return report;
         }
+        let protocol_cancel = self.cancel();
+        let drained = self.drain(Duration::from_millis(10));
+        self.child.stdin.take();
         // Do not try_wait during the grace interval. Reaping the leader
         // would release its PID and make a later group signal unsafe.
         let term = self.owns_group() && killpg(self.group, Signal::SIGTERM).is_ok();
@@ -117,7 +167,20 @@ impl RunRef {
         } else {
             Cleanup::Unknown
         };
+        let eof = drained || self.drain(Duration::from_millis(50));
+        self.child.stdout.take();
         let report = StopReport {
+            protocol_cancel,
+            eof,
+            reason: if leader_exit.is_none() {
+                StopReason::WaitFailed
+            } else if group_cleanup != Cleanup::Confirmed {
+                StopReason::GroupUnconfirmed
+            } else if self.may_detach {
+                StopReason::MayDetach
+            } else {
+                StopReason::UntrackedDescendants
+            },
             leader_exit,
             group_cleanup,
             cleanup: if self.may_detach || group_cleanup == Cleanup::Partial {
@@ -152,7 +215,7 @@ impl RunRef {
             ready(output, PollFlags::POLLIN, end)?;
             let n = output.read(&mut buf)?;
             if n == 0 {
-                return Err(Error::Stopped);
+                return Err(Error::Eof);
             }
             for &b in &buf[..n] {
                 if b == b'\n' {
@@ -172,15 +235,30 @@ impl RunRef {
     }
 }
 pub(super) fn ready(fd: &impl AsFd, flags: PollFlags, end: Instant) -> Result<()> {
-    let ms = end
-        .saturating_duration_since(Instant::now())
-        .as_millis()
-        .min(30000) as u16;
-    if ms == 0 || poll(&mut [PollFd::new(fd.as_fd(), flags)], ms).map_err(|_| Error::Stopped)? == 0
-    {
-        return Err(Error::Stopped);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let ms = left.as_nanos().div_ceil(1_000_000).min(30_000) as u16;
+        let mut fds = [PollFd::new(fd.as_fd(), flags)];
+        match poll(&mut fds, ms) {
+            Err(Errno::EINTR) | Ok(0) => continue,
+            Err(e) => return Err(std::io::Error::from_raw_os_error(e as i32).into()),
+            Ok(_) => {}
+        }
+        let state = fds[0].revents().ok_or(Error::Invalid)?;
+        if state.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
+            return Err(std::io::Error::other("descriptor error").into());
+        }
+        if state.contains(flags) {
+            return Ok(());
+        }
+        if state.contains(PollFlags::POLLHUP) {
+            return Err(Error::Eof);
+        }
+        return Err(Error::Invalid);
     }
-    Ok(())
 }
 impl Drop for RunRef {
     fn drop(&mut self) {
@@ -272,6 +350,10 @@ impl Host<'_> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Capabilities {
+    #[serde(rename = "targetReady")]
+    pub target_ready: bool,
+    #[serde(rename = "publisherVerified")]
+    pub publisher_verified: bool,
     pub mode: Mode,
     pub credential_pipe: bool,
     pub protocol: super::Protocol,
@@ -280,6 +362,10 @@ pub struct Capabilities {
 impl RunRef {
     pub fn capabilities(&self) -> Capabilities {
         Capabilities {
+            // ACP initialization alone cannot verify the publisher, user
+            // authentication or creation of a vendor target session.
+            target_ready: false,
+            publisher_verified: false,
             mode: self.mode(),
             credential_pipe: self.credential_pipe,
             protocol: super::Protocol::Unknown,

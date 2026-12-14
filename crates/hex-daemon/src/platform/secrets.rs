@@ -111,6 +111,9 @@ impl<B: SecretStore> Vault<B> {
         if handle.owner != host.session.subject() || handle.vault != self.id {
             return Err(Error::Denied);
         }
+        if !*handle.active.lock().map_err(|_| Error::Denied)? {
+            return Err(Error::Denied);
+        }
         host.gate
             .check(host.session, handle.purpose, Op::Keychain, &permit)?;
         Ok(CredentialRef {
@@ -140,13 +143,33 @@ impl<B: SecretStore> Vault<B> {
         Ok(f(&secret))
     }
     pub fn remove(&self, host: &Host<'_>, handle: SecretHandle, permit: Permit) -> Result<()> {
+        self.revoke(host, &handle, permit)?;
+        self.store.remove(handle.key)
+    }
+    pub(crate) fn revoke(
+        &self,
+        host: &Host<'_>,
+        handle: &SecretHandle,
+        permit: Permit,
+    ) -> Result<()> {
         if handle.owner != host.session.subject() || handle.vault != self.id {
             return Err(Error::Denied);
         }
         host.gate
             .consume(host.session, handle.purpose, Op::Keychain, permit)?;
         *handle.active.lock().map_err(|_| Error::Denied)? = false;
-        self.store.remove(handle.key)
+        Ok(())
+    }
+    pub(crate) fn erase_revoked(
+        &self,
+        host: &Host<'_>,
+        purpose: Uuid,
+        key: crate::ids::BackendId,
+        permit: Permit,
+    ) -> Result<()> {
+        host.gate
+            .consume(host.session, purpose, Op::Keychain, permit)?;
+        self.store.remove(key.into())
     }
 }
 

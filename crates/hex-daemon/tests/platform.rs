@@ -23,7 +23,7 @@ fn discovery_deduplicates_rejects_bad_signatures_and_invalidates_user_pin() -> T
     fs::create_dir(&path)?;
     symlink("missing", path.join("codex"))?;
     let path_list = std::env::join_paths([Path::new("relative"), &path])?;
-    let profile = Uuid::now_v7();
+    let profile = hex_daemon::ids::BackendId::fresh();
     let scan =
         |profile, version, pin| inspect(Agent::Codex, root, &path_list, profile, version, pin);
     assert_eq!(scan(profile, 1, None)?.installation, Installation::Missing);
@@ -51,7 +51,7 @@ fn discovery_deduplicates_rejects_bad_signatures_and_invalidates_user_pin() -> T
         Installation::Available
     );
     assert_eq!(
-        scan(Uuid::now_v7(), 1, Some(pin))?.installation,
+        scan(hex_daemon::ids::BackendId::fresh(), 1, Some(pin))?.installation,
         Installation::Ambiguous
     );
     assert_eq!(
@@ -76,7 +76,7 @@ fn fixture(root: &Path) -> Result<AgentRef, Box<dyn std::error::Error>> {
         Agent::Codex,
         root,
         std::ffi::OsStr::new(""),
-        Uuid::now_v7(),
+        hex_daemon::ids::BackendId::fresh(),
         1,
         None,
     )?
@@ -125,9 +125,18 @@ fn explicit_guide_requires_matching_purpose_and_private_tty() -> Test {
     assert!(host.login(&agent, permit(Op::Install)?).is_err());
     let mut guide = host.login(&agent, permit(Op::Login)?)?;
     let mut bytes = [0; 64];
+    assert!(matches!(
+        guide.read(&mut bytes, Duration::ZERO),
+        Err(hex_daemon::Error::Timeout)
+    ));
     let n = guide.read(&mut bytes, Duration::from_secs(2))?;
     assert!(bytes[..n].starts_with(b"fixture-tty"));
     assert_eq!(guide.stop().cleanup, Cleanup::Partial);
+    assert!(matches!(
+        guide.read(&mut bytes, Duration::from_millis(50)),
+        Err(hex_daemon::Error::Eof)
+    ));
+    assert!(guide.write(b"x").is_err());
     let release = Release::codex("1.2.3", [1; 32])?;
     assert!(release.preview(agent.path(), dir.path()).is_err());
     assert!(Release::codex("../../bad", [1; 32]).is_err());
@@ -207,7 +216,9 @@ fn timeout_and_kill_escalation_are_scoped_to_the_owned_group() -> Test {
             .exchange(2, b"{}", Duration::from_millis(25))
             .is_err()
     );
-    let stopped = stubborn.cancel();
+    assert_eq!(stubborn.cancel(), ProtocolCancel::Unsupported);
+    let stopped = stubborn.stop();
+    assert_eq!(stubborn.cancel(), ProtocolCancel::NotRunning);
     assert_eq!(
         stopped.leader_exit.and_then(|s| s.signal()),
         Some(nix::libc::SIGKILL)
@@ -216,8 +227,9 @@ fn timeout_and_kill_escalation_are_scoped_to_the_owned_group() -> Test {
         peer.exchange(1, b"{}", Duration::from_secs(2))?["result"],
         true
     );
-    assert_eq!(peer.cancel().group_cleanup, Cleanup::Confirmed);
-    assert_eq!(peer.cancel().cleanup, Cleanup::Unknown);
+    assert_eq!(peer.cancel(), ProtocolCancel::Unsupported);
+    assert_eq!(peer.stop().group_cleanup, Cleanup::Confirmed);
+    assert_eq!(peer.stop().cleanup, Cleanup::Unknown);
     Ok(())
 }
 

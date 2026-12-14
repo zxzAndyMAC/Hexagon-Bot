@@ -39,9 +39,14 @@ impl Store {
     /// Returning the next fence is the dispatch boundary. No callback can
     /// observe the proposed generation while SQLite still holds the write lock.
     pub fn switch(&self, old: Fence, why: Switch) -> Result<Fence> {
-        self.transition(old, why, false)
+        self.transition(old, why, None)
     }
-    pub(crate) fn transition(&self, old: Fence, why: Switch, managed: bool) -> Result<Fence> {
+    pub(crate) fn transition(
+        &self,
+        old: Fence,
+        why: Switch,
+        managed: Option<i32>,
+    ) -> Result<Fence> {
         self.db
             .write(move |db| {
                 check(db, old)?;
@@ -128,7 +133,11 @@ impl Store {
                     "INSERT INTO handoffs VALUES(?,?,?)",
                     params![Uuid::now_v7(), next.attempt, frozen],
                 )?;
-                if managed {
+                if let Some(group) = managed {
+                    db.execute(
+                        "INSERT INTO cleanup_barriers VALUES(?,?,?,?)",
+                        params![Uuid::now_v7(), old.session, old.bot, group],
+                    )?;
                     db.execute(
                         "UPDATE attempts SET status='sync_pending' WHERE id=?",
                         [next.attempt],
@@ -161,17 +170,27 @@ fn head(db: &Connection, f: Fence) -> Result<i64> {
 }
 impl Store {
     pub fn synced(&self, f: Fence, native: Uuid, through: i64) -> Result<()> {
+        self.complete_import(f, Some(native), through)
+    }
+    pub(crate) fn complete_import(
+        &self,
+        f: Fence,
+        native: Option<Uuid>,
+        through: i64,
+    ) -> Result<()> {
         self.db.write(move |db| {
             if through != head(db, f)? {
                 return Err(Error::Stale);
             }
-            db.execute(
-                "INSERT INTO backend_bindings VALUES(?,?,?,?,?,?) ON
+            if let Some(native) = native {
+                db.execute(
+                    "INSERT INTO backend_bindings VALUES(?,?,?,?,?,?) ON
                  CONFLICT(session_id,bot_id,backend_id) DO UPDATE SET
                  native_session_id=excluded.native_session_id,
                  synced_through_seq=excluded.synced_through_seq",
-                params![Uuid::now_v7(), f.session, f.bot, f.backend, native, through],
-            )?;
+                    params![Uuid::now_v7(), f.session, f.bot, f.backend, native, through],
+                )?;
+            }
             db.execute(
                 "UPDATE attempts SET status='running' WHERE id=? AND status='sync_pending'",
                 [f.attempt],
@@ -211,6 +230,59 @@ impl Store {
 }
 
 impl Store {
+    pub(crate) fn cleanup_barrier(&self, f: Fence) -> Result<Option<i32>> {
+        self.db.call(move |db| {
+            check_identity(db, f)?;
+            Ok(db
+                .query_row(
+                    "SELECT pgid FROM cleanup_barriers WHERE session_id=? AND bot_id=?",
+                    params![f.session, f.bot],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+    pub(crate) fn confirmed(&self, f: Fence, group: i32) -> Result<()> {
+        self.db.write(move |db| {
+            check_identity(db, f)?;
+            if db.execute(
+                "DELETE FROM cleanup_barriers WHERE session_id=? AND bot_id=? AND pgid=?",
+                params![f.session, f.bot, group],
+            )? != 1
+            {
+                return Err(Error::Stale);
+            }
+            Ok(())
+        })
+    }
+    /// A new OS process has no prefix, even when an earlier process had
+    /// acknowledged this exact head. Fence writes before attempting import.
+    pub(crate) fn prepare_import(&self, f: Fence) -> Result<Resume> {
+        self.db.write(move |db| {
+            let through = head(db, f)?;
+            let mut rebuild = if f.epoch > 0 {Some(Box::new(capsule(db, f.attempt)?))} else {None};
+            let receipts:Vec<(ActionId,[u8;32])> = db.prepare(
+                "SELECT action_key,digest FROM effects WHERE turn_id=? AND status='Committed' ORDER BY rowid"
+            )?.query_map([f.turn], |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            // Effects can complete after the switch without a new message.
+            // Update only the import copy, keeping the original capsule frozen.
+            if !receipts.is_empty() {
+                if rebuild.is_none() {
+                    let scope=db.query_row("SELECT workspace_scope_id FROM sessions WHERE id=?", [f.session], |r|r.get(0))?;
+                    rebuild=Some(Box::new(HandoffCapsule{
+                        completed_tool_receipts:vec![], identity_header:f,digest_through_seq:through,
+                        timeline_digest:format!("reconnect through {through}"), workspace_snapshot:scope,
+                        superseded_partial_policy:"exclude".into()
+                    }));
+                }
+                rebuild.as_mut().ok_or(Error::Invalid)?.completed_tool_receipts=receipts;
+            }
+            db.execute("UPDATE attempts SET status='sync_pending' WHERE id=?",[f.attempt])?;
+            db.execute("DELETE FROM backend_bindings WHERE session_id=? AND bot_id=? AND backend_id=?",params![f.session,f.bot,f.backend])?;
+            Ok(Resume{through,native:None,replay_after:0,rebuild})
+        })
+    }
+
     /// Snapshot only the selected bot's committed messages. Other slots
     /// share the session cursor but their output is not a replay source.
     pub(crate) fn history(&self, f: Fence, through: i64) -> Result<Vec<(i64, String)>> {

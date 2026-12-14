@@ -46,7 +46,10 @@ impl Guide {
             PollFlags::POLLIN,
             Instant::now() + timeout.min(Duration::from_secs(30)),
         )?;
-        Ok(self.master.read(buf)?)
+        match self.master.read(buf)? {
+            0 => Err(Error::Eof),
+            n => Ok(n),
+        }
     }
     pub fn write(&mut self, input: &[u8]) -> Result<usize> {
         if input.len() > 4096 {

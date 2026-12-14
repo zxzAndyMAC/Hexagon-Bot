@@ -33,6 +33,10 @@ pub enum Error {
     Database(#[from] rusqlite::Error),
     #[error("I/O error")]
     Io(#[from] std::io::Error),
+    #[error("I/O deadline expired")]
+    Timeout,
+    #[error("stream closed")]
+    Eof,
     #[error("writer stopped")]
     Stopped,
     #[error("invalid request")]

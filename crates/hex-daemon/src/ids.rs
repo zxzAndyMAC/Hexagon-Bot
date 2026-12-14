@@ -1,3 +1,9 @@
+//! ```compile_fail,E0308
+//! fn wrong(bot: hex_daemon::ids::BotId, pin: hex_daemon::platform::Pin) {
+//!     let _ = hex_daemon::transport::Request::Bind(bot, pin);
+//! }
+//! ```
+//!
 //! Validated at both SQL and wire ingress. No implicit conversions between
 //! roles, even though each serializes as an untagged UUID string.
 //!

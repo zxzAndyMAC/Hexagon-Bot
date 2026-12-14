@@ -5,9 +5,33 @@ fn main() -> io::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(400));
         return std::fs::write("separate-finished", b"done");
     }
+    if std::path::Path::new("starts").exists() {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open("starts")?
+            .write_all(b"x")?;
+    }
     let mut out = io::stdout().lock();
     if io::stdin().is_terminal() {
-        writeln!(out, "fixture-tty")?;
+        if std::env::var_os("HOME")
+            .is_some_and(|home| std::path::PathBuf::from(home).join("split-pty").exists())
+        {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::env::var_os("HOME")
+                .is_some_and(|home| std::path::PathBuf::from(home).join("split-pty").exists())
+            {
+                if std::time::Instant::now() > until {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            write!(out, "fixt")?;
+            out.flush()?;
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            writeln!(out, "ure-tty")?;
+        } else {
+            writeln!(out, "fixture-tty")?;
+        }
         out.flush()?;
     } else {
         let mut lines = io::stdin().lock().lines();
@@ -68,7 +92,10 @@ fn main() -> io::Result<()> {
                         && !line.contains("force-reject")
                         && (!line.contains("answer-b")
                             || (line.contains("question-a")
-                                && line.contains("completed_tool_receipts")));
+                                && line.contains("\"allowEffects\":false")
+                                && std::fs::read_to_string("expected")?
+                                    .lines()
+                                    .all(|x| line.contains(x))));
                     if applied && line.contains("answer-b") {
                         std::fs::write("restored", b"ok")?;
                     }

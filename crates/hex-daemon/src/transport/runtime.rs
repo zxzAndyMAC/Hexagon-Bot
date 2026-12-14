@@ -7,8 +7,10 @@ pub(super) type Owners = Mutex<HashMap<TurnId, Uuid>>;
 pub(super) struct Runtime<'a> {
     pub(super) kernel: &'a Kernel,
     pub(super) session: &'a Session,
-    candidates: HashMap<Uuid, Inspection>,
-    pub(super) bindings: HashMap<Uuid, AgentRef>,
+    candidates: HashMap<BackendId, Inspection>,
+    pub(super) bindings: HashMap<BackendId, AgentRef>,
+    pub(super) revoked: HashMap<BackendId, Revocation>,
+    pub(super) guide_stop: Option<Termination>,
     pub(super) guide: Option<platform::Guide>,
     pub(super) preview: Option<Uuid>,
     pub(super) active: HashMap<TurnId, (Fence, RunRef)>,
@@ -17,7 +19,7 @@ impl Drop for Runtime<'_> {
     fn drop(&mut self) {
         self.active.clear();
         if let Ok(mut accounts) = self.kernel.accounts.lock() {
-            accounts.retain(|_, handle| !handle.owned_by(self.session.subject()));
+            accounts.retain(|_, account| account.disconnect(self.session.subject()));
         }
         if let Ok(mut owners) = self.kernel.owners.lock() {
             owners.retain(|_, owner| *owner != self.session.subject());
@@ -32,11 +34,13 @@ impl<'a> Runtime<'a> {
             candidates: HashMap::new(),
             bindings: HashMap::new(),
             active: HashMap::new(),
+            revoked: HashMap::new(),
+            guide_stop: None,
             guide: None,
             preview: None,
         }
     }
-    pub fn inspect(&mut self, agent: Agent, backend: Uuid, system: bool) -> Result<Reply> {
+    pub fn inspect(&mut self, agent: Agent, backend: BackendId, system: bool) -> Result<Reply> {
         if self.candidates.len() >= 32 {
             return Err(Error::Denied);
         }
@@ -50,16 +54,19 @@ impl<'a> Runtime<'a> {
             .filter_map(|i| report.candidate(i).map(AgentRef::pin))
             .collect();
         let state = Discovery {
+            observed_at: report.observed_at,
+            reason: report.reason,
+            candidate_sources: report.candidate_sources.clone(),
             installation: report.installation.clone(),
             auth: report.auth.clone(),
             protocol: report.protocol.clone(),
-            profile: backend.try_into()?,
+            profile: backend,
             adapter: 1,
         };
         self.candidates.insert(backend, report);
         Ok(Reply::Candidates(state, pins))
     }
-    pub fn bind(&mut self, backend: Uuid, pin: Pin) -> Result<Reply> {
+    pub fn bind(&mut self, backend: BackendId, pin: Pin) -> Result<Reply> {
         // Replacing the selected AgentRef would orphan the purpose bound
         // to a protected item and prevent the owner from revoking it.
         if self.bindings.len() >= 32
@@ -77,6 +84,7 @@ impl<'a> Runtime<'a> {
         let index = (0..report.count())
             .find(|&i| report.candidate(i).is_some_and(|r| r.pin() == pin))
             .ok_or(Error::Denied)?;
+        self.revoked.remove(&backend);
         self.bindings.insert(backend, report.choose(index)?);
         Ok(Reply::Ok)
     }
@@ -108,10 +116,7 @@ impl<'a> Runtime<'a> {
         if self.active.contains_key(&f.turn) || self.active.len() >= 16 {
             return Err(Error::Denied);
         }
-        let agent = self
-            .bindings
-            .get(&Uuid::from(f.backend))
-            .ok_or(Error::Denied)?;
+        let agent = self.bindings.get(&f.backend).ok_or(Error::Denied)?;
         if matches!(agent.agent(), Agent::Codex | Agent::Claude) {
             return Err(Error::Denied);
         }
@@ -119,28 +124,36 @@ impl<'a> Runtime<'a> {
         self.kernel
             .store
             .check_workspace(f, WorkspaceScope::resolve(Some(&cwd))?)?;
-        // A stale native binding must never be handed to a fresh process.
-        let plan = self.kernel.store.resume(f)?;
-        if plan.native.is_none() && f.epoch > 0 && plan.rebuild.is_none() {
-            return Err(Error::Invalid);
+        if mode != Mode::LocalUser {
+            return Err(Error::Denied);
+        }
+        if let Some(group) = self.kernel.store.cleanup_barrier(f)? {
+            if !RunRef::group_absent(group) || !(self.kernel.cleanup_check)() {
+                return Ok(Reply::CleanupPending(f));
+            }
+            self.kernel.store.confirmed(f, group)?;
         }
         let gate = &self.kernel.gate;
         let host = Host::new(gate, self.session);
         let permit = gate.issue(self.session, agent.id(), Op::Run, Duration::from_secs(3))?;
         let workspace = WorkspaceRef::bind(&cwd)?;
-        let mut run = if credential {
-            let vault = &self.kernel.vault;
-            let grant = {
-                let accounts = self.kernel.accounts.lock().map_err(|_| Error::Denied)?;
-                let handle = accounts.get(&f.backend.into()).ok_or(Error::Denied)?;
-                let key_permit = gate.issue(
-                    self.session,
-                    agent.id(),
-                    Op::Keychain,
-                    Duration::from_secs(3),
-                )?;
-                vault.grant(&host, handle, key_permit)?
-            };
+        let vault = &self.kernel.vault;
+        let grant = if credential {
+            let accounts = self.kernel.accounts.lock().map_err(|_| Error::Denied)?;
+            let handle = accounts.get(&f.backend).ok_or(Error::Denied)?.live()?;
+            let key_permit = gate.issue(
+                self.session,
+                agent.id(),
+                Op::Keychain,
+                Duration::from_secs(3),
+            )?;
+            Some(vault.grant(&host, handle, key_permit)?)
+        } else {
+            None
+        };
+        // Denied credentials must not change another client's write fence.
+        let plan = self.kernel.store.prepare_import(f)?;
+        let mut run = if let Some(grant) = grant {
             host.start_with_credential(agent, &workspace, mode, permit, vault, grant)?
         } else {
             host.start(agent, &workspace, mode, permit)?
@@ -151,13 +164,15 @@ impl<'a> Runtime<'a> {
             return Err(Error::Denied);
         }
         let history = self.kernel.store.history(f, plan.through)?;
-        if f.epoch > 0 || !history.is_empty() {
+        let native = if plan.rebuild.is_some() || !history.is_empty() {
             if reply["result"]["capabilities"]["experimental"]["hexagonRestore"] != true {
                 return Err(Error::Denied);
             }
-            let native = restore(&mut run, f, plan.through, plan.rebuild, history)?;
-            self.kernel.store.synced(f, native, plan.through)?;
-        }
+            Some(restore(&mut run, f, plan.through, plan.rebuild, history)?)
+        } else {
+            None
+        };
+        self.kernel.store.complete_import(f, native, plan.through)?;
         self.active.insert(f.turn, (f, run));
         if credential {
             self.capabilities(f)
@@ -194,11 +209,11 @@ impl<'a> Runtime<'a> {
     }
     pub fn switch(&mut self, f: Fence, why: Switch) -> Result<Reply> {
         self.exclusive(f, |rt| {
-            let next = match rt
-                .kernel
-                .store
-                .transition(f, why, rt.active.contains_key(&f.turn))
-            {
+            let next = match rt.kernel.store.transition(
+                f,
+                why,
+                rt.active.get(&f.turn).map(|(_, run)| run.owned_group()),
+            ) {
                 Err(Error::Exhausted) => {
                     rt.active.remove(&f.turn);
                     return Err(Error::Exhausted);
@@ -209,10 +224,13 @@ impl<'a> Runtime<'a> {
             // replacement cannot start, return the committed fence.
             if let Some((_, mut old)) = rt.active.remove(&f.turn) {
                 let stopped = old.stop();
-                if stopped.group_cleanup != platform::Cleanup::Confirmed
-                    || rt.dispatch(next, Mode::LocalUser, false).is_err()
-                {
-                    return Ok(Reply::Suspended(next));
+                if stopped.group_cleanup != platform::Cleanup::Confirmed {
+                    return Ok(Reply::CleanupPending(next));
+                }
+                match rt.dispatch(next, Mode::LocalUser, false) {
+                    Ok(Reply::CleanupPending(_)) => return Ok(Reply::CleanupPending(next)),
+                    Ok(Reply::Ok) => {}
+                    _ => return Ok(Reply::Suspended(next)),
                 }
             }
             Ok(Reply::Started(next))

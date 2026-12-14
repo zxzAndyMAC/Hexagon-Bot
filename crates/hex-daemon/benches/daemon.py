@@ -30,14 +30,22 @@ def request(sock, payload):
     return json.loads(exact(sock, size))
 
 
-def gates(cold_ms, ping_ms):
+def rss_mb(raw):
+    value = raw.strip()
+    if not value.isdigit():
+        raise ValueError("invalid RSS sample")
+    return int(value) * 1024 / 1e6
+
+
+def gates(cold_ms, ping_ms, rss):
     """Compare unrounded observations, never drop a slow first launch."""
     def valid(values):
         return bool(values) and all(math.isfinite(x) and x >= 0 for x in values)
 
     ready = valid(cold_ms) and max(cold_ms) < 100
     ping = valid(ping_ms) and sorted(ping_ms)[math.ceil(.99 * len(ping_ms)) - 1] < 1
-    return ready, ping
+    memory = valid(rss) and min(rss) >= 10 and max(rss) <= 25
+    return ready, ping, memory
 
 
 def stats(label, data):
@@ -47,6 +55,9 @@ def stats(label, data):
 
 
 def run(binary, n=30, pings=10000, idle=60, samples=480):
+    if min(n, pings, samples) <= 0 or idle < 0:
+        print("missing_measurements FAIL")
+        return False
     cold, rtt, rss = [], [], []
     spawn, connect, handshake = [], [], []
     print("metric count min p50 p95 p99 max", flush=True)
@@ -103,9 +114,8 @@ def run(binary, n=30, pings=10000, idle=60, samples=480):
                         for i in range(samples):
                             time.sleep(max(0, t + i / 4 - time.monotonic()))
                             kib = subprocess.check_output(["/bin/ps", "-p", str(p.pid), "-o", "rss="])
-                            rss.append(int(kib) * 1024 / 1e6)
+                            rss.append(rss_mb(kib))
                         stats("idle_MB", rss)
-                        print("rss_target_MB 10..25", "IN_RANGE" if min(rss) >= 10 and max(rss) <= 25 else "OUTSIDE", flush=True)
                     if request(sock, "Shutdown") != "Ok" or p.wait(timeout=3):
                         raise RuntimeError("shutdown")
             finally:
@@ -113,11 +123,11 @@ def run(binary, n=30, pings=10000, idle=60, samples=480):
                     p.kill()
                     p.wait()
 
-
-    ready, ping = gates(cold, rtt)
+    ready, ping, memory = gates(cold, rtt, rss)
     print("all_ready_below_100_ms", "PASS" if ready else "FAIL")
     print("ping_p99_below_1_ms", "PASS" if ping else "FAIL")
-    return ready and ping
+    print("rss_target_MB_10_to_25_inclusive", "PASS" if memory else "FAIL")
+    return ready and ping and memory
 
 
 if __name__ == "__main__":

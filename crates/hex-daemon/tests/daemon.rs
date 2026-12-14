@@ -72,6 +72,7 @@ fn real_daemon_requires_application_proof_and_reclaims_socket() -> Test {
     Ok(())
 }
 
+use hex_daemon::ids::BackendId;
 use hex_daemon::store::{Fence, Switch};
 use uuid::Uuid;
 fn begin(client: &mut Client) -> Result<Fence, Box<dyn std::error::Error>> {
@@ -199,8 +200,8 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
     let (_p, path) = launch(&dir)?;
     let key = AppKey::new([6; 32]);
     let mut client = Client::connect(&path, &key)?;
-    let a = Uuid::now_v7();
-    let b = Uuid::now_v7();
+    let a = BackendId::fresh();
+    let b = BackendId::fresh();
     for backend in [a, b] {
         let inspected = client.request(&Request::Inspect(Agent::Agy, backend, false))?;
         let wire = serde_json::to_value(&inspected)?;
@@ -210,6 +211,9 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
         assert_eq!(axes["auth"], "Unknown");
         assert_eq!(axes["profile"], backend.to_string());
         assert_eq!(axes["adapter"], 1);
+        assert!(axes["observedAt"].as_u64().is_some_and(|ms| ms > 0));
+        assert_eq!(axes["reason"], "PublisherUnverified");
+        assert_eq!(axes["candidateSources"][0], "LocalBin");
         assert_eq!(
             wire["Candidates"][1][0]["fingerprint"]
                 .as_array()
@@ -227,7 +231,7 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
         ));
     }
     let Reply::Started(f) = client.request(&Request::Workspace {
-        backends: vec![a.try_into()?, b.try_into()?],
+        backends: vec![a, b],
     })?
     else {
         return Err("open".into());
@@ -254,13 +258,13 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
     let stop = serde_json::to_value(client.request(&Request::Cancel(next))?)?;
     assert_eq!(stop["Stopped"]["groupCleanup"], "Confirmed");
     assert_eq!(stop["Stopped"]["cleanup"], "Unknown");
+    assert_eq!(stop["Stopped"]["reason"], "UntrackedDescendants");
+    assert_eq!(stop["Stopped"]["protocolCancel"], "Unsupported");
+    assert_eq!(stop["Stopped"]["eof"], true);
     assert_eq!(stop["Stopped"]["leaderExit"]["signal"], nix::libc::SIGTERM);
     drop(client);
     let mut new = Client::connect(&path, &key)?;
-    let Reply::Started(other) = new.request(&Request::Workspace {
-        backends: vec![a.try_into()?],
-    })?
-    else {
+    let Reply::Started(other) = new.request(&Request::Workspace { backends: vec![a] })? else {
         return Err("new".into());
     };
     assert!(matches!(
@@ -293,16 +297,17 @@ fn temporary_guide_is_connection_private_and_has_no_transcript() -> Test {
     let temp = root()?;
     let dir = temp.path().join("run");
     common::compile_agent(temp.path(), "codex")?;
+    fs::write(temp.path().join("split-pty"), b"")?;
     let (_p, path) = launch(&dir)?;
     let key = AppKey::new([6; 32]);
     let mut client = Client::connect(&path, &key)?;
-    let backend = Uuid::now_v7();
+    let backend = BackendId::fresh();
     assert!(matches!(
         client.request(&Request::DeleteSecret(backend))?,
         Reply::Rejected
     ));
     assert!(matches!(
-        client.request(&Request::Install(backend))?,
+        client.request(&Request::Install(backend.into()))?,
         Reply::Rejected
     ));
     let Reply::Candidates(_, pins) =
@@ -316,10 +321,31 @@ fn temporary_guide_is_connection_private_and_has_no_transcript() -> Test {
         Reply::Ok
     ));
     let mut another = Client::connect(&path, &key)?;
-    assert!(another.guide_read().is_err());
-    assert!(client.guide_read()?.starts_with(b"fixture-tty"));
+    assert!(matches!(
+        another.guide_read(),
+        Err(hex_daemon::Error::Denied)
+    ));
+    assert!(matches!(
+        client.guide_read(),
+        Err(hex_daemon::Error::Timeout)
+    ));
+    fs::remove_file(temp.path().join("split-pty"))?;
+    assert!(
+        client
+            .guide_read_min(11, Duration::from_secs(2))?
+            .starts_with(b"fixture-tty")
+    );
     assert!(matches!(client.request(&Request::CloseGuide)?, Reply::Ok));
-    assert!(client.guide_read().is_err());
+    let Reply::Stopped(report) = client.request(&Request::GuideReport)? else {
+        return Err("guide report".into());
+    };
+    assert!(report.leader_exit.is_some());
+    assert_eq!(report.cleanup, hex_daemon::platform::Cleanup::Partial);
+    assert_eq!(report.reason, hex_daemon::platform::StopReason::MayDetach);
+    assert!(matches!(
+        client.guide_read(),
+        Err(hex_daemon::Error::Denied)
+    ));
     for file in fs::read_dir(dir)? {
         let path = file?.path();
         if path.is_file() {
@@ -473,7 +499,7 @@ fn interleaved_fences_flush_independently_on_switch_and_disconnect() -> Test {
 fn bind_pair(
     client: &mut Client,
 ) -> Result<Vec<hex_daemon::ids::BackendId>, Box<dyn std::error::Error>> {
-    let backends = [Uuid::now_v7(), Uuid::now_v7()];
+    let backends = [BackendId::fresh(), BackendId::fresh()];
     for id in backends {
         let Reply::Candidates(_, pins) = client.request(&Request::Inspect(
             hex_daemon::platform::Agent::Agy,
@@ -488,7 +514,7 @@ fn bind_pair(
             Reply::Ok
         ));
     }
-    Ok(vec![backends[0].try_into()?, backends[1].try_into()?])
+    Ok(vec![backends[0], backends[1]])
 }
 #[test]
 fn switchback_requires_context_receipt_and_matches_watermark() -> Test {
@@ -513,6 +539,12 @@ fn switchback_requires_context_receipt_and_matches_watermark() -> Test {
         return Err("switch".into());
     };
     c.delta(b, "answer-b")?;
+    let expected = format!(
+        "\"completed_tool_receipts\":{}\n\"identity_header\":{}\n\"digest_through_seq\":4\n\"messages\":[[2,\"question-a\"],[4,\"answer-b\"]]\n\"through\":5",
+        serde_json::json!([[action, vec![3u8; 32]]]),
+        serde_json::to_value(b)?
+    );
+    fs::write(tmp.path().join("expected"), expected)?;
     let Reply::Started(back) = c.request(&Request::Switch(b, Switch::Manual(a.backend)))? else {
         return Err("back".into());
     };
@@ -524,6 +556,80 @@ fn switchback_requires_context_receipt_and_matches_watermark() -> Test {
     assert!(plan.native.is_some());
     assert!(matches!(
         c.request(&Request::Intent(back, action))?,
+        Reply::Rejected
+    ));
+    drop(c);
+    fs::remove_file(tmp.path().join("restored"))?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    rebind(&mut c, back)?;
+    let until = Instant::now() + Duration::from_secs(4);
+    while !matches!(
+        c.request(&Request::Start(back, Mode::LocalUser))?,
+        Reply::Ok
+    ) {
+        if Instant::now() > until {
+            return Err("same generation restore".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read(tmp.path().join("restored"))?, b"ok");
+    let Reply::Binding(rebuilt) = c.request(&Request::Resume(back))? else {
+        return Err("missing binding".into());
+    };
+    assert_eq!(rebuilt.through, 5);
+    assert!(rebuilt.native.is_some() && rebuilt.native != plan.native);
+    assert!(matches!(
+        c.request(&Request::Intent(back, action))?,
+        Reply::Rejected
+    ));
+    // A fresh process must not inherit the old exact watermark if import
+    // subsequently fails, even when no new message has advanced the head.
+    let later = hex_daemon::ids::ActionId::fresh();
+    assert!(matches!(
+        c.request(&Request::Intent(back, later))?,
+        Reply::Ok
+    ));
+    assert!(matches!(
+        c.request(&Request::Receipt(back, later, [9; 32]))?,
+        Reply::Ok
+    ));
+    drop(c);
+    fs::write(tmp.path().join("expected"), "deliberate-mismatch")?;
+    fs::write(tmp.path().join("starts"), b"")?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    rebind(&mut c, back)?;
+    let until = Instant::now() + Duration::from_secs(4);
+    while fs::read(tmp.path().join("starts"))?.is_empty() {
+        assert!(matches!(
+            c.request(&Request::Start(back, Mode::LocalUser))?,
+            Reply::Rejected
+        ));
+        if Instant::now() > until {
+            return Err("retry never attempted".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let Reply::Binding(after) = c.request(&Request::Resume(back))? else {
+        return Err("missing".into());
+    };
+    assert!(after.native.is_none());
+    assert!(matches!(
+        c.request(&Request::Intent(back, hex_daemon::ids::ActionId::fresh()))?,
+        Reply::Rejected
+    ));
+    fs::write(
+        tmp.path().join("expected"),
+        format!(
+            "\"completed_tool_receipts\":{}\n\"through\":5",
+            serde_json::json!([[action, vec![3u8; 32]], [later, vec![9u8; 32]]])
+        ),
+    )?;
+    assert!(matches!(
+        c.request(&Request::Start(back, Mode::LocalUser))?,
+        Reply::Ok
+    ));
+    assert!(matches!(
+        c.request(&Request::Intent(back, later))?,
         Reply::Rejected
     ));
     c.request(&Request::Cancel(back))?;
@@ -629,6 +735,14 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
             Ok(Zeroizing::new(vec![42, 13, 8]))
         }
         fn remove(&self, _: Uuid) -> hex_daemon::Result<()> {
+            if !std::path::Path::new("delete-attempt").exists() {
+                fs::write("delete-attempt", b"")?;
+                let until = Instant::now() + Duration::from_secs(2);
+                while !std::path::Path::new("release-delete").exists() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                return Err(hex_daemon::Error::Denied);
+            }
             Ok(())
         }
     }
@@ -667,7 +781,7 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
     let key = AppKey::new([6; 32]);
     let mut client = Client::connect(&path, &key)?;
     let pair = bind_pair(&mut client)?;
-    let backend = Uuid::from(pair[0]);
+    let backend = pair[0];
     let Reply::Started(f) = client.request(&Request::Workspace { backends: pair })? else {
         return Err("open".into());
     };
@@ -685,7 +799,10 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
     else {
         return Err("inspect".into());
     };
-    second.request(&Request::Bind(backend, pins[0]))?;
+    assert!(matches!(
+        second.request(&Request::Bind(backend, pins[0]))?,
+        Reply::Ok
+    ));
     client.request(&Request::Inspect(
         hex_daemon::platform::Agent::Agy,
         backend,
@@ -699,14 +816,63 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
         second.request(&Request::StartWithCredential(f, Mode::LocalUser))?,
         Reply::Rejected
     ));
+    let action = hex_daemon::ids::ActionId::fresh();
+    assert!(matches!(
+        client.request(&Request::Intent(f, action))?,
+        Reply::Ok
+    ));
+    assert!(matches!(
+        client.request(&Request::Receipt(f, action, [8; 32]))?,
+        Reply::Ok
+    ));
     let Reply::Capabilities(caps) =
         client.request(&Request::StartWithCredential(f, Mode::LocalUser))?
     else {
         return Err("launch".into());
     };
     assert!(caps.credential_pipe);
+    let observed = serde_json::to_value(&caps)?;
+    assert_eq!(observed["targetReady"], false);
+    assert_eq!(observed["publisherVerified"], false);
     assert_eq!(caps.protocol, hex_daemon::platform::Protocol::Acp);
     assert_eq!(caps.auth, hex_daemon::platform::Auth::Unknown);
+    let deletion = std::thread::spawn(move || {
+        let result = client.request(&Request::DeleteSecret(backend));
+        (client, result)
+    });
+    let until = Instant::now() + Duration::from_secs(3);
+    while !tmp.path().join("delete-attempt").exists() {
+        if Instant::now() > until {
+            return Err("no removal".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let raced = second.save_secret(backend, &[42, 13, 8]);
+    fs::write(tmp.path().join("release-delete"), b"")?;
+    let (mut client, first) = deletion.join().map_err(|_| "delete")?;
+    assert!(matches!(raced, Err(hex_daemon::Error::Denied)));
+    let report = serde_json::to_value(first?)?;
+    assert_eq!(report["Revoked"]["deleted"], false);
+    assert_eq!(report["Revoked"]["pending"], true);
+    assert_eq!(report["Revoked"]["consumers"][0]["cancelled"], true);
+    assert_eq!(
+        report["Revoked"]["consumers"][0]["stop"]["groupCleanup"],
+        "Confirmed"
+    );
+    let Reply::Started(probe) = client.request(&Request::Workspace {
+        backends: vec![backend],
+    })?
+    else {
+        return Err("probe".into());
+    };
+    assert!(matches!(
+        client.request(&Request::StartWithCredential(probe, Mode::LocalUser))?,
+        Reply::Rejected
+    ));
+    assert!(matches!(
+        client.save_secret(backend, &[42, 13, 8]),
+        Err(hex_daemon::Error::Denied)
+    ));
     assert!(matches!(
         client.request(&Request::DeleteSecret(backend))?,
         Reply::Ok
@@ -719,6 +885,45 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
         client.request(&Request::StartWithCredential(f, Mode::LocalUser))?,
         Reply::Rejected
     ));
+    second.save_secret(backend, &[42, 13, 8])?;
+    assert!(matches!(
+        client.request(&Request::DeleteSecret(backend))?,
+        Reply::Rejected
+    ));
+    assert!(matches!(
+        second.request(&Request::StartWithCredential(probe, Mode::LocalUser))?,
+        Reply::Capabilities(_)
+    ));
+    // Only inject a write failure in the private test DB. Observe all
+    // revocation behavior and recovery through the authenticated socket.
+    let fault = rusqlite::Connection::open(dir.join("main.sqlite"))?;
+    fault.execute_batch(
+        "CREATE TRIGGER synthetic_failure BEFORE UPDATE ON turns
+        BEGIN SELECT raise(ABORT,'fixture'); END;",
+    )?;
+    let Reply::Revoked(interrupted) = second.request(&Request::Revoke(backend))? else {
+        return Err("interrupted".into());
+    };
+    assert!(interrupted.deleted && interrupted.pending);
+    assert!(!interrupted.consumers[0].cancelled);
+    assert!(interrupted.consumers[0].stop.leader_exit.is_some());
+    assert!(matches!(
+        second.request(&Request::Running(probe))?,
+        Reply::Rejected
+    ));
+    fault.execute_batch("DROP TRIGGER synthetic_failure;")?;
+    drop(fault);
+    let Reply::Revoked(final_report) = second.request(&Request::Revoke(backend))? else {
+        return Err("revocation".into());
+    };
+    assert!(!final_report.pending && final_report.deleted);
+    assert_eq!(final_report.consumers.len(), 1);
+    assert!(final_report.consumers[0].cancelled);
+    let Reply::Revoked(again) = second.request(&Request::Revoke(backend))? else {
+        return Err("repeated revoke".into());
+    };
+    assert!(again.deleted && !again.pending);
+    assert_eq!(again.consumers[0].fence, probe);
     client.request(&Request::Shutdown)?;
     assert!(p.child.wait()?.success());
     Ok(())
@@ -745,5 +950,143 @@ fn synchronous_delta_returns_its_batch_ack() -> Test {
         client.request(&Request::Delta(f, "one".into()))?,
         Reply::Committed(2)
     ));
+    Ok(())
+}
+
+fn rebind(c: &mut Client, f: Fence) -> Test {
+    let Reply::Candidates(_, pins) = c.request(&Request::Inspect(
+        hex_daemon::platform::Agent::Agy,
+        f.backend,
+        false,
+    ))?
+    else {
+        return Err("inspect".into());
+    };
+    assert!(matches!(
+        c.request(&Request::Bind(f.backend, pins[0]))?,
+        Reply::Ok
+    ));
+    Ok(())
+}
+
+#[test]
+fn cleanup_barrier_survives_retry_rebind_and_reopen_until_confirmed() -> Test {
+    use hex_daemon::platform::Mode;
+    if let Some(dir) = std::env::var_os("HEX_TEST_CONFIRMATION") {
+        return Ok(hex_daemon::transport::serve_with_cleanup_check(
+            std::path::Path::new(&dir),
+            [6; 32],
+            || std::path::Path::new("confirmed").exists(),
+        )?);
+    }
+    let tmp = root()?;
+    common::compile_agent(tmp.path(), "agy")?;
+    let starts = tmp.path().join("starts");
+    fs::write(&starts, b"")?;
+    let path = tmp.path().join("run/daemon.sock");
+    let key = AppKey::new([6; 32]);
+    let spawn = || -> Result<(Process, Client), Box<dyn std::error::Error>> {
+        let child = Process {
+            child: Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "cleanup_barrier_survives_retry_rebind_and_reopen_until_confirmed",
+                ])
+                .current_dir(tmp.path())
+                .env("HOME", tmp.path())
+                .env("HEX_TEST_CONFIRMATION", tmp.path().join("run"))
+                .stdout(Stdio::null())
+                .spawn()?,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(c) = Client::connect(&path, &key) {
+                return Ok((child, c));
+            }
+            if Instant::now() >= deadline {
+                return Err("startup".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let (mut p, mut c) = spawn()?;
+    let backends = bind_pair(&mut c)?;
+    let Reply::Started(a) = c.request(&Request::Workspace { backends })? else {
+        return Err("open".into());
+    };
+    assert!(matches!(
+        c.request(&Request::Start(a, Mode::LocalUser))?,
+        Reply::Ok
+    ));
+    let wire = serde_json::to_value(c.request(&Request::Switch(a, Switch::RateLimited))?)?;
+    let next: Fence = serde_json::from_value(wire["CleanupPending"].clone())?;
+    let retry = |c: &mut Client| -> Test {
+        let wire = serde_json::to_value(c.request(&Request::Start(next, Mode::LocalUser))?)?;
+        assert_eq!(wire["CleanupPending"], serde_json::to_value(next)?);
+        assert_eq!(fs::read(&starts)?, b"x");
+        Ok(())
+    };
+    retry(&mut c)?;
+    drop(c);
+    let mut c = Client::connect(&path, &key)?;
+    rebind(&mut c, next)?;
+    retry(&mut c)?;
+    c.request(&Request::Shutdown)?;
+    assert!(p.child.wait()?.success());
+    let (mut p, mut c) = spawn()?;
+    rebind(&mut c, next)?;
+    retry(&mut c)?;
+    fs::write(tmp.path().join("confirmed"), b"")?;
+    assert!(matches!(
+        c.request(&Request::Start(next, Mode::LocalUser))?,
+        Reply::Ok
+    ));
+    assert_eq!(fs::read(starts)?, b"xx");
+    c.request(&Request::Cancel(next))?;
+    c.request(&Request::Shutdown)?;
+    assert!(p.child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn binding_commands_require_a_backend_uuid_v7() {
+    let bad = "00000000-0000-4000-8000-000000000001";
+    for cmd in [
+        serde_json::json!({"Inspect":["Agy",bad,false]}),
+        serde_json::json!({"SaveSecret":bad}),
+        serde_json::json!({"DeleteSecret":bad}),
+        serde_json::json!({"Login":bad}),
+    ] {
+        assert!(serde_json::from_value::<Request>(cmd).is_err());
+    }
+}
+
+#[test]
+fn rejected_overflow_cannot_steal_another_bots_ack() -> Test {
+    let tmp = root()?;
+    let (_p, path) = launch(&tmp.path().join("run"))?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    let a = begin(&mut c)?;
+    let b = begin(&mut c)?;
+    let left = c.submit_delta(a, "valid")?;
+    let rejected = c.submit_delta(a, &"x".repeat(16385))?;
+    c.ping(ClientFrame::Ping { seq: 4 })?;
+    assert!(matches!(
+        c.request(&Request::Delta(b, "peer".into()))?,
+        Reply::Committed(2)
+    ));
+    let mut receipts = [c.batch_ack()?, c.batch_ack()?];
+    receipts.sort_by_key(|ack| ack.deltas[0]);
+    assert_eq!(receipts[0].fence, a);
+    assert_eq!(receipts[0].deltas, [left]);
+    assert_eq!(receipts[0].committed, Some(2));
+    assert_eq!(receipts[1].fence, a);
+    assert_eq!(receipts[1].deltas, [rejected]);
+    assert_eq!(receipts[1].committed, None);
+    let Reply::Events(list) = c.request(&Request::Since(a.session, 1))? else {
+        return Err("list".into());
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].body, "valid");
     Ok(())
 }
