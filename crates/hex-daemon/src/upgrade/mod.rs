@@ -216,6 +216,11 @@ fn manifest(g: &Group) -> Result<SqliteSnapshotManifest> {
         shm_sha256: sum(FILES[2])?,
     })
 }
+fn scratch(parent: &Path) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(parent)?)
+}
 fn prepare(db: &Path, snaps: &Path, cap: u64) -> Result<Phase> {
     private(snaps)?;
     let mut size = 0_u64;
@@ -233,9 +238,7 @@ fn prepare(db: &Path, snaps: &Path, cap: u64) -> Result<Phase> {
     if SnapshotPrecheck::required_disk_bytes(size) > u128::from(free) {
         return Err(Error::Exhausted);
     }
-    let tmp = tempfile::Builder::new()
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .tempdir_in(snaps)?;
+    let tmp = scratch(snaps)?;
     let files = group(db, Some(tmp.path()))?;
     let observed = group(tmp.path(), None)?;
     if observed != files || group(db, None)? != files {
@@ -300,7 +303,7 @@ fn restore(run: &Path, db: &Path, phase: &Phase, observer: &dyn Observer) -> Res
     if manifest(&files)?.main_db_bytes == 0 || group(&src, None)? != files {
         return Err(Error::Invalid);
     }
-    let stage = tempfile::tempdir_in(db)?;
+    let stage = scratch(db)?;
     if group(&src, Some(stage.path()))? != files || group(stage.path(), None)? != files {
         return Err(Error::Invalid);
     }
@@ -351,7 +354,10 @@ fn inspect(db: &Connection) -> Result<bool> {
     if !db.table_exists(None, "schema_meta")? {
         return Ok(true);
     }
-    let (n,p,min,e):(i64,u32,String,i64)=db.query_row("SELECT count(*),max(protocol_version),max(min_daemon_semver),max(app_format_epoch) FROM schema_meta",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let (n,p,min,e):(i64,u32,String,i64)=db.query_row(
+        "SELECT count(*),max(protocol_version),max(min_daemon_semver),max(app_format_epoch) FROM schema_meta",
+        [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    )?;
     if n != 1 || p > hex_protocol::PROTOCOL_VERSION || version(&min)? > version(VERSION)? || e > 1 {
         return Err(Error::Denied);
     }
@@ -380,12 +386,12 @@ pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(run.join("daemon.lock"))?;
     lock.try_lock().map_err(|_| Error::Denied)?;
-    locked(run, Arc::new(lock), observer, |_| Ok(())).map(|(store, ())| store)
+    locked(run, lock, observer, |_| Ok(())).map(|(store, ())| store)
 }
 // Release the advisory lock explicitly after the last writer has joined.
 // Waiting for the last descriptor close can couple immediate reopen to a
 // concurrent fork's inherited descriptor during the pre-exec window.
-pub(crate) struct Lease(Arc<File>);
+pub(crate) struct Lease(File);
 impl Drop for Lease {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -393,7 +399,7 @@ impl Drop for Lease {
 }
 pub(crate) fn locked<T>(
     run: &Path,
-    lock: Arc<File>,
+    lock: File,
     observer: &dyn Observer,
     activate: impl FnOnce(&Store) -> Result<T>,
 ) -> Result<(Store, T)> {
@@ -447,7 +453,7 @@ pub(crate) fn locked<T>(
         // sidecars exist, and immutable main alone otherwise.
         let tmp;
         let conn = if wal || shm {
-            tmp = tempfile::tempdir_in(db)?;
+            tmp = scratch(db)?;
             group(db, Some(tmp.path()))?;
             Connection::open_with_flags(
                 tmp.path().join(FILES[0]),
@@ -466,10 +472,17 @@ pub(crate) fn locked<T>(
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
             )?
         };
-        if !conn.table_exists(None, "sessions")? || !conn.table_exists(None, "memories")? {
+        let needs_migration = inspect(&conn)?;
+        let empty: bool =
+            conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
+                r.get(0)
+            })?;
+        if !empty
+            && (!conn.table_exists(None, "sessions")? || !conn.table_exists(None, "memories")?)
+        {
             return Err(Error::Invalid);
         }
-        inspect(&conn)?
+        needs_migration
     } else {
         false
     };

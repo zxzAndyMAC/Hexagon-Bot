@@ -568,7 +568,7 @@ fn serve_configured(
     let (main, epoch, enabled, telemetry) = thread::scope(|scope| -> Result<_> {
         let meter = scope.spawn(|| Telemetry::open(root));
         let (main, (epoch, enabled, telemetry)) =
-            crate::upgrade::locked(root, Arc::new(lock), &crate::upgrade::System, |store| {
+            crate::upgrade::locked(root, lock, &crate::upgrade::System, |store| {
                 let (epoch, enabled) = wire::boot(store)?;
                 Ok((epoch, enabled, meter.join().map_err(|_| Error::Stopped)??))
             })?;

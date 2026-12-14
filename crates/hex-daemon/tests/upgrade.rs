@@ -246,3 +246,28 @@ fn actual_daemon_consumes_safe_checkpoint_before_serving() -> Test {
     assert!(exit.success());
     Ok(())
 }
+
+#[test]
+fn existing_empty_sqlite_header_is_v0_and_exact_disk_boundary_is_allowed() -> Test {
+    struct Budget(u64);
+    impl Observer for Budget {
+        fn capacity(&self) -> u64 {
+            self.0
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let file = root.join("main.sqlite");
+    Connection::open(&file)?.execute_batch("PRAGMA user_version=0; VACUUM;")?;
+    let bytes = file.metadata()?.len();
+    assert!(bytes > 0);
+    let need = (bytes * 5).div_ceil(2);
+    assert!(matches!(
+        upgrade::open(root, &Budget(need - 1)),
+        Err(hex_daemon::Error::Exhausted)
+    ));
+    drop(upgrade::open(root, &Budget(need))?);
+    assert_eq!(fs::read_dir(root.join("snapshots"))?.count(), 1);
+    assert!(Connection::open(&file)?.table_exists(None, "sessions")?);
+    Ok(())
+}
