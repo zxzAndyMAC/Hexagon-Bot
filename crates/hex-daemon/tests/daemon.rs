@@ -75,6 +75,22 @@ fn real_daemon_requires_application_proof_and_reclaims_socket() -> Test {
 use hex_daemon::ids::BackendId;
 use hex_daemon::store::{Fence, Switch};
 use uuid::Uuid;
+fn select_dir(client: &mut Client, dir: &std::path::Path) -> Test {
+    let command = hex_protocol::CommandRequest::BindWorkspacePath {
+        raw_path: dir.to_str().ok_or("path")?.to_owned(),
+    };
+    assert!(matches!(
+        client.ping(ClientFrame::Command {
+            request_id: "picker".into(),
+            command
+        })?,
+        ServerFrame::CommandAck {
+            result: hex_protocol::CommandResponse::WorkspaceBound { .. },
+            ..
+        }
+    ));
+    Ok(())
+}
 fn begin(client: &mut Client) -> Result<Fence, Box<dyn std::error::Error>> {
     match client.request(&Request::Open {
         backends: vec![
@@ -230,6 +246,7 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
             Reply::Ok
         ));
     }
+    select_dir(&mut client, temp.path())?;
     let Reply::Started(f) = client.request(&Request::Workspace {
         backends: vec![a, b],
     })?
@@ -528,6 +545,7 @@ fn switchback_requires_context_receipt_and_matches_watermark() -> Test {
     let (_p, path) = launch(&tmp.path().join("run"))?;
     let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
     let backends = bind_pair(&mut c)?;
+    select_dir(&mut c, tmp.path())?;
     let Reply::Started(a) = c.request(&Request::Workspace { backends })? else {
         return Err("open".into());
     };
@@ -667,6 +685,7 @@ fn import_failure_or_missing_extension_never_grants_a_synced_binding() -> Test {
     let (_p, path) = launch(&tmp.path().join("run"))?;
     let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
     let pair = bind_pair(&mut c)?;
+    select_dir(&mut c, tmp.path())?;
     for fault in ["bad-watermark", "force-reject", "unsupported"] {
         let Reply::Started(a) = c.request(&Request::Workspace {
             backends: pair.clone(),
@@ -710,6 +729,7 @@ fn managed_group_restore_does_not_disclose_peer_context() -> Test {
     let (_p, path) = launch(&tmp.path().join("run"))?;
     let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
     let pair = bind_pair(&mut c)?;
+    select_dir(&mut c, tmp.path())?;
     let Reply::Started(a) = c.request(&Request::Workspace { backends: pair })? else {
         return Err("a".into());
     };
@@ -810,6 +830,7 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
     let mut client = Client::connect(&path, &key)?;
     let pair = bind_pair(&mut client)?;
     let backend = pair[0];
+    select_dir(&mut client, tmp.path())?;
     let Reply::Started(f) = client.request(&Request::Workspace { backends: pair })? else {
         return Err("open".into());
     };
@@ -1041,14 +1062,16 @@ fn cleanup_barrier_survives_retry_rebind_and_reopen_until_confirmed() -> Test {
     };
     let (mut p, mut c) = spawn()?;
     let backends = bind_pair(&mut c)?;
+    select_dir(&mut c, tmp.path())?;
     let Reply::Started(a) = c.request(&Request::Workspace { backends })? else {
         return Err("open".into());
     };
     let started = c.request(&Request::Start(a, Mode::LocalUser))?;
     assert!(
         matches!(started, Reply::Ok),
-        "Start {:?}, {:?}",
+        "Start {:?}, entry markers {:?}, {:?}",
         serde_json::to_value(started)?,
+        fs::metadata(&starts).map(|m| m.len()),
         fs::read_to_string(tmp.path().join("run/logs/global/current.jsonl"))
     );
     let wire = serde_json::to_value(c.request(&Request::Switch(a, Switch::RateLimited))?)?;
@@ -1309,6 +1332,7 @@ fn concurrent_cold_start_has_bounded_initialize_budget() -> Test {
     let mut peer = Client::connect(&path, &key)?;
     let mut c = Client::connect(&path, &key)?;
     let backends = bind_pair(&mut c)?;
+    select_dir(&mut c, h.path())?;
     let Reply::Started(a) = c.request(&Request::Workspace { backends })? else {
         return Err("open".into());
     };
@@ -1350,6 +1374,7 @@ fn dispatch_failure_distinguishes_timeout_eof_and_recheck() -> Test {
     let (mut p, path) = launch(&dir)?;
     let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
     let backends = bind_pair(&mut c)?;
+    select_dir(&mut c, h.path())?;
     let Reply::Started(a) = c.request(&Request::Workspace { backends })? else {
         return Err("open".into());
     };

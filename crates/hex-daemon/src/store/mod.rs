@@ -302,13 +302,7 @@ impl Store {
                 return Ok(());
             }
             check_identity(db, f)?;
-            db.execute("UPDATE turns SET status='cancelled' WHERE id=?", [f.turn])?;
-            db.execute(
-                "UPDATE attempts SET status='cancelled',fenced=1 WHERE id=?",
-                [f.attempt],
-            )?;
-            emit(db, f, "cancel", "")?;
-            Ok(())
+            fence_cancelled(db, f)
         })
     }
 }
@@ -328,6 +322,34 @@ impl Store {
             Ok(())
         })
     }
+}
+
+fn fence_cancelled(db: &Connection, f: Fence) -> Result<()> {
+    db.execute("UPDATE turns SET status='cancelled' WHERE id=?", [f.turn])?;
+    db.execute(
+        "UPDATE attempts SET status='cancelled',fenced=1 WHERE id=?",
+        [f.attempt],
+    )?;
+    emit(db, f, "cancel", "")?;
+    Ok(())
+}
+
+// Run on the same writer transaction as deletion of the directory grants.
+// Do not synthesize a success receipt for any outstanding external effect.
+pub(crate) fn revoke_native(db: &Connection, scope: &str) -> Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT t.session_id,t.id,t.bot_id FROM turns t
+        JOIN workspace_native n ON n.session=t.session_id
+        JOIN workspace_bindings b USING(generation)
+        WHERE b.scope=? AND t.status='running'",
+    )?;
+    let live = stmt
+        .query_map([scope], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (session, turn, bot) in live {
+        fence_cancelled(db, current(db, session, turn, bot)?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -269,6 +269,7 @@ mod runtime;
 mod wire;
 pub use wire::CuaSupervisor;
 mod logs;
+use crate::auth::workspace::{self as native_workspace, NativeGrant};
 use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
@@ -286,6 +287,7 @@ struct Kernel {
     plans: wire::Plans,
     installer: Option<Preview>,
     owners: Owners,
+    native: runtime::NativeRuns,
     gate: AuthGate,
     store: Store,
     telemetry: Telemetry,
@@ -444,7 +446,11 @@ impl Batches {
             } = self.0.pop_front().ok_or(Error::Invalid)?;
             let committed = k
                 .authorize(s, f.attempt.into(), Op::Write)
-                .and_then(|_| k.store.append(f, &text))
+                .and_then(|_| {
+                    let _guard = k.native.barrier.read().map_err(|_| Error::Denied)?;
+                    native_workspace::native(&k.store, f.session)?;
+                    k.store.append(f, &text)
+                })
                 .ok();
             let ack = Reply::Batch(BatchAck {
                 fence: f,
@@ -567,12 +573,13 @@ fn serve_configured(
             meter.join().map_err(|_| Error::Stopped)??,
         ))
     })?;
-    let logs = logs::Logs::new(root, enabled)?;
+    let logs = logs::Logs::new(root, enabled, main.clone())?;
     let changes = wire::Changes::default();
     cua.attach(changes.clone())?;
     let composer = generator
         .map(|socket| wire::Generator::launch(socket, main.clone(), changes.clone()))
-        .transpose()?;
+        .transpose()?
+        .flatten();
     let kernel = Arc::new(Kernel {
         epoch,
         backends: Default::default(),
@@ -587,6 +594,7 @@ fn serve_configured(
         composer,
         installer,
         owners: Owners::default(),
+        native: Default::default(),
         gate: AuthGate::new(key),
         store: main,
         telemetry,
@@ -638,13 +646,28 @@ use uuid::Uuid;
 impl Kernel {
     fn execute(&self, cmd: Request, runtime: &mut Runtime<'_>) -> Result<Reply> {
         let db = &self.store;
+        // Serialize native check + OS operation against revocation. Never
+        // hold this barrier across a socket read or an unrelated login.
+        let _guard = match &cmd {
+            Request::WorkspaceGroup(_) | Request::Workspace { .. } => {
+                Some(self.native.barrier.read().map_err(|_| Error::Denied)?)
+            }
+            _ => cmd
+                .native_session()
+                .map(|id| {
+                    let guard = self.native.barrier.read().map_err(|_| Error::Denied)?;
+                    native_workspace::native(db, id)?;
+                    Ok::<_, Error>(guard)
+                })
+                .transpose()?,
+        };
         match cmd {
             Request::WorkspaceGroup(members) => {
-                let scope = WorkspaceScope::resolve(Some(&std::env::current_dir()?))?;
+                let grant = NativeGrant::cwd(db)?;
                 let id = db.group(&members)?;
-                Ok(Reply::Saved(
-                    db.session(Target::Group(id), Some(scope))?.into(),
-                ))
+                let session = db.session(Target::Group(id), Some(grant.resolved.clone()))?;
+                grant.attach(db, session)?;
+                Ok(Reply::Saved(session.into()))
             }
             Request::Group(members) => {
                 let id = db.group(&members)?;
@@ -699,9 +722,10 @@ impl Kernel {
             Request::Synced(..) => Err(Error::Denied),
             Request::Resume(f) => Ok(Reply::Binding(db.resume(f)?)),
             Request::Workspace { backends } => {
+                let grant = NativeGrant::cwd(db)?;
                 let bot = db.bot(&backends)?;
-                let scope = WorkspaceScope::resolve(Some(&std::env::current_dir()?))?;
-                let session = db.session(Target::Direct(bot), Some(scope))?;
+                let session = db.session(Target::Direct(bot), Some(grant.resolved.clone()))?;
+                grant.attach(db, session)?;
                 Ok(Reply::Started(db.begin(session, bot)?))
             }
             Request::Open { backends } => {
@@ -735,6 +759,27 @@ impl Kernel {
 }
 
 impl Request {
+    fn native_session(&self) -> Option<SessionId> {
+        use Request::*;
+        match self {
+            Begin(session, _) => Some(*session),
+            Start(f, _)
+            | StartWithCredential(f, _)
+            | RunCapabilities(f)
+            | Running(f)
+            | Remember(f, ..)
+            | Forget(f, ..)
+            | Undo(f, ..)
+            | Search(f, _)
+            | Intent(f, _)
+            | Receipt(f, ..)
+            | Resume(f)
+            | Cancel(f)
+            | Switch(f, _) => Some(f.session),
+            // Historical event reads confer no execution.
+            _ => None,
+        }
+    }
     fn policy(&self, subject: Uuid) -> (Uuid, Op) {
         use Request::*;
         match self {

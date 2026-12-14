@@ -80,6 +80,8 @@ impl Engine {
                         let importing = lane.pending.is_some();
                         let started = Instant::now();
                         match store.db.write(move |db| {
+                            // Unbind may already have terminated this lane between ticks.
+                            Active::get(db, &lane.active.turn_id)?;
                             lane.advance(db)?;
                             let s = if enabled {
                                 Some(SessionSummary::get(db, &lane.active.session_id)?)
@@ -195,6 +197,17 @@ impl Active {
         })
     }
 }
+pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
+    for a in Active::all(db)? {
+        let session = SessionSummary::get(db, &a.session_id)?;
+        if session.workspace.scope_id() == Some(id)
+            && a.summary.state != TurnState::PausedUnknownSideEffect
+        {
+            a.cancelled(db)?;
+        }
+    }
+    Ok(())
+}
 pub(super) fn recover(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS wire_handoff_v1(
@@ -234,6 +247,7 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C) -> Result<A> {
         } => {
             valid(!text.trim().is_empty() && text.len() <= 16384)?;
             let mut s = SessionSummary::get(db, &session_id)?;
+            workspace::check(db, &s)?;
             if active(db, &session_id)?
                 .iter()
                 .any(|t| t.state == TurnState::PausedUnknownSideEffect)
@@ -299,6 +313,7 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C) -> Result<A> {
             policy,
         } => {
             let s = SessionSummary::get(db, &session_id)?;
+            workspace::check(db, &s)?;
             require(
                 handoff::route(db, &s.target, std::slice::from_ref(&bot_id))?.contains(&bot_id),
             )?;

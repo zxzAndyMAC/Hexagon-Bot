@@ -15,34 +15,105 @@ pub enum WorkspaceScope {
     Directory([u8; 32]),
 }
 
+pub(crate) fn path_digest(path: &Path) -> Result<hex_core::ContentDigest> {
+    Ok(hex_core::ContentDigest::from_bytes(
+        digest(&SHA256, path.as_os_str().as_bytes())
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+    ))
+}
+
 impl WorkspaceScope {
     pub fn resolve(cwd: Option<&Path>) -> Result<Self> {
         let Some(cwd) = cwd else {
             return Ok(Self::Unbound);
         };
+        if !cwd.is_absolute() || cwd.as_os_str().as_bytes().iter().any(u8::is_ascii_control) {
+            return Err(Error::Invalid);
+        }
         let root = cwd.canonicalize()?;
-        let out = Command::new("/usr/bin/git")
+        if !root.is_dir() {
+            return Err(Error::Invalid);
+        }
+        let mut child = Command::new("/usr/bin/git")
             .env_clear()
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .current_dir(&root)
-            .args(["rev-parse", "--git-common-dir"])
-            .output()?;
-        let hash = |p: &Path| {
-            digest(&SHA256, p.as_os_str().as_bytes())
-                .as_ref()
-                .try_into()
-                .map_err(|_| Error::Invalid)
-        };
+            .args(["rev-parse", "--git-common-dir", "--absolute-git-dir"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        // Discovery can encounter special files or broken metadata. Bound
+        // both its lifetime and output (a full pipe also hits this deadline).
+        let started = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if started.elapsed() < std::time::Duration::from_secs(2) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Timeout);
+                }
+            }
+        }
+        let out = child.wait_with_output()?;
+        let mut marker = None;
+        for ancestor in root.ancestors() {
+            let candidate = ancestor.join(".git");
+            match candidate.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if meta.is_dir() || meta.is_file() => {
+                    marker = Some((candidate, meta));
+                    break;
+                }
+                _ => return Err(Error::Invalid),
+            }
+        }
         if out.status.success() {
             let bytes = out.stdout.strip_suffix(b"\n").ok_or(Error::Invalid)?;
-            let common = root.join(OsStr::from_bytes(bytes)).canonicalize()?;
-            return Ok(Self::GitRepo(hash(&common)?));
+            let mut paths = bytes.split(|&b| b == b'\n');
+            let mut next = || -> Result<std::path::PathBuf> {
+                let raw = paths
+                    .next()
+                    .filter(|b| !b.is_empty() && !b.iter().any(u8::is_ascii_control))
+                    .ok_or(Error::Invalid)?;
+                Ok(root.join(OsStr::from_bytes(raw)).canonicalize()?)
+            };
+            let common = next()?;
+            let git = next()?;
+            if !common.is_dir() || !git.is_dir() || paths.next().is_some() || !out.stderr.is_empty()
+            {
+                return Err(Error::Invalid);
+            }
+            // Git can silently skip an empty nested .git and discover a
+            // parent instead. Gitfiles (linked trees) are resolved by Git.
+            if let Some((marker, meta)) = marker
+                && meta.is_dir()
+                && marker.canonicalize()? != git
+            {
+                return Err(Error::Invalid);
+            }
+            return Ok(Self::GitRepo(*path_digest(&common)?.as_bytes()));
         }
-        if !out.stderr.starts_with(b"fatal: not a git repository") {
+        // "not a git repository: <path>" also describes a broken gitfile.
+        // A dangling or empty .git can even produce the ordinary miss.
+        let miss = out.stderr == b"fatal: not a git repository (or any of the parent directories): .git\n"
+            || (out.stderr.starts_with(b"fatal: not a git repository (or any parent up to mount point ")
+                && out.stderr.ends_with(b")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n"));
+        if out.status.code() != Some(128) || !out.stdout.is_empty() || !miss {
             return Err(Error::Invalid);
         }
-        Ok(Self::Directory(hash(&root)?))
+        if marker.is_some() {
+            return Err(Error::Invalid);
+        }
+        Ok(Self::Directory(*path_digest(&root)?.as_bytes()))
     }
     pub fn id(&self) -> Option<String> {
         let (kind, key) = match self {
@@ -52,7 +123,7 @@ impl WorkspaceScope {
         };
         Some(format!(
             "{kind}-{}",
-            key.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            hex_core::ContentDigest::from_bytes(*key).to_hex()
         ))
     }
 }

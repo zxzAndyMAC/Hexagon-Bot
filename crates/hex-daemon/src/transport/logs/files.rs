@@ -1,7 +1,8 @@
 //! Resolve every managed component relative to an already-open parent.
 //! No path input from an RPC is ever passed to open/unlink without validation.
 use super::*;
-use crate::transport::wire::{safe, sessions::scope_id};
+use crate::auth::workspace;
+use crate::transport::wire::safe;
 use hex_protocol::*;
 use nix::{
     dir::Dir,
@@ -57,18 +58,45 @@ impl Segment {
         filter.is_none() || filter == &self.scope
     }
 }
+fn managed(name: &str) -> bool {
+    name == CURRENT
+        || name
+            .strip_prefix("part-")
+            .and_then(|x| x.strip_suffix(".jsonl"))
+            .is_some_and(|id| {
+                Uuid::try_parse(id).is_ok_and(|v| v.get_version_num() == 7 && v.to_string() == id)
+            })
+}
+
+#[derive(Default)]
+struct Reserve {
+    bytes: u64,
+    files: usize,
+}
+impl Reserve {
+    // Only the physical rotation budget includes inactive partitions.
+    // No open/read of a file, no per-scope accounting or deletion.
+    fn charge(&mut self, dir: &File) -> Result<()> {
+        for name in names(dir)?.into_iter().filter(|s| managed(s)) {
+            let meta = nix::sys::stat::fstatat(
+                dir,
+                name.as_str(),
+                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .map_err(|_| Error::Denied)?;
+            self.bytes = self
+                .bytes
+                .saturating_add(meta.st_size.try_into().map_err(|_| Error::Denied)?);
+            self.files += 1;
+        }
+        Ok(())
+    }
+}
+
 fn scan(dir: File, scope: Option<WorkspaceScopeId>, list: &mut Vec<Segment>) -> Result<()> {
     let parent = Arc::new(dir);
     for name in names(&parent)? {
-        if name != CURRENT
-            && !name
-                .strip_prefix("part-")
-                .and_then(|x| x.strip_suffix(".jsonl"))
-                .is_some_and(|id| {
-                    Uuid::try_parse(id)
-                        .is_ok_and(|v| v.get_version_num() == 7 && v.to_string() == id)
-                })
-        {
+        if !managed(&name) {
             continue;
         }
         let meta = file(&parent, &name, OFlag::O_RDONLY)?.metadata()?;
@@ -85,19 +113,31 @@ fn scan(dir: File, scope: Option<WorkspaceScopeId>, list: &mut Vec<Segment>) -> 
 impl Logs {
     pub(super) fn reopen(&self) -> Result<()> {
         if self.path.join("logs").symlink_metadata().is_ok() {
-            trim(self.list()?, 0, None)?;
+            let mut reserve = Reserve::default();
+            trim(self.inventory(Some(&mut reserve))?, 0, None, reserve)?;
         }
         Ok(())
     }
     fn list(&self) -> Result<Vec<Segment>> {
+        self.inventory(None)
+    }
+    fn inventory(&self, mut reserve: Option<&mut Reserve>) -> Result<Vec<Segment>> {
         let root = sub(&self.base, "logs")?;
+        let allowed = self.store.db.call(|db| workspace::list(db))?;
         let mut list = vec![];
         scan(sub(&root, "global")?, None, &mut list)?;
         let ws = sub(&root, "workspaces")?;
         for name in names(&ws)? {
             let id = WorkspaceScopeId::new(&name);
-            if scope_id(&id).is_ok() {
-                scan(sub(&ws, &name)?, Some(id), &mut list)?;
+            if workspace::describe(&name).is_ok() {
+                // Validate the directory itself even when inactive. Never
+                // open archived content through status, trim or an all-filter.
+                let dir = sub(&ws, &name)?;
+                if allowed.iter().any(|w| w.scope_id() == Some(&id)) {
+                    scan(dir, Some(id), &mut list)?;
+                } else if let Some(budget) = reserve.as_deref_mut() {
+                    budget.charge(&dir)?;
+                }
             }
         }
         list.sort_by_key(|s| s.modified);
@@ -112,12 +152,17 @@ impl Logs {
         let root = sub(&self.base, "logs")?;
         let dir = match scope {
             Some(id) => {
-                scope_id(id)?;
+                let key = row.session_id.ok_or(Error::Denied)?.to_string();
+                let scope = id.clone();
+                self.store
+                    .db
+                    .call(move |db| workspace::check_session(db, &key, &scope))?;
                 sub(&sub(&root, "workspaces")?, id.as_str())?
             }
             None => sub(&root, "global")?,
         };
-        let mut list = self.list()?;
+        let mut reserve = Reserve::default();
+        let mut list = self.inventory(Some(&mut reserve))?;
         if let Some(seg) = list
             .iter_mut()
             .find(|s| s.scope.as_ref() == scope && s.name == CURRENT)
@@ -127,7 +172,7 @@ impl Logs {
             nix::fcntl::renameat(&dir, CURRENT, &dir, name.as_str()).map_err(|_| Error::Denied)?;
             seg.name = name;
         }
-        trim(list, bytes.len() as u64, scope)?;
+        trim(list, bytes.len() as u64, scope, reserve)?;
         file(
             &dir,
             CURRENT,
@@ -188,10 +233,10 @@ impl Logs {
         &self,
         filter: Option<WorkspaceScopeId>,
     ) -> Result<CommandResponse> {
-        if let Some(id) = &filter {
-            scope_id(id)?;
-        }
         let _guard = self.lock.lock().map_err(|_| Error::Stopped)?;
+        if let Some(id) = filter.clone() {
+            self.store.db.call(move |db| workspace::current(db, &id))?;
+        }
         let mut freed = 0;
         for seg in self.list()?.iter().filter(|s| s.selected(&filter)) {
             seg.unlink()?;
@@ -205,10 +250,10 @@ impl Logs {
         &self,
         filter: Option<WorkspaceScopeId>,
     ) -> Result<CommandResponse> {
-        if let Some(id) = &filter {
-            scope_id(id)?;
-        }
         let _guard = self.lock.lock().map_err(|_| Error::Stopped)?;
+        if let Some(id) = filter.clone() {
+            self.store.db.call(move |db| workspace::current(db, &id))?;
+        }
         let list = self.list()?;
         let exports = sub(&self.base, "exports")?;
         let name = format!("diagnostics-{}.jsonl", Uuid::now_v7());
@@ -265,9 +310,22 @@ impl Logs {
         result
     }
 }
-fn trim(list: Vec<Segment>, extra: u64, scope: Option<&WorkspaceScopeId>) -> Result<()> {
-    let mut size = list.iter().map(|s| s.len).sum::<u64>() + extra;
-    let mut count = list.len()
+fn trim(
+    list: Vec<Segment>,
+    extra: u64,
+    scope: Option<&WorkspaceScopeId>,
+    reserve: Reserve,
+) -> Result<()> {
+    if extra > 0 && (reserve.files >= FILES || reserve.bytes.saturating_add(extra) > CAP) {
+        return Err(Error::Denied);
+    }
+    let mut size = list
+        .iter()
+        .fold(reserve.bytes.saturating_add(extra), |n, s| {
+            n.saturating_add(s.len)
+        });
+    let mut count = reserve.files
+        + list.len()
         + usize::from(
             extra > 0
                 && !list
@@ -284,6 +342,9 @@ fn trim(list: Vec<Segment>, extra: u64, scope: Option<&WorkspaceScopeId>) -> Res
         seg.unlink()?;
         size -= seg.len;
         count -= 1;
+    }
+    if extra > 0 && (count > FILES || size > CAP) {
+        return Err(Error::Denied);
     }
     Ok(())
 }

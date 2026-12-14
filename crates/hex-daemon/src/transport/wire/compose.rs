@@ -3,19 +3,22 @@ use serde::{Deserialize, Serialize};
 
 mod generator;
 pub(in crate::transport) use generator::Generator;
-pub(super) use generator::recover;
+pub(super) use generator::{cancel, recover};
 #[derive(Serialize, Deserialize, Default, PartialEq, Eq)]
 enum Status {
     #[default]
     Ready,
     Generating,
     Failed,
+    Cancelled,
 }
 #[derive(Serialize, Deserialize)]
 struct Draft {
     draft_id: DraftId,
     kind: ComposeDraftKind,
     scope: Option<WorkspaceScopeId>,
+    #[serde(default)]
+    generation: Option<String>,
     confirmed: Option<(String, A)>,
     #[serde(default)]
     status: Status,
@@ -113,6 +116,11 @@ fn begin(db: &Connection, r: ComposeDraftRequest) -> Result<(Draft, String, Vec<
         Draft {
             draft_id,
             kind,
+            generation: r
+                .workspace_scope_id
+                .as_ref()
+                .map(|id| workspace::generation(db, id))
+                .transpose()?,
             scope: r.workspace_scope_id,
             confirmed: None,
             status: Status::Generating,
@@ -159,6 +167,9 @@ fn confirm(db: &Connection, r: ConfirmDraftRequest) -> Result<A> {
     if let Some((old, ack)) = saved.confirmed {
         require(old == digest)?;
         return Ok(ack);
+    }
+    if let Some(id) = &saved.scope {
+        require(Some(workspace::generation(db, id)?) == saved.generation)?;
     }
     let d = &r.edited_draft;
     valid(
@@ -227,11 +238,7 @@ fn confirm(db: &Connection, r: ConfirmDraftRequest) -> Result<A> {
             },
         };
         let workspace = if let Some(id) = &saved.scope {
-            SessionSummary::all(db)?
-                .into_iter()
-                .find(|s| s.workspace.scope_id() == Some(id))
-                .ok_or(Error::Stale)?
-                .workspace
+            workspace::current(db, id)?
         } else {
             WorkspaceScope::Unbound
         };
@@ -247,6 +254,19 @@ fn confirm(db: &Connection, r: ConfirmDraftRequest) -> Result<A> {
     saved.confirmed = Some((digest, ack.clone()));
     saved.save(db)?;
     Ok(ack)
+}
+pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<Vec<DraftId>> {
+    let mut ids = vec![];
+    for row in Draft::all(db)? {
+        if row.scope.as_ref() == Some(id)
+            && row.confirmed.is_none()
+            && matches!(row.status, Status::Generating | Status::Ready)
+        {
+            cancel(db, &row.draft_id)?;
+            ids.push(row.draft_id);
+        }
+    }
+    Ok(ids)
 }
 pub(super) fn command(db: &Connection, c: C) -> Result<A> {
     match c {

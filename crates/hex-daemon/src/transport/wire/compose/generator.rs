@@ -2,11 +2,14 @@
 //! Its output is a proposal only. It cannot select paths, tools, permissions,
 //! backend identifiers or run actions. One bounded request at a time.
 use super::*;
-use crate::transport::{recv, send};
+use crate::transport::send;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
-    io::Read,
+    collections::VecDeque,
+    io::{Read, Write},
+    os::fd::AsFd,
     os::unix::net::UnixStream,
-    sync::mpsc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -87,9 +90,25 @@ impl Job {
         })
     }
 }
+pub(in crate::transport::wire) fn cancel(db: &Connection, id: &DraftId) -> Result<()> {
+    let mut row = Draft::get(db, id)?;
+    if row.status != Status::Cancelled {
+        finish(db, &mut row, ErrorCode::UserCancelled)?;
+    }
+    Ok(())
+}
+
 fn finish(db: &Connection, row: &mut Draft, error: ErrorCode) -> Result<()> {
-    require(row.status == Status::Generating)?;
-    row.status = Status::Failed;
+    let cancelled = error == ErrorCode::UserCancelled;
+    require(
+        row.confirmed.is_none()
+            && (row.status == Status::Generating || (cancelled && row.status == Status::Ready)),
+    )?;
+    row.status = if cancelled {
+        Status::Cancelled
+    } else {
+        Status::Failed
+    };
     row.save(db)?;
     let draft_id = row.draft_id.clone();
     streams::emit(
@@ -155,50 +174,84 @@ struct Envelope {
 
 struct Adapter {
     io: UnixStream,
+    control: UnixStream,
+    partial: zeroize::Zeroizing<Vec<u8>>,
     // Only retain identities and deadlines. A failed proposal is already
     // terminal in the ledger, even if its producer is still emitting deltas.
     retired: std::collections::HashMap<DraftId, Instant>,
-    disabled: bool,
+    // A producer may race its cancellation ACK with already queued output.
+    // Keep bounded tombstones even after that ACK, without consuming an
+    // in-flight slot or retaining any proposal content.
+    cancelled: VecDeque<DraftId>,
+    disabled: Arc<AtomicBool>,
+    fallback: bool,
 }
 const RESPONSE: Duration = Duration::from_secs(15);
 const LIMIT: usize = 128;
 impl Adapter {
     fn disable<T>(&mut self) -> Result<T> {
-        self.disabled = true;
+        self.disabled.store(true, Ordering::Release);
         let _ = self.io.shutdown(std::net::Shutdown::Both);
         Err(Error::Exhausted)
     }
 
-    // One absolute deadline includes all fragments and discarded responses.
-    // Timeout before the header is recoverable. Once any header byte is
-    // consumed we cannot guess the boundary of a following job on failure.
-    fn read_until(&mut self, mut out: &mut [u8], deadline: Instant) -> Result<()> {
-        while !out.is_empty() {
+    // Read exactly one frame, retaining a partial header or body across
+    // cancellation. The next job can still identify and discard its late tail.
+    fn frame(
+        &mut self,
+        deadline: Instant,
+        store: &Store,
+        id: &DraftId,
+    ) -> Result<(Envelope, zeroize::Zeroizing<Vec<u8>>)> {
+        use nix::poll::{PollFd, PollFlags, poll};
+        loop {
+            let need = if self.partial.len() < 4 {
+                4
+            } else {
+                let size =
+                    u32::from_be_bytes(self.partial[..4].try_into().map_err(|_| Error::Invalid)?)
+                        as usize;
+                valid((1..=MAX_FRAME).contains(&size))?;
+                4 + size
+            };
+            if self.partial.len() == need {
+                let mut bytes = std::mem::take(&mut self.partial);
+                bytes.drain(..4);
+                let envelope = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+                return Ok((envelope, bytes));
+            }
             let left = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or(Error::Timeout)?;
-            self.io.set_read_timeout(Some(left))?;
-            let n = self.io.read(out)?;
+            let mut fds = [
+                PollFd::new(self.control.as_fd(), PollFlags::POLLIN),
+                PollFd::new(self.io.as_fd(), PollFlags::POLLIN),
+            ];
+            if poll(&mut fds, (left.as_millis() + 1) as u16).map_err(|_| Error::Stopped)? == 0 {
+                return Err(Error::Timeout);
+            }
+            if fds[0].any().unwrap_or(false) {
+                if self.control.read(&mut [0; 128])? == 0 {
+                    return Err(Error::Stopped);
+                }
+                if !generating(store, id)? {
+                    return Err(Error::Stale);
+                }
+                continue;
+            }
+            let mut buf = zeroize::Zeroizing::new([0; 4096]);
+            let n = self
+                .io
+                .read(&mut buf[..(need - self.partial.len()).min(4096)])?;
             if n == 0 {
                 return Err(Error::Eof);
             }
-            out = &mut out[n..];
+            self.partial.extend_from_slice(&buf[..n]);
         }
-        Ok(())
-    }
-    fn frame(&mut self, deadline: Instant) -> Result<(Envelope, zeroize::Zeroizing<Vec<u8>>)> {
-        let mut header = [0; 4];
-        self.read_until(&mut header, deadline)?;
-        let size = u32::from_be_bytes(header) as usize;
-        valid((1..=MAX_FRAME).contains(&size))?;
-        let mut bytes = zeroize::Zeroizing::new(vec![0; size]);
-        self.read_until(&mut bytes, deadline)?;
-        let envelope = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-        Ok((envelope, bytes))
     }
 
     fn generate(&mut self, job: &Job, store: &Store, changes: &Changes) -> Result<()> {
-        if self.disabled {
+        if self.disabled.load(Ordering::Acquire) {
             return Err(Error::Exhausted);
         }
         self.retired.retain(|_, until| Instant::now() < *until);
@@ -212,12 +265,13 @@ impl Adapter {
         for _ in 0..LIMIT {
             let deadline = Instant::now() + RESPONSE;
             let answer: Answer = loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() || !self.io.readable(Some(left))? {
-                    return Err(Error::Exhausted);
-                }
-                let Ok((env, bytes)) = self.frame(deadline) else {
-                    return self.disable();
+                let (env, bytes) = match self.frame(deadline, store, &job.draft_id) {
+                    Ok(frame) => frame,
+                    Err(Error::Stale) => return Err(Error::Stale),
+                    Err(Error::Timeout) if !self.fallback && self.partial.is_empty() => {
+                        return Err(Error::Exhausted);
+                    }
+                    Err(_) => return self.disable(),
                 };
                 let terminal = match env.stage.as_str() {
                     "delta" => false,
@@ -231,11 +285,16 @@ impl Adapter {
                     break serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
                 }
                 discarded += 1;
-                if discarded > LIMIT
-                    || self
-                        .retired
-                        .get(&env.draft_id)
-                        .is_none_or(|until| Instant::now() >= *until)
+                if discarded > LIMIT {
+                    return self.disable();
+                }
+                if self.cancelled.contains(&env.draft_id) {
+                    continue;
+                }
+                if self
+                    .retired
+                    .get(&env.draft_id)
+                    .is_none_or(|until| Instant::now() >= *until)
                 {
                     return self.disable();
                 }
@@ -260,71 +319,190 @@ impl Adapter {
         Err(Error::Invalid)
     }
 }
+fn generating(store: &Store, id: &DraftId) -> Result<bool> {
+    let id = id.clone();
+    store
+        .db
+        .call(move |db| Ok(Draft::get(db, &id)?.status == Status::Generating))
+}
+type Queue = Arc<Mutex<VecDeque<Job>>>;
+impl Adapter {
+    fn run(&mut self, queue: Queue, store: Store, listener: Changes) -> Result<()> {
+        loop {
+            let job = queue.lock().map_err(|_| Error::Stopped)?.pop_front();
+            let Some(job) = job else {
+                if self.control.read(&mut [0; 128])? == 0 {
+                    return Ok(());
+                }
+                continue;
+            };
+            // The row is authoritative even when cancellation beat enqueue.
+            if !generating(&store, &job.draft_id)? {
+                continue;
+            }
+            let result = self.generate(&job, &store, &listener);
+            if let Some(until) = self.retired.get_mut(&job.draft_id) {
+                *until = Instant::now() + RESPONSE;
+            }
+            if let Err(e) = result {
+                let id = job.draft_id.clone();
+                // Resolve the race with step() and cancellation on the writer.
+                // Never echo a cancel after a terminal envelope from the host.
+                let cancelled = store.db.write(move |db| {
+                    let mut row = Draft::get(db, &id)?;
+                    if row.status == Status::Cancelled {
+                        return Ok(true);
+                    }
+                    finish(db, &mut row, code(e))?;
+                    Ok(row.status == Status::Cancelled)
+                });
+                if matches!(cancelled, Ok(true)) {
+                    if self.retired.remove(&job.draft_id).is_some()
+                        && send(
+                            &mut self.io,
+                            &serde_json::json!({"type":"cancel","draft_id":job.draft_id}),
+                        )
+                        .is_err()
+                    {
+                        let _ = self.disable::<()>();
+                    }
+                    if self.cancelled.len() == LIMIT {
+                        self.cancelled.pop_front();
+                    }
+                    self.cancelled.push_back(job.draft_id);
+                }
+                listener.notify();
+            }
+        }
+    }
+}
 pub(in crate::transport) struct Generator {
-    input: Option<mpsc::SyncSender<Job>>,
+    input: Queue,
+    offline: Option<Arc<AtomicBool>>,
     wake: UnixStream,
     worker: Option<thread::JoinHandle<()>>,
     changes: Changes,
 }
 impl Drop for Generator {
     fn drop(&mut self) {
-        self.input.take();
+        if let Ok(mut q) = self.input.lock() {
+            q.clear();
+        }
         let _ = self.wake.shutdown(std::net::Shutdown::Both);
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
     }
 }
+// SO_RCVTIMEO alone is per read. A partial handshake must not keep the
+// application socket unavailable indefinitely.
+fn handshake(io: &mut UnixStream) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut read = |mut dst: &mut [u8]| -> Result<()> {
+        while !dst.is_empty() {
+            io.set_read_timeout(Some(
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or(Error::Timeout)?,
+            ))?;
+            let n = io.read(dst)?;
+            if n == 0 {
+                return Err(Error::Eof);
+            }
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    };
+    let mut header = [0; 4];
+    read(&mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    valid((1..=MAX_FRAME).contains(&len))?;
+    let mut buf = vec![0; len];
+    read(&mut buf)?;
+    let mut ready: serde_json::Value = serde_json::from_slice(&buf).map_err(|_| Error::Invalid)?;
+    let fallback = match ready
+        .as_object_mut()
+        .and_then(|o| o.remove("offline_fallback"))
+    {
+        None => false,
+        Some(v) => v.as_bool().ok_or(Error::Invalid)?,
+    };
+    require(ready == serde_json::json!({"type":"ready","version":1}))?;
+    Ok(fallback)
+}
 impl Generator {
     pub(in crate::transport) fn launch(
         mut io: UnixStream,
         store: Store,
         changes: Changes,
-    ) -> Result<Self> {
-        if !io.peer_addr()?.is_unnamed() {
-            return Err(Error::Denied);
-        }
-        io.set_read_timeout(Some(Duration::from_secs(2)))?;
+    ) -> Result<Option<Self>> {
+        let Ok(fallback) = io.peer_addr().map_err(Error::from).and_then(|addr| {
+            valid(addr.is_unnamed())?;
+            handshake(&mut io)
+        }) else {
+            // Make failure visible to the host even before accepting RPCs.
+            let _ = io.shutdown(std::net::Shutdown::Both);
+            return Ok(None);
+        };
         io.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let ready: serde_json::Value = recv(&mut io)?;
-        require(ready == serde_json::json!({"type":"ready","version":1}))?;
-        let wake = io.try_clone()?;
-        let (tx, rx) = mpsc::sync_channel::<Job>(4);
+        let disabled = Arc::new(AtomicBool::new(false));
+        let offline = fallback.then(|| disabled.clone());
+        let (wake, control) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        let input = Queue::default();
+        let queue = input.clone();
         let listener = changes.clone();
         let worker = thread::Builder::new()
             .name("local-composer".into())
             .spawn(move || {
                 let mut adapter = Adapter {
                     io,
-                    disabled: false,
+                    control,
+                    partial: Default::default(),
+                    disabled,
+                    fallback,
+                    cancelled: VecDeque::new(),
                     retired: Default::default(),
                 };
-                for job in rx {
-                    let result = adapter.generate(&job, &store, &listener);
-                    if let Some(until) = adapter.retired.get_mut(&job.draft_id) {
-                        *until = Instant::now() + RESPONSE;
-                    }
-                    if let Err(e) = result {
-                        let id = job.draft_id;
-                        let _ = store
-                            .db
-                            .write(move |db| finish(db, &mut Draft::get(db, &id)?, code(e)));
-                        listener.notify();
-                    }
-                }
+                let _ = adapter.run(queue, store, listener);
             })?;
-        Ok(Self {
-            input: Some(tx),
+        Ok(Some(Self {
+            input,
             wake,
             worker: Some(worker),
             changes,
-        })
+            offline,
+        }))
+    }
+    fn signal(&self) -> bool {
+        // WouldBlock means another wake is pending. Never wait for model I/O
+        // on the command connection.
+        match (&self.wake).write(&[1]) {
+            Ok(1) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+            _ => false,
+        }
+    }
+    pub(in crate::transport::wire) fn interrupt(&self, id: &DraftId) {
+        if let Ok(mut q) = self.input.lock() {
+            q.retain(|j| j.draft_id != *id);
+        }
+        self.signal();
     }
     pub(in crate::transport::wire) fn start(
         &self,
         store: &Store,
         request: ComposeDraftRequest,
     ) -> Result<A> {
+        // Legacy v1 explicitly expects failure for queued AND future jobs.
+        // Only opted-in, newly submitted prompts use the labelled template.
+        if self
+            .offline
+            .as_ref()
+            .is_some_and(|v| v.load(Ordering::Acquire))
+        {
+            return store.db.write(move |db| start(db, request, &Offline));
+        }
         let job = store.db.write(move |db| {
             let (row, prompt, slots) = begin(db, request)?;
             row.save(db)?;
@@ -336,13 +514,21 @@ impl Generator {
             })
         })?;
         let draft_id = job.draft_id.clone();
-        if self
-            .input
-            .as_ref()
-            .ok_or(Error::Stopped)?
-            .try_send(job)
-            .is_err()
-        {
+        let accepted = {
+            let mut q = self.input.lock().map_err(|_| Error::Stopped)?;
+            if q.len() >= 4 {
+                false
+            } else {
+                q.push_back(job);
+                if self.signal() {
+                    true
+                } else {
+                    q.pop_back();
+                    false
+                }
+            }
+        };
+        if !accepted {
             let id = draft_id.clone();
             store.db.write(move |db| {
                 finish(db, &mut Draft::get(db, &id)?, ErrorCode::BackendUnavailable)
