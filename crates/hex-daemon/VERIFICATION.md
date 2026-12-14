@@ -1,3 +1,5 @@
+> 最新结果见 [W1W 独立复核修订](W1W-RECHECK.md)，包含 102 项全量测试和新 release 实测。下方保留 ab052a40 当时的结果。
+
 # W1W daemon verification
 
 本节对应 `w1w/hex-daemon-wire`，基线 `68145423324c52725fcc557ab8819a5b51d9a645`，下方 W1A 保留历史口径。仅修改 hex-daemon，原锁文件与其他包不变。受控驱动只做本地内存计算，未使用真实账户、供应商、系统按键或原生 CUA。
