@@ -19,6 +19,146 @@ struct Bound<'a> {
     scope: &'a WorkspaceScope,
 }
 
+// W2 A2b/B2c-e: paths are a native capability. A false positive hides a
+// diagnostic, a false negative discloses a selection. For bind errors accept
+// only the frozen failure() message, never a prefix or a reconstructed suffix.
+pub(crate) fn diagnostic(
+    request: &hex_protocol::ClientFrame,
+    mut error: ProtocolError,
+) -> ProtocolError {
+    use hex_protocol::{
+        ClientFrame as F, CommandRequest as C, ErrorRecoveryAction as R, QueryRequest as Q,
+    };
+    let binding = match request {
+        F::Command {
+            command: C::BindWorkspacePath { .. },
+            ..
+        } => true,
+        F::Command {
+            command:
+                C::SwitchWorktreeBranch { .. }
+                | C::ReclaimManagedWorktree { .. }
+                | C::PrepareScmHookPlan { .. }
+                | C::CreateManagedWorktree { .. }
+                | C::BindWorkspace { .. }
+                | C::SwitchWorkspace { .. }
+                | C::UnbindWorkspace { .. }
+                | C::DetachWorkspace { .. },
+            ..
+        }
+        | F::Query {
+            query: Q::ListWorktrees { .. } | Q::ListBoundWorkspaces,
+            ..
+        } => false,
+        _ => return error,
+    };
+    if binding {
+        if error.message != format!("{:?}", error.code) {
+            error.message = "Workspace binding failed".into();
+        }
+        error.details = None;
+    } else {
+        if !public_text(&error.message) {
+            error.message = "Workspace operation failed".into();
+        }
+        error.details = error.details.filter(|s| public_text(s));
+    }
+    // ID newtypes also deserialize arbitrary strings. A retry hint is data
+    // only; never replay a command, including on an unknown outcome.
+    let safe_id = |id: &str| {
+        if binding {
+            uuid::Uuid::parse_str(id).is_ok()
+        } else {
+            !id.is_empty() && public_text(id)
+        }
+    };
+    let safe = match &error.recovery_action {
+        R::None | R::Retry | R::RetryAfterMs { .. } | R::RequestOsPermission { .. } => true,
+        R::OpenEngineCenter { backend_id } => {
+            backend_id.as_ref().is_none_or(|id| safe_id(id.as_str()))
+        }
+        R::Reauthenticate { backend_id } => safe_id(backend_id.as_str()),
+        R::SwitchBackend { session_id } => safe_id(session_id.as_str()),
+        R::InspectUnknownSideEffect {
+            session_id,
+            turn_id,
+        } => safe_id(session_id.as_str()) && safe_id(turn_id.as_str()),
+    };
+    if !safe {
+        error.recovery_action = R::None;
+    }
+    error
+}
+
+// Defense in depth for the daemon's already redacted SCM fields. A Git
+// branch may have slash-separated components; free-form diagnostics may not.
+pub(crate) fn public_text(text: &str) -> bool {
+    if text.contains(['/', '\\']) || text.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .any(|word| {
+            ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-"]
+                .iter()
+                .any(|p| word.starts_with(p))
+        })
+    {
+        return false;
+    }
+    ![
+        "raw_path",
+        "file:",
+        "%2f",
+        "%5c",
+        "%25",
+        "authorization:",
+        "bearer ",
+        "token=",
+        "password=",
+        "secret=",
+        "api_key",
+        "api-key",
+        "-----begin ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub(crate) fn branch(text: &str) -> bool {
+    text.split('/').all(|part| {
+        !part.is_empty()
+            && part != ".."
+            && part != "."
+            && !part.contains([' ', ':', '~'])
+            && public_text(part)
+    })
+}
+
+// A protected checkout is a successful structured refusal. Preserve the
+// outcome and all gates even when an optional explanation needs redaction.
+pub(crate) fn redact_details(response: &mut hex_protocol::CommandResponse) {
+    use hex_protocol::{CommandResponse as A, WorktreeReclaimOutcome as W};
+    fn redact(text: &mut String) {
+        if !public_text(text) {
+            *text = "[redacted]".into();
+        }
+    }
+    match response {
+        A::WorktreeReclaimed {
+            outcome: W::CrossVolumeRenameBlocked { detail } | W::OutcomeUnknown { detail },
+            ..
+        } => redact(detail),
+        A::ScmHookPlanPrepared { plan, .. } => {
+            for hook in &mut plan.hooks {
+                redact(&mut hook.preview_summary);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn valid_document(view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
     state.loaded.load(Ordering::Acquire) && state.page() == page && trust::trusted(view.as_ref())
 }
@@ -29,9 +169,9 @@ pub async fn bind(peer: &Peer, directory: &Path) -> Result<WorkspaceScope> {
         return Err(invalid_path());
     }
     let raw = directory.to_str().ok_or_else(invalid_path)?;
-    bridge::bind(peer, raw)
-        .await
-        .map_err(|e| ProtocolError::new(e.code, "Workspace binding failed"))
+    // B2: rebuilding ProtocolError here used to erase retry and recovery
+    // fields. The bridge now filters correlated errors before returning them.
+    bridge::bind(peer, raw).await
 }
 
 pub(crate) async fn selected(

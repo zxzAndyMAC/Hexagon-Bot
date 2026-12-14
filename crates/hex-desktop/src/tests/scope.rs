@@ -969,3 +969,114 @@ async fn guide_deadline_preserves_an_unconfirmed_write_without_replay() -> Test 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn native_binding_keeps_typed_recovery_but_never_native_diagnostics() -> Test {
+    use tauri::ipc::InvokeResponse;
+    let m = mock()?;
+    let marker = "unique-parent-W2-492";
+    let dir = m.peer.run.join(marker).join("Selected");
+    fs::create_dir_all(&dir)?;
+    let action = ErrorRecoveryAction::RetryAfterMs {
+        delay_ms: 750.into(),
+    };
+    let mut conn = None;
+    for message in [
+        "ValidationFailed".to_owned(),
+        format!("ValidationFailed {}", dir.display()),
+        format!("ValidationFailed\n{marker}"),
+        format!("file://{}", dir.display()),
+        format!("%2FUsers%2F{marker}"),
+        "raw_path".into(),
+        "sk-example-test-only".into(),
+    ] {
+        let error = ProtocolError::new(ErrorCode::ValidationFailed, &message)
+            .with_retryable(true)
+            .with_recovery_action(action.clone())
+            .with_details(format!("raw_path={}", dir.display()));
+        let (result, server) = tokio::join!(
+            workspace::selected(Ok(m.peer.clone()), Some(dir.clone()), || true),
+            async {
+                let io = match &mut conn {
+                    Some(io) => io,
+                    None => conn.insert(m.accept(true).await?),
+                };
+                ping(io, 0).await?;
+                let ClientFrame::Command {
+                    request_id,
+                    command: CommandRequest::BindWorkspacePath { raw_path },
+                } = read(io).await?
+                else {
+                    return Err("bind".into());
+                };
+                assert_eq!(PathBuf::from(raw_path), dir);
+                send(
+                    io,
+                    &ServerFrame::Error {
+                        request_id: Some(request_id),
+                        subscription_id: None,
+                        error,
+                    },
+                )
+                .await
+            }
+        );
+        server?;
+        let InvokeResponse::Err(rejected) = InvokeResponse::from(result) else {
+            return Err("grant".into());
+        };
+        let expected = if message == "ValidationFailed" {
+            "ValidationFailed"
+        } else {
+            "Workspace binding failed"
+        };
+        assert_eq!(
+            rejected.0,
+            serde_json::to_value(
+                ProtocolError::new(ErrorCode::ValidationFailed, expected)
+                    .with_retryable(true)
+                    .with_recovery_action(action.clone())
+            )?
+        );
+        assert!(!rejected.0.to_string().contains(marker));
+    }
+    assert!(
+        timeout(Duration::from_millis(15), m.listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn bound_workspace_labels_reject_encoded_paths_and_preserve_unicode() -> Test {
+    use tauri::ipc::{InvokeResponse, InvokeResponseBody};
+    let mut scope = directory();
+    for name in [
+        "研发 · task-a",
+        "file:%2Fprivate%2Fparent",
+        "%252Fprivate%252Fparent",
+        "/private/parent",
+        "raw_path",
+        "sk-example-test-only",
+    ] {
+        if let WorkspaceScope::Directory { display_name, .. } = &mut scope {
+            *display_name = name.into();
+        }
+        assert_eq!(pair::bound(&scope), name == "研发 · task-a");
+        if pair::bound(&scope) {
+            let response: Result<_> = Ok(workspace::Selection::Bound {
+                scope: scope.clone(),
+            });
+            let InvokeResponse::Ok(InvokeResponseBody::Json(json)) = InvokeResponse::from(response)
+            else {
+                return Err("invoke".into());
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&json)?,
+                json!({"status":"bound","scope":scope})
+            );
+        }
+    }
+    Ok(())
+}

@@ -313,9 +313,16 @@ pub async fn send(io: &mut UnixStream, frame: &ClientFrame) -> Result<()> {
 }
 
 pub(crate) async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    read_with_limit(io, LIMIT).await
+}
+
+async fn read_with_limit(
+    io: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: Duration,
+) -> Result<Vec<u8>> {
     // An idle subscription may be silent. Bound time from the first byte onward.
     let first = io.read_u8().await.map_err(|_| unavailable())?;
-    timeout(LIMIT, async {
+    timeout(limit, async {
         let mut prefix = [first; 4];
         io.read_exact(&mut prefix[1..])
             .await
@@ -333,14 +340,35 @@ pub(crate) async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result
 }
 
 pub async fn receive(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<ServerFrame> {
-    let data = read(io).await?;
+    receive_with_limit(io, LIMIT).await
+}
+
+pub async fn receive_with_limit(
+    io: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: Duration,
+) -> Result<ServerFrame> {
+    let data = read_with_limit(io, limit).await?;
     if let Ok(ControlReply::Rejected) = serde_json::from_slice(&data) {
         return Err(ProtocolError::new(
             ErrorCode::Unsupported,
             "Daemon rejected frame",
         ));
     }
-    serde_json::from_slice(&data).map_err(|_| invalid())
+    let frame = serde_json::from_slice(&data).map_err(|_| invalid())?;
+    // B1b: even a 32 KiB slice can exceed the smaller PNG envelope budget
+    // with long escaped IDs. Count actual received bytes, including whitespace.
+    if data.len() > 52 * 1024
+        && matches!(
+            frame,
+            ServerFrame::QueryResult {
+                result: hex_protocol::QueryResponse::BrowserFrameChunk { .. },
+                ..
+            }
+        )
+    {
+        return Err(invalid());
+    }
+    Ok(frame)
 }
 
 pub async fn shutdown(peer: &Peer) -> Result<()> {

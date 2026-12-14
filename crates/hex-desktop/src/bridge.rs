@@ -20,6 +20,21 @@ pub fn urgent(frame: &ClientFrame) -> bool {
     )
 }
 
+// W2 B1b (msg_4ab0f2d74c26): the old 3s timer lost even explicit
+// rejections during cold launch. Bound the whole reply including the first
+// byte and partial bodies. Authentication and dispatch keep their own limits.
+fn reply_budget(frame: &ClientFrame) -> Duration {
+    let ClientFrame::Command { command, .. } = frame else {
+        return wire::LIMIT;
+    };
+    match command {
+        CommandRequest::OpenBrowserSession { .. } => Duration::from_secs(30),
+        CommandRequest::NavigateBrowser { .. } => Duration::from_secs(10),
+        CommandRequest::CaptureBrowserFrame { .. } => Duration::from_secs(15),
+        _ => wire::LIMIT,
+    }
+}
+
 fn expired() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::BackendUnavailable,
@@ -120,6 +135,21 @@ impl Lane {
                 (Self::Command, request_id)
             }
             ClientFrame::Query { query, request_id } => match query {
+                Q::ReadBrowserFrameChunk {
+                    session_id,
+                    max_bytes,
+                    offset,
+                    ..
+                } => {
+                    if session_id.as_str().is_empty()
+                        || !(1..=hex_protocol::MAX_BROWSER_FRAME_CHUNK_BYTES)
+                            .contains(&max_bytes.get())
+                        || offset.checked_add(1).is_none()
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
                 Q::ProtocolInfo
                 | Q::ListBoundWorkspaces
                 | Q::ListSessions { .. }
@@ -137,7 +167,6 @@ impl Lane {
                 | Q::CuaGlobalSnapshot
                 | Q::DebugLogStatus
                 | Q::GetBrowserFrameSummary { .. }
-                | Q::ReadBrowserFrameChunk { .. }
                 | Q::GetBrowserDiagnostics { .. }
                 | Q::ListWorktrees { .. }
                 | Q::FetchGitHubSummary { .. }
@@ -275,7 +304,8 @@ impl Lane {
             lease = Some(link);
             &mut lease.as_mut().ok_or_else(unavailable)?.io
         };
-        let result = timeout(wire::LIMIT, wire::receive(io))
+        let budget = reply_budget(frame);
+        let result = timeout(budget, wire::receive_with_limit(io, budget))
             .await
             .map_err(|_| unavailable())
             .and_then(|r| peer.transport(r));
@@ -285,7 +315,7 @@ impl Lane {
             }
         };
         match result {
-            Ok(reply) => match (&reply, frame) {
+            Ok(mut reply) => match (&mut reply, frame) {
                 (
                     ServerFrame::QueryResult { request_id, result },
                     ClientFrame::Query { query, .. },
@@ -307,6 +337,7 @@ impl Lane {
                     ClientFrame::Command { command, .. },
                 ) if request_id == id && crate::pair::command(command, result) => {
                     park();
+                    crate::workspace::redact_details(result);
                     Ok(reply)
                 }
                 (
@@ -318,7 +349,7 @@ impl Lane {
                     _,
                 ) if r == id => {
                     park();
-                    Err(error.clone())
+                    Err(crate::workspace::diagnostic(frame, error.clone()))
                 }
                 _ if matches!(self, Self::Command) => Err(unconfirmed()),
                 _ => Err(invalid()),

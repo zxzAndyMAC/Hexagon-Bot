@@ -2,7 +2,7 @@ use super::*;
 
 // Each leg starts with a fresh authenticated generation. Keep the mock
 // socket open until the bridge either parks it or invalidates the peer.
-async fn leg(
+pub(super) async fn leg(
     lane: Lane,
     request: &ClientFrame,
     reply: Option<&ServerFrame>,
@@ -21,6 +21,18 @@ async fn leg(
     });
     wire?;
     assert_eq!(actual, expected, "request {request:?}, reply {reply:?}");
+    // B2: exercise the same Tauri resolver conversion as hex_query/hex_command.
+    // Rejections must remain ProtocolError objects, not strings or successful ACKs.
+    use tauri::ipc::{InvokeResponse, InvokeResponseBody};
+    match (InvokeResponse::from(actual), expected) {
+        (InvokeResponse::Ok(InvokeResponseBody::Json(body)), Ok(frame)) => {
+            assert_eq!(serde_json::from_str::<ServerFrame>(&body)?, frame);
+        }
+        (InvokeResponse::Err(error), Err(payload)) => {
+            assert_eq!(error.0, serde_json::to_value(payload)?)
+        }
+        _ => return Err("wrong invoke channel".into()),
+    }
     if reply.is_none() {
         assert!(!m.peer.live());
         assert_eq!(
@@ -83,7 +95,7 @@ async fn verify(
     Ok(())
 }
 
-async fn query_pair(query: Q, result: S, bad: impl IntoIterator<Item = S>) -> Test {
+pub(super) async fn query_pair(query: Q, result: S, bad: impl IntoIterator<Item = S>) -> Test {
     let reply = |result| ServerFrame::QueryResult {
         request_id: "rpc".into(),
         result,
@@ -559,6 +571,35 @@ async fn scm_hook_plan_and_execution_are_only_data() -> Test {
         [prepared(plan.clone())],
     )
     .await?;
+    // W2 B2e: a branch label can be the setup label (WorktreeGitHubPanel).
+    // A preview path must not erase the plan identity or review requirement.
+    let mut nested = plan.clone();
+    nested.action = ScmHookActionKind::WorktreeSetup {
+        setup_label: "qa/second".into(),
+    };
+    nested.hooks[0].kind = ScmHookKind::WorktreeSetup;
+    nested.hooks[0].preview_summary = "file:///private/unique-parent-W2".into();
+    let command = C::PrepareScmHookPlan {
+        worktree_id: nested.worktree_id.clone(),
+        action: nested.action.clone(),
+        hooks_enabled_by_user: true,
+    };
+    let ack = |plan| ServerFrame::CommandAck {
+        request_id: "hook".into(),
+        result: prepared(plan),
+    };
+    let wire = ack(nested.clone());
+    nested.hooks[0].preview_summary = "[redacted]".into();
+    leg(
+        Lane::Command,
+        &ClientFrame::Command {
+            request_id: "hook".into(),
+            command,
+        },
+        Some(&wire),
+        Ok(ack(nested)),
+    )
+    .await?;
     let execute = C::ExecuteApprovedScmHook {
         plan_id: plan.plan_id.clone(),
         worktree_id: plan.worktree_id.clone(),
@@ -972,6 +1013,169 @@ async fn d21_reads_and_decisions_correlate_original_checkpoint() -> Test {
             ],
         )
         .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_checkout_and_active_turn_refusals_are_successful_reclaim_results() -> Test {
+    let worktree_id = WorktreeId::from("primary");
+    let request = C::ReclaimManagedWorktree {
+        worktree_id: worktree_id.clone(),
+        stage: WorktreeReclaimStage::BeginQuiesce,
+    };
+    for (outcome, shape) in [
+        (
+            WorktreeReclaimOutcome::RejectedSharedCheckout,
+            serde_json::json!({"kind":"rejected_shared_checkout"}),
+        ),
+        (
+            WorktreeReclaimOutcome::RejectedActiveTurns { active_turns: 3 },
+            serde_json::json!({"kind":"rejected_active_turns","active_turns":3}),
+        ),
+    ] {
+        let reply = A::WorktreeReclaimed {
+            worktree_id: worktree_id.clone(),
+            outcome,
+        };
+        assert_eq!(serde_json::to_value(&reply)?["outcome"], shape);
+        command_pair(request.clone(), reply, []).await?;
+    }
+    let ack = |text: &str| ServerFrame::CommandAck {
+        request_id: "reclaim".into(),
+        result: A::WorktreeReclaimed {
+            worktree_id: worktree_id.clone(),
+            outcome: WorktreeReclaimOutcome::OutcomeUnknown {
+                detail: text.into(),
+            },
+        },
+    };
+    leg(
+        Lane::Command,
+        &ClientFrame::Command {
+            request_id: "reclaim".into(),
+            command: request,
+        },
+        Some(&ack("retirement failed /private/unique-parent-W2")),
+        Ok(ack("[redacted]")),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_checkout_labels_and_safe_scm_diagnostics_survive_tauri() -> Test {
+    use tauri::ipc::InvokeResponse;
+    let tree = WorktreeSummary {
+        worktree_id: "primary".into(),
+        workspace_scope_id: "scope".into(),
+        kind: CheckoutKind::SharedCheckout,
+        branch_name: "qa/second".into(),
+        head_oid: None,
+        display_label: "主检出".into(),
+        lifecycle: WorktreeLifecycle::Active,
+        active_turn_count: 0,
+        destructive_git_blocked: false,
+        active_leases: vec![],
+        account_scope: None,
+    };
+    let list = Q::ListWorktrees {
+        workspace_scope_id: "scope".into(),
+    };
+    let listed = |tree| S::WorktreeList {
+        workspace_scope_id: "scope".into(),
+        worktrees: vec![tree],
+    };
+    query_pair(
+        list.clone(),
+        listed(tree.clone()),
+        [listed(WorktreeSummary {
+            display_label: "/private/parent".into(),
+            ..tree.clone()
+        })],
+    )
+    .await?;
+    let switch = C::SwitchWorktreeBranch {
+        worktree_id: "primary".into(),
+        branch_name: "qa/second".into(),
+    };
+    command_pair(
+        switch.clone(),
+        A::WorktreeSwitched {
+            worktree: tree.clone(),
+        },
+        [],
+    )
+    .await?;
+    let cmd = |command| ClientFrame::Command {
+        request_id: "rpc".into(),
+        command,
+    };
+    for (lane, request) in [
+        (
+            Lane::Query,
+            ClientFrame::Query {
+                request_id: "rpc".into(),
+                query: list,
+            },
+        ),
+        (Lane::Command, cmd(switch)),
+        (
+            Lane::Command,
+            cmd(C::ReclaimManagedWorktree {
+                worktree_id: "primary".into(),
+                stage: WorktreeReclaimStage::BeginQuiesce,
+            }),
+        ),
+        (
+            Lane::Command,
+            cmd(C::PrepareScmHookPlan {
+                worktree_id: "primary".into(),
+                action: ScmHookActionKind::WorktreeSetup {
+                    setup_label: "setup.sh".into(),
+                },
+                hooks_enabled_by_user: true,
+            }),
+        ),
+    ] {
+        for unsafe_text in [false, true] {
+            let m = mock()?;
+            let desktop = desktop(&m);
+            let mut error = ProtocolError::new(ErrorCode::Conflict, "Checkout busy")
+                .with_details("Active checkouts: 2")
+                .with_retryable(true)
+                .with_recovery_action(ErrorRecoveryAction::RetryAfterMs {
+                    delay_ms: 500.into(),
+                });
+            let mut expected = error.clone();
+            if unsafe_text {
+                error.details = Some("file:///private/unique-parent-W2".into());
+                error.recovery_action = ErrorRecoveryAction::Reauthenticate {
+                    backend_id: "sk-example-test-only".into(),
+                };
+                expected.details = None;
+                expected.recovery_action = ErrorRecoveryAction::None;
+            }
+            let (result, server) = tokio::join!(desktop.request(lane, request.clone()), async {
+                let mut io = m.accept(true).await?;
+                assert_eq!(read(&mut io).await?, request);
+                send(
+                    &mut io,
+                    &ServerFrame::Error {
+                        request_id: Some("rpc".into()),
+                        subscription_id: None,
+                        error,
+                    },
+                )
+                .await?;
+                Test::Ok(io)
+            });
+            let _io = server?;
+            let InvokeResponse::Err(e) = InvokeResponse::from(result) else {
+                return Err("unexpected ack".into());
+            };
+            assert_eq!(e.0, serde_json::to_value(expected)?);
+        }
     }
     Ok(())
 }

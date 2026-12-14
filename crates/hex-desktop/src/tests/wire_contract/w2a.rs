@@ -1,5 +1,7 @@
 //! W15-W2A offline contracts. Only authenticated UDS peers, no subsystem runtimes.
+mod browser;
 mod budget;
+mod chunks;
 mod rpc;
 mod stream;
 

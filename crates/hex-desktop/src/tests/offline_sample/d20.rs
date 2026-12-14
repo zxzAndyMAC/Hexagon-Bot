@@ -113,9 +113,19 @@ async fn exercise(s: &Sample, home: &std::path::Path, report: &mut impl Write) -
     let b_id = partition(&frozen, &b)?;
     let logs = home.join(".hexagon/v2/logs");
     assert_eq!(logs.canonicalize()?, logs);
+    // W2 A2b: check the actual JSONL and export bytes while the isolated
+    // daemon still owns the partitions. Status counters cannot show leaks.
+    let marker = home.file_name().and_then(|s| s.to_str()).ok_or("marker")?;
+    let check = |text: &str| {
+        assert!(!text.is_empty());
+        assert!(!text.contains(marker) && !text.contains("raw_path"));
+    };
+    check(&serde_json::to_string(&frozen)?);
+    check(&fs::read_to_string(logs.join("global/current.jsonl"))?);
     for (scope, sid, other) in [(a_id, &a_sid, &b_sid), (b_id, &b_sid, &a_sid)] {
         let path = logs.join("workspaces").join(scope.as_str());
         assert_eq!(path.canonicalize()?, path);
+        check(&fs::read_to_string(path.join("current.jsonl"))?);
         let bundle = s
             .command(CommandRequest::ExportDebugBundle {
                 workspace_scope_id: Some(scope.clone()),
@@ -135,6 +145,7 @@ async fn exercise(s: &Sample, home: &std::path::Path, report: &mut impl Write) -
         assert_eq!(path.canonicalize()?, path);
         assert!(redacted && bytes.get() > 0);
         let data = fs::read_to_string(path)?;
+        check(&data);
         assert_eq!(data.len() as u64, bytes.get());
         assert!(data.contains(sid.as_str()));
         assert!(!data.contains(other.as_str()) && !data.contains(global_sid.as_str()));
@@ -230,7 +241,7 @@ async fn exercise(s: &Sample, home: &std::path::Path, report: &mut impl Write) -
 #[tokio::test]
 #[ignore = "requires a trusted W1W offline binary in HEX_TEST_DAEMON"]
 async fn full_host_idle_and_d20() -> Test {
-    let home = tempfile::tempdir()?;
+    let home = tempfile::Builder::new().prefix("w2-parent-").tempdir()?;
     let root = home.path().canonicalize()?;
     let host = Host::new(
         root.clone(),
