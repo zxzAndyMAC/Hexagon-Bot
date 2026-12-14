@@ -27,46 +27,129 @@ fn expired() -> ProtocolError {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     Query,
     Command,
 }
 
+// W15-W2A: checking the reply alone used to allow an unreviewed write
+// onto the socket and only then return "unconfirmed". Exhaust the request
+// enums here: a missing route costs a review, a false positive a side effect.
+fn renderer_command(command: &CommandRequest) -> Result<()> {
+    use CommandRequest as C;
+    match command {
+        C::AckCuaShortcutReady { .. } | C::BindWorkspacePath { .. } => Err(crate::denied()),
+        // Only a native owner can guarantee cleanup of this private guide.
+        // The D18 managed PTY commands below have no access to that socket.
+        C::GuideBackend {
+            action: hex_protocol::GuideAction::StartPtyLogin,
+            ..
+        } => Err(crate::onboard::unsupported()),
+        C::AnnotateBrowserElement {
+            session_id,
+            frame_id,
+            ..
+        } => (session_id == &frame_id.session_id)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::DispatchBrowserInput { session_id, action } => (session_id
+            == &crate::pair::input_frame(action).session_id)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::UnbindWorkspace { .. }
+        | C::CreateSession { .. }
+        | C::BindWorkspace { .. }
+        | C::SwitchWorkspace { .. }
+        | C::DetachWorkspace { .. }
+        | C::SendMessage { .. }
+        | C::CancelTurn { .. }
+        | C::SwitchTurnBackend { .. }
+        | C::UpsertBot { .. }
+        | C::DeleteBot { .. }
+        | C::UpdateBotSoul { .. }
+        | C::PolishBotSoul { .. }
+        | C::UpsertGroup { .. }
+        | C::DeleteGroup { .. }
+        | C::UpsertFallbackChain { .. }
+        | C::DeleteFallbackChain { .. }
+        | C::StartComposeDraft { .. }
+        | C::ConfirmComposeDraft { .. }
+        | C::CancelComposerDraft { .. }
+        | C::UpsertMemory { .. }
+        | C::SetMemoryPinned { .. }
+        | C::DeleteMemory { .. }
+        | C::UndoDeleteMemory { .. }
+        | C::ProbeAllBackends { .. }
+        | C::GuideBackend { .. }
+        | C::BindBackendCredential { .. }
+        | C::EmergencyStopCua { .. }
+        | C::ControlCuaRun { .. }
+        | C::SetDebugLogging { .. }
+        | C::ExportDebugBundle { .. }
+        | C::ClearDebugLogs { .. }
+        | C::OpenBrowserSession { .. }
+        | C::CloseBrowserSession { .. }
+        | C::NavigateBrowser { .. }
+        | C::CaptureBrowserFrame { .. }
+        | C::CreateManagedWorktree { .. }
+        | C::SwitchWorktreeBranch { .. }
+        | C::ReclaimManagedWorktree { .. }
+        | C::PrepareScmHookPlan { .. }
+        | C::ExecuteApprovedScmHook { .. }
+        | C::ControlMcpServer { .. }
+        | C::BindBotSkill { .. }
+        | C::UnbindBotSkill { .. }
+        | C::StartPtySession { .. }
+        | C::WritePtyInput { .. }
+        | C::ResizePtySession { .. }
+        | C::TerminatePtySession { .. }
+        | C::ResolveRecoveryCheckpoint { .. } => Ok(()),
+    }
+}
+
 impl Lane {
     pub fn validate(self, frame: &ClientFrame) -> Result<&RequestId> {
-        if matches!(
-            frame,
+        use QueryRequest as Q;
+        let (lane, id) = match frame {
             ClientFrame::Command {
-                command: CommandRequest::AckCuaShortcutReady { .. }
-                    | CommandRequest::BindWorkspacePath { .. },
-                ..
+                command,
+                request_id,
+            } => {
+                renderer_command(command)?;
+                (Self::Command, request_id)
             }
-        ) {
-            return Err(crate::denied());
-        }
-        // A WebView cannot own the private PTY or guarantee its cleanup.
-        if matches!(
-            frame,
-            ClientFrame::Command {
-                command: CommandRequest::GuideBackend {
-                    action: hex_protocol::GuideAction::StartPtyLogin,
-                    ..
-                },
-                ..
-            }
-        ) {
-            return Err(crate::onboard::unsupported());
-        }
-        match (self, frame) {
-            (Self::Query, ClientFrame::Query { request_id, .. })
-            | (Self::Command, ClientFrame::Command { request_id, .. })
-                if !request_id.as_str().is_empty() =>
-            {
-                Ok(request_id)
-            }
-            _ => Err(invalid()),
-        }
+            ClientFrame::Query { query, request_id } => match query {
+                Q::ProtocolInfo
+                | Q::ListBoundWorkspaces
+                | Q::ListSessions { .. }
+                | Q::LoadSession { .. }
+                | Q::ListBots
+                | Q::GetBot { .. }
+                | Q::ListGroups
+                | Q::GetGroup { .. }
+                | Q::ListFallbackChains
+                | Q::QueryMemories { .. }
+                | Q::ListBackends { .. }
+                | Q::GetUsageReport { .. }
+                | Q::ExportUsageReport { .. }
+                | Q::GetCuaRun { .. }
+                | Q::CuaGlobalSnapshot
+                | Q::DebugLogStatus
+                | Q::GetBrowserFrameSummary { .. }
+                | Q::GetBrowserDiagnostics { .. }
+                | Q::ListWorktrees { .. }
+                | Q::FetchGitHubSummary { .. }
+                | Q::ListMcpServers { .. }
+                | Q::ListSkills { .. }
+                | Q::GetUpgradeStatus
+                | Q::ListRecoveryCheckpoints { .. } => (Self::Query, request_id),
+            },
+            _ => return Err(invalid()),
+        };
+        (lane == self && !id.as_str().is_empty())
+            .then_some(id)
+            .ok_or_else(invalid)
     }
 
     // No write queue or retry. A broken write may have reached the daemon.

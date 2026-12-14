@@ -1,7 +1,9 @@
 //! Correlate wire variants and echoed identities only. No reducer or permission inference.
 use hex_protocol::{
-    BackendId, CommandRequest as C, CommandResponse as A, CuaStopScope, GuideAction as G,
-    GuideResult as R, QueryRequest as Q, QueryResponse as S, TimelineEntryKind, WorkspaceScope,
+    BackendId, BotId, BrowserInputAction, BrowserNavigationAction, CheckoutKind,
+    CommandRequest as C, CommandResponse as A, CuaStopScope, FrameId, GuideAction as G,
+    GuideResult as R, HookExecutionOutcome, QueryRequest as Q, QueryResponse as S,
+    SkillBindingSummary, SkillBindingTarget, SkillScope, TimelineEntryKind, WorkspaceScope,
 };
 
 pub fn local_snapshot(snapshot: &hex_protocol::CuaGlobalSnapshot) -> bool {
@@ -39,6 +41,65 @@ pub fn query(q: &Q, s: &S) -> bool {
         }
         (Q::CuaGlobalSnapshot, S::CuaGlobalSnapshot { snapshot }) => local_snapshot(snapshot),
         (Q::ListBoundWorkspaces, S::BoundWorkspaces { workspaces }) => workspaces.iter().all(bound),
+        (
+            Q::GetBrowserFrameSummary { session_id },
+            S::BrowserFrameSummary {
+                session_id: id,
+                frame,
+                ..
+            },
+        ) => session_id == id && frame.as_ref().is_none_or(|f| &f.frame_id.session_id == id),
+        (Q::GetBrowserDiagnostics { session_id, .. }, S::BrowserDiagnostics { diagnostics }) => {
+            session_id == &diagnostics.session_id
+        }
+        (
+            Q::ListWorktrees { workspace_scope_id },
+            S::WorktreeList {
+                workspace_scope_id: id,
+                worktrees,
+            },
+        ) => workspace_scope_id == id && worktrees.iter().all(|w| &w.workspace_scope_id == id),
+        (
+            Q::FetchGitHubSummary {
+                account_scope,
+                repository,
+                ..
+            },
+            S::GitHubSummary { summary },
+        ) => account_scope == &summary.account_scope && repository == &summary.repository,
+        // W15-W2A: global entries have no competing owner. Compare only pairs
+        // of explicit scopes. Discovery and visibility remain daemon decisions.
+        (Q::ListMcpServers { workspace_scope_id }, S::McpServerList { servers }) => {
+            servers.iter().all(
+                |server| match (&server.workspace_scope_id, workspace_scope_id) {
+                    (Some(actual), Some(requested)) => actual == requested,
+                    _ => true,
+                },
+            )
+        }
+        (
+            Q::ListSkills {
+                workspace_scope_id,
+                bot_id,
+            },
+            S::SkillCatalog {
+                manifests,
+                bindings,
+            },
+        ) => {
+            manifests.iter().all(|m| match &m.scope {
+                SkillScope::Global => true,
+                SkillScope::Workspace {
+                    workspace_scope_id: id,
+                } => workspace_scope_id.as_ref().is_none_or(|s| s == id),
+                SkillScope::Bot { bot_id: id } => bot_id.as_ref().is_none_or(|b| b == id),
+            }) && bindings.iter().all(|b| match &b.target {
+                SkillBindingTarget::Global => true,
+                SkillBindingTarget::Bot { bot_id: id } => bot_id.as_ref().is_none_or(|b| b == id),
+            })
+        }
+        (Q::GetUpgradeStatus, S::UpgradeStatus { .. })
+        | (Q::ListRecoveryCheckpoints { .. }, S::RecoveryCheckpointList { .. }) => true,
         (Q::DebugLogStatus, S::DebugLogStatus { .. })
         | (Q::ListBots, S::BotList { .. })
         | (Q::ListGroups, S::GroupList { .. })
@@ -142,6 +203,19 @@ pub fn same_scope(a: &WorkspaceScope, b: &WorkspaceScope) -> bool {
         ) => lhs == rhs && x == y && bound(b),
         _ => false,
     }
+}
+
+pub fn input_frame(action: &BrowserInputAction) -> &FrameId {
+    match action {
+        BrowserInputAction::Click { frame_id, .. }
+        | BrowserInputAction::InsertText { frame_id, .. }
+        | BrowserInputAction::Scroll { frame_id, .. } => frame_id,
+    }
+}
+
+fn bot_binding(binding: &SkillBindingSummary, id: &BotId, name: &str) -> bool {
+    matches!(&binding.target, SkillBindingTarget::Bot { bot_id } if id == bot_id)
+        && name == binding.skill_name
 }
 
 pub fn command(c: &C, a: &A) -> bool {
@@ -295,6 +369,211 @@ pub fn command(c: &C, a: &A) -> bool {
                 registered: actual,
             },
         ) => instance_epoch == epoch && request_id == echoed && registered == actual,
+        (
+            C::OpenBrowserSession {
+                session_id,
+                viewport,
+            },
+            A::BrowserSessionOpened {
+                session_id: id,
+                viewport: actual,
+                ..
+            },
+        ) => session_id == id && viewport.as_ref().is_none_or(|v| v == actual),
+        (C::CloseBrowserSession { session_id }, A::BrowserSessionClosed { session_id: id, .. }) => {
+            session_id == id
+        }
+        (
+            C::NavigateBrowser { session_id, action },
+            A::BrowserNavigated {
+                session_id: id,
+                viewport,
+                outcome_unknown,
+            },
+        ) => {
+            session_id == id
+                && (*outcome_unknown
+                    || !matches!(action, BrowserNavigationAction::SetViewport { viewport: requested } if requested != viewport))
+        }
+        (C::CaptureBrowserFrame { session_id }, A::BrowserFrameCaptured { frame }) => {
+            session_id == &frame.frame_id.session_id
+        }
+        (
+            C::AnnotateBrowserElement {
+                session_id,
+                frame_id,
+                ..
+            },
+            A::BrowserElementAnnotated { draft },
+        ) => {
+            session_id == &frame_id.session_id
+                && frame_id == &draft.frame_id
+                && frame_id.document_epoch == draft.annotation.document_epoch
+                && frame_id.sequence == draft.annotation.frame_seq
+                && draft.requires_human_confirmation
+        }
+        (
+            C::DispatchBrowserInput { session_id, action },
+            A::BrowserInputDispatched {
+                session_id: id,
+                frame_id,
+                ..
+            },
+        ) => session_id == id && id == &frame_id.session_id && input_frame(action) == frame_id,
+        (
+            C::CreateManagedWorktree {
+                workspace_scope_id,
+                branch_name,
+                account_scope,
+                ..
+            },
+            A::WorktreeCreated { worktree },
+        ) => {
+            worktree.kind == CheckoutKind::ManagedWorktree
+                && workspace_scope_id == &worktree.workspace_scope_id
+                && branch_name == &worktree.branch_name
+                && account_scope == &worktree.account_scope
+        }
+        (
+            C::SwitchWorktreeBranch {
+                worktree_id,
+                branch_name,
+            },
+            A::WorktreeSwitched { worktree },
+        ) => worktree_id == &worktree.worktree_id && branch_name == &worktree.branch_name,
+        (
+            C::ReclaimManagedWorktree { worktree_id, .. },
+            A::WorktreeReclaimed {
+                worktree_id: id, ..
+            },
+        ) => worktree_id == id,
+        (
+            C::PrepareScmHookPlan {
+                worktree_id,
+                action,
+                hooks_enabled_by_user,
+            },
+            A::ScmHookPlanPrepared { plan, .. },
+        ) => {
+            worktree_id == &plan.worktree_id
+                && action == &plan.action
+                && hooks_enabled_by_user == &plan.hooks_enabled_by_user
+        }
+        (
+            C::ExecuteApprovedScmHook {
+                plan_id,
+                worktree_id,
+                expected_combined_digest,
+                verified_identities,
+                hooks_enabled_by_user,
+            },
+            A::ScmHookExecuted { outcome },
+        ) => {
+            // W15-W2A: this is correlation, never approval. A mismatch costs
+            // reconciliation; accepting a different plan could confirm the wrong write.
+            match outcome {
+                HookExecutionOutcome::ExecutedApproved {
+                    plan_id: id,
+                    combined_digest,
+                } => plan_id == id && expected_combined_digest == combined_digest,
+                HookExecutionOutcome::PendingHumanApproval { summary } => {
+                    plan_id == &summary.plan_id
+                        && worktree_id == &summary.worktree_id
+                        && expected_combined_digest == &summary.combined_digest
+                        && hooks_enabled_by_user == &summary.hooks_enabled_by_user
+                        && verified_identities
+                            .iter()
+                            .eq(summary.hooks.iter().map(|h| &h.identity))
+                }
+                HookExecutionOutcome::ExecutedWithHooksDisabled
+                | HookExecutionOutcome::RejectedToctouMismatch { .. }
+                | HookExecutionOutcome::Denied { .. }
+                | HookExecutionOutcome::OutcomeUnknown { .. } => true,
+            }
+        }
+        (C::ControlMcpServer { server_id, .. }, A::McpServerUpdated { server }) => {
+            server_id == &server.server_id
+        }
+        (
+            C::BindBotSkill {
+                bot_id,
+                skill_name,
+                content_digest,
+                credential_ref,
+                ..
+            },
+            A::BotSkillBindingUpdated { binding },
+        ) => {
+            bot_binding(binding, bot_id, skill_name)
+                && binding.enabled
+                && content_digest == &binding.content_digest
+                && credential_ref == &binding.credential_ref
+        }
+        (
+            C::UnbindBotSkill {
+                bot_id, skill_name, ..
+            },
+            A::BotSkillBindingUpdated { binding },
+        ) => bot_binding(binding, bot_id, skill_name) && !binding.enabled,
+        (
+            C::StartPtySession {
+                session_id,
+                workspace_scope_id,
+                dimensions,
+                ..
+            },
+            A::PtySessionStarted { pty },
+        ) => {
+            session_id == &pty.session_id
+                && workspace_scope_id == &pty.workspace_scope_id
+                && dimensions == &pty.dimensions
+        }
+        (
+            C::WritePtyInput {
+                pty_session_id,
+                lane,
+                data,
+            },
+            A::PtyInputAccepted {
+                pty_session_id: id,
+                lane: actual,
+                accepted_bytes,
+            },
+        ) => pty_session_id == id && lane == actual && accepted_bytes.get() <= data.len() as u64,
+        (
+            C::ResizePtySession {
+                pty_session_id,
+                dimensions,
+            },
+            A::PtySessionResized {
+                pty_session_id: id,
+                dimensions: actual,
+            },
+        ) => pty_session_id == id && dimensions == actual,
+        (
+            C::TerminatePtySession { pty_session_id, .. },
+            A::PtySessionTerminated {
+                pty_session_id: id, ..
+            },
+        ) => pty_session_id == id,
+        // D21 returns the reviewed checkpoint. new_command_id belongs to a
+        // possible subsequent attempt, and has no echo in this response.
+        (
+            C::ResolveRecoveryCheckpoint {
+                command_id,
+                action_id,
+                decision,
+                ..
+            },
+            A::RecoveryCheckpointResolved {
+                entry,
+                applied_decision,
+            },
+        ) => {
+            command_id == &entry.command_id
+                && action_id == &entry.action_id
+                && decision == applied_decision
+        }
         (C::SetDebugLogging { enabled }, A::DebugLoggingUpdated { enabled: actual }) => {
             enabled == actual
         }

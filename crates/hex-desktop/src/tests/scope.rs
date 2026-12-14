@@ -102,8 +102,8 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
         let current = AtomicBool::new(true);
         let state = desktop(&m);
         let listeners = &state.listeners;
-        listeners
-            .register(0, events::BOUND.into(), 17)
+        state
+            .register_listener(0, events::BOUND.into(), 17, [0; 4])
             .map_err(|_| "listen")?;
         let audience = listeners
             .audience(0, events::BOUND)
@@ -213,19 +213,15 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
             // delivery here and reuse the same id, even on the same page.
             assert_eq!(listeners.recipients(0, &audience), Ok(vec![17]));
             listeners.clear();
-            listeners
-                .register(0, events::BOUND.into(), 17)
+            state
+                .register_listener(0, events::BOUND.into(), 17, [0; 4])
                 .map_err(|_| "remount")?;
             assert_eq!(listeners.recipients(0, &audience), Ok(vec![]));
-            state.page.fetch_add(1, Ordering::AcqRel);
-            listeners.clear();
-            listeners
-                .register(1, events::BOUND.into(), 17)
+            state.navigate();
+            state
+                .register_listener(1, events::BOUND.into(), 17, [0; 4])
                 .map_err(|_| "reload")?;
-            assert_eq!(
-                listeners.recipients(state.page.load(Ordering::Acquire), &audience),
-                Err(denied())
-            );
+            assert_eq!(listeners.recipients(state.page(), &audience), Err(denied()));
             assert_eq!(
                 serde_json::to_value(result.map_err(|_| "grant")?)?,
                 json!({"status":"bound","scope":directory()})

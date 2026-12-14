@@ -270,15 +270,34 @@ enum ControlReply {
     Rejected,
 }
 
+// W15-W2A: checking only after serialization let large escaped PTY
+// inputs allocate their entire expanded JSON before being rejected.
+struct FrameBuffer(Vec<u8>);
+
+impl std::io::Write for FrameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX + 4 - self.0.len() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
-    let mut data = vec![0; 4];
-    serde_json::to_writer(&mut data, value).map_err(|_| invalid())?;
+    let mut buffer = FrameBuffer(vec![0; 4]);
+    serde_json::to_writer(&mut buffer, value).map_err(|_| invalid())?;
+    let data = &mut buffer.0;
     let len = data.len() - 4;
     if !(1..=MAX).contains(&len) {
         return Err(invalid());
     }
     data[..4].copy_from_slice(&(len as u32).to_be_bytes());
-    Ok(data)
+    Ok(buffer.0)
 }
 
 async fn write(io: &mut UnixStream, value: &impl Serialize) -> Result<()> {

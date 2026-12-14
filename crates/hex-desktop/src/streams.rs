@@ -5,8 +5,8 @@ use crate::{
     wire::{self, Peer},
 };
 use hex_protocol::{
-    ClientFrame, ComposeDraftStreamEvent, ErrorCode, ProtocolError, SafeU64, ServerFrame,
-    StreamDeltaEvent, StreamPayload, StreamTopic, SubscriptionId,
+    ClientFrame, ComposeDraftStreamEvent, ErrorCode, ProtocolError, PtyStreamEvent, SafeU64,
+    ServerFrame, StreamDeltaEvent, StreamPayload, StreamTopic, SubscriptionId,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     net::UnixStream,
-    sync::{Mutex, oneshot, watch},
+    sync::{Mutex, Semaphore, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -29,13 +29,32 @@ impl Source for Host {
     }
 }
 
+#[cfg(test)]
 type Emit = Arc<dyn Fn(&ServerFrame) -> Result<()> + Send + Sync>;
+pub type Receipt = tokio::sync::mpsc::Receiver<bool>;
+type Submit = Arc<dyn Fn(&ServerFrame) -> Result<Option<Receipt>> + Send + Sync>;
 
-#[derive(Default)]
-pub struct Streams(Arc<Mutex<Registry>>);
+const MAX_STREAMS: usize = 12;
+
+pub struct Streams {
+    registry: Arc<Mutex<Registry>>,
+    page: watch::Sender<u64>,
+    sockets: Arc<Semaphore>,
+}
+
+impl Default for Streams {
+    fn default() -> Self {
+        Self {
+            registry: Default::default(),
+            page: watch::channel(0).0,
+            sockets: Arc::new(Semaphore::new(MAX_STREAMS)),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Registry {
+    page: u64,
     active: BTreeMap<SubscriptionId, Active>,
     retired: BTreeSet<SubscriptionId>,
     closed: bool,
@@ -47,6 +66,22 @@ enum Phase {
     DeliveringError,
     Done,
     Retired,
+}
+
+impl Registry {
+    // W15-W2A: navigation may win the biased cancellation select after the
+    // peer has already been lost. Both removal paths decide retirement under
+    // this lock, from the owning peer, before any ID can be admitted again.
+    fn finish(&mut self, id: SubscriptionId, peer: &Peer, phase: Phase) -> Phase {
+        if *peer.ended.borrow() == Some(wire::End::Lost)
+            || matches!(phase, Phase::Retired | Phase::DeliveringError)
+        {
+            self.retired.insert(id);
+            Phase::Retired
+        } else {
+            Phase::Done
+        }
+    }
 }
 
 struct Active {
@@ -70,6 +105,42 @@ async fn finished(mut phase: watch::Receiver<Phase>) -> Result<()> {
 }
 
 impl Streams {
+    pub fn page(&self) -> u64 {
+        *self.page.borrow()
+    }
+
+    // W15-W2A review: clearing listeners alone left silent sockets live
+    // and anonymous deduplication returned the previous document's ID.
+    // Wake even idle reads and pending proofs without joining on AppKit.
+    pub fn navigate(&self) {
+        self.page.send_modify(|page| *page += 1);
+    }
+
+    pub(crate) fn document(&self, page: u64) -> Result<watch::Receiver<u64>> {
+        let mut document = self.page.subscribe();
+        if *document.borrow_and_update() != page {
+            return Err(unavailable());
+        }
+        Ok(document)
+    }
+
+    // A new document can arrive before cancellation has run. Detach only
+    // the previous map. Late task cleanup is fenced by task ID below.
+    async fn for_page(&self, page: u64) -> Result<tokio::sync::MutexGuard<'_, Registry>> {
+        let mut registry = self.registry.lock().await;
+        if page != self.page() || registry.closed {
+            return Err(unavailable());
+        }
+        if registry.page != page {
+            registry.page = page;
+            for (id, old) in std::mem::take(&mut registry.active) {
+                registry.finish(id, &old.peer, *old.phase.borrow());
+            }
+        }
+        Ok(registry)
+    }
+
+    #[cfg(test)]
     pub async fn subscribe(
         &self,
         host: Arc<impl Source>,
@@ -78,6 +149,27 @@ impl Streams {
         since: Option<SafeU64>,
         id: Option<SubscriptionId>,
     ) -> Result<SubscriptionId> {
+        self.subscribe_with_receipt(
+            self.page(),
+            host,
+            Arc::new(move |frame| emit(frame).map(|()| None)),
+            topic,
+            since,
+            id,
+        )
+        .await
+    }
+
+    pub async fn subscribe_with_receipt(
+        &self,
+        page: u64,
+        host: Arc<impl Source>,
+        emit: Submit,
+        topic: Option<StreamTopic>,
+        since: Option<SafeU64>,
+        id: Option<SubscriptionId>,
+    ) -> Result<SubscriptionId> {
+        let mut document = self.document(page)?;
         let topic = topic.unwrap_or(StreamTopic::UsageMicroCard);
         let anonymous = id.is_none();
         let id = id.unwrap_or_else(|| SubscriptionId::new(uuid::Uuid::now_v7().to_string()));
@@ -85,10 +177,12 @@ impl Streams {
             return Err(invalid());
         }
         // Capture once, before any ID barrier. Never migrate a waiting caller.
+        // A first-launch join may itself be starting the shared host.
+        // Finish that work and recheck page ownership before admission.
         let peer = host.peer().await?;
         loop {
-            let mut registry = self.0.lock().await;
-            if registry.closed || !peer.live() {
+            let mut registry = self.for_page(page).await?;
+            if !peer.live() {
                 return Err(unavailable());
             }
             if registry.retired.contains(&id) {
@@ -107,7 +201,10 @@ impl Streams {
                 {
                     let phase = active.phase.clone();
                     drop(registry);
-                    finished(phase).await?;
+                    tokio::select! {
+                        _ = document.changed() => return Err(unavailable()),
+                        done = finished(phase) => done?,
+                    }
                     continue;
                 }
                 return if active.topic == topic && active.since == since {
@@ -116,7 +213,7 @@ impl Streams {
                     Err(conflict())
                 };
             }
-            if map.len() >= 12 {
+            if map.len() >= MAX_STREAMS {
                 return Err(crate::busy());
             }
             let (cancel, rx) = oneshot::channel();
@@ -125,13 +222,23 @@ impl Streams {
                 id: id.clone(),
                 topic: topic.clone(),
                 cursor: since,
+                document: document.clone(),
                 emit,
             };
             let bound = peer.clone();
-            let weak = Arc::downgrade(&self.0);
+            let weak = Arc::downgrade(&self.registry);
             let key = id.clone();
+            // Keep the original socket ceiling even if old Unsubscribe writes
+            // are draining. A queued opener is itself cancellable on reload.
+            let sockets = self.sockets.clone();
             let task = tokio::spawn(async move {
-                let end = stream.run(&bound, rx, &progress).await;
+                let cancel = async {
+                    tokio::select! {
+                        _ = rx => (),
+                        _ = document.changed() => (),
+                    }
+                };
+                let mut end = stream.run(&bound, cancel, &progress, &sockets).await;
                 // Remove only this task, after its synchronous terminal emit.
                 // The notification and registry update share one lock so a
                 // woken waiter cannot reuse an ID before retirement.
@@ -143,9 +250,7 @@ impl Streams {
                         .is_some_and(|a| a.task.id() == tokio::task::id())
                     {
                         registry.active.remove(&key);
-                        if end == Phase::Retired {
-                            registry.retired.insert(key);
-                        }
+                        end = registry.finish(key, &bound, end);
                     }
                     progress.send_replace(end);
                 } else {
@@ -168,15 +273,31 @@ impl Streams {
         }
     }
 
+    // Capture the current task's completion before racing loss against
+    // navigation. Channel closure alone can precede the registry update.
+    #[cfg(test)]
+    pub async fn completion(
+        &self,
+        id: &SubscriptionId,
+    ) -> Option<impl Future<Output = Result<()>> + use<>> {
+        let registry = self.registry.lock().await;
+        Some(finished(registry.active.get(id)?.phase.clone()))
+    }
+
     #[cfg(test)]
     pub async fn retired(&self, id: &SubscriptionId) -> bool {
-        let registry = self.0.lock().await;
+        let registry = self.registry.lock().await;
         !registry.active.contains_key(id) && registry.retired.contains(id)
     }
 
+    #[cfg(test)]
     pub async fn unsubscribe(&self, id: Option<SubscriptionId>) -> Result<()> {
+        self.unsubscribe_on(self.page(), id).await
+    }
+
+    pub async fn unsubscribe_on(&self, page: u64, id: Option<SubscriptionId>) -> Result<()> {
         let phase = {
-            let mut registry = self.0.lock().await;
+            let mut registry = self.for_page(page).await?;
             let map = &mut registry.active;
             let active = match id {
                 Some(key) => map.get_mut(&key),
@@ -199,7 +320,7 @@ impl Streams {
 
     pub async fn close(&self) {
         let tasks = {
-            let mut registry = self.0.lock().await;
+            let mut registry = self.registry.lock().await;
             registry.closed = true;
             std::mem::take(&mut registry.active)
         };
@@ -223,13 +344,14 @@ struct Subscription {
     id: SubscriptionId,
     topic: StreamTopic,
     cursor: Option<SafeU64>,
-    emit: Emit,
+    document: watch::Receiver<u64>,
+    emit: Submit,
 }
 
 impl Subscription {
     async fn open(&self, peer: &Peer) -> Result<UnixStream> {
         let io = peer.connect().await?;
-        if !peer.live() {
+        if !peer.live() || self.document.has_changed().unwrap_or(true) {
             return Err(unavailable());
         }
         peer.send(
@@ -244,17 +366,33 @@ impl Subscription {
         Ok(io)
     }
 
+    fn transport<T>(&self, peer: &Peer, result: Result<T>) -> Result<T> {
+        if self.document.has_changed().unwrap_or(true) {
+            return Err(unavailable());
+        }
+        peer.transport(result)
+    }
+
     async fn run(
         mut self,
         peer: &Peer,
-        mut cancel: oneshot::Receiver<()>,
+        cancel: impl Future<Output = ()>,
         progress: &watch::Sender<Phase>,
+        sockets: &Semaphore,
     ) -> Phase {
+        tokio::pin!(cancel);
+        let Ok(_slot) = (tokio::select! {
+            biased;
+            _ = &mut cancel => return Phase::Done,
+            permit = sockets.acquire() => permit,
+        }) else {
+            return Phase::Done;
+        };
         let terminal = tokio::select! {
             biased;
             _ = &mut cancel => return Phase::Done,
             _ = peer.ended() => Err(unavailable()),
-            result = self.open(peer) => match peer.transport(result) {
+            result = self.open(peer) => match self.transport(peer, result) {
                 Ok(mut io) => tokio::select! {
                     biased;
                     _ = &mut cancel => {
@@ -268,6 +406,9 @@ impl Subscription {
                 Err(e) => Err(e),
             }
         };
+        if self.document.has_changed().unwrap_or(true) {
+            return Phase::Done;
+        }
         // A daemon resync is terminal only for this ID. On transport loss every
         // live subscriber independently sends one local notification, never a
         // fabricated head sequence. Keep the existing synchronous emit barrier.
@@ -303,7 +444,10 @@ impl Subscription {
 
     async fn pump(&mut self, io: &mut UnixStream, peer: &Peer) -> Result<ServerFrame> {
         loop {
-            let frame = peer.transport(wire::receive(io).await)?;
+            // A buffered old tail can run before select! polls cancellation
+            // again. It must not revoke the shared peer on EOF or wrong epoch.
+            let frame = wire::receive(io).await;
+            let frame = self.transport(peer, frame)?;
             match &frame {
                 ServerFrame::StreamEvent {
                     subscription_id,
@@ -315,13 +459,29 @@ impl Subscription {
                     if let StreamPayload::CuaGlobalStatus { snapshot } = payload {
                         peer.check_epoch(snapshot.instance_epoch)?;
                     }
-                    if subscription_id != &self.id || !matches_topic(&self.topic, payload) {
+                    if subscription_id != &self.id || !matches_topic(&self.topic, payload, *seq) {
                         return Err(invalid());
                     }
                     if self.cursor.is_some_and(|last| *seq <= last) {
                         continue;
                     }
-                    (self.emit)(&frame).map_err(|_| unavailable())?;
+                    // W15-W2A: snapshots may skip revisions. A gap in a PTY
+                    // log would silently lose output. Only the daemon can
+                    // provide a ResyncRequired head, never infer one here.
+                    if matches!(payload, StreamPayload::PtyOutput { .. })
+                        && self
+                            .cursor
+                            .is_some_and(|last| last.checked_add(1) != Some(*seq))
+                    {
+                        return Err(invalid());
+                    }
+                    // One outstanding evaluation per paced stream. Await off
+                    // AppKit, inside the cancellation and generation barriers.
+                    if let Some(mut receipt) = (self.emit)(&frame).map_err(|_| unavailable())?
+                        && !matches!(timeout(wire::LIMIT, receipt.recv()).await, Ok(Some(true)))
+                    {
+                        return Err(unavailable());
+                    }
                     self.cursor = Some(*seq);
                 }
                 ServerFrame::ResyncRequired {
@@ -338,12 +498,35 @@ impl Subscription {
     }
 }
 
-fn matches_topic(topic: &StreamTopic, payload: &StreamPayload) -> bool {
+fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> bool {
     use ComposeDraftStreamEvent::*;
     use StreamDeltaEvent::*;
     match (topic, payload) {
         (StreamTopic::UsageMicroCard, StreamPayload::UsageMicroCard { .. })
         | (StreamTopic::BackendStatus, StreamPayload::BackendUpdated { .. }) => true,
+        (StreamTopic::BrowserStatus { session_id }, StreamPayload::BrowserStatus { event }) => {
+            session_id == &event.session_id
+                && event
+                    .latest_frame
+                    .as_ref()
+                    .is_none_or(|f| session_id == &f.frame_id.session_id)
+        }
+        (StreamTopic::PtyOutput { pty_session_id: id }, StreamPayload::PtyOutput { event }) => {
+            let (owner, inner) = match event {
+                PtyStreamEvent::OutputChunk {
+                    pty_session_id,
+                    seq,
+                    ..
+                }
+                | PtyStreamEvent::Exited {
+                    pty_session_id,
+                    seq,
+                    ..
+                } => (pty_session_id, *seq),
+                PtyStreamEvent::Osc7501 { event, seq } => (&event.pty_session_id, *seq),
+            };
+            id == owner && seq == inner
+        }
         (StreamTopic::CuaGlobalStatus, StreamPayload::CuaGlobalStatus { snapshot }) => {
             crate::pair::local_snapshot(snapshot)
         }
@@ -429,13 +612,19 @@ mod tests {
                 ("other", "other"),
             ] {
                 let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+                let (_page, document) = watch::channel(0);
                 let mut stream = Subscription {
+                    document,
                     id: "sub".into(),
                     topic: StreamTopic::ComposeDraft {
                         draft_id: "requested".into(),
                     },
                     cursor: None,
-                    emit: Arc::new(move |f| tx.try_send(f.clone()).map_err(|_| unavailable())),
+                    emit: Arc::new(move |f| {
+                        tx.try_send(f.clone())
+                            .map(|()| None)
+                            .map_err(|_| unavailable())
+                    }),
                 };
                 let (mut client, mut server) = UnixStream::pair()?;
                 let valid = draft_event(ready, "requested", "requested", 1);
