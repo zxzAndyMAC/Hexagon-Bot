@@ -59,7 +59,7 @@ enum Phase {
         committed_at_ms: u64,
     },
     Idle {
-        last_outcome: Outcome,
+        last_outcome: Option<Outcome>,
     },
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -330,11 +330,11 @@ fn restore(run: &Path, db: &Path, phase: &Phase, observer: &dyn Observer) -> Res
     save(
         run,
         Phase::Idle {
-            last_outcome: Outcome::RolledBack {
+            last_outcome: Some(Outcome::RolledBack {
                 failed_target_ver: candidate_ver.clone(),
                 snapshot_dir: snapshot_dir.clone(),
                 reason: "activation interrupted or rejected".into(),
-            },
+            }),
         },
     )
 }
@@ -416,7 +416,8 @@ pub(crate) fn locked<T>(
     } else {
         run
     };
-    if checked(&state)?.is_some() {
+    let mut initialized = checked(&state)?.is_some();
+    if initialized {
         let previous: State = serde_json::from_slice(&read(&state)?).map_err(|_| Error::Invalid)?;
         if previous.schema_version != 1 {
             return Err(Error::Invalid);
@@ -428,10 +429,11 @@ pub(crate) fn locked<T>(
             }
             Phase::Idle {
                 last_outcome:
-                    Outcome::RolledBack {
+                    Some(Outcome::RolledBack {
                         failed_target_ver, ..
-                    },
+                    }),
             } if failed_target_ver == VERSION => return Err(Error::Stopped),
+            Phase::Idle { last_outcome: None } => initialized = false,
             Phase::Committed { active_ver, .. } if version(&active_ver)? > version(VERSION)? => {
                 return Err(Error::Denied);
             }
@@ -445,7 +447,7 @@ pub(crate) fn locked<T>(
         .is_some_and(|m| m.len() > 0);
     let wal = checked(&db.join(FILES[1]))?.is_some();
     let shm = checked(&db.join(FILES[2]))?.is_some();
-    if !existing && (wal || shm || state.try_exists()?) {
+    if !existing && (wal || shm || initialized) {
         return Err(Error::Denied);
     }
     let trial = if existing {
@@ -516,7 +518,7 @@ pub(crate) fn locked<T>(
     })();
     match result {
         Ok((store, ready)) => {
-            if trial || !state.try_exists()? {
+            if trial || !initialized {
                 save(
                     run,
                     Phase::Committed {

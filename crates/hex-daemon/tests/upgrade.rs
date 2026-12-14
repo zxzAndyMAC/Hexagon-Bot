@@ -41,8 +41,21 @@ impl Observer for Crash {
     }
 }
 #[test]
-fn fixture_process() -> Test {
+fn crashes_outside_trial_leave_an_openable_database() -> Test {
     let Some(root) = std::env::var_os("HX_TEST_MIGRATION_DIR") else {
+        for phase in ["Published", "Committed"] {
+            let d = tempfile::tempdir()?;
+            legacy(d.path())?;
+            crash(d.path(), phase)?;
+            drop(Store::open(d.path())?);
+            let state = fs::read_to_string(d.path().join("upgrade-state.json"))?;
+            assert!(state.contains("Committed"));
+            let db = Connection::open(d.path().join("main.sqlite"))?;
+            assert_eq!(
+                db.query_row("SELECT x FROM keep", [], |r| r.get::<_, i64>(0))?,
+                42
+            );
+        }
         return Ok(());
     };
     let root = Path::new(&root);
@@ -59,7 +72,10 @@ fn fixture_process() -> Test {
 }
 fn crash(root: &Path, phase: &str) -> Test {
     let status = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", "fixture_process"])
+        .args([
+            "--exact",
+            "crashes_outside_trial_leave_an_openable_database",
+        ])
         .env("HX_TEST_MIGRATION_DIR", root)
         .env("HX_TEST_WINDOW", phase)
         .status()?;
@@ -269,5 +285,27 @@ fn existing_empty_sqlite_header_is_v0_and_exact_disk_boundary_is_allowed() -> Te
     drop(upgrade::open(root, &Budget(need))?);
     assert_eq!(fs::read_dir(root.join("snapshots"))?.count(), 1);
     assert!(Connection::open(&file)?.table_exists(None, "sessions")?);
+    Ok(())
+}
+
+#[test]
+fn idle_launcher_state_and_modern_db_location_do_not_create_a_second_main() -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir()?;
+    let run = d.path().join("run");
+    let db = d.path().join("db");
+    for p in [&db, &run] {
+        fs::create_dir(p)?;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700))?
+    }
+    legacy(&db)?;
+    fs::write(
+        run.join("upgrade-state.json"),
+        r#"{"schema_version":1,"phase":"Idle"}"#,
+    )?;
+    drop(Store::open(&run)?);
+    assert!(!run.join("main.sqlite").exists());
+    assert!(db.join("main.sqlite").exists());
+    assert!(d.path().join("snapshots").exists());
     Ok(())
 }

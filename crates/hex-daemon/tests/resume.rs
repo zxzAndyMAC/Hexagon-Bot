@@ -150,3 +150,20 @@ proptest! {
  }
  }
 }
+
+#[test]
+fn workspace_memory_scope_alone_does_not_authorize_restart() -> Test {
+    let d = tempfile::tempdir()?;
+    let db = Store::open(d.path())?;
+    let b = db.bot(&[BackendId::fresh()])?;
+    let scope = hex_daemon::memory::WorkspaceScope::resolve(Some(d.path()))?;
+    let s = db.session(Target::Direct(b), Some(scope))?;
+    let f = db.begin(s, b)?;
+    let key = ActionId::fresh();
+    db.queue_note(f, key, "blocked")?;
+    drop(db);
+    let db = Store::open(d.path())?;
+    assert_eq!(db.recovery(f, key)?, (S::Review, 0));
+    assert_eq!(db.since(s, 0)?.len(), 1);
+    Ok(())
+}

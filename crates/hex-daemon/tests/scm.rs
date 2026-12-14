@@ -363,3 +363,39 @@ fn approval_cannot_follow_retargeted_remote_or_setup_replacement() -> Test {
     assert!(scm.hooks(&c, push, true).is_err());
     Ok(())
 }
+
+#[test]
+fn switched_branch_moved_head_and_external_checkout_are_preserved() -> Test {
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    git(&main, &["branch", "other"])?;
+    let db = Store::open(&root)?;
+    let (gate, s) = host()?;
+    let scm = db.worktrees(&gate, &s);
+    let shared = scm.select(&main)?;
+    scm.switch(&shared, "other")?;
+    assert_eq!(scm.select(&main)?.spec().branch_name(), "other");
+    let unmanaged = root.join("foreign");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--",
+            unmanaged.to_str().ok_or("path")?,
+            "main",
+        ],
+    )?;
+    let linked = scm.select(&unmanaged)?;
+    assert!(scm.reclaim(&linked, Default::default()).is_err());
+    let path = root.join("trees/a");
+    scm.create(&shared, &path, "topic")?;
+    let managed = scm.select(&path)?;
+    git(&path, &["commit", "--allow-empty", "-qm", "new work"])?;
+    assert!(scm.reclaim(&managed, Default::default()).is_err());
+    assert!(path.is_dir() && unmanaged.is_dir());
+    Ok(())
+}

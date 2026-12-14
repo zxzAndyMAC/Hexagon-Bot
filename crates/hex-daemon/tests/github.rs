@@ -47,10 +47,14 @@ impl Http for Local {
         let (status, body) = if req.starts_with("POST /graphql ") {
             assert!(req.contains("pullRequest") && req.contains("issue"));
             (200, json!({"data":{"repository":{"issue":{"number":9}}}}))
+        } else if req.starts_with("GET /api/v3/repos/o/r/issues?page=1&per_page=100 ") {
+            assert!(req.contains("Host: enterprise.invalid"));
+            assert!(!req.contains("If-None-Match"));
+            (200, json!([{"number":3}]))
         } else if req.contains("check-runs") {
             (
                 200,
-                json!({"check_runs":[{"id":7,"name":"build","workflow_id":42,"event":"push","status":"completed","conclusion":"cancelled"},{"id":8,"name":"build","workflow_id":42,"event":"push","status":"in_progress"}]}),
+                json!({"check_runs":[{"id":7,"name":"build","workflow_id":42,"event":"push","status":"completed","conclusion":"cancelled"},{"id":8,"name":"build","workflow_id":42,"event":"push","status":"in_progress"},{"id":9,"name":"test","workflow_id":42,"event":"push","status":"completed","conclusion":"cancelled"}]}),
             )
         } else {
             assert!(req.starts_with("GET /repos/o/r/pulls?page=2&per_page=100 "));
@@ -116,7 +120,11 @@ fn scoped_revalidation_and_quota_under_real_loopback_http() -> Test {
         9
     );
     let runs = run(api.checks(&a, "o/r", "deadbeef", UserInitiated))?;
-    assert_eq!(runs.len(), 1);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].status, CheckRunStatus::Cancelled);
+    let other = AccountScope::new("enterprise.invalid", "a")?;
+    let issues = run(api.fetch(&other, "o/r", Query::Issues { page: 1 }, BackgroundPoll))?;
+    assert_eq!(issues[0]["number"], 3);
     assert_eq!(runs[0].status, CheckRunStatus::InProgress);
     Ok(())
 }
