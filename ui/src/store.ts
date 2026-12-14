@@ -3,13 +3,22 @@
 import { create } from 'zustand'
 import {
   MEMORY_UNDO_WINDOW_MS,
+  type ActionId as ProtocolActionId,
   type AgentBackendStatus,
   type AssemblyDraft,
   type BackendId,
   type BackendKind,
   type Bot,
   type BotId,
+  type BrowserAnnotationDraft,
+  type BrowserDiagnosticsSnapshot,
+  type BrowserFrameSummary,
+  type BrowserInputAction,
+  type BrowserNavigationAction,
+  type BrowserSessionLifecycleState,
+  type BrowserViewport,
   type CanonicalSessionSnapshot,
+  type CommandId,
   type ComposeDraftKind,
   type CuaControlAction,
   type CuaEmergencyStopAck,
@@ -21,27 +30,51 @@ import {
   type FallbackChain,
   type FallbackChainId,
   type FallbackSlot,
+  type FrameId,
+  type GitHubQueryKind,
+  type GitHubSummaryPage,
   type Group,
   type GroupId,
   type GroupPolicy,
   type GuideAction,
   type GuideResult,
+  type HookApprovalRequestSummary,
+  type HookExecutionOutcome,
+  type ImagePoint,
+  type McpServerControlAction,
+  type McpServerId,
+  type McpServerSummary,
   type MemoryEntry,
   type MemoryId,
   type MemoryKind,
   type MemoryScope,
   type MessageAttachment,
   type MidTurnSwitchPolicy,
+  type Osc7501Event,
+  type ProcessCleanupStatus,
   type ProtocolError,
+  type PtyBackpressureNotice,
+  type PtyDimensions,
+  type PtyInputLane,
+  type PtySessionId,
+  type PtySessionSummary,
+  type RecoveryHumanDecision,
+  type RecoveryQueueSnapshot,
   type SafeU64,
+  type ScmHookActionKind,
+  type ScmRequestPriority,
   type SessionId,
   type SessionSummary,
   type SessionTarget,
+  type Sha256Hex,
+  type SkillBindingSummary,
+  type SkillManifestSummary,
   type SoulPolishMode,
   type SoulPolishResult,
   type StreamDeltaEvent,
   type ToolReceiptSummary,
   type TurnId,
+  type UpgradeStatusSnapshot,
   type UsageAttributionDimension,
   type UsageExportFormat,
   type UsageExportPayload,
@@ -50,6 +83,10 @@ import {
   type UsageWindow,
   type WorkspaceScope,
   type WorkspaceScopeId,
+  type WorktreeId,
+  type WorktreeReclaimOutcome,
+  type WorktreeReclaimStage,
+  type WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import i18n from './i18n'
 import { formatBytes } from './lib/formatBytes'
@@ -126,6 +163,10 @@ interface SubscriptionRegistry {
   sessionSub: StreamSubscriptionHandle | null
   draftSub: StreamSubscriptionHandle | null
   draftSubDraftId: DraftId | null
+  browserSub: StreamSubscriptionHandle | null
+  browserSubSessionId: SessionId | null
+  ptySub: StreamSubscriptionHandle | null
+  ptySubSessionId: PtySessionId | null
 }
 
 export type GuideBackendOutcome =
@@ -225,10 +266,45 @@ export interface AppState extends ThemeSlice {
   settingsOpen: boolean
   composerFocusSeq: number
 
-  // View 4 transient UI state
+  // View 4 transient UI state + Wave 2A Built-in Browser state
+  sidecarTab: 'browser' | 'git'
   browserAnnotateMode: boolean
   browserDevToolsOpen: boolean
   browserUrl: string
+  browserSessionId: SessionId | null
+  browserLifecycle: BrowserSessionLifecycleState
+  browserFrame: BrowserFrameSummary | null
+  browserDiagnostics: BrowserDiagnosticsSnapshot | null
+  browserLastDraft: BrowserAnnotationDraft | null
+
+  // D16/D18 Git Worktree, GitHub PR & SCM Hooks state
+  worktreesByScope: Record<WorkspaceScopeId, WorktreeSummary[]>
+  worktreeReclaimNotice: { worktreeId: WorktreeId; outcome: WorktreeReclaimOutcome } | null
+  githubSummaryByScope: Record<WorkspaceScopeId, GitHubSummaryPage | null>
+  githubLoading: boolean
+  pendingHookPlan: HookApprovalRequestSummary | null
+  lastHookOutcome: HookExecutionOutcome | null
+  workspacePopoverRequestSeq: number
+
+  // D18/D19 Centralized MCP Multiplexer & Skills state
+  mcpServers: McpServerSummary[]
+  mcpControllingId: McpServerId | null
+  skillManifests: SkillManifestSummary[]
+  skillBindings: SkillBindingSummary[]
+  skillUpdatingKey: string | null
+
+  // D18 Managed Terminal PTY + OSC 7501 state (collapsed by default)
+  ptyDrawerOpen: boolean
+  ptySession: PtySessionSummary | null
+  ptyChunks: string[]
+  ptyOscEvents: Osc7501Event[]
+  ptyBackpressure: PtyBackpressureNotice | null
+  ptyExited: { exit_code: number | null; cleanup: ProcessCleanupStatus } | null
+
+  // D21 Upgrade Status & Restart Recovery state
+  upgradeStatus: UpgradeStatusSnapshot | null
+  recoveryQueue: RecoveryQueueSnapshot | null
+  resolvingCheckpointKey: string | null
 
   // Domain entities (strictly @hexagon/protocol-ts types)
   boundWorkspaces: BoundWorkspaceScope[]
@@ -311,6 +387,85 @@ export interface AppState extends ThemeSlice {
   setBrowserAnnotateMode: (on: boolean) => void
   toggleBrowserDevTools: () => void
   setBrowserUrl: (url: string) => void
+  setSidecarTab: (tab: 'browser' | 'git') => void
+  openBrowserSession: (sessionId: SessionId, viewport?: BrowserViewport | null) => Promise<void>
+  closeBrowserSession: (sessionId?: SessionId | null) => Promise<void>
+  navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<void>
+  captureBrowserFrame: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
+  refreshBrowserDiagnostics: (sessionId: SessionId) => Promise<void>
+  annotateBrowserElement: (
+    sessionId: SessionId,
+    frameId: FrameId,
+    point: ImagePoint,
+    userNote: string,
+  ) => Promise<BrowserAnnotationDraft | null>
+  dispatchBrowserInput: (sessionId: SessionId, action: BrowserInputAction) => Promise<boolean>
+
+  // D16/D18 Git Worktree, GitHub PR & SCM Hooks actions
+  refreshWorktrees: (workspaceScopeId: WorkspaceScopeId) => Promise<WorktreeSummary[]>
+  createManagedWorktree: (
+    workspaceScopeId: WorkspaceScopeId,
+    branchName: string,
+    baseRef?: string | null,
+  ) => Promise<WorktreeSummary | null>
+  switchWorktreeBranch: (
+    worktreeId: WorktreeId,
+    workspaceScopeId: WorkspaceScopeId,
+    branchName: string,
+  ) => Promise<WorktreeSummary | null>
+  reclaimManagedWorktree: (
+    worktreeId: WorktreeId,
+    workspaceScopeId: WorkspaceScopeId,
+    stage: WorktreeReclaimStage,
+  ) => Promise<WorktreeReclaimOutcome | null>
+  clearWorktreeReclaimNotice: () => void
+  fetchGitHubSummary: (
+    workspaceScopeId: WorkspaceScopeId,
+    repository: string,
+    query?: GitHubQueryKind,
+    priority?: ScmRequestPriority,
+  ) => Promise<GitHubSummaryPage | null>
+  prepareScmHookPlan: (
+    worktreeId: WorktreeId,
+    action: ScmHookActionKind,
+    hooksEnabledByUser?: boolean,
+  ) => Promise<HookApprovalRequestSummary | null>
+  executeApprovedScmHook: (plan: HookApprovalRequestSummary) => Promise<HookExecutionOutcome | null>
+  clearPendingHookPlan: () => void
+  requestWorkspacePopoverOpen: () => void
+
+  // D18/D19 Centralized MCP Multiplexer & Skills actions
+  refreshMcpServers: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<void>
+  controlMcpServer: (serverId: McpServerId, action: McpServerControlAction) => Promise<McpServerSummary | null>
+  refreshSkills: (workspaceScopeId?: WorkspaceScopeId | null, botId?: BotId | null) => Promise<void>
+  bindBotSkill: (
+    botId: BotId,
+    skillName: string,
+    contentDigest: Sha256Hex,
+    workspaceScopeId?: WorkspaceScopeId | null,
+  ) => Promise<boolean>
+  unbindBotSkill: (
+    botId: BotId,
+    skillName: string,
+    workspaceScopeId?: WorkspaceScopeId | null,
+  ) => Promise<boolean>
+
+  // D18 Managed Terminal PTY + OSC 7501 actions
+  setPtyDrawerOpen: (open: boolean) => void
+  togglePtyDrawer: () => void
+  startPtySession: (dimensions?: PtyDimensions, initialLabel?: string | null) => Promise<PtySessionSummary | null>
+  writePtyInput: (data: string, lane?: PtyInputLane) => Promise<boolean>
+  resizePtySession: (dimensions: PtyDimensions) => Promise<boolean>
+  terminatePtySession: (force?: boolean) => Promise<boolean>
+
+  // D21 Upgrade Status & Restart Recovery actions
+  refreshUpgradeStatus: () => Promise<UpgradeStatusSnapshot | null>
+  refreshRecoveryCheckpoints: (includeTerminal?: boolean) => Promise<RecoveryQueueSnapshot | null>
+  resolveRecoveryCheckpoint: (
+    commandId: CommandId,
+    actionId: ProtocolActionId,
+    decision: RecoveryHumanDecision,
+  ) => Promise<boolean>
 
   setSessionSearch: (q: string) => void
   selectSession: (sessionId: SessionId) => Promise<void>
@@ -405,6 +560,10 @@ const subRegistry: SubscriptionRegistry = {
   sessionSub: null,
   draftSub: null,
   draftSubDraftId: null,
+  browserSub: null,
+  browserSubSessionId: null,
+  ptySub: null,
+  ptySubSessionId: null,
 }
 
 async function cleanupSubscriptions(): Promise<void> {
@@ -412,11 +571,17 @@ async function cleanupSubscriptions(): Promise<void> {
     ...subRegistry.global,
     ...(subRegistry.sessionSub ? [subRegistry.sessionSub] : []),
     ...(subRegistry.draftSub ? [subRegistry.draftSub] : []),
+    ...(subRegistry.browserSub ? [subRegistry.browserSub] : []),
+    ...(subRegistry.ptySub ? [subRegistry.ptySub] : []),
   ]
   subRegistry.global = []
   subRegistry.sessionSub = null
   subRegistry.draftSub = null
   subRegistry.draftSubDraftId = null
+  subRegistry.browserSub = null
+  subRegistry.browserSubSessionId = null
+  subRegistry.ptySub = null
+  subRegistry.ptySubSessionId = null
   await Promise.allSettled(handles.map((h) => h.unsubscribe()))
 }
 
@@ -603,9 +768,40 @@ export const useAppStore = create<AppState>((set, get) => {
     settingsOpen: false,
     composerFocusSeq: 0,
 
+  sidecarTab: 'browser',
   browserAnnotateMode: false,
   browserDevToolsOpen: false,
   browserUrl: 'http://localhost:1420/demo-app',
+  browserSessionId: null,
+  browserLifecycle: 'closed',
+  browserFrame: null,
+  browserDiagnostics: null,
+  browserLastDraft: null,
+
+  worktreesByScope: {},
+  worktreeReclaimNotice: null,
+  githubSummaryByScope: {},
+  githubLoading: false,
+  pendingHookPlan: null,
+  lastHookOutcome: null,
+  workspacePopoverRequestSeq: 0,
+
+  mcpServers: [],
+  mcpControllingId: null,
+  skillManifests: [],
+  skillBindings: [],
+  skillUpdatingKey: null,
+
+  ptyDrawerOpen: false,
+  ptySession: null,
+  ptyChunks: [],
+  ptyOscEvents: [],
+  ptyBackpressure: null,
+  ptyExited: null,
+
+  upgradeStatus: null,
+  recoveryQueue: null,
+  resolvingCheckpointKey: null,
 
   boundWorkspaces: [],
   boundWorkspacesLoaded: false,
@@ -719,6 +915,32 @@ export const useAppStore = create<AppState>((set, get) => {
         composeError: null,
         cancelledDraftIds: new Set(),
         soulPolishPreview: null,
+        sidecarTab: 'browser',
+        browserSessionId: null,
+        browserLifecycle: 'closed',
+        browserFrame: null,
+        browserDiagnostics: null,
+        browserLastDraft: null,
+        worktreesByScope: {},
+        worktreeReclaimNotice: null,
+        githubSummaryByScope: {},
+        githubLoading: false,
+        pendingHookPlan: null,
+        lastHookOutcome: null,
+        mcpServers: [],
+        mcpControllingId: null,
+        skillManifests: [],
+        skillBindings: [],
+        skillUpdatingKey: null,
+        ptyDrawerOpen: false,
+        ptySession: null,
+        ptyChunks: [],
+        ptyOscEvents: [],
+        ptyBackpressure: null,
+        ptyExited: null,
+        upgradeStatus: null,
+        recoveryQueue: null,
+        resolvingCheckpointKey: null,
       })
     },
 
@@ -788,23 +1010,41 @@ export const useAppStore = create<AppState>((set, get) => {
         ])
         subRegistry.global = [usageSub, backendSub, cuaSub]
 
-        const [boundWsRes, sessRes, botsRes, groupsRes, chainsRes, backendsRes, memRes, usageRes, cuaGlobalRes, debugRes] =
-          await Promise.all([
-            client.query({ op: 'list_bound_workspaces' }).catch(() => null),
-            client.query({ op: 'list_sessions', search: null, limit: 100 }),
-            client.query({ op: 'list_bots' }),
-            client.query({ op: 'list_groups' }),
-            client.query({ op: 'list_fallback_chains' }),
-            client.query({ op: 'list_backends', kind_filter: null }),
-            client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }),
-            client.query({
-              op: 'get_usage_report',
-              window: get().usageWindow,
-              dimension: get().usageDimension,
-            }),
-            client.query({ op: 'cua_global_snapshot' }).catch(() => null),
-            client.query({ op: 'debug_log_status' }).catch(() => null),
-          ])
+        const [
+          boundWsRes,
+          sessRes,
+          botsRes,
+          groupsRes,
+          chainsRes,
+          backendsRes,
+          memRes,
+          usageRes,
+          cuaGlobalRes,
+          debugRes,
+          mcpRes,
+          skillsRes,
+          upgradeRes,
+          recoveryRes,
+        ] = await Promise.all([
+          client.query({ op: 'list_bound_workspaces' }).catch(() => null),
+          client.query({ op: 'list_sessions', search: null, limit: 100 }),
+          client.query({ op: 'list_bots' }),
+          client.query({ op: 'list_groups' }),
+          client.query({ op: 'list_fallback_chains' }),
+          client.query({ op: 'list_backends', kind_filter: null }),
+          client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }),
+          client.query({
+            op: 'get_usage_report',
+            window: get().usageWindow,
+            dimension: get().usageDimension,
+          }),
+          client.query({ op: 'cua_global_snapshot' }).catch(() => null),
+          client.query({ op: 'debug_log_status' }).catch(() => null),
+          client.query({ op: 'list_mcp_servers', workspace_scope_id: null }).catch(() => null),
+          client.query({ op: 'list_skills', workspace_scope_id: null, bot_id: null }).catch(() => null),
+          client.query({ op: 'get_upgrade_status' }).catch(() => null),
+          client.query({ op: 'list_recovery_checkpoints', include_terminal: false }).catch(() => null),
+        ])
 
         const boundWorkspacesLoaded = Boolean(boundWsRes && boundWsRes.op === 'bound_workspaces')
         const boundWorkspaces =
@@ -817,6 +1057,11 @@ export const useAppStore = create<AppState>((set, get) => {
         const memories = memRes.op === 'memory_list' ? memRes.entries : []
         const usageReport = usageRes.op === 'usage_report' ? usageRes.report : null
         const debugLogStatus = debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : null
+        const mcpServers = mcpRes && mcpRes.op === 'mcp_server_list' ? mcpRes.servers : []
+        const skillManifests = skillsRes && skillsRes.op === 'skill_catalog' ? skillsRes.manifests : []
+        const skillBindings = skillsRes && skillsRes.op === 'skill_catalog' ? skillsRes.bindings : []
+        const upgradeStatus = upgradeRes && upgradeRes.op === 'upgrade_status' ? upgradeRes.status : null
+        const recoveryQueue = recoveryRes && recoveryRes.op === 'recovery_checkpoint_list' ? recoveryRes.queue : null
         const cuaGlobalSnapshot =
           cuaGlobalRes && cuaGlobalRes.op === 'cua_global_snapshot' ? cuaGlobalRes.snapshot : null
         const initialCuaRun =
@@ -840,6 +1085,11 @@ export const useAppStore = create<AppState>((set, get) => {
           cuaGlobalSnapshot,
           cuaSnapshot: initialCuaRun,
           debugLogStatus,
+          mcpServers,
+          skillManifests,
+          skillBindings,
+          upgradeStatus,
+          recoveryQueue,
           selectedBotId: bots[0]?.bot_id ?? null,
           selectedGroupId: null,
         })
@@ -878,8 +1128,19 @@ export const useAppStore = create<AppState>((set, get) => {
   setSidebarWidth: (sidebarWidth) => set({ sidebarWidth }),
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
-  toggleBrowserSidecar: () => set((s) => ({ sidecarOpen: !s.sidecarOpen })),
-  setSidecarOpen: (sidecarOpen) => set({ sidecarOpen }),
+  toggleBrowserSidecar: () => {
+    const nextOpen = !get().sidecarOpen
+    set({ sidecarOpen: nextOpen })
+    if (!nextOpen && get().browserSessionId) {
+      void get().closeBrowserSession(get().browserSessionId)
+    }
+  },
+  setSidecarOpen: (sidecarOpen) => {
+    set({ sidecarOpen })
+    if (!sidecarOpen && get().browserSessionId) {
+      void get().closeBrowserSession(get().browserSessionId)
+    }
+  },
   setSidecarWidth: (sidecarWidth) => set({ sidecarWidth }),
   toggleSidecarFullWidth: () =>
     set((s) => ({
@@ -892,21 +1153,694 @@ export const useAppStore = create<AppState>((set, get) => {
     set({ settingsOpen })
     if (settingsOpen) {
       void get().refreshDebugLogStatus()
+      void get().refreshUpgradeStatus()
+      void get().refreshRecoveryCheckpoints(false)
     }
   },
   requestComposerFocus: () => set((s) => ({ composerFocusSeq: s.composerFocusSeq + 1 })),
   toggleBrowserAnnotateMode: () =>
     set((s) => ({
       sidecarOpen: true,
+      sidecarTab: 'browser',
       browserAnnotateMode: !s.browserAnnotateMode,
     })),
   setBrowserAnnotateMode: (browserAnnotateMode) => set({ browserAnnotateMode }),
   toggleBrowserDevTools: () =>
     set((s) => ({
       sidecarOpen: true,
+      sidecarTab: 'browser',
       browserDevToolsOpen: !s.browserDevToolsOpen,
     })),
   setBrowserUrl: (browserUrl) => set({ browserUrl }),
+  setSidecarTab: (sidecarTab) => set({ sidecarTab }),
+
+  openBrowserSession: async (sessionId, viewport = null) => {
+    const { client, browserSessionId } = get()
+    if (browserSessionId && browserSessionId !== sessionId) {
+      await get().closeBrowserSession(browserSessionId)
+    }
+    if (subRegistry.browserSub && subRegistry.browserSubSessionId !== sessionId) {
+      const prev = subRegistry.browserSub
+      subRegistry.browserSub = null
+      subRegistry.browserSubSessionId = null
+      await prev.unsubscribe().catch(() => {})
+    }
+    set({ browserSessionId: sessionId, browserLifecycle: 'opening' })
+    try {
+      if (!subRegistry.browserSub) {
+        const sub = await client.subscribe(
+          { kind: 'browser_status', session_id: sessionId },
+          {
+            onEvent: (payload) => {
+              if (payload.channel !== 'browser_status') return
+              if (payload.event.session_id !== get().browserSessionId) return
+              set((s) => ({
+                browserLifecycle: payload.event.state,
+                browserFrame: payload.event.latest_frame ?? (payload.event.state === 'closed' ? null : s.browserFrame),
+              }))
+            },
+          },
+          { sinceSeq: null },
+        )
+        subRegistry.browserSub = sub
+        subRegistry.browserSubSessionId = sessionId
+      }
+      const openRes = await client.command({
+        op: 'open_browser_session',
+        session_id: sessionId,
+        viewport,
+      })
+      if (openRes.op === 'browser_session_opened') {
+        set({ browserLifecycle: openRes.state })
+      }
+      const [frameRes, diagRes] = await Promise.all([
+        client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
+        client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
+      ])
+      let nextFrame = frameRes && frameRes.op === 'browser_frame_summary' ? frameRes.frame ?? null : null
+      if (!nextFrame) {
+        const capRes = await client.command({ op: 'capture_browser_frame', session_id: sessionId }).catch(() => null)
+        if (capRes && capRes.op === 'browser_frame_captured') {
+          nextFrame = capRes.frame
+        }
+      }
+      set({
+        browserFrame: nextFrame,
+        browserDiagnostics: diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : get().browserDiagnostics,
+      })
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      set({ browserLifecycle: 'closed' })
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+    }
+  },
+
+  closeBrowserSession: async (explicitSessionId = null) => {
+    const targetSessionId = explicitSessionId ?? get().browserSessionId
+    if (subRegistry.browserSub && (!targetSessionId || subRegistry.browserSubSessionId === targetSessionId)) {
+      const prev = subRegistry.browserSub
+      subRegistry.browserSub = null
+      subRegistry.browserSubSessionId = null
+      await prev.unsubscribe().catch(() => {})
+    }
+    if (!targetSessionId) return
+    if (get().browserSessionId === targetSessionId) {
+      set({ browserSessionId: null, browserLifecycle: 'closed', browserFrame: null, browserLastDraft: null })
+    }
+    try {
+      await get().client.command({ op: 'close_browser_session', session_id: targetSessionId })
+    } catch {
+      // Teardown best-effort; avoid noisy toast on unmount/close if already closed.
+    }
+  },
+
+  navigateBrowser: async (sessionId, action) => {
+    try {
+      await get().client.command({ op: 'navigate_browser', session_id: sessionId, action })
+      const [frameRes, diagRes] = await Promise.all([
+        get().client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
+        get().client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
+      ])
+      set((s) => ({
+        browserFrame: frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? s.browserFrame) : s.browserFrame,
+        browserDiagnostics: diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : s.browserDiagnostics,
+      }))
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+    }
+  },
+
+  captureBrowserFrame: async (sessionId) => {
+    try {
+      const res = await get().client.command({ op: 'capture_browser_frame', session_id: sessionId })
+      if (res.op === 'browser_frame_captured') {
+        set({ browserFrame: res.frame })
+        return res.frame
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  refreshBrowserDiagnostics: async (sessionId) => {
+    try {
+      const res = await get().client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 })
+      if (res.op === 'browser_diagnostics') {
+        set({ browserDiagnostics: res.diagnostics })
+      }
+    } catch {
+      // Ignore diagnostic refresh errors when session is not yet open.
+    }
+  },
+
+  annotateBrowserElement: async (sessionId, frameId, point, userNote) => {
+    try {
+      const res = await get().client.command({
+        op: 'annotate_browser_element',
+        session_id: sessionId,
+        frame_id: frameId,
+        point,
+        user_note: userNote,
+      })
+      if (res.op === 'browser_element_annotated') {
+        set({ browserLastDraft: res.draft })
+        return res.draft
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  dispatchBrowserInput: async (sessionId, action) => {
+    try {
+      const res = await get().client.command({
+        op: 'dispatch_browser_input',
+        session_id: sessionId,
+        action,
+      })
+      if (res.op === 'browser_input_dispatched') {
+        return res.dispatched
+      }
+      return false
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
+  refreshWorktrees: async (workspaceScopeId) => {
+    try {
+      const res = await get().client.query({ op: 'list_worktrees', workspace_scope_id: workspaceScopeId })
+      if (res.op === 'worktree_list') {
+        set((s) => ({
+          worktreesByScope: { ...s.worktreesByScope, [workspaceScopeId]: res.worktrees },
+        }))
+        return res.worktrees
+      }
+      return []
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return []
+    }
+  },
+
+  createManagedWorktree: async (workspaceScopeId, branchName, baseRef = null) => {
+    try {
+      const res = await get().client.command({
+        op: 'create_managed_worktree',
+        workspace_scope_id: workspaceScopeId,
+        branch_name: branchName,
+        base_ref: baseRef,
+        account_scope: null,
+      })
+      if (res.op === 'worktree_created') {
+        set((s) => ({
+          worktreesByScope: {
+            ...s.worktreesByScope,
+            [workspaceScopeId]: [...(s.worktreesByScope[workspaceScopeId] ?? []), res.worktree],
+          },
+          worktreeReclaimNotice: null,
+        }))
+        get().pushToast({ tone: 'ok', text: i18n.t('git.worktreeCreatedToast', { branch: res.worktree.branch_name }) })
+        return res.worktree
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  switchWorktreeBranch: async (worktreeId, workspaceScopeId, branchName) => {
+    try {
+      const res = await get().client.command({
+        op: 'switch_worktree_branch',
+        worktree_id: worktreeId,
+        branch_name: branchName,
+      })
+      if (res.op === 'worktree_switched') {
+        set((s) => ({
+          worktreesByScope: {
+            ...s.worktreesByScope,
+            [workspaceScopeId]: (s.worktreesByScope[workspaceScopeId] ?? []).map((w) =>
+              w.worktree_id === worktreeId ? res.worktree : w,
+            ),
+          },
+        }))
+        get().pushToast({ tone: 'ok', text: i18n.t('git.worktreeSwitchedToast', { branch: res.worktree.branch_name }) })
+        return res.worktree
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  reclaimManagedWorktree: async (worktreeId, workspaceScopeId, stage) => {
+    try {
+      const res = await get().client.command({
+        op: 'reclaim_managed_worktree',
+        worktree_id: worktreeId,
+        stage,
+      })
+      if (res.op === 'worktree_reclaimed') {
+        set({ worktreeReclaimNotice: { worktreeId, outcome: res.outcome } })
+        if (res.outcome.kind === 'transitioned') {
+          await get().refreshWorktrees(workspaceScopeId)
+        }
+        return res.outcome
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  clearWorktreeReclaimNotice: () => set({ worktreeReclaimNotice: null }),
+
+  fetchGitHubSummary: async (
+    workspaceScopeId,
+    repository,
+    query = { kind: 'pull_requests', page: 1 },
+    priority = 'user_initiated',
+  ) => {
+    set({ githubLoading: true })
+    try {
+      const res = await get().client.query({
+        op: 'fetch_git_hub_summary',
+        account_scope: { host: 'github.com', account_id: 'hexagon-org' },
+        repository,
+        query,
+        priority,
+      })
+      if (res.op === 'git_hub_summary') {
+        set((s) => ({
+          githubLoading: false,
+          githubSummaryByScope: { ...s.githubSummaryByScope, [workspaceScopeId]: res.summary },
+        }))
+        return res.summary
+      }
+      set({ githubLoading: false })
+      return null
+    } catch (err) {
+      set({ githubLoading: false })
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  prepareScmHookPlan: async (worktreeId, action, hooksEnabledByUser = true) => {
+    try {
+      const res = await get().client.command({
+        op: 'prepare_scm_hook_plan',
+        worktree_id: worktreeId,
+        action,
+        hooks_enabled_by_user: hooksEnabledByUser,
+      })
+      if (res.op === 'scm_hook_plan_prepared') {
+        set({ pendingHookPlan: res.plan, lastHookOutcome: null })
+        return res.plan
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  executeApprovedScmHook: async (plan) => {
+    try {
+      const res = await get().client.command({
+        op: 'execute_approved_scm_hook',
+        plan_id: plan.plan_id,
+        worktree_id: plan.worktree_id,
+        expected_combined_digest: plan.combined_digest,
+        verified_identities: plan.hooks.map((h) => h.identity),
+        hooks_enabled_by_user: plan.hooks_enabled_by_user,
+      })
+      if (res.op === 'scm_hook_executed') {
+        set({ pendingHookPlan: null, lastHookOutcome: res.outcome })
+        if (res.outcome.kind === 'executed_approved' || res.outcome.kind === 'executed_with_hooks_disabled') {
+          get().pushToast({ tone: 'ok', text: i18n.t('git.hookExecutedToast') })
+        } else {
+          get().pushToast({ tone: 'err', text: i18n.t('git.hookRejectedToast') })
+        }
+        return res.outcome
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  clearPendingHookPlan: () => set({ pendingHookPlan: null }),
+
+  requestWorkspacePopoverOpen: () =>
+    set((s) => ({ activeView: 'chat', workspacePopoverRequestSeq: s.workspacePopoverRequestSeq + 1 })),
+
+  refreshMcpServers: async (workspaceScopeId = null) => {
+    try {
+      const res = await get().client.query({ op: 'list_mcp_servers', workspace_scope_id: workspaceScopeId })
+      if (res.op === 'mcp_server_list') {
+        set({ mcpServers: res.servers })
+      }
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+    }
+  },
+
+  controlMcpServer: async (serverId, action) => {
+    set({ mcpControllingId: serverId })
+    try {
+      const res = await get().client.command({
+        op: 'control_mcp_server',
+        server_id: serverId,
+        action,
+      })
+      if (res.op === 'mcp_server_updated') {
+        set((s) => ({
+          mcpControllingId: null,
+          mcpServers: s.mcpServers.map((srv) => (srv.server_id === serverId ? res.server : srv)),
+        }))
+        get().pushToast({ tone: 'ok', text: i18n.t('mcp.actionDoneToast', { name: res.server.name }) })
+        return res.server
+      }
+      set({ mcpControllingId: null })
+      return null
+    } catch (err) {
+      set({ mcpControllingId: null })
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  refreshSkills: async (workspaceScopeId = null, botId = null) => {
+    try {
+      const res = await get().client.query({
+        op: 'list_skills',
+        workspace_scope_id: workspaceScopeId,
+        bot_id: botId,
+      })
+      if (res.op === 'skill_catalog') {
+        set({ skillManifests: res.manifests, skillBindings: res.bindings })
+      }
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+    }
+  },
+
+  bindBotSkill: async (botId, skillName, contentDigest, workspaceScopeId = null) => {
+    const key = `${botId}:${skillName}`
+    set({ skillUpdatingKey: key })
+    try {
+      const res = await get().client.command({
+        op: 'bind_bot_skill',
+        bot_id: botId,
+        workspace_scope_id: workspaceScopeId,
+        skill_name: skillName,
+        content_digest: contentDigest,
+        credential_ref: null,
+      })
+      if (res.op === 'bot_skill_binding_updated') {
+        set((s) => {
+          const rest = s.skillBindings.filter(
+            (b) => !(b.target.kind === 'bot' && b.target.bot_id === botId && b.skill_name === skillName),
+          )
+          return { skillUpdatingKey: null, skillBindings: [...rest, res.binding] }
+        })
+        get().pushToast({ tone: 'ok', text: i18n.t('skills.boundToast', { name: skillName }) })
+        return true
+      }
+      set({ skillUpdatingKey: null })
+      return false
+    } catch (err) {
+      set({ skillUpdatingKey: null })
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
+  unbindBotSkill: async (botId, skillName, workspaceScopeId = null) => {
+    const key = `${botId}:${skillName}`
+    set({ skillUpdatingKey: key })
+    try {
+      const res = await get().client.command({
+        op: 'unbind_bot_skill',
+        bot_id: botId,
+        workspace_scope_id: workspaceScopeId,
+        skill_name: skillName,
+      })
+      if (res.op === 'bot_skill_binding_updated') {
+        set((s) => {
+          const rest = s.skillBindings.filter(
+            (b) => !(b.target.kind === 'bot' && b.target.bot_id === botId && b.skill_name === skillName),
+          )
+          return { skillUpdatingKey: null, skillBindings: [...rest, res.binding] }
+        })
+        get().pushToast({ tone: 'ok', text: i18n.t('skills.unboundToast', { name: skillName }) })
+        return true
+      }
+      set({ skillUpdatingKey: null })
+      return false
+    } catch (err) {
+      set({ skillUpdatingKey: null })
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
+  setPtyDrawerOpen: (ptyDrawerOpen) => set({ ptyDrawerOpen }),
+  togglePtyDrawer: () => set((s) => ({ ptyDrawerOpen: !s.ptyDrawerOpen })),
+
+  startPtySession: async (dimensions = { cols: 100, rows: 24 }, initialLabel = null) => {
+    const state = get()
+    const activeSnap = state.activeSessionId ? state.snapshots[state.activeSessionId] : undefined
+    const wsId =
+      activeSnap && activeSnap.summary.workspace.kind !== 'unbound'
+        ? activeSnap.summary.workspace.scope_id
+        : null
+    if (subRegistry.ptySub) {
+      const prev = subRegistry.ptySub
+      subRegistry.ptySub = null
+      subRegistry.ptySubSessionId = null
+      await prev.unsubscribe().catch(() => {})
+    }
+    try {
+      const res = await state.client.command({
+        op: 'start_pty_session',
+        session_id: state.activeSessionId,
+        workspace_scope_id: wsId,
+        dimensions,
+        initial_label: initialLabel,
+      })
+      if (res.op === 'pty_session_started') {
+        const pty = res.pty
+        set({
+          ptyDrawerOpen: true,
+          ptySession: pty,
+          ptyChunks: [],
+          ptyOscEvents: [],
+          ptyBackpressure: null,
+          ptyExited: null,
+        })
+        const sub = await state.client.subscribe(
+          { kind: 'pty_output', pty_session_id: pty.pty_session_id },
+          {
+            onEvent: (payload) => {
+              if (payload.channel !== 'pty_output') return
+              const ev = payload.event
+              if (ev.kind === 'output_chunk') {
+                if (ev.pty_session_id !== get().ptySession?.pty_session_id) return
+                set((s) => ({
+                  ptyChunks: [...s.ptyChunks.slice(-200), ev.data],
+                  ptyBackpressure: ev.backpressure ?? s.ptyBackpressure,
+                }))
+              } else if (ev.kind === 'osc7501') {
+                if (ev.event.pty_session_id !== get().ptySession?.pty_session_id) return
+                set((s) => ({
+                  ptyOscEvents: [...s.ptyOscEvents.slice(-50), ev.event],
+                  ptyBackpressure: ev.event.truncated
+                    ? (s.ptyBackpressure ?? { dropped_bytes: 0, truncated: true, coalesced_chunks: 1 })
+                    : s.ptyBackpressure,
+                }))
+              } else if (ev.kind === 'exited') {
+                if (ev.pty_session_id !== get().ptySession?.pty_session_id) return
+                set((s) => ({
+                  ptySession: s.ptySession ? { ...s.ptySession, state: 'exited' } : null,
+                  ptyExited: { exit_code: ev.exit_code ?? null, cleanup: ev.cleanup },
+                }))
+              }
+            },
+          },
+          { sinceSeq: null },
+        )
+        subRegistry.ptySub = sub
+        subRegistry.ptySubSessionId = pty.pty_session_id
+        return pty
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  writePtyInput: async (data, lane = 'standard') => {
+    const pty = get().ptySession
+    if (!pty) return false
+    try {
+      const res = await get().client.command({
+        op: 'write_pty_input',
+        pty_session_id: pty.pty_session_id,
+        data,
+        lane,
+      })
+      return res.op === 'pty_input_accepted'
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
+  resizePtySession: async (dimensions) => {
+    const pty = get().ptySession
+    if (!pty) return false
+    try {
+      const res = await get().client.command({
+        op: 'resize_pty_session',
+        pty_session_id: pty.pty_session_id,
+        dimensions,
+      })
+      if (res.op === 'pty_session_resized') {
+        set((s) => ({
+          ptySession: s.ptySession ? { ...s.ptySession, dimensions: res.dimensions } : null,
+        }))
+        return true
+      }
+      return false
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
+  terminatePtySession: async (force = false) => {
+    const pty = get().ptySession
+    if (!pty) return false
+    try {
+      const res = await get().client.command({
+        op: 'terminate_pty_session',
+        pty_session_id: pty.pty_session_id,
+        force,
+      })
+      if (subRegistry.ptySub) {
+        const prev = subRegistry.ptySub
+        subRegistry.ptySub = null
+        subRegistry.ptySubSessionId = null
+        await prev.unsubscribe().catch(() => {})
+      }
+      if (res.op === 'pty_session_terminated') {
+        set((s) => ({
+          ptySession: s.ptySession ? { ...s.ptySession, state: 'terminated' } : null,
+          ptyExited: { exit_code: 0, cleanup: res.cleanup },
+        }))
+        return true
+      }
+      return false
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
+  refreshUpgradeStatus: async () => {
+    try {
+      const res = await get().client.query({ op: 'get_upgrade_status' })
+      if (res.op === 'upgrade_status') {
+        set({ upgradeStatus: res.status })
+        return res.status
+      }
+      return null
+    } catch {
+      return null
+    }
+  },
+
+  refreshRecoveryCheckpoints: async (includeTerminal = false) => {
+    try {
+      const res = await get().client.query({
+        op: 'list_recovery_checkpoints',
+        include_terminal: includeTerminal,
+      })
+      if (res.op === 'recovery_checkpoint_list') {
+        set({ recoveryQueue: res.queue })
+        return res.queue
+      }
+      return null
+    } catch {
+      return null
+    }
+  },
+
+  resolveRecoveryCheckpoint: async (commandId, actionId, decision) => {
+    const key = `${commandId}:${actionId}`
+    set({ resolvingCheckpointKey: key })
+    try {
+      const res = await get().client.command({
+        op: 'resolve_recovery_checkpoint',
+        command_id: commandId,
+        action_id: actionId,
+        decision,
+        new_command_id: decision === 'confirm_resume' ? `resume-${Date.now()}` : null,
+      })
+      if (res.op === 'recovery_checkpoint_resolved') {
+        await get().refreshRecoveryCheckpoints(false)
+        set({ resolvingCheckpointKey: null })
+        get().pushToast({
+          tone: 'ok',
+          text:
+            decision === 'confirm_resume'
+              ? i18n.t('recovery.resumedToast')
+              : i18n.t('recovery.abandonedToast'),
+        })
+        return true
+      }
+      set({ resolvingCheckpointKey: null })
+      return false
+    } catch (err) {
+      set({ resolvingCheckpointKey: null })
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
 
   setSessionSearch: (sessionSearch) => set({ sessionSearch }),
 

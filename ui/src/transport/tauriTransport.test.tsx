@@ -1980,4 +1980,116 @@ describe('TauriTransport locked IPC contract & W1W resync/security guardrails', 
       demo.dispose()
     }
   })
+
+  it('TauriTransport passes through Wave 1.5 / 2A browser_status & pty_output stream topics and new RPCs cleanly', async () => {
+    let frameHandler: ((ev: { payload: ServerFrame }) => void) | null = null
+    const subscribedTopics: unknown[] = []
+
+    const bridge: TauriBridge = {
+      listen: async <T,>(event: string, handler: (ev: { payload: T }) => void) => {
+        if (event === 'hex://server-frame') {
+          frameHandler = handler as unknown as (ev: { payload: ServerFrame }) => void
+        }
+        return () => {}
+      },
+      invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'hex_stream_subscribe') {
+          subscribedTopics.push(args?.topic)
+          return (args?.subscriptionId as string) as T
+        }
+        if (cmd === 'hex_query') {
+          const frame = args?.frame as { request_id: string; query: QueryRequest }
+          if (frame.query.op === 'get_upgrade_status') {
+            const res: ServerFrame = {
+              type: 'query_result',
+              request_id: frame.request_id,
+              result: {
+                op: 'upgrade_status',
+                status: {
+                  current_version: '0.2.0',
+                  phase: { kind: 'idle' },
+                  trial_timeout_ms: 45_000,
+                  snapshot_precheck: null,
+                  updated_at_ms: 1000,
+                },
+              },
+            }
+            return res as T
+          }
+        }
+        return undefined as T
+      },
+    }
+
+    const transport = new TauriTransport(bridge)
+    const browserEvents: StreamPayload[] = []
+    const ptyEvents: StreamPayload[] = []
+
+    const upRes = await transport.query({ op: 'get_upgrade_status' })
+    expect(upRes.op).toBe('upgrade_status')
+
+    const bSub = await transport.subscribe(
+      { kind: 'browser_status', session_id: 'sess-b1' },
+      { onEvent: (p) => browserEvents.push(p) },
+      { subscriptionId: 'sub_browser_1' },
+    )
+    const pSub = await transport.subscribe(
+      { kind: 'pty_output', pty_session_id: 'pty-1' },
+      { onEvent: (p) => ptyEvents.push(p) },
+      { subscriptionId: 'sub_pty_1' },
+    )
+
+    expect(subscribedTopics).toEqual([
+      { kind: 'browser_status', session_id: 'sess-b1' },
+      { kind: 'pty_output', pty_session_id: 'pty-1' },
+    ])
+
+    frameHandler!({
+      payload: {
+        type: 'stream_event',
+        subscription_id: 'sub_browser_1',
+        daemon_instance_epoch: 1,
+        seq: 1,
+        payload: {
+          channel: 'browser_status',
+          event: {
+            session_id: 'sess-b1',
+            state: 'ready',
+            latest_frame: null,
+            cleanup: null,
+            reason: null,
+            updated_at_ms: 1001,
+          },
+        },
+      },
+    })
+    frameHandler!({
+      payload: {
+        type: 'stream_event',
+        subscription_id: 'sub_pty_1',
+        daemon_instance_epoch: 1,
+        seq: 1,
+        payload: {
+          channel: 'pty_output',
+          event: {
+            kind: 'output_chunk',
+            pty_session_id: 'pty-1',
+            seq: 1,
+            data: 'hello\n',
+            backpressure: null,
+            timestamp_ms: 1002,
+          },
+        },
+      },
+    })
+
+    expect(browserEvents).toHaveLength(1)
+    expect(browserEvents[0].channel).toBe('browser_status')
+    expect(ptyEvents).toHaveLength(1)
+    expect(ptyEvents[0].channel).toBe('pty_output')
+
+    await bSub.unsubscribe()
+    await pSub.unsubscribe()
+    await transport.dispose()
+  })
 })

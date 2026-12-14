@@ -25,8 +25,11 @@ import { ShortcutKbd } from '@/components/ui/kbd'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { BrowserCuaSidecar } from '@/components/views/BrowserCuaSidecar'
 import { CuaStatusCapsule } from '@/components/views/CuaStatusCapsule'
+import { ScmHookApprovalDialog } from '@/components/views/WorktreeGitHubPanel'
+import { Badge } from '@/components/ui/badge'
 import { CommandPalette } from './CommandPalette'
 import { GlobalSettingsDialog } from './GlobalSettingsDialog'
+import { PtyDrawer } from './PtyDrawer'
 
 const NAV_ITEMS: { id: MainView; icon: IconName; labelKey: string; action: 'viewChat' | 'viewBots' | 'viewUsage' }[] = [
   { id: 'chat', icon: 'message', labelKey: 'sidebar.navChat', action: 'viewChat' },
@@ -65,6 +68,15 @@ export function AppShell({ children }: { children: ReactNode }) {
   const usageMicroCard = useAppStore((s) => s.usageMicroCard)
   const themePref = useAppStore((s) => s.themePref)
   const setThemePref = useAppStore((s) => s.setThemePref)
+  const ptyDrawerOpen = useAppStore((s) => s.ptyDrawerOpen)
+  const togglePtyDrawer = useAppStore((s) => s.togglePtyDrawer)
+  const recoveryQueue = useAppStore((s) => s.recoveryQueue)
+  const resolvingCheckpointKey = useAppStore((s) => s.resolvingCheckpointKey)
+  const resolveRecoveryCheckpoint = useAppStore((s) => s.resolveRecoveryCheckpoint)
+
+  const unresolvedCheckpoints = (recoveryQueue?.entries ?? []).filter(
+    (entry) => entry.status !== 'completed' && entry.status !== 'cancelled' && entry.disposition.kind !== 'terminal',
+  )
 
   const filteredSessions = sessions.filter((s) => {
     const q = sessionSearch.trim().toLowerCase()
@@ -362,6 +374,16 @@ export function AppShell({ children }: { children: ReactNode }) {
             </IconButton>
 
             <IconButton
+              label={t('pty.openButton')}
+              size="sm"
+              on={ptyDrawerOpen}
+              data-toggle-pty-btn
+              onClick={togglePtyDrawer}
+            >
+              <Icon name="terminal" size={15} />
+            </IconButton>
+
+            <IconButton
               label={t('sidebar.commandPalette')}
               action="commandPalette"
               size="sm"
@@ -437,13 +459,86 @@ export function AppShell({ children }: { children: ReactNode }) {
           className="relative flex h-full min-w-[480px] flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
           style={{ ['--col-w' as string]: sidecarOpen ? '560px' : '720px' }}
         >
+          {/* D21 Restart Recovery Banner — 100% hidden when 0 unresolved checkpoints exist */}
+          {unresolvedCheckpoints.length > 0 && (
+            <div
+              role="region"
+              aria-label={t('recovery.bannerTitle')}
+              data-slot="recovery-banner"
+              className="shrink-0 border-b border-line bg-orange-tint px-4 py-2.5 text-[12px] text-ink"
+            >
+              <div className="mx-auto flex w-full max-w-[960px] flex-col gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Icon name="warn" size={14} className="shrink-0 text-orange" />
+                  <span className="font-medium text-orange-ink">{t('recovery.bannerTitle')}</span>
+                  <Badge variant="warn">
+                    {t('recovery.bannerCount', { count: unresolvedCheckpoints.length })}
+                  </Badge>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {unresolvedCheckpoints.map((entry) => {
+                    const key = `${entry.command_id}:${entry.action_id}`
+                    const busy = resolvingCheckpointKey === key
+                    const reasonText =
+                      entry.disposition.kind === 'pending_human_approval_review' ||
+                      entry.has_pending_human_approval
+                        ? t('recovery.bannerPendingApproval')
+                        : entry.disposition.kind === 'halted_max_attempts'
+                          ? t('recovery.bannerHalted')
+                          : t('recovery.bannerUnknownWrite')
+                    return (
+                      <div
+                        key={key}
+                        data-recovery-checkpoint={entry.command_id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-surface px-3 py-2 shadow-[var(--shadow-xs)]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium text-ink">{entry.summary}</div>
+                          <div className="text-[11.5px] text-ink-2">{reasonText}</div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            loading={busy}
+                            disabled={resolvingCheckpointKey !== null}
+                            data-recovery-confirm={entry.command_id}
+                            onClick={() =>
+                              void resolveRecoveryCheckpoint(entry.command_id, entry.action_id, 'confirm_resume')
+                            }
+                          >
+                            {t('recovery.confirmResume')}
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="text-red-ink"
+                            loading={busy}
+                            disabled={resolvingCheckpointKey !== null}
+                            data-recovery-abandon={entry.command_id}
+                            onClick={() =>
+                              void resolveRecoveryCheckpoint(entry.command_id, entry.action_id, 'abandon')
+                            }
+                          >
+                            {t('recovery.safelyAbandon')}
+                          </Button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Floating Non-Preemptive CUA Capsule (P1-4: hidden when sidecar is open so sidecar top bar exclusively hosts CUA chrome) */}
           {!sidecarOpen && (
             <div className="pointer-events-none absolute top-3 right-4 z-[19] max-w-[min(520px,calc(100%-32px))]">
               <CuaStatusCapsule />
             </div>
           )}
-          {children}
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
+          <PtyDrawer />
         </main>
       )}
 
@@ -481,6 +576,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <CommandPalette />
       <GlobalSettingsDialog />
+      <ScmHookApprovalDialog />
     </div>
   )
 }

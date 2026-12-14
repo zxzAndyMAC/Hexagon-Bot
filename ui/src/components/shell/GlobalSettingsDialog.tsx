@@ -3,6 +3,7 @@
 // without polluting the main workspace canvas.
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import type { UpgradePhase } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
 import { formatBytes } from '@/lib/formatBytes'
@@ -52,6 +53,36 @@ export function GlobalSettingsDialog() {
   const setDebugLogging = useAppStore((s) => s.setDebugLogging)
   const exportDebugBundle = useAppStore((s) => s.exportDebugBundle)
   const clearDebugLogs = useAppStore((s) => s.clearDebugLogs)
+  const upgradeStatus = useAppStore((s) => s.upgradeStatus)
+  const recoveryQueue = useAppStore((s) => s.recoveryQueue)
+  const refreshUpgradeStatus = useAppStore((s) => s.refreshUpgradeStatus)
+  const refreshRecoveryCheckpoints = useAppStore((s) => s.refreshRecoveryCheckpoints)
+
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
+
+  const unresolvedRecoveryCount = (recoveryQueue?.entries ?? []).filter(
+    (entry) => entry.status !== 'completed' && entry.status !== 'cancelled' && entry.disposition.kind !== 'terminal',
+  ).length
+
+  const upgradePhaseMeta = (
+    phase: UpgradePhase | undefined,
+  ): { variant: 'ok' | 'info' | 'warn' | 'neutral'; label: string } => {
+    if (!phase || phase.kind === 'idle') {
+      return { variant: 'ok', label: t('updates.phaseIdle') }
+    }
+    switch (phase.kind) {
+      case 'downloading':
+        return { variant: 'info', label: t('updates.phaseDownloading', { version: phase.target_version }) }
+      case 'staged_verified':
+        return { variant: 'info', label: t('updates.phaseStaged', { version: phase.target_version }) }
+      case 'trial_boot':
+        return { variant: 'warn', label: t('updates.phaseTrialBoot', { version: phase.target_version }) }
+      case 'committed':
+        return { variant: 'ok', label: t('updates.phaseCommitted', { version: phase.active_version }) }
+      case 'rolled_back':
+        return { variant: 'warn', label: t('updates.phaseRolledBack', { version: phase.restored_version }) }
+    }
+  }
 
   const [confirmClearAll, setConfirmClearAll] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
@@ -433,6 +464,89 @@ export function GlobalSettingsDialog() {
               </div>
             )}
           </div>
+        </section>
+
+        {/* D21 Compact Version & Updates Section */}
+        <section
+          data-slot="updates-section"
+          aria-label={t('updates.title')}
+          className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+        >
+          {(() => {
+            const pMeta = upgradePhaseMeta(upgradeStatus?.phase)
+            const checkedAt = upgradeStatus?.updated_at_ms
+              ? new Date(upgradeStatus.updated_at_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+              : null
+            return (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Icon name="refresh" size={14} className="text-ink-2" />
+                    <h3 className="text-[13.5px] font-semibold text-ink">{t('updates.title')}</h3>
+                    <Badge variant={pMeta.variant} data-upgrade-phase-badge>
+                      {pMeta.label}
+                    </Badge>
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="default"
+                    loading={checkingUpdates}
+                    data-check-updates-btn
+                    onClick={async () => {
+                      setCheckingUpdates(true)
+                      try {
+                        await Promise.all([refreshUpgradeStatus(), refreshRecoveryCheckpoints(false)])
+                      } finally {
+                        setCheckingUpdates(false)
+                      }
+                    }}
+                  >
+                    <Icon name="refresh" size={12} />
+                    {t('updates.checkNow')}
+                  </Button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2 shadow-[inset_0_0_0_1px_var(--line-soft)]">
+                  <span>
+                    {t('updates.currentVersion')}:{' '}
+                    <strong className="font-mono text-ink" data-upgrade-current-version>
+                      {upgradeStatus?.current_version ?? '0.2.0'}
+                    </strong>
+                  </span>
+                  <span>
+                    {t('updates.channel')}: <strong className="text-ink">{t('updates.channelStable')}</strong>
+                  </span>
+                  {upgradeStatus?.snapshot_precheck?.verified && (
+                    <Badge variant="ok" data-upgrade-precheck-ok>
+                      {t('updates.precheckOk')}
+                    </Badge>
+                  )}
+                  {checkedAt && (
+                    <span className="ml-auto font-mono text-[11px] text-ink-3 tabular-nums">
+                      {t('updates.lastChecked', { time: checkedAt })}
+                    </span>
+                  )}
+                </div>
+
+                {unresolvedRecoveryCount > 0 && (
+                  <div
+                    data-slot="settings-recovery-link"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-orange-tint px-3 py-2 text-[12px] text-orange-ink"
+                  >
+                    <span>{t('updates.pendingRecoveryNote', { count: unresolvedRecoveryCount })}</span>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      data-settings-inspect-recovery-btn
+                      onClick={() => handleOpenChange(false)}
+                    >
+                      {t('updates.inspectRecovery')}
+                    </Button>
+                  </div>
+                )}
+              </>
+            )
+          })()}
         </section>
 
         <DialogFooter>

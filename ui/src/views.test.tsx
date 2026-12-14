@@ -80,6 +80,16 @@ afterEach(async () => {
     lastCuaStopAck: null,
     lastCuaStopSource: null,
     activeView: 'chat',
+    sidecarTab: 'browser',
+    ptyDrawerOpen: false,
+    ptySession: null,
+    ptyChunks: [],
+    ptyOscEvents: [],
+    ptyBackpressure: null,
+    ptyExited: null,
+    pendingHookPlan: null,
+    worktreeReclaimNotice: null,
+    recoveryQueue: null,
   })
 })
 
@@ -1956,5 +1966,520 @@ describe('W1-DEMO-P1-UI (Real-Device QA 5 P1 Polish Behavioral Coverage)', () =>
     await flush()
     expect(useAppStore.getState().activeView).toBe('chat')
     expect(useAppStore.getState().groups.some((g) => g.member_bot_ids.length === 3)).toBe(true)
+  })
+})
+
+describe('W15-W2A-UI (Wave 1.5 + Wave 2A · 5 Super-Subsystems Behavioral Coverage)', () => {
+  const setInputValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!
+    setter.call(el, value)
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
+  it('1. D16/D18 Git Worktrees, GitHub PR & SCM Hooks: 100% hidden on unbound/directory workspaces, full flow on git_repo with SharedCheckout refusal, ETag 304, API budget & SHA-256 hook dialog', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    // A. Unbound session (`sess-welcome`): open workspace popover -> ZERO Git/GitHub UI
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-workspace-capsule]')!.click()
+    })
+    await flush()
+    expect(document.querySelector('[data-slot="workspace-popover"]')).not.toBeNull()
+    expect(document.querySelector('[data-slot="git-worktree-github-panel"]')).toBeNull()
+
+    // B. Bind plain directory (`billing-service`, kind: 'directory') -> STILL ZERO Git/GitHub UI
+    const dirScope = useAppStore.getState().boundWorkspaces.find((w) => w.kind === 'directory')!
+    await act(async () => {
+      await useAppStore.getState().bindWorkspace('sess-welcome', dirScope)
+    })
+    await flush()
+    expect(document.querySelector('[data-slot="git-worktree-github-panel"]')).toBeNull()
+
+    // Close popover & verify View 4 sidecar also hides Git tab for plain directory
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+    })
+    await flush()
+    expect(el.querySelector('[data-slot="sidecar-mode-bar"]')).toBeNull()
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(false)
+    })
+
+    // C. Switch to git_repo session (`sess-demo-repo`) -> Worktrees, GitHub PRs, ETag 304, Quota & SCM Hook flow
+    await act(async () => {
+      await useAppStore.getState().selectSession('sess-demo-repo')
+      useAppStore.getState().setSidecarTab('git')
+      useAppStore.getState().setSidecarOpen(true)
+    })
+    await flush()
+
+    const gitPanel = el.querySelector('[data-slot="git-worktree-github-panel"]')!
+    expect(gitPanel).not.toBeNull()
+
+    // Create a new managed worktree
+    const createInput = gitPanel.querySelector<HTMLInputElement>('[data-worktree-create-input]')!
+    await act(async () => {
+      setInputValue(createInput, 'feat/scm-verify')
+    })
+    await act(async () => {
+      gitPanel.querySelector<HTMLButtonElement>('[data-worktree-create-btn]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'create_managed_worktree' && c.branch_name === 'feat/scm-verify')).toBe(true)
+    expect(gitPanel.textContent).toContain('feat/scm-verify')
+
+    // Switch branch on managed worktree
+    await act(async () => {
+      gitPanel.querySelector<HTMLButtonElement>('[data-worktree-switch-trigger="wt-managed-feat"]')!.click()
+    })
+    const swInput = gitPanel.querySelector<HTMLInputElement>('[data-worktree-switch-input="wt-managed-feat"]')!
+    await act(async () => {
+      setInputValue(swInput, 'feat/w2a-browser-v2')
+    })
+    await act(async () => {
+      gitPanel.querySelector<HTMLButtonElement>('[data-worktree-switch-submit="wt-managed-feat"]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'switch_worktree_branch' && c.branch_name === 'feat/w2a-browser-v2')).toBe(true)
+
+    // Reclaim primary SharedCheckout -> refused with calm localized human explanation (zero raw SharedCheckout jargon)
+    await act(async () => {
+      gitPanel.querySelector<HTMLButtonElement>('[data-worktree-reclaim-btn="wt-shared-main"]')!.click()
+    })
+    await flush()
+    const reclaimNotice = gitPanel.querySelector('[data-slot="worktree-reclaim-notice"]')!
+    expect(reclaimNotice).not.toBeNull()
+    expect(reclaimNotice.textContent).toContain('primary working checkout')
+    expect(reclaimNotice.textContent).not.toContain('SharedCheckout')
+
+    // GitHub PR summary with ETag 304 & API budget (zero raw QuotaReserveGate jargon)
+    expect(gitPanel.querySelector('[data-github-pr="142"]')).not.toBeNull()
+    expect(gitPanel.querySelector('[data-github-etag-304]')!.textContent).toContain('304')
+    const quotaBadge = gitPanel.querySelector('[data-github-quota-budget]')!
+    expect(quotaBadge.textContent).toContain('4620 / 5000')
+    expect(gitPanel.textContent).not.toContain('QuotaReserveGate')
+
+    // SCM Hook flow: prepare_scm_hook_plan -> SHA-256 confirmation Dialog -> Cancel is fail-closed -> Approve executes
+    await act(async () => {
+      gitPanel.querySelector<HTMLButtonElement>('[data-scm-hook-push-btn]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'prepare_scm_hook_plan')).toBe(true)
+    const hookDialog = document.querySelector('[data-slot="scm-hook-confirm-dialog"]')!
+    expect(hookDialog).not.toBeNull()
+    expect(hookDialog.querySelector('[data-hook-file-path]')!.textContent).toBe('.git/hooks/pre-push')
+    expect(hookDialog.querySelector('[data-hook-file-sha256]')!.textContent).toMatch(/^[0-9a-f]{64}$/)
+    expect(hookDialog.querySelector('[data-hook-combined-digest]')!.textContent).toMatch(/^[0-9a-f]{64}$/)
+
+    // Cancel MUST NOT execute hook
+    await act(async () => {
+      hookDialog.querySelector<HTMLButtonElement>('[data-hook-cancel-btn]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'execute_approved_scm_hook')).toBe(false)
+
+    // Re-prepare & Approve -> calls execute_approved_scm_hook
+    await act(async () => {
+      gitPanel.querySelector<HTMLButtonElement>('[data-scm-hook-push-btn]')!.click()
+    })
+    await flush()
+    const hookDialog2 = document.querySelector('[data-slot="scm-hook-confirm-dialog"]')!
+    await act(async () => {
+      hookDialog2.querySelector<HTMLButtonElement>('[data-hook-approve-btn]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'execute_approved_scm_hook')).toBe(true)
+  })
+
+  it('2. Wave 2A Built-in Browser: 48px bar, navigate_browser, transparent SVG overlay ImagePoint annotate_browser_element -> untrusted quote without send_message, diagnostics & close_browser_session', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const querySpy = vi.spyOn(demo, 'query')
+
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+    })
+    await flush()
+
+    // Strict 48px top bar (h-12) and lifecycle open_browser_session + get_browser_frame_summary
+    const topbar = el.querySelector<HTMLElement>('[data-slot="browser-topbar"]')!
+    expect(topbar.className).toContain('h-12')
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'open_browser_session')).toBe(true)
+    expect(querySpy.mock.calls.some(([q]) => q.op === 'get_browser_frame_summary')).toBe(true)
+
+    // Navigate URL -> navigate_browser
+    const urlInput = el.querySelector<HTMLInputElement>('[data-browser-url-input]')!
+    await act(async () => {
+      setInputValue(urlInput, 'https://example.test/checkout')
+      urlInput.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'navigate_browser' && c.action.kind === 'navigate' && c.action.url === 'https://example.test/checkout')).toBe(true)
+
+    // Non-annotate mode interactive click & text input -> dispatch_browser_input
+    const overlaySvg = el.querySelector<SVGSVGElement>('[data-slot="browser-overlay"]')!
+    expect(overlaySvg).not.toBeNull()
+    await act(async () => {
+      overlaySvg.dispatchEvent(new MouseEvent('click', { clientX: 120, clientY: 132, bubbles: true }))
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'dispatch_browser_input' && c.action.kind === 'click')).toBe(true)
+
+    // Toggle Annotate mode & click directly on transparent SVG overlay -> annotate_browser_element with ImagePoint -> pin + untrusted quote in composer WITHOUT send_message
+    await act(async () => {
+      useAppStore.getState().setBrowserAnnotateMode(true)
+    })
+    await act(async () => {
+      overlaySvg.dispatchEvent(new MouseEvent('click', { clientX: 120, clientY: 132, bubbles: true }))
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'annotate_browser_element')).toBe(true)
+    expect(el.querySelector('[data-overlay-pin]')).not.toBeNull()
+
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-annotate-insert]')!.click()
+    })
+    await flush()
+    const card = el.querySelector('[data-slot="untrusted-element-card"]')!
+    expect(card).not.toBeNull()
+    expect(card.getAttribute('data-trust')).toBe('untrusted_web_content')
+    expect(card.textContent).toContain('Web quote (reference only)')
+    expect(card.textContent).not.toContain('UntrustedWebContent')
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'send_message')).toBe(false)
+
+    // Verify zh-CN renders 「网页引用（仅作参考）」
+    await act(async () => {
+      await i18n.changeLanguage('zh-CN')
+    })
+    expect(card.textContent).toContain('网页引用（仅作参考）')
+    await act(async () => {
+      await i18n.changeLanguage('en')
+    })
+
+    // Diagnostics drawer backed by get_browser_diagnostics
+    await act(async () => {
+      useAppStore.getState().toggleBrowserDevTools()
+    })
+    await flush()
+    expect(querySpy.mock.calls.some(([q]) => q.op === 'get_browser_diagnostics')).toBe(true)
+    expect(el.querySelector('[data-console-entry="c1"]')).not.toBeNull()
+
+    // Closing sidecar MUST dispatch close_browser_session
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-browser-close-btn]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'close_browser_session')).toBe(true)
+  })
+
+  it('3. D18/D19 MCP Multiplexer (View 3) + Bot Skill Binding (View 2): all 5 localized MCP states, Start/Stop/Reclaim, global Skills & per-Bot 1-click skill toggle', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    // View 3: MCP Multiplexer secondary section
+    await act(async () => {
+      useAppStore.getState().setActiveView('usage')
+    })
+    await flush()
+
+    const mcpSection = el.querySelector('[data-slot="mcp-skills-section"]')!
+    expect(mcpSection).not.toBeNull()
+
+    // All 5 states rendered with localized human labels (ZERO raw Dormant/Starting/Warm/Draining/Tripped enum strings)
+    expect(mcpSection.querySelector('[data-mcp-status-badge="dormant"]')!.textContent).toContain('Standby (0 RAM)')
+    expect(mcpSection.querySelector('[data-mcp-status-badge="starting"]')!.textContent).toContain('Starting up')
+    expect(mcpSection.querySelector('[data-mcp-status-badge="warm"]')!.textContent).toContain('Active')
+    expect(mcpSection.querySelector('[data-mcp-status-badge="draining"]')!.textContent).toContain('Scaling down')
+    expect(mcpSection.querySelector('[data-mcp-status-badge="tripped"]')!.textContent).toContain('Paused (limit reached)')
+    expect(mcpSection.textContent).not.toMatch(/\b(Dormant|Warm|Draining|Tripped)\b/)
+
+    // Tool count, Scale-to-Zero countdown & RSS memory visible
+    const fsCard = mcpSection.querySelector('[data-mcp-server-card="mcp-filesystem"]')!
+    expect(fsCard.querySelector('[data-mcp-tool-count]')!.textContent).toContain('6 cached tools')
+    expect(fsCard.querySelector('[data-mcp-idle-countdown]')!.textContent).toContain('210s')
+    expect(fsCard.querySelector('[data-mcp-rss]')!.textContent).toContain('MB')
+
+    // Start dormant GitHub MCP -> wake
+    await act(async () => {
+      mcpSection.querySelector<HTMLButtonElement>('[data-mcp-start-btn="mcp-github"]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'control_mcp_server' && c.server_id === 'mcp-github' && c.action.kind === 'wake')).toBe(true)
+    expect(mcpSection.querySelector('[data-mcp-server-card="mcp-github"]')?.getAttribute('data-mcp-state')).toBe('warm')
+
+    // Reclaim warm Filesystem MCP -> dormant
+    await act(async () => {
+      mcpSection.querySelector<HTMLButtonElement>('[data-mcp-reclaim-btn="mcp-filesystem"]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'control_mcp_server' && c.server_id === 'mcp-filesystem' && c.action.kind === 'reclaim')).toBe(true)
+
+    // Stop GitHub MCP -> disable
+    await act(async () => {
+      mcpSection.querySelector<HTMLButtonElement>('[data-mcp-stop-btn="mcp-github"]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'control_mcp_server' && c.server_id === 'mcp-github' && c.action.kind === 'disable')).toBe(true)
+
+    // Global Skills catalog rendered in View 3
+    expect(mcpSection.querySelector('[data-skill-manifest="code-review"]')).not.toBeNull()
+    expect(mcpSection.querySelector('[data-skill-manifest="tdd-guard"]')).not.toBeNull()
+
+    // View 2: Bot detail keeps strictly 3 flat cards + lightweight toggleable Bot Skills strip
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+    await flush()
+    expect(el.querySelectorAll('[data-bot-card]').length).toBe(3)
+
+    // Architect starts with code-review bound, tdd-guard unbound -> bind tdd-guard & unbind code-review
+    const tddBtn = el.querySelector<HTMLButtonElement>('[data-bot-skill="tdd-guard"]')!
+    expect(tddBtn.getAttribute('data-skill-bound')).toBe('false')
+    await act(async () => {
+      tddBtn.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'bind_bot_skill' && c.skill_name === 'tdd-guard')).toBe(true)
+    expect(el.querySelector<HTMLButtonElement>('[data-bot-skill="tdd-guard"]')!.getAttribute('data-skill-bound')).toBe('true')
+
+    const crBtn = el.querySelector<HTMLButtonElement>('[data-bot-skill="code-review"]')!
+    expect(crBtn.getAttribute('data-skill-bound')).toBe('true')
+    await act(async () => {
+      crBtn.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'unbind_bot_skill' && c.skill_name === 'code-review')).toBe(true)
+    expect(el.querySelector<HTMLButtonElement>('[data-bot-skill="code-review"]')!.getAttribute('data-skill-bound')).toBe('false')
+  })
+
+  it('4. D18 Managed Terminal PTY + OSC 7501: collapsed by default, opened via Cmd+K, streams pty_output, shows OSC exit code & backpressure warning, resizes & terminates', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    // Strictly collapsed on cold start (0 visual noise)
+    expect(el.querySelector('[data-slot="pty-drawer"]')).toBeNull()
+
+    // Open via Cmd+K -> "Open Managed Terminal PTY"
+    await act(async () => {
+      useAppStore.getState().setCommandPaletteOpen(true)
+    })
+    await act(async () => {
+      document.querySelector<HTMLElement>('[data-cmd-open-pty]')!.click()
+    })
+    await flush()
+
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'start_pty_session')).toBe(true)
+    const drawer = el.querySelector('[data-slot="pty-drawer"]')!
+    expect(drawer).not.toBeNull()
+    expect(drawer.querySelector('[data-slot="pty-output-buffer"]')!.textContent).toContain('Hexagon managed terminal ready')
+
+    // Send successful command -> green exit 0 OSC 7501 badge
+    const ptyInput = drawer.querySelector<HTMLInputElement>('[data-pty-input]')!
+    await act(async () => {
+      setInputValue(ptyInput, 'echo hello-pty')
+    })
+    await act(async () => {
+      drawer.querySelector<HTMLButtonElement>('[data-pty-send-btn]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'write_pty_input' && c.data.includes('echo hello-pty'))).toBe(true)
+    expect(drawer.querySelector('[data-slot="pty-output-buffer"]')!.textContent).toContain('ok: echo hello-pty')
+    expect(drawer.querySelector('[data-pty-exit-badge="0"]')).not.toBeNull()
+
+    // Send failing + flood command -> red exit 1 badge AND localized backpressure truncation warning
+    await act(async () => {
+      setInputValue(ptyInput, 'fail flood')
+    })
+    await act(async () => {
+      drawer.querySelector<HTMLButtonElement>('[data-pty-send-btn]')!.click()
+    })
+    await flush()
+    expect(drawer.querySelector('[data-pty-exit-badge="1"]')).not.toBeNull()
+    expect(drawer.querySelector('[data-pty-backpressure-badge]')!.textContent).toContain('Output truncated')
+
+    // Resize PTY session -> resize_pty_session
+    await act(async () => {
+      drawer.querySelector<HTMLButtonElement>('[data-pty-resize-wide]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'resize_pty_session' && c.dimensions.cols === 120)).toBe(true)
+    expect(drawer.querySelector('[data-pty-dimensions]')!.textContent).toContain('120×36')
+
+    // Terminate PTY session -> terminate_pty_session
+    await act(async () => {
+      drawer.querySelector<HTMLButtonElement>('[data-pty-terminate-btn]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'terminate_pty_session')).toBe(true)
+    expect(drawer.querySelector('[data-pty-state="terminated"]')).not.toBeNull()
+  })
+
+  it('5. D21 Recovery Banner & Upgrade Status: 100% hidden when empty, renders plain-language top banner for interrupted checkpoints, resolves via confirm_resume/abandon & displays Upgrade Status in Settings', async () => {
+    // Part A: 0 checkpoints -> recovery banner is 100% invisible
+    const elClean = await mountApp()
+    expect(elClean.querySelector('[data-slot="recovery-banner"]')).toBeNull()
+
+    // Open Global Settings -> shows Version & Updates from get_upgrade_status
+    await act(async () => {
+      useAppStore.getState().setSettingsOpen(true)
+    })
+    await flush()
+    const settingsDialog = document.querySelector('[data-slot="global-settings-dialog"]')!
+    const updatesSec = settingsDialog.querySelector('[data-slot="updates-section"]')!
+    expect(updatesSec).not.toBeNull()
+    expect(updatesSec.querySelector('[data-upgrade-current-version]')!.textContent).toBe('0.2.0')
+    expect(updatesSec.querySelector('[data-upgrade-phase-badge]')!.textContent).toContain('Up to date')
+
+    await act(async () => {
+      useAppStore.setState({ settingsOpen: false })
+    })
+    await act(async () => root?.unmount())
+    root = null
+    host?.remove()
+    host = null
+
+    // Part B: Mount with unresolved OutcomeUnknown & PendingHumanApproval checkpoints
+    const elRec = await mountApp({
+      recoveryCheckpoints: [
+        {
+          command_id: 'cmd-rec-1',
+          action_id: 'act-rec-1',
+          session_id: 'sess-demo-repo',
+          turn_id: 'turn-rec-1',
+          attempt_count: 1,
+          max_recovery_attempts: 3,
+          status: 'review',
+          disposition: { kind: 'outcome_unknown_review', reasons: ['unknown_external_write'] },
+          has_unknown_external_write: true,
+          has_pending_human_approval: false,
+          idempotent_safe: false,
+          summary: 'Write patch to src/transport.ts',
+        },
+        {
+          command_id: 'cmd-rec-2',
+          action_id: 'act-rec-2',
+          session_id: 'sess-demo-repo',
+          turn_id: 'turn-rec-2',
+          attempt_count: 1,
+          max_recovery_attempts: 3,
+          status: 'review',
+          disposition: { kind: 'pending_human_approval_review', reasons: ['pending_human_approval'] },
+          has_unknown_external_write: false,
+          has_pending_human_approval: true,
+          idempotent_safe: false,
+          summary: 'Run repository pre-push hook',
+        },
+      ],
+    })
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    const banner = elRec.querySelector('[data-slot="recovery-banner"]')!
+    expect(banner).not.toBeNull()
+    expect(banner.textContent).toContain('Write patch to src/transport.ts')
+    expect(banner.textContent).toContain('Run repository pre-push hook')
+    // Zero raw English protocol enum identifiers
+    expect(banner.textContent).not.toContain('OutcomeUnknown')
+    expect(banner.textContent).not.toContain('PendingHumanApproval')
+
+    // Confirm & Resume first checkpoint
+    await act(async () => {
+      banner.querySelector<HTMLButtonElement>('[data-recovery-confirm="cmd-rec-1"]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'resolve_recovery_checkpoint' && c.command_id === 'cmd-rec-1' && c.decision === 'confirm_resume')).toBe(true)
+    expect(elRec.querySelector('[data-recovery-checkpoint="cmd-rec-1"]')).toBeNull()
+
+    // Safely Abandon second checkpoint -> banner disappears completely
+    await act(async () => {
+      elRec.querySelector<HTMLButtonElement>('[data-recovery-abandon="cmd-rec-2"]')!.click()
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'resolve_recovery_checkpoint' && c.command_id === 'cmd-rec-2' && c.decision === 'abandon')).toBe(true)
+    expect(elRec.querySelector('[data-slot="recovery-banner"]')).toBeNull()
+  })
+
+  it('6. Cmd+K Command Palette: lists and executes all 6 new Wave 1.5 / 2A 1-step commands', async () => {
+    await mountApp()
+    const querySpy = vi.spyOn(demo, 'query')
+
+    // Switch to git_repo session so Git Worktree & GitHub PR commands open directly
+    await act(async () => {
+      await useAppStore.getState().selectSession('sess-demo-repo')
+      useAppStore.getState().setCommandPaletteOpen(true)
+    })
+
+    const palette = document.querySelector('[data-slot="command-palette"]')!
+    expect(palette.querySelector('[data-cmd-open-browser]')).not.toBeNull()
+    expect(palette.querySelector('[data-cmd-switch-worktree]')).not.toBeNull()
+    expect(palette.querySelector('[data-cmd-view-github]')).not.toBeNull()
+    expect(palette.querySelector('[data-cmd-manage-mcp-skills]')).not.toBeNull()
+    expect(palette.querySelector('[data-cmd-open-pty]')).not.toBeNull()
+    expect(palette.querySelector('[data-cmd-check-updates-recovery]')).not.toBeNull()
+
+    // 1. Open / Close Built-in Browser
+    await act(async () => {
+      palette.querySelector<HTMLElement>('[data-cmd-open-browser]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().sidecarOpen).toBe(true)
+    expect(useAppStore.getState().sidecarTab).toBe('browser')
+
+    // 2. Switch / Create Git Worktree -> opens workspace popover in View 1
+    await act(async () => {
+      useAppStore.getState().setCommandPaletteOpen(true)
+    })
+    await act(async () => {
+      document.querySelector<HTMLElement>('[data-cmd-switch-worktree]')!.click()
+    })
+    await flush()
+    expect(document.querySelector('[data-slot="workspace-popover"]')).not.toBeNull()
+
+    // 3. View GitHub PR & Checks -> opens View 4 on Git tab
+    await act(async () => {
+      useAppStore.getState().setCommandPaletteOpen(true)
+    })
+    await act(async () => {
+      document.querySelector<HTMLElement>('[data-cmd-view-github]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().sidecarOpen).toBe(true)
+    expect(useAppStore.getState().sidecarTab).toBe('git')
+
+    // 4. Manage MCP Servers & Skills -> navigates to View 3
+    await act(async () => {
+      useAppStore.getState().setCommandPaletteOpen(true)
+    })
+    await act(async () => {
+      document.querySelector<HTMLElement>('[data-cmd-manage-mcp-skills]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().activeView).toBe('usage')
+
+    // 5. Open Managed Terminal PTY -> opens PTY drawer
+    await act(async () => {
+      useAppStore.getState().setCommandPaletteOpen(true)
+    })
+    await act(async () => {
+      document.querySelector<HTMLElement>('[data-cmd-open-pty]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().ptyDrawerOpen).toBe(true)
+
+    // 6. Check Updates & Recovery Tasks -> refreshes upgrade status & recovery checkpoints + opens Settings
+    await act(async () => {
+      useAppStore.getState().setCommandPaletteOpen(true)
+    })
+    await act(async () => {
+      document.querySelector<HTMLElement>('[data-cmd-check-updates-recovery]')!.click()
+    })
+    await flush()
+    expect(querySpy.mock.calls.some(([q]) => q.op === 'get_upgrade_status')).toBe(true)
+    expect(querySpy.mock.calls.some(([q]) => q.op === 'list_recovery_checkpoints')).toBe(true)
+    expect(useAppStore.getState().settingsOpen).toBe(true)
   })
 })

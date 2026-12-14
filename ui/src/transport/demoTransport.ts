@@ -11,6 +11,12 @@ import {
   type BackendId,
   type Bot,
   type BotId,
+  type BrowserAnnotationDraft,
+  type BrowserConsoleEntry,
+  type BrowserFrameSummary,
+  type BrowserNetworkEntry,
+  type BrowserSessionLifecycleState,
+  type BrowserViewport,
   type CanonicalSessionSnapshot,
   type CommandRequest,
   type CommandResponse,
@@ -19,19 +25,30 @@ import {
   type CuaRunSnapshot,
   type DebugLogStatus,
   type FallbackChain,
+  type GitHubSummaryPage,
   type Group,
+  type HookApprovalRequestSummary,
+  type McpServerSummary,
   type MemoryEntry,
   type MemoryId,
   type ProtocolError,
+  type PtySessionId,
+  type PtySessionSummary,
+  type PtyStreamEvent,
   type QueryRequest,
   type QueryResponse,
+  type RecoveryCheckpointSummary,
+  type RecoveryQueueSnapshot,
   type SafeU64,
   type SessionId,
   type SessionSummary,
+  type SkillBindingSummary,
+  type SkillManifestSummary,
   type StreamPayload,
   type StreamTopic,
   type SubscriptionId,
   type TimelineEntry,
+  type UpgradeStatusSnapshot,
   type UsageAttributionDimension,
   type UsageAttributionRow,
   type UsageExportFormat,
@@ -40,6 +57,7 @@ import {
   type UsageSeriesPoint,
   type UsageWindow,
   type WorkspaceScope,
+  type WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import {
   makeDemoWorkspaceFromPath,
@@ -90,6 +108,42 @@ export interface DemoTransportOptions {
   rejectGuideBackend?: ProtocolError | null
   /** Optional ProtocolError to reject `bind_backend_credential` in tests. */
   rejectBindCredential?: ProtocolError | null
+  /** Initial D21 restart recovery checkpoints (strictly empty `[]` by default). */
+  recoveryCheckpoints?: RecoveryCheckpointSummary[]
+  /** Optional partial override for D21 upgrade status snapshot. */
+  upgradeStatus?: Partial<UpgradeStatusSnapshot>
+  /** Optional initial MCP server list override. */
+  initialMcpServers?: McpServerSummary[]
+  /** Optional initial worktree list override. */
+  initialWorktrees?: WorktreeSummary[]
+  /** Optional GitHub summary page override. */
+  githubSummaryOverride?: Partial<GitHubSummaryPage>
+}
+
+interface DemoBrowserSessionState {
+  session_id: SessionId
+  state: BrowserSessionLifecycleState
+  url: string
+  history: string[]
+  historyIdx: number
+  viewport: BrowserViewport
+  targetGen: number
+  docEpoch: number
+  frameSeq: number
+  latestFrame: BrowserFrameSummary | null
+  consoleEntries: BrowserConsoleEntry[]
+  networkEntries: BrowserNetworkEntry[]
+}
+
+const DEMO_DEFAULT_BROWSER_URL = 'http://localhost:1420/demo-app'
+const DEMO_DEFAULT_VIEWPORT: BrowserViewport = { width: 1280, height: 800, dpr_milli: 2000 }
+
+function extractSafeOrigin(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).origin
+  } catch {
+    return 'http://localhost:1420'
+  }
 }
 
 const LOCAL_HOST = { kind: 'local_host' } as const
@@ -143,6 +197,16 @@ export class DemoTransport implements HexClient {
   private cuaRun: CuaRunSnapshot | null
   private microCardTick: UsageMicroCardTick
   private debugLogStatus: DebugLogStatus
+  private browserSessions = new Map<SessionId, DemoBrowserSessionState>()
+  private worktrees: WorktreeSummary[]
+  private hookPlans = new Map<string, HookApprovalRequestSummary>()
+  private githubSummaryOverride: Partial<GitHubSummaryPage> | null
+  private mcpServers: McpServerSummary[]
+  private skillManifests: SkillManifestSummary[]
+  private skillBindings: SkillBindingSummary[]
+  private ptySessions = new Map<PtySessionId, PtySessionSummary>()
+  private upgradeStatus: UpgradeStatusSnapshot
+  private recoveryCheckpoints: RecoveryCheckpointSummary[]
 
   constructor(options: DemoTransportOptions = {}) {
     this.streamDelayMs = options.streamDelayMs ?? 12
@@ -758,6 +822,220 @@ export class DemoTransport implements HexClient {
       global_bytes: globalBytes,
       workspaces: defaultWorkspaces.map((w) => ({ ...w })),
     }
+
+    this.githubSummaryOverride = options.githubSummaryOverride ?? null
+
+    this.worktrees = options.initialWorktrees
+      ? options.initialWorktrees.map((w) => ({ ...w }))
+      : [
+          {
+            worktree_id: 'wt-shared-main',
+            workspace_scope_id: DEMO_REPO_SCOPE_ID,
+            kind: 'shared_checkout',
+            branch_name: 'main',
+            head_oid: '0ff1b21',
+            display_label: 'hexagon-app (main)',
+            lifecycle: { kind: 'active' },
+            active_turn_count: 0,
+            destructive_git_blocked: false,
+            active_leases: [],
+            account_scope: { host: 'github.com', account_id: 'hexagon-org' },
+          },
+          {
+            worktree_id: 'wt-managed-feat',
+            workspace_scope_id: DEMO_REPO_SCOPE_ID,
+            kind: 'managed_worktree',
+            branch_name: 'feat/w2a-browser',
+            head_oid: '89c37e0',
+            display_label: 'worktree · feat/w2a-browser',
+            lifecycle: { kind: 'active' },
+            active_turn_count: 0,
+            destructive_git_blocked: false,
+            active_leases: [],
+            account_scope: { host: 'github.com', account_id: 'hexagon-org' },
+          },
+        ]
+
+    this.mcpServers = options.initialMcpServers
+      ? options.initialMcpServers.map((s) => ({ ...s }))
+      : [
+          {
+            server_id: 'mcp-filesystem',
+            name: 'Filesystem MCP',
+            server_fingerprint: '11'.repeat(32),
+            workspace_scope_id: DEMO_REPO_SCOPE_ID,
+            enabled: true,
+            shared_across_sessions: true,
+            state: {
+              kind: 'warm',
+              last_active_at_ms: baseTs - 30_000,
+              active_calls: 0,
+              observed_rss_bytes: 38 * 1024 * 1024,
+            },
+            cached_tool_count: 6,
+            cached_tools: [
+              { name: 'read_file', description: 'Read workspace file', schema_digest: 'aa'.repeat(32), minimum_autonomy: 'l0' },
+              { name: 'search_files', description: 'Search workspace files', schema_digest: 'bb'.repeat(32), minimum_autonomy: 'l0' },
+            ],
+            idle_timeout_ms: 300_000,
+            scale_to_zero_remaining_ms: 210_000,
+            observed_rss_bytes: 38 * 1024 * 1024,
+            max_rss_bytes: 256 * 1024 * 1024,
+            spawn_count: 3,
+            secret_refs: [],
+          },
+          {
+            server_id: 'mcp-github',
+            name: 'GitHub MCP',
+            server_fingerprint: '22'.repeat(32),
+            workspace_scope_id: null,
+            enabled: true,
+            shared_across_sessions: true,
+            state: { kind: 'dormant' },
+            cached_tool_count: 14,
+            cached_tools: [
+              { name: 'list_pull_requests', description: 'List open pull requests', schema_digest: 'cc'.repeat(32), minimum_autonomy: 'l0' },
+            ],
+            idle_timeout_ms: 300_000,
+            scale_to_zero_remaining_ms: null,
+            observed_rss_bytes: 0,
+            max_rss_bytes: 256 * 1024 * 1024,
+            spawn_count: 1,
+            secret_refs: [{ scheme: 'keychain', redacted_label: 'keychain:github-main', credential_handle_id: 'kc_gh_main' }],
+          },
+          {
+            server_id: 'mcp-postgres',
+            name: 'Postgres Readonly MCP',
+            server_fingerprint: '33'.repeat(32),
+            workspace_scope_id: DEMO_REPO_SCOPE_ID,
+            enabled: true,
+            shared_across_sessions: false,
+            state: { kind: 'starting', started_at_ms: baseTs - 1200 },
+            cached_tool_count: 5,
+            cached_tools: [],
+            idle_timeout_ms: 300_000,
+            scale_to_zero_remaining_ms: null,
+            observed_rss_bytes: 12 * 1024 * 1024,
+            max_rss_bytes: 256 * 1024 * 1024,
+            spawn_count: 2,
+            secret_refs: [],
+          },
+          {
+            server_id: 'mcp-playwright',
+            name: 'Playwright MCP',
+            server_fingerprint: '44'.repeat(32),
+            workspace_scope_id: null,
+            enabled: true,
+            shared_across_sessions: true,
+            state: { kind: 'draining', drain_started_at_ms: baseTs - 4000 },
+            cached_tool_count: 9,
+            cached_tools: [],
+            idle_timeout_ms: 300_000,
+            scale_to_zero_remaining_ms: null,
+            observed_rss_bytes: 94 * 1024 * 1024,
+            max_rss_bytes: 512 * 1024 * 1024,
+            spawn_count: 4,
+            secret_refs: [],
+          },
+          {
+            server_id: 'mcp-indexer',
+            name: 'Semantic Indexer MCP',
+            server_fingerprint: '55'.repeat(32),
+            workspace_scope_id: DEMO_REPO_SCOPE_ID,
+            enabled: true,
+            shared_across_sessions: true,
+            state: {
+              kind: 'tripped',
+              reason: { kind: 'rss_limit_exceeded', observed_bytes: 278 * 1024 * 1024, max_bytes: 256 * 1024 * 1024 },
+              tripped_at_ms: baseTs - 15_000,
+              cooldown_until_ms: baseTs + 45_000,
+            },
+            cached_tool_count: 4,
+            cached_tools: [],
+            idle_timeout_ms: 300_000,
+            scale_to_zero_remaining_ms: null,
+            observed_rss_bytes: 278 * 1024 * 1024,
+            max_rss_bytes: 256 * 1024 * 1024,
+            spawn_count: 5,
+            secret_refs: [],
+          },
+        ]
+
+    this.skillManifests = [
+      {
+        name: 'code-review',
+        trigger_description: 'Structured diff review focusing on concurrency safety and edge cases',
+        scope: { kind: 'global' },
+        content_digest: 'a1'.repeat(32),
+        revision: 2,
+        slash_command: {
+          command: '/review',
+          description: 'Run structured diff audit',
+          target: { kind: 'skill', skill_name: 'code-review' },
+          min_autonomy: 'l0',
+        },
+        lifecycle_hook: null,
+      },
+      {
+        name: 'tdd-guard',
+        trigger_description: 'Enforce failing regression test before modifying core modules',
+        scope: { kind: 'workspace', workspace_scope_id: DEMO_REPO_SCOPE_ID },
+        content_digest: 'b2'.repeat(32),
+        revision: 1,
+        slash_command: null,
+        lifecycle_hook: {
+          hook_id: 'hook-tdd-pre',
+          event: 'pre_tool',
+          timeout_ms: 5000,
+          on_nonzero_exit: 'block_with_feedback',
+        },
+      },
+      {
+        name: 'a11y-audit',
+        trigger_description: 'WCAG 2.2 AA contrast, focus ring, and keyboard reachability audit',
+        scope: { kind: 'global' },
+        content_digest: 'c3'.repeat(32),
+        revision: 3,
+        slash_command: {
+          command: '/a11y',
+          description: 'Audit UI accessibility',
+          target: { kind: 'skill', skill_name: 'a11y-audit' },
+          min_autonomy: 'l0',
+        },
+        lifecycle_hook: null,
+      },
+    ]
+
+    this.skillBindings = [
+      {
+        target: { kind: 'bot', bot_id: 'bot-architect' },
+        skill_name: 'code-review',
+        content_digest: 'a1'.repeat(32),
+        enabled: true,
+        credential_ref: null,
+      },
+    ]
+
+    this.upgradeStatus = {
+      current_version: '0.2.0',
+      phase: { kind: 'idle' },
+      trial_timeout_ms: 45_000,
+      snapshot_precheck: {
+        verified: true,
+        main_db_bytes: 1_240_000,
+        required_disk_bytes: 3_100_000,
+        available_disk_bytes: 120_000_000_000,
+        main_sha256: 'd4'.repeat(32),
+        has_wal_digest: true,
+        has_shm_digest: true,
+      },
+      updated_at_ms: baseTs,
+      ...options.upgradeStatus,
+    }
+
+    this.recoveryCheckpoints = options.recoveryCheckpoints
+      ? options.recoveryCheckpoints.map((e) => ({ ...e }))
+      : []
   }
 
   setResyncHandler(handler: ResyncSnapshotHandler | null): void {
@@ -954,6 +1232,114 @@ export class DemoTransport implements HexClient {
   /** Helper for tests to inject custom stream events into subscribed demo listeners. */
   public emitTestEvent(topicKind: StreamTopic['kind'], payload: StreamPayload): SafeU64 {
     return this.emit((t) => t.kind === topicKind, payload)
+  }
+
+  /** Helper for tests to inject synthetic D21 recovery checkpoints. */
+  public setRecoveryCheckpoints(entries: RecoveryCheckpointSummary[]): void {
+    this.recoveryCheckpoints = entries.map((e) => ({ ...e }))
+  }
+
+  /** Helper for tests to emit a synthetic PTY stream event. */
+  public emitPtyEvent(ptySessionId: PtySessionId, event: PtyStreamEvent): SafeU64 {
+    return this.emit(
+      (t) => t.kind === 'pty_output' && t.pty_session_id === ptySessionId,
+      { channel: 'pty_output', event },
+    )
+  }
+
+  private ensureDemoBrowserSession(sessionId: SessionId, viewport?: BrowserViewport | null): DemoBrowserSessionState {
+    const existing = this.browserSessions.get(sessionId)
+    if (existing) return existing
+    const ts = nowMs()
+    const vp = viewport ?? { ...DEMO_DEFAULT_VIEWPORT }
+    const created: DemoBrowserSessionState = {
+      session_id: sessionId,
+      state: 'closed',
+      url: DEMO_DEFAULT_BROWSER_URL,
+      history: [DEMO_DEFAULT_BROWSER_URL],
+      historyIdx: 0,
+      viewport: vp,
+      targetGen: 1,
+      docEpoch: 1,
+      frameSeq: 1,
+      latestFrame: null,
+      consoleEntries: [
+        {
+          trust: 'untrusted_web_content',
+          level: 'error',
+          text: 'TypeError: Cannot read properties of undefined (reading "discountCents") at checkout.ts:84',
+          source: 'console_api',
+          category: null,
+          timestamp_ms: ts - 5000,
+        },
+        {
+          trust: 'untrusted_web_content',
+          level: 'warn',
+          text: 'Form submission blocked: invalid coupon payload',
+          source: 'browser_log',
+          category: 'validation',
+          timestamp_ms: ts - 2000,
+        },
+      ],
+      networkEntries: [
+        {
+          trust: 'untrusted_web_content',
+          request_id: 'r1',
+          method: 'POST',
+          origin: 'http://localhost:1420',
+          status: 422,
+          mime: 'application/json',
+          elapsed_ms: 148,
+          failed_error: null,
+        },
+        {
+          trust: 'untrusted_web_content',
+          request_id: 'r2',
+          method: 'GET',
+          origin: 'http://localhost:1420',
+          status: 200,
+          mime: 'application/json',
+          elapsed_ms: 42,
+          failed_error: null,
+        },
+      ],
+    }
+    this.browserSessions.set(sessionId, created)
+    return created
+  }
+
+  private buildBrowserFrame(bs: DemoBrowserSessionState, ts: SafeU64): BrowserFrameSummary {
+    const frame: BrowserFrameSummary = {
+      frame_id: {
+        session_id: bs.session_id,
+        target_generation: bs.targetGen,
+        document_epoch: bs.docEpoch,
+        sequence: bs.frameSeq,
+      },
+      viewport: { ...bs.viewport },
+      viewport_box: { x: 0, y: 0, width: bs.viewport.width, height: bs.viewport.height },
+      origin: extractSafeOrigin(bs.url),
+      png_byte_len: 48_240,
+      captured_at_ms: ts,
+    }
+    bs.latestFrame = frame
+    return frame
+  }
+
+  private buildRecoveryQueue(includeTerminal: boolean): RecoveryQueueSnapshot {
+    const entries = this.recoveryCheckpoints
+      .filter((e) => includeTerminal || (e.status !== 'completed' && e.status !== 'cancelled'))
+      .map((e) => ({ ...e }))
+    return {
+      auto_resume_safe_count: entries.filter((e) => e.disposition.kind === 'auto_resume_safe').length,
+      human_review_required_count: entries.filter(
+        (e) =>
+          e.disposition.kind === 'outcome_unknown_review' ||
+          e.disposition.kind === 'pending_human_approval_review',
+      ).length,
+      halted_count: entries.filter((e) => e.disposition.kind === 'halted_max_attempts').length,
+      entries,
+    }
   }
 
   private buildCuaGlobalSnapshot(): CuaGlobalSnapshot {
@@ -1154,6 +1540,172 @@ export class DemoTransport implements HexClient {
             ...this.debugLogStatus,
             workspaces: this.debugLogStatus.workspaces.map((w) => ({ ...w })),
           },
+        }
+
+      case 'get_browser_frame_summary': {
+        const bs = this.browserSessions.get(req.session_id)
+        return {
+          op: 'browser_frame_summary',
+          session_id: req.session_id,
+          state: bs?.state ?? 'closed',
+          frame: bs?.latestFrame ? { ...bs.latestFrame } : null,
+        }
+      }
+
+      case 'get_browser_diagnostics': {
+        const bs = this.ensureDemoBrowserSession(req.session_id)
+        const limit = req.limit ?? 128
+        return {
+          op: 'browser_diagnostics',
+          diagnostics: {
+            session_id: req.session_id,
+            console: bs.consoleEntries.slice(-limit).map((c) => ({ ...c })),
+            network: bs.networkEntries.slice(-limit).map((n) => ({ ...n })),
+            console_capacity: 128,
+            network_capacity: 128,
+          },
+        }
+      }
+
+      case 'list_worktrees': {
+        let matching = this.worktrees.filter((w) => w.workspace_scope_id === req.workspace_scope_id)
+        if (matching.length === 0) {
+          const ws = this.boundWorkspaces.find((b) => b.scope_id === req.workspace_scope_id)
+          if (ws && ws.kind === 'git_repo') {
+            const seeded: WorktreeSummary = {
+              worktree_id: `wt-shared-${req.workspace_scope_id.slice(0, 12)}`,
+              workspace_scope_id: req.workspace_scope_id,
+              kind: 'shared_checkout',
+              branch_name: ws.branch ?? 'main',
+              head_oid: '0ff1b21',
+              display_label: `${ws.display_name} (${ws.branch ?? 'main'})`,
+              lifecycle: { kind: 'active' },
+              active_turn_count: 0,
+              destructive_git_blocked: false,
+              active_leases: [],
+              account_scope: { host: 'github.com', account_id: 'hexagon-org' },
+            }
+            this.worktrees.push(seeded)
+            matching = [seeded]
+          }
+        }
+        return {
+          op: 'worktree_list',
+          workspace_scope_id: req.workspace_scope_id,
+          worktrees: matching.map((w) => ({ ...w })),
+        }
+      }
+
+      case 'fetch_git_hub_summary': {
+        const ts = nowMs()
+        const base: GitHubSummaryPage = {
+          account_scope: req.account_scope,
+          repository: req.repository,
+          etag_cache_hit: true,
+          not_modified_304: true,
+          quota: {
+            limit: 5000,
+            remaining: 4620,
+            remaining_percent: 92.4,
+            reserve_ratio_bps: 1000,
+            background_poll_allowed: true,
+            reset_at_ms: ts + 3_600_000,
+            updated_at_ms: ts,
+          },
+          pull_requests: [
+            {
+              number: 142,
+              title: 'Wave 2A built-in annotation browser & PTY drawer',
+              state: 'open',
+              draft: false,
+              head_ref: 'feat/w2a-browser',
+              base_ref: 'main',
+              author_login: 'hexagon-dev',
+              updated_at_ms: ts - 600_000,
+            },
+            {
+              number: 139,
+              title: 'Centralized MCP scale-to-zero multiplexer',
+              state: 'open',
+              draft: true,
+              head_ref: 'feat/mcp-mux',
+              base_ref: 'main',
+              author_login: 'hexagon-dev',
+              updated_at_ms: ts - 3_600_000,
+            },
+          ],
+          issues: [
+            {
+              number: 88,
+              title: 'Verify TOCTOU hook verification digest preview',
+              state: 'open',
+              author_login: 'qa-lead',
+              labels: ['security', 'scm'],
+              updated_at_ms: ts - 7_200_000,
+            },
+          ],
+          check_runs: [
+            {
+              run_id: 9001,
+              pipeline_id: 'ci-main',
+              trigger_event: 'pull_request',
+              check_name: 'vitest / ui-gates',
+              attempt: 1,
+              started_at_ms: ts - 180_000,
+              status: 'completed',
+            },
+            {
+              run_id: 9002,
+              pipeline_id: 'ci-main',
+              trigger_event: 'pull_request',
+              check_name: 'cargo / workspace-check',
+              attempt: 1,
+              started_at_ms: ts - 90_000,
+              status: 'in_progress',
+            },
+          ],
+          has_next_page: false,
+          ...(this.githubSummaryOverride ?? {}),
+        }
+        return { op: 'git_hub_summary', summary: base }
+      }
+
+      case 'list_mcp_servers': {
+        const list = req.workspace_scope_id
+          ? this.mcpServers.filter(
+              (s) => s.workspace_scope_id == null || s.workspace_scope_id === req.workspace_scope_id,
+            )
+          : this.mcpServers
+        return { op: 'mcp_server_list', servers: list.map((s) => ({ ...s })) }
+      }
+
+      case 'list_skills': {
+        const manifests = this.skillManifests.filter((m) => {
+          if (m.scope.kind === 'workspace' && req.workspace_scope_id && m.scope.workspace_scope_id !== req.workspace_scope_id) {
+            return false
+          }
+          return true
+        })
+        const bindings = req.bot_id
+          ? this.skillBindings.filter((b) => b.target.kind === 'global' || (b.target.kind === 'bot' && b.target.bot_id === req.bot_id))
+          : this.skillBindings
+        return {
+          op: 'skill_catalog',
+          manifests: manifests.map((m) => ({ ...m })),
+          bindings: bindings.map((b) => ({ ...b })),
+        }
+      }
+
+      case 'get_upgrade_status':
+        return {
+          op: 'upgrade_status',
+          status: { ...this.upgradeStatus },
+        }
+
+      case 'list_recovery_checkpoints':
+        return {
+          op: 'recovery_checkpoint_list',
+          queue: this.buildRecoveryQueue(req.include_terminal),
         }
 
       default: {
@@ -2162,6 +2714,578 @@ export class DemoTransport implements HexClient {
         return { op: 'debug_logs_cleared', freed_bytes: freed }
       }
 
+      case 'open_browser_session': {
+        const bs = this.ensureDemoBrowserSession(req.session_id, req.viewport)
+        if (req.viewport) bs.viewport = { ...req.viewport }
+        bs.state = 'ready'
+        bs.frameSeq += 1
+        const frame = this.buildBrowserFrame(bs, ts)
+        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
+          channel: 'browser_status',
+          event: {
+            session_id: req.session_id,
+            state: 'ready',
+            latest_frame: frame,
+            cleanup: null,
+            reason: null,
+            updated_at_ms: ts,
+          },
+        })
+        return {
+          op: 'browser_session_opened',
+          session_id: req.session_id,
+          state: 'ready',
+          viewport: { ...bs.viewport },
+        }
+      }
+
+      case 'close_browser_session': {
+        const bs = this.browserSessions.get(req.session_id)
+        if (bs) {
+          bs.state = 'closed'
+          bs.latestFrame = null
+        }
+        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
+          channel: 'browser_status',
+          event: {
+            session_id: req.session_id,
+            state: 'closed',
+            latest_frame: null,
+            cleanup: 'confirmed',
+            reason: null,
+            updated_at_ms: ts,
+          },
+        })
+        return {
+          op: 'browser_session_closed',
+          session_id: req.session_id,
+          state: 'closed',
+          cleanup: 'confirmed',
+        }
+      }
+
+      case 'navigate_browser': {
+        const bs = this.ensureDemoBrowserSession(req.session_id)
+        bs.state = 'ready'
+        if (req.action.kind === 'navigate') {
+          const nextUrl = req.action.url.trim() || DEMO_DEFAULT_BROWSER_URL
+          bs.history = [...bs.history.slice(0, bs.historyIdx + 1), nextUrl]
+          bs.historyIdx = bs.history.length - 1
+          bs.url = nextUrl
+          bs.docEpoch += 1
+        } else if (req.action.kind === 'back' && bs.historyIdx > 0) {
+          bs.historyIdx -= 1
+          bs.url = bs.history[bs.historyIdx]
+          bs.docEpoch += 1
+        } else if (req.action.kind === 'forward' && bs.historyIdx < bs.history.length - 1) {
+          bs.historyIdx += 1
+          bs.url = bs.history[bs.historyIdx]
+          bs.docEpoch += 1
+        } else if (req.action.kind === 'reload') {
+          bs.docEpoch += 1
+        } else if (req.action.kind === 'set_viewport') {
+          bs.viewport = { ...req.action.viewport }
+        }
+        bs.frameSeq += 1
+        const frame = this.buildBrowserFrame(bs, ts)
+        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
+          channel: 'browser_status',
+          event: {
+            session_id: req.session_id,
+            state: 'ready',
+            latest_frame: frame,
+            cleanup: null,
+            reason: null,
+            updated_at_ms: ts,
+          },
+        })
+        return {
+          op: 'browser_navigated',
+          session_id: req.session_id,
+          viewport: { ...bs.viewport },
+          outcome_unknown: false,
+        }
+      }
+
+      case 'capture_browser_frame': {
+        const bs = this.ensureDemoBrowserSession(req.session_id)
+        bs.state = 'ready'
+        bs.frameSeq += 1
+        const frame = this.buildBrowserFrame(bs, ts)
+        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
+          channel: 'browser_status',
+          event: {
+            session_id: req.session_id,
+            state: 'ready',
+            latest_frame: frame,
+            cleanup: null,
+            reason: null,
+            updated_at_ms: ts,
+          },
+        })
+        return { op: 'browser_frame_captured', frame }
+      }
+
+      case 'annotate_browser_element': {
+        const bs = this.ensureDemoBrowserSession(req.session_id)
+        const px = Math.round(req.point.x ?? 64)
+        const py = Math.round(req.point.y ?? 120)
+        const matched =
+          py < 105
+            ? {
+                tag: 'input',
+                role: 'textbox',
+                name: 'Receipt Email Field',
+                selector: 'input#billing-email',
+                snippet: '<input id="billing-email" type="email" aria-invalid="true" />',
+                bbox: { x: 48, y: 64, width: 260, height: 34 },
+              }
+            : py < 170
+              ? {
+                  tag: 'button',
+                  role: 'button',
+                  name: 'Primary Checkout CTA',
+                  selector: 'button[data-testid="checkout-submit"]',
+                  snippet: '<button data-testid="checkout-submit" class="btn-primary">Pay $42.00</button>',
+                  bbox: { x: 48, y: 120, width: 180, height: 38 },
+                }
+              : {
+                  tag: 'div',
+                  role: 'alert',
+                  name: 'Payment Validation Alert',
+                  selector: 'div[role="alert"].checkout-err',
+                  snippet: '<div role="alert" class="checkout-err">HTTP 422: coupon code expired</div>',
+                  bbox: { x: 48, y: 184, width: 320, height: 42 },
+                }
+        const draft: BrowserAnnotationDraft = {
+          trust: 'untrusted_web_content',
+          annotation: {
+            trust: 'untrusted_web_content',
+            url: bs.url,
+            css_selector: matched.selector,
+            fallback_locator: matched.name,
+            dom_snippet: matched.snippet,
+            bbox: matched.bbox,
+            viewport_dpr: bs.viewport.dpr_milli / 1000,
+            cropped_png_ref: null,
+            user_note: req.user_note.trim() || matched.name,
+            document_epoch: req.frame_id.document_epoch,
+            frame_seq: req.frame_id.sequence,
+          },
+          frame_id: req.frame_id,
+          timestamp_ms: ts,
+          page_x: px,
+          page_y: py,
+          tag: matched.tag,
+          attributes: [
+            { name: 'role', value: matched.role },
+            { name: 'data-origin', value: extractSafeOrigin(bs.url) },
+          ],
+          role: matched.role,
+          name: matched.name,
+          requires_human_confirmation: true,
+        }
+        return { op: 'browser_element_annotated', draft }
+      }
+
+      case 'dispatch_browser_input': {
+        const bs = this.ensureDemoBrowserSession(req.session_id)
+        bs.frameSeq += 1
+        const frame = this.buildBrowserFrame(bs, ts)
+        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
+          channel: 'browser_status',
+          event: {
+            session_id: req.session_id,
+            state: 'ready',
+            latest_frame: frame,
+            cleanup: null,
+            reason: null,
+            updated_at_ms: ts,
+          },
+        })
+        return {
+          op: 'browser_input_dispatched',
+          session_id: req.session_id,
+          frame_id: req.action.frame_id,
+          dispatched: true,
+          outcome_unknown: false,
+        }
+      }
+
+      case 'create_managed_worktree': {
+        const branch = req.branch_name.trim()
+        if (!branch) {
+          throw new ProtocolErrorException({
+            code: 'validation_failed',
+            message: 'Branch name cannot be empty',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const wt: WorktreeSummary = {
+          worktree_id: this.nextId('wt'),
+          workspace_scope_id: req.workspace_scope_id,
+          kind: 'managed_worktree',
+          branch_name: branch,
+          head_oid: '0ff1b21',
+          display_label: `worktree · ${branch}`,
+          lifecycle: { kind: 'active' },
+          active_turn_count: 0,
+          destructive_git_blocked: false,
+          active_leases: [],
+          account_scope: req.account_scope ?? { host: 'github.com', account_id: 'hexagon-org' },
+        }
+        this.worktrees.push(wt)
+        return { op: 'worktree_created', worktree: { ...wt } }
+      }
+
+      case 'switch_worktree_branch': {
+        const wt = this.worktrees.find((w) => w.worktree_id === req.worktree_id)
+        if (!wt) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `Worktree ${req.worktree_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        if (wt.destructive_git_blocked || wt.active_turn_count > 0) {
+          throw new ProtocolErrorException({
+            code: 'conflict',
+            message: 'Cannot switch branch while an active turn holds this worktree',
+            retryable: true,
+            recovery_action: { kind: 'retry' },
+          })
+        }
+        wt.branch_name = req.branch_name.trim() || wt.branch_name
+        wt.display_label =
+          wt.kind === 'shared_checkout'
+            ? `hexagon-app (${wt.branch_name})`
+            : `worktree · ${wt.branch_name}`
+        return { op: 'worktree_switched', worktree: { ...wt } }
+      }
+
+      case 'reclaim_managed_worktree': {
+        const wt = this.worktrees.find((w) => w.worktree_id === req.worktree_id)
+        if (!wt) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `Worktree ${req.worktree_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        if (wt.kind === 'shared_checkout') {
+          return {
+            op: 'worktree_reclaimed',
+            worktree_id: wt.worktree_id,
+            outcome: { kind: 'rejected_shared_checkout' },
+          }
+        }
+        if (wt.active_turn_count > 0 || wt.destructive_git_blocked) {
+          return {
+            op: 'worktree_reclaimed',
+            worktree_id: wt.worktree_id,
+            outcome: { kind: 'rejected_active_turns', active_turns: Math.max(1, wt.active_turn_count) },
+          }
+        }
+        if (req.stage === 'begin_quiesce') {
+          wt.lifecycle = { kind: 'quiescing' }
+        } else if (req.stage === 'abort_quiesce') {
+          wt.lifecycle = { kind: 'active' }
+        } else if (req.stage === 'tombstone_to_trash') {
+          wt.lifecycle = { kind: 'tombstoned_in_trash', tombstoned_at_ms: ts }
+        } else {
+          wt.lifecycle = { kind: 'reaped', reaped_at_ms: ts }
+          this.worktrees = this.worktrees.filter((w) => w.worktree_id !== wt.worktree_id)
+        }
+        return {
+          op: 'worktree_reclaimed',
+          worktree_id: wt.worktree_id,
+          outcome: { kind: 'transitioned', lifecycle: wt.lifecycle },
+        }
+      }
+
+      case 'prepare_scm_hook_plan': {
+        const wt = this.worktrees.find((w) => w.worktree_id === req.worktree_id)
+        if (!wt) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `Worktree ${req.worktree_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const planId = this.nextId('hookplan')
+        const hookSha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+        const combined = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'
+        const isPush = req.action.kind === 'push'
+        const plan: HookApprovalRequestSummary = {
+          plan_id: planId,
+          worktree_id: wt.worktree_id,
+          action: req.action,
+          combined_digest: combined,
+          hooks: [
+            {
+              kind: isPush ? 'pre_push' : 'worktree_setup',
+              relative_label: isPush ? '.git/hooks/pre-push' : '.hexagon/worktree-setup.sh',
+              preview_summary: isPush
+                ? 'Runs pre-push validation checks on the repository before pushing commits'
+                : 'Installs workspace dependencies inside the isolated worktree',
+              identity: {
+                device_id: 16777220,
+                inode: 9842103,
+                sha256: hookSha,
+              },
+            },
+          ],
+          hooks_enabled_by_user: req.hooks_enabled_by_user,
+          expires_at_ms: ts + 300_000,
+        }
+        this.hookPlans.set(planId, plan)
+        return {
+          op: 'scm_hook_plan_prepared',
+          plan,
+          requires_human_approval: req.hooks_enabled_by_user,
+        }
+      }
+
+      case 'execute_approved_scm_hook': {
+        const plan = this.hookPlans.get(req.plan_id)
+        if (!plan || plan.worktree_id !== req.worktree_id) {
+          return {
+            op: 'scm_hook_executed',
+            outcome: { kind: 'denied', reason: 'Hook plan expired or not found' },
+          }
+        }
+        if (!req.hooks_enabled_by_user) {
+          return {
+            op: 'scm_hook_executed',
+            outcome: { kind: 'executed_with_hooks_disabled' },
+          }
+        }
+        if (plan.combined_digest !== req.expected_combined_digest) {
+          return {
+            op: 'scm_hook_executed',
+            outcome: { kind: 'rejected_toctou_mismatch', detail: 'Hook file digest changed before execution' },
+          }
+        }
+        this.hookPlans.delete(req.plan_id)
+        return {
+          op: 'scm_hook_executed',
+          outcome: {
+            kind: 'executed_approved',
+            plan_id: req.plan_id,
+            combined_digest: req.expected_combined_digest,
+          },
+        }
+      }
+
+      case 'control_mcp_server': {
+        const srv = this.mcpServers.find((s) => s.server_id === req.server_id)
+        if (!srv) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `MCP server ${req.server_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        if (req.action.kind === 'enable') {
+          srv.enabled = true
+          if (srv.state.kind === 'tripped') {
+            srv.state = { kind: 'dormant' }
+            srv.observed_rss_bytes = 0
+          }
+        } else if (req.action.kind === 'disable') {
+          srv.enabled = false
+          srv.state = { kind: 'dormant' }
+          srv.observed_rss_bytes = 0
+          srv.scale_to_zero_remaining_ms = null
+        } else if (req.action.kind === 'wake') {
+          srv.enabled = true
+          const rss = 28 * 1024 * 1024
+          srv.state = { kind: 'warm', last_active_at_ms: ts, active_calls: 0, observed_rss_bytes: rss }
+          srv.observed_rss_bytes = rss
+          srv.scale_to_zero_remaining_ms = srv.idle_timeout_ms
+          srv.spawn_count += 1
+        } else if (req.action.kind === 'reclaim') {
+          srv.state = { kind: 'dormant' }
+          srv.observed_rss_bytes = 0
+          srv.scale_to_zero_remaining_ms = null
+        }
+        return { op: 'mcp_server_updated', server: { ...srv } }
+      }
+
+      case 'bind_bot_skill': {
+        const existingIdx = this.skillBindings.findIndex(
+          (b) => b.target.kind === 'bot' && b.target.bot_id === req.bot_id && b.skill_name === req.skill_name,
+        )
+        const binding: SkillBindingSummary = {
+          target: { kind: 'bot', bot_id: req.bot_id },
+          skill_name: req.skill_name,
+          content_digest: req.content_digest,
+          enabled: true,
+          credential_ref: req.credential_ref ?? null,
+        }
+        if (existingIdx >= 0) this.skillBindings[existingIdx] = binding
+        else this.skillBindings.push(binding)
+        return { op: 'bot_skill_binding_updated', binding: { ...binding } }
+      }
+
+      case 'unbind_bot_skill': {
+        const existingIdx = this.skillBindings.findIndex(
+          (b) => b.target.kind === 'bot' && b.target.bot_id === req.bot_id && b.skill_name === req.skill_name,
+        )
+        const digest =
+          (existingIdx >= 0 ? this.skillBindings[existingIdx].content_digest : null) ??
+          this.skillManifests.find((m) => m.name === req.skill_name)?.content_digest ??
+          '00'.repeat(32)
+        const binding: SkillBindingSummary = {
+          target: { kind: 'bot', bot_id: req.bot_id },
+          skill_name: req.skill_name,
+          content_digest: digest,
+          enabled: false,
+          credential_ref: null,
+        }
+        if (existingIdx >= 0) this.skillBindings[existingIdx] = binding
+        else this.skillBindings.push(binding)
+        return { op: 'bot_skill_binding_updated', binding: { ...binding } }
+      }
+
+      case 'start_pty_session': {
+        const ptyId = this.nextId('pty')
+        const summary: PtySessionSummary = {
+          pty_session_id: ptyId,
+          session_id: req.session_id ?? null,
+          workspace_scope_id: req.workspace_scope_id ?? null,
+          dimensions: { ...req.dimensions },
+          state: 'running',
+          started_at_ms: ts,
+        }
+        this.ptySessions.set(ptyId, summary)
+        return { op: 'pty_session_started', pty: { ...summary } }
+      }
+
+      case 'write_pty_input': {
+        const pty = this.ptySessions.get(req.pty_session_id)
+        if (!pty || pty.state !== 'running') {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `PTY session ${req.pty_session_id} is not running`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const trimmed = req.data.replace(/[\r\n]+$/, '')
+        const isFail = /\b(fail|false|exit\s+1)\b/i.test(trimmed)
+        const isFlood = /\b(flood|backpressure)\b/i.test(trimmed)
+        this.schedule(() => {
+          const outSeq = this.streamSeq + 1
+          this.emit((t) => t.kind === 'pty_output' && t.pty_session_id === req.pty_session_id, {
+            channel: 'pty_output',
+            event: {
+              kind: 'output_chunk',
+              pty_session_id: req.pty_session_id,
+              seq: outSeq,
+              data: `$ ${trimmed}\n${isFail ? 'command failed (exit 1)' : `ok: ${trimmed}`}\n`,
+              backpressure: isFlood
+                ? { dropped_bytes: 16_384, truncated: true, coalesced_chunks: 12 }
+                : null,
+              timestamp_ms: nowMs(),
+            },
+          })
+          const oscSeq = this.streamSeq + 1
+          this.emit((t) => t.kind === 'pty_output' && t.pty_session_id === req.pty_session_id, {
+            channel: 'pty_output',
+            event: {
+              kind: 'osc7501',
+              seq: oscSeq,
+              event: {
+                pty_session_id: req.pty_session_id,
+                phase: 'command_completed',
+                status_text: isFail ? 'Failed' : 'Completed',
+                truncated: isFlood,
+                exit_code: isFail ? 1 : 0,
+                command_label: trimmed || 'shell',
+                duration_ms: 42,
+                observed_at_ms: nowMs(),
+              },
+            },
+          })
+        }, this.streamDelayMs)
+        return {
+          op: 'pty_input_accepted',
+          pty_session_id: req.pty_session_id,
+          accepted_bytes: req.data.length,
+          lane: req.lane,
+        }
+      }
+
+      case 'resize_pty_session': {
+        const pty = this.ptySessions.get(req.pty_session_id)
+        if (!pty) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `PTY session ${req.pty_session_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        pty.dimensions = { ...req.dimensions }
+        return {
+          op: 'pty_session_resized',
+          pty_session_id: req.pty_session_id,
+          dimensions: { ...req.dimensions },
+        }
+      }
+
+      case 'terminate_pty_session': {
+        const pty = this.ptySessions.get(req.pty_session_id)
+        if (pty) {
+          pty.state = 'terminated'
+        }
+        this.emit((t) => t.kind === 'pty_output' && t.pty_session_id === req.pty_session_id, {
+          channel: 'pty_output',
+          event: {
+            kind: 'exited',
+            pty_session_id: req.pty_session_id,
+            seq: this.streamSeq + 1,
+            exit_code: 0,
+            cleanup: 'confirmed',
+            timestamp_ms: ts,
+          },
+        })
+        return {
+          op: 'pty_session_terminated',
+          pty_session_id: req.pty_session_id,
+          cleanup: 'confirmed',
+        }
+      }
+
+      case 'resolve_recovery_checkpoint': {
+        const entry = this.recoveryCheckpoints.find(
+          (e) => e.command_id === req.command_id && e.action_id === req.action_id,
+        )
+        if (!entry) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `Recovery checkpoint ${req.command_id}/${req.action_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        entry.status = req.decision === 'confirm_resume' ? 'completed' : 'cancelled'
+        entry.disposition = { kind: 'terminal' }
+        entry.has_unknown_external_write = false
+        entry.has_pending_human_approval = false
+        return {
+          op: 'recovery_checkpoint_resolved',
+          entry: { ...entry },
+          applied_decision: req.decision,
+        }
+      }
+
       default:
         // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.
         throw new ProtocolErrorException({
@@ -2231,6 +3355,58 @@ export class DemoTransport implements HexClient {
         sub.lastSeq = seq
         handlers.onEvent({ channel: 'cua_global_status', snapshot: globalSnap }, seq)
       }, 0)
+    }
+
+    if (topic.kind === 'browser_status') {
+      const bs = this.browserSessions.get(topic.session_id)
+      if (bs) {
+        this.schedule(() => {
+          if (!this.subs.has(id)) return
+          const seq = this.streamSeq + 1
+          this.streamSeq = seq
+          sub.lastSeq = seq
+          handlers.onEvent(
+            {
+              channel: 'browser_status',
+              event: {
+                session_id: bs.session_id,
+                state: bs.state,
+                latest_frame: bs.latestFrame ? { ...bs.latestFrame } : null,
+                cleanup: null,
+                reason: null,
+                updated_at_ms: nowMs(),
+              },
+            },
+            seq,
+          )
+        }, 0)
+      }
+    }
+
+    if (topic.kind === 'pty_output') {
+      const pty = this.ptySessions.get(topic.pty_session_id)
+      if (pty && pty.state === 'running') {
+        this.schedule(() => {
+          if (!this.subs.has(id)) return
+          const seq = this.streamSeq + 1
+          this.streamSeq = seq
+          sub.lastSeq = seq
+          handlers.onEvent(
+            {
+              channel: 'pty_output',
+              event: {
+                kind: 'output_chunk',
+                pty_session_id: pty.pty_session_id,
+                seq,
+                data: `Hexagon managed terminal ready (${pty.dimensions.cols}x${pty.dimensions.rows})\n`,
+                backpressure: null,
+                timestamp_ms: nowMs(),
+              },
+            },
+            seq,
+          )
+        }, 0)
+      }
     }
 
     return {
