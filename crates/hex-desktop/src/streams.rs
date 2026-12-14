@@ -8,17 +8,10 @@ use hex_protocol::{
     ClientFrame, ComposeDraftStreamEvent, ErrorCode, ProtocolError, SafeU64, ServerFrame,
     StreamDeltaEvent, StreamPayload, StreamTopic, SubscriptionId,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
     net::UnixStream,
-    sync::{Mutex, oneshot},
+    sync::{Mutex, oneshot, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -35,15 +28,38 @@ impl Source for Host {
 type Emit = Arc<dyn Fn(&ServerFrame) -> Result<()> + Send + Sync>;
 
 #[derive(Default)]
-pub struct Streams(Mutex<BTreeMap<SubscriptionId, Active>>);
+pub struct Streams(Mutex<Registry>);
+
+#[derive(Default)]
+struct Registry {
+    active: BTreeMap<SubscriptionId, Active>,
+    closed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Live,
+    DeliveringError,
+    Done,
+}
 
 struct Active {
     topic: StreamTopic,
     anonymous: bool,
     since: Option<SafeU64>,
-    terminal: Arc<AtomicBool>,
-    cancel: oneshot::Sender<()>,
+    phase: watch::Receiver<Phase>,
+    cancel: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+}
+
+// Only the task for this generation can signal completion. Waiters never
+// remove an entry by ID after releasing the registry lock.
+async fn finished(mut phase: watch::Receiver<Phase>) -> Result<()> {
+    phase
+        .wait_for(|p| *p == Phase::Done)
+        .await
+        .map(|_| ())
+        .map_err(|_| unavailable())
 }
 
 impl Streams {
@@ -55,79 +71,96 @@ impl Streams {
         since: Option<SafeU64>,
         id: Option<SubscriptionId>,
     ) -> Result<SubscriptionId> {
-        let mut map = self.0.lock().await;
-        map.retain(|_, active| {
-            !active.terminal.load(Ordering::Acquire) && !active.task.is_finished()
-        });
         let topic = topic.unwrap_or(StreamTopic::UsageMicroCard);
         let anonymous = id.is_none();
-        if anonymous
-            && let Some((key, active)) = map.iter().find(|(_, a)| a.anonymous && a.topic == topic)
-        {
-            if active.since != since {
-                return Err(conflict());
-            }
-            return Ok(key.clone());
-        }
         let id = id.unwrap_or_else(|| SubscriptionId::new(uuid::Uuid::now_v7().to_string()));
         if id.as_str().is_empty() {
             return Err(invalid());
         }
-        if let Some(active) = map.get(&id) {
-            return if active.topic == topic && active.since == since {
-                Ok(id)
+        loop {
+            let mut registry = self.0.lock().await;
+            if registry.closed {
+                return Err(unavailable());
+            }
+            let map = &mut registry.active;
+            map.retain(|_, a| !a.task.is_finished() && *a.phase.borrow() != Phase::Done);
+            let existing = if anonymous {
+                map.iter().find(|(_, a)| a.anonymous && a.topic == topic)
             } else {
-                Err(conflict())
+                map.get_key_value(&id)
             };
+            if let Some((key, active)) = existing {
+                if active.cancel.is_none() || *active.phase.borrow() != Phase::Live {
+                    let phase = active.phase.clone();
+                    drop(registry);
+                    finished(phase).await?;
+                    continue;
+                }
+                return if active.topic == topic && active.since == since {
+                    Ok(key.clone())
+                } else {
+                    Err(conflict())
+                };
+            }
+            if map.len() >= 12 {
+                return Err(crate::busy());
+            }
+            let (cancel, rx) = oneshot::channel();
+            let (progress, phase) = watch::channel(Phase::Live);
+            let stream = Subscription {
+                id: id.clone(),
+                topic: topic.clone(),
+                cursor: since,
+                emit,
+            };
+            let task = tokio::spawn(async move {
+                stream.run(host, rx, &progress).await;
+                progress.send_replace(Phase::Done);
+            });
+            map.insert(
+                id.clone(),
+                Active {
+                    topic,
+                    anonymous,
+                    since,
+                    phase,
+                    cancel: Some(cancel),
+                    task,
+                },
+            );
+            return Ok(id);
         }
-        if map.len() >= 12 {
-            return Err(crate::busy());
-        }
-        let (cancel, rx) = oneshot::channel();
-        let terminal = Arc::new(AtomicBool::new(false));
-        let stream = Subscription {
-            terminal: terminal.clone(),
-            id: id.clone(),
-            topic: topic.clone(),
-            cursor: since,
-            emit,
-        };
-        let task = tokio::spawn(stream.run(host, rx));
-        map.insert(
-            id.clone(),
-            Active {
-                topic,
-                anonymous,
-                since,
-                terminal,
-                cancel,
-                task,
-            },
-        );
-        Ok(id)
     }
 
     pub async fn unsubscribe(&self, id: Option<SubscriptionId>) -> Result<()> {
-        let mut map = self.0.lock().await;
-        let key = id.or_else(|| {
-            map.iter()
-                .find(|(_, a)| a.anonymous && a.topic == StreamTopic::UsageMicroCard)
-                .map(|(k, _)| k.clone())
-        });
-        // Fence reuse of the ID until the previous emitter is gone.
-        if let Some(id) = key
-            && let Some(active) = map.remove(&id)
-        {
-            let _ = active.cancel.send(());
-            active.task.await.map_err(|_| unavailable())?;
-        }
-        Ok(())
+        let phase = {
+            let mut registry = self.0.lock().await;
+            let map = &mut registry.active;
+            let active = match id {
+                Some(key) => map.get_mut(&key),
+                None => map
+                    .values_mut()
+                    .find(|a| a.anonymous && a.topic == StreamTopic::UsageMicroCard),
+            };
+            let Some(active) = active else { return Ok(()) };
+            if let Some(cancel) = active.cancel.take() {
+                let _ = cancel.send(());
+            }
+            active.phase.clone()
+        };
+        finished(phase).await
     }
 
     pub async fn close(&self) {
-        let mut map = self.0.lock().await;
-        for (_, active) in std::mem::take(&mut *map) {
+        let tasks = {
+            let mut registry = self.0.lock().await;
+            registry.closed = true;
+            std::mem::take(&mut registry.active)
+        };
+        for active in tasks.values() {
             active.task.abort();
+        }
+        for active in tasks.into_values() {
             let _ = active.task.await;
         }
     }
@@ -141,7 +174,6 @@ fn conflict() -> ProtocolError {
 }
 
 struct Subscription {
-    terminal: Arc<AtomicBool>,
     id: SubscriptionId,
     topic: StreamTopic,
     cursor: Option<SafeU64>,
@@ -163,7 +195,12 @@ impl Subscription {
         Ok(io)
     }
 
-    async fn run(mut self, host: Arc<impl Source>, mut cancel: oneshot::Receiver<()>) {
+    async fn run(
+        mut self,
+        host: Arc<impl Source>,
+        mut cancel: oneshot::Receiver<()>,
+        progress: &watch::Sender<Phase>,
+    ) {
         let mut failures = 0;
         loop {
             let before = self.cursor;
@@ -187,8 +224,8 @@ impl Subscription {
                 failures = 0;
             }
             if error.code != ErrorCode::BackendUnavailable || failures >= 6 {
-                // Publish before notification. This task never removes a successor's entry.
-                self.terminal.store(true, Ordering::Release);
+                // Fence reuse through the synchronous host emit, never a JS acknowledgement.
+                progress.send_replace(Phase::DeliveringError);
                 let _ = (self.emit)(&ServerFrame::Error {
                     request_id: None,
                     subscription_id: Some(self.id),
@@ -248,9 +285,15 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload) -> bool {
         }
         (StreamTopic::ComposeDraft { draft_id: id }, StreamPayload::ComposeDraft { event }) => {
             match event {
-                DraftDelta { draft_id, .. }
-                | DraftReady { draft_id, .. }
-                | DraftFailed { draft_id, .. } => id == draft_id,
+                DraftDelta {
+                    draft_id,
+                    partial: draft,
+                    ..
+                }
+                | DraftReady {
+                    draft_id, draft, ..
+                } => id == draft_id && id == &draft.draft_id,
+                DraftFailed { draft_id, .. } => id == draft_id,
             }
         }
         (
@@ -267,5 +310,80 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload) -> bool {
             Switchover { trace, .. } => id == &trace.session_id,
         },
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hex_protocol::{AssemblyDraft, ComposeDraftKind};
+    use tokio::io::AsyncWriteExt;
+
+    fn draft_event(ready: bool, outer: &str, inner: &str, n: u32) -> ServerFrame {
+        let draft = AssemblyDraft {
+            draft_id: inner.into(),
+            kind: ComposeDraftKind::Bot,
+            bots: vec![],
+            group: None,
+            rationale: String::new(),
+            ready_backend_count: 1,
+            complete: ready,
+        };
+        let event = if ready {
+            ComposeDraftStreamEvent::DraftReady {
+                draft_id: outer.into(),
+                seq: n.into(),
+                draft,
+            }
+        } else {
+            ComposeDraftStreamEvent::DraftDelta {
+                draft_id: outer.into(),
+                seq: n.into(),
+                partial: draft,
+            }
+        };
+        ServerFrame::StreamEvent {
+            subscription_id: "sub".into(),
+            seq: n.into(),
+            payload: StreamPayload::ComposeDraft { event },
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_draft_never_reaches_emitter_or_advances_cursor() -> std::io::Result<()> {
+        for ready in [false, true] {
+            for (outer, inner) in [
+                ("requested", "other"),
+                ("other", "requested"),
+                ("other", "other"),
+            ] {
+                let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+                let mut stream = Subscription {
+                    id: "sub".into(),
+                    topic: StreamTopic::ComposeDraft {
+                        draft_id: "requested".into(),
+                    },
+                    cursor: None,
+                    emit: Arc::new(move |f| tx.try_send(f.clone()).map_err(|_| unavailable())),
+                };
+                let (mut client, mut server) = UnixStream::pair()?;
+                let valid = draft_event(ready, "requested", "requested", 1);
+                let invalid = draft_event(ready, outer, inner, 2);
+                for frame in [&valid, &invalid] {
+                    server
+                        .write_all(
+                            &wire::encode(frame)
+                                .map_err(|_| std::io::Error::other("encode draft"))?,
+                        )
+                        .await?;
+                }
+                server.shutdown().await?;
+                assert_eq!(stream.pump(&mut client).await.code, ErrorCode::InvalidFrame);
+                assert_eq!(stream.cursor, Some(1.into()));
+                assert_eq!(rx.try_recv(), Ok(valid));
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        Ok(())
     }
 }

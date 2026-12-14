@@ -1,7 +1,7 @@
 //! Correlate wire variants and echoed identities only. No reducer or permission inference.
 use hex_protocol::{
     BackendId, CommandRequest as C, CommandResponse as A, CuaRunState, GuideAction as G,
-    GuideResult as R, QueryRequest as Q, QueryResponse as S, WorkspaceScope,
+    GuideResult as R, QueryRequest as Q, QueryResponse as S, TimelineEntryKind, WorkspaceScope,
 };
 
 pub fn query(q: &Q, s: &S) -> bool {
@@ -15,6 +15,15 @@ pub fn query(q: &Q, s: &S) -> bool {
         (Q::LoadSession { session_id, .. }, S::SessionLoaded { snapshot }) => {
             snapshot.summary.host_id.is_local()
                 && session_id == &snapshot.summary.session_id
+                && snapshot.entries.iter().all(|entry| {
+                    session_id == &entry.session_id
+                        && match &entry.kind {
+                            TimelineEntryKind::SwitchoverNotice { trace } => {
+                                session_id == &trace.session_id
+                            }
+                            _ => true,
+                        }
+                })
                 && snapshot
                     .active_cua
                     .as_ref()
@@ -61,7 +70,35 @@ fn guide(id: &BackendId, g: &G, r: &R) -> bool {
 }
 
 fn same_scope(a: &WorkspaceScope, b: &WorkspaceScope) -> bool {
-    std::mem::discriminant(a) == std::mem::discriminant(b) && a.scope_id() == b.scope_id()
+    use WorkspaceScope::*;
+    match (a, b) {
+        (Unbound, Unbound) => true,
+        (
+            GitRepo {
+                scope_id: lhs,
+                common_dir_hash: x,
+                ..
+            },
+            GitRepo {
+                scope_id: rhs,
+                common_dir_hash: y,
+                ..
+            },
+        )
+        | (
+            Directory {
+                scope_id: lhs,
+                dir_hash: x,
+                ..
+            },
+            Directory {
+                scope_id: rhs,
+                dir_hash: y,
+                ..
+            },
+        ) => lhs == rhs && x == y,
+        _ => false,
+    }
 }
 
 pub fn command(c: &C, a: &A) -> bool {

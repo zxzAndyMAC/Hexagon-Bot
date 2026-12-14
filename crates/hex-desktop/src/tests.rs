@@ -752,8 +752,14 @@ fn stop_ack(request_id: RequestId, state: CuaRunState) -> ServerFrame {
 }
 
 fn press(host: &Host) -> tokio::sync::oneshot::Receiver<(Instant, ServerFrame)> {
+    press_with_slot(host, &Arc::new(Semaphore::new(1)))
+}
+
+fn press_with_slot(
+    host: &Host,
+    slots: &Arc<Semaphore>,
+) -> tokio::sync::oneshot::Receiver<(Instant, ServerFrame)> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let slots = Arc::new(Semaphore::new(1));
     shortcut::on_key(
         Instant::now(),
         global_hotkey::GlobalHotKeyEvent {
@@ -761,7 +767,7 @@ fn press(host: &Host) -> tokio::sync::oneshot::Receiver<(Instant, ServerFrame)> 
             state: global_hotkey::HotKeyState::Pressed,
         },
         host,
-        &slots,
+        slots,
         move |started, frame| {
             let _ = tx.send((started, frame));
         },
@@ -773,7 +779,7 @@ fn press(host: &Host) -> tokio::sync::oneshot::Receiver<(Instant, ServerFrame)> 
             state: global_hotkey::HotKeyState::Released,
         },
         host,
-        &slots,
+        slots,
         |_, _| {},
     );
     rx
@@ -891,12 +897,7 @@ async fn correlation_requires_matching_operation_and_entity() -> Test {
         } else {
             (Lane::Command, ErrorCode::UnknownSideEffectInFlight)
         };
-        let (reply, server) = tokio::join!(lane.call(&m.peer, &frame), async {
-            let mut io = m.accept(true).await?;
-            assert_eq!(read(&mut io).await?, frame);
-            send(&mut io, &wrong).await
-        });
-        server?;
+        let reply = exchange(&m, lane, &frame, &wrong).await?;
         assert_eq!(reply.err().map(|e| e.code), Some(code));
     }
     assert!(
@@ -948,18 +949,39 @@ async fn stream_handshake_eof_reauthenticates_bad_proof_stops() -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_notification_allows_immediate_id_reuse() -> Test {
+    terminal_fence(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_before_delivery_fences_cancel_and_reuse_per_id() -> Test {
+    terminal_fence(false).await
+}
+
+// Simulate a host emit stalled before enqueue, or after enqueue but before
+// returning. No JS acknowledgement is needed to release the host barrier.
+async fn terminal_fence(enqueue_first: bool) -> Test {
     let m = mock()?;
     let streams = streams::Streams::default();
     let id = SubscriptionId::from("reused");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let (entered, mut started) = tokio::sync::mpsc::channel(1);
     let (release, wait) = std::sync::mpsc::sync_channel(1);
     let wait = std::sync::Mutex::new(wait);
+    let output = tx.clone();
     let emit = Arc::new(move |f: &ServerFrame| {
-        tx.try_send(f.clone()).map_err(|_| unavailable())?;
+        let enqueue = || output.try_send(f.clone()).map_err(|_| unavailable());
+        if enqueue_first {
+            enqueue()?;
+        }
+        entered.try_send(()).map_err(|_| unavailable())?;
         wait.lock()
             .map_err(|_| unavailable())?
             .recv_timeout(wire::LIMIT)
-            .map_err(|_| unavailable())
+            .map_err(|_| unavailable())?;
+        if !enqueue_first {
+            enqueue()?;
+        }
+        Ok(())
     });
     assert_eq!(
         streams
@@ -969,18 +991,58 @@ async fn terminal_notification_allows_immediate_id_reuse() -> Test {
     );
     let mut first = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
     send(&mut first, &"Rejected").await?;
-    assert!(matches!(
-        timeout(wire::LIMIT, rx.recv()).await?,
-        Some(ServerFrame::Error { .. })
-    ));
-    let emit = Arc::new(|_: &ServerFrame| Ok(()));
+    assert_eq!(timeout(wire::LIMIT, started.recv()).await?, Some(()));
+    if enqueue_first {
+        assert!(matches!(rx.try_recv(), Ok(ServerFrame::Error { .. })));
+    } else {
+        assert!(rx.try_recv().is_err());
+    }
+
+    // Subscribing another ID used to prune the blocked generation.
+    let other = SubscriptionId::from("unrelated");
+    let emit = Arc::new(move |f: &ServerFrame| tx.try_send(f.clone()).map_err(|_| unavailable()));
+    let bound = Duration::from_millis(500);
+    let pending = Duration::from_millis(30);
     assert_eq!(
-        streams
-            .subscribe(m.clone(), emit.clone(), None, None, Some(id.clone()))
-            .await,
-        Ok(id.clone())
+        timeout(
+            bound,
+            streams.subscribe(m.clone(), emit.clone(), None, None, Some(other.clone()))
+        )
+        .await?,
+        Ok(other.clone())
     );
+    let mut independent = subscribed(&m, &other, StreamTopic::UsageMicroCard, None).await?;
+    let cancel = streams.unsubscribe(Some(id.clone()));
+    tokio::pin!(cancel);
+    if !enqueue_first {
+        assert!(timeout(pending, &mut cancel).await.is_err());
+    }
+    let again = streams.subscribe(m.clone(), emit.clone(), None, None, Some(id.clone()));
+    tokio::pin!(again);
+    assert!(timeout(pending, &mut again).await.is_err());
+    assert!(timeout(pending, m.listener.accept()).await.is_err());
+    send(&mut independent, &tick(&other, 1)).await?;
+    assert_eq!(timeout(bound, rx.recv()).await?, Some(tick(&other, 1)));
+    assert_eq!(
+        timeout(bound, streams.unsubscribe(Some(other.clone()))).await?,
+        Ok(())
+    );
+    assert_eq!(
+        read(&mut independent).await?,
+        ClientFrame::Unsubscribe {
+            subscription_id: other
+        }
+    );
+
     release.send(())?;
+    assert_eq!(timeout(bound, again).await?, Ok(id.clone()));
+    if !enqueue_first {
+        assert!(
+            matches!(rx.try_recv(),Ok(ServerFrame::Error{subscription_id:Some(k),..}) if k==id)
+        );
+        // Let the previous cancellation finish after the replacement is live.
+        assert_eq!(timeout(bound, cancel).await?, Ok(()));
+    }
     let mut next = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
     assert_eq!(
         streams
@@ -988,6 +1050,8 @@ async fn terminal_notification_allows_immediate_id_reuse() -> Test {
             .await,
         Ok(id.clone())
     );
+    send(&mut next, &tick(&id, 2)).await?;
+    assert_eq!(timeout(bound, rx.recv()).await?, Some(tick(&id, 2)));
     assert_eq!(streams.unsubscribe(Some(id.clone())).await, Ok(()));
     assert_eq!(
         read(&mut next).await?,
@@ -1175,4 +1239,240 @@ fn stale_session_or_run_does_not_confirm_cua() {
         &CommandRequest::EmergencyStopCua { session_id: None },
         &ack
     ));
+}
+
+#[tokio::test]
+async fn concurrent_presses_share_one_slot_without_replay() -> Test {
+    let m = mock()?;
+    let host = Host::new(PathBuf::new(), PathBuf::new());
+    host.ready.send_replace(Some(m.peer.clone()));
+    let slot = Arc::new(Semaphore::new(1));
+    let first = press_with_slot(&host, &slot);
+    let mut io = m.accept(true).await?;
+    let ClientFrame::Command {
+        request_id,
+        command: CommandRequest::EmergencyStopCua { session_id: None },
+    } = read(&mut io).await?
+    else {
+        return Err("wrong command".into());
+    };
+    let (_, second) = timeout(Duration::from_millis(500), press_with_slot(&host, &slot)).await??;
+    assert!(matches!(
+        second,
+        ServerFrame::Error {
+            error: ProtocolError {
+                code: ErrorCode::RateLimited,
+                ..
+            },
+            ..
+        }
+    ));
+    send(
+        &mut io,
+        &stop_ack(request_id, CuaRunState::PausedForDecision),
+    )
+    .await?;
+    assert!(matches!(
+        timeout(wire::LIMIT, first).await??.1,
+        ServerFrame::CommandAck { .. }
+    ));
+    assert_eq!(slot.available_permits(), 1);
+    assert!(
+        timeout(Duration::from_millis(60), m.listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+async fn exchange(
+    m: &Mock,
+    lane: Lane,
+    frame: &ClientFrame,
+    response: &ServerFrame,
+) -> Test<Result<ServerFrame>> {
+    let (reply, server) = tokio::join!(lane.call(&m.peer, frame), async {
+        let mut io = m.accept(true).await?;
+        assert_eq!(&read(&mut io).await?, frame);
+        send(&mut io, response).await
+    });
+    server?;
+    Ok(reply)
+}
+
+fn summary(workspace: WorkspaceScope) -> SessionSummary {
+    SessionSummary {
+        session_id: "session".into(),
+        host_id: ExecutionHostId::local(),
+        title: String::new(),
+        target: SessionTarget::DirectBot {
+            bot_id: "bot".into(),
+        },
+        workspace,
+        last_seq: 1.into(),
+        is_running: false,
+        active_cua_state: None,
+        created_at_ms: SafeU64::ZERO,
+        updated_at_ms: SafeU64::ZERO,
+    }
+}
+
+#[tokio::test]
+async fn workspace_replies_bind_immutable_hashes_not_display_metadata() -> Test {
+    let m = mock()?;
+    let repo = |hash: &str, dirty| WorkspaceScope::GitRepo {
+        scope_id: "scope".into(),
+        common_dir_hash: Sha256Hex::new(hash.repeat(64)),
+        display_name: "repo".into(),
+        branch: None,
+        dirty_count: dirty,
+    };
+    let directory = |hash: &str, name: &str| WorkspaceScope::Directory {
+        scope_id: "scope".into(),
+        dir_hash: Sha256Hex::new(hash.repeat(64)),
+        display_name: name.into(),
+    };
+    for (workspace, mismatch, updated) in [
+        (repo("a", 0), repo("b", 0), repo("a", 2)),
+        (
+            directory("c", "before"),
+            directory("d", "before"),
+            directory("c", "after"),
+        ),
+    ] {
+        let session = summary(workspace.clone());
+        let session_id = session.session_id;
+        for command in [
+            CommandRequest::CreateSession {
+                target: session.target,
+                workspace: workspace.clone(),
+                title: None,
+            },
+            CommandRequest::BindWorkspace {
+                session_id: session_id.clone(),
+                workspace: workspace.clone(),
+            },
+            CommandRequest::SwitchWorkspace {
+                session_id: session_id.clone(),
+                workspace,
+            },
+        ] {
+            let created = matches!(command, CommandRequest::CreateSession { .. });
+            let frame = ClientFrame::Command {
+                request_id: "bind".into(),
+                command,
+            };
+            for (scope, valid) in [(&mismatch, false), (&updated, true)] {
+                let result = if created {
+                    CommandResponse::SessionCreated {
+                        session: summary(scope.clone()),
+                    }
+                } else {
+                    CommandResponse::WorkspaceUpdated {
+                        session_id: session_id.clone(),
+                        workspace: scope.clone(),
+                        seq: 1.into(),
+                    }
+                };
+                let ack = ServerFrame::CommandAck {
+                    request_id: "bind".into(),
+                    result,
+                };
+                let reply = exchange(&m, Lane::Command, &frame, &ack).await?;
+                if valid {
+                    assert_eq!(reply, Ok(ack));
+                } else {
+                    assert!(matches!(
+                        reply,
+                        Err(ProtocolError {
+                            code: ErrorCode::UnknownSideEffectInFlight,
+                            ..
+                        })
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn load_session_checks_every_entry_and_nested_trace() -> Test {
+    let m = mock()?;
+    let summary = summary(WorkspaceScope::Unbound);
+    let frame = ClientFrame::Query {
+        request_id: "load".into(),
+        query: QueryRequest::LoadSession {
+            session_id: summary.session_id.clone(),
+            since_seq: None,
+            limit: None,
+        },
+    };
+    for (entry_id, trace_id, valid) in [
+        ("session", "session", true),
+        ("other", "session", false),
+        ("session", "other", false),
+        ("other", "other", false),
+    ] {
+        let trace = SwitchoverTraceEvent {
+            session_id: trace_id.into(),
+            turn_id: "turn".into(),
+            bot_id: "bot".into(),
+            from_attempt_epoch: 0.into(),
+            to_attempt_epoch: 1.into(),
+            from_backend_id: "old".into(),
+            from_model_id: "model".into(),
+            to_backend_id: None,
+            to_model_id: None,
+            reason: SwitchoverReason::ManualSwitch,
+            handoff_used: false,
+            synced_through_seq: None,
+            timestamp_ms: SafeU64::ZERO,
+            summary: String::new(),
+        };
+        let entries = vec![
+            TimelineEntry {
+                seq: 0.into(),
+                session_id: summary.session_id.clone(),
+                timestamp_ms: SafeU64::ZERO,
+                kind: TimelineEntryKind::UserMessage {
+                    text: String::new(),
+                    attachments: vec![],
+                    mentions: vec![],
+                },
+            },
+            TimelineEntry {
+                seq: 1.into(),
+                session_id: entry_id.into(),
+                timestamp_ms: SafeU64::ZERO,
+                kind: TimelineEntryKind::SwitchoverNotice { trace },
+            },
+        ];
+        let snapshot = Box::new(CanonicalSessionSnapshot {
+            summary: summary.clone(),
+            from_seq: 0.into(),
+            head_seq: 1.into(),
+            truncated: false,
+            entries,
+            active_turns: vec![],
+            active_cua: None,
+        });
+        let response = ServerFrame::QueryResult {
+            request_id: "load".into(),
+            result: QueryResponse::SessionLoaded { snapshot },
+        };
+        let reply = exchange(&m, Lane::Query, &frame, &response).await?;
+        if valid {
+            assert_eq!(reply, Ok(response));
+        } else {
+            assert!(matches!(
+                reply,
+                Err(ProtocolError {
+                    code: ErrorCode::InvalidFrame,
+                    ..
+                })
+            ));
+        }
+    }
+    Ok(())
 }

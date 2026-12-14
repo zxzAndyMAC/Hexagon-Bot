@@ -21,6 +21,7 @@
 
 - 缺省 topic 为 `{ kind: "usage_micro_card" }`。省略 ID 时生成 UUIDv7，未指定 ID 的用量微卡为唯一默认订阅。无参取消只影响该订阅。
 - 其他主题建议显式分配独立 ID，包括 `backend_status`、`cua_status`（session_id 可为 null）、`session_timeline` 和 `compose_draft`。匿名调用按主窗和主题去重。同 ID 同主题且初始游标相同才返回原 ID，不重置游标。换主题或重设游标须先 await 取消。冲突、错 ID、错主题和错实体均拒绝。
+- 取消和同 ID 复用都会等待旧任务完成宿主投递，等待期间不锁住其他 ID。终止错误的投递以 Tauri 的 `emit_to` 返回为界。已进入 WebView 队列的事件仍可能稍后送达，宿主不会等待 JS 回调。需要在 UI 隔离新旧事件时，每次重订分配新 ID 并按 ID 过滤。
 - 缺省或 null 游标从实时尾部开始，数值（含 0）只收更大 seq，最大值 2^53−1。每个 ID 在 Tauri 成功提交事件后推进自身游标。没有 JS 消费 ACK。断线在 50、100、200、400、800、1600 ms 后续订，成功投递后重置退避。永久拒绝转为带 subscription_id 的 Error 并停止。
 - Shift+Cmd+. 由宿主单独处理。UI 不重复发令。按钮可走 command。原生快捷键发送 `EmergencyStopCua { session_id: None }`，回执或错误通过同一事件名投递。必须检查 CuaEmergencyStopped 的状态、耗时与清理结果。分派不能证明冻结已生效。
 - W1A 限制 32 个连接。每次调用独占连接，读和普通写各 8 个名额，原生急停和按钮急停各保留 1 个，订阅最多 12 个。饱和直接返回 rate_limited。无空闲探活或桥接进程。
