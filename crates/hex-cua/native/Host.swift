@@ -77,27 +77,68 @@ struct SwiftButton: View {
   }
 }
 
+// Accessory permits window creation, but does not itself prevent activation.
+final class FixturePanel: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+}
+
+struct PanelGuard {
+  static let policy = NSApplication.ActivationPolicy.accessory
+  static let style: NSWindow.StyleMask = [.borderless, .nonactivatingPanel]
+  let rect: NSRect
+  let front: pid_t
+  let cursor: CGPoint
+
+  struct Sample {
+    var policy: NSApplication.ActivationPolicy
+    var style: NSWindow.StyleMask
+    var active, key, main, ignoresMouse: Bool
+    var frame: NSRect
+    var screens: [NSRect]
+    var front: pid_t?
+    var cursor: CGPoint?
+  }
+
+  func accepts(_ live: Sample) -> Bool {
+    live.policy == Self.policy && live.style == Self.style && !live.active && !live.key
+      && !live.main && live.ignoresMouse && live.front == front && live.cursor == cursor
+      && live.frame == rect && !live.screens.isEmpty
+      && live.screens.allSatisfy { !$0.isEmpty && !$0.intersects(rect) }
+  }
+}
+
 final class Host {
   let app = NSApplication.shared
   let model = Model()
   let surface = SurfaceRef()
   weak var kitButton: NSButton?
-  let panel: NSPanel
+  let panel: FixturePanel
   let field = NSTextField()
   let swift: Bool
   let token = UInt64.random(in: 1...UInt64.max)
   let buttonId = UInt64.random(in: 1...UInt64.max)
   let fieldId = UInt64.random(in: 1...UInt64.max)
-  let rect: NSRect
+  let safety: PanelGuard
   let parent = getppid()
   init(swift: Bool) {
     self.swift = swift
-    guard app.setActivationPolicy(.prohibited),
-      let left = NSScreen.screens.map({ $0.frame.minX }).min()
+    // The observer lives for this single-use process. Abort without trying
+    // to activate another application or restore the user's focus.
+    _ = NotificationCenter.default.addObserver(
+      forName: NSApplication.willBecomeActiveNotification, object: app, queue: nil
+    ) { _ in exit(8) }
+    guard !app.isActive,
+      let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+      front > 0, front != getpid(),
+      let cursor = CGEvent(source: nil)?.location, cursor.x.isFinite, cursor.y.isFinite,
+      app.setActivationPolicy(PanelGuard.policy), app.activationPolicy() == PanelGuard.policy,
+      !app.isActive, let left = NSScreen.screens.map({ $0.frame.minX }).min(), left.isFinite
     else { exit(1) }
-    rect = NSRect(x: left - 1024, y: 80, width: 300, height: 170)
-    panel = NSPanel(
-      contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+    let rect = NSRect(x: left - 1024, y: 80, width: 300, height: 170)
+    safety = PanelGuard(rect: rect, front: front, cursor: cursor)
+    panel = FixturePanel(
+      contentRect: rect, styleMask: PanelGuard.style,
       backing: .buffered, defer: false)
     panel.ignoresMouseEvents = true
     panel.hidesOnDeactivate = false
@@ -128,15 +169,19 @@ final class Host {
     }
     panel.setFrame(rect, display: false)
   }
-  func safe() -> Bool {
-    let screens = NSScreen.screens
-    return parent > 1 && parent == getppid() && app.activationPolicy() == .prohibited
-      && !app.isActive && !panel.isKeyWindow && !panel.isMainWindow && panel.ignoresMouseEvents
-      && panel.frame == rect && !screens.isEmpty
-      && !screens.contains(where: { $0.frame.intersects(rect) })
+  func safe(ordered: Bool = true) -> Bool {
+    parent > 1 && parent == getppid() && panel.isVisible == ordered
+      && !panel.canBecomeKey && !panel.canBecomeMain
+      && safety.accepts(
+        .init(
+          policy: app.activationPolicy(), style: panel.styleMask, active: app.isActive,
+          key: panel.isKeyWindow, main: panel.isMainWindow, ignoresMouse: panel.ignoresMouseEvents,
+          frame: panel.frame, screens: NSScreen.screens.map(\.frame),
+          front: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+          cursor: CGEvent(source: nil)?.location))
   }
   func respond(_ cmd: String) {
-    guard safe(), panel.isVisible else { exit(2) }
+    guard safe() else { exit(2) }
     // Re-read the actual published properties of the mounted view. An
     // absent or stale representation cannot complete the host handshake.
     let button: NSView? = swift ? surface.view : kitButton
@@ -160,7 +205,7 @@ final class Host {
   }
   func run() {
     DispatchQueue.main.async {
-      guard self.safe() else { exit(4) }
+      guard self.safe(ordered: false) else { exit(4) }
       self.panel.orderBack(nil)
       guard self.safe() else {
         self.panel.orderOut(nil)

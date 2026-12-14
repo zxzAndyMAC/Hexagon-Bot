@@ -405,6 +405,31 @@ final class Adapter {
 
 signal(SIGPIPE, SIG_IGN)
 let args = CommandLine.arguments
+// Exercise the production policy and predicate using values only. Never
+// construct an application, panel, event, AX object or actual screen here.
+if args.count == 2 && args[1] == "panel-contract" {
+  let frame = NSRect(x: -1024, y: 80, width: 300, height: 170)
+  let screen = NSRect(x: 0, y: 0, width: 1280, height: 720)
+  let safety = PanelGuard(rect: frame, front: 1, cursor: .zero)
+  let valid = PanelGuard.Sample(
+    policy: .accessory, style: [.borderless, .nonactivatingPanel],
+    active: false, key: false, main: false, ignoresMouse: true,
+    frame: frame, screens: [screen], front: 1, cursor: .zero)
+  guard safety.accepts(valid) else { exit(1) }
+  let changes: [(inout PanelGuard.Sample) -> Void] = [
+    { $0.policy = .prohibited }, { $0.policy = .regular }, { $0.style = .borderless },
+    { $0.active = true }, { $0.key = true }, { $0.main = true }, { $0.ignoresMouse = false },
+    { $0.frame.origin.x += 1 }, { $0.screens = [] }, { $0.screens.append(frame) },
+    { $0.front = nil }, { $0.front = 2 }, { $0.cursor = nil }, { $0.cursor = CGPoint(x: 1, y: 1) },
+  ]
+  for change in changes {
+    var invalid = valid
+    change(&invalid)
+    guard !safety.accepts(invalid) else { exit(2) }
+  }
+  emit("panel-contract \(changes.count)")
+  exit(0)
+}
 if args.count == 2 && args[1] == "contract" {
   for item in FixtureRole.allCases { emit("\(item.role.rawValue) \(item.rawValue)") }
   exit(0)

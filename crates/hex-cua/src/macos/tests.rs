@@ -57,6 +57,36 @@ fn kit() -> Native {
 }
 
 #[test]
+fn offscreen_panel_contract_is_wired_to_host() -> Result<(), Denial> {
+    let out = Command::new(concat!(env!("OUT_DIR"), "/hex-cua-ax"))
+        .arg("panel-contract")
+        .env_clear()
+        .output()
+        .map_err(|_| Denial::Offline)?;
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"panel-contract 14\n");
+
+    // Also pin the AppKit wiring that a value-only test cannot instantiate.
+    let host = include_str!("../../native/Host.swift")
+        .split_whitespace()
+        .collect::<String>();
+    for required in [
+        "app.setActivationPolicy(PanelGuard.policy),app.activationPolicy()==PanelGuard.policy",
+        "panel=FixturePanel(contentRect:rect,styleMask:PanelGuard.style,",
+        "overridevarcanBecomeKey:Bool{false}",
+        "overridevarcanBecomeMain:Bool{false}",
+        "panel.ignoresMouseEvents=true",
+        "NSApplication.willBecomeActiveNotification",
+        "safety.accepts(.init(policy:app.activationPolicy(),style:panel.styleMask,active:app.isActive,",
+        "guardself.safe(ordered:false)else{exit(4)}self.panel.orderBack(nil)guardself.safe()",
+        "if!self.safe(){self.panel.orderOut(nil)",
+    ] {
+        assert!(host.contains(required), "missing host guard: {required}");
+    }
+    Ok(())
+}
+
+#[test]
 fn compiled_host_contract_and_controller_agree() -> Result<(), Denial> {
     // The contract branch exits before any NSApplication or AX client exists.
     let out = Command::new(concat!(env!("OUT_DIR"), "/hex-cua-ax"))
