@@ -68,6 +68,9 @@ pub trait ToolPort: RuntimeHost {
 }
 
 pub struct TurnRuntime {
+    // A Composer lane is consumed by compose_blocking. Never commit its
+    // provisional JSON to the conversation or the reducer's text history.
+    pub(crate) draft: Option<Box<live::DraftBuffer>>,
     state: SwitchoverState,
     active: Option<RequestId>,
     requests: HashMap<RequestId, Request>,
@@ -77,6 +80,7 @@ impl TurnRuntime {
     /// Fresh lane. Crash recovery requires host restoration of request and action bindings.
     pub fn new(state: SwitchoverState) -> Self {
         Self {
+            draft: None,
             state,
             active: None,
             requests: HashMap::new(),
@@ -308,6 +312,9 @@ impl TurnRuntime {
                     incomplete: *basis != hex_core::CounterBasis::Final,
                     observed_at: h.timestamp(),
                 };
+                if live && let Some(draft) = &mut self.draft {
+                    let _ = draft.usage.ingest(delta.clone());
+                }
                 Input::LateUsage { epoch, delta }
             }
             Payload::ReceiptConfirmed(key, receipt) => {
@@ -343,7 +350,20 @@ impl TurnRuntime {
                 }
             }
             _ if !live => return Ok(()),
+            Payload::ToolArgumentsDelta { .. }
+            | Payload::ToolObserved(_)
+            | Payload::Intent { .. }
+                if self.draft.is_some() =>
+            {
+                return Err(AgentError::Denied);
+            }
+            Payload::ThinkingDelta(_) | Payload::Citation(_) if self.draft.is_some() => {
+                return Ok(());
+            }
             Payload::Delta(k, text) | Payload::Snapshot(k, text) => {
+                if self.draft.is_some() && r.items.len() >= 64 && !r.items.contains_key(k) {
+                    return Err(AgentError::TooLarge);
+                }
                 let prev = r.items.entry(k.clone()).or_default();
                 let delta = if matches!(event.payload, Payload::Snapshot(..)) {
                     text.strip_prefix(prev.as_str())
@@ -354,6 +374,9 @@ impl TurnRuntime {
                 prev.push_str(delta);
                 if delta.is_empty() {
                     return Ok(());
+                }
+                if let Some(draft) = &mut self.draft {
+                    return draft.append(delta);
                 }
                 r.first_text.get_or_insert(now);
                 r.speed.generation_started(now);

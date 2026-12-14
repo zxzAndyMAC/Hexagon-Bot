@@ -34,6 +34,14 @@ pub struct Installation {
     identity: (u64, u64, i64, i64),
 }
 impl Installation {
+    pub(super) fn draft_source(&self) -> DraftSource {
+        match self.engine {
+            Engine::Codex => DraftSource::Codex,
+            Engine::Agy => DraftSource::Agy,
+            #[cfg(test)]
+            Engine::Fixture(_) => DraftSource::Fixture,
+        }
+    }
     #[cfg(test)]
     pub(super) fn fixture(script: &'static str) -> Result<Self> {
         Self::pin(Engine::Fixture(script))
@@ -156,6 +164,9 @@ impl Drop for Group {
             // A group probe can be inconclusive while descendants are exiting.
             // After wait, only observe. Never signal again, even on an error.
             let probe = if status.is_some() {
+                if !self.verified {
+                    break Cleanup::Unknown;
+                }
                 match killpg(self.id, None) {
                     Err(Errno::ESRCH) => break Cleanup::Confirmed,
                     Err(_) => Cleanup::Unknown,
@@ -178,6 +189,19 @@ impl Drop for Group {
     }
 }
 
+// Match the restricted probe's workspace contract. The host still owns
+// isolation of the CLI itself, including access outside this directory.
+fn check_draft_workspace(path: &Path) -> Result<()> {
+    let metadata = path.symlink_metadata().map_err(|_| Denied)?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o222 != 0
+        || path.read_dir().map_err(|_| Denied)?.next().is_some()
+    {
+        return Err(Denied);
+    }
+    Ok(())
+}
+
 impl<H: LiveHost> LiveTurn<'_, H> {
     pub(super) async fn native(
         &mut self,
@@ -187,6 +211,9 @@ impl<H: LiveHost> LiveTurn<'_, H> {
     ) -> Result<()> {
         let cwd = self.host.workspace(&self.session.spec.run)?;
         let mut cmd = profile.command(Path::new(&cwd))?;
+        if self.lane.draft.is_some() {
+            check_draft_workspace(Path::new(&cwd))?;
+        }
         let acp = self.session.awaiting_initialize();
         match (profile.engine, acp) {
             (Engine::Codex, false) => {
@@ -257,7 +284,11 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             }
             let count = stdout.read(&mut *buf).await.map_err(|_| Unavailable)?;
             if count == 0 {
-                return self.eof();
+                self.eof()?;
+                if self.session.terminal() != Some(&Stop::Completed) {
+                    return Ok(());
+                }
+                break;
             }
             self.feed(&buf[..count])?;
             if self.session.terminal().is_some() {
@@ -283,6 +314,10 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         })
         .await;
+        drop(group);
+        if self.lane.draft.is_some() {
+            check_draft_workspace(Path::new(&cwd))?;
+        }
         Ok(())
     }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 
-fn clean(s: &str) -> bool {
+pub(crate) fn clean(s: &str) -> bool {
     if SecretRedactor::new().inspect(s).is_err() {
         return false;
     }

@@ -1,30 +1,45 @@
 # W15-LIVE-AGENT 接线与验收
 
-基于 `9abb030976f44ef00a884c11b4abcb8c76e425b7`。沿用 [W1A 的宿主事务与动作账本](W1A.md)。两个 L1 在工作区内各自只依赖 hex-core。这里只交付库、离线验证与 D25 受限探针。生产路由、预算、凭据保管、订阅状态、权限、持久化与 UI 仍属宿主。
+同步桥基于 `4debe0dcc30ce4af02fcf09a4c77340511b5959d`。沿用 [W1A 的宿主事务与动作账本](W1A.md)。两个 L1 在工作区内各自只依赖 hex-core。这里只交付库、离线验证与 D25 受限探针。生产路由、预算、凭据保管、订阅状态、权限、持久化与 UI 仍属宿主。
 
 ## W15-DAEMON-LIVE
 
-在开启 I/O 和时间驱动的 Tokio 运行时上，每次请求持有独立的 lane、host、取消令牌和观察值。适合单写者的本地任务。同步回调必须有界，避免在回调中等待网络、外部进程或审批。
+`hex_agent::live::LiveTurn<'_, H>`（`H: LiveHost`）提供 `pub fn run_blocking(self, observed: &mut Observation) -> hex_agent::Result<Stop>`。daemon 在专用同步工作线程上创建并借用 lane 和 host，控制面和 SQLite 单写者保持可调度。不要在处理取消的同一个队列里阻塞。每次调用用锁定的 Tokio 1.54.2 创建一个开启 I/O 和时间驱动的 current-thread 运行时，直接 `block_on(self.run(observed))`。借用无需 Send 或 'static，daemon 无需引入 Tokio。同步回调必须有界，避免在回调中等待网络、外部进程或审批。
 
 ```rust
 use hex_agent::{AgentDriver, Attribution, OpenSpec, Result, Stop, TurnRuntime};
 use hex_agent::live::{LiveHost, Observation, TurnCancel};
 
-async fn committed_start<H: LiveHost>(
+// 控制面先把 control 按请求 ID 和完整栅栏登记，再把 worker 发给工作线程。
+fn tokens() -> (TurnCancel, TurnCancel) {
+    let control = TurnCancel::default();
+    let worker = control.clone();
+    (control, worker)
+}
+
+fn committed_start<H: LiveHost>(
     lane: &mut TurnRuntime, host: &mut H, driver: &dyn AgentDriver,
     spec: OpenSpec, attribution: Attribution, cancel: TurnCancel,
     observation: &mut Observation,
 ) -> Result<Stop> {
     lane.open_live(host, driver, spec, attribution, cancel)?
-        .run(observation).await
+        .run_blocking(observation)
 }
+
+// 在控制面事务写入停止墓碑后调用。无需等工作线程下一次读包。
+fn interrupt(control: &TurnCancel) { control.cancel(); }
 ```
+
+`open_live` 收到预取消或已使用的令牌会返回 `Err(AgentError::Stale)`，不会提交传输。打开后、运行前或在途取消通常返回 `Ok(Stop::Cancelled)`。控制面先查本请求令牌，不能把所有 Stale 当成用户取消。已提交的协议终态在原生排空期间仍有效，迟到的取消只结束排空，不再发布第二个终态。宿主 CAS、清理和提交错误仍需单独处理。`Observation` 记录尝试提交、HTTP 状态及原生提示写入情况，不证明远端已执行或未执行。
+
+运行时创建失败返回 `AgentError::Unavailable`，已进入 Tokio 则返回 `AgentError::Incompatible`，异步宿主继续使用 `turn.run(observation).await`。超时为 `AgentError::Timeout`，拒绝授权或回显为 `Denied`，非法帧为 `InvalidFrame`，正常解析的供应商错误保留 `Stop::Failed(fault)`。每次调用后丢弃运行时，关闭等待上限 100 ms。系统已启动的阻塞 DNS 查询不能强制打断，可能在返回后自行结束。桥本身不创建常驻工作线程。宿主在收尾时回收自身工作线程和取消登记。
 
 1. 先提交 `lane.control(host, DecisionInput::Start)`。只消费已提交的 StartAttempt。用平台安全熵引导 PlatformHandlePair，按已预留的 run、账号、模型、端点、成员版本和胶囊签发 RunRef 及 HTTP 专用 SecretHandle。禁止把明文放入 OpenSpec、事件、环境或命令行。
 2. `LiveHost: RuntimeHost` 复用 `AgentHostPort`。claim_start 原子消费启动权。send 只向本次 run 的有界队列写入 Outbound。bind 在检查签验对、当前栅栏、权限、预算、已固定安装或供应商与凭据绑定后，一次性返回 Transport。take 按 run 和完整 fence 重新检查并出队，无数据返回 None。切勿同时在 send 做网络提交。关闭后丢弃队列，取消只针对旧 run。
 3. HTTP 用 `Transport::Http(HttpBinding::https(api, approved_endpoint, credential)?)`。完整 HTTPS 端点由宿主管理，禁止模型指定或从任意输入拼接。按协议注入敏感请求头，系统 TLS 校验，不跟随重定向，不使用代理、连接复用或客户端重试。HTTP 明文仅 `loopback` 数字回环地址与固定合成凭据。HTTP 头、URL、正文、工具参数、原始错误和子进程输出禁止日志、trace、附件或遥测。SecretRedactor 拒绝的摘要直接丢弃。回显防护按解析后的单个字段匹配，宿主仍须检查拼接后的数据和最终发布面。
 4. Unix 原生驱动固定 `CliBackend(CliVersion::CodexExecV1)` 配 `Transport::Native(Installation::codex()?)`，或 `AcpBackend { initialize_id: 1, load_session: None }` 配 `Installation::agy()?`。仅支持用户本地固定安装，拒收自定义程序、argv、PID、环境。宿主先核验签名、版本、安装指纹及工作区，驱动在启动前复核规范路径和文件身份。不给原生后端 SecretHandle。CLI 只读沙箱、临时会话、忽略用户配置和规则。ACP 沙箱、关闭遥测，不宣告文件系统能力，拒绝权限请求，无自动认证、静默降级或自动恢复。对端仍有本机用户权限，沙箱参数和 cwd 不能证明完整隔离。需要强隔离时拒绝使用此入口。
 5. `RuntimeHost::commit` 同一事务 CAS 完整栅栏，保存状态、事件序号与 outbox，再发布。实时路径复用 Session → LanePort → TurnRuntime → SwitchoverFsm。每个 chunk 到达即解析，保留 UTF-8、CRLF、跨包行、多行 data 的边界。每行和 SSE 数据上限 256 KiB，工具同时最多 64 个，增量参数合计最多 1 MiB。无协议终帧的 EOF 为 Interrupted，绝不能据此推断额度耗尽。
+6. 在回调里将 `DomainEffect::EmitVisibleText { text, .. }` 的已去重增量发到事件通道，`RecordUsage { delta, late_fenced }` 交账本。按 `Payload::Terminal(stop)` 和 reducer 状态关闭本次尝试，按 `TurnTerminated` 发布 Turn 终态。函数返回值只用于收尾，不再拼接正文、扣费或发布终态。`ThinkingDelta` 单独处理。工具参数仅作进度，Intent 仍须验证并走 `execute_once`。
 
 ### 取消和清理
 
@@ -43,7 +58,35 @@ Codex 从 stdin 读至 EOF。ACP 按 JSON-RPC 数值 ID 等待 initialize 和 se
 
 ## W15-COMPOSER-LIVE
 
-受限草案使用 `DirectLlmBackend { api: Api::OpenAiChat, model, max_tokens, tools: vec![] }` 接上面的 committed_start。沿用独立的授权、预算与归因。只用 DomainEffect::EmitVisibleText 追加预览。Payload::Delta 和 Snapshot 经运行时转成 TextDelta，禁止二次拼接。ThinkingDelta 单独显示，ToolArgumentsDelta 仅为进度。Intent 检查完整 JSON 对象、调用身份、允许名称、已收到的参数快照一致性及 schema 子集。支持 type、properties、required、additionalProperties 布尔值、items、enum、const、title、description，未知约束拒绝。宿主仍须校验完整业务 schema 并走 execute_once 一次许可。此 pump 不执行工具。只有成功终帧后通过受限草案验证才能交给人工确认。
+同步入口为 `hex_agent::live::compose_blocking<H: LiveHost>(lane: TurnRuntime, host: &mut H, request: DraftRequest, cancel: TurnCancel, observed: &mut Observation) -> hex_agent::Result<DraftOutcome>`。每份草稿独占并消费一个已经提交 Start 的 lane。使用单独的 AuthGate、预算和归因，在绑定前将非敏感 prompt 和草稿种类封入胶囊。禁止事后替换目标或复用会话。
+
+```rust
+use hex_agent::{Api, Attribution, HandoffCapsule, OpenSpec, Result, TurnRuntime};
+use hex_agent::live::{compose_blocking, DraftBackend, DraftKind, DraftOutcome,
+                      DraftRequest, LiveHost, Observation, TurnCancel};
+
+// input 为本次新草稿的空白上下文，宿主在授权前填写并封存。
+fn draft_prompt(mut input: hex_core::HandoffCapsuleInput, prompt: &str,
+                kind: DraftKind) -> HandoffCapsule {
+    input.goal = prompt.into();
+    input.constraints = vec![kind.instruction().into()];
+    HandoffCapsule::build(input)
+}
+
+// spec.prompt 是上面封存的胶囊，model 来自已获准的槽位。
+fn generate<H: LiveHost>(lane: TurnRuntime, host: &mut H, spec: OpenSpec,
+    attribution: Attribution, kind: DraftKind, model: String,
+    worker: TurnCancel, observed: &mut Observation) -> Result<DraftOutcome> {
+    let backend = DraftBackend::Direct { api: Api::OpenAiChat, model, max_tokens: 1024 };
+    let request = DraftRequest { spec, kind, backend, attribution };
+    compose_blocking(lane, host, request, worker, observed)
+}
+```
+
+- `DraftKind::Bot` 只接收一个成员，`Group` 接收 2 至 16 个成员及群名。`spec.prompt.goal` 最多 2048 字节。Direct 的工具列表固定为空。Unix 也可选 `DraftBackend::Codex` 或 `DraftBackend::Agy`，按上文绑定安装，使用独立只读空目录，拒绝工具事件和写权限，要求退出码 0、leader 已回收且组空。宿主负责目录的独占、隔离和删除，无法保证隔离时不要授权原生后端。
+- 正文仅在请求内按增量和快照合并，最多 64 KiB，最多 64 个文本项。私有草稿、思考和引用不进入宿主正文事件或 reducer 的可见历史。用量和协议终态仍实时提交，协议 Completed 不代表 DraftReady。只在 `Ok(DraftOutcome::Ready(draft))` 时读取 `draft.proposal` 的 `title`、`members[].name`、`members[].soul`、`rationale`。宿主分配 ID、只读权限、推荐槽位和群策略，复核成员、绑定代次、SecretRedactor 及人工确认。禁止持久化原始模型输出。
+- `draft.source` 据实际绑定返回 `DraftSource::Https(api)`、`Codex`、`Agy` 或 `Fixture`。回环和模拟子进程不能算真实在线。`backend_id`、`request_id` 可关联预留，`requested_model` 只记录 Direct 请求模型，不能证明供应商实际路由。`usage: Option<hex_core::TokenCounts>` 来自同请求精确终值，缺失保持 None，ACP 上下文占用不计费。不得再次入账。
+- `CancelComposerDraft` 按 draft ID 查同一令牌，在单写者写墓碑后调用 `control.cancel()`。预取消及在途取消返回 `Ok(DraftOutcome::Stopped(Stop::Cancelled))`，其他非成功终帧返回 `Stopped(stop)`。校验错误、异常退出或无法证明回收均不交付草稿。宿主只允许仍处于 Generating 的同代记录提交 DraftReady，取消与完成竞争以持久化 CAS 为准。不得执行迟到效果、自动降级或重放未决写。
 
 ## 双平面计量
 
