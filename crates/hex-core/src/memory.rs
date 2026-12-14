@@ -1108,6 +1108,75 @@ fn is_valid_code_type_annotation(val_start: &str) -> bool {
     })
 }
 
+fn is_canonical_rfc4122_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, &b)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn is_session_id_key(key: &str) -> bool {
+    matches!(key, "session_id" | "session-id" | "sessionid")
+}
+
+fn is_in_cookie_header_context(lower: &str, pos: usize, is_colon: bool) -> bool {
+    let line_start = lower[..pos].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let line_prefix = &lower[line_start..pos];
+    for header_key in ["set-cookie", "set_cookie", "cookie"] {
+        let mut search = 0usize;
+        while let Some(rel) = line_prefix[search..].find(header_key) {
+            let kpos = search + rel;
+            let boundary_ok = kpos == 0
+                || (!line_prefix.as_bytes()[kpos - 1].is_ascii_alphanumeric()
+                    && line_prefix.as_bytes()[kpos - 1] != b'_');
+            if boundary_ok {
+                let after = strip_optional_quote_token(&line_prefix[kpos + header_key.len()..])
+                    .trim_start_matches([' ', '\t']);
+                let after_sep = if let Some(rest) = after.strip_prefix(':') {
+                    (!rest.starts_with(':')).then_some(rest)
+                } else if let Some(rest) = after.strip_prefix('=') {
+                    (!rest.starts_with(['=', '>'])).then_some(rest)
+                } else {
+                    None
+                };
+                if let Some(val_prefix) = after_sep {
+                    let closed_object = val_prefix.contains(['}', ']']);
+                    let separated_json_field = is_colon && val_prefix.contains(',');
+                    if !closed_object && !separated_json_field {
+                        return true;
+                    }
+                }
+            }
+            search = kpos + header_key.len();
+        }
+    }
+    false
+}
+
+fn is_in_url_context(text: &str, pos: usize) -> bool {
+    if pos > 0 && matches!(text.as_bytes()[pos - 1], b'?' | b'&' | b'#') {
+        return true;
+    }
+    let before = &text[..pos];
+    let tok_start = before
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| is_url_stop_char(c))
+        .map_or(0, |(idx, c)| idx + c.len_utf8());
+    let token_prefix = &before[tok_start..];
+    token_prefix.contains("://")
+        || token_prefix.contains('?')
+        || token_prefix.contains('#')
+        || token_prefix.contains('&')
+}
+
 fn is_cookie_header_key(key: &str) -> bool {
     matches!(key, "cookie" | "set-cookie" | "set_cookie")
 }
@@ -1175,6 +1244,7 @@ fn detect_credential_assignment(text: &str) -> Option<&'static str> {
         "apikey",
         "passwd",
         "cookie",
+        "session",
         "secret",
         "token",
         "pwd",
@@ -1240,9 +1310,9 @@ fn detect_credential_assignment(text: &str) -> Option<&'static str> {
                     return Some(key);
                 }
 
-                let (val, val_quoted) =
-                    if let Some((quoted, _tail)) = extract_quoted_value(val_start) {
-                        (quoted, true)
+                let (val, val_quoted, val_tail, raw_had_trailing_bs) =
+                    if let Some((quoted, tail)) = extract_quoted_value(val_start) {
+                        (quoted, true, tail, false)
                     } else {
                         let end = val_start
                             .bytes()
@@ -1253,7 +1323,7 @@ fn detect_credential_assignment(text: &str) -> Option<&'static str> {
                             .count();
                         let raw_val = &val_start[..end];
                         let trimmed = raw_val.trim_end_matches('\\');
-                        (trimmed, false)
+                        (trimmed, false, &val_start[end..], raw_val.ends_with('\\'))
                     };
 
                 if val.len() >= 3 {
@@ -1271,8 +1341,23 @@ fn detect_credential_assignment(text: &str) -> Option<&'static str> {
                         && !crossed_newline
                         && key_allows_type_annotation
                         && is_valid_code_type_annotation(val_start);
+                    // W2-SEC-FIX-CORE-UUID: Allow canonical 36-char RFC-4122/RFC-9562 UUIDs ONLY
+                    // on `session_id` / `session-id` / `sessionid` outside `Cookie:` / `Set-Cookie:`
+                    // headers and outside URL query/fragment contexts so D20 structured JSON logs
+                    // pass without weakening P1-2 protections; scanning continues for later secrets.
+                    let val_boundary_ok = val_tail.as_bytes().first().is_none_or(|b| {
+                        b.is_ascii_whitespace()
+                            || matches!(b, b',' | b';' | b'}' | b']' | b')' | b'"' | b'\'' | b'\\')
+                    });
+                    let benign_session_uuid = is_session_id_key(key)
+                        && (!crossed_newline || val_quoted)
+                        && !raw_had_trailing_bs
+                        && val_boundary_ok
+                        && is_canonical_rfc4122_uuid(val)
+                        && !is_in_cookie_header_context(&lower, pos, is_colon)
+                        && !is_in_url_context(text, pos);
 
-                    if !nested_yaml_key && !benign_literal && !benign_type {
+                    if !nested_yaml_key && !benign_literal && !benign_type && !benign_session_uuid {
                         return Some(key);
                     }
                 }
@@ -2322,6 +2407,105 @@ mod tests {
 
         // Dropping SecretRedactor runs Drop cleanly without panic
         drop(redactor);
+    }
+
+    #[test]
+    fn redactor_allows_canonical_rfc4122_uuid_on_session_id() {
+        let redactor = SecretRedactor::new();
+
+        // Direct helper boundaries
+        assert!(is_canonical_rfc4122_uuid(
+            "550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(is_canonical_rfc4122_uuid(
+            "550E8400-e29b-41d4-A716-446655440000"
+        ));
+        assert!(!is_canonical_rfc4122_uuid(
+            "550e8400e29b41d4a716446655440000"
+        ));
+        assert!(!is_canonical_rfc4122_uuid(
+            "550e8400-e29b-41d4-a716-446655440000_extra"
+        ));
+        assert!(!is_canonical_rfc4122_uuid(
+            "550e8400-e29b-41d4-a716-44665544000g"
+        ));
+        assert!(!is_canonical_rfc4122_uuid(
+            " 550e8400-e29b-41d4-a716-446655440000"
+        ));
+
+        // Allowed: D20 JSON, escaped JSON, mixed-case / kebab / compact session_id variants,
+        // and standalone canonical UUIDs (lowercase, uppercase, mixed-case).
+        let allowed_vectors = [
+            r#"{"ts_ms":1734190000000,"kind":"dispatch","session_id":"550e8400-e29b-41d4-a716-446655440000","msg":"timeout"}"#,
+            r#"{\"session_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"ok\":true}"#,
+            r#"{"session_id": "550E8400-e29b-41d4-A716-446655440000"}"#,
+            r#"{"session-id": "01950a3e-7f2c-7b1a-9d8e-3c4b5a6f7e8d"}"#,
+            r#"{"sessionid": "550e8400-e29b-41d4-a716-446655440000"}"#,
+            r#""session_id": "550E8400-e29b-41d4-A716-446655440000""#,
+            r#""session-id": "01950a3e-7f2c-7b1a-9d8e-3c4b5a6f7e8d""#,
+            r#""sessionid": "550e8400-e29b-41d4-a716-446655440000""#,
+            "550e8400-e29b-41d4-a716-446655440000",
+            "550E8400-e29b-41d4-A716-446655440000",
+            "550E8400-E29B-41D4-A716-446655440000",
+        ];
+        for vec in allowed_vectors {
+            assert_eq!(
+                redactor.inspect(vec),
+                Ok(()),
+                "expected Ok(()) for canonical session_id UUID vector: {vec}"
+            );
+        }
+    }
+
+    #[test]
+    fn redactor_rejects_session_id_security_regressions_and_uuid_canaries() {
+        let redactor = SecretRedactor::new();
+
+        // Strictly rejected: non-UUID tokens, invalid UUIDs, subsequent secrets on same line,
+        // Cookie/Set-Cookie headers, URL query/fragment params, and non-session_id keys.
+        let rejected_vectors = [
+            // Opaque non-UUID session token
+            r#"{"session_id":"opaque_session_secret_9a8b7c6d"}"#,
+            // UUID with extra suffix & 32-char unhyphenated hex & non-hex char
+            r#"{"session_id":"550e8400-e29b-41d4-a716-446655440000_extra"}"#,
+            r#"{"session_id":"550e8400e29b41d4a716446655440000"}"#,
+            r#"{"session_id":"550e8400-e29b-41d4-a716-44665544000g"}"#,
+            r#"{"session_id":"550e8400-e29b-41d4-a716-446655440000"extra}"#,
+            // Valid UUID session_id followed by a real secret in the SAME JSON object
+            r#"{"session_id":"550e8400-e29b-41d4-a716-446655440000","api_key":"live_9x8y7z6w5v4u"}"#,
+            r#"{"session_id":"550e8400-e29b-41d4-a716-446655440000","nested":{"session_id":"opaque_secret_9988"}}"#,
+            // Cookie & Set-Cookie headers with UUID MUST remain rejected
+            "Cookie: session_id=550e8400-e29b-41d4-a716-446655440000",
+            "Cookie: a=1; session_id=550e8400-e29b-41d4-a716-446655440000",
+            "Cookie: theme=dark; session_id=550e8400-e29b-41d4-a716-446655440000",
+            "Set-Cookie: session_id=550e8400-e29b-41d4-a716-446655440000; HttpOnly",
+            r#"{"Cookie":"session_id=550e8400-e29b-41d4-a716-446655440000"}"#,
+            // URL query & fragment with UUID MUST remain rejected
+            "https://example.com/?session_id=550e8400-e29b-41d4-a716-446655440000",
+            "https://example.com/#session_id=550e8400-e29b-41d4-a716-446655440000",
+            "/api/v1?session_id=550e8400-e29b-41d4-a716-446655440000",
+            "/api/v1#session_id=550e8400-e29b-41d4-a716-446655440000",
+            // Other keys with UUID values MUST remain rejected
+            r#"{"api_key":"550e8400-e29b-41d4-a716-446655440000"}"#,
+            r#"{"secret":"550e8400-e29b-41d4-a716-446655440000"}"#,
+            r#"{"token":"550e8400-e29b-41d4-a716-446655440000"}"#,
+            r#"{"session":"550e8400-e29b-41d4-a716-446655440000"}"#,
+        ];
+        for vec in rejected_vectors {
+            assert!(
+                redactor.inspect(vec).is_err(),
+                "expected Err(...) rejection for vector: {vec}"
+            );
+        }
+
+        // Registered UUID canary MUST still be rejected even on session_id
+        let mut canary_redactor = SecretRedactor::new();
+        canary_redactor.register_canary("550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(
+            canary_redactor
+                .inspect(r#"{"session_id":"550e8400-e29b-41d4-a716-446655440000"}"#),
+            Err(SecretFinding::CanaryMarker)
+        );
     }
 
     #[test]
