@@ -40,7 +40,7 @@ impl ApiStream {
     fn provider(&self) -> Provider {
         match self.api {
             Api::OpenAiResponses => Provider::OpenAi,
-            Api::AnthropicMessages => Provider::Anthropic,
+            Api::AnthropicMessages => Provider::Claude,
         }
     }
     fn start_tool(&mut self, key: String, b: &Value) -> Result<()> {
@@ -159,7 +159,7 @@ impl ApiStream {
             (_, "error") => out.push(self.failure(v.get("error").unwrap_or(v))),
             (Api::OpenAiResponses, "response.failed") => {
                 if response["usage"].is_object() {
-                    out.push(usage(&response["usage"]))
+                    out.push(usage(&response["usage"], hex_core::CounterBasis::Final))
                 }
                 out.push(self.failure(&response["error"]));
             }
@@ -186,7 +186,7 @@ impl ApiStream {
             (Api::OpenAiResponses, "response.refusal.done") => self.stop = Stop::Refused,
             (Api::OpenAiResponses, "response.completed" | "response.incomplete") => {
                 if response["usage"].is_object() {
-                    out.push(usage(&response["usage"]))
+                    out.push(usage(&response["usage"], hex_core::CounterBasis::Final))
                 }
                 let stop = if ty == "response.incomplete" {
                     Stop::Truncated
@@ -197,7 +197,10 @@ impl ApiStream {
                 };
                 out.push(Terminal(stop))
             }
-            (Api::AnthropicMessages, "message_start") => out.push(usage(&v["message"]["usage"])),
+            (Api::AnthropicMessages, "message_start") => out.push(usage(
+                &v["message"]["usage"],
+                hex_core::CounterBasis::Cumulative,
+            )),
             (Api::AnthropicMessages, "content_block_start") => {
                 let b = &v["content_block"];
                 if b["type"] == "tool_use" {
@@ -223,7 +226,7 @@ impl ApiStream {
             }
             (Api::AnthropicMessages, "message_delta") => {
                 if v["usage"].is_object() {
-                    out.push(usage(&v["usage"]))
+                    out.push(usage(&v["usage"], hex_core::CounterBasis::Final))
                 }
                 self.stop = match v["delta"]["stop_reason"].as_str() {
                     Some("max_tokens") => Stop::Truncated,
@@ -255,6 +258,7 @@ pub struct Session {
     spec: OpenSpec,
     protocol: Protocol,
     prompt: String,
+    ready: bool,
     line: Vec<u8>,
     seq: u64,
     terminal: Option<Stop>,
@@ -267,16 +271,45 @@ impl Session {
         protocol: Protocol,
         first: Option<Outbound>,
     ) -> Result<Self> {
-        if (!spec.ready && !matches!(protocol, Protocol::Acp(_))) || !host.current(&spec.fence) {
+        spec.verify(host)?;
+        let b = &spec.backend;
+        let compatible = match &protocol {
+            Protocol::Cli(_) => {
+                b.transport == BackendTransport::Cli && b.execution_mode == Mode::Opaque
+            }
+            Protocol::Acp(_) => {
+                b.transport == BackendTransport::Acp && b.execution_mode == Mode::Opaque
+            }
+            Protocol::Api(_) => {
+                b.transport == BackendTransport::DirectLlm && b.execution_mode == Mode::HostMediated
+            }
+            Protocol::Fake(_) => {
+                b.execution_mode == Mode::HostMediated && spec.credential_ref.is_none()
+            }
+            Protocol::Display => spec.credential_ref.is_none(),
+        };
+        if spec.credential_ref.is_some() && !matches!(protocol, Protocol::Api(_)) {
             return Err(AgentError::Denied);
         }
-        host.claim_start(&spec.fence, spec.run)?;
-        let prompt = if spec.ready {
-            spec.prompt.render()?
+        if !compatible {
+            return Err(AgentError::Incompatible);
+        }
+        let ready = b.is_dispatch_ready(host.now());
+        if !ready
+            && (!matches!(protocol, Protocol::Acp(_))
+                || b.installation != hex_core::InstallationAxis::Available
+                || spec.credential_ref.is_some())
+        {
+            return Err(AgentError::Denied);
+        }
+        let prompt = if ready {
+            render(&spec.prompt, host.redactor())?
         } else {
             String::new()
         };
+        host.claim_start(&spec)?;
         let s = Self {
+            ready,
             spec,
             protocol,
             prompt,
@@ -294,15 +327,28 @@ impl Session {
         Self::start(spec, host, Protocol::Display, None)
     }
     fn send(&self, h: &mut dyn AgentHostPort, io: Outbound) -> Result<()> {
+        h.verifier()
+            .verify_run_ref(&self.spec.run)
+            .map_err(|_| AgentError::Denied)?;
         h.send(
-            self.spec.run,
+            &self.spec.run,
             &self.spec.fence,
-            self.spec.credential_ref.as_ref(),
+            if matches!(io, Outbound::Http(_)) {
+                self.spec.credential_ref.as_ref()
+            } else {
+                None
+            },
             io,
         )
     }
     pub fn awaiting_initialize(&self) -> bool {
         matches!(&self.protocol,Protocol::Acp(a) if a.phase==Phase::Initialize && self.terminal.is_none())
+    }
+    pub fn backend(&self) -> &AgentBackend {
+        &self.spec.backend
+    }
+    pub fn dispatch(&self) -> &TurnDispatch {
+        &self.spec.fence
     }
     pub fn terminal(&self) -> Option<&Stop> {
         self.terminal.as_ref()
@@ -315,7 +361,7 @@ impl Session {
         if stale
             && !matches!(
                 payload,
-                Payload::Usage { .. } | Payload::ReceiptConfirmed(_) | Payload::WriteUnknown(_)
+                Payload::Usage { .. } | Payload::ReceiptConfirmed(..) | Payload::WriteUnknown(_)
             )
         {
             return Ok(());
@@ -352,6 +398,10 @@ impl Session {
         Ok(())
     }
     pub fn feed(&mut self, h: &mut dyn AgentHostPort, bytes: &[u8]) -> Result<()> {
+        if h.now().as_u64() >= self.spec.deadline_ms && self.terminal.is_none() {
+            self.abort(h, Stop::Interrupted)?;
+            return Err(AgentError::Timeout);
+        }
         if matches!(self.protocol, Protocol::Display) {
             return Ok(());
         }
@@ -363,6 +413,9 @@ impl Session {
             }
             if matches!(b, b'\r' | b'\n') {
                 if let Err(error) = self.flush(h) {
+                    if self.awaiting_initialize() {
+                        self.spec.backend.record_acp_failure("initialize failed");
+                    }
                     self.emit(h, Payload::Terminal(Stop::Interrupted))?;
                     return Err(error);
                 }
@@ -382,11 +435,15 @@ impl Session {
             Protocol::Api(api) => api.line(line)?,
             _ if line.is_empty() => vec![],
             Protocol::Acp(a) => {
+                let initializing = a.phase == Phase::Initialize;
                 let (frames, next) = a.receive(
                     &serde_json::from_str(line).map_err(|_| InvalidFrame)?,
                     &self.prompt,
                 )?;
-                if !self.spec.ready {
+                if initializing && a.phase != Phase::Initialize {
+                    self.spec.backend.record_acp_initialize_ok();
+                }
+                if !self.ready {
                     if !matches!(a.phase, Phase::Initialize) {
                         a.phase = Phase::Inspected
                     }
@@ -469,7 +526,23 @@ pub struct FakeAgentBackend {
     pub open_error: Option<AgentError>,
 }
 impl FakeAgentBackend {
-    pub fn write_unknown(call: u64, at: u64) -> Self {
+    /// Deterministic control frame, using the same parser as HTTP errors.
+    pub fn quota_429(at: u64) -> Self {
+        Self {
+            script: vec![(
+                at,
+                Payload::Terminal(Stop::Failed(control_signal(
+                    Provider::OpenAi,
+                    429,
+                    "insufficient_quota",
+                    "",
+                    None,
+                ))),
+            )],
+            open_error: None,
+        }
+    }
+    pub fn write_unknown(call: ActionKey, at: u64) -> Self {
         Self {
             script: vec![
                 (at, Payload::WriteUnknown(call)),
@@ -479,13 +552,13 @@ impl FakeAgentBackend {
         }
     }
 }
-impl AgentBackend for FakeAgentBackend {
+impl AgentDriver for FakeAgentBackend {
     fn mode(&self) -> Mode {
         Mode::HostMediated
     }
     fn open(&self, spec: OpenSpec, h: &mut dyn AgentHostPort) -> Result<Session> {
         if let Some(e) = self.open_error {
-            h.claim_start(&spec.fence, spec.run)?;
+            Session::start(spec, h, Protocol::Fake(VecDeque::new()), None)?;
             return Err(e);
         }
         let mut script = self.script.clone();

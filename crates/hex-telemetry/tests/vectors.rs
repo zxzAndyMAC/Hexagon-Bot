@@ -1,6 +1,10 @@
-use hex_core::{AttemptEpoch, BotId, DeterministicIdGen, SessionId, TurnId};
+mod support;
+use hex_core::{
+    BasisPoints, CounterBasis as Basis, MeasurementSource as SourceKind, SampleId, TokenCounts,
+};
 use hex_telemetry::{local, quota::*, timing::*, usage::*};
 use serde_json::{Value, json};
+use support::*;
 type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn num(v: &Value) -> Check<u64> {
     v.as_u64().ok_or_else(|| "invalid number".into())
@@ -9,9 +13,7 @@ fn word(v: &Value) -> Check<&str> {
     v.as_str().ok_or_else(|| "invalid string".into())
 }
 fn run(id: &str) -> Check {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../hex-agent/tests/fixtures/z0-agent-vectors.json"
-    ))?;
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/z0-agent-vectors.json"))?;
     assert_eq!(fixture["schema_version"], 1);
     assert_eq!(fixture["fixture"], "Z0-AGENT");
     let cases = fixture["cases"].as_array().ok_or("cases")?;
@@ -51,31 +53,6 @@ vectors!(
     t01, t02, t03, t04, t05, t06, t07, t08, t09, t10, t11, t12, t13, t14, t15
 );
 
-fn request(name: &str) -> UsageRecord {
-    let mut ids = DeterministicIdGen::new(1, 1);
-    UsageRecord {
-        host: 1,
-        billing_scope: 1,
-        session_id: SessionId::generate(&mut ids),
-        bot_id: BotId::generate(&mut ids),
-        turn_id: TurnId::generate(&mut ids),
-        epoch: AttemptEpoch::initial(),
-        attempt: 1,
-        request: name.into(),
-        counter_domain: 0,
-    }
-}
-fn scope(name: &str) -> BillingScope {
-    let (host, account) = name.split_once(':').unwrap_or(("local", name));
-    BillingScope {
-        host: if host == "local" { 1 } else { 2 },
-        account_key: account.bytes().next().map(u64::from),
-        provider: 1,
-        project: 1,
-        pool_kind: 1,
-        model_set: 1,
-    }
-}
 struct Probe {
     calls: usize,
 }
@@ -96,55 +73,56 @@ fn rate(r: Option<f64>) -> Value {
 }
 fn telemetry(g: &Value, events: &[&str]) -> Check<Value> {
     if let Some(name) = g["request"].as_str() {
-        let key = request(name);
+        let mut key = request(name);
         let mut meter = UsageProjector::default();
         let mut before = None;
         let mut adjustment = None;
         let mut counts = None;
         for (seq, event) in events.iter().enumerate() {
             let (basis, quality, value) = match event.split(':').collect::<Vec<_>>().as_slice() {
-                ["cum", n] => (Basis::Cumulative, Quality::Protocol, n.parse()?),
-                ["final", n] => (Basis::Final, Quality::Protocol, n.parse()?),
+                ["cum", n] => (Basis::Cumulative, SourceKind::Exact, n.parse()?),
+                ["final", n] => (Basis::Final, SourceKind::Exact, n.parse()?),
                 ["invoice", n] => {
-                    before = Some(meter.total(&key));
-                    (Basis::Final, Quality::Invoice, n.parse()?)
+                    before = Some(meter.ledger().total_output_tokens());
+                    (Basis::InvoiceAdjustment, SourceKind::Exact, n.parse()?)
                 }
-                ["observed_only", n] => (Basis::Final, Quality::Observed, n.parse()?),
+                ["observed_only", n] => (Basis::Cumulative, SourceKind::ObservedLocal, n.parse()?),
                 ["native_final" | "reimport_native", n] => {
-                    (Basis::Final, Quality::Native, n.parse()?)
+                    (Basis::Final, SourceKind::Exact, n.parse()?)
                 }
                 ["final"] => {
-                    let c = Counts::inclusive(
-                        num(&g["input"])?,
-                        num(&g["cache_read_included"])?,
-                        num(&g["output"])?,
-                        num(&g["reasoning_included"])?,
-                    )
-                    .ok_or("counts")?;
-                    counts = Some(c);
-                    (Basis::Final, Quality::Protocol, c.total().try_into()?)
+                    key.counts = TokenCounts {
+                        input: Some(num(&g["input"])?),
+                        cache_read: Some(num(&g["cache_read_included"])?),
+                        output: Some(num(&g["output"])?),
+                        reasoning: Some(num(&g["reasoning_included"])?),
+                        cache_read_included_in_input: true,
+                        reasoning_included_in_output: true,
+                        ..Default::default()
+                    };
+                    counts = Some(key.counts.normalize());
+                    (Basis::Final, SourceKind::Exact, num(&g["output"])?)
                 }
                 _ => return Err(format!("unknown {event}").into()),
             };
-            adjustment = meter.ingest(
-                &key,
-                Sample {
-                    basis,
-                    quality,
-                    seq: seq as u64,
-                    value,
-                    source: quality as u64,
-                    replay: false,
-                },
+            key.sample_id = Some(SampleId::new(seq.to_string()));
+            key.basis = basis;
+            key.measurement_source = quality;
+            key.counts.output = Some(value);
+            adjustment = Some(
+                meter
+                    .ingest(key.clone())
+                    .map_err(|_| "meter")?
+                    .billable_output_delta,
             );
         }
-        let total = meter.total(&key);
+        let total = meter.ledger().total_output_tokens();
         return Ok(if let Some(c) = counts {
-            json!({"input_uncached":c.input,"total":total})
+            json!({"input_uncached":c.uncached_input,"total":meter.record(&key).ok_or("record")?.counts.normalize().total})
         } else if let Some(n) = before {
             json!({"before_invoice":n,"adjustment":adjustment,"total":total})
         } else {
-            json!({"total":total,"temporary":meter.temporary(&key)})
+            json!({"total":total,"temporary":meter.ledger().total_temporary_observed_output()})
         });
     }
     if let Some(ms) = g["dispatch_ms"].as_u64() {
@@ -248,41 +226,44 @@ fn telemetry(g: &Value, events: &[&str]) -> Check<Value> {
     }
     let target = scope(word(&g["scope"])?);
     if let Some(budget) = g["budget_units"].as_u64() {
-        // Independent single-writer fixture. Only reserve against a quantitative budget.
-        let mut held = std::collections::HashMap::new();
+        let mut ids = hex_core::DeterministicIdGen::new(1, 1);
+        let mut bots = std::collections::HashMap::new();
         let mut limits = QuotaBook::default();
-        limits.ingest(QuotaSnapshot::new(
+        limits.ingest(
+            Metric::Tokens,
+            snap(
+                target.clone(),
+                SourceKind::Exact,
+                Window {
+                    remaining_units: Some(budget),
+                    ..window(0)
+                },
+            ),
+        );
+        let view = limits.view(&target, at(0));
+        assert!(!view.hard_skip);
+        let mut held = hex_core::PoolBudget::new(
             target.clone(),
-            Source::Provider,
-            Window {
-                id: 1,
-                metric: Metric::Tokens,
-                duration_s: None,
-                reset_s: None,
-                observed_s: 0,
-                valid_until_s: 60,
-                remaining_bps: None,
-                remaining_units: Some(budget),
-                enforcement: Enforcement::Informational,
-            },
-        ));
+            view.available_units(Metric::Tokens)
+                .ok_or("unknown units")?,
+        );
         for event in events {
             let parts = event.split(':').collect::<Vec<_>>();
             let [bot, "reserve", amount] = parts.as_slice() else {
                 return Err("reservation".into());
             };
             let units = amount.parse::<u64>()?;
-            let view = limits.view(&target, 0);
-            if !view.hard_skip
-                && held.values().sum::<u64>() + units
-                    <= view
-                        .available_units(Metric::Tokens)
-                        .ok_or("unknown units")?
-            {
-                held.insert((target.clone(), *bot), units);
+            let id = *bots
+                .entry(*bot)
+                .or_insert_with(|| hex_core::BotId::generate(&mut ids));
+            if let Err(e) = held.reserve(id, units) {
+                assert!(matches!(
+                    e,
+                    hex_core::QuotaBudgetError::InsufficientUnits { .. }
+                ));
             }
         }
-        return Ok(json!({"reserved":held.values().sum::<u64>(),"admitted":held.len()}));
+        return Ok(json!({"reserved":held.reserved_units(),"admitted":held.admitted_count()}));
     }
     let mut now = g["now_s"].as_u64().unwrap_or_default();
     let mut book = QuotaBook::default();
@@ -290,98 +271,92 @@ fn telemetry(g: &Value, events: &[&str]) -> Check<Value> {
     let mut schedule = vec![];
     for event in events {
         let mut identity = target.clone();
-        let mut source = Source::Provider;
-        let mut w = Window {
-            id: 0,
-            metric: Metric::Subscription,
-            duration_s: None,
-            reset_s: None,
-            observed_s: now,
-            valid_until_s: now + 60,
-            remaining_units: None,
-            remaining_bps: None,
-            enforcement: Enforcement::Informational,
-        };
+        let mut source = SourceKind::Exact;
+        let mut w = window(now);
         match event.split(':').collect::<Vec<_>>().as_slice() {
             ["snapshot", host, account, reason] => {
                 identity = scope(&format!("{host}:{account}"));
-                w.enforcement = Enforcement::ConfirmedHardStop;
+                w.enforcement = Enforcement::HardStop;
+                w.remaining_units = Some(0);
                 match *reason {
                     "expired" => {
-                        w.observed_s = now - 10;
-                        w.valid_until_s = now - 1;
+                        w.observed_at = at(now - 10);
+                        w.valid_until = at(now - 1);
                     }
                     "estimated_100pct" => {
-                        source = Source::Estimate;
-                        w.remaining_bps = Some(0);
+                        source = SourceKind::Estimated;
+                        w.remaining_units = None;
+                        w.used_bps = Some(BasisPoints::FULL);
                     }
                     "hard_cap" => {}
                     _ => return Err("snapshot".into()),
                 }
             }
             ["fresh", duration, used] => {
-                w.id = if let Some(days) = duration.strip_suffix('d') {
+                let hours: u64 = if let Some(days) = duration.strip_suffix('d') {
                     days.parse::<u64>()? * 24
                 } else {
                     duration.strip_suffix('h').ok_or("duration")?.parse()?
                 };
-                w.duration_s = Some(w.id * 3600);
-                w.remaining_bps = Some(
-                    10000
-                        - used
-                            .strip_prefix("used_pct=")
-                            .ok_or("percent")?
-                            .parse::<u16>()?
-                            * 100,
+                w.window_id = format!("{hours:06}");
+                w.duration_secs = Some(hours * 3600);
+                w.used_bps = BasisPoints::new(
+                    used.strip_prefix("used_pct=")
+                        .ok_or("percent")?
+                        .parse::<u16>()?
+                        * 100,
                 );
             }
             ["fresh", duration, "hard_stop", r] => {
-                w.duration_s = Some(
+                w.duration_secs = Some(
                     duration
                         .strip_suffix('h')
                         .ok_or("duration")?
                         .parse::<u64>()?
                         * 3600,
                 );
-                w.enforcement = Enforcement::ConfirmedHardStop;
-                w.reset_s = Some(r.strip_prefix("reset=").ok_or("reset")?.parse()?);
+                w.enforcement = Enforcement::HardStop;
+                w.remaining_units = Some(0);
+                w.reset_at = Some(at(r.strip_prefix("reset=").ok_or("reset")?.parse()?));
             }
             ["tick", time] => {
-                assert!(book.view(&target, now).hard_skip);
+                assert!(book.view(&target, at(now)).hard_skip);
                 now = time.parse()?;
                 reset = true;
                 continue;
             }
             [kind @ ("estimate" | "exact"), pct] => {
                 if *kind == "estimate" {
-                    source = Source::Estimate
+                    source = SourceKind::Estimated
                 }
-                w.remaining_bps = Some(
-                    pct.strip_prefix("remaining_pct=")
-                        .ok_or("pct")?
-                        .parse::<u16>()?
-                        * 100,
+                w.used_bps = BasisPoints::new(
+                    10000
+                        - pct
+                            .strip_prefix("remaining_pct=")
+                            .ok_or("pct")?
+                            .parse::<u16>()?
+                            * 100,
                 );
             }
             _ => return Err(format!("unknown {event}").into()),
         }
-        book.ingest(QuotaSnapshot::new(identity, source, w));
-        if book.view(&target, now).hard_skip {
+        book.ingest(Metric::Subscription, snap(identity, source, w));
+        if book.view(&target, at(now)).hard_skip {
             schedule.push("skip_next");
         }
     }
-    let v = book.view(&target, now);
+    let v = book.view(&target, at(now));
     Ok(if reset {
-        json!({"window":format!("{:?}",v.windows[0].1),"auto_resume":schedule.contains(&"resume")})
+        json!({"window":format!("{:?}",v.windows[0].freshness),"auto_resume":schedule.contains(&"resume")})
     } else if events.iter().any(|e| e.starts_with("exact:")) {
         let auth = v
             .windows
             .iter()
-            .find(|(s, _)| s.authoritative)
+            .find(|s| s.snapshot.authoritative)
             .ok_or("authoritative")?;
-        json!({"authoritative_remaining_pct":auth.0.window.remaining_bps.map(|n|n/100),"hard_skip":v.hard_skip})
+        json!({"authoritative_remaining_pct":auth.window().remaining_bps().map(BasisPoints::whole_percent_floor),"hard_skip":v.hard_skip})
     } else if v.windows.len() > 1 {
-        json!({"remaining_pct":v.windows.iter().map(|(s,_)|s.window.remaining_bps.map(|n|n/100)).collect::<Vec<_>>(),"low":v.low,"interrupt":schedule.contains(&"interrupt")})
+        json!({"remaining_pct":v.windows.iter().map(|s|s.window().remaining_bps().map(BasisPoints::whole_percent_floor)).collect::<Vec<_>>(),"low":v.low,"interrupt":schedule.contains(&"interrupt")})
     } else {
         json!({"hard_skip":v.hard_skip})
     })

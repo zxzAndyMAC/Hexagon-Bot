@@ -1,14 +1,15 @@
-use hex_agent::*;
-use hex_core::{
+use core::{
     AttemptEpoch, BotId, PlatformHandlePair, SecretHandle, SeededEntropy, SessionId, TurnId, UuidV7,
 };
+use hex_agent::*;
+use hex_core as core;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 pub fn epoch(n: u64) -> AttemptEpoch {
     (0..n).fold(AttemptEpoch::initial(), |e, _| e.next().unwrap_or(e))
 }
 // Keep vector labels stable across attempts, with a separate sequence per ID type.
-fn fixture_uuid(sequence: u16, label: &str) -> UuidV7 {
+pub fn fixture_uuid(sequence: u16, label: &str) -> UuidV7 {
     let mut tail = [0; 8];
     tail.copy_from_slice(&hex_core::sha256(label.as_bytes()).as_bytes()[..8]);
     UuidV7::from_parts(1, sequence, tail)
@@ -16,32 +17,151 @@ fn fixture_uuid(sequence: u16, label: &str) -> UuidV7 {
 pub fn session_id(room: &str) -> SessionId {
     SessionId::from_uuid(fixture_uuid(1, room))
 }
-fn bot_id(bot: &str) -> BotId {
+pub fn bot_id(bot: &str) -> BotId {
     BotId::from_uuid(fixture_uuid(2, bot))
 }
+pub fn request(n: u64) -> core::RequestId {
+    core::RequestId::from_uuid(fixture_uuid(5, &n.to_string()))
+}
+pub fn backend(slot: usize) -> core::BackendId {
+    core::BackendId::from_uuid(fixture_uuid(6, &slot.to_string()))
+}
+pub fn capsule(f: core::FencingToken) -> core::HandoffCapsuleInput {
+    core::HandoffCapsuleInput {
+        capsule_id: core::CapsuleId::from_uuid(fixture_uuid(8, "cap")),
+        session_id: f.session_id,
+        group_id: None,
+        bot_id: f.bot_id,
+        turn_id: f.turn_id,
+        source_epoch: f.epoch,
+        high_watermark: core::Seq::ZERO,
+        policy_revision: core::Revision::initial(),
+        goal: "verify".into(),
+        constraints: vec![],
+        reply_slot: "m".into(),
+        workspace_snapshot: core::WorkspaceSnapshot {
+            scope: core::WorkspaceScope::Unbound,
+            git_branch: None,
+            git_head: None,
+            dirty_files: vec![],
+        },
+        decisions: vec![],
+        completed_tool_receipts: vec![],
+        pending_effects: vec![],
+        timeline_digest: "summary".into(),
+        identity_header: core::CapsuleIdentityHeader {
+            bot_id: f.bot_id,
+            soul_rev: core::SoulRev::initial(),
+            soul_markdown: "review".into(),
+            memory_snippets: vec![],
+        },
+        payload_bytes: vec![],
+    }
+}
 pub fn spec(bot: &str, n: u64) -> OpenSpec {
-    let (issuer, verifier) = PlatformHandlePair::bootstrap(&mut SeededEntropy::from_seed(1));
-    let handle = issuer.mint_secret_handle("reference");
-    assert!(verifier.verify_secret_handle(&handle).is_ok());
+    let issuer = PlatformHandlePair::bootstrap(&mut SeededEntropy::from_seed(1)).0;
+    let token = core::FencingToken::new(
+        session_id("room"),
+        bot_id(bot),
+        TurnId::from_uuid(fixture_uuid(3, bot)),
+        epoch(n),
+    );
+    let host = core::ExecutionHostId::local_host();
+    let slot = n as usize;
+    let mut b = AgentBackend::new(
+        backend(slot),
+        host.clone(),
+        "fixture",
+        core::BackendTransport::DirectLlm,
+        core::CapabilityMask::all(),
+        Mode::HostMediated,
+        4096,
+    );
+    b.installation = core::InstallationAxis::Available;
+    b.auth = Auth::NotRequired;
+    b.session_ready = Ready::Ready;
     OpenSpec {
-        run: RunRef(n),
-        credential_ref: Some(handle),
-        ready: true,
-        deadline_ms: 1000,
-        prompt: HandoffCapsule {
-            goal: "verify".into(),
-            ..Default::default()
-        },
+        run: issuer.mint_run_ref(fixture_uuid(7, &format!("{bot}{n}")), host),
+        credential_ref: None,
+        backend: b,
+        deadline_ms: 100000,
+        prompt: HandoffCapsule::build(capsule(token)),
         fence: TurnDispatch {
-            session_id: session_id("room"),
-            bot_id: bot_id(bot),
-            turn_id: TurnId::from_uuid(fixture_uuid(3, "1")),
-            epoch: epoch(n),
-            slot: n,
-            attempt: n,
-            request: 1,
-            membership_revision: 1,
+            token,
+            backend_id: backend(slot),
+            slot,
+            attempt: core::AttemptId::from_uuid(fixture_uuid(4, &format!("{bot}{n}"))),
+            request: request(n + 1),
+            membership_revision: core::MemberVersion::initial(),
         },
+    }
+}
+pub fn acp_spec(bot: &str, n: u64) -> OpenSpec {
+    let mut s = spec(bot, n);
+    s.backend.transport = core::BackendTransport::Acp;
+    s.backend.protocol = core::ProtocolAxis::Acp;
+    s.backend.execution_mode = Mode::Opaque;
+    s.deadline_ms = 1000;
+    s
+}
+pub fn cli_spec(bot: &str, n: u64) -> OpenSpec {
+    let mut s = acp_spec(bot, n);
+    s.backend.transport = core::BackendTransport::Cli;
+    s.backend.protocol = core::ProtocolAxis::Cli;
+    s
+}
+pub fn api_spec(bot: &str, n: u64) -> OpenSpec {
+    let mut s = spec(bot, n);
+    s.credential_ref = Some(
+        PlatformHandlePair::bootstrap(&mut SeededEntropy::from_seed(1))
+            .0
+            .mint_secret_handle("reference"),
+    );
+    s.backend.auth = Auth::Authenticated;
+    s
+}
+pub fn state(bot: &str, n: u64, pools: &[&str]) -> core::SwitchoverState {
+    let f = spec(bot, n).fence.token;
+    let slots = pools
+        .iter()
+        .enumerate()
+        .map(|(i, p)| core::FallbackSlot {
+            backend_id: backend(i),
+            model_id: "fixture".into(),
+            pool_id: core::PoolId::new(*p),
+            effort: None,
+            permission_profile: None,
+            context_window_tokens: 4096,
+            allowed_data_egress: core::DataEgressScope::Unrestricted,
+            capabilities: core::CapabilityMask::all(),
+        })
+        .collect();
+    core::SwitchoverState::new(
+        f.session_id,
+        f.bot_id,
+        f.turn_id,
+        f.epoch,
+        core::FallbackChain::new(
+            core::FallbackChainId::from_uuid(fixture_uuid(10, bot)),
+            core::Revision::initial(),
+            slots,
+            Default::default(),
+        ),
+        Mode::HostMediated,
+    )
+}
+pub fn attribution(f: &TurnDispatch, pool: &str) -> Attribution {
+    Attribution {
+        record_id: core::UsageRecordId::from_uuid(fixture_uuid(11, &f.request.to_string())),
+        account: Some(core::BillingScope {
+            host_id: core::ExecutionHostId::local_host(),
+            provider: "fixture".into(),
+            account_key: "account".into(),
+            pool_id: core::PoolId::new(pool),
+        }),
+        workspace: None,
+        domain: "generation".into(),
+        billing: core::BillingMode::UnknownPricing,
     }
 }
 #[derive(Default)]
@@ -54,10 +174,12 @@ pub struct Host {
     pub late: usize,
     pub writes: u64,
     pub decisions: u64,
-    pub ledger: HashMap<u64, (Value, Receipt)>,
+    pub effects: Vec<core::DomainEffect>,
+    pub now: u64,
+    pub redactor: core::SecretRedactor,
+    pub usage: core::UsageLedger,
     pub unknown: bool,
     pub charged: HashMap<TurnDispatch, u64>,
-    pub permits: HashSet<u64>,
 }
 impl ResourcePort for Host {
     fn read(&mut self, _: &TurnDispatch, _: ScopedRead) -> Result<String> {
@@ -65,7 +187,18 @@ impl ResourcePort for Host {
     }
 }
 impl AgentHostPort for Host {
-    fn claim_start(&mut self, f: &TurnDispatch, _: RunRef) -> Result<()> {
+    fn now(&self) -> core::LogicalTime {
+        core::LogicalTime::new(self.now)
+    }
+    fn verifier(&self) -> &core::PlatformHandleVerifier {
+        static V: std::sync::OnceLock<core::PlatformHandleVerifier> = std::sync::OnceLock::new();
+        V.get_or_init(|| PlatformHandlePair::bootstrap(&mut SeededEntropy::from_seed(1)).1)
+    }
+    fn redactor(&self) -> &core::SecretRedactor {
+        &self.redactor
+    }
+    fn claim_start(&mut self, spec: &OpenSpec) -> Result<()> {
+        let f = &spec.fence;
         if !self.current(f) {
             return Err(AgentError::Denied);
         }
@@ -73,23 +206,23 @@ impl AgentHostPort for Host {
             .starts
             .iter()
             .filter(|s| {
-                s.session_id == f.session_id
-                    && s.bot_id == f.bot_id
-                    && s.turn_id == f.turn_id
+                s.token.session_id == f.token.session_id
+                    && s.token.bot_id == f.token.bot_id
+                    && s.token.turn_id == f.token.turn_id
                     && s.slot == f.slot
             })
             .collect::<Vec<_>>();
         if prior.len() >= 3
-            || prior
-                .iter()
-                .any(|s| s.attempt != f.attempt || s.epoch != f.epoch || s.request == f.request)
+            || prior.iter().any(|s| {
+                s.attempt != f.attempt || s.token.epoch != f.token.epoch || s.request == f.request
+            })
         {
             return Err(AgentError::Conflict);
         }
         self.starts.push(f.clone());
         Ok(())
     }
-    fn workspace(&self, _: RunRef) -> Result<String> {
+    fn workspace(&self, _: &RunRef) -> Result<String> {
         Ok("/fixture".into())
     }
     fn current(&self, f: &TurnDispatch) -> bool {
@@ -97,12 +230,11 @@ impl AgentHostPort for Host {
             && self
                 .epochs
                 .iter()
-                .all(|(bot, n)| bot_id(bot) != f.bot_id || *n == f.epoch.get())
-            && !self.ledger.values().any(|(_, s)| *s == Receipt::Uncertain)
+                .all(|(bot, n)| bot_id(bot) != f.token.bot_id || *n == f.token.epoch.get())
     }
     fn send(
         &mut self,
-        _: RunRef,
+        _: &RunRef,
         f: &TurnDispatch,
         _: Option<&SecretHandle>,
         io: Outbound,
@@ -119,63 +251,100 @@ impl AgentHostPort for Host {
         } else if !self.current(&event.fence) {
             return Err(AgentError::Stale);
         }
-        match event.payload {
-            Payload::Usage {
+        if let Payload::Usage {
+            counts: core::TokenCounts {
                 output: Some(n), ..
-            } => {
-                self.charged.insert(event.fence, n);
-            }
-            Payload::ReceiptConfirmed(id) | Payload::WriteUnknown(id) => {
-                if let Some((_, state)) = self.ledger.get_mut(&id)
-                    && matches!(state, Receipt::Dispatching | Receipt::Uncertain)
-                {
-                    *state = if matches!(event.payload, Payload::WriteUnknown(_)) {
-                        Receipt::Uncertain
-                    } else {
-                        Receipt::Committed(id)
-                    };
-                }
-            }
-            _ => {}
+            },
+            ..
+        } = event.payload
+        {
+            self.charged.insert(event.fence, n);
         }
         self.events.push(event.payload);
         Ok(())
     }
-    fn decide(&mut self, f: &TurnDispatch, _: &ActionIntent) -> Result<u64> {
+}
+impl RuntimeHost for Host {
+    fn timestamp(&self) -> core::TimestampMs {
+        core::TimestampMs::new(self.now)
+    }
+    fn commit(
+        &mut self,
+        _: &core::SwitchoverState,
+        effects: &[core::DomainEffect],
+        event: Option<&Event>,
+    ) -> Result<()> {
+        for e in effects {
+            if let core::DomainEffect::RecordUsage { delta, .. } = e {
+                self.usage.ingest(*delta.clone());
+            }
+            self.effects.push(e.clone());
+        }
+        if let Some(e) = event {
+            self.events.push(e.payload.clone());
+        }
+        Ok(())
+    }
+}
+impl ToolPort for Host {
+    fn decide(
+        &mut self,
+        f: &TurnDispatch,
+        a: &ActionIntent,
+    ) -> Result<(core::ActionId, ToolPermit)> {
         if !self.current(f) {
             return Err(AgentError::Denied);
         }
         self.decisions += 1;
-        self.permits.insert(self.decisions);
-        Ok(self.decisions)
+        let (issuer, verifier) =
+            core::AuthorityPair::bootstrap(&mut SeededEntropy::from_seed(self.decisions));
+        let p = issuer
+            .issue(
+                f.token.bot_id,
+                a.key.clone(),
+                a.fingerprint.clone(),
+                Some(f.token),
+                self.now(),
+                self.now().saturating_add(100),
+            )
+            .map_err(|_| AgentError::Denied)?;
+        let ctx = core::AuthVerifyContext {
+            now: self.now(),
+            expected_subject: f.token.bot_id,
+            expected_scope: &a.key,
+            expected_fencing: Some(&f.token),
+            min_revocation_epoch: 1,
+        };
+        let verified = verifier
+            .verify_and_consume(p, &ctx)
+            .map_err(|_| AgentError::Denied)?;
+        Ok((action_id(self.decisions), verified))
     }
-    fn execute(&mut self, permit: ApprovedAction) -> Result<Receipt> {
-        let (f, a, id) = permit.consume();
-        if !self.current(&f) || !self.permits.remove(&id) || self.lookup(&f, &a)? != Receipt::New {
-            return Err(AgentError::Denied);
+    fn execute(
+        &mut self,
+        f: &TurnDispatch,
+        _: ActionIntent,
+        id: core::ActionId,
+        _: ToolPermit,
+    ) -> Result<EffectReceipt> {
+        if !self.current(f) {
+            return Err(AgentError::Stale);
         }
         self.writes += 1;
-        let state = if self.unknown {
-            Receipt::Dispatching
-        } else {
-            Receipt::Committed(a.action_ref)
-        };
-        self.ledger.insert(a.action_ref, (a.args, state));
-        Ok(state)
-    }
-    fn lookup(&self, _: &TurnDispatch, a: &ActionIntent) -> Result<Receipt> {
-        match self.ledger.get(&a.action_ref) {
-            Some((args, _)) if args != &a.args => Err(AgentError::Conflict),
-            Some((_, s)) => Ok(*s),
-            None => Ok(Receipt::New),
+        if self.unknown {
+            return Err(AgentError::Unavailable);
         }
+        Ok(receipt(id))
     }
-    fn reconcile(&mut self, _: &TurnDispatch, id: u64) -> Result<Receipt> {
-        let (_, s) = self.ledger.get_mut(&id).ok_or(AgentError::Denied)?;
-        if *s == Receipt::Dispatching {
-            *s = Receipt::Uncertain
-        }
-        Ok(*s)
+}
+pub fn action_id(n: u64) -> core::ActionId {
+    core::ActionId::from_uuid(fixture_uuid(12, &n.to_string()))
+}
+pub fn receipt(action_id: core::ActionId) -> EffectReceipt {
+    EffectReceipt {
+        action_id,
+        result_summary: "done".into(),
+        result_digest: core::sha256(b"done"),
     }
 }
 impl Host {
@@ -230,9 +399,47 @@ pub fn api(api: Api) -> DirectLlmBackend {
     }
 }
 pub fn action(id: u64, target: &str) -> ActionIntent {
+    let args = json!({"target":target});
     ActionIntent {
-        action_ref: id,
-        tool: "issue".into(),
-        args: json!({"target":target}),
+        key: core::ActionKey {
+            owner: core::ActionOwner::SharedTask("shared".into()),
+            workspace: core::WorkspaceScope::Unbound,
+            logical_task: "task".into(),
+            action_slot: id.to_string(),
+            ordinal: 0,
+        },
+        fingerprint: core::ActionFingerprint {
+            tool: "issue".into(),
+            target: target.into(),
+            args_digest: core::sha256(args.to_string().as_bytes()),
+        },
+        args,
     }
+}
+pub fn start(
+    h: &mut Host,
+    bot: &str,
+    driver: &dyn AgentDriver,
+) -> Result<(TurnRuntime, TurnDispatch, Session)> {
+    let mut lane = TurnRuntime::new(state(bot, 0, &["p1", "p2"]));
+    lane.control(h, core::DecisionInput::Start)?;
+    let s = spec(bot, 0);
+    let f = s.fence.clone();
+    let session = lane.open(h, driver, s, attribution(&f, "p1"))?;
+    Ok((lane, f, session))
+}
+
+pub fn with_receipt(mut s: OpenSpec, key: &hex_core::ActionKey, r: &EffectReceipt) -> OpenSpec {
+    let mut input = capsule(s.fence.token);
+    input.source_epoch = hex_core::ExecutionEpoch::initial();
+    input
+        .completed_tool_receipts
+        .push(hex_core::CapsuleToolReceipt {
+            action_slot: key.action_slot.clone(),
+            tool_name: "issue".into(),
+            summary: r.result_summary.clone(),
+            result_digest: r.result_digest,
+        });
+    s.prompt = HandoffCapsule::build(input);
+    s
 }

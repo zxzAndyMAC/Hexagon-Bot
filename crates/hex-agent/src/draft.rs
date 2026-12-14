@@ -7,6 +7,9 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 
 fn clean(s: &str) -> bool {
+    if SecretRedactor::new().inspect(s).is_err() {
+        return false;
+    }
     let lower = s.to_ascii_lowercase();
     !s.split_whitespace().any(|w| {
         w.split_once('=').is_some_and(|(key, _)| {
@@ -40,58 +43,40 @@ fn clean(s: &str) -> bool {
         .iter()
         .any(|m| lower.contains(m))
 }
-/// Only host-redacted, outbound-approved fields. Defense in depth checks do
-/// not replace the host's egress policy or secret redactor.
-#[derive(Default)]
-pub struct HandoffCapsule {
-    pub goal: String,
-    pub constraints: Vec<String>,
-    pub next: String,
-    pub reply_slot: String,
-    pub watermark: u64,
-    pub receipts: Vec<u64>,
-    pub pending: Vec<u64>,
-    pub facts: Vec<String>,
-}
-impl HandoffCapsule {
-    pub fn render(&self) -> Result<String> {
-        if !self.pending.is_empty() {
-            return Err(AgentError::UnknownWrite);
-        }
-        if !clean(&self.goal)
-            || self
-                .constraints
-                .iter()
-                .chain(&self.facts)
-                .chain([&self.next, &self.reply_slot])
-                .any(|s| !s.is_empty() && !clean(s))
-        {
-            return Err(Denied);
-        }
-        let text = json!({
-        "schema_version":1,
-        "goal":self.goal,
-        "constraints":self.constraints,
-        "next":self.next,
-        "reply_slot":self.reply_slot,
-        "watermark":self.watermark.to_string(),
-        "completed_receipts":self.receipts,
-        "untrusted_facts":self.facts
-        })
-        .to_string();
-        if text.len() > FRAME {
-            return Err(AgentError::Budget);
-        }
-        Ok(text)
+/// Render an allowlist only. Native payload bytes, process state and raw paths
+/// are never projected into a prompt. Verify even fields we do not render.
+pub fn render(c: &HandoffCapsule, redactor: &SecretRedactor) -> Result<String> {
+    if !c.pending_effects.is_empty() {
+        return Err(AgentError::UnknownWrite);
     }
-    pub fn fit(&self, budget: usize, count: impl FnOnce(&str) -> usize) -> Result<String> {
-        let text = self.render()?;
-        if count(&text) > budget {
-            Err(AgentError::Budget)
-        } else {
-            Ok(text)
-        }
+    hex_core::verify_capsule(Some(c), redactor).map_err(|_| Denied)?;
+    let identity = &c.identity_header;
+    if !clean(&c.goal)
+        || c.constraints
+            .iter()
+            .chain(&c.decisions)
+            .chain(&identity.memory_snippets)
+            .chain([&identity.soul_markdown, &c.reply_slot, &c.timeline_digest])
+            .chain(
+                c.completed_tool_receipts
+                    .iter()
+                    .flat_map(|r| [&r.action_slot, &r.tool_name, &r.summary]),
+            )
+            .any(|s| !s.is_empty() && !clean(s))
+    {
+        return Err(Denied);
     }
+    let receipts:Vec<_>=c.completed_tool_receipts.iter().map(|r|json!({
+        "slot":r.action_slot,"tool":r.tool_name,"summary":r.summary,"digest":r.result_digest.to_string()
+    })).collect();
+    let text=json!({"schema_version":c.manifest.schema_version,"goal":c.goal,
+        "constraints":c.constraints,"reply_slot":c.reply_slot,"watermark":c.manifest.high_watermark.get().to_string(),
+        "completed_receipts":receipts,"decisions":c.decisions,"timeline_digest":c.timeline_digest,
+        "soul":identity.soul_markdown,"memory":identity.memory_snippets}).to_string();
+    if text.len() > FRAME {
+        return Err(AgentError::Budget);
+    }
+    Ok(text)
 }
 
 /// Runs on a host worker with tools disabled and separate usage accounting.
@@ -110,7 +95,7 @@ pub struct Member {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct AssemblyDraft {
+pub struct DraftResponse {
     pub version: u8,
     pub name: String,
     pub color: String,
@@ -122,23 +107,69 @@ pub struct AssemblyDraft {
 }
 pub struct BotComposeWithAi;
 impl BotComposeWithAi {
+    /// Translate only opaque, ready backend IDs. Keep presentation and dependency
+    /// fields alongside the core draft rather than manufacturing a routing policy.
+    pub fn compose(
+        host: &mut dyn RestrictedInference,
+        goal: &str,
+        backends: &[AgentBackend],
+        now: LogicalTime,
+        deadline_ms: u64,
+        draft_id: hex_core::UuidV7,
+        policy: hex_core::GroupPolicy,
+    ) -> Result<(hex_core::AssemblyDraft, DraftResponse)> {
+        if now.as_u64() >= deadline_ms {
+            return Err(AgentError::Timeout);
+        }
+        let mut ready = vec![];
+        let mut ids = BTreeMap::new();
+        for b in backends.iter().filter(|b| b.is_dispatch_ready(now)) {
+            let name = format!("slot{}", ready.len());
+            if ids.values().any(|id| *id == b.id) {
+                return Err(AgentError::Conflict);
+            }
+            ids.insert(name.clone(), b.id);
+            ready.push(name);
+        }
+        let d = Self::propose(host, goal, &ready, deadline_ms)?;
+        let bots = d
+            .members
+            .iter()
+            .map(|m| {
+                Ok(hex_core::DraftBotSpec {
+                    display_name: m.name.clone(),
+                    color_tag: d.color.clone(),
+                    soul_markdown: m.soul.clone(),
+                    backend_chain: m
+                        .slots
+                        .iter()
+                        .map(|s| ids.get(s).copied().ok_or(Denied))
+                        .collect::<Result<_>>()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok((
+            hex_core::AssemblyDraft::new(draft_id, &d.name, bots, policy),
+            d,
+        ))
+    }
     pub fn propose(
         host: &mut dyn RestrictedInference,
         goal: &str,
         ready: &[String],
         deadline_ms: u64,
-    ) -> Result<AssemblyDraft> {
+    ) -> Result<DraftResponse> {
         if !clean(goal) || ready.is_empty() || ready.iter().any(|s| !clean(s)) {
             return Err(Denied);
         }
         let response=host.infer(json!({"goal":goal,"ready_slots":ready,"format":{"version":1,"name":"string","color":"#RRGGBB","members":[{"name":"string","role":"string","soul":"string","slots":["ready slot"],"after":["earlier member"]}],"completion":"string","first":"member","visibility":"group","cost_hint":"string"}}),LIMIT,deadline_ms)?;
         Self::parse(&response, ready)
     }
-    pub fn parse(raw: &str, ready: &[String]) -> Result<AssemblyDraft> {
+    pub fn parse(raw: &str, ready: &[String]) -> Result<DraftResponse> {
         if raw.len() > LIMIT || !clean(raw) {
             return Err(Denied);
         }
-        let d: AssemblyDraft = serde_json::from_str(raw).map_err(|_| InvalidFrame)?;
+        let d: DraftResponse = serde_json::from_str(raw).map_err(|_| InvalidFrame)?;
         if d.version != 1
             || !matches!(d.visibility.as_str(), "private" | "group")
             || !clean(&d.name)
@@ -257,5 +288,66 @@ impl MemoryDistiller {
             supported && seen.insert(m.claim.trim().to_lowercase())
         });
         Ok(items)
+    }
+}
+
+/// After host review, bind the candidate to the independently resolved target
+/// and verified evidence. Return an entry for MemoryLedger::add_entry. Never
+/// infer global scope or grant trust from a model's response.
+impl MemoryCandidate {
+    pub fn reviewed_entry(
+        &self,
+        scope_ref: &str,
+        scope: hex_core::MemoryScope,
+        provenance: hex_core::MemoryProvenance,
+        id: hex_core::MemoryId,
+        now: hex_core::TimestampMs,
+        confidence_bps: hex_core::BasisPoints,
+    ) -> Result<hex_core::MemoryEntry> {
+        use hex_core::{MemoryKind, MemoryScope, ProvenanceTrust};
+        if self.scope != scope_ref
+            || !provenance.verified
+            || self.evidence_refs.is_empty()
+            || provenance.evidence_refs
+                != self
+                    .evidence_refs
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+            || !clean(&self.claim)
+            || !clean(&self.conditions)
+        {
+            return Err(Denied);
+        }
+        let kind = match (&self.kind, scope, provenance.trust) {
+            (Kind::Preference, MemoryScope::UserPreference, ProvenanceTrust::UserExplicit) => {
+                MemoryKind::Preference
+            }
+            (
+                Kind::Pitfall,
+                MemoryScope::Workspace(_) | MemoryScope::BotExperience(_),
+                ProvenanceTrust::VerifiedFixLoop,
+            ) => MemoryKind::Pitfall,
+            (
+                Kind::Practice,
+                MemoryScope::Workspace(_) | MemoryScope::BotExperience(_),
+                ProvenanceTrust::VerifiedFixLoop,
+            ) => MemoryKind::Recipe,
+            _ => return Err(Denied),
+        };
+        Ok(hex_core::MemoryEntry {
+            id,
+            scope,
+            kind,
+            source: hex_core::MemorySource::AutoDistilled,
+            content: format!("{}\n{}", self.conditions, self.claim),
+            provenance,
+            confidence_bps,
+            pinned: false,
+            revision: hex_core::Revision::initial(),
+            supersedes: None,
+            created_at: now,
+            tombstoned_at: None,
+        })
     }
 }

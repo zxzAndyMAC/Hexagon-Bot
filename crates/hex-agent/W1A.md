@@ -1,24 +1,66 @@
-# W1A 离线接线与验收
+# W1W-AGENT 离线接线与验收
 
-基线为 `zero-base/v2` 的 `5b2ada02907931683a6c543953a0c22d8d03bb48`。此处的驱动和计量器均由宿主调用。两包内部依赖仅有 `hex-core`，没有进程、凭据存储、账本写入、网络客户端或跨包测试代码。测试使用匿名合成数据，未登录或探测任何本机引擎。
+固定基线 `204f805421bbc73b9ad048096a332f74903df4f8`。两个包各自只依赖一个工作区包 `hex-core`。驱动采用宿主推送的有序事件，没有网络客户端、进程启动、Keychain 或数据库写入。离线示例只使用合成数据。
 
-## 接线顺序
+## daemon 最小接线
 
-1. daemon 在单写事务中冻结 lane 和槽位，核验成员、就绪状态、权限、预算和未决动作。将宿主授权的运行引用、可选 SecretHandle、截止时间及已脱敏投影装入 OpenSpec。按已核验的引擎和协议版本选驱动，未知版本失败。CLI 的 V1 指本文夹具覆盖的事件格式，平台需自行绑定安装指纹与可执行版本。
-2. 实现 AgentHostPort 与 ResourcePort。claim_start 在预留记录上原子消费启动权，按 lane + slot 唯一约束 attempt，失败启动也计入。传输重试须同 attempt 换 request，最多两次，是否允许由 core 与宿主决定。current 和 send 在实际提交时重验 fence、成员版本、停止墓碑与 run 绑定。workspace 仅解析平台已授权的目录。read 校验资源白名单、版本、解析后边界和字节预算。凭据仅由平台按目标注入。
-3. AgentBackend::open 返回每次请求独占的 Session。宿主在有界队列串行调用 headers、feed、tick、cancel、eof，独立控制通道优先投递取消与截止时间。ACP 只写换行 JSON-RPC，initialize 响应的数字 ID 匹配前保持管道打开，超时走 Cancel。未验证就绪时只做握手。当前未声明 ACP 文件能力，权限请求明确返回 cancelled。CLI/ACP 的自执行操作仅观察，Opaque 禁自动写续接。退出、取消和清理结果由平台另行登记。PTY 仅识别 EOF 为 Unverified。
-4. emit 按请求和 seq 归并。Delta 追加，Snapshot 按项替换，Intent 尚未取得许可。宿主核验本次工具 schema 后映射到稳定的业务 ActionRef，调用 execute_once。decide、execute 共同完成一次性授权绑定、持久化 Dispatching 与消费。lookup 比对作用域、目标和参数，reconcile 只能使用注册的只读核验。失联、未知写入或旧身份不得重派。旧帧只核对已有动作或同请求费用。Terminal 经宿主 CAS 封口，tick 需要由平台定时驱动。
-5. BotComposeWithAi 和 MemoryDistiller 通过 RestrictedInference 接入已就绪、禁工具的受限推理，后台调度、价格与权限复核、全局去密、审批、记忆水位及撤销由宿主承担。只允许传入已按字段和可见范围筛选的数据。包内标记过滤无法识别任意秘密。不要记录 Payload、请求体、模型原文或原始终端流。
+每个会话、Bot、Turn 独占一个 `TurnRuntime`。宿主在单写者事务内校验成员版本、停止墓碑、策略、预算、工作区、未决动作和已就绪的后端。示例中的 `initial` 由 `SwitchoverState::new` 创建，`spec` 和 `accounting` 由宿主根据首个 StartAttempt 准备，时钟从 0 开始。正式代码在收到已提交的启动效果后才签发运行引用。
 
-## W1A-CORE 替换点
+```rust
+use hex_agent::{Attribution, FakeAgentBackend, OpenSpec, Result, RuntimeHost, Session, TurnRuntime};
+use hex_core::{DecisionInput, SwitchoverState};
 
-|当前边界|合入后对应值与责任|
+fn launch(host: &mut dyn RuntimeHost, initial: SwitchoverState,
+          spec: OpenSpec, accounting: Attribution) -> Result<(TurnRuntime, Session)> {
+    let mut lane = TurnRuntime::new(initial);
+    lane.control(host, DecisionInput::Start)?;
+    let driver = FakeAgentBackend::quota_429(100);
+    let session = lane.open(host, &driver, spec, accounting)?;
+    Ok((lane, session))
+}
+
+fn on_timer(host: &mut dyn RuntimeHost, lane: &mut TurnRuntime,
+            session: &mut Session) -> Result<()> {
+    let now = host.now().as_u64();
+    session.tick(&mut lane.port(host), now)
+}
+```
+
+- 宿主实现 `ResourcePort + AgentHostPort + RuntimeHost`。可运行的最小宿主见 `tests/support/mod.rs` 的 Host、spec、attribution、start。离线示例用确定性熵。正式宿主用可靠熵一次引导 `PlatformHandlePair`，只提供同对的 verifier。RunRef 和可选 SecretHandle 必须通过配对验证，且 run 的 host_id 必须一致。只有 HTTP 请求将句柄交给宿主。claim_start 在已预留的 run 上核验凭据目标、胶囊水位和可见性、版本、引擎指纹、策略及预算，原子消费启动权。send 在实际提交时重验全绑定。凭据值和进程环境只在平台内注入，禁止记录 OpenSpec、请求体、事件原文、工具参数或终端流。
+- `RuntimeHost::commit` 在同一事务比较完整栅栏、保存状态与事件序号并登记 outbox。提交前不执行效果。用 `DomainEffect::EmitVisibleText` 追加正文，原始事件只作协议证据，禁止二次拼接。按群单写者分配全局 seq，按回复位管理可见草稿，切换时将中断草稿折入 `CanonicalSession::fold_partial_as_superseded`。core 记录的 emitted_visible_text 是已发出事件的历史，不等于最终回复。通知与正文分离。
+- 只有传给 `lane.port(host)` 的 feed、eof、tick、cancel 进入运行时。原始 `AgentDriver::open` 和 `AgentHostPort::emit` 供单独协议探测或回放。宿主有界串行投递，取消与截止优先。任一 CAS 或 I/O 失败都要收口对应 run，按持久化记录核验后恢复，禁止复用已消费的启动权。每次传输重试留在同一 attempt，更换 request，按 core 的 ScheduleRetryTimer 到时投递 Tick。
+- `FakeAgentBackend::demo(0, scope, true)` 在 100、200、600、700 毫秒依次给出正文及用量、工具意图、正文及用量和估算额度、明确原因 429。传 false 即正常结束。宿主推进虚拟时钟逐次调用 on_timer。真实路径为 Session → LanePort → TurnRuntime → `SwitchoverFsm::step(DriverFailed)` → CancelAttempt / PersistStartIntent。宿主取消旧 run 并确认清理后，向 control 传 `CleanupConfirmed { partial_opaque_cleanup: false }` 和 `Activate`，只为新的 StartAttempt 生成下一份 spec、胶囊及归因，再调 open。禁止提前启动或自行计算下一槽。旧 Session 仍经同一 lane 的 port 处理，只有绑定的费用和回执可补记。手动切换使用带 expected_epoch 的 ManualSwitch。清理不完整、Opaque 操作未核验时不得确认安全，先只读核验。PGID、回收证明、崩溃恢复与幂等 outbox 由 daemon 提供。
+- 工具意图尚未取得授权。宿主逐帧处理，先按白名单验证 schema，将请求映射为稳定 ActionKey 和 ActionFingerprint，参数摘要为序列化 JSON 的 SHA-256。再对当前运行的请求调用 `TurnRuntime::execute_once`。ToolPort::decide 必须核验跨 Bot 共享任务账本并用 AuthorityPair 签发、验证、消费与 key、指纹和代际绑定的一次许可。提交 Dispatching 后 ToolPort::execute 才能在同一授权边界内提交外部动作。未知结果转 OutcomeUnknown 与 Reconciling，阻止依赖写入。confirm 只接受与原派发、key、action_id 一致的只读核验回执。保存回执后才能由宿主确认 ReconciledSafe。重启时从宿主持久化的动作绑定恢复核验，不能仅凭新建 TurnRuntime 重建外部事实。
+- 原生 ACP/CLI 仅观察自执行工具，执行模式 Opaque。ACP 的 Rpc 逐行写入，保持 stdin 开启直到匹配数值 initialize ID 或超时。未就绪仅握手，初始化成功不会认证，权限请求返回 cancelled。仅在 BackendBinding::check_resume_eligibility 返回 ReuseNative 时设置 load_session，落后先按可见 seq 补齐并 ack_backfill，否则重建。CLI 按宿主核验的安装指纹与版本选取 CliVersion，按 args 和 stdin 启动并增量 feed JSON。HTTP 使用 DirectLlmBackend 的固定端点、方法、body 和头部，由宿主绑定账号、注入凭据，先 headers，再逐段 feed SSE，最后 eof。传输层负责取消、限流和清理。PTY 只显示，退出为 Unverified。
+
+## 基线 API 差异与拒绝规则
+
+| 边界 | 映射及限制 |
 |---|---|
-|TurnDispatch、OpenSpec、Event|沿用 core 的 SessionId、BotId、TurnId、AttemptEpoch 和 SecretHandle。将 lane、epoch 映射到 FencingToken。slot、attempt、request 和 membership_revision 的临时整数引用换为宿主签发的强类型 ID 与修订号。|
-|Fault、Gate、Stop、Mode、Cleanup|向 core 的失败、完成、排空输入投递证据。Gate 只给限制条件。D09 的手动轮内切换、候选排序、同池跳过、取消优先、退避与重启由 core reducer 和 daemon 事务执行。|
-|HandoffCapsule、Receipt|从 core 已验证的胶囊取目标、约束、回复位、水位和完成回执。未决动作阻断投影。读取宿主 EffectReceipt，并在同源水位一致时才传 load_session。补齐、重建、群顺序与去重均由宿主决定。|
-|usage::UsageRecord、Sample、Counts|按 core UsageDelta 的主机、身份、会话、Bot、轮、attempt、request、计数域和样本序号归并。按独立域喂入输入、输出等数值。Final 置换贡献，按有符号差额入账。SessionCounter 由宿主按会话与代际隔离。|
-|quota::BillingScope、QuotaSnapshot、Window|与 core BillingScope、QuotaSnapshot、RateLimitWindow 逐窗映射。limitId、组织和计划归属由宿主解析。只把同身份、新鲜、明确强制停止的证据用于下一请求。估算或仅有百分比不能硬切。|
+|TurnDispatch|core 没有同名结构。组合 FencingToken、BackendId、AttemptId、RequestId、MemberVersion。slot 是 FallbackChain 的 usize 下标。运行时交叉检查 lane、槽位、后端、成员版本和重试身份。|
+|AgentBackend|公开类型即 core 领域对象。AgentDriver 是 I/O 适配接口。InstallationAxis、AuthAxis、ProtocolAxis、SessionReadyAxis 分开保留，以 is_dispatch_ready 为准。DirectLlm 没有独立协议枚举，使用 Unknown，明确 Incompatible 拒绝。Fake 不引入新协议。core 每个 lane 仅一个 ExecutionMode，拒绝在同一运行时改变模式。|
+|Fault|即 FailureSignal。仅关联的结构化控制字段可构造，Retry-After 秒换毫秒，超大值饱和。由 classify_failure 统一分类。明确 insufficient_quota 切换并跳过同池，裸 429 或冲突证据暂停探测，预算门禁不切。仅 EOF、协议坏帧、截断和未验证停止不推断额度。|
+|胶囊和回执|直接使用 HandoffCapsule、EffectReceipt。verify_capsule 校验摘要、版本和宿主 SecretRedactor，检查 lane 和源代际，未决动作拒绝。仅渲染批准字段，省略原始 payload、工作区路径及环境。后继胶囊须包含本 lane 已提交的动作槽及结果摘要。追加式 FSM 对非前缀 Snapshot 返回 Conflict，无法安全变成增量时停止处理。|
+|计量|将 RecordUsage 的 UsageDelta 交给 `hex_telemetry::usage::UsageProjector::ingest`，读取 core UsageRecord 和带符号差额。保留 Exact、ObservedLocal、Estimated、计费模式及原归因，Replay 不计费，缺样本 ID 进入 uncertain。非请求域先由宿主差分。拒绝身份冲突、低保真覆盖、越界计数及 core 无法累计的多桶增量，要求绝对终值。扫描文件的 Counts 只用于本机离线格式，标记 ObservedLocal，禁止将导入历史归给当前登录。|
+|额度|Payload::Quota 仅交在线平面。将 core QuotaSnapshot 与宿主确定的 Metric 送入 `QuotaBook::ingest`。BillingScope 的 pool_id 须纳入项目、计划、模型集合及 limitId，account_key 由宿主给出不含原账号的稳定作用域键。未知归属、非 Exact 或非权威降为 SoftWarn。parse 将 Unix 重置时间按同刻 wall / logical 时钟换算，窗口按半开区间处理。只有新鲜且明确 HardStop 的耗尽证据影响下一次预留，绝不中断活动请求。|
+|协议与展示|基线 hex-protocol 的 BackendOrthogonalState 不含独立 session_ready，QuotaSnapshot 是聚合展示值，不能逆推域事实。协议投影、SafeU64 越界拒绝、冷却倒计时和定价由 daemon 处理。保留所有源窗口和身份。|
+
+## W1 行为证据与边界
+
+下表的 runtime 测试位于 `tests/support/runtime.rs`，由集成测试 vectors 加载。回放使用合成外部 I/O。未运行真实账号、网络模型、系统探活、桌面或 UI。
+
+|编号|生产入口和离线证据|宿主与未实测边界|
+|---|---|---|
+|W1-01|is_dispatch_ready、Session、readiness_capsule_and_handshake_fail_closed、A01–07|安装定位、3 秒冷启动、首联入口|
+|W1-02|HandoffCapsule 与 WorkspaceScope，M04、fake_composition_and_scoped_memory_use_core_contracts|真实路径解析、目录拖放|
+|W1-03|MemoryDistiller::extract、reviewed_entry、MemoryLedger，M02–05|后台调度、证据审查、持久水位与真实提炼质量|
+|W1-04|quota_429_drains_before_next_slot_and_reuses_receipt、http_control_uses_real_fsm_and_paired_handles、F01–05|真实限流、进程回收、持久事务、行内提示|
+|W1-05|execute_once、confirm、uncertain_write_blocks_replay_until_correlated_confirmation、W01–06|实际工具权限与目标核验|
+|W1-06|control、opaque_acp_and_cli_stream_through_runtime_and_pause_on_partial_cleanup、F08–09、F11|原生会话补齐传输、空闲选择与 UI|
+|W1-07|BotComposeWithAi::compose、AssemblyDraft，M01 与 Fake 草案测试|受限结构化响应完整验证后返回，实时预览、人工编辑和创建事务由宿主负责|
+|W1-08|group_switch_fences_old_stream_while_peer_continues、F06、F10、core UserWave|群成员鉴权、持久全局 seq、真实并发|
+|W1-09|speed、first_text、UsageProjector、QuotaBook、T01–15、pause_excludes_ten_seconds_from_live_rate、bare_429_pauses_and_estimated_full_quota_never_switches|首段可见时间以 first_text 为准，延迟上报 token 时速度只在有计数后可用。真实价格、微卡和图表由宿主处理|
+|W1-10|retry_keeps_attempt_rotates_request_and_fences_old_cost、core 不变量与编译负例、两包 Clippy|UI Token 与键盘验收不在本票范围|
 
 ## 账本与计时
 
@@ -36,12 +78,17 @@ JSONL 按 inode、大小、mtime、已消费偏移和边界摘要增量扫描，
 |---|---:|---:|---|
 |A01–07|7|18|ACP、CLI、PTY 与 HTTP 适配器|
 |E01–10|10|20|控制信号分类和策略限制|
-|F01–11|11|36|Fake 驱动、胶囊与独立内存宿主的切换、故障及群事件|
-|W01–06|6|12|动作门禁、迟到回执和模拟宿主账本|
-|M01–05|5|13|草案、去噪提炼与模拟修订、工作区和删除索引|
-|T01–15|15|36|遥测计量、计时、归属、额度。事务预留和调度反应由独立测试宿主模拟|
+|F01–11|11|36|Fake 驱动、胶囊与core reducer的切换、故障及群事件|
+|W01–06|6|12|动作门禁、迟到回执和core 动作账本|
+|M01–05|5|13|草案、去噪提炼与core 草案、工作区和记忆账本|
+|T01–15|15|36|遥测计量、计时、归属、额度。使用 core PoolBudget 验证预留|
 |合计|54|135|hex-agent 39 条，hex-telemetry 15 条|
 
-另有 13 项适配器回放与故障测试、12 项账本与遥测测试，共 79 项。测试宿主没有验证未合入的 core、daemon 持久事务、实际进程回收、真实模型质量或计费。样本库由合成的 SQLite 表和生成记录构成。committed.wal 随 opencode.db 使用，测试仅在临时目录把它命名为数据库的 WAL。
+两个包各持一份相同 JSON，独立编译与回放。原 54 条向量和 25 项回归保留，新增 10 项 agent 集成测试、4 项编译负例和 2 项遥测测试。合成 SQLite 夹具在隔离目录内读取，committed.wal 仅用于恢复已提交记录。运行前按本机授权配置外盘构建、缓存和临时目录。
 
-依赖中 serde 与 serde_json 用于受限结构和 JSON 协议，sha2 用于路径及记录的单向标识，sootmark-sqlite 仅作无存储能力的纯 Rust 文件格式解码，zstd 处理压缩帧，tempfile 仅用于隔离测试。根清单未改。锁文件新增 sootmark-sqlite、zstd、zstd-safe、zstd-sys、jobserver。构建门禁按工作区要求运行，测试命令为 `cargo test -p hex-agent -p hex-telemetry -- --test-threads=6`。
+```sh
+nice -n 15 cargo check --workspace --all-targets --locked
+nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings
+nice -n 15 python3 scripts/check-workspace-dag.py
+nice -n 15 cargo test -p hex-agent -p hex-telemetry -p hex-core --locked -- --test-threads=6
+```

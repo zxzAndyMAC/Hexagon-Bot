@@ -5,14 +5,10 @@ fn rate(tokens: u64, ms: u64) -> Option<f64> {
 }
 /// One instance per local source, device and counter generation.
 #[derive(Default)]
-pub struct TimedRate(Option<(u64, u64)>);
+pub struct TimedRate(hex_core::TimedOutputRateEstimator);
 impl TimedRate {
-    pub fn sample(&mut self, timed_output_tokens: u64, timed_duration_ms: u64) -> Option<f64> {
-        let (tokens, ms) = self.0.replace((timed_output_tokens, timed_duration_ms))?;
-        rate(
-            timed_output_tokens.checked_sub(tokens)?,
-            timed_duration_ms.checked_sub(ms)?,
-        )
+    pub fn sample(&mut self, tokens: u64, ms: u64) -> Option<f64> {
+        self.0.observe(tokens, ms)
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

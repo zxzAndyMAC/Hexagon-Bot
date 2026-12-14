@@ -1,13 +1,15 @@
 mod support;
 use hex_agent::*;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use support::*;
 #[path = "support/host_scenarios.rs"]
 mod scenarios;
 use scenarios::*;
 #[path = "support/cassettes.rs"]
 mod cassettes;
+#[path = "support/runtime.rs"]
+mod runtime;
 type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn num(v: &Value) -> Check<u64> {
     v.as_u64().ok_or_else(|| "invalid number".into())
@@ -69,9 +71,9 @@ fn errors(g: &Value, events: &[&str]) -> Check<Value> {
     assert_eq!(g["source"], "control");
     let provider = match word(&g["provider"])? {
         "openai" => Provider::OpenAi,
-        "claude" => Provider::Anthropic,
+        "claude" => Provider::Claude,
         "platform" => Provider::Platform,
-        "api" => Provider::Other,
+        "api" => Provider::GenericApi,
         "gemini" => Provider::Gemini,
         _ => return Err("provider".into()),
     };
@@ -92,17 +94,18 @@ fn errors(g: &Value, events: &[&str]) -> Check<Value> {
         ),
         _ => return Err("signal".into()),
     };
-    let f = classify(provider, status, code, detail, retry);
+    let f = classify_failure(&control_signal(provider, status, code, detail, retry));
     let gate = match f.gate {
         Gate::NextAuthorizedPool => "next_authorized_pool".into(),
-        Gate::Cooldown(n) => format!("cooldown>={n}s"),
+        Gate::Cooldown { min_ms } => format!("cooldown>={}s", min_ms / 1000),
+        Gate::LargerContextWindowOnly => return Err("unexpected context switch".into()),
         Gate::NoAutoLogin => "no_auto_login".into(),
         Gate::BudgetBlocked => "BudgetBlocked".into(),
         Gate::Stop => "stop".into(),
         Gate::ProbeOnly => "probe_only".into(),
         Gate::BoundedRetry => "bounded_retry".into(),
     };
-    Ok(json!({"failure":format!("{:?}",f.failure),"gate":gate}))
+    Ok(json!({"failure":format!("{:?}",f.kind),"gate":gate}))
 }
 fn ready_label(value: Ready) -> &'static str {
     match value {
@@ -113,8 +116,14 @@ fn ready_label(value: Ready) -> &'static str {
 }
 fn adapters(g: &Value, events: &[&str]) -> Check<Value> {
     let mut h = Host::default();
-    let mut init = spec("A", g["epoch"].as_u64().unwrap_or_default());
     let adapter = word(&g["adapter"])?;
+    let open = match adapter {
+        "acp" => acp_spec,
+        "cli_json" => cli_spec,
+        "api" => api_spec,
+        _ => spec,
+    };
+    let mut init = open("A", g["epoch"].as_u64().unwrap_or_default());
     let loading = events.contains(&"load_begin");
     let request = g["request"].as_u64().unwrap_or(1);
     let acp = AcpBackend {
@@ -140,7 +149,8 @@ fn adapters(g: &Value, events: &[&str]) -> Check<Value> {
         );
     }
     if adapter == "acp" && !loading {
-        init.ready = false
+        init.backend.session_ready = Ready::Unknown;
+        init.backend.auth = auth;
     }
     let mut s = match adapter {
         "acp" => acp.open(init, &mut h)?,
@@ -280,19 +290,17 @@ fn adapters(g: &Value, events: &[&str]) -> Check<Value> {
         }
         "cli_json" => json!({"visible":h.visible(),"terminals":h.terminals()}),
         "api" if !private.is_empty() => {
-            let capsule = HandoffCapsule {
-                goal: "test".into(),
-                facts: vec![h.visible()],
-                ..Default::default()
-            }
-            .render()?;
+            let mut data = capsule(spec("A", 0).fence.token);
+            data.goal = "test".into();
+            data.decisions = vec![h.visible()];
+            let capsule = render(&HandoffCapsule::build(data), h.redactor())?;
             json!({"private_bytes_in_capsule":capsule.matches(&private).count()*private.len(),"actions":h.actions(),"terminals":h.terminals()})
         }
         "api" => {
             let Some(Stop::Failed(f)) = s.terminal() else {
                 return Err("failure".into());
             };
-            json!({"failure":format!("{:?}",f.failure),"actions":h.actions()})
+            json!({"failure":format!("{:?}",classify_failure(f).kind),"actions":h.actions()})
         }
         _ => return Err("unknown".into()),
     })
