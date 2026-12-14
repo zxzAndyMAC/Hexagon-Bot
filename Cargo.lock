@@ -1373,6 +1373,7 @@ dependencies = [
  "hex-protocol",
  "hmac",
  "nix",
+ "objc2",
  "rfd",
  "serde",
  "serde_json",

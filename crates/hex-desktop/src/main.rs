@@ -87,7 +87,8 @@ impl Desktop {
             streams: Default::default(),
             // W1A accepts 32 connections. Leave space for 12 streams,
             // two urgent calls, the internal watch and shutdown.
-            queries: Semaphore::new(8),
+            // Admit two full startup/recovery batches. Links limits sockets separately.
+            queries: Semaphore::new(24),
             commands: Semaphore::new(8),
             emergencies: Semaphore::new(1),
         }
@@ -111,7 +112,7 @@ impl Desktop {
         .map_err(|_| busy())
     }
 
-    async fn request(&self, lane: Lane, frame: ClientFrame) -> Result<ServerFrame> {
+    async fn request(&self, lane: Lane, mut frame: ClientFrame) -> Result<ServerFrame> {
         let started = Instant::now();
         lane.validate(&frame)?;
         let _permit = self.permit(&frame)?;
@@ -128,10 +129,10 @@ impl Desktop {
                 | CommandRequest::BindWorkspace { workspace, .. }
                 | CommandRequest::SwitchWorkspace { workspace, .. },
             ..
-        } = &frame
+        } = &mut frame
             && !workspace.is_unbound()
         {
-            bridge::verify_grant(&peer, workspace).await?;
+            *workspace = bridge::verify_grant(&peer, workspace).await?;
         }
         lane.call(&peer, &frame).await
     }
@@ -154,9 +155,16 @@ async fn hex_command(state: State<'_, Desktop>, frame: ClientFrame) -> Result<Se
 
 fn emit(app: &AppHandle, frame: &ServerFrame) -> Result<()> {
     let window = app.get_webview_window("main").ok_or_else(unavailable)?;
-    app.state::<Desktop>()
+    let state = app.state::<Desktop>();
+    let audience = state
         .listeners
-        .emit(&window, events::SERVER, frame)
+        .audience(state.page.load(Ordering::Acquire), events::SERVER)?;
+    state.listeners.emit(
+        &window,
+        state.page.load(Ordering::Acquire),
+        &audience,
+        frame,
+    )
 }
 
 #[tauri::command]

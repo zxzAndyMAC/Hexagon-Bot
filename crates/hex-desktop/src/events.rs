@@ -3,14 +3,30 @@
 //! window creation. Never register a JS listener with that broadcast system.
 use crate::{Desktop, Result, busy, denied, trust, unavailable};
 use serde::Serialize;
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, atomic::Ordering},
+};
 use tauri::{EventTarget, State, Webview, WebviewWindow, ipc::CallbackFn};
 
 pub const SERVER: &str = "hex://server-frame";
 pub const BOUND: &str = "hex://workspace-bound";
 
 #[derive(Default)]
-pub struct Listeners(Mutex<HashMap<u32, String>>);
+pub struct Listeners(Mutex<HashMap<u32, Arc<Registration>>>);
+
+struct Registration {
+    page: u64,
+    event: String,
+}
+
+// Callback ids can be reused after unlisten or navigation. Keep the exact
+// registration identities from gesture time, not just the numeric ids.
+pub struct Audience {
+    page: u64,
+    event: &'static str,
+    entries: Vec<(u32, Arc<Registration>)>,
+}
 
 impl Listeners {
     pub fn clear(&self) {
@@ -19,22 +35,60 @@ impl Listeners {
         }
     }
 
+    pub(crate) fn register(&self, page: u64, event: String, id: u32) -> Result<u32> {
+        let mut listeners = self.0.lock().map_err(|_| unavailable())?;
+        if listeners.len() >= 64 || listeners.contains_key(&id) {
+            return Err(busy());
+        }
+        listeners.insert(id, Arc::new(Registration { page, event }));
+        Ok(id)
+    }
+
+    pub fn audience(&self, page: u64, event: &'static str) -> Result<Audience> {
+        let entries = self
+            .0
+            .lock()
+            .map_err(|_| unavailable())?
+            .iter()
+            .filter(|(_, r)| r.page == page && r.event == event)
+            .map(|(&id, r)| (id, r.clone()))
+            .collect();
+        Ok(Audience {
+            page,
+            event,
+            entries,
+        })
+    }
+
+    pub(crate) fn recipients(&self, page: u64, audience: &Audience) -> Result<Vec<u32>> {
+        if audience.page != page {
+            return Err(denied());
+        }
+        let listeners = self.0.lock().map_err(|_| unavailable())?;
+        Ok(audience
+            .entries
+            .iter()
+            .filter_map(|(id, old)| {
+                listeners
+                    .get(id)
+                    .is_some_and(|new| Arc::ptr_eq(old, new))
+                    .then_some(*id)
+            })
+            .collect())
+    }
+
     pub fn emit(
         &self,
         view: &WebviewWindow,
-        event: &'static str,
+        page: u64,
+        audience: &Audience,
         payload: &impl Serialize,
     ) -> Result<()> {
         if !trust::trusted(view.as_ref()) {
             return Err(denied());
         }
-        let ids: Vec<_> = self
-            .0
-            .lock()
-            .map_err(|_| unavailable())?
-            .iter()
-            .filter_map(|(&id, name)| (name == event).then_some(id))
-            .collect();
+        let event = audience.event;
+        let ids = self.recipients(page, audience)?;
         if ids.is_empty() {
             return Ok(());
         }
@@ -67,12 +121,9 @@ fn listen(
     if !trust::trusted(&webview) || !allowed(&event, &target) {
         return Err(denied());
     }
-    let mut listeners = state.listeners.0.lock().map_err(|_| unavailable())?;
-    if listeners.len() >= 64 || listeners.contains_key(&handler.0) {
-        return Err(busy());
-    }
-    listeners.insert(handler.0, event);
-    Ok(handler.0)
+    state
+        .listeners
+        .register(state.page.load(Ordering::Acquire), event, handler.0)
 }
 
 #[tauri::command]
@@ -86,7 +137,10 @@ fn unlisten(
         return Err(denied());
     }
     let mut listeners = state.listeners.0.lock().map_err(|_| unavailable())?;
-    if listeners.get(&event_id) == Some(&event) {
+    if listeners
+        .get(&event_id)
+        .is_some_and(|r| r.page == state.page.load(Ordering::Acquire) && r.event == event)
+    {
         listeners.remove(&event_id);
     }
     Ok(())

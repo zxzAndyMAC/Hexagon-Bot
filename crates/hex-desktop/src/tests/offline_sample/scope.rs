@@ -261,21 +261,23 @@ async fn private_pty_signed_noop_only() -> Test {
         matches!(b.orthogonal.installation,InstallationState::Available{resolved_path:Some(ref p),..} if Some(p.as_str())==path.to_str())
     );
     assert!(fs::read(path)? == fs::read("/usr/bin/true")?);
-    let reply = s
-        .command(CommandRequest::GuideBackend {
-            backend_id: id,
-            action: GuideAction::StartPtyLogin,
-        })
-        .await?;
-    assert!(matches!(
-        reply,
-        CommandResponse::BackendGuideResult {
-            result: GuideResult::PtyLoginOpened { .. }
+    struct Drain;
+    impl onboard::Consumer for Drain {
+        async fn consume(self, guide: &mut onboard::Guide<'_>) -> Result<()> {
+            loop {
+                if matches!(guide.read().await?, onboard::Read::Eof) {
+                    return Ok(());
+                }
+            }
         }
-    ));
-    onboard::Guide::new(&s.peer)
-        .close()
-        .await
-        .map_err(|e| format!("close: {:?}", e.code))?;
+    }
+    for _ in 0..2 {
+        timeout(
+            Duration::from_secs(12),
+            onboard::login(s.peer.clone(), id.clone(), Drain),
+        )
+        .await?
+        .map_err(|e| format!("native noop guide: {:?}", e.code))?;
+    }
     s.stop().await
 }

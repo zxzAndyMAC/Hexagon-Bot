@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 
 # This fixture only reports protocol status to a private loopback collector.
 PROBE = """
@@ -59,9 +60,10 @@ const wait = () => new Promise(resolve=>setTimeout(resolve,300));
       const cancel=await invoke('pick_and_bind_workspace');
       if(JSON.stringify(cancel)!=='{"status":"cancelled"}'||await list()!==0)throw Error();
       await send({panel:'cancelled'});
-      for(const step of ['leave','multiple','file','single']){
+      for(const step of ['leave','empty','multiple','mixed','url','file','single']){
         await send({step});
         await wait();
+        for(let n=0; step==='single' && !grants && n<12; n++) await wait();
         await send({phase:step,items:await list(),leaks,grants,shape});
       }
       if(!await blocked('plugin:fs|read_dir',{path:'/tmp'}))throw Error();
@@ -69,7 +71,8 @@ const wait = () => new Promise(resolve=>setTimeout(resolve,300));
       await invoke('plugin:event|unlisten',{event:'hex://workspace-bound',eventId:id});
       await send({step:'again'});
       await wait();
-      await send({phase:'unlisten',items:await list(),leaks,grants,shape});
+      for(let n=0; n<12 && await list()<2; n++) await wait();
+      await send({phase:'again',items:await list(),leaks,grants,shape});
     }
     await invoke('plugin:event|listen', {event:'hex://server-frame',target:{kind:'Any'},
       handler:transformCallback(e=>send({stream:e.payload.payload?.channel ?? e.payload.error?.code,id:e.payload.subscription_id}))});
@@ -92,6 +95,34 @@ const wait = () => new Promise(resolve=>setTimeout(resolve,300));
 """
 
 
+def assert_gestures(rows, calls):
+    expected = {
+        "leave": ["directory"], "empty": [], "multiple": ["directory", "file"],
+        "mixed": ["directory", "url"], "url": ["url"], "file": ["file"],
+        "single": ["directory"], "again": ["directory"],
+    }
+    receipts = {row["step"]: row for row in rows if "action" in row}
+    actual = {row["phase"]: row for row in rows if "phase" in row}
+    assert list(receipts) == list(expected) == list(actual), rows
+    assert len({r["token"] for r in receipts.values()}) == len(expected)
+    previous_items = previous_grants = 0
+    for step, kinds in expected.items():
+        receipt, state = receipts[step], actual[step]
+        bindings = calls.count(receipt["token"])
+        delta = state["items"] - previous_items
+        callbacks = state["grants"] - previous_grants
+        print(json.dumps(dict(receipt, binds=bindings, list_delta=delta,
+                              callbacks=callbacks, leaks=state["leaks"])), flush=True)
+        assert receipt["types"] == kinds and receipt["count"] == len(kinds)
+        assert receipt["action"] == ("leave" if step == "leave" else "drop")
+        assert (bindings, delta, callbacks) == (
+            int(step in ("single", "again")), int(step in ("single", "again")), int(step == "single")
+        ), rows
+        assert state["leaks"] == 0 and state["shape"] == bool(state["grants"])
+        previous_items, previous_grants = state["items"], state["grants"]
+    assert calls == [receipts[s]["token"] for s in ("single", "again")], calls
+
+
 class Collector(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -109,11 +140,21 @@ class Collector(http.server.BaseHTTPRequestHandler):
         self.server.results.append(data)
         if "step" in data:
             home = self.server.home
-            (home / "step").write_text(data["step"])
+            token = str(uuid.uuid4())
+            directory = self.server.marker / token
+            (directory / "Selected").mkdir(parents=True, mode=0o700)
+            (directory / "plain").write_bytes(b"fixture-only")
+            data["token"] = token
+            # AppKit may poll between create and write. Publish only complete gestures.
+            (home / "pending").write_text(json.dumps(data))
+            (home / "pending").replace(home / "step")
             if data["step"] != "panel":
                 until = time.monotonic() + 3
                 while not (home / "served").exists() and time.monotonic() < until:
                     time.sleep(0.02)
+                receipt = json.loads((home / "served").read_text())
+                assert receipt["token"] == token and receipt["step"] == data["step"]
+                data.update(receipt)
                 (home / "served").unlink()
         self.send_response(204)
         self.end_headers()
@@ -127,13 +168,12 @@ def launch(server, binary, home):
     server.done = threading.Event()
     server.home = home
     marker = Path(tempfile.mkdtemp(prefix="unique-parent-", dir=home))
-    (marker / "Selected").mkdir(mode=0o700)
-    (marker / "plain").write_bytes(b"fixture-only")
+    server.marker = marker
     env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), FIXTURE_ROOT=str(marker),
                TMPDIR=os.environ["TMPDIR"], PATH="/usr/bin:/bin")
     with subprocess.Popen([binary], cwd=home, env=env) as child:
         try:
-            assert server.done.wait(15), server.results
+            assert server.done.wait(30), server.results
         finally:
             if child.poll() is None:
                 script = ('ObjC.import("AppKit"); '
@@ -172,7 +212,7 @@ def run(root, server):
         obj = root / "native.o"
         subprocess.run(["/usr/bin/clang", "-fobjc-arc", "-Wall", "-Werror", "-c",
                         "crates/hex-desktop/tests/native.m", "-o", obj], check=True)
-        command += ["--", "-C", f"link-arg={obj}"]
+        command += ["--", "--cfg", "hex_native_fixture", "-C", f"link-arg={obj}"]
     subprocess.run(command,
                    env=dict(os.environ, TAURI_CONFIG=json.dumps(overlay)), check=True)
     desktop = app / "hex-desktop"
@@ -180,17 +220,19 @@ def run(root, server):
     shutil.copy2(Path(json.loads(metadata)["target_directory"]) / "debug/hex-desktop", desktop)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        valid = launch(server, desktop, root / "a")
-        if native:
-            assert {"panel": "cancelled"} in valid, valid
-            for phase in ["leave", "multiple", "file", "single", "unlisten"]:
-                expected = int(phase in ["single", "unlisten"])
-                assert {"phase": phase, "items": expected, "leaks": 0, "grants": expected, "shape": bool(expected)} in valid, valid
-        print(json.dumps(valid))
-        assert {"state": "connected", "key": False} in valid, valid
-        assert {"stream": "cua_global_status", "id": "fixture"} in valid, valid
-        assert {"unknown": "rejected"} in valid, valid
-        assert any(row.get("command") in {"draining", "stopped", "quarantined", "rejected"} for row in valid), valid
+        for number in range(3 if native else 1):
+            home = root / f"a{number}"
+            valid = launch(server, desktop, home)
+            if native:
+                assert {"panel": "cancelled"} in valid, valid
+                binds = home / "binds"
+                calls = binds.read_text().splitlines() if binds.is_file() else []
+                assert_gestures(valid, calls)
+            print(json.dumps(valid))
+            assert {"state": "connected", "key": False} in valid, valid
+            assert {"stream": "cua_global_status", "id": "fixture"} in valid, valid
+            assert {"unknown": "rejected"} in valid, valid
+            assert any(row.get("command") in {"draining", "stopped", "quarantined", "rejected"} for row in valid), valid
         daemon.unlink()
         shutil.copyfile("/usr/bin/false", daemon)
         daemon.chmod(0o700)

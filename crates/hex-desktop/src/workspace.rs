@@ -112,11 +112,28 @@ pub(crate) fn dropped(event: &WindowEvent) -> Option<PathBuf> {
     None
 }
 
+// Fail closed while the AppKit adapter is absent or not yet installed.
+// objc2 generates a versioned runtime name for WryWebView.
+#[cfg(target_os = "macos")]
+fn guarded_destination() -> bool {
+    use objc2::runtime::{AnyClass, AnyProtocol};
+    AnyProtocol::get(c"HexagonDirectoryDestination").is_some_and(|guard| {
+        AnyClass::classes()
+            .iter()
+            .any(|class| class.conforms_to(guard))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn guarded_destination() -> bool {
+    false
+}
+
 pub fn native_event(window: &Window, event: &WindowEvent) {
     let Some(path) = dropped(event) else {
         return;
     };
-    if !cfg!(target_os = "macos") || window.label() != "main" {
+    if window.label() != "main" || !guarded_destination() {
         return;
     }
     let Some(view) = window.get_webview_window("main") else {
@@ -132,17 +149,31 @@ pub fn native_event(window: &Window, event: &WindowEvent) {
     let Ok(peer) = state.host.current() else {
         return;
     };
+    let Ok(audience) = state.listeners.audience(page, events::BOUND) else {
+        return;
+    };
     drop(tauri::async_runtime::spawn(async move {
         let state = view.state::<Desktop>();
         let Ok(_permit) = state.selection.try_acquire() else {
             return;
         };
-        if let Ok(Selection::Bound { scope }) =
-            selected(Ok(peer), Some(path), || valid_document(&view, &state, page)).await
+        if let Ok(Selection::Bound { scope }) = selected(Ok(peer.clone()), Some(path), || {
+            valid_document(&view, &state, page)
+        })
+        .await
         {
-            let _ = state
-                .listeners
-                .emit(&view, events::BOUND, &Bound { scope: &scope });
+            let target = view.clone();
+            let _ = view.run_on_main_thread(move || {
+                let state = target.state::<Desktop>();
+                if valid_document(&target, &state, page) && peer.live() {
+                    let _ = state.listeners.emit(
+                        &target,
+                        state.page.load(Ordering::Acquire),
+                        &audience,
+                        &Bound { scope: &scope },
+                    );
+                }
+            });
         }
     }));
 }

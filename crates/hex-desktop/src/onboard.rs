@@ -2,7 +2,9 @@
 //! No credential bytes, install source, executable path or general private
 //! request is accepted from a WebView.
 use crate::{
-    Result, denied, invalid, unavailable,
+    Result,
+    bridge::{self, unconfirmed},
+    busy, denied, invalid, unavailable,
     wire::{self, Peer},
 };
 use hex_protocol::{
@@ -10,7 +12,8 @@ use hex_protocol::{
     InstallationState, ProtocolError, QueryRequest, QueryResponse, ServerFrame,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{net::UnixStream, time::timeout};
+use std::{sync::Arc, time::Duration};
+use tokio::{net::UnixStream, sync::oneshot, time::timeout};
 use zeroize::Zeroizing;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Copy, Clone)]
@@ -61,7 +64,7 @@ async fn response(io: &mut UnixStream) -> Result<Reply> {
     serde_json::from_slice(&wire::read(io).await?).map_err(|_| invalid())
 }
 
-fn unsupported() -> ProtocolError {
+pub(crate) fn unsupported() -> ProtocolError {
     ProtocolError::new(ErrorCode::Unsupported, "Native guide unavailable")
 }
 
@@ -157,50 +160,132 @@ pub(crate) async fn prepare(peer: &Peer, io: &mut UnixStream, frame: &ClientFram
     .map_err(|_| unavailable())?
 }
 
-// Native-only guide I/O. The session reference in the public reply cannot
-// open a guide on a different socket. Return one bounded volatile chunk.
+/// Only a native consumer can own this conversation. No renderer input,
+/// output, token or exposed channel can be used to attach to a guide.
+pub trait Consumer: Send + 'static {
+    fn consume(self, guide: &mut Guide<'_>) -> impl Future<Output = Result<()>> + Send;
+}
+
+pub enum Read {
+    Pending,
+    Data(Zeroizing<Vec<u8>>),
+    Eof,
+}
+
+/// Keep cleanup alive even if the waiting caller drops its future. An
+/// interrupted partial frame instead closes the transport via Lease::drop.
+pub async fn login(peer: Arc<Peer>, backend_id: BackendId, consumer: impl Consumer) -> Result<()> {
+    let (mut done, wait) = oneshot::channel();
+    drop(tokio::spawn(async move {
+        let result = async {
+            let _owner = peer.links.guide_owner.try_lock().map_err(|_| busy())?;
+            if done.is_closed() {
+                return Err(cancelled());
+            }
+            bridge::open_guide(&peer, backend_id).await?;
+            supervise(&peer, consumer, &mut done, Duration::from_secs(300)).await
+        }
+        .await;
+        let _ = done.send(result);
+    }));
+    wait.await.map_err(|_| unconfirmed())?
+}
+
+fn cancelled() -> ProtocolError {
+    ProtocolError::new(ErrorCode::UserCancelled, "Native guide cancelled")
+}
+
+// If a native consumer panics or its supervisor is aborted, never return
+// the still-owned PTY to the pool. The daemon reaps on socket disconnect.
+struct Cleanup<'a>(Option<&'a Peer>);
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(peer) = self.0 {
+            peer.end(wire::End::Lost);
+        }
+    }
+}
+
+pub(crate) async fn supervise(
+    peer: &Peer,
+    consumer: impl Consumer,
+    done: &mut oneshot::Sender<Result<()>>,
+    limit: Duration,
+) -> Result<()> {
+    let mut cleanup = Cleanup(Some(peer));
+    let mut guide = Guide { peer };
+    let result = tokio::select! {
+        biased;
+        _ = done.closed() => Err(cancelled()),
+        result = timeout(limit, consumer.consume(&mut guide)) =>
+            result.unwrap_or_else(|_| Err(unavailable())),
+        _ = peer.ended() => Err(unavailable()),
+    };
+    // A reusable socket must not retain an unconfirmed guide.
+    if peer.live() {
+        guide.control(None).await?;
+        cleanup.0 = None;
+    }
+    if result.is_ok() && !peer.live() {
+        return Err(unconfirmed());
+    }
+    result
+}
+
 pub struct Guide<'a> {
     peer: &'a Peer,
 }
-impl<'a> Guide<'a> {
-    pub fn new(peer: &'a Peer) -> Self {
-        Self { peer }
+impl Guide<'_> {
+    #[cfg(test)]
+    pub(crate) fn fixture(peer: &Peer) -> Guide<'_> {
+        Guide { peer }
     }
-    pub async fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+
+    pub async fn read(&mut self) -> Result<Read> {
         let mut link = self.peer.guide_link().await?;
-        let result = timeout(wire::LIMIT, async {
-            match request(self.peer, &mut link.io, Request::ReadGuide).await? {
-                Reply::Pending => Ok(None),
+        let exchange = async {
+            let reply = request(self.peer, &mut link.io, Request::ReadGuide).await?;
+            let result = match reply {
+                Reply::Pending => Ok(Read::Pending),
                 Reply::Ok => {
                     let data = Zeroizing::new(wire::read(&mut link.io).await?);
                     if data.len() > 4096 {
                         return Err(invalid());
                     }
-                    Ok(Some(data))
+                    Ok(Read::Data(data))
                 }
-                Reply::GuideEof | Reply::GuideError | Reply::Rejected => Err(unsupported()),
-                _ => Err(invalid()),
-            }
-        })
-        .await
-        .map_err(|_| unavailable())?;
-        if result.is_ok() || matches!(&result, Err(e) if e.code == ErrorCode::Unsupported) {
-            link.park();
+                Reply::GuideEof => Ok(Read::Eof),
+                Reply::GuideError => {
+                    Err(ProtocolError::new(ErrorCode::Internal, "Guide I/O failed"))
+                }
+                Reply::Rejected => Err(denied()),
+                _ => return Err(invalid()),
+            };
+            Ok(result)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.peer.ended() => return Err(unavailable()),
+            value = timeout(wire::LIMIT, exchange) => value.map_err(|_| unavailable())??,
+        };
+        link.park();
+        if !self.peer.live() {
+            return Err(unavailable());
         }
         result
     }
-    pub async fn write(&self, bytes: &[u8]) -> Result<()> {
+
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
         if !(1..=4096).contains(&bytes.len()) {
             return Err(invalid());
         }
         self.control(Some(bytes)).await
     }
-    pub async fn close(&self) -> Result<()> {
-        self.control(None).await
-    }
-    async fn control(&self, bytes: Option<&[u8]>) -> Result<()> {
+
+    pub(crate) async fn control(&mut self, bytes: Option<&[u8]>) -> Result<()> {
         let mut link = self.peer.guide_link().await?;
-        let result = timeout(wire::LIMIT, async {
+        let exchange = async {
             if let Some(input) = bytes {
                 self.peer.send_value(&link.io, &Request::WriteGuide).await?;
                 let mut data = Zeroizing::new((input.len() as u32).to_be_bytes().to_vec());
@@ -210,20 +295,22 @@ impl<'a> Guide<'a> {
             } else {
                 request(self.peer, &mut link.io, Request::CloseGuide).await
             }
-        })
-        .await
-        .map_err(|_| crate::bridge::unconfirmed())?
-        .map_err(|_| crate::bridge::unconfirmed())?;
-        match result {
-            Reply::Ok => {
-                link.park();
-                Ok(())
-            }
-            Reply::Rejected => {
-                link.park();
-                Err(denied())
-            }
-            _ => Err(crate::bridge::unconfirmed()),
+        };
+        let reply = tokio::select! {
+            biased;
+            _ = self.peer.ended() => return Err(unconfirmed()),
+            value = timeout(wire::LIMIT, exchange) =>
+                value.map_err(|_| unconfirmed())?.map_err(|_| unconfirmed())?,
+        };
+        let result = match reply {
+            Reply::Ok => Ok(()),
+            Reply::Rejected => Err(denied()),
+            _ => return Err(unconfirmed()),
+        };
+        link.park();
+        if !self.peer.live() {
+            return Err(unconfirmed());
         }
+        result
     }
 }

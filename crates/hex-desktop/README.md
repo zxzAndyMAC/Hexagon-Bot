@@ -26,14 +26,14 @@
 - 其他主题建议显式分配独立 ID，包括 `backend_status`、`cua_status`（session_id 可为 null）、`cua_global_status`、`session_timeline` 和 `compose_draft`。匿名调用按主窗和主题去重。同 ID 同主题且初始游标相同才返回原 ID，不重置游标。换主题或重设游标须先 await 取消。冲突、错 ID、错主题和错实体均拒绝。
 - 取消和同 ID 复用都会等待旧任务完成宿主投递，等待期间不锁住其他 ID。终止错误的投递以向可信主窗提交回调返回为界。已进入 WebView 队列的事件仍可能稍后送达，宿主不会等待 JS 回调。需要在 UI 隔离新旧事件时，每次重订分配新 ID 并按 ID 过滤。
 - 数值游标（含 0）只收更大 seq，上限 2^53−1。初始 `sinceSeq: null` 不做本地过滤。时间线、草稿由后端全量回放接实时，全局 CUA 先推当前快照。时间线的流序号与 LoadSession 的条目序号分开，不能用后者充当流游标。每个 ID 在 Tauri 成功提交事件后独立推进游标。
-- 每代最多 5 条普通读、5 条普通写，另留后端引导、目录授权、主动取消、按需健康检查各一条。每条只允许一个在途请求。另有最多 12 条 UI 订阅、宿主观察、两条急停和退出连接，合计 30，低于 daemon 的 32。饱和拒绝 `rate_limited`。空闲连接监听 EOF，不发心跳。
+- 每代最多 5 条普通读、5 条普通写，另留后端引导、目录授权、主动取消、按需健康检查各一条。每条只允许一个在途请求。另有最多 12 条 UI 订阅、宿主观察、两条急停和退出连接，合计 30，低于 daemon 的 32。宿主接纳至多 24 个并发查询，普通读在本代的 5 条连接上有界排队，`ListBackends` 只等本代引导连接。等候上限 3 秒，连接代失效立即退出，队列满或等候超时拒绝 `rate_limited`。空闲连接监听 EOF，不发心跳。
 - `hex_query` 的 `list_bound_workspaces` 对应 `bound_workspaces`。通用 `hex_command` 拒绝 `bind_workspace_path` 与宿主专属 `ack_cua_shortcut_ready`。解绑用 `unbind_workspace { workspace_scope_id }`，只接受同 ID 的 `workspace_unbound`。主动取消用 `cancel_composer_draft { draft_id }`，只接受同 ID 的 `composer_draft_cancelled`。`Unsubscribe` 只退出订阅。
 
 ## 目录授权
 
-主窗内容区是全局目录放置目标。先用 `listen('hex://workspace-bound', handler)` 注册，成功回调只有 `event.payload = { scope }`。选择器通过 Promise 返回，不重复推送。悬停、移出、文件、多项、页面换代、绑定失败均不发布。重复选择在途返回 `rate_limited`，失联、晚到结果或无法核实的写入按未知结果处理，应用重查名单，不重发原命令。拒绝携带路径的额外参数。选择器非目录为 `validation_failed`，绑定错误只保留错误码和固定文本。
+主窗内容区是全局目录放置目标。macOS 适配器先按 AppKit 原始拖入项核对单一本地目录，目录与网页 URL 混合时不交给 Wry。先用 `listen('hex://workspace-bound', handler)` 注册，成功回调只有 `event.payload = { scope }`。投递只面向手势发生时已注册的同一页面和同一监听实例，在主线程复核来源、页面、连接和注册身份。选择器通过 Promise 返回，不重复推送。悬停、移出、文件、多项、页面换代、绑定失败均不发布。重复选择在途返回 `rate_limited`，失联、晚到结果或无法核实的写入按未知结果处理，应用重查名单，不重发原命令。拒绝携带路径的额外参数。选择器非目录为 `validation_failed`，绑定错误只保留错误码和固定文本。
 
-原始路径仅用于本机选择与私有 UDS。Rust 对选中的目录用当前连接代和同一套接字上的 Pong 核对实例，生成 UUIDv7 请求，要求对应的 `WorkspaceBound`、非空标识、64 位十六进制摘要和无路径的展示名，再按 `ListBoundWorkspaces` 核对种类、标识与摘要。传递 daemon 原签发值。会话创建、绑定和切换引用已有工作区时再核对名单，不在桌面建授权表。授权判定、目录解析、Git 同仓语义及竞态下的最终裁决归 daemon。
+原始路径仅用于本机选择与私有 UDS。Rust 对选中的目录用当前连接代和同一套接字上的 Pong 核对实例，生成 UUIDv7 请求，要求对应的 `WorkspaceBound`、非空标识、64 位十六进制摘要和无路径的展示名，再按 `ListBoundWorkspaces` 核对种类、标识与摘要。传递 daemon 原签发值。会话创建、绑定和切换引用已有工作区时再核对名单，仅转发匹配到的名单原值，丢弃页面提交的显示名等元数据。授权判定、目录解析、Git 同仓语义及竞态下的最终裁决归 daemon。
 
 ## UI 事件与恢复
 
@@ -70,5 +70,5 @@
 ## 引导与草稿
 
 - `ProbeAllBackends.include_login_shell_path` 原样传递。true 可使用受管 PATH，来源为系统目录、Homebrew、已核验 HOME 下的常见 CLI 安装目录和 nvm、fnm 版本目录。拒绝相对路径与含 PATH 分隔符的 HOME，不加载 shell、用户脚本或继承进程 PATH。探测成功只代表发现候选。
-- `ListBackends`、`StartPtyLogin`、`OpenKeychainPrompt`、`BindBackendCredential` 复用专属连接。显式登录前重新查询，私有 `Inspect/Bind` 只采用匹配原 profile、CLI 类型、签名指纹的唯一候选。原生 `Guide` 仅在原连接收发 1–4096 字节的临时内容与关闭请求，不开放 JS 命令。PTY 引用只表示已打开。没有交互终端界面、系统凭据登记、OAuth 实现或预置安装包。仅核对已有私有 Enrollment 引用和指纹，转交 daemon 裁决。登录、安装、登记均不根据退出码或探测状态推断成功。
+- `ListBackends`、原生 `StartPtyLogin`、`OpenKeychainPrompt`、`BindBackendCredential` 复用专属连接。生产页面没有受信 PTY 消费者，通用命令在发送前对 `StartPtyLogin` 返回 `unsupported`。Rust 调用 `onboard::login` 须提供原生消费者，显式登录前重新查询，私有 `Inspect/Bind` 只采用匹配原 profile、CLI 类型、签名指纹的唯一候选。原生 `Guide` 仅在原连接收发 1–4096 字节的临时内容与关闭请求，不开放 JS 命令。轮询待续、EOF、描述符错误 `internal` 和拒绝 `unauthorized` 分开处理。消费结束、调用方取消或 5 分钟超时后由宿主发送 `CloseGuide`。半帧中断或关闭未确认时废弃整代连接，断代后的在途写入按未知结果处理。PTY 引用只表示已打开。没有交互终端界面、系统凭据登记、OAuth 实现或预置安装包。仅核对已有私有 Enrollment 引用和指纹，转交 daemon 裁决。登录、安装、登记均不根据退出码或探测状态推断成功。
 - 生产构造器的 `provider` 为 `None`，不带 `--local-composer-v1`，daemon 选择离线模板。无模型配置 UI、环境变量或自动外部执行。获授权提供方和计量接口尚缺。受控测试仅在 Rust 侧注入异步提供方，双工通道不开放到页面。启动时 stdin 继承 socketpair 子端，先发送 32 字节密钥再发四字节大端长度和 JSON `{"type":"ready","version":1,"offline_fallback":true}`。Job 为 `{draft_id,kind,prompt}`，提案只含成员 name/soul、rationale、可选 title。每帧上限 64 KiB，每任务最多 128 帧，生成等候每次 12 秒，传输写限 3 秒。取消命令经独立 UDS，收到匹配的私有 cancel 即释放生成任务并回 cancelled。已终止任务不重复回。失步关闭适配端，在途失败，后续可由 daemon 降级。只有显式 `ConfirmComposeDraft` 才可提交，不从 rationale、后端数量或 ready 推断模型来源。

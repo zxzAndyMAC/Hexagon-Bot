@@ -815,7 +815,8 @@ fn command_saturation_preserves_read_and_emergency_capacity() -> Test {
         })
     ));
     assert!(state.permit(&query()).is_ok());
-    let _reads = state.queries.try_acquire_many(8)?;
+    let _reads = state.queries.try_acquire_many(24)?;
+    assert!(state.permit(&query()).is_err());
     assert!(state.permit(&bridge::emergency()).is_ok());
     Ok(())
 }

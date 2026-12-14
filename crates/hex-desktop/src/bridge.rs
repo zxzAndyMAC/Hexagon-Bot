@@ -45,6 +45,19 @@ impl Lane {
         ) {
             return Err(crate::denied());
         }
+        // A WebView cannot own the private PTY or guarantee its cleanup.
+        if matches!(
+            frame,
+            ClientFrame::Command {
+                command: CommandRequest::GuideBackend {
+                    action: hex_protocol::GuideAction::StartPtyLogin,
+                    ..
+                },
+                ..
+            }
+        ) {
+            return Err(crate::onboard::unsupported());
+        }
         match (self, frame) {
             (Self::Query, ClientFrame::Query { request_id, .. })
             | (Self::Command, ClientFrame::Command { request_id, .. })
@@ -56,7 +69,7 @@ impl Lane {
         }
     }
 
-    // No queuing or retry. A broken write may have reached the daemon.
+    // No write queue or retry. A broken write may have reached the daemon.
     pub async fn call(self, peer: &Peer, frame: &ClientFrame) -> Result<ServerFrame> {
         self.call_at(peer, frame, Instant::now(), None).await
     }
@@ -236,9 +249,31 @@ impl Lane {
     }
 }
 
+// Native callers must already own the guide and provide a consumer.
+pub(crate) async fn open_guide(peer: &Peer, backend_id: hex_protocol::BackendId) -> Result<()> {
+    let id = RequestId::new(uuid::Uuid::now_v7().to_string());
+    let frame = ClientFrame::Command {
+        request_id: id.clone(),
+        command: CommandRequest::GuideBackend {
+            backend_id,
+            action: hex_protocol::GuideAction::StartPtyLogin,
+        },
+    };
+    tokio::select! {
+        biased;
+        _ = peer.ended() => Err(unconfirmed()),
+        reply = Lane::Command.exchange(peer, &frame, &id, Instant::now(), None) => {
+            reply?;
+            peer.live().then_some(()).ok_or_else(unconfirmed)
+        }
+    }
+}
+
 // This private host route alone can send a path. Ping on the very same
 // socket before dispatch, then reconcile the grant against the app registry.
 pub async fn bind(peer: &Peer, raw: &str) -> Result<WorkspaceScope> {
+    #[cfg(hex_native_fixture)]
+    record_gesture(raw)?;
     let id = RequestId::new(uuid::Uuid::now_v7().to_string());
     let frame = ClientFrame::Command {
         request_id: id.clone(),
@@ -264,7 +299,7 @@ pub async fn bind(peer: &Peer, raw: &str) -> Result<WorkspaceScope> {
     Ok(scope)
 }
 
-pub async fn verify_grant(peer: &Peer, scope: &WorkspaceScope) -> Result<()> {
+pub async fn verify_grant(peer: &Peer, scope: &WorkspaceScope) -> Result<WorkspaceScope> {
     if !crate::pair::bound(scope) {
         return Err(crate::denied());
     }
@@ -276,13 +311,10 @@ pub async fn verify_grant(peer: &Peer, scope: &WorkspaceScope) -> Result<()> {
         ServerFrame::QueryResult {
             result: QueryResponse::BoundWorkspaces { workspaces },
             ..
-        } if peer.live()
-            && workspaces
-                .iter()
-                .any(|other| crate::pair::same_scope(scope, other)) =>
-        {
-            Ok(())
-        }
+        } if peer.live() => workspaces
+            .into_iter()
+            .find(|other| crate::pair::same_scope(scope, other))
+            .ok_or_else(crate::denied),
         _ => Err(crate::denied()),
     }
 }
@@ -307,4 +339,24 @@ pub fn error_frame(request: &ClientFrame, error: ProtocolError) -> ServerFrame {
         subscription_id: None,
         error,
     }
+}
+
+// Only compiled into tests/embedded.py's disposable probe. Use the UUID
+// parent of the selected fixture directory to correlate even a late bind.
+#[cfg(hex_native_fixture)]
+fn record_gesture(raw: &str) -> Result<()> {
+    use std::{io::Write, path::Path};
+    let marker = Path::new(raw)
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .and_then(|name| uuid::Uuid::parse_str(name).ok())
+        .map_or_else(|| "unexpected".to_owned(), |id| id.to_string());
+    let home = std::env::var_os("HOME").ok_or_else(unavailable)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(Path::new(&home).join("binds"))
+        .and_then(|mut f| f.write_all(format!("{marker}\n").as_bytes()))
+        .map_err(|_| unavailable())
 }

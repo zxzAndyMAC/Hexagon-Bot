@@ -100,6 +100,14 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
         let m = mock()?;
         let root = m.peer.run.clone();
         let current = AtomicBool::new(true);
+        let state = desktop(&m);
+        let listeners = &state.listeners;
+        listeners
+            .register(0, events::BOUND.into(), 17)
+            .map_err(|_| "listen")?;
+        let audience = listeners
+            .audience(0, events::BOUND)
+            .map_err(|_| "audience")?;
         let (result, server) = tokio::join!(
             workspace::selected(Ok(m.peer.clone()), Some(root.clone()), || current
                 .load(Ordering::Acquire)),
@@ -201,6 +209,23 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
         );
         server?;
         if case == "ok" {
+            // Bind and registry replies are complete. Hold the main-thread
+            // delivery here and reuse the same id, even on the same page.
+            assert_eq!(listeners.recipients(0, &audience), Ok(vec![17]));
+            listeners.clear();
+            listeners
+                .register(0, events::BOUND.into(), 17)
+                .map_err(|_| "remount")?;
+            assert_eq!(listeners.recipients(0, &audience), Ok(vec![]));
+            state.page.fetch_add(1, Ordering::AcqRel);
+            listeners.clear();
+            listeners
+                .register(1, events::BOUND.into(), 17)
+                .map_err(|_| "reload")?;
+            assert_eq!(
+                listeners.recipients(state.page.load(Ordering::Acquire), &audience),
+                Err(denied())
+            );
             assert_eq!(
                 serde_json::to_value(result.map_err(|_| "grant")?)?,
                 json!({"status":"bound","scope":directory()})
@@ -463,16 +488,24 @@ async fn private_guide_and_enrollment_stay_with_authenticated_owner() -> Test {
     };
     let (client, server) = tokio::join!(
         async {
-            let guide = onboard::Guide::new(&m.peer);
+            let mut guide = onboard::Guide::fixture(&m.peer);
             assert!(guide.read().await.is_err());
             assert!(Lane::Query.call(&m.peer, &list).await.is_ok());
             assert!(guide.write(b"fixture").await.is_ok());
-            assert!(matches!(guide.read().await, Ok(None)));
-            assert_eq!(
-                &**guide.read().await.map_err(|_| "read")?.ok_or("pending")?,
-                b"fixture"
+            assert!(matches!(guide.read().await, Ok(onboard::Read::Pending)));
+            assert!(
+                matches!(guide.read().await, Ok(onboard::Read::Data(bytes)) if *bytes == b"fixture")
             );
-            assert!(guide.close().await.is_ok());
+            assert!(matches!(guide.read().await, Ok(onboard::Read::Eof)));
+            assert_eq!(
+                guide.read().await.err().map(|e| e.code),
+                Some(ErrorCode::Internal)
+            );
+            assert_eq!(
+                guide.read().await.err().map(|e| e.code),
+                Some(ErrorCode::Unauthorized)
+            );
+            assert!(guide.control(None).await.is_ok());
             assert!(Lane::Command.call(&m.peer, &bind).await.is_ok());
             assert!(Lane::Query.call(&m.peer, &list).await.is_ok());
             Test::Ok(())
@@ -495,6 +528,10 @@ async fn private_guide_and_enrollment_stay_with_authenticated_owner() -> Test {
             send(&mut io, &"Ok").await?;
             io.write_u32(7).await?;
             io.write_all(b"fixture").await?;
+            for reply in ["GuideEof", "GuideError", "Rejected"] {
+                assert_eq!(value(&mut io).await?, "ReadGuide");
+                send(&mut io, &reply).await?;
+            }
             assert_eq!(value(&mut io).await?, "CloseGuide");
             send(&mut io, &"Ok").await?;
             assert_eq!(value(&mut io).await?, json!({"Enrollment":backend_id}));
@@ -583,5 +620,289 @@ async fn overlapping_health_checks_cannot_end_a_live_generation() -> Test {
     let (result, server) = tokio::join!(host::ping(&m.peer), ping(&mut io, 1));
     server?;
     assert!(result.is_err() && !m.peer.live());
+    Ok(())
+}
+
+fn desktop(m: &Mock) -> Arc<Desktop> {
+    let host = Arc::new(Host::new(PathBuf::new(), PathBuf::new()));
+    host.ready.send_replace(Some(m.peer.clone()));
+    Arc::new(Desktop::new(host, Shortcut::new()))
+}
+
+async fn startup_reply(io: &mut UnixStream, frame: &ClientFrame) -> Test {
+    let ClientFrame::Query { request_id, query } = frame else {
+        return Err("expected query".into());
+    };
+    let result = match query {
+        QueryRequest::ListBackends { .. } => QueryResponse::BackendList { backends: vec![] },
+        QueryRequest::ListBots => QueryResponse::BotList { bots: vec![] },
+        _ => return Err("unexpected query".into()),
+    };
+    send(
+        io,
+        &ServerFrame::QueryResult {
+            request_id: request_id.clone(),
+            result,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn startup_burst_queues_on_five_readers_and_never_crosses_generations() -> Test {
+    for retire in [false, true] {
+        let m = mock()?;
+        let state = desktop(&m);
+        let capacity = state.queries.available_permits();
+        let mut calls = Vec::new();
+        for n in 0..10 {
+            let state = state.clone();
+            calls.push(tokio::spawn(async move {
+                state
+                    .request(
+                        Lane::Query,
+                        ClientFrame::Query {
+                            request_id: format!("startup-{n}").into(),
+                            query: if n == 0 {
+                                QueryRequest::ListBackends { kind_filter: None }
+                            } else {
+                                QueryRequest::ListBots
+                            },
+                        },
+                    )
+                    .await
+            }));
+        }
+        // Keep the entire first wave busy, including the private backend socket.
+        let mut wave = Vec::new();
+        for _ in 0..6 {
+            let mut io = m.accept(true).await?;
+            let frame = read(&mut io).await?;
+            wave.push((io, frame));
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(state.queries.available_permits(), capacity - 10);
+        assert!(state.permit(&bridge::emergency()).is_ok());
+        assert!(state.permit(&cancellation()).is_ok());
+        let next = mock()?;
+        if retire {
+            m.peer.end(wire::End::Lost);
+            state.host.ready.send_replace(Some(next.peer.clone()));
+        } else {
+            // Release only one slot. All four waiters must use that socket.
+            let (io, frame) = wave
+                .iter_mut()
+                .find(|(_, f)| {
+                    matches!(
+                        f,
+                        ClientFrame::Query {
+                            query: QueryRequest::ListBots,
+                            ..
+                        }
+                    )
+                })
+                .ok_or("missing reader")?;
+            for _ in 0..4 {
+                startup_reply(io, frame).await?;
+                *frame = read(io).await?;
+            }
+            for (io, frame) in &mut wave {
+                startup_reply(io, frame).await?;
+            }
+        }
+        for call in calls {
+            let response = timeout(wire::LIMIT, call).await??;
+            assert_eq!(
+                response.err().map(|e| e.code),
+                retire.then_some(ErrorCode::BackendUnavailable)
+            );
+        }
+        for listener in [&m.listener, &next.listener] {
+            assert!(
+                timeout(Duration::from_millis(20), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_uses_only_the_registry_copy_of_a_grant() -> Test {
+    let m = mock()?;
+    let state = desktop(&m);
+    let mut supplied = directory();
+    if let WorkspaceScope::Directory { display_name, .. } = &mut supplied {
+        *display_name = "changed by renderer".into();
+    }
+    let bind = |workspace| ClientFrame::Command {
+        request_id: "change".into(),
+        command: CommandRequest::BindWorkspace {
+            session_id: "s".into(),
+            workspace,
+        },
+    };
+    let (result, server) = tokio::join!(state.request(Lane::Command, bind(supplied)), async {
+        let mut list = m.accept(true).await?;
+        let ClientFrame::Query {
+            request_id,
+            query: QueryRequest::ListBoundWorkspaces,
+        } = read(&mut list).await?
+        else {
+            return Err("missing list".into());
+        };
+        send(
+            &mut list,
+            &ServerFrame::QueryResult {
+                request_id,
+                result: QueryResponse::BoundWorkspaces {
+                    workspaces: vec![directory()],
+                },
+            },
+        )
+        .await?;
+        let mut write = m.accept(true).await?;
+        assert_eq!(read(&mut write).await?, bind(directory()));
+        send(
+            &mut write,
+            &ServerFrame::CommandAck {
+                request_id: "change".into(),
+                result: CommandResponse::WorkspaceUpdated {
+                    session_id: "s".into(),
+                    workspace: directory(),
+                    seq: 1u32.into(),
+                },
+            },
+        )
+        .await?;
+        Test::Ok((list, write))
+    });
+    let _links = server?;
+    assert!(result.is_ok());
+    Ok(())
+}
+
+async fn onboard_socket(m: &Mock) -> Test<UnixStream> {
+    let list = ClientFrame::Query {
+        request_id: "linked".into(),
+        query: QueryRequest::ListBackends { kind_filter: None },
+    };
+    let (result, socket) = tokio::join!(Lane::Query.call(&m.peer, &list), async {
+        let mut io = m.accept(true).await?;
+        assert_eq!(read(&mut io).await?, list);
+        startup_reply(&mut io, &list).await?;
+        Test::Ok(io)
+    });
+    assert!(result.is_ok());
+    socket
+}
+
+#[tokio::test]
+async fn renderer_cannot_leave_a_private_guide_running() -> Test {
+    let m = mock()?;
+    let frame = ClientFrame::Command {
+        request_id: "no-consumer".into(),
+        command: CommandRequest::GuideBackend {
+            backend_id: "fixture".into(),
+            action: GuideAction::StartPtyLogin,
+        },
+    };
+    assert_eq!(
+        desktop(&m)
+            .request(Lane::Command, frame)
+            .await
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::Unsupported)
+    );
+    assert!(
+        timeout(Duration::from_millis(20), m.listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guide_ignores_late_bytes_and_confirmations_after_other_socket_fails() -> Test {
+    for operation in ["ReadGuide", "WriteGuide", "CloseGuide"] {
+        let m = mock()?;
+        let mut io = onboard_socket(&m).await?;
+        let peer = m.peer.clone();
+        let call = tokio::spawn(async move {
+            let mut guide = onboard::Guide::fixture(&peer);
+            match operation {
+                "ReadGuide" => guide.read().await.map(|_| ()),
+                "WriteGuide" => guide.write(b"fake").await,
+                _ => guide.control(None).await,
+            }
+        });
+        assert_eq!(value(&mut io).await?, operation);
+        if operation == "WriteGuide" {
+            assert_eq!(wire::read(&mut io).await.map_err(|_| "fixture")?, b"fake");
+        }
+        // Queue a syntactically correct reply after revoking this generation.
+        // The client may have closed the old socket before it is flushed.
+        m.peer.end(wire::End::Lost);
+        let _ = send(&mut io, &"Ok").await;
+        if operation == "ReadGuide" {
+            let _ = io.write_all(b"\0\0\0\x04late").await;
+        }
+        let expected = if operation == "ReadGuide" {
+            ErrorCode::BackendUnavailable
+        } else {
+            ErrorCode::UnknownSideEffectInFlight
+        };
+        assert_eq!(
+            timeout(Duration::from_millis(500), call)
+                .await??
+                .err()
+                .map(|e| e.code),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guide_owner_closes_on_consumer_completion_cancellation_and_timeout() -> Test {
+    struct Wait(bool);
+    impl onboard::Consumer for Wait {
+        async fn consume(self, _: &mut onboard::Guide<'_>) -> Result<()> {
+            if self.0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+    let m = mock()?;
+    let mut io = onboard_socket(&m).await?;
+    for case in ["done", "cancel", "timeout", "done"] {
+        let (mut done, caller) = tokio::sync::oneshot::channel();
+        let (outcome, server) = tokio::join!(
+            onboard::supervise(
+                &m.peer,
+                Wait(case != "done"),
+                &mut done,
+                Duration::from_millis(50)
+            ),
+            async {
+                if case == "cancel" {
+                    drop(caller);
+                }
+                assert_eq!(value(&mut io).await?, "CloseGuide");
+                send(&mut io, &"Ok").await
+            }
+        );
+        server?;
+        let expected = match case {
+            "cancel" => Some(ErrorCode::UserCancelled),
+            "timeout" => Some(ErrorCode::BackendUnavailable),
+            _ => None,
+        };
+        assert_eq!(outcome.err().map(|e| e.code), expected);
+        assert!(m.peer.live());
+    }
     Ok(())
 }

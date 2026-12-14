@@ -2,55 +2,42 @@
 //! One in-flight frame per socket. No retry after a cancelled/partial exchange.
 use crate::{
     Result, busy, unavailable,
-    wire::{End, Peer},
+    wire::{self, End, Peer},
 };
 use hex_protocol::{ClientFrame, CommandRequest as C, GuideAction as G, QueryRequest as Q};
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
-    sync::{Mutex, MutexGuard, oneshot},
+    sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit, oneshot},
 };
 
 type Idle = oneshot::Sender<oneshot::Sender<UnixStream>>;
 type Slot = Mutex<Option<Idle>>;
 
-#[derive(Default)]
+const READ_SOCKETS: usize = 5;
+
 pub struct Links {
-    reads: [Slot; 5],
+    reads: [Slot; READ_SOCKETS],
+    readers: Semaphore,
     writes: [Slot; 5],
     cancel: Slot,
     onboarding: Slot,
+    pub(crate) guide_owner: Mutex<()>,
     workspace: Slot,
     status: Slot,
 }
 
-impl Links {
-    fn pool(&self, frame: &ClientFrame) -> &[Slot] {
-        match frame {
-            ClientFrame::Command {
-                command: C::CancelComposerDraft { .. },
-                ..
-            } => std::slice::from_ref(&self.cancel),
-            ClientFrame::Command {
-                command: C::BindWorkspacePath { .. },
-                ..
-            } => std::slice::from_ref(&self.workspace),
-            ClientFrame::Query {
-                query: Q::ListBackends { .. },
-                ..
-            }
-            | ClientFrame::Command {
-                command:
-                    C::BindBackendCredential { .. }
-                    | C::GuideBackend {
-                        action: G::StartPtyLogin | G::OpenKeychainPrompt { .. },
-                        ..
-                    },
-                ..
-            } => std::slice::from_ref(&self.onboarding),
-            ClientFrame::Query { .. } => &self.reads,
-            ClientFrame::Ping { .. } => std::slice::from_ref(&self.status),
-            _ => &self.writes,
+impl Default for Links {
+    fn default() -> Self {
+        Self {
+            reads: Default::default(),
+            readers: Semaphore::new(READ_SOCKETS),
+            writes: Default::default(),
+            cancel: Slot::default(),
+            onboarding: Slot::default(),
+            guide_owner: Mutex::new(()),
+            workspace: Slot::default(),
+            status: Slot::default(),
         }
     }
 }
@@ -62,29 +49,88 @@ pub struct Lease<'a> {
 
 struct Guard<'a> {
     slot: MutexGuard<'a, Option<Idle>>,
+    // Drop the mutex first so a woken waiter always has a free slot.
+    _reader: Option<SemaphorePermit<'a>>,
     peer: &'a Peer,
+}
+
+fn free_slot(pool: &[Slot]) -> Result<MutexGuard<'_, Option<Idle>>> {
+    pool.iter().find_map(|s| s.try_lock().ok()).ok_or_else(busy)
 }
 
 impl Peer {
     pub async fn lease(&self, frame: &ClientFrame) -> Result<Lease<'_>> {
-        self.checkout(self.links.pool(frame), false).await
+        // Admission is bounded by Desktop. Only ordinary reads wait for
+        // this generation's five sockets. No writer, cancel or Ping joins.
+        let links = &self.links;
+        let mut reader = None;
+        let slot = match frame {
+            ClientFrame::Query {
+                query: Q::ListBackends { .. },
+                ..
+            } => self.onboarding_slot().await?,
+            ClientFrame::Query { .. } => {
+                reader = Some(tokio::select! {
+                    biased;
+                    _ = self.ended() => return Err(unavailable()),
+                    permit = tokio::time::timeout(wire::LIMIT, links.readers.acquire()) =>
+                        permit.map_err(|_| busy())?.map_err(|_| unavailable())?,
+                });
+                free_slot(&links.reads)?
+            }
+            ClientFrame::Command {
+                command: C::CancelComposerDraft { .. },
+                ..
+            } => links.cancel.try_lock().map_err(|_| busy())?,
+            ClientFrame::Command {
+                command: C::BindWorkspacePath { .. },
+                ..
+            } => links.workspace.try_lock().map_err(|_| busy())?,
+            ClientFrame::Command {
+                command:
+                    C::BindBackendCredential { .. }
+                    | C::GuideBackend {
+                        action: G::StartPtyLogin | G::OpenKeychainPrompt { .. },
+                        ..
+                    },
+                ..
+            } => links.onboarding.try_lock().map_err(|_| busy())?,
+            ClientFrame::Ping { .. } => links.status.try_lock().map_err(|_| busy())?,
+            _ => free_slot(&links.writes)?,
+        };
+        self.checkout(slot, reader).await
     }
+
+    async fn onboarding_slot(&self) -> Result<MutexGuard<'_, Option<Idle>>> {
+        tokio::select! {
+            biased;
+            _ = self.ended() => Err(unavailable()),
+            slot = tokio::time::timeout(wire::LIMIT, self.links.onboarding.lock()) =>
+                slot.map_err(|_| busy()),
+        }
+    }
+
     pub(crate) async fn guide_link(&self) -> Result<Lease<'_>> {
-        self.checkout(std::slice::from_ref(&self.links.onboarding), true)
-            .await
+        let slot = self.onboarding_slot().await?;
+        if slot.is_none() {
+            return Err(unavailable());
+        }
+        self.checkout(slot, None).await
     }
-    async fn checkout<'a>(&'a self, pool: &'a [Slot], existing: bool) -> Result<Lease<'a>> {
+
+    async fn checkout<'a>(
+        &'a self,
+        slot: MutexGuard<'a, Option<Idle>>,
+        reader: Option<SemaphorePermit<'a>>,
+    ) -> Result<Lease<'a>> {
         if !self.live() {
             return Err(unavailable());
         }
-        let slot = pool
-            .iter()
-            .find_map(|s| s.try_lock().ok())
-            .ok_or_else(busy)?;
-        if existing && slot.is_none() {
-            return Err(unavailable());
-        }
-        let mut guard = Guard { slot, peer: self };
+        let mut guard = Guard {
+            slot,
+            _reader: reader,
+            peer: self,
+        };
         let io = if let Some(take) = guard.slot.take() {
             let (tx, rx) = oneshot::channel();
             take.send(tx).map_err(|_| unavailable())?;
@@ -117,13 +163,7 @@ impl Lease<'_> {
                     Ok(destination)=>if destination.send(io).is_ok(){return;},
                 }
             }
-            ended.send_if_modified(|why| {
-                if why.is_some() {
-                    return false;
-                }
-                *why = Some(End::Lost);
-                true
-            });
+            wire::end_once(&ended, End::Lost);
         }));
     }
 }

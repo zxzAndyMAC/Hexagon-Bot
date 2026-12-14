@@ -101,6 +101,16 @@ pub enum End {
     Shutdown,
 }
 
+pub(crate) fn end_once(signal: &tokio::sync::watch::Sender<Option<End>>, why: End) {
+    signal.send_if_modified(|state| {
+        if state.is_some() {
+            return false;
+        }
+        *state = Some(why);
+        true
+    });
+}
+
 impl Peer {
     pub fn new(run: std::path::PathBuf, pid: u32, key: Secret) -> Self {
         Self {
@@ -116,13 +126,7 @@ impl Peer {
     // Each authenticated generation owns a one-way cancellation signal. A late
     // failure on an old socket can never invalidate its replacement.
     pub fn end(&self, why: End) {
-        self.ended.send_if_modified(|state| {
-            if state.is_some() {
-                return false;
-            }
-            *state = Some(why);
-            true
-        });
+        end_once(&self.ended, why);
     }
 
     pub fn live(&self) -> bool {
