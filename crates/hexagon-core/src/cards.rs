@@ -129,6 +129,10 @@ impl CardState {
 /// 表名单源（D04 门禁对齐）：pending_questions 的物理表名只许在属主
 /// 模块字面量出现——引用方（如 golden forensic provenance）一律用本常量，
 /// 不得在己侧重写字面量（重写=写路径门禁的误伤面+改名时的漂移洞）。
+// cfg(test)：引用面目前只有 golden forensic provenance（cfg(test) 夹具），
+// 生产写路径在本模块内部直接用字面量单源——若未来生产面跨模块引用
+// 再撤门控（clippy -D warnings dead_code 门禁 2026-12-14 自捕修复）。
+#[cfg(test)]
 pub(crate) const TABLE_PENDING_QUESTIONS: &str = "pending_questions";
 
 /// 一行卡的读取视图。

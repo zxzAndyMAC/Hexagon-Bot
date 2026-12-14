@@ -38,4 +38,32 @@ spec §6.5「回退不可逆点：无」的产品兑现证据。dogfood 期间 o
 
 ## 执行证据
 
-（测试执行结果回填——含 PASS 轮次/耗时/HEAD）
+- HEAD `f1e28800`（初绿）/`fd376bc6`（docs 后），kernel_seam_tests **18/18 PASS 5.54s**
+  （含本测试+反向闸回归+release-flip 单测）——/tmp/r2flip-target 编译，
+  cargo test -p hexagon-core --lib api::kernel_seam_tests
+- **红绿倒置验证在案**：本测试首跑 RED（inflight_turn_exists:a0）→
+  机制级归因两件真 bug → 修复后 GREEN——测试有牙证据链完整，
+  非一次性写绿。
+
+## 捕获叙事（批次最高价值面）
+
+本测试首跑即红抓获**两件 dogfood 首日必爆的真生产 bug**——保险丝
+实证在建成前先行兑现：
+
+1. **幻影 inflight 防混线穿越（READ 面）**：exporter 投影 events 行
+   永无 root_turn_id 收束链（execution_self 触发器只对 execution_facts
+   非空的 legacy 原生行点火），kernel turn 完成后投影 turn_started
+   永久无收束→同 agent 一切 admission 永久 typed inflight_turn_exists
+   拒绝。dogfood 形状=每 agent 第二个回合必死。修复=inflight_conflict
+   events 扫描加 source 排除（kernel 持有归 kernel_turns 权威承载），
+   spec §4.3 防混线纪律的 READ 面 enforcement（B3 补遗登记）。
+2. **legacy 反向串行闸 mode guard 洞**：flip off 后 kernel in-flight
+   turn 终身 kernel-owned 继续跑（§4.1 turn ownership freeze），但
+   legacy admission 的 kernel 侧检查以 effective_mode==internal_kernel
+   为前置——off 即跳过=同 agent 双侧并发真洞。修复=guard 移除
+   无条件读 kernel_turns。回归=off_mode_legacy_admission_still_blocked_by_kernel_inflight。
+
+两件的共同教训：**spec 明文的时序语义（turn ownership freeze）在
+guard/扫描的缺省假设里腐蚀**——「off=kernel 无持有」「events 行=
+operational 对象」都是翻转前成立的隐含假设，翻转语义引入后静默
+失效。这正是 invariant 转化候选的同族标本（两侧覆盖逐表一致族）。

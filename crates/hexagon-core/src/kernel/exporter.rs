@@ -332,13 +332,12 @@ fn translate_one(
             // ToolCalled：只翻 tool 类 effect——model_request 是模型调用
             // 不是工具，legacy 词表无对应（模型生命周期在 messages/usage
             // 与 turn_* 已覆盖）。
-            if let Some((effect_id, wall)) = conn
+            if let Ok((effect_id, wall)) = conn
                 .query_row(
                     "SELECT json_extract(payload_json,'$.effect_id'), wall_ms FROM kernel_events WHERE project_id=?1 AND seq=?2",
                     rusqlite::params![project_id, seq],
                     |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, i64>(1)?)),
                 )
-                .ok()
             {
                 if let Some((tool, input_json, turn_id)) = effect_tool_row(conn, project_id, &effect_id) {
                     let input: serde_json::Value =
@@ -362,7 +361,7 @@ fn translate_one(
             }
         }
         super::EV_EFFECT_FINISHED => {
-            if let Some((effect_id, outcome, wall)) = conn
+            if let Ok((effect_id, outcome, wall)) = conn
                 .query_row(
                     "SELECT json_extract(payload_json,'$.effect_id'), json_extract(payload_json,'$.outcome'), wall_ms FROM kernel_events WHERE project_id=?1 AND seq=?2",
                     rusqlite::params![project_id, seq],
@@ -374,7 +373,6 @@ fn translate_one(
                         ))
                     },
                 )
-                .ok()
             {
                 if let Some((tool, _input, turn_id)) = effect_tool_row(conn, project_id, &effect_id) {
                     let agent = turn_agent(conn, project_id, &turn_id);

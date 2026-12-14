@@ -2382,6 +2382,53 @@ mod tests {
         ));
     }
 
+    /// 发布翻转 wiring（R2-FLIP spec §194(b)）：create_project 成功路径
+    /// 收尾默认写 internal_kernel 行（updated_by='release-flip' 审计面）；
+    /// open_existing 重开幂等 no-op 不覆盖（行数恒 1）——存量项目 lazy
+    /// 批量写行与新建写行同函数承载，本测钉两漏斗接线不是只测函数本体。
+    #[test]
+    fn create_project_writes_release_flip_default_row() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("p");
+        let wb = create_project(
+            &sub,
+            "p",
+            &["产品策划".into()],
+            &[],
+            Some(&pack()),
+            None,
+            true,
+            &store_with_key(),
+            &doc_with_provider(),
+            None,
+        )
+        .unwrap();
+        let (mode_r2, updated_by): (String, String) = wb
+            .db
+            .conn()
+            .query_row(
+                "SELECT mode_r2, updated_by FROM kernel_runtime_modes WHERE project_id='p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(mode_r2, "internal_kernel", "新项目默认 kernel 路由");
+        assert_eq!(updated_by, "release-flip");
+        drop(wb);
+        // 重开幂等：行数恒 1 不重复写不覆盖。
+        let opened = open_existing(&sub).unwrap();
+        let n: i64 = opened
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM kernel_runtime_modes WHERE project_id='p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
     #[test]
     fn missing_key_blocks_start() {
         let d = tempfile::tempdir().unwrap();

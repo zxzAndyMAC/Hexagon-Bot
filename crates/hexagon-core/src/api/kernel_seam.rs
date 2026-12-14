@@ -581,6 +581,11 @@ pub fn kernel_residue_count(db: &crate::db::Db, project_id: &str) -> i64 {
 /// runtime 死活证据：最近一次 kernel_runtime_stopped 的 seq 与之后是否
 /// 还有 kernel 活动。stopped 后无新事件=真死残留；无 stopped 或有
 /// 更新事件=runtime 活跃或从未停止（残留归活跃不归幽灵）。
+// cfg(test) 门控真相：当前唯一调用面是 kernel_seam_tests 的活性断言，
+// 生产路径尚无读者（flip 接线未消费 liveness）。若 R3+ 生产面需要，
+// 撤门控即可——不挂 allow(dead_code) 软案遮蔽真实使用面（clippy
+// -D warnings 门禁 2026-12-14 自捕：remediation 遗留 dead_code 红）。
+#[cfg(test)]
 pub fn kernel_runtime_liveness(db: &crate::db::Db, project_id: &str) -> Option<(i64, bool)> {
     let stopped: Option<i64> = db
         .conn()

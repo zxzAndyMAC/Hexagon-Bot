@@ -606,7 +606,8 @@ pub fn extract_kernel_stream_at(run: &KernelRun, approve: bool, root: &str) -> V
     prov.push(prov_derived("golden_script"));
     // usage durable rows：kernel_usage_entries 按创建序。rowid 同查为
     // forensic provenance（QA-B1）。
-    let usage_rows: Vec<(i64, bool, bool, Option<i64>, Option<i64>)> = {
+    type UsageProvRow = (i64, bool, bool, Option<i64>, Option<i64>);
+    let usage_rows: Vec<UsageProvRow> = {
         let mut st = conn
             .prepare(
                 "SELECT rowid,prompt_known,completion_known,prompt_tokens,completion_tokens FROM kernel_usage_entries ORDER BY created_event_seq",
