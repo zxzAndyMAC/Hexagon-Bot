@@ -108,7 +108,7 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
     let data = String::from_utf8(config.stdout).map_err(|_| Error::Denied)?;
     let mut dirs = vec![common.join("hooks")];
     let mut custom = vec![];
-    let mut relevant = vec![];
+
     for row in data.split_terminator('\0') {
         let (key, value) = row.split_once('\n').unwrap_or((row, ""));
         if key == "core.hookspath" {
@@ -118,7 +118,6 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
             if value != "/dev/null" {
                 dirs.push(root.join(value))
             }
-            relevant.push(row);
         } else if let Some(suffix) = key.strip_prefix("hook.") {
             let (name, field) = suffix.rsplit_once('.').ok_or(Error::Denied)?;
             if name.is_empty()
@@ -128,7 +127,7 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
             {
                 return Err(Error::Denied);
             }
-            relevant.push(row);
+
             match field {
                 "command" => {
                     // Shell fragments cannot be pinned as a file. Never delegate their
@@ -149,21 +148,28 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
             cmd.config.push(format!("hook.{name}.enabled=false"));
         }
     }
+    // The same remote alias can point somewhere else by the time the
+    // human responds. Bind the entire effective configuration (including
+    // URL rewrites) without ever copying raw remote values into previews.
     let tag = sha256(
-        format!(
-            "{:?}/{:?}/{}",
-            c.spec.worktree_id(),
-            action,
-            relevant.join("\0")
-        )
-        .as_bytes(),
+        &serde_json::to_vec(&(
+            c.spec.worktree_id().to_string(),
+            &c.generation,
+            format!("{action:?}"),
+            git(root, &["rev-parse", "HEAD"])?,
+            git(root, &["symbolic-ref", "HEAD"])?,
+            sha256(data.as_bytes()).to_hex(),
+        ))
+        .map_err(|_| Error::Invalid)?,
     )
     .to_hex();
     dirs.sort();
     dirs.dedup();
     for (index, dir) in dirs.iter().enumerate() {
-        if dir.try_exists()? && (!dir.is_dir() || dir.canonicalize()? != *dir) {
-            return Err(Error::Denied);
+        match dir.symlink_metadata() {
+            Ok(m) if m.is_dir() && dir.canonicalize()? == *dir => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return Err(Error::Denied),
         }
         for (file, kind) in [
             ("pre-push", HookKind::PrePush),

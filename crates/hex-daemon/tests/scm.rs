@@ -324,3 +324,42 @@ fn crash_between_git_renames_restores_original_and_releases_lease() -> Test {
     assert!(tomb.exists());
     Ok(())
 }
+
+#[test]
+fn approval_cannot_follow_retargeted_remote_or_setup_replacement() -> Test {
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    let db = Store::open(&root)?;
+    let (gate, s) = host()?;
+    let scm = db.worktrees(&gate, &s);
+    let c = scm.select(&main)?;
+    let setup = main.join("setup");
+    fs::write(&setup, "fixture")?;
+    let hook = main.join(".git/hooks/reference-transaction");
+    fs::write(&hook, "fixture")?;
+    let push = Action::Push("origin".into());
+    let plan = gate.approve_hooks(&s, scm.hooks(&c, push.clone(), true)?)?;
+    git(&main, &["config", "remote.origin.url", "fixture-only"])?;
+    let called = std::cell::Cell::new(false);
+    let dispatch = |_: Invocation| {
+        called.set(true);
+        Ok(())
+    };
+    assert!(scm.execute(&c, plan, dispatch).is_err());
+    let action = Action::Setup("setup".into());
+    let plan = gate.approve_hooks(&s, scm.hooks(&c, action.clone(), true)?)?;
+    fs::write(&setup, "changed")?;
+    assert!(scm.execute(&c, plan, dispatch).is_err());
+    assert!(!called.get());
+    let plan = gate.approve_hooks(&s, scm.hooks(&c, action, true)?)?;
+    scm.execute(&c, plan, |cmd| {
+        assert_eq!(cmd.setup, Some(b"changed".to_vec()));
+        Ok(())
+    })?;
+    fs::remove_file(&hook)?;
+    std::os::unix::fs::symlink(&setup, hook)?;
+    assert!(scm.hooks(&c, push, true).is_err());
+    Ok(())
+}
