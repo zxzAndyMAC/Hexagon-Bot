@@ -836,6 +836,95 @@ fn cua_global_epoch_four_state_stop_resync_and_debug_log_rpcs_roundtrip() -> Tes
 }
 
 #[test]
+fn host_workspace_binding_and_cancel_composer_draft_roundtrip() -> TestResult {
+    let git_scope_id = WorkspaceScopeId::new("ws-git-deadbeef");
+    let dir_scope_id = WorkspaceScopeId::new("ws-dir-cafebabe");
+    let git_scope = WorkspaceScope::GitRepo {
+        scope_id: git_scope_id.clone(),
+        common_dir_hash: Sha256Hex::new(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        display_name: "hexagon".to_owned(),
+        branch: Some("w1w/scope-proto".to_owned()),
+        dirty_count: 2,
+    };
+    let dir_scope = WorkspaceScope::Directory {
+        scope_id: dir_scope_id.clone(),
+        dir_hash: Sha256Hex::new(
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        ),
+        display_name: "sandbox".to_owned(),
+    };
+
+    // 1. Host-trusted BindWorkspacePath & WorkspaceBound (GitRepo + Directory)
+    let bind_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-bind-ws-path"),
+        command: CommandRequest::BindWorkspacePath {
+            raw_path: "/Users/dev/work/hexagon".to_owned(),
+        },
+    })?;
+    assert!(bind_json.contains("\"op\":\"bind_workspace_path\""));
+
+    for scope in [git_scope.clone(), dir_scope.clone()] {
+        let ack_json = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-bind-ws-path"),
+            result: CommandResponse::WorkspaceBound { scope },
+        })?;
+        assert!(ack_json.contains("\"op\":\"workspace_bound\""));
+    }
+
+    // 2. UnbindWorkspace & WorkspaceUnbound
+    let unbind_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-unbind-ws"),
+        command: CommandRequest::UnbindWorkspace {
+            workspace_scope_id: git_scope_id.clone(),
+        },
+    })?;
+    assert!(unbind_json.contains("\"op\":\"unbind_workspace\""));
+
+    let unbound_json = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-unbind-ws"),
+        result: CommandResponse::WorkspaceUnbound {
+            workspace_scope_id: git_scope_id,
+        },
+    })?;
+    assert!(unbound_json.contains("\"op\":\"workspace_unbound\""));
+
+    // 3. ListBoundWorkspaces & BoundWorkspaces
+    let list_json = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-bound-ws"),
+        query: QueryRequest::ListBoundWorkspaces,
+    })?;
+    assert!(list_json.contains("\"op\":\"list_bound_workspaces\""));
+
+    let bound_list_json = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-bound-ws"),
+        result: QueryResponse::BoundWorkspaces {
+            workspaces: vec![git_scope, dir_scope],
+        },
+    })?;
+    assert!(bound_list_json.contains("\"op\":\"bound_workspaces\""));
+
+    // 4. CancelComposerDraft & ComposerDraftCancelled
+    let draft_id = DraftId::new("01960c1a-0000-7000-8000-000000000201");
+    let cancel_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-cancel-draft"),
+        command: CommandRequest::CancelComposerDraft {
+            draft_id: draft_id.clone(),
+        },
+    })?;
+    assert!(cancel_json.contains("\"op\":\"cancel_composer_draft\""));
+
+    let cancelled_json = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-cancel-draft"),
+        result: CommandResponse::ComposerDraftCancelled { draft_id },
+    })?;
+    assert!(cancelled_json.contains("\"op\":\"composer_draft_cancelled\""));
+
+    Ok(())
+}
+
+#[test]
 fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
     let ts = export_typescript()?;
     let blacklisted_terms = [
