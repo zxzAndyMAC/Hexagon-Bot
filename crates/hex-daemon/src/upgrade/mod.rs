@@ -71,7 +71,7 @@ enum Outcome {
         reason: String,
     },
 }
-fn now() -> Result<u64> {
+pub(crate) fn now() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid)?

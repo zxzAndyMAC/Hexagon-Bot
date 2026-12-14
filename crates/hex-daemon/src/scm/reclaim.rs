@@ -28,6 +28,60 @@ fn identity(path: &Path) -> Result<(String, String)> {
     Ok((m.dev().to_string(), m.ino().to_string()))
 }
 impl Worktrees<'_> {
+    /// A tombstone receipt refers to the old checkout ID, even after its
+    /// pathname has been selected for a different worktree.
+    pub fn lifecycle(&self, c: &Checkout) -> Result<WorktreeLifecycle> {
+        if c.subject != self.session.subject()
+            || c.session_generation != self.gate.local_generation(self.session)?
+        {
+            return Err(Error::Denied);
+        }
+        let id = c.spec.worktree_id().to_string();
+        let history = self.db.db.call(move |db| {
+            let row = db
+                .query_row(
+                    "SELECT tombstoned,reaped,coalesce(ready,1) FROM worktree_history
+                 LEFT JOIN worktree_trash USING(id) WHERE id=?",
+                    [&id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, i32>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let time = |v: i64| {
+                u64::try_from(v)
+                    .map(LogicalTime::new)
+                    .map_err(|_| Error::Invalid)
+            };
+            use WorktreeLifecycle::*;
+            match row {
+                Some((_, _, -1)) => Err(Error::OutcomeUnknown),
+                Some((_, Some(t), _)) => Ok(Some(Reaped {
+                    reaped_at: time(t)?,
+                })),
+                Some((t, None, _)) => Ok(Some(TombstonedInTrash {
+                    tombstoned_at: time(t)?,
+                })),
+                None => {
+                    let pending: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM worktree_trash WHERE id=?)",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    Ok(pending.then_some(Quiescing))
+                }
+            }
+        })?;
+        if let Some(state) = history {
+            return Ok(state);
+        }
+        self.verify(c)?;
+        Ok(WorktreeLifecycle::Active)
+    }
     pub fn reclaim(&self, c: &Checkout, live: ReclaimPrecheck) -> Result<PathBuf> {
         self.reclaim_observed(c, live, &())
     }
@@ -210,12 +264,20 @@ impl Job {
 }
 impl Store {
     fn finish_move(&self, id: String) -> Result<()> {
-        self.db.write(move|db|{
-         db.execute("UPDATE worktree_trash SET ready=1 WHERE id=?",[&id])?;
-         db.execute("DELETE FROM workspace_paths WHERE directory=(SELECT directory FROM managed_worktrees WHERE id=?)",[&id])?;
-         db.execute("DELETE FROM managed_worktrees WHERE id=?",[id])?;
-         Ok(())
-     })
+        self.db.write(move |db| {
+            db.execute(
+                "INSERT INTO worktree_history(id,tombstoned) VALUES(?,?)",
+                params![id, crate::upgrade::now()? as i64],
+            )?;
+            db.execute("UPDATE worktree_trash SET ready=1 WHERE id=?", [&id])?;
+            db.execute(
+                "DELETE FROM workspace_paths WHERE directory=(
+                 SELECT directory FROM managed_worktrees WHERE id=?)",
+                [&id],
+            )?;
+            db.execute("DELETE FROM managed_worktrees WHERE id=?", [id])?;
+            Ok(())
+        })
     }
     fn forget_move(&self, id: String) -> Result<()> {
         self.db.write(move |db| {
@@ -312,7 +374,24 @@ impl Store {
                 }
                 fs::remove_dir_all(&job.trash)?;
             }
-            self.forget_move(job.id)?;
+            let now = crate::upgrade::now()?;
+            let wt = job.id.parse::<WorktreeId>().map_err(|_| Error::Invalid)?;
+            // Process-local plans vanish on restart. In that case the
+            // durable tombstone is the only proof, never mint a new grant.
+            let mut state = self.scm.state.lock().map_err(|_| Error::Stopped)?;
+            if let Some(mut plan) = state.retired.remove(&wt) {
+                plan.complete_reap(LogicalTime::new(now))
+                    .map_err(|_| Error::Stale)?;
+            }
+            drop(state);
+            self.db.write(move|db|{
+                if db.execute(
+                    "UPDATE worktree_history SET reaped=max(?,tombstoned) WHERE id=? AND reaped IS NULL",
+                    params![now as i64,job.id],
+                )?!=1{return Err(Error::Stale)}
+                db.execute("DELETE FROM worktree_trash WHERE id=?",[job.id])?;
+                Ok(())
+            })?;
             count += 1;
         }
         Ok(count)

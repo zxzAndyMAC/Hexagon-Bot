@@ -61,7 +61,10 @@ fn shared_turn_fences_changes_and_managed_reclaim_releases_branch_before_reap() 
     fs::write(path.join("dirty"), "save me")?;
     assert!(git.reclaim(&tree, Default::default()).is_err());
     fs::remove_file(path.join("dirty"))?;
+    use hex_core::WorktreeLifecycle::*;
+    assert_eq!(git.lifecycle(&tree)?, Active);
     let tomb = git.reclaim(&tree, Default::default())?;
+    assert!(matches!(git.lifecycle(&tree)?, TombstonedInTrash { .. }));
     assert!(tomb.is_dir() && !path.exists());
     git.create(&shared, &path, "topic")?;
     assert_eq!(git.list(&shared)?.len(), 2);
@@ -69,6 +72,10 @@ fn shared_turn_fences_changes_and_managed_reclaim_releases_branch_before_reap() 
     drop(db);
     let db = Store::open(&root)?;
     assert_eq!(db.reap_worktrees(1)?, 1);
+    assert!(matches!(
+        db.worktrees(&gate, &s).lifecycle(&tree)?,
+        Reaped { .. }
+    ));
     assert!(path.is_dir() && !tomb.exists());
     Ok(())
 }

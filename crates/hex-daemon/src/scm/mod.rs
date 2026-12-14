@@ -29,7 +29,8 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
  admin_identity TEXT NOT NULL,head TEXT NOT NULL,branch TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS worktree_trash(
  id TEXT PRIMARY KEY,trash_path TEXT UNIQUE NOT NULL, dev TEXT NOT NULL,ino TEXT NOT NULL,
- original TEXT NOT NULL,admin TEXT NOT NULL,archive TEXT NOT NULL,ready INTEGER NOT NULL DEFAULT 0);")?;
+ original TEXT NOT NULL,admin TEXT NOT NULL,archive TEXT NOT NULL,ready INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS worktree_history(id TEXT PRIMARY KEY,tombstoned INTEGER NOT NULL,reaped INTEGER);")?;
     Ok(())
 }
 fn text(p: &Path) -> Result<&str> {
@@ -106,6 +107,7 @@ fn branch(path: &Path, name: &str) -> Result<()> {
 }
 struct State {
     ids: HashMap<String, WorktreeId>,
+    retired: HashMap<WorktreeId, WorktreeStateMachine>,
     leases: WorktreeLeaseManager,
     active: ActiveTurnGuard,
 }
@@ -121,6 +123,7 @@ impl Default for Registry {
             admission: Default::default(),
             state: Mutex::new(State {
                 ids: HashMap::new(),
+                retired: HashMap::new(),
                 leases: WorktreeLeaseManager::new(uuid()),
                 active: ActiveTurnGuard::new(),
             }),
@@ -359,11 +362,18 @@ impl<'a> Worktrees<'a> {
             .acquire(LeaseTarget::CommonDirWrite(c.spec.common_dir_id()))
             .map_err(|_| Error::Denied)?;
         let result = (|| {
+            let mut staged = None;
             let slot = if let Some(check) = check {
                 let mut plan = WorktreeStateMachine::new(c.spec.clone());
                 plan.begin_quiesce().map_err(|_| Error::Denied)?;
-                plan.tombstone_to_trash(&check, &st.active, &st.leases, LogicalTime::new(0))
-                    .map_err(|_| Error::Denied)?;
+                plan.tombstone_to_trash(
+                    &check,
+                    &st.active,
+                    &st.leases,
+                    LogicalTime::new(crate::upgrade::now()?),
+                )
+                .map_err(|_| Error::Denied)?;
+                staged = Some(plan);
                 WorktreeLeaseSlot::WorkspaceDelete
             } else {
                 WorktreeLeaseSlot::GitMutate
@@ -377,6 +387,11 @@ impl<'a> Worktrees<'a> {
                 })
                 .map_err(|_| Error::Denied)?;
             let result = f();
+            if result.is_ok()
+                && let Some(plan) = staged
+            {
+                st.retired.insert(id, plan);
+            }
             st.leases.release(token).map_err(|_| Error::Stopped)?;
             result
         })();
