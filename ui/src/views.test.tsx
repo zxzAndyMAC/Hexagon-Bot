@@ -52,6 +52,10 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  // Close any open Radix modals before unmounting so DismissableLayer / body state cleans up cleanly.
+  await act(async () => {
+    useAppStore.setState({ settingsOpen: false, commandPaletteOpen: false })
+  })
   if (root) {
     await act(async () => root?.unmount())
     root = null
@@ -60,11 +64,16 @@ afterEach(async () => {
     host.remove()
     host = null
   }
+  document.body.innerHTML = ''
+  document.body.style.pointerEvents = ''
   await useAppStore.getState().disposeTransport()
   useAppStore.setState({
     toasts: [],
     confirmReq: null,
     sidecarOpen: false,
+    browserDevToolsOpen: false,
+    browserAnnotateMode: false,
+    commandPaletteOpen: false,
     settingsOpen: false,
     sidebarCollapsed: false,
     hostAlert: null,
@@ -228,11 +237,18 @@ describe('View 3: D09 Orthogonal Probe, ~ Estimates, Session Jump & CSV/JSON Exp
       useAppStore.getState().setActiveView('usage')
     })
 
-    // 4 primary states + fine-grained sub-badges
+    // 4 primary states visible on card front; fine-grained diagnostic sub-badges live inside
+    // collapsible Diagnostics disclosure (behavior change from W1-UX-POLISH P0-2: hide raw
+    // 3-axis English enums and sub-badge clutter from card front).
     expect(el.querySelector('[data-primary-state="ready"]')).not.toBeNull()
     expect(el.querySelector('[data-primary-state="unauthenticated"]')).not.toBeNull()
     expect(el.querySelector('[data-primary-state="not_installed"]')).not.toBeNull()
     expect(el.querySelector('[data-primary-state="quota_exhausted"]')).not.toBeNull()
+    for (const trig of el.querySelectorAll<HTMLButtonElement>('[data-engine-diagnostics-trigger]')) {
+      await act(async () => {
+        trig.click()
+      })
+    }
     expect(el.querySelector('[data-sub-badge="ambiguous_binary"]')).not.toBeNull()
     expect(el.querySelector('[data-sub-badge="blocked_signature"]')).not.toBeNull()
     expect(el.querySelector('[data-sub-badge="auth_unknown"]')).not.toBeNull()
@@ -294,11 +310,14 @@ describe('View 4: Browser Annotate (UntrustedWebContent), DevTools & Fail-Closed
       insertBtn.click()
     })
 
-    // Verify UntrustedWebContent card appears in View 1 composer and NO send_message command was issued!
+    // Verify web quote card appears in View 1 composer with calm plain-language label (W1-UX-POLISH P0-5:
+    // raw "UntrustedWebContent" replaced by localized "Web quote (reference only)") while preserving
+    // data-trust="untrusted_web_content" and guaranteeing NO send_message command was issued!
     const untrustedCard = el.querySelector('[data-slot="untrusted-element-card"]')!
     expect(untrustedCard).not.toBeNull()
     expect(untrustedCard.getAttribute('data-trust')).toBe('untrusted_web_content')
-    expect(untrustedCard.textContent).toContain('UntrustedWebContent')
+    expect(untrustedCard.textContent).toContain('Web quote (reference only)')
+    expect(untrustedCard.textContent).not.toContain('UntrustedWebContent')
     expect(sendSpy.mock.calls.some(([arg]) => arg.op === 'send_message')).toBe(false)
 
     // Toggle DevTools drawer and click Send to Agent -> still MUST NOT auto-send
@@ -356,12 +375,15 @@ describe('View 4: Browser Annotate (UntrustedWebContent), DevTools & Fail-Closed
   })
 
   it('displays all four CuaEmergencyStopAck outcomes (draining, stopped, quarantined, rejected) with scope and affected count in CuaStatusCapsule & BrowserCuaSidecar', async () => {
+    // Behavior change from W1-UX-POLISH P1-4: when sidecar is open, the sidecar top bar exclusively
+    // hosts CUA status/controls (hiding the duplicate main-area floating CuaStatusCapsule).
+    // Verify sidecar exclusive host when open AND main-area capsule when closed.
     const el = await mountApp()
     await act(async () => {
       useAppStore.getState().setSidecarOpen(true)
     })
 
-    // 1. Draining: NEVER marks paused/aborted
+    // 1. Draining: NEVER marks paused/aborted; only sidecar renders CUA chrome while open
     demo.emergencyStopAckOverride = {
       outcome: 'draining',
       scope: 'local_cua_and_browser_write_leases',
@@ -375,7 +397,8 @@ describe('View 4: Browser Annotate (UntrustedWebContent), DevTools & Fail-Closed
       await useAppStore.getState().emergencyStopCua()
     })
     expect(useAppStore.getState().cuaSnapshot?.state).toBe('running_background')
-    expect(el.querySelectorAll('[data-cua-stop-outcome="draining"]').length).toBeGreaterThanOrEqual(2) // capsule + sidecar
+    expect(el.querySelector('[data-slot="cua-capsule"]')).toBeNull()
+    expect(el.querySelectorAll('[data-slot="cua-stop-ack"][data-cua-stop-outcome="draining"]')).toHaveLength(1)
     expect(el.querySelector('[data-slot="sidecar-cua-bar"] [data-cua-stop-affected-label]')!.textContent).toContain('2')
 
     // 2. Quarantined: NEVER marks ordinary paused
@@ -392,8 +415,8 @@ describe('View 4: Browser Annotate (UntrustedWebContent), DevTools & Fail-Closed
       await useAppStore.getState().emergencyStopCua()
     })
     expect(useAppStore.getState().cuaSnapshot?.state).toBe('running_background')
-    expect(el.querySelector('[data-cua-state="paused_for_decision"]')).toBeNull()
-    expect(el.querySelectorAll('[data-cua-stop-outcome="quarantined"]').length).toBeGreaterThanOrEqual(2)
+    expect(el.querySelector('[data-sidecar-cua-state="paused_for_decision"]')).toBeNull()
+    expect(el.querySelectorAll('[data-slot="cua-stop-ack"][data-cua-stop-outcome="quarantined"]')).toHaveLength(1)
     expect(el.querySelector('[data-slot="sidecar-cua-bar"] [data-cua-stop-reason]')!.textContent).toContain('Subprocess cleanup incomplete')
 
     // 3. Rejected: strictly fail-closed keeps running_background + InlineError + assertive live
@@ -410,10 +433,16 @@ describe('View 4: Browser Annotate (UntrustedWebContent), DevTools & Fail-Closed
       await useAppStore.getState().emergencyStopCua()
     })
     expect(useAppStore.getState().cuaSnapshot?.state).toBe('running_background')
-    expect(el.querySelectorAll('[data-cua-stop-outcome="rejected"]').length).toBeGreaterThanOrEqual(2)
-    expect(el.querySelector('[data-cua-error]')).not.toBeNull()
+    expect(el.querySelectorAll('[data-slot="cua-stop-ack"][data-cua-stop-outcome="rejected"]')).toHaveLength(1)
     expect(el.querySelector('[data-sidecar-cua-error]')).not.toBeNull()
     expect(el.querySelector('[data-cua-live]')!.textContent).toContain('Policy denied emergency stop')
+
+    // Closing sidecar hands CUA chrome cleanly back to the main-area floating CuaStatusCapsule
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(false)
+    })
+    expect(el.querySelector('[data-slot="cua-capsule"]')).not.toBeNull()
+    expect(el.querySelector('[data-cua-error]')).not.toBeNull()
 
     // 4. Stopped: ONLY state that transitions to paused_for_decision
     demo.emergencyStopAckOverride = {
@@ -430,7 +459,12 @@ describe('View 4: Browser Annotate (UntrustedWebContent), DevTools & Fail-Closed
     })
     expect(useAppStore.getState().cuaSnapshot?.state).toBe('paused_for_decision')
     expect(el.querySelector('[data-cua-state="paused_for_decision"]')).not.toBeNull()
-    expect(el.querySelectorAll('[data-cua-stop-outcome="stopped"]').length).toBeGreaterThanOrEqual(2)
+    expect(el.querySelectorAll('[data-slot="cua-stop-ack"][data-cua-stop-outcome="stopped"]')).toHaveLength(1)
+
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+    })
+    expect(el.querySelector('[data-slot="cua-capsule"]')).toBeNull()
     expect(el.querySelector('[data-slot="sidecar-cua-bar"] [data-cua-stop-scope-label]')!.textContent).toContain('Current session only')
   })
 })
@@ -769,6 +803,12 @@ describe('W1W-SCOPE & W1W-RECHECK Regressions: CancelComposerDraft, Zero-Slot Ra
 
     // 2. BindBackendCredential failure -> submits exact user-entered opaque handle & fingerprint (zero forged kc_*),
     //    preserves inputs on failure, keeps dialog open, NEVER emits success toast!
+    //    Behavior change from W1-UX-POLISH P0-2: for CLI/ACP engines, Keychain credential inputs are
+    //    tucked behind the advanced options disclosure until explicitly expanded.
+    expect(dialog.querySelector('[data-guide-credential-handle]')).toBeNull()
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-guide-advanced-toggle]')!.click()
+    })
     demo.rejectBindCredential = {
       code: 'validation_failed',
       message: 'Enrollment reference mismatch',
@@ -959,5 +999,581 @@ describe('W1W-SCOPE & W1W-RECHECK Regressions: CancelComposerDraft, Zero-Slot Ra
       expect(useAppStore.getState().boundWorkspaces.some((w) => w.scope_id === boundScope.scope_id)).toBe(false)
       expect(useAppStore.getState().snapshots['sess-welcome']?.summary.workspace).toEqual({ kind: 'unbound' })
     }
+  })
+})
+
+describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
+  const setInputValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto = el instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!
+    setter.call(el, value)
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
+  it('P0-1 & P0-6: auto-focuses composer on cold start and Cmd+N, adapts starters to unbound vs bound workspace, and shows floating scroll-to-bottom pill when detached', async () => {
+    const el = await mountApp()
+    const textarea = el.querySelector<HTMLTextAreaElement>('[data-composer-input]')!
+    expect(document.activeElement).toBe(textarea)
+
+    // Unbound workspace renders unbound starters
+    const starterWrap = el.querySelector('[data-slot="starter-chips"]')!
+    expect(starterWrap.getAttribute('data-starter-mode')).toBe('unbound')
+    const unboundText = starterWrap.textContent ?? ''
+    expect(unboundText).toContain('product spec')
+
+    // Binding a workspace dynamically switches starters to codebase-aware prompts
+    await act(async () => {
+      const bound = makeDemoWorkspaceFromPath('/Users/demo/hexagon-repo')
+      await useAppStore.getState().bindWorkspace(useAppStore.getState().activeSessionId!, bound)
+    })
+    // Create a fresh empty session on the bound workspace to verify bound cold-start starters
+    const boundWs = useAppStore.getState().snapshots['sess-welcome']!.summary.workspace
+    await act(async () => {
+      await useAppStore.getState().createNewSession(undefined, boundWs, 'Bound Cold Start')
+    })
+    const boundStarters = el.querySelector('[data-slot="starter-chips"]')!
+    expect(boundStarters.getAttribute('data-starter-mode')).toBe('bound')
+    expect(boundStarters.textContent).toContain('latest changes')
+    // Cmd+N / new session re-focuses composer textarea
+    expect(document.activeElement).toBe(el.querySelector('[data-composer-input]'))
+
+    // Switch to non-empty session and simulate user scrolling up >48px -> floating pill appears and never fights scrollbar
+    await act(async () => {
+      await useAppStore.getState().selectSession('sess-demo-repo')
+    })
+    const scroller = el.querySelector<HTMLDivElement>('[data-slot="chat-scroll-region"]')!
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1200, configurable: true })
+    Object.defineProperty(scroller, 'clientHeight', { value: 400, configurable: true })
+    scroller.scrollTop = 200
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'))
+    })
+    const pill = el.querySelector<HTMLButtonElement>('[data-slot="scroll-to-bottom-pill"]')!
+    expect(pill).not.toBeNull()
+    await act(async () => {
+      pill.click()
+    })
+    expect(scroller.scrollTop).toBe(1200)
+    expect(el.querySelector('[data-slot="scroll-to-bottom-pill"]')).toBeNull()
+  })
+
+  it('P0-3: supports ↑/↓/Enter/Tab/Esc in @ and # popovers without submitting, guides unbound # to bind directory (zero DEMO_PATHS), and removes fake context % and duplicate bottom icons', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const textarea = el.querySelector<HTMLTextAreaElement>('[data-composer-input]')!
+
+    // Bottom composer bar has single + menu, zero duplicate loose icons, and zero fabricated context percentage
+    const bottomBar = el.querySelector('[data-slot="composer-bottom-bar"]')!
+    expect(bottomBar.textContent).not.toMatch(/Context \d+%/)
+    expect(bottomBar.querySelectorAll('[data-slot="icon-button"]').length).toBe(1)
+
+    // 1. Type "@" -> navigate with ArrowDown + insert with Enter WITHOUT sending message
+    await act(async () => {
+      setInputValue(textarea, 'Ask @')
+    })
+    expect(el.querySelector('[data-slot="mention-popover"]')).not.toBeNull()
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    })
+    const opts = el.querySelectorAll('[data-slot="mention-popover"] [role="option"]')
+    expect(opts[1].getAttribute('aria-selected')).toBe('true')
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    })
+    expect(el.querySelector('[data-slot="mention-popover"]')).toBeNull()
+    expect(textarea.value).toContain('@Builder ')
+    expect(cmdSpy.mock.calls.some(([arg]) => arg.op === 'send_message')).toBe(false)
+
+    // 2. Type "#" on unbound workspace -> zero hardcoded DEMO_PATHS, shows bind-directory guide; Esc closes ONLY popover without clearing draft
+    await act(async () => {
+      setInputValue(textarea, 'Check #')
+    })
+    const pathPop = el.querySelector('[data-slot="path-popover"]')!
+    expect(pathPop).not.toBeNull()
+    expect(pathPop.textContent).not.toContain('packages/protocol-ts/src/bindings.ts')
+    expect(pathPop.querySelector('[data-path-bind-dir-btn]')).not.toBeNull()
+    expect(pathPop.querySelector('[data-slot="path-demo-hint"]')).not.toBeNull()
+
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(el.querySelector('[data-slot="path-popover"]')).toBeNull()
+    expect(textarea.value).toBe('Check #')
+
+    // Re-open "#" and press Tab on unbound bind action -> triggers pickAndBindWorkspace without sending message
+    await act(async () => {
+      setInputValue(textarea, 'Check #foo')
+    })
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([arg]) => arg.op === 'send_message')).toBe(false)
+    expect(useAppStore.getState().snapshots['sess-welcome']?.summary.workspace.kind).not.toBe('unbound')
+  })
+
+  it('P0-4: switches Target in place on empty session preserving draft, labels new session on non-empty session, and selects concrete models in 1 step when idle vs 2 options only while streaming', async () => {
+    const el = await mountApp()
+    const initialCount = useAppStore.getState().sessions.length
+    const textarea = el.querySelector<HTMLTextAreaElement>('[data-composer-input]')!
+
+    // Type unsent draft on empty welcome session
+    await act(async () => {
+      setInputValue(textarea, 'Keep my unsent draft intact')
+    })
+
+    // Open Target capsule -> current Bot marked active, switch to Builder in place
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-target-capsule]')!.click()
+    })
+    const targetPop = document.querySelector('[data-slot="target-popover"]')!
+    expect(targetPop.querySelector('[data-target-option-bot="bot-architect"]')?.getAttribute('data-target-active')).toBe('true')
+    expect(targetPop.querySelector('[data-target-new-session]')).toBeNull()
+
+    await act(async () => {
+      targetPop.querySelector<HTMLButtonElement>('[data-target-option-bot="bot-coder"]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().sessions.length).toBe(initialCount)
+    const activeId = useAppStore.getState().activeSessionId!
+    expect(useAppStore.getState().snapshots[activeId]?.summary.target).toEqual({ kind: 'direct_bot', bot_id: 'bot-coder' })
+    expect(useAppStore.getState().draftsBySession[activeId]).toBe('Keep my unsent draft intact')
+
+    // On non-empty session, Target options explicitly indicate "New session"
+    await act(async () => {
+      await useAppStore.getState().selectSession('sess-demo-repo')
+    })
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-target-capsule]')!.click()
+    })
+    expect(document.querySelector('[data-slot="target-popover"] [data-target-new-session]')).not.toBeNull()
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-target-capsule]')!.click()
+    })
+
+    // Engine/Model capsule when idle: shows concrete available_models, 1-step direct selection, NO mid-turn abort/next buttons
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-backend-capsule]')!.click()
+    })
+    const backendPop = document.querySelector('[data-slot="backend-popover"]')!
+    expect(backendPop.querySelector('[data-midturn-switch-actions]')).toBeNull()
+    const opusBtn = backendPop.querySelector<HTMLButtonElement>('[data-select-model="claude-code:claude-opus-4-1"]')!
+    expect(opusBtn).not.toBeNull()
+    await act(async () => {
+      opusBtn.click()
+    })
+    expect(useAppStore.getState().overrideBackendBySession['sess-demo-repo']).toEqual({
+      backend_id: 'claude-code',
+      model_id: 'claude-opus-4-1',
+    })
+
+    // While liveTurn is streaming, Engine/Model capsule reveals compact 2-option mid-turn switch choices
+    await act(async () => {
+      useAppStore.getState().applyStreamDelta({
+        kind: 'turn_started',
+        session_id: 'sess-demo-repo',
+        turn_id: 'turn-stream-p04',
+        bot_id: 'bot-architect',
+        attempt_epoch: 1,
+        backend_id: 'claude-code',
+        model_id: 'claude-sonnet-4-5',
+        seq: 50,
+        timestamp_ms: Date.now(),
+      })
+    })
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-backend-capsule]')!.click()
+    })
+    expect(document.querySelector('[data-slot="backend-popover"] [data-switch-now="codex-acp:gpt-5-codex"]')).not.toBeNull()
+    expect(document.querySelector('[data-slot="backend-popover"] [data-switch-next="codex-acp:gpt-5-codex"]')).not.toBeNull()
+  })
+
+  it('P0-5: folds error.code inside InlineError Technical Details with copy button, scrolls/highlights/expands outcome_unknown card on inspect_unknown_side_effect, and eliminates UntrustedWebContent & DOM Preview', async () => {
+    const el = await mountApp()
+    const copySpy = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: copySpy }, configurable: true })
+
+    // Switch to sess-demo-repo and inject an outcome_unknown write card + inspect_unknown_side_effect InlineError
+    await act(async () => {
+      await useAppStore.getState().selectSession('sess-demo-repo')
+    })
+    const snap = useAppStore.getState().snapshots['sess-demo-repo']!
+    const unknownEntry = {
+      seq: 99,
+      session_id: 'sess-demo-repo',
+      timestamp_ms: Date.now(),
+      kind: {
+        kind: 'assistant_message' as const,
+        bot_id: 'bot-architect',
+        turn_id: 'turn-unknown-99',
+        attempt_epoch: 1,
+        backend_id: 'claude-code',
+        model_id: 'claude-sonnet-4-5',
+        text: 'Attempted to apply patch before connection dropped.',
+        reasoning_summary: null,
+        tool_receipts: [
+          {
+            call_id: 'call-unknown-99',
+            tool_name: 'fs_write',
+            tier: 'write_or_command_card' as const,
+            status: 'outcome_unknown' as const,
+            summary: 'Write ui/src/App.tsx',
+            affected_target: 'ui/src/App.tsx',
+          },
+        ],
+      },
+    }
+    await act(async () => {
+      useAppStore.setState({
+        snapshots: {
+          ...useAppStore.getState().snapshots,
+          'sess-demo-repo': { ...snap, entries: [...snap.entries, unknownEntry] },
+        },
+        sessionErrors: {
+          ...useAppStore.getState().sessionErrors,
+          'sess-demo-repo': {
+            session_id: 'sess-demo-repo',
+            turn_id: 'turn-unknown-99',
+            error: {
+              code: 'unknown_side_effect_in_flight',
+              message: 'A file write may have completed before the connection dropped.',
+              retryable: false,
+              recovery_action: {
+                kind: 'inspect_unknown_side_effect',
+                session_id: 'sess-demo-repo',
+                turn_id: 'turn-unknown-99',
+              },
+            },
+          },
+        },
+      })
+    })
+
+    // 1. InlineError hides raw error.code on card front until Technical Details is expanded
+    const errCard = el.querySelector('[data-slot="session-inline-error"]')!
+    expect(errCard.textContent).not.toContain('unknown_side_effect_in_flight')
+    await act(async () => {
+      errCard.querySelector<HTMLButtonElement>('[data-inline-error-details-trigger]')!.click()
+    })
+    expect(errCard.querySelector('[data-inline-error-code]')!.textContent).toContain('unknown_side_effect_in_flight')
+    await act(async () => {
+      errCard.querySelector<HTMLButtonElement>('[data-inline-error-copy]')!.click()
+    })
+    expect(copySpy).toHaveBeenCalledWith(expect.stringContaining('unknown_side_effect_in_flight'))
+
+    // 2. Clicking inspect_unknown_side_effect scrolls to, highlights, and expands the matching outcome_unknown card
+    const unknownCard = el.querySelector<HTMLElement>('[data-tool-call-id="call-unknown-99"]')!
+    expect(unknownCard.getAttribute('data-tool-expanded')).toBe('false')
+    const scrollSpy = vi.fn()
+    unknownCard.scrollIntoView = scrollSpy
+    await act(async () => {
+      errCard.querySelector<HTMLButtonElement>('[data-inspect-unknown-btn]')!.click()
+    })
+    expect(scrollSpy).toHaveBeenCalled()
+    expect(unknownCard.getAttribute('data-tool-expanded')).toBe('true')
+    expect(unknownCard.getAttribute('data-tool-highlighted')).toBe('true')
+
+    // 3. Zero hardcoded "DOM Preview" or "Diagnose this browser finding (UntrustedWebContent)"
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+      useAppStore.getState().toggleBrowserDevTools()
+    })
+    expect(el.querySelector('[data-browser-preview-badge]')!.textContent).toBe('Page Preview')
+    expect(el.textContent).not.toContain('DOM Preview')
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-devtools-send="c1"]')!.click()
+    })
+    const draftAfterDevTools = useAppStore.getState().draftsBySession['sess-demo-repo'] ?? ''
+    expect(draftAfterDevTools).not.toContain('UntrustedWebContent')
+    expect(draftAfterDevTools).not.toContain('Diagnose this browser finding')
+    expect(draftAfterDevTools).toContain('web quote')
+  })
+
+  it('P0-6: removes permanent sidebar language dropdown and executes all 5 new Cmd+K CommandPalette actions', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    // Left sidebar bottom row MUST NOT contain a permanent language <select>
+    expect(el.querySelector('[data-slot="sidebar"] select')).toBeNull()
+
+    const openPaletteAndRun = async (selector: string) => {
+      await act(async () => {
+        useAppStore.getState().setCommandPaletteOpen(true)
+      })
+      const item = document.querySelector<HTMLElement>(`[data-slot="command-palette"] ${selector}`)!
+      expect(item).not.toBeNull()
+      await act(async () => {
+        item.click()
+      })
+      await flush()
+    }
+
+    // 1. Toggle Debug Logging
+    expect(useAppStore.getState().debugLogStatus?.enabled).toBe(false)
+    await openPaletteAndRun('[data-cmd-toggle-debug]')
+    expect(useAppStore.getState().debugLogStatus?.enabled).toBe(true)
+
+    // 2. Export Redacted Diagnostic Bundle
+    await openPaletteAndRun('[data-cmd-export-debug]')
+    expect(cmdSpy).toHaveBeenCalledWith({ op: 'export_debug_bundle', workspace_scope_id: null })
+
+    // 3. Probe All Engines (always passes include_login_shell_path: true)
+    await openPaletteAndRun('[data-cmd-probe-engines]')
+    expect(cmdSpy).toHaveBeenCalledWith({ op: 'probe_all_backends', include_login_shell_path: true })
+
+    // 4. Bind Working Directory (uses pickAndBindWorkspace)
+    const pickSpy = vi.spyOn(demo, 'pickAndBindWorkspace')
+    await openPaletteAndRun('[data-cmd-bind-workspace]')
+    expect(pickSpy).toHaveBeenCalled()
+
+    // 5. AI One-Sentence Create Bot / Group (opens View 2 and focuses #ai-compose-input)
+    await openPaletteAndRun('[data-cmd-ai-compose]')
+    expect(useAppStore.getState().activeView).toBe('bots')
+    expect(document.activeElement?.id).toBe('ai-compose-input')
+  })
+
+  it('P0-2: hides raw 3-axis English enums on engine card fronts and contextualizes onboarding modal by engine state & kind', async () => {
+    const el = await mountApp()
+    await act(async () => {
+      useAppStore.getState().setActiveView('usage')
+    })
+
+    // Front of engine cards MUST NOT leak raw 3-axis English enum tokens
+    const gridText = el.querySelector('[data-slot="backend-grid"]')!.textContent ?? ''
+    expect(gridText).not.toContain('signed_out')
+    expect(gridText).not.toContain('not_required')
+    expect(gridText).not.toContain('direct_llm')
+
+    // 1. CLI/ACP unauthenticated engine (codex-acp) leads with OAuth/PTY and hides Keychain inputs until advanced expanded
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-open-guide-btn="codex-acp"]')!.click()
+    })
+    const cliDialog = document.querySelector('[data-slot="engine-guide-dialog"]')!
+    expect(cliDialog.querySelector('[data-guide-primary-flow="cli_acp"]')).not.toBeNull()
+    expect(cliDialog.querySelector('[data-guide-credential-handle]')).toBeNull()
+    await act(async () => {
+      cliDialog.querySelector<HTMLButtonElement>('[data-guide-advanced-toggle]')!.click()
+    })
+    expect(cliDialog.querySelector('[data-guide-credential-handle]')).not.toBeNull()
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    await act(async () => {
+      const closeBtn = [...cliDialog.querySelectorAll('button')].find((b) => b.textContent === 'Close')
+      closeBtn?.click()
+    })
+
+    // 2. API engine (anthropic-api) leads with Keychain enrollment and hides inputs until enrollment triggered
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-open-guide-btn="anthropic-api"]')!.click()
+    })
+    const apiDialog = document.querySelector('[data-slot="engine-guide-dialog"]')!
+    expect(apiDialog.querySelector('[data-guide-primary-flow="api"]')).not.toBeNull()
+    expect(apiDialog.querySelector('[data-guide-credential-handle]')).toBeNull()
+    await act(async () => {
+      apiDialog.querySelector<HTMLButtonElement>('[data-guide-keychain-btn]')!.click()
+    })
+    await flush()
+    expect(apiDialog.querySelector('[data-guide-credential-handle]')).not.toBeNull()
+  })
+
+  it('P1-1 & P1-3: edits multi-member AI group draft chips & routing, renames/deletes Bot & Group with 5s undo Toast, hides r1, and renders human fallback names, grip, and model selector', async () => {
+    const el = await mountApp()
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+
+    // P1-3: Left Bot list hides internal revision tag (r1/r2/r3)
+    const reviewerItem = el.querySelector('[data-bot-item="bot-reviewer"]')!
+    expect(reviewerItem.textContent).not.toContain('r1')
+
+    // P1-3: Fallback chain displays human engine display_name, drag handle, and engine+model selector
+    const slot0 = el.querySelector('[data-fallback-slot="0"]')!
+    expect(slot0.querySelector('[data-slot-engine-name]')!.textContent).toBe('Claude Code CLI')
+    expect(slot0.querySelector('[data-drag-handle]')).not.toBeNull()
+    const modelSelect = el.querySelector<HTMLSelectElement>('[data-fallback-model-select]')!
+    expect(modelSelect).not.toBeNull()
+    await act(async () => {
+      modelSelect.value = 'claude-opus-4-1'
+      modelSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-fallback-add-slot-btn]')!.click()
+    })
+    await flush()
+    const primaryChain = useAppStore.getState().fallbackChains.find((c) => c.chain_id === 'chain-primary')!
+    expect(primaryChain.slots[primaryChain.slots.length - 1].model_id).toBe('claude-opus-4-1')
+
+    // P1-1: AI Group Compose Draft renders ALL generated member chips, edits member 2 name/Soul & routing mode
+    await act(async () => {
+      await useAppStore.getState().startComposeDraft('Create a frontend squad group for UI audits')
+    })
+    await flush()
+    const chips = el.querySelectorAll<HTMLButtonElement>('[data-compose-member-chip]')
+    expect(chips.length).toBeGreaterThanOrEqual(2)
+    await act(async () => {
+      chips[1].click()
+    })
+    const draftNameInput = el.querySelector<HTMLInputElement>('[data-compose-draft-name]')!
+    await act(async () => {
+      setInputValue(draftNameInput, 'A11y Specialist')
+    })
+    expect(useAppStore.getState().composeDraft?.bots[1].display_name).toBe('A11y Specialist')
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-compose-routing-mode="mention_only"]')!.click()
+    })
+    expect(useAppStore.getState().composeDraft?.group?.policy.routing_mode.kind).toBe('mention_only')
+
+    // P1-1: Left list Rename Bot + Delete Bot with 5s undo Toast restoring it
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-rename-bot="bot-reviewer"]')!.click()
+    })
+    const renameInput = el.querySelector<HTMLInputElement>('[data-inline-rename-input]')!
+    await act(async () => {
+      setInputValue(renameInput, 'Principal Reviewer')
+      renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    })
+    await flush()
+    expect(useAppStore.getState().bots.find((b) => b.bot_id === 'bot-reviewer')?.display_name).toBe('Principal Reviewer')
+
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-delete-bot="bot-reviewer"]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().bots.some((b) => b.bot_id === 'bot-reviewer')).toBe(false)
+    const botUndoToast = useAppStore.getState().toasts.find((x) => x.icon === 'undo' && x.text.includes('Principal Reviewer'))
+    expect(botUndoToast).toBeDefined()
+    expect(botUndoToast?.durationMs).toBe(5000)
+    await act(async () => {
+      await botUndoToast!.action!.run()
+    })
+    expect(useAppStore.getState().bots.some((b) => b.bot_id === 'bot-reviewer')).toBe(true)
+
+    // P1-1: Delete Group with 5s undo Toast restoring it
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-delete-group="group-core"]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().groups.some((g) => g.group_id === 'group-core')).toBe(false)
+    const grpUndoToast = useAppStore.getState().toasts.find((x) => x.icon === 'undo' && x.text.includes('Core Engineering Squad'))
+    expect(grpUndoToast).toBeDefined()
+    expect(grpUndoToast?.durationMs).toBe(5000)
+    await act(async () => {
+      await grpUndoToast!.action!.run()
+    })
+    expect(useAppStore.getState().groups.some((g) => g.group_id === 'group-core')).toBe(true)
+  })
+
+  it('P1-2, P1-4 & P1-5: renders Markdown code block header+copy, message copy/retry & switchover badge, Enter/Esc annotation input, and GlobalSettings copy-path & unbound tooltip', async () => {
+    const el = await mountApp()
+    const copySpy = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: copySpy }, configurable: true })
+
+    // P1-2: Inject assistant message containing a fenced TypeScript code block
+    await act(async () => {
+      await useAppStore.getState().selectSession('sess-demo-repo')
+    })
+    const snap = useAppStore.getState().snapshots['sess-demo-repo']!
+    await act(async () => {
+      useAppStore.setState({
+        snapshots: {
+          ...useAppStore.getState().snapshots,
+          'sess-demo-repo': {
+            ...snap,
+            entries: [
+              ...snap.entries,
+              {
+                seq: 10,
+                session_id: 'sess-demo-repo',
+                timestamp_ms: Date.now(),
+                kind: {
+                  kind: 'assistant_message',
+                  bot_id: 'bot-architect',
+                  turn_id: 'turn-code-10',
+                  attempt_epoch: 1,
+                  backend_id: 'claude-code',
+                  model_id: 'claude-sonnet-4-5',
+                  text: 'Here is a sample:\n\n```ts\nconst answer = 42\n```',
+                  reasoning_summary: null,
+                  tool_receipts: [],
+                },
+              },
+            ],
+          },
+        },
+      })
+    })
+
+    // Switchover message retains visible switchover badge while normal message de-emphasizes engine meta
+    expect(el.querySelector('[data-switchover-badge]')).not.toBeNull()
+    expect(el.querySelector('[data-message-engine-meta]')).not.toBeNull()
+    expect(el.querySelector('[data-msg-copy]')).not.toBeNull()
+    expect(el.querySelector('[data-msg-retry]')).not.toBeNull()
+
+    // Markdown fenced code block renders language label + 1-click Copy button
+    const codeBlock = el.querySelector('[data-slot="code-block"]')!
+    expect(codeBlock).not.toBeNull()
+    expect(codeBlock.querySelector('[data-code-lang-label]')!.textContent).toBe('ts')
+    await act(async () => {
+      codeBlock.querySelector<HTMLButtonElement>('[data-code-copy]')!.click()
+    })
+    expect(copySpy).toHaveBeenCalledWith('const answer = 42')
+
+    // P1-4: Browser annotation input submits on Enter and cancels on Esc
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+      useAppStore.getState().setBrowserAnnotateMode(true)
+    })
+    expect(el.querySelector('[data-slot="cua-capsule"]')).toBeNull()
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-preview-element="email-input"]')!.click()
+    })
+    const noteInput = el.querySelector<HTMLInputElement>('[data-annotate-note-input]')!
+    await act(async () => {
+      noteInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(el.querySelector('[data-slot="annotate-popover"]')).toBeNull()
+
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-preview-element="checkout-btn"]')!.click()
+    })
+    const noteInput2 = el.querySelector<HTMLInputElement>('[data-annotate-note-input]')!
+    await act(async () => {
+      setInputValue(noteInput2, 'Check primary button contrast')
+      noteInput2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    })
+    expect(el.querySelector('[data-slot="untrusted-element-card"]')!.textContent).toContain('Check primary button contrast')
+
+    // P1-5: GlobalSettingsDialog copy-path button & unbound workspace disabled action Tooltip
+    const firstScopeId = useAppStore.getState().debugLogStatus!.workspaces[0].workspace_scope_id
+    await act(async () => {
+      await useAppStore.getState().unbindWorkspace(firstScopeId)
+      useAppStore.getState().setSettingsOpen(true)
+    })
+    await flush()
+    const settingsDialog = document.querySelector('[data-slot="global-settings-dialog"]')!
+    await act(async () => {
+      settingsDialog.querySelector<HTMLButtonElement>('[data-debug-export-all]')!.click()
+    })
+    await flush()
+    const copyPathBtn = settingsDialog.querySelector<HTMLButtonElement>('[data-debug-copy-export-path]')!
+    expect(copyPathBtn).not.toBeNull()
+    await act(async () => {
+      copyPathBtn.click()
+    })
+    expect(copySpy).toHaveBeenCalledWith(expect.stringContaining('/tmp/hexagon-debug-'))
+
+    // Unbound workspace disabled Export button is focusable (aria-disabled) and reveals accessible Tooltip
+    const unboundExportBtn = settingsDialog.querySelector<HTMLButtonElement>(`[data-debug-export-workspace="${firstScopeId}"]`)!
+    expect(unboundExportBtn.getAttribute('aria-disabled')).toBe('true')
+    await act(async () => {
+      unboundExportBtn.focus()
+    })
+    const tip = await vi.waitFor(() => {
+      const node = document.querySelector('[data-unbound-tooltip]')
+      if (!node) throw new Error('tooltip not mounted')
+      return node
+    })
+    expect(tip.textContent).toContain('unbound')
   })
 })

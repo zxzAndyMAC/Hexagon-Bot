@@ -1,11 +1,11 @@
-// View 1: Instant Chat / Workspace (interaction.md §3.1).
-// Zero-popup cold start, 3 starter chips, drag-and-drop folder binding, floating composer
-// with Bot/Group + WorkspaceScope + Engine capsules, #/@/+ popovers, UntrustedWebContent cards,
-// 3-tier streaming timeline, inline Fallback switchover trace, and structured InlineError recovery.
-import { useMemo, useRef, useState } from 'react'
+// View 1: Instant Chat / Workspace (interaction.md §3.1; W1-UX-POLISH P0-1/3/4/5/6 & P1-2).
+// Zero-popup cold start with workspace-aware starter chips, stick-to-bottom streaming with floating
+// pill, 2-8 line auto-growing composer with auto-focus, keyboard-navigable @/# popovers without
+// hardcoded paths, honest Target & Engine/Model selection, Codex/Claude reading canvas polish,
+// and real `inspect_unknown_side_effect` scroll/highlight/expand recovery.
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import type {
   BotId,
   MessageAttachment,
@@ -17,9 +17,12 @@ import type {
   ToolReceiptSummary,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { toastOk } from '@/toast'
 import { collectTrustedWorkspaces, makeDemoWorkspaceFromPath } from '@/lib/workspaceScope'
 import { isComposingEvent } from '@/keymap'
 import { iconKeyForBackend } from '@/providerIcons'
+import { useStickToBottom } from '@/hooks/useStickToBottom'
+import { MarkdownBody } from '@/components/MarkdownBody'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
@@ -33,13 +36,8 @@ import { PixelGrid, Shimmer } from '@/components/ui/spinner'
 import { InlineError } from '@/components/ui/inline-error'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 
-const DEMO_PATHS = [
-  'packages/protocol-ts/src/bindings.ts',
-  'packages/protocol-ts/src/index.ts',
-  'ui/src/transport/tauriTransport.ts',
-  'ui/src/store.ts',
-  'ui/src/keymap.ts',
-]
+const COMPOSER_MIN_HEIGHT = 44 // ~2 lines at 14px / 1.55
+const COMPOSER_MAX_HEIGHT = 176 // ~8 lines before internal scroll
 
 function ReasoningBlock({
   summary,
@@ -83,7 +81,17 @@ function ReasoningBlock({
   )
 }
 
-function ToolReceiptList({ receipts }: { receipts: ToolReceiptSummary[] }) {
+function ToolReceiptList({
+  receipts,
+  turnId,
+  forcedExpandedCalls,
+  highlightedCallId,
+}: {
+  receipts: ToolReceiptSummary[]
+  turnId: string
+  forcedExpandedCalls: Record<string, boolean>
+  highlightedCallId: string | null
+}) {
   const { t } = useTranslation()
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   if (receipts.length === 0) return null
@@ -104,7 +112,9 @@ function ToolReceiptList({ receipts }: { receipts: ToolReceiptSummary[] }) {
       )}
 
       {writeCards.map((r) => {
-        const isOpen = Boolean(expanded[r.call_id]) || r.status === 'outcome_unknown'
+        const isForced = Boolean(forcedExpandedCalls[r.call_id])
+        const isOpen = isForced || (expanded[r.call_id] ?? false)
+        const isHighlighted = highlightedCallId === r.call_id
         const statusVariant =
           r.status === 'committed'
             ? 'ok'
@@ -127,12 +137,19 @@ function ToolReceiptList({ receipts }: { receipts: ToolReceiptSummary[] }) {
             key={r.call_id}
             data-tier="write_or_command_card"
             data-tool-status={r.status}
-            className="rounded-[var(--r-card)] bg-surface shadow-[var(--shadow-card)]"
+            data-tool-call-id={r.call_id}
+            data-tool-turn-id={turnId}
+            data-tool-expanded={isOpen ? 'true' : 'false'}
+            data-tool-highlighted={isHighlighted ? 'true' : undefined}
+            className={[
+              'rounded-[var(--r-card)] bg-surface shadow-[var(--shadow-card)] transition-shadow duration-150',
+              isHighlighted ? 'ring-2 ring-orange shadow-[var(--focus-ring)]' : '',
+            ].join(' ')}
           >
             <button
               type="button"
               aria-expanded={isOpen}
-              onClick={() => setExpanded((prev) => ({ ...prev, [r.call_id]: !prev[r.call_id] }))}
+              onClick={() => setExpanded((prev) => ({ ...prev, [r.call_id]: !isOpen }))}
               className="hx-focus flex w-full cursor-pointer items-center gap-2 rounded-[var(--r-card)] px-3 py-2 text-left text-[12.5px]"
             >
               <Icon name="terminal" size={13} className="text-ink-2" />
@@ -144,7 +161,10 @@ function ToolReceiptList({ receipts }: { receipts: ToolReceiptSummary[] }) {
               <Icon name={isOpen ? 'chevron-up' : 'chevron-down'} size={13} className="text-ink-3" />
             </button>
             {isOpen && (
-              <div className="border-t border-line-soft bg-inset px-3 py-2 text-[12px] text-ink-2">
+              <div
+                data-tool-details={r.call_id}
+                className="border-t border-line-soft bg-inset px-3 py-2 text-[12px] text-ink-2"
+              >
                 {r.affected_target && (
                   <div className="mb-1 flex items-center gap-1.5 font-mono text-[11.5px]">
                     <FileTypeIcon name={r.affected_target} kind="file" size={13} />
@@ -241,8 +261,66 @@ function AttachmentCard({
   )
 }
 
+function MessageActionBar({
+  text,
+  onRetry,
+  retryDisabled,
+}: {
+  text: string
+  onRetry?: () => void
+  retryDisabled?: boolean
+}) {
+  const { t } = useTranslation()
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(
+    () => () => {
+      if (timerRef.current) clearTimeout(timerRef.current)
+    },
+    [],
+  )
+
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(text).catch(() => {})
+    setCopied(true)
+    toastOk(t('common.copied'))
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => setCopied(false), 1800)
+  }
+
+  return (
+    <div
+      data-slot="message-actions"
+      className="flex items-center gap-0.5 rounded-[var(--r-sm)] bg-surface/90 p-0.5 opacity-0 shadow-[var(--shadow-xs)] ring-1 ring-line transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
+    >
+      <IconButton
+        label={copied ? t('common.copied') : t('chat.copyMessage')}
+        size="sm"
+        data-msg-copy
+        onClick={handleCopy}
+      >
+        <Icon name={copied ? 'check' : 'copy'} size={12} />
+      </IconButton>
+      {onRetry && (
+        <IconButton
+          label={t('chat.retryMessage')}
+          size="sm"
+          disabled={retryDisabled}
+          data-msg-retry
+          onClick={onRetry}
+        >
+          <Icon name="refresh" size={12} />
+        </IconButton>
+      )}
+    </div>
+  )
+}
+
 export function ChatView() {
   const { t } = useTranslation()
+  const prefersReducedMotion = useReducedMotion()
+  const skipMotion = Boolean(prefersReducedMotion) || import.meta.env?.MODE === 'test'
   const clientMode = useAppStore((s) => s.client.mode)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const boundWorkspacesLoaded = useAppStore((s) => s.boundWorkspacesLoaded)
@@ -250,6 +328,7 @@ export function ChatView() {
   const unbindingWorkspaceId = useAppStore((s) => s.unbindingWorkspaceId)
   const sessions = useAppStore((s) => s.sessions)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const composerFocusSeq = useAppStore((s) => s.composerFocusSeq)
   const snapshots = useAppStore((s) => s.snapshots)
   const liveTurns = useAppStore((s) => s.liveTurns)
   const sessionErrors = useAppStore((s) => s.sessionErrors)
@@ -270,6 +349,7 @@ export function ChatView() {
   const sendMessage = useAppStore((s) => s.sendMessage)
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn)
   const createNewSession = useAppStore((s) => s.createNewSession)
+  const switchEmptySessionTarget = useAppStore((s) => s.switchEmptySessionTarget)
   const switchTurnBackend = useAppStore((s) => s.switchTurnBackend)
   const setSessionBackendOverride = useAppStore((s) => s.setSessionBackendOverride)
   const setActiveView = useAppStore((s) => s.setActiveView)
@@ -284,7 +364,11 @@ export function ChatView() {
   const [attachMenuOpen, setAttachMenuOpen] = useState(false)
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   const [pathQuery, setPathQuery] = useState<string | null>(null)
+  const [popoverActiveIndex, setPopoverActiveIndex] = useState(0)
   const [selectedMentions, setSelectedMentions] = useState<BotId[]>([])
+  const [forcedExpandedCalls, setForcedExpandedCalls] = useState<Record<string, boolean>>({})
+  const [highlightedCallId, setHighlightedCallId] = useState<string | null>(null)
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const snapshot = activeSessionId ? snapshots[activeSessionId] : undefined
@@ -294,10 +378,48 @@ export function ChatView() {
   const attachments = activeSessionId ? attachmentsBySession[activeSessionId] ?? [] : []
   const backendOverride = activeSessionId ? overrideBackendBySession[activeSessionId] : null
 
-  const entries: TimelineEntry[] = snapshot?.entries ?? []
+  const entries: TimelineEntry[] = useMemo(() => snapshot?.entries ?? [], [snapshot?.entries])
   const workspace = snapshot?.summary.workspace ?? { kind: 'unbound' }
   const target = snapshot?.summary.target
   const isTauriMode = clientMode === 'tauri'
+  const isColdStart = entries.length === 0 && !liveTurn
+
+  // P0-1: Stick-to-bottom tracking across committed entries and live streaming deltas.
+  const { scrollRef, showScrollButton, hasNewContent, onScroll, scrollToBottom } = useStickToBottom([
+    activeSessionId,
+    entries.length,
+    liveTurn?.text.length ?? 0,
+    liveTurn?.reasoning.length ?? 0,
+    liveTurn?.tool_receipts.length ?? 0,
+  ])
+
+  // P0-1: Auto-focus composer textarea on cold start and after Cmd+N / session creation (when no modal is open).
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    if (document.querySelector('[data-slot="dialog-content"], [data-slot="alert-dialog-content"]')) {
+      return
+    }
+    textareaRef.current?.focus()
+  }, [activeSessionId, composerFocusSeq])
+
+  // P0-1: Auto-grow composer textarea cleanly between 2 lines and 8 lines.
+  useLayoutEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    const measured = el.scrollHeight
+    const clamped = Math.max(COMPOSER_MIN_HEIGHT, Math.min(COMPOSER_MAX_HEIGHT, measured || COMPOSER_MIN_HEIGHT))
+    el.style.height = `${clamped}px`
+    el.style.overflowY = measured > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden'
+  }, [draft, activeSessionId])
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
+    },
+    [],
+  )
+
   const trustedWorkspaces = useMemo(
     () =>
       boundWorkspacesLoaded
@@ -315,13 +437,77 @@ export function ChatView() {
   }, [target, bots, groups])
 
   const activeBackend = useMemo(() => {
-    const id = liveTurn?.backend_id ?? backendOverride?.backend_id ?? backends.find((b) => b.ui_status.primary === 'ready')?.backend_id ?? backends[0]?.backend_id
+    const id =
+      liveTurn?.backend_id ??
+      backendOverride?.backend_id ??
+      backends.find((b) => b.ui_status.primary === 'ready')?.backend_id ??
+      backends[0]?.backend_id
     return backends.find((b) => b.backend_id === id) ?? null
   }, [liveTurn, backendOverride, backends])
 
-  const activeModel = liveTurn?.model_id ?? backendOverride?.model_id ?? activeBackend?.available_models[0] ?? 'default'
+  const activeModel =
+    liveTurn?.model_id ?? backendOverride?.model_id ?? activeBackend?.available_models[0] ?? 'default'
 
   const botName = (id: BotId) => bots.find((b) => b.bot_id === id)?.display_name ?? id
+  const backendDisplayName = (backendId: string) =>
+    backends.find((b) => b.backend_id === backendId)?.display_name ?? backendId
+
+  // Track turns where an engine fallback or switchover occurred so P1-2 keeps a visible badge.
+  const switchoverTurnIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const entry of entries) {
+      if (entry.kind.kind === 'switchover_notice') {
+        ids.add(entry.kind.trace.turn_id)
+      }
+    }
+    return ids
+  }, [entries])
+
+  // P0-3: Real workspace paths discovered strictly from the current session's timeline receipts & attachments (ZERO hardcoded DEMO_PATHS).
+  const observedWorkspacePaths = useMemo(() => {
+    if (workspace.kind === 'unbound') return []
+    const seen = new Set<string>()
+    for (const entry of entries) {
+      if (entry.kind.kind === 'assistant_message') {
+        for (const r of entry.kind.tool_receipts) {
+          if (r.affected_target) seen.add(r.affected_target)
+        }
+      } else if (entry.kind.kind === 'user_message') {
+        for (const att of entry.kind.attachments) {
+          if (att.kind === 'file_ref' && att.display_path) seen.add(att.display_path)
+        }
+      }
+    }
+    return [...seen]
+  }, [workspace.kind, entries])
+
+  const filteredMentions = useMemo(
+    () =>
+      bots.filter((b) =>
+        mentionQuery == null ? true : b.display_name.toLowerCase().includes(mentionQuery),
+      ),
+    [bots, mentionQuery],
+  )
+
+  const pathOptions = useMemo(() => {
+    if (pathQuery === null) return []
+    if (workspace.kind === 'unbound') {
+      return [{ kind: 'bind_workspace' as const, id: '__bind_workspace__' }]
+    }
+    const q = pathQuery.trim().toLowerCase()
+    const matching = observedWorkspacePaths
+      .filter((p) => (q ? p.toLowerCase().includes(q) : true))
+      .map((path) => ({ kind: 'path' as const, id: path, path }))
+    if (q && !matching.some((m) => m.path.toLowerCase() === q)) {
+      matching.push({ kind: 'path' as const, id: pathQuery.trim(), path: pathQuery.trim() })
+    }
+    return matching
+  }, [pathQuery, workspace.kind, observedWorkspacePaths])
+
+  // Keep keyboard highlight index valid whenever query or options change.
+  useEffect(() => {
+    setPopoverActiveIndex(0)
+  }, [mentionQuery, pathQuery])
 
   const handleDraftChange = (val: string) => {
     if (!activeSessionId) return
@@ -329,7 +515,7 @@ export function ChatView() {
     const atMatch = /(?:^|\s)@([^\s]*)$/.exec(val)
     const hashMatch = /(?:^|\s)#([^\s]*)$/.exec(val)
     setMentionQuery(atMatch ? atMatch[1].toLowerCase() : null)
-    setPathQuery(hashMatch ? hashMatch[1].toLowerCase() : null)
+    setPathQuery(hashMatch ? hashMatch[1] : null)
   }
 
   const insertMention = (botId: BotId, name: string) => {
@@ -347,6 +533,12 @@ export function ChatView() {
     setSessionDraft(activeSessionId, replaced === draft ? `${draft}#${path} ` : replaced)
     addAttachment(activeSessionId, { kind: 'file_ref', display_path: path, mime_type: null, byte_len: 0 })
     setPathQuery(null)
+    textareaRef.current?.focus()
+  }
+
+  const triggerBindFromPathPopover = async () => {
+    setPathQuery(null)
+    await pickAndBindWorkspace(activeSessionId)
     textareaRef.current?.focus()
   }
 
@@ -377,6 +569,51 @@ export function ChatView() {
     const normalized = droppedText.replace(/^file:\/\//, '').trim()
     if (!normalized) return
     await bindWorkspace(activeSessionId, makeDemoWorkspaceFromPath(normalized))
+  }
+
+  // P0-5: Scroll to, highlight, and expand the matching `outcome_unknown` tool card in the timeline.
+  const inspectUnknownSideEffect = (turnId: string) => {
+    setActiveView('chat')
+    let matchedCallId: string | null = null
+    for (const entry of entries) {
+      if (entry.kind.kind === 'assistant_message' && entry.kind.turn_id === turnId) {
+        const hit = entry.kind.tool_receipts.find((r) => r.status === 'outcome_unknown')
+        if (hit) {
+          matchedCallId = hit.call_id
+          break
+        }
+      }
+    }
+    if (!matchedCallId && liveTurn && liveTurn.turn_id === turnId) {
+      matchedCallId = liveTurn.tool_receipts.find((r) => r.status === 'outcome_unknown')?.call_id ?? null
+    }
+    if (!matchedCallId) {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const k = entries[i].kind
+        if (k.kind === 'assistant_message') {
+          const hit = k.tool_receipts.find((r) => r.status === 'outcome_unknown')
+          if (hit) {
+            matchedCallId = hit.call_id
+            break
+          }
+        }
+      }
+    }
+
+    if (matchedCallId) {
+      const targetCallId = matchedCallId
+      setForcedExpandedCalls((prev) => ({ ...prev, [targetCallId]: true }))
+      setHighlightedCallId(targetCallId)
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedCallId((cur) => (cur === targetCallId ? null : cur))
+      }, 2400)
+      const cardEl = document.querySelector<HTMLElement>(`[data-tool-call-id="${targetCallId}"]`)
+      cardEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    } else {
+      const fallbackEl = document.querySelector<HTMLElement>('[data-tool-status="outcome_unknown"]')
+      fallbackEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    }
   }
 
   const renderRecoveryActions = (error: ProtocolError) => {
@@ -412,13 +649,27 @@ export function ChatView() {
         )
       case 'inspect_unknown_side_effect':
         return (
-          <Button size="xs" onClick={() => setActiveView('chat')}>
+          <Button
+            size="xs"
+            variant="primary"
+            data-inspect-unknown-btn
+            onClick={() => inspectUnknownSideEffect(action.turn_id)}
+          >
             <Icon name="warn" size={12} />
             {t('chat.errorInspectUnknown')}
           </Button>
         )
       default:
         return null
+    }
+  }
+
+  const handleTargetPick = (nextTarget: { kind: 'direct_bot'; bot_id: BotId } | { kind: 'group_chat'; group_id: string }, title: string) => {
+    setTargetPopoverOpen(false)
+    if (isColdStart && activeSessionId) {
+      void switchEmptySessionTarget(activeSessionId, nextTarget, title)
+    } else {
+      void createNewSession(nextTarget, workspace, title)
     }
   }
 
@@ -432,15 +683,23 @@ export function ChatView() {
     }
   }
 
-  const filteredMentions = bots.filter((b) =>
-    mentionQuery == null ? true : b.display_name.toLowerCase().includes(mentionQuery),
-  )
-  const filteredPaths = DEMO_PATHS.filter((p) =>
-    pathQuery == null ? true : p.toLowerCase().includes(pathQuery),
-  )
+  // P0-6: Dynamic starter chips adapting cleanly to unbound vs bound workspace.
+  const starters =
+    workspace.kind === 'unbound'
+      ? [t('chat.starterUnbound1'), t('chat.starterUnbound2'), t('chat.starterUnbound3')]
+      : [t('chat.starter1'), t('chat.starter2'), t('chat.starter3')]
 
-  const isColdStart = entries.length === 0 && !liveTurn
-  const starters = [t('chat.starter1'), t('chat.starter2'), t('chat.starter3')]
+  const activeMentionIdx =
+    filteredMentions.length > 0 ? Math.min(popoverActiveIndex, filteredMentions.length - 1) : -1
+  const activePathIdx =
+    pathOptions.length > 0 ? Math.min(popoverActiveIndex, pathOptions.length - 1) : -1
+
+  const activeDescendantId =
+    mentionQuery !== null && activeMentionIdx >= 0
+      ? `mention-opt-${activeMentionIdx}`
+      : pathQuery !== null && activePathIdx >= 0
+        ? `path-opt-${activePathIdx}`
+        : undefined
 
   return (
     <div
@@ -460,14 +719,18 @@ export function ChatView() {
           className="pointer-events-none absolute inset-3 z-20 flex flex-col items-center justify-center gap-2 rounded-[var(--r-panel)] border-2 border-dashed border-primary bg-accent-tint text-accent-ink"
         >
           <Icon name="folder" size={24} />
-          <span className="text-[14px] font-medium">
-            {t('chat.workspaceDropHint')}
-          </span>
+          <span className="text-[14px] font-medium">{t('chat.workspaceDropHint')}</span>
         </div>
       )}
 
       {/* Timeline / Cold-Start Scroll Region */}
-      <div className="flex-1 overflow-y-auto px-6 pt-8 pb-6" style={{ scrollPaddingBottom: 180 }}>
+      <div
+        ref={scrollRef}
+        onScroll={onScroll}
+        data-slot="chat-scroll-region"
+        className="flex-1 overflow-y-auto px-6 pt-8 pb-6"
+        style={{ scrollPaddingBottom: 180 }}
+      >
         <div className="mx-auto flex w-full flex-col gap-4" style={{ maxWidth: 'var(--col-w)' }}>
           {isColdStart ? (
             <div data-slot="cold-start" className="my-12 flex flex-col items-center text-center">
@@ -480,7 +743,11 @@ export function ChatView() {
               <p className="mt-1.5 max-w-[440px] text-[13px] text-ink-2">
                 {t('chat.greetingSubtitle')}
               </p>
-              <div className="mt-6 flex flex-wrap justify-center gap-2" data-slot="starter-chips">
+              <div
+                className="mt-6 flex flex-wrap justify-center gap-2"
+                data-slot="starter-chips"
+                data-starter-mode={workspace.kind === 'unbound' ? 'unbound' : 'bound'}
+              >
                 {starters.map((chip, idx) => (
                   <Button
                     key={idx}
@@ -497,13 +764,26 @@ export function ChatView() {
             </div>
           ) : (
             <>
-              {entries.map((entry) => {
+              {entries.map((entry, entryIdx) => {
                 const k = entry.kind
                 if (k.kind === 'user_message') {
                   return (
-                    <div key={entry.seq} data-entry-kind="user_message" className="flex flex-col items-end gap-1.5">
-                      <div className="max-w-[82%] rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink">
-                        {k.text}
+                    <div
+                      key={entry.seq}
+                      data-entry-kind="user_message"
+                      className="group/msg relative flex flex-col items-end gap-1.5"
+                    >
+                      <div className="flex items-start justify-end gap-1.5 max-w-[85%]">
+                        <div className="pt-1">
+                          <MessageActionBar
+                            text={k.text}
+                            onRetry={() => void handleSend(k.text)}
+                            retryDisabled={Boolean(liveTurn)}
+                          />
+                        </div>
+                        <div className="rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink">
+                          {k.text}
+                        </div>
                       </div>
                       {k.attachments.length > 0 && (
                         <div className="flex max-w-[82%] flex-col gap-1.5">
@@ -552,15 +832,46 @@ export function ChatView() {
 
                 // assistant_message
                 const fold: ReasoningFold | null | undefined = k.reasoning_summary
+                const switched = switchoverTurnIds.has(k.turn_id) || k.attempt_epoch > 1
+                let retryPrompt: string | null = null
+                for (let j = entryIdx - 1; j >= 0; j -= 1) {
+                  const prev = entries[j].kind
+                  if (prev.kind === 'user_message' && prev.text.trim()) {
+                    retryPrompt = prev.text
+                    break
+                  }
+                }
+
                 return (
-                  <article key={entry.seq} data-entry-kind="assistant_message" className="flex gap-3">
+                  <article
+                    key={entry.seq}
+                    data-entry-kind="assistant_message"
+                    className="group/msg relative flex gap-3"
+                  >
                     <Avatar agentId={k.bot_id} name={botName(k.bot_id)} size={24} className="mt-0.5 shrink-0" />
                     <div className="min-w-0 flex-1">
                       <div className="mb-1 flex items-center gap-2 text-[12px]">
                         <span className="font-medium text-ink">{botName(k.bot_id)}</span>
-                        <span className="font-mono text-[11px] text-ink-3">
-                          {k.backend_id} · {k.model_id}
-                        </span>
+                        {switched ? (
+                          <Badge variant="info" data-switchover-badge>
+                            <Icon name="bolt" size={11} />
+                            {backendDisplayName(k.backend_id)} · {k.model_id}
+                          </Badge>
+                        ) : (
+                          <span
+                            data-message-engine-meta
+                            className="font-mono text-[11px] text-ink-3 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
+                          >
+                            {k.backend_id} · {k.model_id}
+                          </span>
+                        )}
+                        <div className="ml-auto">
+                          <MessageActionBar
+                            text={k.text}
+                            onRetry={retryPrompt ? () => void handleSend(retryPrompt!) : undefined}
+                            retryDisabled={Boolean(liveTurn)}
+                          />
+                        </div>
                       </div>
                       {fold && (
                         <ReasoningBlock
@@ -569,9 +880,14 @@ export function ChatView() {
                           tokPerSec={fold.tok_per_sec}
                         />
                       )}
-                      <ToolReceiptList receipts={k.tool_receipts} />
+                      <ToolReceiptList
+                        receipts={k.tool_receipts}
+                        turnId={k.turn_id}
+                        forcedExpandedCalls={forcedExpandedCalls}
+                        highlightedCallId={highlightedCallId}
+                      />
                       <div className="msg-body max-w-none border-0 bg-transparent p-0 text-[14px] leading-[1.6] text-ink">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{k.text}</ReactMarkdown>
+                        <MarkdownBody>{k.text}</MarkdownBody>
                       </div>
                     </div>
                   </article>
@@ -584,15 +900,25 @@ export function ChatView() {
                   data-slot="live-turn"
                   data-turn-id={liveTurn.turn_id}
                   data-attempt-epoch={liveTurn.attempt_epoch}
-                  className="flex gap-3"
+                  className="group/msg flex gap-3"
                 >
                   <Avatar agentId={liveTurn.bot_id} name={botName(liveTurn.bot_id)} size={24} className="mt-0.5 shrink-0" />
                   <div className="min-w-0 flex-1">
                     <div className="mb-1 flex items-center gap-2 text-[12px]">
                       <span className="font-medium text-ink">{botName(liveTurn.bot_id)}</span>
-                      <span className="font-mono text-[11px] text-ink-3">
-                        {liveTurn.backend_id} · {liveTurn.model_id}
-                      </span>
+                      {liveTurn.attempt_epoch > 1 || switchoverTurnIds.has(liveTurn.turn_id) ? (
+                        <Badge variant="info" data-switchover-badge>
+                          <Icon name="bolt" size={11} />
+                          {backendDisplayName(liveTurn.backend_id)} · {liveTurn.model_id}
+                        </Badge>
+                      ) : (
+                        <span
+                          data-message-engine-meta
+                          className="font-mono text-[11px] text-ink-3 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
+                        >
+                          {liveTurn.backend_id} · {liveTurn.model_id}
+                        </span>
+                      )}
                     </div>
                     {liveTurn.reasoning && (
                       <ReasoningBlock
@@ -602,10 +928,15 @@ export function ChatView() {
                         live
                       />
                     )}
-                    <ToolReceiptList receipts={liveTurn.tool_receipts} />
+                    <ToolReceiptList
+                      receipts={liveTurn.tool_receipts}
+                      turnId={liveTurn.turn_id}
+                      forcedExpandedCalls={forcedExpandedCalls}
+                      highlightedCallId={highlightedCallId}
+                    />
                     {liveTurn.text ? (
                       <div className="msg-body live max-w-none border-0 bg-transparent p-0 text-[14px] leading-[1.6] text-ink">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{liveTurn.text}</ReactMarkdown>
+                        <MarkdownBody>{liveTurn.text}</MarkdownBody>
                       </div>
                     ) : (
                       <div role="status" className="inline-flex items-center gap-2 text-[12.5px] text-ink-2">
@@ -624,6 +955,7 @@ export function ChatView() {
               data-slot="session-inline-error"
               title={inlineError.error.message}
               code={inlineError.error.code}
+              details={inlineError.error.details}
               actions={renderRecoveryActions(inlineError.error)}
               onRetry={inlineError.error.retryable ? () => void handleSend() : undefined}
               retryLabel={inlineError.error.retryable ? t('common.retry') : undefined}
@@ -632,60 +964,166 @@ export function ChatView() {
         </div>
       </div>
 
-      {/* Floating Composer */}
-      <div className="shrink-0 px-6 pb-4">
+      {/* Floating Composer + Centered Scroll-to-Bottom Pill */}
+      <div className="relative shrink-0 px-6 pb-4">
+        {skipMotion ? (
+          showScrollButton &&
+          !isColdStart && (
+            <div className="pointer-events-none absolute -top-11 right-0 left-0 z-10 flex justify-center">
+              <button
+                type="button"
+                data-slot="scroll-to-bottom-pill"
+                aria-label={t('chat.scrollToBottom')}
+                onClick={scrollToBottom}
+                className="hx-focus hx-press pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-surface px-3 py-1.5 text-[12px] font-medium text-ink shadow-[var(--shadow-overlay)] hover:bg-hover"
+              >
+                <Icon name="arrow-down" size={13} className="text-ink-2" />
+                <span>{hasNewContent ? t('chat.scrollToLatest') : t('chat.scrollToBottom')}</span>
+              </button>
+            </div>
+          )
+        ) : (
+          <AnimatePresence>
+            {showScrollButton && !isColdStart && (
+              <div className="pointer-events-none absolute -top-11 right-0 left-0 z-10 flex justify-center">
+                <motion.button
+                  type="button"
+                  data-slot="scroll-to-bottom-pill"
+                  aria-label={t('chat.scrollToBottom')}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 4 }}
+                  transition={{ duration: 0.15, ease: [0.2, 0.8, 0.2, 1] }}
+                  onClick={scrollToBottom}
+                  className="hx-focus hx-press pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-surface px-3 py-1.5 text-[12px] font-medium text-ink shadow-[var(--shadow-overlay)] hover:bg-hover"
+                >
+                  <Icon name="arrow-down" size={13} className="text-ink-2" />
+                  <span>{hasNewContent ? t('chat.scrollToLatest') : t('chat.scrollToBottom')}</span>
+                </motion.button>
+              </div>
+            )}
+          </AnimatePresence>
+        )}
+
         <div
           data-composer
           className="composer-box relative mx-auto flex w-full flex-col gap-2 rounded-[18px] bg-surface p-3 shadow-[var(--shadow-raised)]"
           style={{ maxWidth: 'var(--col-w)' }}
         >
-          {/* @ mention popover */}
+          {/* @ mention popover (keyboard navigable: ↑/↓/Enter/Tab/Esc) */}
           {mentionQuery !== null && (
             <div
               role="listbox"
+              data-slot="mention-popover"
               aria-label={t('chat.attachMention')}
               className="absolute bottom-full left-3 z-20 mb-2 w-64 rounded-[12px] bg-surface p-1.5 shadow-[var(--shadow-overlay)]"
             >
               {filteredMentions.length === 0 ? (
                 <div className="px-2.5 py-2 text-[12px] text-ink-3">{t('chat.mentionEmpty')}</div>
               ) : (
-                filteredMentions.map((b) => (
-                  <button
-                    key={b.bot_id}
-                    type="button"
-                    onClick={() => insertMention(b.bot_id, b.display_name)}
-                    className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[13px] hover:bg-hover"
-                  >
-                    <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
-                    <span>@{b.display_name}</span>
-                  </button>
-                ))
+                filteredMentions.map((b, idx) => {
+                  const selected = idx === activeMentionIdx
+                  return (
+                    <button
+                      key={b.bot_id}
+                      id={`mention-opt-${idx}`}
+                      role="option"
+                      aria-selected={selected}
+                      data-mention-option={b.bot_id}
+                      type="button"
+                      onMouseEnter={() => setPopoverActiveIndex(idx)}
+                      onClick={() => insertMention(b.bot_id, b.display_name)}
+                      className={[
+                        'flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[13px]',
+                        selected ? 'bg-hover text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                      ].join(' ')}
+                    >
+                      <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
+                      <span className="truncate">@{b.display_name}</span>
+                    </button>
+                  )
+                })
               )}
+              <div className="border-t border-line-soft px-2 pt-1.5 pb-0.5 text-[11px] text-ink-3">
+                {t('chat.popoverKeyboardHint')}
+              </div>
             </div>
           )}
 
-          {/* # path popover */}
+          {/* # path popover (real workspace honesty + keyboard navigable: ↑/↓/Enter/Tab/Esc) */}
           {pathQuery !== null && (
             <div
               role="listbox"
+              data-slot="path-popover"
               aria-label={t('chat.attachPath')}
               className="absolute bottom-full left-3 z-20 mb-2 w-80 rounded-[12px] bg-surface p-1.5 shadow-[var(--shadow-overlay)]"
             >
-              {filteredPaths.length === 0 ? (
-                <div className="px-2.5 py-2 text-[12px] text-ink-3">{t('chat.pathEmpty')}</div>
-              ) : (
-                filteredPaths.map((p) => (
+              {workspace.kind === 'unbound' ? (
+                <div className="flex flex-col gap-2 p-2" data-slot="path-unbound-guide">
+                  <p className="text-[12px] leading-[1.45] text-ink-2">{t('chat.pathUnboundHint')}</p>
+                  {!isTauriMode && (
+                    <p className="text-[11px] text-ink-3" data-slot="path-demo-hint">
+                      {t('chat.pathDemoModeHint')}
+                    </p>
+                  )}
                   <button
-                    key={p}
+                    id="path-opt-0"
+                    role="option"
+                    aria-selected={activePathIdx === 0}
+                    data-path-bind-dir-btn
                     type="button"
-                    onClick={() => insertPathRef(p)}
-                    className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left font-mono text-[12px] hover:bg-hover"
+                    onClick={() => void triggerBindFromPathPopover()}
+                    className={[
+                      'hx-focus flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 text-left text-[12.5px] font-medium text-accent-ink',
+                      activePathIdx === 0 ? 'bg-accent-tint' : 'hover:bg-accent-tint',
+                    ].join(' ')}
                   >
-                    <FileTypeIcon name={p} kind="file" size={14} />
-                    <span className="truncate">{p}</span>
+                    <Icon name="folder" size={14} />
+                    <span>{t('chat.pathBindDirectoryAction')}</span>
                   </button>
-                ))
+                </div>
+              ) : (
+                <>
+                  {!isTauriMode && (
+                    <div
+                      data-slot="path-demo-hint"
+                      className="mb-1 rounded-[var(--r-xs)] bg-inset px-2 py-1 text-[11px] text-ink-3"
+                    >
+                      {t('chat.pathDemoModeHint')}
+                    </div>
+                  )}
+                  {pathOptions.length === 0 ? (
+                    <div className="px-2.5 py-2 text-[12px] text-ink-3">{t('chat.pathBoundEmptyHint')}</div>
+                  ) : (
+                    pathOptions.map((opt, idx) => {
+                      if (opt.kind !== 'path') return null
+                      const selected = idx === activePathIdx
+                      return (
+                        <button
+                          key={opt.id}
+                          id={`path-opt-${idx}`}
+                          role="option"
+                          aria-selected={selected}
+                          data-path-option={opt.path}
+                          type="button"
+                          onMouseEnter={() => setPopoverActiveIndex(idx)}
+                          onClick={() => insertPathRef(opt.path)}
+                          className={[
+                            'flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left font-mono text-[12px]',
+                            selected ? 'bg-hover text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                          ].join(' ')}
+                        >
+                          <FileTypeIcon name={opt.path} kind="file" size={14} />
+                          <span className="truncate">{opt.path}</span>
+                        </button>
+                      )
+                    })
+                  )}
+                </>
               )}
+              <div className="border-t border-line-soft px-2 pt-1.5 pb-0.5 text-[11px] text-ink-3">
+                {t('chat.popoverKeyboardHint')}
+              </div>
             </div>
           )}
 
@@ -700,41 +1138,72 @@ export function ChatView() {
                   <Icon name="chevron-down" size={11} className="text-ink-3" />
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="start" className="w-60 p-1.5">
+              <PopoverContent align="start" className="w-64 p-1.5" data-slot="target-popover">
+                {!isColdStart && (
+                  <div className="mb-1 rounded-[var(--r-xs)] bg-inset px-2 py-1 text-[11px] text-ink-3">
+                    {t('chat.targetNewSessionHint')}
+                  </div>
+                )}
                 <div className="px-2 py-1 text-[11px] text-ink-3">{t('bots.sectionBots')}</div>
-                {bots.map((b) => (
-                  <button
-                    key={b.bot_id}
-                    type="button"
-                    onClick={() => {
-                      setTargetPopoverOpen(false)
-                      void createNewSession({ kind: 'direct_bot', bot_id: b.bot_id }, workspace, b.display_name)
-                    }}
-                    className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] hover:bg-hover"
-                  >
-                    <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
-                    <span className="flex-1 truncate">{b.display_name}</span>
-                  </button>
-                ))}
+                {bots.map((b) => {
+                  const isCurrent = target?.kind === 'direct_bot' && target.bot_id === b.bot_id
+                  return (
+                    <button
+                      key={b.bot_id}
+                      type="button"
+                      data-target-option-bot={b.bot_id}
+                      data-target-active={isCurrent ? 'true' : undefined}
+                      aria-current={isCurrent ? 'true' : undefined}
+                      onClick={() => handleTargetPick({ kind: 'direct_bot', bot_id: b.bot_id }, b.display_name)}
+                      className={[
+                        'flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] hover:bg-hover',
+                        isCurrent ? 'bg-hover/70 font-medium text-ink' : 'text-ink-2 hover:text-ink',
+                      ].join(' ')}
+                    >
+                      <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
+                      <span className="min-w-0 flex-1 truncate">{b.display_name}</span>
+                      {isCurrent ? (
+                        <Icon name="check" size={13} className="shrink-0 text-accent-ink" />
+                      ) : !isColdStart ? (
+                        <span className="shrink-0 text-[10.5px] text-ink-3" data-target-new-session>
+                          {t('chat.targetNewSessionTag')}
+                        </span>
+                      ) : null}
+                    </button>
+                  )
+                })}
                 {groups.length > 0 && (
                   <>
                     <div className="mt-1 border-t border-line-soft px-2 pt-1.5 pb-1 text-[11px] text-ink-3">
                       {t('bots.sectionGroups')}
                     </div>
-                    {groups.map((g) => (
-                      <button
-                        key={g.group_id}
-                        type="button"
-                        onClick={() => {
-                          setTargetPopoverOpen(false)
-                          void createNewSession({ kind: 'group_chat', group_id: g.group_id }, workspace, g.display_name)
-                        }}
-                        className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] hover:bg-hover"
-                      >
-                        <Icon name="users" size={14} className="text-ink-2" />
-                        <span className="flex-1 truncate">{g.display_name}</span>
-                      </button>
-                    ))}
+                    {groups.map((g) => {
+                      const isCurrent = target?.kind === 'group_chat' && target.group_id === g.group_id
+                      return (
+                        <button
+                          key={g.group_id}
+                          type="button"
+                          data-target-option-group={g.group_id}
+                          data-target-active={isCurrent ? 'true' : undefined}
+                          aria-current={isCurrent ? 'true' : undefined}
+                          onClick={() => handleTargetPick({ kind: 'group_chat', group_id: g.group_id }, g.display_name)}
+                          className={[
+                            'flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] hover:bg-hover',
+                            isCurrent ? 'bg-hover/70 font-medium text-ink' : 'text-ink-2 hover:text-ink',
+                          ].join(' ')}
+                        >
+                          <Icon name="users" size={14} className="text-ink-2" />
+                          <span className="min-w-0 flex-1 truncate">{g.display_name}</span>
+                          {isCurrent ? (
+                            <Icon name="check" size={13} className="shrink-0 text-accent-ink" />
+                          ) : !isColdStart ? (
+                            <span className="shrink-0 text-[10.5px] text-ink-3" data-target-new-session>
+                              {t('chat.targetNewSessionTag')}
+                            </span>
+                          ) : null}
+                        </button>
+                      )
+                    })}
                   </>
                 )}
               </PopoverContent>
@@ -904,7 +1373,7 @@ export function ChatView() {
               </IconButton>
             )}
 
-            {/* Engine / Model Capsule */}
+            {/* Engine / Model Capsule (P0-4: 1-step direct model select when idle, 2-option mid-turn switch only when streaming) */}
             <Popover open={backendPopoverOpen} onOpenChange={setBackendPopoverOpen}>
               <PopoverTrigger asChild>
                 <Button size="xs" variant="quiet" className="ml-auto" data-backend-capsule>
@@ -915,40 +1384,78 @@ export function ChatView() {
                   <Icon name="chevron-down" size={11} className="text-ink-3" />
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="end" className="w-72 p-2">
+              <PopoverContent align="end" className="max-h-[360px] w-80 overflow-y-auto p-2" data-slot="backend-popover">
                 <div className="mb-1.5 px-1.5 text-[11.5px] font-medium text-ink-2">
                   {t('chat.backendSwitchTitle')}
                 </div>
-                <div className="flex flex-col gap-1">
+                <div className="flex flex-col gap-2">
                   {backends.map((b) => {
-                    const model = b.available_models[0] ?? 'default'
+                    const models = b.available_models.length > 0 ? b.available_models : ['default']
                     return (
-                      <div key={b.backend_id} className="flex items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 hover:bg-hover">
-                        <div className="flex min-w-0 items-center gap-2">
+                      <div key={b.backend_id} className="flex flex-col gap-0.5">
+                        <div className="flex items-center gap-1.5 px-1.5 py-0.5 text-[11.5px] font-medium text-ink-3">
                           <ProviderIcon iconKey={iconKeyForBackend(b.backend_id)} size={16} />
-                          <div className="min-w-0">
-                            <div className="truncate text-[12.5px] font-medium text-ink">{b.display_name}</div>
-                            <div className="truncate font-mono text-[11px] text-ink-3">{model}</div>
-                          </div>
+                          <span className="truncate">{b.display_name}</span>
                         </div>
-                        <div className="flex shrink-0 gap-1">
-                          <Button
-                            size="xs"
-                            variant="default"
-                            onClick={() => void handleBackendSelect(b.backend_id, model, 'next_turn_only')}
-                          >
-                            {t('chat.backendSwitchNext')}
-                          </Button>
-                          {liveTurn && (
-                            <Button
-                              size="xs"
-                              variant="primary"
-                              onClick={() => void handleBackendSelect(b.backend_id, model, 'abort_and_handoff')}
+                        {models.map((model) => {
+                          const isActive =
+                            activeBackend?.backend_id === b.backend_id && activeModel === model
+                          if (!liveTurn) {
+                            return (
+                              <button
+                                key={`${b.backend_id}:${model}`}
+                                type="button"
+                                data-select-model={`${b.backend_id}:${model}`}
+                                data-active-model={isActive ? 'true' : undefined}
+                                aria-current={isActive ? 'true' : undefined}
+                                onClick={() => void handleBackendSelect(b.backend_id, model, 'next_turn_only')}
+                                className={[
+                                  'hx-focus flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2 text-left text-[12px] hover:bg-hover',
+                                  isActive ? 'bg-hover/70 font-medium text-ink' : 'text-ink-2 hover:text-ink',
+                                ].join(' ')}
+                              >
+                                <span className="truncate font-mono">{model}</span>
+                                {isActive && <Icon name="check" size={13} className="shrink-0 text-accent-ink" />}
+                              </button>
+                            )
+                          }
+                          return (
+                            <div
+                              key={`${b.backend_id}:${model}`}
+                              data-select-model={`${b.backend_id}:${model}`}
+                              data-active-model={isActive ? 'true' : undefined}
+                              className={[
+                                'flex items-center justify-between gap-2 rounded-[7px] px-2 py-1.5',
+                                isActive ? 'bg-hover/70' : 'hover:bg-hover',
+                              ].join(' ')}
                             >
-                              {t('chat.backendSwitchNow')}
-                            </Button>
-                          )}
-                        </div>
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                {isActive && <Icon name="check" size={12} className="shrink-0 text-accent-ink" />}
+                                <span className="truncate font-mono text-[11.5px] text-ink">{model}</span>
+                              </div>
+                              {!isActive && (
+                                <div className="flex shrink-0 gap-1" data-midturn-switch-actions>
+                                  <Button
+                                    size="xs"
+                                    variant="default"
+                                    data-switch-next={`${b.backend_id}:${model}`}
+                                    onClick={() => void handleBackendSelect(b.backend_id, model, 'next_turn_only')}
+                                  >
+                                    {t('chat.backendSwitchNext')}
+                                  </Button>
+                                  <Button
+                                    size="xs"
+                                    variant="primary"
+                                    data-switch-now={`${b.backend_id}:${model}`}
+                                    onClick={() => void handleBackendSelect(b.backend_id, model, 'abort_and_handoff')}
+                                  >
+                                    {t('chat.backendSwitchNow')}
+                                  </Button>
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
                       </div>
                     )
                   })}
@@ -957,7 +1464,7 @@ export function ChatView() {
             </Popover>
           </div>
 
-          {/* Attached UntrustedWebContent & File Reference Cards */}
+          {/* Attached Web Reference & File Reference Cards */}
           {attachments.length > 0 && (
             <div className="flex flex-col gap-1.5" data-slot="composer-attachments">
               {attachments.map((att, idx) => (
@@ -970,21 +1477,89 @@ export function ChatView() {
             </div>
           )}
 
-          {/* Textarea */}
+          {/* Auto-growing Textarea (2-8 lines) */}
           <textarea
             ref={textareaRef}
             data-composer-input
             rows={2}
             value={draft}
+            aria-activedescendant={activeDescendantId}
             onChange={(e) => handleDraftChange(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                setMentionQuery(null)
-                setPathQuery(null)
-                return
+              if (isComposingEvent(e)) return
+
+              // P0-3: Full keyboard navigation inside @ mention popover.
+              if (mentionQuery !== null) {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setMentionQuery(null)
+                  return
+                }
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  if (filteredMentions.length > 0) {
+                    setPopoverActiveIndex((i) => (i + 1) % filteredMentions.length)
+                  }
+                  return
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  if (filteredMentions.length > 0) {
+                    setPopoverActiveIndex((i) => (i - 1 + filteredMentions.length) % filteredMentions.length)
+                  }
+                  return
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault()
+                  const picked = activeMentionIdx >= 0 ? filteredMentions[activeMentionIdx] : null
+                  if (picked) {
+                    insertMention(picked.bot_id, picked.display_name)
+                  } else {
+                    setMentionQuery(null)
+                  }
+                  return
+                }
               }
+
+              // P0-3: Full keyboard navigation inside # path popover.
+              if (pathQuery !== null) {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setPathQuery(null)
+                  return
+                }
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  if (pathOptions.length > 0) {
+                    setPopoverActiveIndex((i) => (i + 1) % pathOptions.length)
+                  }
+                  return
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  if (pathOptions.length > 0) {
+                    setPopoverActiveIndex((i) => (i - 1 + pathOptions.length) % pathOptions.length)
+                  }
+                  return
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault()
+                  const picked = activePathIdx >= 0 ? pathOptions[activePathIdx] : null
+                  if (picked?.kind === 'bind_workspace') {
+                    void triggerBindFromPathPopover()
+                  } else if (picked?.kind === 'path') {
+                    insertPathRef(picked.path)
+                  } else {
+                    setPathQuery(null)
+                  }
+                  return
+                }
+              }
+
               // Respect IME composition state strictly (never prematurely send during CJK composition).
-              if (e.key === 'Enter' && !e.shiftKey && !isComposingEvent(e)) {
+              if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
                 void handleSend()
               }
@@ -994,11 +1569,11 @@ export function ChatView() {
             className="w-full resize-none border-0 bg-transparent text-[14px] leading-[1.55] text-ink outline-none placeholder:text-ink-3"
           />
 
-          {/* Bottom Composer Controls */}
-          <div className="flex items-center gap-1.5">
+          {/* Bottom Composer Controls (clean: single + menu, zero duplicate icons, zero fake context %) */}
+          <div className="flex items-center gap-1.5" data-slot="composer-bottom-bar">
             <Popover open={attachMenuOpen} onOpenChange={setAttachMenuOpen}>
               <PopoverTrigger asChild>
-                <IconButton label={t('chat.attachMenu')} size="sm">
+                <IconButton label={t('chat.attachMenu')} size="sm" data-composer-attach-btn>
                   <Icon name="plus" size={15} />
                 </IconButton>
               </PopoverTrigger>
@@ -1008,6 +1583,7 @@ export function ChatView() {
                   onClick={() => {
                     setAttachMenuOpen(false)
                     setPathQuery('')
+                    textareaRef.current?.focus()
                   }}
                   className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
                 >
@@ -1019,6 +1595,7 @@ export function ChatView() {
                   onClick={() => {
                     setAttachMenuOpen(false)
                     setMentionQuery('')
+                    textareaRef.current?.focus()
                   }}
                   className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
                 >
@@ -1051,38 +1628,29 @@ export function ChatView() {
               </PopoverContent>
             </Popover>
 
-            <IconButton label={t('chat.attachPath')} size="sm" onClick={() => setPathQuery('')}>
-              <Icon name="file-code" size={14} />
-            </IconButton>
-            <IconButton label={t('chat.attachMention')} size="sm" onClick={() => setMentionQuery('')}>
-              <Icon name="bot" size={14} />
-            </IconButton>
-
-            <span className="ml-auto font-mono text-[11px] text-ink-3 tabular-nums">
-              {t('chat.contextUsage', { pct: Math.min(98, 12 + entries.length * 4) })}
-            </span>
-
-            {liveTurn ? (
-              <Button
-                size="sm"
-                variant="danger"
-                onClick={() => activeSessionId && void cancelActiveTurn(activeSessionId)}
-              >
-                <Icon name="pause" size={13} />
-                {t('chat.stop')}
-              </Button>
-            ) : (
-              <Button
-                size="sm"
-                variant="ink"
-                data-send-btn
-                disabled={!draft.trim() && attachments.length === 0}
-                onClick={() => void handleSend()}
-              >
-                <Icon name="send" size={13} />
-                {t('chat.send')}
-              </Button>
-            )}
+            <div className="ml-auto flex items-center gap-1.5">
+              {liveTurn ? (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  onClick={() => activeSessionId && void cancelActiveTurn(activeSessionId)}
+                >
+                  <Icon name="pause" size={13} />
+                  {t('chat.stop')}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ink"
+                  data-send-btn
+                  disabled={!draft.trim() && attachments.length === 0}
+                  onClick={() => void handleSend()}
+                >
+                  <Icon name="send" size={13} />
+                  {t('chat.send')}
+                </Button>
+              )}
+            </div>
           </div>
         </div>
       </div>

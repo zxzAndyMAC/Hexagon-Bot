@@ -24,7 +24,9 @@
     "unknown": "未知",
     "estimatedPrefix": "~",
     "unsaved": "有未保存更改",
-    "discard": "放弃"
+    "discard": "放弃",
+    "technicalDetails": "技术详情",
+    "errorCodeLabel": "错误码"
   },
   "keys": {
     "newChat": "新建对话",
@@ -95,7 +97,12 @@
     "groupTargets": "Bot 与群组",
     "groupPreferences": "外观与语言",
     "switchTheme": "切换主题：{{theme}}",
-    "switchLang": "切换语言：{{lang}}"
+    "switchLang": "切换语言：{{lang}}",
+    "cmdToggleDebug": "开关调试日志",
+    "cmdExportDebug": "导出脱敏诊断包",
+    "cmdProbeEngines": "一键检测全部引擎",
+    "cmdBindWorkspace": "绑定工作目录",
+    "cmdAiCompose": "AI 一句话创生 Bot / 群组"
   },
   "chat": {
     "greetingTitle": "随时开始，今天想推进什么？",
@@ -134,7 +141,7 @@
     "attachBindDir": "绑定目录",
     "attachOpenBrowser": "批注网页元素",
     "removeAttachment": "移除附件",
-    "untrustedBadge": "UntrustedWebContent",
+    "untrustedBadge": "网页引用（仅作参考）",
     "untrustedNotice": "不可信网页内容 — 仅作纯数据参考，绝不自动发送或授信",
     "reasoningTitle": "思考过程",
     "reasoningLive": "正在思考…",
@@ -155,7 +162,22 @@
     "errorInspectUnknown": "检查未知副作用",
     "mentionEmpty": "暂无可点名的 Bot",
     "pathEmpty": "未找到匹配路径",
-    "contextUsage": "上下文 {{pct}}%"
+    "contextUsage": "上下文 {{pct}}%",
+    "starterUnbound1": "帮我起草一份清晰的需求方案并拆解关键里程碑",
+    "starterUnbound2": "组建多 Bot 协作群，围绕一个想法做多视角评审",
+    "starterUnbound3": "打开内置浏览器检查页面细节并排查交互问题",
+    "scrollToBottom": "回到底部",
+    "scrollToLatest": "有新消息 · 回到底部",
+    "popoverKeyboardHint": "↑↓ 选择 · Enter/Tab 插入 · Esc 关闭",
+    "pathUnboundHint": "当前会话尚未绑定本地工作目录。",
+    "pathBindDirectoryAction": "一键绑定工作目录",
+    "pathDemoModeHint": "演示模式：仅列出当前预览会话中出现过的路径。",
+    "pathBoundEmptyHint": "在 # 后输入相对路径即可引用当前目录中的文件。",
+    "targetNewSessionHint": "当前会话已有对话记录，切换对象将开启新会话。",
+    "targetNewSessionTag": "新会话",
+    "copyMessage": "复制消息",
+    "retryMessage": "重试本轮",
+    "codePlainText": "纯文本"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -228,7 +250,18 @@
     "groupMaxHops": "最大 Bot 互转跳数：{{count}}",
     "groupSharedMemoryTitle": "群组共享记忆",
     "groupStartChat": "发起群对话",
-    "botStartChat": "与该 Bot 对话"
+    "botStartChat": "与该 Bot 对话",
+    "composeGroupName": "群组名称",
+    "composeRoutingLabel": "推荐协作路由",
+    "composeMembersHint": "已生成成员（{{count}} 位）— 点击芯片可编辑名称与 Soul",
+    "renameAction": "重命名",
+    "renameLabel": "输入新名称",
+    "botDeletedToast": "已删除 Bot「{{name}}」",
+    "botRestoredToast": "已恢复 Bot「{{name}}」",
+    "groupDeletedToast": "已删除群组「{{name}}」",
+    "groupRestoredToast": "已恢复群组「{{name}}」",
+    "fallbackSelectEngine": "选择引擎",
+    "fallbackSelectModel": "选择模型"
   },
   "engines": {
     "sectionBackends": "统一引擎探活与引导",
@@ -313,7 +346,20 @@
     "colCost": "费用 / 计费方式",
     "billingIncluded": "订阅包含",
     "jumpToSession": "在即时对话中打开此会话",
-    "usageEmpty": "该时间窗内暂无用量记录"
+    "usageEmpty": "该时间窗内暂无用量记录",
+    "diagnosticsToggle": "诊断详情",
+    "diagInstallAvailable": "已安装",
+    "diagInstallMissing": "未安装",
+    "diagAuthAuthenticated": "已登录",
+    "diagAuthConfigured": "已配置",
+    "diagAuthNotRequired": "无需登录",
+    "guideDescNotInstalled": "本机尚未安装该引擎。请查看下方官方安装计划并确认安装。",
+    "guideDescAmbiguous": "检测到多个本地可执行文件，请选择并固定你信任的路径。",
+    "guideDescCliAuth": "推荐使用 OAuth 浏览器登录或终端交互登录以启用该本地引擎。",
+    "guideDescApiKey": "推荐通过系统钥匙串登记凭据引用以安全接入该云端 API 引擎。",
+    "guideDescReady": "该引擎已就绪，如需重新登录或调整高级选项可在下方操作。",
+    "guideDescQuota": "该引擎当前配额已耗尽，可等待额度重置或检查账户状态。",
+    "guideAdvancedOptions": "其他认证与高级选项"
   },
   "browser": {
     "title": "内置浏览器与 CUA",
@@ -327,7 +373,7 @@
     "fullWidth": "全宽显示",
     "exitFullWidth": "恢复并排",
     "demoBanner": "离线交互预览画布（待接入实机 CDP 浏览器后端）",
-    "annotateHint": "点击画布上高亮的元素，将其作为 UntrustedWebContent 引用卡插入对话输入条。",
+    "annotateHint": "点击画布上高亮的元素，将其作为网页引用（仅作参考）插入对话输入条。",
     "annotateNotePlaceholder": "补充对这个元素的说明…",
     "annotateInsert": "插入输入条",
     "annotateInserted": "已将网页元素引用卡插入输入条（未自动发送）",
@@ -335,7 +381,9 @@
     "devtoolsNetwork": "Network",
     "devtoolsElements": "Elements",
     "sendToAgent": "发给 Agent 排查",
-    "devtoolsSent": "已将诊断上下文安全注入输入条（未自动发送）"
+    "devtoolsSent": "已将诊断上下文安全注入输入条（未自动发送）",
+    "previewBadge": "页面预览",
+    "diagnosePrefix": "帮我排查这个网页问题（网页引用，仅作参考）：{{summary}}"
   },
   "cua": {
     "targetBrowser": "内置浏览器",
@@ -404,6 +452,9 @@
     "clearWorkspaceToast": "已清理 {{workspace}} 调试日志（释放 {{size}}）",
     "clearAllToast": "已清空全部调试日志（释放 {{size}}）",
     "workspaceUnboundBadge": "已解绑",
-    "invalidScopeError": "已拒绝日志操作：未识别或已解绑的工作区标识"
+    "invalidScopeError": "已拒绝日志操作：未识别或已解绑的工作区标识",
+    "copyExportPath": "复制路径",
+    "exportPathCopied": "已复制诊断包路径",
+    "unboundActionTooltip": "该工作目录已解绑，请先重新绑定目录后再导出或清理其日志。"
   }
 }

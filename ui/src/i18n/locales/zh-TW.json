@@ -24,7 +24,9 @@
     "unknown": "未知",
     "estimatedPrefix": "~",
     "unsaved": "有未儲存的變更",
-    "discard": "捨棄"
+    "discard": "捨棄",
+    "technicalDetails": "技術詳情",
+    "errorCodeLabel": "錯誤碼"
   },
   "keys": {
     "newChat": "新增對話",
@@ -95,7 +97,12 @@
     "groupTargets": "Bot 與群組",
     "groupPreferences": "外觀與語言",
     "switchTheme": "切換主題：{{theme}}",
-    "switchLang": "切換語言：{{lang}}"
+    "switchLang": "切換語言：{{lang}}",
+    "cmdToggleDebug": "切換除錯日誌",
+    "cmdExportDebug": "匯出脫敏診斷包",
+    "cmdProbeEngines": "一鍵偵測全部引擎",
+    "cmdBindWorkspace": "綁定工作目錄",
+    "cmdAiCompose": "AI 一句話建立 Bot / 群組"
   },
   "chat": {
     "greetingTitle": "隨時開始，今天想推進什麼？",
@@ -134,7 +141,7 @@
     "attachBindDir": "綁定目錄",
     "attachOpenBrowser": "標註網頁元素",
     "removeAttachment": "移除附件",
-    "untrustedBadge": "UntrustedWebContent",
+    "untrustedBadge": "網頁引用（僅供參考）",
     "untrustedNotice": "不可信網頁內容 — 僅作純資料參考，絕不自動送出或授信",
     "reasoningTitle": "思考過程",
     "reasoningLive": "正在思考…",
@@ -155,7 +162,22 @@
     "errorInspectUnknown": "檢查未知副作用",
     "mentionEmpty": "尚無可提及的 Bot",
     "pathEmpty": "找不到符合的路徑",
-    "contextUsage": "上下文 {{pct}}%"
+    "contextUsage": "上下文 {{pct}}%",
+    "starterUnbound1": "幫我起草一份清晰的需求規劃並拆解關鍵里程碑",
+    "starterUnbound2": "組建多 Bot 協作群，針對構想進行多視角評審",
+    "starterUnbound3": "開啟內建瀏覽器檢查頁面細節並排查互動問題",
+    "scrollToBottom": "回到底部",
+    "scrollToLatest": "有新訊息 · 回到底部",
+    "popoverKeyboardHint": "↑↓ 選擇 · Enter/Tab 插入 · Esc 關閉",
+    "pathUnboundHint": "目前對話尚未綁定本機工作目錄。",
+    "pathBindDirectoryAction": "一鍵綁定工作目錄",
+    "pathDemoModeHint": "示範模式：僅列出目前預覽對話中出現過的路徑。",
+    "pathBoundEmptyHint": "在 # 後輸入相對路徑即可引用已綁定目錄中的檔案。",
+    "targetNewSessionHint": "目前對話已有訊息紀錄，切換對象將開啟新對話。",
+    "targetNewSessionTag": "新對話",
+    "copyMessage": "複製訊息",
+    "retryMessage": "重試本輪",
+    "codePlainText": "純文字"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -228,7 +250,18 @@
     "groupMaxHops": "最大 Bot 互轉跳數：{{count}}",
     "groupSharedMemoryTitle": "群組共用記憶",
     "groupStartChat": "發起群組對話",
-    "botStartChat": "與此 Bot 對話"
+    "botStartChat": "與此 Bot 對話",
+    "composeGroupName": "群組名稱",
+    "composeRoutingLabel": "建議協作路由",
+    "composeMembersHint": "已產生 {{count}} 位成員 — 點選晶片可編輯名稱與 Soul",
+    "renameAction": "重新命名",
+    "renameLabel": "輸入新名稱",
+    "botDeletedToast": "已刪除 Bot「{{name}}」",
+    "botRestoredToast": "已還原 Bot「{{name}}」",
+    "groupDeletedToast": "已刪除群組「{{name}}」",
+    "groupRestoredToast": "已還原群組「{{name}}」",
+    "fallbackSelectEngine": "選擇引擎",
+    "fallbackSelectModel": "選擇模型"
   },
   "engines": {
     "sectionBackends": "統一引擎探活與引導",
@@ -313,7 +346,20 @@
     "colCost": "費用 / 計費方式",
     "billingIncluded": "訂閱包含",
     "jumpToSession": "在即時對話中開啟此工作階段",
-    "usageEmpty": "此時間窗內尚無用量紀錄"
+    "usageEmpty": "此時間窗內尚無用量紀錄",
+    "diagnosticsToggle": "診斷詳情",
+    "diagInstallAvailable": "已安裝",
+    "diagInstallMissing": "未安裝",
+    "diagAuthAuthenticated": "已登入",
+    "diagAuthConfigured": "已設定",
+    "diagAuthNotRequired": "無需登入",
+    "guideDescNotInstalled": "本機尚未安裝此引擎。請檢視下方官方安裝計畫並確認安裝。",
+    "guideDescAmbiguous": "偵測到多個本機執行檔，請固定您信任的路徑。",
+    "guideDescCliAuth": "建議使用 OAuth 瀏覽器登入或終端互動登入以啟用此本機引擎。",
+    "guideDescApiKey": "建議透過系統鑰匙圈登記憑證引用以安全連線此 API 引擎。",
+    "guideDescReady": "此引擎已就緒，如需重新登入或調整進階選項可在下方操作。",
+    "guideDescQuota": "此引擎目前額度已耗盡，請等待重置或檢查帳戶憑證。",
+    "guideAdvancedOptions": "其他登入與進階選項"
   },
   "browser": {
     "title": "內建瀏覽器與 CUA",
@@ -327,7 +373,7 @@
     "fullWidth": "全寬顯示",
     "exitFullWidth": "恢復並排",
     "demoBanner": "離線互動預覽畫布（待接入實機 CDP 瀏覽器後端）",
-    "annotateHint": "點選畫布上高亮的元素，將其作為 UntrustedWebContent 引用卡插入對話輸入列。",
+    "annotateHint": "點選畫布上高亮的元素，將其作為網頁引用（僅供參考）插入對話輸入列。",
     "annotateNotePlaceholder": "補充對此元素的說明…",
     "annotateInsert": "插入輸入列",
     "annotateInserted": "已將網頁元素引用卡插入輸入列（未自動送出）",
@@ -335,7 +381,9 @@
     "devtoolsNetwork": "Network",
     "devtoolsElements": "Elements",
     "sendToAgent": "傳給 Agent 排查",
-    "devtoolsSent": "已將診斷上下文安全注入輸入列（未自動送出）"
+    "devtoolsSent": "已將診斷上下文安全注入輸入列（未自動送出）",
+    "previewBadge": "頁面預覽",
+    "diagnosePrefix": "幫我排查這個網頁問題（網頁引用，僅供參考）：{{summary}}"
   },
   "cua": {
     "targetBrowser": "內建瀏覽器",
@@ -404,6 +452,9 @@
     "clearWorkspaceToast": "已清理 {{workspace}} 除錯日誌（釋放 {{size}}）",
     "clearAllToast": "已清空全部除錯日誌（釋放 {{size}}）",
     "workspaceUnboundBadge": "已解綁",
-    "invalidScopeError": "已拒絕日誌操作：未識別或已解綁的工作區識別碼"
+    "invalidScopeError": "已拒絕日誌操作：未識別或已解綁的工作區識別碼",
+    "copyExportPath": "複製路徑",
+    "exportPathCopied": "已複製診斷包路徑",
+    "unboundActionTooltip": "此工作目錄已解除綁定，請先重新綁定目錄後再匯出或清理其日誌。"
   }
 }

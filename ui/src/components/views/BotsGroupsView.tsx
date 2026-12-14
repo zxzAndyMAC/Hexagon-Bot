@@ -1,15 +1,21 @@
-// View 2: Bots & Groups Workspace (interaction.md §3.2).
-// - Persistent top AI one-sentence Describe-to-Assemble bar (mod+G)
-// - Master-Detail: left 260px Groups/Bots list; right strictly 3 flat cards for Bot detail
-//   (1. Identity & Soul with AI polish, 2. Ordered Fallback Chain with drag + Alt+↑/↓ + aria-live,
+// View 2: Bots & Groups Workspace (interaction.md §3.2; W1-UX-POLISH P1-1 & P1-3).
+// - Persistent top AI one-sentence Describe-to-Assemble bar (mod+G) with full multi-member chip
+//   selection, inline member name & Soul editing, and recommended routing mode picker
+// - Master-Detail: left 260px Groups/Bots list (clean display without r1, hover/context-menu
+//   Rename & Delete with 5s undo Toast); right strictly 3 flat cards for Bot detail
+//   (1. Identity & Soul with AI polish, 2. Ordered Fallback Chain with human engine names, drag
+//    grip, --accent insertion line, Alt+↑/↓ + aria-live, and engine+model slot picker,
 //    3. Dual-layer Memory with Workspace > Global precedence & 5s Toast Undo)
 // - Group detail: member chip pool, 3 routing modes (smart_route / mention_only / lead_bot), shared memory.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   MEMORY_UNDO_WINDOW_MS,
+  type Bot,
   type BotId,
   type FallbackSlot,
+  type Group,
+  type GroupId,
   type GroupPolicy,
   type MemoryEntry,
   type MemoryKind,
@@ -33,6 +39,12 @@ import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { InlineError } from '@/components/ui/inline-error'
 import { Empty } from '@/components/ui/empty'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu'
 
 function MemoryListPanel({
   entries,
@@ -237,12 +249,24 @@ export function BotsGroupsView() {
   const clearSoulPolishPreview = useAppStore((s) => s.clearSoulPolishPreview)
   const saveFallbackChain = useAppStore((s) => s.saveFallbackChain)
   const createManualBot = useAppStore((s) => s.createManualBot)
+  const renameBot = useAppStore((s) => s.renameBot)
+  const deleteBot = useAppStore((s) => s.deleteBot)
+  const restoreBot = useAppStore((s) => s.restoreBot)
   const createManualGroup = useAppStore((s) => s.createManualGroup)
+  const renameGroup = useAppStore((s) => s.renameGroup)
+  const deleteGroup = useAppStore((s) => s.deleteGroup)
+  const restoreGroup = useAppStore((s) => s.restoreGroup)
   const saveGroup = useAppStore((s) => s.saveGroup)
   const createNewSession = useAppStore((s) => s.createNewSession)
 
   const [composePrompt, setComposePrompt] = useState('')
+  const [selectedDraftBotIdx, setSelectedDraftBotIdx] = useState(0)
   const composeInputRef = useRef<HTMLInputElement>(null)
+
+  const [renamingTarget, setRenamingTarget] = useState<
+    { kind: 'bot'; id: BotId } | { kind: 'group'; id: GroupId } | null
+  >(null)
+  const [renameDraft, setRenameDraft] = useState('')
 
   const selectedBot = bots.find((b) => b.bot_id === selectedBotId) ?? null
   const selectedGroup = groups.find((g) => g.group_id === selectedGroupId) ?? null
@@ -252,7 +276,13 @@ export function BotsGroupsView() {
   const [memoryLayer, setMemoryLayer] = useState<'workspace' | 'global'>('workspace')
   const [fallbackAnnouncement, setFallbackAnnouncement] = useState('')
   const [dragIdx, setDragIdx] = useState<number | null>(null)
+  const [dropIndicatorIdx, setDropIndicatorIdx] = useState<number | null>(null)
   const [newSlotBackendId, setNewSlotBackendId] = useState(backends[0]?.backend_id ?? 'claude-code')
+  const [newSlotModelId, setNewSlotModelId] = useState(backends[0]?.available_models[0] ?? 'default')
+
+  useEffect(() => {
+    setSelectedDraftBotIdx(0)
+  }, [composeDraft?.draft_id])
 
   useEffect(() => {
     if (selectedBot) {
@@ -260,6 +290,32 @@ export function BotsGroupsView() {
       setSoulDraft(selectedBot.soul.markdown)
     }
   }, [selectedBot?.bot_id, selectedBot?.soul.soul_rev, selectedBot?.display_name])
+
+  // Keep add-slot backend & model selectors synchronized with available backends.
+  const selectedNewSlotBackend = useMemo(
+    () => backends.find((b) => b.backend_id === newSlotBackendId) ?? backends[0] ?? null,
+    [backends, newSlotBackendId],
+  )
+  const newSlotModels = useMemo(
+    () =>
+      selectedNewSlotBackend && selectedNewSlotBackend.available_models.length > 0
+        ? selectedNewSlotBackend.available_models
+        : ['default'],
+    [selectedNewSlotBackend],
+  )
+
+  useEffect(() => {
+    if (!selectedNewSlotBackend) return
+    if (selectedNewSlotBackend.backend_id !== newSlotBackendId) {
+      setNewSlotBackendId(selectedNewSlotBackend.backend_id)
+    }
+    if (!newSlotModels.includes(newSlotModelId)) {
+      setNewSlotModelId(newSlotModels[0])
+    }
+  }, [selectedNewSlotBackend, newSlotBackendId, newSlotModels, newSlotModelId])
+
+  const backendDisplayName = (backendId: string) =>
+    backends.find((b) => b.backend_id === backendId)?.display_name ?? backendId
 
   const activeWorkspaceScope = useMemo(() => {
     const activeSnap = activeSessionId ? snapshots[activeSessionId] : undefined
@@ -286,7 +342,7 @@ export function BotsGroupsView() {
     const next = [...currentChain.slots]
     const [moved] = next.splice(fromIdx, 1)
     next.splice(toIdx, 0, moved)
-    const label = `${moved.backend_id} (${moved.model_id})`
+    const label = `${backendDisplayName(moved.backend_id)} (${moved.model_id})`
     setFallbackAnnouncement(
       t('bots.fallbackReordered', { name: label, pos: toIdx + 1, total: next.length }),
     )
@@ -311,19 +367,66 @@ export function BotsGroupsView() {
 
   const addSlot = async () => {
     if (!currentChain) return
-    const targetBackend = backends.find((b) => b.backend_id === newSlotBackendId) ?? backends[0]
+    const targetBackend = selectedNewSlotBackend ?? backends[0]
     if (!targetBackend) return
+    const chosenModel = newSlotModelId || targetBackend.available_models[0] || 'default'
     const next: FallbackSlot[] = [
       ...currentChain.slots,
       {
         backend_id: targetBackend.backend_id,
-        model_id: targetBackend.available_models[0] ?? 'default',
+        model_id: chosenModel,
         effort: 'medium',
         permission_profile: 'standard_workspace',
         health: { kind: 'ready' },
       },
     ]
     await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
+  }
+
+  const startRename = (target: { kind: 'bot'; id: BotId } | { kind: 'group'; id: GroupId }, currentName: string) => {
+    setRenamingTarget(target)
+    setRenameDraft(currentName)
+  }
+
+  const commitRename = async () => {
+    if (!renamingTarget) return
+    const trimmed = renameDraft.trim()
+    const target = renamingTarget
+    setRenamingTarget(null)
+    if (!trimmed) return
+    const ok =
+      target.kind === 'bot'
+        ? await renameBot(target.id, trimmed)
+        : await renameGroup(target.id, trimmed)
+    if (ok) toastOk(t('common.saved'))
+  }
+
+  const handleDeleteBot = async (bot: Bot) => {
+    const deleted = await deleteBot(bot.bot_id)
+    if (!deleted) return
+    toastUndo(
+      t('bots.botDeletedToast', { name: deleted.display_name }),
+      t('common.undo'),
+      async () => {
+        const restored = await restoreBot(deleted)
+        if (restored) toastOk(t('bots.botRestoredToast', { name: restored.display_name }))
+      },
+      MEMORY_UNDO_WINDOW_MS,
+    )
+  }
+
+  const handleDeleteGroup = async (group: Group) => {
+    const deleted = await deleteGroup(group.group_id)
+    if (!deleted) return
+    toastUndo(
+      t('bots.groupDeletedToast', { name: deleted.display_name }),
+      t('common.undo'),
+      async () => {
+        const restored = await restoreGroup(deleted)
+        if (restored) toastOk(t('bots.groupRestoredToast', { name: restored.display_name }))
+      },
+      MEMORY_UNDO_WINDOW_MS,
+    )
   }
 
   const workspaceMemories = useMemo(() => {
@@ -363,6 +466,12 @@ export function BotsGroupsView() {
     if (nextMembers.length === 0) return
     await saveGroup(selectedGroup.group_id, selectedGroup.display_name, nextMembers, selectedGroup.policy)
   }
+
+  const activeDraftBotIdx =
+    composeDraft && composeDraft.bots.length > 0
+      ? Math.min(selectedDraftBotIdx, composeDraft.bots.length - 1)
+      : 0
+  const activeDraftBot = composeDraft?.bots[activeDraftBotIdx] ?? null
 
   return (
     <div data-slot="bots-groups-view" className="flex h-full flex-col overflow-hidden">
@@ -431,7 +540,7 @@ export function BotsGroupsView() {
 
         {composeError && (
           <div className="mt-2.5" data-slot="compose-error">
-            <InlineError title={composeError.message} code={composeError.code} />
+            <InlineError title={composeError.message} code={composeError.code} details={composeError.details} />
           </div>
         )}
 
@@ -446,7 +555,7 @@ export function BotsGroupsView() {
           </div>
         )}
 
-        {/* Streamable Editable AI Assembly Draft Card */}
+        {/* Streamable Editable AI Assembly Draft Card (P1-1: all members + inline edit + routing mode) */}
         {composeDraft && (
           <Card
             surface="raised"
@@ -470,15 +579,122 @@ export function BotsGroupsView() {
               </span>
             </div>
 
-            {composeDraft.bots[0] && (
+            {/* Group metadata & recommended routing mode when composing a group */}
+            {composeDraft.group && (
+              <div className="flex flex-col gap-2.5 rounded-[var(--r-sm)] bg-inset p-3 shadow-[inset_0_0_0_1px_var(--line-soft)]">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <Field label={t('bots.composeGroupName')}>
+                    <Input
+                      data-compose-draft-group-name
+                      value={composeDraft.group.display_name}
+                      onChange={(e) =>
+                        updateComposeDraft({
+                          ...composeDraft,
+                          group: composeDraft.group
+                            ? { ...composeDraft.group, display_name: e.target.value }
+                            : null,
+                        })
+                      }
+                    />
+                  </Field>
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-[12px] font-medium text-ink-2">
+                      {t('bots.composeRoutingLabel')}
+                    </span>
+                    <div className="flex flex-wrap gap-1.5" data-slot="compose-routing-picker">
+                      {(
+                        [
+                          { kind: 'smart_route' as const, label: t('bots.groupRoutingSmart') },
+                          { kind: 'mention_only' as const, label: t('bots.groupRoutingMention') },
+                          { kind: 'lead_bot' as const, label: t('bots.groupRoutingLead') },
+                        ] as const
+                      ).map((opt) => {
+                        const selected = composeDraft.group?.policy.routing_mode.kind === opt.kind
+                        return (
+                          <Button
+                            key={opt.kind}
+                            size="xs"
+                            variant={selected ? 'primary' : 'default'}
+                            data-compose-routing-mode={opt.kind}
+                            aria-pressed={selected}
+                            onClick={() => {
+                              if (!composeDraft.group) return
+                              const routing_mode =
+                                opt.kind === 'smart_route'
+                                  ? ({ kind: 'smart_route', max_active_bots: 2 } as const)
+                                  : opt.kind === 'mention_only'
+                                    ? ({ kind: 'mention_only' } as const)
+                                    : ({
+                                        kind: 'lead_bot',
+                                        lead_bot_id:
+                                          composeDraft.bots[0]?.temp_id ??
+                                          composeDraft.group.member_temp_ids[0] ??
+                                          'tmp-bot-1',
+                                      } as const)
+                              updateComposeDraft({
+                                ...composeDraft,
+                                group: {
+                                  ...composeDraft.group,
+                                  policy: { ...composeDraft.group.policy, routing_mode },
+                                },
+                              })
+                            }}
+                          >
+                            {opt.label}
+                          </Button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* All generated member chips (zero truncation) */}
+                {composeDraft.bots.length > 0 && (
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-[11.5px] text-ink-3">
+                      {t('bots.composeMembersHint', { count: composeDraft.bots.length })}
+                    </span>
+                    <div className="flex flex-wrap gap-1.5" data-slot="compose-member-chips">
+                      {composeDraft.bots.map((member, idx) => {
+                        const isSelected = idx === activeDraftBotIdx
+                        return (
+                          <button
+                            key={member.temp_id}
+                            type="button"
+                            data-compose-member-chip={idx}
+                            aria-pressed={isSelected}
+                            onClick={() => setSelectedDraftBotIdx(idx)}
+                            className={[
+                              'hx-focus hx-press inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] transition-colors',
+                              isSelected
+                                ? 'bg-accent-tint font-medium text-accent-ink ring-1 ring-primary'
+                                : 'bg-surface text-ink-2 shadow-[var(--shadow-xs)] hover:bg-hover hover:text-ink',
+                            ].join(' ')}
+                          >
+                            <Avatar agentId={member.temp_id} name={member.display_name} size={18} />
+                            <span>{member.display_name}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Inline editing for active member (or single Bot) */}
+            {activeDraftBot && (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <Field label={t('bots.displayName')}>
                   <Input
                     data-compose-draft-name
-                    value={composeDraft.bots[0].display_name}
+                    value={activeDraftBot.display_name}
                     onChange={(e) => {
                       const nextBots = [...composeDraft.bots]
-                      nextBots[0] = { ...nextBots[0], display_name: e.target.value }
+                      nextBots[activeDraftBotIdx] = {
+                        ...nextBots[activeDraftBotIdx],
+                        display_name: e.target.value,
+                      }
                       updateComposeDraft({ ...composeDraft, bots: nextBots })
                     }}
                   />
@@ -487,10 +703,13 @@ export function BotsGroupsView() {
                   <Textarea
                     rows={3}
                     data-compose-draft-soul
-                    value={composeDraft.bots[0].soul_markdown}
+                    value={activeDraftBot.soul_markdown}
                     onChange={(e) => {
                       const nextBots = [...composeDraft.bots]
-                      nextBots[0] = { ...nextBots[0], soul_markdown: e.target.value }
+                      nextBots[activeDraftBotIdx] = {
+                        ...nextBots[activeDraftBotIdx],
+                        soul_markdown: e.target.value,
+                      }
                       updateComposeDraft({ ...composeDraft, bots: nextBots })
                     }}
                   />
@@ -500,9 +719,9 @@ export function BotsGroupsView() {
 
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-ink-2">
-                {(composeDraft.bots[0]?.recommended_slots ?? []).map((s, idx) => (
+                {(activeDraftBot?.recommended_slots ?? []).map((s, idx) => (
                   <Badge key={`${s.backend_id}-${idx}`} variant="line">
-                    #{idx + 1} {s.backend_id} · {s.model_id}
+                    #{idx + 1} {backendDisplayName(s.backend_id)} · {s.model_id}
                   </Badge>
                 ))}
               </div>
@@ -534,7 +753,7 @@ export function BotsGroupsView() {
 
       {/* Master-Detail Body */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Master List (260px) */}
+        {/* Left Master List (260px) — P1-1 hover/context-menu Rename & Delete + P1-3 clean display */}
         <aside className="flex w-[260px] shrink-0 flex-col overflow-y-auto border-r border-line bg-page p-3">
           <div className="mb-1.5 px-2 text-[11.5px] font-medium text-ink-3">
             {t('bots.sectionGroups')} ({groups.length})
@@ -542,21 +761,91 @@ export function BotsGroupsView() {
           <div className="mb-4 flex flex-col gap-0.5">
             {groups.map((g) => {
               const active = selectedGroupId === g.group_id
+              const isRenaming = renamingTarget?.kind === 'group' && renamingTarget.id === g.group_id
+              if (isRenaming) {
+                return (
+                  <div key={g.group_id} className="flex items-center gap-1 px-1 py-0.5">
+                    <Input
+                      autoFocus
+                      data-inline-rename-input
+                      aria-label={t('bots.renameLabel')}
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void commitRename()
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault()
+                          setRenamingTarget(null)
+                        }
+                      }}
+                      onBlur={() => void commitRename()}
+                      className="h-8 text-[12.5px]"
+                    />
+                  </div>
+                )
+              }
               return (
-                <button
-                  key={g.group_id}
-                  type="button"
-                  data-group-item={g.group_id}
-                  onClick={() => selectGroup(g.group_id)}
-                  className={[
-                    'hx-focus flex h-9 cursor-pointer items-center gap-2 rounded-[var(--r-sm)] px-2.5 text-left text-[13px]',
-                    active ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
-                  ].join(' ')}
-                >
-                  <Icon name="users" size={14} className="text-ink-2" />
-                  <span className="min-w-0 flex-1 truncate">{g.display_name}</span>
-                  <span className="font-mono text-[11px] text-ink-3">{g.member_bot_ids.length}</span>
-                </button>
+                <ContextMenu key={g.group_id}>
+                  <ContextMenuTrigger asChild>
+                    <div
+                      className={[
+                        'group/row flex h-9 items-center gap-1 rounded-[var(--r-sm)] pr-1 transition-colors',
+                        active ? 'bg-hover-2 text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                      ].join(' ')}
+                    >
+                      <button
+                        type="button"
+                        data-group-item={g.group_id}
+                        onClick={() => selectGroup(g.group_id)}
+                        className={[
+                          'hx-focus flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[var(--r-sm)] px-2.5 text-left text-[13px]',
+                          active ? 'font-medium text-ink' : '',
+                        ].join(' ')}
+                      >
+                        <Icon name="users" size={14} className="shrink-0 text-ink-2" />
+                        <span className="min-w-0 flex-1 truncate">{g.display_name}</span>
+                        <span className="font-mono text-[11px] text-ink-3 group-hover/row:hidden group-focus-within/row:hidden">
+                          {g.member_bot_ids.length}
+                        </span>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/row:opacity-100 group-focus-within/row:opacity-100">
+                        <IconButton
+                          label={t('bots.renameAction')}
+                          size="sm"
+                          data-rename-group={g.group_id}
+                          onClick={() => startRename({ kind: 'group', id: g.group_id }, g.display_name)}
+                        >
+                          <Icon name="edit" size={12} />
+                        </IconButton>
+                        <IconButton
+                          label={t('common.delete')}
+                          size="sm"
+                          data-delete-group={g.group_id}
+                          onClick={() => void handleDeleteGroup(g)}
+                        >
+                          <Icon name="trash" size={12} />
+                        </IconButton>
+                      </div>
+                    </div>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent>
+                    <ContextMenuItem
+                      icon={<Icon name="edit" size={14} />}
+                      onSelect={() => startRename({ kind: 'group', id: g.group_id }, g.display_name)}
+                    >
+                      {t('bots.renameAction')}
+                    </ContextMenuItem>
+                    <ContextMenuItem
+                      icon={<Icon name="trash" size={14} />}
+                      className="text-red-ink [&_svg]:text-red"
+                      onSelect={() => void handleDeleteGroup(g)}
+                    >
+                      {t('common.delete')}
+                    </ContextMenuItem>
+                  </ContextMenuContent>
+                </ContextMenu>
               )
             })}
           </div>
@@ -567,21 +856,88 @@ export function BotsGroupsView() {
           <div className="flex flex-col gap-0.5">
             {bots.map((b) => {
               const active = selectedBotId === b.bot_id
+              const isRenaming = renamingTarget?.kind === 'bot' && renamingTarget.id === b.bot_id
+              if (isRenaming) {
+                return (
+                  <div key={b.bot_id} className="flex items-center gap-1 px-1 py-0.5">
+                    <Input
+                      autoFocus
+                      data-inline-rename-input
+                      aria-label={t('bots.renameLabel')}
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void commitRename()
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault()
+                          setRenamingTarget(null)
+                        }
+                      }}
+                      onBlur={() => void commitRename()}
+                      className="h-8 text-[12.5px]"
+                    />
+                  </div>
+                )
+              }
               return (
-                <button
-                  key={b.bot_id}
-                  type="button"
-                  data-bot-item={b.bot_id}
-                  onClick={() => selectBot(b.bot_id)}
-                  className={[
-                    'hx-focus flex h-9 cursor-pointer items-center gap-2 rounded-[var(--r-sm)] px-2.5 text-left text-[13px]',
-                    active ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
-                  ].join(' ')}
-                >
-                  <Avatar agentId={b.bot_id} name={b.display_name} size={20} />
-                  <span className="min-w-0 flex-1 truncate">{b.display_name}</span>
-                  <span className="font-mono text-[11px] text-ink-3">r{b.soul.soul_rev}</span>
-                </button>
+                <ContextMenu key={b.bot_id}>
+                  <ContextMenuTrigger asChild>
+                    <div
+                      className={[
+                        'group/row flex h-9 items-center gap-1 rounded-[var(--r-sm)] pr-1 transition-colors',
+                        active ? 'bg-hover-2 text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                      ].join(' ')}
+                    >
+                      <button
+                        type="button"
+                        data-bot-item={b.bot_id}
+                        onClick={() => selectBot(b.bot_id)}
+                        className={[
+                          'hx-focus flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[var(--r-sm)] px-2.5 text-left text-[13px]',
+                          active ? 'font-medium text-ink' : '',
+                        ].join(' ')}
+                      >
+                        <Avatar agentId={b.bot_id} name={b.display_name} size={20} />
+                        <span className="min-w-0 flex-1 truncate">{b.display_name}</span>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/row:opacity-100 group-focus-within/row:opacity-100">
+                        <IconButton
+                          label={t('bots.renameAction')}
+                          size="sm"
+                          data-rename-bot={b.bot_id}
+                          onClick={() => startRename({ kind: 'bot', id: b.bot_id }, b.display_name)}
+                        >
+                          <Icon name="edit" size={12} />
+                        </IconButton>
+                        <IconButton
+                          label={t('common.delete')}
+                          size="sm"
+                          data-delete-bot={b.bot_id}
+                          onClick={() => void handleDeleteBot(b)}
+                        >
+                          <Icon name="trash" size={12} />
+                        </IconButton>
+                      </div>
+                    </div>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent>
+                    <ContextMenuItem
+                      icon={<Icon name="edit" size={14} />}
+                      onSelect={() => startRename({ kind: 'bot', id: b.bot_id }, b.display_name)}
+                    >
+                      {t('bots.renameAction')}
+                    </ContextMenuItem>
+                    <ContextMenuItem
+                      icon={<Icon name="trash" size={14} />}
+                      className="text-red-ink [&_svg]:text-red"
+                      onSelect={() => void handleDeleteBot(b)}
+                    >
+                      {t('common.delete')}
+                    </ContextMenuItem>
+                  </ContextMenuContent>
+                </ContextMenu>
               )
             })}
           </div>
@@ -711,7 +1067,7 @@ export function BotsGroupsView() {
                 </CardContent>
               </Card>
 
-              {/* Card 2: Ordered Multi-Engine Fallback Chain (Drag + Alt+↑/↓ + aria-live="polite") */}
+              {/* Card 2: Ordered Multi-Engine Fallback Chain (P1-3: human display_name, drag handle, --accent insertion line, model selector) */}
               <Card data-bot-card="fallback">
                 <CardHeader>
                   <CardTitle>{t('bots.cardFallbackTitle')}</CardTitle>
@@ -731,6 +1087,8 @@ export function BotsGroupsView() {
                     <ol className="flex flex-col gap-1.5" data-fallback-list>
                       {currentChain.slots.map((slot, idx) => {
                         const total = currentChain.slots.length
+                        const engineLabel = backendDisplayName(slot.backend_id)
+                        const isDropTarget = dropIndicatorIdx === idx && dragIdx !== null && dragIdx !== idx
                         const healthDot =
                           slot.health.kind === 'ready'
                             ? 'on'
@@ -755,12 +1113,28 @@ export function BotsGroupsView() {
                             tabIndex={0}
                             data-fallback-slot={idx}
                             data-slot-backend={slot.backend_id}
-                            onDragStart={() => setDragIdx(idx)}
-                            onDragOver={(e) => e.preventDefault()}
+                            onDragStart={() => {
+                              setDragIdx(idx)
+                              setDropIndicatorIdx(null)
+                            }}
+                            onDragOver={(e) => {
+                              e.preventDefault()
+                              if (dragIdx !== null && dragIdx !== idx) {
+                                setDropIndicatorIdx(idx)
+                              }
+                            }}
+                            onDragLeave={() => {
+                              setDropIndicatorIdx((cur) => (cur === idx ? null : cur))
+                            }}
+                            onDragEnd={() => {
+                              setDragIdx(null)
+                              setDropIndicatorIdx(null)
+                            }}
                             onDrop={(e) => {
                               e.preventDefault()
                               if (dragIdx != null) void reorderSlot(dragIdx, idx)
                               setDragIdx(null)
+                              setDropIndicatorIdx(null)
                             }}
                             onKeyDown={(e) => {
                               if (e.altKey && e.key === 'ArrowUp') {
@@ -771,13 +1145,32 @@ export function BotsGroupsView() {
                                 void reorderSlot(idx, idx + 1)
                               }
                             }}
-                            className="hx-focus flex flex-wrap items-center gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12.5px] shadow-[inset_0_0_0_1px_var(--line-soft)]"
+                            className={[
+                              'hx-focus relative flex flex-wrap items-center gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12.5px] shadow-[inset_0_0_0_1px_var(--line-soft)] transition-opacity',
+                              dragIdx === idx ? 'opacity-60' : '',
+                            ].join(' ')}
                           >
+                            {isDropTarget && (
+                              <div
+                                data-drop-indicator={idx}
+                                aria-hidden
+                                className="pointer-events-none absolute -top-1 right-2 left-2 h-0.5 rounded-full bg-[var(--accent)]"
+                              />
+                            )}
+                            <span
+                              data-drag-handle
+                              aria-hidden
+                              className="inline-flex cursor-grab items-center text-ink-3 active:cursor-grabbing"
+                            >
+                              <Icon name="grip" size={14} />
+                            </span>
                             <span className="w-5 font-mono text-[11.5px] font-medium text-ink-3 tabular-nums">
                               #{idx + 1}
                             </span>
                             <ProviderIcon iconKey={iconKeyForBackend(slot.backend_id)} size={16} />
-                            <span className="font-medium text-ink">{slot.backend_id}</span>
+                            <span className="font-medium text-ink" data-slot-engine-name>
+                              {engineLabel}
+                            </span>
                             <span className="font-mono text-[11.5px] text-ink-2">{slot.model_id}</span>
                             <Badge variant={slot.health.kind === 'ready' ? 'ok' : slot.health.kind === 'disabled' ? 'neutral' : 'warn'}>
                               <Dot tone={healthDot} />
@@ -822,22 +1215,43 @@ export function BotsGroupsView() {
                     </ol>
                   )}
 
-                  <div className="flex items-center gap-2 pt-1">
-                    <div className="w-56">
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <div className="w-48">
                       <NativeSelect
-                        aria-label={t('bots.fallbackAddSlot')}
+                        aria-label={t('bots.fallbackSelectEngine')}
+                        data-fallback-backend-select
                         value={newSlotBackendId}
-                        onChange={(e) => setNewSlotBackendId(e.target.value)}
+                        onChange={(e) => {
+                          const nextId = e.target.value
+                          setNewSlotBackendId(nextId)
+                          const nextBackend = backends.find((b) => b.backend_id === nextId)
+                          setNewSlotModelId(nextBackend?.available_models[0] ?? 'default')
+                        }}
                         className="h-8 text-[12px]"
                       >
                         {backends.map((b) => (
                           <option key={b.backend_id} value={b.backend_id}>
-                            {b.display_name} ({b.available_models[0] ?? 'default'})
+                            {b.display_name}
                           </option>
                         ))}
                       </NativeSelect>
                     </div>
-                    <Button size="sm" onClick={() => void addSlot()}>
+                    <div className="w-48">
+                      <NativeSelect
+                        aria-label={t('bots.fallbackSelectModel')}
+                        data-fallback-model-select
+                        value={newSlotModelId}
+                        onChange={(e) => setNewSlotModelId(e.target.value)}
+                        className="h-8 font-mono text-[12px]"
+                      >
+                        {newSlotModels.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </NativeSelect>
+                    </div>
+                    <Button size="sm" data-fallback-add-slot-btn onClick={() => void addSlot()}>
                       <Icon name="plus" size={13} />
                       {t('bots.fallbackAddSlot')}
                     </Button>

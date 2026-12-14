@@ -20,9 +20,15 @@ export function CommandPalette() {
   const toggleFocusMode = useAppStore((s) => s.toggleFocusMode)
   const setThemePref = useAppStore((s) => s.setThemePref)
   const sessions = useAppStore((s) => s.sessions)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
   const selectSession = useAppStore((s) => s.selectSession)
   const bots = useAppStore((s) => s.bots)
   const groups = useAppStore((s) => s.groups)
+  const debugLoggingEnabled = useAppStore((s) => Boolean(s.debugLogStatus?.enabled))
+  const setDebugLogging = useAppStore((s) => s.setDebugLogging)
+  const exportDebugBundle = useAppStore((s) => s.exportDebugBundle)
+  const probeAllBackends = useAppStore((s) => s.probeAllBackends)
+  const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
 
   const run = (fn: () => void) => {
     setOpen(false)
@@ -62,6 +68,73 @@ export function CommandPalette() {
                 <Icon name="plus" size={14} className="text-ink-2" />
                 <span className="flex-1">{t('keys.newChat')}</span>
                 <ShortcutKbd binding={bindingFor('newChat')} />
+              </CommandItem>
+              <CommandItem
+                data-cmd-ai-compose
+                keywords={['ai', 'bot', 'group', 'compose', 'create']}
+                onSelect={() =>
+                  run(() => {
+                    setActiveView('bots')
+                    setTimeout(() => {
+                      document.getElementById('ai-compose-input')?.focus()
+                    }, 0)
+                  })
+                }
+              >
+                <Icon name="sparkle" size={14} className="text-accent-ink" />
+                <span className="flex-1">{t('palette.cmdAiCompose')}</span>
+                <ShortcutKbd binding={bindingFor('aiCreateBotOrGroup')} />
+              </CommandItem>
+              <CommandItem
+                data-cmd-bind-workspace
+                keywords={['bind', 'directory', 'folder', 'workspace']}
+                onSelect={() =>
+                  run(() => {
+                    void pickAndBindWorkspace(activeSessionId)
+                  })
+                }
+              >
+                <Icon name="folder" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdBindWorkspace')}</span>
+              </CommandItem>
+              <CommandItem
+                data-cmd-probe-engines
+                keywords={['probe', 'engine', 'backend', 'check', 'refresh']}
+                onSelect={() =>
+                  run(() => {
+                    void probeAllBackends()
+                  })
+                }
+              >
+                <Icon name="refresh" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdProbeEngines')}</span>
+              </CommandItem>
+              <CommandItem
+                data-cmd-toggle-debug
+                keywords={['debug', 'log', 'logging', 'jsonl', 'diagnostics']}
+                onSelect={() =>
+                  run(() => {
+                    void setDebugLogging(!debugLoggingEnabled)
+                  })
+                }
+              >
+                <Icon name="logs" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdToggleDebug')}</span>
+                <span className="text-[11.5px] text-ink-3">
+                  {debugLoggingEnabled ? t('debugLogs.stateOn') : t('debugLogs.stateOff')}
+                </span>
+              </CommandItem>
+              <CommandItem
+                data-cmd-export-debug
+                keywords={['export', 'diagnostic', 'bundle', 'redacted', 'debug', 'logs']}
+                onSelect={() =>
+                  run(() => {
+                    void exportDebugBundle(null)
+                  })
+                }
+              >
+                <Icon name="export" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdExportDebug')}</span>
               </CommandItem>
               <CommandItem onSelect={() => run(toggleBrowserSidecar)}>
                 <Icon name="web" size={14} className="text-ink-2" />

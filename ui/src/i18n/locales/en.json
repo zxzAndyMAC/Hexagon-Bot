@@ -24,7 +24,9 @@
     "unknown": "Unknown",
     "estimatedPrefix": "~",
     "unsaved": "Unsaved changes",
-    "discard": "Discard"
+    "discard": "Discard",
+    "technicalDetails": "Technical details",
+    "errorCodeLabel": "Error code"
   },
   "keys": {
     "newChat": "New conversation",
@@ -95,7 +97,12 @@
     "groupTargets": "Bots & Groups",
     "groupPreferences": "Preferences",
     "switchTheme": "Switch theme: {{theme}}",
-    "switchLang": "Switch language: {{lang}}"
+    "switchLang": "Switch language: {{lang}}",
+    "cmdToggleDebug": "Toggle Debug Logging",
+    "cmdExportDebug": "Export Redacted Diagnostic Bundle",
+    "cmdProbeEngines": "Probe All Engines",
+    "cmdBindWorkspace": "Bind Working Directory",
+    "cmdAiCompose": "AI One-Sentence Create Bot / Group"
   },
   "chat": {
     "greetingTitle": "Ready to work. Where shall we start?",
@@ -134,7 +141,7 @@
     "attachBindDir": "Bind directory",
     "attachOpenBrowser": "Annotate web element",
     "removeAttachment": "Remove attachment",
-    "untrustedBadge": "UntrustedWebContent",
+    "untrustedBadge": "Web quote (reference only)",
     "untrustedNotice": "Untrusted web content — data only, never auto-sent or authorized",
     "reasoningTitle": "Thinking",
     "reasoningLive": "Thinking…",
@@ -155,7 +162,22 @@
     "errorInspectUnknown": "Inspect side effect",
     "mentionEmpty": "No Bots available",
     "pathEmpty": "No matching paths",
-    "contextUsage": "Context {{pct}}%"
+    "contextUsage": "Context {{pct}}%",
+    "starterUnbound1": "Draft a clear product spec and break down milestones",
+    "starterUnbound2": "Assemble a multi-Bot squad to brainstorm and critique ideas",
+    "starterUnbound3": "Inspect a web page in the built-in browser and diagnose UI issues",
+    "scrollToBottom": "Scroll to bottom",
+    "scrollToLatest": "New messages · Scroll to bottom",
+    "popoverKeyboardHint": "↑↓ select · Enter/Tab insert · Esc close",
+    "pathUnboundHint": "No working directory is bound to this conversation yet.",
+    "pathBindDirectoryAction": "Bind working directory",
+    "pathDemoModeHint": "Demo mode: references are scoped to paths seen in this preview session.",
+    "pathBoundEmptyHint": "Type a relative path after # to reference a file in the bound directory.",
+    "targetNewSessionHint": "Switching here starts a new conversation with the selected target.",
+    "targetNewSessionTag": "New session",
+    "copyMessage": "Copy message",
+    "retryMessage": "Retry turn",
+    "codePlainText": "Plain text"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -228,7 +250,18 @@
     "groupMaxHops": "Max Bot hops: {{count}}",
     "groupSharedMemoryTitle": "Group Shared Memory",
     "groupStartChat": "Start Group Chat",
-    "botStartChat": "Chat with Bot"
+    "botStartChat": "Chat with Bot",
+    "composeGroupName": "Group Name",
+    "composeRoutingLabel": "Recommended Routing Mode",
+    "composeMembersHint": "Generated members ({{count}}) — click a chip to edit Name & Soul",
+    "renameAction": "Rename",
+    "renameLabel": "New display name",
+    "botDeletedToast": "Deleted Bot {{name}}",
+    "botRestoredToast": "Restored Bot {{name}}",
+    "groupDeletedToast": "Deleted Group {{name}}",
+    "groupRestoredToast": "Restored Group {{name}}",
+    "fallbackSelectEngine": "Select engine",
+    "fallbackSelectModel": "Select model"
   },
   "engines": {
     "sectionBackends": "Engine Probe & Onboarding",
@@ -313,7 +346,20 @@
     "colCost": "Cost / Billing",
     "billingIncluded": "Subscription",
     "jumpToSession": "Open session in Instant Chat",
-    "usageEmpty": "No usage recorded in this window"
+    "usageEmpty": "No usage recorded in this window",
+    "diagnosticsToggle": "Diagnostics",
+    "diagInstallAvailable": "Installed",
+    "diagInstallMissing": "Not installed",
+    "diagAuthAuthenticated": "Signed in",
+    "diagAuthConfigured": "Configured",
+    "diagAuthNotRequired": "Not required",
+    "guideDescNotInstalled": "This engine is not installed locally yet. Review and confirm the official install plan below.",
+    "guideDescAmbiguous": "Multiple local binaries were found for this engine. Pin the binary path you trust.",
+    "guideDescCliAuth": "Sign in with OAuth or terminal login to activate this local engine.",
+    "guideDescApiKey": "Enroll a Keychain credential reference to connect this API engine safely.",
+    "guideDescReady": "This engine is ready. You can adjust sign-in or advanced options below.",
+    "guideDescQuota": "This engine is currently out of quota. Wait for reset or check account credentials.",
+    "guideAdvancedOptions": "Other sign-in & advanced options"
   },
   "browser": {
     "title": "Built-in Browser & CUA",
@@ -327,7 +373,7 @@
     "fullWidth": "Full width",
     "exitFullWidth": "Side by side",
     "demoBanner": "Offline interactive preview canvas (ready for live CDP attachment)",
-    "annotateHint": "Click any highlighted element on the canvas to attach it to Instant Chat as UntrustedWebContent.",
+    "annotateHint": "Click any highlighted element on the canvas to attach it to Instant Chat as a read-only web quote.",
     "annotateNotePlaceholder": "Add a note about this element…",
     "annotateInsert": "Insert into Composer",
     "annotateInserted": "Element reference inserted into composer (not sent)",
@@ -335,7 +381,9 @@
     "devtoolsNetwork": "Network",
     "devtoolsElements": "Elements",
     "sendToAgent": "Send to Agent to Diagnose",
-    "devtoolsSent": "Diagnostic context added to composer (not sent)"
+    "devtoolsSent": "Diagnostic context added to composer (not sent)",
+    "previewBadge": "Page Preview",
+    "diagnosePrefix": "Help diagnose this web page issue (web quote, reference only): {{summary}}"
   },
   "cua": {
     "targetBrowser": "Built-in Browser",
@@ -404,6 +452,9 @@
     "clearWorkspaceToast": "Cleared debug logs for {{workspace}} (freed {{size}})",
     "clearAllToast": "Cleared all debug logs (freed {{size}})",
     "workspaceUnboundBadge": "Unbound",
-    "invalidScopeError": "Refused debug log operation: unrecognized or unbound workspace scope"
+    "invalidScopeError": "Refused debug log operation: unrecognized or unbound workspace scope",
+    "copyExportPath": "Copy path",
+    "exportPathCopied": "Diagnostic bundle path copied",
+    "unboundActionTooltip": "This directory is currently unbound. Rebind the working directory first to export or clear its logs."
   }
 }

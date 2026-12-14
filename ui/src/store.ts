@@ -223,6 +223,7 @@ export interface AppState extends ThemeSlice {
   focusMode: boolean
   commandPaletteOpen: boolean
   settingsOpen: boolean
+  composerFocusSeq: number
 
   // View 4 transient UI state
   browserAnnotateMode: boolean
@@ -304,6 +305,7 @@ export interface AppState extends ThemeSlice {
   toggleFocusMode: () => void
   setCommandPaletteOpen: (open: boolean) => void
   setSettingsOpen: (open: boolean) => void
+  requestComposerFocus: () => void
   toggleBrowserAnnotateMode: () => void
   setBrowserAnnotateMode: (on: boolean) => void
   toggleBrowserDevTools: () => void
@@ -312,6 +314,7 @@ export interface AppState extends ThemeSlice {
   setSessionSearch: (q: string) => void
   selectSession: (sessionId: SessionId) => Promise<void>
   createNewSession: (target?: SessionTarget, workspace?: WorkspaceScope, title?: string) => Promise<SessionSummary | null>
+  switchEmptySessionTarget: (sessionId: SessionId, target: SessionTarget, title?: string) => Promise<SessionSummary | null>
   setSessionDraft: (sessionId: SessionId, text: string) => void
   insertComposerText: (snippet: string) => void
   attachElementAnnotation: (annotation: ElementAnnotation) => void
@@ -346,7 +349,13 @@ export interface AppState extends ThemeSlice {
   polishBotSoul: (botId: BotId, mode: SoulPolishMode) => Promise<void>
   clearSoulPolishPreview: () => void
   createManualBot: (displayName: string) => Promise<Bot | null>
+  renameBot: (botId: BotId, displayName: string) => Promise<boolean>
+  deleteBot: (botId: BotId) => Promise<Bot | null>
+  restoreBot: (bot: Bot) => Promise<Bot | null>
   createManualGroup: (displayName: string) => Promise<Group | null>
+  renameGroup: (groupId: GroupId, displayName: string) => Promise<boolean>
+  deleteGroup: (groupId: GroupId) => Promise<Group | null>
+  restoreGroup: (group: Group) => Promise<Group | null>
   saveGroup: (groupId: GroupId, displayName: string, memberBotIds: BotId[], policy: GroupPolicy) => Promise<void>
   saveFallbackChain: (chainId: FallbackChainId, name: string, shared: boolean, slots: FallbackSlot[]) => Promise<void>
   deleteFallbackChain: (chainId: FallbackChainId) => Promise<boolean>
@@ -590,6 +599,7 @@ export const useAppStore = create<AppState>((set, get) => {
     focusMode: false,
     commandPaletteOpen: false,
     settingsOpen: false,
+    composerFocusSeq: 0,
 
   browserAnnotateMode: false,
   browserDevToolsOpen: false,
@@ -880,6 +890,7 @@ export const useAppStore = create<AppState>((set, get) => {
       void get().refreshDebugLogStatus()
     }
   },
+  requestComposerFocus: () => set((s) => ({ composerFocusSeq: s.composerFocusSeq + 1 })),
   toggleBrowserAnnotateMode: () =>
     set((s) => ({
       sidecarOpen: true,
@@ -988,9 +999,88 @@ export const useAppStore = create<AppState>((set, get) => {
         set((s) => ({
           sessions: [session, ...s.sessions.filter((x) => x.session_id !== session.session_id)],
           activeView: 'chat',
+          composerFocusSeq: s.composerFocusSeq + 1,
         }))
         await get().selectSession(session.session_id)
         return session
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  switchEmptySessionTarget: async (sessionId, target, title) => {
+    const state = get()
+    const snap = state.snapshots[sessionId]
+    const live = state.liveTurns[sessionId]
+    // Only empty idle sessions switch in place; non-empty sessions create a new session cleanly.
+    if ((snap && snap.entries.length > 0) || live) {
+      return state.createNewSession(target, snap?.summary.workspace ?? { kind: 'unbound' }, title)
+    }
+    const curTarget = snap?.summary.target ?? state.sessions.find((s) => s.session_id === sessionId)?.target
+    if (
+      curTarget &&
+      curTarget.kind === target.kind &&
+      ((curTarget.kind === 'direct_bot' && target.kind === 'direct_bot' && curTarget.bot_id === target.bot_id) ||
+        (curTarget.kind === 'group_chat' && target.kind === 'group_chat' && curTarget.group_id === target.group_id))
+    ) {
+      return snap?.summary ?? state.sessions.find((s) => s.session_id === sessionId) ?? null
+    }
+    const workspace = snap?.summary.workspace ?? { kind: 'unbound' as const }
+    const prevDraft = state.draftsBySession[sessionId] ?? ''
+    const prevAttachments = state.attachmentsBySession[sessionId] ?? []
+    const trusted = state.boundWorkspacesLoaded
+      ? isTrustedDaemonWorkspace(workspace, [], {}, state.boundWorkspaces)
+      : isTrustedDaemonWorkspace(workspace, state.sessions, state.snapshots, state.boundWorkspaces)
+    if (state.client.mode === 'tauri' && !trusted) {
+      get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
+      return null
+    }
+    try {
+      const res = await state.client.command({
+        op: 'create_session',
+        target,
+        workspace,
+        title: title ?? null,
+      })
+      if (res.op === 'session_created') {
+        const nextSession = res.session
+        const optimisticSnap: CanonicalSessionSnapshot = {
+          summary: nextSession,
+          from_seq: 0,
+          head_seq: 0,
+          truncated: false,
+          entries: [],
+          active_turns: [],
+          active_cua: null,
+        }
+        set((s) => {
+          const nextDrafts = { ...s.draftsBySession }
+          const nextAttachments = { ...s.attachmentsBySession }
+          delete nextDrafts[sessionId]
+          delete nextAttachments[sessionId]
+          nextDrafts[nextSession.session_id] = prevDraft
+          nextAttachments[nextSession.session_id] = prevAttachments
+          const nextSnapshots = { ...s.snapshots, [nextSession.session_id]: optimisticSnap }
+          // Replace the empty placeholder session in place so the sidebar stays clean.
+          const replaced = s.sessions.some((x) => x.session_id === sessionId)
+            ? s.sessions.map((x) => (x.session_id === sessionId ? nextSession : x))
+            : [nextSession, ...s.sessions]
+          return {
+            sessions: replaced,
+            snapshots: nextSnapshots,
+            draftsBySession: nextDrafts,
+            attachmentsBySession: nextAttachments,
+            activeSessionId: nextSession.session_id,
+            activeView: 'chat',
+            composerFocusSeq: s.composerFocusSeq + 1,
+          }
+        })
+        await get().selectSession(nextSession.session_id)
+        return nextSession
       }
       return null
     } catch (err) {
@@ -1886,6 +1976,98 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   },
 
+  renameBot: async (botId, displayName) => {
+    const trimmed = displayName.trim()
+    if (!trimmed) return false
+    const { client, bots } = get()
+    const bot = bots.find((b) => b.bot_id === botId)
+    if (!bot) return false
+    try {
+      const res = await client.command({
+        op: 'upsert_bot',
+        bot_id: bot.bot_id,
+        display_name: trimmed,
+        color_token: bot.color_token,
+        soul_markdown: bot.soul.markdown,
+        fallback_chain_id: bot.fallback_chain_id,
+        tool_permissions: bot.tool_permissions,
+      })
+      if (res.op === 'bot_saved') {
+        set((s) => ({
+          bots: s.bots.map((b) => (b.bot_id === botId ? res.bot : b)),
+        }))
+        return true
+      }
+      return false
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
+  deleteBot: async (botId) => {
+    const { client, bots } = get()
+    const existing = bots.find((b) => b.bot_id === botId)
+    if (!existing) return null
+    try {
+      const res = await client.command({ op: 'delete_bot', bot_id: botId })
+      if (res.op === 'bot_deleted') {
+        set((s) => {
+          const nextBots = s.bots.filter((b) => b.bot_id !== botId)
+          const nextSelectedBotId =
+            s.selectedBotId === botId ? (nextBots[0]?.bot_id ?? null) : s.selectedBotId
+          return {
+            bots: nextBots,
+            selectedBotId: nextSelectedBotId,
+            overrideBackendBySession: pruneInvalidOverrides(
+              s.overrideBackendBySession,
+              s.sessions,
+              s.snapshots,
+              nextBots,
+              s.groups,
+              s.fallbackChains,
+            ),
+          }
+        })
+        return existing
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  restoreBot: async (bot) => {
+    const { client } = get()
+    try {
+      const res = await client.command({
+        op: 'upsert_bot',
+        bot_id: bot.bot_id,
+        display_name: bot.display_name,
+        color_token: bot.color_token,
+        soul_markdown: bot.soul.markdown,
+        fallback_chain_id: bot.fallback_chain_id,
+        tool_permissions: bot.tool_permissions,
+      })
+      if (res.op === 'bot_saved') {
+        set((s) => ({
+          bots: [...s.bots.filter((b) => b.bot_id !== res.bot.bot_id), res.bot],
+          selectedBotId: res.bot.bot_id,
+          selectedGroupId: null,
+        }))
+        return res.bot
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
   createManualGroup: async (displayName) => {
     const { client, bots } = get()
     try {
@@ -1900,6 +2082,97 @@ export const useAppStore = create<AppState>((set, get) => {
       if (res.op === 'group_saved') {
         set((s) => ({
           groups: [...s.groups, res.group],
+          selectedGroupId: res.group.group_id,
+          selectedBotId: null,
+        }))
+        return res.group
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  renameGroup: async (groupId, displayName) => {
+    const trimmed = displayName.trim()
+    if (!trimmed) return false
+    const { client, groups } = get()
+    const group = groups.find((g) => g.group_id === groupId)
+    if (!group) return false
+    try {
+      const res = await client.command({
+        op: 'upsert_group',
+        group_id: group.group_id,
+        display_name: trimmed,
+        color_token: group.color_token,
+        member_bot_ids: group.member_bot_ids,
+        policy: group.policy,
+      })
+      if (res.op === 'group_saved') {
+        set((s) => ({
+          groups: s.groups.map((g) => (g.group_id === groupId ? res.group : g)),
+        }))
+        return true
+      }
+      return false
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
+  deleteGroup: async (groupId) => {
+    const { client, groups } = get()
+    const existing = groups.find((g) => g.group_id === groupId)
+    if (!existing) return null
+    try {
+      const res = await client.command({ op: 'delete_group', group_id: groupId })
+      if (res.op === 'group_deleted') {
+        set((s) => {
+          const nextGroups = s.groups.filter((g) => g.group_id !== groupId)
+          const nextSelectedGroupId =
+            s.selectedGroupId === groupId ? (nextGroups[0]?.group_id ?? null) : s.selectedGroupId
+          return {
+            groups: nextGroups,
+            selectedGroupId: nextSelectedGroupId,
+            selectedBotId: nextSelectedGroupId ? null : (s.selectedBotId ?? s.bots[0]?.bot_id ?? null),
+            overrideBackendBySession: pruneInvalidOverrides(
+              s.overrideBackendBySession,
+              s.sessions,
+              s.snapshots,
+              s.bots,
+              nextGroups,
+              s.fallbackChains,
+            ),
+          }
+        })
+        return existing
+      }
+      return null
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  restoreGroup: async (group) => {
+    const { client } = get()
+    try {
+      const res = await client.command({
+        op: 'upsert_group',
+        group_id: group.group_id,
+        display_name: group.display_name,
+        color_token: group.color_token,
+        member_bot_ids: group.member_bot_ids,
+        policy: group.policy,
+      })
+      if (res.op === 'group_saved') {
+        set((s) => ({
+          groups: [...s.groups.filter((g) => g.group_id !== res.group.group_id), res.group],
           selectedGroupId: res.group.group_id,
           selectedBotId: null,
         }))

@@ -19,7 +19,6 @@ export function CuaStatusCapsule() {
   const { t } = useTranslation()
   const cua = useAppStore((s) => s.cuaSnapshot)
   const cuaError = useAppStore((s) => s.cuaError)
-  const cuaAnnouncement = useAppStore((s) => s.cuaAnnouncement)
   const lastCuaStopAck = useAppStore((s) => s.lastCuaStopAck)
   const lastCuaStopSource = useAppStore((s) => s.lastCuaStopSource)
   const emergencyStopCua = useAppStore((s) => s.emergencyStopCua)
@@ -100,10 +99,6 @@ export function CuaStatusCapsule() {
         cua?.state === 'human_takeover' ? 'ring-2 ring-primary' : '',
       ].join(' ')}
     >
-      <div role="status" aria-live="assertive" className="sr-only" data-cua-live>
-        {cuaAnnouncement}
-      </div>
-
       {hasActiveRun && cua && (
         <>
           <div className="flex flex-wrap items-center gap-2">
@@ -180,6 +175,7 @@ export function CuaStatusCapsule() {
           data-cua-error
           title={cuaError.message}
           code={cuaError.code}
+          details={cuaError.details}
           actions={
             <Button size="xs" variant="ghost" onClick={clearCuaError}>
               {t('common.close')}

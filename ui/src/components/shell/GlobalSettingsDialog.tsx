@@ -1,9 +1,10 @@
 // Lightweight Global Settings dialog hosting D20 Debug Logging (hot-toggle JSONL logs,
 // rolling storage meter, per-workspace clear & redacted diagnostic bundle export)
 // without polluting the main workspace canvas.
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAppStore } from '@/store'
+import { toastOk } from '@/toast'
 import { formatBytes } from '@/lib/formatBytes'
 import { collectTrustedWorkspaces } from '@/lib/workspaceScope'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
@@ -16,6 +17,7 @@ import { Progress } from '@/components/ui/progress'
 import { Switch } from '@/components/ui/switch'
 import { NativeSelect } from '@/components/ui/native-select'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import {
   Dialog,
   DialogContent,
@@ -50,6 +52,23 @@ export function GlobalSettingsDialog() {
   const clearDebugLogs = useAppStore((s) => s.clearDebugLogs)
 
   const [confirmClearAll, setConfirmClearAll] = useState(false)
+  const [copiedPath, setCopiedPath] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    },
+    [],
+  )
+
+  const handleCopyExportPath = (archivePath: string) => {
+    void navigator.clipboard?.writeText(archivePath).catch(() => {})
+    setCopiedPath(true)
+    toastOk(t('debugLogs.exportPathCopied'))
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => setCopiedPath(false), 1800)
+  }
 
   const enabled = Boolean(status?.enabled)
   const totalBytes = status?.total_bytes ?? 0
@@ -247,7 +266,7 @@ export function GlobalSettingsDialog() {
             </div>
           </div>
 
-          {/* Last Exported Redacted Bundle Path */}
+          {/* Last Exported Redacted Bundle Path (P1-5: Copy path button) */}
           {lastExport && (
             <div
               data-slot="debug-last-export"
@@ -260,6 +279,14 @@ export function GlobalSettingsDialog() {
                 {lastExport.archive_path}
               </span>
               <span className="font-mono text-[11.5px] tabular-nums">{formatBytes(lastExport.bytes)}</span>
+              <IconButton
+                label={copiedPath ? t('common.copied') : t('debugLogs.copyExportPath')}
+                size="sm"
+                data-debug-copy-export-path
+                onClick={() => handleCopyExportPath(lastExport.archive_path)}
+              >
+                <Icon name={copiedPath ? 'check' : 'copy'} size={12} />
+              </IconButton>
             </div>
           )}
 
@@ -308,29 +335,73 @@ export function GlobalSettingsDialog() {
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        loading={exporting === ws.workspace_scope_id}
-                        disabled={!isActiveBound || exporting !== null}
-                        data-debug-export-workspace={ws.workspace_scope_id}
-                        onClick={() => void exportDebugBundle(ws.workspace_scope_id)}
-                      >
-                        <Icon name="export" size={12} />
-                        {t('debugLogs.exportWorkspace')}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="text-red-ink"
-                        loading={clearing === ws.workspace_scope_id}
-                        disabled={!isActiveBound || clearing !== null}
-                        data-debug-clear-workspace={ws.workspace_scope_id}
-                        onClick={() => void clearDebugLogs(ws.workspace_scope_id)}
-                      >
-                        <Icon name="trash" size={12} />
-                        {t('debugLogs.clearWorkspace')}
-                      </Button>
+                      {!isActiveBound ? (
+                        <>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                loading={exporting === ws.workspace_scope_id}
+                                disabled
+                                data-debug-export-workspace={ws.workspace_scope_id}
+                                onClick={() => void exportDebugBundle(ws.workspace_scope_id)}
+                              >
+                                <Icon name="export" size={12} />
+                                {t('debugLogs.exportWorkspace')}
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent data-unbound-tooltip>
+                              {t('debugLogs.unboundActionTooltip')}
+                            </TooltipContent>
+                          </Tooltip>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                className="text-red-ink"
+                                loading={clearing === ws.workspace_scope_id}
+                                disabled
+                                data-debug-clear-workspace={ws.workspace_scope_id}
+                                onClick={() => void clearDebugLogs(ws.workspace_scope_id)}
+                              >
+                                <Icon name="trash" size={12} />
+                                {t('debugLogs.clearWorkspace')}
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent data-unbound-tooltip>
+                              {t('debugLogs.unboundActionTooltip')}
+                            </TooltipContent>
+                          </Tooltip>
+                        </>
+                      ) : (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            loading={exporting === ws.workspace_scope_id}
+                            disabled={exporting !== null}
+                            data-debug-export-workspace={ws.workspace_scope_id}
+                            onClick={() => void exportDebugBundle(ws.workspace_scope_id)}
+                          >
+                            <Icon name="export" size={12} />
+                            {t('debugLogs.exportWorkspace')}
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            className="text-red-ink"
+                            loading={clearing === ws.workspace_scope_id}
+                            disabled={clearing !== null}
+                            data-debug-clear-workspace={ws.workspace_scope_id}
+                            onClick={() => void clearDebugLogs(ws.workspace_scope_id)}
+                          >
+                            <Icon name="trash" size={12} />
+                            {t('debugLogs.clearWorkspace')}
+                          </Button>
+                        </>
+                      )}
                     </div>
                   </div>
                   )
