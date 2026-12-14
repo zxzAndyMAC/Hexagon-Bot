@@ -1,0 +1,408 @@
+//! Native host entry points. An opaque repository scope shares memory,
+//! never directory access. Each selection binds a local principal and generation.
+use crate::{
+    Error, Result,
+    auth::{AuthGate, Op, Session, workspace},
+    memory::WorkspaceScope,
+    store::Store,
+    upgrade::{data_root, private},
+};
+use hex_core::{LogicalTime, UuidV7, WorkspaceScopeId, scm_worktree::*};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    collections::HashMap,
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
+use uuid::Uuid;
+mod reclaim;
+pub(crate) use reclaim::Reaper;
+pub use reclaim::RenameObserver;
+
+pub(crate) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS managed_worktrees(
+ id TEXT PRIMARY KEY, directory TEXT UNIQUE NOT NULL, admin TEXT NOT NULL,
+ admin_identity TEXT NOT NULL,head TEXT NOT NULL,branch TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS worktree_trash(
+ id TEXT PRIMARY KEY,trash_path TEXT UNIQUE NOT NULL, dev TEXT NOT NULL,ino TEXT NOT NULL,
+ original TEXT NOT NULL,admin TEXT NOT NULL,archive TEXT NOT NULL,ready INTEGER NOT NULL DEFAULT 0);")?;
+    Ok(())
+}
+fn text(p: &Path) -> Result<&str> {
+    p.to_str()
+        .filter(|s| !s.chars().any(char::is_control))
+        .ok_or(Error::Invalid)
+}
+fn uuid() -> UuidV7 {
+    let b = Uuid::now_v7().into_bytes();
+    UuidV7::from_parts(
+        u64::from_be_bytes([0, 0, b[0], b[1], b[2], b[3], b[4], b[5]]),
+        u16::from_be_bytes([b[6] & 15, b[7]]),
+        [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+    )
+}
+fn command(path: &Path) -> Command {
+    let mut cmd = Command::new("/usr/bin/git");
+    cmd.env_clear()
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .current_dir(path);
+    cmd
+}
+fn git(path: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = command(path);
+    // hooksPath alone cannot suppress configuration-based hooks. Deny
+    // mutations in their presence until an approved executor handles them.
+    if matches!(args.first(), Some(&"switch" | &"worktree" | &"status")) && !args.contains(&"list")
+    {
+        let config = command(path)
+            .args([
+                "config",
+                "--includes",
+                "--get-regexp",
+                "^(hook\\.|filter\\.|submodule\\..*\\.update)",
+            ])
+            .output()?;
+        if config.status.code() != Some(1) || !config.stderr.is_empty() {
+            return Err(Error::Denied);
+        }
+    }
+    let out = cmd
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ])
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(Error::Denied);
+    }
+    Ok(String::from_utf8(out.stdout)
+        .map_err(|_| Error::Invalid)?
+        .trim_end_matches('\n')
+        .to_owned())
+}
+fn branch(path: &Path, name: &str) -> Result<()> {
+    if name.starts_with('-')
+        || name.contains("@{")
+        || git(path, &["check-ref-format", "--branch", name])? != name
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+struct State {
+    ids: HashMap<String, WorktreeId>,
+    leases: WorktreeLeaseManager,
+    active: ActiveTurnGuard,
+}
+pub(crate) struct Registry {
+    state: Mutex<State>,
+    reaper: Mutex<()>,
+}
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            reaper: Mutex::new(()),
+            state: Mutex::new(State {
+                ids: HashMap::new(),
+                leases: WorktreeLeaseManager::new(uuid()),
+                active: ActiveTurnGuard::new(),
+            }),
+        }
+    }
+}
+pub struct Checkout {
+    path: PathBuf,
+    identity: String,
+    generation: String,
+    subject: Uuid,
+    spec: WorktreeSpec,
+}
+impl Checkout {
+    pub fn spec(&self) -> &WorktreeSpec {
+        &self.spec
+    }
+}
+pub struct Worktrees<'a> {
+    db: &'a Store,
+    gate: &'a AuthGate,
+    session: &'a Session,
+}
+impl Store {
+    pub fn worktrees<'a>(&'a self, gate: &'a AuthGate, session: &'a Session) -> Worktrees<'a> {
+        Worktrees {
+            db: self,
+            gate,
+            session,
+        }
+    }
+}
+pub struct Active<'a> {
+    registry: &'a Registry,
+    id: WorktreeId,
+    turn: hex_core::TurnId,
+    lease: Option<LeaseToken>,
+}
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = state.active.release_turn(self.id, self.turn);
+        if let Some(token) = self.lease.take() {
+            let _ = state.leases.release(token);
+        }
+    }
+}
+impl<'a> Worktrees<'a> {
+    fn state(&self) -> Result<MutexGuard<'_, State>> {
+        self.db.scm.state.try_lock().map_err(|_| Error::Denied)
+    }
+    fn local(&self) -> Result<()> {
+        let id = self.session.subject();
+        self.gate.consume(
+            self.session,
+            id,
+            Op::Write,
+            self.gate
+                .issue(self.session, id, Op::Write, Duration::from_secs(1))?,
+        )
+    }
+    pub fn select(&self, path: &Path) -> Result<Checkout> {
+        self.local()?;
+        if !path.is_absolute()
+            || path.canonicalize()?.as_os_str() != path.as_os_str()
+            || git(path, &["rev-parse", "--show-toplevel"])? != text(path)?
+        {
+            return Err(Error::Denied);
+        }
+        let selection = self.gate.select(self.session, text(path)?)?;
+        let id = selection.id()?.clone();
+        let scope = WorkspaceScopeId::from_digest(
+            id.as_str()
+                .strip_prefix("git-")
+                .ok_or(Error::Denied)?
+                .parse()
+                .map_err(|_| Error::Invalid)?,
+        );
+        let identity = workspace::fingerprint(path)?;
+        let dir = identity.clone();
+        let (generation, managed) = self.db.db.write(move |db| {
+            selection.register(db)?;
+            let key = db
+                .query_row(
+                    "SELECT id FROM managed_worktrees WHERE directory=?",
+                    [dir],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok((workspace::generation(db, &id)?, key))
+        })?;
+        let (key, kind) = match managed {
+            Some(s) => (
+                s.parse().map_err(|_| Error::Invalid)?,
+                CheckoutKind::ManagedWorktree,
+            ),
+            None => (
+                *self
+                    .state()?
+                    .ids
+                    .entry(identity.clone())
+                    .or_insert_with(|| WorktreeId::from_uuid(uuid())),
+                CheckoutKind::SharedCheckout,
+            ),
+        };
+        let spec = WorktreeSpec::new(
+            key,
+            scope,
+            kind,
+            git(path, &["symbolic-ref", "--short", "HEAD"])?,
+            None,
+        )
+        .map_err(|_| Error::Invalid)?;
+        Ok(Checkout {
+            path: path.into(),
+            identity,
+            generation,
+            subject: self.session.subject(),
+            spec,
+        })
+    }
+    fn verify(&self, c: &Checkout) -> Result<()> {
+        self.local()?;
+        if c.subject != self.session.subject()
+            || c.path.canonicalize()? != c.path
+            || workspace::fingerprint(&c.path)? != c.identity
+            || WorkspaceScope::resolve(Some(&c.path))?
+                != WorkspaceScope::GitRepo(*c.spec.common_dir_id().digest().as_bytes())
+        {
+            return Err(Error::Denied);
+        }
+        let g = c.generation.clone();
+        let dir = c.identity.clone();
+        self.db.db.call(move |db| {
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_paths WHERE generation=? AND directory=?)",
+                params![g, dir],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Denied);
+            }
+            Ok(())
+        })
+    }
+    pub fn list(&self, c: &Checkout) -> Result<Vec<PathBuf>> {
+        self.verify(c)?;
+        Ok(git(&c.path, &["worktree", "list", "--porcelain", "-z"])?
+            .split('\0')
+            .filter_map(|l| l.strip_prefix("worktree ").map(PathBuf::from))
+            .collect())
+    }
+    pub fn turn(&self, c: &Checkout) -> Result<Active<'a>> {
+        self.verify(c)?;
+        let mut state = self.state()?;
+        let id = c.spec.worktree_id();
+        let turn = hex_core::TurnId::from_uuid(uuid());
+        let lease = state
+            .leases
+            .acquire(LeaseTarget::Worktree {
+                worktree_id: id,
+                slot: WorktreeLeaseSlot::TurnStart,
+                level: LeaseLevel::CheckoutRead,
+            })
+            .map_err(|_| Error::Denied)?;
+        if state.active.register_turn(id, c.spec.kind(), turn).is_err() {
+            let _ = state.leases.release(lease);
+            return Err(Error::Denied);
+        }
+        Ok(Active {
+            registry: &self.db.scm,
+            id,
+            turn,
+            lease: Some(lease),
+        })
+    }
+    fn busy(&self, c: &Checkout) -> Result<bool> {
+        let dir = c.identity.clone();
+        let scope = format!("git-{}", c.spec.common_dir_id());
+        self.db.db.call(move|db|{
+ let native:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN turns t ON s.id=t.session_id
+ LEFT JOIN workspace_native n ON n.session=s.id WHERE s.workspace_scope_id=? AND (n.directory IS NULL OR n.directory=?)
+ AND (t.status='running' OR EXISTS(SELECT 1 FROM effects e WHERE e.turn_id=t.id AND e.status='OutcomeUnknown')
+ OR EXISTS(SELECT 1 FROM cleanup_barriers b WHERE b.session_id=s.id)))",params![scope,dir],|r|r.get(0))?;
+ Ok(native)
+ })
+    }
+    // serialize preflight and lease acquisition. The core precheck tests
+    // can_acquire(delete), so it must run BEFORE acquiring our own delete lease.
+    fn mutate<T>(
+        &self,
+        c: &Checkout,
+        kind: GitMutationKind,
+        check: Option<ReclaimPrecheck>,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut st = self.state()?;
+        self.verify(c)?;
+        let id = c.spec.worktree_id();
+        st.active
+            .check_git_mutation(id, c.spec.kind(), kind)
+            .map_err(|_| Error::Denied)?;
+        if self.busy(c)? {
+            return Err(Error::Denied);
+        }
+        let common = st
+            .leases
+            .acquire(LeaseTarget::CommonDirWrite(c.spec.common_dir_id()))
+            .map_err(|_| Error::Denied)?;
+        let result = (|| {
+            let slot = if let Some(check) = check {
+                let mut plan = WorktreeStateMachine::new(c.spec.clone());
+                plan.begin_quiesce().map_err(|_| Error::Denied)?;
+                plan.tombstone_to_trash(&check, &st.active, &st.leases, LogicalTime::new(0))
+                    .map_err(|_| Error::Denied)?;
+                WorktreeLeaseSlot::WorkspaceDelete
+            } else {
+                WorktreeLeaseSlot::GitMutate
+            };
+            let token = st
+                .leases
+                .acquire(LeaseTarget::Worktree {
+                    worktree_id: id,
+                    slot,
+                    level: LeaseLevel::ExclusiveWrite,
+                })
+                .map_err(|_| Error::Denied)?;
+            let result = f();
+            st.leases.release(token).map_err(|_| Error::Stopped)?;
+            result
+        })();
+        st.leases.release(common).map_err(|_| Error::Stopped)?;
+        result
+    }
+    pub fn check_mutation(&self, c: &Checkout, kind: GitMutationKind) -> Result<()> {
+        self.mutate(c, kind, None, || Ok(()))
+    }
+    pub fn switch(&self, c: &Checkout, name: &str) -> Result<()> {
+        self.mutate(c, GitMutationKind::CheckoutBranch, None, || {
+            branch(&c.path, name)?;
+            git(&c.path, &["switch", "--no-guess", "--", name])?;
+            Ok(())
+        })
+    }
+    pub fn create(&self, source: &Checkout, path: &Path, name: &str) -> Result<()> {
+        self.mutate(source, GitMutationKind::CheckoutBranch, None, || {
+            branch(&source.path, name)?;
+            let parent = path.parent().ok_or(Error::Invalid)?;
+            private(parent)?;
+            if parent.canonicalize()? != parent
+                || path.file_name().is_none()
+                || path.try_exists()?
+                || parent
+                    .ancestors()
+                    .any(|p| p.join(".git").symlink_metadata().is_ok())
+            {
+                return Err(Error::Denied);
+            }
+            let dst = text(path)?;
+            let exists = git(
+                &source.path,
+                &["show-ref", "--verify", &format!("refs/heads/{name}")],
+            )
+            .is_ok();
+            let args = if exists {
+                vec!["worktree", "add", "--", dst, name]
+            } else {
+                vec!["worktree", "add", "-b", name, "--", dst, "HEAD"]
+            };
+            git(&source.path, &args)?;
+            let directory = workspace::fingerprint(path)?;
+            let admin = git(path, &["rev-parse", "--absolute-git-dir"])?;
+            let identity = workspace::fingerprint(Path::new(&admin))?;
+            let head = git(path, &["rev-parse", "HEAD"])?;
+            let name = name.to_owned();
+            self.db.db.write(move |db| {
+                db.execute(
+                    "INSERT INTO managed_worktrees VALUES(?,?,?,?,?,?)",
+                    params![uuid().to_string(), directory, admin, identity, head, name],
+                )?;
+                Ok(())
+            })
+        })
+    }
+}

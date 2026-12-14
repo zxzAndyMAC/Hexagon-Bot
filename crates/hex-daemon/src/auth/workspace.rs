@@ -7,7 +7,7 @@ use hex_protocol::{WorkspaceScope, WorkspaceScopeId};
 use rusqlite::Connection;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
-fn fingerprint(path: &Path) -> Result<String> {
+pub(crate) fn fingerprint(path: &Path) -> Result<String> {
     let meta = path.metadata()?;
     if !meta.is_dir() {
         return Err(Error::Invalid);

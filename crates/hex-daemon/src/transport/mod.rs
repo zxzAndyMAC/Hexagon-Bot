@@ -583,6 +583,7 @@ fn serve_configured(
         .map(|socket| wire::Generator::launch(socket, main.clone(), changes.clone()))
         .transpose()?
         .flatten();
+    let _reaper = crate::scm::Reaper::start(main.clone())?;
     let kernel = Arc::new(Kernel {
         epoch,
         backends: Default::default(),

@@ -1,0 +1,151 @@
+use hex_daemon::{
+    auth::{AppKey, AuthGate, Session},
+    scm::*,
+    store::Store,
+};
+use std::{fs, path::Path, process::Command};
+type Test = Result<(), Box<dyn std::error::Error>>;
+fn host() -> hex_daemon::Result<(AuthGate, Session)> {
+    let gate = AuthGate::new([23; 32]);
+    let c = gate.challenge()?;
+    let proof = AppKey::new([23; 32]).prove(c.bytes());
+    let s = gate.accept(c, &proof)?;
+    Ok((gate, s))
+}
+fn git(dir: &Path, args: &[&str]) -> Test {
+    assert!(
+        Command::new("/usr/bin/git")
+            .env_clear()
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=x@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null"
+            ])
+            .args(args)
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+fn repo(dir: &Path) -> Test {
+    fs::create_dir(dir)?;
+    git(dir, &["init", "-q", "-b", "main"])?;
+    git(dir, &["commit", "--allow-empty", "-qm", "base"])?;
+    Ok(())
+}
+#[test]
+fn shared_turn_fences_changes_and_managed_reclaim_releases_branch_before_reap() -> Test {
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    let db = Store::open(&root)?;
+    let (gate, s) = host()?;
+    let git = db.worktrees(&gate, &s);
+    let shared = git.select(&main)?;
+    assert!(git.reclaim(&shared, Default::default()).is_err());
+    let turn = git.turn(&shared)?;
+    assert!(git.switch(&shared, "main").is_err());
+    drop(turn);
+    let path = root.join("trees/topic");
+    git.create(&shared, &path, "topic")?;
+    let tree = git.select(&path)?;
+    assert_eq!(shared.spec().common_dir_id(), tree.spec().common_dir_id());
+    assert_eq!(git.list(&shared)?.len(), 2);
+    fs::write(path.join("dirty"), "save me")?;
+    assert!(git.reclaim(&tree, Default::default()).is_err());
+    fs::remove_file(path.join("dirty"))?;
+    let tomb = git.reclaim(&tree, Default::default())?;
+    assert!(tomb.is_dir() && !path.exists());
+    git.create(&shared, &path, "topic")?;
+    assert_eq!(git.list(&shared)?.len(), 2);
+    assert!(git.reclaim(&tree, Default::default()).is_err());
+    drop(db);
+    let db = Store::open(&root)?;
+    assert_eq!(db.reap_worktrees(1)?, 1);
+    assert!(path.is_dir() && !tomb.exists());
+    Ok(())
+}
+
+struct Fault(bool);
+impl RenameObserver for Fault {
+    fn cross_volume(&self) -> bool {
+        true
+    }
+    fn before_rename(&self) -> std::io::Result<()> {
+        if self.0 {
+            return Err(std::io::Error::from_raw_os_error(nix::libc::EXDEV));
+        }
+        Ok(())
+    }
+}
+#[test]
+fn rename_failure_releases_leases_and_reap_rejects_replacement() -> Test {
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    let db = Store::open(&root)?;
+    let (gate, s) = host()?;
+    let git = db.worktrees(&gate, &s);
+    let shared = git.select(&main)?;
+    let path = root.join("trees/a");
+    git.create(&shared, &path, "topic")?;
+    let c = git.select(&path)?;
+    let guard = git.turn(&c)?;
+    assert!(git.reclaim(&c, Default::default()).is_err());
+    drop(guard);
+    assert!(matches!(
+        git.reclaim_observed(&c, Default::default(), &Fault(true)),
+        Err(hex_daemon::Error::CrossVolumeRenameBlocked)
+    ));
+    assert_eq!(git.list(&c)?.len(), 2);
+    let tomb = git.reclaim_observed(&c, Default::default(), &Fault(false))?;
+    assert!(tomb.starts_with(root.join("trees/.hex-trash")));
+    fs::rename(&tomb, root.join("saved"))?;
+    fs::create_dir(&tomb)?;
+    drop(db);
+    assert_eq!(Store::open(&root)?.reap_worktrees(1)?, 0);
+    assert!(tomb.exists());
+    Ok(())
+}
+#[test]
+fn concurrent_delete_blocks_contending_mutation() -> Test {
+    struct Pause(std::sync::Barrier);
+    impl RenameObserver for Pause {
+        fn before_rename(&self) -> std::io::Result<()> {
+            self.0.wait();
+            self.0.wait();
+            Ok(())
+        }
+    }
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    let db = Store::open(&root)?;
+    let (gate, s) = host()?;
+    let git = db.worktrees(&gate, &s);
+    let shared = git.select(&main)?;
+    let path = root.join("trees/a");
+    git.create(&shared, &path, "a")?;
+    let c = git.select(&path)?;
+    let pause = Pause(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| -> Test {
+        let child = scope.spawn(|| git.reclaim_observed(&c, Default::default(), &pause));
+        pause.0.wait();
+        let result = git.switch(&shared, "main");
+        pause.0.wait();
+        assert!(result.is_err());
+        child.join().map_err(|_| "thread")??;
+        Ok(())
+    })?;
+    git.switch(&shared, "main")?;
+    Ok(())
+}
