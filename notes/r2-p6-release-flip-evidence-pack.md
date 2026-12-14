@@ -4,6 +4,16 @@
 > 裁决权在 owner。每项：一句话结论+原始 artifact 指针+未覆盖/未证伪
 > 面诚实清单。freeze 点：9c7254cb（权威全量腿锚；cc05bce 为纯 docs 登记件不触行为——见末节 commits 序列）。
 
+> **QA-FAIL remediation 沿革（2026-12-14）**：QA 封口验收裁决 FAIL/NO-GO
+> 三 blocker（B1 diff artifact forensic schema 未落地六项合同/B2 证据耐久化
+> 缺失/B3 exporter enumeration 三类清单缺两件），PM 全接受派修复包。
+> 修复锚：B1+B3=fc8406d、台账五件=56167645、crash 三轮 durable 重跑见 §3。
+> **B2 证据耐久化新规**：/tmp 非 durable evidence——原始证据灭失件逐节
+> 如实标注「raw 已灭失」；新规后闸门证据双写：小件入 repo notes/（SHA256
+> 随文），大件入 /Volumes/HexagonBuildCache/r2-evidence/（路径+SHA256）。
+> 台账全件：notes/r2-qa-remediation-ledger.md
+> （sha256 d0f1ccd51dc4e23833c08605991fefa572f601c8b62b80ecd97ca6f98486caf4）。
+
 ## 1. parity（golden/对拍，spec §10.3）
 
 - 结论：**PASS 权威全量腿零残余**——freeze 9c7254cb npm test 全形态：
@@ -16,11 +26,30 @@
   第二数据点，归因账改写「已机制级根因修复+观察销案」（首腿
   main pre-existing 名册归因归档不再适用新 HEAD）。批次回归零件
 - artifact：`crates/hexagon-core/src/kernel/golden.rs`（orchestrating test
-  单一控制流，905d981）+parity comparator artifact schema 机检同测试内
+  单一控制流，905d981）+parity comparator artifact schema 机检同测试内。
+  **raw 耐久状态**：/tmp/r2-authoritative-leg.log 已随 /tmp 灭失——权威腿
+  数字以本包自述+批次 memory 存档为证（B2 新规立法动因之一，台账 §5 同族）
 - 覆盖：case0 self-parity 结构强制（并行 harness 下 cross 永不先于
   case0 执行）/case1 approve/case2 deny/case3/case4 fingerprint
-  fail-fast/usage+classifier 对拍空 diff/人为 mismatch 五字段非空
-- 诚实清单：真实供应商 smoke 附报告不门禁（spec 明示）
+  fail-fast/usage+classifier 对拍空 diff/~~人为 mismatch 五字段非空~~
+  **（B1 修订）人为 mismatch forensic 六项合同机检**
+- **B1 remediation 升级面（fc8406d）**：diff artifact 落地 spec §3.5.2
+  六项合同——schema id hexagon.r2-golden-diff/v1 机检钉死+first_mismatch
+  _ordinal 显式+每 diff 双侧 provenance（durable rowid/event_seq extraction
+  期捕获/extractor 推导诚实标三形状）；selfcheck 改钉正确合同面（历史：
+  曾钉 §10.3 五字段面而 §3.5.2 六项从未机检——钉错合同面等于没有机检，
+  即 QA 抓获点）；fingerprint fail-fast 消费点物理前置 orchestrated 首段
+  （独立 #[test] 不保执行序的腐蚀通道关闭）。真实比较器输出样本：
+  notes/r2-b1-golden-diff-artifact-sample.json（sha256 416c35acc27d6d0d721c
+  05983ebc99d2851cb7157d2ad469a8392147762cad66；双写外盘 r2-evidence/）——
+  取自负对照篡改 mismatch，覆盖非空 diff 全形状；**cassette fingerprint
+  pin 同件落地（1519f285）**——parse_pinned 单一实现（pin 字面量/比对
+  对象=Cassette fingerprint 即 canonical digest+协议版本）+fail-fast 消费点
+  =矩阵行 cassette 构造点本体（三 pin 常量五消费点），负对照篡改实证
+  construction point 即红
+- 诚实清单：真实供应商 smoke 附报告不门禁（spec 明示）——**执行状态：
+  未执行诚实标**（环境无凭证仅 dead-probe 配置；spec 定位真人触发凭证
+  自理；台账 §1 全记录）
 
 ## 2. usage 对账
 
@@ -36,17 +65,23 @@
 
 ## 3. 恢复矩阵（spec §10.4）
 
-- 结论：**PASS 三轮零 flake**——五模块超集三连全绿。两度在案：
-  95c7161 3/3（72 测试/轮）与 9d681db 3/3（73 测试/轮，+1=image
-  静窗集成测入超集）；PM 裁决重跑非必要（修复不改矩阵行语义），
-  第二度为铁律保守读已沉成本的 bonus 证据
-- artifact：`scripts/r2-crash-matrix.sh`+`/tmp/r2-crash-final2/results.jsonl`
-  （三轮全 pass）+per-round logs 同目录
+- 结论：**PASS 三轮零 flake**——五模块超集 73 测试/轮三连全绿
+- **权威证据（QA-B2 重跑，durable）**：最终 HEAD 1519f285 三轮 3/3 PASS，
+  raw 直落 durable root `/Volumes/HexagonBuildCache/r2-evidence/crash-rerun-final-*/`
+  （crash-rerun-final-20261213T221408Z/：HEAD.txt+results.jsonl+15 份
+  per-round 日志+driver.log）——逐轮逐模块 0 failed 机读在案（15 模块轮
+  合计 219 passed=73×3 精确吻合），mandatory 行逐名绿
+  （MIDSTREAM-DEATH/CRASH-MIDSTREAM 等）
+- 历史两度（freeze 前）：95c7161 3/3（72/轮）与 9d681db 3/3（73/轮）
+  ——**raw 已随 /tmp 灭失**，以批次 memory+原本节自述为证（B2 立法动因）
+- artifact：`scripts/r2-crash-matrix.sh`（跑器注释含行→文件映射登记制）
 - 覆盖自查修正捕获：R2 8 mandatory 行承载分布四文件（EXPORTER-LAG=
   r2p5/EPOCH-INFLIGHT=seam/MIDSTREAM 两=r2p1/CANCEL+EXPIRY+CLOCK 四=
-  r2p4），初版跑器漏两文件已修——行→文件映射登记制
+  r2p4），初版跑器漏两文件已修
 - 诚实清单：t2 衰变已机制级根因修复（标本 11，非 flake 归因）；
-  R2C-CRASH-MIDSTREAM 等注入点确定性论证在 crash_hooks.rs 注释
+  R2C-CRASH-MIDSTREAM 等注入点确定性论证在 crash_hooks.rs 注释；
+  cassette pin（1519f285）在重跑前排入最终 HEAD——矩阵行测试面变更
+  零容忍重跑纪律执行（铁律保守读）
 
 ## 4. walkthrough（spec §10.6）
 
@@ -57,6 +92,12 @@
   9d681db+双面回归同批。walkthrough 出题覆盖盲区的价值实证
 - 我侧备料：spec↔code 状态词表逐字对齐已实证（六词一致）；
   glossary kernel 词表缺口清单已报 PM 协调（含双红判据噪声面预警）
+- **方法面诚实回写（QA 台账项）**：本节上文是我侧证据力边界——判词
+  转述+键外发现闭环核验。spec §10.6 字面方法的逐字执行细目（实际
+  计时/受试者阅读范围是否越出 spec+decider+writer 三件套/陷阱题审定
+  记录）**不在我侧证据资产内**，属 PM 编排档案（答卷副本在评卷链，
+  QA 裁决原文确认可补档）。原版措辞隐含 spec 字面方法已由我核证——
+  超出证据力，本回写修正；逐字执行细节以 PM 答卷档案为准。
 
 ## 5. latency（spec §10.2）
 
@@ -66,8 +107,10 @@
   p95 1.615ms（高频进闸无豁免）/cancel n=50 p95 0.635ms/expire scan
   n=70 p95 2.385ms；streaming aggregate checkpoint count share 10.0%/
   time share 7.9%
-- artifact：`notes/r1-p5-latency-artifact.json`（release 正式版，
-  83c7bf5）+`/tmp/r2-latency-release.log`
+- artifact：`notes/r1-p5-latency-artifact.json`（release 正式版，83c7bf5；
+  sha256 cae446a4606478568e696e7a7df8bf6cbd0b52974baec6a4a3a038bf3f219095）
+  ——**raw 耐久状态**：/tmp/r2-latency-release.log 已灭失；p95 数字的
+  机读证据=artifact json（含全 kind 全样本分列），harness 日志叙述面灭失
 - 覆盖：R1 六 kind+CommitStreamCheckpoint（高频进闸无豁免）+CancelTurn+
   ExpireLeaseScan（expire 负载 scan，spec §5 并入决议的测量解读）+
   streaming aggregate 单列+WAL/写放大
@@ -80,18 +123,27 @@
 
 - 结论：**PASS +2.9% ≤15%**——freeze warm 中位 3317s vs baseline 3335s
   （实为负增量）；kernel-split 111s→170s 为新增套件成本已分列
-- artifact：`notes/r2-p6-strangler-artifact.md`+`/tmp/strangler-measure/`
-  （master.log/results.jsonl/per-phase logs）
+- artifact：`notes/r2-p6-strangler-artifact.md`（sha256 0247b1ecdbbed71c1ada0f0a
+  979c3d7efcaca6c820ae47e22e802b7b2ec66a6f）——**raw 耐久状态**：
+  /tmp/strangler-measure/ 全灭（master.log/results.jsonl/per-phase logs），
+  截尾修正不可复核性已入诚实清单（台账 §5：修正方向保守偏大不利己，
+  偏差方向不造福结论，但不可复核性本身如实披露）
 - 测量纪律：基线 5b674431 零 R2 迁移核证/双侧 pristine target 公平性
   自捕修正/同 toolchain/NI19 全程无干预
 
 ## §12 三假设证伪状态
 
 1. **假设 1（exporter 单向上泵撑上下文连续+谓词清单可控）：已证伪
-   （成立方向）**——P5 集成矩阵全绿+扫描闸 enumeration 机检 CI 化
-   （builder 调用点+字面量两类清单，动态拼装人工审计零残余）+indexer
-   混线真修。spec 预警「清单漏一处即混线」由静态闸兜底，降级路径
-   未触发。
+   （成立方向）**——P5 集成矩阵全绿+indexer 混线真修。scanning 闸面
+   **（QA-B3 remediation 后如实措辞）**：字面量扫描绿且 CI 化在跑；
+   builder/动态面**原 freeze 时点未证**——本行原版措辞把三类清单写成
+   已存在是 claim-preceding-artifact，QA 抓获正确。remediation fc8406d
+   后三清单实物补齐：notes/r2-b3-exporter-anti-crosswire-enumeration.md
+   （sha256 ffa7436788eb0d9c192144b2a8fb45cbe7bb4a3693cac3c7c3cf21e7
+   c3185d3b；双写外盘）——78 字面量命中全枚举零 UNCLASSIFIED+
+   builder/helper 5 件定义点审计（index.rs PENDING 谓词携带核验为真）+
+   动态拼装人工审计名单 2 件可枚举小常数。spec 预警「清单漏一处即混线」
+   由静态闸+enumeration 双兜底，降级路径未触发。
 2. **假设 2（usage/budget admission 语义与 legacy 请求边界等价）：
    证伪触发设计修正，修正后闭环**——原假设不成立（时序并发面不
    等价），spec 级回改为统一账本（union+per-agent 串行）；修正后
@@ -184,3 +236,18 @@ d0f63ead test: R1-P1 kernel writer/pure decider/text-only vertical slice
 e5f63fe1 test: R1-P0 kernel shadow foundation — schema, canon, fixture tool, narrow seam
 ```
 （列尾 f852b615..a0746e08 为 R1 前批次基座，同一分支线一并列出）
+
+## durable 证据锚定表（QA-B2 新规后全件）
+
+| 证据 | 位置 | SHA256 |
+|---|---|---|
+| crash 三轮 results.jsonl（最终 HEAD 1519f285） | /Volumes/HexagonBuildCache/r2-evidence/crash-rerun-final-20261213T221408Z/ | d229e709cdb29f2a7b55af32c40c7c8e124971bf5a0e9a2145b7d321a65b64b3 |
+| golden diff artifact 真实样本 | notes/r2-b1-golden-diff-artifact-sample.json（双写外盘 r2-evidence/） | 416c35acc27d6d0d721c05983ebc99d2851cb7157d2ad469a8392147762cad66 |
+| exporter 防混线三类清单 | notes/r2-b3-exporter-anti-crosswire-enumeration.md（双写外盘 b3-enumeration/） | ffa7436788eb0d9c192144b2a8fb45cbe7bb4a3693cac3c7c3cf21e7c3185d3b |
+| QA 台账补项五件 | notes/r2-qa-remediation-ledger.md | d0f1ccd51dc4e23833c08605991fefa572f601c8b62b80ecd97ca6f98486caf4 |
+| latency release artifact json | notes/r1-p5-latency-artifact.json | cae446a4606478568e696e7a7df8bf6cbd0b52974baec6a4a3a038bf3f219095 |
+| strangler 分析终稿 | notes/r2-p6-strangler-artifact.md | 0247b1ecdbbed71c1ada0f0a979c3d7efcaca6c820ae47e22e802b7b2ec66a6f |
+
+灭失诚实清单（/tmp 非 durable 的历史代价）：权威全量腿日志/strangler raw
+jsonl+per-leg 日志/latency harness 日志/历史两度 crash raw——逐节已标注，
+重跑补齐的仅此表 durable 件；walkthrough 答卷在 PM 评卷链可补档。
