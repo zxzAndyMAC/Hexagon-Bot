@@ -153,3 +153,96 @@ fn fresh_database_has_version_header_and_does_not_snapshot() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn failed_wire_health_gate_rolls_back_before_socket_publication() -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let tmp = tempfile::tempdir()?;
+    let run = tmp.path().join("run");
+    fs::create_dir(&run)?;
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700))?;
+    legacy(&run)?;
+    Connection::open(run.join("main.sqlite"))?
+        .execute_batch("CREATE TABLE wire_epoch(broken TEXT)")?;
+    let mut p = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+        .arg(&run)
+        .env("HOME", tmp.path())
+        .stdin(Stdio::piped())
+        .spawn()?;
+    p.stdin.take().ok_or("pipe")?.write_all(&[6; 32])?;
+    assert!(!p.wait()?.success());
+    assert!(!run.join("daemon.sock").exists());
+    assert!(fs::read_to_string(run.join("upgrade-state.json"))?.contains("RolledBack"));
+    assert_eq!(
+        Connection::open(run.join("main.sqlite"))?
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn actual_daemon_consumes_safe_checkpoint_before_serving() -> Test {
+    use hex_daemon::{
+        auth::AppKey,
+        ids::{ActionId, BackendId},
+        store::Target,
+        transport::{Client, Reply, Request},
+    };
+    use std::{
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+    };
+    let d = tempfile::tempdir()?;
+    let run = d.path().join("run");
+    fs::create_dir(&run)?;
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700))?;
+    let db = Store::open(&run)?;
+    let bot = db.bot(&[BackendId::fresh()])?;
+    let s = db.session(Target::Direct(bot), None)?;
+    let f = db.begin(s, bot)?;
+    let key = ActionId::fresh();
+    db.queue_note(f, key, "recover locally")?;
+    drop(db);
+    let mut p = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+        .arg(&run)
+        .env("HOME", d.path())
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let result = (|| -> Test {
+        p.stdin.take().ok_or("pipe")?.write_all(&[4; 32])?;
+        let start = std::time::Instant::now();
+        let mut client = loop {
+            if let Ok(c) = Client::connect(&run.join("daemon.sock"), &AppKey::new([4; 32])) {
+                break c;
+            }
+            if p.try_wait()?.is_some() || start.elapsed().as_secs() > 5 {
+                return Err("startup".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let Reply::Events(events) = client.request(&Request::Since(s, 0))? else {
+            return Err("events".into());
+        };
+        let notes = events
+            .iter()
+            .filter(|e| e.body == "recover locally")
+            .count();
+        if !matches!(client.request(&Request::Shutdown)?, Reply::Ok) || notes != 1 {
+            return Err("recovery".into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = p.kill();
+    }
+    let exit = p.wait()?;
+    result?;
+    assert!(exit.success());
+    Ok(())
+}

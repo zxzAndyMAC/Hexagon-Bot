@@ -380,9 +380,14 @@ pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(run.join("daemon.lock"))?;
     lock.try_lock().map_err(|_| Error::Denied)?;
-    locked(run, Arc::new(lock), observer)
+    locked(run, Arc::new(lock), observer, |_| Ok(())).map(|(store, ())| store)
 }
-pub(crate) fn locked(run: &Path, lock: Arc<File>, observer: &dyn Observer) -> Result<Store> {
+pub(crate) fn locked<T>(
+    run: &Path,
+    lock: Arc<File>,
+    observer: &dyn Observer,
+    activate: impl FnOnce(&Store) -> Result<T>,
+) -> Result<(Store, T)> {
     let state = run.join("upgrade-state.json");
     let root = data_root(run);
     let modern = root.join("db");
@@ -481,10 +486,13 @@ pub(crate) fn locked(run: &Path, lock: Arc<File>, observer: &dyn Observer) -> Re
                 Ok(())
             })?;
         }
-        Ok(store)
+        // A healthy SQLite file can still have an incompatible wire schema.
+        // The socket, command workers and recovery outbox remain closed.
+        let ready = activate(&store)?;
+        Ok((store, ready))
     })();
     match result {
-        Ok(store) => {
+        Ok((store, ready)) => {
             if trial || !state.try_exists()? {
                 save(
                     run,
@@ -496,7 +504,7 @@ pub(crate) fn locked(run: &Path, lock: Arc<File>, observer: &dyn Observer) -> Re
                 observer.reached(Window::Committed)?
             }
             resume::recover(&store, observer)?;
-            Ok(store)
+            Ok((store, ready))
         }
         Err(e) => {
             if let Some(p) = phase {

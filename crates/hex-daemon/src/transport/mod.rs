@@ -567,14 +567,12 @@ fn serve_configured(
     }
     let (main, epoch, enabled, telemetry) = thread::scope(|scope| -> Result<_> {
         let meter = scope.spawn(|| Telemetry::open(root));
-        let main = crate::upgrade::locked(root, Arc::new(lock), &crate::upgrade::System)?;
-        let (epoch, enabled) = wire::boot(&main)?;
-        Ok((
-            main,
-            epoch,
-            enabled,
-            meter.join().map_err(|_| Error::Stopped)??,
-        ))
+        let (main, (epoch, enabled, telemetry)) =
+            crate::upgrade::locked(root, Arc::new(lock), &crate::upgrade::System, |store| {
+                let (epoch, enabled) = wire::boot(store)?;
+                Ok((epoch, enabled, meter.join().map_err(|_| Error::Stopped)??))
+            })?;
+        Ok((main, epoch, enabled, telemetry))
     })?;
     let logs = logs::Logs::new(root, enabled, main.clone())?;
     let changes = wire::Changes::default();
