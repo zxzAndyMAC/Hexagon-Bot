@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub struct Store {
     pub(crate) root: std::path::PathBuf,
     pub(crate) db: Actor,
+    pub(crate) mcp: std::sync::Arc<crate::mcp::Hub>,
     pub(crate) scm: std::sync::Arc<crate::scm::Registry>,
     _lease: std::sync::Arc<std::fs::File>,
 }
@@ -98,6 +99,7 @@ impl Store {
         lease: std::sync::Arc<std::fs::File>,
     ) -> Result<Self> {
         let store = Self {
+            mcp: Default::default(),
             scm: Default::default(),
             _lease: lease,
             root: root.to_path_buf(),
@@ -109,6 +111,7 @@ impl Store {
         };
         store.db.write(|db| {
             crate::scm::init(db)?;
+            crate::mcp::init(db)?;
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS cleanup_barriers(
                 id BLOB PRIMARY KEY NOT NULL,session_id BLOB NOT NULL,bot_id BLOB NOT NULL,
