@@ -72,6 +72,11 @@ impl Streams {
         });
         Ok(())
     }
+    pub(in crate::transport) fn monitors_shortcut(&self) -> bool {
+        self.0
+            .iter()
+            .any(|s| s.topic == StreamTopic::CuaGlobalStatus)
+    }
     pub(in crate::transport) fn pending(&self) -> bool {
         self.0.iter().any(|s| s.dirty)
     }
@@ -130,13 +135,13 @@ impl Streams {
                 );
             }
         }
-        sub.first = false;
         let data = match topic.delivery_mode() {
             StreamDeliveryMode::AppendOnlyLog => {
                 k.store.db.call(move |db| read_log(db, topic, cursor))
             }
             StreamDeliveryMode::Snapshot => sub.snapshot(k),
         };
+        sub.first = false;
         match data {
             Err(e) => return super::super::send(io, &failure(None, Some(sub.id), code(e))),
             Ok((head, Some((seq, payload)))) => {
@@ -273,7 +278,7 @@ impl Sub {
         let (rev, items) = match &self.topic {
             StreamTopic::BackendStatus => (
                 None,
-                k.backends(false)?
+                k.backends(self.first)?
                     .into_iter()
                     .map(|b| StreamPayload::BackendUpdated {
                         backend: Box::new(b),
@@ -291,11 +296,17 @@ impl Sub {
                 (Some(n), vec![StreamPayload::CuaGlobalStatus { snapshot }])
             }
             StreamTopic::CuaStatus { session_id } => {
-                let items = k.cua.observe(session_id.as_ref(), &mut self.observed)?;
-                if items.is_empty() && self.cursor == SafeU64::ZERO {
-                    return Err(Error::Rpc(ErrorCode::NotFound));
+                // The filter identifies a session, not a run. An empty set
+                // has no CuaUpdated representation. Keep watching silently.
+                if self.first
+                    && let Some(id) = session_id.clone()
+                {
+                    k.store.db.call(move |db| SessionSummary::get(db, &id))?;
                 }
-                (None, items)
+                (
+                    None,
+                    k.cua.observe(session_id.as_ref(), &mut self.observed)?,
+                )
             }
             _ => return Err(Error::Rpc(ErrorCode::Unsupported)),
         };

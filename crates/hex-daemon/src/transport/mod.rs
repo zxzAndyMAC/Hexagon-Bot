@@ -273,7 +273,7 @@ use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
-    backends: std::sync::Mutex<Vec<hex_protocol::AgentBackendStatus>>,
+    backends: std::sync::Mutex<wire::DiscoveryCache>,
     cua: wire::CuaSupervisor,
     logs: logs::Logs,
     changes: wire::Changes,
@@ -324,6 +324,14 @@ impl Kernel {
                 .0
                 .front()
                 .map(|batch| batch.at.saturating_duration_since(Instant::now()));
+            let deadline = if streams.monitors_shortcut() {
+                deadline
+                    .into_iter()
+                    .chain(self.cua.expire_shortcut(Instant::now())?)
+                    .min()
+            } else {
+                deadline
+            };
             streams.pump(self, s, io)?;
             if !listener.wait(io, &mut streams, deadline)? {
                 continue;

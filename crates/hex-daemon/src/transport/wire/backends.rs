@@ -42,6 +42,16 @@ const AGENTS: [Agent; 6] = [
 struct Selection {
     id: BackendId,
     pin: Pin,
+    #[serde(default)]
+    host_search: bool,
+}
+
+#[derive(Default)]
+pub(in crate::transport) struct DiscoveryCache {
+    list: Vec<AgentBackendStatus>,
+    // Keep the exact observed fingerprints, including in the ambiguous case
+    // where the public report only lists paths. Never resolve a supplied path.
+    candidates: std::collections::HashMap<BackendId, Vec<(PathBuf, Pin, bool)>>,
 }
 record!(Selection, BackendId, id);
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -150,13 +160,18 @@ impl Kernel {
         platform::inspect(a, &self.home()?, &path, profile, 1, pin)
     }
     pub(super) fn backends(&self, refresh: bool) -> Result<Vec<AgentBackendStatus>> {
-        self.scan(refresh, false)
-    }
-    pub(super) fn scan(&self, refresh: bool, host_search: bool) -> Result<Vec<AgentBackendStatus>> {
-        let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
-        if !cache.is_empty() && !refresh {
-            return Ok(cache.clone());
+        if !refresh {
+            let cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+            if !cache.list.is_empty() {
+                return Ok(cache.list.clone());
+            }
         }
+        self.scan(None)
+    }
+    // Only explicit probes change search scope. List and first snapshots
+    // revalidate pins, without rescanning unrelated programs on each wake.
+    pub(super) fn scan(&self, probe: Option<bool>) -> Result<Vec<AgentBackendStatus>> {
+        let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
         let drivers = self.store.db.call(|db| {
             let mut stmt = db.prepare("SELECT name,id FROM wire_drivers ORDER BY rowid")?;
             stmt.query_map([], |r| {
@@ -167,13 +182,22 @@ impl Kernel {
             })?
             .map(|r| {
                 let (name, id) = r?;
-                let pin = Selection::find(db, &id)?.map(|p| p.pin);
+                let pin = Selection::find(db, &id)?;
                 Ok((name, id, pin))
             })
             .collect::<Result<Vec<_>>>()
         })?;
         let mut list = vec![];
-        for (name, id, pin) in drivers {
+        let mut candidates = cache.candidates.clone();
+        for (name, id, selection) in drivers {
+            let previous = cache.list.iter().find(|b| b.backend_id == id);
+            if probe.is_none()
+                && selection.is_none()
+                && let Some(old) = previous
+            {
+                list.push(old.clone());
+                continue;
+            }
             let Some(a) = AGENTS.into_iter().find(|a| a.binary() == name) else {
                 valid(matches!(name.as_str(), "offline" | "backup"))?;
                 list.push(status(
@@ -189,7 +213,18 @@ impl Kernel {
                 ));
                 continue;
             };
-            let report = self.inspect_agent(a, &id, pin, host_search)?;
+            let host_search =
+                probe.unwrap_or(false) || selection.as_ref().is_some_and(|s| s.host_search);
+            let report = self.inspect_agent(a, &id, selection.map(|s| s.pin), host_search)?;
+            candidates.insert(
+                id.clone(),
+                (0..report.count())
+                    .filter_map(|i| {
+                        let r = report.candidate(i)?;
+                        Some((r.path().to_owned(), r.pin(), host_search))
+                    })
+                    .collect(),
+            );
             let ts = safe(report.observed_at)?;
             let installation = match report.installation {
                 Installation::Missing => InstallationState::Missing,
@@ -211,11 +246,21 @@ impl Kernel {
                     }
                 }
             };
-            list.push(status(id, &name, installation, ts, false));
+            if probe.is_none()
+                && let Some(old) = previous
+                && old.orthogonal.installation == installation
+            {
+                list.push(old.clone());
+            } else {
+                list.push(status(id, &name, installation, ts, false));
+            }
         }
-        *cache = list.clone();
-        drop(cache);
-        self.changes.notify();
+        cache.candidates = candidates;
+        if cache.list != list {
+            cache.list = list.clone();
+            drop(cache);
+            self.changes.notify();
+        }
         Ok(list)
     }
     pub(super) fn guide(
@@ -225,7 +270,7 @@ impl Kernel {
         action: GuideAction,
     ) -> Result<A> {
         let known = self
-            .backends(false)?
+            .backends(!matches!(action, GuideAction::PinBinaryPath { .. }))?
             .into_iter()
             .find(|b| b.backend_id == backend_id)
             .ok_or(Error::Rpc(ErrorCode::NotFound))?;
@@ -235,19 +280,38 @@ impl Kernel {
             .ok_or(Error::Rpc(ErrorCode::Unsupported))?;
         let result = match action {
             GuideAction::PinBinaryPath { binary_path } => {
-                // Compare literal canonical candidate paths. Never resolve the DTO or
-                // run a binary supplied by the caller.
-                let report = self.inspect_agent(a, &backend_id, None, true)?;
-                let selected = (0..report.count())
-                    .filter_map(|i| report.candidate(i))
-                    .find(|r| r.path().to_str() == Some(binary_path.as_str()))
+                let cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+                let (_, pin, host_search) = cache
+                    .candidates
+                    .get(&backend_id)
+                    .and_then(|rows| {
+                        rows.iter()
+                            .find(|(path, _, _)| path.to_str() == Some(binary_path.as_str()))
+                    })
                     .ok_or(Error::Denied)?;
+                let selected = self
+                    .inspect_agent(a, &backend_id, Some(*pin), *host_search)?
+                    .selected()?;
                 let selection = Selection {
                     id: backend_id.clone(),
                     pin: selected.pin(),
+                    host_search: *host_search,
                 };
                 self.store.db.write(move |db| selection.save(db))?;
-                self.backends(true)?;
+                drop(cache);
+                let current = self
+                    .backends(true)?
+                    .into_iter()
+                    .find(|b| b.backend_id == backend_id)
+                    .ok_or(Error::Stale)?;
+                let InstallationState::Available {
+                    binary_fingerprint: Some(digest),
+                    ..
+                } = current.orthogonal.installation
+                else {
+                    return Err(Error::Stale);
+                };
+                require(digest.as_str() == selected.fingerprint())?;
                 GuideResult::BinaryPathPinned {
                     backend_id,
                     resolved_path: binary_path,
@@ -285,7 +349,7 @@ impl Kernel {
                     Duration::from_secs(5),
                 )?;
                 platform::Host::new(&self.gate, runtime.session).publish(install, permit)?;
-                self.backends.lock().map_err(|_| Error::Stopped)?.clear();
+                *self.backends.lock().map_err(|_| Error::Stopped)? = DiscoveryCache::default();
                 self.changes.notify();
                 GuideResult::InstallStarted {
                     backend_id,
@@ -350,7 +414,7 @@ impl Kernel {
         redacted_fingerprint: String,
     ) -> Result<A> {
         let backend = self
-            .backends(false)?
+            .backends(true)?
             .into_iter()
             .find(|b| b.backend_id == backend_id)
             .ok_or(Error::Denied)?;

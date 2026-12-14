@@ -120,6 +120,31 @@ impl CuaSupervisor {
         run.phase = Lease::Issued;
         Ok(true)
     }
+    /// Sweep a due shortcut lease and report the next wakeup for the host
+    /// event loop. A supplied instant can only invalidate authority. All
+    /// positive permission checks still consult the real monotonic clock.
+    pub fn expire_shortcut(&self, at: Instant) -> Result<Option<Duration>> {
+        let mut state = self.state()?;
+        let Some((_, _, sent)) = state.owner.as_ref() else {
+            return Ok(None);
+        };
+        let remaining = (*sent + TTL).saturating_duration_since(at);
+        if !remaining.is_zero() {
+            return Ok(Some(remaining));
+        }
+        // The monitor responds only to increasing seq. Expiring a lease
+        // changes the proof required even if the visible runs are identical.
+        if state
+            .runs
+            .iter()
+            .any(|r| matches!(r.phase, Lease::Waiting | Lease::Issued))
+        {
+            state.update();
+        } else {
+            state.owner = None;
+        }
+        Ok(None)
+    }
     pub fn permitted(&self, id: &CuaRunId) -> Result<bool> {
         let state = self.state()?;
         Ok(state.ready()

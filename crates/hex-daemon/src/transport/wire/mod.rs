@@ -253,7 +253,7 @@ pub(super) use compose::Generator;
 mod streams;
 pub(super) use streams::Streams;
 mod backends;
-pub(super) use backends::Plans;
+pub(super) use backends::{DiscoveryCache, Plans};
 mod notes;
 mod records;
 pub(super) mod sessions;
@@ -292,7 +292,7 @@ impl Kernel {
             }),
             Q::ListBackends { kind_filter } => Ok(R::BackendList {
                 backends: self
-                    .backends(false)?
+                    .backends(true)?
                     .into_iter()
                     .filter(|b| kind_filter.is_none_or(|k| b.kind == k))
                     .map(|mut b| {
@@ -350,7 +350,7 @@ impl Kernel {
                 include_login_shell_path,
             } => {
                 return Ok(A::BackendsProbed {
-                    backends: self.scan(true, include_login_shell_path)?,
+                    backends: self.scan(Some(include_login_shell_path))?,
                     probed_at_ms: now()?,
                 });
             }

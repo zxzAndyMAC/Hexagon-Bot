@@ -1121,9 +1121,18 @@ fn idle_global_snapshot_and_stop_never_claim_success() -> Test {
     assert!(ack.reason.is_some());
     let session_id = p.direct()?;
     p.sub(
-        "idle",
+        "valid-idle",
         StreamTopic::CuaStatus {
             session_id: Some(session_id.clone()),
+        },
+        None,
+    )?;
+    p.epoch()?;
+    // A non-existent session, unlike a valid idle one, is terminal.
+    p.sub(
+        "idle",
+        StreamTopic::CuaStatus {
+            session_id: Some(next_id().into()),
         },
         None,
     )?;
@@ -2162,11 +2171,11 @@ fn export_checks_valid_raw_line_before_uuid_normalization() -> Test {
     let raw = format!("{line}\n");
     assert!(hex_core::SecretRedactor::new().inspect(&raw).is_err());
     std::fs::write(&file, raw)?;
-    assert!(
+    assert_eq!(
         c.call(C::ExportDebugBundle {
             workspace_scope_id: None
-        })?
-        .is_err()
+        })?,
+        Err(ErrorCode::SecretRedactionBlocked)
     );
     assert_eq!(
         std::fs::read_dir(h.path().join(".hexagon/v2/exports"))?.count(),
@@ -2833,4 +2842,411 @@ fn plan_expires_and_cannot_cross_boot_or_staging_change() -> Test {
     assert!(d.client()?.call(changed)?.is_err());
     assert!(!h.path().join(".local/bin/codex").exists());
     d.stop()
+}
+
+fn pinned_host_candidate(dual: bool) -> Test {
+    use hex_daemon::{
+        platform::Agent,
+        transport::{Reply, Request},
+    };
+    let h = home()?;
+    common::compile_agent(h.path(), "codex")?;
+    let host = h.path().join("host-search");
+    std::fs::create_dir(&host)?;
+    let local = h.path().join(".local/bin/devin");
+    let bin = host.join("devin");
+    std::fs::copy(h.path().join(".local/bin/codex"), &bin)?;
+    if dual {
+        std::fs::copy("/usr/bin/true", &local)?;
+    }
+    let d = Daemon::configured(h.path(), false, false, Some(&host))?;
+    let mut c = d.client()?;
+    let pin = C::GuideBackend {
+        backend_id: c.backend("devin")?,
+        action: GuideAction::PinBinaryPath {
+            binary_path: bin.canonicalize()?.display().to_string(),
+        },
+    };
+    assert_eq!(c.call(pin.clone())?, Err(ErrorCode::Unauthorized));
+    let A::BackendsProbed { backends, .. } = c.cmd(C::ProbeAllBackends {
+        include_login_shell_path: true,
+    })?
+    else {
+        return Err("probe".into());
+    };
+    let devin = backends
+        .iter()
+        .find(|b| b.display_name == "devin")
+        .ok_or("devin")?;
+    // A newly signed replacement between the probe and pin must not
+    // inherit the identity of the original observation.
+    std::fs::rename(&bin, host.join("original"))?;
+    std::fs::copy("/usr/bin/true", &bin)?;
+    assert_eq!(d.client()?.call(pin)?, Err(ErrorCode::Unauthorized));
+    std::fs::rename(host.join("original"), &bin)?;
+    let path = bin.canonicalize()?.display().to_string();
+    if dual {
+        assert!(
+            matches!(&devin.orthogonal.installation,InstallationState::Ambiguous{candidate_paths,..} if candidate_paths.contains(&path) && candidate_paths.len()==2)
+        );
+    } else {
+        assert!(
+            matches!(&devin.orthogonal.installation,InstallationState::Available{resolved_path:Some(s),..} if s==&path)
+        );
+    }
+    let guide = |action| C::GuideBackend {
+        backend_id: devin.backend_id.clone(),
+        action,
+    };
+    assert!(
+        matches!(d.client()?.cmd(guide(GuideAction::PinBinaryPath{binary_path:path.clone()}))?,A::BackendGuideResult{result:GuideResult::BinaryPathPinned{resolved_path,..}} if resolved_path==path)
+    );
+    let read = |d: &Daemon| -> Test<InstallationState> {
+        let R::BackendList { backends } =
+            d.client()?.query(Q::ListBackends { kind_filter: None })?
+        else {
+            return Err("list".into());
+        };
+        Ok(backends
+            .into_iter()
+            .find(|b| b.backend_id == devin.backend_id)
+            .ok_or("missing")?
+            .orthogonal
+            .installation)
+    };
+    let fixed = read(&d)?;
+    assert!(
+        matches!(&fixed, InstallationState::Available{resolved_path:Some(s),binary_fingerprint:Some(_),..} if s==&path),
+        "after pin: {fixed:?}"
+    );
+    let mut p = d.client()?;
+    p.sub("pins", StreamTopic::BackendStatus, None)?;
+    let mut found = false;
+    for seq in 1..=backends.len() {
+        let StreamPayload::BackendUpdated { backend } = p.event("pins", seq as u64)? else {
+            return Err("backend".into());
+        };
+        if backend.backend_id == devin.backend_id {
+            assert_eq!(backend.orthogonal.installation, fixed);
+            found = true;
+        }
+    }
+    assert!(found);
+    let id = uuid::Uuid::parse_str(devin.backend_id.as_str())?.try_into()?;
+    let login = guide(GuideAction::StartPtyLogin);
+    assert!(c.call(login.clone())?.is_err());
+    c.send(&Request::Inspect(Agent::Devin, id, true))?;
+    let Reply::Candidates(_, pins) = c.read()? else {
+        return Err("inspect".into());
+    };
+    c.send(&Request::Bind(id, pins[0]))?;
+    assert!(matches!(c.read()?, Reply::Ok));
+    assert!(matches!(
+        c.cmd(login.clone())?,
+        A::BackendGuideResult {
+            result: GuideResult::PtyLoginOpened { .. }
+        }
+    ));
+    c.send(&Request::CloseGuide)?;
+    assert!(matches!(c.read()?, Reply::Ok));
+    d.stop()?;
+    let d = Daemon::configured(h.path(), false, false, Some(&host))?;
+    assert_eq!(read(&d)?, fixed);
+    let A::BackendsProbed { backends, .. } = d.client()?.cmd(C::ProbeAllBackends {
+        include_login_shell_path: false,
+    })?
+    else {
+        return Err("recheck".into());
+    };
+    assert!(
+        backends
+            .iter()
+            .any(|b| b.backend_id == devin.backend_id && b.orthogonal.installation == fixed)
+    );
+    let mut events = d.client()?;
+    events.sub("check", StreamTopic::BackendStatus, None)?;
+    for n in 1..=backends.len() {
+        events.event("check", n as u64)?;
+    }
+    events.epoch()?;
+    let mut c = d.client()?;
+    c.send(&Request::Inspect(Agent::Devin, id, true))?;
+    let Reply::Candidates(_, pins) = c.read()? else {
+        return Err("inspect".into());
+    };
+    c.send(&Request::Bind(id, pins[0]))?;
+    assert!(matches!(c.read()?, Reply::Ok));
+    std::fs::rename(&bin, host.join("retired"))?;
+    std::fs::copy("/usr/bin/true", &bin)?;
+    let invalid = read(&d)?;
+    assert!(!matches!(invalid, InstallationState::Available { .. }));
+    assert!(
+        matches!(events.event("check",backends.len() as u64+1)?,StreamPayload::BackendUpdated{backend} if backend.backend_id==devin.backend_id && backend.orthogonal.installation==invalid)
+    );
+    events.epoch()?;
+    assert!(c.call(login)?.is_err());
+    d.stop()
+}
+#[test]
+fn pinned_host_only_survives_default_scan_until_replaced() -> Test {
+    pinned_host_candidate(false)
+}
+#[test]
+fn pinned_host_version_resolves_ambiguity_until_replaced() -> Test {
+    pinned_host_candidate(true)
+}
+
+fn late_generator_frame(timeout: bool) -> Test {
+    let h = home()?;
+    let (d, mut adapter) = composer_daemon(h.path())?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let mut replies = Peer(adapter.0.try_clone()?);
+    let mut start = |prompt: &str| -> Test<DraftId> {
+        let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request(prompt))? else {
+            return Err("start".into());
+        };
+        let job: serde_json::Value = adapter.read()?;
+        assert_eq!(job["draft_id"], draft_id.as_str());
+        Ok(draft_id)
+    };
+    let a = start("first request")?;
+    p.sub(
+        "a",
+        StreamTopic::ComposeDraft {
+            draft_id: a.clone(),
+        },
+        None,
+    )?;
+    let answer = |id: &DraftId, stage: &str, soul: &str| serde_json::json!({"type":stage,"draft_id":id,"members":[{"name":"Helper","soul":soul}],"rationale":"test adapter"});
+    if timeout {
+        p.0.set_read_timeout(Some(Duration::from_secs(19)))?;
+    } else {
+        replies.send(&answer(&a, "delta", "sk-test-marker-0123456789"))?;
+    }
+    let failed = p.event("a", 1)?;
+    let code = if timeout {
+        ErrorCode::BackendUnavailable
+    } else {
+        ErrorCode::SecretRedactionBlocked
+    };
+    assert!(
+        matches!(&failed,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftFailed{draft_id,error,..}} if *draft_id==a && error.code==code)
+    );
+    assert!(!serde_json::to_string(&failed)?.contains("test-marker"));
+    p.0.set_read_timeout(Some(Duration::from_secs(4)))?;
+    let b = start("second request")?;
+    p.sub(
+        "b",
+        StreamTopic::ComposeDraft {
+            draft_id: b.clone(),
+        },
+        None,
+    )?;
+    replies.send(&answer(&a, "delta", "sk-test-marker-0123456789"))?;
+    replies.send(&answer(&a, "ready", "retired"))?;
+    replies.send(&answer(&b, "delta", "in progress"))?;
+    replies.send(&answer(&b, "ready", "second result"))?;
+    let first = p.event("b", 1)?;
+    assert!(
+        matches!(&first,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftDelta{draft_id,partial,..}} if *draft_id==b && partial.bots[0].soul_markdown=="in progress"),
+        "expected B delta"
+    );
+    assert!(
+        matches!(p.event("b",2)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftReady{draft_id,draft,..}} if draft_id==b && draft.bots[0].soul_markdown=="second result")
+    );
+    p.epoch()?;
+    d.stop()
+}
+#[test]
+fn late_generator_after_bad_delta_does_not_poison_next_job() -> Test {
+    late_generator_frame(false)
+}
+#[test]
+fn late_generator_after_timeout_does_not_poison_next_job() -> Test {
+    late_generator_frame(true)
+}
+
+#[test]
+fn generator_lost_framing_disables_adapter_for_queued_jobs() -> Test {
+    let h = home()?;
+    let (d, mut adapter) = composer_daemon(h.path())?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    for label in ["current", "queued"] {
+        let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request(label))? else {
+            return Err("start".into());
+        };
+        p.sub(label, StreamTopic::ComposeDraft { draft_id }, None)?;
+    }
+    let _: serde_json::Value = adapter.read()?;
+    adapter.0.write_all(&65537u32.to_be_bytes())?;
+    for label in ["current", "queued"] {
+        assert!(
+            matches!(p.event(label,1)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftFailed{error,..}} if error.code==ErrorCode::BackendUnavailable)
+        );
+    }
+    assert_eq!(adapter.0.read(&mut [0u8])?, 0);
+    c.epoch()?;
+    d.stop()
+}
+
+#[test]
+fn idle_cua_subscriptions_follow_first_run_until_completed_or_aborted() -> Test {
+    use hex_daemon::transport::{CuaSupervisor, serve_with_cua};
+    let h = home()?;
+    let root = h.path().join("run");
+    let path = root.join("daemon.sock");
+    let driver = CuaSupervisor::default();
+    let svc = driver.clone();
+    let server = std::thread::spawn(move || serve_with_cua(&root, [42; 32], svc));
+    let mut c = Peer::connect(&path)?;
+    let mut p = Peer::connect(&path)?;
+    let mut watch = Peer::connect(&path)?;
+    let mut all = Peer::connect(&path)?;
+    let session = c.direct()?;
+    let id = next_id();
+    p.sub(&id, StreamTopic::CuaGlobalStatus, None)?;
+    assert_eq!(p.global_event(&id)?.1.active_run_count, 0);
+    for (peer, filter) in [(&mut watch, Some(session.clone())), (&mut all, None)] {
+        peer.sub("run", StreamTopic::CuaStatus { session_id: filter }, None)?;
+        peer.epoch()?;
+    }
+    let mut event_seq = 0;
+    let mut check = |run: &CuaRunId, state: CuaRunState| -> Test {
+        event_seq += 1;
+        for peer in [&mut watch, &mut all] {
+            assert!(
+                matches!(peer.event("run",event_seq)?,StreamPayload::CuaUpdated{snapshot} if snapshot.session_id==session && snapshot.cua_run_id==*run && snapshot.state==state)
+            );
+        }
+        Ok(())
+    };
+    for stop in [false, true] {
+        let run = driver.prepare(
+            session.clone(),
+            CuaTarget::MacOsApp {
+                bundle_id: "test".into(),
+                app_name: "Fixture".into(),
+                window_id: 1.into(),
+            },
+        )?;
+        check(&run, CuaRunState::PausedForDecision)?;
+        let (seq, s) = p.global_event(&id)?;
+        assert!(p.ack(&id, seq, s.instance_epoch, true)?);
+        assert!(driver.admit(&run)?);
+        c.cmd(C::ControlCuaRun {
+            cua_run_id: run.clone(),
+            action: CuaControlAction::Resume,
+        })?;
+        let (seq, s) = p.global_event(&id)?;
+        assert!(p.ack(&id, seq, s.instance_epoch, true)?);
+        check(&run, CuaRunState::RunningBackground)?;
+        assert!(driver.permitted(&run)?);
+        if stop {
+            let ack = c.stop_cua(Some(session.clone()))?;
+            assert_eq!(ack.outcome, CuaStopOutcome::Draining);
+            assert!(!driver.permitted(&run)?);
+            check(&run, CuaRunState::PausedForDecision)?;
+            let (seq, s) = p.global_event(&id)?;
+            assert!(p.ack(&id, seq, s.instance_epoch, true)?);
+            assert!(!driver.permitted(&run)?);
+        }
+        driver.cleanup(&run, ProcessCleanupStatus::Confirmed)?;
+        assert!(!driver.permitted(&run)?);
+        check(
+            &run,
+            if stop {
+                CuaRunState::Aborted
+            } else {
+                CuaRunState::Completed
+            },
+        )?;
+        assert_eq!(p.global_event(&id)?.1.active_run_count, 0);
+        p.epoch()?;
+    }
+    watch.epoch()?;
+    all.epoch()?;
+    c.send(&"Shutdown")?;
+    assert_eq!(c.read::<String>()?, "Ok");
+    server.join().map_err(|_| "shutdown")??;
+    Ok(())
+}
+
+#[test]
+fn active_shortcut_expiry_reissues_challenge_without_renewing_old_permission() -> Test {
+    use hex_daemon::transport::{CuaSupervisor, serve_with_cua};
+    let h = home()?;
+    let root = h.path().join("run");
+    let path = root.join("daemon.sock");
+    let driver = CuaSupervisor::default();
+    let svc = driver.clone();
+    let server = std::thread::spawn(move || serve_with_cua(&root, [42; 32], svc));
+    let mut c = Peer::connect(&path)?;
+    let mut p = Peer::connect(&path)?;
+    let session = c.direct()?;
+    let run = driver.prepare(
+        session.clone(),
+        CuaTarget::MacOsApp {
+            bundle_id: "test".into(),
+            app_name: "Fixture".into(),
+            window_id: 1.into(),
+        },
+    )?;
+    let id = next_id();
+    p.sub(&id, StreamTopic::CuaGlobalStatus, None)?;
+    let (seq, s) = p.global_event(&id)?;
+    assert!(p.ack(&id, seq, s.instance_epoch, true)?);
+    assert!(driver.admit(&run)?);
+    c.cmd(C::ControlCuaRun {
+        cua_run_id: run.clone(),
+        action: CuaControlAction::Resume,
+    })?;
+    let (seq, s) = p.global_event(&id)?;
+    assert!(p.ack(&id, seq, s.instance_epoch, true)?);
+    assert!(driver.permitted(&run)?);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(p.ack(&id, seq, s.instance_epoch, true)?);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!driver.permitted(&run)?);
+    let (next, same) = p.global_event(&id)?;
+    assert!(next > seq);
+    assert_eq!(same, s);
+    assert!(!p.ack(&id, seq, s.instance_epoch, true)?);
+    assert!(!driver.permitted(&run)?);
+    assert!(p.ack(&id, next, s.instance_epoch, true)?);
+    assert!(driver.permitted(&run)?);
+    // Advance just the expiry sweep through a second deadline, without
+    // changing the process clock or granting a longer proof lifetime.
+    let now = Instant::now();
+    let remaining = driver.expire_shortcut(now)?.ok_or("lease")?;
+    assert!(remaining <= Duration::from_secs(2));
+    let end = now + remaining;
+    assert_eq!(
+        driver.expire_shortcut(end - Duration::from_nanos(1))?,
+        Some(Duration::from_nanos(1))
+    );
+    assert!(driver.permitted(&run)?);
+    assert_eq!(driver.expire_shortcut(end)?, None);
+    assert!(!driver.permitted(&run)?);
+    let (third, still_active) = p.global_event(&id)?;
+    assert!(third > next);
+    assert_eq!(still_active, s);
+    assert!(!p.ack(&id, next, s.instance_epoch, true)?);
+    assert!(p.ack(&id, third, s.instance_epoch, true)?);
+    assert!(driver.permitted(&run)?);
+    assert_eq!(c.stop_cua(Some(session))?.outcome, CuaStopOutcome::Draining);
+    assert!(!driver.permitted(&run)?);
+    let (n, paused) = p.global_event(&id)?;
+    assert_eq!(paused.active_runs[0].state, CuaRunState::PausedForDecision);
+    assert!(p.ack(&id, n, s.instance_epoch, true)?);
+    assert!(!driver.permitted(&run)?);
+    driver.cleanup(&run, ProcessCleanupStatus::Confirmed)?;
+    assert_eq!(p.global_event(&id)?.1.active_run_count, 0);
+    assert_eq!(driver.expire_shortcut(end + Duration::from_secs(60))?, None);
+    p.epoch()?;
+    c.send(&"Shutdown")?;
+    assert_eq!(c.read::<String>()?, "Ok");
+    server.join().map_err(|_| "shutdown")??;
+    Ok(())
 }
