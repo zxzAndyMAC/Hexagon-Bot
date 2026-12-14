@@ -453,7 +453,7 @@ if [[ "$BUILD_MODE" == "workspace" ]]; then
   log "Building release hex-daemon (arm64)..."
   (
     cd "$REPO_ROOT"
-    nice -n 15 cargo build -p hex-daemon --release --locked "${CARGO_TARGET_ARGS[@]}"
+    nice -n 15 cargo build -p hex-daemon --release --locked ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
   )
   BUILT_DAEMON="$RESOLVED_CARGO_TARGET_DIR/$CARGO_RELEASE_SUBDIR/hex-daemon"
   [[ -f "$BUILT_DAEMON" ]] || die "Built hex-daemon not found at: $BUILT_DAEMON"
@@ -473,7 +473,7 @@ if [[ "$BUILD_MODE" == "workspace" ]]; then
   (
     cd "$REPO_ROOT"
     nice -n 15 env HEX_BUNDLED_DAEMON_SHA256="$DAEMON_SHA256" \
-      cargo build -p hex-desktop --release --features custom-protocol --locked "${CARGO_TARGET_ARGS[@]}"
+      cargo build -p hex-desktop --release --features custom-protocol --locked ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
   )
   BUILT_DESKTOP="$RESOLVED_CARGO_TARGET_DIR/$CARGO_RELEASE_SUBDIR/hex-desktop"
   [[ -f "$BUILT_DESKTOP" ]] || die "Built hex-desktop not found at: $BUILT_DESKTOP"
