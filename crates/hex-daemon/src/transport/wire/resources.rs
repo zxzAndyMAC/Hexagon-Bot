@@ -8,8 +8,14 @@ pub(in crate::transport) struct Resources {
     pub(in crate::transport) browser: browser::Browser,
     pub(super) principal: std::sync::OnceLock<Session>,
     pub(super) trees: worktrees::Trees,
-    paths: Mutex<HashMap<WorkspaceScopeId, (PathBuf, String)>>,
+    // One Git memory scope can have several explicitly picked directories.
+    // Only the last selection supplies the PTY/SCM working directory.
+    paths: Mutex<HashMap<WorkspaceScopeId, Picks>>,
     pub(super) terminals: terminal::Pool,
+}
+struct Picks {
+    generation: String,
+    directories: Vec<PathBuf>,
 }
 impl Resources {
     pub(super) fn remember(
@@ -18,10 +24,17 @@ impl Resources {
         path: PathBuf,
         generation: String,
     ) -> Result<()> {
-        self.paths
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .insert(id.clone(), (path, generation));
+        let mut paths = self.paths.lock().map_err(|_| Error::Stopped)?;
+        let picks = paths.entry(id.clone()).or_insert_with(|| Picks {
+            generation: generation.clone(),
+            directories: vec![],
+        });
+        if picks.generation != generation {
+            picks.directories.clear();
+            picks.generation = generation;
+        }
+        picks.directories.retain(|p| p != &path);
+        picks.directories.push(path);
         Ok(())
     }
     pub(super) fn revoke(
@@ -34,7 +47,9 @@ impl Resources {
             .paths
             .lock()
             .map_err(|_| Error::Stopped)
-            .map(|mut paths| paths.retain(|key, (_, g)| key != id || g != generation));
+            .map(|mut paths| {
+                paths.retain(|key, picks| key != id || picks.generation != generation)
+            });
         let trees = self.trees.revoke(id, generation);
         let terminals = self.terminals.revoke(id, generation, check);
         let browser = self.browser.revoke(id, generation);
@@ -80,6 +95,56 @@ impl Kernel {
             })
         })
     }
+    pub(super) fn picked_scopes(&self) -> Result<Vec<WorkspaceScopeId>> {
+        let mut ids = self
+            .resources
+            .paths
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        Ok(ids)
+    }
+    pub(super) fn skill_paths(&self, owner: &Owner) -> Result<Vec<PathBuf>> {
+        let scope = owner.scope.clone().ok_or(Error::Denied)?;
+        let generation = owner.generation.clone().ok_or(Error::Denied)?;
+        let paths = self
+            .resources
+            .paths
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get(&scope)
+            .filter(|p| p.generation == generation)
+            .map(|p| p.directories.clone())
+            .ok_or(Error::Denied)?;
+        let mut valid = vec![];
+        for path in paths {
+            // A checkout can have been reclaimed or replaced since selection.
+            // Never follow an alias or transfer a grant to a new inode.
+            if path.canonicalize().ok().as_ref() != Some(&path) || !workspace::allowed(&path)? {
+                continue;
+            }
+            let fingerprint = workspace::fingerprint(&path)?;
+            let (id, g) = (scope.clone(), generation.clone());
+            if self
+                .store
+                .db
+                .call(move |db| workspace::selected(db, &id, &g, &fingerprint))?
+                && crate::memory::WorkspaceScope::resolve(Some(&path))?
+                    .id()
+                    .as_deref()
+                    == Some(scope.as_str())
+            {
+                valid.push(path)
+            }
+        }
+        if valid.is_empty() {
+            return Err(Error::Denied);
+        }
+        Ok(valid)
+    }
     pub(super) fn directory(&self, id: &WorkspaceScopeId) -> Result<PathBuf> {
         let (path, expected) = self
             .resources
@@ -87,7 +152,7 @@ impl Kernel {
             .lock()
             .map_err(|_| Error::Stopped)?
             .get(id)
-            .cloned()
+            .and_then(|p| Some((p.directories.last()?.clone(), p.generation.clone())))
             .ok_or(Error::Denied)?;
         let fingerprint = workspace::fingerprint(&path)?;
         let id = id.clone();

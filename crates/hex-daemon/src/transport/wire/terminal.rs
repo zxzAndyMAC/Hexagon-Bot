@@ -77,6 +77,9 @@ impl Pool {
 
 #[derive(Default)]
 struct Log {
+    // The frozen protocol sends the summary only at start. Retain its
+    // final state with the replayable exit, independent of command hints.
+    summary: Option<PtySessionSummary>,
     head: u64,
     bytes: usize,
     events: VecDeque<(u64, E, usize)>,
@@ -193,12 +196,19 @@ impl Log {
     ) -> Result<()> {
         let (phase, status_text, truncated, exit_code, command_label) = match e {
             Event::Status(v) => {
-                let text = format!("{} {}", v.state, v.update.status_text());
+                let phase = if v.state == "done" {
+                    Osc7501CommandPhase::CommandCompleted
+                } else {
+                    Osc7501CommandPhase::StatusUpdate
+                };
+                let text = format!("{} {}", v.state, v.update.status_text())
+                    .trim_end()
+                    .to_owned();
                 if redact.inspect(&text).is_err() || redact.inspect(&v.title).is_err() {
                     return Ok(());
                 }
                 (
-                    Osc7501CommandPhase::StatusUpdate,
+                    phase,
                     text,
                     v.update.was_truncated(),
                     None,
@@ -295,8 +305,9 @@ fn monitor(
 ) -> Result<()> {
     let mut line = PendingLine::default();
     let redact = hex_core::SecretRedactor::new();
-    loop {
-        let frame = if stop.load(Ordering::Acquire) {
+    let stopped_by_host = loop {
+        let stopping = stop.load(Ordering::Acquire);
+        let frame = if stopping {
             None
         } else {
             match p.next_frame(Duration::from_millis(50)) {
@@ -310,7 +321,7 @@ fn monitor(
         let Some(frame) = frame else {
             line.feed("", true, &mut ready, &mut l, &id, &redact)?;
             l.text(&id, &ready, 0)?;
-            break;
+            break stopping;
         };
         let text = std::str::from_utf8(&frame.text).map_err(|_| Error::Invalid)?;
         let mut start = 0;
@@ -342,7 +353,7 @@ fn monitor(
         l.text(&id, &ready, 0)?;
         drop(l);
         changes.notify();
-    }
+    };
     let report = p.stop()?;
     let cleanup = match report.group_cleanup {
         crate::platform::Cleanup::Confirmed => Cleanup::Confirmed,
@@ -351,10 +362,23 @@ fn monitor(
     };
     let mut l = log.lock().map_err(|_| Error::Stopped)?;
     let seq = safe(l.head + 1)?;
+    // A shell can trap TERM and return success. Once the monitor chose
+    // cancellation, the numeric wait status no longer describes completion.
+    // A later stop on an already observed natural EOF cannot rewrite it.
+    let code = report.leader_exit.and_then(|e| e.code());
+    let summary = l.summary.as_mut().ok_or(Error::Stopped)?;
+    summary.state = if stopped_by_host || code.is_none() {
+        PtySessionState::Terminated
+    } else {
+        PtySessionState::Exited
+    };
+    let exit_code = (summary.state == PtySessionState::Exited)
+        .then_some(code)
+        .flatten();
     l.push(E::Exited {
         pty_session_id: id,
         seq,
-        exit_code: report.leader_exit.and_then(|e| e.code()),
+        exit_code,
         cleanup,
         timestamp_ms: now()?,
     })?;
@@ -448,7 +472,10 @@ impl Kernel {
                 let terminal = Terminal::managed(&cwd, dimensions)?;
                 let input = terminal.input()?;
                 let stop = Arc::new(AtomicBool::new(false));
-                let log = Arc::new(Mutex::new(Log::default()));
+                let log = Arc::new(Mutex::new(Log {
+                    summary: Some(pty.clone()),
+                    ..Log::default()
+                }));
                 if self.owner(s, owner.session.clone(), owner.scope.clone())? != owner {
                     return Err(Error::Denied);
                 }
@@ -535,7 +562,10 @@ impl Kernel {
                 dimensions,
             } => {
                 size(dimensions)?;
-                self.job(s, &pty_session_id)?.input.resize(dimensions)?;
+                let job = self.job(s, &pty_session_id)?;
+                job.input.resize(dimensions)?;
+                let mut log = job.log.lock().map_err(|_| Error::Stopped)?;
+                log.summary.as_mut().ok_or(Error::Stopped)?.dimensions = dimensions;
                 Ok(A::PtySessionResized {
                     pty_session_id,
                     dimensions,

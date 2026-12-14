@@ -323,12 +323,17 @@ fn answer<T>(
 ) -> ServerFrame {
     match result {
         Ok(value) => ok(id, value),
+        Err(Error::Public(code, message)) => ServerFrame::Error {
+            request_id: Some(id),
+            subscription_id: None,
+            error: ProtocolError::new(code, message),
+        },
         Err(e) => failure(Some(id), None, code(e)),
     }
 }
 fn code(e: Error) -> ErrorCode {
     match e {
-        Error::Rpc(c) => c,
+        Error::Rpc(c) | Error::Public(c, _) => c,
         Error::Invalid => ErrorCode::ValidationFailed,
         Error::Stale => ErrorCode::Conflict,
         Error::Denied => ErrorCode::Unauthorized,
@@ -340,6 +345,12 @@ fn code(e: Error) -> ErrorCode {
 impl Kernel {
     fn query(&self, s: &Session, q: Q, runtime: &super::Runtime<'_>) -> Result<R> {
         match q {
+            Q::ReadBrowserFrameChunk {
+                session_id,
+                sequence,
+                offset,
+                max_bytes,
+            } => self.frame_chunk(s, session_id, sequence, offset, max_bytes),
             Q::GetBrowserFrameSummary { session_id } => {
                 let (_, event) = self.browser_status(s, &session_id)?;
                 Ok(R::BrowserFrameSummary {

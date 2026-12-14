@@ -281,3 +281,30 @@ fn history_checks_parent_mode_and_preserves_private_wal_on_reopen() -> Test {
     assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o644);
     Ok(())
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 1024, rng_seed: proptest::test_runner::RngSeed::Fixed(0x7501_d00e), ..Default::default() })]
+    #[test]
+    fn completion_suffix_is_exact_and_independent_of_fragmentation(
+        step in 1usize..32, st in any::<bool>(),
+        code in prop_oneof![Just(None), (0i32..256).prop_map(Some), (-1000i32..1000).prop_map(Some)]
+    ) {
+        let end=if st {"\x1b\\"}else{"\x07"};
+        let suffix=code.map_or_else(String::new,|v|format!(";{v}"));
+        let bytes=format!("\x1b]7501;done{suffix}{end}\x1b]7501;done;X{end}X");
+        let mut d=Decoder::default();
+        let mut text=vec![];
+        let mut events=vec![];
+        for chunk in bytes.as_bytes().chunks(step) {
+            let frame=d.feed(chunk,LogicalTime::new(1));
+            text.extend(frame.text);
+            events.extend(frame.events);
+        }
+        prop_assert_eq!(text,b"X");
+        match code {
+            None => prop_assert!(matches!(&events[..],[Event::Status(s)] if s.state=="done" && s.progress.is_none() && s.title.is_empty())),
+            Some(n) if (0..=255).contains(&n) => prop_assert!(matches!(&events[..],[Event::Finished(v)] if i32::from(*v)==n)),
+            _ => prop_assert!(events.is_empty()),
+        }
+    }
+}

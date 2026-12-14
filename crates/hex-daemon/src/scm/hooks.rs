@@ -5,6 +5,8 @@ use std::{io::Read, os::unix::fs::OpenOptionsExt, time::Instant};
 pub enum Action {
     Push(String),
     Setup(PathBuf),
+    /// A UI checkout label names a review, never an executable path.
+    ReviewSetup,
 }
 pub struct HookPlan {
     action: Action,
@@ -244,6 +246,10 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
             }
             cmd.remote = Some(remote.clone());
         }
+        Action::ReviewSetup => {
+            // No implicit script discovery or execution from a branch name.
+            // An empty repository inventory is still a valid SHA-256 preview.
+        }
         Action::Setup(script) => {
             if script.is_absolute()
                 || script
@@ -287,6 +293,9 @@ impl Worktrees<'_> {
         executor: impl FnOnce(Invocation) -> Result<T>,
     ) -> Result<T> {
         self.mutate(c, GitMutationKind::CheckoutBranch, None, || {
+            if !self.selected(c)? || matches!(plan.action, Action::ReviewSetup) {
+                return Err(Error::Denied);
+            }
             let (observed, mut cmd) = scan(c, &plan.action)?;
             if c.subject != plan.subject
                 || c.spec.worktree_id() != plan.tree

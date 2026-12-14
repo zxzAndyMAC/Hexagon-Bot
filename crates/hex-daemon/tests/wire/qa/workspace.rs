@@ -1,0 +1,259 @@
+use super::*;
+
+fn skill(base: &Path, name: &str) -> Test<PathBuf> {
+    let root = base.join("skills").join(name);
+    fs::create_dir_all(&root)?;
+    let file = root.join("SKILL.md");
+    fs::write(
+        &file,
+        format!("---\nname: {name}\ndescription: Offline review\n---\nReview only"),
+    )?;
+    Ok(file)
+}
+fn skills(
+    d: &Daemon,
+    scope: Option<&WorkspaceScopeId>,
+    bot: Option<&BotId>,
+) -> Test<Vec<SkillManifestSummary>> {
+    let R::SkillCatalog { manifests, .. } = d.client()?.query(Q::ListSkills {
+        workspace_scope_id: scope.cloned(),
+        bot_id: bot.cloned(),
+    })?
+    else {
+        return Err("catalog".into());
+    };
+    Ok(manifests)
+}
+#[test]
+fn qa_skill_roots() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    let data = h.path().join(".hexagon/v2");
+    let d = desktop(h.path())?;
+    let bot = d.client()?.bots()?.remove(0).bot_id;
+    skill(&data, "qa-shared")?;
+    skill(&data.join("bots").join(bot.as_str()), "qa-bot")?;
+    skill(&main.join(".hexagon"), "qa-local")?;
+    let plain = project(&h)?;
+    skill(&plain.join(".hexagon"), "qa-local")?;
+    skill(&h.path().join("unbound/.hexagon"), "qa-hidden")?;
+    assert_eq!(skills(&d, None, None)?.len(), 1);
+    let w = pick(&d, &main)?;
+    let a = w.scope_id().ok_or("main")?;
+    let id = create_tree(&d, a)?;
+    let path = fs::read_dir(h.path().join(".hexagon-worktrees"))?
+        .next()
+        .ok_or("tree")??
+        .path();
+    skill(&path.join(".hexagon"), "qa-tree")?;
+    let before = skills(&d, None, None)?;
+    writeln!(
+        std::io::stderr(),
+        "global and picked: {:?}",
+        before.iter().map(|m| &m.name).collect::<Vec<_>>()
+    )?;
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().any(|m| m.name == "qa-local"
+        && matches!(&m.scope,SkillScope::Workspace{workspace_scope_id} if workspace_scope_id==a)));
+    assert_eq!(pick(&d, &path)?.scope_id(), Some(a));
+    assert!(
+        trees(&mut d.client()?, a)?
+            .iter()
+            .any(|t| t.worktree_id == id)
+    );
+    let b = pick(&d, &plain)?.scope_id().ok_or("plain")?.clone();
+    let all = skills(&d, None, None)?;
+    assert_eq!(all.len(), 4);
+    assert_eq!(all.iter().filter(|m| m.name == "qa-local").count(), 2);
+    assert!(
+        all.iter()
+            .all(|m| m.name != "qa-hidden" && m.name != "qa-bot")
+    );
+    assert_eq!(skills(&d, Some(a), None)?.len(), 3);
+    assert_eq!(skills(&d, Some(&b), None)?.len(), 2);
+    assert_eq!(skills(&d, None, Some(&bot))?.len(), 5);
+    let item = all
+        .iter()
+        .find(|m| m.name == "qa-tree")
+        .ok_or("tree skill")?;
+    let attach = |scope| C::BindBotSkill {
+        bot_id: bot.clone(),
+        workspace_scope_id: scope,
+        skill_name: item.name.clone(),
+        content_digest: item.content_digest.clone(),
+        credential_ref: None,
+    };
+    assert_eq!(
+        d.client()?.call(attach(Some(b.clone())))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    assert_eq!(
+        d.client()?.call(attach(None))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    d.client()?.cmd(attach(Some(a.clone())))?;
+    d.client()?.cmd(C::UnbindWorkspace {
+        workspace_scope_id: a.clone(),
+    })?;
+    assert_eq!(skills(&d, None, None)?.len(), 2);
+    refused(
+        &d,
+        Q::ListSkills {
+            workspace_scope_id: Some(a.clone()),
+            bot_id: None,
+        },
+        ErrorCode::Unauthorized,
+    )?;
+    assert_eq!(
+        d.client()?.call(attach(Some(a.clone())))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    let foreign = home()?;
+    let other = desktop(foreign.path())?;
+    assert!(skills(&other, None, None)?.is_empty());
+    refused(
+        &other,
+        Q::ListSkills {
+            workspace_scope_id: Some(b.clone()),
+            bot_id: None,
+        },
+        ErrorCode::Unauthorized,
+    )?;
+    other.stop()?;
+    fs::rename(&plain, h.path().join("old"))?;
+    skill(&plain.join(".hexagon"), "qa-imposter")?;
+    assert_eq!(skills(&d, None, None)?.len(), 1);
+    assert!(skills(&d, Some(&b), None).is_err());
+    d.stop()
+}
+fn label(scope: &WorkspaceScope) -> Test<&str> {
+    match scope {
+        WorkspaceScope::GitRepo { display_name, .. }
+        | WorkspaceScope::Directory { display_name, .. } => Ok(display_name),
+        _ => Err("no name".into()),
+    }
+}
+#[test]
+fn qa_picker_labels() -> Test {
+    let h = home()?;
+    let d = desktop(h.path())?;
+    let parent = h.path().join("hidden-parent");
+    fs::create_dir(&parent)?;
+    let main = repo(&parent)?;
+    fs::rename(main, parent.join("qa-git"))?;
+    let mut saved = vec![];
+    for name in [
+        "qa-git",
+        "plain",
+        "中文目录",
+        "token-unsafe",
+        "bad\u{202e}name",
+        "private-folder",
+        "dot.env",
+    ] {
+        let path = parent.join(name);
+        fs::create_dir_all(&path)?;
+        let scope = pick(&d, &path)?;
+        let encoded = serde_json::to_string(&scope)?;
+        assert!(!encoded.contains("hidden-parent"));
+        assert_eq!(scope.scope_id(), resolved(&path)?.scope_id());
+        if matches!(name, "qa-git" | "plain" | "中文目录") {
+            assert_eq!(label(&scope)?, name);
+        } else {
+            assert!(!encoded.contains(name));
+            assert_eq!(label(&scope)?.len(), 12);
+        }
+        let id = session(&d, scope.clone())?;
+        assert_eq!(d.client()?.load(&id)?.summary.workspace, scope);
+        saved.push(scope);
+    }
+    d.stop()?;
+    let d = desktop(h.path())?;
+    let R::BoundWorkspaces { workspaces } = d.client()?.query(Q::ListBoundWorkspaces)? else {
+        return Err("list".into());
+    };
+    assert!(saved.iter().all(|s| workspaces.contains(s)));
+    d.stop()
+}
+#[test]
+fn qa_count_receipt_delta_and_history() -> Test {
+    let h = home()?;
+    let d = desktop(h.path())?;
+    let mut c = d.client()?;
+    let id = c.direct()?;
+    for empty in ["", " \n"] {
+        assert_eq!(
+            c.call(send_text(&id, empty))?,
+            Err(ErrorCode::ValidationFailed)
+        );
+    }
+    assert!(c.load(&id)?.entries.is_empty());
+    for (text, expected) in [
+        ("Hi", "1 word · 2 characters"),
+        ("中", "1 word · 1 character"),
+        ("A B", "2 words · 3 characters"),
+    ] {
+        let id = c.direct()?;
+        let mut p = d.client()?;
+        p.sub("count", timeline(&id), None)?;
+        c.chat(&id, text)?;
+        let events = p.turn("count", 1)?;
+        let StreamDeltaEvent::ToolEvent { receipt, .. } = &events[1] else {
+            return Err("receipt".into());
+        };
+        let StreamDeltaEvent::TextDelta { delta, .. } = &events[2] else {
+            return Err("delta".into());
+        };
+        let snap = c.load(&id)?;
+        let TimelineEntryKind::AssistantMessage {
+            text: reply,
+            tool_receipts,
+            ..
+        } = &snap.entries[1].kind
+        else {
+            return Err("reply".into());
+        };
+        writeln!(
+            std::io::stderr(),
+            "input={text}, receipt={}, delta={delta}, saved={reply}",
+            receipt.summary
+        )?;
+        assert_eq!(receipt.summary, expected);
+        assert_eq!(tool_receipts.as_slice(), std::slice::from_ref(receipt));
+        assert!(delta.contains(expected));
+        assert_eq!(reply, delta);
+    }
+    d.stop()
+}
+
+#[test]
+fn qa_skill_manifest_links_and_permissions() -> Test {
+    use std::os::unix::fs::PermissionsExt;
+    let h = home()?;
+    let d = desktop(h.path())?;
+    let path = project(&h)?;
+    let source = skill(&path.join(".hexagon"), "qa-local")?;
+    let w = pick(&d, &path)?;
+    let scope = w.scope_id().ok_or("scope")?;
+    assert_eq!(skills(&d, Some(scope), None)?.len(), 1);
+    let parent = path.join(".hexagon");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777))?;
+    assert!(skills(&d, Some(scope), None).is_err());
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o666))?;
+    assert!(skills(&d, Some(scope), None).is_err());
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600))?;
+    let other = h.path().join("outside");
+    fs::hard_link(&source, &other)?;
+    assert!(skills(&d, Some(scope), None).is_err());
+    fs::remove_file(&other)?;
+    fs::rename(&source, &other)?;
+    std::os::unix::fs::symlink(&other, &source)?;
+    assert!(skills(&d, Some(scope), None).is_err());
+    fs::remove_file(&source)?;
+    fs::rename(&other, &source)?;
+    fs::rename(path.join(".hexagon"), &other)?;
+    std::os::unix::fs::symlink(&other, path.join(".hexagon"))?;
+    assert!(skills(&d, Some(scope), None).is_err());
+    d.stop()
+}

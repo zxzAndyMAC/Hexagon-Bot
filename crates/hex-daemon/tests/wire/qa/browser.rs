@@ -1,0 +1,592 @@
+use super::*;
+
+fn capture(d: &Daemon, id: &SessionId) -> Test<BrowserFrameSummary> {
+    let A::BrowserFrameCaptured { frame } = d.client()?.cmd(C::CaptureBrowserFrame {
+        session_id: id.clone(),
+    })?
+    else {
+        return Err("capture".into());
+    };
+    Ok(frame)
+}
+
+fn chunk(id: &SessionId, sequence: SafeU64, offset: u64, n: u64) -> Test<Q> {
+    Ok(Q::ReadBrowserFrameChunk {
+        session_id: id.clone(),
+        sequence,
+        offset: SafeU64::new(offset)?,
+        max_bytes: SafeU64::new(n)?,
+    })
+}
+
+fn open(d: &Daemon, id: &SessionId, v: BrowserViewport) -> Test {
+    let mut c = d.client()?;
+    c.0.set_read_timeout(Some(Duration::from_secs(20)))?;
+    assert!(
+        matches!(c.cmd(C::OpenBrowserSession{session_id:id.clone(),viewport:Some(v)})?,A::BrowserSessionOpened{viewport,state:BrowserSessionLifecycleState::Ready,..} if viewport==v)
+    );
+    Ok(())
+}
+fn page(d: &Daemon, id: &SessionId) -> Test {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}/demo-app", listener.local_addr()?);
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            if let Ok((mut io, _)) = listener.accept() {
+                io.set_nonblocking(false)?;
+                io.set_read_timeout(Some(Duration::from_millis(300)))?;
+                let mut buf = [0; 8192];
+                if io
+                    .read(&mut buf)
+                    .is_ok_and(|n| buf[..n].starts_with(b"GET /demo-app "))
+                {
+                    let mut body="<!doctype html><title>Offline QA</title><button>Review local draft</button><button>Inspect draft</button><h1>Release review</h1>".to_owned();
+                    for n in 0..130 {
+                        body.push_str(&format!("Review line {n} | ABC xyz {} ", n * n));
+                    }
+                    write!(
+                        io,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )?;
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err(std::io::ErrorKind::TimedOut.into())
+    });
+    let result = d.client()?.call(C::NavigateBrowser {
+        session_id: id.clone(),
+        action: BrowserNavigationAction::Navigate { url },
+    });
+    server.join().map_err(|_| "http")??;
+    assert!(matches!(
+        result?,
+        Ok(A::BrowserNavigated {
+            outcome_unknown: false,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn qa_browser_open() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    // Keep a real, independent, pre-installed bundle on the same
+    // volume as the approved download. No link or service injection.
+    let h = tempfile::tempdir()?;
+    let data = h.path().join(".hexagon/v2");
+    fs::create_dir_all(&data)?;
+    assert!(
+        Command::new("/bin/cp")
+            .arg("-cR")
+            .arg(app)
+            .arg(&data)
+            .status()?
+            .success()
+    );
+    let start = Instant::now();
+    let d = desktop(h.path())?;
+    d.client()?.epoch()?;
+    writeln!(std::io::stderr(), "desktop auth {:?}", start.elapsed())?;
+    assert!(start.elapsed() < Duration::from_secs(3));
+    for bound in [false, true] {
+        let w = if bound {
+            pick(&d, &project(&h)?)?
+        } else {
+            WorkspaceScope::Unbound
+        };
+        let id = session(&d, w.clone())?;
+        let mut watch = d.client()?;
+        watch.sub(
+            "frames",
+            StreamTopic::BrowserStatus {
+                session_id: id.clone(),
+            },
+            None,
+        )?;
+        assert!(
+            matches!(watch.event("frames",1)?,StreamPayload::BrowserStatus{event} if event.state==BrowserSessionLifecycleState::Closed)
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let url = format!("http://{}/demo-app", listener.local_addr()?);
+        let mut c = d.client()?;
+        let req = RequestId::from(uuid::Uuid::now_v7().to_string());
+        c.send(&ClientFrame::Command {
+            request_id: req.clone(),
+            command: C::OpenBrowserSession {
+                session_id: id.clone(),
+                viewport: Some(BrowserViewport {
+                    width: 1280,
+                    height: 800,
+                    dpr_milli: 2000,
+                }),
+            },
+        })?;
+        let failure: ServerFrame = c.read()?;
+        writeln!(std::io::stderr(), "{}", serde_json::to_string(&failure)?)?;
+        assert!(
+            matches!(failure,ServerFrame::Error{request_id:Some(r),error,..} if r==req&&error.code==ErrorCode::ValidationFailed&&error.message.contains("4,000,000"))
+        );
+        assert_eq!(
+            d.client()?.call(C::NavigateBrowser {
+                session_id: id.clone(),
+                action: BrowserNavigationAction::Navigate { url }
+            })?,
+            Err(ErrorCode::BrowserUnavailable)
+        );
+        assert!(matches!(
+            d.client()?.query(Q::GetBrowserFrameSummary {
+                session_id: id.clone()
+            })?,
+            R::BrowserFrameSummary {
+                state: BrowserSessionLifecycleState::Closed,
+                frame: None,
+                ..
+            }
+        ));
+        assert!(listener.accept().is_err());
+        assert!(children(d.0.id())?.is_empty());
+        gone(&[], &data.join("run"))?;
+        let v = BrowserViewport {
+            width: 1280,
+            height: 750,
+            dpr_milli: 2000,
+        };
+        // The rejected Open must not spend a dispatch reservation.
+        // Reuse even its request ID on a different authenticated socket.
+        let mut retry = d.client()?;
+        retry.0.set_read_timeout(Some(Duration::from_secs(20)))?;
+        retry.send(&ClientFrame::Command {
+            request_id: req.clone(),
+            command: C::OpenBrowserSession {
+                session_id: id.clone(),
+                viewport: Some(v),
+            },
+        })?;
+        assert!(
+            matches!(retry.read()?,ServerFrame::CommandAck{request_id,result:A::BrowserSessionOpened{session_id,viewport,state:BrowserSessionLifecycleState::Ready}} if request_id==req && session_id==id && viewport==v)
+        );
+        drop(retry);
+        let mut meta = d.client()?;
+        let mut diag = d.client()?;
+        let summary = Q::GetBrowserFrameSummary {
+            session_id: id.clone(),
+        };
+        let diagnostics = Q::GetBrowserDiagnostics {
+            session_id: id.clone(),
+            limit: Some(128),
+        };
+        meta.send(&ClientFrame::Query {
+            request_id: "summary".into(),
+            query: summary,
+        })?;
+        diag.send(&ClientFrame::Query {
+            request_id: "diagnostics".into(),
+            query: diagnostics,
+        })?;
+        assert!(matches!(
+            meta.read()?,
+            ServerFrame::QueryResult {
+                result: R::BrowserFrameSummary {
+                    frame: None,
+                    state: BrowserSessionLifecycleState::Ready,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            diag.read()?,
+            ServerFrame::QueryResult {
+                result: R::BrowserDiagnostics { .. },
+                ..
+            }
+        ));
+        let initial = capture(&d, &id)?;
+        page(&d, &id)?;
+        refused(
+            &d,
+            chunk(&id, initial.frame_id.sequence, 0, 1)?,
+            ErrorCode::NotFound,
+        )?;
+        let frame = capture(&d, &id)?;
+        assert_eq!(frame.viewport, v);
+        let old = chunk(&id, frame.frame_id.sequence, 0, 1)?;
+        let close = C::CloseBrowserSession {
+            session_id: id.clone(),
+        };
+        d.client()?.cmd(close.clone())?;
+        open(&d, &id, v)?;
+        capture(&d, &id)?;
+        let fresh = capture(&d, &id)?;
+        writeln!(
+            std::io::stderr(),
+            "before={} after={}",
+            frame.frame_id.sequence.get(),
+            fresh.frame_id.sequence.get()
+        )?;
+        refused(&d, old, ErrorCode::NotFound)?;
+        assert_ne!(fresh.frame_id.sequence, frame.frame_id.sequence);
+        page(&d, &id)?;
+        refused(
+            &d,
+            chunk(&id, fresh.frame_id.sequence, 0, 1)?,
+            ErrorCode::NotFound,
+        )?;
+        let frame = capture(&d, &id)?;
+        check_frame(&d, &frame)?;
+        let last = chunk(&id, frame.frame_id.sequence, 0, 1)?;
+        if let Some(scope) = w.scope_id() {
+            d.client()?.cmd(C::UnbindWorkspace {
+                workspace_scope_id: scope.clone(),
+            })?;
+            refused(&d, last, ErrorCode::Unauthorized)?;
+        } else {
+            d.client()?.cmd(close)?;
+            refused(&d, last, ErrorCode::NotFound)?;
+            for v in [
+                BrowserViewport {
+                    width: 1250,
+                    height: 800,
+                    dpr_milli: 2000,
+                },
+                BrowserViewport {
+                    width: 1280,
+                    height: 800,
+                    dpr_milli: 1000,
+                },
+            ] {
+                open(&d, &id, v)?;
+                page(&d, &id)?;
+                let frame = capture(&d, &id)?;
+                assert_eq!(frame.viewport, v);
+                check_frame(&d, &frame)?;
+                d.client()?.cmd(C::CloseBrowserSession {
+                    session_id: id.clone(),
+                })?;
+            }
+        }
+        gone(&[], &data.join("run"))?;
+    }
+    d.stop()
+}
+fn check_frame(d: &Daemon, frame: &BrowserFrameSummary) -> Test {
+    let id = &frame.frame_id.session_id;
+    let seq = frame.frame_id.sequence;
+    let total = frame.png_byte_len.get();
+    let mut cursor = 0;
+    let mut largest = 0;
+    let mut pieces = vec![];
+    loop {
+        let reply = query_frame(d, chunk(id, seq, cursor, 32768)?)?;
+        largest = largest.max(serde_json::to_vec(&reply)?.len());
+        let ServerFrame::QueryResult {
+            result:
+                R::BrowserFrameChunk {
+                    session_id,
+                    sequence,
+                    mime_type,
+                    total_bytes,
+                    offset,
+                    data_base64,
+                    next_offset,
+                    done,
+                },
+            ..
+        } = reply
+        else {
+            return Err("chunk".into());
+        };
+        assert_eq!(
+            (&session_id, sequence, mime_type.as_str()),
+            (id, seq, "image/png")
+        );
+        assert_eq!((offset.get(), total_bytes.get()), (cursor, total));
+        let n = 32768.min(total - cursor);
+        pieces.push((n, data_base64));
+        cursor += n;
+        assert_eq!(done, cursor == total);
+        assert_eq!(next_offset.map(SafeU64::get), (!done).then_some(cursor));
+        if done {
+            break;
+        }
+    }
+    let v = frame.viewport;
+    let width = v.width * v.dpr_milli / 1000;
+    let height = v.height * v.dpr_milli / 1000;
+    writeln!(
+        std::io::stderr(),
+        "{width}x{height} png={total} chunks={} JSON={largest}",
+        pieces.len()
+    )?;
+    assert!(pieces.len() > 1 && largest < 65536);
+    use proptest::{
+        strategy::{Strategy, ValueTree},
+        test_runner::{Config, RngSeed, TestRunner},
+    };
+    let mut rng = TestRunner::new(Config {
+        rng_seed: RngSeed::Fixed(0x3276_8b1c),
+        ..Default::default()
+    });
+    let mut slices = vec![];
+    for _ in 0..32 {
+        let (off, max) = (0u64..=total, 1u64..=32768)
+            .new_tree(&mut rng)
+            .map_err(|e| e.to_string())?
+            .current();
+        let reply = query_frame(d, chunk(id, seq, off, max)?)?;
+        assert!(serde_json::to_vec(&reply)?.len() < 65536);
+        let ServerFrame::QueryResult {
+            result:
+                R::BrowserFrameChunk {
+                    offset,
+                    data_base64,
+                    next_offset,
+                    done,
+                    ..
+                },
+            ..
+        } = reply
+        else {
+            return Err("range".into());
+        };
+        let end = total.min(off + max);
+        assert_eq!(
+            (offset.get(), next_offset.map(SafeU64::get), done),
+            (off, (end < total).then_some(end), end == total)
+        );
+        slices.push((off, end, data_base64));
+    }
+    // Use an independent standard-library decoder and verify every actual
+    // PNG chunk CRC plus the decompressed scanlines, entirely through pipes.
+    let mut check = Command::new("/usr/bin/python3")
+        .args([
+            "-I",
+            "-c",
+            r#"
+import base64,json,sys,struct,zlib
+w,h,parts,slices=json.load(sys.stdin)
+raw=bytearray()
+for n,b64 in parts:
+    data=base64.b64decode(b64,validate=True)
+    assert len(data)==n and 0<n<=32768
+    raw.extend(data)
+for start,end,b64 in slices:
+    assert base64.b64decode(b64,validate=True)==raw[start:end]
+assert raw[:8]==b'\x89PNG\r\n\x1a\n'
+assert struct.unpack('>II',raw[16:24])==(w,h)
+p=8
+pixels=bytearray()
+while p<len(raw):
+    n=int.from_bytes(raw[p:p+4],'big')
+    end=p+8+n
+    assert zlib.crc32(raw[p+4:end])==int.from_bytes(raw[end:end+4],'big')
+    if raw[p+4:p+8]==b'IDAT':pixels.extend(raw[p+8:end])
+    p=end+4
+assert p==len(raw) and raw[-8:-4]==b'IEND'
+assert len(zlib.decompress(pixels))==h*(1+w*{2:3,6:4}[raw[25]])
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    serde_json::to_writer(
+        check.stdin.take().ok_or("checker")?,
+        &(width, height, pieces, slices),
+    )?;
+    assert!(check.wait()?.success());
+    for (off, max) in [(0, 0), (0, 32769), (total + 1, 1)] {
+        refused(d, chunk(id, seq, off, max)?, ErrorCode::ValidationFailed)?;
+    }
+    for (off, len) in [(total, 0), (total - 1, 4)] {
+        assert!(
+            matches!(d.client()?.query(chunk(id,seq,off,1)?)?,R::BrowserFrameChunk{next_offset:None,done:true,data_base64,..} if data_base64.len()==len)
+        );
+    }
+    refused(
+        d,
+        chunk(&d.client()?.direct()?, seq, 0, 1)?,
+        ErrorCode::NotFound,
+    )?;
+    let A::BrowserElementAnnotated { draft } = d.client()?.cmd(C::AnnotateBrowserElement {
+        session_id: id.clone(),
+        frame_id: frame.frame_id.clone(),
+        point: ImagePoint {
+            x: 160.,
+            y: 18.,
+            width: v.width.into(),
+            height: v.height.into(),
+        },
+        user_note: "review".into(),
+    })?
+    else {
+        return Err("annotation".into());
+    };
+    let a = draft.annotation;
+    writeln!(
+        std::io::stderr(),
+        "selector={} snippet={} bbox={:?}",
+        a.css_selector,
+        a.dom_snippet,
+        a.bbox
+    )?;
+    assert!(draft.requires_human_confirmation);
+    assert_eq!(draft.trust, ContentTrust::UntrustedWebContent);
+    assert_eq!(a.trust, draft.trust);
+    assert!(
+        a.css_selector.eq_ignore_ascii_case("button") && a.dom_snippet.contains("Inspect draft")
+    );
+    assert_eq!((draft.page_x, draft.page_y), (160, 18));
+    assert!(a.bbox.x > 80. && a.bbox.x + a.bbox.width < 320.);
+    assert!(
+        a.bbox.x <= 160.
+            && a.bbox.y <= 18.
+            && a.bbox.x + a.bbox.width > 160.
+            && a.bbox.y + a.bbox.height > 18.
+    );
+    let A::BrowserElementAnnotated { draft: center } =
+        d.client()?.cmd(C::AnnotateBrowserElement {
+            session_id: id.clone(),
+            frame_id: frame.frame_id.clone(),
+            point: ImagePoint {
+                x: 160.5,
+                y: 27.5,
+                width: v.width.into(),
+                height: v.height.into(),
+            },
+            user_note: String::new(),
+        })?
+    else {
+        return Err("pixel center".into());
+    };
+    assert_eq!((center.page_x, center.page_y), (160, 27));
+    assert_eq!(a.bbox, center.annotation.bbox);
+    assert_eq!(a.dom_snippet, center.annotation.dom_snippet);
+    assert_eq!(a.css_selector, center.annotation.css_selector);
+    assert_eq!(d.client()?.load(id)?.summary.last_seq, SafeU64::ZERO);
+    Ok(())
+}
+
+#[test]
+fn qa_browser_placeholder_is_not_a_session() -> Test {
+    let h = home()?;
+    let d = desktop(h.path())?;
+    let mut c = d.client()?;
+    let known = d.client()?.direct()?;
+    refused(
+        &d,
+        chunk(&known, SafeU64::ZERO, 0, 1)?,
+        ErrorCode::BrowserUnavailable,
+    )?;
+    let session_id = SessionId::from("sess-browser-default");
+    c.sub(
+        "placeholder",
+        StreamTopic::BrowserStatus {
+            session_id: session_id.clone(),
+        },
+        None,
+    )?;
+    assert!(
+        matches!(c.read()?,ServerFrame::Error{subscription_id:Some(id),error,..} if id.as_str()=="placeholder" && error.code==ErrorCode::ValidationFailed)
+    );
+    assert_eq!(
+        d.client()?.call(C::OpenBrowserSession {
+            session_id,
+            viewport: Some(BrowserViewport {
+                width: 1280,
+                height: 750,
+                dpr_milli: 2000
+            })
+        })?,
+        Err(ErrorCode::ValidationFailed)
+    );
+    d.stop()
+}
+
+// A real HTTP request with no response is an uncertain write. Even a new
+// engine and a second authenticated connection must not repeat it.
+#[test]
+fn qa_browser_lost_navigation_receipt() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let h = home()?;
+    let root = h.path().join(".hexagon/v2");
+    fs::create_dir_all(&root)?;
+    std::os::unix::fs::symlink(app, root.join("Google Chrome for Testing.app"))?;
+    let mut host = Host::start(
+        &root.join("run"),
+        HostServices::default().with_review(|_| false),
+    )?;
+    let id = host.client()?.direct()?;
+    let open = || -> Test {
+        let mut client = host.client()?;
+        client.0.set_read_timeout(Some(Duration::from_secs(20)))?;
+        client.cmd(C::OpenBrowserSession {
+            session_id: id.clone(),
+            viewport: Some(BrowserViewport {
+                width: 1280,
+                height: 750,
+                dpr_milli: 2000,
+            }),
+        })?;
+        Ok(())
+    };
+    open()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}/hang", listener.local_addr()?);
+    let req = ClientFrame::Command {
+        request_id: "lost-navigation".into(),
+        command: C::NavigateBrowser {
+            session_id: id.clone(),
+            action: BrowserNavigationAction::Navigate { url },
+        },
+    };
+    let mut c = host.client()?;
+    c.0.set_read_timeout(Some(Duration::from_secs(10)))?;
+    c.send(&req)?;
+    let start = Instant::now();
+    let mut streams = Vec::new();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        if let Ok((mut io, _)) = listener.accept() {
+            io.set_nonblocking(false)?;
+            io.set_read_timeout(Some(Duration::from_millis(200)))?;
+            let mut buf = [0; 4096];
+            let got = io
+                .read(&mut buf)
+                .is_ok_and(|n| buf[..n].starts_with(b"GET /hang "));
+            streams.push(io);
+            if got {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let reply: ServerFrame = c.read()?;
+    writeln!(
+        std::io::stderr(),
+        "after GET {}",
+        serde_json::to_string(&reply)?
+    )?;
+    assert!(
+        matches!(reply,ServerFrame::Error{error,..} if error.code==ErrorCode::UnknownSideEffectInFlight&&!error.retryable)
+    );
+    open()?;
+    let mut c = host.client()?;
+    c.send(&req)?;
+    assert!(
+        matches!(c.read()?,ServerFrame::Error{error,..} if error.code==ErrorCode::Conflict&&!error.retryable)
+    );
+    c.cmd(C::CloseBrowserSession { session_id: id })?;
+    host.stop()
+}
