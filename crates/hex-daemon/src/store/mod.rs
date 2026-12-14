@@ -79,7 +79,7 @@ fn check_identity(db: &Connection, f: Fence) -> Result<()> {
     }
     Ok(())
 }
-fn emit(db: &Connection, f: Fence, kind: &str, body: &str) -> Result<i64> {
+pub(crate) fn emit(db: &Connection, f: Fence, kind: &str, body: &str) -> Result<i64> {
     Ok(db.query_row(
         "INSERT INTO canonical_events SELECT ?,?,coalesce(max(seq),0)+1,?,?,? FROM
                  canonical_events WHERE session_id=? RETURNING seq",
@@ -265,7 +265,7 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
-            Ok(())
+            crate::upgrade::enqueue(db, f, key, "external", "")
         })
     }
     pub fn receipt(&self, f: Fence, key: ActionId, digest: [u8; 32]) -> Result<()> {
@@ -285,6 +285,7 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
+            db.execute("UPDATE resume_checkpoints SET state='completed',receipt=? WHERE command=? AND attempt=? AND operation='external'",params![digest,key,f.attempt])?;
             Ok(())
         })
     }
@@ -341,6 +342,7 @@ fn fence_cancelled(db: &Connection, f: Fence) -> Result<()> {
         "UPDATE attempts SET status='cancelled',fenced=1 WHERE id=?",
         [f.attempt],
     )?;
+    db.execute("UPDATE resume_checkpoints SET state='cancelled' WHERE attempt=? AND state='queued' AND operation!='external'",[f.attempt])?;
     emit(db, f, "cancel", "")?;
     Ok(())
 }

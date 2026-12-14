@@ -1,7 +1,10 @@
 //! Local schema activation. Binary download and signature verification belong
 //! to the launcher. Never fabricate a DownloadVerified event for a DB change.
+mod resume;
 use crate::{Error, Result, store::Store};
 use hex_core::{ContentDigest, sha256, upgrade_recovery::*};
+pub use resume::RecoveryStatus;
+pub(crate) use resume::enqueue;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,6 +25,7 @@ pub enum Window {
     Migrated,
     Restoring,
     Committed,
+    Claimed,
 }
 /// Observers can reduce available capacity or interrupt boot, never grant
 /// extra space or skip the snapshot.
@@ -365,7 +369,7 @@ pub(crate) fn migrate(tx: &Connection) -> Result<()> {
             rusqlite::params![hex_protocol::PROTOCOL_VERSION, VERSION],
         )?;
     }
-    Ok(())
+    resume::schema(tx)
 }
 pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
     let lock = File::options()
@@ -491,6 +495,7 @@ pub(crate) fn locked(run: &Path, lock: Arc<File>, observer: &dyn Observer) -> Re
                 )?;
                 observer.reached(Window::Committed)?
             }
+            resume::recover(&store, observer)?;
             Ok(store)
         }
         Err(e) => {
