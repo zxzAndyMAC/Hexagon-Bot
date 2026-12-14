@@ -17,7 +17,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -117,6 +117,8 @@ impl Tool {
 mod write_tests;
 pub trait Metrics: Send + Sync {
     #[cfg(test)]
+    fn checked(&self) {}
+    #[cfg(test)]
     fn write_ready(&self, _offset: usize) -> bool {
         true
     }
@@ -166,7 +168,8 @@ impl Grant {
 #[derive(Clone)]
 struct Dispatch {
     grant: Grant,
-    revision: Arc<AtomicU64>,
+    revision: Arc<Mutex<u64>>,
+    delivered: Arc<AtomicBool>,
     expected: u64,
     binding: Option<Binding>,
     #[cfg(test)]
@@ -187,7 +190,7 @@ impl Dispatch {
         current && self.live()
     }
     fn live(&self) -> bool {
-        self.grant.live() && self.revision.load(Ordering::Acquire) == self.expected
+        self.grant.live() && self.revision.lock().is_ok_and(|v| *v == self.expected)
     }
 }
 
@@ -223,7 +226,7 @@ struct Entry {
     // invalidation needs this mutex, even during a slow keychain callback.
     launch: Mutex<()>,
     slot: Mutex<Slot>,
-    revision: Arc<AtomicU64>,
+    revision: Arc<Mutex<u64>>,
 }
 impl Entry {
     fn slot(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
@@ -523,8 +526,17 @@ impl Client<'_> {
                 "INSERT OR REPLACE INTO mcp_index VALUES(?,?)",
                 [&key, &body],
             )?;
-            if let Some(e) = pool.lock().map_err(|_| Error::Stopped)?.slots.get(&key) {
-                e.revision.fetch_add(1, Ordering::AcqRel);
+            // Release the map before acquiring the per-entry publication
+            // lock. The SQLite actor serializes readers until this commits.
+            let entry = pool
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .slots
+                .get(&key)
+                .cloned();
+            if let Some(e) = entry {
+                let mut rev = e.revision.lock().map_err(|_| Error::Stopped)?;
+                *rev = rev.checked_add(1).ok_or(Error::Exhausted)?;
             }
             Ok(())
         })
@@ -649,7 +661,7 @@ impl Client<'_> {
                 .or_insert_with(|| {
                     Arc::new(Entry {
                         launch: Mutex::new(()),
-                        revision: Arc::new(AtomicU64::new(0)),
+                        revision: Arc::new(Mutex::new(0)),
                         slot: Mutex::new(Slot {
                             grants: BTreeMap::new(),
                             fsm: McpServerFsm::new(spec),
@@ -662,14 +674,15 @@ impl Client<'_> {
             (entry, p.metrics.clone())
         };
         let now = || LogicalTime::new(metrics.now_ms());
-        let (rx, serial) = {
+        let (rx, serial, receipt) = {
             let _launch = entry.launch.lock().map_err(|_| Error::Stopped)?;
             let dispatch = Dispatch {
                 grant: self.grant(),
                 #[cfg(test)]
                 pressure: metrics.clone(),
                 revision: entry.revision.clone(),
-                expected: entry.revision.load(Ordering::Acquire),
+                expected: *entry.revision.lock().map_err(|_| Error::Stopped)?,
+                delivered: Arc::new(AtomicBool::new(false)),
                 binding: self.business.as_ref().map(|(id, b)| Binding {
                     actor: self.store.db.clone(),
                     business: *id,
@@ -728,8 +741,8 @@ impl Client<'_> {
             }
             slot.grants.insert(self.s.subject(), dispatch.grant.clone());
             let worker = &slot.running.as_ref().ok_or(Error::Stopped)?.worker;
-            match worker.send(name, args, dispatch) {
-                Ok(rx) => (rx, serial),
+            match worker.send(name, args, dispatch.clone()) {
+                Ok(rx) => (rx, serial, dispatch),
                 Err(e) => {
                     slot.fsm.step(McpEvent::ToolCallCompleted, time);
                     return Err(e);
@@ -750,7 +763,15 @@ impl Client<'_> {
         };
         drop(slot);
         entry.retire(retired)?;
-        self.check()?;
+        if !receipt.live() || self.check().is_err() {
+            // After a complete frame, withdrawal cannot prove nonexecution
+            // and must not disclose a late result to a revoked caller.
+            return Err(if receipt.delivered.load(Ordering::Acquire) {
+                Error::OutcomeUnknown
+            } else {
+                Error::Denied
+            });
+        }
         reply.map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => Error::Timeout,
             _ => Error::Stopped,

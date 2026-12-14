@@ -24,6 +24,11 @@ impl Metrics for Pressure {
     fn rss(&self, _: u32) -> Result<u64> {
         Ok(100)
     }
+    fn checked(&self) {
+        if self.at == usize::MAX {
+            self.write_ready(usize::MAX);
+        }
+    }
     fn write_ready(&self, offset: usize) -> bool {
         if self.at == offset && self.armed.swap(false, Ordering::SeqCst) {
             let _ = self.reached.send(());
@@ -43,7 +48,7 @@ for line in sys.stdin:
  elif q["method"]=="tools/call":
   if q["params"]["arguments"]!="peer":
    open(sys.argv[1],"w").close()
-   if sys.argv[3]=="sent":
+   if sys.argv[3] in ("sent","reindex"):
     while not os.path.exists(sys.argv[2]):time.sleep(0.002)
   v=os.getpid()
  else:continue
@@ -53,7 +58,7 @@ for line in sys.stdin:
 #[test]
 fn shared_pipe_revocation_at_delivery() -> Test {
     let Some(path) = std::env::var_os("HX_PIPE_TEST") else {
-        for mode in ["unsent", "partial", "sent"] {
+        for mode in ["publish", "unsent", "partial", "sent", "reindex", "retry"] {
             let d = tempfile::tempdir()?;
             let cwd = d.path().join("workspace");
             fs::create_dir(&cwd)?;
@@ -123,25 +128,40 @@ fn shared_pipe_revocation_at_delivery() -> Test {
     let (go, proceed) = mpsc::channel();
     let pressure = Arc::new(Pressure {
         armed: AtomicBool::new(false),
-        at: if mode == "partial" { 512 } else { 0 },
+        at: if mode == "publish" {
+            usize::MAX
+        } else if mode == "partial" {
+            512
+        } else {
+            0
+        },
         reached,
         release: Mutex::new(proceed),
     });
     db.mcp_metrics(pressure.clone(), 2)?;
     let old = db.shared_mcp(&gate, &a, one, &cfg)?;
     let peer = db.shared_mcp(&gate, &b, two, &cfg)?;
-    old.cache(vec![Tool {
-        name: "run".into(),
-        description: "fixture".into(),
-        schema_sha256: sha256(b"{}").to_hex(),
-        minimum_tier: 2,
-    }])?;
+    let index_for_test = || {
+        vec![Tool {
+            name: "run".into(),
+            description: "fixture".into(),
+            schema_sha256: sha256(b"{}").to_hex(),
+            minimum_tier: 2,
+        }]
+    };
+    old.cache(index_for_test())?;
     let pid = peer.call("run", json!("peer"))?;
     assert_eq!(old.call("run", json!("peer"))?, pid);
-    pressure.armed.store(mode != "sent", Ordering::SeqCst);
+    let sent = matches!(mode.as_str(), "sent" | "reindex");
+    pressure.armed.store(!sent, Ordering::SeqCst);
     std::thread::scope(|pool| -> Test {
-        let job = pool.spawn(|| old.call("run", json!("x".repeat(2048))));
-        if mode == "sent" {
+        let job = pool.spawn(|| {
+            old.call(
+                "run",
+                json!("x".repeat(if mode == "publish" { 8 } else { 2048 })),
+            )
+        });
+        if sent {
             let start = Instant::now();
             while !marker.exists() {
                 if start.elapsed() > Duration::from_secs(4) {
@@ -152,16 +172,34 @@ fn shared_pipe_revocation_at_delivery() -> Test {
         } else {
             wait.recv_timeout(Duration::from_secs(4))?;
         }
-        gate.rotate(&a)?;
-        db.sample_mcp()?;
+        if mode == "publish" || mode == "reindex" {
+            peer.cache(Vec::new())?;
+            assert!(peer.tools()?.is_empty());
+        } else if mode != "retry" {
+            gate.rotate(&a)?;
+            db.sample_mcp()?;
+        }
         assert_eq!(peer.pid()?, Some(pid.as_u64().ok_or("pid")? as u32));
-        if mode == "sent" {
+        if sent {
             fs::write(&release, b"resume")?;
         } else {
             go.send(())?;
         }
-        assert!(job.join().map_err(|_| "thread")?.is_err());
-        assert_eq!(marker.exists(), mode == "sent", "dispatch {mode}");
+        let outcome = job.join().map_err(|_| "thread")?;
+        if mode == "retry" {
+            assert_eq!(outcome?, pid);
+            assert!(marker.exists());
+            return Ok(());
+        }
+        assert_eq!(marker.exists(), sent, "late dispatch {mode}");
+        if sent {
+            assert!(matches!(outcome, Err(Error::OutcomeUnknown)))
+        }
+        assert!(outcome.is_err(), "{mode}");
+        if mode == "publish" || mode == "reindex" {
+            peer.cache(index_for_test())?;
+        }
+
         if mode == "partial" {
             assert!(peer.pid()?.is_none());
             assert!(peer.call("run", json!("peer")).is_err());
