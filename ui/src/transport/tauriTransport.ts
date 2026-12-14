@@ -1,10 +1,13 @@
-// Tauri 2 IPC transport locked with W1B-DESKTOP (msg_0ddba6755512) & W1W-DESKTOP/DAEMON alignment:
-// - hex_query:   invoke<ServerFrame>('hex_query', { frame })
-// - hex_command: invoke<ServerFrame>('hex_command', { frame })
-// - hex://server-frame: MUST attach listen() BEFORE calling hex_stream_subscribe
-// - hex_stream_subscribe: invoke<SubscriptionId>('hex_stream_subscribe', { topic, subscriptionId, sinceSeq? })
-// - hex_stream_unsubscribe: invoke<void>('hex_stream_unsubscribe', { subscriptionId })
+// Tauri 2 IPC transport locked with W1B-DESKTOP (msg_0ddba6755512) & W1W-SCOPE alignment:
+// - hex_query:               invoke<ServerFrame>('hex_query', { frame })
+// - hex_command:             invoke<ServerFrame>('hex_command', { frame })
+// - pick_and_bind_workspace: invoke<PickWorkspaceResult>('pick_and_bind_workspace') (zero path args)
+// - hex://server-frame:      MUST attach listen() BEFORE calling hex_stream_subscribe
+// - hex://workspace-bound:   attached during ensureListenerReady() for native OS drag-and-drop
+// - hex_stream_subscribe:    invoke<SubscriptionId>('hex_stream_subscribe', { topic, subscriptionId, sinceSeq? })
+// - hex_stream_unsubscribe:  invoke<void>('hex_stream_unsubscribe', { subscriptionId })
 // - NEVER listens to undefined events (no hex://connection-state / hex://cua-emergency-stop)
+// - NEVER sends host-only bind_workspace_path from renderer (fail-closed unauthorized before IPC)
 // - Duplicate subscriptionId pre-check rejects before mutating map or invoking IPC
 // - ResyncRequired / daemon_instance_epoch / backend_unavailable isolate old subscription_ids,
 //   reload authoritative snapshots, and resubscribe with brand-new never-reused subscription_ids
@@ -29,17 +32,21 @@ import {
   type StreamTopic,
   type SubscriptionId,
 } from '@hexagon/protocol-ts'
+import { isWorkspaceScope } from '@/lib/workspaceScope'
 import {
   normalizeProtocolError,
   ProtocolErrorException,
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
+  type PickWorkspaceResult,
   type ResyncNotice,
   type ResyncSnapshotHandler,
   type StreamHandlers,
   type StreamSubscriptionHandle,
   type SubscribeOptions,
+  type WorkspaceBoundEventPayload,
+  type WorkspaceBoundHandler,
 } from './client'
 
 export type TauriInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
@@ -92,6 +99,8 @@ export class TauriTransport implements HexClient {
   private injectedBridge?: TauriBridge
   private listenerPromise: Promise<TauriUnlistenFn> | null = null
   private unlistenFn: TauriUnlistenFn | null = null
+  private workspaceBoundListenerPromise: Promise<TauriUnlistenFn> | null = null
+  private workspaceBoundUnlistenFn: TauriUnlistenFn | null = null
   private reqCounter = 0
   private subCounter = 0
   private subscriptions = new Map<SubscriptionId, SubRecord>()
@@ -101,6 +110,7 @@ export class TauriTransport implements HexClient {
   private resyncHandler: ResyncSnapshotHandler | null = null
   private hostErrorHandler: HostErrorHandler | null = null
   private hostCommandAckHandler: HostCommandAckHandler | null = null
+  private workspaceBoundHandler: WorkspaceBoundHandler | null = null
   private disposed = false
   private inRecovery = false
   private resyncChain: Promise<void> = Promise.resolve()
@@ -128,9 +138,16 @@ export class TauriTransport implements HexClient {
     this.hostCommandAckHandler = handler
   }
 
-  /** Ensures hex://server-frame listener is attached early (e.g. during bootstrap) so host-pushed alerts & hotkey ACKs are never missed. */
+  setWorkspaceBoundHandler(handler: WorkspaceBoundHandler | null): void {
+    this.workspaceBoundHandler = handler
+  }
+
+  /** Ensures hex://server-frame and hex://workspace-bound listeners are attached early (e.g. during bootstrap) so host-pushed alerts, hotkey ACKs, and native folder drops are never missed. */
   async ensureListenerReady(): Promise<void> {
-    await this.ensureServerFrameListener()
+    await Promise.all([
+      this.ensureServerFrameListener(),
+      this.ensureWorkspaceBoundListener(),
+    ])
   }
 
   getDaemonInstanceEpoch(): SafeU64 | null {
@@ -185,6 +202,31 @@ export class TauriTransport implements HexClient {
       await this.listenerPromise
     } catch (err) {
       this.listenerPromise = null
+      throw err
+    }
+  }
+
+  /** Listens for desktop host native drag-and-drop workspace bindings (`hex://workspace-bound`). */
+  private async ensureWorkspaceBoundListener(): Promise<void> {
+    if (this.workspaceBoundUnlistenFn) return
+    if (!this.workspaceBoundListenerPromise) {
+      this.workspaceBoundListenerPromise = (async () => {
+        const bridge = await this.getBridge()
+        const unlisten = await bridge.listen<WorkspaceBoundEventPayload>('hex://workspace-bound', (ev) => {
+          if (this.disposed) return
+          const payload = ev?.payload as Partial<WorkspaceBoundEventPayload> | null | undefined
+          if (payload && isWorkspaceScope(payload.scope)) {
+            void this.workspaceBoundHandler?.(payload.scope)
+          }
+        })
+        this.workspaceBoundUnlistenFn = unlisten
+        return unlisten
+      })()
+    }
+    try {
+      await this.workspaceBoundListenerPromise
+    } catch (err) {
+      this.workspaceBoundListenerPromise = null
       throw err
     }
   }
@@ -536,7 +578,43 @@ export class TauriTransport implements HexClient {
     }
   }
 
+  async pickAndBindWorkspace(): Promise<PickWorkspaceResult> {
+    const bridge = await this.getBridge()
+    try {
+      // Security boundary (D04 / W1-02): renderer passes ZERO path arguments; host opens the
+      // native folder picker and asks hex-daemon to canonicalize & mint the authoritative scope.
+      const res = await bridge.invoke<unknown>('pick_and_bind_workspace')
+      if (res && typeof res === 'object') {
+        const candidate = res as { status?: unknown; scope?: unknown }
+        if (candidate.status === 'cancelled') {
+          return { status: 'cancelled' }
+        }
+        if (candidate.status === 'bound' && isWorkspaceScope(candidate.scope)) {
+          return { status: 'bound', scope: candidate.scope }
+        }
+      }
+      throw new ProtocolErrorException({
+        code: 'invalid_frame',
+        message: 'Received malformed response from pick_and_bind_workspace',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
   async command(req: CommandRequest): Promise<CommandResponse> {
+    // Fail-closed security boundary (D04 / W1-02): raw path binding is host-only and MUST NEVER
+    // be dispatched directly by renderer code over hex_command.
+    if (req.op === 'bind_workspace_path') {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: 'Host-only workspace path binding cannot be dispatched from renderer',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
     const bridge = await this.getBridge()
     const requestId = this.nextRequestId('c')
     // Record UI-initiated request_id BEFORE invoke so any matching broadcast CommandAck is not double-consumed.
@@ -711,5 +789,10 @@ export class TauriTransport implements HexClient {
       this.unlistenFn = null
     }
     this.listenerPromise = null
+    if (this.workspaceBoundUnlistenFn) {
+      this.workspaceBoundUnlistenFn()
+      this.workspaceBoundUnlistenFn = null
+    }
+    this.workspaceBoundListenerPromise = null
   }
 }

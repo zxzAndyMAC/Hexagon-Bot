@@ -15,6 +15,7 @@ import {
   type CommandRequest,
   type CommandResponse,
   type CuaEmergencyStopAck,
+  type CuaGlobalSnapshot,
   type CuaRunSnapshot,
   type DebugLogStatus,
   type FallbackChain,
@@ -41,15 +42,21 @@ import {
   type WorkspaceScope,
 } from '@hexagon/protocol-ts'
 import {
+  makeDemoWorkspaceFromPath,
+  type BoundWorkspaceScope,
+} from '@/lib/workspaceScope'
+import {
   ProtocolErrorException,
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
+  type PickWorkspaceResult,
   type ResyncNotice,
   type ResyncSnapshotHandler,
   type StreamHandlers,
   type StreamSubscriptionHandle,
   type SubscribeOptions,
+  type WorkspaceBoundHandler,
 } from './client'
 
 interface DemoSubHandleState {
@@ -77,6 +84,12 @@ export interface DemoTransportOptions {
   initialCua?: CuaRunSnapshot | null
   /** Initial D20 debug logging status override. */
   initialDebugLogStatus?: Partial<DebugLogStatus>
+  /** Optional canned response for `pickAndBindWorkspace` in tests. */
+  nextPickWorkspaceResult?: PickWorkspaceResult | null
+  /** Optional ProtocolError to reject `guide_backend` in tests. */
+  rejectGuideBackend?: ProtocolError | null
+  /** Optional ProtocolError to reject `bind_backend_credential` in tests. */
+  rejectBindCredential?: ProtocolError | null
 }
 
 const LOCAL_HOST = { kind: 'local_host' } as const
@@ -99,6 +112,14 @@ export class DemoTransport implements HexClient {
   private readonly streamDelayMs: number
   public rejectEmergencyStop: ProtocolError | null
   public emergencyStopAckOverride: Partial<CuaEmergencyStopAck> | null
+  public nextPickWorkspaceResult: PickWorkspaceResult | null
+  public rejectPickWorkspace: ProtocolError | null = null
+  public rejectUnbindWorkspace: ProtocolError | null = null
+  public rejectCancelComposeDraft: ProtocolError | null = null
+  public rejectGuideBackend: ProtocolError | null
+  public rejectBindCredential: ProtocolError | null
+  public cancelDraftEmitOrder: 'before_ack' | 'after_ack' | 'none' = 'before_ack'
+  public composeDraftManualMode = false
   private idCounter = 100
   private streamSeq = 10
   private daemonInstanceEpoch: SafeU64 = 1
@@ -107,15 +128,18 @@ export class DemoTransport implements HexClient {
   private resyncHandler: ResyncSnapshotHandler | null = null
   private hostErrorHandler: HostErrorHandler | null = null
   private hostCommandAckHandler: HostCommandAckHandler | null = null
+  private workspaceBoundHandler: WorkspaceBoundHandler | null = null
   private timers = new Set<ReturnType<typeof setTimeout>>()
 
   private backends: AgentBackendStatus[]
   private fallbackChains: FallbackChain[]
   private bots: Bot[]
   private groups: Group[]
+  private boundWorkspaces: BoundWorkspaceScope[]
   private sessions = new Map<SessionId, CanonicalSessionSnapshot>()
   private memories: MemoryEntry[]
   private drafts = new Map<string, AssemblyDraft>()
+  private cancelledDraftIds = new Set<string>()
   private cuaRun: CuaRunSnapshot | null
   private microCardTick: UsageMicroCardTick
   private debugLogStatus: DebugLogStatus
@@ -124,6 +148,9 @@ export class DemoTransport implements HexClient {
     this.streamDelayMs = options.streamDelayMs ?? 12
     this.rejectEmergencyStop = options.rejectEmergencyStop ?? null
     this.emergencyStopAckOverride = options.emergencyStopAckOverride ?? null
+    this.nextPickWorkspaceResult = options.nextPickWorkspaceResult ?? null
+    this.rejectGuideBackend = options.rejectGuideBackend ?? null
+    this.rejectBindCredential = options.rejectBindCredential ?? null
     const baseTs = 1765700000000
 
     this.backends = [
@@ -462,7 +489,7 @@ export class DemoTransport implements HexClient {
       },
     ]
 
-    const repoScope: WorkspaceScope = {
+    const repoScope: BoundWorkspaceScope = {
       kind: 'git_repo',
       scope_id: DEMO_REPO_SCOPE_ID,
       common_dir_hash: DEMO_REPO_HASH,
@@ -470,6 +497,13 @@ export class DemoTransport implements HexClient {
       branch: 'main',
       dirty_count: 2,
     }
+    const dirScope: BoundWorkspaceScope = {
+      kind: 'directory',
+      scope_id: DEMO_DIR_SCOPE_ID,
+      dir_hash: DEMO_DIR_HASH,
+      display_name: 'billing-service',
+    }
+    this.boundWorkspaces = [repoScope, dirScope]
 
     this.memories = [
       {
@@ -738,6 +772,50 @@ export class DemoTransport implements HexClient {
     this.hostCommandAckHandler = handler
   }
 
+  setWorkspaceBoundHandler(handler: WorkspaceBoundHandler | null): void {
+    this.workspaceBoundHandler = handler
+  }
+
+  async ensureListenerReady(): Promise<void> {
+    // No-op in DemoTransport; callbacks are bound in memory.
+  }
+
+  async pickAndBindWorkspace(): Promise<PickWorkspaceResult> {
+    if (this.rejectPickWorkspace) {
+      throw new ProtocolErrorException(this.rejectPickWorkspace)
+    }
+    if (this.nextPickWorkspaceResult) {
+      const result = this.nextPickWorkspaceResult
+      this.nextPickWorkspaceResult = null
+      if (result.status === 'bound' && result.scope.kind !== 'unbound') {
+        this.upsertBoundWorkspace(result.scope)
+      }
+      return result
+    }
+    const scope = makeDemoWorkspaceFromPath(`/Users/demo/workspace-${this.nextId('dir')}`)
+    if (scope.kind !== 'unbound') {
+      this.upsertBoundWorkspace(scope)
+    }
+    return { status: 'bound', scope }
+  }
+
+  /** Helper for tests/demos to simulate a host-pushed `hex://workspace-bound` drag-and-drop event. */
+  public emitHostWorkspaceBound(scope: WorkspaceScope): void {
+    if (scope.kind !== 'unbound') {
+      this.upsertBoundWorkspace(scope)
+    }
+    void this.workspaceBoundHandler?.(scope)
+  }
+
+  private upsertBoundWorkspace(scope: BoundWorkspaceScope): void {
+    const idx = this.boundWorkspaces.findIndex((w) => w.scope_id === scope.scope_id)
+    if (idx >= 0) {
+      this.boundWorkspaces[idx] = scope
+    } else {
+      this.boundWorkspaces.unshift(scope)
+    }
+  }
+
   getDaemonInstanceEpoch(): SafeU64 {
     return this.daemonInstanceEpoch
   }
@@ -878,9 +956,32 @@ export class DemoTransport implements HexClient {
     return this.emit((t) => t.kind === topicKind, payload)
   }
 
-  /** Helper for tests/UI demo to switch active CUA snapshot (e.g. builtin_browser <-> macos_app). */
+  private buildCuaGlobalSnapshot(): CuaGlobalSnapshot {
+    const activeRuns =
+      this.cuaRun &&
+      this.cuaRun.state !== 'idle' &&
+      this.cuaRun.state !== 'completed' &&
+      this.cuaRun.state !== 'aborted'
+        ? [this.cuaRun]
+        : []
+    return {
+      instance_epoch: this.daemonInstanceEpoch,
+      active_run_count: activeRuns.length,
+      active_runs: activeRuns,
+    }
+  }
+
+  /** Helper for tests/UI demo to switch active CUA snapshot (e.g. builtin_browser <-> macos_app <-> idle null). */
   public setCuaSnapshot(snapshot: CuaRunSnapshot | null): void {
+    const prev = this.cuaRun
     this.cuaRun = snapshot
+    if (prev && (!snapshot || snapshot.session_id !== prev.session_id)) {
+      const prevSess = this.sessions.get(prev.session_id)
+      if (prevSess) {
+        prevSess.active_cua = null
+        prevSess.summary.active_cua_state = null
+      }
+    }
     if (snapshot) {
       const sess = this.sessions.get(snapshot.session_id)
       if (sess) {
@@ -892,6 +993,10 @@ export class DemoTransport implements HexClient {
         { channel: 'cua_updated', snapshot },
       )
     }
+    this.emit(
+      (t) => t.kind === 'cua_global_status',
+      { channel: 'cua_global_status', snapshot: this.buildCuaGlobalSnapshot() },
+    )
   }
 
   async query(req: QueryRequest): Promise<QueryResponse> {
@@ -906,6 +1011,12 @@ export class DemoTransport implements HexClient {
             daemon_instance_epoch: this.daemonInstanceEpoch,
           },
           host: LOCAL_HOST,
+        }
+
+      case 'list_bound_workspaces':
+        return {
+          op: 'bound_workspaces',
+          workspaces: this.boundWorkspaces.map((w) => ({ ...w })),
         }
 
       case 'list_sessions': {
@@ -1030,20 +1141,11 @@ export class DemoTransport implements HexClient {
           run: this.cuaRun && this.cuaRun.session_id === req.session_id ? this.cuaRun : this.cuaRun,
         }
 
-      case 'cua_global_snapshot': {
-        const activeRuns =
-          this.cuaRun && this.cuaRun.state !== 'idle' && this.cuaRun.state !== 'completed' && this.cuaRun.state !== 'aborted'
-            ? [this.cuaRun]
-            : []
+      case 'cua_global_snapshot':
         return {
           op: 'cua_global_snapshot',
-          snapshot: {
-            instance_epoch: this.daemonInstanceEpoch,
-            active_run_count: activeRuns.length,
-            active_runs: activeRuns,
-          },
+          snapshot: this.buildCuaGlobalSnapshot(),
         }
-      }
 
       case 'debug_log_status':
         return {
@@ -1059,6 +1161,31 @@ export class DemoTransport implements HexClient {
   async command(req: CommandRequest): Promise<CommandResponse> {
     const ts = nowMs()
     switch (req.op) {
+      case 'unbind_workspace': {
+        if (this.rejectUnbindWorkspace) {
+          throw new ProtocolErrorException(this.rejectUnbindWorkspace)
+        }
+        this.boundWorkspaces = this.boundWorkspaces.filter((w) => w.scope_id !== req.workspace_scope_id)
+        for (const snap of this.sessions.values()) {
+          if (snap.summary.workspace.kind !== 'unbound' && snap.summary.workspace.scope_id === req.workspace_scope_id) {
+            const prev = snap.summary.workspace
+            const next: WorkspaceScope = { kind: 'unbound' }
+            snap.summary.workspace = next
+            snap.summary.updated_at_ms = ts
+            const seq = snap.head_seq + 1
+            snap.head_seq = seq
+            snap.summary.last_seq = seq
+            snap.entries.push({
+              seq,
+              session_id: snap.summary.session_id,
+              timestamp_ms: ts,
+              kind: { kind: 'workspace_changed', previous: prev, current: next },
+            })
+          }
+        }
+        return { op: 'workspace_unbound', workspace_scope_id: req.workspace_scope_id }
+      }
+
       case 'create_session': {
         const id = this.nextId('sess')
         const summary: SessionSummary = {
@@ -1089,6 +1216,9 @@ export class DemoTransport implements HexClient {
       case 'switch_workspace': {
         const snap = this.requireSession(req.session_id)
         const prev = snap.summary.workspace
+        if (req.workspace.kind !== 'unbound') {
+          this.upsertBoundWorkspace(req.workspace)
+        }
         snap.summary.workspace = req.workspace
         snap.summary.updated_at_ms = ts
         const seq = snap.head_seq + 1
@@ -1443,20 +1573,58 @@ export class DemoTransport implements HexClient {
         const finalDraft: AssemblyDraft = { ...partial, complete: true }
         this.drafts.set(draftId, finalDraft)
 
-        this.schedule(() => {
-          this.emit((t) => t.kind === 'compose_draft' && t.draft_id === draftId, {
-            channel: 'compose_draft',
-            event: { kind: 'draft_delta', draft_id: draftId, seq: 1, partial },
-          })
+        if (!this.composeDraftManualMode) {
           this.schedule(() => {
+            if (this.cancelledDraftIds.has(draftId)) return
             this.emit((t) => t.kind === 'compose_draft' && t.draft_id === draftId, {
               channel: 'compose_draft',
-              event: { kind: 'draft_ready', draft_id: draftId, seq: 2, draft: finalDraft },
+              event: { kind: 'draft_delta', draft_id: draftId, seq: 1, partial },
             })
+            this.schedule(() => {
+              if (this.cancelledDraftIds.has(draftId)) return
+              this.emit((t) => t.kind === 'compose_draft' && t.draft_id === draftId, {
+                channel: 'compose_draft',
+                event: { kind: 'draft_ready', draft_id: draftId, seq: 2, draft: finalDraft },
+              })
+            }, this.streamDelayMs)
           }, this.streamDelayMs)
-        }, this.streamDelayMs)
+        }
 
         return { op: 'compose_draft_started', draft_id: draftId }
+      }
+
+      case 'cancel_composer_draft': {
+        if (this.rejectCancelComposeDraft) {
+          throw new ProtocolErrorException(this.rejectCancelComposeDraft)
+        }
+        const draftId = req.draft_id
+        this.cancelledDraftIds.add(draftId)
+        this.drafts.delete(draftId)
+
+        const emitCancelled = () => {
+          this.emit((t) => t.kind === 'compose_draft' && t.draft_id === draftId, {
+            channel: 'compose_draft',
+            event: {
+              kind: 'draft_failed',
+              draft_id: draftId,
+              seq: this.streamSeq + 1,
+              error: {
+                code: 'user_cancelled',
+                message: 'Compose draft cancelled by user',
+                retryable: false,
+                recovery_action: { kind: 'none' },
+              },
+            },
+          })
+        }
+
+        if (this.cancelDraftEmitOrder === 'before_ack') {
+          emitCancelled()
+        } else if (this.cancelDraftEmitOrder === 'after_ack') {
+          this.schedule(emitCancelled, 0)
+        }
+
+        return { op: 'composer_draft_cancelled', draft_id: draftId }
       }
 
       case 'confirm_compose_draft': {
@@ -1623,6 +1791,9 @@ export class DemoTransport implements HexClient {
       }
 
       case 'guide_backend': {
+        if (this.rejectGuideBackend) {
+          throw new ProtocolErrorException(this.rejectGuideBackend)
+        }
         const backend = this.requireBackend(req.backend_id)
         switch (req.action.kind) {
           case 'request_install_plan':
@@ -1722,6 +1893,9 @@ export class DemoTransport implements HexClient {
       }
 
       case 'bind_backend_credential': {
+        if (this.rejectBindCredential) {
+          throw new ProtocolErrorException(this.rejectBindCredential)
+        }
         const backend = this.requireBackend(req.backend_id)
         backend.credential_handle_id = req.credential_handle_id
         backend.orthogonal = { ...backend.orthogonal, auth: 'authenticated', inspected_at_ms: ts }
@@ -1900,6 +2074,15 @@ export class DemoTransport implements HexClient {
         }
         return { op: 'debug_logs_cleared', freed_bytes: freed }
       }
+
+      default:
+        // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.
+        throw new ProtocolErrorException({
+          code: 'unauthorized',
+          message: 'Host-only command cannot be dispatched from renderer',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
     }
   }
 
@@ -1949,6 +2132,17 @@ export class DemoTransport implements HexClient {
         this.streamSeq = seq
         sub.lastSeq = seq
         handlers.onEvent({ channel: 'cua_updated', snapshot: snap }, seq)
+      }, 0)
+    }
+
+    if (topic.kind === 'cua_global_status') {
+      const globalSnap = this.buildCuaGlobalSnapshot()
+      this.schedule(() => {
+        if (!this.subs.has(id)) return
+        const seq = this.streamSeq + 1
+        this.streamSeq = seq
+        sub.lastSeq = seq
+        handlers.onEvent({ channel: 'cua_global_status', snapshot: globalSnap }, seq)
       }, 0)
     }
 

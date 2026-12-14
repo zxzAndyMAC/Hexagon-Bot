@@ -5,6 +5,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAppStore } from '@/store'
 import { formatBytes } from '@/lib/formatBytes'
+import { collectTrustedWorkspaces } from '@/lib/workspaceScope'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -38,6 +39,10 @@ export function GlobalSettingsDialog() {
   const exporting = useAppStore((s) => s.debugLogExporting)
   const clearing = useAppStore((s) => s.debugLogClearing)
   const lastExport = useAppStore((s) => s.lastDebugBundleExport)
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const boundWorkspacesLoaded = useAppStore((s) => s.boundWorkspacesLoaded)
+  const sessions = useAppStore((s) => s.sessions)
+  const snapshots = useAppStore((s) => s.snapshots)
 
   const refreshDebugLogStatus = useAppStore((s) => s.refreshDebugLogStatus)
   const setDebugLogging = useAppStore((s) => s.setDebugLogging)
@@ -51,6 +56,12 @@ export function GlobalSettingsDialog() {
   const maxBytes = status?.max_bytes ?? 50 * 1024 * 1024
   const globalBytes = status?.global_bytes ?? 0
   const workspaces = status?.workspaces ?? []
+  const activeBoundIds = new Set(
+    (boundWorkspacesLoaded
+      ? boundWorkspaces
+      : collectTrustedWorkspaces(sessions, snapshots, boundWorkspaces)
+    ).map((w) => w.scope_id),
+  )
   const usagePct = maxBytes > 0 ? Math.min(100, Math.round((totalBytes / maxBytes) * 100)) : 0
   const progressTone = usagePct >= 90 ? 'cap' : usagePct >= 75 ? 'warn' : 'accent'
 
@@ -261,21 +272,31 @@ export function GlobalSettingsDialog() {
               </div>
             ) : (
               <div className="flex flex-col gap-1.5">
-                {workspaces.map((ws) => (
+                {workspaces.map((ws) => {
+                  const isActiveBound = activeBoundIds.has(ws.workspace_scope_id)
+                  return (
                   <div
                     key={ws.workspace_scope_id}
                     data-debug-workspace-row={ws.workspace_scope_id}
+                    data-debug-workspace-bound={isActiveBound ? 'true' : 'false'}
                     className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 shadow-[inset_0_0_0_1px_var(--line-soft)]"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2">
                       <Icon name="folder" size={14} className="shrink-0 text-ink-2" />
                       <div className="min-w-0 flex-1">
-                        <div
-                          className="truncate text-[12.5px] font-medium text-ink"
-                          data-debug-workspace-name
-                          title={ws.display_name}
-                        >
-                          {ws.display_name}
+                        <div className="flex items-center gap-1.5">
+                          <div
+                            className="truncate text-[12.5px] font-medium text-ink"
+                            data-debug-workspace-name
+                            title={ws.display_name}
+                          >
+                            {ws.display_name}
+                          </div>
+                          {!isActiveBound && (
+                            <Badge variant="neutral" data-debug-workspace-unbound>
+                              {t('debugLogs.workspaceUnboundBadge')}
+                            </Badge>
+                          )}
                         </div>
                         <div className="font-mono text-[11px] text-ink-3 tabular-nums">
                           {t('debugLogs.workspaceMeta', {
@@ -291,7 +312,7 @@ export function GlobalSettingsDialog() {
                         size="xs"
                         variant="ghost"
                         loading={exporting === ws.workspace_scope_id}
-                        disabled={exporting !== null}
+                        disabled={!isActiveBound || exporting !== null}
                         data-debug-export-workspace={ws.workspace_scope_id}
                         onClick={() => void exportDebugBundle(ws.workspace_scope_id)}
                       >
@@ -303,7 +324,7 @@ export function GlobalSettingsDialog() {
                         variant="ghost"
                         className="text-red-ink"
                         loading={clearing === ws.workspace_scope_id}
-                        disabled={clearing !== null}
+                        disabled={!isActiveBound || clearing !== null}
                         data-debug-clear-workspace={ws.workspace_scope_id}
                         onClick={() => void clearDebugLogs(ws.workspace_scope_id)}
                       >
@@ -312,7 +333,8 @@ export function GlobalSettingsDialog() {
                       </Button>
                     </div>
                   </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </div>

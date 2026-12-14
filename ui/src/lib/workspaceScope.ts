@@ -42,6 +42,47 @@ export function isValidWorkspaceScopeId(scopeId: string): boolean {
   return WORKSPACE_SCOPE_ID_RE.test(scopeId)
 }
 
+export function isWorkspaceScope(value: unknown): value is WorkspaceScope {
+  if (!value || typeof value !== 'object') return false
+  const v = value as Record<string, unknown>
+  if (v.kind === 'unbound') return true
+  if (v.kind === 'git_repo') {
+    return (
+      typeof v.scope_id === 'string' &&
+      WORKSPACE_SCOPE_ID_RE.test(v.scope_id) &&
+      typeof v.common_dir_hash === 'string' &&
+      SHA256_HEX_RE.test(v.common_dir_hash) &&
+      typeof v.display_name === 'string' &&
+      typeof v.dirty_count === 'number' &&
+      Number.isFinite(v.dirty_count) &&
+      (v.branch === undefined || v.branch === null || typeof v.branch === 'string')
+    )
+  }
+  if (v.kind === 'directory') {
+    return (
+      typeof v.scope_id === 'string' &&
+      WORKSPACE_SCOPE_ID_RE.test(v.scope_id) &&
+      typeof v.dir_hash === 'string' &&
+      SHA256_HEX_RE.test(v.dir_hash) &&
+      typeof v.display_name === 'string'
+    )
+  }
+  return false
+}
+
+export function isBoundWorkspaceScope(value: unknown): value is BoundWorkspaceScope {
+  return isWorkspaceScope(value) && value.kind !== 'unbound'
+}
+
+export function dedupeBoundWorkspaces(workspaces: readonly WorkspaceScope[]): BoundWorkspaceScope[] {
+  const byId = new Map<string, BoundWorkspaceScope>()
+  for (const ws of workspaces) {
+    if (ws.kind === 'unbound') continue
+    byId.set(ws.scope_id, ws)
+  }
+  return [...byId.values()]
+}
+
 /** Demo-only workspace builder (MUST NEVER be sent over `TauriTransport`). */
 export function makeDemoWorkspaceFromPath(rawPath: string): WorkspaceScope {
   const cleaned = rawPath.trim().replace(/\/+$/, '')
@@ -87,10 +128,11 @@ export function isSameWorkspaceScope(a: WorkspaceScope, b: WorkspaceScope): bool
   return false
 }
 
-/** Collects deduplicated authoritative daemon-returned WorkspaceScopes from sessions & snapshots. */
+/** Collects deduplicated authoritative daemon-returned WorkspaceScopes from persisted bindings, sessions & snapshots. */
 export function collectTrustedWorkspaces(
   sessions: SessionSummary[],
   snapshots: Record<SessionId, CanonicalSessionSnapshot>,
+  boundWorkspaces: readonly WorkspaceScope[] = [],
 ): BoundWorkspaceScope[] {
   const byId = new Map<string, BoundWorkspaceScope>()
   const add = (ws: WorkspaceScope | undefined) => {
@@ -98,6 +140,9 @@ export function collectTrustedWorkspaces(
     if (!byId.has(ws.scope_id)) {
       byId.set(ws.scope_id, ws)
     }
+  }
+  for (const ws of boundWorkspaces) {
+    add(ws)
   }
   for (const s of sessions) {
     add(s.workspace)
@@ -112,8 +157,9 @@ export function isTrustedDaemonWorkspace(
   workspace: WorkspaceScope,
   sessions: SessionSummary[],
   snapshots: Record<SessionId, CanonicalSessionSnapshot>,
+  boundWorkspaces: readonly WorkspaceScope[] = [],
 ): boolean {
   if (workspace.kind === 'unbound') return true
-  const trusted = collectTrustedWorkspaces(sessions, snapshots)
+  const trusted = collectTrustedWorkspaces(sessions, snapshots, boundWorkspaces)
   return trusted.some((t) => isSameWorkspaceScope(t, workspace))
 }
