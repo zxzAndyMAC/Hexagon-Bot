@@ -1,0 +1,1080 @@
+use super::*;
+use hex_daemon::{
+    auth::{AppKey, AuthGate, Op},
+    store::Store,
+    transport::DraftOrigin,
+};
+fn origin(root: &Path, id: &DraftId) -> Test<DraftOrigin> {
+    let store = Store::open(root)?;
+    let gate = AuthGate::new([9; 32]);
+    let c = gate.challenge()?;
+    let proof = AppKey::new([9; 32]).prove(c.bytes());
+    let s = gate.accept(c, &proof)?;
+    let scope = uuid::Uuid::parse_str(id.as_str())?;
+    let issue = |op| gate.issue(&s, scope, op, Duration::from_secs(1));
+    assert!(
+        store
+            .draft_origin(&gate, &s, issue(Op::Write)?, id)
+            .is_err()
+    );
+    Ok(store.draft_origin(&gate, &s, issue(Op::Read)?, id)?)
+}
+#[test]
+fn offline_origin_survives_restart() -> Test {
+    let h = tempfile::tempdir()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let id = d.client()?.draft(ComposeDraftKind::Bot)?.draft_id;
+    d.stop()?;
+    assert!(matches!(
+        origin(&h.path().join(".hexagon/v2/run"), &id)?,
+        DraftOrigin::OfflineTemplate { .. }
+    ));
+    Ok(())
+}
+use serde_json::{Value, json};
+use std::net::{TcpListener, TcpStream};
+fn boot(home: &Path, providers: Value) -> Test<Daemon> {
+    let root = home.join(".hexagon/v2/run");
+    std::fs::create_dir_all(root.parent().ok_or("parent")?)?;
+    let child = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+        .arg(&root)
+        .arg("--loopback-v1")
+        .env_clear()
+        .env("HOME", home)
+        .env("TMPDIR", std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut d = Daemon(child, root.join("daemon.sock"));
+    let mut input = d.0.stdin.take().ok_or("stdin")?;
+    input.write_all(&[42; 32])?;
+    input.write_all(&serde_json::to_vec(&providers)?)?;
+    Ok(d)
+}
+fn direct(server: &TcpListener) -> Test<Value> {
+    Ok(
+        json!({"id":uuid::Uuid::now_v7(),"model":"demo-chat","api":"chat","address":server.local_addr()?,"composer":true}),
+    )
+}
+fn configure(c: &mut Peer, list: &[Value]) -> Test<SessionId> {
+    let R::BackendList { backends } = c.query(Q::ListBackends { kind_filter: None })? else {
+        return Err("scan".into());
+    };
+    let slots = list
+        .iter()
+        .map(|p| {
+            let id = BackendId::new(p["id"].as_str().unwrap_or_default());
+            assert!(
+                backends
+                    .iter()
+                    .any(|b| b.backend_id == id && b.capabilities.streaming)
+            );
+            FallbackSlot {
+                backend_id: id,
+                model_id: p["model"].as_str().unwrap_or_default().into(),
+                effort: None,
+                permission_profile: None,
+                health: FallbackSlotHealth::Ready,
+            }
+        })
+        .collect();
+    let chain = c.chains()?.remove(0);
+    c.cmd(C::UpsertFallbackChain {
+        chain_id: Some(chain.chain_id),
+        name: "Online".into(),
+        shared: true,
+        slots,
+    })?;
+    c.direct()
+}
+fn accept(listener: &TcpListener) -> Test<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let start = Instant::now();
+    let mut io = loop {
+        if let Ok((io, _)) = listener.accept() {
+            break io;
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            return Err("no request".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    io.set_nonblocking(false)?;
+    io.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut headers = vec![];
+    while !headers.ends_with(b"\r\n\r\n") && headers.len() < 8192 {
+        let mut b = [0];
+        io.read_exact(&mut b)?;
+        headers.push(b[0]);
+    }
+    let headers = String::from_utf8(headers)?.to_lowercase();
+    assert!(headers.contains("fixture-only-canary"));
+    let n = headers
+        .lines()
+        .find_map(|s| s.strip_prefix("content-length: "))
+        .ok_or("length")?
+        .parse::<usize>()?;
+    let mut buf = vec![0; n];
+    io.read_exact(&mut buf)?;
+    Ok(io)
+}
+fn headers(io: &mut TcpStream) -> Test {
+    io.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+    )?;
+    Ok(())
+}
+fn delta(io: &mut TcpStream, v: Value) -> Test {
+    write!(
+        io,
+        "data: {}\n\n",
+        json!({"choices":[{"index":0,"delta":v}]})
+    )?;
+    Ok(())
+}
+fn done(io: &mut TcpStream) -> Test {
+    io.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n")?;
+    Ok(())
+}
+fn totals(c: &mut Peer) -> Test<UsageKpiSummary> {
+    let R::UsageReport { report } = c.query(Q::GetUsageReport {
+        window: UsageWindow::OneHour,
+        dimension: UsageAttributionDimension::BackendModel,
+    })?
+    else {
+        return Err("report".into());
+    };
+    Ok(report.kpi)
+}
+#[test]
+fn authenticated_live_incremental_before_terminal_and_usage() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("live", timeline(&id), None)?;
+    c.chat(&id, "Give a greeting")?;
+    let mut io = accept(&l)?;
+    headers(&mut io)?;
+    delta(&mut io, json!({"reasoning_content":"consider"}))?;
+    delta(&mut io, json!({"content":"hello"}))?;
+    assert!(matches!(
+        p.event("live", 1)?,
+        StreamPayload::SessionDelta {
+            delta: StreamDeltaEvent::TurnStarted { .. }
+        }
+    ));
+    assert!(
+        matches!(p.event("live",2)?,StreamPayload::SessionDelta{delta:StreamDeltaEvent::ReasoningDelta{delta,..}} if delta=="consider")
+    );
+    assert!(
+        matches!(p.event("live",3)?,StreamPayload::SessionDelta{delta:StreamDeltaEvent::TextDelta{delta,..}} if delta=="hello")
+    );
+    done(&mut io)?;
+    assert!(
+        matches!(p.turn("live",4)?.last(),Some(StreamDeltaEvent::TurnCompleted{output_tokens,..}) if output_tokens.get()==4)
+    );
+    assert_eq!(totals(&mut c)?.total_output_tokens.get(), 4);
+    d.stop()
+}
+fn quota(io: &mut TcpStream, code: u16) -> Test {
+    write!(
+        io,
+        "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"error\":{{\"code\":\"insufficient_quota\"}}}}"
+    )?;
+    io.shutdown(std::net::Shutdown::Write)?;
+    Ok(())
+}
+#[test]
+fn real_quota_switch_commits_target_and_watermark() -> Test {
+    for code in [429, 529] {
+        let h = tempfile::tempdir()?;
+        let first = TcpListener::bind("127.0.0.1:0")?;
+        let second = TcpListener::bind("127.0.0.1:0")?;
+        let list = vec![direct(&first)?, direct(&second)?];
+        let d = boot(h.path(), json!(list))?;
+        let mut c = d.client()?;
+        let mut p = d.client()?;
+        let id = configure(&mut c, &list)?;
+        p.sub("live", timeline(&id), None)?;
+        c.chat(&id, "Test transfer")?;
+        quota(&mut accept(&first)?, code)?;
+        let mut io = accept(&second)?;
+        headers(&mut io)?;
+        delta(&mut io, json!({"content":"next"}))?;
+        done(&mut io)?;
+        let events = p.turn("live", 1)?;
+        assert!(events.iter().any(|e|matches!(e,StreamDeltaEvent::Switchover{trace,..} if trace.reason==SwitchoverReason::QuotaExhausted&&trace.handoff_used&&trace.synced_through_seq.is_some()&&trace.to_attempt_epoch.get()==trace.from_attempt_epoch.get()+1)));
+        assert!(matches!(
+            events.last(),
+            Some(StreamDeltaEvent::TurnCompleted { .. })
+        ));
+        assert_eq!(totals(&mut c)?.total_output_tokens.get(), 4);
+        d.stop()?;
+        let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+        let scalar = |query| db.query_row(query, [], |r| r.get::<_, i64>(0));
+        assert_eq!(
+            scalar("SELECT count(*) FROM attempts WHERE fenced=1 AND status='fenced'")?,
+            1
+        );
+        assert_eq!(scalar("SELECT count(*) FROM attempts")?, 2);
+        assert_eq!(
+            scalar(
+                "SELECT count(*) FROM canonical_events e JOIN command_receipts r
+          ON r.session=e.session_id AND r.seq=e.seq JOIN outbox_effects o USING(command)
+          JOIN resume_checkpoints c USING(command) WHERE c.state='completed' AND e.kind=o.kind"
+            )?,
+            4
+        );
+        assert_eq!(scalar("SELECT count(*) FROM backend_bindings b JOIN wire_imports_v1 i
+          ON b.synced_through_seq=i.through_seq JOIN wire_handoff_v1 h ON h.id=i.id AND h.seal=i.seal")?,1);
+    }
+    Ok(())
+}
+fn proposal() -> Value {
+    json!({"members":[{"name":"Pilot","soul":"Plan my trip"}],"rationale":"Itinerary ready"})
+}
+#[test]
+fn model_draft_stream_source_and_accounting() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let route = direct(&l)?;
+    let d = boot(h.path(), json!([route]))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request("Plan my trip"))? else {
+        return Err("start".into());
+    };
+    p.sub("draft", draft_topic(&draft_id), None)?;
+    let mut io = accept(&l)?;
+    headers(&mut io)?;
+    let body = proposal().to_string();
+    delta(&mut io, json!({"content":&body[..20]}))?;
+    assert!(
+        matches!(p.event("draft",1)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftDelta{partial,..}} if !partial.complete && partial.bots.is_empty() && !partial.rationale.contains("Pilot"))
+    );
+    delta(&mut io, json!({"content":&body[20..]}))?;
+    done(&mut io)?;
+    let mut ready = false;
+    for n in 2..=3 {
+        if let StreamPayload::ComposeDraft {
+            event: ComposeDraftStreamEvent::DraftReady { draft, .. },
+        } = p.event("draft", n)?
+        {
+            assert_eq!(draft.bots[0].display_name, "Pilot");
+            assert_eq!(
+                draft.bots[0].tool_permissions,
+                ToolPermissionProfile::ReadOnly
+            );
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready);
+    assert_eq!(c.bots()?.len(), 1);
+    assert_eq!(totals(&mut c)?.total_output_tokens.get(), 4);
+    d.stop()?;
+    assert!(
+        matches!(origin(&h.path().join(".hexagon/v2/run"),&draft_id)?,DraftOrigin::Fixture{backend_id,..} if backend_id.as_str()==route["id"])
+    );
+    Ok(())
+}
+// The production L2 composition API gets an inspected installation and a
+// one-use grant. The integration executable supplies only a private HOME.
+#[test]
+fn native_child_entry() -> Test {
+    let Some(path) = std::env::var_os("HEX_ISOLATED_NATIVE_CHILD") else {
+        return Ok(());
+    };
+    let home = PathBuf::from(path);
+    let (id, agent): (uuid::Uuid, hex_daemon::platform::Agent) =
+        serde_json::from_reader(std::io::stdin())?;
+    let pin = hex_daemon::platform::inspect(
+        agent,
+        &home,
+        std::ffi::OsStr::new(""),
+        id.try_into()?,
+        1,
+        None,
+    )?
+    .selected()?
+    .pin();
+    let gate = AuthGate::new([9; 32]);
+    let c = gate.challenge()?;
+    let proof = AppKey::new([9; 32]).prove(c.bytes());
+    let s = gate.accept(c, &proof)?;
+    let permit = gate.issue(&s, id, Op::Run, Duration::from_secs(10))?;
+    hex_daemon::transport::serve_native(
+        &home.join(".hexagon/v2/run"),
+        [42; 32],
+        &gate,
+        &s,
+        permit,
+        hex_daemon::transport::NativeProfile { id, agent, pin },
+    )?;
+    Ok(())
+}
+fn native(h: &Path, agent: hex_daemon::platform::Agent) -> Test<(Daemon, Value)> {
+    let id = uuid::Uuid::now_v7();
+    std::fs::create_dir_all(h.join(".local/bin"))?;
+    assert!(
+        Command::new("/usr/bin/nice")
+            .args([
+                "-n",
+                "15",
+                "rustc",
+                "--edition=2024",
+                "tests/fixture/live.rs",
+                "-o"
+            ])
+            .arg(h.join(".local/bin").join(agent.binary()))
+            .status()?
+            .success()
+    );
+    let root = h.join(".hexagon/v2/run");
+    std::fs::create_dir_all(root.parent().ok_or("root")?)?;
+    let child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "live::native_child_entry"])
+        .env_clear()
+        .env("HOME", h)
+        .env("HEX_ISOLATED_NATIVE_CHILD", h)
+        .env("TMPDIR", std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let mut d = Daemon(child, root.join("daemon.sock"));
+    d.0.stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(&serde_json::to_vec(&(id, agent))?)?;
+    Ok((d, json!({"id":id,"model":"native"})))
+}
+#[test]
+fn pinned_codex_and_acp_stream_from_real_children() -> Test {
+    use hex_daemon::platform::Agent;
+    for engine in [Agent::Codex, Agent::Agy] {
+        let h = tempfile::tempdir()?;
+        let (d, route) = native(h.path(), engine)?;
+        let mut c = d.client()?;
+        let mut p = d.client()?;
+        let id = configure(&mut c, &[route])?;
+        p.sub("native", timeline(&id), None)?;
+        c.chat(&id, "Answer")?;
+        let events = p.turn("native", 1)?;
+        assert!(
+            events.iter().any(
+                |e| matches!(e,StreamDeltaEvent::TextDelta{delta,..} if delta=="native hello")
+            )
+        );
+        assert!(matches!(
+            events.last(),
+            Some(StreamDeltaEvent::TurnCompleted { .. })
+        ));
+        d.stop()?;
+    }
+    Ok(())
+}
+#[test]
+fn partial_duplicate_usage_then_cancelled_draft_is_billed_once() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let route = direct(&l)?;
+    let d = boot(h.path(), json!([route]))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request("A useful assistant"))? else {
+        return Err("start".into());
+    };
+    p.sub("draft", draft_topic(&draft_id), None)?;
+    let mut io = accept(&l)?;
+    headers(&mut io)?;
+    for _ in 0..2 {
+        io.write_all(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":5}}}\n\n")?;
+    }
+    delta(&mut io, json!({"content":"partial"}))?;
+    assert!(matches!(
+        p.event("draft", 1)?,
+        StreamPayload::ComposeDraft {
+            event: ComposeDraftStreamEvent::DraftDelta { .. }
+        }
+    ));
+    // Wait for the confirmed sample, independent of worker scheduling.
+    let start = Instant::now();
+    while totals(&mut c)?.total_output_tokens.get() != 3 {
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+    for _ in 0..2 {
+        c.cmd(C::CancelComposerDraft {
+            draft_id: draft_id.clone(),
+        })?;
+    }
+    assert!(
+        matches!(p.event("draft",2)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftFailed{error,..}} if error.code==ErrorCode::UserCancelled)
+    );
+    let _ = done(&mut io);
+    let kpi = totals(&mut c)?;
+    assert_eq!(
+        (
+            kpi.total_input_tokens.get(),
+            kpi.total_output_tokens.get(),
+            kpi.total_cache_read_tokens.get()
+        ),
+        (8, 3, 5)
+    );
+    assert_eq!(kpi.live_tok_per_sec, 0.);
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    assert_eq!(totals(&mut d.client()?)?.total_output_tokens.get(), 3);
+    d.stop()
+}
+#[test]
+fn native_unknown_write_blocks_replay_even_after_restart() -> Test {
+    let h = tempfile::tempdir()?;
+    let (d, route) = native(h.path(), hex_daemon::platform::Agent::Codex)?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &[route])?;
+    p.sub("native", timeline(&id), None)?;
+    c.chat(&id, "Unknown operation")?;
+    let events = p.turn("native", 1)?;
+    assert!(events.iter().any(|e|matches!(e,StreamDeltaEvent::ToolEvent{receipt,..} if receipt.status==ToolExecutionStatus::OutcomeUnknown)));
+    assert!(matches!(
+        events.last(),
+        Some(StreamDeltaEvent::TurnFailed {
+            failure: SwitchoverFailureKind::UnknownSideEffectInFlight,
+            ..
+        })
+    ));
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    assert_eq!(
+        d.client()?.call(send_text(&id, "repeat"))?,
+        Err(ErrorCode::UnknownSideEffectInFlight)
+    );
+    d.stop()
+}
+#[test]
+fn live_tool_proposals_are_deduplicated_without_dispatch() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("live", timeline(&id), None)?;
+    c.chat(&id, "Count these words")?;
+    let mut io = accept(&l)?;
+    headers(&mut io)?;
+    for i in 0..2 {
+        delta(
+            &mut io,
+            json!({"tool_calls":[{"index":i,"id":format!("read{i}"),"type":"function","function":{"name":"count","arguments":"{}"}}]}),
+        )?;
+    }
+    io.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")?;
+    let events = p.turn("live", 1)?;
+    assert_eq!(events.iter().filter(|e|matches!(e,StreamDeltaEvent::ToolEvent{receipt,..} if receipt.status==ToolExecutionStatus::Failed&&receipt.summary.contains("not dispatched"))).count(),1);
+    assert!(matches!(
+        events.last(),
+        Some(StreamDeltaEvent::TurnFailed { .. })
+    ));
+    d.stop()
+}
+fn closed(io: &mut TcpStream) -> Test {
+    io.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut byte = [0];
+    match io.read(&mut byte) {
+        Ok(0) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        _ => return Err("not closed".into()),
+    }
+    Ok(())
+}
+#[test]
+fn cancel_before_headers_prevents_followup_and_clears_queue() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("live", timeline(&id), None)?;
+    let tid = c.chat(&id, "Before headers")?.remove(0);
+    let mut io = accept(&l)?;
+    c.cmd(C::CancelTurn {
+        session_id: id.clone(),
+        turn_id: tid,
+    })?;
+    closed(&mut io)?;
+    let events = p.turn("live", 1)?;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            StreamDeltaEvent::TurnStarted { .. },
+            StreamDeltaEvent::TurnCancelled { .. }
+        ]
+    ));
+    assert!(!c.load(&id)?.summary.is_running);
+    let A::ComposeDraftStarted { draft_id: first } = c.cmd(compose_request("First"))? else {
+        return Err("start".into());
+    };
+    let mut draft = accept(&l)?;
+    let A::ComposeDraftStarted { draft_id: second } = c.cmd(compose_request("Second"))? else {
+        return Err("queue".into());
+    };
+    for draft_id in [second, first] {
+        for _ in 0..2 {
+            c.cmd(C::CancelComposerDraft {
+                draft_id: draft_id.clone(),
+            })?;
+        }
+    }
+    closed(&mut draft)?;
+    assert_eq!(totals(&mut c)?.total_output_tokens.get(), 0);
+    d.stop()?;
+    assert!(l.accept().is_err());
+    Ok(())
+}
+#[test]
+fn malformed_draft_never_releases_member_or_private_text() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let d = boot(h.path(), json!([direct(&l)?]))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request("A bot"))? else {
+        return Err("start".into());
+    };
+    p.sub("bad", draft_topic(&draft_id), None)?;
+    let mut io = accept(&l)?;
+    headers(&mut io)?;
+    delta(
+        &mut io,
+        json!({"content":"{\"members\":[{\"name\":\"PRIVATE\",\"soul\":\"private\"}],\"extra\":true}"}),
+    )?;
+    done(&mut io)?;
+    assert!(
+        matches!(p.event("bad",1)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftDelta{partial,..}} if partial.bots.is_empty()&&!partial.rationale.contains("PRIVATE"))
+    );
+    assert!(matches!(
+        p.event("bad", 2)?,
+        StreamPayload::ComposeDraft {
+            event: ComposeDraftStreamEvent::DraftFailed { .. }
+        }
+    ));
+    assert_eq!(totals(&mut c)?.total_output_tokens.get(), 4);
+    d.stop()
+}
+#[test]
+fn cancel_successor_before_first_frame_does_not_restart() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("switch", timeline(&id), None)?;
+    let tid = c.chat(&id, "Switch then cancel")?.remove(0);
+    quota(&mut accept(&l)?, 429)?;
+    let mut io = accept(&l)?;
+    headers(&mut io)?;
+    c.cmd(C::CancelTurn {
+        session_id: id.clone(),
+        turn_id: tid,
+    })?;
+    closed(&mut io)?;
+    let events = p.turn("switch", 1)?;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            StreamDeltaEvent::TurnStarted { .. },
+            StreamDeltaEvent::Switchover { .. },
+            StreamDeltaEvent::TurnStarted { .. },
+            StreamDeltaEvent::TurnCancelled { .. }
+        ]
+    ));
+    assert!(totals(&mut c)?.primary_quota.is_none());
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let snap = d.client()?.load(&id)?;
+    // Snapshot sequence counts committed entries. Stream sequence counts deltas.
+    assert_eq!(snap.head_seq.get(), 2);
+    let mut replay = d.client()?;
+    replay.sub("replay", timeline(&id), None)?;
+    assert_eq!(replay.turn("replay", 1)?, events);
+    assert!(!snap.summary.is_running);
+    assert!(l.accept().is_err());
+    d.stop()
+}
+#[test]
+fn switch_rollback_never_publishes_or_starts_target() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("fail", timeline(&id), None)?;
+    c.chat(&id, "Rollback")?;
+    let mut io = accept(&l)?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    db.execute_batch("CREATE TRIGGER inject BEFORE INSERT ON outbox_effects WHEN NEW.kind='live_switch' BEGIN SELECT RAISE(ABORT,'injected failure'); END")?;
+    quota(&mut io, 429)?;
+    assert!(
+        matches!(p.turn("fail",1)?.as_slice(),[StreamDeltaEvent::TurnStarted{attempt_epoch:a,..},StreamDeltaEvent::TurnFailed{attempt_epoch:b,..}] if a==b)
+    );
+    db.execute_batch("DROP TRIGGER inject")?;
+    for query in [
+        "SELECT count(*) FROM attempts WHERE status='fenced'",
+        "SELECT count(*) FROM wire_handoff_v1",
+        "SELECT count(*) FROM backend_bindings",
+        "SELECT count(*) FROM wire_imports_v1",
+        "SELECT count(*) FROM canonical_events WHERE kind IN ('live_cancel','live_switch')",
+        "SELECT count(*) FROM outbox_effects WHERE kind IN ('live_cancel','live_switch')",
+    ] {
+        assert_eq!(
+            db.query_row(query, [], |r| r.get::<_, i64>(0))?,
+            0,
+            "{query}"
+        );
+    }
+    drop(db);
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    assert!(!d.client()?.load(&id)?.summary.is_running);
+    assert!(l.accept().is_err());
+    d.stop()
+}
+
+#[test]
+fn quota_changes_only_one_group_lane_and_anthropic_usage_is_normalized() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let mut list = vec![direct(&l)?, direct(&b)?];
+    list[1]["api"] = json!("anthropic");
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    configure(&mut c, &list)?;
+    let member = c.bots()?.remove(0);
+    let A::BotSaved { bot } = c.cmd(C::UpsertBot {
+        bot_id: None,
+        display_name: "Analyst".into(),
+        color_token: "accent".into(),
+        soul_markdown: "Plan checks".into(),
+        fallback_chain_id: member.fallback_chain_id,
+        tool_permissions: ToolPermissionProfile::ReadOnly,
+    })?
+    else {
+        return Err("member".into());
+    };
+    let A::GroupSaved { group } = c.cmd(C::UpsertGroup {
+        group_id: None,
+        display_name: "Pair".into(),
+        color_token: "accent".into(),
+        member_bot_ids: vec![member.bot_id, bot.bot_id],
+        policy: GroupPolicy {
+            routing_mode: GroupRoutingMode::SmartRoute { max_active_bots: 2 },
+            max_bot_hops: 3,
+        },
+    })?
+    else {
+        return Err("group".into());
+    };
+    let id = c.create(SessionTarget::GroupChat {
+        group_id: group.group_id,
+    })?;
+    p.sub("group", timeline(&id), None)?;
+    assert_eq!(c.chat(&id, "Propose tests")?.len(), 2);
+    let mut one = accept(&l)?;
+    let mut two = accept(&l)?;
+    quota(&mut one, 429)?;
+    let mut next = accept(&b)?;
+    headers(&mut two)?;
+    delta(&mut two, json!({"content":"primary"}))?;
+    done(&mut two)?;
+    headers(&mut next)?;
+    for event in [
+        json!({"type":"message_start","message":{"usage":{"input_tokens":6,"output_tokens":1,"cache_read_input_tokens":4}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"backup"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ] {
+        write!(next, "data: {event}\n\n")?;
+    }
+    let mut events = p.turn("group", 1)?;
+    events.extend(p.turn("group", events.len() as u64 + 1)?);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, StreamDeltaEvent::Switchover { .. }))
+            .count(),
+        1
+    );
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|e| {
+            if let StreamDeltaEvent::TurnCompleted {
+                attempt_epoch,
+                bot_id,
+                ..
+            } = e
+            {
+                Some((attempt_epoch, bot_id))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(completed.len(), 2);
+    assert_ne!(completed[0].0, completed[1].0);
+    assert_ne!(completed[0].1, completed[1].1);
+    let kpi = totals(&mut c)?;
+    assert_eq!(
+        (
+            kpi.total_input_tokens.get(),
+            kpi.total_output_tokens.get(),
+            kpi.total_cache_read_tokens.get()
+        ),
+        (18, 9, 4)
+    );
+    assert!(kpi.primary_quota.is_none());
+    assert_eq!(kpi.live_tok_per_sec, 0.);
+    d.stop()
+}
+#[test]
+fn composer_opt_out_stays_offline_and_does_not_replace_future_authorization() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let mut r = direct(&l)?;
+    r["composer"] = json!(false);
+    let d = boot(h.path(), json!([r]))?;
+    d.client()?.draft(ComposeDraftKind::Bot)?;
+    d.stop()?;
+    l.set_nonblocking(true)?;
+    assert!(l.accept().is_err());
+    r["composer"] = json!(true);
+    let d = boot(h.path(), json!([r]))?;
+    let mut c = d.client()?;
+    let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request("A bot"))? else {
+        return Err("draft".into());
+    };
+    let mut io = accept(&l)?;
+    c.cmd(C::CancelComposerDraft { draft_id })?;
+    closed(&mut io)?;
+    d.stop()
+}
+
+#[test]
+fn group_draft_validated_members_and_cancel_are_serialized() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let d = boot(h.path(), json!([direct(&l)?]))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let A::ComposeDraftStarted { draft_id } = c.cmd(C::StartComposeDraft {
+        request: ComposeDraftRequest {
+            prompt: "Review team".into(),
+            preferred_kind: Some(ComposeDraftKind::Group),
+            workspace_scope_id: None,
+            preferred_backend_id: None,
+        },
+    })?
+    else {
+        return Err("group".into());
+    };
+    p.sub("group", draft_topic(&draft_id), None)?;
+    let mut io = accept(&l)?;
+    headers(&mut io)?;
+    let members = (0..12)
+        .map(|i| json!({"name":format!("Role {i}"),"soul":"Review changes"}))
+        .collect::<Vec<_>>();
+    let body = json!({"title":"Reviewers","members":members,"rationale":"Independent reviews"})
+        .to_string();
+    delta(&mut io, json!({"content":body}))?;
+    assert!(
+        matches!(p.event("group",1)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftDelta{partial,..}} if partial.bots.is_empty())
+    );
+    done(&mut io)?;
+    assert!(
+        matches!(p.event("group",2)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftDelta{partial,..}} if partial.bots.len()==1)
+    );
+    c.cmd(C::CancelComposerDraft {
+        draft_id: draft_id.clone(),
+    })?;
+    let mut failed = None;
+    for n in 3..=15 {
+        match p.event("group", n)? {
+            StreamPayload::ComposeDraft {
+                event: ComposeDraftStreamEvent::DraftFailed { error, .. },
+            } => {
+                assert_eq!(error.code, ErrorCode::UserCancelled);
+                failed = Some(n);
+                break;
+            }
+            StreamPayload::ComposeDraft {
+                event: ComposeDraftStreamEvent::DraftDelta { partial, .. },
+            } => assert_eq!(partial.bots.len(), n as usize - 1),
+            StreamPayload::ComposeDraft {
+                event: ComposeDraftStreamEvent::DraftReady { draft, .. },
+            } => assert_eq!(draft.bots.len(), 12),
+            _ => return Err("unexpected event".into()),
+        }
+    }
+    c.cmd(C::CancelComposerDraft {
+        draft_id: draft_id.clone(),
+    })?;
+    assert_draft_head(
+        &mut c,
+        &draft_id,
+        failed.ok_or("missing cancellation")? as u32,
+    )?;
+    assert_eq!(totals(&mut c)?.total_output_tokens.get(), 4);
+    assert_eq!(c.bots()?.len(), 1);
+    d.stop()
+}
+#[test]
+fn partial_response_and_bare_throttle_never_fall_back_to_demo() -> Test {
+    for partial in [true, false] {
+        let h = tempfile::tempdir()?;
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        let list = vec![direct(&l)?, direct(&l)?];
+        let d = boot(h.path(), json!(list))?;
+        let mut c = d.client()?;
+        let mut p = d.client()?;
+        let id = configure(&mut c, &list)?;
+        p.sub("live", timeline(&id), None)?;
+        c.chat(&id, "No fallback")?;
+        let mut io = accept(&l)?;
+        if partial {
+            headers(&mut io)?;
+            delta(&mut io, json!({"content":"partial"}))?;
+        } else {
+            io.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n{}")?;
+        }
+        drop(io);
+        let events = p.turn("live", 1)?;
+        assert!(matches!(
+            events.last(),
+            Some(StreamDeltaEvent::TurnFailed { .. })
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamDeltaEvent::Switchover { .. }))
+        );
+        assert!(!events.iter().any(
+            |e| matches!(e,StreamDeltaEvent::TextDelta{delta,..} if delta.contains("Offline"))
+        ));
+        assert!(l.accept().is_err());
+        d.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn structured_overload_only_retries_on_same_attempt() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("retry", timeline(&id), None)?;
+    c.chat(&id, "Try once more")?;
+    let mut io = accept(&l)?;
+    io.write_all(b"HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"type\":\"overloaded_error\"}}")?;
+    drop(io);
+    let mut second = accept(&l)?;
+    headers(&mut second)?;
+    delta(&mut second, json!({"content":"ok"}))?;
+    done(&mut second)?;
+    let events = p.turn("retry", 1)?;
+    assert!(
+        matches!(events.as_slice(),[StreamDeltaEvent::TurnStarted{attempt_epoch:a,..},StreamDeltaEvent::TextDelta{..},StreamDeltaEvent::TurnCompleted{attempt_epoch:b,..}] if a==b)
+    );
+    assert_eq!(totals(&mut c)?.total_output_tokens.get(), 4);
+    assert!(l.accept().is_err());
+    d.stop()
+}
+
+#[test]
+fn demo_with_live_override_never_contacts_provider() -> Test {
+    let h = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let list = vec![direct(&listener)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("explicit", timeline(&id), None)?;
+    let mut msg = send_text(&id, "/demo code");
+    if let C::SendMessage {
+        override_backend_id,
+        override_model_id,
+        ..
+    } = &mut msg
+    {
+        *override_backend_id = Some(BackendId::new(list[0]["id"].as_str().ok_or("id")?));
+        *override_model_id = Some("demo-chat".into());
+    }
+    c.cmd(msg)?;
+    let events = p.turn("explicit", 1)?;
+    assert!(events.iter().any(
+        |v| matches!(v,StreamDeltaEvent::TextDelta{delta,..} if delta.starts_with("```rust\n"))
+    ));
+    c.chat(&id, "/demo 429")?;
+    let next = p.turn("explicit", events.len() as u64 + 1)?;
+    assert!(
+        next.iter()
+            .any(|e| matches!(e, StreamDeltaEvent::Switchover { .. }))
+    );
+    assert!(matches!(
+        next.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    d.stop()
+}
+
+#[test]
+fn cancel_while_acp_initialize_is_silent_reaps_the_only_child() -> Test {
+    let h = tempfile::tempdir()?;
+    std::fs::write(h.path().join("hold-acp"), [])?;
+    let (d, route) = native(h.path(), hex_daemon::platform::Agent::Agy)?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &[route])?;
+    p.sub("handshake", timeline(&id), None)?;
+    let tid = c.chat(&id, "Wait")?.remove(0);
+    let starts = h.path().join("acp-starts");
+    let begin = Instant::now();
+    let pid = loop {
+        if let Ok(s) = std::fs::read_to_string(&starts)
+            && let Ok(id) = s.trim().parse::<i32>()
+        {
+            break nix::unistd::Pid::from_raw(id);
+        }
+        assert!(begin.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let then = Instant::now();
+    c.cmd(C::CancelTurn {
+        session_id: id.clone(),
+        turn_id: tid,
+    })?;
+    let events = p.turn("handshake", 1)?;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            StreamDeltaEvent::TurnStarted { .. },
+            StreamDeltaEvent::TurnCancelled { .. }
+        ]
+    ));
+    while nix::sys::signal::kill(pid, None) != Err(nix::errno::Errno::ESRCH) {
+        assert!(then.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(then.elapsed() < Duration::from_secs(2));
+    assert!(!c.load(&id)?.summary.is_running);
+    d.stop()?;
+    assert_eq!(std::fs::read_to_string(starts)?.lines().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn confirmed_usage_during_generation_publishes_an_estimate_then_resets() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("rate", timeline(&id), None)?;
+    c.chat(&id, "Reply")?;
+    let mut io = accept(&l)?;
+    headers(&mut io)?;
+    delta(&mut io, json!({"content":"Hello"}))?;
+    p.event("rate", 1)?;
+    p.event("rate", 2)?;
+    io.write_all(
+        b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3}}\n\n",
+    )?;
+    let then = Instant::now();
+    while totals(&mut c)?.total_output_tokens.get() != 3 {
+        assert!(then.elapsed() < Duration::from_secs(2));
+    }
+    let mut observer = d.client()?;
+    observer.sub("tick", StreamTopic::UsageMicroCard, None)?;
+    assert!(
+        matches!(observer.event("tick",1)?,StreamPayload::UsageMicroCard{tick} if tick.live_tok_per_sec>0. && tick.measurement_source==MeasurementSource::Estimated && tick.primary_remaining_percent.is_none())
+    );
+    done(&mut io)?;
+    assert!(matches!(
+        p.turn("rate", 3)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    let final_kpi = totals(&mut c)?;
+    assert_eq!(final_kpi.live_tok_per_sec, 0.);
+    assert_eq!(final_kpi.total_output_tokens.get(), 4);
+    d.stop()
+}
+
+#[test]
+fn old_draft_and_outbox_upgrade_without_fabricating_a_provider() -> Test {
+    let h = tempfile::tempdir()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let id = d.client()?.draft(ComposeDraftKind::Bot)?.draft_id;
+    d.stop()?;
+    let path = h.path().join(".hexagon/v2/db/main.sqlite");
+    let db = rusqlite::Connection::open(&path)?;
+    assert_eq!(
+        db.execute(
+            "UPDATE wire_records SET body=json_remove(body,'$.origin') WHERE kind='Draft' AND id=?",
+            [id.as_str()]
+        )?,
+        1
+    );
+    db.execute_batch(
+        "DROP TABLE live_starts;
+        DROP TABLE outbox_effects;
+        CREATE TABLE outbox_effects(
+          command BLOB PRIMARY KEY REFERENCES command_receipts(command) NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN ('index_message','append_note')));",
+    )?;
+    drop(db);
+    let d = Daemon::launch(h.path(), false)?;
+    d.client()?;
+    d.stop()?;
+    assert_eq!(
+        origin(&h.path().join(".hexagon/v2/run"), &id)?,
+        DraftOrigin::Unknown
+    );
+    let db = rusqlite::Connection::open(path)?;
+    let upgraded: bool = db.query_row(
+        "SELECT instr(sql,'live_switch')>0 FROM sqlite_schema WHERE name='outbox_effects'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(upgraded && db.table_exists(None, "live_starts")?);
+    Ok(())
+}

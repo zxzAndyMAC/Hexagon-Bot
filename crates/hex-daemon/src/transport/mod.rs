@@ -277,6 +277,8 @@ use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
+    online: Option<wire::Online>,
+    providers: wire::Providers,
     backends: std::sync::Mutex<wire::DiscoveryCache>,
     cua: wire::CuaSupervisor,
     logs: logs::Logs,
@@ -530,8 +532,24 @@ pub fn serve_with_composer(root: &Path, key: [u8; 32], socket: UnixStream) -> Re
         Box::new(crate::platform::Protected),
         || true,
         Default::default(),
-        Some(socket),
+        Some(LiveSource::Socket(socket)),
     )
+}
+pub fn serve_live(root: &Path, key: [u8; 32], synthetic: Option<&[u8]>) -> Result<()> {
+    let providers = wire::Providers::load(key, synthetic)?;
+    serve_configured(
+        root,
+        key,
+        None,
+        Box::new(crate::platform::Protected),
+        || true,
+        Default::default(),
+        Some(LiveSource::Live(providers)),
+    )
+}
+enum LiveSource {
+    Socket(UnixStream),
+    Live(wire::Providers),
 }
 fn serve_configured(
     root: &Path,
@@ -540,7 +558,7 @@ fn serve_configured(
     store: crate::platform::LocalStore,
     cleanup_check: fn() -> bool,
     cua: CuaSupervisor,
-    generator: Option<UnixStream>,
+    generator: Option<LiveSource>,
 ) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(root) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
@@ -574,6 +592,12 @@ fn serve_configured(
     let logs = logs::Logs::new(root, enabled, main.clone())?;
     let changes = wire::Changes::default();
     cua.attach(changes.clone())?;
+    let (generator, providers) = match generator {
+        Some(LiveSource::Live(p)) => (None, p),
+        Some(LiveSource::Socket(s)) => (Some(s), Default::default()),
+        None => (None, Default::default()),
+    };
+    providers.install(&main)?;
     let composer = generator
         .map(|socket| wire::Generator::launch(socket, main.clone(), changes.clone()))
         .transpose()?
@@ -584,7 +608,20 @@ fn serve_configured(
         backends: Default::default(),
         cua,
         logs: logs.clone(),
-        turns: wire::Engine::new(main.clone(), changes.clone(), logs, telemetry.clone())?,
+        turns: wire::Engine::new(
+            main.clone(),
+            changes.clone(),
+            logs,
+            telemetry.clone(),
+            providers.clone(),
+        )?,
+        online: wire::Online::new(
+            main.clone(),
+            changes.clone(),
+            telemetry.clone(),
+            providers.clone(),
+        )?,
+        providers,
         changes,
         cleanup_check,
         vault: crate::platform::Vault::new(store),
@@ -874,4 +911,28 @@ pub struct Revocation {
     pub consumers: Vec<ConsumerStop>,
     pub deleted: bool,
     pub pending: bool,
+}
+pub use wire::{DraftOrigin, OfflineReason};
+
+/// L2 installation approval. Does not expose a native launch option on UDS.
+pub use wire::NativeProfile;
+pub fn serve_native(
+    root: &Path,
+    key: [u8; 32],
+    gate: &AuthGate,
+    session: &Session,
+    permit: crate::platform::Permit,
+    profile: NativeProfile,
+) -> Result<()> {
+    gate.consume(session, profile.id, Op::Run, permit)?;
+    let providers = wire::Providers::native(key, profile)?;
+    serve_configured(
+        root,
+        key,
+        None,
+        Box::new(crate::platform::Protected),
+        || true,
+        Default::default(),
+        Some(LiveSource::Live(providers)),
+    )
 }

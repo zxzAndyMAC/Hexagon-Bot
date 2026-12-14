@@ -44,5 +44,6 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 pub mod ids;
 pub mod mcp;
+pub mod pty;
 pub mod skills;
 pub mod telemetry_store;

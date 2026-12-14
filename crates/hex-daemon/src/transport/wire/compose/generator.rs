@@ -100,7 +100,7 @@ pub(in crate::transport::wire) fn cancel(db: &Connection, id: &DraftId) -> Resul
     Ok(())
 }
 
-fn finish(db: &Connection, row: &mut Draft, error: ErrorCode) -> Result<()> {
+pub(super) fn finish(db: &Connection, row: &mut Draft, error: ErrorCode) -> Result<()> {
     let cancelled = error == ErrorCode::UserCancelled;
     require(
         row.confirmed.is_none()
@@ -136,7 +136,7 @@ pub(in crate::transport::wire) fn recover(db: &Connection) -> Result<()> {
     }
     Ok(())
 }
-fn step(db: &Connection, draft: AssemblyDraft) -> Result<()> {
+pub(super) fn step(db: &Connection, draft: AssemblyDraft) -> Result<()> {
     let draft_id = draft.draft_id.clone();
     let mut row = Draft::get(db, &draft_id)?;
     require(row.status == Status::Generating)?;

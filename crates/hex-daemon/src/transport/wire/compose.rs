@@ -1,7 +1,9 @@
+pub(super) mod online;
 use super::*;
 use serde::{Deserialize, Serialize};
 
 mod generator;
+mod template;
 pub(in crate::transport) use generator::Generator;
 pub(super) use generator::{cancel, recover};
 #[derive(Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -13,10 +15,12 @@ enum Status {
     Cancelled,
 }
 #[derive(Serialize, Deserialize)]
-struct Draft {
+pub(super) struct Draft {
+    #[serde(default)]
+    origin: DraftOrigin,
     draft_id: DraftId,
     kind: ComposeDraftKind,
-    scope: Option<WorkspaceScopeId>,
+    pub(super) scope: Option<WorkspaceScopeId>,
     #[serde(default)]
     generation: Option<String>,
     confirmed: Option<(String, A)>,
@@ -53,15 +57,14 @@ impl Composer for Offline {
     ) -> Result<AssemblyDraft> {
         let title: String = prompt.trim().chars().take(22).collect();
         let mut bots = vec![];
-        let roles: &[&str] = if kind == ComposeDraftKind::Group {
-            &["Lead", "Reviewer"]
-        } else {
-            &["Assistant"]
-        };
-        for role in roles {
+        for role in template::Plan::parse(prompt).names(kind)? {
             bots.push(BotDraft {
                 temp_id: fresh(),
-                display_name: format!("{title} · {role}"),
+                display_name: if kind == ComposeDraftKind::Group {
+                    role.clone()
+                } else {
+                    format!("{title} · {role}")
+                },
                 color_token: "accent".into(),
                 soul_markdown: format!("{role} · {prompt}"),
                 recommended_slots: slots.clone(),
@@ -103,13 +106,9 @@ fn begin(db: &Connection, r: ComposeDraftRequest) -> Result<(Draft, String, Vec<
         )?;
     }
     let draft_id = DraftId::new(fresh());
-    let kind = r.preferred_kind.unwrap_or_else(|| {
-        if r.prompt.contains('群') || r.prompt.to_lowercase().contains("team") {
-            ComposeDraftKind::Group
-        } else {
-            ComposeDraftKind::Bot
-        }
-    });
+    let kind = r
+        .preferred_kind
+        .unwrap_or_else(|| template::Plan::parse(&r.prompt).kind);
     let mut slots = catalog::demo_slots(db)?;
     if let Some(b) = r.preferred_backend_id {
         let index = slots
@@ -120,6 +119,7 @@ fn begin(db: &Connection, r: ComposeDraftRequest) -> Result<(Draft, String, Vec<
     }
     Ok((
         Draft {
+            origin: DraftOrigin::PrivateProposal,
             draft_id,
             kind,
             generation: r
@@ -161,6 +161,9 @@ fn start(db: &Connection, r: ComposeDraftRequest, composer: &dyn Composer) -> Re
         },
     })?;
     row.status = Status::Ready;
+    row.origin = DraftOrigin::OfflineTemplate {
+        reason: OfflineReason::NoAuthorizedProvider,
+    };
     row.save(db)?;
     Ok(A::ComposeDraftStarted { draft_id })
 }
@@ -279,5 +282,44 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
         C::StartComposeDraft { request } => start(db, request, &Offline),
         C::ConfirmComposeDraft { request } => confirm(db, request),
         _ => notes::command(db, c),
+    }
+}
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq, Eq)]
+pub enum DraftOrigin {
+    #[default]
+    Unknown,
+    OfflineTemplate {
+        reason: OfflineReason,
+    },
+    PrivateProposal,
+    Fixture {
+        backend_id: BackendId,
+        attempt_id: uuid::Uuid,
+    },
+    ModelGenerated {
+        backend_id: BackendId,
+        attempt_id: uuid::Uuid,
+    },
+}
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum OfflineReason {
+    NoAuthorizedProvider,
+}
+impl Store {
+    pub fn draft_origin(
+        &self,
+        gate: &crate::auth::AuthGate,
+        session: &Session,
+        permit: crate::platform::Permit,
+        id: &DraftId,
+    ) -> Result<DraftOrigin> {
+        gate.consume(
+            session,
+            uuid::Uuid::parse_str(id.as_str()).map_err(|_| Error::Invalid)?,
+            Op::Read,
+            permit,
+        )?;
+        let id = id.clone();
+        self.db.call(move |db| Ok(Draft::get(db, &id)?.origin))
     }
 }

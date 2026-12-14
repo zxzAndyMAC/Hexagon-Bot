@@ -18,6 +18,12 @@ pub enum RecoveryStatus {
 }
 pub(super) fn schema(db: &Connection) -> Result<()> {
     crate::auth::workspace::init(db)?;
+    // The old outbox CHECK has only local work. Rebuild inside the boot
+    // transaction, preserving every existing command and foreign key.
+    let old:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox_effects' AND instr(sql,'live_start')=0)",[],|r|r.get(0))?;
+    if old {
+        db.execute_batch("ALTER TABLE outbox_effects RENAME TO previous_outbox")?;
+    }
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS resume_checkpoints(
  command BLOB PRIMARY KEY NOT NULL, action BLOB NOT NULL, turn BLOB NOT NULL REFERENCES turns,
@@ -36,7 +42,7 @@ pub(super) fn schema(db: &Connection) -> Result<()> {
  FOREIGN KEY(session,seq) REFERENCES canonical_events(session_id,seq));
  CREATE TABLE IF NOT EXISTS outbox_effects(
  command BLOB PRIMARY KEY REFERENCES command_receipts(command) NOT NULL,
- kind TEXT NOT NULL CHECK(kind IN ('index_message','append_note')));
+ kind TEXT NOT NULL CHECK(kind IN ('index_message','append_note','live_start','live_cancel','live_switch')));
  CREATE TABLE IF NOT EXISTS message_index(
  session BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(session,seq),
  FOREIGN KEY(session,seq) REFERENCES canonical_events(session_id,seq));
@@ -46,6 +52,11 @@ pub(super) fn schema(db: &Connection) -> Result<()> {
  WHERE e.status='OutcomeUnknown' AND NOT EXISTS (
  SELECT 1 FROM resume_checkpoints c WHERE c.turn=e.turn_id AND c.action=e.action_key);",
     )?;
+    if old {
+        db.execute_batch(
+            "INSERT INTO outbox_effects SELECT * FROM previous_outbox; DROP TABLE previous_outbox",
+        )?;
+    }
     Ok(())
 }
 pub(crate) fn enqueue(

@@ -171,6 +171,7 @@ impl Transfer {
 }
 #[derive(Clone)]
 pub(super) struct Pending {
+    source_attempt: String,
     id: String,
     seal: core::ContentDigest,
 }
@@ -262,7 +263,9 @@ impl Lane {
                 detail: format!("{code:?}"),
             }],
         })?;
-        self.step(Input::Cancel);
+        if !self.online {
+            self.step(Input::Cancel);
+        }
         Ok(())
     }
     pub(super) fn drain(
@@ -302,7 +305,11 @@ impl Lane {
             handoff_used: false,
             synced_through_seq: None,
             timestamp_ms: now()?,
-            summary: format!("Offline demo · {reason:?}"),
+            summary: if self.online {
+                format!("{reason:?}")
+            } else {
+                format!("Offline demo · {reason:?}")
+            },
         };
         let transfer = Transfer {
             id: fresh(),
@@ -334,6 +341,7 @@ impl Lane {
         t.model_id = target.model_id.clone();
         self.active.save(db)?;
         self.pending = Some(Pending {
+            source_attempt: self.attempt.clone(),
             id: transfer.id,
             seal,
         });
@@ -343,6 +351,35 @@ impl Lane {
         Ok(())
     }
     pub(super) fn resume(&mut self, db: &Connection) -> Result<()> {
+        let (pending, transfer, capsule) = self.load_transfer(db)?;
+        // The offline adapter imports the verified goal, identity and exact
+        // prior receipt. No outstanding process survives a driver tick.
+        self.text = capsule.goal;
+        self.identity = capsule.identity_header;
+        self.receipt = transfer.receipt.clone();
+        self.publish_transfer(db, &transfer)?;
+        self.step(Input::CleanupConfirmed {
+            partial_opaque_cleanup: false,
+        });
+        let effects = self.step(Input::Activate);
+        self.active.summary.state = TurnState::Streaming;
+        self.active.summary.started_at_ms = now()?;
+        self.open(db, effects)?;
+        self.record_import(db, pending, transfer.through)?;
+        self.meter = core::SpeedMeter::new(self.clock());
+        if self.receipt.is_some() {
+            self.meter.generation_started(self.clock());
+        }
+        self.due = Instant::now() + Duration::from_millis(180);
+        Ok(())
+    }
+}
+
+impl Lane {
+    fn load_transfer(
+        &mut self,
+        db: &Connection,
+    ) -> Result<(Pending, Transfer, core::HandoffCapsule)> {
         let pending = self.pending.take().ok_or(Error::Stale)?;
         let body: String = db.query_row(
             "SELECT body FROM wire_handoff_v1 WHERE id=? AND seal=?",
@@ -355,7 +392,7 @@ impl Lane {
         let t = &self.active.summary;
         require(
             transfer.id == pending.id
-                && transfer.source_attempt == self.attempt
+                && transfer.source_attempt == pending.source_attempt
                 && capsule.manifest.session_id == self.state.session_id()
                 && capsule.manifest.source_epoch.next() == Some(self.state.epoch())
                 && capsule.manifest.bot_id == self.state.bot_id()
@@ -365,12 +402,10 @@ impl Lane {
                 && transfer.trace.to_attempt_epoch == t.attempt_epoch
                 && t.state == TurnState::Switching,
         )?;
-        // The offline adapter imports the verified goal, identity and exact
-        // prior receipt. No outstanding process survives a driver tick.
-        self.text = capsule.goal;
-        self.identity = capsule.identity_header;
-        self.receipt = transfer.receipt;
-        let mut trace = transfer.trace;
+        Ok((pending, transfer, capsule))
+    }
+    fn publish_transfer(&self, db: &Connection, transfer: &Transfer) -> Result<()> {
+        let mut trace = transfer.trace.clone();
         trace.synced_through_seq = Some(transfer.through);
         trace.handoff_used = true;
         trace.timestamp_ms = now()?;
@@ -384,27 +419,29 @@ impl Lane {
         )?;
         self.active
             .emit(db, |seq| StreamDeltaEvent::Switchover { seq, trace })?;
-        self.step(Input::CleanupConfirmed {
-            partial_opaque_cleanup: false,
-        });
-        let effects = self.step(Input::Activate);
-        self.active.summary.state = TurnState::Streaming;
-        self.active.summary.started_at_ms = now()?;
-        self.open(db, effects)?;
+        Ok(())
+    }
+    fn record_import(&self, db: &Connection, pending: Pending, through: SafeU64) -> Result<()> {
         db.execute(
             "INSERT INTO wire_imports_v1 VALUES(?,?,?,?)",
             rusqlite::params![
                 pending.id,
                 pending.seal.to_hex(),
                 self.attempt,
-                transfer.through.get() as i64
+                through.get() as i64
             ],
         )?;
-        self.meter = core::SpeedMeter::new(self.clock());
-        if self.receipt.is_some() {
-            self.meter.generation_started(self.clock());
-        }
-        self.due = Instant::now() + Duration::from_millis(180);
         Ok(())
+    }
+    pub(super) fn import_live(&mut self, db: &Connection) -> Result<core::HandoffCapsule> {
+        let (pending, transfer, capsule) = self.load_transfer(db)?;
+        hex_agent::render(&capsule, &core::SecretRedactor::new()).map_err(|_| Error::Denied)?;
+        self.record_import(db, pending, transfer.through)?;
+        live::journal::synced(db, self, transfer.through)?;
+        self.publish_transfer(db, &transfer)?;
+        self.active.summary.state = TurnState::Streaming;
+        self.active.summary.started_at_ms = now()?;
+        self.active.save(db)?;
+        Ok(capsule)
     }
 }

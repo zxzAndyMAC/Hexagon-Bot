@@ -3476,5 +3476,9 @@ fn offline_text_follows_committed_count_and_leaves_time_to_switch() -> Test {
 mod bindings;
 #[path = "wire/cancel.rs"]
 mod cancel;
+#[path = "wire/demo.rs"]
+mod demo;
+#[path = "wire/live.rs"]
+mod live;
 #[path = "wire/native.rs"]
 mod native;

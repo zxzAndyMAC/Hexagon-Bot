@@ -1,0 +1,265 @@
+//! Only the trusted daemon bootstrap installs routes. No RPC accepts an
+//! endpoint, credential reference, binary path, or authorization decision.
+use super::*;
+use crate::{
+    auth::{AuthGate, Session},
+    platform::{Protected, SecretStore},
+};
+use hex_agent::{
+    Api,
+    live::{HttpBinding, Transport},
+};
+use std::{net::SocketAddr, sync::Arc};
+use uuid::Uuid;
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Protocol {
+    Chat,
+    Responses,
+    Anthropic,
+}
+impl Protocol {
+    fn api(self) -> Api {
+        match self {
+            Self::Chat => Api::OpenAiChat,
+            Self::Responses => Api::OpenAiResponses,
+            Self::Anthropic => Api::AnthropicMessages,
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mock {
+    id: Uuid,
+    model: String,
+    api: Protocol,
+    address: SocketAddr,
+    composer: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    id: Uuid,
+    model: String,
+    api: Protocol,
+    endpoint: String,
+    key: Uuid,
+    pool: Uuid,
+    composer: bool,
+}
+enum Binding {
+    Native(NativeProfile),
+    Loopback(SocketAddr),
+    Https(String, Uuid),
+}
+pub(in crate::transport) struct Route {
+    pub id: BackendId,
+    pub model: String,
+    pub pool: String,
+    pub composer: bool,
+    pub api: Api,
+    binding: Binding,
+}
+struct Policy {
+    gate: AuthGate,
+    session: Session,
+    routes: Vec<Route>,
+}
+#[derive(Clone, Default)]
+pub(in crate::transport) struct Providers(Option<Arc<Policy>>);
+impl Providers {
+    pub(in crate::transport) fn load(key: [u8; 32], synthetic: Option<&[u8]>) -> Result<Self> {
+        let gate = AuthGate::new(key);
+        let challenge = gate.challenge()?;
+        let proof = crate::auth::AppKey::new(key).prove(challenge.bytes());
+        let session = gate.accept(challenge, &proof)?;
+        let mut routes = vec![];
+        if let Some(data) = synthetic {
+            for m in serde_json::from_slice::<Vec<Mock>>(data).map_err(|_| Error::Invalid)? {
+                valid(m.address.ip().is_loopback())?;
+                routes.push(Route {
+                    id: BackendId::new(m.id.to_string()),
+                    model: m.model,
+                    pool: m.id.to_string(),
+                    composer: m.composer,
+                    api: m.api.api(),
+                    binding: Binding::Loopback(m.address),
+                });
+            }
+        } else {
+            // Dedicated, pre-provisioned Data Protection Keychain policy. The
+            // launching client cannot substitute its own key/endpoint mapping.
+            let scope = Uuid::from_u128(0x920aff59_94aa_7de3_8340_c91e057fd913);
+            let p = gate.issue(&session, scope, Op::Keychain, Duration::from_secs(15))?;
+            gate.consume(&session, scope, Op::Keychain, p)?;
+            let Ok(data) = Protected.read(scope) else {
+                return Ok(Self::default());
+            };
+            for g in serde_json::from_slice::<Vec<Grant>>(&data).map_err(|_| Error::Denied)? {
+                valid(g.key != scope && g.endpoint.starts_with("https://"))?;
+                routes.push(Route {
+                    id: BackendId::new(g.id.to_string()),
+                    model: g.model,
+                    pool: g.pool.to_string(),
+                    composer: g.composer,
+                    api: g.api.api(),
+                    binding: Binding::Https(g.endpoint, g.key),
+                });
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        valid(routes.len() <= 32)?;
+        for r in &routes {
+            clean(&r.model)?;
+            valid(r.model.len() <= 128 && seen.insert(&r.id))?;
+            parse::<core::BackendId>(r.id.as_str())?;
+        }
+        Ok(Self(Some(Arc::new(Policy {
+            gate,
+            session,
+            routes,
+        }))))
+    }
+    pub(in crate::transport) fn all(&self) -> &[Route] {
+        self.0.as_ref().map_or(&[], |p| p.routes.as_slice())
+    }
+    pub(in crate::transport) fn route(&self, id: &BackendId) -> Option<&Route> {
+        self.all().iter().find(|r| r.id == *id)
+    }
+    pub(in crate::transport) fn install(&self, store: &Store) -> Result<()> {
+        let providers = self.clone();
+        store.db.write(move |db| {
+            for r in providers.all() {
+                let name = format!("live/{}", r.id);
+                db.execute(
+                    "INSERT INTO wire_drivers VALUES(?,?) ON CONFLICT(name) DO NOTHING",
+                    [&name, r.id.as_str()],
+                )?;
+                require(db.query_row(
+                    "SELECT id=? FROM wire_drivers WHERE name=?",
+                    [r.id.as_str(), &name],
+                    |row| row.get(0),
+                )?)?;
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn bind(
+        &self,
+        id: &BackendId,
+        guard: &mut zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<Transport> {
+        let policy = self.0.as_ref().ok_or(Error::Denied)?;
+        let scope = parse(id.as_str())?;
+        let gate = &policy.gate;
+        let session = &policy.session;
+        let permit = |op| gate.issue(session, scope, op, Duration::from_secs(15));
+        let run = permit(Op::Run)?;
+        let r = self.route(id).ok_or(Error::Denied)?;
+        let binding = match &r.binding {
+            Binding::Native(p) => {
+                let install = p.verify()?;
+                gate.consume(session, scope, Op::Run, run)?;
+                return Ok(Transport::Native(install));
+            }
+            Binding::Loopback(address) => {
+                guard.extend_from_slice(b"fixture-only-canary");
+                HttpBinding::loopback(r.api, *address)
+            }
+            Binding::Https(url, key) => {
+                let p = gate.issue(session, *key, Op::Keychain, Duration::from_secs(15))?;
+                gate.consume(session, *key, Op::Keychain, p)?;
+                *guard = Protected.read(*key)?;
+                let value = std::str::from_utf8(guard).map_err(|_| Error::Denied)?;
+                HttpBinding::https(r.api, url, value.into())
+            }
+        }
+        .map_err(|_| Error::Denied)?;
+        gate.consume(session, scope, Op::Run, run)?;
+        Ok(Transport::Http(binding))
+    }
+}
+
+use crate::platform::{Agent, Pin};
+pub struct NativeProfile {
+    pub id: Uuid,
+    pub agent: Agent,
+    pub pin: Pin,
+}
+impl NativeProfile {
+    fn verify(&self) -> Result<hex_agent::live::Installation> {
+        let home = std::env::home_dir().ok_or(Error::Denied)?;
+        let frozen = match self.agent {
+            Agent::Codex => hex_agent::live::Installation::codex(),
+            Agent::Agy => hex_agent::live::Installation::agy(),
+            _ => return Err(Error::Denied),
+        }
+        .map_err(|_| Error::Denied)?;
+        let inspected = crate::platform::inspect(
+            self.agent,
+            &home,
+            std::ffi::OsStr::new(""),
+            self.id.try_into()?,
+            1,
+            Some(self.pin),
+        )?
+        .selected()?;
+        require(
+            home.join(".local/bin")
+                .join(self.agent.binary())
+                .canonicalize()?
+                == inspected.path(),
+        )?;
+        Ok(frozen)
+    }
+}
+impl Providers {
+    pub(in crate::transport) fn native(key: [u8; 32], profile: NativeProfile) -> Result<Self> {
+        profile.verify()?;
+        let gate = AuthGate::new(key);
+        let challenge = gate.challenge()?;
+        let proof = crate::auth::AppKey::new(key).prove(challenge.bytes());
+        let session = gate.accept(challenge, &proof)?;
+        Ok(Self(Some(Arc::new(Policy {
+            gate,
+            session,
+            routes: vec![Route {
+                id: BackendId::new(profile.id.to_string()),
+                model: "native".into(),
+                pool: profile.id.to_string(),
+                composer: false,
+                api: Api::OpenAiChat,
+                binding: Binding::Native(profile),
+            }],
+        }))))
+    }
+}
+impl Route {
+    pub(super) fn draft_source(&self) -> Result<hex_agent::live::DraftSource> {
+        use hex_agent::live::DraftSource;
+        match self.binding {
+            Binding::Loopback(_) => Ok(DraftSource::Fixture),
+            Binding::Https(..) => Ok(DraftSource::Https(self.api)),
+            Binding::Native(_) => Err(Error::Denied),
+        }
+    }
+    pub(in crate::transport) fn native(&self) -> Option<Agent> {
+        if let Binding::Native(p) = &self.binding {
+            Some(p.agent)
+        } else {
+            None
+        }
+    }
+}
+impl Providers {
+    pub(super) fn allow_count(&self, backend: &BackendId) -> Result<()> {
+        let scope = parse(backend.as_str())?;
+        let p = self.0.as_ref().ok_or(Error::Denied)?;
+        require(self.route(backend).is_some_and(|r| r.native().is_none()))?;
+        let token = p
+            .gate
+            .issue(&p.session, scope, Op::Read, Duration::from_secs(1))?;
+        p.gate.consume(&p.session, scope, Op::Read, token)
+    }
+}

@@ -42,11 +42,15 @@ impl Lane {
         let epoch = self.state.epoch();
         let t = &active.summary;
         if self.sent.is_none() {
-            let text = format!(
-                "Offline demo · {} · {} memory entries",
-                receipt.summary,
-                self.identity.memory_snippets.len()
-            );
+            let text = if self.text.trim() == "/demo code" {
+                "```rust\nfn main() {\n    println!(\"Hello, Hexagon!\");\n}\n```".to_owned()
+            } else {
+                format!(
+                    "Offline demo · {} · {} memory entries",
+                    receipt.summary,
+                    self.identity.memory_snippets.len()
+                )
+            };
             let effects = self.step(Input::TextDelta { epoch, text });
             let [Effect::EmitVisibleText { text, .. }] = effects.as_slice() else {
                 return Err(Error::Stale);
@@ -147,6 +151,9 @@ impl Lane {
             effects.as_slice(),
             [Effect::RequestReadOnlyReconcile]
         ))?;
+        self.pause_unknown(db)
+    }
+    pub(super) fn pause_unknown(&mut self, db: &Connection) -> Result<()> {
         self.active.summary.state = TurnState::PausedUnknownSideEffect;
         self.active.save(db)?;
         let t = &self.active.summary;
@@ -157,7 +164,11 @@ impl Lane {
             &mut s,
             TimelineEntryKind::SystemNotice {
                 code: Some(code),
-                message: "Offline demo · simulated unresolved effect".into(),
+                message: if self.online {
+                    "Unverified native action".into()
+                } else {
+                    "Offline demo · simulated unresolved effect".into()
+                },
                 severity: NoticeSeverity::Alert,
             },
         )?;
@@ -187,6 +198,7 @@ impl Lane {
         let t = &active.summary;
         let at = now()?;
         usage::Sample {
+            point: None,
             attempt: self.attempt.clone(),
             session: s.session_id.clone(),
             workspace: s.workspace.scope_id().cloned(),

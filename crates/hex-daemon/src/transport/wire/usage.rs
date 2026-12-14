@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 #[derive(Serialize, Deserialize)]
 pub(super) struct Sample {
     pub attempt: String,
+    #[serde(default)]
+    pub point: Option<Point>,
     pub session: SessionId,
     pub workspace: Option<WorkspaceScopeId>,
     pub bot: BotId,
@@ -21,6 +23,27 @@ pub(super) struct Sample {
     pub ttft: SafeU64,
 }
 record!(Sample, String, attempt);
+#[derive(Serialize, Deserialize)]
+pub(super) struct Point {
+    pub attempt_id: uuid::Uuid,
+    pub request_id: uuid::Uuid,
+    pub draft: bool,
+    pub seq: i64,
+    pub input_delta: i64,
+    pub output_delta: i64,
+    pub cache_read: Option<SafeU64>,
+    pub cache_write: Option<SafeU64>,
+    pub source: MeasurementSource,
+}
+impl Point {
+    pub fn key(&self) -> String {
+        format!(
+            "{}/{}/{}/{}",
+            self.attempt_id, self.request_id, self.draft, self.seq
+        )
+    }
+}
+
 // Rates are ephemeral, unlike usage intents. Each live lane owns one
 // contribution on the single SQLite writer, atomically with its turn.
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -67,7 +90,7 @@ pub(super) fn notify(store: &Store, ledger: &Telemetry) {
     });
 }
 fn drain(store: &Store, db: &mut Connection) -> Result<()> {
-    let pending = store.db.call(|db| Sample::all(db))?;
+    let mut pending = store.db.call(|db| Sample::all(db))?;
     if pending.is_empty() {
         return Ok(());
     }
@@ -78,11 +101,19 @@ fn drain(store: &Store, db: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS wire_time ON wire_usage(ts);",
     )?;
     let mut keys = vec![];
+    // Usage records store signed differences. The reporting projection
+    // stores the latest absolute request snapshot, never the sum of snapshots.
+    pending.sort_by_key(|s| s.point.as_ref().map(|p| p.seq));
     for sample in pending {
-        tx.execute(
-            "INSERT INTO wire_usage VALUES(?,?,?) ON CONFLICT(attempt) DO NOTHING",
-            rusqlite::params![sample.attempt, sample.at.get() as i64, json(&sample)?],
-        )?;
+        let key = if let Some(p) = &sample.point {
+            let domain = if p.draft { 2 } else { 0 };
+            tx.execute("INSERT INTO usage_records VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(attempt_id,request_id,accounting_domain,event_seq_or_sample_id) DO NOTHING",rusqlite::params![uuid::Uuid::now_v7(),p.attempt_id,p.request_id,domain,p.seq,p.input_delta,p.output_delta,p.source as i32])?;
+            format!("{}/{}/{}", p.attempt_id, p.request_id, domain)
+        } else {
+            sample.attempt.clone()
+        };
+        tx.execute("INSERT INTO wire_usage VALUES(?,?,?) ON CONFLICT(attempt) DO UPDATE SET ts=excluded.ts,body=excluded.body WHERE json_extract(excluded.body,'$.point.seq')>json_extract(wire_usage.body,'$.point.seq')",
+            rusqlite::params![key, sample.at.get() as i64, json(&sample)?])?;
         keys.push(sample.attempt);
     }
     tx.commit()?;
@@ -103,6 +134,10 @@ struct Sum {
     active: u64,
     ttft: u64,
     n: u64,
+    read: u64,
+    write: u64,
+    estimated: bool,
+    observed: bool,
 }
 impl Sum {
     fn add(&mut self, r: &Sample) -> Result<()> {
@@ -116,6 +151,14 @@ impl Sum {
         self.output = add(self.output, r.output)?;
         self.active = add(self.active, r.active)?;
         self.ttft = add(self.ttft, r.ttft)?;
+        if let Some(p) = &r.point {
+            self.read = add(self.read, p.cache_read.unwrap_or(SafeU64::ZERO))?;
+            self.write = add(self.write, p.cache_write.unwrap_or(SafeU64::ZERO))?;
+            self.estimated |= p.source == MeasurementSource::Estimated;
+            self.observed |= p.source == MeasurementSource::ObservedLocal;
+        } else {
+            self.estimated = true
+        }
         self.n += 1;
         Ok(())
     }
@@ -128,6 +171,9 @@ impl Sum {
     }
 }
 fn key(s: &Sample, d: UsageAttributionDimension) -> String {
+    if s.point.as_ref().is_some_and(|p| p.draft) && d != UsageAttributionDimension::BackendModel {
+        return format!("draft/{}", s.session);
+    }
     match d {
         UsageAttributionDimension::BackendModel => format!("{}/{}", s.backend, s.model),
         UsageAttributionDimension::BotOrGroup => s
@@ -196,7 +242,7 @@ impl Kernel {
                     bucket_start_ms: safe(start)?,
                     input_tokens: safe(sum.input)?,
                     output_tokens: safe(sum.output)?,
-                    cache_read_tokens: SafeU64::ZERO,
+                    cache_read_tokens: safe(sum.read)?,
                     estimated_cost_usd: 0.,
                 });
             }
@@ -217,14 +263,20 @@ impl Kernel {
                         .map(|w| w.into_inner()),
                     input_tokens: safe(sum.input)?,
                     output_tokens: safe(sum.output)?,
-                    cache_read_tokens: SafeU64::ZERO,
+                    cache_read_tokens: safe(sum.read)?,
                     cache_hit_ratio: 0.,
                     avg_tok_per_sec: sum.speed(),
                     active_generation_ms: safe(sum.active)?,
                     billing: BillingMode::SubscriptionIncluded {
-                        estimated_usd: Some(0.),
+                        estimated_usd: r.point.is_none().then_some(0.),
                     },
-                    source: MeasurementSource::Estimated,
+                    source: if sum.estimated {
+                        MeasurementSource::Estimated
+                    } else if sum.observed {
+                        MeasurementSource::ObservedLocal
+                    } else {
+                        MeasurementSource::Exact
+                    },
                 });
             }
             let kpi = UsageKpiSummary {
@@ -233,8 +285,8 @@ impl Kernel {
                 total_input_tokens: safe(all.input)?,
                 total_output_tokens: safe(all.output)?,
                 total_active_generation_ms: safe(all.active)?,
-                total_cache_read_tokens: SafeU64::ZERO,
-                total_cache_write_tokens: SafeU64::ZERO,
+                total_cache_read_tokens: safe(all.read)?,
+                total_cache_write_tokens: safe(all.write)?,
                 estimated_cost_usd: 0.,
                 cost_source: MeasurementSource::Estimated,
                 primary_quota: None,
@@ -264,12 +316,17 @@ impl Kernel {
                 );
                 for r in &report.attribution {
                     text.push_str(&format!(
-                        "\"{}\",{},{},{},{},estimated\r\n",
+                        "\"{}\",{},{},{},{},{}\r\n",
                         r.row_key.replace('"', "\"\""),
                         r.input_tokens,
                         r.output_tokens,
                         r.active_generation_ms,
-                        r.avg_tok_per_sec
+                        r.avg_tok_per_sec,
+                        match r.source {
+                            MeasurementSource::Exact => "exact",
+                            MeasurementSource::ObservedLocal => "observed_local",
+                            MeasurementSource::Estimated => "estimated",
+                        }
                     ));
                 }
                 ("csv", "text/csv", text)

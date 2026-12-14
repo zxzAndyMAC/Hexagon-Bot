@@ -265,9 +265,9 @@ mod cua;
 pub use cua::CuaSupervisor;
 mod turns;
 pub(super) use streams::Changes;
-pub(super) use turns::Engine;
+pub(super) use turns::{Engine, providers::Providers};
 mod compose;
-pub(super) use compose::Generator;
+pub(super) use compose::{Generator, online::Online};
 mod streams;
 pub(super) use streams::Streams;
 mod backends;
@@ -371,6 +371,9 @@ impl Kernel {
             C::CancelComposerDraft { draft_id } => {
                 let id = draft_id.clone();
                 self.store.db.write(move |db| compose::cancel(db, &id))?;
+                if let Some(online) = &self.online {
+                    online.interrupt(&draft_id);
+                }
                 if let Some(generator) = &self.composer {
                     generator.interrupt(&draft_id);
                 }
@@ -395,6 +398,11 @@ impl Kernel {
                 })?;
                 drop(_guard);
                 self.native.stop(scope.as_str());
+                if let Some(online) = &self.online {
+                    for id in &interrupt {
+                        online.interrupt(id);
+                    }
+                }
                 if let Some(generator) = &self.composer {
                     for id in interrupt {
                         generator.interrupt(&id);
@@ -423,6 +431,14 @@ impl Kernel {
                     backends: self.scan(Some(include_login_shell_path))?,
                     probed_at_ms: now()?,
                 });
+            }
+            C::StartComposeDraft { request } if self.online.is_some() => {
+                self.authorize(s, s.subject(), Op::Run)?;
+                return self
+                    .online
+                    .as_ref()
+                    .ok_or(Error::Stopped)?
+                    .start(self, request);
             }
             C::StartComposeDraft { request } if self.composer.is_some() => {
                 return self
@@ -544,3 +560,5 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
     };
     uuid::Uuid::try_parse(key).unwrap_or(subject)
 }
+pub use compose::{DraftOrigin, OfflineReason};
+pub use turns::providers::NativeProfile;

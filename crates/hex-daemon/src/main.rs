@@ -36,6 +36,22 @@ fn run() -> Result<()> {
     // An optional offline release is supplied by the trusted host, never a driver.
     let mut args = std::env::args_os().skip(2);
     let release = if let Some(staged) = args.next() {
+        if staged == "--loopback-v1" || staged == "--live-v1" {
+            if args.next().is_some() {
+                return Err(Error::Invalid);
+            }
+            let mut data = vec![];
+            let synthetic = if staged == "--loopback-v1" {
+                bootstrap.take(16385).read_to_end(&mut data)?;
+                if data.len() > 16384 {
+                    return Err(Error::Invalid);
+                }
+                Some(data.as_slice())
+            } else {
+                None
+            };
+            return hex_daemon::transport::serve_live(std::path::Path::new(&root), *key, synthetic);
+        }
         if staged == "--local-composer-v1" {
             if args.next().is_some() {
                 return Err(Error::Invalid);
