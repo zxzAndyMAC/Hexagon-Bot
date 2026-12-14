@@ -71,10 +71,10 @@ proptest! {
         let root=tempfile::tempdir()?;
         let db=Store::open(root.path())?;
         let ledger=Telemetry::open(root.path())?;
-        let bot=db.bot(&[Uuid::now_v7(),Uuid::now_v7()])?;
+        let bot=db.bot(&[hex_daemon::ids::BackendId::fresh(),hex_daemon::ids::BackendId::fresh()])?;
         let s=db.session(Target::Direct(bot),None)?;
         let a=db.begin(s,bot)?;
-        let key=Uuid::now_v7();
+        let key=hex_daemon::ids::ActionId::fresh();
         db.intent(a,key)?;
         if interrupted{
             prop_assert!(db.switch(a,Switch::RateLimited).is_err());
@@ -82,7 +82,7 @@ proptest! {
         }
         db.receipt(a,key,[4;32])?;
         let b=db.switch(a,Switch::QuotaExhausted)?;
-        let request_id=Uuid::now_v7();
+        let request_id=hex_daemon::ids::RequestId::fresh();
         let mut counted=[false;2];
         let mut messages=0;
         for step in ops{
@@ -109,5 +109,47 @@ proptest! {
             prop_assert_eq!(ledger.output(f.attempt,Domain::Local)?,i64::from(counted[i]));
         }
         prop_assert_eq!(db.handoff(b.attempt)?.completed_tool_receipts.len(),1);
+    }
+}
+
+proptest! {
+    #![proptest_config(seeded(32))]
+    #[test]
+    fn virtual_group_schedule_keeps_receipts_bills_and_visible_heads_separate(
+        schedule in prop::collection::vec((0u8..8,0u8..4),2..10)
+    ){
+        use hex_daemon::ids::{RequestId,BackendId};
+        let dir=tempfile::tempdir()?;
+        let db=Store::open(dir.path())?;
+        let ledger=Telemetry::open(dir.path())?;
+        let slots=[BackendId::fresh(),BackendId::fresh()];
+        let a=db.bot(&slots)?;let b=db.bot(&slots)?;
+        let s=db.session(Target::Group(db.group(&[a,b])?),None)?;
+        let old=db.begin(s,a)?;let peer=db.begin(s,b)?;
+        let mut live=old;
+        let mut seen=[false;2];
+        let mut heads=[1,2];
+        let request_id=RequestId::fresh();
+        let mut queue=schedule;
+        // Equal virtual ticks execute in insertion order, without wall-clock sleeps.
+        queue.extend([(4,4),(5,0),(6,2),(6,3),(7,1)]);
+        queue.sort_by_key(|&(tick,_)|tick);
+        for (tick,op) in queue{
+            match op{
+                0 if tick<=4=>heads[0]=db.append(old,"before")?,
+                0=>prop_assert!(db.append(old,"stale").is_err()),
+                1=>heads[1]=db.append(peer,"peer")?,
+                4=>{live=db.switch(old,Switch::RateLimited)?;heads[0]=db.since(s,0)?.last().ok_or(hex_daemon::Error::Invalid)?.seq;}
+                _=>{
+                    let i=(op-2) as usize;
+                    let u=Usage{attempt_id:[old,peer][i].attempt,request_id,domain:Domain::Local,sample:1,input:21,output:1,source:Source::Exact};
+                    prop_assert_eq!(ledger.record(u)?,!seen[i]);
+                    seen[i]=true;
+                }
+            }
+        }
+        prop_assert_eq!(db.resume(live)?.through,heads[0]);
+        prop_assert_eq!(db.resume(peer)?.through,heads[1]);
+        for f in [old,peer]{prop_assert_eq!(ledger.output(f.attempt,Domain::Local)?,1);}
     }
 }

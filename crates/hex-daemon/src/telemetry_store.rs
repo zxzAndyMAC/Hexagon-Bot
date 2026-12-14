@@ -1,5 +1,6 @@
 //! Accounting has its own queue, locks and checkpoint budget. Late usage
 //! deliberately needs no join to the current attempt in the conversation DB.
+use crate::ids::{AttemptId, RequestId};
 use crate::{Result, store::actor::Actor};
 use hex_telemetry::QuotaSnapshot;
 use rusqlite::params;
@@ -20,8 +21,8 @@ pub enum Source {
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Usage {
-    pub attempt_id: Uuid,
-    pub request_id: Uuid,
+    pub attempt_id: AttemptId,
+    pub request_id: RequestId,
     pub domain: Domain,
     pub sample: u64,
     pub input: u64,
@@ -66,7 +67,7 @@ impl Telemetry {
             )? == 1)
         })
     }
-    pub fn output(&self, attempt: Uuid, d: Domain) -> Result<i64> {
+    pub fn output(&self, attempt: AttemptId, d: Domain) -> Result<i64> {
         self.0.call(move |db| {
             Ok(db.query_row(
                 "SELECT coalesce(sum(output_tokens),0) FROM usage_records WHERE attempt_id=?

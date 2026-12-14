@@ -1,4 +1,4 @@
-static FIXTURE_BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod common;
 use hex_daemon::platform::*;
 use std::{
     fs,
@@ -71,20 +71,7 @@ fn local() -> Result<(AuthGate, Session), Box<dyn std::error::Error>> {
     Ok((gate, s))
 }
 fn fixture(root: &Path) -> Result<AgentRef, Box<dyn std::error::Error>> {
-    fs::create_dir_all(root.join(".local/bin"))?;
-    let _build = FIXTURE_BUILD.lock().map_err(|_| "compile lock")?;
-    let ok = std::process::Command::new("/usr/bin/nice")
-        .args([
-            "-n",
-            "15",
-            "rustc",
-            "--edition=2024",
-            "tests/fixture/agent.rs",
-            "-o",
-        ])
-        .arg(root.join(".local/bin/codex"))
-        .status()?;
-    assert!(ok.success());
+    common::compile_agent(root, "codex")?;
     Ok(inspect(
         Agent::Codex,
         root,
@@ -117,7 +104,8 @@ fn managed_group_has_bounded_acp_separate_from_pty_and_idempotent_stop() -> Test
     assert_eq!(reply["result"], true);
     let report = run.stop();
     assert!(report.leader_exit.is_some());
-    assert_eq!(report.cleanup, Cleanup::Confirmed);
+    assert_eq!(report.group_cleanup, Cleanup::Confirmed);
+    assert_eq!(report.cleanup, Cleanup::Unknown);
     assert_eq!(run.stop(), report);
     fs::write(agent.path(), "replaced")?;
     assert!(
@@ -228,6 +216,85 @@ fn timeout_and_kill_escalation_are_scoped_to_the_owned_group() -> Test {
         peer.exchange(1, b"{}", Duration::from_secs(2))?["result"],
         true
     );
-    assert_eq!(peer.cancel().cleanup, Cleanup::Confirmed);
+    assert_eq!(peer.cancel().group_cleanup, Cleanup::Confirmed);
+    assert_eq!(peer.cancel().cleanup, Cleanup::Unknown);
+    Ok(())
+}
+
+#[test]
+fn detached_descendant_is_not_killed_or_reported_as_fully_cleaned() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let agent = fixture(tmp.path())?;
+    let (gate, s) = local()?;
+    let mut run = Host::new(&gate, &s).start(
+        &agent,
+        &WorkspaceRef::bind(tmp.path())?,
+        Mode::LocalUser,
+        gate.issue(&s, agent.id(), Op::Run, Duration::from_secs(3))?,
+    )?;
+    run.exchange(1, br#"{"id":1,"method":"detach"}"#, Duration::from_secs(2))?;
+    let report = run.stop();
+    assert_eq!(report, run.stop());
+    let finished = tmp.path().join("separate-finished");
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while !finished.exists() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10))
+    }
+    assert_eq!(fs::read(finished)?, b"done");
+    assert!(report.leader_exit.is_some());
+    assert!(matches!(
+        report.cleanup,
+        Cleanup::Partial | Cleanup::Unknown
+    ));
+    Ok(())
+}
+
+#[test]
+fn credentialed_start_consumes_a_live_agent_bound_grant_over_a_private_pipe() -> Test {
+    struct Synthetic;
+    impl SecretStore for Synthetic {
+        fn put(&self, _: Uuid, _: &[u8]) -> hex_daemon::Result<()> {
+            Ok(())
+        }
+        fn read(&self, _: Uuid) -> hex_daemon::Result<zeroize::Zeroizing<Vec<u8>>> {
+            Ok(zeroize::Zeroizing::new(vec![42, 13, 8]))
+        }
+        fn remove(&self, _: Uuid) -> hex_daemon::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let agent = fixture(dir.path())?;
+    let workspace = WorkspaceRef::bind(dir.path())?;
+    let (gate, s) = local()?;
+    let host = Host::new(&gate, &s);
+    let vault = Vault::new(Synthetic);
+    let p = |op| gate.issue(&s, agent.id(), op, Duration::from_secs(3));
+    let h = vault.save(
+        &host,
+        agent.id(),
+        p(Op::Keychain)?,
+        zeroize::Zeroizing::new(vec![42, 13, 8]),
+    )?;
+    let grant = || vault.grant(&host, &h, p(Op::Keychain)?);
+    let start =
+        |g| host.start_with_credential(&agent, &workspace, Mode::LocalUser, p(Op::Run)?, &vault, g);
+    let stale = grant()?;
+    gate.rotate(&s)?;
+    assert!(start(stale).is_err());
+    let mut run = start(grant()?)?;
+    assert!(run.capabilities().credential_pipe);
+    assert_eq!(
+        run.exchange(
+            1,
+            br#"{"id":1,"method":"verify-pipe"}"#,
+            Duration::from_secs(2)
+        )?["result"],
+        true
+    );
+    run.stop();
+    let revoked = grant()?;
+    vault.remove(&host, h, p(Op::Keychain)?)?;
+    assert!(start(revoked).is_err());
     Ok(())
 }

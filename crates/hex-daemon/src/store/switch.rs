@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Switch {
-    Manual(Uuid),
+    Manual(BackendId),
     QuotaExhausted,
     RateLimited,
     AuthExpired,
@@ -16,7 +16,7 @@ pub enum Switch {
 
 #[derive(Serialize, Deserialize)]
 pub struct HandoffCapsule {
-    pub completed_tool_receipts: Vec<(Uuid, [u8; 32])>,
+    pub completed_tool_receipts: Vec<(ActionId, [u8; 32])>,
     pub identity_header: Fence,
     pub digest_through_seq: i64,
     pub timeline_digest: String,
@@ -24,7 +24,7 @@ pub struct HandoffCapsule {
     pub superseded_partial_policy: String,
 }
 
-fn capsule(db: &Connection, attempt: Uuid) -> Result<HandoffCapsule> {
+fn capsule(db: &Connection, attempt: AttemptId) -> Result<HandoffCapsule> {
     let data: String = db.query_row(
         "SELECT capsule FROM handoffs WHERE attempt_id=?",
         [attempt],
@@ -33,12 +33,15 @@ fn capsule(db: &Connection, attempt: Uuid) -> Result<HandoffCapsule> {
     serde_json::from_str(&data).map_err(|_| Error::Invalid)
 }
 impl Store {
-    pub fn handoff(&self, attempt: Uuid) -> Result<HandoffCapsule> {
+    pub fn handoff(&self, attempt: AttemptId) -> Result<HandoffCapsule> {
         self.db.call(move |db| capsule(db, attempt))
     }
     /// Returning the next fence is the dispatch boundary. No callback can
     /// observe the proposed generation while SQLite still holds the write lock.
     pub fn switch(&self, old: Fence, why: Switch) -> Result<Fence> {
+        self.transition(old, why, false)
+    }
+    pub(crate) fn transition(&self, old: Fence, why: Switch, managed: bool) -> Result<Fence> {
         self.db
             .write(move |db| {
                 check(db, old)?;
@@ -77,7 +80,7 @@ impl Store {
                 };
                 let next = Fence {
                     backend,
-                    attempt: Uuid::now_v7(),
+                    attempt: AttemptId::fresh(),
                     epoch: old.epoch.checked_add(1).ok_or(Error::Invalid)?,
                     ..old
                 };
@@ -96,9 +99,10 @@ impl Store {
                 // Summarize structure only. Driver text and grants never enter a capsule.
                 let (seq, count, scope): (i64, i64, Option<String>) = db.query_row(
                     "SELECT max(e.seq),count(*) FILTER(WHERE
-                 e.kind='message'),s.workspace_scope_id FROM canonical_events e JOIN
-                 sessions s ON s.id=e.session_id WHERE s.id=?",
-                    [old.session],
+                 e.kind='message' AND t.bot_id=?),s.workspace_scope_id FROM canonical_events e
+                 JOIN sessions s ON s.id=e.session_id JOIN attempts a ON a.id=e.attempt_id
+                 JOIN turns t ON t.id=a.turn_id WHERE s.id=?",
+                    params![old.bot, old.session],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 let completed_tool_receipts = db
@@ -124,6 +128,12 @@ impl Store {
                     "INSERT INTO handoffs VALUES(?,?,?)",
                     params![Uuid::now_v7(), next.attempt, frozen],
                 )?;
+                if managed {
+                    db.execute(
+                        "UPDATE attempts SET status='sync_pending' WHERE id=?",
+                        [next.attempt],
+                    )?;
+                }
                 emit(db, next, "switch", "")?;
                 Ok(Some(next))
             })?
@@ -140,11 +150,12 @@ pub struct Resume {
     pub rebuild: Option<Box<HandoffCapsule>>,
 }
 fn head(db: &Connection, f: Fence) -> Result<i64> {
-    check(db, f)?;
+    check_identity(db, f)?;
     clear(db, f)?;
     Ok(db.query_row(
-        "SELECT max(seq) FROM canonical_events WHERE session_id=?",
-        [f.session],
+        "SELECT max(e.seq) FROM canonical_events e JOIN attempts a ON a.id=e.attempt_id
+         JOIN turns t ON t.id=a.turn_id WHERE e.session_id=? AND t.bot_id=?",
+        params![f.session, f.bot],
         |r| r.get(0),
     )?)
 }
@@ -160,6 +171,10 @@ impl Store {
                  native_session_id=excluded.native_session_id,
                  synced_through_seq=excluded.synced_through_seq",
                 params![Uuid::now_v7(), f.session, f.bot, f.backend, native, through],
+            )?;
+            db.execute(
+                "UPDATE attempts SET status='running' WHERE id=? AND status='sync_pending'",
+                [f.attempt],
             )?;
             Ok(())
         })
@@ -191,6 +206,37 @@ impl Store {
                 replay_after,
                 rebuild,
             })
+        })
+    }
+}
+
+impl Store {
+    /// Snapshot only the selected bot's committed messages. Other slots
+    /// share the session cursor but their output is not a replay source.
+    pub(crate) fn history(&self, f: Fence, through: i64) -> Result<Vec<(i64, String)>> {
+        self.db.call(move |db| {
+            if head(db, f)? != through {
+                return Err(Error::Stale);
+            }
+            let mut q = db.prepare(
+                "SELECT e.seq,e.body FROM canonical_events e
+                 JOIN attempts a ON e.attempt_id=a.id
+                 JOIN turns t ON t.id=a.turn_id
+                 WHERE e.session_id=? AND t.bot_id=? AND e.seq<=?
+                 AND e.kind='message' ORDER BY e.seq LIMIT 257",
+            )?;
+            let mut rows = q.query(params![f.session, f.bot, through])?;
+            let mut history = Vec::new();
+            let mut remaining = 60_000usize;
+            while let Some(row) = rows.next()? {
+                let text: String = row.get(1)?;
+                remaining = remaining.checked_sub(text.len()).ok_or(Error::Invalid)?;
+                if history.len() == 256 {
+                    return Err(Error::Invalid);
+                }
+                history.push((row.get(0)?, text));
+            }
+            Ok(history)
         })
     }
 }

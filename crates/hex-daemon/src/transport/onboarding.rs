@@ -22,7 +22,7 @@ impl Client {
         }
         send(&mut self.0, &cmd)?;
         self.0.transmit(bytes)?;
-        if !matches!(recv::<Reply>(&mut self.0)?, Reply::Ok) {
+        if !matches!(self.response::<Reply>()?, Reply::Ok) {
             return Err(Error::Denied);
         }
         Ok(())
@@ -102,16 +102,51 @@ impl Runtime<'_> {
         };
         send(io, &result.unwrap_or(Reply::Rejected))
     }
-    pub fn delete_secret(&self, id: Uuid) -> Result<Reply> {
+    pub fn delete_secret(&mut self, id: Uuid) -> Result<Reply> {
         self.account(id, None)
     }
-    fn account(&self, id: Uuid, data: Option<&[u8]>) -> Result<Reply> {
-        if !self.bindings.contains_key(&id) {
-            return Err(Error::Denied);
-        }
+    fn account(&mut self, id: Uuid, data: Option<&[u8]>) -> Result<Reply> {
+        let agent = self.bindings.get(&id).ok_or(Error::Denied)?;
         let gate = &self.kernel.gate;
-        let permit = gate.issue(self.session, id, Op::Keychain, Duration::from_secs(2))?;
-        Host::new(gate, self.session).set_account(id, permit, data)?;
+        let host = Host::new(gate, self.session);
+        let permit = gate.issue(
+            self.session,
+            agent.id(),
+            Op::Keychain,
+            Duration::from_secs(3),
+        )?;
+        let mut accounts = self.kernel.accounts.lock().map_err(|_| Error::Denied)?;
+        if let Some(bytes) = data {
+            if accounts.contains_key(&id) {
+                return Err(Error::Denied);
+            }
+            let handle = self
+                .kernel
+                .vault
+                .save_at(&host, agent.id(), id, permit, bytes)?;
+            accounts.insert(id, handle);
+        } else {
+            if !accounts
+                .get(&id)
+                .is_some_and(|h| h.owned_by(self.session.subject()))
+            {
+                return Err(Error::Denied);
+            }
+            let handle = accounts.remove(&id).ok_or(Error::Denied)?;
+            drop(accounts);
+            // Once bytes have been delivered they cannot be recalled. Stop
+            // all attached consumers before removing the protected item.
+            let consumers: Vec<_> = self
+                .active
+                .values()
+                .filter(|(f, r)| Uuid::from(f.backend) == id && r.capabilities().credential_pipe)
+                .map(|(f, _)| *f)
+                .collect();
+            for f in consumers {
+                self.cancel(f)?;
+            }
+            self.kernel.vault.remove(&host, handle, permit)?;
+        }
         Ok(Reply::Ok)
     }
 }

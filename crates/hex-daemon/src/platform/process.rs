@@ -31,7 +31,7 @@ pub enum Mode {
     LocalUser,
     Restricted,
 }
-#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum Cleanup {
     Confirmed,
     Partial,
@@ -42,9 +42,21 @@ pub struct StopReport {
     pub leader_exit: Option<ExitStatus>,
     /// Confirmation is limited to the owned process group. A process that
     /// creates another session cannot be tracked using a PGID.
+    pub group_cleanup: Cleanup,
+    /// A vanilla CLI gives no proof about escaped descendants.
     pub cleanup: Cleanup,
 }
+/// ```compile_fail,E0277
+/// fn debug(run:hex_daemon::platform::RunRef){let _=format!("{run:?}");}
+/// ```
+/// ```compile_fail,E0277
+/// fn display(run:hex_daemon::platform::RunRef){let _=format!("{run}");}
+/// ```
+/// ```compile_fail,E0277
+/// fn serialize(run:hex_daemon::platform::RunRef){let _=serde_json::to_string(&run);}
+/// ```
 pub struct RunRef {
+    credential_pipe: bool,
     child: Child,
     group: Pid,
     report: Option<StopReport>,
@@ -60,6 +72,7 @@ impl RunRef {
             return Err(Error::Denied);
         }
         Ok(Self {
+            credential_pipe: false,
             child,
             group,
             report: None,
@@ -95,10 +108,8 @@ impl RunRef {
             let _ = self.child.kill();
         }
         let leader_exit = self.child.wait().ok();
-        let cleanup = if leader_exit.is_none() {
+        let group_cleanup = if leader_exit.is_none() {
             Cleanup::Unknown
-        } else if self.may_detach {
-            Cleanup::Partial
         } else if killpg(self.group, None) == Err(Errno::ESRCH) {
             Cleanup::Confirmed
         } else if verified {
@@ -108,7 +119,12 @@ impl RunRef {
         };
         let report = StopReport {
             leader_exit,
-            cleanup,
+            group_cleanup,
+            cleanup: if self.may_detach || group_cleanup == Cleanup::Partial {
+                Cleanup::Partial
+            } else {
+                Cleanup::Unknown
+            },
         };
         self.report = Some(report);
         report
@@ -184,6 +200,34 @@ impl Host<'_> {
         mode: Mode,
         permit: Permit,
     ) -> Result<RunRef> {
+        self.spawn_agent(agent, workspace, mode, permit, None)
+    }
+    pub fn start_with_credential<B: super::SecretStore>(
+        &self,
+        agent: &AgentRef,
+        workspace: &WorkspaceRef,
+        mode: Mode,
+        permit: Permit,
+        vault: &super::Vault<B>,
+        credential: super::CredentialRef,
+    ) -> Result<RunRef> {
+        if mode != Mode::LocalUser {
+            return Err(Error::Denied);
+        }
+        self.gate
+            .check(self.session, agent.id(), Op::Run, &permit)?;
+        vault.use_once(self, agent.id(), credential, |secret| {
+            self.spawn_agent(agent, workspace, mode, permit, Some(secret))
+        })?
+    }
+    fn spawn_agent(
+        &self,
+        agent: &AgentRef,
+        workspace: &WorkspaceRef,
+        mode: Mode,
+        permit: Permit,
+        secret: Option<&[u8]>,
+    ) -> Result<RunRef> {
         if mode != Mode::LocalUser {
             return Err(Error::Denied);
         }
@@ -204,6 +248,42 @@ impl Host<'_> {
         }
         self.gate
             .consume(self.session, agent.id(), Op::Run, permit)?;
-        RunRef::launch(&mut cmd, false)
+        if let Some(bytes) = secret {
+            use command_fds::{CommandFdExt, FdMapping};
+            if bytes.is_empty() || bytes.len() > 4096 {
+                return Err(Error::Denied);
+            }
+            // Only an explicitly selected pipe-aware adapter may receive
+            // FD 3. This pipe is never an ACP stream or a PTY.
+            let (reader, mut writer) = std::io::pipe()?;
+            writer.write_all(bytes)?;
+            drop(writer);
+            cmd.fd_mappings(vec![FdMapping {
+                parent_fd: reader.into(),
+                child_fd: 3,
+            }])
+            .map_err(|_| Error::Denied)?;
+        }
+        let mut run = RunRef::launch(&mut cmd, false)?;
+        run.credential_pipe = secret.is_some();
+        Ok(run)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Capabilities {
+    pub mode: Mode,
+    pub credential_pipe: bool,
+    pub protocol: super::Protocol,
+    pub auth: super::Auth,
+}
+impl RunRef {
+    pub fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            mode: self.mode(),
+            credential_pipe: self.credential_pipe,
+            protocol: super::Protocol::Unknown,
+            auth: super::Auth::Unknown,
+        }
     }
 }

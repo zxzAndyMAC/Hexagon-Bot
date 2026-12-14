@@ -1,4 +1,4 @@
-static FIXTURE_BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod common;
 use hex_daemon::auth::AppKey;
 use hex_daemon::transport::{Client, Reply, Request};
 use hex_protocol::{ClientFrame, ServerFrame};
@@ -76,7 +76,10 @@ use hex_daemon::store::{Fence, Switch};
 use uuid::Uuid;
 fn begin(client: &mut Client) -> Result<Fence, Box<dyn std::error::Error>> {
     match client.request(&Request::Open {
-        backends: vec![Uuid::now_v7(), Uuid::now_v7()],
+        backends: vec![
+            hex_daemon::ids::BackendId::fresh(),
+            hex_daemon::ids::BackendId::fresh(),
+        ],
     })? {
         Reply::Started(f) => Ok(f),
         _ => Err("open".into()),
@@ -146,7 +149,7 @@ fn authenticated_services_mask_secrets_and_reconcile_late_accounting() -> Test {
         return Err("search".into());
     };
     assert_eq!(list[0].id, id);
-    let action = Uuid::now_v7();
+    let action = hex_daemon::ids::ActionId::fresh();
     assert!(matches!(
         client.request(&Request::Intent(f, action))?,
         Reply::Ok
@@ -169,7 +172,7 @@ fn authenticated_services_mask_secrets_and_reconcile_late_accounting() -> Test {
     ));
     let record = Usage {
         attempt_id: f.attempt,
-        request_id: Uuid::now_v7(),
+        request_id: hex_daemon::ids::RequestId::fresh(),
         domain: Ledger::Local,
         sample: 1,
         input: 1,
@@ -192,33 +195,29 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
     use hex_daemon::platform::{Agent, Mode};
     let temp = root()?;
     let dir = temp.path().join("run");
-    let bin = temp.path().join(".local/bin");
-    fs::create_dir_all(&bin)?;
-    let build = FIXTURE_BUILD.lock().map_err(|_| "compile lock")?;
-    assert!(
-        Command::new("/usr/bin/nice")
-            .args([
-                "-n",
-                "15",
-                "rustc",
-                "--edition=2024",
-                "tests/fixture/agent.rs",
-                "-o"
-            ])
-            .arg(bin.join("agy"))
-            .status()?
-            .success()
-    );
-    drop(build);
+    common::compile_agent(temp.path(), "agy")?;
     let (_p, path) = launch(&dir)?;
     let key = AppKey::new([6; 32]);
     let mut client = Client::connect(&path, &key)?;
     let a = Uuid::now_v7();
     let b = Uuid::now_v7();
     for backend in [a, b] {
-        let Reply::Candidates(_, pins) =
-            client.request(&Request::Inspect(Agent::Agy, backend, false))?
-        else {
+        let inspected = client.request(&Request::Inspect(Agent::Agy, backend, false))?;
+        let wire = serde_json::to_value(&inspected)?;
+        let axes = &wire["Candidates"][0];
+        assert_eq!(axes["installation"], "Available");
+        assert_eq!(axes["protocol"], "Unknown");
+        assert_eq!(axes["auth"], "Unknown");
+        assert_eq!(axes["profile"], backend.to_string());
+        assert_eq!(axes["adapter"], 1);
+        assert_eq!(
+            wire["Candidates"][1][0]["fingerprint"]
+                .as_array()
+                .ok_or("fingerprint")?
+                .len(),
+            32
+        );
+        let Reply::Candidates(_, pins) = inspected else {
             return Err("inspect".into());
         };
         assert_eq!(pins.len(), 1);
@@ -228,7 +227,7 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
         ));
     }
     let Reply::Started(f) = client.request(&Request::Workspace {
-        backends: vec![a, b],
+        backends: vec![a.try_into()?, b.try_into()?],
     })?
     else {
         return Err("open".into());
@@ -252,10 +251,16 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
         client.request(&Request::Start(f, Mode::LocalUser))?,
         Reply::Rejected
     ));
-    assert!(matches!(client.request(&Request::Cancel(next))?, Reply::Ok));
+    let stop = serde_json::to_value(client.request(&Request::Cancel(next))?)?;
+    assert_eq!(stop["Stopped"]["groupCleanup"], "Confirmed");
+    assert_eq!(stop["Stopped"]["cleanup"], "Unknown");
+    assert_eq!(stop["Stopped"]["leaderExit"]["signal"], nix::libc::SIGTERM);
     drop(client);
     let mut new = Client::connect(&path, &key)?;
-    let Reply::Started(other) = new.request(&Request::Workspace { backends: vec![a] })? else {
+    let Reply::Started(other) = new.request(&Request::Workspace {
+        backends: vec![a.try_into()?],
+    })?
+    else {
         return Err("new".into());
     };
     assert!(matches!(
@@ -287,24 +292,7 @@ fn temporary_guide_is_connection_private_and_has_no_transcript() -> Test {
     use hex_daemon::platform::Agent;
     let temp = root()?;
     let dir = temp.path().join("run");
-    let bin = temp.path().join(".local/bin");
-    fs::create_dir_all(&bin)?;
-    let build = FIXTURE_BUILD.lock().map_err(|_| "compile lock")?;
-    assert!(
-        Command::new("/usr/bin/nice")
-            .args([
-                "-n",
-                "15",
-                "rustc",
-                "--edition=2024",
-                "tests/fixture/agent.rs",
-                "-o"
-            ])
-            .arg(bin.join("codex"))
-            .status()?
-            .success()
-    );
-    drop(build);
+    common::compile_agent(temp.path(), "codex")?;
     let (_p, path) = launch(&dir)?;
     let key = AppKey::new([6; 32]);
     let mut client = Client::connect(&path, &key)?;
@@ -417,18 +405,345 @@ fn group_turn_continues_after_one_bot_is_cancelled() -> Test {
     let Reply::Saved(group_session) = c.request(&Request::Group(vec![a.bot, b.bot]))? else {
         return Err("group".into());
     };
-    let Reply::Started(left) = c.request(&Request::Begin(group_session, a.bot))? else {
+    let Reply::Started(left) = c.request(&Request::Begin(group_session.try_into()?, a.bot))? else {
         return Err("left".into());
     };
-    let Reply::Started(right) = c.request(&Request::Begin(group_session, b.bot))? else {
+    let Reply::Started(right) = c.request(&Request::Begin(group_session.try_into()?, b.bot))?
+    else {
         return Err("right".into());
     };
     assert!(matches!(c.request(&Request::Cancel(left))?, Reply::Ok));
     c.delta(right, "peer")?;
     assert!(matches!(c.batch()?, Reply::Committed(4)));
     assert!(matches!(
-        c.request(&Request::Begin(group_session, a.bot))?,
+        c.request(&Request::Begin(group_session.try_into()?, a.bot))?,
         Reply::Started(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn interleaved_fences_flush_independently_on_switch_and_disconnect() -> Test {
+    let tmp = root()?;
+    let (_p, path) = launch(&tmp.path().join("run"))?;
+    let key = AppKey::new([6; 32]);
+    let mut c = Client::connect(&path, &key)?;
+    let a = begin(&mut c)?;
+    let b = begin(&mut c)?;
+    let Reply::Saved(s) = c.request(&Request::Group(vec![a.bot, b.bot]))? else {
+        return Err("group".into());
+    };
+    let Reply::Started(a) = c.request(&Request::Begin(s.try_into()?, a.bot))? else {
+        return Err("a".into());
+    };
+    let Reply::Started(b) = c.request(&Request::Begin(s.try_into()?, b.bot))? else {
+        return Err("b".into());
+    };
+    c.delta(a, "left")?;
+    c.delta(b, "right")?;
+    c.delta(a, "!")?;
+    c.ping(ClientFrame::Ping { seq: 2 })?;
+    assert!(matches!(
+        c.request(&Request::Switch(a, Switch::RateLimited))?,
+        Reply::Started(_)
+    ));
+    c.delta(b, "done")?;
+    drop(c);
+    let mut reader = Client::connect(&path, &key)?;
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Reply::Events(events) = reader.request(&Request::Since(s.try_into()?, 2))? else {
+            return Err("list".into());
+        };
+        if events.len() == 4 {
+            assert_eq!(events[0].body, "left!");
+            assert_eq!(events[1].body, "right");
+            assert_eq!(events[2].kind, "switch");
+            assert_eq!(events[3].body, "done");
+            assert_eq!(events[3].attempt, b.attempt);
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err("lost complete frame".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn bind_pair(
+    client: &mut Client,
+) -> Result<Vec<hex_daemon::ids::BackendId>, Box<dyn std::error::Error>> {
+    let backends = [Uuid::now_v7(), Uuid::now_v7()];
+    for id in backends {
+        let Reply::Candidates(_, pins) = client.request(&Request::Inspect(
+            hex_daemon::platform::Agent::Agy,
+            id,
+            false,
+        ))?
+        else {
+            return Err("inspect".into());
+        };
+        assert!(matches!(
+            client.request(&Request::Bind(id, pins[0]))?,
+            Reply::Ok
+        ));
+    }
+    Ok(vec![backends[0].try_into()?, backends[1].try_into()?])
+}
+#[test]
+fn switchback_requires_context_receipt_and_matches_watermark() -> Test {
+    use hex_daemon::platform::Mode;
+    let tmp = root()?;
+    common::compile_agent(tmp.path(), "agy")?;
+    let (_p, path) = launch(&tmp.path().join("run"))?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    let backends = bind_pair(&mut c)?;
+    let Reply::Started(a) = c.request(&Request::Workspace { backends })? else {
+        return Err("open".into());
+    };
+    assert!(matches!(
+        c.request(&Request::Start(a, Mode::LocalUser))?,
+        Reply::Ok
+    ));
+    let action = hex_daemon::ids::ActionId::fresh();
+    c.request(&Request::Intent(a, action))?;
+    c.request(&Request::Receipt(a, action, [3; 32]))?;
+    c.delta(a, "question-a")?;
+    let Reply::Started(b) = c.request(&Request::Switch(a, Switch::RateLimited))? else {
+        return Err("switch".into());
+    };
+    c.delta(b, "answer-b")?;
+    let Reply::Started(back) = c.request(&Request::Switch(b, Switch::Manual(a.backend)))? else {
+        return Err("back".into());
+    };
+    assert_eq!(fs::read(tmp.path().join("restored"))?, b"ok");
+    let Reply::Binding(plan) = c.request(&Request::Resume(back))? else {
+        return Err("plan".into());
+    };
+    assert_eq!(plan.through, 5);
+    assert!(plan.native.is_some());
+    assert!(matches!(
+        c.request(&Request::Intent(back, action))?,
+        Reply::Rejected
+    ));
+    c.request(&Request::Cancel(back))?;
+    Ok(())
+}
+
+#[test]
+fn import_failure_or_missing_extension_never_grants_a_synced_binding() -> Test {
+    use hex_daemon::platform::Mode;
+    let tmp = root()?;
+    common::compile_agent(tmp.path(), "agy")?;
+    let (_p, path) = launch(&tmp.path().join("run"))?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    let pair = bind_pair(&mut c)?;
+    for fault in ["bad-watermark", "force-reject", "unsupported"] {
+        let Reply::Started(a) = c.request(&Request::Workspace {
+            backends: pair.clone(),
+        })?
+        else {
+            return Err("open".into());
+        };
+        assert!(matches!(
+            c.request(&Request::Start(a, Mode::LocalUser))?,
+            Reply::Ok
+        ));
+        if fault == "unsupported" {
+            fs::write(tmp.path().join("no-extension"), "")?;
+        }
+        c.delta(a, fault)?;
+        let wire = serde_json::to_value(c.request(&Request::Switch(a, Switch::RateLimited))?)?;
+        let b: Fence = serde_json::from_value(wire["Suspended"].clone())?;
+        assert!(matches!(c.request(&Request::Running(b))?, Reply::Rejected));
+        assert!(matches!(
+            c.request(&Request::Intent(b, hex_daemon::ids::ActionId::fresh()))?,
+            Reply::Rejected
+        ));
+        assert!(matches!(
+            c.request(&Request::Synced(b, Uuid::now_v7(), 3))?,
+            Reply::Rejected
+        ));
+        let Reply::Binding(plan) = c.request(&Request::Resume(b))? else {
+            return Err("plan".into());
+        };
+        assert!(plan.native.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_group_restore_does_not_disclose_peer_context() -> Test {
+    use hex_daemon::platform::Mode;
+    let tmp = root()?;
+    common::compile_agent(tmp.path(), "agy")?;
+    let (_p, path) = launch(&tmp.path().join("run"))?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    let pair = bind_pair(&mut c)?;
+    let Reply::Started(a) = c.request(&Request::Workspace { backends: pair })? else {
+        return Err("a".into());
+    };
+    let b = begin(&mut c)?;
+    let Reply::Saved(s) = c.request(&Request::WorkspaceGroup(vec![a.bot, b.bot]))? else {
+        return Err("group".into());
+    };
+    let Reply::Started(left) = c.request(&Request::Begin(s.try_into()?, a.bot))? else {
+        return Err("left".into());
+    };
+    let Reply::Started(right) = c.request(&Request::Begin(s.try_into()?, b.bot))? else {
+        return Err("right".into());
+    };
+    assert!(matches!(
+        c.request(&Request::Start(left, Mode::LocalUser))?,
+        Reply::Ok
+    ));
+    c.delta(left, "question-a")?;
+    c.delta(right, "hidden-peer")?;
+    let Reply::Started(next) = c.request(&Request::Switch(left, Switch::RateLimited))? else {
+        return Err("peer leaked".into());
+    };
+    c.delta(right, "hidden-peer")?;
+    let Reply::Binding(plan) = c.request(&Request::Resume(next))? else {
+        return Err("plan".into());
+    };
+    assert!(plan.native.is_some());
+    assert_eq!(plan.through, 5);
+    c.request(&Request::Cancel(next))?;
+    Ok(())
+}
+
+#[test]
+fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
+    use hex_daemon::platform::{Mode, SecretStore};
+    use zeroize::Zeroizing;
+    struct Synthetic;
+    impl SecretStore for Synthetic {
+        fn put(&self, _: Uuid, b: &[u8]) -> hex_daemon::Result<()> {
+            if b == [42, 13, 8] {
+                Ok(())
+            } else {
+                Err(hex_daemon::Error::Denied)
+            }
+        }
+        fn read(&self, _: Uuid) -> hex_daemon::Result<Zeroizing<Vec<u8>>> {
+            Ok(Zeroizing::new(vec![42, 13, 8]))
+        }
+        fn remove(&self, _: Uuid) -> hex_daemon::Result<()> {
+            Ok(())
+        }
+    }
+    if let Some(dir) = std::env::var_os("HEX_TEST_EPHEMERAL_VAULT") {
+        return Ok(hex_daemon::transport::serve_with_store(
+            std::path::Path::new(&dir),
+            [6; 32],
+            None,
+            Synthetic,
+        )?);
+    }
+    let tmp = root()?;
+    common::compile_agent(tmp.path(), "agy")?;
+    fs::write(tmp.path().join("verify-pipe"), b"")?;
+    let dir = tmp.path().join("run");
+    let mut p = Process {
+        child: Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "synthetic_keychain_roundtrip_is_local_to_one_authenticated_client",
+            ])
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("HEX_TEST_EPHEMERAL_VAULT", &dir)
+            .stdout(Stdio::null())
+            .spawn()?,
+    };
+    let path = dir.join("daemon.sock");
+    let start = Instant::now();
+    while !path.exists() {
+        if start.elapsed() > Duration::from_secs(4) {
+            return Err("startup".into());
+        }
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    let key = AppKey::new([6; 32]);
+    let mut client = Client::connect(&path, &key)?;
+    let pair = bind_pair(&mut client)?;
+    let backend = Uuid::from(pair[0]);
+    let Reply::Started(f) = client.request(&Request::Workspace { backends: pair })? else {
+        return Err("open".into());
+    };
+    assert!(matches!(
+        client.request(&Request::StartWithCredential(f, Mode::LocalUser))?,
+        Reply::Rejected
+    ));
+    client.save_secret(backend, &[42, 13, 8])?;
+    let mut second = Client::connect(&path, &key)?;
+    let Reply::Candidates(_, pins) = second.request(&Request::Inspect(
+        hex_daemon::platform::Agent::Agy,
+        backend,
+        false,
+    ))?
+    else {
+        return Err("inspect".into());
+    };
+    second.request(&Request::Bind(backend, pins[0]))?;
+    client.request(&Request::Inspect(
+        hex_daemon::platform::Agent::Agy,
+        backend,
+        false,
+    ))?;
+    assert!(matches!(
+        client.request(&Request::Bind(backend, pins[0]))?,
+        Reply::Rejected
+    ));
+    assert!(matches!(
+        second.request(&Request::StartWithCredential(f, Mode::LocalUser))?,
+        Reply::Rejected
+    ));
+    let Reply::Capabilities(caps) =
+        client.request(&Request::StartWithCredential(f, Mode::LocalUser))?
+    else {
+        return Err("launch".into());
+    };
+    assert!(caps.credential_pipe);
+    assert_eq!(caps.protocol, hex_daemon::platform::Protocol::Acp);
+    assert_eq!(caps.auth, hex_daemon::platform::Auth::Unknown);
+    assert!(matches!(
+        client.request(&Request::DeleteSecret(backend))?,
+        Reply::Ok
+    ));
+    assert!(matches!(
+        client.request(&Request::Running(f))?,
+        Reply::Rejected
+    ));
+    assert!(matches!(
+        client.request(&Request::StartWithCredential(f, Mode::LocalUser))?,
+        Reply::Rejected
+    ));
+    client.request(&Request::Shutdown)?;
+    assert!(p.child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn process_benchmark_enforces_strict_limits() -> Test {
+    assert!(
+        Command::new("/usr/bin/nice")
+            .args(["-n", "15", "python3", "-B", "benches/test_daemon.py"])
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+fn synchronous_delta_returns_its_batch_ack() -> Test {
+    let tmp = root()?;
+    let (_p, path) = launch(&tmp.path().join("run"))?;
+    let mut client = Client::connect(&path, &AppKey::new([6; 32]))?;
+    let f = begin(&mut client)?;
+    assert!(matches!(
+        client.request(&Request::Delta(f, "one".into()))?,
+        Reply::Committed(2)
     ));
     Ok(())
 }

@@ -85,11 +85,15 @@ pub struct Memory {
     owners: [Option<String>; 6],
 }
 
-fn render(db: &Connection, root: &Path) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(root)?;
+// Validate every visible row before publishing either projection. Legacy
+// rows and a resurrected tombstone need the same checks as fresh writes.
+fn projection(db: &Connection) -> Result<Vec<u8>> {
+    let mut file = Vec::new();
     let mut q = db.prepare("SELECT domain,owner,body FROM visible_memory ORDER BY domain,idx")?;
     let mut rows = q.query([])?;
     while let Some(row) = rows.next()? {
+        let body = row.get::<_, String>(2)?;
+        validate(&body)?;
         let domain = [
             "Instruction",
             "Soul",
@@ -100,14 +104,41 @@ fn render(db: &Connection, root: &Path) -> Result<()> {
         ]
         .get(row.get::<_, u32>(0)? as usize)
         .ok_or(Error::Invalid)?;
-        writeln!(
-            file,
-            "## {} · {}\n\n{}\n",
-            domain,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?
-        )?;
+        let owner = row.get::<_, String>(1)?;
+        let scope = owner
+            .strip_prefix("git-")
+            .or_else(|| owner.strip_prefix("dir-"));
+        if owner != "local"
+            && !Uuid::try_parse(&owner).is_ok_and(|id| id.get_version_num() == 7)
+            && !scope.is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(Error::Denied);
+        }
+        writeln!(file, "## {} · {}\n\n{}\n", domain, owner, body)?;
     }
+    Ok(file)
+}
+fn publish(root: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let dest = root.join("memory.md");
+    match dest.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && bytes.is_empty() => return Ok(()),
+        Ok(meta) if !meta.is_file() => return Err(Error::Denied),
+        Ok(meta) if meta.len() == bytes.len() as u64 && meta.mode() & 0o077 == 0 => {
+            let mut old = std::fs::File::options()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(&dest)?;
+            let mut current = vec![0; bytes.len()];
+            std::io::Read::read_exact(&mut old, &mut current)?;
+            if current == bytes {
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(root.join("memory.md")).map_err(|e| e.error)?;
     Ok(())
@@ -115,14 +146,14 @@ fn render(db: &Connection, root: &Path) -> Result<()> {
 impl Store {
     pub(crate) fn repair_memory(&self) -> Result<()> {
         let root = self.root.clone();
-        self.db.write(move |db| render(db, &root))
+        self.db.write(move |db| publish(&root, &projection(db)?))
     }
     pub fn memory_for(&self, f: crate::store::Fence) -> Result<Memory> {
         let mut view = self.memory(f.session, f.bot)?;
         view.fence = Some(f);
         Ok(view)
     }
-    pub fn memory(&self, session: Uuid, bot: Uuid) -> Result<Memory> {
+    pub fn memory(&self, session: crate::ids::SessionId, bot: crate::ids::BotId) -> Result<Memory> {
         let (group, workspace): (Option<Uuid>, Option<String>) = self.db.call(move |db| {
             Ok(db.query_row(
                 "SELECT CASE WHEN target_kind='group' THEN target_id END,workspace_scope_id
@@ -161,12 +192,13 @@ impl Memory {
                 crate::store::check(db, f)?;
             }
             let value = f(db)?;
+            let bytes = projection(db)?;
             db.execute("DELETE FROM memory_fts", [])?;
             db.execute(
                 "INSERT INTO memory_fts(rowid,body) SELECT idx,body FROM visible_memory",
                 [],
             )?;
-            render(db, &root)?;
+            publish(&root, &bytes)?;
             Ok(value)
         })
     }
@@ -207,18 +239,23 @@ impl Memory {
                  END AND (?7 IS NULL OR idx IN(SELECT rowid FROM memory_fts WHERE memory_fts
                  MATCH ?7)) ORDER BY domain,idx DESC",
             )?;
-            Ok(q.query_map(
-                params![
-                    owners[0], owners[1], owners[2], owners[3], owners[4], owners[5], term
-                ],
-                |r| {
-                    Ok(Entry {
-                        id: r.get(0)?,
-                        body: r.get(1)?,
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<_>>()?)
+            let entries: Vec<Entry> = q
+                .query_map(
+                    params![
+                        owners[0], owners[1], owners[2], owners[3], owners[4], owners[5], term
+                    ],
+                    |r| {
+                        Ok(Entry {
+                            id: r.get(0)?,
+                            body: r.get(1)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            for e in &entries {
+                validate(&e.body)?;
+            }
+            Ok(entries)
         })
     }
 }

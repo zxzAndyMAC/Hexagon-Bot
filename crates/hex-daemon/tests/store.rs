@@ -6,7 +6,7 @@ type Test = Result<(), Box<dyn std::error::Error>>;
 fn committed_tail_is_ordered_and_reopens() -> Test {
     let dir = tempfile::tempdir()?;
     let store = Store::open(dir.path())?;
-    let bot = store.bot(&[Uuid::now_v7()])?;
+    let bot = store.bot(&[hex_daemon::ids::BackendId::fresh()])?;
     let session = store.session(Target::Direct(bot), None)?;
     let fence = store.begin(session, bot)?;
     store.append(fence, "first")?;
@@ -29,7 +29,10 @@ fn committed_tail_is_ordered_and_reopens() -> Test {
 fn concurrent_switch_has_one_winner_and_keeps_other_group_slot_live() -> Test {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
-    let slots = [Uuid::now_v7(), Uuid::now_v7()];
+    let slots = [
+        hex_daemon::ids::BackendId::fresh(),
+        hex_daemon::ids::BackendId::fresh(),
+    ];
     let a = db.bot(&slots)?;
     let b = db.bot(&slots)?;
     let session = db.session(Target::Group(db.group(&[a, b])?), None)?;
@@ -55,10 +58,13 @@ fn concurrent_switch_has_one_winner_and_keeps_other_group_slot_live() -> Test {
 fn uncertain_write_survives_restart_and_receipt_prevents_replay() -> Test {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
-    let bot = db.bot(&[Uuid::now_v7(), Uuid::now_v7()])?;
+    let bot = db.bot(&[
+        hex_daemon::ids::BackendId::fresh(),
+        hex_daemon::ids::BackendId::fresh(),
+    ])?;
     let session = db.session(Target::Direct(bot), None)?;
     let old = db.begin(session, bot)?;
-    let action = Uuid::now_v7();
+    let action = hex_daemon::ids::ActionId::fresh();
     db.intent(old, action)?;
     drop(db);
     let db = Store::open(dir.path())?;
@@ -66,7 +72,7 @@ fn uncertain_write_survives_restart_and_receipt_prevents_replay() -> Test {
         db.switch(old, Switch::RateLimited),
         Err(hex_daemon::Error::OutcomeUnknown)
     ));
-    assert!(db.intent(old, Uuid::now_v7()).is_err());
+    assert!(db.intent(old, hex_daemon::ids::ActionId::fresh()).is_err());
     db.receipt(old, action, [4; 32])?;
     let new = db.switch(old, Switch::RateLimited)?;
     assert!(db.intent(new, action).is_err());
@@ -77,7 +83,7 @@ fn uncertain_write_survives_restart_and_receipt_prevents_replay() -> Test {
         [(action, [4; 32])]
     );
     db.cancel(new)?;
-    assert!(db.intent(new, Uuid::now_v7()).is_err());
+    assert!(db.intent(new, hex_daemon::ids::ActionId::fresh()).is_err());
     assert!(db.append(new, "late").is_err());
     Ok(())
 }
@@ -86,7 +92,10 @@ fn uncertain_write_survives_restart_and_receipt_prevents_replay() -> Test {
 fn stale_native_binding_forces_rebuild_before_resume() -> Test {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
-    let bot = db.bot(&[Uuid::now_v7(), Uuid::now_v7()])?;
+    let bot = db.bot(&[
+        hex_daemon::ids::BackendId::fresh(),
+        hex_daemon::ids::BackendId::fresh(),
+    ])?;
     let session = db.session(Target::Direct(bot), None)?;
     let a = db.begin(session, bot)?;
     let native = Uuid::now_v7();
@@ -110,13 +119,16 @@ fn late_usage_is_idempotent_and_a_locked_ledger_never_stalls_chat() -> Test {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
     let ledger = Telemetry::open(dir.path())?;
-    let bot = db.bot(&[Uuid::now_v7(), Uuid::now_v7()])?;
+    let bot = db.bot(&[
+        hex_daemon::ids::BackendId::fresh(),
+        hex_daemon::ids::BackendId::fresh(),
+    ])?;
     let s = db.session(Target::Direct(bot), None)?;
     let old = db.begin(s, bot)?;
     let new = db.switch(old, Switch::RateLimited)?;
     let record = Usage {
         attempt_id: old.attempt,
-        request_id: Uuid::now_v7(),
+        request_id: hex_daemon::ids::RequestId::fresh(),
         domain: Domain::Local,
         sample: 1,
         input: 5,
@@ -158,7 +170,7 @@ fn late_usage_is_idempotent_and_a_locked_ledger_never_stalls_chat() -> Test {
 fn exhausted_chain_releases_the_slot_and_refuses_late_results() -> Test {
     let dir = tempfile::tempdir()?;
     let store = Store::open(dir.path())?;
-    let bot = store.bot(&[Uuid::now_v7()])?;
+    let bot = store.bot(&[hex_daemon::ids::BackendId::fresh()])?;
     let session = store.session(Target::Direct(bot), None)?;
     let old = store.begin(session, bot)?;
     assert!(store.switch(old, Switch::BackendUnavailable).is_err());
@@ -183,10 +195,10 @@ fn telemetry_cannot_attach_to_a_misplaced_session_database() -> Test {
 fn one_unknown_action_blocks_reactivation_after_cancellation() -> Test {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
-    let bot = db.bot(&[Uuid::now_v7()])?;
+    let bot = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
     let s = db.session(Target::Direct(bot), None)?;
     let old = db.begin(s, bot)?;
-    let action = Uuid::now_v7();
+    let action = hex_daemon::ids::ActionId::fresh();
     db.intent(old, action)?;
     db.cancel(old)?;
     assert!(matches!(
@@ -202,7 +214,10 @@ fn one_unknown_action_blocks_reactivation_after_cancellation() -> Test {
 fn rebuild_plan_contains_the_frozen_capsule_and_gap_cursor() -> Test {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
-    let bot = db.bot(&[Uuid::now_v7(), Uuid::now_v7()])?;
+    let bot = db.bot(&[
+        hex_daemon::ids::BackendId::fresh(),
+        hex_daemon::ids::BackendId::fresh(),
+    ])?;
     let s = db.session(Target::Direct(bot), None)?;
     let first = db.begin(s, bot)?;
     db.synced(first, Uuid::now_v7(), 1)?;
@@ -213,5 +228,26 @@ fn rebuild_plan_contains_the_frozen_capsule_and_gap_cursor() -> Test {
     assert_eq!(plan.replay_after, 1);
     assert_eq!(plan.rebuild.ok_or("capsule")?.identity_header, fallback);
     assert_eq!(db.since(s, plan.replay_after)?[1].body, "kept");
+    Ok(())
+}
+
+#[test]
+fn domain_ids_reject_wrong_version_and_variant_without_changing_wire_shape() -> Test {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path())?;
+    let b = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
+    let s = db.session(Target::Direct(b), None)?;
+    let f = db.begin(s, b)?;
+    for key in ["attempt", "bot", "turn", "session", "backend"] {
+        let mut value = serde_json::to_value(f)?;
+        assert_eq!(value[key].as_str().ok_or("wire")?.len(), 36);
+        for bad in [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-7000-0000-000000000001",
+        ] {
+            value[key] = serde_json::json!(bad);
+            assert!(serde_json::from_value::<Fence>(value.clone()).is_err());
+        }
+    }
     Ok(())
 }

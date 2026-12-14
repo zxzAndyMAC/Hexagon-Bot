@@ -48,12 +48,11 @@ fn real_worktree_shares_git_scope_and_plain_directory_does_not() -> Test {
 }
 
 use hex_daemon::store::{Store, Target};
-use uuid::Uuid;
 #[test]
 fn secrets_never_reach_markdown_or_search_and_workspace_is_isolated() -> Test {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
-    let bot = db.bot(&[Uuid::now_v7()])?;
+    let bot = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
     let local = db.session(
         Target::Direct(bot),
         Some(WorkspaceScope::resolve(Some(dir.path()))?),
@@ -87,7 +86,7 @@ fn supersession_is_scoped_and_tombstones_hide_everywhere_until_undo() -> Test {
     use Domain::*;
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
-    let bot = db.bot(&[Uuid::now_v7()])?;
+    let bot = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
     let session = db.session(
         Target::Group(db.group(&[bot])?),
         Some(WorkspaceScope::resolve(Some(dir.path()))?),
@@ -133,4 +132,66 @@ fn supersession_is_scoped_and_tombstones_hide_everywhere_until_undo() -> Test {
 fn punctuation_cannot_split_a_high_entropy_credential_into_public_words() {
     assert!(validate("keep A9!k7$g2@Zt5%Q1h").is_err());
     assert!(validate("prefer local builds").is_ok());
+}
+
+#[test]
+fn startup_refuses_poisoned_legacy_memory_before_publishing() -> Test {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path())?;
+    let bot = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
+    let session = db.session(Target::Direct(bot), None)?;
+    let id = db
+        .memory(session, bot)?
+        .save(Domain::Soul, "trusted history", None)?;
+    drop(db);
+    // An older importer left unsanitized data on disk.
+    rusqlite::Connection::open(dir.path().join("main.sqlite"))?.execute(
+        "UPDATE memories SET body='token = synthetic' WHERE id=?",
+        [id],
+    )?;
+    let result = Store::open(dir.path());
+    assert!(!std::fs::read_to_string(dir.path().join("memory.md"))?.contains("synthetic"));
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
+fn projections_revalidate_undo_and_replacement_and_skip_clean_rewrites() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir()?;
+    let md = dir.path().join("memory.md");
+    let db = Store::open(dir.path())?;
+    let b = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
+    let s = db.session(Target::Direct(b), None)?;
+    let m = db.memory(s, b)?;
+    let id = m.save(Domain::Soul, "safe", None)?;
+    m.delete(Domain::Soul, id)?;
+    let legacy = rusqlite::Connection::open(dir.path().join("main.sqlite"))?;
+    legacy.execute(
+        "UPDATE memories SET body='password: synthetic' WHERE id=?",
+        [id],
+    )?;
+    assert!(m.undo(Domain::Soul, id).is_err());
+    assert!(m.search(Some("synthetic"))?.is_empty());
+    let other = m.save(Domain::Soul, "old", None)?;
+    legacy.execute(
+        "UPDATE memories SET body='token: synthetic' WHERE id=?",
+        [other],
+    )?;
+    assert!(m.search(None).is_err());
+    assert!(
+        m.save(Domain::Soul, "secret = synthetic", Some(other))
+            .is_err()
+    );
+    assert!(m.save(Domain::Soul, "unrelated", None).is_err());
+    m.save(Domain::Soul, "clean", Some(other))?;
+    assert_eq!(m.search(None)?.len(), 1);
+    assert!(!std::fs::read_to_string(&md)?.contains("synthetic"));
+    let file = std::fs::File::open(&md)?;
+    drop(m);
+    drop(db);
+    drop(legacy);
+    drop(Store::open(dir.path())?);
+    assert_eq!(file.metadata()?.ino(), md.metadata()?.ino());
+    Ok(())
 }

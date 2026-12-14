@@ -30,6 +30,16 @@ def request(sock, payload):
     return json.loads(exact(sock, size))
 
 
+def gates(cold_ms, ping_ms):
+    """Compare unrounded observations, never drop a slow first launch."""
+    def valid(values):
+        return bool(values) and all(math.isfinite(x) and x >= 0 for x in values)
+
+    ready = valid(cold_ms) and max(cold_ms) < 100
+    ping = valid(ping_ms) and sorted(ping_ms)[math.ceil(.99 * len(ping_ms)) - 1] < 1
+    return ready, ping
+
+
 def stats(label, data):
     data = sorted(data)
     ranks = [0, *(math.ceil(len(data) * p / 100) - 1 for p in (50, 95, 99, 100))]
@@ -38,6 +48,7 @@ def stats(label, data):
 
 def run(binary, n=30, pings=10000, idle=60, samples=480):
     cold, rtt, rss = [], [], []
+    spawn, connect, handshake = [], [], []
     print("metric count min p50 p95 p99 max", flush=True)
     for index in range(n):
         with tempfile.TemporaryDirectory(prefix="hx", dir="/tmp") as tmp:
@@ -46,6 +57,7 @@ def run(binary, n=30, pings=10000, idle=60, samples=480):
             start = time.monotonic_ns()
             p = subprocess.Popen([binary, root], stdin=subprocess.PIPE,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            launched = time.monotonic_ns()
             try:
                 p.stdin.write(key)
                 p.stdin.close()
@@ -59,15 +71,24 @@ def run(binary, n=30, pings=10000, idle=60, samples=480):
                             if p.poll() is not None or time.monotonic_ns() - start > 15_000_000_000:
                                 raise TimeoutError
                             time.sleep(0.0001)
+                    connected = time.monotonic_ns()
                     nonce = exact(sock, 32)
                     proof = hmac.digest(key, nonce, hashlib.sha256)
                     client = os.urandom(32)
                     sock.sendall(proof + client)
                     if not hmac.compare_digest(exact(sock, 32), hmac.digest(key, b"ready" + client + nonce, "sha256")):
                         raise ValueError("handshake")
-                    cold.append((time.monotonic_ns() - start) / 1e6)
+                    verified = time.monotonic_ns()
+                    cold.append((verified - start) / 1e6)
+                    spawn.append((launched - start) / 1e6)
+                    connect.append((connected - launched) / 1e6)
+                    handshake.append((verified - connected) / 1e6)
                     if index == n - 1:
                         stats("cold_ms", cold)
+                        stats("popen_ms", spawn)
+                        stats("after_popen_to_connect_ms", connect)
+                        stats("connect_to_verified_ms", handshake)
+                        print("first_segments_ms", spawn[0], connect[0], handshake[0], flush=True)
                         print("cold_in_order_ms", *cold, flush=True)
                         for seq in range(pings):
                             t = time.monotonic_ns()
@@ -84,6 +105,7 @@ def run(binary, n=30, pings=10000, idle=60, samples=480):
                             kib = subprocess.check_output(["/bin/ps", "-p", str(p.pid), "-o", "rss="])
                             rss.append(int(kib) * 1024 / 1e6)
                         stats("idle_MB", rss)
+                        print("rss_target_MB 10..25", "IN_RANGE" if min(rss) >= 10 and max(rss) <= 25 else "OUTSIDE", flush=True)
                     if request(sock, "Shutdown") != "Ok" or p.wait(timeout=3):
                         raise RuntimeError("shutdown")
             finally:
@@ -92,5 +114,11 @@ def run(binary, n=30, pings=10000, idle=60, samples=480):
                     p.wait()
 
 
+    ready, ping = gates(cold, rtt)
+    print("all_ready_below_100_ms", "PASS" if ready else "FAIL")
+    print("ping_p99_below_1_ms", "PASS" if ping else "FAIL")
+    return ready and ping
+
+
 if __name__ == "__main__":
-    run(sys.argv[1], *map(int, sys.argv[2:]))
+    sys.exit(0 if run(sys.argv[1], *map(int, sys.argv[2:])) else 1)

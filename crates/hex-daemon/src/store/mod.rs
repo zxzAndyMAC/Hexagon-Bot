@@ -5,6 +5,7 @@ pub fn is_authoritative(snapshot: &QuotaSnapshot) -> bool {
     snapshot.authoritative
 }
 pub(crate) mod actor;
+use crate::ids::*;
 use crate::{Error, Result};
 use actor::Actor;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -19,32 +20,32 @@ pub struct Store {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fence {
-    pub session: Uuid,
-    pub turn: Uuid,
-    pub bot: Uuid,
+    pub session: SessionId,
+    pub turn: TurnId,
+    pub bot: BotId,
     pub epoch: i64,
-    pub attempt: Uuid,
-    pub backend: Uuid,
+    pub attempt: AttemptId,
+    pub backend: BackendId,
 }
 pub enum Target {
-    Direct(Uuid),
-    Group(Uuid),
+    Direct(BotId),
+    Group(GroupId),
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Event {
     pub id: Uuid,
     pub seq: i64,
-    pub attempt: Uuid,
+    pub attempt: AttemptId,
     pub kind: String,
     pub body: String,
 }
 
-fn current(db: &Connection, s: Uuid, t: Uuid, b: Uuid) -> Result<Fence> {
+fn current(db: &Connection, s: SessionId, t: TurnId, b: BotId) -> Result<Fence> {
     db.query_row(
         "SELECT a.id,a.attempt_epoch,a.backend_id FROM turns t JOIN attempts a ON
                  t.id=a.turn_id AND t.attempt_epoch=a.attempt_epoch WHERE t.session_id=? AND
                  t.id=? AND t.bot_id=? AND t.status='running' AND a.fenced=0 AND
-                 a.status='running'",
+                 a.status IN ('running','sync_pending')",
         params![s, t, b],
         |r| {
             Ok(Fence {
@@ -61,6 +62,17 @@ fn current(db: &Connection, s: Uuid, t: Uuid, b: Uuid) -> Result<Fence> {
     .ok_or(Error::Stale)
 }
 pub(crate) fn check(db: &Connection, f: Fence) -> Result<()> {
+    check_identity(db, f)?;
+    if !db.query_row(
+        "SELECT status='running' FROM attempts WHERE id=?",
+        [f.attempt],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+fn check_identity(db: &Connection, f: Fence) -> Result<()> {
     if current(db, f.session, f.turn, f.bot)? != f {
         return Err(Error::Stale);
     }
@@ -87,13 +99,13 @@ impl Store {
         store.repair_memory()?;
         Ok(store)
     }
-    pub fn bot(&self, backends: &[Uuid]) -> Result<Uuid> {
-        if backends.is_empty() || backends.iter().any(|id| id.get_version_num() != 7) {
+    pub fn bot(&self, backends: &[BackendId]) -> Result<BotId> {
+        if backends.is_empty() {
             return Err(Error::Invalid);
         }
         let slots = backends.to_vec();
         self.db.write(move |db| {
-            let (bot, chain) = (Uuid::now_v7(), Uuid::now_v7());
+            let (bot, chain) = (BotId::fresh(), Uuid::now_v7());
             db.execute("INSERT INTO fallback_chains VALUES(?)", [chain])?;
             for (i, backend) in slots.into_iter().enumerate() {
                 db.execute(
@@ -101,7 +113,7 @@ impl Store {
                     params![Uuid::now_v7(), chain, i as i64, backend],
                 )?;
             }
-            db.execute("INSERT INTO bots VALUES(?,?)", [bot, chain])?;
+            db.execute("INSERT INTO bots VALUES(?,?)", params![bot, chain])?;
             Ok(bot)
         })
     }
@@ -109,13 +121,13 @@ impl Store {
         &self,
         target: Target,
         scope: Option<crate::memory::WorkspaceScope>,
-    ) -> Result<Uuid> {
+    ) -> Result<SessionId> {
         self.db.write(move |db| {
             let (kind, bot, table) = match target {
-                Target::Direct(id) => ("bot", id, "bots"),
-                Target::Group(id) => ("group", id, "groups"),
+                Target::Direct(id) => ("bot", Uuid::from(id), "bots"),
+                Target::Group(id) => ("group", Uuid::from(id), "groups"),
             };
-            let id = Uuid::now_v7();
+            let id = SessionId::fresh();
             if db.execute(
                 &format!("INSERT INTO sessions SELECT ?,?,id,? FROM {table} WHERE id=?"),
                 params![id, kind, scope.and_then(|s| s.id()), bot],
@@ -126,7 +138,7 @@ impl Store {
             Ok(id)
         })
     }
-    pub fn begin(&self, session: Uuid, bot: Uuid) -> Result<Fence> {
+    pub fn begin(&self, session: SessionId, bot: BotId) -> Result<Fence> {
         self.db.write(move |db| {
             let backend = db.query_row(
                 "SELECT backend_id FROM fallback_slots JOIN bots b ON
@@ -139,10 +151,10 @@ impl Store {
             )?;
             let f = Fence {
                 session,
-                turn: Uuid::now_v7(),
+                turn: TurnId::fresh(),
                 bot,
                 epoch: 0,
-                attempt: Uuid::now_v7(),
+                attempt: AttemptId::fresh(),
                 backend,
             };
             db.execute(
@@ -165,10 +177,10 @@ impl Store {
             emit(db, f, "message", &text)
         })
     }
-    pub fn current(&self, s: Uuid, t: Uuid, b: Uuid) -> Result<Fence> {
+    pub fn current(&self, s: SessionId, t: TurnId, b: BotId) -> Result<Fence> {
         self.db.call(move |db| current(db, s, t, b))
     }
-    pub fn since(&self, s: Uuid, seq: i64) -> Result<Vec<Event>> {
+    pub fn since(&self, s: SessionId, seq: i64) -> Result<Vec<Event>> {
         self.db.call(move |db| {
             let mut q = db.prepare(
                 "SELECT id,seq,attempt_id,kind,body FROM canonical_events WHERE session_id=?
@@ -191,13 +203,13 @@ impl Store {
 mod switch;
 pub use switch::{HandoffCapsule, Resume, Switch};
 impl Store {
-    pub fn group(&self, members: &[Uuid]) -> Result<Uuid> {
+    pub fn group(&self, members: &[BotId]) -> Result<GroupId> {
         if members.is_empty() {
             return Err(Error::Invalid);
         }
         let members = members.to_vec();
         self.db.write(move |db| {
-            let id = Uuid::now_v7();
+            let id = GroupId::fresh();
             db.execute("INSERT INTO groups VALUES(?)", [id])?;
             for bot in members {
                 db.execute(
@@ -224,7 +236,7 @@ fn clear(db: &Connection, f: Fence) -> Result<()> {
     Ok(())
 }
 impl Store {
-    pub fn intent(&self, f: Fence, key: Uuid) -> Result<()> {
+    pub fn intent(&self, f: Fence, key: ActionId) -> Result<()> {
         self.db.write(move |db| {
             check(db, f)?;
             clear(db, f)?;
@@ -239,7 +251,7 @@ impl Store {
             Ok(())
         })
     }
-    pub fn receipt(&self, f: Fence, key: Uuid, digest: [u8; 32]) -> Result<()> {
+    pub fn receipt(&self, f: Fence, key: ActionId, digest: [u8; 32]) -> Result<()> {
         self.db.write(move |db| {
             if db.execute(
                 "UPDATE effects SET status='Committed',digest=?1 WHERE turn_id=?2 AND
@@ -259,7 +271,7 @@ impl Store {
     }
     pub fn cancel(&self, f: Fence) -> Result<()> {
         self.db.write(move |db| {
-            check(db, f)?;
+            check_identity(db, f)?;
             db.execute("UPDATE turns SET status='cancelled' WHERE id=?", [f.turn])?;
             db.execute(
                 "UPDATE attempts SET status='cancelled',fenced=1 WHERE id=?",
@@ -274,7 +286,7 @@ impl Store {
 impl Store {
     pub fn check_workspace(&self, f: Fence, scope: crate::memory::WorkspaceScope) -> Result<()> {
         self.db.call(move |db| {
-            check(db, f)?;
+            check_identity(db, f)?;
             let id = scope.id().ok_or(Error::Denied)?;
             if !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND workspace_scope_id=?)",
@@ -311,7 +323,7 @@ mod crash {
         }
         let dir = tempfile::tempdir()?;
         let db = Store::open(dir.path())?;
-        let bot = db.bot(&[Uuid::now_v7(), Uuid::now_v7()])?;
+        let bot = db.bot(&[BackendId::fresh(), BackendId::fresh()])?;
         let session = db.session(Target::Direct(bot), None)?;
         let f = db.begin(session, bot)?;
         std::fs::write(dir.path().join("fence"), serde_json::to_vec(&f)?)?;

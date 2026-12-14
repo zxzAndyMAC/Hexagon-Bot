@@ -3,7 +3,7 @@
 use super::*;
 use crate::platform::{self, AgentRef, Host, Inspection, RunRef, WorkspaceRef};
 use std::{collections::HashMap, sync::Mutex};
-pub(super) type Owners = Mutex<HashMap<Uuid, Uuid>>;
+pub(super) type Owners = Mutex<HashMap<TurnId, Uuid>>;
 pub(super) struct Runtime<'a> {
     pub(super) kernel: &'a Kernel,
     pub(super) session: &'a Session,
@@ -11,11 +11,14 @@ pub(super) struct Runtime<'a> {
     pub(super) bindings: HashMap<Uuid, AgentRef>,
     pub(super) guide: Option<platform::Guide>,
     pub(super) preview: Option<Uuid>,
-    active: HashMap<Uuid, (Fence, RunRef)>,
+    pub(super) active: HashMap<TurnId, (Fence, RunRef)>,
 }
 impl Drop for Runtime<'_> {
     fn drop(&mut self) {
         self.active.clear();
+        if let Ok(mut accounts) = self.kernel.accounts.lock() {
+            accounts.retain(|_, handle| !handle.owned_by(self.session.subject()));
+        }
         if let Ok(mut owners) = self.kernel.owners.lock() {
             owners.retain(|_, owner| *owner != self.session.subject());
         }
@@ -46,12 +49,28 @@ impl<'a> Runtime<'a> {
         let pins = (0..report.count())
             .filter_map(|i| report.candidate(i).map(AgentRef::pin))
             .collect();
-        let state = report.installation.clone();
+        let state = Discovery {
+            installation: report.installation.clone(),
+            auth: report.auth.clone(),
+            protocol: report.protocol.clone(),
+            profile: backend.try_into()?,
+            adapter: 1,
+        };
         self.candidates.insert(backend, report);
         Ok(Reply::Candidates(state, pins))
     }
     pub fn bind(&mut self, backend: Uuid, pin: Pin) -> Result<Reply> {
-        if self.bindings.len() >= 32 {
+        // Replacing the selected AgentRef would orphan the purpose bound
+        // to a protected item and prevent the owner from revoking it.
+        if self.bindings.len() >= 32
+            || self
+                .kernel
+                .accounts
+                .lock()
+                .map_err(|_| Error::Denied)?
+                .get(&backend)
+                .is_some_and(|h| h.owned_by(self.session.subject()))
+        {
             return Err(Error::Denied);
         }
         let report = self.candidates.remove(&backend).ok_or(Error::Denied)?;
@@ -82,14 +101,17 @@ impl<'a> Runtime<'a> {
         }
         outcome
     }
-    pub fn start(&mut self, f: Fence, mode: Mode) -> Result<Reply> {
-        self.exclusive(f, |rt| rt.dispatch(f, mode))
+    pub fn start(&mut self, f: Fence, mode: Mode, credential: bool) -> Result<Reply> {
+        self.exclusive(f, |rt| rt.dispatch(f, mode, credential))
     }
-    fn dispatch(&mut self, f: Fence, mode: Mode) -> Result<Reply> {
+    fn dispatch(&mut self, f: Fence, mode: Mode, credential: bool) -> Result<Reply> {
         if self.active.contains_key(&f.turn) || self.active.len() >= 16 {
             return Err(Error::Denied);
         }
-        let agent = self.bindings.get(&f.backend).ok_or(Error::Denied)?;
+        let agent = self
+            .bindings
+            .get(&Uuid::from(f.backend))
+            .ok_or(Error::Denied)?;
         if matches!(agent.agent(), Agent::Codex | Agent::Claude) {
             return Err(Error::Denied);
         }
@@ -105,14 +127,54 @@ impl<'a> Runtime<'a> {
         let gate = &self.kernel.gate;
         let host = Host::new(gate, self.session);
         let permit = gate.issue(self.session, agent.id(), Op::Run, Duration::from_secs(3))?;
-        let mut run = host.start(agent, &WorkspaceRef::bind(&cwd)?, mode, permit)?;
+        let workspace = WorkspaceRef::bind(&cwd)?;
+        let mut run = if credential {
+            let vault = &self.kernel.vault;
+            let grant = {
+                let accounts = self.kernel.accounts.lock().map_err(|_| Error::Denied)?;
+                let handle = accounts.get(&f.backend.into()).ok_or(Error::Denied)?;
+                let key_permit = gate.issue(
+                    self.session,
+                    agent.id(),
+                    Op::Keychain,
+                    Duration::from_secs(3),
+                )?;
+                vault.grant(&host, handle, key_permit)?
+            };
+            host.start_with_credential(agent, &workspace, mode, permit, vault, grant)?
+        } else {
+            host.start(agent, &workspace, mode, permit)?
+        };
         let initialize=br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":1,"clientCapabilities":{}}}"#;
         let reply = run.exchange(1, initialize, Duration::from_secs(2))?;
         if reply["result"]["protocolVersion"] != 1 {
             return Err(Error::Denied);
         }
+        let history = self.kernel.store.history(f, plan.through)?;
+        if f.epoch > 0 || !history.is_empty() {
+            if reply["result"]["capabilities"]["experimental"]["hexagonRestore"] != true {
+                return Err(Error::Denied);
+            }
+            let native = restore(&mut run, f, plan.through, plan.rebuild, history)?;
+            self.kernel.store.synced(f, native, plan.through)?;
+        }
         self.active.insert(f.turn, (f, run));
-        Ok(Reply::Ok)
+        if credential {
+            self.capabilities(f)
+        } else {
+            Ok(Reply::Ok)
+        }
+    }
+    pub fn capabilities(&self, f: Fence) -> Result<Reply> {
+        self.running(f)?;
+        let mut caps = self
+            .active
+            .get(&f.turn)
+            .ok_or(Error::Stale)?
+            .1
+            .capabilities();
+        caps.protocol = platform::Protocol::Acp;
+        Ok(Reply::Capabilities(caps))
     }
     pub fn running(&self, f: Fence) -> Result<Reply> {
         if self.active.get(&f.turn).is_some_and(|(live, _)| *live == f) {
@@ -124,13 +186,19 @@ impl<'a> Runtime<'a> {
     pub fn cancel(&mut self, f: Fence) -> Result<Reply> {
         self.exclusive(f, |rt| {
             rt.kernel.store.cancel(f)?;
-            rt.active.remove(&f.turn);
-            Ok(Reply::Ok)
+            match rt.active.remove(&f.turn) {
+                Some((_, mut run)) => Ok(Reply::Stopped(run.stop().into())),
+                None => Ok(Reply::Ok),
+            }
         })
     }
     pub fn switch(&mut self, f: Fence, why: Switch) -> Result<Reply> {
         self.exclusive(f, |rt| {
-            let next = match rt.kernel.store.switch(f, why) {
+            let next = match rt
+                .kernel
+                .store
+                .transition(f, why, rt.active.contains_key(&f.turn))
+            {
                 Err(Error::Exhausted) => {
                     rt.active.remove(&f.turn);
                     return Err(Error::Exhausted);
@@ -139,10 +207,53 @@ impl<'a> Runtime<'a> {
             };
             // The old process is stopped only after COMMIT. Even if the
             // replacement cannot start, return the committed fence.
-            if rt.active.remove(&f.turn).is_some() {
-                rt.dispatch(next, Mode::LocalUser).ok();
+            if let Some((_, mut old)) = rt.active.remove(&f.turn) {
+                let stopped = old.stop();
+                if stopped.group_cleanup != platform::Cleanup::Confirmed
+                    || rt.dispatch(next, Mode::LocalUser, false).is_err()
+                {
+                    return Ok(Reply::Suspended(next));
+                }
             }
             Ok(Reply::Started(next))
         })
     }
+}
+
+// Explicitly negotiated, side-effect-free context import. A fresh process
+// has no trusted prefix. Rebuild from the visible snapshot even on switchback.
+// A positive receipt binds this attempt, cursor and exact bytes. The SQL
+// writer checks the head again when accepting the receipt.
+fn restore(
+    run: &mut RunRef,
+    f: Fence,
+    through: i64,
+    capsule: Option<Box<crate::store::HandoffCapsule>>,
+    history: Vec<(i64, String)>,
+) -> Result<Uuid> {
+    use ring::digest::{SHA256, digest};
+    use serde_json::json;
+    let native = Uuid::now_v7();
+    let payload = json!({"native":native,"attemptId":f.attempt,"through":through,
+        "capsule":capsule,"messages":history,"allowEffects":false});
+    let bytes = serde_json::to_vec(&payload).map_err(|_| Error::Invalid)?;
+    let hash: String = digest(&SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let request = json!({"id":2,"jsonrpc":"2.0","method":"_hexagon/restore","params":{
+        "payload":payload,"payloadHash":hash}});
+    let raw = serde_json::to_vec(&request).map_err(|_| Error::Invalid)?;
+    let ack = run.exchange(2, &raw, Duration::from_secs(2))?;
+    let applied = &ack["result"];
+    if ack.get("error").is_some()
+        || applied["applied"] != true
+        || applied["attemptId"] != f.attempt.to_string()
+        || applied["through"] != through
+        || applied["payloadHash"] != hash
+    {
+        return Err(Error::Denied);
+    }
+    Ok(native)
 }

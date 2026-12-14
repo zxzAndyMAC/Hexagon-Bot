@@ -33,7 +33,7 @@ pub trait SecretStore {
     fn read(&self, id: Uuid) -> Result<Zeroizing<Vec<u8>>>;
     fn remove(&self, id: Uuid) -> Result<()>;
 }
-struct Protected;
+pub(crate) struct Protected;
 fn options(id: Uuid) -> PasswordOptions {
     let mut options = PasswordOptions::new_generic_password("dev.hexagon.daemon", &id.to_string());
     options.use_protected_keychain();
@@ -77,7 +77,7 @@ impl<B: SecretStore> Vault<B> {
     ) -> Result<SecretHandle> {
         self.save_at(host, purpose, Uuid::now_v7(), permit, &secret)
     }
-    fn save_at(
+    pub(crate) fn save_at(
         &self,
         host: &Host<'_>,
         purpose: Uuid,
@@ -150,14 +150,20 @@ impl<B: SecretStore> Vault<B> {
     }
 }
 
-// For explicitly bound accounts the local backend ID is the stable lookup
-// key, never a bearer credential. No raw value is returned on the wire.
-impl Host<'_> {
-    pub(crate) fn set_account(&self, id: Uuid, permit: Permit, bytes: Option<&[u8]>) -> Result<()> {
-        let vault = keychain();
-        match bytes {
-            Some(secret) => vault.save_at(self, id, id, permit, secret).map(drop),
-            None => vault.remove(self, vault.handle(self, id, id), permit),
-        }
+impl SecretHandle {
+    pub(crate) fn owned_by(&self, subject: Uuid) -> bool {
+        self.owner == subject
+    }
+}
+pub(crate) type LocalStore = Box<dyn SecretStore + Send + Sync>;
+impl SecretStore for LocalStore {
+    fn put(&self, id: Uuid, bytes: &[u8]) -> Result<()> {
+        (**self).put(id, bytes)
+    }
+    fn read(&self, id: Uuid) -> Result<Zeroizing<Vec<u8>>> {
+        (**self).read(id)
+    }
+    fn remove(&self, id: Uuid) -> Result<()> {
+        (**self).remove(id)
     }
 }

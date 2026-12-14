@@ -47,4 +47,5 @@ pub enum Error {
     OutcomeUnknown,
 }
 pub type Result<T> = std::result::Result<T, Error>;
+pub mod ids;
 pub mod telemetry_store;
