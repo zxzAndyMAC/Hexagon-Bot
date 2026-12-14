@@ -1,6 +1,5 @@
-.scratch/
-.docs/
 .DS_Store
+*.log
 
 # Rust
 /target
@@ -9,15 +8,9 @@
 # Tauri
 src-tauri/gen/
 
-# Node / Vite
+# Node / Vite / Playwright
 node_modules/
+dist/
 ui/dist/
-
-# Hexagon 运行时（产物 .hexagon/ 属项目仓内容，由项目自身 git 管理；本仓库开发目录不入）
-*.log
-.devin/config.local.json
-docs/
-
-# Prepared pinned browser/Node bundle (recreated by build:browser -- --release)
-src-tauri/resources/browser/*
-!src-tauri/resources/browser/.gitkeep
+ui/test-results/
+ui/playwright-report/

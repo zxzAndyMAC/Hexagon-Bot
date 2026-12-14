@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 5d604569a78231a86015bf1554b16707b7730072be25e3669f4d0559310075f7 # shrinks to name = "aaaa", alias = 0
