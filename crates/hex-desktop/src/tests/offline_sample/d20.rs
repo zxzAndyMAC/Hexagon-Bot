@@ -113,9 +113,19 @@ async fn exercise(s: &Sample, home: &std::path::Path, report: &mut impl Write) -
     let b_id = partition(&frozen, &b)?;
     let logs = home.join(".hexagon/v2/logs");
     assert_eq!(logs.canonicalize()?, logs);
+    // W2 A2b: check the actual JSONL and export bytes while the isolated
+    // daemon still owns the partitions. Status counters cannot show leaks.
+    let marker = home.file_name().and_then(|s| s.to_str()).ok_or("marker")?;
+    let check = |text: &str| {
+        assert!(!text.is_empty());
+        assert!(!text.contains(marker) && !text.contains("raw_path"));
+    };
+    check(&serde_json::to_string(&frozen)?);
+    check(&fs::read_to_string(logs.join("global/current.jsonl"))?);
     for (scope, sid, other) in [(a_id, &a_sid, &b_sid), (b_id, &b_sid, &a_sid)] {
         let path = logs.join("workspaces").join(scope.as_str());
         assert_eq!(path.canonicalize()?, path);
+        check(&fs::read_to_string(path.join("current.jsonl"))?);
         let bundle = s
             .command(CommandRequest::ExportDebugBundle {
                 workspace_scope_id: Some(scope.clone()),
@@ -135,6 +145,7 @@ async fn exercise(s: &Sample, home: &std::path::Path, report: &mut impl Write) -
         assert_eq!(path.canonicalize()?, path);
         assert!(redacted && bytes.get() > 0);
         let data = fs::read_to_string(path)?;
+        check(&data);
         assert_eq!(data.len() as u64, bytes.get());
         assert!(data.contains(sid.as_str()));
         assert!(!data.contains(other.as_str()) && !data.contains(global_sid.as_str()));
@@ -224,13 +235,13 @@ async fn exercise(s: &Sample, home: &std::path::Path, report: &mut impl Write) -
         &s.peer,
         &s.host.current().map_err(|_| "lost generation")?
     ));
-    Ok(())
+    scm_plan(s, home).await
 }
 
 #[tokio::test]
 #[ignore = "requires a trusted W1W offline binary in HEX_TEST_DAEMON"]
 async fn full_host_idle_and_d20() -> Test {
-    let home = tempfile::tempdir()?;
+    let home = tempfile::Builder::new().prefix("w2-parent-").tempdir()?;
     let root = home.path().canonicalize()?;
     let host = Host::new(
         root.clone(),
@@ -251,4 +262,175 @@ async fn full_host_idle_and_d20() -> Test {
     }
     outcome?;
     stopped
+}
+
+// No hook execution. Create a disposable checkout without templates or inherited
+// Git settings, then prepare twice using only daemon-issued scope and tree IDs.
+async fn scm_plan(s: &Sample, home: &Path) -> Test {
+    use sha2::Digest;
+    let root = home.join("checkout");
+    fs::create_dir(&root)?;
+    for args in [
+        &["init", "--template=", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=Offline",
+            "-c",
+            "user.email=fixture@offline.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+        &["branch", "fix/raw_path"],
+        &["branch", "fix/raw_path+1"],
+        &["branch", "fix/raw_path+2"],
+    ] {
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("TMPDIR", home)
+            .current_dir(&root)
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err("isolated git setup".into());
+        }
+    }
+    let scope = workspace::bind(&s.peer, &root)
+        .await
+        .map_err(|e| format!("checkout bind: {:?}", e.code))?;
+    let list = QueryRequest::ListWorktrees {
+        workspace_scope_id: scope.scope_id().ok_or("scope")?.clone(),
+    };
+    let QueryResponse::WorktreeList { worktrees, .. } = s.query(list.clone()).await? else {
+        return Err("list".into());
+    };
+    let id = worktrees.first().ok_or("tree")?.worktree_id.clone();
+    let file = root.join("setup.sh");
+    fs::write(&file, b"offline")?;
+    let hex = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    for _ in 0..2 {
+        let CommandResponse::ScmHookPlanPrepared {
+            plan,
+            requires_human_approval: true,
+        } = s
+            .command(CommandRequest::PrepareScmHookPlan {
+                worktree_id: id.clone(),
+                action: ScmHookActionKind::WorktreeSetup {
+                    setup_label: "setup.sh".into(),
+                },
+                hooks_enabled_by_user: true,
+            })
+            .await?
+        else {
+            return Err("plan".into());
+        };
+        let [hook] = plan.hooks.as_slice() else {
+            return Err("inventory".into());
+        };
+        assert_eq!(hook.kind, ScmHookKind::WorktreeSetup);
+        assert_eq!(hook.preview_summary, "offline");
+        assert_eq!(hook.identity.sha256.as_str(), hex(b"offline"));
+        let (prefix, digest) = hook.relative_label.split_once(':').ok_or("digest")?;
+        assert_eq!(prefix.strip_prefix("setup/").ok_or("setup")?.len(), 64);
+        assert_eq!(digest, hex(file.as_os_str().as_encoded_bytes()));
+        assert!(!serde_json::to_string(&plan)?.contains("w2-parent-"));
+    }
+    for name in ["fix/raw_path", "fix/raw_path+1", "fix/raw_path+2"] {
+        let CommandResponse::WorktreeSwitched { worktree } = s
+            .command(CommandRequest::SwitchWorktreeBranch {
+                worktree_id: id.clone(),
+                branch_name: name.into(),
+            })
+            .await
+            .map_err(|e| format!("switch {name}: {e}"))?
+        else {
+            return Err("switch".into());
+        };
+        assert_eq!(worktree.branch_name, name);
+        assert_eq!(worktree.display_label, name);
+        let QueryResponse::WorktreeList { worktrees, .. } = s.query(list.clone()).await? else {
+            return Err("relist".into());
+        };
+        assert_eq!(worktrees, [worktree]);
+    }
+
+    // The optional account tag is local metadata. This operation only
+    // creates a sibling checkout inside the sample's disposable HOME.
+    let account = ScmAccountScope {
+        host: "offline.invalid".into(),
+        account_id: "draw_path".into(),
+    };
+    let CommandResponse::WorktreeCreated { worktree } = s
+        .command(CommandRequest::CreateManagedWorktree {
+            workspace_scope_id: scope.scope_id().ok_or("scope")?.clone(),
+            branch_name: "account-check".into(),
+            base_ref: Some("main".into()),
+            account_scope: Some(account.clone()),
+        })
+        .await
+        .map_err(|e| format!("account echo: {e}"))?
+    else {
+        return Err("managed checkout".into());
+    };
+    assert_eq!(worktree.account_scope, Some(account));
+
+    // Inventory only, after every checkout mutation. No event, executable
+    // bit, hook execution, approval or remote operation in this fixture.
+    let custom = root.join("checks/offline");
+    fs::create_dir(root.join("checks"))?;
+    fs::write(&custom, b"inventory")?;
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(".git/config"))?;
+    writeln!(
+        config,
+        r#"[hook "check-api-key"]
+    command = checks/offline"#
+    )?;
+    drop(config);
+    let CommandResponse::ScmHookPlanPrepared {
+        plan,
+        requires_human_approval: true,
+    } = s
+        .command(CommandRequest::PrepareScmHookPlan {
+            worktree_id: id,
+            action: ScmHookActionKind::WorktreeSetup {
+                setup_label: "setup.sh".into(),
+            },
+            hooks_enabled_by_user: true,
+        })
+        .await
+        .map_err(|e| format!("custom plan: {e}"))?
+    else {
+        return Err("custom plan".into());
+    };
+    assert_eq!(plan.hooks.len(), 2);
+    let hook = plan
+        .hooks
+        .iter()
+        .find(|h| h.kind == ScmHookKind::CustomConfigHook)
+        .ok_or("custom hook")?;
+    let (label, path_hash) = hook.relative_label.split_once(':').ok_or("custom digest")?;
+    assert_eq!(
+        label
+            .strip_prefix("hook.check-api-key.command/")
+            .ok_or("custom name")?
+            .len(),
+        64
+    );
+    assert_eq!(path_hash, hex(custom.as_os_str().as_encoded_bytes()));
+    assert_eq!(hook.identity.sha256.as_str(), hex(b"inventory"));
+    assert!(!serde_json::to_string(&plan)?.contains("w2-parent-"));
+    Ok(())
 }

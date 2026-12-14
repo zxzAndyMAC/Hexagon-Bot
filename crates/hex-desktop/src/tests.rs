@@ -1229,6 +1229,8 @@ fn local_main_only_and_origin_separation() -> Test {
         ("https://example.com/", false, false),
         ("tauri://localhost:8080/", false, false),
         ("file:///index.html", false, false),
+        ("blob:tauri://localhost/asset", false, false),
+        ("data:image/png;base64,iVBORw0KGgo=", false, false),
         ("http://127.0.0.1:1420/", false, false),
     ] {
         let url = tauri::Url::parse(raw)?;

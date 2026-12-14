@@ -361,7 +361,7 @@ async fn epoch_or_eof_clears_both_ids_reauthenticates_and_starts_fresh() -> Test
     Ok(())
 }
 
-async fn read_status(d: &Desktop, io: &mut UnixStream, n: u32) -> Test<Duration> {
+pub(super) async fn read_status(d: &Desktop, io: &mut UnixStream, n: u32) -> Test<Duration> {
     let id = RequestId::new(n.to_string());
     let q = ClientFrame::Query {
         request_id: id.clone(),
@@ -384,7 +384,11 @@ async fn read_status(d: &Desktop, io: &mut UnixStream, n: u32) -> Test<Duration>
 
 // No actual keypress or freeze: measure invocation of Shortcut::on_event
 // through proof, scheduling, UDS write and complete mock ClientFrame decode.
-async fn measure_press(m: &Mock, key: &Shortcut, slots: &Arc<Semaphore>) -> Test<Duration> {
+pub(super) async fn measure_press(
+    m: &Mock,
+    key: &Shortcut,
+    slots: &Arc<Semaphore>,
+) -> Test<Duration> {
     let started = Instant::now();
     let pending = native_press(key, slots);
     let mut io = m.accept(true).await?;

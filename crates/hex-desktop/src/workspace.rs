@@ -19,6 +19,211 @@ struct Bound<'a> {
     scope: &'a WorkspaceScope,
 }
 
+// W2 A2b/B2c-e: paths are a native capability. A false positive hides a
+// diagnostic, a false negative discloses a selection. For bind errors accept
+// only the frozen failure() message, never a prefix or a reconstructed suffix.
+pub(crate) fn diagnostic(
+    request: &hex_protocol::ClientFrame,
+    mut error: ProtocolError,
+) -> ProtocolError {
+    use hex_protocol::{
+        ClientFrame as F, CommandRequest as C, ErrorRecoveryAction as R, QueryRequest as Q,
+    };
+    let binding = match request {
+        F::Command {
+            command: C::BindWorkspacePath { .. },
+            ..
+        } => true,
+        F::Command {
+            command:
+                C::SwitchWorktreeBranch { .. }
+                | C::ReclaimManagedWorktree { .. }
+                | C::PrepareScmHookPlan { .. }
+                | C::CreateManagedWorktree { .. }
+                | C::BindWorkspace { .. }
+                | C::SwitchWorkspace { .. }
+                | C::UnbindWorkspace { .. }
+                | C::DetachWorkspace { .. },
+            ..
+        }
+        | F::Query {
+            query: Q::ListWorktrees { .. } | Q::ListBoundWorkspaces,
+            ..
+        } => false,
+        _ => return error,
+    };
+    if binding {
+        if error.message != format!("{:?}", error.code) {
+            error.message = "Workspace binding failed".into();
+        }
+        error.details = None;
+    } else {
+        if !public_text(&error.message) {
+            error.message = "Workspace operation failed".into();
+        }
+        error.details = error.details.filter(|s| public_text(s));
+    }
+    // ID newtypes also deserialize arbitrary strings. A retry hint is data
+    // only; never replay a command, including on an unknown outcome.
+    let safe_id = |id: &str| {
+        if binding {
+            uuid::Uuid::parse_str(id).is_ok()
+        } else {
+            !id.is_empty() && public_text(id)
+        }
+    };
+    let safe = match &error.recovery_action {
+        R::None | R::Retry | R::RetryAfterMs { .. } | R::RequestOsPermission { .. } => true,
+        R::OpenEngineCenter { backend_id } => {
+            backend_id.as_ref().is_none_or(|id| safe_id(id.as_str()))
+        }
+        R::Reauthenticate { backend_id } => safe_id(backend_id.as_str()),
+        R::SwitchBackend { session_id } => safe_id(session_id.as_str()),
+        R::InspectUnknownSideEffect {
+            session_id,
+            turn_id,
+        } => safe_id(session_id.as_str()) && safe_id(turn_id.as_str()),
+    };
+    if !safe {
+        error.recovery_action = R::None;
+    }
+    error
+}
+
+// Defense in depth for the daemon's already redacted SCM fields. A Git
+// branch may have slash-separated components; free-form diagnostics may not.
+pub(crate) fn public_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !["raw_path", "api_key", "api-key"]
+        .iter()
+        .any(|key| lower.contains(key))
+        && safe_component(&lower)
+}
+
+fn credential_prefix(word: &str) -> bool {
+    ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-"]
+        .iter()
+        .any(|p| word.starts_with(p))
+}
+
+fn safe_component(lower: &str) -> bool {
+    if lower.contains(['/', '\\']) || lower.chars().any(char::is_control) {
+        return false;
+    }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .any(credential_prefix)
+    {
+        return false;
+    }
+    ![
+        "file:",
+        "%2f",
+        "%5c",
+        "%25",
+        "authorization:",
+        "bearer ",
+        "token=",
+        "password=",
+        "secret=",
+        "-----begin ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+// auth/workspace.rs publishes a bounded basename or a hash label. The
+// daemon owns account-specific filtering. A basename can spell a wire
+// field name without carrying that field's value.
+pub(crate) fn display_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (1..=64).contains(&name.len())
+        && name.trim() == name
+        && !name.starts_with('.')
+        && !lower.ends_with(".env")
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-·".contains(c))
+        && safe_component(&lower)
+}
+
+// A managed checkout may echo an optional SCM account. AccountScope
+// preserves case and internal spaces. Check the wire value without
+// normalizing it or interpreting identifier text as a native path field.
+pub(crate) fn scm_account_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    !matches!(id, "" | "." | "..")
+        && id.trim() == id
+        && !id.contains('=')
+        && !["%2e", "%3d", "api_key", "api-key"]
+            .iter()
+            .any(|m| lower.contains(m))
+        && !lower
+            .match_indices(':')
+            .any(|(i, _)| lower[..i].trim_end().ends_with("raw_path"))
+        && safe_component(&lower)
+}
+
+// Git config supplies a subsection identifier, never a path, value or
+// diagnostic. Match the alphabet in scm/hooks.rs before accepting it.
+pub(crate) fn hook_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && !credential_prefix(&name.to_ascii_lowercase())
+}
+
+// A ref or setup component can include punctuation (e.g. '+' and '@').
+// The daemon rejects assignments in both fields before invoking Git. Check
+// the syntax directly, independently of the spelling of the identifier.
+pub(crate) fn relative_label(text: &str) -> bool {
+    text.split('/').all(|part| {
+        let lower = part.to_ascii_lowercase();
+        !matches!(part, "" | "." | "..")
+            && !part.starts_with('~')
+            && !part.contains([':', '='])
+            && !lower.contains("%2e")
+            && !lower.contains("%3d")
+            && safe_component(&lower)
+    })
+}
+
+pub(crate) fn branch(text: &str) -> bool {
+    relative_label(text)
+        && !text.starts_with('-')
+        && !text.ends_with('.')
+        && !text.contains([' ', '~', '^', '?', '*', '['])
+        && !text.contains("..")
+        && !text.contains("@{")
+        && text
+            .split('/')
+            .all(|part| !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+// A protected checkout is a successful structured refusal. Preserve the
+// outcome and all gates even when an optional explanation needs redaction.
+pub(crate) fn redact_details(response: &mut hex_protocol::CommandResponse) {
+    use hex_protocol::{CommandResponse as A, WorktreeReclaimOutcome as W};
+    fn redact(text: &mut String) {
+        if !public_text(text) {
+            *text = "[redacted]".into();
+        }
+    }
+    match response {
+        A::WorktreeReclaimed {
+            outcome: W::CrossVolumeRenameBlocked { detail } | W::OutcomeUnknown { detail },
+            ..
+        } => redact(detail),
+        A::ScmHookPlanPrepared { plan, .. } => {
+            for hook in &mut plan.hooks {
+                redact(&mut hook.preview_summary);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn valid_document(view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
     state.loaded.load(Ordering::Acquire) && state.page() == page && trust::trusted(view.as_ref())
 }
@@ -29,9 +234,9 @@ pub async fn bind(peer: &Peer, directory: &Path) -> Result<WorkspaceScope> {
         return Err(invalid_path());
     }
     let raw = directory.to_str().ok_or_else(invalid_path)?;
-    bridge::bind(peer, raw)
-        .await
-        .map_err(|e| ProtocolError::new(e.code, "Workspace binding failed"))
+    // B2: rebuilding ProtocolError here used to erase retry and recovery
+    // fields. The bridge now filters correlated errors before returning them.
+    bridge::bind(peer, raw).await
 }
 
 pub(crate) async fn selected(

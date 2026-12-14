@@ -1,4 +1,5 @@
 //! Correlate wire variants and echoed identities only. No reducer or permission inference.
+use crate::workspace::{branch as safe_branch, public_text};
 use hex_protocol::{
     BackendId, BotId, BrowserInputAction, BrowserNavigationAction, CheckoutKind,
     CommandRequest as C, CommandResponse as A, CuaStopScope, FrameId, GuideAction as G,
@@ -11,6 +12,25 @@ pub fn local_snapshot(snapshot: &hex_protocol::CuaGlobalSnapshot) -> bool {
         .active_runs
         .iter()
         .all(|run| run.host_id.is_local())
+}
+
+// B1b: the protocol carries padded standard Base64. Validate its alphabet,
+// terminal pad bits and raw byte count without allocating a second pixel buffer.
+// Rejecting a bad preview costs another read; accepting one can misplace input.
+fn chunk_len(data: &str) -> Option<u64> {
+    let bytes = data.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = match bytes {
+        [.., b'A' | b'Q' | b'g' | b'w', b'=', b'='] => 2,
+        [.., last, b'='] if b"AEIMQUYcgkosw048".contains(last) => 1,
+        _ => 0,
+    };
+    bytes[..bytes.len() - padding]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        .then_some((bytes.len() / 4 * 3 - padding) as u64)
 }
 
 pub fn query(q: &Q, s: &S) -> bool {
@@ -31,6 +51,11 @@ pub fn query(q: &Q, s: &S) -> bool {
                             TimelineEntryKind::SwitchoverNotice { trace } => {
                                 session_id == &trace.session_id
                             }
+                            TimelineEntryKind::WorkspaceChanged { previous, current } => {
+                                [previous, current]
+                                    .into_iter()
+                                    .all(|w| w.is_unbound() || bound(w))
+                            }
                             _ => true,
                         }
                 })
@@ -49,6 +74,42 @@ pub fn query(q: &Q, s: &S) -> bool {
                 ..
             },
         ) => session_id == id && frame.as_ref().is_none_or(|f| &f.frame_id.session_id == id),
+        (
+            Q::ReadBrowserFrameChunk {
+                session_id,
+                sequence,
+                offset,
+                max_bytes,
+            },
+            S::BrowserFrameChunk {
+                session_id: id,
+                sequence: seq,
+                mime_type,
+                total_bytes,
+                offset: start,
+                data_base64,
+                next_offset,
+                done,
+            },
+        ) => {
+            // The slice DTO echoes no document_epoch or target_generation.
+            // The Peer fences daemon lifetimes; the UI owns summary/assembly.
+            session_id == id
+                && sequence == seq
+                && offset == start
+                && mime_type == "image/png"
+                && max_bytes.get() <= hex_protocol::MAX_BROWSER_FRAME_CHUNK_BYTES
+                && chunk_len(data_base64).is_some_and(|len| {
+                    len <= max_bytes.get()
+                        && offset.checked_add(len).is_some_and(|end| {
+                            if *done {
+                                end == *total_bytes && next_offset.is_none()
+                            } else {
+                                end < *total_bytes && *next_offset == Some(end)
+                            }
+                        })
+                })
+        }
         (Q::GetBrowserDiagnostics { session_id, .. }, S::BrowserDiagnostics { diagnostics }) => {
             session_id == &diagnostics.session_id
         }
@@ -58,7 +119,12 @@ pub fn query(q: &Q, s: &S) -> bool {
                 workspace_scope_id: id,
                 worktrees,
             },
-        ) => workspace_scope_id == id && worktrees.iter().all(|w| &w.workspace_scope_id == id),
+        ) => {
+            workspace_scope_id == id
+                && worktrees
+                    .iter()
+                    .all(|w| &w.workspace_scope_id == id && public_tree(w))
+        }
         (
             Q::FetchGitHubSummary {
                 account_scope,
@@ -100,8 +166,11 @@ pub fn query(q: &Q, s: &S) -> bool {
         }
         (Q::GetUpgradeStatus, S::UpgradeStatus { .. })
         | (Q::ListRecoveryCheckpoints { .. }, S::RecoveryCheckpointList { .. }) => true,
-        (Q::DebugLogStatus, S::DebugLogStatus { .. })
-        | (Q::ListBots, S::BotList { .. })
+        (Q::DebugLogStatus, S::DebugLogStatus { status }) => status
+            .workspaces
+            .iter()
+            .all(|w| public_text(&w.display_name) && public_text(w.workspace_scope_id.as_str())),
+        (Q::ListBots, S::BotList { .. })
         | (Q::ListGroups, S::GroupList { .. })
         | (Q::ListFallbackChains, S::FallbackChainList { .. }) => true,
         (Q::GetBot { bot_id }, S::BotDetail { bot }) => bot_id == &bot.bot_id,
@@ -156,21 +225,104 @@ pub fn bound(scope: &WorkspaceScope) -> bool {
             branch,
             ..
         } => {
-            if branch
-                .as_deref()
-                .is_some_and(|s| s.starts_with('/') || s.chars().any(char::is_control))
-            {
+            if branch.as_deref().is_some_and(|s| !safe_branch(s)) {
                 return false;
             }
             (scope_id, common_dir_hash, display_name)
         }
     };
-    let safe =
-        |s: &str| !s.is_empty() && !s.contains(['/', '\\']) && !s.chars().any(char::is_control);
-    safe(id.as_str())
-        && safe(label)
+    !id.as_str().is_empty()
+        && public_text(id.as_str())
+        && crate::workspace::display_name(label)
         && digest.as_str().len() == 64
         && digest.as_str().bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn public_tree(tree: &hex_protocol::WorktreeSummary) -> bool {
+    public_text(tree.worktree_id.as_str())
+        && public_text(tree.workspace_scope_id.as_str())
+        && safe_branch(&tree.branch_name)
+        && (public_text(&tree.display_label) || tree.display_label == tree.branch_name)
+        && tree.head_oid.as_deref().is_none_or(public_text)
+        && tree
+            .account_scope
+            .as_ref()
+            .is_none_or(|a| public_text(&a.host) && crate::workspace::scm_account_id(&a.account_id))
+}
+
+fn sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// scm/hooks.rs emits <origin>/<context SHA-256>:<path SHA-256>.
+// A slash is structural only in these positions. Frozen protocol examples
+// also use the short indexed form (0/pre-push) without the digest pair.
+fn hook_label(kind: hex_protocol::ScmHookKind, label: &str) -> bool {
+    use hex_protocol::ScmHookKind::*;
+    let (origin, tagged) = if let Some((prefix, digest)) = label.split_once(':') {
+        let Some((origin, tag)) = prefix.rsplit_once('/') else {
+            return false;
+        };
+        if !sha256_hex(tag) || !sha256_hex(digest) {
+            return false;
+        }
+        (origin, true)
+    } else {
+        (label, false)
+    };
+    let file = match kind {
+        WorktreeSetup if tagged => return origin == "setup",
+        WorktreeSetup => {
+            return !origin.contains('/')
+                && !origin.chars().any(char::is_whitespace)
+                && crate::workspace::relative_label(origin);
+        }
+        CustomConfigHook => {
+            return tagged
+                && origin
+                    .strip_prefix("hook.")
+                    .and_then(|s| s.strip_suffix(".command"))
+                    .is_some_and(crate::workspace::hook_name);
+        }
+        PrePush => "pre-push",
+        PostCheckout => "post-checkout",
+        ReferenceTransaction => "reference-transaction",
+    };
+    match origin.split_once('/') {
+        Some((index, name)) => {
+            name == file
+                && index.bytes().all(|b| b.is_ascii_digit())
+                && index.parse::<usize>().is_ok()
+                && (index == "0" || !index.starts_with('0'))
+        }
+        None => !tagged && origin == file,
+    }
+}
+
+fn public_plan(plan: &hex_protocol::HookApprovalRequestSummary) -> bool {
+    use hex_protocol::ScmHookActionKind;
+    let action_ok = match &plan.action {
+        ScmHookActionKind::Push { remote } => {
+            !matches!(remote.as_str(), "" | "." | "..")
+                && !remote.starts_with('-')
+                && remote
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                && crate::workspace::relative_label(remote)
+        }
+        ScmHookActionKind::WorktreeSetup { setup_label } => {
+            crate::workspace::relative_label(setup_label)
+        }
+    };
+    !plan.plan_id.as_str().is_empty()
+        && public_text(plan.plan_id.as_str())
+        && !plan.worktree_id.as_str().is_empty()
+        && public_text(plan.worktree_id.as_str())
+        && sha256_hex(plan.combined_digest.as_str())
+        && action_ok
+        && plan.hooks.iter().all(|h| {
+            hook_label(h.kind, &h.relative_label) && sha256_hex(h.identity.sha256.as_str())
+        })
 }
 
 pub fn same_scope(a: &WorkspaceScope, b: &WorkspaceScope) -> bool {
@@ -429,7 +581,8 @@ pub fn command(c: &C, a: &A) -> bool {
             },
             A::WorktreeCreated { worktree },
         ) => {
-            worktree.kind == CheckoutKind::ManagedWorktree
+            public_tree(worktree)
+                && worktree.kind == CheckoutKind::ManagedWorktree
                 && workspace_scope_id == &worktree.workspace_scope_id
                 && branch_name == &worktree.branch_name
                 && account_scope == &worktree.account_scope
@@ -440,7 +593,11 @@ pub fn command(c: &C, a: &A) -> bool {
                 branch_name,
             },
             A::WorktreeSwitched { worktree },
-        ) => worktree_id == &worktree.worktree_id && branch_name == &worktree.branch_name,
+        ) => {
+            public_tree(worktree)
+                && worktree_id == &worktree.worktree_id
+                && branch_name == &worktree.branch_name
+        }
         (
             C::ReclaimManagedWorktree { worktree_id, .. },
             A::WorktreeReclaimed {
@@ -455,7 +612,8 @@ pub fn command(c: &C, a: &A) -> bool {
             },
             A::ScmHookPlanPrepared { plan, .. },
         ) => {
-            worktree_id == &plan.worktree_id
+            public_plan(plan)
+                && worktree_id == &plan.worktree_id
                 && action == &plan.action
                 && hooks_enabled_by_user == &plan.hooks_enabled_by_user
         }

@@ -20,6 +20,21 @@ pub fn urgent(frame: &ClientFrame) -> bool {
     )
 }
 
+// W2 B1b (msg_4ab0f2d74c26): the old 3s timer lost even explicit
+// rejections during cold launch. Bound the whole reply including the first
+// byte and partial bodies. Authentication and dispatch keep their own limits.
+fn reply_budget(frame: &ClientFrame) -> Duration {
+    let ClientFrame::Command { command, .. } = frame else {
+        return wire::LIMIT;
+    };
+    match command {
+        CommandRequest::OpenBrowserSession { .. } => Duration::from_secs(30),
+        CommandRequest::NavigateBrowser { .. } => Duration::from_secs(10),
+        CommandRequest::CaptureBrowserFrame { .. } => Duration::from_secs(15),
+        _ => wire::LIMIT,
+    }
+}
+
 fn expired() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::BackendUnavailable,
@@ -120,6 +135,21 @@ impl Lane {
                 (Self::Command, request_id)
             }
             ClientFrame::Query { query, request_id } => match query {
+                Q::ReadBrowserFrameChunk {
+                    session_id,
+                    max_bytes,
+                    offset,
+                    ..
+                } => {
+                    if session_id.as_str().is_empty()
+                        || !(1..=hex_protocol::MAX_BROWSER_FRAME_CHUNK_BYTES)
+                            .contains(&max_bytes.get())
+                        || offset.checked_add(1).is_none()
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
                 Q::ProtocolInfo
                 | Q::ListBoundWorkspaces
                 | Q::ListSessions { .. }
@@ -137,7 +167,6 @@ impl Lane {
                 | Q::CuaGlobalSnapshot
                 | Q::DebugLogStatus
                 | Q::GetBrowserFrameSummary { .. }
-                | Q::ReadBrowserFrameChunk { .. }
                 | Q::GetBrowserDiagnostics { .. }
                 | Q::ListWorktrees { .. }
                 | Q::FetchGitHubSummary { .. }
@@ -166,25 +195,41 @@ impl Lane {
         cycle: Option<&Cycle>,
     ) -> Result<ServerFrame> {
         let id = self.validate(frame)?;
+        self.dispatch(peer, frame, id, started, cycle).await
+    }
+
+    // The owner of the cancellation race must also own the write marker.
+    // Authentication, epoch Ping and private onboarding are not this command.
+    async fn dispatch(
+        self,
+        peer: &Peer,
+        frame: &ClientFrame,
+        id: &RequestId,
+        started: Instant,
+        cycle: Option<&Cycle>,
+    ) -> Result<ServerFrame> {
+        let mut written = false;
         let result = tokio::select! {
             biased;
-            _ = peer.ended() => return Err(self.stale()),
+            _ = peer.ended() => return Err(self.stale(written)),
+            // An old native shortcut cycle may never confirm a fresh stop.
             _ = async {
                 if let Some(cycle) = cycle { cycle.retired().await; }
                 else { std::future::pending::<()>().await; }
-            } => return Err(self.stale()),
-            result = self.exchange(peer,frame,id,started,cycle) => result,
+            } => return Err(unconfirmed()),
+            result = self.exchange(peer, frame, id, started, cycle, &mut written) => result,
         };
         if (!peer.live() || cycle.is_some_and(|c| !c.active())) && result.is_ok() {
-            return Err(self.stale());
+            return Err(self.stale(written));
         }
         result
     }
 
-    fn stale(self) -> ProtocolError {
-        match self {
-            Self::Query => unavailable(),
-            Self::Command => unconfirmed(),
+    fn stale(self, written: bool) -> ProtocolError {
+        if written && self == Self::Command {
+            unconfirmed()
+        } else {
+            unavailable()
         }
     }
 
@@ -195,6 +240,7 @@ impl Lane {
         id: &RequestId,
         started: Instant,
         cycle: Option<&Cycle>,
+        written: &mut bool,
     ) -> Result<ServerFrame> {
         let mut lease;
         let mut stop;
@@ -227,7 +273,10 @@ impl Lane {
                 match result {
                     Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(expired()),
                     Ok(0) => return peer.transport(Err(unavailable())),
-                    Ok(n) => rest = &rest[n..],
+                    Ok(n) => {
+                        *written = true;
+                        rest = &rest[n..];
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                     Err(_) => {
                         peer.end(wire::End::Lost);
@@ -259,23 +308,25 @@ impl Lane {
                 }
                 return Err(e);
             }
-            if !peer.live() {
-                return Err(self.stale());
-            }
-            if let Err(e) = peer.transport(peer.send(&link.io, frame).await) {
-                if e.code == ErrorCode::InvalidFrame {
+            let data = match wire::encode(frame) {
+                Ok(data) => data,
+                Err(e) => {
                     link.park();
+                    return Err(e);
                 }
-                return if matches!(self, Self::Command) && e.code != ErrorCode::InvalidFrame {
-                    Err(unconfirmed())
+            };
+            if let Err(e) = peer.transport(peer.send_tracked(&link.io, &data, written).await) {
+                return Err(if *written && self == Self::Command {
+                    unconfirmed()
                 } else {
-                    Err(e)
-                };
+                    e
+                });
             }
             lease = Some(link);
             &mut lease.as_mut().ok_or_else(unavailable)?.io
         };
-        let result = timeout(wire::LIMIT, wire::receive(io))
+        let budget = reply_budget(frame);
+        let result = timeout(budget, wire::receive_with_limit(io, budget))
             .await
             .map_err(|_| unavailable())
             .and_then(|r| peer.transport(r));
@@ -285,7 +336,7 @@ impl Lane {
             }
         };
         match result {
-            Ok(reply) => match (&reply, frame) {
+            Ok(mut reply) => match (&mut reply, frame) {
                 (
                     ServerFrame::QueryResult { request_id, result },
                     ClientFrame::Query { query, .. },
@@ -307,6 +358,7 @@ impl Lane {
                     ClientFrame::Command { command, .. },
                 ) if request_id == id && crate::pair::command(command, result) => {
                     park();
+                    crate::workspace::redact_details(result);
                     Ok(reply)
                 }
                 (
@@ -318,7 +370,7 @@ impl Lane {
                     _,
                 ) if r == id => {
                     park();
-                    Err(error.clone())
+                    Err(crate::workspace::diagnostic(frame, error.clone()))
                 }
                 _ if matches!(self, Self::Command) => Err(unconfirmed()),
                 _ => Err(invalid()),
@@ -343,14 +395,10 @@ pub(crate) async fn open_guide(peer: &Peer, backend_id: hex_protocol::BackendId)
             action: hex_protocol::GuideAction::StartPtyLogin,
         },
     };
-    tokio::select! {
-        biased;
-        _ = peer.ended() => Err(unconfirmed()),
-        reply = Lane::Command.exchange(peer, &frame, &id, Instant::now(), None) => {
-            reply?;
-            peer.live().then_some(()).ok_or_else(unconfirmed)
-        }
-    }
+    Lane::Command
+        .dispatch(peer, &frame, &id, Instant::now(), None)
+        .await?;
+    Ok(())
 }
 
 // This private host route alone can send a path. Ping on the very same
@@ -365,11 +413,9 @@ pub async fn bind(peer: &Peer, raw: &str) -> Result<WorkspaceScope> {
             raw_path: raw.into(),
         },
     };
-    let reply = tokio::select! {
-        biased;
-        _=peer.ended()=>return Err(unconfirmed()),
-        r=Lane::Command.exchange(peer,&frame,&id,Instant::now(),None)=>r?,
-    };
+    let reply = Lane::Command
+        .dispatch(peer, &frame, &id, Instant::now(), None)
+        .await?;
     let ServerFrame::CommandAck {
         result: CommandResponse::WorkspaceBound { scope },
         ..
