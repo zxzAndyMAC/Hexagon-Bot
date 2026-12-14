@@ -94,6 +94,9 @@ impl RunRef {
             may_detach,
         })
     }
+    pub(crate) fn stopped(&self) -> bool {
+        self.report.is_some()
+    }
     pub(crate) fn owned_group(&self) -> i32 {
         self.group.as_raw()
     }

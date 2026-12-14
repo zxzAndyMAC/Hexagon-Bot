@@ -13,7 +13,12 @@ fn build() -> std::io::Result<Vec<u8>> {
             "15",
             "rustc",
             "--edition=2024",
+            // Each HOME still gets a cold, independently written executable.
+            // Limit the fixture image size without relaxing runtime checks.
             "-Cstrip=symbols",
+            "-Copt-level=s",
+            "-Cdebug-assertions=yes",
+            "-Coverflow-checks=yes",
             "tests/fixture/agent.rs",
             "-o",
         ])

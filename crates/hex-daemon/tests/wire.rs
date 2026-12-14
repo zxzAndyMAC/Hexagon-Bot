@@ -25,6 +25,15 @@ impl Daemon {
         Self::configured(home, debug, false, None)
     }
     fn configured(home: &Path, debug: bool, staged: bool, search: Option<&Path>) -> Test<Self> {
+        Self::in_directory(home, home, debug, staged, search)
+    }
+    fn in_directory(
+        home: &Path,
+        cwd: &Path,
+        debug: bool,
+        staged: bool,
+        search: Option<&Path>,
+    ) -> Test<Self> {
         let root = home.join(".hexagon/v2/run");
         std::fs::create_dir_all(root.parent().ok_or("root")?)?;
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hex-daemon"));
@@ -42,7 +51,7 @@ impl Daemon {
             cmd.env("PATH", path);
         }
         let mut child = cmd
-            .current_dir(home)
+            .current_dir(cwd)
             .env("HOME", home)
             .env("HEX_DEBUG", if debug { "1" } else { "0" })
             .stdin(Stdio::piped())
@@ -367,10 +376,12 @@ fn repo(h: &Path) -> Test<(WorkspaceScope, WorkspaceScope)> {
 #[test]
 fn logical_workspace_history_uses_common_dir_without_directory_authority() -> Test {
     let h = home()?;
-    let (a, _) = repo(h.path())?;
-    let b = resolved(h.path())?;
+    let (logical, _) = repo(h.path())?;
     let d = Daemon::launch(h.path(), false)?;
     let mut c = d.client()?;
+    let a = c.bind(&h.path().join("repo"))?;
+    assert_eq!(a.scope_id(), logical.scope_id());
+    let b = c.bind(h.path())?;
     let id = c.direct()?;
     assert!(
         matches!(c.query(Q::ListSessions{search:Some("demo".into()),limit:Some(1)})?,R::SessionList{sessions} if sessions[0].session_id==id)
@@ -451,7 +462,6 @@ fn shared_worktree_memory_tombstone_and_redaction() -> Test {
     let (repo, tree) = repo(h.path())?;
     let a = partition(&repo)?;
     let b = partition(&tree)?;
-    let other = resolved(h.path())?;
     let d = Daemon::launch(h.path(), false)?;
     let mut c = d.client()?;
     let id = c.direct()?;
@@ -459,9 +469,11 @@ fn shared_worktree_memory_tombstone_and_redaction() -> Test {
         c.call(note(a.clone(), None, "Rule one"))?,
         Err(ErrorCode::UnboundWorkspaceMemoryDenied)
     );
+    let repo = c.bind(&h.path().join("repo"))?;
+    let other = c.bind(h.path())?;
     c.cmd(C::BindWorkspace {
         session_id: id.clone(),
-        workspace: repo,
+        workspace: repo.clone(),
     })?;
     let A::MemorySaved { entry } = c.cmd(note(a.clone(), None, "Rule one"))? else {
         return Err("memory".into());
@@ -487,12 +499,15 @@ fn shared_worktree_memory_tombstone_and_redaction() -> Test {
         workspace: other.clone(),
     })?;
     assert!(c.memories(partition(&other)?, true)?.is_empty());
+    // Switching a single session no longer revokes a host-wide binding.
+    c.unbind(&repo)?;
     assert!(
         c.call(C::DeleteMemory {
             memory_id: memory_id.clone()
         })?
         .is_err()
     );
+    let tree = c.bind(&h.path().join("tree"))?;
     c.cmd(C::SwitchWorkspace {
         session_id: id,
         workspace: tree,
@@ -915,7 +930,7 @@ fn scoped_diagnostics_hot_switch_export_and_free() -> Test {
     let mut p = d.client()?;
     assert!(!c.logs()?.enabled);
     let id = c.direct()?;
-    let w = resolved(h.path())?;
+    let w = c.bind(h.path())?;
     let scope = w.scope_id().cloned();
     c.cmd(C::BindWorkspace {
         session_id: id.clone(),
@@ -1393,6 +1408,14 @@ fn backend_snapshots_probe_pin_and_deny_untrusted_actions() -> Test {
         std::fs::write(dir.join("starts"), b"")?;
     }
     let id = c.direct()?;
+    assert_eq!(
+        c.call(C::BindWorkspace {
+            session_id: id.clone(),
+            workspace
+        })?,
+        Err(ErrorCode::Unauthorized)
+    );
+    let workspace = c.bind(&label)?;
     c.cmd(C::BindWorkspace {
         session_id: id.clone(),
         workspace,
@@ -1443,16 +1466,21 @@ fn backend_snapshots_probe_pin_and_deny_untrusted_actions() -> Test {
 }
 #[test]
 fn concurrent_rotation_reopen_caps_all_partitions_and_refuses_links() -> Test {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink};
+    use std::os::unix::fs::{OpenOptionsExt, symlink};
     let h = home()?;
     let d = Daemon::launch(h.path(), true)?;
     let mut p = d.client()?;
     p.logs()?;
     let root = h.path().join(".hexagon/v2/logs");
     let cap = 50 * 1024 * 1024;
+    p.cmd(C::SetDebugLogging { enabled: false })?;
     for i in 0..7 {
-        let dir = root.join("workspaces").join(format!("git-{i:064x}"));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let selected = h.path().join(format!("partition-{i}"));
+        std::fs::create_dir(&selected)?;
+        let scope = p.bind(&selected)?;
+        let dir = root
+            .join("workspaces")
+            .join(scope.scope_id().ok_or("bound")?.as_str());
         let f = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -1464,6 +1492,7 @@ fn concurrent_rotation_reopen_caps_all_partitions_and_refuses_links() -> Test {
             8 * 1024 * 1024
         })?;
     }
+    p.cmd(C::SetDebugLogging { enabled: true })?;
     assert_eq!(p.logs()?.total_bytes.get(), cap);
     assert_eq!(p.logs()?.max_bytes.get(), 50_000_000);
     let mut jobs = vec![];
@@ -2400,10 +2429,19 @@ fn enrollment_reference_requires_live_owner_and_matching_backend() -> Test {
 }
 
 fn composer_daemon(h: &Path) -> Test<(Daemon, Peer)> {
+    composer_ready(h, Some(serde_json::json!({"type":"ready","version":1})))
+}
+fn composer_ready(h: &Path, ready: Option<serde_json::Value>) -> Test<(Daemon, Peer)> {
+    composer_pair(h, ready, UnixStream::pair()?)
+}
+fn composer_pair(
+    h: &Path,
+    ready: Option<serde_json::Value>,
+    (host, child): (UnixStream, UnixStream),
+) -> Test<(Daemon, Peer)> {
     use std::os::fd::OwnedFd;
     let root = h.join(".hexagon/v2/run");
     std::fs::create_dir_all(root.parent().ok_or("root")?)?;
-    let (host, child) = UnixStream::pair()?;
     host.set_read_timeout(Some(Duration::from_secs(4)))?;
     let child = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
         .arg(&root)
@@ -2415,7 +2453,9 @@ fn composer_daemon(h: &Path) -> Test<(Daemon, Peer)> {
         .spawn()?;
     let mut host = Peer(host);
     host.0.write_all(&[42; 32])?;
-    host.send(&serde_json::json!({"type":"ready","version":1}))?;
+    if let Some(frame) = ready {
+        host.send(&frame)?;
+    }
     Ok((Daemon(child, root.join("daemon.sock")), host))
 }
 fn compose_request(prompt: &str) -> C {
@@ -3432,3 +3472,9 @@ fn offline_text_follows_committed_count_and_leaves_time_to_switch() -> Test {
     );
     d.stop()
 }
+#[path = "wire/bindings.rs"]
+mod bindings;
+#[path = "wire/cancel.rs"]
+mod cancel;
+#[path = "wire/native.rs"]
+mod native;

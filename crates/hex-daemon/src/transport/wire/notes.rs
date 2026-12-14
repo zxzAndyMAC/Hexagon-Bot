@@ -6,13 +6,10 @@ record!(MemoryEntry, MemoryId, memory_id);
 pub(super) fn allowed(db: &Connection, scope: &MemoryScope) -> Result<()> {
     match scope {
         MemoryScope::Workspace { scope_id } => {
-            sessions::scope_id(scope_id)?;
-            if !SessionSummary::all(db)?
-                .iter()
-                .any(|s| s.workspace.scope_id() == Some(scope_id))
-            {
-                return Err(Error::Rpc(ErrorCode::UnboundWorkspaceMemoryDenied));
-            }
+            workspace::current(db, scope_id).map_err(|e| match e {
+                Error::Denied => Error::Rpc(ErrorCode::UnboundWorkspaceMemoryDenied),
+                other => other,
+            })?;
         }
         MemoryScope::GroupConvention { group_id } => {
             Group::get(db, group_id)?;

@@ -263,7 +263,9 @@ impl Store {
         self.db.write(move |db| {
             if db.execute(
                 "UPDATE effects SET status='Committed',digest=?1 WHERE turn_id=?2 AND
-                 attempt_id=?3 AND action_key=?4 AND (digest IS NULL OR digest=?1) AND
+                 attempt_id=?3 AND action_key=?4 AND
+                 ((status='OutcomeUnknown' AND digest IS NULL) OR
+                  (status='Committed' AND digest=?1)) AND
                  EXISTS(SELECT 1 FROM turns t JOIN attempts a ON a.turn_id=t.id WHERE
                  t.id=?2 AND a.id=?3 AND t.session_id=?5 AND t.bot_id=?6 AND
                  a.attempt_epoch=?7 AND a.backend_id=?8)",
@@ -302,13 +304,7 @@ impl Store {
                 return Ok(());
             }
             check_identity(db, f)?;
-            db.execute("UPDATE turns SET status='cancelled' WHERE id=?", [f.turn])?;
-            db.execute(
-                "UPDATE attempts SET status='cancelled',fenced=1 WHERE id=?",
-                [f.attempt],
-            )?;
-            emit(db, f, "cancel", "")?;
-            Ok(())
+            fence_cancelled(db, f)
         })
     }
 }
@@ -328,6 +324,34 @@ impl Store {
             Ok(())
         })
     }
+}
+
+fn fence_cancelled(db: &Connection, f: Fence) -> Result<()> {
+    db.execute("UPDATE turns SET status='cancelled' WHERE id=?", [f.turn])?;
+    db.execute(
+        "UPDATE attempts SET status='cancelled',fenced=1 WHERE id=?",
+        [f.attempt],
+    )?;
+    emit(db, f, "cancel", "")?;
+    Ok(())
+}
+
+// Run on the same writer transaction as deletion of the directory grants.
+// Do not synthesize a success receipt for any outstanding external effect.
+pub(crate) fn revoke_native(db: &Connection, scope: &str) -> Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT t.session_id,t.id,t.bot_id FROM turns t
+        JOIN workspace_native n ON n.session=t.session_id
+        JOIN workspace_bindings b USING(generation)
+        WHERE b.scope=? AND t.status='running'",
+    )?;
+    let live = stmt
+        .query_map([scope], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (session, turn, bot) in live {
+        fence_cancelled(db, current(db, session, turn, bot)?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

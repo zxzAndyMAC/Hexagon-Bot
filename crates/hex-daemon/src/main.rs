@@ -11,7 +11,28 @@ fn run() -> Result<()> {
     // Avoid buffered read-ahead when the trusted launcher opts into the
     // local generation channel following the application proof.
     let mut bootstrap = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
-    bootstrap.read_exact(key.as_mut())?;
+    // Without a complete application key we cannot authenticate even the
+    // offline service. Bound the entire preface, including a stalled pipe.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut remaining: &mut [u8] = key.as_mut();
+    while !remaining.is_empty() {
+        use nix::poll::{PollFd, PollFlags, poll};
+        let left = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or(Error::Timeout)?;
+        let mut fds = [PollFd::new(bootstrap.as_fd(), PollFlags::POLLIN)];
+        if poll(&mut fds, (left.as_millis() + 1) as u16).map_err(|_| Error::Stopped)? == 0 {
+            return Err(Error::Timeout);
+        }
+        let n = bootstrap.read(remaining)?;
+        if n == 0 {
+            return Err(Error::Eof);
+        }
+        remaining = &mut remaining[n..];
+    }
+    // Keep just the owned bootstrap descriptor. A duplicate on fd 0
+    // prevents EOF after the producer half-closes a broken handshake.
+    nix::unistd::dup2_stdin(std::fs::File::open("/dev/null")?).map_err(|_| Error::Stopped)?;
     // An optional offline release is supplied by the trusted host, never a driver.
     let mut args = std::env::args_os().skip(2);
     let release = if let Some(staged) = args.next() {

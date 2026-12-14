@@ -261,11 +261,18 @@ impl Runtime<'_> {
         let turns: Vec<_> = self
             .active
             .values()
-            .filter(|(f, r)| f.backend == id && r.capabilities().credential_pipe)
+            .filter(|(f, r)| {
+                f.backend == id
+                    && r.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .capabilities()
+                        .credential_pipe
+            })
             .map(|(f, _)| f.turn)
             .collect();
         for turn in turns {
-            if let Some((f, mut run)) = self.active.remove(&turn) {
+            if let Some((f, run)) = self.active.remove(&turn) {
+                let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
                 let cancelled = kernel.store.cancel(f).is_ok();
                 groups.push(run.owned_group());
                 report.consumers.push(ConsumerStop {

@@ -1,9 +1,40 @@
 //! A live driver belongs to the connection that explicitly selected it.
-//! Serialize changes to one turn, never hold a global lock during spawn.
+//! Serialize changes to one turn. Dispatches may run concurrently, but a
+//! directory revoke waits for their shared native-use guards.
 use super::*;
 use crate::platform::{self, AgentRef, Host, Inspection, RunRef, WorkspaceRef};
 use crate::platform::{Phase, Startup};
 use std::{collections::HashMap, sync::Mutex};
+type SharedRun = Arc<Mutex<RunRef>>;
+type Consumer = (String, std::sync::Weak<Mutex<RunRef>>);
+#[derive(Default)]
+pub(super) struct NativeRuns {
+    pub(super) barrier: std::sync::RwLock<()>,
+    consumers: Mutex<Vec<Consumer>>,
+}
+impl NativeRuns {
+    fn track(&self, scope: String, run: RunRef) -> Result<SharedRun> {
+        let run = Arc::new(Mutex::new(run));
+        let mut refs = self.consumers.lock().map_err(|_| Error::Stopped)?;
+        refs.retain(|(_, r)| r.strong_count() > 0);
+        refs.push((scope, Arc::downgrade(&run)));
+        Ok(run)
+    }
+    pub(super) fn stop(&self, id: &str) {
+        // Only an owned, live child can be signalled. A persisted PID or
+        // a session identifier is never used as process authority.
+        let mut refs = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
+        refs.retain(|(scope, r)| {
+            if scope != id {
+                return r.strong_count() > 0;
+            }
+            if let Some(run) = r.upgrade() {
+                run.lock().unwrap_or_else(|e| e.into_inner()).stop();
+            }
+            false
+        });
+    }
+}
 pub(super) type Owners = Mutex<HashMap<TurnId, Uuid>>;
 pub(super) struct Runtime<'a> {
     pub(super) kernel: &'a Kernel,
@@ -15,7 +46,7 @@ pub(super) struct Runtime<'a> {
     pub(super) guide_stop: Option<Termination>,
     pub(super) guide: Option<platform::Guide>,
     pub(super) preview: Option<Uuid>,
-    pub(super) active: HashMap<TurnId, (Fence, RunRef)>,
+    pub(super) active: HashMap<TurnId, (Fence, SharedRun)>,
 }
 impl Drop for Runtime<'_> {
     fn drop(&mut self) {
@@ -130,6 +161,18 @@ impl<'a> Runtime<'a> {
         credential: bool,
         timing: &Startup,
     ) -> Result<Reply> {
+        // Revocation may have stopped an owned run on a different peer.
+        // Reclaim its slot before applying the per-connection limit.
+        {
+            let mut owners = self.kernel.owners.lock().map_err(|_| Error::Stopped)?;
+            self.active.retain(|turn, (_, run)| {
+                if run.lock().unwrap_or_else(|e| e.into_inner()).stopped() {
+                    owners.remove(turn);
+                    return false;
+                }
+                true
+            });
+        }
         if self.active.contains_key(&f.turn) || self.active.len() >= 16 {
             return Err(Error::Denied);
         }
@@ -205,6 +248,9 @@ impl<'a> Runtime<'a> {
         };
         timing.mark(Phase::Commit);
         self.kernel.store.complete_import(f, native, plan.through)?;
+        let scope =
+            native_workspace::native(&self.kernel.store, f.session)?.ok_or(Error::Denied)?;
+        let run = self.kernel.native.track(scope, run)?;
         self.active.insert(f.turn, (f, run));
         if credential {
             self.capabilities(f)
@@ -219,6 +265,8 @@ impl<'a> Runtime<'a> {
             .get(&f.turn)
             .ok_or(Error::Stale)?
             .1
+            .lock()
+            .map_err(|_| Error::Stopped)?
             .capabilities();
         caps.protocol = platform::Protocol::Acp;
         Ok(Reply::Capabilities(caps))
@@ -234,7 +282,9 @@ impl<'a> Runtime<'a> {
         self.exclusive(f, |rt| {
             rt.kernel.store.cancel(f)?;
             match rt.active.remove(&f.turn) {
-                Some((_, mut run)) => Ok(Reply::Stopped(run.stop().into())),
+                Some((_, run)) => Ok(Reply::Stopped(
+                    run.lock().map_err(|_| Error::Stopped)?.stop().into(),
+                )),
                 None => Ok(Reply::Ok),
             }
         })
@@ -244,7 +294,14 @@ impl<'a> Runtime<'a> {
             let next = match rt.kernel.store.transition(
                 f,
                 why,
-                rt.active.get(&f.turn).map(|(_, run)| run.owned_group()),
+                rt.active
+                    .get(&f.turn)
+                    .map(|(_, run)| {
+                        run.lock()
+                            .map(|r| r.owned_group())
+                            .map_err(|_| Error::Stopped)
+                    })
+                    .transpose()?,
             ) {
                 Err(Error::Exhausted) => {
                     rt.active.remove(&f.turn);
@@ -254,8 +311,8 @@ impl<'a> Runtime<'a> {
             };
             // The old process is stopped only after COMMIT. Even if the
             // replacement cannot start, return the committed fence.
-            if let Some((_, mut old)) = rt.active.remove(&f.turn) {
-                let stopped = old.stop();
+            if let Some((_, old)) = rt.active.remove(&f.turn) {
+                let stopped = old.lock().map_err(|_| Error::Stopped)?.stop();
                 if stopped.group_cleanup != platform::Cleanup::Confirmed {
                     return Ok(Reply::CleanupPending(next));
                 }

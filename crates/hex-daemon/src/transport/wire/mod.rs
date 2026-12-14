@@ -29,6 +29,7 @@ pub(super) fn boot(store: &Store) -> Result<(SafeU64, bool)> {
         catalog::init(db)?;
         backends::init(db)?;
         sessions::init(db)?;
+        workspace::init(db)?;
         streams::init(db)?;
         usage::init(db)?;
         turns::recover(db)?;
@@ -194,9 +195,11 @@ impl Kernel {
             ClientFrame::Command {
                 request_id,
                 command,
-            } => answer(request_id, self.command(command), |request_id, result| {
-                ServerFrame::CommandAck { request_id, result }
-            }),
+            } => answer(
+                request_id,
+                self.command(s, command),
+                |request_id, result| ServerFrame::CommandAck { request_id, result },
+            ),
             ClientFrame::Subscribe {
                 subscription_id,
                 topic,
@@ -258,6 +261,7 @@ mod notes;
 mod records;
 pub(super) mod sessions;
 mod usage;
+use crate::auth::workspace;
 use records::*;
 use rusqlite::Connection;
 fn answer<T>(
@@ -284,6 +288,9 @@ fn code(e: Error) -> ErrorCode {
 impl Kernel {
     fn query(&self, q: Q, runtime: &super::Runtime<'_>) -> Result<R> {
         match q {
+            Q::ListBoundWorkspaces => Ok(R::BoundWorkspaces {
+                workspaces: self.store.db.call(|db| workspace::list(db))?,
+            }),
             Q::GetUsageReport { window, dimension } => Ok(R::UsageReport {
                 report: Box::new(self.usage(window, dimension)?),
             }),
@@ -344,8 +351,50 @@ impl Kernel {
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
-    fn command(&self, c: C) -> Result<A> {
+    fn command(&self, s: &Session, c: C) -> Result<A> {
         match c {
+            C::CancelComposerDraft { draft_id } => {
+                let id = draft_id.clone();
+                self.store.db.write(move |db| compose::cancel(db, &id))?;
+                if let Some(generator) = &self.composer {
+                    generator.interrupt(&draft_id);
+                }
+                self.changes.notify();
+                return Ok(A::ComposerDraftCancelled { draft_id });
+            }
+            C::UnbindWorkspace { workspace_scope_id } => {
+                let _native = self.native.barrier.write().map_err(|_| Error::Denied)?;
+                let scope = workspace_scope_id.clone();
+                let _guard = self.logs.binding_change(None)?;
+                let (ack, interrupt) = self.store.db.write(move |db| {
+                    workspace::revoke(db, &workspace_scope_id)?;
+                    turns::revoke(db, &workspace_scope_id)?;
+                    let ids = compose::revoke(db, &workspace_scope_id)?;
+                    Ok((A::WorkspaceUnbound { workspace_scope_id }, ids))
+                })?;
+                drop(_guard);
+                self.native.stop(scope.as_str());
+                if let Some(generator) = &self.composer {
+                    for id in interrupt {
+                        generator.interrupt(&id);
+                    }
+                }
+                self.changes.notify();
+                return Ok(ack);
+            }
+            C::BindWorkspacePath { raw_path } => {
+                let selection = self.gate.select(s, &raw_path)?;
+                let _guard = self.logs.binding_change(Some(selection.id()?))?;
+                return self.store.db.write(move |db| {
+                    let scope = selection.register(db)?;
+                    // The frozen query has no cursor. Never commit a binding
+                    // that makes the complete picker list unrecoverable.
+                    if json(&workspace::list(db)?)?.len() > MAX_FRAME - 1024 {
+                        return Err(Error::Rpc(ErrorCode::QuotaExhausted));
+                    }
+                    Ok(A::WorkspaceBound { scope })
+                });
+            }
             C::ProbeAllBackends {
                 include_login_shell_path,
             } => {

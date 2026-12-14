@@ -89,12 +89,17 @@ impl Line {
         Ok(bytes)
     }
 }
+enum Source<'a> {
+    Wire(Option<&'a hex_protocol::WorkspaceScopeId>),
+    Native(Fence),
+}
 #[derive(Clone)]
 pub(super) struct Logs {
     path: std::path::PathBuf,
     base: Arc<File>,
     enabled: Arc<AtomicBool>,
     lock: Arc<Mutex<()>>,
+    store: super::Store,
 }
 fn sub(dir: &File, name: &str) -> Result<File> {
     match mkdirat(dir, name, Mode::S_IRWXU) {
@@ -133,7 +138,7 @@ fn file(dir: &File, name: &str, flags: OFlag) -> Result<File> {
     Ok(file)
 }
 impl Logs {
-    pub(super) fn new(root: &Path, enabled: bool) -> Result<Self> {
+    pub(super) fn new(root: &Path, enabled: bool, store: super::Store) -> Result<Self> {
         let root = root.canonicalize()?;
         let base = if root.ends_with(".hexagon/v2/run") {
             root.parent().ok_or(Error::Invalid)?
@@ -147,9 +152,22 @@ impl Logs {
                 enabled || std::env::var_os("HEX_DEBUG").is_some_and(|s| s == "1"),
             )),
             lock: Default::default(),
+            store,
         };
         logs.reopen()?;
         Ok(logs)
+    }
+    // Always acquire the filesystem lock before queueing writer work.
+    // A revocation waits for prior exports, then excludes every later scan.
+    pub(super) fn binding_change(
+        &self,
+        register: Option<&hex_protocol::WorkspaceScopeId>,
+    ) -> Result<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.lock.lock().map_err(|_| Error::Stopped)?;
+        if let Some(id) = register {
+            sub(&sub(&sub(&self.base, "logs")?, "workspaces")?, id.as_str())?;
+        }
+        Ok(guard)
     }
     pub(super) fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
@@ -179,7 +197,7 @@ impl Logs {
             failure: error.map(Failure::from),
             marks_us: Some(marks),
         };
-        let _ = self.write(row, None);
+        let _ = self.write(row, Source::Native(f));
     }
     pub(super) fn trace(
         &self,
@@ -209,6 +227,9 @@ impl Logs {
             failure: None,
             marks_us: None,
         };
-        let _ = self.write(row, session.and_then(|s| s.workspace.scope_id()));
+        let _ = self.write(
+            row,
+            Source::Wire(session.and_then(|s| s.workspace.scope_id())),
+        );
     }
 }

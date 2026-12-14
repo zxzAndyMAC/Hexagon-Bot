@@ -6,49 +6,12 @@ pub(super) fn init(db: &Connection) -> Result<()> {
          PRIMARY KEY(session,seq));")?;
     Ok(())
 }
-// Hash equality is a namespace check only. This type intentionally provides
-// neither a path nor a way to acquire an OS execution capability.
-pub(in crate::transport) fn scope_id(id: &WorkspaceScopeId) -> Result<()> {
-    let Some(("git" | "dir", h)) = id.as_str().split_once('-') else {
-        return Err(Error::Invalid);
-    };
-    valid(
-        h.len() == 64
-            && h.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-    )
-}
-fn check(w: &WorkspaceScope) -> Result<()> {
-    let (prefix, id, hash, name) = match w {
-        WorkspaceScope::Unbound => return Ok(()),
-        WorkspaceScope::GitRepo {
-            scope_id,
-            common_dir_hash,
-            display_name,
-            branch,
-            ..
-        } => {
-            if let Some(b) = branch {
-                valid(b.len() <= 256)?;
-            }
-            ("git", scope_id, common_dir_hash, display_name)
-        }
-        WorkspaceScope::Directory {
-            scope_id,
-            dir_hash,
-            display_name,
-        } => ("dir", scope_id, dir_hash, display_name),
-    };
-    scope_id(id)?;
-    valid(id.as_str() == format!("{prefix}-{hash}") && name.len() <= 256)
-}
 pub(super) fn create(
     db: &Connection,
     target: SessionTarget,
     workspace: WorkspaceScope,
     title: Option<String>,
 ) -> Result<SessionSummary> {
-    check(&workspace)?;
     let name = match &target {
         SessionTarget::DirectBot { bot_id } => Bot::get(db, bot_id)?.display_name,
         SessionTarget::GroupChat { group_id } => Group::get(db, group_id)?.display_name,
@@ -68,6 +31,7 @@ pub(super) fn create(
         created_at_ms: ts,
         updated_at_ms: ts,
     };
+    workspace::attach(db, &session)?;
     session.save(db)?;
     Ok(session)
 }
@@ -103,8 +67,8 @@ fn change(
 ) -> Result<A> {
     let mut s = SessionSummary::get(db, &session_id)?;
     require(!s.is_running && s.workspace.is_unbound() == bind)?;
-    check(&workspace)?;
     let previous = std::mem::replace(&mut s.workspace, workspace.clone());
+    workspace::attach(db, &s)?;
     let seq = append(
         db,
         &mut s,
