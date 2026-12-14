@@ -113,12 +113,39 @@ fn clean(v: &Value, guard: &SecretRedactor) -> bool {
         _ => true,
     }
 }
+// None means authorization was lost. Hold the connection's generation
+// guard across exactly one nonblocking write. A rotation must linearize
+// either before that syscall (no bytes) or after it (possibly a prefix).
+fn deliver(
+    input: &mut ChildStdin,
+    bytes: &[u8],
+    dispatch: &Dispatch,
+) -> Option<std::io::Result<usize>> {
+    if !dispatch.allowed() {
+        return None;
+    }
+    let generation = dispatch.grant.lifetime.upgrade()?;
+    let live = generation.lock().ok()?;
+    if *live != Some(dispatch.grant.generation)
+        || dispatch.revision.load(Ordering::Acquire) != dispatch.expected
+    {
+        return None;
+    }
+    Some(input.write(bytes))
+}
 fn drive(
     mut input: ChildStdin,
     mut output: ChildStdout,
     rx: mpsc::Receiver<Job>,
     guard: SecretRedactor,
 ) -> Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let flags = fcntl(&input, FcntlArg::F_GETFL).map_err(|_| Error::Stopped)?;
+    fcntl(
+        &input,
+        FcntlArg::F_SETFL(OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK),
+    )
+    .map_err(|_| Error::Stopped)?;
     let mut pending = BTreeMap::<u64, Reply>::new();
     let mut ready = false;
     let mut line = Zeroizing::new(Vec::new());
@@ -127,6 +154,7 @@ fn drive(
         json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"hex-daemon","version":env!("CARGO_PKG_VERSION")}}}),
     )?;
     let mut cursor = 0;
+    let mut sending: Option<(u64, Reply, Dispatch)> = None;
     loop {
         if cursor == bytes.len() && ready {
             match rx.try_recv() {
@@ -137,7 +165,7 @@ fn drive(
                         let _ = job.reply.send(Err(Error::Denied));
                         continue;
                     }
-                    pending.insert(job.id, job.reply);
+                    sending = Some((job.id, job.reply, job.dispatch));
                     bytes = job.bytes;
                     cursor = 0
                 }
@@ -166,10 +194,47 @@ fn drive(
         let read = fds[0].revents().unwrap_or(PollFlags::POLLERR);
         let write = fds[1].revents().unwrap_or(PollFlags::POLLERR);
         if writing && write.contains(PollFlags::POLLOUT) {
-            // At most PIPE_BUF per write so an unresponsive child cannot pin teardown.
+            #[cfg(test)]
+            if sending
+                .as_ref()
+                .is_some_and(|(_, _, d)| !d.pressure.write_ready(cursor))
+            {
+                continue;
+            }
             let end = (cursor + 512).min(bytes.len());
-            input.write_all(&bytes[cursor..end])?;
-            cursor = end;
+            let part = &bytes[cursor..end];
+            let written = match &sending {
+                Some((_, _, dispatch)) => deliver(&mut input, part, dispatch),
+                None => Some(input.write(part)), // protocol handshake
+            };
+            match written {
+                None if cursor == 0 => {
+                    let (_, reply, _) = sending.take().ok_or(Error::Invalid)?;
+                    let _ = reply.send(Err(Error::Denied));
+                    cursor = bytes.len();
+                    continue;
+                }
+                // A prefix cannot be retracted. Discard this channel and
+                // fail every outstanding call rather than splice two frames.
+                None => return Err(Error::Denied),
+                Some(Ok(0)) => return Err(Error::Eof),
+                Some(Ok(n)) => cursor += n,
+                Some(Err(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    // Retry through poll so authority is checked again.
+                }
+                Some(Err(e)) => return Err(e.into()),
+            }
+            // Do not recognize replies to queued or partially written IDs.
+            if cursor == bytes.len()
+                && let Some((id, reply, _)) = sending.take()
+            {
+                pending.insert(id, reply);
+            }
         }
         if read.contains(PollFlags::POLLIN) {
             let n = output.read(&mut *buf)?;

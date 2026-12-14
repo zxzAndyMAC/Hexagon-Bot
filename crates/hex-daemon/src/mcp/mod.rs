@@ -113,7 +113,13 @@ impl Tool {
         })
     }
 }
+#[cfg(test)]
+mod write_tests;
 pub trait Metrics: Send + Sync {
+    #[cfg(test)]
+    fn write_ready(&self, _offset: usize) -> bool {
+        true
+    }
     fn now_ms(&self) -> u64;
     fn rss(&self, pid: u32) -> Result<u64>;
 }
@@ -163,6 +169,8 @@ struct Dispatch {
     revision: Arc<AtomicU64>,
     expected: u64,
     binding: Option<Binding>,
+    #[cfg(test)]
+    pressure: Arc<dyn Metrics>,
 }
 #[derive(Clone)]
 struct Binding {
@@ -658,6 +666,8 @@ impl Client<'_> {
             let _launch = entry.launch.lock().map_err(|_| Error::Stopped)?;
             let dispatch = Dispatch {
                 grant: self.grant(),
+                #[cfg(test)]
+                pressure: metrics.clone(),
                 revision: entry.revision.clone(),
                 expected: entry.revision.load(Ordering::Acquire),
                 binding: self.business.as_ref().map(|(id, b)| Binding {
