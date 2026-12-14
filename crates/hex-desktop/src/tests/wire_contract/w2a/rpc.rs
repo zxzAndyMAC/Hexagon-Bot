@@ -437,20 +437,26 @@ async fn scm_account_scope_checkout_and_reclaim() -> Test {
         ],
     )
     .await?;
+    // W15-W2A review: the protocol serde samples (tests.rs:1344,1457)
+    // reuse the old branch. An RPC success must echo the requested one.
     let switched = |worktree| A::WorktreeSwitched { worktree };
+    let next = WorktreeSummary {
+        branch_name: "w15/w2a-proto-v2".into(),
+        ..w.clone()
+    };
     command_pair(
         C::SwitchWorktreeBranch {
             worktree_id: w.worktree_id.clone(),
-            branch_name: w.branch_name.clone(),
+            branch_name: next.branch_name.clone(),
         },
-        switched(w.clone()),
+        switched(next.clone()),
         [
             switched(WorktreeSummary {
                 worktree_id: "other".into(),
-                ..w.clone()
+                ..next
             }),
             switched(WorktreeSummary {
-                branch_name: "other".into(),
+                branch_name: "w15/w2a-proto".into(),
                 ..w.clone()
             }),
         ],
@@ -528,6 +534,29 @@ async fn scm_hook_plan_and_execution_are_only_data() -> Test {
                 ..plan.clone()
             }),
         ],
+    )
+    .await?;
+    // Protocol tests.rs:1524-1554 independently round-trips Setup and
+    // Push. Reusing that Push plan for the Setup request is not a valid ACK.
+    let setup = HookApprovalRequestSummary {
+        action: ScmHookActionKind::WorktreeSetup {
+            setup_label: "setup.sh".into(),
+        },
+        hooks: vec![HookFileSnapshotSummary {
+            kind: ScmHookKind::WorktreeSetup,
+            relative_label: "setup.sh".into(),
+            ..plan.hooks[0].clone()
+        }],
+        ..plan.clone()
+    };
+    command_pair(
+        C::PrepareScmHookPlan {
+            worktree_id: setup.worktree_id.clone(),
+            action: setup.action.clone(),
+            hooks_enabled_by_user: true,
+        },
+        prepared(setup),
+        [prepared(plan.clone())],
     )
     .await?;
     let execute = C::ExecuteApprovedScmHook {
@@ -627,20 +656,37 @@ async fn harness_scopes_and_bot_bindings() -> Test {
     )
     .await?;
     let updated = |server| A::McpServerUpdated { server };
-    command_pair(
-        C::ControlMcpServer {
-            server_id: server.server_id.clone(),
-            action: McpServerControlAction::Enable {
-                secret_ref: Some(descriptor.clone()),
-            },
+    for action in [
+        McpServerControlAction::Enable {
+            secret_ref: Some(descriptor.clone()),
         },
-        updated(server.clone()),
-        [updated(McpServerSummary {
-            server_id: "other".into(),
-            ..server
-        })],
-    )
-    .await?;
+        McpServerControlAction::Disable,
+        McpServerControlAction::Wake,
+        McpServerControlAction::Reclaim,
+    ] {
+        let mut reply = server.clone();
+        match &action {
+            McpServerControlAction::Disable => reply.enabled = false,
+            McpServerControlAction::Wake => {
+                reply.state = McpServerState::Starting {
+                    started_at_ms: 1.into(),
+                }
+            }
+            McpServerControlAction::Enable { .. } | McpServerControlAction::Reclaim => {}
+        }
+        command_pair(
+            C::ControlMcpServer {
+                server_id: server.server_id.clone(),
+                action,
+            },
+            updated(reply.clone()),
+            [updated(McpServerSummary {
+                server_id: "other".into(),
+                ..reply
+            })],
+        )
+        .await?;
+    }
     let bot = BotId::from("bot");
     let target = |id: &str| SkillBindingTarget::Bot { bot_id: id.into() };
     let binding = SkillBindingSummary {

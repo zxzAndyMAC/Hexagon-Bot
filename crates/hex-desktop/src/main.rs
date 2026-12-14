@@ -27,7 +27,7 @@ use shortcut::Shortcut;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
@@ -61,8 +61,8 @@ struct Desktop {
     streams: streams::Streams,
     shortcut: Shortcut,
     loaded: AtomicBool,
-    page: AtomicU64,
     listeners: events::Listeners,
+    pending_listeners: Semaphore,
     selection: Semaphore,
     cancellations: Semaphore,
     queries: Semaphore,
@@ -80,8 +80,8 @@ impl Desktop {
             host,
             shortcut,
             loaded: AtomicBool::new(false),
-            page: AtomicU64::new(0),
             listeners: Default::default(),
+            pending_listeners: Semaphore::new(events::MAX_LISTENERS),
             selection: Semaphore::new(1),
             cancellations: Semaphore::new(1),
             streams: Default::default(),
@@ -92,6 +92,10 @@ impl Desktop {
             commands: Semaphore::new(8),
             emergencies: Semaphore::new(1),
         }
+    }
+
+    fn page(&self) -> u64 {
+        self.streams.page()
     }
 
     fn permit(&self, frame: &ClientFrame) -> Result<SemaphorePermit<'_>> {
@@ -164,12 +168,18 @@ fn submit(
 ) -> Result<Option<streams::Receipt>> {
     let window = app.get_webview_window("main").ok_or_else(unavailable)?;
     let state = app.state::<Desktop>();
-    let audience = state.listeners.audience(
-        stream_page.unwrap_or_else(|| state.page.load(Ordering::Acquire)),
-        events::SERVER,
-    )?;
-    let page = state.page.load(Ordering::Acquire);
-    if stream_page.is_some() && matches!(frame, ServerFrame::StreamEvent { .. }) {
+    let audience = state
+        .listeners
+        .audience(stream_page.unwrap_or_else(|| state.page()), events::SERVER)?;
+    let page = state.page();
+    if matches!(
+        frame,
+        ServerFrame::StreamEvent {
+            payload: hex_protocol::StreamPayload::BrowserStatus { .. }
+                | hex_protocol::StreamPayload::PtyOutput { .. },
+            ..
+        }
+    ) {
         state
             .listeners
             .submit(&window, page, &audience, frame)
@@ -182,48 +192,51 @@ fn submit(
     }
 }
 
-#[tauri::command]
-async fn hex_stream_subscribe(
-    app: AppHandle,
-    state: State<'_, Desktop>,
+// Same camelCase arguments as the original two Tauri commands. W15-W2A
+// review: an async command's body (even its first line) runs after scheduling.
+// Capture the document in the trusted invoke handler, never from JS arguments.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubscribeArgs {
     topic: Option<StreamTopic>,
     since_seq: Option<SafeU64>,
     subscription_id: Option<SubscriptionId>,
-) -> Result<SubscriptionId> {
-    // W15-W2A: bind paced streams to the subscribing document. A
-    // navigation must not route a late frame to a new page's listeners.
-    let stream_page = match topic {
-        Some(StreamTopic::BrowserStatus { .. } | StreamTopic::PtyOutput { .. }) => {
-            Some(state.page.load(Ordering::Acquire))
-        }
-        None
-        | Some(
-            StreamTopic::SessionTimeline { .. }
-            | StreamTopic::ComposeDraft { .. }
-            | StreamTopic::BackendStatus
-            | StreamTopic::UsageMicroCard
-            | StreamTopic::CuaStatus { .. }
-            | StreamTopic::CuaGlobalStatus,
-        ) => None,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnsubscribeArgs {
+    subscription_id: Option<SubscriptionId>,
+}
+
+fn invoke_args<'a, T: serde::Deserialize<'a>>(body: &'a tauri::ipc::InvokeBody) -> Result<T> {
+    let tauri::ipc::InvokeBody::Json(value) = body else {
+        return Err(invalid());
     };
+    if !value.is_object() {
+        return Err(invalid());
+    }
+    T::deserialize(value).map_err(|_| invalid())
+}
+
+async fn hex_stream_subscribe(
+    app: AppHandle,
+    page: u64,
+    args: SubscribeArgs,
+) -> Result<SubscriptionId> {
+    let state = app.state::<Desktop>();
+    let handle = app.clone();
     state
         .streams
         .subscribe_with_receipt(
+            page,
             state.host.clone(),
-            Arc::new(move |frame| submit(&app, frame, stream_page)),
-            topic,
-            since_seq,
-            subscription_id,
+            Arc::new(move |frame| submit(&handle, frame, Some(page))),
+            args.topic,
+            args.since_seq,
+            args.subscription_id,
         )
         .await
-}
-
-#[tauri::command]
-async fn hex_stream_unsubscribe(
-    state: State<'_, Desktop>,
-    subscription_id: Option<SubscriptionId>,
-) -> Result<()> {
-    state.streams.unsubscribe(subscription_id).await
 }
 
 #[derive(Serialize)]
@@ -292,8 +305,6 @@ fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
         workspace::pick_and_bind_workspace,
         hex_query,
         hex_command,
-        hex_stream_subscribe,
-        hex_stream_unsubscribe,
         hex_connection_status
     ]
 }
@@ -306,11 +317,32 @@ fn main() -> tauri::Result<()> {
                 .build(),
         )
         .invoke_handler(move |invoke| {
-            if !trust::trusted(invoke.message.webview_ref()) {
+            let view = invoke.message.webview_ref();
+            let Some(page) = view.try_state::<Desktop>().map(|state| state.page()) else {
+                invoke.resolver.reject(unavailable());
+                return true;
+            };
+            if !trust::trusted(view) {
                 invoke.resolver.reject(denied());
                 return true;
             }
-            handler(invoke)
+            match invoke.message.command() {
+                "hex_stream_subscribe" => invoke.resolver.respond_async(async move {
+                    let args = invoke_args(invoke.message.payload())?;
+                    let app = invoke.message.webview_ref().app_handle().clone();
+                    Ok(hex_stream_subscribe(app, page, args).await?)
+                }),
+                "hex_stream_unsubscribe" => invoke.resolver.respond_async(async move {
+                    let args: UnsubscribeArgs = invoke_args(invoke.message.payload())?;
+                    let state = invoke.message.webview_ref().state::<Desktop>();
+                    Ok(state
+                        .streams
+                        .unsubscribe_on(page, args.subscription_id)
+                        .await?)
+                }),
+                _ => return handler(invoke),
+            }
+            true
         })
         .setup(|app| {
             let binary = std::env::current_exe()?.with_file_name("hex-daemon");
@@ -344,8 +376,7 @@ fn main() -> tauri::Result<()> {
                     && trust::navigation(view, payload.url());
                 state.loaded.store(ready, Ordering::Release);
                 if !ready {
-                    state.page.fetch_add(1, Ordering::AcqRel);
-                    state.listeners.clear();
+                    state.navigate();
                 }
                 if ready {
                     reveal(view.app_handle(), false);

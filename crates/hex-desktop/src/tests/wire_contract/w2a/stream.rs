@@ -1,3 +1,4 @@
+mod navigation;
 use super::*;
 use tokio::sync::mpsc;
 
@@ -61,6 +62,34 @@ pub(super) struct Pipe {
     rx: mpsc::Receiver<Submission>,
 }
 
+async fn start(
+    d: &Desktop,
+    topic: StreamTopic,
+    id: Option<SubscriptionId>,
+    since: Option<SafeU64>,
+) -> Test<(SubscriptionId, mpsc::Receiver<Submission>)> {
+    let (tx, rx) = mpsc::channel(2);
+    let id = d
+        .streams
+        .subscribe_with_receipt(
+            d.page(),
+            d.host.clone(),
+            Arc::new(move |f| {
+                let (signal, wait) = mpsc::channel(1);
+                let paced = matches!(f, ServerFrame::StreamEvent { .. });
+                tx.try_send((f.clone(), paced.then_some(signal)))
+                    .map_err(|_| unavailable())?;
+                Ok(paced.then_some(wait))
+            }),
+            Some(topic),
+            since,
+            id,
+        )
+        .await
+        .map_err(|e| format!("subscribe: {e:?}"))?;
+    Ok((id, rx))
+}
+
 impl Pipe {
     pub async fn open(
         m: &Mock,
@@ -69,26 +98,18 @@ impl Pipe {
         id: &str,
         since: Option<SafeU64>,
     ) -> Test<Self> {
-        let (tx, rx) = mpsc::channel(2);
-        let id = SubscriptionId::from(id);
-        assert_eq!(
-            d.streams
-                .subscribe_with_receipt(
-                    d.host.clone(),
-                    Arc::new(move |f| {
-                        let (signal, wait) = mpsc::channel(1);
-                        let paced = matches!(f, ServerFrame::StreamEvent { .. });
-                        tx.try_send((f.clone(), paced.then_some(signal)))
-                            .map_err(|_| unavailable())?;
-                        Ok(paced.then_some(wait))
-                    }),
-                    Some(topic.clone()),
-                    since,
-                    Some(id.clone())
-                )
-                .await,
-            Ok(id.clone())
-        );
+        let (key, rx) = start(d, topic.clone(), Some(id.into()), since).await?;
+        assert_eq!(key, SubscriptionId::from(id));
+        Self::accept(m, key, rx, topic, since).await
+    }
+
+    async fn accept(
+        m: &Mock,
+        id: SubscriptionId,
+        rx: mpsc::Receiver<Submission>,
+        topic: StreamTopic,
+        since: Option<SafeU64>,
+    ) -> Test<Self> {
         let io = subscribed(m, &id, topic, since).await?;
         Ok(Self { io, id, rx })
     }

@@ -20,9 +20,7 @@ struct Bound<'a> {
 }
 
 fn valid_document(view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
-    state.loaded.load(Ordering::Acquire)
-        && state.page.load(Ordering::Acquire) == page
-        && trust::trusted(view.as_ref())
+    state.loaded.load(Ordering::Acquire) && state.page() == page && trust::trusted(view.as_ref())
 }
 
 pub async fn bind(peer: &Peer, directory: &Path) -> Result<WorkspaceScope> {
@@ -61,7 +59,7 @@ pub async fn pick_and_bind_workspace(
     state: State<'_, Desktop>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<Selection> {
-    let page = state.page.load(Ordering::Acquire);
+    let page = state.page();
     if !matches!(request.body(),tauri::ipc::InvokeBody::Json(v) if v.as_object().is_some_and(|a| a.is_empty()))
         || !valid_document(&view, &state, page)
     {
@@ -142,7 +140,7 @@ pub fn native_event(window: &Window, event: &WindowEvent) {
     let Some(state) = window.try_state::<Desktop>() else {
         return;
     };
-    let page = state.page.load(Ordering::Acquire);
+    let page = state.page();
     if !valid_document(&view, &state, page) {
         return;
     }
@@ -168,7 +166,7 @@ pub fn native_event(window: &Window, event: &WindowEvent) {
                 if valid_document(&target, &state, page) && peer.live() {
                     let _ = state.listeners.emit(
                         &target,
-                        state.page.load(Ordering::Acquire),
+                        state.page(),
                         &audience,
                         &Bound { scope: &scope },
                     );

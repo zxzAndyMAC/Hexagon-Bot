@@ -1,12 +1,12 @@
 # W15-W2A 桌面三通道验收
 
-分支 `w15/w2a-desktop`，基点 `0ff1b219f7f90d279bef63e63168cfea36ad1597`。终验 `crates/hex-desktop/src` 树为 `182a289ad4f78a6cfb94f39f36059b17eab1062d`，可用 `git rev-parse HEAD:crates/hex-desktop/src` 复核。冻结协议树为 `087e0e676b115a2838f85751ad89e0126c189435`。只改 L3 桌面，工作区内唯一依赖仍为 hex-protocol。未新增能力、命令入口、依赖或服务。
+分支 `w15/w2a-desktop`，基点 `0ff1b219f7f90d279bef63e63168cfea36ad1597`。初版 `29347ec8` 的 `crates/hex-desktop/src` 树为 `182a289ad4f78a6cfb94f39f36059b17eab1062d`。追加修复的源码树、门禁与实测见文末「换页复核」。冻结协议树为 `087e0e676b115a2838f85751ad89e0126c189435`。只改 L3 桌面，工作区内唯一依赖仍为 hex-protocol。未新增能力、命令入口、依赖或服务。
 
 ## 问题与取舍
 
 - 冻结 [frames.rs](../hex-protocol/src/frames.rs) 新增 8 个查询、19 个命令、2 对主题和载荷。原桥接按通道发出请求，但新查询返回会被判错，新写会出现已发出却无法确认的情况。现在先穷举请求，今后漏审新变体会编译失败。沿用 [W1W 的独立连接](W1W-SCOPE-RECHECK.md)、[pair.rs](src/pair.rs) 回显核对、私有 CUA 观察及流代际屏障。
 - 主窗来源、目录选择和拖入授权不变。通用命令仍拒绝 BindWorkspacePath 和 AckCuaShortcutReady，GuideBackend 的 StartPtyLogin 仍限原生消费者。D18 PTY 使用普通 Command 和独立 Stream，Express 是 `PtyInputLane::Express`，不会走私有 Guide、占用急停连接或获得额外授权。普通写都忙时可返回 RateLimited。Hook 计划和审批内容只是数据，许可、TOCTOU、工作区访问和执行结果归 daemon。
-- 持续终端输出可能让异步脚本在页面积压。按锁定 Tauri 2.13.1 的 WebviewWindow::eval_with_callback 与 Wry 0.58.2 的 wkwebview::eval 实现，新流每个 ID 最多等待一个脚本回调。订阅任务异步等待，主线程无需等待 socket 或回执。限时 3 秒，失败或缺监听按投递失败处理，退役 ID 并尽力投递错误。只确认脚本同步执行返回，页面异步处理、绘制完成和已经进入 WK 队列的旧脚本均不受此屏障保证。仍须按 ID 过滤。无新增空闲轮询或数据队列。
+- 持续终端输出可能让异步脚本在页面积压。按锁定 Tauri 2.13.1 的 WebviewWindow::eval_with_callback 与 Wry 0.58.2 的 wkwebview::eval 实现，新流每个 ID 最多等待一个脚本回调。订阅任务异步等待，主线程无需等待 socket 或回执。限时 3 秒，失败或缺监听按投递失败处理，退役 ID 并尽力投递错误。只确认脚本同步执行返回，页面异步处理和绘制完成不在测量内。文末追加了跨文档脚本隔离，同页仍须按 ID 过滤。无新增空闲轮询或数据队列。
 - 项目 typesafe-ai 的适用性结论是身份、枚举、字节、序号及错误传播均为精确规则。依照本票离线限制，仅核对本地技能、锁定源码和先例。未读取凭据、调用模型或运行外部业务。压力、序列化与路由都由代码验证。
 
 ## RPC 回归矩阵
@@ -37,7 +37,7 @@
 | ReclaimManagedWorktree | WorktreeReclaimed | worktree_id，四种 stage，结果未知也原样传递 |
 | PrepareScmHookPlan | ScmHookPlanPrepared | worktree_id、action 和 hooks_enabled_by_user |
 | ExecuteApprovedScmHook | ScmHookExecuted | ExecutedApproved 核对 plan_id 和摘要，PendingHumanApproval 还对工作树、开关、逐项文件身份。六类结果均保留，无身份的结果不推断成功 |
-| ControlMcpServer | McpServerUpdated | server_id，保留脱敏引用 |
+| ControlMcpServer | McpServerUpdated | server_id，保留脱敏引用。复核覆盖 Enable、Disable、Wake、Reclaim |
 | BindBotSkill | BotSkillBindingUpdated | Bot 目标、skill_name、enabled、内容摘要及引用，绑定无工作区回显 |
 | UnbindBotSkill | BotSkillBindingUpdated | Bot 目标、skill_name、停用状态 |
 | StartPtySession | PtySessionStarted | 可选 session_id、workspace_scope_id 和尺寸，pty_session_id 为新签发 |
@@ -96,7 +96,7 @@ for data in (pathlib.Path("crates/hex-desktop/icons/icon.png").read_bytes(), byt
 
 每次急停走独立新连接和双向证明，逐笔断言低于 200 ms。测试替身覆盖注册动作、回调入口、调度、连接、UDS、解码与回执关联。未实际按键、冻结进程或验证 WKWebView、JS 消费及真实终端吞吐。观测不足以承诺实机尾延迟。
 
-## 构建与证据
+## 初版构建与证据（29347ec8）
 
 2026-12-14，macOS，rustc / cargo 1.98.1。构建和测试均以 nice 15、`TMPDIR=/Volumes/HexagonBuildCache/tmp`、`RUST_TEST_THREADS=6`、Cargo 离线模式运行。工作区本地 `.cargo/config.toml` 已用 git check-ignore 复核，SHA-256 为 `5093c2a69b20feccd66c9facb25338969751a85f0e970c829ee7f55821d4ffe5`，不提交。
 
@@ -118,3 +118,52 @@ for data in (pathlib.Path("crates/hex-desktop/icons/icon.png").read_bytes(), byt
 | `nice -n 15 cargo fmt -p hex-desktop -- --check` | 0 | 0.116 | fmt.log |
 
 重测时可将 `HEX_W2A_REPORT_DIR` 指向已有的私有证据目录，再运行表中的 w2a 定向命令。输出 frames.txt、summary.txt 和 pressure.txt。运行实进程前须独立核验 daemon 副本。未改根清单、锁文件、协议、后端、UI 或其他 crate。
+
+## 换页复核
+
+2026-12-14，在 `29347ec80dd72d14a08d54025e4846ed5f373438` 上追加修复。终验 `git rev-parse HEAD:crates/hex-desktop/src` 为 `01e644271e0eeca5743701e73e8bece3c7845a4f`。原实现换页只清监听，静默流留在活动表，同主题匿名重订会取回旧页 ID，满 12 条会拒绝新页。
+
+- 可信 invoke 入口在异步调度前捕获宿主页代。页面参数不能覆盖它。主窗导航回调同步递增代号、唤醒 UI 任务并清除至多 64 条监听，主线程不等 UDS、WebView 回执或任务退出。首次共享 Host 启动仍可完成，入表前及每次同 ID 等待后重新核对页代。旧页的取消请求也必须匹配页代。
+- 所有 UI 主题和终止投递均绑定文档。换页唤醒等待读取、鉴权、连接许可或脚本回执的任务。已订阅的连接尽力写 Unsubscribe，最多等 150 ms，随后关闭。无新调用也会收回静默流。新页首个请求只摘下旧表，立即可分配 12 个槽。新旧任务共用 12 个连接许可，接纳成功与后端收帧之间仍有异步建连。旧任务只按任务身份清理，宿主私有 CUA Feed 不在表中。
+- 同文档监听共享由该文档生成的四个随机 u32。注册异步读取标记，最多并发 64 个、限时 3 秒，换页唤醒等待者，登记时再次核对页代。排队脚本执行时核对文档标记，即使旧标记读取脚本延迟，也只能读到实际执行窗口的标记。标记不参与授权。可信来源、事件白名单、私有 ACK 和 Guide 边界不变。
+
+### 回归与后端对接
+
+[新增 7 项](src/tests/wire_contract/w2a/stream/navigation.rs) 用双向鉴权 Mock UDS、显式等待点及脚本夹具验证，未用固定休眠推断任务完成。
+
+| 用例前缀 | 断言 |
+| --- | --- |
+| silent_anonymous | BrowserStatus、PtyOutput 各自在静默换页前同主题去重，换页后立即返回不同匿名 ID 并实际收帧。旧连接收到取消并 EOF。私有 CUA 观察继续处理活动到空闲 |
+| full_registry | 混合 12 条静默流，第 13 条被限流。换页后立即建立 12 条新 ID，逐条收帧。再次换页且无新调用，12 条均取消并关闭 |
+| old_invokes | Host 启动中、首次轮询前的旧订阅及旧取消均无法干扰新页 |
+| navigation_during_server_proof | 两主题在服务端证明待回时换页，旧连接无 Subscribe，当前 Peer 保持可用 |
+| queued_tail | 回执未完成、错 epoch 尾帧、取消等待者、同 ID 等待者和迟到清理，均不能删除新页同 ID 流或断开共享 Peer |
+| stream_invoke_arguments | 既有 camelCase、可空参数、最大安全整数、未知主题、越界游标及错误载荷，宿主页代不能由参数指定 |
+| reused_callback | 旧监听晚注册和旧受众被拒绝。用 [Node VM](tests/navigation.mjs) 执行实际生成的脚本，两个窗口复用回调 17，旧帧在新窗口标记生成前后均无投递，当前帧正常送达 |
+
+[RPC 测试](src/tests/wire_contract/w2a/rpc.rs) 内扩展 ControlMcpServer 的四个动作，每个都核对完整请求、同 server_id 成功、错身份、错通道、错操作、拒绝和写后断线。回执未回显动作，不据示例推断状态机。冻结 [协议测试](../hex-protocol/src/tests.rs) 是单帧序列化样例，以下两对不能直接当成成对成功回执。生产 [配对规则](src/pair.rs) 保持严格，两个反例均返回 UnknownSideEffectInFlight，禁止重放。
+
+| 冻结行号与请求 | 后端应返回的 CommandAck | 已验证拒绝 |
+| --- | --- | --- |
+| 1344、1457–1469，SwitchWorktreeBranch | request_id 原样（示例 c-wt-switch），WorktreeSwitched.worktree.worktree_id 等于请求 ID 对应的 worktree_id，branch_name 为请求值 `w15/w2a-proto-v2` | 复用旧摘要中的 `w15/w2a-proto` |
+| 1524–1554，PrepareScmHookPlan | request_id 原样（示例 c-hook-plan），ScmHookPlanPrepared.plan 中 worktree_id 相同、hooks_enabled_by_user 为 true、action 完整回显 `WorktreeSetup { setup_label: "setup.sh" }` | `Push { remote: "origin" }` 计划即使 ID 相同也拒绝 |
+
+### 复核终验与测量边界
+
+本票指定四门禁中 check 和 Clippy 覆盖全工作区全部目标，DAG 核对工作区。两次 cargo test 仅运行 hex-desktop。未运行 `.progress/INDEX.md` 第 14 行的全工作区测试或 UI 门禁。按测试全名比对，初始 63 项、初版 78 项均在本次 85 项内，原 8 项实进程名单一致。实进程仍限初版列出的离线范围。新接口和换页并发使用 Mock，JS 用独立上下文和确定性随机数替身，未启动真实 WKWebView、模拟物理按键或冻结进程。
+
+| 命令 | 退出码 | 秒 | 结果与日志 |
+| --- | ---: | ---: | --- |
+| `nice -n 15 cargo check --workspace --all-targets --locked` | 0 | 3.845 | 全目标通过，check.log |
+| `nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | 3.259 | 无警告，clippy.log |
+| `nice -n 15 python3 scripts/check-workspace-dag.py` | 0 | 0.345 | Python 3.12.9，workspace policy OK、resolved graph OK，dag.log |
+| `nice -n 15 cargo test -p hex-desktop --locked -- --test-threads=6` | 0 | 11.320 | 85 通过、0 失败、8 忽略，test.log |
+| `nice -n 15 cargo fmt -p hex-desktop -- --check` | 0 | 0.146 | fmt.log |
+| `nice -n 15 node crates/hex-desktop/tests/navigation.mjs` | 0 | 0.078 | 脚本执行断言通过，js-final.log |
+| `nice -n 15 cargo build -p hex-daemon --bin hex-daemon --locked` | 0 | 6.126 | 冻结 daemon，build.log |
+| `nice -n 15 cargo test -p hex-desktop --locked -- --ignored --test-threads=6` | 0 | 2.964 | 私有副本 8 通过、0 失败、85 过滤，isolated-final.log |
+
+- 保持 D08、TMPDIR、线程数、nice 和离线设置。忽略配置的 SHA-256、target-dir、jobs 5、wrapper `/Users/andyzheng/.local/bin/sccache` 及三个强制变量同初版。内盘 Mozilla.sccache 前后均存在，12 文件、3,038,830 字节，增量均为 0。未调整共享服务。
+- 从冻结源码重新构建，daemon 源树前后同初版。重建前缓存二进制为初版摘要，重建后产物摘要有变化。新产物 inode 1860423，独立 0700 副本 inode 1860811，均为单链接、36,964,856 字节。复制前的重建产物、复制后和实跑后两文件 SHA-256 均为 `e70fa866c97b34131489981040edf5a982b18eef325f7e356e600672be389778`，cmp 相同。HEX_TEST_DAEMON 仅指向副本，临时 HOME、短运行目录及新库隔离。已核清自有进程，删除该副本及临时 HOME。
+- frames.txt、summary.txt 与初版逐字节一致。相同负载 512 × 8,192 字节，138.533 ms，回调注入至 Mock 解码 32 次，最近秩 p50 / p95 / 最大为 595 / 678 / 681 微秒。并发只读 32 次为 369 / 408 / 410 微秒。无实机尾延迟承诺。前端仍需按 ID 过滤和重订，后端仍需控制 UTF-8 JSON 整帧上限并提供丢失后的权威恢复信息。
+- 原始证据位于 `/Volumes/HexagonBuildCache/tmp/w15-w2a-desktop-6a69/`，evidence.sha256 的 SHA-256 为 `d028c5e909404a0e1819e8c37fcfb280ba43ab890770fd869b1f602ce121d51e`。中间定向编译 targeted3.log 退出 101，Tauri handler 推断缺少类型，显式指定 Wry 后 targeted4.log 退出 0、22 项通过。复现脚本测试时先把 HEX_W2A_REPORT_DIR 指向新建私有目录，运行上表普通测试生成 navigation.json，再用相同环境运行 Node 命令。
