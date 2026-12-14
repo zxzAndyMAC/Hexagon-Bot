@@ -1,0 +1,738 @@
+use super::*;
+use std::{path::PathBuf, time::Instant};
+
+#[tokio::test]
+#[ignore = "requires a trusted W1A binary in HEX_TEST_DAEMON and private HEX_TIMINGS path"]
+async fn real_sidecar() -> Test {
+    let binary = PathBuf::from(std::env::var("HEX_TEST_DAEMON")?);
+    let mut samples = Vec::new();
+    let mut report = Vec::new();
+    for i in 0..10 {
+        let home = tempfile::tempdir()?;
+        let root = home.path().canonicalize()?;
+        let host = Arc::new(Host::new(root.clone(), binary.clone()));
+        let start = Instant::now();
+        let (first, second) = tokio::join!(host.peer(), host.peer());
+        let peer = first.map_err(|e| format!("{e:?}"))?;
+        report.push(format!("ready {i} {:?} pid {}", start.elapsed(), peer.pid));
+        assert!(Arc::ptr_eq(&peer, &second.map_err(|_| "second")?));
+
+        let foreign = Host::new(root, binary.clone());
+        assert!(matches!(
+            foreign.peer().await,
+            Err(ProtocolError {
+                code: ErrorCode::Unauthorized,
+                ..
+            })
+        ));
+        assert_eq!(foreign.stop().await, Ok(()));
+        let wrong = Peer {
+            run: peer.run.clone(),
+            pid: peer.pid,
+            key: wire::random().map_err(|_| "rng")?,
+        };
+        assert!(matches!(
+            wrong.connect().await,
+            Err(ProtocolError {
+                code: ErrorCode::Unauthorized,
+                ..
+            })
+        ));
+
+        let mut io = peer.connect().await.map_err(|e| format!("{e:?}"))?;
+        for _ in 0..100 {
+            samples.push(host::ping_on(&mut io).await.map_err(|e| format!("{e:?}"))?);
+        }
+        drop(io);
+        let rejected = Lane::Command.call(&peer, &bridge::emergency()).await;
+        assert!(matches!(
+            rejected,
+            Err(ProtocolError {
+                code: ErrorCode::Unsupported,
+                ..
+            })
+        ));
+        let streams = streams::Streams::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit =
+            Arc::new(move |frame: &ServerFrame| tx.send(frame.clone()).map_err(|_| unavailable()));
+        let id = streams
+            .subscribe(host.clone(), emit, None, None, None)
+            .await
+            .map_err(|_| "subscribe")?;
+        assert!(
+            matches!(timeout(wire::LIMIT,rx.recv()).await?,Some(ServerFrame::Error{
+            subscription_id:Some(key),error:ProtocolError{code:ErrorCode::Unsupported,..},..}) if key==id)
+        );
+        streams.close().await;
+        host.stop().await.map_err(|e| format!("{e:?}"))?;
+        assert!(!peer.run.join("daemon.sock").exists());
+    }
+    samples.sort();
+    report.push(format!(
+        "ping p50 {:?} p95 {:?} p99 {:?} max {:?}",
+        samples[499], samples[949], samples[989], samples[999]
+    ));
+    fs::write(std::env::var("HEX_TIMINGS")?, report.join("\n"))?;
+    Ok(())
+}
+
+use hex_protocol::*;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+use wire::Peer;
+
+type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+struct Mock {
+    _temp: tempfile::TempDir,
+    listener: UnixListener,
+    peer: Arc<Peer>,
+}
+
+impl streams::Source for Mock {
+    async fn peer(&self) -> Result<Arc<Peer>> {
+        Ok(self.peer.clone())
+    }
+}
+
+fn mock() -> Test<Arc<Mock>> {
+    let temp = tempfile::tempdir()?;
+    let run = temp.path().canonicalize()?;
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700))?;
+    let path = run.join("daemon.sock");
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let peer = Arc::new(Peer {
+        run,
+        pid: std::process::id(),
+        key: wire::random().map_err(|_| "rng")?,
+    });
+    Ok(Arc::new(Mock {
+        _temp: temp,
+        listener,
+        peer,
+    }))
+}
+
+impl Mock {
+    async fn accept(&self, valid: bool) -> Test<UnixStream> {
+        let (mut io, _) = timeout(wire::LIMIT, self.listener.accept()).await??;
+        let nonce = getrandom::u64()
+            .map_err(|_| "nonce")?
+            .to_be_bytes()
+            .repeat(4);
+        io.write_all(&nonce).await?;
+        let mut response = [0; 64];
+        io.read_exact(&mut response).await?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.peer.key.as_ref()).map_err(|_| "key")?;
+        mac.update(&nonce);
+        mac.verify_slice(&response[..32])
+            .map_err(|_| "client proof")?;
+        let mut proof =
+            Hmac::<Sha256>::new_from_slice(self.peer.key.as_ref()).map_err(|_| "key")?;
+        proof.update(b"ready");
+        proof.update(&response[32..]);
+        proof.update(&nonce);
+        let mut tag = proof.finalize().into_bytes();
+        if !valid {
+            tag[0] ^= 1;
+        }
+        io.write_all(&tag).await?;
+        Ok(io)
+    }
+}
+
+async fn read(io: &mut UnixStream) -> Test<ClientFrame> {
+    let n = timeout(wire::LIMIT, io.read_u32()).await??;
+    assert!((1..=65536).contains(&n));
+    let mut buf = vec![0; n as usize];
+    io.read_exact(&mut buf).await?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+async fn send(io: &mut UnixStream, frame: &impl Serialize) -> Test {
+    let data = serde_json::to_vec(frame)?;
+    io.write_u32(data.len() as u32).await?;
+    io.write_all(&data).await?;
+    Ok(())
+}
+
+fn query() -> ClientFrame {
+    ClientFrame::Query {
+        request_id: "read".into(),
+        query: QueryRequest::ListBots,
+    }
+}
+fn command() -> ClientFrame {
+    ClientFrame::Command {
+        request_id: "write".into(),
+        command: CommandRequest::DeleteBot {
+            bot_id: "bot".into(),
+        },
+    }
+}
+
+#[test]
+fn strict_routes() {
+    assert!(Lane::Query.validate(&command()).is_err());
+    assert!(Lane::Command.validate(&query()).is_err());
+    for frame in [
+        ClientFrame::Ping { seq: 1 },
+        ClientFrame::Unsubscribe {
+            subscription_id: "s".into(),
+        },
+        ClientFrame::Subscribe {
+            subscription_id: "s".into(),
+            topic: StreamTopic::UsageMicroCard,
+            since_seq: None,
+        },
+    ] {
+        assert!(Lane::Query.validate(&frame).is_err());
+        assert!(Lane::Command.validate(&frame).is_err());
+    }
+}
+
+#[tokio::test]
+async fn endpoint_guards() -> Test {
+    let m = mock()?;
+    let run = &m.peer.run;
+    let path = run.join("daemon.sock");
+    assert!(matches!(wire::endpoint(run), Ok(Some(_))));
+    assert!(
+        wire::verify_peer(
+            nix::unistd::geteuid().as_raw() ^ 1,
+            Some(std::process::id() as i32),
+            std::process::id()
+        )
+        .is_err()
+    );
+    assert!(wire::verify_peer(nix::unistd::geteuid().as_raw(), None, std::process::id()).is_err());
+    fs::set_permissions(run, fs::Permissions::from_mode(0o750))?;
+    assert!(wire::endpoint(run).is_err());
+    fs::set_permissions(run, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+    assert!(wire::endpoint(run).is_err());
+    fs::rename(&path, run.join("other"))?;
+    symlink(run.join("other"), &path)?;
+    assert!(wire::endpoint(run).is_err());
+    fs::remove_file(&path)?;
+    fs::write(&path, [])?;
+    assert!(wire::endpoint(run).is_err());
+    symlink(run, run.join("alias"))?;
+    assert!(wire::endpoint(&run.join("alias")).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_live_external_socket_and_parent_link() -> Test {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let root = home.join(".hexagon");
+    symlink(&home, &root)?;
+    let host = Host::new(home.clone(), home.join("missing"));
+    assert!(matches!(
+        host.peer().await,
+        Err(ProtocolError {
+            code: ErrorCode::Unauthorized,
+            ..
+        })
+    ));
+    fs::remove_file(&root)?;
+    let run = root.join("v2/run");
+    fs::create_dir_all(&run)?;
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700))?;
+    let path = run.join("daemon.sock");
+    let external = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(matches!(
+        host.peer().await,
+        Err(ProtocolError {
+            code: ErrorCode::Unauthorized,
+            ..
+        })
+    ));
+    assert!(host.stop().await.is_ok());
+    assert!(path.exists());
+    let mut conn = timeout(wire::LIMIT, external.accept()).await??.0;
+    assert_eq!(conn.read(&mut [0]).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bad_server_proof_sends_no_frame() -> Test {
+    let m = mock()?;
+    let frame = command();
+    let (r, s) = tokio::join!(Lane::Command.call(&m.peer, &frame), m.accept(false));
+    assert!(matches!(
+        r,
+        Err(ProtocolError {
+            code: ErrorCode::Unauthorized,
+            ..
+        })
+    ));
+    assert_eq!(s?.read(&mut [0]).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_write_does_not_block_query_or_emergency() -> Test {
+    let m = mock()?;
+    let peer = m.peer.clone();
+    let slow = tokio::spawn(async move { Lane::Command.call(&peer, &command()).await });
+    let mut pending = m.accept(true).await?;
+    assert_eq!(read(&mut pending).await?, command());
+    let frame = query();
+    let (res, server) = tokio::join!(Lane::Query.call(&m.peer, &frame), async {
+        let mut io = m.accept(true).await?;
+        assert_eq!(read(&mut io).await?, frame);
+        send(
+            &mut io,
+            &ServerFrame::QueryResult {
+                request_id: "read".into(),
+                result: QueryResponse::BotList { bots: vec![] },
+            },
+        )
+        .await
+    });
+    server?;
+    assert!(matches!(res, Ok(ServerFrame::QueryResult { .. })));
+    let mut times = Vec::new();
+    for _ in 0..50 {
+        let start = Instant::now();
+        let emergency = bridge::emergency();
+        let (res, server) = tokio::join!(Lane::Command.call(&m.peer, &emergency), async {
+            let mut io = m.accept(true).await?;
+            let request = read(&mut io).await?;
+            times.push(start.elapsed());
+            assert_eq!(request, emergency);
+            let ClientFrame::Command {
+                request_id,
+                command: CommandRequest::EmergencyStopCua { session_id: None },
+            } = request
+            else {
+                return Err("wrong command".into());
+            };
+            send(
+                &mut io,
+                &ServerFrame::CommandAck {
+                    request_id,
+                    result: CommandResponse::CuaEmergencyStopped {
+                        ack: CuaEmergencyStopAck {
+                            cua_run_id: None,
+                            frozen_within_ms: SafeU64::ZERO,
+                            state: CuaRunState::PausedForDecision,
+                            cleanup: ProcessCleanupStatus::Confirmed,
+                        },
+                    },
+                },
+            )
+            .await
+        });
+        server?;
+        assert!(matches!(res, Ok(ServerFrame::CommandAck { .. })));
+    }
+    assert!(!slow.is_finished());
+    send(
+        &mut pending,
+        &ServerFrame::CommandAck {
+            request_id: "write".into(),
+            result: CommandResponse::BotDeleted {
+                bot_id: "bot".into(),
+            },
+        },
+    )
+    .await?;
+    assert!(matches!(slow.await?, Ok(ServerFrame::CommandAck { .. })));
+    times.sort();
+    assert!(times[49] <= Duration::from_millis(200));
+    let (io, server) = tokio::join!(m.peer.connect(), m.accept(true));
+    let mut io = io.map_err(|_| "connect")?;
+    let mut server = server?;
+    let mut ping = Vec::new();
+    for _ in 0..100 {
+        let (sample, reply) = tokio::join!(host::ping_on(&mut io), async {
+            let ClientFrame::Ping { seq } = read(&mut server).await? else {
+                return Err("ping".into());
+            };
+            send(
+                &mut server,
+                &ServerFrame::Pong {
+                    seq,
+                    protocol_version: PROTOCOL_VERSION,
+                    host: ExecutionHostId::local(),
+                },
+            )
+            .await
+        });
+        reply?;
+        ping.push(sample.map_err(|_| "pong")?);
+    }
+    ping.sort();
+    if let Ok(path) = std::env::var("HEX_MOCK_TIMINGS") {
+        fs::write(
+            path,
+            format!(
+                "dispatch p50 {:?} p95 {:?} max {:?}; ping p50 {:?} p99 {:?}",
+                times[24], times[47], times[49], ping[49], ping[98]
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_mismatched_or_oversized_replies() -> Test {
+    let m = mock()?;
+    for n in [0, 65537, 1] {
+        let frame = query();
+        let (res, server) = tokio::join!(Lane::Query.call(&m.peer, &frame), async {
+            let mut io = m.accept(true).await?;
+            assert_eq!(read(&mut io).await?, frame);
+            if n == 1 {
+                send(
+                    &mut io,
+                    &ServerFrame::QueryResult {
+                        request_id: "different".into(),
+                        result: QueryResponse::BotList { bots: vec![] },
+                    },
+                )
+                .await?;
+            } else {
+                io.write_u32(n).await?;
+            }
+            Test::Ok(())
+        });
+        server?;
+        assert!(matches!(
+            res,
+            Err(ProtocolError {
+                code: ErrorCode::InvalidFrame,
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unconfirmed_write_never_replays() -> Test {
+    let m = mock()?;
+    for mode in 0..5 {
+        let frame = bridge::emergency();
+        let (res, server) = tokio::join!(Lane::Command.call(&m.peer, &frame), async {
+            let mut io = m.accept(true).await?;
+            assert_eq!(read(&mut io).await?, frame);
+            match mode {
+                0 => send(&mut io, &"Rejected").await?,
+                1 => send(&mut io, &"Ok").await?,
+                2 => tokio::time::sleep(wire::LIMIT + Duration::from_millis(10)).await,
+                3 => {
+                    send(
+                        &mut io,
+                        &ServerFrame::Error {
+                            request_id: Some(
+                                Lane::Command.validate(&frame).map_err(|_| "id")?.clone(),
+                            ),
+                            subscription_id: None,
+                            error: ProtocolError::new(ErrorCode::CuaUnsupported, "Unsupported"),
+                        },
+                    )
+                    .await?
+                }
+                _ => (),
+            }
+            Test::Ok(())
+        });
+        server?;
+        let expected = match mode {
+            0 => ErrorCode::Unsupported,
+            3 => ErrorCode::CuaUnsupported,
+            _ => ErrorCode::UnknownSideEffectInFlight,
+        };
+        assert_eq!(res.err().map(|e| e.code), Some(expected));
+        assert!(
+            timeout(Duration::from_millis(10), m.listener.accept())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+fn tick(id: &SubscriptionId, n: u32) -> ServerFrame {
+    ServerFrame::StreamEvent {
+        subscription_id: id.clone(),
+        seq: n.into(),
+        payload: StreamPayload::UsageMicroCard {
+            tick: UsageMicroCardTick {
+                live_tok_per_sec: 1.,
+                primary_backend_id: None,
+                primary_backend_name: None,
+                primary_remaining_percent: None,
+                measurement_source: MeasurementSource::ObservedLocal,
+                timestamp_ms: SafeU64::ZERO,
+            },
+        },
+    }
+}
+fn draft(id: &SubscriptionId, n: u32) -> ServerFrame {
+    ServerFrame::StreamEvent {
+        subscription_id: id.clone(),
+        seq: n.into(),
+        payload: StreamPayload::ComposeDraft {
+            event: ComposeDraftStreamEvent::DraftFailed {
+                draft_id: "draft".into(),
+                seq: n.into(),
+                error: invalid(),
+            },
+        },
+    }
+}
+
+async fn subscribed(
+    m: &Mock,
+    id: &SubscriptionId,
+    topic: StreamTopic,
+    since_seq: Option<SafeU64>,
+) -> Test<UnixStream> {
+    let mut io = m.accept(true).await?;
+    assert_eq!(
+        read(&mut io).await?,
+        ClientFrame::Subscribe {
+            subscription_id: id.clone(),
+            topic,
+            since_seq
+        }
+    );
+    Ok(io)
+}
+
+#[tokio::test]
+async fn independent_resumption_cancellation_and_deduplication() -> Test {
+    let m = mock()?;
+    let streams = streams::Streams::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let emit =
+        Arc::new(move |frame: &ServerFrame| tx.send(frame.clone()).map_err(|_| unavailable()));
+    let a = streams
+        .subscribe(m.clone(), emit.clone(), None, None, None)
+        .await
+        .map_err(|_| "default")?;
+    let mut first = subscribed(&m, &a, StreamTopic::UsageMicroCard, None).await?;
+    assert_eq!(
+        streams
+            .subscribe(m.clone(), emit.clone(), None, None, None)
+            .await,
+        Ok(a.clone())
+    );
+    let b = SubscriptionId::from("explicit");
+    let topic = StreamTopic::ComposeDraft {
+        draft_id: "draft".into(),
+    };
+    let zero = Some(SafeU64::ZERO);
+    assert_eq!(
+        streams
+            .subscribe(
+                m.clone(),
+                emit.clone(),
+                Some(topic.clone()),
+                zero,
+                Some(b.clone())
+            )
+            .await,
+        Ok(b.clone())
+    );
+    let mut second = subscribed(&m, &b, topic.clone(), zero).await?;
+    assert!(matches!(
+        streams
+            .subscribe(m.clone(), emit.clone(), None, None, Some(b.clone()))
+            .await,
+        Err(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    send(&mut first, &tick(&a, 7)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&a, 7)));
+    send(&mut second, &draft(&b, 0)).await?;
+    send(&mut second, &draft(&b, 12)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(draft(&b, 12)));
+    drop(first);
+    let mut first = subscribed(&m, &a, StreamTopic::UsageMicroCard, Some(7.into())).await?;
+    drop(second);
+    let mut second = subscribed(&m, &b, topic, Some(12.into())).await?;
+    send(&mut first, &tick(&a, 7)).await?;
+    send(&mut first, &tick(&a, 8)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&a, 8)));
+    assert_eq!(streams.unsubscribe(None).await, Ok(()));
+    assert_eq!(
+        read(&mut first).await?,
+        ClientFrame::Unsubscribe { subscription_id: a }
+    );
+    assert_eq!(streams.unsubscribe(None).await, Ok(()));
+    send(&mut second, &draft(&b, 13)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(draft(&b, 13)));
+    assert_eq!(streams.unsubscribe(Some(b.clone())).await, Ok(()));
+    assert_eq!(
+        read(&mut second).await?,
+        ClientFrame::Unsubscribe { subscription_id: b }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn delivery_failure_preserves_cursor_and_rejection_is_terminal() -> Test {
+    let m = mock()?;
+    let streams = streams::Streams::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let emit = Arc::new(move |frame: &ServerFrame| {
+        if matches!(frame, ServerFrame::StreamEvent{seq,..} if seq.get()==2) {
+            return Err(unavailable());
+        }
+        tx.send(frame.clone()).map_err(|_| unavailable())
+    });
+    let id = streams
+        .subscribe(m.clone(), emit, None, None, None)
+        .await
+        .map_err(|_| "subscribe")?;
+    let mut io = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
+    send(&mut io, &tick(&id, 1)).await?;
+    send(&mut io, &tick(&id, 2)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&id, 1)));
+    let mut resumed = subscribed(&m, &id, StreamTopic::UsageMicroCard, Some(1.into())).await?;
+    send(&mut resumed, &"Rejected").await?;
+    assert!(
+        matches!(timeout(wire::LIMIT,rx.recv()).await?,Some(ServerFrame::Error{
+        error:ProtocolError{code:ErrorCode::Unsupported,..},subscription_id:Some(key),..}) if key==id)
+    );
+    assert!(
+        timeout(Duration::from_millis(200), m.listener.accept())
+            .await
+            .is_err()
+    );
+    streams.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn never_starts_on_busy_lock_or_untrusted_binary() -> Test {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let binary = home.join("hex-daemon");
+    let host = Host::new(home.clone(), binary.clone());
+    let run = home.join(".hexagon/v2/run");
+    fs::create_dir_all(&run)?;
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700))?;
+    let lock = fs::File::create(run.join("daemon.lock"))?;
+    lock.try_lock()?;
+    assert!(matches!(
+        host.peer().await,
+        Err(ProtocolError {
+            code: ErrorCode::Unauthorized,
+            ..
+        })
+    ));
+    drop(lock);
+    symlink("/bin/false", &binary)?;
+    assert!(matches!(
+        host.peer().await,
+        Err(ProtocolError {
+            code: ErrorCode::Unauthorized,
+            ..
+        })
+    ));
+    fs::remove_file(&binary)?;
+    fs::write(&binary, b"#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o777))?;
+    assert!(matches!(
+        host.peer().await,
+        Err(ProtocolError {
+            code: ErrorCode::Unauthorized,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_during_bootstrap_reaps_only_owned_child() -> Test {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let binary = home.join("hex-daemon");
+    fs::write(&binary, b"#!/bin/sh\nexec 3>started\nexec /bin/sleep 10\n")?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+    let host = Arc::new(Host::new(home.clone(), binary));
+    let client = host.clone();
+    let start = tokio::spawn(async move { client.peer().await });
+    timeout(wire::LIMIT, async {
+        while !home.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert!(host.stop().await.is_ok());
+    assert!(matches!(
+        start.await?,
+        Err(ProtocolError {
+            code: ErrorCode::BackendUnavailable,
+            ..
+        })
+    ));
+    assert!(host.peer().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_topic_or_id_ends_subscription() -> Test {
+    for wrong_topic in [false, true] {
+        let m = mock()?;
+        let streams = streams::Streams::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit =
+            Arc::new(move |frame: &ServerFrame| tx.send(frame.clone()).map_err(|_| unavailable()));
+        let id = streams
+            .subscribe(m.clone(), emit, None, None, None)
+            .await
+            .map_err(|_| "subscribe")?;
+        let mut io = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
+        let unexpected = if wrong_topic {
+            draft(&id, 1)
+        } else {
+            tick(&SubscriptionId::from("other"), 1)
+        };
+        send(&mut io, &unexpected).await?;
+        assert!(
+            matches!(timeout(wire::LIMIT,rx.recv()).await?,Some(ServerFrame::Error{subscription_id:Some(k),error:ProtocolError{code:ErrorCode::InvalidFrame,..},..}) if k==id)
+        );
+        streams.close().await;
+    }
+    Ok(())
+}
+
+#[test]
+fn command_saturation_preserves_read_and_emergency_capacity() -> Test {
+    let host = Arc::new(Host::new(PathBuf::new(), PathBuf::new()));
+    let state = Desktop::new(host, None);
+    let _full = state.commands.try_acquire_many(8)?;
+    assert!(matches!(
+        state.permit(&command()),
+        Err(ProtocolError {
+            code: ErrorCode::RateLimited,
+            ..
+        })
+    ));
+    assert!(state.permit(&query()).is_ok());
+    let _reads = state.queries.try_acquire_many(8)?;
+    assert!(state.permit(&bridge::emergency()).is_ok());
+    Ok(())
+}

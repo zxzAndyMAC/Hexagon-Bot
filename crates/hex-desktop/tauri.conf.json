@@ -5,7 +5,7 @@
   "identifier": "dev.hexagon.app",
   "build": {
     "frontendDist": "../../ui/dist",
-    "devUrl": "http://localhost:5173"
+    "devUrl": "http://localhost:1420"
   },
   "app": {
     "windows": [
@@ -14,12 +14,15 @@
         "title": "Hexagon",
         "width": 1440,
         "height": 900,
+        "minWidth": 1080,
+        "minHeight": 640,
+        "visible": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-src 'none'"
     }
   },
   "bundle": {
