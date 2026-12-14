@@ -202,3 +202,65 @@ impl AuthGate {
         hmac::sign(&self.key.0, &server_message(client, nonce))
     }
 }
+
+pub(crate) struct EntropySource(pub bool);
+impl hex_core::Entropy for EntropySource {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        if SystemRandom::new().fill(dest).is_err() {
+            self.0 = false
+        }
+    }
+}
+impl AuthGate {
+    pub(crate) fn local_generation(&self, s: &Session) -> Result<u64> {
+        if !s.local {
+            return Err(Error::Denied);
+        }
+        self.state(s)?.ok_or(Error::Denied)
+    }
+    /// Trusted host gesture only. An agent has neither the local session nor
+    /// the authority pair. Never expose this method as an agent tool.
+    pub fn approve_hooks(
+        &self,
+        s: &Session,
+        mut plan: crate::scm::HookPlan,
+    ) -> Result<crate::scm::HookPlan> {
+        use hex_core::{BotId, LogicalTime, UuidV7, autonomy_hooks::*};
+        let generation = self.local_generation(s)?;
+        let inventory = plan.pending().ok_or(Error::Denied)?;
+        let mut entropy = EntropySource(true);
+        let (authority, verifier) = HumanApprovalPair::bootstrap(&mut entropy);
+        if !entropy.0 {
+            return Err(Error::Stopped);
+        }
+        let subject =
+            BotId::from_uuid(UuidV7::try_from_bytes(s.id.into_bytes()).map_err(|_| Error::Denied)?);
+        let action_digest = inventory.combined_digest();
+        let now = LogicalTime::new(0);
+        let permit = authority
+            .issue_approval(HumanApprovalRequest {
+                subject,
+                action_digest,
+                fencing: None,
+                issued_at: now,
+                expires_at: now.saturating_add(30000),
+            })
+            .map_err(|_| Error::Denied)?;
+        let proof = PushHookGate::approve_hooks(
+            inventory,
+            permit,
+            &verifier,
+            &HumanApprovalVerifyCtx {
+                now,
+                expected_subject: subject,
+                expected_action_digest: action_digest,
+                expected_fencing: None,
+                min_revocation_epoch: verifier.min_revocation_epoch(),
+            },
+            30000,
+        )
+        .map_err(|_| Error::Denied)?;
+        plan.accept(s.id, generation, proof)?;
+        Ok(plan)
+    }
+}

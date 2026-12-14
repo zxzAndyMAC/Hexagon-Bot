@@ -149,3 +149,75 @@ fn concurrent_delete_blocks_contending_mutation() -> Test {
     git.switch(&shared, "main")?;
     Ok(())
 }
+
+#[test]
+fn hook_approval_is_single_use_and_rechecks_inventory() -> Test {
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let main = root.join("repo");
+    repo(&main)?;
+    let db = Store::open(&root)?;
+    let (gate, s) = host()?;
+    let scm = db.worktrees(&gate, &s);
+    let c = scm.select(&main)?;
+    let plan = || scm.hooks(&c, Action::Push("origin".into()), true);
+    let none = plan()?;
+    scm.execute(&c, none, |cmd| {
+        assert!(cmd.config.contains(&"core.hooksPath=/dev/null".to_owned()));
+        Ok(())
+    })?;
+    let file = main.join(".git/hooks/pre-push");
+    fs::write(&file, "fixture")?;
+    let pending = plan()?;
+    assert!(pending.pending().is_some());
+    let deny = |_: Invocation| -> hex_daemon::Result<()> { Err(hex_daemon::Error::Invalid) };
+    assert!(matches!(
+        scm.execute(&c, pending, deny),
+        Err(hex_daemon::Error::Denied)
+    ));
+    let approved = gate.approve_hooks(&s, plan()?)?;
+    fs::write(&file, "changed")?;
+    assert!(matches!(
+        scm.execute(&c, approved, deny),
+        Err(hex_daemon::Error::Denied)
+    ));
+    let approved = gate.approve_hooks(&s, plan()?)?;
+    fs::rename(&file, main.join("old"))?;
+    fs::write(&file, "changed")?;
+    assert!(matches!(
+        scm.execute(&c, approved, deny),
+        Err(hex_daemon::Error::Denied)
+    ));
+    let approved = gate.approve_hooks(&s, plan()?)?;
+    scm.execute(&c, approved, |cmd| {
+        assert!(cmd.config.is_empty());
+        Ok(())
+    })?;
+    git(&main, &["config", "core.hooksPath", "custom"])?;
+    fs::create_dir(main.join("custom"))?;
+    let approved = gate.approve_hooks(&s, plan()?)?;
+    fs::write(main.join("custom/post-checkout"), "new")?;
+    assert!(matches!(
+        scm.execute(&c, approved, deny),
+        Err(hex_daemon::Error::Denied)
+    ));
+    fs::write(main.join("setup"), "setup")?;
+    git(&main, &["config", "hook.audit.command", "./setup"])?;
+    git(&main, &["config", "hook.audit.event", "pre-push"])?;
+    let setup = Action::Setup("setup".into());
+    let pending = scm.hooks(&c, setup.clone(), true)?;
+    assert!(pending.pending().ok_or("missing")?.hooks().len() >= 4);
+    let disabled = scm.hooks(&c, setup, false)?;
+    scm.execute(&c, disabled, |cmd| {
+        assert!(cmd.config.contains(&"core.hooksPath=/dev/null".to_owned()));
+        assert!(cmd.setup.is_none());
+        Ok(())
+    })?;
+    let revoked = gate.approve_hooks(&s, plan()?)?;
+    gate.rotate(&s)?;
+    assert!(matches!(
+        scm.execute(&c, revoked, deny),
+        Err(hex_daemon::Error::Denied)
+    ));
+    Ok(())
+}
