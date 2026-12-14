@@ -18,6 +18,9 @@ pub mod transport;
 pub enum Error {
     #[error("protocol rejection")]
     Rpc(hex_protocol::ErrorCode),
+    // Only fixed, host-authored diagnostics may cross the wire.
+    #[error("{1}")]
+    Public(hex_protocol::ErrorCode, &'static str),
     #[error("storage error")]
     Database(#[from] rusqlite::Error),
     #[error("I/O error")]

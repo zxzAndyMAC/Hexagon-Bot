@@ -8,9 +8,68 @@ pub(in crate::transport) struct Resources {
     pub(in crate::transport) browser: browser::Browser,
     pub(super) principal: std::sync::OnceLock<Session>,
     pub(super) trees: worktrees::Trees,
-    paths: Mutex<HashMap<WorkspaceScopeId, (PathBuf, String)>>,
+    // One Git memory scope can have several explicitly picked directories.
+    // Only the last selection supplies the PTY/SCM working directory.
+    paths: Mutex<HashMap<WorkspaceScopeId, Picks>>,
     pub(super) terminals: terminal::Pool,
 }
+struct Picks {
+    generation: String,
+    directories: Vec<PathBuf>,
+}
+
+// Git discovery also reports Invalid for unreadable or malformed metadata.
+// Exclude a linked root only on positive evidence: its regular gitfile names
+// an admin directory in the selected repository, and that repository's
+// common directory is gone. An unknown error must not hide a skill conflict.
+fn missing_linked_repository(path: &std::path::Path, scope: &WorkspaceScopeId) -> Result<bool> {
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    };
+
+    let Some(expected) = scope.as_str().strip_prefix("git-") else {
+        return Ok(false);
+    };
+    let marker = path.join(".git");
+    let meta = marker.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return Ok(false);
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(marker)?;
+    let actual = file.metadata()?;
+    if !actual.is_file() || (meta.dev(), meta.ino()) != (actual.dev(), actual.ino()) {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    let Some(raw) = bytes
+        .strip_prefix(b"gitdir: ")
+        .and_then(|s| s.strip_suffix(b"\n"))
+    else {
+        return Ok(false);
+    };
+    if bytes.len() != meta.len() as usize || raw.iter().any(u8::is_ascii_control) {
+        return Ok(false);
+    }
+    let admin = std::path::Path::new(std::ffi::OsStr::from_bytes(raw));
+    let Some(common) = admin.parent().and_then(std::path::Path::parent) else {
+        return Ok(false);
+    };
+    if !admin.is_absolute()
+        || admin.file_name().is_none()
+        || admin.parent() != Some(common.join("worktrees").as_path())
+        || crate::memory::path_digest(common)?.to_hex() != expected
+    {
+        return Ok(false);
+    }
+    Ok(matches!(common.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound))
+}
+
 impl Resources {
     pub(super) fn remember(
         &self,
@@ -18,10 +77,17 @@ impl Resources {
         path: PathBuf,
         generation: String,
     ) -> Result<()> {
-        self.paths
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .insert(id.clone(), (path, generation));
+        let mut paths = self.paths.lock().map_err(|_| Error::Stopped)?;
+        let picks = paths.entry(id.clone()).or_insert_with(|| Picks {
+            generation: generation.clone(),
+            directories: vec![],
+        });
+        if picks.generation != generation {
+            picks.directories.clear();
+            picks.generation = generation;
+        }
+        picks.directories.retain(|p| p != &path);
+        picks.directories.push(path);
         Ok(())
     }
     pub(super) fn revoke(
@@ -34,7 +100,9 @@ impl Resources {
             .paths
             .lock()
             .map_err(|_| Error::Stopped)
-            .map(|mut paths| paths.retain(|key, (_, g)| key != id || g != generation));
+            .map(|mut paths| {
+                paths.retain(|key, picks| key != id || picks.generation != generation)
+            });
         let trees = self.trees.revoke(id, generation);
         let terminals = self.terminals.revoke(id, generation, check);
         let browser = self.browser.revoke(id, generation);
@@ -80,6 +148,67 @@ impl Kernel {
             })
         })
     }
+    pub(super) fn picked_scopes(&self) -> Result<Vec<WorkspaceScopeId>> {
+        let mut ids = self
+            .resources
+            .paths
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        Ok(ids)
+    }
+    pub(super) fn skill_paths(&self, owner: &Owner) -> Result<Vec<PathBuf>> {
+        let scope = owner.scope.clone().ok_or(Error::Denied)?;
+        let generation = owner.generation.clone().ok_or(Error::Denied)?;
+        let paths = self
+            .resources
+            .paths
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get(&scope)
+            .filter(|p| p.generation == generation)
+            .map(|p| p.directories.clone())
+            .ok_or(Error::Denied)?;
+        let mut valid = vec![];
+        for path in paths {
+            // A checkout can have been reclaimed or replaced since selection.
+            // Never follow an alias or transfer a grant to a new inode.
+            let meta = match path.symlink_metadata() {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                result => result?,
+            };
+            if !meta.is_dir() || path.canonicalize()? != path || !workspace::allowed(&path)? {
+                continue;
+            }
+            let fingerprint = workspace::fingerprint(&path)?;
+            let (id, g) = (scope.clone(), generation.clone());
+            if !self
+                .store
+                .db
+                .call(move |db| workspace::selected(db, &id, &g, &fingerprint))?
+            {
+                continue;
+            }
+            let resolved = match crate::memory::WorkspaceScope::resolve(Some(&path)) {
+                Err(Error::Invalid) if missing_linked_repository(&path, &scope)? => continue,
+                result => result?,
+            };
+            if resolved.id().as_deref() == Some(scope.as_str()) {
+                valid.push(path);
+            }
+        }
+        Ok(valid)
+    }
     pub(super) fn directory(&self, id: &WorkspaceScopeId) -> Result<PathBuf> {
         let (path, expected) = self
             .resources
@@ -87,7 +216,7 @@ impl Kernel {
             .lock()
             .map_err(|_| Error::Stopped)?
             .get(id)
-            .cloned()
+            .and_then(|p| Some((p.directories.last()?.clone(), p.generation.clone())))
             .ok_or(Error::Denied)?;
         let fingerprint = workspace::fingerprint(&path)?;
         let id = id.clone();

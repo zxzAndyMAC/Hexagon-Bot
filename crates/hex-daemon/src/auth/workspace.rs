@@ -23,6 +23,7 @@ pub(crate) fn fingerprint(path: &Path) -> Result<String> {
 pub(crate) struct Selection {
     pub(crate) path: std::path::PathBuf,
     scope: WorkspaceScope,
+    leaf: Option<String>,
     directory: String,
 }
 
@@ -51,6 +52,11 @@ fn permitted(path: &Path, home: &Path) -> bool {
         && ![".ssh", ".gnupg", ".aws", ".kube", ".hexagon"]
             .iter()
             .any(|p| path.starts_with(home.join(p)))
+}
+pub(crate) fn allowed(path: &Path) -> Result<bool> {
+    let home =
+        std::path::PathBuf::from(std::env::var_os("HOME").ok_or(Error::Denied)?).canonicalize()?;
+    Ok(permitted(path, &home))
 }
 impl AuthGate {
     pub(crate) fn select(&self, session: &Session, raw: &str) -> Result<Selection> {
@@ -92,7 +98,13 @@ impl AuthGate {
             return Err(Error::Denied);
         }
         self.consume(session, session.id, Op::Write, permit)?;
+        let leaf = selected
+            .file_name()
+            .and_then(|v| v.to_str())
+            .filter(|v| safe_leaf(v))
+            .map(str::to_owned);
         Ok(Selection {
+            leaf,
             path: selected,
             directory,
             scope: describe(&id)?,
@@ -100,7 +112,38 @@ impl AuthGate {
     }
 }
 
+// Only persist a bounded, non-sensitive canonical basename. A failed
+// account lookup must not disclose the account name as a project label.
+fn safe_leaf(name: &str) -> bool {
+    static USER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let user = USER.get_or_init(|| {
+        nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .ok()
+            .flatten()
+            .map(|u| u.name.to_lowercase())
+    });
+    let lower = name.to_lowercase();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    name.len() <= 64
+        && name.trim() == name
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-".contains(c))
+        && !lower.contains("private")
+        && !lower.ends_with(".env")
+        && user.as_ref().is_some_and(|u| !lower.contains(u))
+        && !home
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| lower.contains(&s.to_lowercase()))
+        && crate::memory::validate(name).is_ok()
+}
 pub(crate) fn describe(id: &str) -> Result<WorkspaceScope> {
+    named(id, None)
+}
+fn named(id: &str, leaf: Option<String>) -> Result<WorkspaceScope> {
     let (prefix, hash) = id.split_once('-').ok_or(Error::Invalid)?;
     if hash.len() != 64
         || !hash
@@ -110,7 +153,9 @@ pub(crate) fn describe(id: &str) -> Result<WorkspaceScope> {
         return Err(Error::Invalid);
     }
     let scope_id = WorkspaceScopeId::new(id);
-    let display_name = format!("{prefix}-{}", &hash[..8]);
+    let display_name = leaf
+        .filter(|s| safe_leaf(s))
+        .unwrap_or_else(|| format!("{prefix}-{}", &hash[..8]));
     match prefix {
         "dir" => Ok(WorkspaceScope::Directory {
             scope_id,
@@ -158,25 +203,41 @@ impl Selection {
             ON CONFLICT(generation,directory) DO NOTHING",
             [self.directory.as_str(), id.as_str()],
         )?;
-        Ok(self.scope)
+        // One stable label per generation: picking a linked checkout
+        // cannot invalidate the canonical DTO used by another session.
+        db.execute(
+            "INSERT INTO wire_records SELECT 'PickedLeaf',generation,json_quote(?)
+             FROM workspace_bindings WHERE scope=? ON CONFLICT(kind,id) DO NOTHING",
+            rusqlite::params![self.leaf, id.as_str()],
+        )?;
+        current(db, id)
     }
 }
+const LABELS: &str =
+    "SELECT scope,json_extract(body,'$') FROM workspace_bindings LEFT JOIN wire_records
+    ON kind='PickedLeaf' AND id=generation";
 pub(crate) fn list(db: &Connection) -> Result<Vec<WorkspaceScope>> {
-    let mut stmt = db.prepare("SELECT scope FROM workspace_bindings ORDER BY scope")?;
-    stmt.query_map([], |r| r.get::<_, String>(0))?
-        .map(|r| describe(&r?))
+    let mut stmt = db.prepare(&format!("{LABELS} ORDER BY scope"))?;
+    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?
+        .map(|r| {
+            let (id, leaf) = r?;
+            named(&id, leaf)
+        })
         .collect()
 }
 
 // The writer is the linearization point. A grant references one random
 // generation. Deletion cascades even when a client retains its old DTO.
 pub(crate) fn generation(db: &Connection, id: &WorkspaceScopeId) -> Result<String> {
-    current(db, id)?;
-    Ok(db.query_row(
+    use rusqlite::OptionalExtension;
+    describe(id.as_str())?;
+    db.query_row(
         "SELECT generation FROM workspace_bindings WHERE scope=?",
         [id.as_str()],
         |r| r.get(0),
-    )?)
+    )
+    .optional()?
+    .ok_or(Error::Denied)
 }
 pub(crate) fn selected(
     db: &Connection,
@@ -194,15 +255,15 @@ pub(crate) fn selected(
     )?)
 }
 pub(crate) fn current(db: &Connection, id: &WorkspaceScopeId) -> Result<WorkspaceScope> {
-    let scope = describe(id.as_str())?;
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM workspace_bindings WHERE scope=?)",
-        [id.as_str()],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Err(Error::Denied);
-    }
-    Ok(scope)
+    use rusqlite::OptionalExtension;
+    describe(id.as_str())?;
+    let leaf = db
+        .query_row(&format!("{LABELS} WHERE scope=?"), [id.as_str()], |r| {
+            r.get(1)
+        })
+        .optional()?
+        .ok_or(Error::Denied)?;
+    named(id.as_str(), leaf)
 }
 pub(crate) fn attach(db: &Connection, session: &hex_protocol::SessionSummary) -> Result<()> {
     let key = session.session_id.as_str();
@@ -236,6 +297,11 @@ pub(crate) fn check_session(db: &Connection, key: &str, id: &WorkspaceScopeId) -
 pub(crate) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
     describe(id.as_str())?;
     crate::store::revoke_native(db, id.as_str())?;
+    db.execute(
+        "DELETE FROM wire_records WHERE kind='PickedLeaf'
+         AND id=(SELECT generation FROM workspace_bindings WHERE scope=?)",
+        [id.as_str()],
+    )?;
     db.execute(
         "DELETE FROM workspace_bindings WHERE scope=?",
         [id.as_str()],

@@ -5,11 +5,15 @@ use crate::{
     auth::{AuthGate, Session, workspace},
 };
 use hex_core::{AutonomyLevel, Revision, SecretRedactor, harness_primitives::*, sha256};
+use nix::{
+    fcntl::{OFlag, openat},
+    sys::stat::Mode,
+};
 use std::{
     collections::BTreeMap,
     fs,
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 pub struct Summary {
@@ -39,6 +43,34 @@ fn trusted(path: &Path) -> Result<fs::Metadata> {
     }
     Ok(m)
 }
+// Walk from an open ancestor so a symlink swap cannot redirect a later
+// component between canonicalization and the open of SKILL.md.
+fn child(parent: &fs::File, name: &std::ffi::OsStr, flags: OFlag) -> Result<fs::File> {
+    Ok(fs::File::from(
+        openat(
+            parent,
+            name,
+            flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| Error::Denied)?,
+    ))
+}
+fn directory(path: &Path) -> Result<fs::File> {
+    let mut fd = fs::File::open("/")?;
+    for part in path.strip_prefix("/").map_err(|_| Error::Denied)?.iter() {
+        fd = child(&fd, part, OFlag::O_DIRECTORY)?;
+    }
+    Ok(fd)
+}
+fn matches_file(path: &Path, file: &fs::File) -> Result<()> {
+    let m = trusted(path)?;
+    let actual = file.metadata()?;
+    if m.dev() != actual.dev() || m.ino() != actual.ino() {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
 fn visible(scope: SkillScope, c: &SkillResolutionContext) -> bool {
     match scope {
         SkillScope::Global => true,
@@ -63,13 +95,22 @@ impl<'a> Catalog<'a> {
         Ok(())
     }
     pub fn mount(&mut self, scope: SkillScope, path: &Path) -> Result<()> {
+        if self.roots.iter().any(|r| r.scope == scope) {
+            return Err(Error::Denied);
+        }
+        self.mount_pick(scope, path)
+    }
+    pub(crate) fn mount_pick(&mut self, scope: SkillScope, path: &Path) -> Result<()> {
         self.check()?;
-        if !trusted(path)?.is_dir()
-            || self
-                .roots
-                .iter()
-                .any(|r| r.scope == scope || r.path == path)
-        {
+        if matches!(scope, SkillScope::Workspace(_)) && path.ends_with(".hexagon/skills") {
+            // The workspace metadata directory can redirect the entire
+            // catalog if another user can replace entries in it.
+            let parent = path.parent().ok_or(Error::Denied)?;
+            if !trusted(parent)?.is_dir() {
+                return Err(Error::Denied);
+            }
+        }
+        if !trusted(path)?.is_dir() || self.roots.iter().any(|r| r.path == path) {
             return Err(Error::Denied);
         }
         self.roots.push(Root {
@@ -88,8 +129,22 @@ impl<'a> Catalog<'a> {
             {
                 return Err(Error::Denied);
             }
-            for item in fs::read_dir(&root.path)? {
-                let dir = item?.path();
+            let fd = directory(&root.path)?;
+            matches_file(&root.path, &fd)?;
+            let mut listing = nix::dir::Dir::openat(
+                &fd,
+                ".",
+                OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| Error::Denied)?;
+            for item in listing.iter() {
+                let item = item.map_err(|_| Error::Denied)?;
+                let name = item.file_name().to_str().map_err(|_| Error::Invalid)?;
+                if matches!(name, "." | "..") {
+                    continue;
+                }
+                let dir = root.path.join(name);
                 if !trusted(&dir)?.is_dir() {
                     continue;
                 }
@@ -103,16 +158,20 @@ impl<'a> Catalog<'a> {
                 if !before.is_file() || before.nlink() != 1 || found.len() >= 256 {
                     return Err(Error::Denied);
                 }
-                let file = fs::File::options()
-                    .read(true)
-                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-                    .open(&path)?;
+                let folder = child(&fd, name.as_ref(), OFlag::O_DIRECTORY)?;
+                matches_file(&dir, &folder)?;
+                let file = child(&folder, "SKILL.md".as_ref(), OFlag::O_RDONLY)?;
                 let opened = file.metadata()?;
                 if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
                     return Err(Error::Denied);
                 }
                 let mut data = String::new();
-                file.take(65537).read_to_string(&mut data)?;
+                (&file).take(65537).read_to_string(&mut data)?;
+                matches_file(&path, &file)?;
+                matches_file(&dir, &folder)?;
+                if file.metadata()?.nlink() != 1 {
+                    return Err(Error::Denied);
+                }
                 if data.len() > 65536 || data.contains('\0') {
                     return Err(Error::Invalid);
                 }
@@ -125,6 +184,10 @@ impl<'a> Catalog<'a> {
                 }
                 found.push(entry);
             }
+            matches_file(&root.path, &fd)?;
+            if workspace::fingerprint(&root.path)? != root.identity {
+                return Err(Error::Denied);
+            }
         }
         found.sort_by_key(|(s, _)| {
             (
@@ -136,8 +199,25 @@ impl<'a> Catalog<'a> {
                 },
             )
         });
+        // Each source passed the same ownership, no-follow and digest
+        // checks. Within one context, equal names in a layer are adjacent.
+        // Equivalent Git copies are one skill. A divergent working copy
+        // must not win by traversal order, even during later consumption.
+        let mut unique: Vec<(Summary, String)> = Vec::with_capacity(found.len());
+        for entry in found {
+            if let Some((prev, _)) = unique.last()
+                && prev.manifest.scope() == entry.0.manifest.scope()
+                && prev.manifest.name() == entry.0.manifest.name()
+            {
+                if prev.manifest.content_digest() != entry.0.manifest.content_digest() {
+                    return Err(Error::Denied);
+                }
+                continue;
+            }
+            unique.push(entry);
+        }
         self.check()?;
-        Ok(found)
+        Ok(unique)
     }
     pub fn discover(&self, c: &SkillResolutionContext) -> Result<Vec<Summary>> {
         Ok(self.scan(c)?.into_iter().map(|(s, _)| s).collect())
@@ -193,7 +273,11 @@ impl<'a> Catalog<'a> {
         }
         let (entry, body) = entries
             .into_iter()
-            .find(|(s, _)| s.manifest.name() == name && s.manifest.scope() == *scope)
+            .find(|(s, _)| {
+                s.manifest.name() == name
+                    && s.manifest.scope() == *scope
+                    && s.manifest.content_digest() == b.content_digest
+            })
             .ok_or(Error::Denied)?;
         let only = std::slice::from_ref(b);
         if resolve_effective_skills(c, only, only, &[entry.manifest]).is_empty() {

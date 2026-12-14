@@ -21,6 +21,22 @@ fn map(e: B) -> Error {
         _ => Error::Rpc(ErrorCode::BrowserUnavailable),
     }
 }
+// Mirror hex-browser's private Viewport::parameters before reserving a
+// dispatch or starting Chromium. Never silently rescale a host's hit map.
+fn check_viewport(v: BrowserViewport) -> Result<()> {
+    let scale = f64::from(v.dpr_milli) / 1000.;
+    let valid_size = (1..=4096).contains(&v.width)
+        && (1..=4096).contains(&v.height)
+        && (1000..=4000).contains(&v.dpr_milli)
+        && f64::from(v.width * v.height) * scale * scale <= 4_000_000.;
+    if !valid_size {
+        return Err(Error::Public(
+            ErrorCode::ValidationFailed,
+            "Use a viewport of 1–4096 CSS pixels per side at 1–4× scale, up to 4,000,000 physical pixels.",
+        ));
+    }
+    Ok(())
+}
 fn viewport(v: BrowserViewport) -> br::Viewport {
     br::Viewport {
         width: v.width,
@@ -86,15 +102,23 @@ struct Active {
     id: SessionId,
     engine: br::BrowserSession,
     viewport: BrowserViewport,
-    latest: Option<(br::FrameId, BrowserFrameSummary)>,
+    latest: Option<(br::Snapshot, BrowserFrameSummary)>,
 }
 impl Active {
     fn frame(&self, id: &FrameId) -> Result<br::FrameId> {
         self.latest
             .as_ref()
             .filter(|(_, v)| v.frame_id == *id)
-            .map(|(key, _)| *key)
+            .map(|(shot, _)| shot.id)
             .ok_or(Error::Stale)
+    }
+    // Only the engine can invalidate the matching current frame. A
+    // delayed wire ID fails frame() first, and Busy is transient.
+    fn observed(&mut self, error: B) -> Error {
+        if matches!(error, B::StaleFrame) {
+            self.latest = None;
+        }
+        map(error)
     }
     fn summary(&self) -> Option<BrowserFrameSummary> {
         self.latest.as_ref().map(|(_, f)| f.clone())
@@ -284,9 +308,8 @@ impl Kernel {
         {
             require(slot.active.is_none())?;
             let requested = requested.unwrap_or_default();
-            let resize = (requested != BrowserViewport::default())
-                .then(|| self.reserve_browser_write(&id, request))
-                .transpose()?;
+            check_viewport(requested)?;
+            let mut resize = None;
             browser.publish(&owner, State::Opening, None, None)?;
             self.changes.notify();
             let opened = (|| {
@@ -296,6 +319,9 @@ impl Kernel {
                     .driver
                     .as_ref()
                     .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
+                if requested != BrowserViewport::default() {
+                    resize = Some(self.reserve_browser_write(&id, request)?);
+                }
                 let engine = driver
                     .open(
                         core(&id)?,
@@ -315,8 +341,8 @@ impl Kernel {
                 });
                 let engine = &mut slot.active.as_mut().ok_or(Error::Stopped)?.engine;
                 engine.check_ready(&core(&id)?).map_err(map)?;
-                if let Some(key) = resize {
-                    require(self.browser_owner(s, &id)? == owner)?;
+                require(self.browser_owner(s, &id)? == owner)?;
+                if let Some(key) = resize.take() {
                     let result = engine.set_viewport(viewport(requested)).map_err(map);
                     self.record_browser_write(key, &result)?;
                     result?;
@@ -325,6 +351,11 @@ impl Kernel {
                 browser.publish(&owner, State::Ready, None, None)
             })();
             if let Err(e) = opened {
+                // A reservation still here never reached set_viewport. Never
+                // rewrite a sent request whose success receipt was lost.
+                if let Some(key) = resize {
+                    let _ = self.record_browser_write::<()>(key, &Err(Error::Invalid));
+                }
                 if slot.active.is_some() {
                     // Cleanup evidence is independent of the original
                     // dispatch outcome. An indeterminate close is published
@@ -362,11 +393,20 @@ impl Kernel {
                 viewport: requested,
             });
         }
-        let a = slot
-            .active
-            .as_mut()
-            .filter(|a| a.owner == owner)
-            .ok_or(Error::Denied)?;
+        let a = slot.active.as_mut().ok_or(Error::Public(
+            ErrorCode::BrowserUnavailable,
+            "Open a browser session first.",
+        ))?;
+        if a.owner != owner {
+            return Err(Error::Denied);
+        }
+        if let C::NavigateBrowser {
+            action: BrowserNavigationAction::SetViewport { viewport },
+            ..
+        } = &c
+        {
+            check_viewport(*viewport)?;
+        }
         if matches!(c, C::CloseBrowserSession { .. }) {
             let cleanup = browser.close(&mut slot)?;
             self.changes.notify();
@@ -392,14 +432,17 @@ impl Kernel {
         } else {
             None
         };
-        let result = a.apply(c);
+        let had_frame = a.latest.is_some();
+        let result = a.apply(c, &self.store);
         // Never release a captured result after its directory was revoked
         // while the driver was outside the SQLite writer.
         let current = self.browser_owner(s, &id).is_ok_and(|o| o == owner);
         let unknown = matches!(result, Err(Error::OutcomeUnknown));
         if unknown || !current {
             browser.close(&mut slot)?;
-        } else if result.is_ok() {
+        } else if result.is_ok() || (had_frame && a.latest.is_none()) {
+            // A failed capture also invalidates the prior CDP frame.
+            // Keep subscriptions and chunk availability consistent.
             browser.publish(&owner, State::Ready, a.summary(), None)?;
         }
         self.changes.notify();
@@ -416,6 +459,110 @@ impl Kernel {
             return Err(Error::Denied);
         }
         result
+    }
+    // Caller holds the exclusive slot, from matching the wire frame through
+    // copying the response. Only the stored engine ID names the observation.
+    // A read can lose its link without proving that cleanup ever happened.
+    fn validate_snapshot(&self, active: &mut Active, key: br::FrameId) -> Result<()> {
+        active.engine.check_ready(&core(&active.id)?).map_err(map)?;
+        match active.engine.validate_frame(key) {
+            Ok(()) => Ok(()),
+            Err(B::StaleFrame) => {
+                active.latest = None;
+                self.resources
+                    .browser
+                    .publish(&active.owner, State::Ready, None, None)?;
+                self.changes.notify();
+                Ok(())
+            }
+            Err(e) => Err(map(e)),
+        }
+    }
+    pub(super) fn frame_summary(&self, s: &Session, id: SessionId) -> Result<R> {
+        let (_, mut event) = self.browser_status(s, &id)?;
+        // Opening and Closing, and subscriptions to lifecycle changes, must
+        // remain observable while a command holds the driver.
+        if let Some(frame) = &event.latest_frame {
+            let owner = self.browser_owner(s, &id)?;
+            let mut slot = self
+                .resources
+                .browser
+                .slot
+                .try_lock()
+                .map_err(|_| Error::Stale)?;
+            let active = slot
+                .active
+                .as_mut()
+                .filter(|a| a.owner == owner)
+                .ok_or(Error::Stale)?;
+            let key = active.frame(&frame.frame_id)?;
+            self.validate_snapshot(active, key)?;
+            event.latest_frame = active.summary();
+            require(self.browser_owner(s, &id)? == owner)?;
+        }
+        Ok(R::BrowserFrameSummary {
+            session_id: id,
+            state: event.state,
+            frame: event.latest_frame,
+        })
+    }
+    pub(super) fn frame_chunk(
+        &self,
+        s: &Session,
+        id: SessionId,
+        sequence: SafeU64,
+        offset: SafeU64,
+        max: SafeU64,
+    ) -> Result<R> {
+        let owner = self.browser_owner(s, &id)?;
+        valid((1..=MAX_BROWSER_FRAME_CHUNK_BYTES).contains(&max.get()))?;
+        let mut slot = self
+            .resources
+            .browser
+            .slot
+            .try_lock()
+            .map_err(|_| Error::Stale)?;
+        let missing = || {
+            Error::Public(
+                ErrorCode::NotFound,
+                "Frame unavailable. Check the current frame summary.",
+            )
+        };
+        if slot.driver.is_none() && slot.verification.is_none() {
+            return Err(Error::Rpc(ErrorCode::BrowserUnavailable));
+        }
+        // Close takes the active session out of the slot before draining.
+        // Never ask a closed engine to validate an old snapshot.
+        let active = slot
+            .active
+            .as_mut()
+            .filter(|a| a.owner == owner)
+            .ok_or_else(missing)?;
+        let (shot, summary) = active
+            .latest
+            .as_ref()
+            .filter(|(_, f)| f.frame_id.sequence == sequence)
+            .ok_or_else(missing)?;
+        valid(offset.get() <= summary.png_byte_len.get())?;
+        let start = usize::try_from(offset.get()).map_err(|_| Error::Invalid)?;
+        let key = shot.id;
+        self.validate_snapshot(active, key)?;
+        let (shot, frame) = active.latest.as_ref().ok_or_else(missing)?;
+        let png = shot.host_png();
+        let end = png.len().min(start + max.get() as usize);
+        let done = end == png.len();
+        let data_base64 = base64(&png[start..end]);
+        require(self.browser_owner(s, &id)? == owner)?;
+        Ok(R::BrowserFrameChunk {
+            session_id: id,
+            sequence,
+            mime_type: "image/png".into(),
+            total_bytes: frame.png_byte_len,
+            offset,
+            data_base64,
+            next_offset: (!done).then(|| safe(end as u64)).transpose()?,
+            done,
+        })
     }
     pub(super) fn diagnostics(&self, s: &Session, id: SessionId, limit: Option<u32>) -> Result<R> {
         let owner = self.browser_owner(s, &id)?;
@@ -481,7 +628,7 @@ impl Kernel {
     }
 }
 impl Active {
-    fn apply(&mut self, c: C) -> Result<A> {
+    fn apply(&mut self, c: C, store: &Store) -> Result<A> {
         let session_id = self.id.clone();
         match c {
             C::NavigateBrowser { action, .. } => {
@@ -497,7 +644,7 @@ impl Active {
                         Ok(())
                     }
                 }
-                .map_err(map)?;
+                .map_err(|error| self.observed(error))?;
                 self.latest = None;
                 Ok(A::BrowserNavigated {
                     session_id,
@@ -506,13 +653,26 @@ impl Active {
                 })
             }
             C::CaptureBrowserFrame { .. } => {
+                self.latest = None;
                 let shot = self.engine.capture().map_err(map)?;
                 let key = shot.id;
                 let frame_id = FrameId {
                     session_id,
                     target_generation: safe(key.target_generation())?,
                     document_epoch: safe(key.document_epoch())?,
-                    sequence: safe(key.sequence())?,
+                    // CDP sequence restarts at one on every open. The frozen
+                    // query carries no target generation. Persist just a single
+                    // high-water mark across opens and boots, never pixel data.
+                    sequence: store.db.write(|db| {
+                        let n: i64 = db.query_row(
+                            "INSERT INTO wire_records VALUES('BrowserFrameCounter','singleton','1')
+                             ON CONFLICT(kind,id) DO UPDATE SET body=body+1
+                             RETURNING CAST(body AS INTEGER)",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        safe(n as u64)
+                    })?,
                 };
                 let viewport_box = ViewportBbox {
                     x: 0.,
@@ -530,7 +690,7 @@ impl Active {
                     png_byte_len: safe(shot.host_png().len() as u64)?,
                     captured_at_ms: now()?,
                 };
-                self.latest = Some((key, frame.clone()));
+                self.latest = Some((shot, frame.clone()));
                 Ok(A::BrowserFrameCaptured { frame })
             }
             C::AnnotateBrowserElement {
@@ -545,7 +705,7 @@ impl Active {
                 let a = self
                     .engine
                     .annotate(self.frame(&frame_id)?, point(p), &user_note)
-                    .map_err(map)?;
+                    .map_err(|error| self.observed(error))?;
                 let v = a.core;
                 let b = v.bbox;
                 let bbox = ViewportBbox {
@@ -605,7 +765,7 @@ impl Active {
                         self.engine.insert_text(key, br::TextInput::new(text))
                     }
                 }
-                .map_err(map)?;
+                .map_err(|error| self.observed(error))?;
                 self.latest = None;
                 Ok(A::BrowserInputDispatched {
                     session_id,
@@ -617,4 +777,24 @@ impl Active {
             _ => Err(Error::Invalid),
         }
     }
+}
+
+// RFC 4648 standard alphabet, with padding per independently decodable
+// chunk. Offsets and bounds always refer to the original compressed PNG.
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for part in bytes.chunks(3) {
+        let mut word = [0; 4];
+        word[1..=part.len()].copy_from_slice(part);
+        let n = u32::from_be_bytes(word);
+        for i in 0..4 {
+            out.push(if i <= part.len() {
+                TABLE[((n >> (18 - i * 6)) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
 }

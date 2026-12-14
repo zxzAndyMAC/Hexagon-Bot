@@ -126,6 +126,12 @@ fn marker(bytes: &[u8], now: LogicalTime) -> Option<Event> {
         return Some(Event::Finished(number(code)?));
     }
     let body = line.strip_prefix("7501;")?;
+    // A completion marker is an untrusted command hint. Absence of
+    // a status is different from zero. Reject malformed suffixes whole.
+    if let Some(code) = body.strip_prefix("done;") {
+        return Some(Event::Finished(number(code)?));
+    }
+    let body = if body == "done" { "state=done" } else { body };
     if body == "?" {
         return Some(Event::Probe);
     }

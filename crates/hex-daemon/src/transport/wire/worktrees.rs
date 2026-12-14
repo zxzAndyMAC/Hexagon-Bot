@@ -1,5 +1,5 @@
 use super::*;
-use crate::scm::{Checkout, Worktrees};
+use crate::scm::{Checkout, ManagedChild, Worktrees};
 use WorktreeLifecycle as Life;
 use WorktreeReclaimOutcome as Outcome;
 use WorktreeReclaimStage as Stage;
@@ -80,26 +80,6 @@ impl Tree {
         })
     }
 }
-fn unselected(
-    scope: WorkspaceScopeId,
-    (id, head, branch_name): (String, String, String),
-    account_scope: Option<ScmAccountScope>,
-) -> Result<WorktreeSummary> {
-    clean(&branch_name)?;
-    Ok(WorktreeSummary {
-        worktree_id: id.into(),
-        workspace_scope_id: scope,
-        kind: CheckoutKind::ManagedWorktree,
-        display_label: branch_name.clone(),
-        branch_name,
-        head_oid: Some(head),
-        lifecycle: Life::Active,
-        destructive_git_blocked: true,
-        active_turn_count: 0,
-        active_leases: vec![],
-        account_scope,
-    })
-}
 impl Kernel {
     fn access(&self, s: &Session, id: &WorktreeId) -> Result<Arc<Tree>> {
         let tree = self
@@ -124,6 +104,14 @@ impl Kernel {
         account: Option<ScmAccountScope>,
     ) -> Result<Arc<Tree>> {
         let checkout = git.bound(path, owner.generation.as_deref().ok_or(Error::Denied)?)?;
+        self.cache_tree(checkout, owner, account)
+    }
+    fn cache_tree(
+        &self,
+        checkout: Checkout,
+        owner: &Owner,
+        account: Option<ScmAccountScope>,
+    ) -> Result<Arc<Tree>> {
         let id = WorktreeId::new(checkout.spec().worktree_id().to_string());
         let mut entries = self
             .resources
@@ -144,6 +132,35 @@ impl Kernel {
         });
         entries.insert(id, tree.clone());
         Ok(tree)
+    }
+    fn managed_summary(
+        &self,
+        git: &Worktrees<'_>,
+        owner: &Owner,
+        item: ManagedChild,
+        account_scope: Option<ScmAccountScope>,
+    ) -> Result<WorktreeSummary> {
+        match item {
+            ManagedChild::Scoped(checkout) => self
+                .cache_tree(*checkout, owner, account_scope)?
+                .summary(git),
+            ManagedChild::Metadata { id, head, branch } => {
+                clean(&branch)?;
+                Ok(WorktreeSummary {
+                    worktree_id: id.into(),
+                    workspace_scope_id: owner.scope.clone().ok_or(Error::Denied)?,
+                    kind: CheckoutKind::ManagedWorktree,
+                    display_label: branch.clone(),
+                    branch_name: branch,
+                    head_oid: Some(head),
+                    lifecycle: Life::Active,
+                    destructive_git_blocked: true,
+                    active_turn_count: 0,
+                    active_leases: vec![],
+                    account_scope,
+                })
+            }
+        }
     }
     pub(super) fn worktree_list(&self, s: &Session, scope: WorkspaceScopeId) -> Result<R> {
         let git = self.store.worktrees(&self.gate, self.principal(s)?);
@@ -168,8 +185,8 @@ impl Kernel {
                 .db
                 .call(move |db| workspace::selected(db, &target, &generation, &fingerprint))?
             {
-                if let Some(item) = git.managed_metadata(&root.checkout, &p)? {
-                    worktrees.push(unselected(scope.clone(), item, None)?);
+                if let Some(item) = git.managed_child(&root.checkout, &p)? {
+                    worktrees.push(self.managed_summary(&git, &owner, item, None)?);
                 }
                 continue;
             }
@@ -198,22 +215,14 @@ impl Kernel {
                 let root = self.remember_tree(&git, &owner, &self.directory(&scope)?, None)?;
                 // The private .hexagon state directory cannot be picked.
                 // Place selectable checkouts beside it, never beneath it.
-                let data = crate::upgrade::data_root(&self.store.root).canonicalize()?;
-                let base = if data.ends_with(".hexagon/v2") {
-                    data.ancestors()
-                        .nth(2)
-                        .ok_or(Error::Denied)?
-                        .join(".hexagon-worktrees")
-                } else {
-                    data.join("worktrees")
-                };
+                let base = git.managed_base()?;
                 crate::upgrade::private(&base)?;
                 let path = base.join(fresh());
                 git.create_from(&root.checkout, &path, &branch_name, base_ref.as_deref())?;
                 let item = git
-                    .managed_metadata(&root.checkout, &path)?
+                    .managed_child(&root.checkout, &path)?
                     .ok_or(Error::OutcomeUnknown)?;
-                let worktree = unselected(scope, item, account_scope)?;
+                let worktree = self.managed_summary(&git, &owner, item, account_scope)?;
                 Ok(A::WorktreeCreated { worktree })
             }
             C::SwitchWorktreeBranch {
@@ -245,6 +254,9 @@ impl Kernel {
     fn reclaim(&self, git: &Worktrees<'_>, t: &Tree, stage: Stage) -> Result<Outcome> {
         let c = &t.checkout;
         if c.spec().kind() == core::CheckoutKind::SharedCheckout {
+            // The frozen outcome has no detail field. The host translates
+            // this reason only after current ownership has been proven.
+            git.verify(c)?;
             return Ok(Outcome::RejectedSharedCheckout);
         }
         let mut phase = t.quiescing.try_lock().map_err(|_| Error::Stale)?;
@@ -367,7 +379,17 @@ impl Kernel {
                 let op = match &action {
                     ScmHookActionKind::WorktreeSetup { setup_label } => {
                         clean(setup_label)?;
-                        Action::Setup(setup_label.into())
+                        // The sidecar sends display_label (the live branch).
+                        // Only an independent picker grant allows the
+                        // existing relative script preview. A delegated
+                        // handle never turns a label into a file read.
+                        if git.inspect(&tree.checkout)?.1 == *setup_label {
+                            Action::ReviewSetup
+                        } else if git.selected(&tree.checkout)? {
+                            Action::Setup(setup_label.into())
+                        } else {
+                            return Err(Error::Denied);
+                        }
                     }
                     ScmHookActionKind::Push { remote } => {
                         clean(remote)?;
@@ -453,12 +475,29 @@ impl Kernel {
                     }
                     plans.remove(&plan_id).ok_or(Error::Denied)?
                 };
-                self.host.confirm(&HumanReview::Hook {
-                    application: tree.owner.app,
-                    workspace_scope_id: tree.scope()?.clone(),
-                    generation: tree.owner.generation.clone().ok_or(Error::Denied)?,
-                    plan: p.summary.clone(),
-                })?;
+                // A delegated inventory is not consent to run a command
+                // in the checkout. Reject before prompting a human. The
+                // executor repeats both checks after the prompt.
+                git.verify(&tree.checkout)?;
+                if !git.selected(&tree.checkout)? {
+                    return Err(Error::Public(
+                        ErrorCode::Unauthorized,
+                        "Select this checkout before requesting hook execution.",
+                    ));
+                }
+                self.host
+                    .confirm(&HumanReview::Hook {
+                        application: tree.owner.app,
+                        workspace_scope_id: tree.scope()?.clone(),
+                        generation: tree.owner.generation.clone().ok_or(Error::Denied)?,
+                        plan: p.summary.clone(),
+                    })
+                    .map_err(|_| {
+                        Error::Public(
+                            ErrorCode::Unauthorized,
+                            "Hook execution requires confirmation from the native host.",
+                        )
+                    })?;
                 require(p.valid() && Arc::ptr_eq(&tree, &self.access(s, &worktree_id)?))?;
                 let phase = tree.quiescing.try_lock().map_err(|_| Error::Stale)?;
                 require(phase.is_none())?;

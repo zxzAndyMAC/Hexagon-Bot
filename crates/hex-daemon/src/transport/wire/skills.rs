@@ -18,6 +18,7 @@ struct View<'a> {
     owner: Owner,
     bot: Option<BotId>,
     context: h::SkillResolutionContext,
+    picks: Vec<std::path::PathBuf>,
     catalog: Catalog<'a>,
 }
 impl View<'_> {
@@ -150,20 +151,24 @@ impl Kernel {
                 .transpose()?,
         };
         let mut catalog = Catalog::new(&self.gate, s)?;
+        let mut picks = vec![];
         if mount {
             let root = crate::upgrade::data_root(&self.store.root).canonicalize()?;
             let mut add = |layer, path: std::path::PathBuf| -> Result<()> {
                 if path.try_exists()? {
-                    catalog.mount(layer, &path)?;
+                    catalog.mount_pick(layer, &path)?;
                 }
                 Ok(())
             };
             add(h::SkillScope::Global, root.join("skills"))?;
-            if let (Some(id), Some(w)) = (&scope, context.workspace_scope_id) {
-                add(
-                    h::SkillScope::Workspace(w),
-                    self.directory(id)?.join(".hexagon/skills"),
-                )?;
+            if let Some(w) = context.workspace_scope_id {
+                picks = self.skill_paths(&owner)?;
+                if picks.is_empty() {
+                    return Err(Error::Denied);
+                }
+                for path in &picks {
+                    add(h::SkillScope::Workspace(w), path.join(".hexagon/skills"))?;
+                }
             }
             if let Some(b) = context.target_bot {
                 add(
@@ -177,6 +182,7 @@ impl Kernel {
             bot,
             context,
             catalog,
+            picks,
         })
     }
     pub(super) fn list_skills(
@@ -185,8 +191,36 @@ impl Kernel {
         scope: Option<WorkspaceScopeId>,
         bot: Option<BotId>,
     ) -> Result<R> {
-        let mut view = self.skill_view(s, scope, bot, true)?;
-        let manifests = view.discover()?;
+        let mut view = self.skill_view(s, scope.clone(), bot.clone(), true)?;
+        let mut manifests = view.discover()?;
+        let mut checked = vec![];
+        if scope.is_none() {
+            // A null filter is discovery over this launcher's live picks.
+            // It never authorizes a workspace binding without its scope.
+            for id in self.picked_scopes()? {
+                let mut local = self.skill_view(s, Some(id), bot.clone(), false)?;
+                let Some(w) = local.context.workspace_scope_id else {
+                    return Err(Error::Denied);
+                };
+                let paths = self.skill_paths(&local.owner)?;
+                if paths.is_empty() {
+                    continue;
+                }
+                for path in &paths {
+                    let root = path.join(".hexagon/skills");
+                    if root.try_exists()? {
+                        local
+                            .catalog
+                            .mount_pick(h::SkillScope::Workspace(w), &root)?;
+                    }
+                }
+                manifests.extend(local.discover()?);
+                if manifests.len() > 256 {
+                    return Err(Error::Exhausted);
+                }
+                checked.push((local.owner, paths));
+            }
+        }
         let mut bindings = Vec::new();
         if view.bot.is_some() {
             let keys = manifests
@@ -211,10 +245,19 @@ impl Kernel {
                 bindings.push(b);
             }
         }
+        if view.owner.scope.is_some() {
+            checked.push((view.owner.clone(), view.picks));
+        }
+        for (owner, paths) in &checked {
+            require(self.skill_paths(owner)? == *paths)?;
+        }
         let View { owner, bot, .. } = view;
-        self.store
-            .db
-            .call(move |db| current(db, &owner, bot.as_ref()))?;
+        self.store.db.call(move |db| {
+            for (picked, _) in checked {
+                current(db, &picked, None)?;
+            }
+            current(db, &owner, bot.as_ref())
+        })?;
         Ok(R::SkillCatalog {
             manifests,
             bindings,
@@ -271,6 +314,9 @@ impl Kernel {
             }
         };
         view.apply(&entry.binding)?;
+        if !view.picks.is_empty() {
+            require(self.skill_paths(&view.owner)? == view.picks)?;
+        }
         let owner = view.owner;
         self.store.db.write(move |db| {
             current(db, &owner, Some(&bot))?;

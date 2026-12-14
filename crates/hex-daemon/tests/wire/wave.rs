@@ -62,10 +62,12 @@ fn wave_terminal_cross_socket_utf8_and_untrusted_exit() -> Test {
     stream.sub("first", topic.clone(), None)?;
     stream.unsub("first")?;
     drop(stream);
+    // W2 makes state=done a completion (see qa_osc_done for the
+    // original marker and message). Use working for status-only coverage.
     write(
         &mut peer,
         &id,
-        r#"stty size; printf '\033]7501;state=done:msg=b2s=\007\033]133;D;17\007'; printf '%31417s' x | tr ' ' '"'; printf '中\n'; printf '%32000s' x | tr ' ' '\t'; printf '文\n'; exit 9
+        r#"stty size; printf '\033]7501;state=working:msg=b2s=\007\033]133;D;17\007'; printf '%31417s' x | tr ' ' '"'; printf '中\n'; printf '%32000s' x | tr ' ' '\t'; printf '文\n'; exit 9
 "#,
     )?;
     let mut stream = d.client()?;
@@ -107,7 +109,9 @@ fn wave_terminal_cross_socket_utf8_and_untrusted_exit() -> Test {
             }
             E::Osc7501 { event, .. } => match event.phase {
                 Osc7501CommandPhase::StatusUpdate => {
-                    assert!(event.status_text.contains("done") && event.status_text.contains("ok"));
+                    assert!(
+                        event.status_text.contains("working") && event.status_text.contains("ok")
+                    );
                     assert_eq!(event.exit_code, None);
                     status = true;
                 }
@@ -719,6 +723,12 @@ fn wave_worktree_guard_switch_and_revocation() -> Test {
     assert_eq!(worktree.kind, CheckoutKind::ManagedWorktree);
     let id = worktree.worktree_id;
     assert_eq!(trees(&mut c, &scope)?.len(), 2);
+    // W2 authorizes this exact registered checkout from its live parent.
+    // Keep the original negative case after revocation; qa_parent_checkout
+    // proves the independent positive case against the real Git branch.
+    c.cmd(C::UnbindWorkspace {
+        workspace_scope_id: scope.clone(),
+    })?;
     assert_eq!(
         c.call(C::SwitchWorktreeBranch {
             worktree_id: id.clone(),
@@ -730,6 +740,8 @@ fn wave_worktree_guard_switch_and_revocation() -> Test {
         .next()
         .ok_or("managed")??
         .path();
+    assert_eq!(qa::branch(&managed)?, "isolated");
+    assert_eq!(bind(&mut c, &path)?, scope);
     assert_eq!(bind(&mut c, &managed)?, scope);
     assert_eq!(trees(&mut c, &scope)?.len(), 2);
     assert!(
@@ -2289,3 +2301,4 @@ fn wave_viewport_update_failure_explicitly_drains_and_fences_replay() -> Test {
     gone(&pids, &root)?;
     d.stop()
 }
+mod qa;

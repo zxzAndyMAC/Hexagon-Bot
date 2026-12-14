@@ -87,6 +87,10 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
             "gc.auto=0",
             "-c",
             "maintenance.auto=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "credential.helper=",
         ])
         .args(args)
         .output()?;
@@ -130,7 +134,18 @@ impl Default for Registry {
         }
     }
 }
+pub(crate) enum ManagedChild {
+    Scoped(Box<Checkout>),
+    // A picked linked checkout may create and list. Only a picked
+    // primary conveys SCM access to the exact registered child.
+    Metadata {
+        id: String,
+        head: String,
+        branch: String,
+    },
+}
 pub struct Checkout {
+    parent: Option<(PathBuf, String)>,
     path: PathBuf,
     identity: String,
     generation: String,
@@ -266,6 +281,7 @@ impl<'a> Worktrees<'a> {
         )
         .map_err(|_| Error::Invalid)?;
         Ok(Checkout {
+            parent: None,
             path: path.into(),
             identity,
             generation,
@@ -274,34 +290,94 @@ impl<'a> Worktrees<'a> {
             spec,
         })
     }
-    fn verify(&self, c: &Checkout) -> Result<()> {
+    pub(crate) fn verify(&self, c: &Checkout) -> Result<()> {
         self.local()?;
         if c.subject != self.session.subject()
             || self.gate.local_generation(self.session)? != c.session_generation
-            || c.path.canonicalize()? != c.path
+            || c.path.canonicalize().ok().as_ref() != Some(&c.path)
             || workspace::fingerprint(&c.path)? != c.identity
-            || WorkspaceScope::resolve(Some(&c.path))?
-                != WorkspaceScope::GitRepo(*c.spec.common_dir_id().digest().as_bytes())
         {
             return Err(Error::Denied);
         }
-        let g = c.generation.clone();
+        let scope = hex_protocol::WorkspaceScopeId::new(format!("git-{}", c.spec.common_dir_id()));
+        let generation = c.generation.clone();
+        let expected = WorkspaceScope::GitRepo(*c.spec.common_dir_id().digest().as_bytes());
+        let directory = if let Some((parent, identity)) = &c.parent
+            && !self.selected(c)?
+        {
+            if c.path.parent() != Some(self.managed_base()?.as_path())
+                || parent.canonicalize().ok().as_ref() != Some(parent)
+                || workspace::fingerprint(parent)? != *identity
+                || WorkspaceScope::resolve(Some(parent))? != expected
+                || !workspace::allowed(&parent.join(".git"))?
+            {
+                return Err(Error::Denied);
+            }
+            private(c.path.parent().ok_or(Error::Denied)?)?;
+            identity.clone()
+        } else {
+            c.identity.clone()
+        };
         let dir = c.identity.clone();
         let id = c.spec.worktree_id().to_string();
         let managed = c.spec.kind() == CheckoutKind::ManagedWorktree;
-        self.db.db.call(move |db| {
-            if !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_paths WHERE generation=?1 AND directory=?2)
-                 AND CASE WHEN ?3 THEN (SELECT id FROM managed_worktrees WHERE directory=?2)=?4
-                 ELSE NOT EXISTS(SELECT 1 FROM managed_worktrees WHERE directory=?2)
-                  AND (SELECT id FROM shared_checkouts WHERE directory=?2)=?4 END",
-                params![g, dir, managed, id],
-                |r| r.get::<_, bool>(0),
-            )? {
+        let admin = self.db.db.call(move |db| {
+            if !workspace::selected(db, &scope, &generation, &directory)? {
                 return Err(Error::Denied);
             }
-            Ok(())
-        })
+            if managed {
+                let row = db.query_row(
+                    "SELECT admin,admin_identity FROM managed_worktrees WHERE directory=? AND id=?",
+                    params![dir,id],
+                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)),
+                ).optional()?.ok_or(Error::Denied)?;
+                Ok(Some(row))
+            } else {
+                let shared: bool = db.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM managed_worktrees WHERE directory=?1)
+                     AND EXISTS(SELECT 1 FROM shared_checkouts WHERE directory=?1 AND id=?2)",
+                    params![dir, id],
+                    |r| r.get(0),
+                )?;
+                if !shared {
+                    return Err(Error::Denied);
+                }
+                Ok(None)
+            }
+        })?;
+        if let Some((admin, identity)) = admin {
+            let admin = PathBuf::from(admin);
+            let common = admin.parent().and_then(Path::parent).ok_or(Error::Denied)?;
+            let back = admin.join("gitdir");
+            let marker = c.path.join(".git");
+            if admin.parent() != Some(common.join("worktrees").as_path())
+                || admin.canonicalize().ok().as_ref() != Some(&admin)
+                || crate::memory::path_digest(common)? != c.spec.common_dir_id().digest()
+                || workspace::fingerprint(&admin)? != identity
+                || !workspace::allowed(common)?
+                || !marker.symlink_metadata().is_ok_and(|m| m.is_file())
+                || !back
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= 4096)
+                || fs::read_to_string(back)?.trim_end_matches('\n') != text(&marker)?
+                || git(&c.path, &["rev-parse", "--absolute-git-dir"])? != text(&admin)?
+            {
+                return Err(Error::Denied);
+            }
+        } else {
+            let common = PathBuf::from(git(
+                &c.path,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?)
+            .canonicalize()?;
+            if !workspace::allowed(&common)? {
+                return Err(Error::Denied);
+            }
+        }
+        if WorkspaceScope::resolve(Some(&c.path))? != expected {
+            return Err(Error::Denied);
+        }
+        Ok(())
     }
     pub fn list(&self, c: &Checkout) -> Result<Vec<PathBuf>> {
         self.verify(c)?;
@@ -456,6 +532,23 @@ impl<'a> Worktrees<'a> {
             branch(&c.path, name)?;
             let old = git(&c.path, &["rev-parse", "HEAD"])?;
             let old_branch = git(&c.path, &["symbolic-ref", "--short", "HEAD"])?;
+            if c.spec.kind() == CheckoutKind::ManagedWorktree {
+                // Drift must fail before switch. Keep the conditional UPDATE
+                // below as a second check across the external operation.
+                let key = c.spec.worktree_id().to_string();
+                let expected = (old.clone(), old_branch.clone());
+                let current = self.db.db.call(move |db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM managed_worktrees
+                         WHERE id=? AND head=? AND branch=?)",
+                        params![key, expected.0, expected.1],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })?;
+                if !current {
+                    return Err(Error::Denied);
+                }
+            }
             git(&c.path, &["switch", "--no-guess", "--", name])?;
             if c.spec.kind() == CheckoutKind::ManagedWorktree {
                 let id = c.spec.worktree_id().to_string();
@@ -479,30 +572,103 @@ impl<'a> Worktrees<'a> {
     pub fn create(&self, source: &Checkout, path: &Path, name: &str) -> Result<()> {
         self.create_from(source, path, name, None)
     }
-    pub(crate) fn managed_metadata(
+    pub(crate) fn managed_base(&self) -> Result<PathBuf> {
+        let data = data_root(&self.db.root).canonicalize()?;
+        Ok(if data.ends_with(".hexagon/v2") {
+            data.ancestors()
+                .nth(2)
+                .ok_or(Error::Denied)?
+                .join(".hexagon-worktrees")
+        } else {
+            data.join("worktrees")
+        })
+    }
+
+    // This is a private SCM handle, never a Selection. Neither creation
+    // nor enumeration inserts a workspace_paths row. Look up the exact
+    // registration before probing any unselected checkout with Git.
+    pub(crate) fn managed_child(
         &self,
         source: &Checkout,
         path: &Path,
-    ) -> Result<Option<(String, String, String)>> {
-        self.verify(source)?;
-        let directory = workspace::fingerprint(path)?;
-        let common = git(
-            &source.path,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        let expected = Path::new(&common).canonicalize()?.join("worktrees");
-        self.db.db.call(move |db| {
-            let item = db
+    ) -> Result<Option<ManagedChild>> {
+        if path.parent() != Some(self.managed_base()?.as_path())
+            || path.canonicalize()?.as_os_str() != path.as_os_str()
+        {
+            return Ok(None);
+        }
+        let identity = workspace::fingerprint(path)?;
+        let directory = identity.clone();
+        let item = self.db.db.call(move |db| {
+            Ok(db
                 .query_row(
-                    "SELECT id,head,branch,admin FROM managed_worktrees WHERE directory=?",
+                    "SELECT id,branch,admin,head FROM managed_worktrees WHERE directory=?",
                     [directory],
-                    |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get::<_, String>(3)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
                 )
-                .optional()?;
-            Ok(item.and_then(|(summary, admin)| {
-                (Path::new(&admin).parent() == Some(expected.as_path())).then_some(summary)
-            }))
-        })
+                .optional()?)
+        })?;
+        let Some((key, branch, admin, head)) = item else {
+            return Ok(None);
+        };
+        self.verify(source)?;
+        let common = Path::new(&admin)
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(Error::Denied)?;
+        if Path::new(&admin).parent() != Some(common.join("worktrees").as_path())
+            || crate::memory::path_digest(common)? != source.spec.common_dir_id().digest()
+            || common.canonicalize()?.as_path() != common
+            || !workspace::allowed(common)?
+        {
+            return Ok(None);
+        }
+        if source.parent.is_some()
+            || source.spec.kind() != CheckoutKind::SharedCheckout
+            || common != source.path.join(".git")
+        {
+            return Ok(Some(ManagedChild::Metadata {
+                id: key,
+                head,
+                branch,
+            }));
+        }
+        let checkout = Checkout {
+            path: path.into(),
+            identity,
+            generation: source.generation.clone(),
+            subject: source.subject,
+            session_generation: source.session_generation,
+            parent: Some((source.path.clone(), source.identity.clone())),
+            spec: WorktreeSpec::new(
+                key.parse().map_err(|_| Error::Invalid)?,
+                source.spec.common_dir_id(),
+                CheckoutKind::ManagedWorktree,
+                branch,
+                None,
+            )
+            .map_err(|_| Error::Invalid)?,
+        };
+        self.verify(&checkout)?;
+        Ok(Some(ManagedChild::Scoped(Box::new(checkout))))
+    }
+
+    // Before executing a hook a separately picked checkout is mandatory,
+    // even if a live primary binding suffices for read-only preview.
+    pub(crate) fn selected(&self, c: &Checkout) -> Result<bool> {
+        let scope = hex_protocol::WorkspaceScopeId::new(format!("git-{}", c.spec.common_dir_id()));
+        let directory = c.identity.clone();
+        let generation = c.generation.clone();
+        self.db
+            .db
+            .call(move |db| workspace::selected(db, &scope, &generation, &directory))
     }
     pub(crate) fn create_from(
         &self,
@@ -512,6 +678,9 @@ impl<'a> Worktrees<'a> {
         base: Option<&str>,
     ) -> Result<()> {
         self.mutate(source, GitMutationKind::CheckoutBranch, None, || {
+            if source.parent.is_some() && !self.selected(source)? {
+                return Err(Error::Denied);
+            }
             branch(&source.path, name)?;
             let parent = path.parent().ok_or(Error::Invalid)?;
             private(parent)?;

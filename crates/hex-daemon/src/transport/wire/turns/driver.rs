@@ -2,6 +2,21 @@
 //! filesystem, environment, credential, process or network access.
 use super::*;
 use ring::rand::SecureRandom;
+fn counts(text: &str) -> String {
+    let words = text.split_whitespace().count();
+    let chars = text.chars().count();
+    let suffix = |n| if n == 1 { "" } else { "s" };
+    format!(
+        "{words} word{} · {chars} character{}",
+        suffix(words),
+        suffix(chars)
+    )
+}
+#[test]
+fn empty_counts_are_plural() {
+    // The public SendMessage gate rejects a blank request.
+    assert_eq!(counts(""), "0 words · 0 characters");
+}
 struct Seal([u8; 32]);
 impl core::Entropy for Seal {
     fn fill_bytes(&mut self, dest: &mut [u8]) {
@@ -252,11 +267,8 @@ impl Lane {
         self.state
             .begin_action_dispatch(&key, action_id)
             .map_err(|_| Error::Denied)?;
-        let summary = format!(
-            "{} words · {} characters",
-            self.text.split_whitespace().count(),
-            self.text.chars().count()
-        );
+        // Format once, before hashing: replay, receipt and visible text agree.
+        let summary = counts(&self.text);
         let digest = core::sha256(summary.as_bytes());
         let effects = self.step(Input::EffectReceiptArrived {
             epoch,
