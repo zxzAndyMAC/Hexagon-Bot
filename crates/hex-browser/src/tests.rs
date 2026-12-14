@@ -20,6 +20,7 @@ static_assertions::assert_not_impl_any!(BrowserSession: std::fmt::Debug, std::fm
 #[derive(Default)]
 struct Trace {
     methods: Mutex<Vec<String>>,
+    next_tree_event: Mutex<Option<&'static str>>,
     closes: AtomicUsize,
     scroll: AtomicUsize,
     hits: Mutex<Vec<(i64, i64)>>,
@@ -174,6 +175,16 @@ impl CdpTransport for Fake {
                 json!({})
             }
             "Page.getFrameTree" => {
+                // Deliver the event before this reply, without racing the pump.
+                let event = self
+                    .trace
+                    .next_tree_event
+                    .lock()
+                    .map_err(|_| Error::Protocol)?
+                    .take();
+                if let Some(method) = event {
+                    self.event(method, json!({"frameId":"main"}));
+                }
                 json!({"frameTree":{"frame":{"id":"main","loaderId":if self.refreshed {"new"} else {"L"},"url":"https://example.test/hidden?q=1"}}})
             }
             "Page.getLayoutMetrics" => {
@@ -293,6 +304,111 @@ impl CdpTransport for Fake {
         }
         Ok(())
     }
+}
+
+const OBSERVE: &[&str] = &["Page.getFrameTree", "Page.getLayoutMetrics"];
+
+impl Trace {
+    fn assert_validation(
+        &self,
+        session: &mut BrowserSession,
+        frame: FrameId,
+        expected: Result<()>,
+        methods: &[&str],
+    ) -> Result<()> {
+        self.methods.lock().map_err(|_| Error::Protocol)?.clear();
+        assert_eq!(session.validate_frame(frame), expected);
+        assert_eq!(*self.methods.lock().map_err(|_| Error::Protocol)?, methods);
+        Ok(())
+    }
+}
+
+#[test]
+fn validate_frame_observes_each_read_and_invalidates_on_scroll() -> Result<()> {
+    let (mut b, trace) = open(Mode::Normal)?;
+    let frame = b.capture()?.id;
+    trace.assert_validation(&mut b, frame, Ok(()), OBSERVE)?;
+    trace.assert_validation(&mut b, frame, Ok(()), OBSERVE)?;
+    trace.scroll.store(1, Ordering::Release);
+    trace.assert_validation(&mut b, frame, Err(Error::StaleFrame), OBSERVE)?;
+    trace.scroll.store(0, Ordering::Release);
+    trace.assert_validation(&mut b, frame, Err(Error::StaleFrame), &[])
+}
+
+#[test]
+fn validate_frame_rejects_other_targets_old_ids_and_explicit_navigation() -> Result<()> {
+    let (mut b, trace) = open(Mode::Normal)?;
+    let first = b.capture()?.id;
+    let wrong_session = FrameId {
+        session: id(2),
+        ..first
+    };
+    trace.assert_validation(&mut b, wrong_session, Err(Error::StaleFrame), &[])?;
+    let (mut other, _) = open(Mode::Normal)?;
+    let foreign = other.capture()?.id;
+    assert_ne!(foreign.target_generation(), first.target_generation());
+    assert_eq!(foreign.session(), first.session());
+    assert_eq!(foreign.document_epoch(), first.document_epoch());
+    assert_eq!(foreign.sequence(), first.sequence());
+    trace.assert_validation(&mut b, foreign, Err(Error::StaleFrame), &[])?;
+    trace.assert_validation(&mut b, first, Ok(()), OBSERVE)?;
+    let latest = b.capture()?.id;
+    trace.assert_validation(&mut b, first, Err(Error::StaleFrame), &[])?;
+    trace.assert_validation(&mut b, latest, Ok(()), OBSERVE)?;
+    b.navigate("https://example.test/page")?;
+    trace.assert_validation(&mut b, latest, Err(Error::StaleFrame), &[])
+}
+
+#[test]
+fn validate_frame_detects_same_document_navigation_during_read() -> Result<()> {
+    let (mut b, trace) = open(Mode::Normal)?;
+    let old = b.capture()?.id;
+    *trace.next_tree_event.lock().map_err(|_| Error::Protocol)? =
+        Some("Page.navigatedWithinDocument");
+    trace.assert_validation(&mut b, old, Err(Error::StaleFrame), &["Page.getFrameTree"])?;
+    trace.assert_validation(&mut b, old, Err(Error::StaleFrame), &[])?;
+    let new = b.capture()?.id;
+    assert_eq!(new.target_generation(), old.target_generation());
+    assert_eq!(new.document_epoch(), old.document_epoch() + 1);
+    trace.assert_validation(&mut b, new, Ok(()), OBSERVE)
+}
+
+#[test]
+fn validate_frame_rejects_navigation_in_progress() -> Result<()> {
+    let (mut b, trace) = open(Mode::Normal)?;
+    let frame = b.capture()?.id;
+    *trace.next_tree_event.lock().map_err(|_| Error::Protocol)? =
+        Some("Page.frameStartedNavigating");
+    trace.assert_validation(
+        &mut b,
+        frame,
+        Err(Error::StaleFrame),
+        &["Page.getFrameTree"],
+    )?;
+    assert_eq!(b.capture().err(), Some(Error::StaleFrame));
+    Ok(())
+}
+
+#[test]
+fn validate_frame_reports_disconnect_during_observation_and_afterwards() -> Result<()> {
+    let (mut b, trace) = open(Mode::Normal)?;
+    let frame = b.capture()?.id;
+    *trace.next_tree_event.lock().map_err(|_| Error::Protocol)? = Some("Inspector.detached");
+    trace.assert_validation(
+        &mut b,
+        frame,
+        Err(Error::Disconnected),
+        &["Page.getFrameTree"],
+    )?;
+    trace.assert_validation(&mut b, frame, Err(Error::Disconnected), &[])
+}
+
+#[test]
+fn validate_frame_checks_closed_link_before_missing_frame() -> Result<()> {
+    let (mut b, trace) = open(Mode::Normal)?;
+    let frame = b.capture()?.id;
+    b.close()?;
+    trace.assert_validation(&mut b, frame, Err(Error::Disconnected), &[])
 }
 
 #[test]

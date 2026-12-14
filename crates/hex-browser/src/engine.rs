@@ -378,6 +378,12 @@ impl BrowserSession {
         })
     }
 
+    /// Recheck a captured frame before each host read without capturing pixels.
+    /// Success applies only to this observation. The page may navigate again.
+    pub fn validate_frame(&mut self, id: FrameId) -> Result<()> {
+        self.validate(id).map(|_| ())
+    }
+
     fn validate(&mut self, id: FrameId) -> Result<Observation> {
         self.link.check()?;
         let (expected, before) = self.current.as_ref().ok_or(Error::StaleFrame)?;
