@@ -84,13 +84,47 @@ impl Listeners {
         audience: &Audience,
         payload: &impl Serialize,
     ) -> Result<()> {
+        if let Some(script) = self.script(view, page, audience, payload)? {
+            view.eval(script).map_err(|_| unavailable())?;
+        }
+        Ok(())
+    }
+
+    // W15-W2A: eval alone just enqueues more scripts on a busy WKWebView.
+    // Return a bounded completion signal, without blocking its main thread
+    // or exposing an ACK command to the renderer.
+    pub fn submit(
+        &self,
+        view: &WebviewWindow,
+        page: u64,
+        audience: &Audience,
+        payload: &impl Serialize,
+    ) -> Result<crate::streams::Receipt> {
+        let script = self
+            .script(view, page, audience, payload)?
+            .ok_or_else(unavailable)?;
+        let (done, receipt) = tokio::sync::mpsc::channel(1);
+        view.eval_with_callback(format!("{script};true"), move |result| {
+            let _ = done.try_send(result == "true");
+        })
+        .map_err(|_| unavailable())?;
+        Ok(receipt)
+    }
+
+    fn script(
+        &self,
+        view: &WebviewWindow,
+        page: u64,
+        audience: &Audience,
+        payload: &impl Serialize,
+    ) -> Result<Option<String>> {
         if !trust::trusted(view.as_ref()) {
             return Err(denied());
         }
         let event = audience.event;
         let ids = self.recipients(page, audience)?;
         if ids.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // Only numbers and a JSON-quoted string enter the script. Parse data
         // as JSON even for keys such as __proto__ and strings containing quotes.
@@ -98,8 +132,9 @@ impl Listeners {
             .and_then(|s| serde_json::to_string(&s))
             .map_err(|_| unavailable())?;
         let ids = serde_json::to_string(&ids).map_err(|_| unavailable())?;
-        view.eval(format!("for(const id of {ids}) window.__TAURI_INTERNALS__.runCallback(id,{{event:'{event}',id,payload:JSON.parse({data})}})"))
-            .map_err(|_| unavailable())
+        Ok(Some(format!(
+            "for(const id of {ids}) window.__TAURI_INTERNALS__.runCallback(id,{{event:'{event}',id,payload:JSON.parse({data})}})"
+        )))
     }
 }
 

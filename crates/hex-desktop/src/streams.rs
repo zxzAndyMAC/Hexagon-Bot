@@ -5,8 +5,8 @@ use crate::{
     wire::{self, Peer},
 };
 use hex_protocol::{
-    ClientFrame, ComposeDraftStreamEvent, ErrorCode, ProtocolError, SafeU64, ServerFrame,
-    StreamDeltaEvent, StreamPayload, StreamTopic, SubscriptionId,
+    ClientFrame, ComposeDraftStreamEvent, ErrorCode, ProtocolError, PtyStreamEvent, SafeU64,
+    ServerFrame, StreamDeltaEvent, StreamPayload, StreamTopic, SubscriptionId,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,7 +29,10 @@ impl Source for Host {
     }
 }
 
+#[cfg(test)]
 type Emit = Arc<dyn Fn(&ServerFrame) -> Result<()> + Send + Sync>;
+pub type Receipt = tokio::sync::mpsc::Receiver<bool>;
+type Submit = Arc<dyn Fn(&ServerFrame) -> Result<Option<Receipt>> + Send + Sync>;
 
 #[derive(Default)]
 pub struct Streams(Arc<Mutex<Registry>>);
@@ -70,10 +73,29 @@ async fn finished(mut phase: watch::Receiver<Phase>) -> Result<()> {
 }
 
 impl Streams {
+    #[cfg(test)]
     pub async fn subscribe(
         &self,
         host: Arc<impl Source>,
         emit: Emit,
+        topic: Option<StreamTopic>,
+        since: Option<SafeU64>,
+        id: Option<SubscriptionId>,
+    ) -> Result<SubscriptionId> {
+        self.subscribe_with_receipt(
+            host,
+            Arc::new(move |frame| emit(frame).map(|()| None)),
+            topic,
+            since,
+            id,
+        )
+        .await
+    }
+
+    pub async fn subscribe_with_receipt(
+        &self,
+        host: Arc<impl Source>,
+        emit: Submit,
         topic: Option<StreamTopic>,
         since: Option<SafeU64>,
         id: Option<SubscriptionId>,
@@ -223,7 +245,7 @@ struct Subscription {
     id: SubscriptionId,
     topic: StreamTopic,
     cursor: Option<SafeU64>,
-    emit: Emit,
+    emit: Submit,
 }
 
 impl Subscription {
@@ -315,13 +337,29 @@ impl Subscription {
                     if let StreamPayload::CuaGlobalStatus { snapshot } = payload {
                         peer.check_epoch(snapshot.instance_epoch)?;
                     }
-                    if subscription_id != &self.id || !matches_topic(&self.topic, payload) {
+                    if subscription_id != &self.id || !matches_topic(&self.topic, payload, *seq) {
                         return Err(invalid());
                     }
                     if self.cursor.is_some_and(|last| *seq <= last) {
                         continue;
                     }
-                    (self.emit)(&frame).map_err(|_| unavailable())?;
+                    // W15-W2A: snapshots may skip revisions. A gap in a PTY
+                    // log would silently lose output. Only the daemon can
+                    // provide a ResyncRequired head, never infer one here.
+                    if matches!(payload, StreamPayload::PtyOutput { .. })
+                        && self
+                            .cursor
+                            .is_some_and(|last| last.checked_add(1) != Some(*seq))
+                    {
+                        return Err(invalid());
+                    }
+                    // One outstanding evaluation per paced stream. Await off
+                    // AppKit, inside the cancellation and generation barriers.
+                    if let Some(mut receipt) = (self.emit)(&frame).map_err(|_| unavailable())?
+                        && !matches!(timeout(wire::LIMIT, receipt.recv()).await, Ok(Some(true)))
+                    {
+                        return Err(unavailable());
+                    }
                     self.cursor = Some(*seq);
                 }
                 ServerFrame::ResyncRequired {
@@ -338,12 +376,35 @@ impl Subscription {
     }
 }
 
-fn matches_topic(topic: &StreamTopic, payload: &StreamPayload) -> bool {
+fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> bool {
     use ComposeDraftStreamEvent::*;
     use StreamDeltaEvent::*;
     match (topic, payload) {
         (StreamTopic::UsageMicroCard, StreamPayload::UsageMicroCard { .. })
         | (StreamTopic::BackendStatus, StreamPayload::BackendUpdated { .. }) => true,
+        (StreamTopic::BrowserStatus { session_id }, StreamPayload::BrowserStatus { event }) => {
+            session_id == &event.session_id
+                && event
+                    .latest_frame
+                    .as_ref()
+                    .is_none_or(|f| session_id == &f.frame_id.session_id)
+        }
+        (StreamTopic::PtyOutput { pty_session_id: id }, StreamPayload::PtyOutput { event }) => {
+            let (owner, inner) = match event {
+                PtyStreamEvent::OutputChunk {
+                    pty_session_id,
+                    seq,
+                    ..
+                }
+                | PtyStreamEvent::Exited {
+                    pty_session_id,
+                    seq,
+                    ..
+                } => (pty_session_id, *seq),
+                PtyStreamEvent::Osc7501 { event, seq } => (&event.pty_session_id, *seq),
+            };
+            id == owner && seq == inner
+        }
         (StreamTopic::CuaGlobalStatus, StreamPayload::CuaGlobalStatus { snapshot }) => {
             crate::pair::local_snapshot(snapshot)
         }
@@ -435,7 +496,11 @@ mod tests {
                         draft_id: "requested".into(),
                     },
                     cursor: None,
-                    emit: Arc::new(move |f| tx.try_send(f.clone()).map_err(|_| unavailable())),
+                    emit: Arc::new(move |f| {
+                        tx.try_send(f.clone())
+                            .map(|()| None)
+                            .map_err(|_| unavailable())
+                    }),
                 };
                 let (mut client, mut server) = UnixStream::pair()?;
                 let valid = draft_event(ready, "requested", "requested", 1);

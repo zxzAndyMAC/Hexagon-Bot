@@ -154,17 +154,32 @@ async fn hex_command(state: State<'_, Desktop>, frame: ClientFrame) -> Result<Se
 }
 
 fn emit(app: &AppHandle, frame: &ServerFrame) -> Result<()> {
+    submit(app, frame, None).map(|_| ())
+}
+
+fn submit(
+    app: &AppHandle,
+    frame: &ServerFrame,
+    stream_page: Option<u64>,
+) -> Result<Option<streams::Receipt>> {
     let window = app.get_webview_window("main").ok_or_else(unavailable)?;
     let state = app.state::<Desktop>();
-    let audience = state
-        .listeners
-        .audience(state.page.load(Ordering::Acquire), events::SERVER)?;
-    state.listeners.emit(
-        &window,
-        state.page.load(Ordering::Acquire),
-        &audience,
-        frame,
-    )
+    let audience = state.listeners.audience(
+        stream_page.unwrap_or_else(|| state.page.load(Ordering::Acquire)),
+        events::SERVER,
+    )?;
+    let page = state.page.load(Ordering::Acquire);
+    if stream_page.is_some() && matches!(frame, ServerFrame::StreamEvent { .. }) {
+        state
+            .listeners
+            .submit(&window, page, &audience, frame)
+            .map(Some)
+    } else {
+        state
+            .listeners
+            .emit(&window, page, &audience, frame)
+            .map(|()| None)
+    }
 }
 
 #[tauri::command]
@@ -175,11 +190,27 @@ async fn hex_stream_subscribe(
     since_seq: Option<SafeU64>,
     subscription_id: Option<SubscriptionId>,
 ) -> Result<SubscriptionId> {
+    // W15-W2A: bind paced streams to the subscribing document. A
+    // navigation must not route a late frame to a new page's listeners.
+    let stream_page = match topic {
+        Some(StreamTopic::BrowserStatus { .. } | StreamTopic::PtyOutput { .. }) => {
+            Some(state.page.load(Ordering::Acquire))
+        }
+        None
+        | Some(
+            StreamTopic::SessionTimeline { .. }
+            | StreamTopic::ComposeDraft { .. }
+            | StreamTopic::BackendStatus
+            | StreamTopic::UsageMicroCard
+            | StreamTopic::CuaStatus { .. }
+            | StreamTopic::CuaGlobalStatus,
+        ) => None,
+    };
     state
         .streams
-        .subscribe(
+        .subscribe_with_receipt(
             state.host.clone(),
-            Arc::new(move |frame| emit(&app, frame)),
+            Arc::new(move |frame| submit(&app, frame, stream_page)),
             topic,
             since_seq,
             subscription_id,
