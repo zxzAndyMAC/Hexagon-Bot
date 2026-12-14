@@ -12,7 +12,9 @@ pub mod auth {
 }
 
 pub mod codec {
-    use hex_protocol::{ClientFrame, ExecutionHostId, PROTOCOL_VERSION, ServerFrame};
+    use hex_protocol::{
+        ClientFrame, ErrorCode, ExecutionHostId, PROTOCOL_VERSION, ProtocolError, ServerFrame,
+    };
 
     #[must_use]
     pub fn handle_frame(frame: ClientFrame) -> ServerFrame {
@@ -21,6 +23,11 @@ pub mod codec {
                 seq,
                 protocol_version: PROTOCOL_VERSION,
                 host: ExecutionHostId::LocalHost,
+            },
+            _ => ServerFrame::Error {
+                request_id: None,
+                subscription_id: None,
+                error: ProtocolError::new(ErrorCode::Unsupported, "stub codec handles ping only"),
             },
         }
     }

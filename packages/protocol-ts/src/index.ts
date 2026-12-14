@@ -1,1 +1,191 @@
+export type * from "./bindings";
+
+import type {
+  ClientFrame,
+  CommandRequest,
+  QueryRequest,
+  RequestId,
+  SafeU64,
+  ServerFrame,
+  StreamTopic,
+  SubscriptionId,
+} from "./bindings";
+
+/** Current wire protocol version (must match `hex_protocol::PROTOCOL_VERSION`). */
 export const PROTOCOL_VERSION = 1 as const;
+
+/** Minimum wire protocol version accepted by the daemon. */
+export const MIN_SUPPORTED_PROTOCOL_VERSION = 1 as const;
+
+/** D15 upper bound for all `SafeU64` wire fields (`2^53 - 1`). */
+export const MAX_SAFE_JS_INTEGER = 9_007_199_254_740_991 as const;
+
+/** Default memory tombstone undo window in milliseconds (`5s`). */
+export const MEMORY_UNDO_WINDOW_MS = 5_000 as const;
+
+const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
+  "ping",
+  "query",
+  "command",
+  "subscribe",
+  "unsubscribe",
+]);
+
+const SERVER_FRAME_TYPES = new Set<ServerFrame["type"]>([
+  "pong",
+  "query_result",
+  "command_ack",
+  "stream_event",
+  "error",
+]);
+
+/** Returns true iff `value` is a non-negative safe integer (`0 <= value <= 2^53 - 1`). */
+export function isSafeU64(value: number): value is SafeU64 {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= MAX_SAFE_JS_INTEGER
+  );
+}
+
+/** Fail-closed runtime assertion for D15 `SafeU64` wire values. */
+export function assertSafeU64(value: number, fieldName = "value"): SafeU64 {
+  if (!isSafeU64(value)) {
+    throw new RangeError(
+      `Invalid SafeU64 for ${fieldName}: expected integer in [0, ${MAX_SAFE_JS_INTEGER}], got ${String(value)}`,
+    );
+  }
+  return value;
+}
+
+/** Builds a `ping` frame. */
+export function createPingFrame(seq: number): Extract<ClientFrame, { type: "ping" }> {
+  if (!Number.isInteger(seq) || seq < 0 || seq > 0xffff_ffff) {
+    throw new RangeError(`Invalid ping seq: expected u32, got ${String(seq)}`);
+  }
+  return { type: "ping", seq };
+}
+
+/** Builds a read-only `query` channel frame. */
+export function createQueryFrame(
+  requestId: RequestId,
+  query: QueryRequest,
+): Extract<ClientFrame, { type: "query" }> {
+  return {
+    type: "query",
+    request_id: requestId,
+    query,
+  };
+}
+
+/** Builds a state-mutating `command` channel frame. */
+export function createCommandFrame(
+  requestId: RequestId,
+  command: CommandRequest,
+): Extract<ClientFrame, { type: "command" }> {
+  return {
+    type: "command",
+    request_id: requestId,
+    command,
+  };
+}
+
+/** Builds a `stream` subscription frame with optional `since_seq` incremental resume cursor. */
+export function createSubscribeFrame(
+  subscriptionId: SubscriptionId,
+  topic: StreamTopic,
+  sinceSeq?: SafeU64 | null,
+): Extract<ClientFrame, { type: "subscribe" }> {
+  const validatedSinceSeq =
+    sinceSeq === undefined || sinceSeq === null
+      ? null
+      : assertSafeU64(sinceSeq, "since_seq");
+  return {
+    type: "subscribe",
+    subscription_id: subscriptionId,
+    topic,
+    since_seq: validatedSinceSeq,
+  };
+}
+
+/** Builds a `stream` unsubscribe frame. */
+export function createUnsubscribeFrame(
+  subscriptionId: SubscriptionId,
+): Extract<ClientFrame, { type: "unsubscribe" }> {
+  return {
+    type: "unsubscribe",
+    subscription_id: subscriptionId,
+  };
+}
+
+/** Runtime envelope check for `ClientFrame`. */
+export function isClientFrame(value: unknown): value is ClientFrame {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.type === "string" &&
+    CLIENT_FRAME_TYPES.has(candidate.type as ClientFrame["type"])
+  );
+}
+
+/** Runtime envelope check for `ServerFrame`. */
+export function isServerFrame(value: unknown): value is ServerFrame {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  if (
+    typeof candidate.type !== "string" ||
+    !SERVER_FRAME_TYPES.has(candidate.type as ServerFrame["type"])
+  ) {
+    return false;
+  }
+  if (candidate.type === "stream_event") {
+    return typeof candidate.seq === "number" && isSafeU64(candidate.seq);
+  }
+  return true;
+}
+
+/** Serializes a strongly-typed `ClientFrame` to compact JSON wire text. */
+export function encodeClientFrame(frame: ClientFrame): string {
+  if (frame.type === "subscribe" && frame.since_seq !== undefined && frame.since_seq !== null) {
+    assertSafeU64(frame.since_seq, "since_seq");
+  }
+  return JSON.stringify(frame);
+}
+
+/** Parses and envelope-validates a `ServerFrame` from JSON wire text. */
+export function decodeServerFrame(raw: string): ServerFrame {
+  const parsed: unknown = JSON.parse(raw);
+  if (!isServerFrame(parsed)) {
+    throw new Error("Invalid ServerFrame wire payload");
+  }
+  return parsed;
+}
+
+export function isQueryResultFrame(
+  frame: ServerFrame,
+): frame is Extract<ServerFrame, { type: "query_result" }> {
+  return frame.type === "query_result";
+}
+
+export function isCommandAckFrame(
+  frame: ServerFrame,
+): frame is Extract<ServerFrame, { type: "command_ack" }> {
+  return frame.type === "command_ack";
+}
+
+export function isStreamEventFrame(
+  frame: ServerFrame,
+): frame is Extract<ServerFrame, { type: "stream_event" }> {
+  return frame.type === "stream_event";
+}
+
+export function isServerErrorFrame(
+  frame: ServerFrame,
+): frame is Extract<ServerFrame, { type: "error" }> {
+  return frame.type === "error";
+}

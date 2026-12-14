@@ -2,5 +2,6 @@
   "name": "@hexagon/protocol-ts",
   "private": true,
   "type": "module",
-  "main": "./src/index.ts"
+  "main": "./src/index.ts",
+  "types": "./src/index.ts"
 }
