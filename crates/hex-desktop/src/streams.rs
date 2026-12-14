@@ -8,12 +8,16 @@ use hex_protocol::{
     ClientFrame, ComposeDraftStreamEvent, ErrorCode, ProtocolError, SafeU64, ServerFrame,
     StreamDeltaEvent, StreamPayload, StreamTopic, SubscriptionId,
 };
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     net::UnixStream,
     sync::{Mutex, oneshot, watch},
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::timeout,
 };
 
 pub trait Source: Send + Sync + 'static {
@@ -21,18 +25,19 @@ pub trait Source: Send + Sync + 'static {
 }
 impl Source for Host {
     async fn peer(&self) -> Result<Arc<Peer>> {
-        self.peer().await
+        self.bound().await
     }
 }
 
 type Emit = Arc<dyn Fn(&ServerFrame) -> Result<()> + Send + Sync>;
 
 #[derive(Default)]
-pub struct Streams(Mutex<Registry>);
+pub struct Streams(Arc<Mutex<Registry>>);
 
 #[derive(Default)]
 struct Registry {
     active: BTreeMap<SubscriptionId, Active>,
+    retired: BTreeSet<SubscriptionId>,
     closed: bool,
 }
 
@@ -41,9 +46,11 @@ enum Phase {
     Live,
     DeliveringError,
     Done,
+    Retired,
 }
 
 struct Active {
+    peer: Arc<Peer>,
     topic: StreamTopic,
     anonymous: bool,
     since: Option<SafeU64>,
@@ -56,7 +63,7 @@ struct Active {
 // remove an entry by ID after releasing the registry lock.
 async fn finished(mut phase: watch::Receiver<Phase>) -> Result<()> {
     phase
-        .wait_for(|p| *p == Phase::Done)
+        .wait_for(|p| matches!(p, Phase::Done | Phase::Retired))
         .await
         .map(|_| ())
         .map_err(|_| unavailable())
@@ -77,20 +84,27 @@ impl Streams {
         if id.as_str().is_empty() {
             return Err(invalid());
         }
+        // Capture once, before any ID barrier. Never migrate a waiting caller.
+        let peer = host.peer().await?;
         loop {
             let mut registry = self.0.lock().await;
-            if registry.closed {
+            if registry.closed || !peer.live() {
                 return Err(unavailable());
             }
+            if registry.retired.contains(&id) {
+                return Err(conflict());
+            }
             let map = &mut registry.active;
-            map.retain(|_, a| !a.task.is_finished() && *a.phase.borrow() != Phase::Done);
             let existing = if anonymous {
                 map.iter().find(|(_, a)| a.anonymous && a.topic == topic)
             } else {
                 map.get_key_value(&id)
             };
             if let Some((key, active)) = existing {
-                if active.cancel.is_none() || *active.phase.borrow() != Phase::Live {
+                if !Arc::ptr_eq(&peer, &active.peer)
+                    || active.cancel.is_none()
+                    || *active.phase.borrow() != Phase::Live
+                {
                     let phase = active.phase.clone();
                     drop(registry);
                     finished(phase).await?;
@@ -113,13 +127,35 @@ impl Streams {
                 cursor: since,
                 emit,
             };
+            let bound = peer.clone();
+            let weak = Arc::downgrade(&self.0);
+            let key = id.clone();
             let task = tokio::spawn(async move {
-                stream.run(host, rx, &progress).await;
-                progress.send_replace(Phase::Done);
+                let end = stream.run(&bound, rx, &progress).await;
+                // Remove only this task, after its synchronous terminal emit.
+                // The notification and registry update share one lock so a
+                // woken waiter cannot reuse an ID before retirement.
+                if let Some(registry) = weak.upgrade() {
+                    let mut registry = registry.lock().await;
+                    if registry
+                        .active
+                        .get(&key)
+                        .is_some_and(|a| a.task.id() == tokio::task::id())
+                    {
+                        registry.active.remove(&key);
+                        if end == Phase::Retired {
+                            registry.retired.insert(key);
+                        }
+                    }
+                    progress.send_replace(end);
+                } else {
+                    progress.send_replace(end);
+                }
             });
             map.insert(
                 id.clone(),
                 Active {
+                    peer,
                     topic,
                     anonymous,
                     since,
@@ -130,6 +166,12 @@ impl Streams {
             );
             return Ok(id);
         }
+    }
+
+    #[cfg(test)]
+    pub async fn retired(&self, id: &SubscriptionId) -> bool {
+        let registry = self.0.lock().await;
+        !registry.active.contains_key(id) && registry.retired.contains(id)
     }
 
     pub async fn unsubscribe(&self, id: Option<SubscriptionId>) -> Result<()> {
@@ -143,7 +185,11 @@ impl Streams {
                     .find(|a| a.anonymous && a.topic == StreamTopic::UsageMicroCard),
             };
             let Some(active) = active else { return Ok(()) };
-            if let Some(cancel) = active.cancel.take() {
+            // A late unsubscribe cannot convert a lost generation into a
+            // normal cancellation and permit reuse of its retired ID.
+            if active.peer.live()
+                && let Some(cancel) = active.cancel.take()
+            {
                 let _ = cancel.send(());
             }
             active.phase.clone()
@@ -169,7 +215,7 @@ impl Streams {
 fn conflict() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Conflict,
-        "Active subscription topic or initial cursor differs",
+        "Subscription ID retired or topic/initial cursor conflicts",
     )
 }
 
@@ -181,10 +227,13 @@ struct Subscription {
 }
 
 impl Subscription {
-    async fn open(&self, source: &impl Source) -> Result<UnixStream> {
-        let mut io = source.peer().await?.connect().await?;
-        wire::send(
-            &mut io,
+    async fn open(&self, peer: &Peer) -> Result<UnixStream> {
+        let io = peer.connect().await?;
+        if !peer.live() {
+            return Err(unavailable());
+        }
+        peer.send(
+            &io,
             &ClientFrame::Subscribe {
                 subscription_id: self.id.clone(),
                 topic: self.topic.clone(),
@@ -197,76 +246,93 @@ impl Subscription {
 
     async fn run(
         mut self,
-        host: Arc<impl Source>,
+        peer: &Peer,
         mut cancel: oneshot::Receiver<()>,
         progress: &watch::Sender<Phase>,
-    ) {
-        let mut failures = 0;
-        loop {
-            let before = self.cursor;
-            let error = tokio::select! {
-                biased;
-                _ = &mut cancel => return,
-                result = self.open(host.as_ref()) => match result {
-                    Ok(mut io) => tokio::select! {
-                        biased;
-                        _ = &mut cancel => {
-                            let frame = ClientFrame::Unsubscribe{subscription_id:self.id.clone()};
-                            let _ = timeout(Duration::from_millis(150),wire::send(&mut io,&frame)).await;
-                            return;
-                        }
-                        e = self.pump(&mut io) => e,
-                    },
-                    Err(e) => e,
+    ) -> Phase {
+        let terminal = tokio::select! {
+            biased;
+            _ = &mut cancel => return Phase::Done,
+            _ = peer.ended() => Err(unavailable()),
+            result = self.open(peer) => match peer.transport(result) {
+                Ok(mut io) => tokio::select! {
+                    biased;
+                    _ = &mut cancel => {
+                        let frame = ClientFrame::Unsubscribe{subscription_id:self.id.clone()};
+                        let _ = timeout(Duration::from_millis(150),peer.send(&io,&frame)).await;
+                        return Phase::Done;
+                    }
+                    _ = peer.ended() => Err(unavailable()),
+                    response = self.pump(&mut io,peer) => response,
+                },
+                Err(e) => Err(e),
+            }
+        };
+        // A daemon resync is terminal only for this ID. On transport loss every
+        // live subscriber independently sends one local notification, never a
+        // fabricated head sequence. Keep the existing synchronous emit barrier.
+        progress.send_replace(Phase::DeliveringError);
+        let (frame, phase) = if !peer.live() {
+            if peer.ended().await == wire::End::Shutdown {
+                return Phase::Done;
+            }
+            (self.error(unavailable()), Phase::Retired)
+        } else {
+            match terminal {
+                Ok(resync) => (resync, Phase::Retired),
+                Err(e) if e.code == ErrorCode::BackendUnavailable => {
+                    (self.error(e), Phase::Retired)
                 }
-            };
-            if self.cursor != before {
-                failures = 0;
+                Err(e) => (self.error(e), Phase::Done),
             }
-            if error.code != ErrorCode::BackendUnavailable || failures >= 6 {
-                // Fence reuse through the synchronous host emit, never a JS acknowledgement.
-                progress.send_replace(Phase::DeliveringError);
-                let _ = (self.emit)(&ServerFrame::Error {
-                    request_id: None,
-                    subscription_id: Some(self.id),
-                    error,
-                });
-                return;
-            }
-            tokio::select! {
-                _ = &mut cancel => return,
-                _ = sleep(Duration::from_millis(50 << failures)) => failures += 1,
-            }
+        };
+        if (self.emit)(&frame).is_err() {
+            Phase::Retired
+        } else {
+            phase
         }
     }
 
-    async fn pump(&mut self, io: &mut UnixStream) -> ProtocolError {
+    fn error(&self, error: ProtocolError) -> ServerFrame {
+        ServerFrame::Error {
+            request_id: None,
+            subscription_id: Some(self.id.clone()),
+            error,
+        }
+    }
+
+    async fn pump(&mut self, io: &mut UnixStream, peer: &Peer) -> Result<ServerFrame> {
         loop {
-            let frame = match wire::receive(io).await {
-                Ok(frame) => frame,
-                Err(e) => return e,
-            };
+            let frame = peer.transport(wire::receive(io).await)?;
             match &frame {
                 ServerFrame::StreamEvent {
                     subscription_id,
+                    daemon_instance_epoch,
                     seq,
                     payload,
-                    ..
-                } if subscription_id == &self.id && matches_topic(&self.topic, payload) => {
+                } => {
+                    peer.check_epoch(*daemon_instance_epoch)?;
+                    if let StreamPayload::CuaGlobalStatus { snapshot } = payload {
+                        peer.check_epoch(snapshot.instance_epoch)?;
+                    }
+                    if subscription_id != &self.id || !matches_topic(&self.topic, payload) {
+                        return Err(invalid());
+                    }
                     if self.cursor.is_some_and(|last| *seq <= last) {
                         continue;
                     }
-                    if let Err(e) = (self.emit)(&frame) {
-                        return e;
-                    }
+                    (self.emit)(&frame).map_err(|_| unavailable())?;
                     self.cursor = Some(*seq);
                 }
+                ServerFrame::ResyncRequired {
+                    subscription_id, ..
+                } if subscription_id == &self.id => return Ok(frame),
                 ServerFrame::Error {
                     request_id: None,
                     subscription_id: Some(id),
                     error,
-                } if id == &self.id => return error.clone(),
-                _ => return invalid(),
+                } if id == &self.id => return Err(error.clone()),
+                _ => return Err(invalid()),
             }
         }
     }
@@ -278,6 +344,9 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload) -> bool {
     match (topic, payload) {
         (StreamTopic::UsageMicroCard, StreamPayload::UsageMicroCard { .. })
         | (StreamTopic::BackendStatus, StreamPayload::BackendUpdated { .. }) => true,
+        (StreamTopic::CuaGlobalStatus, StreamPayload::CuaGlobalStatus { snapshot }) => {
+            crate::pair::local_snapshot(snapshot)
+        }
         (StreamTopic::CuaStatus { session_id }, StreamPayload::CuaUpdated { snapshot }) => {
             snapshot.host_id.is_local()
                 && session_id
@@ -380,7 +449,11 @@ mod tests {
                         .await?;
                 }
                 server.shutdown().await?;
-                assert_eq!(stream.pump(&mut client).await.code, ErrorCode::InvalidFrame);
+                let peer = Peer::new(Default::default(), 0, zeroize::Zeroizing::new([0; 32]));
+                assert_eq!(
+                    stream.pump(&mut client, &peer).await.err().map(|e| e.code),
+                    Some(ErrorCode::InvalidFrame)
+                );
                 assert_eq!(stream.cursor, Some(1.into()));
                 assert_eq!(rx.try_recv(), Ok(valid));
                 assert!(rx.try_recv().is_err());

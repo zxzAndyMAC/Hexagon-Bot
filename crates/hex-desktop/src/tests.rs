@@ -1,8 +1,10 @@
+mod offline_sample;
+mod wire_contract;
 use super::*;
 use std::{path::PathBuf, time::Instant};
 
 #[tokio::test]
-#[ignore = "requires a trusted W1A binary in HEX_TEST_DAEMON and private HEX_TIMINGS path"]
+#[ignore = "requires a trusted W1W offline binary in HEX_TEST_DAEMON"]
 async fn real_sidecar() -> Test {
     let binary = PathBuf::from(std::env::var("HEX_TEST_DAEMON")?);
     let mut samples = Vec::new();
@@ -10,13 +12,20 @@ async fn real_sidecar() -> Test {
     for i in 0..10 {
         let home = tempfile::tempdir()?;
         let root = home.path().canonicalize()?;
-        let host = Arc::new(Host::new(root.clone(), binary.clone()));
+        let (action, mut actions) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(Host::with_driver(
+            root.clone(),
+            binary.clone(),
+            Arc::new(move |a| {
+                let _ = action.send(a);
+            }),
+        ));
         let start = Instant::now();
         let (first, second) = tokio::join!(host.peer(), host.peer());
         let peer = first.map_err(|e| format!("{e:?}"))?;
         report.push(format!("ready {i} {:?} pid {}", start.elapsed(), peer.pid));
         report.push(format!(
-            "setup/spawn/wait/auth/ping {:?}",
+            "setup/spawn/wait/auth/ping+snapshot+info+first {:?}",
             host.phases().await.ok_or("missing phases")?
         ));
         assert!(Arc::ptr_eq(&peer, &second.map_err(|_| "second")?));
@@ -30,11 +39,11 @@ async fn real_sidecar() -> Test {
             })
         ));
         assert_eq!(foreign.stop().await, Ok(()));
-        let wrong = Peer {
-            run: peer.run.clone(),
-            pid: peer.pid,
-            key: wire::random().map_err(|_| "rng")?,
-        };
+        let wrong = Peer::new(
+            peer.run.clone(),
+            peer.pid,
+            wire::random().map_err(|_| "rng")?,
+        );
         assert!(matches!(
             wrong.connect().await,
             Err(ProtocolError {
@@ -45,39 +54,80 @@ async fn real_sidecar() -> Test {
 
         let mut io = peer.connect().await.map_err(|e| format!("{e:?}"))?;
         for _ in 0..100 {
-            samples.push(host::ping_on(&mut io).await.map_err(|e| format!("{e:?}"))?);
+            let (duration, epoch) = host::ping_on(&mut io).await.map_err(|e| format!("{e:?}"))?;
+            assert_eq!(epoch, peer.epoch);
+            samples.push(duration);
         }
         drop(io);
-        let rejected = Lane::Command.call(&peer, &bridge::emergency()).await;
+        let snapshot = ClientFrame::Query {
+            request_id: "idle".into(),
+            query: QueryRequest::CuaGlobalSnapshot,
+        };
+        assert!(
+            matches!(Lane::Query.call(&peer,&snapshot).await,Ok(ServerFrame::QueryResult{
+            result:QueryResponse::CuaGlobalSnapshot{snapshot},..
+        }) if snapshot.active_run_count==0 && snapshot.active_runs.is_empty())
+        );
+        let status = ClientFrame::Query {
+            request_id: "logs".into(),
+            query: QueryRequest::DebugLogStatus,
+        };
         assert!(matches!(
-            rejected,
-            Err(ProtocolError {
-                code: ErrorCode::Unsupported,
+            Lane::Query.call(&peer, &status).await,
+            Ok(ServerFrame::QueryResult {
+                result: QueryResponse::DebugLogStatus { .. },
                 ..
             })
         ));
+        let stop = Lane::Command.call(&peer, &bridge::emergency()).await;
+        report.push(format!("idle stop {stop:?}"));
+        assert!(
+            matches!(
+                stop,
+                Ok(ServerFrame::CommandAck {
+                    result: CommandResponse::CuaEmergencyStopped { ref ack },
+                    ..
+                }) if ack.outcome == CuaStopOutcome::Rejected && ack.affected_run_count == 0
+            ),
+            "unexpected idle response {stop:?}"
+        );
         let streams = streams::Streams::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let emit =
             Arc::new(move |frame: &ServerFrame| tx.send(frame.clone()).map_err(|_| unavailable()));
         let id = streams
-            .subscribe(host.clone(), emit, None, None, None)
+            .subscribe(
+                host.clone(),
+                emit,
+                Some(StreamTopic::CuaGlobalStatus),
+                None,
+                None,
+            )
             .await
             .map_err(|_| "subscribe")?;
         assert!(
-            matches!(timeout(wire::LIMIT,rx.recv()).await?,Some(ServerFrame::Error{
-            subscription_id:Some(key),error:ProtocolError{code:ErrorCode::Unsupported,..},..}) if key==id)
+            matches!(timeout(wire::LIMIT,rx.recv()).await?,Some(ServerFrame::StreamEvent{
+            subscription_id:key,daemon_instance_epoch,payload:StreamPayload::CuaGlobalStatus{snapshot},..})
+            if key==id && daemon_instance_epoch==peer.epoch && snapshot.instance_epoch==peer.epoch
+                && snapshot.active_run_count==0 && snapshot.active_runs.is_empty())
         );
+        assert_eq!(streams.unsubscribe(Some(id)).await, Ok(()));
         streams.close().await;
         host.stop().await.map_err(|e| format!("{e:?}"))?;
         assert!(!peer.run.join("daemon.sock").exists());
+        assert!(
+            actions.try_recv().is_err(),
+            "idle monitor dispatched a shortcut action"
+        );
     }
     samples.sort();
     report.push(format!(
         "ping p50 {:?} p95 {:?} p99 {:?} max {:?}",
         samples[499], samples[949], samples[989], samples[999]
     ));
-    fs::write(std::env::var("HEX_TIMINGS")?, report.join("\n"))?;
+    if let Ok(path) = std::env::var("HEX_TIMINGS") {
+        fs::write(path, report.join("\n"))?;
+    }
     Ok(())
 }
 
@@ -117,11 +167,11 @@ fn mock() -> Test<Arc<Mock>> {
     let path = run.join("daemon.sock");
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let peer = Arc::new(Peer {
+    let peer = Arc::new(Peer::new(
         run,
-        pid: std::process::id(),
-        key: wire::random().map_err(|_| "rng")?,
-    });
+        std::process::id(),
+        wire::random().map_err(|_| "rng")?,
+    ));
     Ok(Arc::new(Mock {
         _temp: temp,
         listener,
@@ -131,6 +181,11 @@ fn mock() -> Test<Arc<Mock>> {
 
 impl Mock {
     async fn accept(&self, valid: bool) -> Test<UnixStream> {
+        let (mut io, proof) = self.pending_proof(valid).await?;
+        io.write_all(&proof).await?;
+        Ok(io)
+    }
+    async fn pending_proof(&self, valid: bool) -> Test<(UnixStream, Vec<u8>)> {
         let (mut io, _) = timeout(wire::LIMIT, self.listener.accept()).await??;
         let nonce = getrandom::u64()
             .map_err(|_| "nonce")?
@@ -152,8 +207,7 @@ impl Mock {
         if !valid {
             tag[0] ^= 1;
         }
-        io.write_all(&tag).await?;
-        Ok(io)
+        Ok((io, tag.to_vec()))
     }
 }
 
@@ -369,7 +423,7 @@ async fn slow_write_does_not_block_query_or_emergency() -> Test {
             .await
         });
         reply?;
-        ping.push(sample.map_err(|_| "pong")?);
+        ping.push(sample.map_err(|_| "pong")?.0);
     }
     ping.sort();
     if let Ok(path) = std::env::var("HEX_MOCK_TIMINGS") {
@@ -514,7 +568,7 @@ async fn subscribed(
 }
 
 #[tokio::test]
-async fn independent_resumption_cancellation_and_deduplication() -> Test {
+async fn independent_cancellation_and_deduplication() -> Test {
     let m = mock()?;
     let streams = streams::Streams::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -563,10 +617,6 @@ async fn independent_resumption_cancellation_and_deduplication() -> Test {
     send(&mut second, &draft(&b, 0)).await?;
     send(&mut second, &draft(&b, 12)).await?;
     assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(draft(&b, 12)));
-    drop(first);
-    let mut first = subscribed(&m, &a, StreamTopic::UsageMicroCard, Some(7.into())).await?;
-    drop(second);
-    let mut second = subscribed(&m, &b, topic, Some(12.into())).await?;
     send(&mut first, &tick(&a, 7)).await?;
     send(&mut first, &tick(&a, 8)).await?;
     assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&a, 8)));
@@ -587,10 +637,11 @@ async fn independent_resumption_cancellation_and_deduplication() -> Test {
 }
 
 #[tokio::test]
-async fn delivery_failure_preserves_cursor_and_rejection_is_terminal() -> Test {
+async fn delivery_failure_ends_only_one_stream_and_rejection_is_terminal() -> Test {
     let m = mock()?;
     let streams = streams::Streams::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tx2 = tx.clone();
     let emit = Arc::new(move |frame: &ServerFrame| {
         if matches!(frame, ServerFrame::StreamEvent{seq,..} if seq.get()==2) {
             return Err(unavailable());
@@ -603,9 +654,41 @@ async fn delivery_failure_preserves_cursor_and_rejection_is_terminal() -> Test {
         .map_err(|_| "subscribe")?;
     let mut io = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
     send(&mut io, &tick(&id, 1)).await?;
-    send(&mut io, &tick(&id, 2)).await?;
+    let mut batch = wire::encode(&tick(&id, 2)).map_err(|_| "failed delivery")?;
+    batch.extend(wire::encode(&tick(&id, 3)).map_err(|_| "tail")?);
+    io.write_all(&batch).await?;
     assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&id, 1)));
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(lost(&id)));
+    assert!(m.peer.live());
+    let emit = Arc::new(move |f: &ServerFrame| tx2.send(f.clone()).map_err(|_| unavailable()));
+    // No subsequent subscribe may be required to reap the failed task.
+    assert_eq!(streams.unsubscribe(Some(id.clone())).await, Ok(()));
+    assert!(streams.retired(&id).await);
+    assert!(rx.try_recv().is_err());
+    assert!(matches!(
+        streams
+            .subscribe(m.clone(), emit.clone(), None, None, Some(id.clone()))
+            .await,
+        Err(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    assert_eq!(timeout(wire::LIMIT, io.read(&mut [0])).await??, 0);
+    let id = streams
+        .subscribe(
+            m.clone(),
+            emit,
+            None,
+            Some(1.into()),
+            Some("replacement".into()),
+        )
+        .await
+        .map_err(|_| "replacement")?;
     let mut resumed = subscribed(&m, &id, StreamTopic::UsageMicroCard, Some(1.into())).await?;
+    send(&mut resumed, &tick(&id, 1)).await?;
+    send(&mut resumed, &tick(&id, 3)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&id, 3)));
     send(&mut resumed, &"Rejected").await?;
     assert!(
         matches!(timeout(wire::LIMIT,rx.recv()).await?,Some(ServerFrame::Error{
@@ -718,14 +801,7 @@ async fn wrong_topic_or_id_ends_subscription() -> Test {
 #[test]
 fn command_saturation_preserves_read_and_emergency_capacity() -> Test {
     let host = Arc::new(Host::new(PathBuf::new(), PathBuf::new()));
-    let state = Desktop::new(
-        host,
-        Shortcut {
-            manager: None,
-            registered: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-        },
-    );
+    let state = Desktop::new(host, Shortcut::default());
     let _full = state.commands.try_acquire_many(8)?;
     assert!(matches!(
         state.permit(&command()),
@@ -774,7 +850,7 @@ fn press_with_slot(
             id: shortcut::chord().id(),
             state: global_hotkey::HotKeyState::Pressed,
         },
-        host,
+        host.current().ok().map(monitor::Lease::test),
         slots,
         move |started, frame| {
             let _ = tx.send((started, frame));
@@ -786,7 +862,7 @@ fn press_with_slot(
             id: shortcut::chord().id(),
             state: global_hotkey::HotKeyState::Released,
         },
-        host,
+        host.current().ok().map(monitor::Lease::test),
         slots,
         |_, _| {},
     );
@@ -849,7 +925,14 @@ async fn no_cold_start_or_late_delivery_on_key() -> Test {
 async fn correlation_requires_matching_operation_and_entity() -> Test {
     let m = mock()?;
     let stale = stop_ack("old-session".into(), CuaRunState::PausedForDecision);
-    let wrong_state = stop_ack("stop".into(), CuaRunState::Idle);
+    let mut wrong_scope = stop_ack("stop".into(), CuaRunState::PausedForDecision);
+    if let ServerFrame::CommandAck {
+        result: CommandResponse::CuaEmergencyStopped { ack },
+        ..
+    } = &mut wrong_scope
+    {
+        ack.scope = CuaStopScope::SessionOnly;
+    }
     let stop = ClientFrame::Command {
         request_id: "stop".into(),
         command: CommandRequest::EmergencyStopCua { session_id: None },
@@ -881,7 +964,7 @@ async fn correlation_requires_matching_operation_and_entity() -> Test {
             },
         ),
         (stop.clone(), stale),
-        (stop, wrong_state),
+        (stop, wrong_scope),
         (
             ClientFrame::Command {
                 request_id: "cancel".into(),
@@ -917,36 +1000,38 @@ async fn correlation_requires_matching_operation_and_entity() -> Test {
 }
 
 #[tokio::test]
-async fn stream_handshake_eof_reauthenticates_bad_proof_stops() -> Test {
+async fn stream_handshake_eof_invalidates_bad_proof_stops() -> Test {
     let m = mock()?;
     let streams = streams::Streams::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     let emit = Arc::new(move |f: &ServerFrame| tx.try_send(f.clone()).map_err(|_| unavailable()));
     let id = streams
-        .subscribe(m.clone(), emit, None, None, None)
+        .subscribe(m.clone(), emit.clone(), None, None, None)
         .await
         .map_err(|_| "subscribe")?;
     let mut first = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
     send(&mut first, &tick(&id, 42)).await?;
     assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&id, 42)));
     drop(first);
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(lost(&id)));
+    let m = mock()?;
+    let id = streams
+        .subscribe(m.clone(), emit.clone(), None, None, None)
+        .await
+        .map_err(|_| "new")?;
     let (mut cut, _) = timeout(wire::LIMIT, m.listener.accept()).await??;
     cut.write_all(&[1; 32]).await?;
     cut.read_exact(&mut [0; 64]).await?;
     drop(cut);
-    drop(subscribed(&m, &id, StreamTopic::UsageMicroCard, Some(42.into())).await?);
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(lost(&id)));
+    let m = mock()?;
+    let id = streams
+        .subscribe(m.clone(), emit, None, None, None)
+        .await
+        .map_err(|_| "proof")?;
     let mut forged = m.accept(false).await?;
     assert_eq!(forged.read(&mut [0]).await?, 0);
-    assert!(matches!(
-        timeout(wire::LIMIT, rx.recv()).await?,
-        Some(ServerFrame::Error {
-            error: ProtocolError {
-                code: ErrorCode::Unauthorized,
-                ..
-            },
-            ..
-        })
-    ));
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(lost(&id)));
     assert!(
         timeout(Duration::from_millis(150), m.listener.accept())
             .await
@@ -1483,4 +1568,12 @@ async fn load_session_checks_every_entry_and_nested_trace() -> Test {
         }
     }
     Ok(())
+}
+
+fn lost(id: &SubscriptionId) -> ServerFrame {
+    ServerFrame::Error {
+        subscription_id: Some(id.clone()),
+        request_id: None,
+        error: unavailable(),
+    }
 }

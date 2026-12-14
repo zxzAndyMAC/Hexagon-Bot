@@ -1,9 +1,11 @@
 use crate::{
-    Result, denied, unavailable,
+    Result, denied,
+    monitor::{Driver, Feed},
+    unavailable,
     wire::{self, Peer, metadata},
 };
 use hex_protocol::{
-    ClientFrame, ErrorCode, ExecutionHostId, PROTOCOL_VERSION, ProtocolError, ServerFrame,
+    ClientFrame, ErrorCode, ExecutionHostId, PROTOCOL_VERSION, ProtocolError, SafeU64, ServerFrame,
 };
 use nix::unistd::geteuid;
 use std::{
@@ -20,16 +22,18 @@ use std::{
 };
 use tokio::{
     net::UnixStream,
-    sync::Mutex,
+    sync::{Mutex, watch},
     time::{sleep, timeout},
 };
 
 pub struct Host {
+    driver: Driver,
     home: PathBuf,
     binary: PathBuf,
     managed: Mutex<Option<Managed>>,
-    closing: AtomicBool,
-    // Only published after mutual authentication and a matching Pong.
+    closing: watch::Sender<bool>,
+    initialized: AtomicBool,
+    // Published after mutual proof, version/epoch checks and the first global event.
     pub ready: tokio::sync::watch::Sender<Option<Arc<Peer>>>,
 }
 
@@ -120,17 +124,24 @@ async fn vacant(run: &Path) -> Result<()> {
 }
 
 impl Host {
+    #[cfg(test)]
     pub fn new(home: PathBuf, binary: PathBuf) -> Self {
+        Self::with_driver(home, binary, Arc::new(|_| {}))
+    }
+
+    pub fn with_driver(home: PathBuf, binary: PathBuf, driver: Driver) -> Self {
         Self {
+            driver,
             home,
             binary,
             managed: Mutex::new(None),
-            closing: AtomicBool::new(false),
+            closing: watch::channel(false).0,
+            initialized: AtomicBool::new(false),
             ready: tokio::sync::watch::channel(None).0,
         }
     }
 
-    async fn launch(&self) -> Result<Managed> {
+    async fn launch(&self) -> Result<(Managed, UnixStream)> {
         #[cfg(test)]
         let start = Instant::now();
         let run = prepare(&self.home)?;
@@ -151,16 +162,13 @@ impl Host {
             .arg(&run)
             .current_dir(dir)
             .env_clear()
+            .env("HOME", &self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| unavailable())?;
-        let peer = Arc::new(Peer {
-            run,
-            pid: child.id(),
-            key,
-        });
+        let peer = Arc::new(Peer::new(run, child.id(), key));
         let mut owned = Managed {
             child,
             peer,
@@ -180,7 +188,7 @@ impl Host {
             .write_all(owned.peer.key.as_ref())
             .map_err(|_| unavailable())?;
         loop {
-            if self.closing.load(Ordering::Acquire)
+            if *self.closing.borrow()
                 || owned.child.try_wait().map_err(|_| unavailable())?.is_some()
             {
                 return Err(unavailable());
@@ -190,10 +198,9 @@ impl Host {
                 #[cfg(test)]
                 let connecting = Instant::now();
                 match owned.peer.connect().await {
-                    Ok(mut io) => {
+                    Ok(io) => {
                         #[cfg(test)]
                         let connected = Instant::now();
-                        ping_on(&mut io).await?;
                         #[cfg(test)]
                         {
                             owned.phases = [
@@ -201,10 +208,10 @@ impl Host {
                                 spawned - spawning,
                                 connecting - spawned,
                                 connected - connecting,
-                                connected.elapsed(),
+                                Duration::ZERO,
                             ];
                         }
-                        return Ok(owned);
+                        return Ok((owned, io));
                     }
                     Err(e) if e.code == ErrorCode::BackendUnavailable => (),
                     Err(e) => return Err(e),
@@ -214,29 +221,140 @@ impl Host {
         }
     }
 
+    async fn bootstrap(&self) -> Result<(Managed, Feed)> {
+        let (mut owned, io) = self.launch().await?;
+        #[cfg(test)]
+        let connected = Instant::now();
+        let (epoch, feed) = Feed::open(io).await?;
+        Arc::get_mut(&mut owned.peer).ok_or_else(unavailable)?.epoch = epoch;
+        #[cfg(test)]
+        {
+            owned.phases[4] = connected.elapsed();
+        }
+        Ok((owned, feed))
+    }
+
+    // Test the typed lanes against an incomplete offline sidecar without
+    // publishing a ready generation or enabling application commands.
+    #[cfg(test)]
+    pub async fn sample(&self) -> Result<Arc<Peer>> {
+        let (mut owned, mut io) = timeout(wire::LIMIT, self.launch())
+            .await
+            .map_err(|_| unavailable())??;
+        let (_, epoch) = ping_on(&mut io).await?;
+        Arc::get_mut(&mut owned.peer).ok_or_else(unavailable)?.epoch = epoch;
+        let peer = owned.peer.clone();
+        *self.managed.lock().await = Some(owned);
+        Ok(peer)
+    }
+
     // Only creation/reaping is serialized. No RPC or stream holds this lock.
     pub async fn peer(&self) -> Result<Arc<Peer>> {
         let mut slot = self.managed.lock().await;
-        if self.closing.load(Ordering::Acquire) {
+        if *self.closing.borrow() {
             return Err(unavailable());
         }
-        if let Some(m) = slot.as_mut()
+        let feed = if let Some(m) = slot.as_mut()
             && m.child.try_wait().map_err(|_| unavailable())?.is_none()
         {
-            return Ok(m.peer.clone());
-        }
-        *slot = None;
-        self.ready.send_replace(None);
-        let managed = timeout(wire::LIMIT, self.launch())
-            .await
-            .map_err(|_| unavailable())??;
-        if self.closing.load(Ordering::Acquire) {
+            if m.peer.live() {
+                return Ok(m.peer.clone());
+            }
+            // Same owned child, new proof, local generation and subscription.
+            self.ready.send_replace(None);
+            let mut next = Peer::new(m.peer.run.clone(), m.peer.pid, m.peer.key.clone());
+            let (epoch, feed) = Feed::open(next.connect().await?).await?;
+            next.epoch = epoch;
+            m.peer = Arc::new(next);
+            feed
+        } else {
+            if let Some(old) = slot.take() {
+                old.peer.end(wire::End::Lost);
+            }
+            self.ready.send_replace(None);
+            let (managed, feed) = timeout(wire::LIMIT, self.bootstrap())
+                .await
+                .map_err(|_| unavailable())??;
+            *slot = Some(managed);
+            feed
+        };
+        if *self.closing.borrow() {
             return Err(unavailable());
         }
-        let peer = managed.peer.clone();
-        *slot = Some(managed);
+        let peer = slot.as_ref().ok_or_else(unavailable)?.peer.clone();
+        self.initialized.store(true, Ordering::Release);
         self.ready.send_replace(Some(peer.clone()));
+        drop(tokio::spawn(feed.follow(peer.clone(), self.driver.clone())));
         Ok(peer)
+    }
+
+    pub async fn bound(&self) -> Result<Arc<Peer>> {
+        let ready = self.ready.borrow().clone();
+        match ready {
+            Some(peer) if peer.live() => Ok(peer),
+            // Only the first launch may be joined. Never queue an earlier
+            // generation's UI request across a reconnect.
+            None if !self.initialized.load(Ordering::Acquire) => self.peer().await,
+            _ => Err(unavailable()),
+        }
+    }
+
+    pub fn current(&self) -> Result<Arc<Peer>> {
+        self.ready
+            .borrow()
+            .clone()
+            .filter(|p| p.live())
+            .ok_or_else(unavailable)
+    }
+
+    pub async fn supervise(&self) {
+        let mut shutdown = self.closing.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|closing|*closing) => (),
+            _ = self.reconnect_loop() => (),
+        }
+    }
+
+    async fn reconnect_loop(&self) {
+        let mut delay = 50;
+        loop {
+            if let Ok(peer) = self.peer().await {
+                let since = Instant::now();
+                loop {
+                    tokio::select! {
+                        _=peer.ended()=>break,
+                        _=sleep(Duration::from_millis(200))=>self.reap(),
+                    }
+                }
+                if since.elapsed() >= wire::LIMIT {
+                    delay = 50;
+                }
+            }
+            sleep(Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(3200);
+        }
+    }
+
+    // A controllable child exercises ownership/reaping with an independent
+    // same-process mock UDS. Its PID is never used as a socket credential.
+    #[cfg(test)]
+    pub async fn test_child(&self, peer: Arc<Peer>) -> std::io::Result<std::process::ChildStdin> {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("child stdin"))?;
+        *self.managed.lock().await = Some(Managed {
+            child,
+            peer: peer.clone(),
+            phases: [Duration::ZERO; 5],
+        });
+        self.ready.send_replace(Some(peer));
+        Ok(input)
     }
 
     #[cfg(test)]
@@ -244,24 +362,31 @@ impl Host {
         self.managed.lock().await.as_ref().map(|m| m.phases)
     }
 
-    // Transport failures do not prove inactivity. Release only on process exit.
     pub fn reap(&self) {
         if let Ok(mut slot) = self.managed.try_lock()
             && let Some(m) = slot.as_mut()
             && matches!(m.child.try_wait(), Ok(Some(_)))
         {
+            m.peer.end(wire::End::Lost);
             *slot = None;
             self.ready.send_replace(None);
         }
     }
 
+    pub fn begin_close(&self) {
+        self.closing.send_replace(true);
+        if let Some(peer) = self.ready.borrow().as_ref() {
+            peer.end(wire::End::Shutdown);
+        }
+    }
     pub async fn stop(&self) -> Result<()> {
-        self.closing.store(true, Ordering::Release);
+        self.begin_close();
         let managed = self.managed.lock().await.take();
         self.ready.send_replace(None);
         let Some(mut managed) = managed else {
             return Ok(());
         };
+        managed.peer.end(wire::End::Shutdown);
         if managed
             .child
             .try_wait()
@@ -288,11 +413,20 @@ impl Host {
 }
 
 pub async fn ping(peer: &Peer) -> Result<Duration> {
-    let mut io = peer.connect().await?;
-    ping_on(&mut io).await
+    let result = async {
+        let mut io = peer.connect().await?;
+        let (elapsed, epoch) = ping_on(&mut io).await?;
+        peer.check_epoch(epoch)?;
+        Ok(elapsed)
+    }
+    .await;
+    if result.is_err() {
+        peer.end(wire::End::Lost);
+    }
+    result
 }
 
-pub async fn ping_on(io: &mut UnixStream) -> Result<Duration> {
+pub async fn ping_on(io: &mut UnixStream) -> Result<(Duration, SafeU64)> {
     let seq = getrandom::u32().map_err(|_| denied())?;
     let start = Instant::now();
     wire::send(io, &ClientFrame::Ping { seq }).await?;
@@ -304,8 +438,8 @@ pub async fn ping_on(io: &mut UnixStream) -> Result<Duration> {
             seq: echo,
             protocol_version: PROTOCOL_VERSION,
             host: ExecutionHostId::LocalHost,
-            ..
-        } if echo == seq => Ok(start.elapsed()),
+            daemon_instance_epoch,
+        } if echo == seq => Ok((start.elapsed(), daemon_instance_epoch)),
         ServerFrame::Pong {
             protocol_version, ..
         } if protocol_version != PROTOCOL_VERSION => Err(ProtocolError::new(

@@ -1,8 +1,15 @@
 //! Correlate wire variants and echoed identities only. No reducer or permission inference.
 use hex_protocol::{
-    BackendId, CommandRequest as C, CommandResponse as A, CuaRunState, GuideAction as G,
+    BackendId, CommandRequest as C, CommandResponse as A, CuaStopScope, GuideAction as G,
     GuideResult as R, QueryRequest as Q, QueryResponse as S, TimelineEntryKind, WorkspaceScope,
 };
+
+pub fn local_snapshot(snapshot: &hex_protocol::CuaGlobalSnapshot) -> bool {
+    snapshot
+        .active_runs
+        .iter()
+        .all(|run| run.host_id.is_local())
+}
 
 pub fn query(q: &Q, s: &S) -> bool {
     match (q, s) {
@@ -29,7 +36,9 @@ pub fn query(q: &Q, s: &S) -> bool {
                     .as_ref()
                     .is_none_or(|r| r.host_id.is_local() && session_id == &r.session_id)
         }
-        (Q::ListBots, S::BotList { .. })
+        (Q::CuaGlobalSnapshot, S::CuaGlobalSnapshot { snapshot }) => local_snapshot(snapshot),
+        (Q::DebugLogStatus, S::DebugLogStatus { .. })
+        | (Q::ListBots, S::BotList { .. })
         | (Q::ListGroups, S::GroupList { .. })
         | (Q::ListFallbackChains, S::FallbackChainList { .. }) => true,
         (Q::GetBot { bot_id }, S::BotDetail { bot }) => bot_id == &bot.bot_id,
@@ -221,9 +230,32 @@ pub fn command(c: &C, a: &A) -> bool {
         (C::ControlCuaRun { cua_run_id, .. }, A::CuaControlAck { snapshot }) => {
             snapshot.host_id.is_local() && cua_run_id == &snapshot.cua_run_id
         }
-        (C::EmergencyStopCua { .. }, A::CuaEmergencyStopped { ack }) => {
-            ack.state == CuaRunState::PausedForDecision
+        (C::EmergencyStopCua { session_id }, A::CuaEmergencyStopped { ack }) => {
+            session_id == &ack.session_id
+                && ack.scope
+                    == if session_id.is_some() {
+                        CuaStopScope::SessionOnly
+                    } else {
+                        CuaStopScope::LocalCuaAndBrowserWriteLeases
+                    }
         }
+        (
+            C::AckCuaShortcutReady {
+                instance_epoch,
+                request_id,
+                registered,
+            },
+            A::CuaShortcutAcked {
+                instance_epoch: epoch,
+                request_id: echoed,
+                registered: actual,
+            },
+        ) => instance_epoch == epoch && request_id == echoed && registered == actual,
+        (C::SetDebugLogging { enabled }, A::DebugLoggingUpdated { enabled: actual }) => {
+            enabled == actual
+        }
+        (C::ExportDebugBundle { .. }, A::DebugBundleExported { redacted: true, .. })
+        | (C::ClearDebugLogs { .. }, A::DebugLogsCleared { .. }) => true,
         _ => false,
     }
 }

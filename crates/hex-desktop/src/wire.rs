@@ -1,6 +1,6 @@
 //! P1 mutual authentication and framing. No frame leaves the host before server proof.
 use crate::{Result, denied, invalid, unavailable};
-use hex_protocol::{ClientFrame, ErrorCode, ProtocolError, ServerFrame};
+use hex_protocol::{ClientFrame, ErrorCode, ProtocolError, SafeU64, ServerFrame};
 use hmac::{Hmac, KeyInit, Mac};
 use nix::unistd::geteuid;
 use serde::{Deserialize, Serialize};
@@ -63,13 +63,133 @@ pub fn verify_peer(uid: u32, pid: Option<i32>, owner: u32) -> Result<()> {
     Ok(())
 }
 
+// One uninterrupted period of activity. New requests during that period
+// keep the same cycle, whereas idle permanently retires it.
+pub struct Cycle(tokio::sync::watch::Sender<bool>);
+
+impl Cycle {
+    pub fn new() -> Self {
+        Self(tokio::sync::watch::channel(true).0)
+    }
+
+    pub fn active(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub fn retire(&self) -> bool {
+        self.0.send_replace(false)
+    }
+
+    pub async fn retired(&self) {
+        let mut state = self.0.subscribe();
+        let _ = state.wait_for(|active| !*active).await;
+    }
+}
+
 pub struct Peer {
     pub run: std::path::PathBuf,
     pub pid: u32,
     pub key: Secret,
+    pub epoch: SafeU64,
+    ended: tokio::sync::watch::Sender<Option<End>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Lost,
+    Shutdown,
 }
 
 impl Peer {
+    pub fn new(run: std::path::PathBuf, pid: u32, key: Secret) -> Self {
+        Self {
+            run,
+            pid,
+            key,
+            epoch: SafeU64::ZERO,
+            ended: tokio::sync::watch::channel(None).0,
+        }
+    }
+
+    // Each authenticated generation owns a one-way cancellation signal. A late
+    // failure on an old socket can never invalidate its replacement.
+    pub fn end(&self, why: End) {
+        self.ended.send_if_modified(|state| {
+            if state.is_some() {
+                return false;
+            }
+            *state = Some(why);
+            true
+        });
+    }
+
+    pub fn live(&self) -> bool {
+        self.ended.borrow().is_none()
+    }
+
+    pub async fn ended(&self) -> End {
+        let mut state = self.ended.subscribe();
+        loop {
+            if let Some(reason) = *state.borrow_and_update() {
+                return reason;
+            }
+            if state.changed().await.is_err() {
+                return End::Shutdown;
+            }
+        }
+    }
+
+    // The watch read guards exclude end()/retire() for exactly one
+    // nonblocking system call. Never carry a guard across a readiness wait.
+    // Recheck on *each* fragment. None means the right to write was lost.
+    pub fn try_live_write(
+        &self,
+        cycle: Option<&Cycle>,
+        write: impl FnOnce() -> std::io::Result<usize>,
+    ) -> Option<std::io::Result<usize>> {
+        let generation = self.ended.borrow();
+        let activity = cycle.map(|c| c.0.borrow());
+        if generation.is_some() || activity.as_deref() == Some(&false) {
+            return None;
+        }
+        Some(write())
+    }
+
+    pub async fn send(&self, io: &UnixStream, frame: &ClientFrame) -> Result<()> {
+        let data = encode(frame)?;
+        timeout(LIMIT, async {
+            let mut remaining = data.as_slice();
+            while !remaining.is_empty() {
+                io.writable().await.map_err(|_| unavailable())?;
+                match self.try_live_write(None, || io.try_write(remaining)) {
+                    Some(Ok(0)) | None => return Err(unavailable()),
+                    Some(Ok(n)) => remaining = &remaining[n..],
+                    Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Some(Err(_)) => return Err(unavailable()),
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    pub fn check_epoch(&self, epoch: SafeU64) -> Result<()> {
+        if epoch != self.epoch {
+            self.end(End::Lost);
+            return Err(invalid());
+        }
+        self.live().then_some(()).ok_or_else(unavailable)
+    }
+
+    pub fn transport<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(&result, Err(e) if matches!(e.code, ErrorCode::BackendUnavailable | ErrorCode::Unauthorized))
+        {
+            self.end(End::Lost);
+        }
+        result
+    }
+
     pub async fn connect(&self) -> Result<UnixStream> {
         timeout(LIMIT, async {
             let id = endpoint(&self.run)?.ok_or_else(unavailable)?;
@@ -146,7 +266,7 @@ pub async fn send(io: &mut UnixStream, frame: &ClientFrame) -> Result<()> {
         .map_err(|_| unavailable())?
 }
 
-async fn read(io: &mut UnixStream) -> Result<Vec<u8>> {
+async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
     // An idle subscription may be silent. Bound time from the first byte onward.
     let first = io.read_u8().await.map_err(|_| unavailable())?;
     timeout(LIMIT, async {
@@ -166,7 +286,7 @@ async fn read(io: &mut UnixStream) -> Result<Vec<u8>> {
     .map_err(|_| unavailable())?
 }
 
-pub async fn receive(io: &mut UnixStream) -> Result<ServerFrame> {
+pub async fn receive(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<ServerFrame> {
     let data = read(io).await?;
     if let Ok(ControlReply::Rejected) = serde_json::from_slice(&data) {
         return Err(ProtocolError::new(
