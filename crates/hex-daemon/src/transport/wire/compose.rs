@@ -1,0 +1,257 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+
+mod generator;
+pub(in crate::transport) use generator::Generator;
+pub(super) use generator::recover;
+#[derive(Serialize, Deserialize, Default, PartialEq, Eq)]
+enum Status {
+    #[default]
+    Ready,
+    Generating,
+    Failed,
+}
+#[derive(Serialize, Deserialize)]
+struct Draft {
+    draft_id: DraftId,
+    kind: ComposeDraftKind,
+    scope: Option<WorkspaceScopeId>,
+    confirmed: Option<(String, A)>,
+    #[serde(default)]
+    status: Status,
+}
+record!(Draft, DraftId, draft_id);
+
+// A provider adapter may generate a proposal, never perform a save. Human
+// edits and model output both cross the same validation at confirmation.
+trait Composer {
+    fn propose(
+        &self,
+        id: DraftId,
+        prompt: &str,
+        kind: ComposeDraftKind,
+        slots: Vec<FallbackSlot>,
+    ) -> Result<AssemblyDraft>;
+}
+struct Offline;
+impl Composer for Offline {
+    fn propose(
+        &self,
+        id: DraftId,
+        prompt: &str,
+        kind: ComposeDraftKind,
+        slots: Vec<FallbackSlot>,
+    ) -> Result<AssemblyDraft> {
+        let title: String = prompt.trim().chars().take(22).collect();
+        let mut bots = vec![];
+        let roles: &[&str] = if kind == ComposeDraftKind::Group {
+            &["Lead", "Reviewer"]
+        } else {
+            &["Assistant"]
+        };
+        for role in roles {
+            bots.push(BotDraft {
+                temp_id: fresh(),
+                display_name: format!("{title} · {role}"),
+                color_token: "accent".into(),
+                soul_markdown: format!("{role} · {prompt}"),
+                recommended_slots: slots.clone(),
+                tool_permissions: ToolPermissionProfile::ReadOnly,
+            });
+        }
+        let group = (kind == ComposeDraftKind::Group).then(|| GroupDraft {
+            display_name: title,
+            color_token: "accent".into(),
+            policy: GroupPolicy {
+                routing_mode: GroupRoutingMode::SmartRoute { max_active_bots: 2 },
+                max_bot_hops: 3,
+            },
+            member_temp_ids: bots.iter().map(|b| b.temp_id.clone()).collect(),
+        });
+        Ok(AssemblyDraft {
+            draft_id: id,
+            kind,
+            bots,
+            group,
+            rationale: "Offline template · no model connected".into(),
+            ready_backend_count: slots.len() as u32,
+            complete: true,
+        })
+    }
+}
+pub(super) fn exists(db: &Connection, id: &DraftId) -> Result<()> {
+    Draft::get(db, id).map(|_| ())
+}
+fn begin(db: &Connection, r: ComposeDraftRequest) -> Result<(Draft, String, Vec<FallbackSlot>)> {
+    clean(&r.prompt)?;
+    valid(r.prompt.len() <= 2048)?;
+    if let Some(scope_id) = &r.workspace_scope_id {
+        notes::allowed(
+            db,
+            &MemoryScope::Workspace {
+                scope_id: scope_id.clone(),
+            },
+        )?;
+    }
+    let draft_id = DraftId::new(fresh());
+    let kind = r.preferred_kind.unwrap_or_else(|| {
+        if r.prompt.contains('群') || r.prompt.to_lowercase().contains("team") {
+            ComposeDraftKind::Group
+        } else {
+            ComposeDraftKind::Bot
+        }
+    });
+    let mut slots = catalog::demo_slots(db)?;
+    if let Some(b) = r.preferred_backend_id {
+        let index = slots
+            .iter()
+            .position(|s| s.backend_id == b)
+            .ok_or(Error::Exhausted)?;
+        slots.rotate_left(index);
+    }
+    Ok((
+        Draft {
+            draft_id,
+            kind,
+            scope: r.workspace_scope_id,
+            confirmed: None,
+            status: Status::Generating,
+        },
+        r.prompt,
+        slots,
+    ))
+}
+fn start(db: &Connection, r: ComposeDraftRequest, composer: &dyn Composer) -> Result<A> {
+    let (mut row, prompt, slots) = begin(db, r)?;
+    let draft_id = row.draft_id.clone();
+    let draft = composer.propose(draft_id.clone(), &prompt, row.kind, slots)?;
+    let topic = StreamTopic::ComposeDraft {
+        draft_id: draft_id.clone(),
+    };
+    let mut partial = draft.clone();
+    partial.complete = false;
+    partial.group = None;
+    partial.bots.truncate(1);
+    streams::emit(db, &topic, |seq| StreamPayload::ComposeDraft {
+        event: ComposeDraftStreamEvent::DraftDelta {
+            draft_id: draft_id.clone(),
+            seq,
+            partial,
+        },
+    })?;
+    streams::emit(db, &topic, |seq| StreamPayload::ComposeDraft {
+        event: ComposeDraftStreamEvent::DraftReady {
+            draft_id: draft_id.clone(),
+            seq,
+            draft,
+        },
+    })?;
+    row.status = Status::Ready;
+    row.save(db)?;
+    Ok(A::ComposeDraftStarted { draft_id })
+}
+fn confirm(db: &Connection, r: ConfirmDraftRequest) -> Result<A> {
+    let mut saved = Draft::get(db, &r.draft_id)?;
+    require(saved.status == Status::Ready)?;
+    // Only the fields validated by save_chain/bot/group may persist. The
+    // wire request also includes user-editable rationale and temporary IDs.
+    let digest = hex_core::sha256(json(&r)?.as_bytes()).to_hex();
+    if let Some((old, ack)) = saved.confirmed {
+        require(old == digest)?;
+        return Ok(ack);
+    }
+    let d = &r.edited_draft;
+    valid(
+        d.draft_id == r.draft_id
+            && d.complete
+            && saved.kind == d.kind
+            && (d.kind == ComposeDraftKind::Group) == d.group.is_some()
+            && (1..=16).contains(&d.bots.len())
+            && (d.group.is_some() || d.bots.len() == 1),
+    )?;
+    let mut created_bots = vec![];
+    let mut ids = std::collections::HashMap::new();
+    for b in &d.bots {
+        valid(!b.temp_id.is_empty() && !ids.contains_key(&b.temp_id))?;
+        let chain = catalog::save_chain(
+            db,
+            None,
+            b.display_name.clone(),
+            false,
+            b.recommended_slots.clone(),
+        )?;
+        let bot = catalog::save_bot(
+            db,
+            None,
+            b.display_name.clone(),
+            b.color_token.clone(),
+            b.soul_markdown.clone(),
+            chain.chain_id,
+            b.tool_permissions,
+        )?;
+        ids.insert(b.temp_id.clone(), bot.bot_id.clone());
+        created_bots.push(bot);
+    }
+    let created_group = if let Some(g) = &d.group {
+        valid(g.member_temp_ids.len() == ids.len())?;
+        let members = g
+            .member_temp_ids
+            .iter()
+            .map(|id| ids.get(id).cloned().ok_or(Error::Invalid))
+            .collect::<Result<_>>()?;
+        let mut policy = g.policy.clone();
+        if let GroupRoutingMode::LeadBot { lead_bot_id } = &mut policy.routing_mode {
+            *lead_bot_id = ids
+                .get(lead_bot_id.as_str())
+                .cloned()
+                .ok_or(Error::Invalid)?;
+        }
+        Some(catalog::save_group(
+            db,
+            None,
+            g.display_name.clone(),
+            g.color_token.clone(),
+            members,
+            policy,
+        )?)
+    } else {
+        None
+    };
+    let started_session = if r.start_session {
+        let target = match &created_group {
+            Some(g) => SessionTarget::GroupChat {
+                group_id: g.group_id.clone(),
+            },
+            None => SessionTarget::DirectBot {
+                bot_id: created_bots[0].bot_id.clone(),
+            },
+        };
+        let workspace = if let Some(id) = &saved.scope {
+            SessionSummary::all(db)?
+                .into_iter()
+                .find(|s| s.workspace.scope_id() == Some(id))
+                .ok_or(Error::Stale)?
+                .workspace
+        } else {
+            WorkspaceScope::Unbound
+        };
+        Some(sessions::create(db, target, workspace, None)?)
+    } else {
+        None
+    };
+    let ack = A::ComposeDraftConfirmed {
+        created_bots,
+        created_group,
+        started_session,
+    };
+    saved.confirmed = Some((digest, ack.clone()));
+    saved.save(db)?;
+    Ok(ack)
+}
+pub(super) fn command(db: &Connection, c: C) -> Result<A> {
+    match c {
+        C::StartComposeDraft { request } => start(db, request, &Offline),
+        C::ConfirmComposeDraft { request } => confirm(db, request),
+        _ => notes::command(db, c),
+    }
+}

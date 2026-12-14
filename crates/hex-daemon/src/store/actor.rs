@@ -85,6 +85,13 @@ impl Actor {
             .map_err(|_| Error::Stopped)?;
         rx.recv().map_err(|_| Error::Stopped)?
     }
+    /// Best-effort wake only. Callers must retain work durably if this
+    /// queue is full, or if the operation itself cannot commit.
+    pub(crate) fn try_post(&self, job: impl FnOnce(&mut Connection) + Send + 'static) {
+        if let Some(queue) = &self.0.queue {
+            let _ = queue.try_send(Box::new(job));
+        }
+    }
     pub fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,

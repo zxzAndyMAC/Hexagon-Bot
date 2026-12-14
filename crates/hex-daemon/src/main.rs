@@ -7,10 +7,25 @@ fn run() -> Result<()> {
     // The launching shell passes a fresh 256-bit application key via a
     // private pipe. Never accept credentials via argv, env or disk.
     let mut key = zeroize::Zeroizing::new([0; 32]);
-    std::io::stdin().read_exact(key.as_mut())?;
+    use std::os::fd::AsFd;
+    // Avoid buffered read-ahead when the trusted launcher opts into the
+    // local generation channel following the application proof.
+    let mut bootstrap = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    bootstrap.read_exact(key.as_mut())?;
     // An optional offline release is supplied by the trusted host, never a driver.
     let mut args = std::env::args_os().skip(2);
     let release = if let Some(staged) = args.next() {
+        if staged == "--local-composer-v1" {
+            if args.next().is_some() {
+                return Err(Error::Invalid);
+            }
+            let fd: std::os::fd::OwnedFd = bootstrap.into();
+            return hex_daemon::transport::serve_with_composer(
+                std::path::Path::new(&root),
+                *key,
+                fd.into(),
+            );
+        }
         let version = args.next().ok_or(Error::Invalid)?;
         let digest = args.next().ok_or(Error::Invalid)?;
         let hex = digest

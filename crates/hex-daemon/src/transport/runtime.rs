@@ -2,6 +2,7 @@
 //! Serialize changes to one turn, never hold a global lock during spawn.
 use super::*;
 use crate::platform::{self, AgentRef, Host, Inspection, RunRef, WorkspaceRef};
+use crate::platform::{Phase, Startup};
 use std::{collections::HashMap, sync::Mutex};
 pub(super) type Owners = Mutex<HashMap<TurnId, Uuid>>;
 pub(super) struct Runtime<'a> {
@@ -9,6 +10,7 @@ pub(super) struct Runtime<'a> {
     pub(super) session: &'a Session,
     candidates: HashMap<BackendId, Inspection>,
     pub(super) bindings: HashMap<BackendId, AgentRef>,
+    pub(super) references: HashMap<BackendId, Uuid>,
     pub(super) revoked: HashMap<BackendId, Revocation>,
     pub(super) guide_stop: Option<Termination>,
     pub(super) guide: Option<platform::Guide>,
@@ -35,6 +37,7 @@ impl<'a> Runtime<'a> {
             bindings: HashMap::new(),
             active: HashMap::new(),
             revoked: HashMap::new(),
+            references: HashMap::new(),
             guide_stop: None,
             guide: None,
             preview: None,
@@ -47,7 +50,7 @@ impl<'a> Runtime<'a> {
         let report = if system {
             platform::inspect_system(agent, backend, 1, None)?
         } else {
-            let home = PathBuf::from(std::env::var_os("HOME").ok_or(Error::Denied)?);
+            let home = self.kernel.home()?;
             platform::inspect(agent, &home, std::ffi::OsStr::new(""), backend, 1, None)?
         };
         let pins = (0..report.count())
@@ -113,6 +116,20 @@ impl<'a> Runtime<'a> {
         self.exclusive(f, |rt| rt.dispatch(f, mode, credential))
     }
     fn dispatch(&mut self, f: Fence, mode: Mode, credential: bool) -> Result<Reply> {
+        let timing = Startup::new();
+        let result = self.dispatch_timed(f, mode, credential, &timing);
+        if result.is_err() || self.kernel.logs.enabled() {
+            self.kernel.logs.dispatch(f, &timing, result.as_ref().err());
+        }
+        result
+    }
+    fn dispatch_timed(
+        &mut self,
+        f: Fence,
+        mode: Mode,
+        credential: bool,
+        timing: &Startup,
+    ) -> Result<Reply> {
         if self.active.contains_key(&f.turn) || self.active.len() >= 16 {
             return Err(Error::Denied);
         }
@@ -120,6 +137,7 @@ impl<'a> Runtime<'a> {
         if matches!(agent.agent(), Agent::Codex | Agent::Claude) {
             return Err(Error::Denied);
         }
+        timing.mark(Phase::Workspace);
         let cwd = std::env::current_dir()?;
         self.kernel
             .store
@@ -127,14 +145,17 @@ impl<'a> Runtime<'a> {
         if mode != Mode::LocalUser {
             return Err(Error::Denied);
         }
+        timing.mark(Phase::Barrier);
         if let Some(group) = self.kernel.store.cleanup_barrier(f)? {
             if !RunRef::group_absent(group) || !(self.kernel.cleanup_check)() {
                 return Ok(Reply::CleanupPending(f));
             }
             self.kernel.store.confirmed(f, group)?;
         }
+        timing.mark(Phase::Grant);
         let gate = &self.kernel.gate;
-        let host = Host::new(gate, self.session);
+        let mut host = Host::new(gate, self.session);
+        host.startup = Some(timing);
         let permit = gate.issue(self.session, agent.id(), Op::Run, Duration::from_secs(3))?;
         let workspace = WorkspaceRef::bind(&cwd)?;
         let vault = &self.kernel.vault;
@@ -152,17 +173,27 @@ impl<'a> Runtime<'a> {
             None
         };
         // Denied credentials must not change another client's write fence.
+        timing.mark(Phase::Import);
         let plan = self.kernel.store.prepare_import(f)?;
         let mut run = if let Some(grant) = grant {
             host.start_with_credential(agent, &workspace, mode, permit, vault, grant)?
         } else {
             host.start(agent, &workspace, mode, permit)?
         };
+        timing.mark(Phase::Initialize);
         let initialize=br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":1,"clientCapabilities":{}}}"#;
-        let reply = run.exchange(1, initialize, Duration::from_secs(2))?;
+        // One request deadline, including discovery recheck, spawn and OS
+        // first-exec work. Reserve 300 ms of the client's 3 s for cleanup
+        // and the reply. Never extend the grant or retry an initialization.
+        let remaining = Duration::from_millis(2700)
+            .checked_sub(timing.start.elapsed())
+            .ok_or(Error::Timeout)?;
+        let reply = run.exchange(1, initialize, remaining)?;
+        timing.mark(Phase::Protocol);
         if reply["result"]["protocolVersion"] != 1 {
             return Err(Error::Denied);
         }
+        timing.mark(Phase::Restore);
         let history = self.kernel.store.history(f, plan.through)?;
         let native = if plan.rebuild.is_some() || !history.is_empty() {
             if reply["result"]["capabilities"]["experimental"]["hexagonRestore"] != true {
@@ -172,6 +203,7 @@ impl<'a> Runtime<'a> {
         } else {
             None
         };
+        timing.mark(Phase::Commit);
         self.kernel.store.complete_import(f, native, plan.through)?;
         self.active.insert(f.turn, (f, run));
         if credential {

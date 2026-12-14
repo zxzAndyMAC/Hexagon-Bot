@@ -93,6 +93,7 @@ pub enum Request {
     ReadGuide,
     WriteGuide,
     SaveSecret(BackendId),
+    Enrollment(BackendId),
     DeleteSecret(BackendId),
     Revoke(BackendId),
     Inspect(Agent, BackendId, bool),
@@ -135,6 +136,7 @@ pub enum Reply {
     },
     Candidates(Discovery, Vec<Pin>),
     Saved(Uuid),
+    Enrollment(Uuid, String),
     Entries(Vec<Entry>),
     Recorded(bool),
     Binding(crate::store::Resume),
@@ -264,13 +266,24 @@ impl Client {
 
 mod onboarding;
 mod runtime;
+mod wire;
+pub use wire::CuaSupervisor;
+mod logs;
 use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
+    backends: std::sync::Mutex<wire::DiscoveryCache>,
+    cua: wire::CuaSupervisor,
+    logs: logs::Logs,
+    changes: wire::Changes,
+    turns: wire::Engine,
+    epoch: hex_protocol::SafeU64,
     cleanup_check: fn() -> bool,
     vault: crate::platform::Vault<crate::platform::LocalStore>,
     accounts: std::sync::Mutex<std::collections::HashMap<BackendId, onboarding::Account>>,
+    composer: Option<wire::Generator>,
+    plans: wire::Plans,
     installer: Option<Preview>,
     owners: Owners,
     gate: AuthGate,
@@ -294,11 +307,14 @@ impl Kernel {
         socket.read_exact(&mut client)?;
         socket.write_all(self.gate.server_mac(&client, &nonce).as_ref())?;
         let result = self.dispatch(socket, &session, &mut wake);
+        self.cua.disconnect(session.subject(), None);
         self.gate.revoke(&session)?;
         result
     }
-    fn dispatch(&self, io: &mut impl Transport, s: &Session, wake: &mut impl Write) -> Result<()> {
+    fn dispatch(&self, io: &mut UnixStream, s: &Session, wake: &mut impl Write) -> Result<()> {
         let mut runtime = Runtime::new(self, s);
+        let mut listener = self.changes.listen()?;
+        let mut streams = wire::Streams::default();
         let mut batches = Batches::default();
         let mut ordinal = 0_u64;
         // On EOF retain all complete deltas, never a partial wire frame.
@@ -308,13 +324,26 @@ impl Kernel {
                 .0
                 .front()
                 .map(|batch| batch.at.saturating_duration_since(Instant::now()));
-            if !io.readable(deadline)? {
+            let deadline = if streams.monitors_shortcut() {
+                deadline
+                    .into_iter()
+                    .chain(self.cua.expire_shortcut(Instant::now())?)
+                    .min()
+            } else {
+                deadline
+            };
+            streams.pump(self, s, io)?;
+            if !listener.wait(io, &mut streams, deadline)? {
                 continue;
             }
             let bytes = io.receive()?;
             if let Ok(frame) = serde_json::from_slice::<ClientFrame>(&bytes) {
-                self.authorize(s, s.subject(), Op::Ping)?;
-                send(io, &crate::codec::handle_frame(frame))?;
+                self.route(s, io, &mut streams, &mut runtime, frame)?;
+                continue;
+            }
+            if let Some(error) = wire::malformed(&bytes) {
+                self.authorize(s, s.subject(), Op::Read)?;
+                send(io, &error)?;
                 continue;
             }
             let request = serde_json::from_slice::<Request>(&bytes);
@@ -449,11 +478,51 @@ pub fn serve_with_store(
     installer: Option<Preview>,
     store: impl crate::platform::SecretStore + Send + Sync + 'static,
 ) -> Result<()> {
-    serve_configured(root, key, installer, Box::new(store), || true)
+    serve_configured(
+        root,
+        key,
+        installer,
+        Box::new(store),
+        || true,
+        Default::default(),
+        None,
+    )
 }
 /// A trusted host may require extra evidence in addition to PGID disappearance.
 pub fn serve_with_cleanup_check(root: &Path, key: [u8; 32], check: fn() -> bool) -> Result<()> {
-    serve_configured(root, key, None, Box::new(crate::platform::Protected), check)
+    serve_configured(
+        root,
+        key,
+        None,
+        Box::new(crate::platform::Protected),
+        check,
+        Default::default(),
+        None,
+    )
+}
+/// Trusted composition root for a local executor. No driver is installed by the executable.
+pub fn serve_with_cua(root: &Path, key: [u8; 32], cua: CuaSupervisor) -> Result<()> {
+    serve_configured(
+        root,
+        key,
+        None,
+        Box::new(crate::platform::Protected),
+        || true,
+        cua,
+        None,
+    )
+}
+/// Only a local launcher can supply this inherited, anonymous endpoint.
+pub fn serve_with_composer(root: &Path, key: [u8; 32], socket: UnixStream) -> Result<()> {
+    serve_configured(
+        root,
+        key,
+        None,
+        Box::new(crate::platform::Protected),
+        || true,
+        Default::default(),
+        Some(socket),
+    )
 }
 fn serve_configured(
     root: &Path,
@@ -461,6 +530,8 @@ fn serve_configured(
     installer: Option<Preview>,
     store: crate::platform::LocalStore,
     cleanup_check: fn() -> bool,
+    cua: CuaSupervisor,
+    generator: Option<UnixStream>,
 ) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(root) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
@@ -485,15 +556,40 @@ fn serve_configured(
         }
         fs::remove_file(&path)?;
     }
+    let (main, epoch, enabled, telemetry) = thread::scope(|scope| -> Result<_> {
+        let meter = scope.spawn(|| Telemetry::open(root));
+        let main = Store::open(root)?;
+        let (epoch, enabled) = wire::boot(&main)?;
+        Ok((
+            main,
+            epoch,
+            enabled,
+            meter.join().map_err(|_| Error::Stopped)??,
+        ))
+    })?;
+    let logs = logs::Logs::new(root, enabled)?;
+    let changes = wire::Changes::default();
+    cua.attach(changes.clone())?;
+    let composer = generator
+        .map(|socket| wire::Generator::launch(socket, main.clone(), changes.clone()))
+        .transpose()?;
     let kernel = Arc::new(Kernel {
+        epoch,
+        backends: Default::default(),
+        cua,
+        logs: logs.clone(),
+        turns: wire::Engine::new(main.clone(), changes.clone(), logs, telemetry.clone())?,
+        changes,
         cleanup_check,
         vault: crate::platform::Vault::new(store),
         accounts: Default::default(),
+        plans: Default::default(),
+        composer,
         installer,
         owners: Owners::default(),
         gate: AuthGate::new(key),
-        store: Store::open(root)?,
-        telemetry: Telemetry::open(root)?,
+        store: main,
+        telemetry,
     });
     let listener = UnixListener::bind(&path)?;
     let _guard = Endpoint(path.clone());
@@ -556,6 +652,7 @@ impl Kernel {
             }
             Request::Begin(session, bot) => Ok(Reply::Started(db.begin(session, bot)?)),
             Request::Inspect(agent, profile, system) => runtime.inspect(agent, profile, system),
+            Request::Enrollment(backend) => runtime.enrollment(backend),
             Request::Login(backend) => runtime.login(backend),
             Request::GuideReport => Ok(Reply::Stopped(
                 runtime.guide_stop.take().ok_or(Error::Denied)?,
@@ -663,7 +760,9 @@ impl Request {
             Login(id) => ((*id).into(), Op::Login),
             Install(id) => (*id, Op::Install),
             PreviewInstall => (subject, Op::Install),
-            SaveSecret(id) | DeleteSecret(id) | Revoke(id) => ((*id).into(), Op::Keychain),
+            Enrollment(id) | SaveSecret(id) | DeleteSecret(id) | Revoke(id) => {
+                ((*id).into(), Op::Keychain)
+            }
             GuideReport | CloseGuide | WriteGuide | ReadGuide => (subject, Op::Login),
             Open { .. } | Workspace { .. } | Group(_) | WorkspaceGroup(_) | Shutdown => {
                 (subject, Op::Write)

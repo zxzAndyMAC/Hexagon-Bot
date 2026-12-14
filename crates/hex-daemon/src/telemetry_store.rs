@@ -39,7 +39,7 @@ pub struct StoredQuota {
 }
 
 #[derive(Clone)]
-pub struct Telemetry(Actor);
+pub struct Telemetry(pub(crate) Actor);
 impl Telemetry {
     pub fn open(root: &Path) -> Result<Self> {
         Ok(Self(Actor::open(
