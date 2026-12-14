@@ -24,7 +24,19 @@ import {
   makeDemoWorkspaceFromPath,
   readableWorkspaceName,
 } from '@/lib/workspaceScope'
-import { isComposingEvent } from '@/keymap'
+import { isComposingEvent, isMac } from '@/keymap'
+import {
+  composeOutgoingMessage,
+  expandSnippetIntoDraft,
+  getPasteMetrics,
+  isLikelyCodeSnippet,
+  shouldCollapsePaste,
+  toggleCodeFormatting,
+  toggleWrapSelection,
+  tryAutoCompleteCodeFenceOnEnter,
+  type PastedSnippet,
+  type TextEditResult,
+} from '@/lib/markdownComposer'
 import { iconKeyForBackend } from '@/providerIcons'
 import { useStickToBottom } from '@/hooks/useStickToBottom'
 import { MarkdownBody } from '@/components/MarkdownBody'
@@ -386,8 +398,9 @@ function MessageActionBar({
   )
 }
 
-export function ChatView() {
+export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const { t } = useTranslation()
+  const mac = macOverride ?? isMac
   const prefersReducedMotion = useReducedMotion()
   const skipMotion = Boolean(prefersReducedMotion) || import.meta.env?.MODE === 'test'
   const clientMode = useAppStore((s) => s.client.mode)
@@ -402,6 +415,7 @@ export function ChatView() {
   const liveTurns = useAppStore((s) => s.liveTurns)
   const sessionErrors = useAppStore((s) => s.sessionErrors)
   const draftsBySession = useAppStore((s) => s.draftsBySession)
+  const pastedSnippetsBySession = useAppStore((s) => s.pastedSnippetsBySession)
   const attachmentsBySession = useAppStore((s) => s.attachmentsBySession)
   const overrideBackendBySession = useAppStore((s) => s.overrideBackendBySession)
   const bots = useAppStore((s) => s.bots)
@@ -409,6 +423,8 @@ export function ChatView() {
   const backends = useAppStore((s) => s.backends)
 
   const setSessionDraft = useAppStore((s) => s.setSessionDraft)
+  const addPastedSnippet = useAppStore((s) => s.addPastedSnippet)
+  const removePastedSnippet = useAppStore((s) => s.removePastedSnippet)
   const addAttachment = useAppStore((s) => s.addAttachment)
   const removeAttachment = useAppStore((s) => s.removeAttachment)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
@@ -439,8 +455,20 @@ export function ChatView() {
   const [forcedExpandedCalls, setForcedExpandedCalls] = useState<Record<string, boolean>>({})
   const [highlightedCallId, setHighlightedCallId] = useState<string | null>(null)
   const [sendSeq, setSendSeq] = useState(0)
+  const [composerModeState, setComposerModeState] = useState<{
+    sessionId: string | null
+    mode: 'write' | 'preview'
+  }>({ sessionId: null, mode: 'write' })
+  const [expandedPastePreviewState, setExpandedPastePreviewState] = useState<{
+    sessionId: string | null
+    ids: Record<string, boolean>
+  }>({ sessionId: null, ids: {} })
+  const [selectionSeq, setSelectionSeq] = useState(0)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const savedSelectionRef = useRef<{ start: number; end: number } | null>(null)
+  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null)
+  const restoreFocusRef = useRef(false)
 
   const setComposerPopover = useCallback((next: ComposerPopover) => {
     openComposerPopoverRef.current = next
@@ -460,6 +488,10 @@ export function ChatView() {
   const liveTurn = activeSessionId ? liveTurns[activeSessionId] : undefined
   const inlineError = activeSessionId ? sessionErrors[activeSessionId] : null
   const draft = activeSessionId ? draftsBySession[activeSessionId] ?? '' : ''
+  const pastedSnippets = useMemo(
+    () => (activeSessionId ? pastedSnippetsBySession[activeSessionId] ?? [] : []),
+    [activeSessionId, pastedSnippetsBySession],
+  )
   const attachments = activeSessionId ? attachmentsBySession[activeSessionId] ?? [] : []
   const backendOverride = activeSessionId ? overrideBackendBySession[activeSessionId] : null
 
@@ -480,6 +512,34 @@ export function ChatView() {
       liveTurn?.tool_receipts.length ?? 0,
     ])
 
+  const composerMode: 'write' | 'preview' =
+    composerModeState.sessionId === activeSessionId ? composerModeState.mode : 'write'
+  const setComposerMode = useCallback(
+    (mode: 'write' | 'preview') => {
+      setComposerModeState({ sessionId: activeSessionId, mode })
+    },
+    [activeSessionId],
+  )
+  const expandedPastePreviewIds =
+    expandedPastePreviewState.sessionId === activeSessionId ? expandedPastePreviewState.ids : {}
+  const setExpandedPastePreviewIds = useCallback(
+    (updater: Record<string, boolean> | ((prev: Record<string, boolean>) => Record<string, boolean>)) => {
+      setExpandedPastePreviewState((cur) => {
+        const base = cur.sessionId === activeSessionId ? cur.ids : {}
+        const nextIds = typeof updater === 'function' ? updater(base) : updater
+        return { sessionId: activeSessionId, ids: nextIds }
+      })
+    },
+    [activeSessionId],
+  )
+
+  // Reset transient selection refs when switching sessions (mode & preview state auto-reset via session key).
+  useEffect(() => {
+    savedSelectionRef.current = null
+    pendingSelectionRef.current = null
+    restoreFocusRef.current = false
+  }, [activeSessionId])
+
   // P0-1: Auto-focus composer textarea on cold start and after Cmd+N / session creation (when no modal is open).
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -488,6 +548,25 @@ export function ChatView() {
     }
     textareaRef.current?.focus()
   }, [activeSessionId, composerFocusSeq])
+
+  // Restore exact textarea focus and cursor selection after Write/Preview toggles,
+  // Markdown keyboard shortcuts, or expanding a collapsed paste capsule.
+  useLayoutEffect(() => {
+    if (composerMode !== 'write') return
+    const el = textareaRef.current
+    if (!el) return
+    if (restoreFocusRef.current) {
+      restoreFocusRef.current = false
+      el.focus()
+    }
+    if (pendingSelectionRef.current) {
+      const { start, end } = pendingSelectionRef.current
+      pendingSelectionRef.current = null
+      const clampedStart = Math.max(0, Math.min(start, el.value.length))
+      const clampedEnd = Math.max(clampedStart, Math.min(end, el.value.length))
+      el.setSelectionRange(clampedStart, clampedEnd)
+    }
+  }, [composerMode, draft, selectionSeq])
 
   // P0-1: Auto-grow composer textarea cleanly between 2 lines and 8 lines.
   useLayoutEffect(() => {
@@ -498,7 +577,7 @@ export function ChatView() {
     const clamped = Math.max(COMPOSER_MIN_HEIGHT, Math.min(COMPOSER_MAX_HEIGHT, measured || COMPOSER_MIN_HEIGHT))
     el.style.height = `${clamped}px`
     el.style.overflowY = measured > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden'
-  }, [draft, activeSessionId])
+  }, [draft, activeSessionId, composerMode])
 
   // Open Workspace / Worktree popover when triggered from Cmd+K palette.
   useEffect(() => {
@@ -636,12 +715,73 @@ export function ChatView() {
     textareaRef.current?.focus()
   }
 
+  const canSend =
+    Boolean(activeSessionId) &&
+    (draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0)
+
+  const previewText = useMemo(
+    () => composeOutgoingMessage(draft, pastedSnippets),
+    [draft, pastedSnippets],
+  )
+
+  const applyComposerEdit = (edit: TextEditResult, focusTextarea = false) => {
+    if (!activeSessionId) return
+    if (focusTextarea) {
+      restoreFocusRef.current = true
+    }
+    pendingSelectionRef.current = { start: edit.selectionStart, end: edit.selectionEnd }
+    savedSelectionRef.current = { start: edit.selectionStart, end: edit.selectionEnd }
+    handleDraftChange(edit.value)
+    setSelectionSeq((n) => n + 1)
+  }
+
+  const handleToggleComposerMode = () => {
+    if (composerMode === 'write') {
+      const el = textareaRef.current
+      if (el) {
+        savedSelectionRef.current = {
+          start: el.selectionStart ?? draft.length,
+          end: el.selectionEnd ?? draft.length,
+        }
+      }
+      setMentionQuery(null)
+      setPathQuery(null)
+      setComposerMode('preview')
+    } else {
+      restoreFocusRef.current = true
+      pendingSelectionRef.current = savedSelectionRef.current
+      setComposerMode('write')
+      setSelectionSeq((n) => n + 1)
+    }
+  }
+
+  const handleExpandPastedSnippet = (snippet: PastedSnippet) => {
+    if (!activeSessionId) return
+    const el = textareaRef.current
+    const cursor = el
+      ? { start: el.selectionStart ?? draft.length, end: el.selectionEnd ?? draft.length }
+      : savedSelectionRef.current
+    const edit = expandSnippetIntoDraft(draft, snippet.text, cursor?.start, cursor?.end)
+    removePastedSnippet(activeSessionId, snippet.id)
+    setExpandedPastePreviewIds((prev) => {
+      if (!(snippet.id in prev)) return prev
+      const next = { ...prev }
+      delete next[snippet.id]
+      return next
+    })
+    setComposerMode('write')
+    applyComposerEdit(edit, true)
+  }
+
   const handleSend = async (explicitText?: string) => {
     if (!activeSessionId) return
+    if (explicitText === undefined && !canSend) return
     const mentions = [...selectedMentions]
     setSelectedMentions([])
     setMentionQuery(null)
     setPathQuery(null)
+    setComposerMode('write')
+    setExpandedPastePreviewIds({})
     // P1-4: Force-pin timeline to bottom across long-message height/reflow jumps so the
     // "Scroll to bottom" pill never spuriously appears right after sending a message.
     pinToBottom()
@@ -889,8 +1029,10 @@ export function ChatView() {
                             retryDisabled={Boolean(liveTurn)}
                           />
                         </div>
-                        <div className="rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink">
-                          {k.text}
+                        <div className="min-w-0 rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink">
+                          <div className="hx-md-user">
+                            <MarkdownBody preserveLineBreaks>{k.text}</MarkdownBody>
+                          </div>
                         </div>
                       </div>
                       {k.attachments.length > 0 && (
@@ -1645,97 +1787,272 @@ export function ChatView() {
             </div>
           )}
 
-          {/* Auto-growing Textarea (2-8 lines) */}
-          <textarea
-            ref={textareaRef}
-            data-composer-input
-            rows={2}
-            value={draft}
-            aria-activedescendant={activeDescendantId}
-            onChange={(e) => handleDraftChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (isComposingEvent(e)) return
+          {/* Collapsed Long-Paste Capsules (>= 15 lines OR >= 1500 chars, isolated per session) */}
+          {pastedSnippets.length > 0 && (
+            <div className="flex flex-col gap-1.5" data-slot="composer-paste-capsules">
+              {pastedSnippets.map((snippet) => {
+                const previewOpen = Boolean(expandedPastePreviewIds[snippet.id])
+                const lineLabel =
+                  snippet.lineCount === 1
+                    ? t('chat.pasteLineOne', { count: snippet.lineCount })
+                    : t('chat.pasteLineOther', { count: snippet.lineCount })
+                const charLabel =
+                  snippet.charCount === 1
+                    ? t('chat.countCharOne', { count: snippet.charCount })
+                    : t('chat.countCharOther', { count: snippet.charCount })
+                const kindLabel = snippet.isCode ? t('chat.pasteCodeLabel') : t('chat.pasteTextLabel')
+                return (
+                  <div
+                    key={snippet.id}
+                    data-paste-capsule={snippet.id}
+                    className="rounded-[var(--r-card)] bg-inset shadow-[inset_0_0_0_1px_var(--line)]"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 text-[12px]">
+                      <Icon
+                        name={snippet.isCode ? 'file-code' : 'file-text'}
+                        size={14}
+                        className="shrink-0 text-ink-2"
+                      />
+                      <span className="font-medium text-ink">{kindLabel}</span>
+                      <span className="font-mono text-[11px] text-ink-2 tabular-nums">
+                        · {lineLabel} · {charLabel}
+                      </span>
+                      <div className="ml-auto flex items-center gap-1">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          data-paste-preview={snippet.id}
+                          aria-expanded={previewOpen}
+                          onClick={() =>
+                            setExpandedPastePreviewIds((prev) => ({
+                              ...prev,
+                              [snippet.id]: !prev[snippet.id],
+                            }))
+                          }
+                        >
+                          <Icon name={previewOpen ? 'chevron-up' : 'chevron-down'} size={12} />
+                          <span>{previewOpen ? t('chat.pasteHidePreview') : t('chat.pasteShowPreview')}</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          data-paste-expand={snippet.id}
+                          onClick={() => handleExpandPastedSnippet(snippet)}
+                        >
+                          <Icon name="expand" size={11} />
+                          <span>{t('chat.pasteExpandIntoInput')}</span>
+                        </Button>
+                        <IconButton
+                          label={t('chat.pasteRemove')}
+                          size="sm"
+                          data-paste-remove={snippet.id}
+                          onClick={() => {
+                            if (!activeSessionId) return
+                            removePastedSnippet(activeSessionId, snippet.id)
+                            setExpandedPastePreviewIds((prev) => {
+                              if (!(snippet.id in prev)) return prev
+                              const next = { ...prev }
+                              delete next[snippet.id]
+                              return next
+                            })
+                          }}
+                        >
+                          <Icon name="close" size={12} />
+                        </IconButton>
+                      </div>
+                    </div>
+                    {previewOpen && (
+                      <div
+                        data-paste-preview-body={snippet.id}
+                        className="max-h-48 overflow-auto border-t border-line-soft bg-page px-3 py-2"
+                      >
+                        <pre className="mono m-0 whitespace-pre-wrap break-words text-[11.5px] leading-[1.5] text-ink">
+                          {snippet.text}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
 
-              // P0-3: Full keyboard navigation inside @ mention popover.
-              if (mentionQuery !== null) {
-                if (e.key === 'Escape') {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  setMentionQuery(null)
+          {/* Auto-growing Textarea (Write mode) or Rendered Markdown Preview */}
+          {composerMode === 'preview' ? (
+            <div
+              role="region"
+              aria-label={t('chat.composerPreviewAria')}
+              data-slot="composer-preview"
+              className="min-h-[44px] max-h-[220px] overflow-y-auto rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[14px] leading-[1.6] text-ink"
+            >
+              {previewText.trim().length === 0 ? (
+                <p className="m-0 text-[13px] text-ink-3" data-slot="composer-preview-empty">
+                  {t('chat.composerPreviewEmpty')}
+                </p>
+              ) : (
+                <div className="hx-md-user">
+                  <MarkdownBody preserveLineBreaks>{previewText}</MarkdownBody>
+                </div>
+              )}
+            </div>
+          ) : (
+            <textarea
+              ref={textareaRef}
+              data-composer-input
+              rows={2}
+              value={draft}
+              aria-activedescendant={activeDescendantId}
+              onChange={(e) => handleDraftChange(e.target.value)}
+              onSelect={(e) => {
+                const targetEl = e.currentTarget
+                savedSelectionRef.current = {
+                  start: targetEl.selectionStart ?? 0,
+                  end: targetEl.selectionEnd ?? 0,
+                }
+              }}
+              onPaste={(e) => {
+                if (!activeSessionId) return
+                const pasted = e.clipboardData?.getData('text/plain') ?? ''
+                if (!pasted || !shouldCollapsePaste(pasted)) {
+                  // Short paste (< 15 lines AND < 1500 chars) passes through natively without preventDefault().
                   return
                 }
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault()
-                  if (filteredMentions.length > 0) {
-                    setPopoverActiveIndex((i) => (i + 1) % filteredMentions.length)
-                  }
-                  return
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault()
-                  if (filteredMentions.length > 0) {
-                    setPopoverActiveIndex((i) => (i - 1 + filteredMentions.length) % filteredMentions.length)
-                  }
-                  return
-                }
-                if (e.key === 'Enter' || e.key === 'Tab') {
-                  e.preventDefault()
-                  const picked = activeMentionIdx >= 0 ? filteredMentions[activeMentionIdx] : null
-                  if (picked) {
-                    insertMention(picked.bot_id, picked.display_name)
-                  } else {
-                    setMentionQuery(null)
-                  }
-                  return
-                }
-              }
-
-              // P0-3: Full keyboard navigation inside # path popover.
-              if (pathQuery !== null) {
-                if (e.key === 'Escape') {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  setPathQuery(null)
-                  return
-                }
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault()
-                  if (pathOptions.length > 0) {
-                    setPopoverActiveIndex((i) => (i + 1) % pathOptions.length)
-                  }
-                  return
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault()
-                  if (pathOptions.length > 0) {
-                    setPopoverActiveIndex((i) => (i - 1 + pathOptions.length) % pathOptions.length)
-                  }
-                  return
-                }
-                if (e.key === 'Enter' || e.key === 'Tab') {
-                  e.preventDefault()
-                  const picked = activePathIdx >= 0 ? pathOptions[activePathIdx] : null
-                  if (picked?.kind === 'bind_workspace') {
-                    void triggerBindFromPathPopover()
-                  } else if (picked?.kind === 'path') {
-                    insertPathRef(picked.path)
-                  } else {
-                    setPathQuery(null)
-                  }
-                  return
-                }
-              }
-
-              // Respect IME composition state strictly (never prematurely send during CJK composition).
-              if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
-                void handleSend()
-              }
-            }}
-            placeholder={t('chat.composerPlaceholder')}
-            aria-label={t('chat.composerPlaceholder')}
-            className="w-full resize-none border-0 bg-transparent text-[14px] leading-[1.55] text-ink outline-none placeholder:text-ink-3"
-          />
+                const { normalized, lineCount, charCount } = getPasteMetrics(pasted)
+                addPastedSnippet(activeSessionId, {
+                  id: `paste-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                  text: normalized,
+                  lineCount,
+                  charCount,
+                  isCode: isLikelyCodeSnippet(normalized),
+                  createdAt: Date.now(),
+                })
+              }}
+              onKeyDown={(e) => {
+                if (isComposingEvent(e)) return
+
+                // P0-3: Full keyboard navigation inside @ mention popover.
+                if (mentionQuery !== null) {
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setMentionQuery(null)
+                    return
+                  }
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault()
+                    if (filteredMentions.length > 0) {
+                      setPopoverActiveIndex((i) => (i + 1) % filteredMentions.length)
+                    }
+                    return
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    if (filteredMentions.length > 0) {
+                      setPopoverActiveIndex((i) => (i - 1 + filteredMentions.length) % filteredMentions.length)
+                    }
+                    return
+                  }
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    e.preventDefault()
+                    const picked = activeMentionIdx >= 0 ? filteredMentions[activeMentionIdx] : null
+                    if (picked) {
+                      insertMention(picked.bot_id, picked.display_name)
+                    } else {
+                      setMentionQuery(null)
+                    }
+                    return
+                  }
+                }
+
+                // P0-3: Full keyboard navigation inside # path popover.
+                if (pathQuery !== null) {
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setPathQuery(null)
+                    return
+                  }
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault()
+                    if (pathOptions.length > 0) {
+                      setPopoverActiveIndex((i) => (i + 1) % pathOptions.length)
+                    }
+                    return
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    if (pathOptions.length > 0) {
+                      setPopoverActiveIndex((i) => (i - 1 + pathOptions.length) % pathOptions.length)
+                    }
+                    return
+                  }
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    e.preventDefault()
+                    const picked = activePathIdx >= 0 ? pathOptions[activePathIdx] : null
+                    if (picked?.kind === 'bind_workspace') {
+                      void triggerBindFromPathPopover()
+                    } else if (picked?.kind === 'path') {
+                      insertPathRef(picked.path)
+                    } else {
+                      setPathQuery(null)
+                    }
+                    return
+                  }
+                }
+
+                const selStart = e.currentTarget.selectionStart ?? draft.length
+                const selEnd = e.currentTarget.selectionEnd ?? draft.length
+
+                // W2-UI-MARKDOWN-COMPOSER (Feature 3): Restrained Markdown formatting shortcuts
+                // scoped strictly to focused composer textarea (mod+B bold, mod+I italic, mod+E code).
+                const hasMod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
+                if (hasMod && !e.altKey && !e.shiftKey) {
+                  const keyLower = e.key.toLowerCase()
+                  if (keyLower === 'b') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    applyComposerEdit(toggleWrapSelection(draft, selStart, selEnd, '**'))
+                    return
+                  }
+                  if (keyLower === 'i') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    applyComposerEdit(toggleWrapSelection(draft, selStart, selEnd, '*'))
+                    return
+                  }
+                  if (keyLower === 'e') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    applyComposerEdit(toggleCodeFormatting(draft, selStart, selEnd))
+                    return
+                  }
+                }
+
+                // Auto-complete opening fenced code blocks on Enter / Shift+Enter when caret sits
+                // at the end of a line-start ``` or ```lang line.
+                if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                  const fenceEdit = tryAutoCompleteCodeFenceOnEnter(draft, selStart, selEnd)
+                  if (fenceEdit) {
+                    e.preventDefault()
+                    applyComposerEdit(fenceEdit)
+                    return
+                  }
+                }
+
+                // Respect IME composition state strictly (never prematurely send during CJK composition).
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  void handleSend()
+                }
+              }}
+              placeholder={t('chat.composerPlaceholder')}
+              aria-label={t('chat.composerPlaceholder')}
+              className="w-full resize-none border-0 bg-transparent text-[14px] leading-[1.55] text-ink outline-none placeholder:text-ink-3"
+            />
+          )}
 
           {/* Bottom Composer Controls (clean: single + menu, zero duplicate icons, zero fake context %) */}
           <div className="flex items-center gap-1.5" data-slot="composer-bottom-bar">
@@ -1808,6 +2125,30 @@ export function ChatView() {
               </PopoverContent>
             </Popover>
 
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={composerMode === 'preview' ? 'default' : 'quiet'}
+                  data-composer-mode-toggle
+                  aria-pressed={composerMode === 'preview'}
+                  aria-label={
+                    composerMode === 'preview'
+                      ? t('chat.composerWriteTooltip')
+                      : t('chat.composerPreviewTooltip')
+                  }
+                  onClick={handleToggleComposerMode}
+                >
+                  <Icon name={composerMode === 'preview' ? 'edit' : 'vision'} size={13} />
+                  <span>{composerMode === 'preview' ? t('chat.composerWrite') : t('chat.composerPreview')}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {composerMode === 'preview' ? t('chat.composerWriteTooltip') : t('chat.composerPreviewTooltip')}
+              </TooltipContent>
+            </Tooltip>
+
             <div className="ml-auto flex items-center gap-1.5">
               {liveTurn ? (
                 <Button
@@ -1823,7 +2164,7 @@ export function ChatView() {
                   size="sm"
                   variant="ink"
                   data-send-btn
-                  disabled={!draft.trim() && attachments.length === 0}
+                  disabled={!canSend}
                   onClick={() => void handleSend()}
                 >
                   <Icon name="send" size={13} />

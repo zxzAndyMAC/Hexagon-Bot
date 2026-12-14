@@ -205,7 +205,21 @@
     "countWordOne": "{{count}} word",
     "countWordOther": "{{count}} words",
     "countCharOne": "{{count}} character",
-    "countCharOther": "{{count}} characters"
+    "countCharOther": "{{count}} characters",
+    "composerWrite": "Write",
+    "composerPreview": "Preview",
+    "composerWriteTooltip": "Switch back to Write mode",
+    "composerPreviewTooltip": "Preview rendered Markdown",
+    "composerPreviewAria": "Markdown preview",
+    "composerPreviewEmpty": "Nothing to preview yet. Write Markdown or paste content to see it rendered here.",
+    "pasteCodeLabel": "Code snippet",
+    "pasteTextLabel": "Pasted text",
+    "pasteLineOne": "{{count}} line",
+    "pasteLineOther": "{{count}} lines",
+    "pasteShowPreview": "Preview",
+    "pasteHidePreview": "Hide",
+    "pasteExpandIntoInput": "Expand into input",
+    "pasteRemove": "Remove pasted snippet"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",

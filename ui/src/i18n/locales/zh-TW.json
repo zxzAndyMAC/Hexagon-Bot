@@ -205,7 +205,21 @@
     "countWordOne": "{{count}} 個詞",
     "countWordOther": "{{count}} 個詞",
     "countCharOne": "{{count}} 個字元",
-    "countCharOther": "{{count}} 個字元"
+    "countCharOther": "{{count}} 個字元",
+    "composerWrite": "編輯",
+    "composerPreview": "預覽",
+    "composerWriteTooltip": "切回編輯模式",
+    "composerPreviewTooltip": "預覽 Markdown 渲染效果",
+    "composerPreviewAria": "Markdown 預覽",
+    "composerPreviewEmpty": "尚無可預覽內容。輸入 Markdown 或貼上文字後將在此顯示。",
+    "pasteCodeLabel": "程式碼片段",
+    "pasteTextLabel": "貼上文字",
+    "pasteLineOne": "{{count}} 行",
+    "pasteLineOther": "{{count}} 行",
+    "pasteShowPreview": "檢視",
+    "pasteHidePreview": "收合",
+    "pasteExpandIntoInput": "展開至輸入框",
+    "pasteRemove": "移除貼上片段"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",

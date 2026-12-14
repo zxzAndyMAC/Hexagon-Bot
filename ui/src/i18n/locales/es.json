@@ -205,7 +205,21 @@
     "countWordOne": "{{count}} palabra",
     "countWordOther": "{{count}} palabras",
     "countCharOne": "{{count}} carácter",
-    "countCharOther": "{{count}} caracteres"
+    "countCharOther": "{{count}} caracteres",
+    "composerWrite": "Escribir",
+    "composerPreview": "Vista previa",
+    "composerWriteTooltip": "Volver al modo de escritura",
+    "composerPreviewTooltip": "Previsualizar Markdown",
+    "composerPreviewAria": "Vista previa de Markdown",
+    "composerPreviewEmpty": "Nada para previsualizar todavía. Escribe en Markdown o pega contenido para verlo aquí.",
+    "pasteCodeLabel": "Fragmento de código",
+    "pasteTextLabel": "Texto pegado",
+    "pasteLineOne": "{{count}} línea",
+    "pasteLineOther": "{{count}} líneas",
+    "pasteShowPreview": "Ver",
+    "pasteHidePreview": "Ocultar",
+    "pasteExpandIntoInput": "Expandir en el campo",
+    "pasteRemove": "Quitar fragmento pegado"
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",

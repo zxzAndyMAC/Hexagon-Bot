@@ -30,6 +30,9 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
     const mac = macOverride ?? isMac
     const onKeyDown = (e: KeyboardEvent) => {
       if (isComposingEvent(e)) return
+      // W2-UI-MARKDOWN-COMPOSER: Respect local handlers (e.g. composer Cmd+B / Cmd+I / Cmd+E)
+      // that already consumed this keystroke so global shortcuts like toggleSidebar do not collide.
+      if (e.defaultPrevented) return
 
       // Emergency stop CUA (shift+mod+.) works in ANY focus/modal state.
       // Locked with W1B-DESKTOP (msg_0ddba6755512): on macOS Tauri desktop runtime,
@@ -135,7 +138,7 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
           />
         </div>
       )}
-      {activeView === 'chat' && <ChatView />}
+      {activeView === 'chat' && <ChatView macOverride={macOverride} />}
       {activeView === 'bots' && <BotsGroupsView />}
       {activeView === 'usage' && <EnginesUsageView />}
     </AppShell>
