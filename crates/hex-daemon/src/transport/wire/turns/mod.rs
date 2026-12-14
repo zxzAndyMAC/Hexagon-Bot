@@ -243,6 +243,49 @@ pub(super) fn active(db: &Connection, id: &SessionId) -> Result<Vec<TurnSummary>
         .map(|a| a.summary)
         .collect())
 }
+// Only a paused native observation may close a live turn this way.
+// No general running fence or provider execution right is granted.
+pub(super) fn resolve_live(db: &Connection, f: crate::store::Fence, confirm: bool) -> Result<()> {
+    let a = Active::get(db, &f.turn.to_string().into())?;
+    require(
+        a.online
+            && a.summary.state == TurnState::PausedUnknownSideEffect
+            && a.turn_id == a.summary.turn_id
+            && a.session_id.as_str() == f.session.to_string()
+            && a.summary.bot_id.as_str() == f.bot.to_string()
+            && a.summary.backend_id.as_str() == f.backend.to_string()
+            && a.summary.attempt_epoch.get() as i64 == f.epoch,
+    )?;
+    let mut session = a.finish(db)?;
+    require(
+        db.execute(
+            "UPDATE turns SET status=?,attempt_epoch=attempt_epoch+1
+        WHERE id=? AND status='closed' AND attempt_epoch=? AND session_id=? AND bot_id=?",
+            rusqlite::params![
+                if confirm { "closed" } else { "cancelled" },
+                f.turn,
+                f.epoch,
+                f.session,
+                f.bot
+            ],
+        )? == 1,
+    )?;
+    sessions::append(
+        db,
+        &mut session,
+        TimelineEntryKind::SystemNotice {
+            code: Some(ErrorCode::UnknownSideEffectInFlight),
+            message: if confirm {
+                "Human review sealed the unknown write. Continue with fresh input."
+            } else {
+                "Human review cancelled the turn. The write outcome remains unknown."
+            }
+            .into(),
+            severity: NoticeSeverity::Warning,
+        },
+    )?;
+    Ok(())
+}
 impl Active {
     fn emit(&self, db: &Connection, event: impl FnOnce(SafeU64) -> StreamDeltaEvent) -> Result<()> {
         streams::emit(

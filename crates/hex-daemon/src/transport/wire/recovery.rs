@@ -6,10 +6,15 @@ use RecoveryCheckpointStatus as State;
 use RecoveryDispositionKind as Disposition;
 use RecoveryHumanReviewReason as Reason;
 use uuid::Uuid;
-const ROWS: &str = "SELECT c.command,c.action,t.session_id,c.turn,t.bot_id,c.attempt,a.attempt_epoch,a.backend_id,
+const ROWS: &str =
+    "SELECT c.command,c.action,t.session_id,c.turn,t.bot_id,c.attempt,a.attempt_epoch,a.backend_id,
  c.scope,c.generation,c.operation,c.attempts,c.state,
  EXISTS(SELECT 1 FROM effects e WHERE e.turn_id=c.turn AND e.action_key=c.action
- AND e.attempt_id=c.attempt AND e.status='OutcomeUnknown' AND e.digest IS NULL) FROM resume_checkpoints c JOIN turns t ON c.turn=t.id
+ AND e.attempt_id=c.attempt AND e.status='OutcomeUnknown' AND e.digest IS NULL),
+ c.turn=c.action AND EXISTS(SELECT 1 FROM effects e WHERE e.id=c.command AND e.action_key=c.turn
+ AND e.turn_id=c.turn AND e.attempt_id=c.attempt),
+ t.status='live' AND a.status='live' AND t.attempt_epoch=a.attempt_epoch AND a.fenced=0
+ FROM resume_checkpoints c JOIN turns t ON c.turn=t.id
  JOIN attempts a ON a.id=c.attempt AND a.turn_id=t.id";
 #[derive(Clone, PartialEq, Eq)]
 struct Row {
@@ -22,6 +27,8 @@ struct Row {
     n: u8,
     state: String,
     unverified: bool,
+    observation: bool,
+    live: bool,
 }
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -41,6 +48,8 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         n: r.get(11)?,
         state: r.get(12)?,
         unverified: r.get(13)?,
+        observation: r.get(14)?,
+        live: r.get(15)?,
     })
 }
 impl Row {
@@ -136,6 +145,17 @@ fn lookup(db: &Connection, id: Uuid, action: Uuid) -> Result<Row> {
     .ok_or(Error::Stale)
 }
 fn binding(db: &Connection, r: &Row) -> Result<()> {
+    if r.observation {
+        let session = SessionSummary::get(db, &r.f.session.to_string().into())?;
+        workspace::check(db, &session)?;
+        let scope = session.workspace.scope_id();
+        if scope.map(|id| id.as_str()) != r.scope.as_deref()
+            || scope.map(|id| workspace::generation(db, id)).transpose()? != r.generation
+        {
+            return Err(Error::Denied);
+        }
+        return Ok(());
+    }
     let ok: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM resume_checkpoints c JOIN turns t ON t.id=c.turn
         JOIN sessions s ON s.id=t.session_id WHERE c.command=? AND s.workspace_scope_id IS c.scope
@@ -203,7 +223,10 @@ impl Kernel {
             return Ok(ack);
         }
         require(r.summary()?.status == State::Review)?;
-        if r.scope.is_some() && workspace::native(&self.store, r.f.session)? != r.scope {
+        if !r.observation
+            && r.scope.is_some()
+            && workspace::native(&self.store, r.f.session)? != r.scope
+        {
             return Err(Error::Denied);
         }
         let subject = s.subject();
@@ -222,25 +245,43 @@ impl Kernel {
         // The writer opens BEGIN IMMEDIATE before consuming the permit.
         // Compare the reviewed fence, binding, operation and state together
         // so a stale prompt cannot authorize a replacement attempt.
-        self.store.db.write(move |db| {
+        let answer = self.store.db.write(move |db| {
             binding(db, &r)?;
             if let Some(ack) = replay(db, id, &key, &payload)? {
                 return Ok(ack);
             }
             grant.consume(subject, id)?;
             require(lookup(db, id, action)? == r)?;
-            store::check(db, r.f)?;
-            let event = match decision {
-                Decision::Abandon => {
-                    store::fence_cancelled(db, r.f)?;
-                    db.execute(
-                        "UPDATE resume_checkpoints SET state='cancelled'
-                         WHERE attempt=? AND state IN ('queued','review')",
-                        [r.f.attempt],
-                    )?;
+            let event = if r.observation {
+                require(
+                    r.live
+                        && r.operation == "external"
+                        && r.unverified
+                        && r.state == "review"
+                        && !r.other_review(db)?,
+                )?;
+                let confirm = decision == Decision::ConfirmResume;
+                r.mark(db, if confirm { "completed" } else { "cancelled" })?;
+                turns::resolve_live(db, r.f, confirm)?;
+                if confirm {
+                    "external_sealed"
+                } else {
                     "review_abandoned"
                 }
-                Decision::ConfirmResume => r.resume(db)?,
+            } else {
+                store::check(db, r.f)?;
+                match decision {
+                    Decision::Abandon => {
+                        r.mark(db, "cancelled")?;
+                        // A sibling review still needs its original fence.
+                        // Only the last decision may retire the attempt.
+                        if !r.other_review(db)? {
+                            store::fence_cancelled(db, r.f)?;
+                        }
+                        "review_abandoned"
+                    }
+                    Decision::ConfirmResume => r.resume(db)?,
+                }
             };
             let seq = store::emit(db, r.f, event, &payload)?;
             let ack = A::RecoveryCheckpointResolved {
@@ -252,10 +293,24 @@ impl Kernel {
                 params![id, key, payload, json(&ack)?, r.f.session, seq],
             )?;
             Ok(ack)
-        })
+        })?;
+        self.changes.notify();
+        Ok(answer)
     }
 }
 impl Row {
+    fn mark(&self, db: &Connection, state: &str) -> Result<()> {
+        require(db.execute("UPDATE resume_checkpoints SET state=? WHERE command=? AND action=? AND turn=? AND attempt=? AND state=?",
+            params![state,self.id,self.action,self.f.turn,self.f.attempt,self.state])?==1)
+    }
+    fn other_review(&self, db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM resume_checkpoints WHERE turn=? AND command!=?
+            AND (state='review' OR (state='queued' AND operation!='note')))",
+            params![self.f.turn, self.id],
+            |r| r.get(0),
+        )?)
+    }
     fn resume(&self, db: &Connection) -> Result<&'static str> {
         let f = self.f;
         // A second independent unresolved action cannot inherit the verdict.

@@ -87,7 +87,12 @@ impl Lane {
             receipt,
         })?;
         if uncertain {
-            db.execute("INSERT INTO resume_checkpoints(command,action,turn,attempt,operation,payload,state) VALUES(?,?,?,?,'external','','review')",rusqlite::params![action,turn,turn,attempt])?;
+            let session = SessionSummary::get(db, &a.session_id)?;
+            workspace::check(db, &session)?;
+            let scope = session.workspace.scope_id();
+            let generation = scope.map(|id| workspace::generation(db, id)).transpose()?;
+            db.execute("INSERT INTO resume_checkpoints(command,action,turn,attempt,operation,payload,state,scope,generation) VALUES(?,?,?,?,'external','','review',?,?)",
+                rusqlite::params![action,turn,turn,attempt,scope.map(|s|s.as_str()),generation])?;
             usage::stop(db, &a.turn_id)?;
             self.active.pause_unknown(db)?;
         }

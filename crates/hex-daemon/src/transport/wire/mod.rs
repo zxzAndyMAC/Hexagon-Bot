@@ -514,13 +514,18 @@ impl Kernel {
                 })?;
                 drop(barrier);
                 drop(_guard);
-                if let Some(generation) = generation {
+                // Binding removal has committed. A failed drain cannot undo
+                // that revocation or suppress any independent cancellation.
+                let cleanup = if let Some(generation) = generation {
                     let evict = self.store.mcp.evict_workspace(scope.as_str(), &generation);
-                    let close = self.resources.revoke(&scope, &generation);
-                    self.changes.notify();
-                    evict.and(close)?;
-                }
-                self.turns.interrupt(turns)?;
+                    let close = self
+                        .resources
+                        .revoke(&scope, &generation, self.cleanup_check);
+                    evict.and(close)
+                } else {
+                    Ok(())
+                };
+                let interrupted = self.turns.interrupt(turns);
                 self.native.stop(scope.as_str());
 
                 if let Some(online) = &self.online {
@@ -534,6 +539,9 @@ impl Kernel {
                     }
                 }
                 self.changes.notify();
+                cleanup
+                    .and(interrupted)
+                    .map_err(|_| Error::OutcomeUnknown)?;
                 return Ok(ack);
             }
             C::BindWorkspacePath { raw_path } => {

@@ -34,6 +34,7 @@ pub struct Decoder {
     screen: super::screen::Screen,
     state: State,
     payload: Vec<u8>,
+    pub(super) offsets: Vec<usize>,
 }
 impl Decoder {
     pub fn feed(&mut self, bytes: &[u8], now: LogicalTime) -> Frame {
@@ -41,6 +42,7 @@ impl Decoder {
     }
     pub(super) fn parse(&mut self, bytes: &[u8], now: LogicalTime, wire: bool) -> Frame {
         use State::*;
+        self.offsets.clear();
         let mut out = Frame::default();
         for &b in bytes {
             self.state = match (&self.state, b) {
@@ -82,6 +84,11 @@ impl Decoder {
                     if self.payload.len() <= limit
                         && let Some(e) = marker(&self.payload, now)
                     {
+                        // Wire delivery omits probes. Record offsets only at
+                        // decoded character boundaries for the events it keeps.
+                        if wire && !matches!(e, Event::Probe) {
+                            self.offsets.push(out.text.len());
+                        }
                         out.events.push(e)
                     }
                     Plain

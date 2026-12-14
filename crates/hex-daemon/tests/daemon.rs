@@ -27,6 +27,17 @@ fn root() -> std::io::Result<tempfile::TempDir> {
     Ok(tmp)
 }
 fn launch(dir: &std::path::Path) -> Result<(Process, PathBuf), Box<dyn std::error::Error>> {
+    // First exec of the freshly linked test binary can dominate every
+    // concurrent startup before main. Touch it with no root or key first:
+    // this exits at argument validation and cannot create a store or socket.
+    static IMAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    assert!(*IMAGE.get_or_init(|| {
+        Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+            .env_clear()
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.code() == Some(1))
+    }));
     let mut p = Process {
         child: Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
             .arg(dir)
@@ -40,9 +51,19 @@ fn launch(dir: &std::path::Path) -> Result<(Process, PathBuf), Box<dyn std::erro
     p.child.stdin.take().ok_or("stdin")?.write_all(&[6; 32])?;
     let sock = dir.join("daemon.sock");
     let start = Instant::now();
+    let mut entered = None;
     while !sock.exists() || UnixStream::connect(&sock).is_err() {
-        if p.child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(5) {
-            return Err("startup".into());
+        if entered.is_none() && dir.exists() {
+            entered = Some(start.elapsed());
+        }
+        let status = p.child.try_wait()?;
+        if status.is_some() || start.elapsed() > Duration::from_secs(5) {
+            return Err(format!(
+                "startup elapsed={:?} run_dir={entered:?} socket={} status={status:?}",
+                start.elapsed(),
+                sock.exists()
+            )
+            .into());
         }
         std::thread::sleep(Duration::from_micros(100));
     }

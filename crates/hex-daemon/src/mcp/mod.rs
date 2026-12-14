@@ -429,10 +429,11 @@ impl Hub {
             )
         };
         // No pool lock while invalidating a worker or waiting for its group.
+        let mut result = Ok(());
         for entry in entries {
-            entry.invalidate(LogicalTime::new(metrics.now_ms()))?;
+            result = result.and(entry.invalidate(LogicalTime::new(metrics.now_ms())));
         }
-        Ok(())
+        result
     }
 }
 impl Entry {

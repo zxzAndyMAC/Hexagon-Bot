@@ -80,6 +80,26 @@ impl Tree {
         })
     }
 }
+fn unselected(
+    scope: WorkspaceScopeId,
+    (id, head, branch_name): (String, String, String),
+    account_scope: Option<ScmAccountScope>,
+) -> Result<WorktreeSummary> {
+    clean(&branch_name)?;
+    Ok(WorktreeSummary {
+        worktree_id: id.into(),
+        workspace_scope_id: scope,
+        kind: CheckoutKind::ManagedWorktree,
+        display_label: branch_name.clone(),
+        branch_name,
+        head_oid: Some(head),
+        lifecycle: Life::Active,
+        destructive_git_blocked: true,
+        active_turn_count: 0,
+        active_leases: vec![],
+        account_scope,
+    })
+}
 impl Kernel {
     fn access(&self, s: &Session, id: &WorktreeId) -> Result<Arc<Tree>> {
         let tree = self
@@ -148,6 +168,9 @@ impl Kernel {
                 .db
                 .call(move |db| workspace::selected(db, &target, &generation, &fingerprint))?
             {
+                if let Some(item) = git.managed_metadata(&root.checkout, &p)? {
+                    worktrees.push(unselected(scope.clone(), item, None)?);
+                }
                 continue;
             }
             worktrees.push(self.remember_tree(&git, &owner, &p, None)?.summary(&git)?);
@@ -173,21 +196,24 @@ impl Kernel {
                 }
                 let owner = self.owner(s, None, Some(scope.clone()))?;
                 let root = self.remember_tree(&git, &owner, &self.directory(&scope)?, None)?;
-                let base = crate::upgrade::data_root(&self.store.root)
-                    .canonicalize()?
-                    .join("worktrees");
+                // The private .hexagon state directory cannot be picked.
+                // Place selectable checkouts beside it, never beneath it.
+                let data = crate::upgrade::data_root(&self.store.root).canonicalize()?;
+                let base = if data.ends_with(".hexagon/v2") {
+                    data.ancestors()
+                        .nth(2)
+                        .ok_or(Error::Denied)?
+                        .join(".hexagon-worktrees")
+                } else {
+                    data.join("worktrees")
+                };
                 crate::upgrade::private(&base)?;
                 let path = base.join(fresh());
-                git.create_from(
-                    &root.checkout,
-                    &path,
-                    &branch_name,
-                    base_ref.as_deref(),
-                    true,
-                )?;
-                let worktree = self
-                    .remember_tree(&git, &owner, &path, account_scope)?
-                    .summary(&git)?;
+                git.create_from(&root.checkout, &path, &branch_name, base_ref.as_deref())?;
+                let item = git
+                    .managed_metadata(&root.checkout, &path)?
+                    .ok_or(Error::OutcomeUnknown)?;
+                let worktree = unselected(scope, item, account_scope)?;
                 Ok(A::WorktreeCreated { worktree })
             }
             C::SwitchWorktreeBranch {
@@ -257,6 +283,7 @@ impl Kernel {
                 self.resources.terminals.revoke(
                     t.scope()?,
                     t.owner.generation.as_deref().ok_or(Error::Denied)?,
+                    self.cleanup_check,
                 )?;
                 *phase = Some(plan);
                 Life::Quiescing
@@ -483,14 +510,16 @@ impl Trees {
         let stale = |t: &Tree| {
             t.owner.scope.as_ref() == Some(id) && t.owner.generation.as_deref() == Some(generation)
         };
-        self.entries
+        let trees = self
+            .entries
             .lock()
-            .map_err(|_| Error::Stopped)?
-            .retain(|_, t| !stale(t));
-        self.pending
+            .map_err(|_| Error::Stopped)
+            .map(|mut entries| entries.retain(|_, t| !stale(t)));
+        let plans = self
+            .pending
             .lock()
-            .map_err(|_| Error::Stopped)?
-            .retain(|_, p| !stale(&p.tree));
-        Ok(())
+            .map_err(|_| Error::Stopped)
+            .map(|mut pending| pending.retain(|_, p| !stale(&p.tree)));
+        trees.and(plans)
     }
 }

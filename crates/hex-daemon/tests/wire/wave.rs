@@ -390,6 +390,8 @@ fn wave_browser_lifecycle_and_csp() -> Test {
         app,
         h.path().join(".hexagon/v2/Google Chrome for Testing.app"),
     )?;
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
     let mut stream = d.client()?;
     stream.sub(
         "browser",
@@ -399,7 +401,7 @@ fn wave_browser_lifecycle_and_csp() -> Test {
         None,
     )?;
     assert!(
-        matches!(stream.event("browser",3)?,StreamPayload::BrowserStatus{event} if event.state==BrowserSessionLifecycleState::Closed)
+        matches!(stream.event("browser",1)?,StreamPayload::BrowserStatus{event} if event.state==BrowserSessionLifecycleState::Closed)
     );
     let mut c = d.client()?;
     c.0.set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -407,6 +409,15 @@ fn wave_browser_lifecycle_and_csp() -> Test {
     drop(c);
     let pids = children(d.0.id())?;
     assert!(!pids.is_empty());
+    let profiles = std::fs::read_dir(&root)?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("hex-cdp-"))
+        .count();
+    assert_eq!(profiles, 1);
+    writeln!(
+        std::io::stderr(),
+        "HEX_WAVE_BROWSER opened pids={pids:?} profiles={profiles}"
+    )?;
     let ids = pids
         .iter()
         .map(i32::to_string)
@@ -536,6 +547,10 @@ fn wave_browser_lifecycle_and_csp() -> Test {
         }
     ));
     gone(&pids, &root)?;
+    writeln!(
+        std::io::stderr(),
+        "HEX_WAVE_BROWSER explicit close pids={pids:?} profiles=0"
+    )?;
     b.cmd(open.clone())?;
     drop(b);
     // A command-only gap carries no evidence of panel dismissal.
@@ -563,9 +578,39 @@ fn wave_browser_lifecycle_and_csp() -> Test {
     ));
     let pids = children(d.0.id())?;
     assert!(!pids.is_empty());
+    writeln!(
+        std::io::stderr(),
+        "HEX_WAVE_BROWSER before EOF gap pids={pids:?}"
+    )?;
     drop(reconnect);
     std::thread::sleep(Duration::from_secs(3));
+    let mut late = d.client()?;
+    let state = late.query(query)?;
+    let same = children(d.0.id())?.contains(&pids[0]);
+    let cleanup = late.call(C::CloseBrowserSession {
+        session_id: session_id.clone(),
+    })?;
+    assert!(
+        matches!(
+            state,
+            R::BrowserFrameSummary {
+                state: BrowserSessionLifecycleState::Ready,
+                ..
+            }
+        ) && same
+    );
+    assert!(matches!(
+        cleanup,
+        Ok(A::BrowserSessionClosed {
+            cleanup: ProcessCleanupStatus::Confirmed,
+            ..
+        })
+    ));
     gone(&pids, &root)?;
+    writeln!(
+        std::io::stderr(),
+        "HEX_WAVE_BROWSER closed pids={pids:?} profiles=0"
+    )?;
     let mut last = d.client()?;
     last.cmd(open)?;
     let pids = children(d.0.id())?;
@@ -662,6 +707,19 @@ fn wave_worktree_guard_switch_and_revocation() -> Test {
     assert_eq!(worktree.kind, CheckoutKind::ManagedWorktree);
     let id = worktree.worktree_id;
     assert_eq!(trees(&mut c, &scope)?.len(), 2);
+    assert_eq!(
+        c.call(C::SwitchWorktreeBranch {
+            worktree_id: id.clone(),
+            branch_name: "other".into()
+        })?,
+        Err(ErrorCode::Unauthorized)
+    );
+    let managed = std::fs::read_dir(h.path().join(".hexagon-worktrees"))?
+        .next()
+        .ok_or("managed")??
+        .path();
+    assert_eq!(bind(&mut c, &managed)?, scope);
+    assert_eq!(trees(&mut c, &scope)?.len(), 2);
     assert!(
         matches!(c.cmd(C::SwitchWorktreeBranch{worktree_id:id.clone(),branch_name:"other".into()})?,A::WorktreeSwitched{worktree} if worktree.branch_name=="other")
     );
@@ -693,6 +751,7 @@ fn wave_worktree_guard_switch_and_revocation() -> Test {
             lifecycle: WorktreeLifecycle::Reaped { .. }
         }
     ));
+    assert_eq!(bind(&mut c, &path)?, scope);
     let old = terminal(&mut c, None, Some(scope.clone()))?;
     c.cmd(C::UnbindWorkspace {
         workspace_scope_id: scope.clone(),
@@ -966,7 +1025,7 @@ for line in sys.stdin:
   v=dict(protocolVersion="2025-03-26",capabilities=dict(tools={}),serverInfo=dict(name="local",version="1"))
  elif q['method']=='tools/list':
   with open(sys.argv[1],"w") as f:f.write(str(os.getpid()))
-  v=dict(tools=[dict(name="run",inputSchema={})])
+  v=dict(tools=[dict(name="run",inputSchema={}),dict(name="unapproved",inputSchema={})])
  elif "id" in q: sys.exit(9)
  else:continue
  print(json.dumps(dict(jsonrpc="2.0",id=q["id"],result=v)),flush=True)
@@ -1049,6 +1108,11 @@ fn wave_mcp_scope_exit_and_trip() -> Test {
             ..
         }
     ));
+    // A process can advertise arbitrary tools. Only the trusted cold
+    // index describes the tools (and minimum tiers) exposed to desktop.
+    assert_eq!(warm.cached_tools, before.cached_tools);
+    assert_eq!(warm.cached_tools[0].name, "run");
+    assert_eq!(warm.cached_tool_count, 1);
     assert!(warm.observed_rss_bytes.get() > 0);
     assert!(
         warm.scale_to_zero_remaining_ms
@@ -1367,7 +1431,7 @@ fn wave_native_turn_guards_managed_tree() -> Test {
         return Err("tree".into());
     };
     d.stop()?;
-    let managed = std::fs::read_dir(h.path().join(".hexagon/v2/worktrees"))?
+    let managed = std::fs::read_dir(h.path().join(".hexagon-worktrees"))?
         .next()
         .ok_or("dir")??
         .path();
@@ -1375,6 +1439,13 @@ fn wave_native_turn_guards_managed_tree() -> Test {
     let mut c = d.client()?;
     assert_eq!(bind(&mut c, &path)?, scope);
     let mut native = Client::connect(&d.1, &AppKey::new([42; 32]))?;
+    assert!(matches!(
+        native.request(&Request::Workspace {
+            backends: vec![Backend::fresh()]
+        })?,
+        Reply::Rejected
+    ));
+    assert_eq!(bind(&mut c, &managed)?, scope);
     let Reply::Started(f) = native.request(&Request::Workspace {
         backends: vec![Backend::fresh()],
     })?
@@ -1716,7 +1787,14 @@ fn wave_managed_parent_exit_releases_resources() -> Test {
     // launcher. An authenticated RPC remains open throughout the transition.
     let h = home()?;
     let root = h.path().join(".hexagon/v2/run");
-    std::fs::create_dir_all(root.parent().ok_or("parent")?)?;
+    // Finish first-install migration before provisioning the pinned bundle.
+    Daemon::launch(h.path(), false)?.stop()?;
+    if let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") {
+        std::os::unix::fs::symlink(
+            app,
+            h.path().join(".hexagon/v2/Google Chrome for Testing.app"),
+        )?;
+    }
     let mut host = Command::new("/usr/bin/python3")
         .args([
             "-I",
@@ -1748,11 +1826,7 @@ sys.stdin.read(1)
     let mut c = Peer::connect(&socket)?;
     let session = c.direct()?;
     terminal(&mut c, Some(session.clone()), None)?;
-    if let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") {
-        std::os::unix::fs::symlink(
-            app,
-            h.path().join(".hexagon/v2/Google Chrome for Testing.app"),
-        )?;
+    if std::env::var_os("HEX_WAVE_BROWSER").is_some() {
         c.0.set_read_timeout(Some(Duration::from_secs(15)))?;
         c.cmd(C::OpenBrowserSession {
             session_id: session,
@@ -1772,4 +1846,337 @@ sys.stdin.read(1)
     }
     assert!(!socket.exists());
     gone(&pids, &root)
+}
+
+#[test]
+fn wave_ready_installation_cannot_be_substituted_in_request() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let session_id = c.direct()?;
+    std::os::unix::fs::symlink(
+        app,
+        h.path().join(".hexagon/v2/Google Chrome for Testing.app"),
+    )?;
+    c.0.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let reply = c.call(C::OpenBrowserSession {
+        session_id: session_id.clone(),
+        viewport: None,
+    })?;
+    if reply.is_ok() {
+        c.cmd(C::CloseBrowserSession { session_id })?;
+    }
+    d.stop()?;
+    assert_eq!(reply, Err(ErrorCode::BrowserUnavailable));
+    Ok(())
+}
+#[test]
+fn wave_viewport_before_dispatch_and_replay() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let session_id = d.client()?.direct()?;
+    d.stop()?;
+    let file = h.path().join(".hexagon/v2/db/main.sqlite");
+    std::os::unix::fs::symlink(
+        app,
+        h.path().join(".hexagon/v2/Google Chrome for Testing.app"),
+    )?;
+    let request = ClientFrame::Command {
+        request_id: "open-with-size".into(),
+        command: C::OpenBrowserSession {
+            session_id: session_id.clone(),
+            viewport: Some(BrowserViewport {
+                width: 900,
+                ..Default::default()
+            }),
+        },
+    };
+    rusqlite::Connection::open(&file)?.execute_batch("CREATE TRIGGER deny_debit BEFORE INSERT ON browser_dispatch BEGIN SELECT RAISE(ABORT,'fixture'); END")?;
+    for phase in 0..3 {
+        let d = Daemon::launch(h.path(), false)?;
+        let mut c = d.client()?;
+        c.0.set_read_timeout(Some(Duration::from_secs(15)))?;
+        c.send(&request)?;
+        let reply: ServerFrame = c.read()?;
+        let ok = matches!(
+            reply,
+            ServerFrame::CommandAck {
+                result: A::BrowserSessionOpened { .. },
+                ..
+            }
+        );
+        let pids = children(d.0.id())?;
+        if ok {
+            c.cmd(C::CloseBrowserSession {
+                session_id: session_id.clone(),
+            })?;
+        }
+        d.stop()?;
+        assert_eq!(ok, phase == 1, "{phase} {reply:?}");
+        assert_eq!(pids.is_empty(), phase != 1);
+        let db = rusqlite::Connection::open(&file)?;
+        if phase == 0 {
+            db.execute_batch("DROP TRIGGER deny_debit")?;
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM browser_dispatch WHERE state='dispatched'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            i64::from(phase != 0)
+        );
+    }
+    Ok(())
+}
+
+fn abandon(entry: &RecoveryCheckpointSummary) -> C {
+    C::ResolveRecoveryCheckpoint {
+        command_id: entry.command_id.clone(),
+        action_id: entry.action_id.clone(),
+        decision: RecoveryHumanDecision::Abandon,
+        new_command_id: None,
+    }
+}
+#[test]
+fn wave_two_reviews_one_abandon_keeps_other() -> Test {
+    let h = home()?;
+    let root = h.path().join("runtime");
+    std::fs::create_dir(&root)?;
+    std::fs::set_permissions(
+        &root,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )?;
+    let db = Store::open(&root)?;
+    let bot = db.bot(&[Backend::fresh()])?;
+    let f = db.begin(db.session(Target::Direct(bot), None)?, bot)?;
+    db.await_approval(f, Key::fresh())?;
+    db.await_approval(f, Key::fresh())?;
+    drop(db);
+    let services = || {
+        HostServices::default().with_review(|r| {
+            matches!(
+                r,
+                HumanReview::Recovery {
+                    decision: RecoveryHumanDecision::Abandon,
+                    ..
+                }
+            )
+        })
+    };
+    let mut d = Host::start(&root, services())?;
+    let mut c = d.client()?;
+    let rows = queue(&mut c, false)?.entries;
+    assert_eq!(rows.len(), 2);
+    let ack = c.cmd(abandon(&rows[0]))?;
+    assert_eq!(ack, c.cmd(abandon(&rows[0]))?);
+    assert_eq!(queue(&mut c, false)?.entries, rows[1..]);
+    d.stop()?;
+    let mut d = Host::start(&root, services())?;
+    let mut c = d.client()?;
+    assert_eq!(queue(&mut c, false)?.entries, rows[1..]);
+    assert_eq!(ack, c.cmd(abandon(&rows[0]))?);
+    c.cmd(abandon(&rows[1]))?;
+    assert!(queue(&mut c, false)?.entries.is_empty());
+    d.stop()
+}
+#[test]
+fn wave_live_paused_review_resolves_without_replaying() -> Test {
+    for confirm in [true, false] {
+        let h = tempfile::tempdir()?;
+        let (d, route) = super::live::native(h.path(), hex_daemon::platform::Agent::Codex)?;
+        let mut c = d.client()?;
+        let mut stream = d.client()?;
+        let id = super::live::configure(&mut c, &[route])?;
+        stream.sub("live", timeline(&id), None)?;
+        c.chat(&id, "Unknown operation")?;
+        let events = stream.turn("live", 1)?;
+        assert!(events.iter().any(|e|matches!(e,StreamDeltaEvent::ToolEvent{receipt,..} if receipt.status==ToolExecutionStatus::OutcomeUnknown)));
+        let row = queue(&mut c, false)?
+            .entries
+            .into_iter()
+            .find(|e| e.session_id == id && e.has_unknown_external_write)
+            .ok_or("live")?;
+        let command = if confirm { resume(&row) } else { abandon(&row) };
+        assert_eq!(c.call(command.clone())?, Err(ErrorCode::Unauthorized));
+        d.stop()?;
+        let root = h.path().join(".hexagon/v2/run");
+        let mut d = Host::start(
+            &root,
+            HostServices::default()
+                .with_review(move |r| matches!(r,HumanReview::Recovery{entry,..} if entry==&row)),
+        )?;
+        let mut c = d.client()?;
+        let ack = c.cmd(command.clone())?;
+        assert!(
+            matches!(&ack,A::RecoveryCheckpointResolved{entry,..} if entry.has_unknown_external_write&&entry.status==if confirm{RecoveryCheckpointStatus::Completed}else{RecoveryCheckpointStatus::Cancelled})
+        );
+        assert_eq!(ack, c.cmd(command.clone())?);
+        let snap = c.load(&id)?;
+        assert!(!snap.summary.is_running && snap.active_turns.is_empty());
+        d.stop()?;
+        let mut d = Host::start(&root, HostServices::default())?;
+        let mut c = d.client()?;
+        assert_eq!(ack, c.cmd(command)?);
+        assert_eq!(c.load(&id)?, snap);
+        d.stop()?;
+        let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM effects WHERE status='OutcomeUnknown' AND digest IS NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM outbox_effects WHERE kind='live_start'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn wave_unbind_keeps_cleaning_after_unconfirmed_group() -> Test {
+    let h = home()?;
+    let root = h.path().join("runtime");
+    let socket = root.join("daemon.sock");
+    let mut d = Host(
+        socket,
+        Some(std::thread::spawn(move || {
+            hex_daemon::transport::serve_with_cleanup_check(&root, [42; 32], || false)
+        })),
+    );
+    let mut c = d.client()?;
+    let path = project(&h)?;
+    let scope = bind(&mut c, &path)?;
+    let one = terminal(&mut c, None, Some(scope.clone()))?;
+    let two = terminal(&mut c, None, Some(scope.clone()))?;
+    let ack = c.call(C::UnbindWorkspace {
+        workspace_scope_id: scope.clone(),
+    })?;
+    assert_eq!(bind(&mut c, &path)?, scope);
+    assert!(write(&mut c, &one, "pwd\n").is_err() && write(&mut c, &two, "pwd\n").is_err());
+    let new = terminal(&mut c, None, Some(scope))?;
+    write(&mut c, &new, "pwd\n")?;
+    d.stop()?;
+    assert_eq!(ack, Err(ErrorCode::UnknownSideEffectInFlight));
+    Ok(())
+}
+#[test]
+fn wave_pty_pending_text_never_overtaken_by_status() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let id = terminal(&mut c, Some(d.client()?.direct()?), None)?;
+    let mut stream = d.client()?;
+    stream.sub(
+        "order",
+        StreamTopic::PtyOutput {
+            pty_session_id: id.clone(),
+        },
+        None,
+    )?;
+    write(
+        &mut c,
+        &id,
+        "printf 'before界'; sleep .05; printf '\\033]7501;state=done:msg=b2s=\\007'; sleep .05; printf 'after🙂\\n'\n",
+    )?;
+    let first = stream.event("order", 1)?;
+    let second = stream.event("order", 2)?;
+    let third = stream.event("order", 3)?;
+    write(
+        &mut c,
+        &id,
+        "printf 'sk'; printf '\\033]7501;state=done:msg=b2s=\\007'; printf '%s\\n' '-ant-api03-1234567890abcdef'; exit 0\n",
+    )?;
+    let fourth = stream.event("order", 4)?;
+    let fifth = stream.event("order", 5)?;
+    assert!(
+        matches!(fourth,StreamPayload::PtyOutput{event:E::OutputChunk{ref data,..}} if data=="[redacted]\n")
+    );
+    assert!(matches!(
+        fifth,
+        StreamPayload::PtyOutput {
+            event: E::Osc7501 { .. }
+        }
+    ));
+    d.stop()?;
+    assert!(
+        matches!(first,StreamPayload::PtyOutput{event:E::OutputChunk{ref data,..}} if data=="before界"),
+        "{first:?}"
+    );
+    assert!(matches!(
+        second,
+        StreamPayload::PtyOutput {
+            event: E::Osc7501 { .. }
+        }
+    ));
+    assert!(
+        matches!(third,StreamPayload::PtyOutput{event:E::OutputChunk{ref data,..}} if data=="after🙂\r\n")
+    );
+    Ok(())
+}
+struct CheckRows;
+impl hex_daemon::scm::Http for CheckRows {
+    async fn send(
+        &self,
+        r: hex_daemon::scm::HttpRequest,
+    ) -> hex_daemon::scm::ApiResult<hex_daemon::scm::HttpResponse> {
+        let mut rows = vec![
+            serde_json::json!({"id":7,"name":"build","workflow_id":42,"run_attempt":2,"event":"push","started_at":"2026-09-01T12:00:00Z","status":"completed","conclusion":"cancelled"}),
+            serde_json::json!({"id":8,"name":"build","workflow_id":42,"run_attempt":2,"event":"push","status":"queued","started_at":null}),
+        ];
+        if r.path.contains("page=2") {
+            rows.reverse()
+        }
+        Ok(hex_daemon::scm::HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({"check_runs":rows})
+                .to_string()
+                .into_bytes(),
+        })
+    }
+}
+#[test]
+fn wave_check_group_incomplete_time_orders_by_id() -> Test {
+    let h = home()?;
+    let account = ScmAccountScope {
+        host: "local".into(),
+        account_id: "fixture".into(),
+    };
+    let mut d = Host::start(
+        &h.path().join("runtime"),
+        HostServices::default().with_github(vec![(account.clone(), "o/r".into())], CheckRows),
+    )?;
+    for page in [1, 2] {
+        let R::GitHubSummary { summary } = d.client()?.query(Q::FetchGitHubSummary {
+            account_scope: account.clone(),
+            repository: "o/r".into(),
+            query: GitHubQueryKind::CheckRuns {
+                commit_oid: "abc".into(),
+                page,
+            },
+            priority: ScmRequestPriority::UserInitiated,
+        })?
+        else {
+            return Err("checks".into());
+        };
+        assert_eq!(summary.check_runs.len(), 1);
+        assert_eq!(summary.check_runs[0].run_id.get(), 8);
+        assert_eq!(summary.check_runs[0].status, CheckRunStatus::Queued);
+    }
+    d.stop()
 }

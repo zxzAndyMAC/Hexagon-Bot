@@ -477,7 +477,32 @@ impl<'a> Worktrees<'a> {
         })
     }
     pub fn create(&self, source: &Checkout, path: &Path, name: &str) -> Result<()> {
-        self.create_from(source, path, name, None, false)
+        self.create_from(source, path, name, None)
+    }
+    pub(crate) fn managed_metadata(
+        &self,
+        source: &Checkout,
+        path: &Path,
+    ) -> Result<Option<(String, String, String)>> {
+        self.verify(source)?;
+        let directory = workspace::fingerprint(path)?;
+        let common = git(
+            &source.path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        let expected = Path::new(&common).canonicalize()?.join("worktrees");
+        self.db.db.call(move |db| {
+            let item = db
+                .query_row(
+                    "SELECT id,head,branch,admin FROM managed_worktrees WHERE directory=?",
+                    [directory],
+                    |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get::<_, String>(3)?)),
+                )
+                .optional()?;
+            Ok(item.and_then(|(summary, admin)| {
+                (Path::new(&admin).parent() == Some(expected.as_path())).then_some(summary)
+            }))
+        })
     }
     pub(crate) fn create_from(
         &self,
@@ -485,7 +510,6 @@ impl<'a> Worktrees<'a> {
         path: &Path,
         name: &str,
         base: Option<&str>,
-        bind: bool,
     ) -> Result<()> {
         self.mutate(source, GitMutationKind::CheckoutBranch, None, || {
             branch(&source.path, name)?;
@@ -547,14 +571,9 @@ impl<'a> Worktrees<'a> {
             let identity = workspace::fingerprint(Path::new(&admin))?;
             let head = git(path, &["rev-parse", "HEAD"])?;
             let name = name.to_owned();
-            let generation = source.generation.clone();
+            // Registration describes lifecycle only. A new directory
+            // requires its own trusted picker selection for workspace I/O.
             self.db.db.write(move |db| {
-                if bind {
-                    db.execute(
-                        "INSERT INTO workspace_paths VALUES(?,?)",
-                        params![generation, directory],
-                    )?;
-                }
                 db.execute(
                     "INSERT INTO managed_worktrees VALUES(?,?,?,?,?,?)",
                     params![uuid().to_string(), directory, admin, identity, head, name],

@@ -219,7 +219,7 @@ fn checks(v: &Value) -> Result<Vec<GitHubCheckRunSummary>> {
             scm::check_sample(r, start).map_err(|_| Error::Invalid)
         })
         .collect::<Result<Vec<_>>>()?;
-    core::dedupe_superseded_check_runs(&rows)
+    scm::rank_checks(rows)
         .into_iter()
         .map(|r| {
             Ok(GitHubCheckRunSummary {

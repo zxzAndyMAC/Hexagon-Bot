@@ -5,7 +5,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 use uuid::Uuid;
 #[derive(Default)]
 pub(in crate::transport) struct Resources {
-    pub(in crate::transport) browser: std::sync::Arc<browser::Browser>,
+    pub(in crate::transport) browser: browser::Browser,
     pub(super) principal: std::sync::OnceLock<Session>,
     pub(super) trees: worktrees::Trees,
     paths: Mutex<HashMap<WorkspaceScopeId, (PathBuf, String)>>,
@@ -24,15 +24,21 @@ impl Resources {
             .insert(id.clone(), (path, generation));
         Ok(())
     }
-    pub(super) fn revoke(&self, id: &WorkspaceScopeId, generation: &str) -> Result<()> {
-        self.paths
+    pub(super) fn revoke(
+        &self,
+        id: &WorkspaceScopeId,
+        generation: &str,
+        check: fn() -> bool,
+    ) -> Result<()> {
+        let paths = self
+            .paths
             .lock()
-            .map_err(|_| Error::Stopped)?
-            .retain(|key, (_, g)| key != id || g != generation);
+            .map_err(|_| Error::Stopped)
+            .map(|mut paths| paths.retain(|key, (_, g)| key != id || g != generation));
         let trees = self.trees.revoke(id, generation);
-        let terminals = self.terminals.revoke(id, generation);
+        let terminals = self.terminals.revoke(id, generation, check);
         let browser = self.browser.revoke(id, generation);
-        trees.and(terminals).and(browser)
+        paths.and(trees).and(terminals).and(browser)
     }
 }
 #[derive(Clone, PartialEq, Eq)]

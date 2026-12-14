@@ -290,6 +290,9 @@ impl Terminal {
         Ok(Input(Arc::downgrade(&self.master)))
     }
     /// Each pull grants at most 64 KiB. No reader, no credits, no queue.
+    pub(crate) fn wire_offsets(&self) -> &[usize] {
+        &self.decoder.offsets
+    }
     pub fn next_frame(&mut self, wait: Duration) -> Result<Option<Frame>> {
         let mut fd = self
             .master

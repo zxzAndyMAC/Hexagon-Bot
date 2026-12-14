@@ -275,5 +275,9 @@ fn history_checks_parent_mode_and_preserves_private_wal_on_reopen() -> Test {
             terminal.stop()?;
         }
     }
+    let db = Store::open(dir.path())?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
+    assert!(Terminal::open(&db, &gate, &session, id, permit()?).is_err());
+    assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o644);
     Ok(())
 }

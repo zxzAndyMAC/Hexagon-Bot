@@ -82,8 +82,7 @@ impl Drop for TestServer {
         }
     }
 }
-fn race(unbind: bool) -> Test {
-    let tmp = tempfile::tempdir_in("/tmp")?;
+fn boot(tmp: &tempfile::TempDir, unconfirmed: bool) -> Test<(TestServer, Client, Client)> {
     let root = tmp.path().join("run");
     let path = root.join("daemon.sock");
     let (mut host, child) = UnixStream::pair()?;
@@ -91,7 +90,20 @@ fn race(unbind: bool) -> Test {
     send(&mut host, &serde_json::json!({"type":"ready","version":1}))?;
     let (finished, done) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let _ = finished.send(serve_with_composer(&root, [42; 32], child));
+        let result = if unconfirmed {
+            crate::transport::serve_configured(
+                &root,
+                [42; 32],
+                None,
+                Box::new(crate::platform::Protected),
+                || false,
+                Default::default(),
+                Some(crate::transport::LiveSource::Socket(child)),
+            )
+        } else {
+            serve_with_composer(&root, [42; 32], child)
+        };
+        let _ = finished.send(result);
     });
     let key = AppKey::new([42; 32]);
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -102,13 +114,65 @@ fn race(unbind: bool) -> Test {
             Err(e) => return Err(e.into()),
         }
     };
-    let mut server = TestServer {
+    let server = TestServer {
         host,
         control: Some(control),
         finished: done,
     };
-    let mut c = Client::connect(&path, &key)?;
-    let mut other = Client::connect(&path, &key)?;
+    Ok((
+        server,
+        Client::connect(&path, &key)?,
+        Client::connect(&path, &key)?,
+    ))
+}
+
+#[test]
+fn unconfirmed_pty_drain_still_interrupts_active_composer() -> Test {
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let (mut server, mut c, mut other) = boot(&tmp, true)?;
+    let A::WorkspaceBound { scope } = command(
+        &mut c,
+        C::BindWorkspacePath {
+            raw_path: tmp.path().to_str().ok_or("path")?.into(),
+        },
+    )?
+    else {
+        return Err("scope".into());
+    };
+    let scope = scope.scope_id().ok_or("scope")?.clone();
+    command(
+        &mut c,
+        C::StartPtySession {
+            session_id: None,
+            workspace_scope_id: Some(scope.clone()),
+            dimensions: PtyDimensions { cols: 80, rows: 24 },
+            initial_label: None,
+        },
+    )?;
+    let id = start(&mut c, "active before unbind", Some(scope.clone()))?;
+    let request: serde_json::Value = recv(&mut server.host)?;
+    assert_eq!(request["draft_id"], id.as_str());
+    let result = other.ping(ClientFrame::Command {
+        request_id: fresh().into(),
+        command: C::UnbindWorkspace {
+            workspace_scope_id: scope,
+        },
+    })?;
+    let cancel: serde_json::Value = recv(&mut server.host)?;
+    assert_eq!(cancel, serde_json::json!({"type":"cancel","draft_id":id}));
+    send(
+        &mut server.host,
+        &serde_json::json!({"type":"cancelled","draft_id":id}),
+    )?;
+    assert!(
+        matches!(result,ServerFrame::Error{error,..} if error.code==ErrorCode::UnknownSideEffectInFlight)
+    );
+    server.stop()
+}
+
+fn race(unbind: bool) -> Test {
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let (mut server, mut c, mut other) = boot(&tmp, false)?;
     let label = if unbind {
         "work proposal"
     } else {

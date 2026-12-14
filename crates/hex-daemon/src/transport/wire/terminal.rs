@@ -45,7 +45,12 @@ impl Drop for Job {
     }
 }
 impl Pool {
-    pub(super) fn revoke(&self, scope: &WorkspaceScopeId, generation: &str) -> Result<()> {
+    pub(super) fn revoke(
+        &self,
+        scope: &WorkspaceScopeId,
+        generation: &str,
+        check: fn() -> bool,
+    ) -> Result<()> {
         let mut jobs = self.0.lock().map_err(|_| Error::Stopped)?;
         let ids = jobs
             .iter()
@@ -62,7 +67,7 @@ impl Pool {
         drop(jobs);
         let mut result = Ok(());
         for j in retired {
-            if !matches!(j.stop(), Ok(Cleanup::Confirmed)) {
+            if !matches!(j.stop(), Ok(Cleanup::Confirmed)) || !check() {
                 result = Err(Error::OutcomeUnknown);
             }
         }
@@ -179,6 +184,108 @@ fn notice(n: usize) -> Result<PtyBackpressureNotice> {
         coalesced_chunks: 0,
     })
 }
+impl Log {
+    fn osc(
+        &mut self,
+        id: &PtySessionId,
+        e: Event,
+        redact: &hex_core::SecretRedactor,
+    ) -> Result<()> {
+        let (phase, status_text, truncated, exit_code, command_label) = match e {
+            Event::Status(v) => {
+                let text = format!("{} {}", v.state, v.update.status_text());
+                if redact.inspect(&text).is_err() || redact.inspect(&v.title).is_err() {
+                    return Ok(());
+                }
+                (
+                    Osc7501CommandPhase::StatusUpdate,
+                    text,
+                    v.update.was_truncated(),
+                    None,
+                    (!v.title.is_empty()).then_some(v.title),
+                )
+            }
+            Event::Finished(code) => (
+                Osc7501CommandPhase::CommandCompleted,
+                String::new(),
+                false,
+                Some(i32::from(code)),
+                None,
+            ),
+            Event::Probe => return Ok(()),
+        };
+        let seq = safe(self.head + 1)?;
+        self.push(E::Osc7501 {
+            seq,
+            event: Osc7501Event {
+                pty_session_id: id.clone(),
+                phase,
+                status_text,
+                truncated,
+                exit_code,
+                command_label,
+                duration_ms: None,
+                observed_at_ms: now()?,
+            },
+        })?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PendingLine {
+    text: String,
+    markers: Vec<(usize, Event)>,
+    lost: usize,
+}
+impl PendingLine {
+    fn feed(
+        &mut self,
+        text: &str,
+        end: bool,
+        ready: &mut String,
+        out: &mut Log,
+        id: &PtySessionId,
+        redact: &hex_core::SecretRedactor,
+    ) -> Result<()> {
+        for part in text.split_inclusive('\n').chain(end.then_some("")) {
+            if self.lost > 0 || self.text.len() + part.len() > 65536 {
+                self.lost += self.text.len() + part.len();
+                self.text.clear();
+            } else {
+                self.text.push_str(part);
+            }
+            if !part.ends_with('\n') && !end {
+                continue;
+            }
+            // OSC is not a redaction boundary. Inspect the joined line
+            // before publishing any prefix, even across many PTY reads.
+            let visible = self.lost == 0 && redact.inspect(&self.text).is_ok();
+            if !visible && self.lost == 0 {
+                ready.push_str("[redacted]\n");
+            }
+            let mut start = 0;
+            for (offset, e) in self.markers.drain(..) {
+                if visible {
+                    ready.push_str(&self.text[start..offset]);
+                    start = offset;
+                }
+                out.text(id, ready, std::mem::take(&mut self.lost))?;
+                ready.clear();
+                out.osc(id, e, redact)?;
+            }
+            if visible {
+                ready.push_str(&self.text[start..]);
+            }
+            if self.lost > 0 {
+                out.text(id, ready, std::mem::take(&mut self.lost))?;
+                ready.clear();
+            }
+            self.text.clear();
+        }
+        Ok(())
+    }
+}
 fn monitor(
     mut p: Terminal,
     id: PtySessionId,
@@ -186,8 +293,7 @@ fn monitor(
     log: Arc<Mutex<Log>>,
     changes: Changes,
 ) -> Result<()> {
-    let mut line = String::new();
-    let mut lost = 0;
+    let mut line = PendingLine::default();
     let redact = hex_core::SecretRedactor::new();
     loop {
         let frame = if stop.load(Ordering::Acquire) {
@@ -199,81 +305,41 @@ fn monitor(
                 Err(_) => None,
             }
         };
-        let mut out = String::new();
-        let mut dropped = 0;
-        // Inspect complete lines across PTY reads before splitting into
-        // transport frames. Overflow discards the entire logical line.
-        let mut feed = |text: &str, end: bool| {
-            for part in text.split_inclusive('\n').chain(end.then_some("")) {
-                if lost > 0 || line.len() + part.len() > 65536 {
-                    lost += line.len() + part.len();
-                    line.clear()
-                } else {
-                    line.push_str(part)
-                }
-                if part.ends_with('\n') || end {
-                    if lost > 0 {
-                        dropped += lost;
-                        lost = 0;
-                    } else if redact.inspect(&line).is_ok() {
-                        out.push_str(&line)
-                    } else {
-                        out.push_str("[redacted]\n")
-                    }
-                    line.clear();
-                }
-            }
-        };
-        if let Some(f) = &frame {
-            feed(
-                std::str::from_utf8(&f.text).map_err(|_| Error::Invalid)?,
-                false,
-            )
-        } else {
-            feed("", true)
-        }
+        let mut ready = String::new();
         let mut l = log.lock().map_err(|_| Error::Stopped)?;
-        l.text(&id, &out, dropped)?;
-        let Some(frame) = frame else { break };
-        for e in frame.events {
-            let (phase, status_text, truncated, exit_code, command_label) = match e {
-                Event::Status(v) => {
-                    let text = format!("{} {}", v.state, v.update.status_text());
-                    if redact.inspect(&text).is_err() || redact.inspect(&v.title).is_err() {
-                        continue;
-                    }
-                    (
-                        Osc7501CommandPhase::StatusUpdate,
-                        text,
-                        v.update.was_truncated(),
-                        None,
-                        (!v.title.is_empty()).then_some(v.title),
-                    )
-                }
-                Event::Finished(code) => (
-                    Osc7501CommandPhase::CommandCompleted,
-                    String::new(),
-                    false,
-                    Some(i32::from(code)),
-                    None,
-                ),
-                Event::Probe => continue,
-            };
-            let seq = safe(l.head + 1)?;
-            l.push(E::Osc7501 {
-                seq,
-                event: Osc7501Event {
-                    pty_session_id: id.clone(),
-                    phase,
-                    status_text,
-                    truncated,
-                    exit_code,
-                    command_label,
-                    duration_ms: None,
-                    observed_at_ms: now()?,
-                },
-            })?;
+        let Some(frame) = frame else {
+            line.feed("", true, &mut ready, &mut l, &id, &redact)?;
+            l.text(&id, &ready, 0)?;
+            break;
+        };
+        let text = std::str::from_utf8(&frame.text).map_err(|_| Error::Invalid)?;
+        let mut start = 0;
+        require(p.wire_offsets().len() == frame.events.len())?;
+        for (&offset, event) in p.wire_offsets().iter().zip(frame.events) {
+            line.feed(
+                &text[start..offset],
+                false,
+                &mut ready,
+                &mut l,
+                &id,
+                &redact,
+            )?;
+            start = offset;
+            if line.text.is_empty() && line.lost == 0 {
+                l.text(&id, &ready, 0)?;
+                ready.clear();
+                l.osc(&id, event, &redact)?;
+            } else if line.markers.len() < 256 {
+                line.markers.push((line.text.len(), event));
+            } else {
+                // Keep hostile marker floods bounded like the delivery log.
+                // Drop the whole line, never a potentially sensitive prefix.
+                line.lost += line.text.len();
+                line.text.clear();
+            }
         }
+        line.feed(&text[start..], false, &mut ready, &mut l, &id, &redact)?;
+        l.text(&id, &ready, 0)?;
         drop(l);
         changes.notify();
     }

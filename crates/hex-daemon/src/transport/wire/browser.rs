@@ -3,10 +3,7 @@ use BrowserSessionLifecycleState as State;
 use ProcessCleanupStatus as Cleanup;
 use hex_browser::{self as br, BrowserBackend, BrowserError as B};
 use resources::Owner;
-use std::{
-    sync::{Arc, Mutex, Weak},
-    time::Duration,
-};
+use std::sync::Mutex;
 use uuid::Uuid;
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -64,8 +61,6 @@ pub(in crate::transport) struct Browser {
     slot: Mutex<Slot>,
     // Observers never hold the CDP write lease or wait for a page load.
     view: Mutex<std::collections::HashMap<SessionId, (SafeU64, Owner, BrowserStatusEvent)>>,
-    panel: std::sync::atomic::AtomicBool,
-    peers: Mutex<(usize, u64)>,
 }
 #[derive(Default)]
 struct Slot {
@@ -91,46 +86,17 @@ impl Active {
         self.latest.as_ref().map(|(_, f)| f.clone())
     }
 }
-pub(in crate::transport) struct ConnectionGuard(Weak<Browser>);
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        let Some(browser) = self.0.upgrade() else {
-            return;
-        };
-        let Ok(mut peers) = browser.peers.lock() else {
-            return;
-        };
-        peers.0 -= 1;
-        if peers.0 != 0 || !browser.panel.load(std::sync::atomic::Ordering::Acquire) {
-            return;
-        }
-        let serial = peers.1;
-        let weak = self.0.clone();
-        // Short RPC gaps are not panel dismissal. An authenticated reconnect
-        // invalidates this timer, including after a close/reopen of the same ID.
-        let _ = std::thread::Builder::new()
-            .name("browser-idle".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(900));
-                let Some(browser) = weak.upgrade() else {
-                    return;
-                };
-                if let Ok(mut slot) = browser.slot.lock()
-                    && let Ok(peers) = browser.peers.lock()
-                    && *peers == (0, serial)
-                {
-                    drop(peers);
-                    let _ = browser.close(&mut slot);
-                }
-            });
-    }
-}
 impl Browser {
-    pub(in crate::transport) fn connected(self: &Arc<Self>) -> Result<ConnectionGuard> {
-        let mut peers = self.peers.lock().map_err(|_| Error::Stopped)?;
-        peers.0 += 1;
-        peers.1 += 1;
-        Ok(ConnectionGuard(Arc::downgrade(self)))
+    // A short-lived socket is a view, never the lifetime of a managed
+    // browser. Only the operation holds the exclusive slot. Launcher death,
+    // explicit close, revocation and shutdown release the process.
+    pub(in crate::transport) fn prepare(&self, root: &std::path::Path) -> Result<()> {
+        let app = crate::upgrade::data_root(root).join("Google Chrome for Testing.app");
+        // Installation is optional. Keep the launch gate (or its absence)
+        // for this entire daemon epoch, including after a failed cleanup.
+        self.slot.lock().map_err(|_| Error::Stopped)?.driver =
+            br::BrowserDriver::verify(&app, root).ok();
+        Ok(())
     }
     fn publish(
         &self,
@@ -142,10 +108,6 @@ impl Browser {
         let session_id = owner.session.clone().ok_or(Error::Invalid)?;
         let mut v = self.view.lock().map_err(|_| Error::Stopped)?;
         let seq = v.get(&session_id).map_or(1, |(n, _, _)| n.get()) + 1;
-        if state != State::Ready {
-            self.panel
-                .store(false, std::sync::atomic::Ordering::Release);
-        }
         v.insert(
             session_id.clone(),
             (
@@ -252,18 +214,37 @@ impl Kernel {
             },
         ))
     }
-    pub(super) fn observe_panel(&self, id: &SessionId, seq: SafeU64) -> Result<()> {
-        let browser = &self.resources.browser;
-        let views = browser.view.lock().map_err(|_| Error::Stopped)?;
-        if views
-            .get(id)
-            .is_some_and(|(n, _, e)| *n == seq && e.state == State::Ready)
-        {
-            browser
-                .panel
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-        Ok(())
+    fn reserve_browser_write(&self, id: &SessionId, request: &RequestId) -> Result<String> {
+        let key = hex_core::sha256(json(&(id, request))?.as_bytes()).to_hex();
+        let hash = key.clone();
+        let epoch = self.epoch.get() as i64;
+        self.store.db.write(move |db| {
+            require(
+                db.execute(
+                    "INSERT OR IGNORE INTO browser_dispatch VALUES(?,?,'dispatching')",
+                    rusqlite::params![hash, epoch],
+                )? == 1,
+            )
+        })?;
+        Ok(key)
+    }
+    fn record_browser_write<T>(&self, key: String, result: &Result<T>) -> Result<()> {
+        let state = match result {
+            Ok(_) => "dispatched",
+            Err(Error::OutcomeUnknown) => "unknown",
+            Err(_) => "rejected",
+        };
+        self.store
+            .db
+            .write(move |db| {
+                require(
+                    db.execute(
+                        "UPDATE browser_dispatch SET state=? WHERE key=? AND state='dispatching'",
+                        [state, &key],
+                    )? == 1,
+                )
+            })
+            .map_err(|_| Error::OutcomeUnknown)
     }
     pub(super) fn browser(&self, s: &Session, request: &RequestId, c: C) -> Result<A> {
         let id = target(&c).ok_or(Error::Invalid)?.clone();
@@ -277,21 +258,16 @@ impl Kernel {
         {
             require(slot.active.is_none())?;
             let requested = requested.unwrap_or_default();
+            let resize = (requested != BrowserViewport::default())
+                .then(|| self.reserve_browser_write(&id, request))
+                .transpose()?;
             browser.publish(&owner, State::Opening, None, None)?;
             self.changes.notify();
             let opened = (|| {
-                let driver = if let Some(d) = &slot.driver {
-                    d.clone()
-                } else {
-                    let root = &self.store.root;
-                    let d = br::BrowserDriver::verify(
-                        &crate::upgrade::data_root(root).join("Google Chrome for Testing.app"),
-                        root,
-                    )
-                    .map_err(map)?;
-                    slot.driver = Some(d.clone());
-                    d
-                };
+                let driver = slot
+                    .driver
+                    .as_ref()
+                    .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
                 let mut engine = driver
                     .open(
                         core(&id)?,
@@ -300,8 +276,11 @@ impl Kernel {
                     )
                     .map_err(map)?;
                 engine.check_ready(&core(&id)?).map_err(map)?;
-                if requested != BrowserViewport::default() {
-                    engine.set_viewport(viewport(requested)).map_err(map)?;
+                if let Some(key) = resize {
+                    require(self.browser_owner(s, &id)? == owner)?;
+                    let result = engine.set_viewport(viewport(requested)).map_err(map);
+                    self.record_browser_write(key, &result)?;
+                    result?;
                 }
                 require(self.browser_owner(s, &id)? == owner)?;
                 Ok(Active {
@@ -371,18 +350,7 @@ impl Kernel {
             c,
             C::NavigateBrowser { .. } | C::DispatchBrowserInput { .. }
         ) {
-            let key = hex_core::sha256(json(&(&id, request))?.as_bytes()).to_hex();
-            let hash = key.clone();
-            let epoch = self.epoch.get() as i64;
-            self.store.db.write(move |db| {
-                require(
-                    db.execute(
-                        "INSERT OR IGNORE INTO browser_dispatch VALUES(?,?,'dispatching')",
-                        rusqlite::params![hash, epoch],
-                    )? == 1,
-                )
-            })?;
-            Some(key)
+            Some(self.reserve_browser_write(&id, request)?)
         } else {
             None
         };
@@ -397,25 +365,14 @@ impl Kernel {
             browser.publish(&owner, State::Ready, a.summary(), None)?;
         }
         self.changes.notify();
-        if let Some(key) = key {
-            let state = if unknown {
-                "unknown"
-            } else if result.is_ok() {
-                "dispatched"
-            } else {
-                "rejected"
-            };
-            self.store
-                .db
-                .write(move |db| {
-                    require(
-                        db.execute(
-                            "UPDATE browser_dispatch SET state=? WHERE key=?",
-                            [state, &key],
-                        )? == 1,
-                    )
-                })
-                .map_err(|_| Error::OutcomeUnknown)?;
+        if let Some(key) = key
+            && let Err(e) = self.record_browser_write(key, &result)
+        {
+            if slot.active.is_some() {
+                browser.close(&mut slot)?;
+            }
+            self.changes.notify();
+            return Err(e);
         }
         if !current {
             return Err(Error::Denied);

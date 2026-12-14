@@ -315,7 +315,6 @@ impl Kernel {
         let mut client = [0; 32];
         socket.read_exact(&mut client)?;
         socket.write_all(self.gate.server_mac(&client, &nonce).as_ref())?;
-        let _connection = self.resources.browser.connected()?;
         let result = self.dispatch(socket, &session, &mut wake);
         self.cua.disconnect(session.subject(), None);
         self.gate.revoke(&session)?;
@@ -647,8 +646,10 @@ fn serve_configured(
         .transpose()?
         .flatten();
     let _reaper = crate::scm::Reaper::start(main.clone())?;
+    let resources = wire::Resources::default();
+    resources.browser.prepare(root)?;
     let kernel = Arc::new(Kernel {
-        resources: Default::default(),
+        resources,
         host,
         epoch,
         backends: Default::default(),

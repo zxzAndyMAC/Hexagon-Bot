@@ -308,7 +308,6 @@ impl Sub {
         let (rev, items) = match &self.topic {
             StreamTopic::BrowserStatus { session_id } => {
                 let (rev, event) = k.browser_status(s, session_id)?;
-                k.observe_panel(session_id, rev)?;
                 (Some(rev), vec![StreamPayload::BrowserStatus { event }])
             }
             StreamTopic::BackendStatus => (

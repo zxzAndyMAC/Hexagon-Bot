@@ -235,15 +235,6 @@ impl<T: Http + Send> GitHub<T> {
         priority: RequestPriority,
     ) -> ApiResult<Vec<CheckRunSample>> {
         let mut runs = vec![];
-        let mut missing = std::collections::BTreeSet::new();
-        let group = |r: &CheckRunSample| {
-            (
-                r.pipeline_id.clone(),
-                r.trigger_event.clone(),
-                r.check_name.clone(),
-                r.attempt,
-            )
-        };
         for page in 1..=32 {
             let v = self
                 .fetch(
@@ -263,9 +254,6 @@ impl<T: Http + Send> GitHub<T> {
                     .and_then(timestamp)
                     .unwrap_or_default();
                 let sample = check_sample(row, started)?;
-                if started == 0 {
-                    missing.insert(group(&sample));
-                }
                 runs.push(sample);
             }
             if rows.len() < 100
@@ -273,19 +261,37 @@ impl<T: Http + Send> GitHub<T> {
                     .as_u64()
                     .is_some_and(|n| n <= runs.len() as u64)
             {
-                // Never rank an ISO timestamp against a run ID. Only for
-                // incomplete groups tie the time rank of this attempt, so
-                // core's run_id tie-break applies independent of page order.
-                for sample in &mut runs {
-                    if missing.contains(&group(sample)) {
-                        sample.started_at = LogicalTime::new(0);
-                    }
-                }
-                return Ok(dedupe_superseded_check_runs(&runs));
+                return Ok(rank_checks(runs));
             }
         }
         Err(ApiError::Malformed)
     }
+}
+
+pub(crate) fn rank_checks(mut runs: Vec<CheckRunSample>) -> Vec<CheckRunSample> {
+    let mut missing = std::collections::BTreeSet::new();
+    let group = |r: &CheckRunSample| {
+        (
+            r.pipeline_id.clone(),
+            r.trigger_event.clone(),
+            r.check_name.clone(),
+            r.attempt,
+        )
+    };
+    for sample in &runs {
+        if sample.started_at.as_u64() == 0 {
+            missing.insert(group(sample));
+        }
+    }
+    // Never rank an ISO timestamp against a run ID. Only for
+    // incomplete groups tie the time rank of this attempt, so
+    // core's run_id tie-break applies independent of page order.
+    for sample in &mut runs {
+        if missing.contains(&group(sample)) {
+            sample.started_at = LogicalTime::new(0);
+        }
+    }
+    dedupe_superseded_check_runs(&runs)
 }
 
 pub(crate) fn check_sample(row: &Value, started: u64) -> ApiResult<CheckRunSample> {
