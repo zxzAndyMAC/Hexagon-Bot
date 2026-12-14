@@ -2074,3 +2074,181 @@ fn d21_upgrade_phase_and_restart_recovery_roundtrip() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn w2_browser_frame_chunk_roundtrip_and_wire_budget() -> TestResult {
+    assert_eq!(MAX_BROWSER_FRAME_CHUNK_BYTES, 32_768);
+
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e91");
+    let sequence = SafeU64::from_u32(7);
+    let max_bytes = SafeU64::new(MAX_BROWSER_FRAME_CHUNK_BYTES)?;
+    let total_bytes = SafeU64::new(84_210)?;
+
+    // Request roundtrip
+    let req_json = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e92"),
+        query: QueryRequest::ReadBrowserFrameChunk {
+            session_id: session_id.clone(),
+            sequence,
+            offset: SafeU64::ZERO,
+            max_bytes,
+        },
+    })?;
+    assert!(req_json.contains("\"op\":\"read_browser_frame_chunk\""));
+
+    // Full 32,768 B raw PNG chunk -> 43,692 base64 ASCII bytes (10,922 * 3 + 2 => 10,922 * 4 + 4).
+    let expected_b64_len = (MAX_BROWSER_FRAME_CHUNK_BYTES as usize).div_ceil(3) * 4;
+    assert_eq!(expected_b64_len, 43_692);
+    let mut full_chunk_b64 = "A".repeat(expected_b64_len - 1);
+    full_chunk_b64.push('=');
+    assert_eq!(full_chunk_b64.len(), expected_b64_len);
+
+    let full_chunk_frame = ServerFrame::QueryResult {
+        request_id: RequestId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e92"),
+        result: QueryResponse::BrowserFrameChunk {
+            session_id: session_id.clone(),
+            sequence,
+            mime_type: "image/png".to_owned(),
+            total_bytes,
+            offset: SafeU64::ZERO,
+            data_base64: full_chunk_b64,
+            next_offset: Some(max_bytes),
+            done: false,
+        },
+    };
+    let full_chunk_json = roundtrip(&full_chunk_frame)?;
+    let _ = writeln!(
+        std::io::stdout(),
+        "[hex-protocol] 32 KiB BrowserFrameChunk ServerFrame JSON = {} B (budget <= 53248 B < 65536 B)",
+        full_chunk_json.len()
+    );
+    assert!(full_chunk_json.contains("\"op\":\"browser_frame_chunk\""));
+    assert!(
+        full_chunk_json.len() <= 52 * 1024,
+        "32 KiB BrowserFrameChunk ServerFrame JSON ({} B) must stay <= 52 KiB (53,248 B)",
+        full_chunk_json.len()
+    );
+    assert!(
+        full_chunk_json.len() < 65_536,
+        "32 KiB BrowserFrameChunk ServerFrame JSON ({} B) must stay strictly < 65,536 B UDS limit",
+        full_chunk_json.len()
+    );
+
+    // Final chunk roundtrip (`next_offset: None`, `done: true`)
+    let final_chunk_json = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e93"),
+        result: QueryResponse::BrowserFrameChunk {
+            session_id,
+            sequence,
+            mime_type: "image/png".to_owned(),
+            total_bytes,
+            offset: SafeU64::new(65_536)?,
+            data_base64: "iVBORw0KGgo=".to_owned(),
+            next_offset: None,
+            done: true,
+        },
+    })?;
+    assert!(final_chunk_json.contains("\"next_offset\":null"));
+    assert!(final_chunk_json.contains("\"done\":true"));
+    Ok(())
+}
+
+#[test]
+fn w2_pty_termination_and_osc7501_absent_exit_code_semantics() -> TestResult {
+    let pty_id = PtySessionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e94");
+    let epoch = SafeU64::from_u32(3);
+    let ts = SafeU64::new(1_765_700_600_000)?;
+
+    // PtySessionState distinguishes Running, Exited, and Terminated.
+    let running_json = roundtrip(&PtySessionState::Running)?;
+    let exited_json = roundtrip(&PtySessionState::Exited)?;
+    let terminated_json = roundtrip(&PtySessionState::Terminated)?;
+    assert_eq!(running_json, "\"running\"");
+    assert_eq!(exited_json, "\"exited\"");
+    assert_eq!(terminated_json, "\"terminated\"");
+
+    // PtyStreamEvent::Exited distinguishes signal/active termination (`exit_code: None`)
+    // from clean zero exit (`exit_code: Some(0)`).
+    let terminated_event = ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-pty-term"),
+        daemon_instance_epoch: epoch,
+        seq: SafeU64::from_u32(4),
+        payload: StreamPayload::PtyOutput {
+            event: PtyStreamEvent::Exited {
+                pty_session_id: pty_id.clone(),
+                seq: SafeU64::from_u32(4),
+                exit_code: None,
+                cleanup: ProcessCleanupStatus::Confirmed,
+                timestamp_ms: ts,
+            },
+        },
+    };
+    let terminated_event_json = roundtrip(&terminated_event)?;
+    assert!(terminated_event_json.contains("\"exit_code\":null"));
+
+    let clean_exit_event = ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-pty-exit"),
+        daemon_instance_epoch: epoch,
+        seq: SafeU64::from_u32(5),
+        payload: StreamPayload::PtyOutput {
+            event: PtyStreamEvent::Exited {
+                pty_session_id: pty_id.clone(),
+                seq: SafeU64::from_u32(5),
+                exit_code: Some(0),
+                cleanup: ProcessCleanupStatus::Confirmed,
+                timestamp_ms: ts,
+            },
+        },
+    };
+    let clean_exit_json = roundtrip(&clean_exit_event)?;
+    assert!(clean_exit_json.contains("\"exit_code\":0"));
+    assert_ne!(terminated_event, clean_exit_event);
+
+    // OSC 7501 CommandCompleted preserves absent numeric exit code as `None` (never fabricates `0`).
+    let osc_absent = ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-pty-osc"),
+        daemon_instance_epoch: epoch,
+        seq: SafeU64::from_u32(6),
+        payload: StreamPayload::PtyOutput {
+            event: PtyStreamEvent::Osc7501 {
+                seq: SafeU64::from_u32(6),
+                event: Osc7501Event {
+                    pty_session_id: pty_id.clone(),
+                    phase: Osc7501CommandPhase::CommandCompleted,
+                    status_text: "completed without numeric code".to_owned(),
+                    truncated: false,
+                    exit_code: None,
+                    command_label: Some("sleep 60".to_owned()),
+                    duration_ms: None,
+                    observed_at_ms: ts,
+                },
+            },
+        },
+    };
+    let osc_absent_json = roundtrip(&osc_absent)?;
+    assert!(osc_absent_json.contains("\"phase\":\"command_completed\""));
+    assert!(osc_absent_json.contains("\"exit_code\":null"));
+
+    let osc_zero = ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-pty-osc"),
+        daemon_instance_epoch: epoch,
+        seq: SafeU64::from_u32(6),
+        payload: StreamPayload::PtyOutput {
+            event: PtyStreamEvent::Osc7501 {
+                seq: SafeU64::from_u32(6),
+                event: Osc7501Event {
+                    pty_session_id: pty_id,
+                    phase: Osc7501CommandPhase::CommandCompleted,
+                    status_text: "completed without numeric code".to_owned(),
+                    truncated: false,
+                    exit_code: Some(0),
+                    command_label: Some("sleep 60".to_owned()),
+                    duration_ms: None,
+                    observed_at_ms: ts,
+                },
+            },
+        },
+    };
+    assert_ne!(osc_absent, osc_zero);
+    Ok(())
+}

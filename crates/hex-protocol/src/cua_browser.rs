@@ -204,10 +204,19 @@ pub struct FrameId {
     pub sequence: SafeU64,
 }
 
+/// Maximum raw pixel payload bytes transferred in a single `QueryResponse::BrowserFrameChunk`
+/// frame (`32 KiB`).
+///
+/// Base64-encoded (`43,692` ASCII bytes) plus the JSON wire envelope stays strictly `<= 52 KiB`,
+/// safely beneath the `65,536 B` UDS frame hard limit.
+pub const MAX_BROWSER_FRAME_CHUNK_BYTES: u64 = 32_768;
+
 /// On-demand captured frame summary returned over the wire.
 ///
-/// Security boundary: raw PNG pixels stay in memory-only authorized host surfaces and are
-/// NEVER serialized into generic wire frames, persisted to disk, or forwarded to agents.
+/// Security boundary: summary and status frames stay metadata-only (`png_byte_len`). Raw PNG
+/// bytes stay in memory-only authorized host surfaces and are fetched on demand in bounded
+/// slices via `QueryRequest::ReadBrowserFrameChunk` (`<= MAX_BROWSER_FRAME_CHUNK_BYTES`),
+/// never persisted to disk or forwarded to agents.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 pub struct BrowserFrameSummary {
     pub frame_id: FrameId,

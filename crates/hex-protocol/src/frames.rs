@@ -92,6 +92,14 @@ pub enum QueryRequest {
     GetBrowserFrameSummary {
         session_id: SessionId,
     },
+    /// Reads a bounded raw-byte slice (`max_bytes <= MAX_BROWSER_FRAME_CHUNK_BYTES`) of a
+    /// captured in-memory browser frame for authorized host preview rendering.
+    ReadBrowserFrameChunk {
+        session_id: SessionId,
+        sequence: SafeU64,
+        offset: SafeU64,
+        max_bytes: SafeU64,
+    },
     GetBrowserDiagnostics {
         session_id: SessionId,
         limit: Option<u32>,
@@ -181,6 +189,16 @@ pub enum QueryResponse {
         session_id: SessionId,
         state: BrowserSessionLifecycleState,
         frame: Option<BrowserFrameSummary>,
+    },
+    BrowserFrameChunk {
+        session_id: SessionId,
+        sequence: SafeU64,
+        mime_type: String,
+        total_bytes: SafeU64,
+        offset: SafeU64,
+        data_base64: String,
+        next_offset: Option<SafeU64>,
+        done: bool,
     },
     BrowserDiagnostics {
         diagnostics: BrowserDiagnosticsSnapshot,

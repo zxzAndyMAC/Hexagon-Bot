@@ -137,6 +137,7 @@ impl Lane {
                 | Q::CuaGlobalSnapshot
                 | Q::DebugLogStatus
                 | Q::GetBrowserFrameSummary { .. }
+                | Q::ReadBrowserFrameChunk { .. }
                 | Q::GetBrowserDiagnostics { .. }
                 | Q::ListWorktrees { .. }
                 | Q::FetchGitHubSummary { .. }
