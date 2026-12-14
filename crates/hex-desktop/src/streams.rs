@@ -251,6 +251,7 @@ impl Subscription {
                     subscription_id,
                     seq,
                     payload,
+                    ..
                 } if subscription_id == &self.id && matches_topic(&self.topic, payload) => {
                     if self.cursor.is_some_and(|last| *seq <= last) {
                         continue;
@@ -344,6 +345,7 @@ mod tests {
         };
         ServerFrame::StreamEvent {
             subscription_id: "sub".into(),
+            daemon_instance_epoch: SafeU64::ZERO,
             seq: n.into(),
             payload: StreamPayload::ComposeDraft { event },
         }

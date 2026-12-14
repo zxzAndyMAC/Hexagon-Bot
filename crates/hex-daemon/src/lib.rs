@@ -6,7 +6,8 @@ pub mod auth;
 
 pub mod codec {
     use hex_protocol::{
-        ClientFrame, ErrorCode, ExecutionHostId, PROTOCOL_VERSION, ProtocolError, ServerFrame,
+        ClientFrame, ErrorCode, ExecutionHostId, PROTOCOL_VERSION, ProtocolError, SafeU64,
+        ServerFrame,
     };
 
     #[must_use]
@@ -16,6 +17,7 @@ pub mod codec {
                 seq,
                 protocol_version: PROTOCOL_VERSION,
                 host: ExecutionHostId::LocalHost,
+                daemon_instance_epoch: SafeU64::ZERO,
             },
             _ => ServerFrame::Error {
                 request_id: None,

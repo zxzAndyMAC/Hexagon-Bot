@@ -7,6 +7,7 @@ import type {
   RequestId,
   SafeU64,
   ServerFrame,
+  StreamDeliveryMode,
   StreamTopic,
   SubscriptionId,
 } from "./bindings";
@@ -36,8 +37,23 @@ const SERVER_FRAME_TYPES = new Set<ServerFrame["type"]>([
   "query_result",
   "command_ack",
   "stream_event",
+  "resync_required",
   "error",
 ]);
+
+/** Returns whether a stream topic delivers coalesced snapshots or strict append-only deltas. */
+export function getStreamDeliveryMode(topic: StreamTopic): StreamDeliveryMode {
+  switch (topic.kind) {
+    case "session_timeline":
+    case "compose_draft":
+      return "append_only_log";
+    case "backend_status":
+    case "usage_micro_card":
+    case "cua_status":
+    case "cua_global_status":
+      return "snapshot";
+  }
+}
 
 /** Returns true iff `value` is a non-negative safe integer (`0 <= value <= 2^53 - 1`). */
 export function isSafeU64(value: number): value is SafeU64 {
@@ -143,8 +159,27 @@ export function isServerFrame(value: unknown): value is ServerFrame {
   ) {
     return false;
   }
+  if (candidate.type === "pong") {
+    return (
+      typeof candidate.daemon_instance_epoch === "number" &&
+      isSafeU64(candidate.daemon_instance_epoch)
+    );
+  }
   if (candidate.type === "stream_event") {
-    return typeof candidate.seq === "number" && isSafeU64(candidate.seq);
+    return (
+      typeof candidate.seq === "number" &&
+      isSafeU64(candidate.seq) &&
+      typeof candidate.daemon_instance_epoch === "number" &&
+      isSafeU64(candidate.daemon_instance_epoch)
+    );
+  }
+  if (candidate.type === "resync_required") {
+    return (
+      typeof candidate.subscription_id === "string" &&
+      typeof candidate.reason === "string" &&
+      typeof candidate.current_head_seq === "number" &&
+      isSafeU64(candidate.current_head_seq)
+    );
   }
   return true;
 }
@@ -153,6 +188,9 @@ export function isServerFrame(value: unknown): value is ServerFrame {
 export function encodeClientFrame(frame: ClientFrame): string {
   if (frame.type === "subscribe" && frame.since_seq !== undefined && frame.since_seq !== null) {
     assertSafeU64(frame.since_seq, "since_seq");
+  }
+  if (frame.type === "command" && frame.command.op === "ack_cua_shortcut_ready") {
+    assertSafeU64(frame.command.instance_epoch, "instance_epoch");
   }
   return JSON.stringify(frame);
 }
@@ -164,6 +202,12 @@ export function decodeServerFrame(raw: string): ServerFrame {
     throw new Error("Invalid ServerFrame wire payload");
   }
   return parsed;
+}
+
+export function isPongFrame(
+  frame: ServerFrame,
+): frame is Extract<ServerFrame, { type: "pong" }> {
+  return frame.type === "pong";
 }
 
 export function isQueryResultFrame(
@@ -182,6 +226,12 @@ export function isStreamEventFrame(
   frame: ServerFrame,
 ): frame is Extract<ServerFrame, { type: "stream_event" }> {
   return frame.type === "stream_event";
+}
+
+export function isResyncRequiredFrame(
+  frame: ServerFrame,
+): frame is Extract<ServerFrame, { type: "resync_required" }> {
+  return frame.type === "resync_required";
 }
 
 export function isServerErrorFrame(

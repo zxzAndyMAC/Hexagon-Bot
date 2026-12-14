@@ -363,6 +363,7 @@ async fn slow_write_does_not_block_query_or_emergency() -> Test {
                     seq,
                     protocol_version: PROTOCOL_VERSION,
                     host: ExecutionHostId::local(),
+                    daemon_instance_epoch: SafeU64::ZERO,
                 },
             )
             .await
@@ -465,6 +466,7 @@ async fn unconfirmed_write_never_replays() -> Test {
 fn tick(id: &SubscriptionId, n: u32) -> ServerFrame {
     ServerFrame::StreamEvent {
         subscription_id: id.clone(),
+        daemon_instance_epoch: SafeU64::ZERO,
         seq: n.into(),
         payload: StreamPayload::UsageMicroCard {
             tick: UsageMicroCardTick {
@@ -481,6 +483,7 @@ fn tick(id: &SubscriptionId, n: u32) -> ServerFrame {
 fn draft(id: &SubscriptionId, n: u32) -> ServerFrame {
     ServerFrame::StreamEvent {
         subscription_id: id.clone(),
+        daemon_instance_epoch: SafeU64::ZERO,
         seq: n.into(),
         payload: StreamPayload::ComposeDraft {
             event: ComposeDraftStreamEvent::DraftFailed {
@@ -742,10 +745,15 @@ fn stop_ack(request_id: RequestId, state: CuaRunState) -> ServerFrame {
         request_id,
         result: CommandResponse::CuaEmergencyStopped {
             ack: CuaEmergencyStopAck {
+                session_id: None,
                 cua_run_id: None,
+                outcome: CuaStopOutcome::Stopped,
+                scope: CuaStopScope::LocalCuaAndBrowserWriteLeases,
+                affected_run_count: 0,
                 frozen_within_ms: SafeU64::ZERO,
                 state,
                 cleanup: ProcessCleanupStatus::Confirmed,
+                reason: None,
             },
         },
     }

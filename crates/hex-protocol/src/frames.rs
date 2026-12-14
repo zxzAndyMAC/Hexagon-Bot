@@ -4,19 +4,22 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::backend_telemetry::{
-    AgentBackendStatus, BackendKind, GuideAction, GuideResult, UsageAttributionDimension,
-    UsageExportFormat, UsageExportPayload, UsageMicroCardTick, UsageReport, UsageWindow,
+    AgentBackendStatus, BackendKind, DebugLogStatus, GuideAction, GuideResult,
+    UsageAttributionDimension, UsageExportFormat, UsageExportPayload, UsageMicroCardTick,
+    UsageReport, UsageWindow,
 };
 use crate::bot_group::{
     Bot, ComposeDraftRequest, ComposeDraftStreamEvent, ConfirmDraftRequest, DeleteMemoryResult,
     FallbackChain, FallbackSlot, Group, GroupPolicy, MemoryEntry, MemoryKind, MemoryScope, Soul,
     SoulPolishMode, SoulPolishResult, ToolPermissionProfile,
 };
-use crate::cua_browser::{CuaControlAction, CuaEmergencyStopAck, CuaRunSnapshot};
+use crate::cua_browser::{
+    CuaControlAction, CuaEmergencyStopAck, CuaGlobalSnapshot, CuaRunSnapshot,
+};
 use crate::primitives::{
     BackendId, BotId, CredentialHandleId, CuaRunId, DraftId, ExecutionHostId, FallbackChainId,
     GroupId, MemoryId, ProcessCleanupStatus, ProtocolError, ProtocolVersionInfo, RequestId,
-    SafeU64, SessionId, SubscriptionId, TurnId,
+    SafeU64, SessionId, SubscriptionId, TurnId, WorkspaceScopeId,
 };
 use crate::session::{
     CanonicalSessionSnapshot, MessageAttachment, MidTurnSwitchPolicy, SessionSummary,
@@ -65,6 +68,8 @@ pub enum QueryRequest {
     GetCuaRun {
         session_id: SessionId,
     },
+    CuaGlobalSnapshot,
+    DebugLogStatus,
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -110,6 +115,12 @@ pub enum QueryResponse {
     },
     CuaRun {
         run: Option<CuaRunSnapshot>,
+    },
+    CuaGlobalSnapshot {
+        snapshot: CuaGlobalSnapshot,
+    },
+    DebugLogStatus {
+        status: DebugLogStatus,
     },
 }
 
@@ -243,6 +254,22 @@ pub enum CommandRequest {
         cua_run_id: CuaRunId,
         action: CuaControlAction,
     },
+    AckCuaShortcutReady {
+        instance_epoch: SafeU64,
+        request_id: String,
+        registered: bool,
+    },
+
+    // D20 local debug logging controls & scoped export/cleanup
+    SetDebugLogging {
+        enabled: bool,
+    },
+    ExportDebugBundle {
+        workspace_scope_id: Option<WorkspaceScopeId>,
+    },
+    ClearDebugLogs {
+        workspace_scope_id: Option<WorkspaceScopeId>,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -332,6 +359,37 @@ pub enum CommandResponse {
     CuaControlAck {
         snapshot: CuaRunSnapshot,
     },
+    CuaShortcutAcked {
+        instance_epoch: SafeU64,
+        request_id: String,
+        registered: bool,
+    },
+    DebugLoggingUpdated {
+        enabled: bool,
+    },
+    DebugBundleExported {
+        archive_path: String,
+        bytes: SafeU64,
+        redacted: bool,
+    },
+    DebugLogsCleared {
+        freed_bytes: SafeU64,
+    },
+}
+
+/// Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.
+///
+/// - [`Self::Snapshot`]: state-oriented topics (`UsageMicroCard`, `CuaGlobalStatus`,
+///   `BackendStatus`, `CuaStatus`) use zero-change zero-push delivery and coalesce to the
+///   latest authoritative snapshot.
+/// - [`Self::AppendOnlyLog`]: strictly incremental log topics (`SessionTimeline`,
+///   `ComposeDraft`) preserve every ordered delta and emit [`ServerFrame::ResyncRequired`]
+///   whenever `since_seq` cannot be served contiguously.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamDeliveryMode {
+    Snapshot,
+    AppendOnlyLog,
 }
 
 /// Subscription topics for the `Stream` channel with incremental `since_seq` resume support.
@@ -343,6 +401,24 @@ pub enum StreamTopic {
     BackendStatus,
     UsageMicroCard,
     CuaStatus { session_id: Option<SessionId> },
+    CuaGlobalStatus,
+}
+
+impl StreamTopic {
+    /// Returns whether this topic uses snapshot delivery (zero-change zero-push) or
+    /// strict append-only incremental log delivery.
+    #[must_use]
+    pub const fn delivery_mode(&self) -> StreamDeliveryMode {
+        match self {
+            Self::SessionTimeline { .. } | Self::ComposeDraft { .. } => {
+                StreamDeliveryMode::AppendOnlyLog
+            }
+            Self::BackendStatus
+            | Self::UsageMicroCard
+            | Self::CuaStatus { .. }
+            | Self::CuaGlobalStatus => StreamDeliveryMode::Snapshot,
+        }
+    }
 }
 
 /// Typed event payload pushed by the server on an active stream subscription.
@@ -354,6 +430,7 @@ pub enum StreamPayload {
     BackendUpdated { backend: Box<AgentBackendStatus> },
     UsageMicroCard { tick: UsageMicroCardTick },
     CuaUpdated { snapshot: CuaRunSnapshot },
+    CuaGlobalStatus { snapshot: CuaGlobalSnapshot },
 }
 
 /// Top-level client-to-server wire frame (`Ping` + `Query` / `Command` / `Stream`).
@@ -381,7 +458,7 @@ pub enum ClientFrame {
     },
 }
 
-/// Top-level server-to-client wire frame (`Pong` + `QueryResult` / `CommandAck` / `StreamEvent` / `Error`).
+/// Top-level server-to-client wire frame (`Pong` + `QueryResult` / `CommandAck` / `StreamEvent` / `ResyncRequired` / `Error`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
@@ -389,6 +466,7 @@ pub enum ServerFrame {
         seq: u32,
         protocol_version: u32,
         host: ExecutionHostId,
+        daemon_instance_epoch: SafeU64,
     },
     QueryResult {
         request_id: RequestId,
@@ -400,8 +478,14 @@ pub enum ServerFrame {
     },
     StreamEvent {
         subscription_id: SubscriptionId,
+        daemon_instance_epoch: SafeU64,
         seq: SafeU64,
         payload: StreamPayload,
+    },
+    ResyncRequired {
+        subscription_id: SubscriptionId,
+        reason: String,
+        current_head_seq: SafeU64,
     },
     Error {
         request_id: Option<RequestId>,

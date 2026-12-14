@@ -101,6 +101,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
 
     let started = ServerFrame::StreamEvent {
         subscription_id: sub_id.clone(),
+        daemon_instance_epoch: epoch,
         seq: SafeU64::from_u32(11),
         payload: StreamPayload::SessionDelta {
             delta: StreamDeltaEvent::TurnStarted {
@@ -118,6 +119,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
 
     let tool_read = ServerFrame::StreamEvent {
         subscription_id: sub_id.clone(),
+        daemon_instance_epoch: epoch,
         seq: SafeU64::from_u32(12),
         payload: StreamPayload::SessionDelta {
             delta: StreamDeltaEvent::ToolEvent {
@@ -141,6 +143,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
 
     let delta_1 = ServerFrame::StreamEvent {
         subscription_id: sub_id.clone(),
+        daemon_instance_epoch: epoch,
         seq: SafeU64::from_u32(13),
         payload: StreamPayload::SessionDelta {
             delta: StreamDeltaEvent::TextDelta {
@@ -156,6 +159,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
 
     let delta_2 = ServerFrame::StreamEvent {
         subscription_id: sub_id.clone(),
+        daemon_instance_epoch: epoch,
         seq: SafeU64::from_u32(14),
         payload: StreamPayload::SessionDelta {
             delta: StreamDeltaEvent::TextDelta {
@@ -172,6 +176,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
 
     let completed = ServerFrame::StreamEvent {
         subscription_id: sub_id,
+        daemon_instance_epoch: epoch,
         seq: SafeU64::from_u32(15),
         payload: StreamPayload::SessionDelta {
             delta: StreamDeltaEvent::TurnCompleted {
@@ -368,6 +373,7 @@ fn three_channel_frames_and_phase2_seams_roundtrip() -> TestResult {
         seq: 7,
         protocol_version: PROTOCOL_VERSION,
         host: ExecutionHostId::LocalHost,
+        daemon_instance_epoch: SafeU64::from_u32(1),
     })?;
 
     // Query channel with `since_seq` incremental resume cursor
@@ -516,6 +522,7 @@ fn three_channel_frames_and_phase2_seams_roundtrip() -> TestResult {
     })?;
     let _ = roundtrip(&ServerFrame::StreamEvent {
         subscription_id: SubscriptionId::new("sub-cua"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
         seq: SafeU64::from_u32(1),
         payload: StreamPayload::CuaUpdated {
             snapshot: CuaRunSnapshot {
@@ -549,6 +556,7 @@ fn three_channel_frames_and_phase2_seams_roundtrip() -> TestResult {
     })?;
     let _ = roundtrip(&ServerFrame::StreamEvent {
         subscription_id: SubscriptionId::new("sub-usage"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
         seq: SafeU64::from_u32(2),
         payload: StreamPayload::UsageMicroCard {
             tick: UsageMicroCardTick {
@@ -592,6 +600,237 @@ fn three_channel_frames_and_phase2_seams_roundtrip() -> TestResult {
             redacted_fingerprint: "sk-ant-***9f2a".to_owned(),
         },
     })?;
+
+    Ok(())
+}
+
+#[test]
+fn cua_global_epoch_four_state_stop_resync_and_debug_log_rpcs_roundtrip() -> TestResult {
+    let epoch = SafeU64::new(1_765_700_000_042)?;
+    let ts = SafeU64::new(1_765_700_000_000)?;
+    let session_id = SessionId::new("01960c1a-0000-7000-8000-000000000101");
+    let cua_run_id = CuaRunId::new("01960c1a-0000-7000-8000-000000000102");
+    let ws_scope_id = WorkspaceScopeId::new("ws-git-9876");
+
+    // 1. Daemon instance epoch on ProtocolVersionInfo, Pong, and StreamEvent
+    let proto_info = ProtocolVersionInfo::for_instance(epoch);
+    assert_eq!(proto_info.daemon_instance_epoch, epoch);
+    assert_eq!(ProtocolVersionInfo::current().daemon_instance_epoch, SafeU64::ZERO);
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-proto"),
+        result: QueryResponse::ProtocolInfo {
+            info: proto_info,
+            host: ExecutionHostId::LocalHost,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::Pong {
+        seq: 11,
+        protocol_version: PROTOCOL_VERSION,
+        host: ExecutionHostId::LocalHost,
+        daemon_instance_epoch: epoch,
+    })?;
+
+    // 2. CuaGlobalSnapshot query + CuaGlobalStatus stream + AckCuaShortcutReady command
+    let run_snapshot = CuaRunSnapshot {
+        cua_run_id: cua_run_id.clone(),
+        session_id: session_id.clone(),
+        host_id: ExecutionHostId::LocalHost,
+        target: CuaTarget::BuiltinBrowser {
+            target_id: "tab-1".to_owned(),
+            url: "http://localhost:5173/".to_owned(),
+        },
+        state: CuaRunState::RunningBackground,
+        status_summary: "Inspecting local preview".to_owned(),
+        decision_prompt: None,
+        started_at_ms: ts,
+        updated_at_ms: ts,
+    };
+    let global_snapshot = CuaGlobalSnapshot {
+        instance_epoch: epoch,
+        active_run_count: 1,
+        active_runs: vec![run_snapshot],
+    };
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-cua-global"),
+        query: QueryRequest::CuaGlobalSnapshot,
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-cua-global"),
+        result: QueryResponse::CuaGlobalSnapshot {
+            snapshot: global_snapshot.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-shortcut-ack"),
+        command: CommandRequest::AckCuaShortcutReady {
+            instance_epoch: epoch,
+            request_id: "shortcut-boot-1".to_owned(),
+            registered: true,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-shortcut-ack"),
+        result: CommandResponse::CuaShortcutAcked {
+            instance_epoch: epoch,
+            request_id: "shortcut-boot-1".to_owned(),
+            registered: true,
+        },
+    })?;
+
+    // 3. EmergencyStopCua four-state receipt x both scopes
+    for (outcome, scope, run_state, cleanup) in [
+        (
+            CuaStopOutcome::Draining,
+            CuaStopScope::LocalCuaAndBrowserWriteLeases,
+            CuaRunState::RunningBackground,
+            ProcessCleanupStatus::Unknown,
+        ),
+        (
+            CuaStopOutcome::Stopped,
+            CuaStopScope::LocalCuaAndBrowserWriteLeases,
+            CuaRunState::PausedForDecision,
+            ProcessCleanupStatus::Confirmed,
+        ),
+        (
+            CuaStopOutcome::Quarantined,
+            CuaStopScope::SessionOnly,
+            CuaRunState::Aborted,
+            ProcessCleanupStatus::Partial,
+        ),
+        (
+            CuaStopOutcome::Rejected,
+            CuaStopScope::SessionOnly,
+            CuaRunState::Idle,
+            ProcessCleanupStatus::Unknown,
+        ),
+    ] {
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-estop-4state"),
+            result: CommandResponse::CuaEmergencyStopped {
+                ack: CuaEmergencyStopAck {
+                    session_id: Some(session_id.clone()),
+                    cua_run_id: Some(cua_run_id.clone()),
+                    outcome,
+                    scope,
+                    affected_run_count: 1,
+                    frozen_within_ms: SafeU64::from_u32(42),
+                    state: run_state,
+                    cleanup,
+                    reason: Some("verified 4-state stop outcome".to_owned()),
+                },
+            },
+        })?;
+    }
+
+    // 4. First-class ResyncRequired & StreamTopic delivery modes
+    assert_eq!(
+        StreamTopic::SessionTimeline {
+            session_id: session_id.clone(),
+        }
+        .delivery_mode(),
+        StreamDeliveryMode::AppendOnlyLog
+    );
+    assert_eq!(
+        StreamTopic::ComposeDraft {
+            draft_id: DraftId::new("draft-1"),
+        }
+        .delivery_mode(),
+        StreamDeliveryMode::AppendOnlyLog
+    );
+    assert_eq!(
+        StreamTopic::UsageMicroCard.delivery_mode(),
+        StreamDeliveryMode::Snapshot
+    );
+    assert_eq!(
+        StreamTopic::CuaGlobalStatus.delivery_mode(),
+        StreamDeliveryMode::Snapshot
+    );
+    assert_eq!(
+        StreamTopic::BackendStatus.delivery_mode(),
+        StreamDeliveryMode::Snapshot
+    );
+    assert_eq!(
+        StreamTopic::CuaStatus { session_id: None }.delivery_mode(),
+        StreamDeliveryMode::Snapshot
+    );
+
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-cua-global"),
+        topic: StreamTopic::CuaGlobalStatus,
+        since_seq: None,
+    })?;
+    let _ = roundtrip(&ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-cua-global"),
+        daemon_instance_epoch: epoch,
+        seq: SafeU64::from_u32(3),
+        payload: StreamPayload::CuaGlobalStatus {
+            snapshot: global_snapshot,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::ResyncRequired {
+        subscription_id: SubscriptionId::new("sub-timeline"),
+        reason: "cursor behind compacted retention window".to_owned(),
+        current_head_seq: SafeU64::from_u32(128),
+    })?;
+
+    // 5. D20 Debug Logging RPCs (status, toggle, export, clear global & per-workspace)
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-debug-status"),
+        query: QueryRequest::DebugLogStatus,
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-debug-status"),
+        result: QueryResponse::DebugLogStatus {
+            status: DebugLogStatus {
+                enabled: true,
+                total_bytes: SafeU64::from_u32(1_048_576),
+                max_bytes: SafeU64::from_u32(52_428_800),
+                global_bytes: SafeU64::from_u32(262_144),
+                workspaces: vec![WorkspaceDebugLogUsage {
+                    workspace_scope_id: ws_scope_id.clone(),
+                    display_name: "hexagon".to_owned(),
+                    bytes: SafeU64::from_u32(786_432),
+                    file_count: 4,
+                }],
+            },
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-debug-toggle"),
+        command: CommandRequest::SetDebugLogging { enabled: true },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-debug-toggle"),
+        result: CommandResponse::DebugLoggingUpdated { enabled: true },
+    })?;
+    for scope_opt in [None, Some(ws_scope_id)] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-debug-export"),
+            command: CommandRequest::ExportDebugBundle {
+                workspace_scope_id: scope_opt.clone(),
+            },
+        })?;
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-debug-export"),
+            result: CommandResponse::DebugBundleExported {
+                archive_path: "/tmp/hex-debug-bundle.tar.gz".to_owned(),
+                bytes: SafeU64::from_u32(65_536),
+                redacted: true,
+            },
+        })?;
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-debug-clear"),
+            command: CommandRequest::ClearDebugLogs {
+                workspace_scope_id: scope_opt,
+            },
+        })?;
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-debug-clear"),
+            result: CommandResponse::DebugLogsCleared {
+                freed_bytes: SafeU64::from_u32(786_432),
+            },
+        })?;
+    }
 
     Ok(())
 }

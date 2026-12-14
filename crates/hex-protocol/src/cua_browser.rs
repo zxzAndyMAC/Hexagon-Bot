@@ -47,6 +47,14 @@ pub struct CuaRunSnapshot {
     pub updated_at_ms: SafeU64,
 }
 
+/// Authoritative global CUA active-run snapshot bound to a daemon instance epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct CuaGlobalSnapshot {
+    pub instance_epoch: SafeU64,
+    pub active_run_count: u32,
+    pub active_runs: Vec<CuaRunSnapshot>,
+}
+
 /// User-initiated transitions on a paused or active CUA run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -57,13 +65,36 @@ pub enum CuaControlAction {
     Terminate,
 }
 
-/// Acknowledgement for the global `shift+mod+.` 200ms CUA emergency freeze command.
+/// Explicit four-state outcome for a CUA emergency stop request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum CuaStopOutcome {
+    Draining,
+    Stopped,
+    Quarantined,
+    Rejected,
+}
+
+/// Scope covered by a CUA emergency stop acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum CuaStopScope {
+    LocalCuaAndBrowserWriteLeases,
+    SessionOnly,
+}
+
+/// Four-state acknowledgement for the global `shift+mod+.` 200ms CUA emergency stop command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct CuaEmergencyStopAck {
+    pub session_id: Option<SessionId>,
     pub cua_run_id: Option<CuaRunId>,
+    pub outcome: CuaStopOutcome,
+    pub scope: CuaStopScope,
+    pub affected_run_count: u32,
     pub frozen_within_ms: SafeU64,
     pub state: CuaRunState,
     pub cleanup: ProcessCleanupStatus,
+    pub reason: Option<String>,
 }
 
 /// Explicit trust boundary tag for web content captured from the built-in browser.

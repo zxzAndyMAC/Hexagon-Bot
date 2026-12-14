@@ -23,15 +23,24 @@ pub struct ProtocolVersionInfo {
     pub protocol_version: u32,
     pub min_supported_version: u32,
     pub max_safe_js_integer: SafeU64,
+    /// Per-boot daemon instance epoch; changes whenever the daemon restarts so
+    /// reconnecting clients invalidate stale stream cursors and rebuild snapshots.
+    pub daemon_instance_epoch: SafeU64,
 }
 
 impl ProtocolVersionInfo {
     #[must_use]
     pub const fn current() -> Self {
+        Self::for_instance(SafeU64::ZERO)
+    }
+
+    #[must_use]
+    pub const fn for_instance(daemon_instance_epoch: SafeU64) -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION,
             min_supported_version: MIN_SUPPORTED_PROTOCOL_VERSION,
             max_safe_js_integer: SafeU64::MAX,
+            daemon_instance_epoch,
         }
     }
 }

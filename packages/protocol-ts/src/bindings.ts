@@ -126,10 +126,10 @@ export type ClientFrame = { type: "ping"; seq: number } | { type: "query"; reque
  * 
  *  Strictly non-authoritative DTOs: never carry plaintext API keys, tokens, or raw OS handles.
  */
-export type CommandRequest = { op: "create_session"; target: SessionTarget; workspace: WorkspaceScope; title?: string | null } | { op: "bind_workspace"; session_id: SessionId; workspace: WorkspaceScope } | { op: "switch_workspace"; session_id: SessionId; workspace: WorkspaceScope } | { op: "detach_workspace"; session_id: SessionId } | { op: "send_message"; session_id: SessionId; text: string; attachments: MessageAttachment[]; mentions: BotId[]; override_backend_id?: BackendId | null; override_model_id?: string | null } | { op: "cancel_turn"; session_id: SessionId; turn_id: TurnId } | { op: "switch_turn_backend"; session_id: SessionId; turn_id?: TurnId | null; bot_id: BotId; target_backend_id: BackendId; target_model_id: string; policy: MidTurnSwitchPolicy } | { op: "upsert_bot"; bot_id?: BotId | null; display_name: string; color_token: string; soul_markdown: string; fallback_chain_id: FallbackChainId; tool_permissions: ToolPermissionProfile } | { op: "delete_bot"; bot_id: BotId } | { op: "update_bot_soul"; bot_id: BotId; expected_soul_rev: SafeU64; markdown: string } | { op: "polish_bot_soul"; bot_id: BotId; mode: SoulPolishMode } | { op: "upsert_group"; group_id?: GroupId | null; display_name: string; color_token: string; member_bot_ids: BotId[]; policy: GroupPolicy } | { op: "delete_group"; group_id: GroupId } | { op: "upsert_fallback_chain"; chain_id?: FallbackChainId | null; name: string; shared: boolean; slots: FallbackSlot[] } | { op: "delete_fallback_chain"; chain_id: FallbackChainId } | { op: "start_compose_draft"; request: ComposeDraftRequest } | { op: "confirm_compose_draft"; request: ConfirmDraftRequest } | { op: "upsert_memory"; memory_id?: MemoryId | null; scope: MemoryScope; kind: MemoryKind; content: string; pinned: boolean } | { op: "set_memory_pinned"; memory_id: MemoryId; pinned: boolean } | { op: "delete_memory"; memory_id: MemoryId } | { op: "undo_delete_memory"; memory_id: MemoryId } | { op: "probe_all_backends"; include_login_shell_path: boolean } | { op: "guide_backend"; backend_id: BackendId; action: GuideAction } | { op: "bind_backend_credential"; backend_id: BackendId; credential_handle_id: CredentialHandleId; redacted_fingerprint: string } | { op: "emergency_stop_cua"; session_id?: SessionId | null } | { op: "control_cua_run"; cua_run_id: CuaRunId; action: CuaControlAction };
+export type CommandRequest = { op: "create_session"; target: SessionTarget; workspace: WorkspaceScope; title?: string | null } | { op: "bind_workspace"; session_id: SessionId; workspace: WorkspaceScope } | { op: "switch_workspace"; session_id: SessionId; workspace: WorkspaceScope } | { op: "detach_workspace"; session_id: SessionId } | { op: "send_message"; session_id: SessionId; text: string; attachments: MessageAttachment[]; mentions: BotId[]; override_backend_id?: BackendId | null; override_model_id?: string | null } | { op: "cancel_turn"; session_id: SessionId; turn_id: TurnId } | { op: "switch_turn_backend"; session_id: SessionId; turn_id?: TurnId | null; bot_id: BotId; target_backend_id: BackendId; target_model_id: string; policy: MidTurnSwitchPolicy } | { op: "upsert_bot"; bot_id?: BotId | null; display_name: string; color_token: string; soul_markdown: string; fallback_chain_id: FallbackChainId; tool_permissions: ToolPermissionProfile } | { op: "delete_bot"; bot_id: BotId } | { op: "update_bot_soul"; bot_id: BotId; expected_soul_rev: SafeU64; markdown: string } | { op: "polish_bot_soul"; bot_id: BotId; mode: SoulPolishMode } | { op: "upsert_group"; group_id?: GroupId | null; display_name: string; color_token: string; member_bot_ids: BotId[]; policy: GroupPolicy } | { op: "delete_group"; group_id: GroupId } | { op: "upsert_fallback_chain"; chain_id?: FallbackChainId | null; name: string; shared: boolean; slots: FallbackSlot[] } | { op: "delete_fallback_chain"; chain_id: FallbackChainId } | { op: "start_compose_draft"; request: ComposeDraftRequest } | { op: "confirm_compose_draft"; request: ConfirmDraftRequest } | { op: "upsert_memory"; memory_id?: MemoryId | null; scope: MemoryScope; kind: MemoryKind; content: string; pinned: boolean } | { op: "set_memory_pinned"; memory_id: MemoryId; pinned: boolean } | { op: "delete_memory"; memory_id: MemoryId } | { op: "undo_delete_memory"; memory_id: MemoryId } | { op: "probe_all_backends"; include_login_shell_path: boolean } | { op: "guide_backend"; backend_id: BackendId; action: GuideAction } | { op: "bind_backend_credential"; backend_id: BackendId; credential_handle_id: CredentialHandleId; redacted_fingerprint: string } | { op: "emergency_stop_cua"; session_id?: SessionId | null } | { op: "control_cua_run"; cua_run_id: CuaRunId; action: CuaControlAction } | { op: "ack_cua_shortcut_ready"; instance_epoch: SafeU64; request_id: string; registered: boolean } | { op: "set_debug_logging"; enabled: boolean } | { op: "export_debug_bundle"; workspace_scope_id?: WorkspaceScopeId | null } | { op: "clear_debug_logs"; workspace_scope_id?: WorkspaceScopeId | null };
 
 /**  Acknowledgements returned on the `Command` channel. */
-export type CommandResponse = { op: "session_created"; session: SessionSummary } | { op: "workspace_updated"; session_id: SessionId; workspace: WorkspaceScope; seq: SafeU64 } | { op: "message_accepted"; session_id: SessionId; user_entry_seq: SafeU64; dispatched_turn_ids: TurnId[] } | { op: "turn_cancel_ack"; session_id: SessionId; turn_id: TurnId; cleanup: ProcessCleanupStatus } | { op: "turn_backend_switched"; session_id: SessionId; bot_id: BotId; new_attempt_epoch?: SafeU64 | null; applied_policy: MidTurnSwitchPolicy } | { op: "bot_saved"; bot: Bot } | { op: "bot_deleted"; bot_id: BotId } | { op: "bot_soul_updated"; bot_id: BotId; soul: Soul } | { op: "bot_soul_polished"; result: SoulPolishResult } | { op: "group_saved"; group: Group } | { op: "group_deleted"; group_id: GroupId } | { op: "fallback_chain_saved"; chain: FallbackChain } | { op: "fallback_chain_deleted"; chain_id: FallbackChainId } | { op: "compose_draft_started"; draft_id: DraftId } | { op: "compose_draft_confirmed"; created_bots: Bot[]; created_group?: Group | null; started_session?: SessionSummary | null } | { op: "memory_saved"; entry: MemoryEntry } | { op: "memory_deleted"; result: DeleteMemoryResult } | { op: "memory_restored"; entry: MemoryEntry } | { op: "backends_probed"; backends: AgentBackendStatus[]; probed_at_ms: SafeU64 } | { op: "backend_guide_result"; result: GuideResult } | { op: "backend_credential_bound"; backend_id: BackendId; credential_handle_id: CredentialHandleId } | { op: "cua_emergency_stopped"; ack: CuaEmergencyStopAck } | { op: "cua_control_ack"; snapshot: CuaRunSnapshot };
+export type CommandResponse = { op: "session_created"; session: SessionSummary } | { op: "workspace_updated"; session_id: SessionId; workspace: WorkspaceScope; seq: SafeU64 } | { op: "message_accepted"; session_id: SessionId; user_entry_seq: SafeU64; dispatched_turn_ids: TurnId[] } | { op: "turn_cancel_ack"; session_id: SessionId; turn_id: TurnId; cleanup: ProcessCleanupStatus } | { op: "turn_backend_switched"; session_id: SessionId; bot_id: BotId; new_attempt_epoch?: SafeU64 | null; applied_policy: MidTurnSwitchPolicy } | { op: "bot_saved"; bot: Bot } | { op: "bot_deleted"; bot_id: BotId } | { op: "bot_soul_updated"; bot_id: BotId; soul: Soul } | { op: "bot_soul_polished"; result: SoulPolishResult } | { op: "group_saved"; group: Group } | { op: "group_deleted"; group_id: GroupId } | { op: "fallback_chain_saved"; chain: FallbackChain } | { op: "fallback_chain_deleted"; chain_id: FallbackChainId } | { op: "compose_draft_started"; draft_id: DraftId } | { op: "compose_draft_confirmed"; created_bots: Bot[]; created_group?: Group | null; started_session?: SessionSummary | null } | { op: "memory_saved"; entry: MemoryEntry } | { op: "memory_deleted"; result: DeleteMemoryResult } | { op: "memory_restored"; entry: MemoryEntry } | { op: "backends_probed"; backends: AgentBackendStatus[]; probed_at_ms: SafeU64 } | { op: "backend_guide_result"; result: GuideResult } | { op: "backend_credential_bound"; backend_id: BackendId; credential_handle_id: CredentialHandleId } | { op: "cua_emergency_stopped"; ack: CuaEmergencyStopAck } | { op: "cua_control_ack"; snapshot: CuaRunSnapshot } | { op: "cua_shortcut_acked"; instance_epoch: SafeU64; request_id: string; registered: boolean } | { op: "debug_logging_updated"; enabled: boolean } | { op: "debug_bundle_exported"; archive_path: string; bytes: SafeU64; redacted: boolean } | { op: "debug_logs_cleared"; freed_bytes: SafeU64 };
 
 /**  Target shape for View 2 AI one-sentence Describe-to-Assemble (`mod+G`). */
 export type ComposeDraftKind = "bot" | "group";
@@ -165,12 +165,24 @@ export type CredentialHandleId = string;
 /**  User-initiated transitions on a paused or active CUA run. */
 export type CuaControlAction = "resume" | "take_over" | "hand_back_to_agent" | "terminate";
 
-/**  Acknowledgement for the global `shift+mod+.` 200ms CUA emergency freeze command. */
+/**  Four-state acknowledgement for the global `shift+mod+.` 200ms CUA emergency stop command. */
 export type CuaEmergencyStopAck = {
+	session_id?: SessionId | null,
 	cua_run_id?: CuaRunId | null,
+	outcome: CuaStopOutcome,
+	scope: CuaStopScope,
+	affected_run_count: number,
 	frozen_within_ms: SafeU64,
 	state: CuaRunState,
 	cleanup: ProcessCleanupStatus,
+	reason?: string | null,
+};
+
+/**  Authoritative global CUA active-run snapshot bound to a daemon instance epoch. */
+export type CuaGlobalSnapshot = {
+	instance_epoch: SafeU64,
+	active_run_count: number,
+	active_runs: CuaRunSnapshot[],
 };
 
 /**  Computer-use background run identifier (`UuidV7`). */
@@ -192,8 +204,23 @@ export type CuaRunSnapshot = {
 /**  Lifecycle states rendered in the View 4 non-preemptive CUA status capsule. */
 export type CuaRunState = "idle" | "running_background" | "paused_for_decision" | "human_takeover" | "aborted" | "completed";
 
+/**  Explicit four-state outcome for a CUA emergency stop request. */
+export type CuaStopOutcome = "draining" | "stopped" | "quarantined" | "rejected";
+
+/**  Scope covered by a CUA emergency stop acknowledgement. */
+export type CuaStopScope = "local_cua_and_browser_write_leases" | "session_only";
+
 /**  Target controlled by a background non-preemptive CUA run. */
 export type CuaTarget = { kind: "builtin_browser"; target_id: string; url: string } | { kind: "macos_app"; bundle_id: string; app_name: string; window_id: SafeU64 };
+
+/**  Current status and bounded storage accounting for D20 local debug logs. */
+export type DebugLogStatus = {
+	enabled: boolean,
+	total_bytes: SafeU64,
+	max_bytes: SafeU64,
+	global_bytes: SafeU64,
+	workspaces: WorkspaceDebugLogUsage[],
+};
 
 /**  Result of tombstoning a memory entry with its 5-second undo window. */
 export type DeleteMemoryResult = {
@@ -386,13 +413,18 @@ export type ProtocolVersionInfo = {
 	protocol_version: number,
 	min_supported_version: number,
 	max_safe_js_integer: SafeU64,
+	/**
+	 *  Per-boot daemon instance epoch; changes whenever the daemon restarts so
+	 *  reconnecting clients invalidate stale stream cursors and rebuild snapshots.
+	 */
+	daemon_instance_epoch: SafeU64,
 };
 
 /**  Read-only `Query` channel requests across Views 1-4. */
-export type QueryRequest = { op: "protocol_info" } | { op: "list_sessions"; search?: string | null; limit?: number | null } | { op: "load_session"; session_id: SessionId; since_seq?: SafeU64 | null; limit?: number | null } | { op: "list_bots" } | { op: "get_bot"; bot_id: BotId } | { op: "list_groups" } | { op: "get_group"; group_id: GroupId } | { op: "list_fallback_chains" } | { op: "query_memories"; scope?: MemoryScope | null; search?: string | null; include_tombstoned: boolean } | { op: "list_backends"; kind_filter?: BackendKind | null } | { op: "get_usage_report"; window: UsageWindow; dimension: UsageAttributionDimension } | { op: "export_usage_report"; window: UsageWindow; format: UsageExportFormat } | { op: "get_cua_run"; session_id: SessionId };
+export type QueryRequest = { op: "protocol_info" } | { op: "list_sessions"; search?: string | null; limit?: number | null } | { op: "load_session"; session_id: SessionId; since_seq?: SafeU64 | null; limit?: number | null } | { op: "list_bots" } | { op: "get_bot"; bot_id: BotId } | { op: "list_groups" } | { op: "get_group"; group_id: GroupId } | { op: "list_fallback_chains" } | { op: "query_memories"; scope?: MemoryScope | null; search?: string | null; include_tombstoned: boolean } | { op: "list_backends"; kind_filter?: BackendKind | null } | { op: "get_usage_report"; window: UsageWindow; dimension: UsageAttributionDimension } | { op: "export_usage_report"; window: UsageWindow; format: UsageExportFormat } | { op: "get_cua_run"; session_id: SessionId } | { op: "cua_global_snapshot" } | { op: "debug_log_status" };
 
 /**  Read-only `Query` channel responses paired 1:1 with [`QueryRequest`]. */
-export type QueryResponse = { op: "protocol_info"; info: ProtocolVersionInfo; host: ExecutionHostId } | { op: "session_list"; sessions: SessionSummary[] } | { op: "session_loaded"; snapshot: CanonicalSessionSnapshot } | { op: "bot_list"; bots: Bot[] } | { op: "bot_detail"; bot: Bot } | { op: "group_list"; groups: Group[] } | { op: "group_detail"; group: Group } | { op: "fallback_chain_list"; chains: FallbackChain[] } | { op: "memory_list"; entries: MemoryEntry[] } | { op: "backend_list"; backends: AgentBackendStatus[] } | { op: "usage_report"; report: UsageReport } | { op: "usage_export"; export: UsageExportPayload } | { op: "cua_run"; run?: CuaRunSnapshot | null };
+export type QueryResponse = { op: "protocol_info"; info: ProtocolVersionInfo; host: ExecutionHostId } | { op: "session_list"; sessions: SessionSummary[] } | { op: "session_loaded"; snapshot: CanonicalSessionSnapshot } | { op: "bot_list"; bots: Bot[] } | { op: "bot_detail"; bot: Bot } | { op: "group_list"; groups: Group[] } | { op: "group_detail"; group: Group } | { op: "fallback_chain_list"; chains: FallbackChain[] } | { op: "memory_list"; entries: MemoryEntry[] } | { op: "backend_list"; backends: AgentBackendStatus[] } | { op: "usage_report"; report: UsageReport } | { op: "usage_export"; export: UsageExportPayload } | { op: "cua_run"; run?: CuaRunSnapshot | null } | { op: "cua_global_snapshot"; snapshot: CuaGlobalSnapshot } | { op: "debug_log_status"; status: DebugLogStatus };
 
 /**  Aggregated quota snapshot driving the sidebar micro-card and `FallbackChain` cooldowns. */
 export type QuotaSnapshot = {
@@ -429,8 +461,8 @@ export type RequestId = string;
  */
 export type SafeU64 = number;
 
-/**  Top-level server-to-client wire frame (`Pong` + `QueryResult` / `CommandAck` / `StreamEvent` / `Error`). */
-export type ServerFrame = { type: "pong"; seq: number; protocol_version: number; host: ExecutionHostId } | { type: "query_result"; request_id: RequestId; result: QueryResponse } | { type: "command_ack"; request_id: RequestId; result: CommandResponse } | { type: "stream_event"; subscription_id: SubscriptionId; seq: SafeU64; payload: StreamPayload } | { type: "error"; request_id?: RequestId | null; subscription_id?: SubscriptionId | null; error: ProtocolError };
+/**  Top-level server-to-client wire frame (`Pong` + `QueryResult` / `CommandAck` / `StreamEvent` / `ResyncRequired` / `Error`). */
+export type ServerFrame = { type: "pong"; seq: number; protocol_version: number; host: ExecutionHostId; daemon_instance_epoch: SafeU64 } | { type: "query_result"; request_id: RequestId; result: QueryResponse } | { type: "command_ack"; request_id: RequestId; result: CommandResponse } | { type: "stream_event"; subscription_id: SubscriptionId; daemon_instance_epoch: SafeU64; seq: SafeU64; payload: StreamPayload } | { type: "resync_required"; subscription_id: SubscriptionId; reason: string; current_head_seq: SafeU64 } | { type: "error"; request_id?: RequestId | null; subscription_id?: SubscriptionId | null; error: ProtocolError };
 
 /**  Canonical session identifier (`UuidV7`). */
 export type SessionId = string;
@@ -484,14 +516,26 @@ export type SoulPolishResult = {
 	estimated_tokens_after: number,
 };
 
+/**
+ *  Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.
+ * 
+ *  - [`Self::Snapshot`]: state-oriented topics (`UsageMicroCard`, `CuaGlobalStatus`,
+ *    `BackendStatus`, `CuaStatus`) use zero-change zero-push delivery and coalesce to the
+ *    latest authoritative snapshot.
+ *  - [`Self::AppendOnlyLog`]: strictly incremental log topics (`SessionTimeline`,
+ *    `ComposeDraft`) preserve every ordered delta and emit [`ServerFrame::ResyncRequired`]
+ *    whenever `since_seq` cannot be served contiguously.
+ */
+export type StreamDeliveryMode = "snapshot" | "append_only_log";
+
 /**  Real-time streaming deltas for an active session (`turn_id` + `attempt_epoch` + `seq`). */
 export type StreamDeltaEvent = { kind: "turn_started"; session_id: SessionId; turn_id: TurnId; bot_id: BotId; attempt_epoch: SafeU64; backend_id: BackendId; model_id: string; seq: SafeU64; timestamp_ms: SafeU64 } | { kind: "text_delta"; session_id: SessionId; turn_id: TurnId; bot_id: BotId; attempt_epoch: SafeU64; seq: SafeU64; delta: string } | { kind: "reasoning_delta"; session_id: SessionId; turn_id: TurnId; bot_id: BotId; attempt_epoch: SafeU64; seq: SafeU64; delta: string; elapsed_ms: SafeU64; live_tok_per_sec?: number | null } | { kind: "tool_event"; session_id: SessionId; turn_id: TurnId; bot_id: BotId; attempt_epoch: SafeU64; seq: SafeU64; receipt: ToolReceiptSummary } | { kind: "switchover"; seq: SafeU64; trace: SwitchoverTraceEvent } | { kind: "turn_completed"; session_id: SessionId; turn_id: TurnId; bot_id: BotId; attempt_epoch: SafeU64; seq: SafeU64; committed_seq: SafeU64; active_generation_ms: SafeU64; output_tokens: SafeU64; live_tok_per_sec: number | null } | { kind: "turn_failed"; session_id: SessionId; turn_id: TurnId; bot_id: BotId; attempt_epoch: SafeU64; seq: SafeU64; failure: SwitchoverFailureKind; error: ProtocolError; per_slot_reasons: SlotFailureReason[] } | { kind: "turn_cancelled"; session_id: SessionId; turn_id: TurnId; bot_id: BotId; attempt_epoch: SafeU64; seq: SafeU64; cleanup: ProcessCleanupStatus };
 
 /**  Typed event payload pushed by the server on an active stream subscription. */
-export type StreamPayload = { channel: "session_delta"; delta: StreamDeltaEvent } | { channel: "compose_draft"; event: ComposeDraftStreamEvent } | { channel: "backend_updated"; backend: AgentBackendStatus } | { channel: "usage_micro_card"; tick: UsageMicroCardTick } | { channel: "cua_updated"; snapshot: CuaRunSnapshot };
+export type StreamPayload = { channel: "session_delta"; delta: StreamDeltaEvent } | { channel: "compose_draft"; event: ComposeDraftStreamEvent } | { channel: "backend_updated"; backend: AgentBackendStatus } | { channel: "usage_micro_card"; tick: UsageMicroCardTick } | { channel: "cua_updated"; snapshot: CuaRunSnapshot } | { channel: "cua_global_status"; snapshot: CuaGlobalSnapshot };
 
 /**  Subscription topics for the `Stream` channel with incremental `since_seq` resume support. */
-export type StreamTopic = { kind: "session_timeline"; session_id: SessionId } | { kind: "compose_draft"; draft_id: DraftId } | { kind: "backend_status" } | { kind: "usage_micro_card" } | { kind: "cua_status"; session_id?: SessionId | null };
+export type StreamTopic = { kind: "session_timeline"; session_id: SessionId } | { kind: "compose_draft"; draft_id: DraftId } | { kind: "backend_status" } | { kind: "usage_micro_card" } | { kind: "cua_status"; session_id?: SessionId | null } | { kind: "cua_global_status" };
 
 /**  Client-assigned stream subscription identifier. */
 export type SubscriptionId = string;
@@ -667,6 +711,14 @@ export type ViewportBbox = {
 	y: number | null,
 	width: number | null,
 	height: number | null,
+};
+
+/**  Per-workspace debug log disk usage entry (D20). */
+export type WorkspaceDebugLogUsage = {
+	workspace_scope_id: WorkspaceScopeId,
+	display_name: string,
+	bytes: SafeU64,
+	file_count: number,
 };
 
 /**  Purely derived workspace binding (no creation ceremony; worktrees share `GitRepo`). */

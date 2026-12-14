@@ -304,6 +304,7 @@ pub async fn ping_on(io: &mut UnixStream) -> Result<Duration> {
             seq: echo,
             protocol_version: PROTOCOL_VERSION,
             host: ExecutionHostId::LocalHost,
+            ..
         } if echo == seq => Ok(start.elapsed()),
         ServerFrame::Pong {
             protocol_version, ..

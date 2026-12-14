@@ -6,6 +6,7 @@ use specta::Type;
 
 use crate::primitives::{
     BackendId, CredentialHandleId, ExecutionHostId, SafeU64, SessionId, Sha256Hex,
+    WorkspaceScopeId,
 };
 
 /// Unified agent backend transport family (no brand-specific branching above L1).
@@ -457,4 +458,23 @@ pub struct UsageExportPayload {
     pub mime_type: String,
     pub content: String,
     pub row_count: u32,
+}
+
+/// Per-workspace debug log disk usage entry (D20).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WorkspaceDebugLogUsage {
+    pub workspace_scope_id: WorkspaceScopeId,
+    pub display_name: String,
+    pub bytes: SafeU64,
+    pub file_count: u32,
+}
+
+/// Current status and bounded storage accounting for D20 local debug logs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DebugLogStatus {
+    pub enabled: bool,
+    pub total_bytes: SafeU64,
+    pub max_bytes: SafeU64,
+    pub global_bytes: SafeU64,
+    pub workspaces: Vec<WorkspaceDebugLogUsage>,
 }
