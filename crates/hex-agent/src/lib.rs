@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
-//! One event-driven session per host-reserved attempt. No process, clock, storage
-//! or credential access. Drive on the host's ordered lane, including timer ticks.
+//! One event-driven session per host-reserved attempt. See live for bounded I/O.
 mod draft;
 mod fake;
 mod fault;
+pub mod live;
 mod runtime;
 pub use runtime::*;
+mod schema;
 mod stream;
 mod wire;
 pub use draft::*;
@@ -132,6 +133,13 @@ pub enum Stop {
 pub enum Payload {
     Delta(String, String),
     Snapshot(String, String),
+    /// Provider-visible summary or thinking only. Never append to answer text.
+    ThinkingDelta(String),
+    /// Display progress only. Not a tool intent or authorization.
+    ToolArgumentsDelta {
+        call: String,
+        fragment: String,
+    },
     Citation(String),
     ToolObserved(String),
     WriteUnknown(ActionKey),

@@ -23,6 +23,7 @@ struct Request {
     attribution: Attribution,
     host: hex_core::ExecutionHostId,
     model: String,
+    dispatch_at: LogicalTime,
     speed: SpeedMeter,
     items: HashMap<String, String>,
     last_seq: u64,
@@ -94,6 +95,11 @@ impl TurnRuntime {
     /// First visible text is independent of whether a provider publishes live counts.
     pub fn first_text(&self, request: RequestId) -> Option<LogicalTime> {
         self.requests.get(&request)?.first_text
+    }
+    /// Dispatch to first nonempty answer, even for final-only token counters.
+    pub fn ttft_ms(&self, request: RequestId) -> Option<u64> {
+        let r = self.requests.get(&request)?;
+        Some(r.first_text?.saturating_sub(r.dispatch_at))
     }
     pub fn pause(
         &mut self,
@@ -201,12 +207,14 @@ impl TurnRuntime {
                 return Err(AgentError::Conflict);
             }
         }
+        let dispatch_at = h.now();
         let request = Request {
             fence: f.clone(),
             attribution,
             host: spec.backend.host_id.clone(),
             model: slot.model_id.clone(),
-            speed: SpeedMeter::new(h.now()),
+            dispatch_at,
+            speed: SpeedMeter::new(dispatch_at),
             items: HashMap::new(),
             last_seq: 0,
             first_text: None,
@@ -395,7 +403,9 @@ impl TurnRuntime {
             }
             // The host must validate intent schema and map to a stable slot
             // before calling execute_once. Opaque tools are observations only.
-            Payload::Citation(_)
+            Payload::ThinkingDelta(_)
+            | Payload::ToolArgumentsDelta { .. }
+            | Payload::Citation(_)
             | Payload::ContextUsed(_)
             | Payload::ToolObserved(_)
             | Payload::Intent { .. } => return h.commit(&self.state, &[], Some(&event)),

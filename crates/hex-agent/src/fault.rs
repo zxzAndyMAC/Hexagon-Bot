@@ -56,26 +56,38 @@ pub fn control_signal(
         (_, _, "billing_hard_limit_reached") => SpendLimitExceeded {
             scope: SpendLimitScope::Account,
         },
-        (Provider::OpenAi, 0 | 200 | 429, "credit_balance_exhausted") => CreditBalanceExhausted,
-        (Provider::OpenAi, 0 | 200 | 429, "organization_usage_limit_exceeded") => {
-            OrganizationUsageLimitExceeded
-        }
-        (Provider::OpenAi, 0 | 200 | 429, "insufficient_quota") => InsufficientQuota,
-        (_, 0 | 200 | 429, "rate_limit_exceeded" | "rate_limit_error" | "RESOURCE_EXHAUSTED") => {
-            RateLimit {
-                dimension: match detail {
-                    "rpm" | "requests" => Some(Dimension::RequestsPerMinute),
-                    "tpm" | "tokens" => Some(Dimension::TokensPerMinute),
-                    "concurrency" => Some(Dimension::Concurrency),
-                    _ => None,
-                },
-            }
-        }
+        (
+            Provider::OpenAi | Provider::Claude,
+            0 | 200 | 402 | 429 | 529,
+            "credit_balance_exhausted",
+        ) => CreditBalanceExhausted,
+        (
+            Provider::OpenAi | Provider::Claude,
+            0 | 200 | 402 | 429 | 529,
+            "organization_usage_limit_exceeded",
+        ) => OrganizationUsageLimitExceeded,
+        (
+            Provider::OpenAi | Provider::Claude,
+            0 | 200 | 402 | 429 | 529,
+            "insufficient_quota" | "quota_exhausted",
+        ) => InsufficientQuota,
+        (
+            _,
+            0 | 200 | 429 | 529,
+            "rate_limit_exceeded" | "rate_limit_error" | "RESOURCE_EXHAUSTED",
+        ) => RateLimit {
+            dimension: match detail {
+                "rpm" | "requests" => Some(Dimension::RequestsPerMinute),
+                "tpm" | "tokens" => Some(Dimension::TokensPerMinute),
+                "concurrency" => Some(Dimension::Concurrency),
+                _ => None,
+            },
+        },
         (_, _, "context_length_exceeded") => ContextLengthExceeded,
         (_, 502, _) => BadGateway502,
         (_, 503, _) => ServiceUnavailable503,
         (_, 504, _) => GatewayTimeout504,
-        (Provider::Claude, 0 | 200 | 529, "overloaded_error") => Overloaded529,
+        (Provider::Claude | Provider::OpenAi, 0 | 200 | 529, "overloaded_error") => Overloaded529,
         (Provider::Platform, _, "timeout") => ConnectionTimeout,
         (Provider::Platform, _, "connection_reset") => StreamInterrupted,
         (_, 429, _) => Bare429,
@@ -101,11 +113,20 @@ pub(crate) fn structured(
 ) -> Fault {
     let code = error["code"]
         .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| error["reason"].as_str())
         .or_else(|| error["type"].as_str())
         .unwrap_or_default();
     let detail = error["metric"]
         .as_str()
         .or_else(|| error["type"].as_str().filter(|s| *s != "error"))
         .unwrap_or_default();
-    control_signal(provider, status, code, detail, retry)
+    let mut fault = control_signal(provider, status, code, detail, retry);
+    let body_ms = error["retry_after_ms"].as_u64().or_else(|| {
+        error["retry_after"]
+            .as_u64()
+            .map(|s| s.saturating_mul(1000))
+    });
+    fault.retry_after_ms = fault.retry_after_ms.max(body_ms);
+    fault
 }

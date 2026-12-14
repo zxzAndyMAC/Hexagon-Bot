@@ -1,0 +1,288 @@
+//! macOS/Unix private process group. Never signal a supplied or reaped PID.
+use super::*;
+use nix::{
+    errno::Errno,
+    sys::signal::{Signal, killpg},
+    unistd::{Pid, getpgid},
+};
+use std::{
+    os::unix::{
+        fs::MetadataExt,
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Instant,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{ChildStdin, ChildStdout},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    Codex,
+    Agy,
+    #[cfg(test)]
+    Fixture(&'static str),
+}
+/// The host verifies the installation fingerprint/version before binding.
+/// Only fixed local user installations and fixed commands are supported.
+pub struct Installation {
+    engine: Engine,
+    path: PathBuf,
+    identity: (u64, u64, i64, i64),
+}
+impl Installation {
+    #[cfg(test)]
+    pub(super) fn fixture(script: &'static str) -> Result<Self> {
+        Self::pin(Engine::Fixture(script))
+    }
+    pub fn codex() -> Result<Self> {
+        Self::pin(Engine::Codex)
+    }
+    pub fn agy() -> Result<Self> {
+        Self::pin(Engine::Agy)
+    }
+    fn pin(engine: Engine) -> Result<Self> {
+        let home = std::env::home_dir().ok_or(Denied)?;
+        let name = match engine {
+            Engine::Codex => "codex",
+            Engine::Agy => "agy",
+            #[cfg(test)]
+            Engine::Fixture(_) => "/bin/sh",
+        };
+        let original = home.join(".local/bin").join(name);
+        #[cfg(test)]
+        let original = if matches!(engine, Engine::Fixture(_)) {
+            original.canonicalize().map_err(|_| Unavailable)?
+        } else {
+            original
+        };
+        let path = original.canonicalize().map_err(|_| Unavailable)?;
+        if path != original
+            && !(engine == Engine::Codex
+                && path.starts_with(home.join(".codex/packages/standalone"))
+                && path.ends_with("bin/codex"))
+        {
+            return Err(Denied);
+        }
+        let meta = path.metadata().map_err(|_| Denied)?;
+        if !meta.is_file() || meta.mode() & 0o022 != 0 {
+            return Err(Denied);
+        }
+        Ok(Self {
+            engine,
+            path,
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+    fn command(&self, cwd: &Path) -> Result<Command> {
+        let now = Self::pin(self.engine)?;
+        if self.path != now.path || self.identity != now.identity || !cwd.is_absolute() {
+            return Err(Denied);
+        }
+        let mut cmd = Command::new(&self.path);
+        cmd.current_dir(cwd)
+            .env_clear()
+            .env("HOME", std::env::home_dir().ok_or(Denied)?)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("TMPDIR", std::env::temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        Ok(cmd)
+    }
+}
+
+struct Group {
+    child: Child,
+    id: Pid,
+    verified: bool,
+    cancel: TurnCancel,
+}
+impl Group {
+    fn start(cmd: &mut Command, cancel: TurnCancel) -> Result<Self> {
+        let child = cmd.spawn().map_err(|_| Unavailable)?;
+        let id = Pid::from_raw(child.id() as i32);
+        let verified = id.as_raw() > 1 && getpgid(Some(id)) == Ok(id);
+        let group = Self {
+            child,
+            id,
+            cancel,
+            verified,
+        };
+        if !verified {
+            return Err(Denied);
+        }
+        Ok(group)
+    }
+    fn owned(&self) -> bool {
+        // Darwin returns ESRCH for an exited leader even before wait. Its PID
+        // is still reserved, so the originally verified group cannot be reused.
+        // The host must leave SIGCHLD and exclusive wait ownership with us.
+        self.verified
+            && self.child.id() == self.id.as_raw() as u32
+            && match getpgid(Some(self.id)) {
+                Ok(id) => id == self.id,
+                Err(Errno::ESRCH) => true,
+                Err(_) => false,
+            }
+    }
+}
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.child.stdin.take();
+        self.child.stdout.take();
+        // No wait/try_wait until the last signal: the child still owns its PID.
+        if self.owned() {
+            let _ = killpg(self.id, Signal::SIGTERM);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if !self.owned() || killpg(self.id, Signal::SIGKILL).is_err() {
+            let _ = self.child.kill();
+        }
+        let until = Instant::now() + Duration::from_millis(600);
+        let mut status = None;
+        let group = loop {
+            if status.is_none() {
+                match self.child.try_wait() {
+                    Ok(s) => status = s,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break Cleanup::Unknown,
+                }
+            }
+            // A group probe can be inconclusive while descendants are exiting.
+            // After wait, only observe. Never signal again, even on an error.
+            let probe = if status.is_some() {
+                match killpg(self.id, None) {
+                    Err(Errno::ESRCH) => break Cleanup::Confirmed,
+                    Err(_) => Cleanup::Unknown,
+                    Ok(()) => Cleanup::Partial,
+                }
+            } else {
+                Cleanup::Unknown
+            };
+            if Instant::now() >= until {
+                break probe;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let _ = self.cancel.0.exit.set(GroupExit {
+            leader_reaped: status.is_some(),
+            code: status.and_then(|s| s.code()),
+            signal: status.and_then(|s| s.signal()),
+            group,
+        });
+    }
+}
+
+impl<H: LiveHost> LiveTurn<'_, H> {
+    pub(super) async fn native(
+        &mut self,
+        profile: Installation,
+        first: Outbound,
+        observed: &mut Observation,
+    ) -> Result<()> {
+        let cwd = self.host.workspace(&self.session.spec.run)?;
+        let mut cmd = profile.command(Path::new(&cwd))?;
+        let acp = self.session.awaiting_initialize();
+        match (profile.engine, acp) {
+            (Engine::Codex, false) => {
+                cmd.args([
+                    "--no-daemon",
+                    "exec",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--sandbox",
+                    "read-only",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "--json",
+                    "-",
+                ]);
+            }
+            (Engine::Agy, true) => {
+                cmd.args([
+                    "acp",
+                    "--sandbox",
+                    "--disable-telemetry",
+                    "--log-file",
+                    "/dev/null",
+                ]);
+            }
+            #[cfg(test)]
+            (Engine::Fixture(script), _) => {
+                cmd.args(["-c", script]);
+            }
+            _ => return Err(Denied),
+        }
+        self.check()?;
+        let mut group = Group::start(&mut cmd, self.cancel.clone())?;
+        let mut stdin = Some(
+            ChildStdin::from_std(group.child.stdin.take().ok_or(Unavailable)?)
+                .map_err(|_| Unavailable)?,
+        );
+        let mut stdout = ChildStdout::from_std(group.child.stdout.take().ok_or(Unavailable)?)
+            .map_err(|_| Unavailable)?;
+        let mut next = Some(first);
+        let mut buf = Zeroizing::new([0u8; 8192]);
+        loop {
+            while let Some(io) = next.take() {
+                self.check()?;
+                let input = stdin.as_mut().ok_or(Denied)?;
+                match io {
+                    Outbound::Cli {
+                        profile: CliVersion::CodexExecV1,
+                        stdin: prompt,
+                    } if !acp => {
+                        input
+                            .write_all(prompt.as_bytes())
+                            .await
+                            .map_err(|_| Unavailable)?;
+                        observed.prompted = true;
+                        stdin.take(); // codex exec - reads until EOF
+                    }
+                    Outbound::Rpc(line) if acp => {
+                        let rpc: Value = serde_json::from_slice(&line).map_err(|_| Denied)?;
+                        input.write_all(&line).await.map_err(|_| Unavailable)?;
+                        if rpc["method"] == "session/prompt" {
+                            observed.prompted = true;
+                        }
+                    }
+                    _ => return Err(Denied),
+                }
+                next = self.take()?;
+            }
+            let count = stdout.read(&mut *buf).await.map_err(|_| Unavailable)?;
+            if count == 0 {
+                return self.eof();
+            }
+            self.feed(&buf[..count])?;
+            if self.session.terminal().is_some() {
+                break;
+            }
+            next = self.take()?;
+            tokio::task::yield_now().await;
+        }
+        drop(stdin);
+        // Completion may precede CLI shutdown by seconds. Drain trailing bytes
+        // without dispatching them. Keep the PID reserved through the last signal.
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(1..) = stdout.read(&mut *buf).await {
+                tokio::task::yield_now().await;
+            }
+            // On Darwin an exited, unreaped leader disappears from getpgid.
+            // EOF alone does not demonstrate process exit.
+            #[cfg(target_os = "macos")]
+            while getpgid(Some(group.id)) == Ok(group.id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            #[cfg(not(target_os = "macos"))]
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        })
+        .await;
+        Ok(())
+    }
+}

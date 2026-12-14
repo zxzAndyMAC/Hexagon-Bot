@@ -1,0 +1,308 @@
+//! Single-request transport. Run on a Tokio I/O + time enabled runtime.
+//! Host callbacks are synchronous, bounded transactions. They never perform transport I/O.
+use super::*;
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::Notify;
+use zeroize::Zeroizing;
+#[cfg(unix)]
+mod native;
+#[cfg(unix)]
+pub use native::Installation;
+#[cfg(all(unix, test))]
+mod tests;
+use AgentError::{Denied, Stale, Unavailable};
+
+#[derive(Clone, Default)]
+pub struct TurnCancel(Arc<CancelState>);
+#[derive(Default)]
+struct CancelState {
+    started: AtomicBool,
+    stopped: AtomicBool,
+    wake: Notify,
+    exit: OnceLock<GroupExit>,
+}
+impl TurnCancel {
+    /// One token per request. Callable from another thread during connect, read or write.
+    pub fn cancel(&self) {
+        self.0.stopped.store(true, Ordering::Release);
+        self.0.wake.notify_one();
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.stopped.load(Ordering::Acquire)
+    }
+    pub fn group_exit(&self) -> Option<GroupExit> {
+        self.0.exit.get().copied()
+    }
+    async fn cancelled(&self) {
+        if !self.is_cancelled() {
+            self.0.wake.notified().await;
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    Confirmed,
+    Partial,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct GroupExit {
+    pub leader_reaped: bool,
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    /// Only the private group. Detached descendants and shared services are out of scope.
+    pub group: Cleanup,
+}
+/// No Debug, Display or Serialize. The host pairs the credential with its authorized
+/// provider endpoint in the same transaction as the final run/fence check.
+/// ```compile_fail,E0277
+/// fn log<T:std::fmt::Debug>() {}
+/// log::<hex_agent::live::HttpBinding>();
+/// ```
+/// ```compile_fail,E0277
+/// fn persist<T: serde::Serialize>() {}
+/// persist::<hex_agent::live::HttpBinding>();
+/// ```
+/// ```compile_fail,E0277
+/// fn display<T: std::fmt::Display>() {}
+/// display::<hex_agent::live::HttpBinding>();
+/// ```
+pub struct HttpBinding {
+    url: reqwest::Url,
+    api: Api,
+    key: Zeroizing<String>,
+}
+impl HttpBinding {
+    pub fn https(api: Api, endpoint: &str, credential: String) -> Result<Self> {
+        let key = Zeroizing::new(credential);
+        let url = reqwest::Url::parse(endpoint).map_err(|_| Denied)?;
+        if url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.query().is_some()
+            || key.is_empty()
+            || !key.bytes().all(|c| c.is_ascii_graphic())
+        {
+            return Err(Denied);
+        }
+        Ok(Self { url, api, key })
+    }
+    /// Cleartext accepts a numeric loopback address and a fixed synthetic credential only.
+    pub fn loopback(api: Api, addr: std::net::SocketAddr) -> Result<Self> {
+        if !addr.ip().is_loopback() {
+            return Err(Denied);
+        }
+        Ok(Self {
+            url: reqwest::Url::parse(&format!("http://{addr}/")).map_err(|_| Denied)?,
+            api,
+            key: Zeroizing::new("fixture-only-canary".into()),
+        })
+    }
+}
+pub enum Transport {
+    Http(HttpBinding),
+    #[cfg(unix)]
+    Native(Installation),
+}
+pub trait LiveHost: RuntimeHost {
+    /// Atomically validate the reservation, endpoint, installed profile, workspace,
+    /// account and live policy before granting a one-shot transport.
+    fn bind(&mut self, spec: &OpenSpec) -> Result<Transport>;
+    /// AgentHostPort::send queues only. Dequeue once for this exact binding,
+    /// rechecking the fence at submission. Never retry an ambiguous send.
+    fn take(&mut self, run: &RunRef, fence: &TurnDispatch) -> Result<Option<Outbound>>;
+}
+#[derive(Default)]
+pub struct Observation {
+    /// HTTP submission attempted (delivery can be uncertain until status).
+    pub submitted: bool,
+    pub status: Option<u16>,
+    /// Native prompt bytes accepted by the pipe.
+    pub prompted: bool,
+}
+pub struct LiveTurn<'a, H: LiveHost> {
+    lane: &'a mut TurnRuntime,
+    host: &'a mut H,
+    session: Session,
+    cancel: TurnCancel,
+    settled: bool,
+}
+impl TurnRuntime {
+    pub fn open_live<'a, H: LiveHost>(
+        &'a mut self,
+        host: &'a mut H,
+        driver: &dyn AgentDriver,
+        spec: OpenSpec,
+        attribution: Attribution,
+        cancel: TurnCancel,
+    ) -> Result<LiveTurn<'a, H>> {
+        if cancel.is_cancelled() || cancel.0.started.swap(true, Ordering::AcqRel) {
+            return Err(Stale);
+        }
+        let mut session = self.open(host, driver, spec, attribution)?;
+        session.cancel = Some(cancel.clone());
+        Ok(LiveTurn {
+            lane: self,
+            host,
+            session,
+            cancel,
+            settled: false,
+        })
+    }
+}
+impl<H: LiveHost> Drop for LiveTurn<'_, H> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.cancel.cancel();
+            let _ = self
+                .lane
+                .control(self.host, hex_core::DecisionInput::Cancel);
+        }
+    }
+}
+impl<H: LiveHost> LiveTurn<'_, H> {
+    fn check(&mut self) -> Result<()> {
+        if self.cancel.is_cancelled() || !self.lane.port(self.host).current(self.session.dispatch())
+        {
+            return Err(Stale);
+        }
+        self.session.spec.verify(self.host)
+    }
+    fn take(&mut self) -> Result<Option<Outbound>> {
+        self.check()?;
+        self.host
+            .take(&self.session.spec.run, self.session.dispatch())
+    }
+    fn feed(&mut self, data: &[u8]) -> Result<()> {
+        self.check()?;
+        self.session.feed(&mut self.lane.port(self.host), data)
+    }
+    fn eof(&mut self) -> Result<()> {
+        self.check()?;
+        self.session.eof(&mut self.lane.port(self.host))
+    }
+    pub async fn run(mut self, observed: &mut Observation) -> Result<Stop> {
+        *observed = Observation::default();
+        let cancel = self.cancel.clone();
+        let ms = self
+            .session
+            .spec
+            .deadline_ms
+            .saturating_sub(self.host.now().as_u64());
+        let timeout = Duration::from_millis(ms);
+        let result = tokio::select! {
+            biased;
+            ()=cancel.cancelled()=>Err(Stale),
+            ()=tokio::time::sleep(timeout)=>Err(AgentError::Timeout),
+            result=self.transfer(observed)=>result,
+        };
+        if self.session.terminal().is_none() {
+            let stop = if cancel.is_cancelled() {
+                Stop::Cancelled
+            } else {
+                Stop::Interrupted
+            };
+            self.session.abort(&mut self.lane.port(self.host), stop)?;
+        }
+        self.settled = true;
+        if cancel.is_cancelled() {
+            return Ok(Stop::Cancelled);
+        }
+        result?;
+        self.session.terminal().cloned().ok_or(Unavailable)
+    }
+    async fn transfer(&mut self, observed: &mut Observation) -> Result<()> {
+        self.check()?;
+        let binding = self.host.bind(&self.session.spec)?;
+        let first = self.take()?.ok_or(Denied)?;
+        match (binding, first, &self.session.protocol) {
+            (Transport::Http(binding), Outbound::Http(req), Protocol::Api(api))
+                if api.api == binding.api =>
+            {
+                self.http(binding, req, observed).await
+            }
+            #[cfg(unix)]
+            (
+                Transport::Native(profile),
+                first,
+                Protocol::Acp(_) | Protocol::Cli(CliVersion::CodexExecV1),
+            ) => self.native(profile, first, observed).await,
+            _ => Err(Denied),
+        }
+    }
+    async fn http(
+        &mut self,
+        b: HttpBinding,
+        req: HttpRequest,
+        observed: &mut Observation,
+    ) -> Result<()> {
+        use reqwest::header::{AUTHORIZATION, HeaderValue, RETRY_AFTER};
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
+            .build()
+            .map_err(|_| Unavailable)?;
+        let mut request = client.post(b.url);
+        for (name, value) in req.headers {
+            request = request.header(name, value);
+        }
+        let (name, mut auth) = if b.api == Api::AnthropicMessages {
+            (
+                reqwest::header::HeaderName::from_static("x-api-key"),
+                HeaderValue::from_str(&b.key).map_err(|_| Denied)?,
+            )
+        } else {
+            let bearer = Zeroizing::new(format!("Bearer {}", b.key.as_str()));
+            (
+                AUTHORIZATION,
+                HeaderValue::from_str(&bearer).map_err(|_| Denied)?,
+            )
+        };
+        auth.set_sensitive(true);
+        // Keep the echo guard inside the request lifetime. Never register this
+        // credential with a cloneable/debuggable host redactor.
+        if let Protocol::Api(stream) = &mut self.session.protocol {
+            stream.echo_guard = Some(b.key);
+        }
+        let body = serde_json::to_vec(&req.body).map_err(|_| Denied)?;
+        self.check()?;
+        observed.submitted = true;
+        let mut response = request
+            .header(name, auth)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| Unavailable)?;
+        let status = response.status().as_u16();
+        observed.status = Some(status);
+        let retry = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.trim().parse().ok());
+        self.session.headers(status, retry)?;
+        if let Protocol::Api(stream) = &mut self.session.protocol {
+            stream.retry_ms = response
+                .headers()
+                .get("retry-after-ms")
+                .and_then(|v| v.to_str().ok()?.trim().parse().ok());
+        }
+        while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable)? {
+            self.feed(&chunk)?;
+            if self.session.terminal().is_some() {
+                return Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
+        self.eof()
+    }
+}

@@ -22,6 +22,8 @@ pub enum Wait {
 pub enum Phase {
     FirstEvent,
     Generation,
+    /// First nonempty committed EmitVisibleText, even with no token counters.
+    VisibleText,
     Visible(u64),
     Output(u64),
     Begin(Wait),
@@ -38,6 +40,8 @@ pub struct Metrics {
     pub wall_ms: u64,
     pub live_tok_s: Option<f64>,
     pub visible_tok_s: Option<f64>,
+    /// Request output deltas (including any reasoning), never inferred from chunks.
+    pub window_tok_s: Option<f64>,
 }
 pub struct Generation {
     start: u64,
@@ -46,6 +50,7 @@ pub struct Generation {
     stopped: bool,
     waiting: BTreeSet<Wait>,
     visible: VecDeque<(u64, u64)>,
+    samples: VecDeque<(u64, u64)>,
     output: Option<u64>,
     metrics: Metrics,
 }
@@ -58,12 +63,40 @@ impl Generation {
             stopped: false,
             waiting: BTreeSet::new(),
             visible: VecDeque::new(),
+            samples: VecDeque::new(),
             output: None,
             metrics: Metrics::default(),
         }
     }
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
+    }
+    /// Feed the matching request's committed effects in lane order, at the
+    /// original monotonic observation time. Never retain text or account IDs.
+    pub fn effect(&mut self, at: hex_core::LogicalTime, effect: &hex_core::DomainEffect) {
+        match effect {
+            hex_core::DomainEffect::EmitVisibleText { text, .. } if !text.is_empty() => {
+                self.record(at.as_u64(), Phase::VisibleText)
+            }
+            hex_core::DomainEffect::RecordUsage {
+                delta,
+                late_fenced: false,
+            } => self.record_usage(at, delta),
+            _ => {}
+        }
+    }
+    /// One Generation per request. Feed only accepted request-plane effects.
+    /// Reconciliation, replay, price corrections and increments are not live samples.
+    pub fn record_usage(&mut self, at: hex_core::LogicalTime, delta: &hex_core::UsageDelta) {
+        use hex_core::{CounterBasis, CounterScope, MeasurementSource, UsageEventOrigin};
+        if delta.origin == UsageEventOrigin::Live
+            && delta.scope == CounterScope::Request
+            && delta.measurement_source == MeasurementSource::Exact
+            && matches!(delta.basis, CounterBasis::Cumulative | CounterBasis::Final)
+            && let Some(output) = delta.counts.output
+        {
+            self.record(at.as_u64(), Phase::Output(output))
+        }
     }
     /// Monotonic request timestamps. Repeated pause IDs are idempotent;
     /// only the union of blocking waits closes the active interval.
@@ -92,6 +125,10 @@ impl Generation {
             Phase::End(w) => {
                 self.waiting.remove(&w);
             }
+            Phase::VisibleText => {
+                self.generating = true;
+                m.ttft_ms.get_or_insert(m.wall_ms);
+            }
             Phase::Visible(n) => {
                 m.ttft_ms.get_or_insert(m.wall_ms);
                 if self.generating && self.waiting.is_empty() {
@@ -102,7 +139,22 @@ impl Generation {
                 }
                 self.output = Some(n);
             }
-            Phase::Output(n) => self.output = Some(n),
+            Phase::Output(n) => {
+                if self.generating && self.waiting.is_empty() {
+                    if self.samples.back().is_some_and(|(_, prev)| *prev > n) {
+                        self.samples.clear()
+                    }
+                    if self
+                        .samples
+                        .back()
+                        .is_some_and(|(at, _)| *at == m.active_generation_ms)
+                    {
+                        self.samples.pop_back();
+                    }
+                    self.samples.push_back((m.active_generation_ms, n));
+                }
+                self.output = Some(n)
+            }
             Phase::Stop => self.stopped = true,
             _ => {}
         }
@@ -113,6 +165,18 @@ impl Generation {
         {
             self.visible.pop_front();
         }
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| m.active_generation_ms - *at > 3000)
+        {
+            self.samples.pop_front();
+        }
+        m.window_tok_s = self
+            .samples
+            .front()
+            .zip(self.samples.back())
+            .and_then(|((a, t), (b, u))| rate(u - t, b - a));
         m.visible_tok_s = self
             .visible
             .front()
@@ -120,4 +184,20 @@ impl Generation {
             .and_then(|((a, t), (b, u))| rate(u - t, b - a));
         m.live_tok_s = self.output.and_then(|n| rate(n, m.active_generation_ms));
     }
+}
+
+#[test]
+fn delayed_counts_do_not_move_ttft_or_invent_a_window() {
+    let mut g = Generation::new(100);
+    g.record(120, Phase::FirstEvent);
+    g.record(150, Phase::VisibleText);
+    g.record(200, Phase::Output(2));
+    assert_eq!(g.metrics().ttft_ms, Some(50));
+    assert_eq!(g.metrics().window_tok_s, None);
+    g.record(1200, Phase::Output(12));
+    assert_eq!(g.metrics().window_tok_s, Some(10.0));
+    g.record(3300, Phase::Output(33));
+    assert_eq!(g.metrics().window_tok_s, Some(10.0));
+    g.record(3400, Phase::Output(1));
+    assert_eq!(g.metrics().window_tok_s, None);
 }

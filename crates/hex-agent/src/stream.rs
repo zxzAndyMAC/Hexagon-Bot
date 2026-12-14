@@ -13,10 +13,14 @@ struct Tool {
 }
 
 pub(crate) struct ApiStream {
-    allowed: Vec<String>,
-    api: Api,
+    allowed: BTreeMap<String, Value>,
+    calls: std::collections::HashSet<String>,
+    chat_end: Option<String>,
+    pub(crate) api: Api,
     status: Option<u16>,
     retry: Option<u64>,
+    pub(crate) retry_ms: Option<u64>,
+    pub(crate) echo_guard: Option<zeroize::Zeroizing<String>>,
     data: String,
     tools: BTreeMap<String, Tool>,
     stop: Stop,
@@ -26,10 +30,17 @@ pub(crate) struct ApiStream {
 impl ApiStream {
     pub fn new(api: Api, tools: &[ToolDefinition]) -> Self {
         Self {
-            allowed: tools.iter().map(|t| t.name.clone()).collect(),
+            allowed: tools
+                .iter()
+                .map(|t| (t.name.clone(), t.schema.clone()))
+                .collect(),
+            calls: Default::default(),
+            chat_end: None,
             api,
             status: None,
             retry: None,
+            retry_ms: None,
+            echo_guard: None,
             data: String::new(),
             tools: BTreeMap::new(),
             stop: Stop::Completed,
@@ -39,7 +50,7 @@ impl ApiStream {
     }
     fn provider(&self) -> Provider {
         match self.api {
-            Api::OpenAiResponses => Provider::OpenAi,
+            Api::OpenAiResponses | Api::OpenAiChat => Provider::OpenAi,
             Api::AnthropicMessages => Provider::Claude,
         }
     }
@@ -48,6 +59,13 @@ impl ApiStream {
             return Err(InvalidFrame);
         }
         let call = string(b.get("call_id").unwrap_or(&b["id"]))?;
+        if call.is_empty()
+            || call.len() > 256
+            || self.calls.len() >= 64
+            || !self.calls.insert(call.clone())
+        {
+            return Err(InvalidFrame);
+        }
         self.tools.insert(
             key,
             Tool {
@@ -59,17 +77,23 @@ impl ApiStream {
         );
         Ok(())
     }
-    fn fragment(&mut self, key: &str, v: &Value) -> Result<()> {
+    fn fragment(&mut self, key: &str, v: &Value) -> Result<Payload> {
         let delta = v.as_str().ok_or(InvalidFrame)?;
         if self.tools.values().map(|t| t.args.len()).sum::<usize>() + delta.len() > ARGUMENTS {
             return Err(TooLarge);
         }
         let tool = self.tools.get_mut(key).ok_or(InvalidFrame)?;
         tool.args += delta;
-        Ok(())
+        Ok(Payload::ToolArgumentsDelta {
+            call: tool.call.clone(),
+            fragment: delta.into(),
+        })
     }
     fn finish_tool(&mut self, key: &str, snapshot: Option<&str>) -> Result<Payload> {
         let tool = self.tools.remove(key).ok_or(InvalidFrame)?;
+        if !tool.args.is_empty() && snapshot.is_some_and(|s| s != tool.args) {
+            return Err(InvalidFrame);
+        }
         let text = snapshot.unwrap_or(&tool.args);
         let args = if text.is_empty() {
             tool.initial
@@ -79,7 +103,11 @@ impl ApiStream {
         if !args.is_object() {
             return Err(InvalidFrame);
         }
-        if !self.allowed.contains(&tool.name) {
+        if !self
+            .allowed
+            .get(&tool.name)
+            .is_some_and(|schema| crate::schema::valid(schema, &args))
+        {
             return Err(AgentError::Denied);
         }
         Ok(Payload::Intent {
@@ -111,26 +139,114 @@ impl ApiStream {
             return Ok(vec![]);
         }
         let data = std::mem::take(&mut self.data);
+        if self.api == Api::OpenAiChat && data.trim() == "[DONE]" {
+            return self.finish_chat();
+        }
         let v: Value = serde_json::from_str(&data).map_err(|_| InvalidFrame)?;
-        self.receive(&v)
+        let payloads = self.receive(&v)?;
+        if let Some(key) = &self.echo_guard {
+            for p in &payloads {
+                let echoed = match p {
+                    Payload::Delta(id, s)
+                    | Payload::Snapshot(id, s)
+                    | Payload::ToolArgumentsDelta {
+                        call: id,
+                        fragment: s,
+                    } => id.contains(key.as_str()) || s.contains(key.as_str()),
+                    Payload::ThinkingDelta(s) | Payload::Citation(s) => s.contains(key.as_str()),
+                    Payload::Intent { call, name, args } => {
+                        call.contains(key.as_str())
+                            || name.contains(key.as_str())
+                            || args.to_string().contains(key.as_str())
+                    }
+                    _ => false,
+                };
+                if echoed {
+                    return Err(AgentError::Denied);
+                }
+            }
+        }
+        Ok(payloads)
+    }
+    fn chat(&mut self, v: &Value) -> Result<Vec<Payload>> {
+        let mut out = vec![];
+        for choice in v["choices"].as_array().ok_or(InvalidFrame)? {
+            if choice["index"] != 0 || self.chat_end.is_some() {
+                return Err(InvalidFrame);
+            }
+            let d = &choice["delta"];
+            if let Some(text) = d["reasoning_content"].as_str() {
+                out.push(Payload::ThinkingDelta(text.into()));
+            }
+            if let Some(text) = d["content"].as_str().filter(|s| !s.is_empty()) {
+                out.push(Payload::Delta("assistant".into(), text.into()));
+            }
+            if let Some(calls) = d["tool_calls"].as_array() {
+                for call in calls {
+                    let key = call["index"].as_u64().ok_or(InvalidFrame)?.to_string();
+                    let f = &call["function"];
+                    if !call["id"].is_null() {
+                        if call["type"] != "function" {
+                            return Err(InvalidFrame);
+                        }
+                        self.start_tool(key.clone(), &json!({"id":call["id"],"name":f["name"]}))?;
+                    } else if !f["name"].is_null() {
+                        return Err(InvalidFrame);
+                    }
+                    if !f["arguments"].is_null() {
+                        out.push(self.fragment(&key, &f["arguments"])?);
+                    }
+                }
+            }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                self.chat_end = Some(reason.into());
+            }
+        }
+        if v["usage"].is_object() {
+            out.push(usage(&v["usage"], hex_core::CounterBasis::Final));
+        }
+        Ok(out)
+    }
+    fn finish_chat(&mut self) -> Result<Vec<Payload>> {
+        let mut out = vec![];
+        let stop = match self.chat_end.as_deref() {
+            Some("stop") if self.tools.is_empty() => Stop::Completed,
+            Some("tool_calls") if !self.tools.is_empty() => {
+                while let Some(key) = self.tools.keys().next().cloned() {
+                    out.push(self.finish_tool(&key, None)?);
+                }
+                Stop::Completed
+            }
+            Some("length") => Stop::Truncated,
+            Some("content_filter") => Stop::Refused,
+            _ => Stop::Interrupted,
+        };
+        out.push(Payload::Terminal(stop));
+        Ok(out)
     }
     fn failure(&self, v: &Value) -> Payload {
-        Payload::Terminal(Stop::Failed(structured(
+        let mut fault = structured(
             self.provider(),
             self.status.unwrap_or_default(),
             v,
             self.retry,
-        )))
+        );
+        fault.retry_after_ms = fault.retry_after_ms.max(self.retry_ms);
+        Payload::Terminal(Stop::Failed(fault))
     }
     fn receive(&mut self, v: &Value) -> Result<Vec<Payload>> {
         use Payload::*;
         let mut out = vec![];
-        let ty = v["type"].as_str().ok_or(InvalidFrame)?;
         let response = &v["response"];
         if let Some(id) = response["id"]
             .as_str()
             .or(v["response_id"].as_str())
             .or(v["message"]["id"].as_str())
+            .or_else(|| {
+                (self.api == Api::OpenAiChat)
+                    .then(|| v["id"].as_str())
+                    .flatten()
+            })
         {
             if self.response.as_deref().is_some_and(|seen| seen != id) {
                 return Err(InvalidFrame);
@@ -148,6 +264,13 @@ impl ApiStream {
             }
             self.sequence = Some(n)
         }
+        if v["error"].is_object() {
+            return Ok(vec![self.failure(&v["error"])]);
+        }
+        if self.api == Api::OpenAiChat {
+            return self.chat(v);
+        }
+        let ty = v["type"].as_str().ok_or(InvalidFrame)?;
         let index = || {
             v["index"]
                 .as_u64()
@@ -162,6 +285,9 @@ impl ApiStream {
                     out.push(usage(&response["usage"], hex_core::CounterBasis::Final))
                 }
                 out.push(self.failure(&response["error"]));
+            }
+            (Api::OpenAiResponses, "response.reasoning_summary_text.delta") => {
+                out.push(ThinkingDelta(string(&v["delta"])?))
             }
             (Api::OpenAiResponses, "response.output_text.delta") => {
                 out.push(Delta(item()?, string(&v["delta"])?))
@@ -178,7 +304,7 @@ impl ApiStream {
                 self.start_tool(string(&v["item"]["id"])?, &v["item"])?
             }
             (Api::OpenAiResponses, "response.function_call_arguments.delta") => {
-                self.fragment(&item()?, &v["delta"])?
+                out.push(self.fragment(&item()?, &v["delta"])?)
             }
             (Api::OpenAiResponses, "response.function_call_arguments.done") => {
                 out.push(self.finish_tool(&item()?, v["arguments"].as_str())?)
@@ -214,7 +340,10 @@ impl ApiStream {
                 match d["type"].as_str() {
                     Some("text_delta") => out.push(Delta(index()?, string(&d["text"])?)),
                     Some("citations_delta") => out.push(Citation(index()?)),
-                    Some("input_json_delta") => self.fragment(&index()?, &d["partial_json"])?,
+                    Some("thinking_delta") => out.push(ThinkingDelta(string(&d["thinking"])?)),
+                    Some("input_json_delta") => {
+                        out.push(self.fragment(&index()?, &d["partial_json"])?)
+                    }
                     _ => {}
                 }
             }
@@ -250,13 +379,14 @@ impl ApiStream {
 pub(crate) enum Protocol {
     Acp(Acp),
     Cli(CliVersion),
-    Api(ApiStream),
+    Api(Box<ApiStream>),
     Fake(VecDeque<(u64, Payload)>),
     Display,
 }
 pub struct Session {
-    spec: OpenSpec,
-    protocol: Protocol,
+    pub(crate) spec: OpenSpec,
+    pub(crate) cancel: Option<live::TurnCancel>,
+    pub(crate) protocol: Protocol,
     prompt: String,
     ready: bool,
     line: Vec<u8>,
@@ -310,6 +440,7 @@ impl Session {
         host.claim_start(&spec)?;
         let s = Self {
             ready,
+            cancel: None,
             spec,
             protocol,
             prompt,
@@ -406,6 +537,14 @@ impl Session {
             return Ok(());
         }
         for &b in bytes {
+            if let Some(cancel) = &self.cancel {
+                if self.terminal.is_some() {
+                    break;
+                }
+                if cancel.is_cancelled() {
+                    return Err(AgentError::Stale);
+                }
+            }
             let skip = self.cr && b == b'\n';
             self.cr = b == b'\r';
             if skip {
@@ -463,6 +602,13 @@ impl Session {
             _ => return Err(InvalidFrame),
         };
         for p in frames {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(live::TurnCancel::is_cancelled)
+            {
+                return Err(AgentError::Stale);
+            }
             self.emit(h, p)?
         }
         Ok(())
@@ -502,7 +648,7 @@ impl Session {
     pub fn cancel(&mut self, h: &mut dyn AgentHostPort) -> Result<()> {
         self.abort(h, Stop::Cancelled)
     }
-    fn abort(&mut self, h: &mut dyn AgentHostPort, stop: Stop) -> Result<()> {
+    pub(crate) fn abort(&mut self, h: &mut dyn AgentHostPort, stop: Stop) -> Result<()> {
         if self.terminal.is_some() {
             return Ok(());
         }
@@ -565,4 +711,49 @@ impl AgentDriver for FakeAgentBackend {
         script.sort_by_key(|e| e.0);
         Session::start(spec, h, Protocol::Fake(script.into()), None)
     }
+}
+
+#[test]
+fn tool_deltas_require_complete_schema_checked_object_and_consistent_snapshot() -> Result<()> {
+    let catalog = [ToolDefinition {
+        name: "check".into(),
+        schema: json!({"type":"object","required":["n"],"properties":{"n":{"type":"integer"}},"additionalProperties":false}),
+    }];
+    for (suffix, valid) in [
+        ("1}", true),
+        ("1", false),
+        ("false}", false),
+        ("1,\"extra\":0}", false),
+    ] {
+        let mut stream = ApiStream::new(Api::OpenAiChat, &catalog);
+        for (i, fragment) in ["{\"n\":", suffix].iter().enumerate() {
+            let mut call = json!({"index":0,"function":{"arguments":fragment}});
+            if i == 0 {
+                call["id"] = json!("call");
+                call["type"] = json!("function");
+                call["function"]["name"] = json!("check");
+            }
+            let deltas =
+                stream.receive(&json!({"choices":[{"index":0,"delta":{"tool_calls":[call]}}]}))?;
+            assert!(matches!(&deltas[..],[Payload::ToolArgumentsDelta{call,..}] if call=="call"));
+        }
+        stream
+            .receive(&json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))?;
+        let finish = stream.finish_chat();
+        if valid {
+            assert!(matches!(
+                finish?.as_slice(),
+                [Payload::Intent { .. }, Payload::Terminal(Stop::Completed)]
+            ));
+        } else {
+            assert!(finish.is_err())
+        }
+    }
+    let mut stream = ApiStream::new(Api::OpenAiResponses, &catalog);
+    stream.receive(&json!({"type":"response.output_item.added","item":{"type":"function_call","id":"i","name":"check","call_id":"a"}}))?;
+    stream.receive(
+        &json!({"type":"response.function_call_arguments.delta","item_id":"i","delta":"{\"n\":1}"}),
+    )?;
+    assert_eq!(stream.receive(&json!({"type":"response.function_call_arguments.done","item_id":"i","arguments":"{\"n\":2}"})),Err(AgentError::InvalidFrame));
+    Ok(())
 }

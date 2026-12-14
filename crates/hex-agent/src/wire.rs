@@ -8,17 +8,22 @@ pub(crate) fn string(v: &Value) -> Result<String> {
 pub(crate) fn usage(v: &Value, basis: hex_core::CounterBasis) -> Payload {
     let cache_read = v["input_tokens_details"]["cached_tokens"]
         .as_u64()
-        .or(v["cached_input_tokens"].as_u64());
+        .or(v["cached_input_tokens"].as_u64())
+        .or(v["prompt_tokens_details"]["cached_tokens"].as_u64())
+        .or(v["prompt_cache_hit_tokens"].as_u64());
     Payload::Usage {
         counts: hex_core::TokenCounts {
-            input: v["input_tokens"].as_u64(),
-            output: v["output_tokens"].as_u64(),
+            input: v["input_tokens"].as_u64().or(v["prompt_tokens"].as_u64()),
+            output: v["output_tokens"]
+                .as_u64()
+                .or(v["completion_tokens"].as_u64()),
             cache_read: cache_read.or(v["cache_read_input_tokens"].as_u64()),
             cache_read_included_in_input: cache_read.is_some(),
             cache_write: v["cache_creation_input_tokens"].as_u64(),
             reasoning: v["output_tokens_details"]["reasoning_tokens"]
                 .as_u64()
-                .or(v["reasoning_output_tokens"].as_u64()),
+                .or(v["reasoning_output_tokens"].as_u64())
+                .or(v["completion_tokens_details"]["reasoning_tokens"].as_u64()),
             reasoning_included_in_output: true,
         },
         basis,
@@ -106,6 +111,9 @@ impl Acp {
                     Some("agent_message_chunk") if u["content"]["type"] == "text" => out.push(
                         Payload::Delta("assistant".into(), string(&u["content"]["text"])?),
                     ),
+                    Some("agent_thought_chunk") if u["content"]["type"] == "text" => {
+                        out.push(Payload::ThinkingDelta(string(&u["content"]["text"])?))
+                    }
                     Some("tool_call" | "tool_call_update") => {
                         out.push(Payload::ToolObserved(string(&u["toolCallId"])?))
                     }
@@ -327,6 +335,7 @@ impl AgentDriver for CliBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Api {
     OpenAiResponses,
+    OpenAiChat,
     AnthropicMessages,
 }
 pub struct HttpRequest {
@@ -361,6 +370,11 @@ impl DirectLlmBackend {
                 "https://api.openai.com/v1/responses",
                 json!({"model":self.model,"stream":true,"input":prompt,"max_output_tokens":self.max_tokens}),
             ),
+            Api::OpenAiChat => (
+                "https://api.openai.com/v1/chat/completions",
+                json!({"model":self.model,"stream":true,"stream_options":{"include_usage":true},
+                    "messages":[{"role":"user","content":prompt}],"max_tokens":self.max_tokens}),
+            ),
             Api::AnthropicMessages => {
                 headers.push(("anthropic-version", "2023-06-01"));
                 (
@@ -379,6 +393,9 @@ impl DirectLlmBackend {
                 tools.push(match self.api {
                     Api::OpenAiResponses => {
                         json!({"type":"function","name":t.name,"parameters":t.schema})
+                    }
+                    Api::OpenAiChat => {
+                        json!({"type":"function","function":{"name":t.name,"parameters":t.schema}})
                     }
                     Api::AnthropicMessages => json!({"name":t.name,"input_schema":t.schema}),
                 })
@@ -411,7 +428,7 @@ impl AgentDriver for DirectLlmBackend {
         Session::start(
             spec,
             host,
-            Protocol::Api(ApiStream::new(self.api, &self.tools)),
+            Protocol::Api(Box::new(ApiStream::new(self.api, &self.tools))),
             Some(Outbound::Http(req)),
         )
     }
