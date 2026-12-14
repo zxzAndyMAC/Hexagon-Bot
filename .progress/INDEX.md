@@ -4,8 +4,8 @@
 > Remove cleanly (`git rm -r .progress`) before merging `zero-base/v2` into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (base `main @ 00455b24` untouched; Step B `5b2ada02` -> W1A-PROTO `a3af217f` -> W1A-AGENT `9a6442ea` -> W1B-UI `7715ee52` -> W1A-CORE `dfe7b547` -> W1B-DESKTOP `b50791df` -> W1A-DAEMON `b28a4e29` -> W1W-PROTO `0d396084` -> W1W-AGENT `b7d4d422` -> W1W-UI `2cde4229` -> W1W-DESKTOP `5ac2cbc8`)
-- wave: `W1-WIRE` (first runnable macOS Demo: **`W1W-PROTO` MERGED @ `0d396084`**, **`W1W-AGENT` MERGED @ `b7d4d422`**, **`W1W-UI` MERGED @ `2cde4229`**, **`W1W-DESKTOP` MERGED @ `5ac2cbc8`** — cumulative **291 Rust + 155 Vitest = 446** automated tests green; only `W1W-DAEMON` remaining before closing `W1W-SCOPE` and shipping the first runnable macOS Demo; prior `W1` 6/6 tracks all merged)
+- branch: `zero-base/v2` (base `main @ 00455b24` untouched; Step B `5b2ada02` -> W1A-PROTO `a3af217f` -> W1A-AGENT `9a6442ea` -> W1B-UI `7715ee52` -> W1A-CORE `dfe7b547` -> W1B-DESKTOP `b50791df` -> W1A-DAEMON `b28a4e29` -> W1W-PROTO `0d396084` -> W1W-AGENT `b7d4d422` -> W1W-UI `2cde4229` -> W1W-DESKTOP `5ac2cbc8` -> W2A-BROWSER `9c67ebe3`)
+- wave: `W1-WIRE` + `W2A` (first runnable macOS Demo + Wave 2A browser engine: **`W1W-PROTO` MERGED @ `0d396084`**, **`W1W-AGENT` MERGED @ `b7d4d422`**, **`W1W-UI` MERGED @ `2cde4229`**, **`W1W-DESKTOP` MERGED @ `5ac2cbc8`**, **`W2A-BROWSER` MERGED @ `9c67ebe3`** — cumulative **310 Rust + 155 Vitest = 465** automated tests green; in-flight tracks: `W1W-DAEMON`, `W15-CORE`, `W2B-CUA`; upcoming: `W1W-SCOPE`; prior `W1` 6/6 tracks all merged)
 - build_env: `.cargo/config.toml` (`target-dir = "/Volumes/HexagonBuildCache/cargo-target"`, `jobs = 5`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`, `CARGO_HTTP_CAINFO="$CURL_CA_BUNDLE"`
 - standard_gates:
   - `nice -n 15 cargo check --workspace --all-targets --locked`
@@ -32,6 +32,9 @@
 | W1W-DESKTOP | `w1w/hex-desktop-wire` | MERGED @ 5ac2cbc8 | `crates/hex-desktop/**` | 已 --no-ff 合入（源 `w1w/hex-desktop-wire @ 78d8dfe0`；merge `5ac2cbc851fd115a10f2376008d6f60aa386dece`；动态 CUA 热键、daemon 代际/epoch 重置、ResyncRequired 转发与 D20 透传；累计 **291 Rust + 155 Vitest = 446** 自动化测试全绿）；`W1-WIRE` 仅余 `W1W-DAEMON` 待合入后收口 `W1W-SCOPE` 并交付首个可运行 macOS Demo | `-` |
 | W1W-DAEMON | `w1w/hex-daemon-wire` | IN_PROGRESS | `crates/hex-daemon/**` | `W1-WIRE` 唯一剩余并行轨道；合入后即收口 `W1W-SCOPE` 并交付首个可运行 macOS Demo | `-` |
 | W1W-SCOPE | - | UPCOMING | `crates/**`, `ui/**` | 待仅余轨道 `W1W-DAEMON` 合入后启动并收口首个可运行 macOS Demo | `-` |
+| W15-CORE | `w15/hex-core` | IN_PROGRESS | `crates/hex-core/**` | Wave 1.5 核心能力轨道并行推进中 | `-` |
+| W2A-BROWSER | `w2a/hex-browser` | MERGED @ 9c67ebe3 | `crates/hex-browser/**` | 已 --no-ff 合入（源 `w2a/hex-browser @ e952b669`；merge `9c67ebe3521aee92c9d3fad4cf80cc27fd8f1652`；按需私有管道 Chromium CDP 引擎，cold open 458.6ms / warm open 433.4ms，24/24 strict CSP zero-injection annotation，0 open ports，0 residual processes；累计 **310 Rust + 155 Vitest = 465** 自动化测试全绿） | `-` |
+| W2B-CUA | `w2b/hex-cua` | IN_PROGRESS | `crates/hex-cua/**` | Wave 2B 桌面 CUA 轨道并行推进中 | `-` |
 
 ## PORTABLE CONTRACTS (Read Only What Your Task Needs)
 - `./contracts/arch.md` — 8-Crate 4-layer DAG, perf gates, 10 guardrails, v1.2 6 seams (W1.5/W2)
