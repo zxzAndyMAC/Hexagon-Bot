@@ -21,7 +21,7 @@ struct Lane {
     visited: HashSet<String>,
     intents: HashSet<u64>,
     starts: HashSet<u64>,
-    turn: u64,
+    turn: Option<hex_core::TurnId>,
 }
 impl Lane {
     fn freeze(&mut self, expected: u64, next: Option<String>) {
@@ -43,7 +43,7 @@ impl Lane {
         }
         if self.intents.contains(&self.epoch) && self.starts.insert(self.epoch) {
             let opened = spec("A", self.epoch);
-            self.turn = opened.fence.turn_id.get();
+            self.turn = Some(opened.fence.turn_id);
             let _session = FakeAgentBackend::default().open(opened, h)?;
         }
         Ok(())
@@ -54,10 +54,8 @@ pub(super) fn switches(g: &Value, events: &[&str]) -> Check<Value> {
     let mut lane = Lane {
         slot: g["active"].as_str().unwrap_or("r1").into(),
         epoch: g["epoch"].as_u64().unwrap_or_default(),
-        turn: 1,
         ..Default::default()
     };
-    let original_turn = lane.turn;
     lane.visited.insert(lane.slot.clone());
     let chain = g["chain"]
         .as_array()
@@ -88,10 +86,10 @@ pub(super) fn switches(g: &Value, events: &[&str]) -> Check<Value> {
             h.epochs.insert(bot.clone(), num(e)?);
         }
     }
-    let mut original = FakeAgentBackend::default().open(
-        spec("A", h.epochs.get("A").copied().unwrap_or(lane.epoch)),
-        &mut Host::default(),
-    )?;
+    let initial = spec("A", h.epochs.get("A").copied().unwrap_or(lane.epoch));
+    let original_turn = Some(initial.fence.turn_id);
+    lane.turn = original_turn;
+    let mut original = FakeAgentBackend::default().open(initial, &mut Host::default())?;
     for event in events {
         match event.split(':').collect::<Vec<_>>().as_slice() {
             ["hard_cap", pool] => {
@@ -186,7 +184,7 @@ pub(super) fn switches(g: &Value, events: &[&str]) -> Check<Value> {
             [bot, kind @ ("usage" | "late_usage"), request, value] => {
                 let n = h.epochs[*bot] - u64::from(*kind == "late_usage");
                 let mut input = spec(bot, n);
-                input.fence.session_id = hex_core::SessionId::new(word(&g["room"])?);
+                input.fence.session_id = session_id(word(&g["room"])?);
                 input.fence.request = request.strip_prefix("req").ok_or("request")?.parse()?;
                 let mut session = FakeAgentBackend {
                     script: vec![(

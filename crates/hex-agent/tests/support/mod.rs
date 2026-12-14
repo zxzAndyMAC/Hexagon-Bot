@@ -1,14 +1,31 @@
 use hex_agent::*;
-use hex_core::{AttemptEpoch, BotId, SecretHandle, SessionId, TurnId};
+use hex_core::{
+    AttemptEpoch, BotId, PlatformHandlePair, SecretHandle, SeededEntropy, SessionId, TurnId, UuidV7,
+};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 pub fn epoch(n: u64) -> AttemptEpoch {
     (0..n).fold(AttemptEpoch::initial(), |e, _| e.next().unwrap_or(e))
 }
+// Keep vector labels stable across attempts, with a separate sequence per ID type.
+fn fixture_uuid(sequence: u16, label: &str) -> UuidV7 {
+    let mut tail = [0; 8];
+    tail.copy_from_slice(&hex_core::sha256(label.as_bytes()).as_bytes()[..8]);
+    UuidV7::from_parts(1, sequence, tail)
+}
+pub fn session_id(room: &str) -> SessionId {
+    SessionId::from_uuid(fixture_uuid(1, room))
+}
+fn bot_id(bot: &str) -> BotId {
+    BotId::from_uuid(fixture_uuid(2, bot))
+}
 pub fn spec(bot: &str, n: u64) -> OpenSpec {
+    let (issuer, verifier) = PlatformHandlePair::bootstrap(&mut SeededEntropy::from_seed(1));
+    let handle = issuer.mint_secret_handle("reference");
+    assert!(verifier.verify_secret_handle(&handle).is_ok());
     OpenSpec {
         run: RunRef(n),
-        credential_ref: Some(SecretHandle::new("reference")),
+        credential_ref: Some(handle),
         ready: true,
         deadline_ms: 1000,
         prompt: HandoffCapsule {
@@ -16,9 +33,9 @@ pub fn spec(bot: &str, n: u64) -> OpenSpec {
             ..Default::default()
         },
         fence: TurnDispatch {
-            session_id: SessionId::new("room"),
-            bot_id: BotId::new(bot),
-            turn_id: TurnId::new(1),
+            session_id: session_id("room"),
+            bot_id: bot_id(bot),
+            turn_id: TurnId::from_uuid(fixture_uuid(3, "1")),
             epoch: epoch(n),
             slot: n,
             attempt: n,
@@ -79,8 +96,8 @@ impl AgentHostPort for Host {
         !self.stopped
             && self
                 .epochs
-                .get(f.bot_id.as_str())
-                .is_none_or(|n| *n == f.epoch.get())
+                .iter()
+                .all(|(bot, n)| bot_id(bot) != f.bot_id || *n == f.epoch.get())
             && !self.ledger.values().any(|(_, s)| *s == Receipt::Uncertain)
     }
     fn send(

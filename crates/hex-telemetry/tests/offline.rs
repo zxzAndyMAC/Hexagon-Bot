@@ -1,4 +1,4 @@
-use hex_core::{AttemptEpoch, BotId, SessionId, TurnId};
+use hex_core::{AttemptEpoch, BotId, DeterministicIdGen, SessionId, TurnId};
 use hex_telemetry::{
     local::*,
     quota::{self, BillingScope, Enforcement, Freshness, Metric, QuotaBook, QuotaSnapshot, Window},
@@ -274,11 +274,12 @@ fn hard_skip_needs_scope_enforcement_authority_and_freshness() {
 #[test]
 fn accounting_replay_and_late_correction() {
     let mut meter = UsageProjector::default();
+    let mut ids = DeterministicIdGen::new(1, 1);
     let key = UsageRecord {
         host: 1,
-        session_id: SessionId::new("s"),
-        bot_id: BotId::new("a"),
-        turn_id: TurnId::new(1),
+        session_id: SessionId::generate(&mut ids),
+        bot_id: BotId::generate(&mut ids),
+        turn_id: TurnId::generate(&mut ids),
         epoch: AttemptEpoch::initial(),
         attempt: 1,
         request: "r".into(),

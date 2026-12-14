@@ -1,4 +1,4 @@
-use hex_core::{AttemptEpoch, BotId, SessionId, TurnId};
+use hex_core::{AttemptEpoch, BotId, DeterministicIdGen, SessionId, TurnId};
 use hex_telemetry::{local, quota::*, timing::*, usage::*};
 use serde_json::{Value, json};
 type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -52,12 +52,13 @@ vectors!(
 );
 
 fn request(name: &str) -> UsageRecord {
+    let mut ids = DeterministicIdGen::new(1, 1);
     UsageRecord {
         host: 1,
         billing_scope: 1,
-        session_id: SessionId::new("s"),
-        bot_id: BotId::new("a"),
-        turn_id: TurnId::new(1),
+        session_id: SessionId::generate(&mut ids),
+        bot_id: BotId::generate(&mut ids),
+        turn_id: TurnId::generate(&mut ids),
         epoch: AttemptEpoch::initial(),
         attempt: 1,
         request: name.into(),
