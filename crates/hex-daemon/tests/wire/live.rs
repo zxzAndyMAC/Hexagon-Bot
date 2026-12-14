@@ -312,8 +312,11 @@ fn native_child_entry() -> Test {
     let dir = home.clone();
     let probe = std::sync::Arc::new(move || {
         let reason = std::fs::read_to_string(dir.join("invalid-probe")).unwrap_or_default();
-        if reason == "barrier" {
-            if dir.join("prepared").is_file() {
+        // The ACP fixture has processed initialize when the next outbound
+        // message reaches the readiness probe. The original lease is still live.
+        let after_start = reason == "after-initialize" && dir.join("native-start").is_file();
+        if reason == "barrier" || after_start {
+            if after_start || dir.join("prepared").is_file() {
                 std::fs::write(dir.join("at-dispatch"), [])?;
                 let t = Instant::now();
                 while !dir.join("release").is_file() {
@@ -2266,6 +2269,25 @@ fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() 
     let old = totals(&mut c)?;
     assert_eq!(old.total_output_tokens.get(), 16);
     assert_eq!(old.live_tok_per_sec_sparkline, k.live_tok_per_sec_sparkline);
+    let R::UsageReport { report } = c.query(Q::GetUsageReport {
+        window: UsageWindow::OneHour,
+        dimension: UsageAttributionDimension::BackendModel,
+    })?
+    else {
+        return Err("report".into());
+    };
+    assert_eq!(
+        report
+            .series
+            .iter()
+            .map(|p| p.output_tokens.get())
+            .sum::<u64>(),
+        16
+    );
+    assert_eq!(
+        report.series.last().ok_or("missing B")?.output_tokens.get(),
+        4
+    );
     assert!(a.accept().is_err() && b.accept().is_err());
     drop((accounting, ledger, db));
     d.stop()?;
@@ -2276,6 +2298,50 @@ fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() 
         final_kpi.live_tok_per_sec_sparkline,
         k.live_tok_per_sec_sparkline
     );
+    // Also model A having spent 200 ms generating six tokens before fencing.
+    // Its revised bill must leave both historical speed windows intact.
+    let accounting = rusqlite::Connection::open(root.join("db/telemetry.sqlite"))?;
+    let (key, request): (String, String) = accounting.query_row(
+        "SELECT attempt || '/' || request || '/0', request
+         FROM retired_requests ORDER BY request LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(
+        accounting.execute(
+            "UPDATE wire_usage SET body=json_set(body,'$.active',200,'$.speed_output',6)
+             WHERE attempt=?",
+            [key],
+        )?,
+        1
+    );
+    let mut c = d.client()?;
+    assert_eq!(totals(&mut c)?.live_tok_per_sec_sparkline, vec![30., speed]);
+    let ledger = hex_daemon::telemetry_store::Telemetry::open(&root.join("run"))?;
+    let request = uuid::Uuid::parse_str(&request)?;
+    for expected in [true, false] {
+        let permit = gate.issue(&session, request, Op::Write, Duration::from_secs(2))?;
+        assert_eq!(
+            ledger.reconcile_fenced(
+                &gate,
+                &session,
+                permit,
+                request,
+                101,
+                hex_core::TokenCounts {
+                    input: Some(10),
+                    output: Some(9),
+                    ..Default::default()
+                }
+            )?,
+            expected
+        );
+        let revised = totals(&mut c)?;
+        assert_eq!(revised.total_output_tokens.get(), 19);
+        assert_eq!(revised.live_tok_per_sec, 0.);
+        assert_eq!(revised.live_tok_per_sec_sparkline, vec![30., speed]);
+    }
+    drop((accounting, ledger));
     d.stop()
 }
 
@@ -2756,6 +2822,67 @@ fn revision_acp_unbind_reaps_before_reply_without_followup_writes() -> Test {
     assert!(c.load(&id)?.active_turns.is_empty());
     d.stop()
 }
+
+// Use the frozen event types at every checkpoint, including the positive
+// control. Neither a Rust variant name nor localized error text is a wire key.
+fn cancelled_events(db: &rusqlite::Connection, cmd: &C) -> Test<usize> {
+    let topic = match cmd {
+        C::CancelTurn { session_id, .. } => timeline(session_id),
+        C::CancelComposerDraft { draft_id } => draft_topic(draft_id),
+        _ => return Err("expected cancellation".into()),
+    };
+    let mut stmt = db.prepare("SELECT body FROM wire_log WHERE topic=? ORDER BY seq")?;
+    let mut count = 0;
+    for row in stmt.query_map([serde_json::to_string(&topic)?], |r| r.get::<_, String>(0))? {
+        let event: StreamPayload = serde_json::from_str(&row?)?;
+        let target = match (cmd, &event) {
+            (
+                C::CancelTurn {
+                    session_id,
+                    turn_id,
+                },
+                StreamPayload::SessionDelta {
+                    delta:
+                        StreamDeltaEvent::TurnCancelled {
+                            session_id: s,
+                            turn_id: t,
+                            ..
+                        },
+                },
+            ) => session_id == s && turn_id == t,
+            (
+                C::CancelComposerDraft { draft_id },
+                StreamPayload::ComposeDraft {
+                    event:
+                        ComposeDraftStreamEvent::DraftFailed {
+                            draft_id: d, error, ..
+                        },
+                },
+            ) => draft_id == d && error.code == ErrorCode::UserCancelled,
+            _ => false,
+        };
+        count += usize::from(target);
+    }
+    Ok(count)
+}
+
+fn cancellation_ack(cmd: &C) -> A {
+    match cmd {
+        C::CancelTurn {
+            session_id,
+            turn_id,
+        } => A::TurnCancelAck {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            cleanup: ProcessCleanupStatus::Unknown,
+        },
+        C::CancelComposerDraft { draft_id } => A::ComposerDraftCancelled {
+            draft_id: draft_id.clone(),
+        },
+        _ => unreachable!("expected cancellation"),
+    }
+}
+
 #[test]
 fn final_explicit_cancellation_waits_for_held_permit() -> Test {
     for draft in [false, true] {
@@ -2809,7 +2936,7 @@ fn final_explicit_cancellation_waits_for_held_permit() -> Test {
             let (tx, rx) = std::sync::mpsc::channel();
             let cancel_thread = std::thread::spawn(move || {
                 let result = c.call(cancel);
-                let _ = tx.send(matches!(result, Ok(Ok(_))));
+                let _ = tx.send(result.map_err(|e| e.to_string()));
             });
             barrier(h.path(), "stopping")?;
             assert!(
@@ -2827,20 +2954,24 @@ fn final_explicit_cancellation_waits_for_held_permit() -> Test {
                 )?,
                 1
             );
-            assert_eq!(db.query_row("SELECT count(*) FROM wire_log WHERE body LIKE '%TurnCancelled%' OR body LIKE '%UserCancelled%'",[],|r|r.get::<_,i64>(0))?,0);
+            assert_eq!(cancelled_events(&db, &old)?, 0);
             if let Some(ref j) = revoking {
                 assert!(!j.is_finished());
             }
             std::fs::write(h.path().join("release"), "99")?;
-            let ack = rx.recv_timeout(Duration::from_secs(3))?;
-            assert!(ack || bound && !draft);
+            let ack = rx.recv_timeout(Duration::from_secs(3))??;
+            // The concurrent unbind may already have removed this active Turn.
+            if !(bound && !draft && ack == Err(ErrorCode::NotFound)) {
+                assert_eq!(ack, Ok(cancellation_ack(&old)));
+            }
             cancel_thread.join().map_err(|_| "join")?;
             if let Some(j) = revoking {
                 assert!(j.join().map_err(|_| "unbind")?);
             }
+            assert_eq!(cancelled_events(&db, &old)?, 1);
             let mut p = d.client()?;
             if draft {
-                p.cmd(old)?;
+                assert_eq!(p.cmd(old.clone())?, cancellation_ack(&old));
             } else {
                 p.sub("cancel", timeline(&id), None)?;
                 assert!(matches!(
@@ -2850,8 +2981,9 @@ fn final_explicit_cancellation_waits_for_held_permit() -> Test {
                         StreamDeltaEvent::TurnCancelled { .. }
                     ]
                 ));
-                assert!(p.call(old)?.is_err());
+                assert_eq!(p.call(old.clone())?, Err(ErrorCode::NotFound));
             }
+            assert_eq!(cancelled_events(&db, &old)?, 1);
             assert_eq!(
                 db.query_row(
                     "SELECT count(*) FROM live_grants WHERE phase='closed'",
@@ -2867,28 +2999,114 @@ fn final_explicit_cancellation_waits_for_held_permit() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn final_explicit_acp_cancel_after_initialize_waits_for_driver_exit() -> Test {
+    let h = tempfile::tempdir()?;
+    let (d, route) = native(h.path(), hex_daemon::platform::Agent::Agy)?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &[route])?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    // Count dispatches at the host boundary, not kernel pipe writes.
+    db.execute_batch(
+        "CREATE TABLE dispatches(n); INSERT INTO dispatches VALUES(0);
+       CREATE TRIGGER count_dispatches AFTER UPDATE OF phase ON live_grants
+       WHEN NEW.phase='dispatched' BEGIN UPDATE dispatches SET n=n+1; END;",
+    )?;
+    let dispatched = || db.query_row("SELECT n FROM dispatches", [], |r| r.get::<_, i64>(0));
+    std::fs::write(h.path().join("invalid-probe"), "after-initialize")?;
+    let turn_id = c.chat(&id, "Cancel after initialize")?.remove(0);
+    let key = format!("turn-{turn_id}");
+    let cmd = C::CancelTurn {
+        session_id: id,
+        turn_id,
+    };
+    barrier(h.path(), "at-dispatch")?;
+    assert!(h.path().join("native-start").exists());
+    assert_eq!(dispatched()?, 1);
+    let cancel = cmd.clone();
+    let thread = std::thread::spawn(move || c.call(cancel).map_err(|e| e.to_string()));
+    let start = Instant::now();
+    while !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wire_records WHERE kind='Closing' AND id=?)",
+        [&key],
+        |r| r.get::<_, bool>(0),
+    )? {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    // Give an erroneous early ACK time to reach the authenticated client.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!thread.is_finished());
+    assert_eq!(cancelled_events(&db, &cmd)?, 0);
+    std::fs::write(h.path().join("release"), [])?;
+    assert_eq!(
+        thread.join().map_err(|_| "join")??,
+        Ok(cancellation_ack(&cmd))
+    );
+    assert_eq!(cancelled_events(&db, &cmd)?, 1);
+    assert_eq!(dispatched()?, 1);
+    assert_eq!(d.client()?.call(cmd.clone())?, Err(ErrorCode::NotFound));
+    assert_eq!(cancelled_events(&db, &cmd)?, 1);
+    drop(db);
+    d.stop()
+}
+
 #[test]
 fn final_explicit_timeout_retains_a_retryable_stop() -> Test {
-    let h = tempfile::tempdir()?;
-    let l = TcpListener::bind("127.0.0.1:0")?;
-    l.set_nonblocking(true)?;
-    let list = vec![direct(&l)?];
-    let d = observed(h.path(), &list, "Admitted")?;
-    let mut c = d.client()?;
-    let id = configure(&mut c, &list)?;
-    let cancel = C::CancelTurn {
-        session_id: id.clone(),
-        turn_id: c.chat(&id, "timeout")?.remove(0),
-    };
-    barrier(h.path(), "blocked")?;
-    assert!(c.call(cancel.clone())?.is_err());
-    assert!(c.load(&id)?.summary.is_running);
-    std::fs::write(h.path().join("release"), "99")?;
-    barrier(h.path(), "resumed")?;
-    c.cmd(cancel)?;
-    assert!(!c.load(&id)?.summary.is_running);
-    d.stop()?;
-    assert!(l.accept().is_err());
+    for draft in [false, true] {
+        let h = tempfile::tempdir()?;
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        l.set_nonblocking(true)?;
+        let list = vec![direct(&l)?];
+        let d = observed(h.path(), &list, "Admitted")?;
+        let mut c = d.client()?;
+        let id = configure(&mut c, &list)?;
+        let cancel = if draft {
+            let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request("timeout"))? else {
+                return Err("draft".into());
+            };
+            C::CancelComposerDraft { draft_id }
+        } else {
+            C::CancelTurn {
+                session_id: id.clone(),
+                turn_id: c.chat(&id, "timeout")?.remove(0),
+            }
+        };
+        barrier(h.path(), "blocked")?;
+        let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+        let start = Instant::now();
+        // Error::Timeout is mapped to Internal in this version of the wire protocol.
+        assert_eq!(c.call(cancel.clone())?, Err(ErrorCode::Internal));
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        barrier(h.path(), "stopping")?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM live_grants WHERE phase='dispatched'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(cancelled_events(&db, &cancel)?, 0);
+        if !draft {
+            assert!(c.load(&id)?.summary.is_running);
+        }
+        std::fs::write(h.path().join("release"), "99")?;
+        barrier(h.path(), "resumed")?;
+        assert_eq!(c.cmd(cancel.clone())?, cancellation_ack(&cancel));
+        assert_eq!(cancelled_events(&db, &cancel)?, 1);
+        if draft {
+            assert_eq!(c.cmd(cancel.clone())?, cancellation_ack(&cancel));
+        } else {
+            assert!(!c.load(&id)?.summary.is_running);
+            assert_eq!(c.call(cancel.clone())?, Err(ErrorCode::NotFound));
+        }
+        assert_eq!(cancelled_events(&db, &cancel)?, 1);
+        drop(db);
+        d.stop()?;
+        assert!(l.accept().is_err());
+    }
     Ok(())
 }
 
