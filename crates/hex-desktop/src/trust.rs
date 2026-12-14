@@ -1,0 +1,94 @@
+use crate::{Result, denied};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+use tauri::{Url, Webview};
+
+pub const EMBEDDED: bool = cfg!(feature = "custom-protocol");
+
+// The default capability also restricts Tauri's request-origin ACL. Deny
+// navigation away from this origin, including before the first page load.
+pub fn allowed(window: &str, view: &str, url: &Url, embedded: bool) -> bool {
+    window == "main"
+        && view == "main"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str() == Some("localhost")
+        && if embedded {
+            url.scheme() == "tauri" && url.port().is_none()
+        } else {
+            cfg!(debug_assertions) && url.scheme() == "http" && url.port() == Some(1420)
+        }
+}
+
+pub fn navigation(view: &Webview, url: &Url) -> bool {
+    allowed(view.window_ref().label(), view.label(), url, EMBEDDED)
+}
+
+pub fn trusted(view: &Webview) -> bool {
+    view.url().is_ok_and(|url| navigation(view, &url))
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Identity(u64, u64, u64, i64, i64);
+
+fn identity(m: &fs::Metadata) -> Identity {
+    Identity(m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec())
+}
+
+impl Identity {
+    pub fn check(&self, path: &Path) -> Result<()> {
+        let m = fs::symlink_metadata(path).map_err(|_| denied())?;
+        if !m.is_file() || self != &identity(&m) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+// Pin the final signed artifact at build time. Never accept a runtime digest,
+// mutable adjacent manifest, or a fallback to the development policy.
+pub fn bundled(path: &Path, pin: Option<&str>) -> Result<Identity> {
+    let pin = pin.ok_or_else(denied)?;
+    if !path.ends_with("Contents/MacOS/hex-daemon")
+        || path.ancestors().nth(3).and_then(Path::extension) != Some("app".as_ref())
+        || path.canonicalize().map_err(|_| denied())? != path
+        || pin.len() != 64
+    {
+        return Err(denied());
+    }
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| denied())?;
+    let meta = file.metadata().map_err(|_| denied())?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(denied());
+    }
+    let id = identity(&meta);
+    let mut hash = Sha256::new();
+    let mut buf = [0; 16384];
+    loop {
+        let n = file.read(&mut buf).map_err(|_| denied())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    if !pin.is_ascii()
+        || hash
+            .finalize()
+            .iter()
+            .enumerate()
+            .any(|(i, b)| u8::from_str_radix(&pin[2 * i..2 * i + 2], 16) != Ok(*b))
+    {
+        return Err(denied());
+    }
+    id.check(path)?;
+    Ok(id)
+}

@@ -29,10 +29,14 @@ pub struct Host {
     binary: PathBuf,
     managed: Mutex<Option<Managed>>,
     closing: AtomicBool,
+    // Only published after mutual authentication and a matching Pong.
+    pub ready: tokio::sync::watch::Sender<Option<Arc<Peer>>>,
 }
 
 struct Managed {
     child: Child,
+    #[cfg(test)]
+    phases: [Duration; 5],
     peer: Arc<Peer>,
 }
 
@@ -122,14 +126,27 @@ impl Host {
             binary,
             managed: Mutex::new(None),
             closing: AtomicBool::new(false),
+            ready: tokio::sync::watch::channel(None).0,
         }
     }
 
     async fn launch(&self) -> Result<Managed> {
+        #[cfg(test)]
+        let start = Instant::now();
         let run = prepare(&self.home)?;
         vacant(&run).await?;
         let dir = trusted_binary(&self.binary)?;
+        let seal = if crate::trust::EMBEDDED || !cfg!(debug_assertions) {
+            Some(crate::trust::bundled(
+                &self.binary,
+                option_env!("HEX_BUNDLED_DAEMON_SHA256"),
+            )?)
+        } else {
+            None
+        };
         let key = wire::random()?;
+        #[cfg(test)]
+        let spawning = Instant::now();
         let child = Command::new(&self.binary)
             .arg(&run)
             .current_dir(dir)
@@ -144,7 +161,17 @@ impl Host {
             pid: child.id(),
             key,
         });
-        let mut owned = Managed { child, peer };
+        let mut owned = Managed {
+            child,
+            peer,
+            #[cfg(test)]
+            phases: [Duration::ZERO; 5],
+        };
+        if let Some(seal) = seal {
+            seal.check(&self.binary)?;
+        }
+        #[cfg(test)]
+        let spawned = Instant::now();
         owned
             .child
             .stdin
@@ -160,13 +187,30 @@ impl Host {
             }
             // Socket bind can precede chmod. Never connect until all checks pass.
             if let Ok(Some(_)) = wire::endpoint(&owned.peer.run) {
-                match ping(&owned.peer).await {
-                    Ok(_) => return Ok(owned),
+                #[cfg(test)]
+                let connecting = Instant::now();
+                match owned.peer.connect().await {
+                    Ok(mut io) => {
+                        #[cfg(test)]
+                        let connected = Instant::now();
+                        ping_on(&mut io).await?;
+                        #[cfg(test)]
+                        {
+                            owned.phases = [
+                                spawning - start,
+                                spawned - spawning,
+                                connecting - spawned,
+                                connected - connecting,
+                                connected.elapsed(),
+                            ];
+                        }
+                        return Ok(owned);
+                    }
                     Err(e) if e.code == ErrorCode::BackendUnavailable => (),
                     Err(e) => return Err(e),
                 }
             }
-            sleep(Duration::from_millis(2)).await;
+            sleep(Duration::from_micros(100)).await;
         }
     }
 
@@ -182,17 +226,40 @@ impl Host {
             return Ok(m.peer.clone());
         }
         *slot = None;
+        self.ready.send_replace(None);
         let managed = timeout(wire::LIMIT, self.launch())
             .await
             .map_err(|_| unavailable())??;
+        if self.closing.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
         let peer = managed.peer.clone();
         *slot = Some(managed);
+        self.ready.send_replace(Some(peer.clone()));
         Ok(peer)
+    }
+
+    #[cfg(test)]
+    pub async fn phases(&self) -> Option<[Duration; 5]> {
+        self.managed.lock().await.as_ref().map(|m| m.phases)
+    }
+
+    // Transport failures do not prove inactivity. Release only on process exit.
+    pub fn reap(&self) {
+        if let Ok(mut slot) = self.managed.try_lock()
+            && let Some(m) = slot.as_mut()
+            && matches!(m.child.try_wait(), Ok(Some(_)))
+        {
+            *slot = None;
+            self.ready.send_replace(None);
+        }
     }
 
     pub async fn stop(&self) -> Result<()> {
         self.closing.store(true, Ordering::Release);
-        let Some(mut managed) = self.managed.lock().await.take() else {
+        let managed = self.managed.lock().await.take();
+        self.ready.send_replace(None);
+        let Some(mut managed) = managed else {
             return Ok(());
         };
         if managed

@@ -8,7 +8,14 @@ use hex_protocol::{
     ClientFrame, ComposeDraftStreamEvent, ErrorCode, ProtocolError, SafeU64, ServerFrame,
     StreamDeltaEvent, StreamPayload, StreamTopic, SubscriptionId,
 };
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     net::UnixStream,
     sync::{Mutex, oneshot},
@@ -32,7 +39,9 @@ pub struct Streams(Mutex<BTreeMap<SubscriptionId, Active>>);
 
 struct Active {
     topic: StreamTopic,
-    default: bool,
+    anonymous: bool,
+    since: Option<SafeU64>,
+    terminal: Arc<AtomicBool>,
     cancel: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -47,10 +56,17 @@ impl Streams {
         id: Option<SubscriptionId>,
     ) -> Result<SubscriptionId> {
         let mut map = self.0.lock().await;
-        map.retain(|_, active| !active.task.is_finished());
+        map.retain(|_, active| {
+            !active.terminal.load(Ordering::Acquire) && !active.task.is_finished()
+        });
         let topic = topic.unwrap_or(StreamTopic::UsageMicroCard);
-        let default = id.is_none() && topic == StreamTopic::UsageMicroCard;
-        if default && let Some((key, _)) = map.iter().find(|(_, a)| a.default) {
+        let anonymous = id.is_none();
+        if anonymous
+            && let Some((key, active)) = map.iter().find(|(_, a)| a.anonymous && a.topic == topic)
+        {
+            if active.since != since {
+                return Err(conflict());
+            }
             return Ok(key.clone());
         }
         let id = id.unwrap_or_else(|| SubscriptionId::new(uuid::Uuid::now_v7().to_string()));
@@ -58,20 +74,19 @@ impl Streams {
             return Err(invalid());
         }
         if let Some(active) = map.get(&id) {
-            return if active.topic == topic {
+            return if active.topic == topic && active.since == since {
                 Ok(id)
             } else {
-                Err(ProtocolError::new(
-                    ErrorCode::Conflict,
-                    "Subscription ID already active on another topic",
-                ))
+                Err(conflict())
             };
         }
         if map.len() >= 12 {
             return Err(crate::busy());
         }
         let (cancel, rx) = oneshot::channel();
+        let terminal = Arc::new(AtomicBool::new(false));
         let stream = Subscription {
+            terminal: terminal.clone(),
             id: id.clone(),
             topic: topic.clone(),
             cursor: since,
@@ -82,7 +97,9 @@ impl Streams {
             id.clone(),
             Active {
                 topic,
-                default,
+                anonymous,
+                since,
+                terminal,
                 cancel,
                 task,
             },
@@ -92,7 +109,11 @@ impl Streams {
 
     pub async fn unsubscribe(&self, id: Option<SubscriptionId>) -> Result<()> {
         let mut map = self.0.lock().await;
-        let key = id.or_else(|| map.iter().find(|(_, a)| a.default).map(|(k, _)| k.clone()));
+        let key = id.or_else(|| {
+            map.iter()
+                .find(|(_, a)| a.anonymous && a.topic == StreamTopic::UsageMicroCard)
+                .map(|(k, _)| k.clone())
+        });
         // Fence reuse of the ID until the previous emitter is gone.
         if let Some(id) = key
             && let Some(active) = map.remove(&id)
@@ -112,7 +133,15 @@ impl Streams {
     }
 }
 
+fn conflict() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Conflict,
+        "Active subscription topic or initial cursor differs",
+    )
+}
+
 struct Subscription {
+    terminal: Arc<AtomicBool>,
     id: SubscriptionId,
     topic: StreamTopic,
     cursor: Option<SafeU64>,
@@ -158,6 +187,8 @@ impl Subscription {
                 failures = 0;
             }
             if error.code != ErrorCode::BackendUnavailable || failures >= 6 {
+                // Publish before notification. This task never removes a successor's entry.
+                self.terminal.store(true, Ordering::Release);
                 let _ = (self.emit)(&ServerFrame::Error {
                     request_id: None,
                     subscription_id: Some(self.id),
@@ -210,9 +241,10 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload) -> bool {
         (StreamTopic::UsageMicroCard, StreamPayload::UsageMicroCard { .. })
         | (StreamTopic::BackendStatus, StreamPayload::BackendUpdated { .. }) => true,
         (StreamTopic::CuaStatus { session_id }, StreamPayload::CuaUpdated { snapshot }) => {
-            session_id
-                .as_ref()
-                .is_none_or(|id| id == &snapshot.session_id)
+            snapshot.host_id.is_local()
+                && session_id
+                    .as_ref()
+                    .is_none_or(|id| id == &snapshot.session_id)
         }
         (StreamTopic::ComposeDraft { draft_id: id }, StreamPayload::ComposeDraft { event }) => {
             match event {

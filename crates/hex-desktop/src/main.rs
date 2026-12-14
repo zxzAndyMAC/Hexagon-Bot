@@ -2,23 +2,29 @@
 
 mod bridge;
 mod host;
+mod pair;
+mod shortcut;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod trust;
 mod wire;
 
 use bridge::Lane;
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{Code, HotKey, Modifiers},
-};
 use hex_protocol::{
     ClientFrame, CommandRequest, ErrorCode, ProtocolError, SafeU64, ServerFrame, StreamTopic,
     SubscriptionId,
 };
 use host::Host;
 use serde::Serialize;
-use std::sync::Arc;
+use shortcut::Shortcut;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, State,
     tray::{TrayIconBuilder, TrayIconEvent},
@@ -47,7 +53,8 @@ fn unavailable() -> ProtocolError {
 struct Desktop {
     host: Arc<Host>,
     streams: streams::Streams,
-    shortcut: Option<GlobalHotKeyManager>,
+    shortcut: Shortcut,
+    loaded: AtomicBool,
     queries: Semaphore,
     commands: Semaphore,
     emergencies: Semaphore,
@@ -58,16 +65,17 @@ fn busy() -> ProtocolError {
 }
 
 impl Desktop {
-    fn new(host: Arc<Host>, shortcut: Option<GlobalHotKeyManager>) -> Self {
+    fn new(host: Arc<Host>, shortcut: Shortcut) -> Self {
         Self {
             host,
             shortcut,
+            loaded: AtomicBool::new(false),
             streams: Default::default(),
             // W1A accepts 32 connections. Leave space for 12 streams,
             // two urgent calls, shutdown and one draining connection.
             queries: Semaphore::new(8),
             commands: Semaphore::new(8),
-            emergencies: Semaphore::new(2),
+            emergencies: Semaphore::new(1),
         }
     }
 
@@ -86,8 +94,13 @@ impl Desktop {
     }
 
     async fn request(&self, lane: Lane, frame: ClientFrame) -> Result<ServerFrame> {
+        let started = Instant::now();
         lane.validate(&frame)?;
         let _permit = self.permit(&frame)?;
+        if bridge::urgent(&frame) {
+            let peer = self.host.ready.borrow().clone().ok_or_else(unavailable)?;
+            return shortcut::dispatch(&peer, &frame, started).await;
+        }
         let peer = self.host.peer().await?;
         lane.call(&peer, &frame).await
     }
@@ -109,9 +122,16 @@ async fn hex_command(state: State<'_, Desktop>, frame: ClientFrame) -> Result<Se
 }
 
 fn emit(app: &AppHandle, frame: &ServerFrame) -> Result<()> {
-    app.get_webview_window("main")
-        .ok_or_else(unavailable)?
-        .emit_to("main", "hex://server-frame", frame)
+    let window = app.get_webview_window("main").ok_or_else(unavailable)?;
+    if !trust::trusted(window.as_ref()) {
+        return Err(denied());
+    }
+    window
+        .emit_to(
+            tauri::EventTarget::webview_window("main"),
+            "hex://server-frame",
+            frame,
+        )
         .map_err(|_| unavailable())
 }
 
@@ -149,6 +169,7 @@ struct Status {
     daemon_pid: Option<u32>,
     rtt_ms: Option<f64>,
     shortcut_registered: bool,
+    shortcut_warning: bool,
     error: Option<ProtocolError>,
 }
 
@@ -159,7 +180,8 @@ async fn hex_connection_status(state: State<'_, Desktop>) -> Result<Status> {
         state: "disconnected",
         daemon_pid: None,
         rtt_ms: None,
-        shortcut_registered: state.shortcut.is_some(),
+        shortcut_registered: state.shortcut.registered.load(Ordering::Acquire),
+        shortcut_warning: state.shortcut.failed.load(Ordering::Acquire),
         error: None,
     };
     match state.host.peer().await {
@@ -176,89 +198,93 @@ async fn hex_connection_status(state: State<'_, Desktop>) -> Result<Status> {
     Ok(status)
 }
 
-fn shortcut() -> HotKey {
-    HotKey::new(Some(Modifiers::SHIFT | Modifiers::META), Code::Period)
-}
-
-fn register(app: AppHandle) -> global_hotkey::Result<GlobalHotKeyManager> {
-    let manager = GlobalHotKeyManager::new()?;
-    manager.register(shortcut())?;
-    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if event.id == shortcut().id() && event.state == HotKeyState::Pressed {
-            let app = app.clone();
-            drop(tauri::async_runtime::spawn(async move {
-                let request = bridge::emergency();
-                let response = app
-                    .state::<Desktop>()
-                    .request(Lane::Command, request.clone())
-                    .await;
-                if response.is_err()
-                    && let Some(tray) = app.tray_by_id("main")
-                {
-                    let _ = tray.set_title(Some("⚠ ⇧⌘."));
-                }
-                let frame = match response {
-                    Ok(reply) => reply,
-                    Err(e) => bridge::error_frame(&request, e),
-                };
-                let _ = emit(&app, &frame);
-            }));
+fn reveal(app: &AppHandle, focus: bool) {
+    if let Some(state) = app.try_state::<Desktop>()
+        && state.loaded.load(Ordering::Acquire)
+        && let Some(window) = app.get_webview_window("main")
+        && trust::trusted(window.as_ref())
+    {
+        if focus {
+            let _ = window.unminimize();
         }
-    }));
-    Ok(manager)
+        let _ = window.show();
+        if focus {
+            let _ = window.set_focus();
+        }
+    }
 }
 
+fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
+    tauri::generate_handler![
+        protocol_version,
+        hex_query,
+        hex_command,
+        hex_stream_subscribe,
+        hex_stream_unsubscribe,
+        hex_connection_status
+    ]
+}
 fn main() -> tauri::Result<()> {
+    let handler = commands();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![
-            protocol_version,
-            hex_query,
-            hex_command,
-            hex_stream_subscribe,
-            hex_stream_unsubscribe,
-            hex_connection_status
-        ])
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("main-origin")
+                .on_navigation(trust::navigation)
+                .build(),
+        )
+        .invoke_handler(move |invoke| {
+            if !trust::trusted(invoke.message.webview_ref()) {
+                invoke.resolver.reject(denied());
+                return true;
+            }
+            handler(invoke)
+        })
         .setup(|app| {
             let binary = std::env::current_exe()?.with_file_name("hex-daemon");
             let host = Arc::new(Host::new(app.path().home_dir()?, binary));
-            let shortcut = register(app.handle().clone()).ok();
+            let shortcut = Shortcut::new();
             let mut tray = TrayIconBuilder::with_id("main");
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
-            if shortcut.is_none() {
-                tray = tray.title("⚠ ⇧⌘.");
-            }
             tray.on_tray_icon_event(|tray, event| {
-                if matches!(event, TrayIconEvent::Click { .. })
-                    && let Some(window) = tray.app_handle().get_webview_window("main")
-                {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
+                if matches!(event, TrayIconEvent::Click { .. }) {
+                    reveal(tray.app_handle(), true);
                 }
             })
             .build(app)?;
-            app.manage(Desktop::new(host.clone(), shortcut));
+            let state = Desktop::new(host.clone(), shortcut);
+            app.manage(state);
+            shortcut::install(app.handle().clone(), host.clone());
             drop(tauri::async_runtime::spawn(async move {
                 let _ = host.peer().await;
             }));
             Ok(())
         })
         .on_page_load(|view, payload| {
-            if view.label() == "main" && payload.event() == PageLoadEvent::Finished {
-                let _ = view.window().show();
+            if let Some(state) = view.try_state::<Desktop>()
+                && view.label() == "main"
+            {
+                let ready = payload.event() == PageLoadEvent::Finished
+                    && trust::navigation(view, payload.url());
+                state.loaded.store(ready, Ordering::Release);
+                if ready {
+                    reveal(view.app_handle(), false);
+                }
             }
         })
         .build(tauri::generate_context!())?
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 let state = app.state::<Desktop>();
-                if let Some(manager) = &state.shortcut {
-                    let _ = manager.unregister(shortcut());
-                }
+                state.shortcut.release(app);
                 tauri::async_runtime::block_on(async {
-                    state.streams.close().await;
+                    // Never wait indefinitely for a WebView callback while exiting AppKit.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        state.streams.close(),
+                    )
+                    .await;
                     let _ = state.host.stop().await;
                 });
             }

@@ -15,6 +15,10 @@ async fn real_sidecar() -> Test {
         let (first, second) = tokio::join!(host.peer(), host.peer());
         let peer = first.map_err(|e| format!("{e:?}"))?;
         report.push(format!("ready {i} {:?} pid {}", start.elapsed(), peer.pid));
+        report.push(format!(
+            "setup/spawn/wait/auth/ping {:?}",
+            host.phases().await.ok_or("missing phases")?
+        ));
         assert!(Arc::ptr_eq(&peer, &second.map_err(|_| "second")?));
 
         let foreign = Host::new(root, binary.clone());
@@ -34,7 +38,7 @@ async fn real_sidecar() -> Test {
         assert!(matches!(
             wrong.connect().await,
             Err(ProtocolError {
-                code: ErrorCode::Unauthorized,
+                code: ErrorCode::Unauthorized | ErrorCode::BackendUnavailable,
                 ..
             })
         ));
@@ -307,39 +311,28 @@ async fn slow_write_does_not_block_query_or_emergency() -> Test {
     server?;
     assert!(matches!(res, Ok(ServerFrame::QueryResult { .. })));
     let mut times = Vec::new();
+    let host = Host::new(PathBuf::new(), PathBuf::new());
+    host.ready.send_replace(Some(m.peer.clone()));
     for _ in 0..50 {
-        let start = Instant::now();
-        let emergency = bridge::emergency();
-        let (res, server) = tokio::join!(Lane::Command.call(&m.peer, &emergency), async {
-            let mut io = m.accept(true).await?;
-            let request = read(&mut io).await?;
-            times.push(start.elapsed());
-            assert_eq!(request, emergency);
-            let ClientFrame::Command {
-                request_id,
-                command: CommandRequest::EmergencyStopCua { session_id: None },
-            } = request
-            else {
-                return Err("wrong command".into());
-            };
-            send(
-                &mut io,
-                &ServerFrame::CommandAck {
-                    request_id,
-                    result: CommandResponse::CuaEmergencyStopped {
-                        ack: CuaEmergencyStopAck {
-                            cua_run_id: None,
-                            frozen_within_ms: SafeU64::ZERO,
-                            state: CuaRunState::PausedForDecision,
-                            cleanup: ProcessCleanupStatus::Confirmed,
-                        },
-                    },
-                },
-            )
-            .await
-        });
-        server?;
-        assert!(matches!(res, Ok(ServerFrame::CommandAck { .. })));
+        let result = press(&host);
+        let mut io = m.accept(true).await?;
+        let request = read(&mut io).await?;
+        let received = Instant::now();
+        let ClientFrame::Command {
+            request_id,
+            command: CommandRequest::EmergencyStopCua { session_id: None },
+        } = request
+        else {
+            return Err("wrong command".into());
+        };
+        send(
+            &mut io,
+            &stop_ack(request_id, CuaRunState::PausedForDecision),
+        )
+        .await?;
+        let (start, reply) = timeout(wire::LIMIT, result).await??;
+        times.push(received.duration_since(start));
+        assert!(matches!(reply, ServerFrame::CommandAck { .. }));
     }
     assert!(!slow.is_finished());
     send(
@@ -722,7 +715,14 @@ async fn wrong_topic_or_id_ends_subscription() -> Test {
 #[test]
 fn command_saturation_preserves_read_and_emergency_capacity() -> Test {
     let host = Arc::new(Host::new(PathBuf::new(), PathBuf::new()));
-    let state = Desktop::new(host, None);
+    let state = Desktop::new(
+        host,
+        Shortcut {
+            manager: None,
+            registered: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        },
+    );
     let _full = state.commands.try_acquire_many(8)?;
     assert!(matches!(
         state.permit(&command()),
@@ -735,4 +735,444 @@ fn command_saturation_preserves_read_and_emergency_capacity() -> Test {
     let _reads = state.queries.try_acquire_many(8)?;
     assert!(state.permit(&bridge::emergency()).is_ok());
     Ok(())
+}
+
+fn stop_ack(request_id: RequestId, state: CuaRunState) -> ServerFrame {
+    ServerFrame::CommandAck {
+        request_id,
+        result: CommandResponse::CuaEmergencyStopped {
+            ack: CuaEmergencyStopAck {
+                cua_run_id: None,
+                frozen_within_ms: SafeU64::ZERO,
+                state,
+                cleanup: ProcessCleanupStatus::Confirmed,
+            },
+        },
+    }
+}
+
+fn press(host: &Host) -> tokio::sync::oneshot::Receiver<(Instant, ServerFrame)> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let slots = Arc::new(Semaphore::new(1));
+    shortcut::on_key(
+        Instant::now(),
+        global_hotkey::GlobalHotKeyEvent {
+            id: shortcut::chord().id(),
+            state: global_hotkey::HotKeyState::Pressed,
+        },
+        host,
+        &slots,
+        move |started, frame| {
+            let _ = tx.send((started, frame));
+        },
+    );
+    shortcut::on_key(
+        Instant::now(),
+        global_hotkey::GlobalHotKeyEvent {
+            id: shortcut::chord().id(),
+            state: global_hotkey::HotKeyState::Released,
+        },
+        host,
+        &slots,
+        |_, _| {},
+    );
+    rx
+}
+
+#[tokio::test]
+async fn deadline_covers_scheduling_and_stalled_handshake() -> Test {
+    let m = mock()?;
+    let host = Host::new(PathBuf::new(), PathBuf::new());
+    host.ready.send_replace(Some(m.peer.clone()));
+    let pending = press(&host);
+    let (mut io, _) = timeout(wire::LIMIT, m.listener.accept()).await??;
+    let (started, reply) = timeout(Duration::from_millis(600), pending).await??;
+    assert!(started.elapsed() < Duration::from_millis(600));
+    assert!(matches!(
+        reply,
+        ServerFrame::Error {
+            error: ProtocolError {
+                code: ErrorCode::BackendUnavailable,
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(io.read(&mut [0]).await?, 0);
+    let late = Instant::now() - Duration::from_millis(250);
+    assert!(
+        shortcut::dispatch(&m.peer, &bridge::emergency(), late)
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(50), m.listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_cold_start_or_late_delivery_on_key() -> Test {
+    let home = tempfile::tempdir()?;
+    let host = Host::new(home.path().canonicalize()?, PathBuf::new());
+    let pending = press(&host);
+    let m = mock()?;
+    host.ready.send_replace(Some(m.peer.clone()));
+    let (_, result) = timeout(wire::LIMIT, pending).await??;
+    assert!(matches!(result, ServerFrame::Error { .. }));
+    assert!(!home.path().join(".hexagon").exists());
+    assert!(
+        timeout(Duration::from_millis(50), m.listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn correlation_requires_matching_operation_and_entity() -> Test {
+    let m = mock()?;
+    let stale = stop_ack("old-session".into(), CuaRunState::PausedForDecision);
+    let wrong_state = stop_ack("stop".into(), CuaRunState::Idle);
+    let stop = ClientFrame::Command {
+        request_id: "stop".into(),
+        command: CommandRequest::EmergencyStopCua { session_id: None },
+    };
+    for (frame, wrong) in [
+        (
+            query(),
+            ServerFrame::QueryResult {
+                request_id: "read".into(),
+                result: QueryResponse::GroupList { groups: vec![] },
+            },
+        ),
+        (
+            command(),
+            ServerFrame::CommandAck {
+                request_id: "write".into(),
+                result: CommandResponse::GroupDeleted {
+                    group_id: "bot".into(),
+                },
+            },
+        ),
+        (
+            command(),
+            ServerFrame::CommandAck {
+                request_id: "write".into(),
+                result: CommandResponse::BotDeleted {
+                    bot_id: "other".into(),
+                },
+            },
+        ),
+        (stop.clone(), stale),
+        (stop, wrong_state),
+        (
+            ClientFrame::Command {
+                request_id: "cancel".into(),
+                command: CommandRequest::CancelTurn {
+                    session_id: "new".into(),
+                    turn_id: "t".into(),
+                },
+            },
+            ServerFrame::CommandAck {
+                request_id: "cancel".into(),
+                result: CommandResponse::TurnCancelAck {
+                    session_id: "old".into(),
+                    turn_id: "t".into(),
+                    cleanup: ProcessCleanupStatus::Confirmed,
+                },
+            },
+        ),
+    ] {
+        let (lane, code) = if matches!(frame, ClientFrame::Query { .. }) {
+            (Lane::Query, ErrorCode::InvalidFrame)
+        } else {
+            (Lane::Command, ErrorCode::UnknownSideEffectInFlight)
+        };
+        let (reply, server) = tokio::join!(lane.call(&m.peer, &frame), async {
+            let mut io = m.accept(true).await?;
+            assert_eq!(read(&mut io).await?, frame);
+            send(&mut io, &wrong).await
+        });
+        server?;
+        assert_eq!(reply.err().map(|e| e.code), Some(code));
+    }
+    assert!(
+        timeout(Duration::from_millis(50), m.listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stream_handshake_eof_reauthenticates_bad_proof_stops() -> Test {
+    let m = mock()?;
+    let streams = streams::Streams::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let emit = Arc::new(move |f: &ServerFrame| tx.try_send(f.clone()).map_err(|_| unavailable()));
+    let id = streams
+        .subscribe(m.clone(), emit, None, None, None)
+        .await
+        .map_err(|_| "subscribe")?;
+    let mut first = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
+    send(&mut first, &tick(&id, 42)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&id, 42)));
+    drop(first);
+    let (mut cut, _) = timeout(wire::LIMIT, m.listener.accept()).await??;
+    cut.write_all(&[1; 32]).await?;
+    cut.read_exact(&mut [0; 64]).await?;
+    drop(cut);
+    drop(subscribed(&m, &id, StreamTopic::UsageMicroCard, Some(42.into())).await?);
+    let mut forged = m.accept(false).await?;
+    assert_eq!(forged.read(&mut [0]).await?, 0);
+    assert!(matches!(
+        timeout(wire::LIMIT, rx.recv()).await?,
+        Some(ServerFrame::Error {
+            error: ProtocolError {
+                code: ErrorCode::Unauthorized,
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(
+        timeout(Duration::from_millis(150), m.listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_notification_allows_immediate_id_reuse() -> Test {
+    let m = mock()?;
+    let streams = streams::Streams::default();
+    let id = SubscriptionId::from("reused");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (release, wait) = std::sync::mpsc::sync_channel(1);
+    let wait = std::sync::Mutex::new(wait);
+    let emit = Arc::new(move |f: &ServerFrame| {
+        tx.try_send(f.clone()).map_err(|_| unavailable())?;
+        wait.lock()
+            .map_err(|_| unavailable())?
+            .recv_timeout(wire::LIMIT)
+            .map_err(|_| unavailable())
+    });
+    assert_eq!(
+        streams
+            .subscribe(m.clone(), emit, None, None, Some(id.clone()))
+            .await,
+        Ok(id.clone())
+    );
+    let mut first = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
+    send(&mut first, &"Rejected").await?;
+    assert!(matches!(
+        timeout(wire::LIMIT, rx.recv()).await?,
+        Some(ServerFrame::Error { .. })
+    ));
+    let emit = Arc::new(|_: &ServerFrame| Ok(()));
+    assert_eq!(
+        streams
+            .subscribe(m.clone(), emit.clone(), None, None, Some(id.clone()))
+            .await,
+        Ok(id.clone())
+    );
+    release.send(())?;
+    let mut next = subscribed(&m, &id, StreamTopic::UsageMicroCard, None).await?;
+    assert_eq!(
+        streams
+            .subscribe(m.clone(), emit, None, None, Some(id.clone()))
+            .await,
+        Ok(id.clone())
+    );
+    assert_eq!(streams.unsubscribe(Some(id.clone())).await, Ok(()));
+    assert_eq!(
+        read(&mut next).await?,
+        ClientFrame::Unsubscribe {
+            subscription_id: id
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn anonymous_topics_and_stream_limits() -> Test {
+    let m = mock()?;
+    let streams = streams::Streams::default();
+    let emit = Arc::new(|_: &ServerFrame| Ok(()));
+    let topic = Some(StreamTopic::BackendStatus);
+    let id = streams
+        .subscribe(m.clone(), emit.clone(), topic.clone(), None, None)
+        .await
+        .map_err(|_| "first")?;
+    assert_eq!(
+        streams
+            .subscribe(m.clone(), emit.clone(), topic.clone(), None, None)
+            .await,
+        Ok(id.clone())
+    );
+    assert!(matches!(
+        streams
+            .subscribe(
+                m.clone(),
+                emit.clone(),
+                topic.clone(),
+                Some(9.into()),
+                Some(id.clone())
+            )
+            .await,
+        Err(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    assert!(serde_json::from_str::<StreamTopic>(r#"{"kind":"unknown"}"#).is_err());
+    for n in 0..11 {
+        assert!(
+            streams
+                .subscribe(
+                    m.clone(),
+                    emit.clone(),
+                    None,
+                    None,
+                    Some(SubscriptionId::new(n.to_string()))
+                )
+                .await
+                .is_ok()
+        );
+    }
+    assert!(matches!(
+        streams.subscribe(m.clone(), emit, None, None, None).await,
+        Err(ProtocolError {
+            code: ErrorCode::RateLimited,
+            ..
+        })
+    ));
+    streams.close().await;
+    Ok(())
+}
+
+#[test]
+fn local_main_only_and_origin_separation() -> Test {
+    for (raw, embedded, dev) in [
+        ("tauri://localhost/", true, false),
+        ("http://localhost:1420/", false, cfg!(debug_assertions)),
+        ("http://localhost:5173/", false, false),
+        ("https://localhost:1420/", false, false),
+        ("tauri://user@localhost/", false, false),
+        ("tauri://localhost.test/", false, false),
+        ("https://example.com/", false, false),
+        ("tauri://localhost:8080/", false, false),
+        ("file:///index.html", false, false),
+        ("http://127.0.0.1:1420/", false, false),
+    ] {
+        let url = tauri::Url::parse(raw)?;
+        for (mode, ok) in [(true, embedded), (false, dev)] {
+            assert_eq!(trust::allowed("main", "main", &url, mode), ok);
+            assert!(!trust::allowed("other", "main", &url, mode));
+            assert!(!trust::allowed("main", "other", &url, mode));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bundled_sidecar_requires_pinned_bytes_and_stable_identity() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp
+        .path()
+        .canonicalize()?
+        .join("Fixture.app/Contents/MacOS");
+    fs::create_dir_all(&dir)?;
+    let bin = dir.join("hex-daemon");
+    fs::write(&bin, b"abc")?;
+    let pin = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(trust::bundled(&bin, None).is_err());
+    assert!(trust::bundled(&bin, Some("incorrect")).is_err());
+    let id = trust::bundled(&bin, Some(pin)).map_err(|_| "valid fixture")?;
+    let other = tmp.path().join("hex-daemon");
+    fs::rename(&bin, &other)?;
+    assert!(trust::bundled(&other, Some(pin)).is_err());
+    fs::write(&bin, b"abd")?;
+    assert!(id.check(&bin).is_err());
+    assert!(trust::bundled(&bin, Some(pin)).is_err());
+    fs::remove_file(&bin)?;
+    symlink(other, &bin)?;
+    assert!(trust::bundled(&bin, Some(pin)).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn callback_budget_includes_handshake_delay_and_one_press_sends_once() -> Test {
+    let m = mock()?;
+    let host = Host::new(PathBuf::new(), PathBuf::new());
+    host.ready.send_replace(Some(m.peer.clone()));
+    let pending = press(&host);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut io = m.accept(true).await?;
+    let ClientFrame::Command {
+        request_id,
+        command: CommandRequest::EmergencyStopCua { session_id: None },
+    } = read(&mut io).await?
+    else {
+        return Err("wrong operation".into());
+    };
+    let received = Instant::now();
+    send(
+        &mut io,
+        &stop_ack(request_id, CuaRunState::PausedForDecision),
+    )
+    .await?;
+    let (started, reply) = timeout(wire::LIMIT, pending).await??;
+    assert!(
+        (Duration::from_millis(60)..=bridge::BUDGET).contains(&received.duration_since(started))
+    );
+    assert!(matches!(reply, ServerFrame::CommandAck { .. }));
+    assert!(
+        timeout(Duration::from_millis(50), m.listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_session_or_run_does_not_confirm_cua() {
+    let snapshot = CuaRunSnapshot {
+        cua_run_id: "old-run".into(),
+        session_id: "old-session".into(),
+        host_id: ExecutionHostId::local(),
+        target: CuaTarget::BuiltinBrowser {
+            target_id: "one".into(),
+            url: "about:blank".into(),
+        },
+        state: CuaRunState::PausedForDecision,
+        status_summary: String::new(),
+        decision_prompt: None,
+        started_at_ms: SafeU64::ZERO,
+        updated_at_ms: SafeU64::ZERO,
+    };
+    assert!(!pair::query(
+        &QueryRequest::GetCuaRun {
+            session_id: "current".into()
+        },
+        &QueryResponse::CuaRun {
+            run: Some(snapshot.clone())
+        }
+    ));
+    let ack = CommandResponse::CuaControlAck { snapshot };
+    assert!(!pair::command(
+        &CommandRequest::ControlCuaRun {
+            cua_run_id: "new-run".into(),
+            action: CuaControlAction::Terminate
+        },
+        &ack
+    ));
+    assert!(!pair::command(
+        &CommandRequest::EmergencyStopCua { session_id: None },
+        &ack
+    ));
 }

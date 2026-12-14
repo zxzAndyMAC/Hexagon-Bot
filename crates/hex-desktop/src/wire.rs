@@ -91,7 +91,7 @@ impl Peer {
 
     async fn authenticate(&self, io: &mut UnixStream) -> Result<()> {
         let mut nonce = [0; 32];
-        io.read_exact(&mut nonce).await.map_err(|_| denied())?;
+        io.read_exact(&mut nonce).await.map_err(|_| unavailable())?;
         let mac = Hmac::<Sha256>::new_from_slice(self.key.as_ref()).map_err(|_| denied())?;
         let mut proof = mac.clone();
         proof.update(&nonce);
@@ -101,9 +101,9 @@ impl Peer {
         response[32..].copy_from_slice(challenge.as_ref());
         io.write_all(response.as_ref())
             .await
-            .map_err(|_| denied())?;
+            .map_err(|_| unavailable())?;
         let mut tag = [0; 32];
-        io.read_exact(&mut tag).await.map_err(|_| denied())?;
+        io.read_exact(&mut tag).await.map_err(|_| unavailable())?;
         let mut server = mac;
         server.update(b"ready");
         server.update(challenge.as_ref());
@@ -123,7 +123,7 @@ enum ControlReply {
     Rejected,
 }
 
-async fn write(io: &mut UnixStream, value: &impl Serialize) -> Result<()> {
+pub fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut data = vec![0; 4];
     serde_json::to_writer(&mut data, value).map_err(|_| invalid())?;
     let len = data.len() - 4;
@@ -131,7 +131,13 @@ async fn write(io: &mut UnixStream, value: &impl Serialize) -> Result<()> {
         return Err(invalid());
     }
     data[..4].copy_from_slice(&(len as u32).to_be_bytes());
-    io.write_all(&data).await.map_err(|_| unavailable())
+    Ok(data)
+}
+
+async fn write(io: &mut UnixStream, value: &impl Serialize) -> Result<()> {
+    io.write_all(&encode(value)?)
+        .await
+        .map_err(|_| unavailable())
 }
 
 pub async fn send(io: &mut UnixStream, frame: &ClientFrame) -> Result<()> {
