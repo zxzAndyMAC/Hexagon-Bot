@@ -205,7 +205,21 @@
     "countWordOne": "{{count}} 語",
     "countWordOther": "{{count}} 語",
     "countCharOne": "{{count}} 文字",
-    "countCharOther": "{{count}} 文字"
+    "countCharOther": "{{count}} 文字",
+    "composerWrite": "入力",
+    "composerPreview": "プレビュー",
+    "composerWriteTooltip": "入力モードに戻る",
+    "composerPreviewTooltip": "Markdown をプレビュー",
+    "composerPreviewAria": "Markdown プレビュー",
+    "composerPreviewEmpty": "プレビューする内容がありません。Markdown を入力するかテキストを貼り付けるとここに表示されます。",
+    "pasteCodeLabel": "コードスニペット",
+    "pasteTextLabel": "貼り付けテキスト",
+    "pasteLineOne": "{{count}} 行",
+    "pasteLineOther": "{{count}} 行",
+    "pasteShowPreview": "表示",
+    "pasteHidePreview": "隠す",
+    "pasteExpandIntoInput": "入力欄へ展開",
+    "pasteRemove": "貼り付けを削除"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",

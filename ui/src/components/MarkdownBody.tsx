@@ -92,6 +92,72 @@ export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
   )
 }
 
+interface MdastNode {
+  type: string
+  value?: string
+  children?: MdastNode[]
+}
+
+const SKIP_SOFT_BREAK_NODES = new Set([
+  'code',
+  'inlineCode',
+  'table',
+  'tableRow',
+  'tableCell',
+  'heading',
+  'definition',
+  'html',
+  'yaml',
+  'toml',
+])
+
+const SOFT_BREAK_CONTAINERS = new Set(['paragraph', 'blockquote', 'listItem'])
+
+function splitSoftBreaksInTree(node: MdastNode, insideAllowedContainer: boolean): void {
+  if (SKIP_SOFT_BREAK_NODES.has(node.type)) return
+  if (!Array.isArray(node.children)) return
+
+  const allowHere = insideAllowedContainer || SOFT_BREAK_CONTAINERS.has(node.type)
+  const nextChildren: MdastNode[] = []
+  let mutated = false
+
+  for (const child of node.children) {
+    if (allowHere && child.type === 'text' && typeof child.value === 'string' && /[\r\n]/.test(child.value)) {
+      const parts = child.value.split(/\r\n|\r|\n/)
+      for (let i = 0; i < parts.length; i += 1) {
+        if (parts[i].length > 0) {
+          nextChildren.push({ type: 'text', value: parts[i] })
+        }
+        if (i < parts.length - 1) {
+          nextChildren.push({ type: 'break' })
+        }
+      }
+      mutated = true
+    } else {
+      splitSoftBreaksInTree(child, allowHere)
+      nextChildren.push(child)
+    }
+  }
+
+  if (mutated) {
+    node.children = nextChildren
+  }
+}
+
+/**
+ * Zero-dependency mdast remark plugin that preserves single line breaks as `<br />` inside
+ * `paragraph`, `blockquote`, and `listItem` text nodes without mutating `code`, `inlineCode`,
+ * `table`, `heading`, or link destinations.
+ */
+function remarkSoftBreaks() {
+  return (tree: MdastNode) => {
+    splitSoftBreaksInTree(tree, false)
+  }
+}
+
+const REMARK_PLUGINS_DEFAULT = [remarkGfm]
+const REMARK_PLUGINS_SOFT_BREAKS = [remarkGfm, remarkSoftBreaks]
+
 const markdownComponents: Components = {
   pre: ({ children }: { children?: ReactNode }) => {
     const child = (Array.isArray(children) ? children[0] : children) as
@@ -106,12 +172,27 @@ const markdownComponents: Components = {
     return <pre>{children}</pre>
   },
   code: ({ children }: { children?: ReactNode }) => <code>{children}</code>,
+  a: ({ href, children }: { href?: string; children?: ReactNode }) => (
+    <a href={href || undefined} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  ),
 }
 
-export const MarkdownBody = memo(function MarkdownBody({ children }: { children: string }) {
-  return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+export const MarkdownBody = memo(function MarkdownBody({
+  children,
+  preserveLineBreaks = false,
+  className,
+}: {
+  children: string
+  preserveLineBreaks?: boolean
+  className?: string
+}) {
+  const plugins = preserveLineBreaks ? REMARK_PLUGINS_SOFT_BREAKS : REMARK_PLUGINS_DEFAULT
+  const content = (
+    <ReactMarkdown remarkPlugins={plugins} components={markdownComponents}>
       {children}
     </ReactMarkdown>
   )
+  return className ? <div className={className}>{content}</div> : content
 })

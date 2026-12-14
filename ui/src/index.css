@@ -575,6 +575,78 @@ input, textarea { font: inherit; color: var(--ink); }
 .msg-body a { color: var(--accent-ink); text-decoration: underline; text-underline-offset: 2px; }
 .msg-body hr { border: none; border-top: 1px solid var(--line); margin: 8px 0; }
 .msg-body img { max-width: 100%; border-radius: var(--r-sm); }
+
+/* W2-UI-MARKDOWN-COMPOSER (Option A · Feature 1): Compact scoped Markdown styling for user bubbles
+   and composer preview. Uses existing Hexagon OKLCH tokens exclusively (zero raw color literals). */
+.hx-md-user {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.hx-md-user p { margin: 4px 0; }
+.hx-md-user > :first-child { margin-top: 0; }
+.hx-md-user > :last-child { margin-bottom: 0; }
+.hx-md-user h1, .hx-md-user h2, .hx-md-user h3, .hx-md-user h4 {
+  margin: 8px 0 4px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink);
+}
+.hx-md-user h1 { font-size: 16px; }
+.hx-md-user h2 { font-size: 15px; }
+.hx-md-user h3 { font-size: 14px; }
+.hx-md-user h4 { font-size: 13.5px; }
+.hx-md-user ul, .hx-md-user ol { margin: 4px 0; padding-left: 20px; }
+.hx-md-user ul { list-style: disc; }
+.hx-md-user ol { list-style: decimal; }
+.hx-md-user li { margin: 2px 0; }
+.hx-md-user li > input[type='checkbox'] { margin-right: 6px; }
+.hx-md-user blockquote {
+  border-left: 2px solid var(--line-strong);
+  padding-left: 10px;
+  margin: 4px 0;
+  color: var(--ink-2);
+}
+.hx-md-user code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--inset);
+  padding: 1px 5px;
+  border-radius: var(--r-xs);
+}
+.hx-md-user .code-block { margin: 6px 0; text-align: left; }
+.hx-md-user .shiki-wrap {
+  padding: 8px 10px;
+  background: var(--page);
+  overflow-x: auto;
+}
+.hx-md-user .shiki-wrap code,
+.hx-md-user .shiki-fallback code {
+  background: none;
+  padding: 0;
+  border-radius: 0;
+}
+.hx-md-user table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 6px 0;
+  font-size: 12px;
+}
+.hx-md-user th, .hx-md-user td {
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+  text-align: left;
+}
+.hx-md-user th { background: var(--inset); font-weight: 560; white-space: nowrap; }
+.hx-md-user a {
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.hx-md-user hr { border: none; border-top: 1px solid var(--line); margin: 6px 0; }
+.hx-md-user img { max-width: 100%; border-radius: var(--r-sm); }
 /* 票 09 画布内容：文件 / 产物的 Markdown 预览复用 msg-body 排版，但不是聊天气泡——
    曾经直接套 msg-body，气泡的 7px 12px 内边距/底色/描边/78% 宽盖掉了 px-7 py-5（未分层 CSS 胜过
    Tailwind 工具类），预览缩成一只贴边气泡、列表无项目符号。规范 B7 编辑器：16/600 标题、13.5/1.7 段落，

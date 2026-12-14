@@ -93,6 +93,7 @@ import i18n from './i18n'
 import { clampBrowserViewport } from './lib/browserViewport'
 import { formatBytes } from './lib/formatBytes'
 import { formatProtocolErrorMessage } from './lib/formatProtocolError'
+import { composeOutgoingMessage, type PastedSnippet } from './lib/markdownComposer'
 import {
   collectTrustedWorkspaces,
   dedupeBoundWorkspaces,
@@ -331,6 +332,7 @@ export interface AppState extends ThemeSlice {
   liveTurns: Record<SessionId, LiveTurnState>
   sessionErrors: Record<SessionId, SessionInlineError | null>
   draftsBySession: Record<SessionId, string>
+  pastedSnippetsBySession: Record<SessionId, PastedSnippet[]>
   attachmentsBySession: Record<SessionId, MessageAttachment[]>
   overrideBackendBySession: Record<SessionId, { backend_id: BackendId; model_id: string } | null>
 
@@ -486,6 +488,9 @@ export interface AppState extends ThemeSlice {
   createNewSession: (target?: SessionTarget, workspace?: WorkspaceScope, title?: string) => Promise<SessionSummary | null>
   switchEmptySessionTarget: (sessionId: SessionId, target: SessionTarget, title?: string) => Promise<SessionSummary | null>
   setSessionDraft: (sessionId: SessionId, text: string) => void
+  addPastedSnippet: (sessionId: SessionId, snippet: PastedSnippet) => void
+  removePastedSnippet: (sessionId: SessionId, snippetId: string) => void
+  clearPastedSnippets: (sessionId: SessionId) => void
   insertComposerText: (snippet: string) => void
   attachElementAnnotation: (annotation: ElementAnnotation) => void
   addAttachment: (sessionId: SessionId, attachment: MessageAttachment) => void
@@ -922,6 +927,7 @@ export const useAppStore = create<AppState>((set, get) => {
   liveTurns: {},
   sessionErrors: {},
   draftsBySession: {},
+  pastedSnippetsBySession: {},
   attachmentsBySession: {},
   overrideBackendBySession: {},
 
@@ -994,6 +1000,7 @@ export const useAppStore = create<AppState>((set, get) => {
         liveTurns: {},
         sessionErrors: {},
         draftsBySession: {},
+        pastedSnippetsBySession: {},
         attachmentsBySession: {},
         overrideBackendBySession: {},
         bots: [],
@@ -2370,6 +2377,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     const workspace = snap?.summary.workspace ?? { kind: 'unbound' as const }
     const prevDraft = state.draftsBySession[sessionId] ?? ''
+    const prevPastedSnippets = state.pastedSnippetsBySession[sessionId] ?? []
     const prevAttachments = state.attachmentsBySession[sessionId] ?? []
     const trusted = state.boundWorkspacesLoaded
       ? isTrustedDaemonWorkspace(workspace, [], {}, state.boundWorkspaces)
@@ -2398,10 +2406,13 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         set((s) => {
           const nextDrafts = { ...s.draftsBySession }
+          const nextPastedSnippets = { ...s.pastedSnippetsBySession }
           const nextAttachments = { ...s.attachmentsBySession }
           delete nextDrafts[sessionId]
+          delete nextPastedSnippets[sessionId]
           delete nextAttachments[sessionId]
           nextDrafts[nextSession.session_id] = prevDraft
+          nextPastedSnippets[nextSession.session_id] = prevPastedSnippets
           nextAttachments[nextSession.session_id] = prevAttachments
           const nextSnapshots = { ...s.snapshots, [nextSession.session_id]: optimisticSnap }
           // Replace the empty placeholder session in place so the sidebar stays clean.
@@ -2412,6 +2423,7 @@ export const useAppStore = create<AppState>((set, get) => {
             sessions: replaced,
             snapshots: nextSnapshots,
             draftsBySession: nextDrafts,
+            pastedSnippetsBySession: nextPastedSnippets,
             attachmentsBySession: nextAttachments,
             activeSessionId: nextSession.session_id,
             activeView: 'chat',
@@ -2432,6 +2444,27 @@ export const useAppStore = create<AppState>((set, get) => {
   setSessionDraft: (sessionId, text) =>
     set((s) => ({
       draftsBySession: { ...s.draftsBySession, [sessionId]: text },
+    })),
+
+  addPastedSnippet: (sessionId, snippet) =>
+    set((s) => ({
+      pastedSnippetsBySession: {
+        ...s.pastedSnippetsBySession,
+        [sessionId]: [...(s.pastedSnippetsBySession[sessionId] ?? []), snippet],
+      },
+    })),
+
+  removePastedSnippet: (sessionId, snippetId) =>
+    set((s) => ({
+      pastedSnippetsBySession: {
+        ...s.pastedSnippetsBySession,
+        [sessionId]: (s.pastedSnippetsBySession[sessionId] ?? []).filter((item) => item.id !== snippetId),
+      },
+    })),
+
+  clearPastedSnippets: (sessionId) =>
+    set((s) => ({
+      pastedSnippetsBySession: { ...s.pastedSnippetsBySession, [sessionId]: [] },
     })),
 
   insertComposerText: (snippet) => {
@@ -2706,14 +2739,24 @@ export const useAppStore = create<AppState>((set, get) => {
 
   sendMessage: async (sessionId, explicitText, mentions = []) => {
     const state = get()
-    const text = (explicitText ?? state.draftsBySession[sessionId] ?? '').trim()
+    const rawDraft = state.draftsBySession[sessionId] ?? ''
+    const snippets = state.pastedSnippetsBySession[sessionId] ?? []
+    const useComposerState = explicitText === undefined
+    const text = useComposerState
+      ? snippets.length > 0
+        ? composeOutgoingMessage(rawDraft, snippets)
+        : rawDraft.trim()
+      : explicitText.trim()
     const attachments = state.attachmentsBySession[sessionId] ?? []
-    if (!text && attachments.length === 0) return
+    if (!text.trim() && attachments.length === 0) return
 
     const override = state.overrideBackendBySession[sessionId]
-    // Clear draft & attachments optimistically for this session only.
+    // Clear draft, pasted snippets & attachments optimistically for this session only.
     set((s) => ({
       draftsBySession: { ...s.draftsBySession, [sessionId]: '' },
+      pastedSnippetsBySession: useComposerState
+        ? { ...s.pastedSnippetsBySession, [sessionId]: [] }
+        : s.pastedSnippetsBySession,
       attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: [] },
       sessionErrors: { ...s.sessionErrors, [sessionId]: null },
     }))
@@ -2756,10 +2799,13 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       }
     } catch (err) {
-      // Restore draft on send failure so user never loses text.
+      // Restore draft & pasted snippets on send failure so user never loses text.
       const error = normalizeProtocolError(err)
       set((s) => ({
-        draftsBySession: { ...s.draftsBySession, [sessionId]: text },
+        draftsBySession: { ...s.draftsBySession, [sessionId]: useComposerState ? rawDraft : text },
+        pastedSnippetsBySession: useComposerState
+          ? { ...s.pastedSnippetsBySession, [sessionId]: snippets }
+          : s.pastedSnippetsBySession,
         attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: attachments },
         sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
       }))
