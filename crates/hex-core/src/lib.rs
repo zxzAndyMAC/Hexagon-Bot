@@ -188,7 +188,7 @@ pub use harness_primitives::{
     McpServerFsm, McpServerSpec, McpServerState, McpToolSummary, McpTripReason,
     ResolvedSecretSlot, SecretRef, SecretRefError, SecretRefIssuer, SecretRefPair,
     SecretRefResolverGate, SecretRefScheme, SkillBinding, SkillBindingTarget, SkillManifest,
-    SkillScope, SlashCommandSpec, SlashCommandTarget, evaluate_hook_exit,
+    SkillResolutionContext, SkillScope, SlashCommandSpec, SlashCommandTarget, evaluate_hook_exit,
     resolve_effective_skills,
 };
 pub use prompt_trigger::{

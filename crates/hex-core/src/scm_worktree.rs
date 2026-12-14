@@ -10,7 +10,6 @@
 
 use core::fmt;
 use core::str::FromStr;
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::id::{BasisPoints, IdGen, TurnId, UuidParseError, UuidV7, WorkspaceScopeId};
@@ -149,14 +148,14 @@ pub enum CheckoutKind {
     ManagedWorktree,
 }
 
-/// Immutable specification of a tracked Git checkout / managed worktree.
+/// Encapsulated, validated specification of a tracked Git checkout / managed worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeSpec {
-    pub worktree_id: WorktreeId,
-    pub common_dir_id: WorkspaceScopeId,
-    pub kind: CheckoutKind,
-    pub branch_name: String,
-    pub account_scope: Option<AccountScope>,
+    worktree_id: WorktreeId,
+    common_dir_id: WorkspaceScopeId,
+    kind: CheckoutKind,
+    branch_name: String,
+    account_scope: Option<AccountScope>,
 }
 
 impl WorktreeSpec {
@@ -168,16 +167,42 @@ impl WorktreeSpec {
         account_scope: Option<AccountScope>,
     ) -> Result<Self, ScmScopeError> {
         let branch = branch_name.into();
-        if branch.trim().is_empty() {
+        let trimmed = branch.trim();
+        if trimmed.is_empty() {
             return Err(ScmScopeError::EmptyBranchName);
         }
         Ok(Self {
             worktree_id,
             common_dir_id,
             kind,
-            branch_name: branch,
+            branch_name: trimmed.to_owned(),
             account_scope,
         })
+    }
+
+    #[must_use]
+    pub const fn worktree_id(&self) -> WorktreeId {
+        self.worktree_id
+    }
+
+    #[must_use]
+    pub const fn common_dir_id(&self) -> WorkspaceScopeId {
+        self.common_dir_id
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> CheckoutKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub fn branch_name(&self) -> &str {
+        &self.branch_name
+    }
+
+    #[must_use]
+    pub const fn account_scope(&self) -> Option<&AccountScope> {
+        self.account_scope.as_ref()
     }
 }
 
@@ -215,6 +240,7 @@ pub enum ReclaimGateFailure {
 /// Structured refusal reason returned by [`WorktreeStateMachine`] transitions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReclaimBlockedReason {
+    SharedCheckoutCannotBeReclaimed,
     InvalidLifecycleTransition {
         current: WorktreeLifecycle,
     },
@@ -230,6 +256,9 @@ pub enum ReclaimBlockedReason {
 impl fmt::Display for ReclaimBlockedReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SharedCheckoutCannotBeReclaimed => {
+                f.write_str("primary shared checkout can never be reclaimed or moved to trash")
+            }
             Self::InvalidLifecycleTransition { current } => {
                 write!(f, "invalid worktree lifecycle transition from {current:?}")
             }
@@ -319,6 +348,9 @@ impl WorktreeStateMachine {
         lease_manager: &WorktreeLeaseManager,
         now: LogicalTime,
     ) -> Result<WorktreeLifecycle, ReclaimBlockedReason> {
+        if self.spec.kind == CheckoutKind::SharedCheckout {
+            return Err(ReclaimBlockedReason::SharedCheckoutCannotBeReclaimed);
+        }
         if self.lifecycle != WorktreeLifecycle::Quiescing {
             return Err(ReclaimBlockedReason::InvalidLifecycleTransition {
                 current: self.lifecycle,
@@ -587,12 +619,10 @@ pub enum LeaseTarget {
     },
 }
 
-static NEXT_LEASE_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
-
 /// Opaque single-use handle returned by [`WorktreeLeaseManager::acquire`] (`!Clone`, `!Copy`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct LeaseToken {
-    manager_id: u64,
+    manager_id: UuidV7,
     id: u64,
     target: LeaseTarget,
 }
@@ -655,29 +685,49 @@ impl fmt::Display for LeaseError {
 impl std::error::Error for LeaseError {}
 
 /// Pure two-layer lease state machine mediating common-dir exclusive writes and
-/// per-worktree four-slot read/write concurrency.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// per-worktree four-slot read/write concurrency (`!Clone`, `!Copy`, zero global mutable state).
+///
+/// Intentionally omits `Clone` so lease-manager authority can never be duplicated (`E0277`):
+/// ```compile_fail,E0277
+/// use hex_core::WorktreeLeaseManager;
+/// fn require_clone<T: Clone>() {}
+/// require_clone::<WorktreeLeaseManager>();
+/// ```
+///
+/// Positive control (constructed deterministically via `from_id_gen`):
+/// ```
+/// use hex_core::{DeterministicIdGen, WorktreeLeaseManager};
+/// let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 1);
+/// let mgr = WorktreeLeaseManager::from_id_gen(&mut id_gen);
+/// assert_eq!(mgr.active_lease_count(), 0);
+/// ```
+#[derive(Debug)]
 pub struct WorktreeLeaseManager {
-    manager_id: u64,
+    manager_id: UuidV7,
     next_token_id: u64,
     active_leases: BTreeMap<u64, LeaseTarget>,
 }
 
-impl Default for WorktreeLeaseManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl WorktreeLeaseManager {
+    /// Creates a new lease manager bound to an explicit deterministic `manager_id`.
     #[must_use]
-    pub fn new() -> Self {
-        let manager_id = NEXT_LEASE_MANAGER_ID.fetch_add(1, Ordering::Relaxed);
+    pub const fn new(manager_id: UuidV7) -> Self {
         Self {
             manager_id,
             next_token_id: 0,
             active_leases: BTreeMap::new(),
         }
+    }
+
+    /// Creates a new lease manager with a fresh [`UuidV7`] from an injected [`IdGen`].
+    #[must_use]
+    pub fn from_id_gen(id_gen: &mut dyn IdGen) -> Self {
+        Self::new(id_gen.next_uuid_v7())
+    }
+
+    #[must_use]
+    pub const fn manager_id(&self) -> UuidV7 {
+        self.manager_id
     }
 
     #[must_use]
@@ -1049,7 +1099,7 @@ mod tests {
         let spec = WorktreeSpec::new(wt_id, scope_id, CheckoutKind::ManagedWorktree, "hex/feat", None)?;
         let mut fsm = WorktreeStateMachine::new(spec);
         let mut guard = ActiveTurnGuard::new();
-        let mut leases = WorktreeLeaseManager::new();
+        let mut leases = WorktreeLeaseManager::from_id_gen(&mut id_gen);
         let turn = TurnId::generate(&mut id_gen);
 
         // Cannot tombstone directly from Active
@@ -1119,6 +1169,31 @@ mod tests {
         assert!(fsm.begin_quiesce().is_err());
         assert!(fsm.abort_quiesce().is_err());
         assert!(fsm.complete_reap(LogicalTime::new(60)).is_err());
+
+        // WorktreeSpec rejects empty branch names and exposes read-only getters
+        assert_eq!(
+            WorktreeSpec::new(wt_id, scope_id, CheckoutKind::ManagedWorktree, "   ", None),
+            Err(ScmScopeError::EmptyBranchName)
+        );
+        assert_eq!(fsm.spec().branch_name(), "hex/feat");
+        assert_eq!(fsm.spec().kind(), CheckoutKind::ManagedWorktree);
+
+        // SharedCheckout can NEVER be tombstoned to trash even when quiesced and clean
+        let shared_wt = WorktreeId::generate(&mut id_gen);
+        let shared_spec =
+            WorktreeSpec::new(shared_wt, scope_id, CheckoutKind::SharedCheckout, "main", None)?;
+        let mut shared_fsm = WorktreeStateMachine::new(shared_spec);
+        shared_fsm.begin_quiesce()?;
+        assert_eq!(
+            shared_fsm.tombstone_to_trash(
+                &ReclaimPrecheck::default(),
+                &guard,
+                &leases,
+                LogicalTime::new(70),
+            ),
+            Err(ReclaimBlockedReason::SharedCheckoutCannotBeReclaimed)
+        );
+        assert_eq!(shared_fsm.lifecycle(), WorktreeLifecycle::Quiescing);
         Ok(())
     }
 
@@ -1163,8 +1238,9 @@ mod tests {
         let scope_b = WorkspaceScopeId::from_digest(sha256(b"repo-b"));
         let wt = WorktreeId::generate(&mut id_gen);
 
-        let mut mgr_a = WorktreeLeaseManager::new();
-        let mut mgr_b = WorktreeLeaseManager::new();
+        let mut mgr_a = WorktreeLeaseManager::from_id_gen(&mut id_gen);
+        let mut mgr_b = WorktreeLeaseManager::from_id_gen(&mut id_gen);
+        assert_ne!(mgr_a.manager_id(), mgr_b.manager_id());
 
         let cd_a = mgr_a.acquire(LeaseTarget::CommonDirWrite(scope_a))?;
         assert_eq!(

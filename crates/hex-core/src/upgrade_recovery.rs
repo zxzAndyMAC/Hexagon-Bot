@@ -250,6 +250,7 @@ pub enum UpgradeEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpgradeError {
     EmptyVersion,
+    InvalidTrialTimeout,
     SameVersion { version: String },
     InvalidTransition { current_phase: &'static str },
     ActivationGateNotReady,
@@ -260,6 +261,7 @@ impl fmt::Display for UpgradeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyVersion => f.write_str("release version string must not be empty"),
+            Self::InvalidTrialTimeout => f.write_str("trial_timeout_ms must be > 0"),
             Self::SameVersion { version } => {
                 write!(f, "target version '{version}' matches current version")
             }
@@ -295,6 +297,9 @@ impl UpgradeFsm {
         let current = current_version.into();
         if current.trim().is_empty() {
             return Err(UpgradeError::EmptyVersion);
+        }
+        if trial_timeout_ms == 0 {
+            return Err(UpgradeError::InvalidTrialTimeout);
         }
         Ok(Self {
             current_version: current.trim().to_owned(),
@@ -429,18 +434,34 @@ impl UpgradeFsm {
                 Ok(&self.phase)
             }
             UpgradeEvent::Commit => {
-                let (target_version, ready) = match &self.phase {
+                let (target_version, trial_started_at, ready) = match &self.phase {
                     UpgradePhase::TrialBoot {
                         target_version,
+                        trial_started_at,
                         activation_gate_ready,
-                        ..
-                    } => (target_version.clone(), *activation_gate_ready),
+                    } => (
+                        target_version.clone(),
+                        *trial_started_at,
+                        *activation_gate_ready,
+                    ),
                     _ => {
                         return Err(UpgradeError::InvalidTransition {
                             current_phase: self.phase.label(),
                         });
                     }
                 };
+                let elapsed_ms = now.saturating_sub(trial_started_at);
+                if now >= trial_started_at && elapsed_ms >= self.trial_timeout_ms {
+                    self.phase = UpgradePhase::RolledBack {
+                        restored_version: self.current_version.clone(),
+                        reason: UpgradeRollbackReason::TrialTimedOut {
+                            elapsed_ms,
+                            timeout_ms: self.trial_timeout_ms,
+                        },
+                        rolled_back_at: now,
+                    };
+                    return Ok(&self.phase);
+                }
                 if !ready {
                     return Err(UpgradeError::ActivationGateNotReady);
                 }
@@ -558,6 +579,10 @@ impl RecoveryReducer {
     /// 4. `max_recovery_attempts == 0` or `attempt_count >= max_recovery_attempts` ->
     ///    [`RecoveryAction::HaltMaxAttempts`];
     /// 5. Otherwise -> [`RecoveryAction::AutoResume`].
+    ///
+    /// Note: `command_id` is recorded on every evaluation to guarantee at-most-once
+    /// recovery processing per command identifier; post-human-review retries MUST supply
+    /// a fresh `command_id`.
     pub fn evaluate(&mut self, checkpoint: &ResumeCheckpoint) -> RecoveryAction {
         if !self.processed_commands.insert(checkpoint.command_id) {
             return RecoveryAction::DeduplicatedCommand;
@@ -668,6 +693,11 @@ mod tests {
     #[test]
     fn upgrade_fsm_enforces_signature_gate_activation_gate_timeout_and_cycle_reset()
     -> Result<(), Box<dyn std::error::Error>> {
+        // Zero trial_timeout_ms rejected fail-closed
+        assert_eq!(
+            UpgradeFsm::new("1.0.0", 0),
+            Err(UpgradeError::InvalidTrialTimeout)
+        );
         let mut fsm = UpgradeFsm::new("1.0.0", 5_000)?;
         assert_eq!(
             fsm.step(
@@ -793,6 +823,44 @@ mod tests {
                     timeout_ms: 5_000,
                 },
                 rolled_back_at: LogicalTime::new(6_020),
+            }
+        );
+        assert_eq!(fsm.current_version(), "1.2.0");
+
+        // Commit past trial_timeout_ms MUST roll back even if Tick was never called!
+        fsm.start_next_cycle()?;
+        fsm.step(
+            UpgradeEvent::BeginDownload {
+                target_version: "1.4.0".to_owned(),
+            },
+            LogicalTime::new(10_000),
+        )?;
+        fsm.step(
+            UpgradeEvent::DownloadVerified {
+                binary_digest: sha256(b"bin-1.4.0"),
+                ed25519_signature_valid: true,
+                digest_matches: true,
+            },
+            LogicalTime::new(10_010),
+        )?;
+        let proof3 = SnapshotPrecheck::verify(&manifest, &observed)?;
+        fsm.step(
+            UpgradeEvent::StartTrial {
+                precheck_proof: proof3,
+            },
+            LogicalTime::new(10_020),
+        )?;
+        fsm.step(UpgradeEvent::ActivationGateReady, LogicalTime::new(10_030))?;
+        let commit_timed_out = fsm.step(UpgradeEvent::Commit, LogicalTime::new(15_020))?;
+        assert_eq!(
+            *commit_timed_out,
+            UpgradePhase::RolledBack {
+                restored_version: "1.2.0".to_owned(),
+                reason: UpgradeRollbackReason::TrialTimedOut {
+                    elapsed_ms: 5_000,
+                    timeout_ms: 5_000,
+                },
+                rolled_back_at: LogicalTime::new(15_020),
             }
         );
         assert_eq!(fsm.current_version(), "1.2.0");

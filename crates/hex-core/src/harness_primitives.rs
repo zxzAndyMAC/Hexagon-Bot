@@ -95,6 +95,13 @@ impl std::error::Error for SecretRefError {}
 /// require_clone::<SecretRef>();
 /// ```
 ///
+/// Intentionally omits `PartialEq` so callers cannot perform non-constant-time seal comparisons (`E0277`):
+/// ```compile_fail,E0277
+/// use hex_core::SecretRef;
+/// fn require_partial_eq<T: PartialEq>() {}
+/// require_partial_eq::<SecretRef>();
+/// ```
+///
 /// Positive control (paired mint + last-hop verification + safe metadata getters):
 /// ```
 /// use hex_core::{SecretRefPair, SecretRefScheme, SeededEntropy};
@@ -109,7 +116,6 @@ impl std::error::Error for SecretRefError {}
 ///     assert!(resolved.is_ok());
 /// }
 /// ```
-#[derive(PartialEq, Eq)]
 pub struct SecretRef {
     seal: [u8; 32],
     scheme: SecretRefScheme,
@@ -417,10 +423,10 @@ impl McpServerFsm {
                     active_calls,
                     observed_rss_bytes,
                     ..
-                } => {
+                } if active_calls > 0 => {
                     self.state = McpServerState::Warm {
                         last_active_at: now,
-                        active_calls: active_calls.saturating_sub(1),
+                        active_calls: active_calls - 1,
                         observed_rss_bytes,
                     };
                     Vec::new()
@@ -512,6 +518,7 @@ pub enum HarnessSpecError {
     EmptyTriggerDescription,
     InvalidSlashCommand { command: String },
     EmptySlashDescription,
+    EmptySlashTarget,
     EmptyHookId,
     ZeroHookTimeout,
 }
@@ -529,6 +536,9 @@ impl fmt::Display for HarnessSpecError {
             ),
             Self::EmptySlashDescription => {
                 f.write_str("slash command description must not be empty")
+            }
+            Self::EmptySlashTarget => {
+                f.write_str("slash command target identifier must not be empty")
             }
             Self::EmptyHookId => f.write_str("hook spec id must not be empty"),
             Self::ZeroHookTimeout => f.write_str("hook timeout_ms must be > 0"),
@@ -623,7 +633,14 @@ pub struct SkillBinding {
     pub enabled: bool,
 }
 
-/// Resolved effective skill after applying per-bot overrides and manifest digest checks.
+/// Scope context passed to [`resolve_effective_skills`] enforcing strict bot and workspace isolation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkillResolutionContext {
+    pub target_bot: Option<BotId>,
+    pub workspace_scope_id: Option<WorkspaceScopeId>,
+}
+
+/// Resolved effective skill after applying per-bot overrides, scope isolation, and manifest digest checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveSkill {
     pub skill_name: String,
@@ -632,37 +649,54 @@ pub struct EffectiveSkill {
     pub source_target: SkillBindingTarget,
 }
 
-/// Resolves effective skills deterministically:
-/// - Applies matching global bindings first, then overrides matching `skill_name` with bot bindings;
+fn manifest_scope_compatible(
+    manifest_scope: SkillScope,
+    binding_target: SkillBindingTarget,
+    ctx: &SkillResolutionContext,
+) -> bool {
+    match manifest_scope {
+        SkillScope::Global => match binding_target {
+            SkillBindingTarget::Global => true,
+            SkillBindingTarget::Bot(b) => ctx.target_bot == Some(b),
+        },
+        SkillScope::Workspace(ws) => {
+            ctx.workspace_scope_id == Some(ws)
+                && match binding_target {
+                    SkillBindingTarget::Global => true,
+                    SkillBindingTarget::Bot(b) => ctx.target_bot == Some(b),
+                }
+        }
+        SkillScope::Bot(b) => {
+            ctx.target_bot == Some(b) && binding_target == SkillBindingTarget::Bot(b)
+        }
+    }
+}
+
+/// Resolves effective skills deterministically under strict bot and workspace scope isolation:
+/// - Applies matching global bindings first, then overrides matching `skill_name` ONLY with
+///   `bot_bindings` whose `target == SkillBindingTarget::Bot(b)` where `ctx.target_bot == Some(b)`;
 /// - `enabled == false` suppresses the skill completely (even if enabled globally);
-/// - Only bindings backed by a manifest with matching `(name, content_digest)` become effective.
+/// - Enforces [`SkillManifest::scope`] compatibility (`Global`, matching `Workspace(ws)`, or
+///   matching `Bot(b)` with an explicit `SkillBindingTarget::Bot(b)` binding; a `Global` binding
+///   can NEVER activate a `SkillScope::Bot(_)` manifest).
 #[must_use]
 pub fn resolve_effective_skills(
+    ctx: &SkillResolutionContext,
     global_bindings: &[SkillBinding],
     bot_bindings: &[SkillBinding],
     manifests: &[SkillManifest],
 ) -> Vec<EffectiveSkill> {
-    let mut manifest_index: BTreeMap<(&str, ContentDigest), &SkillManifest> = BTreeMap::new();
-    for manifest in manifests {
-        manifest_index
-            .entry((manifest.name(), manifest.content_digest()))
-            .and_modify(|existing| {
-                if manifest.revision() > existing.revision() {
-                    *existing = manifest;
-                }
-            })
-            .or_insert(manifest);
-    }
-
     let mut merged: BTreeMap<&str, &SkillBinding> = BTreeMap::new();
     for binding in global_bindings {
         if binding.target == SkillBindingTarget::Global {
             merged.insert(binding.skill_name.as_str(), binding);
         }
     }
-    for binding in bot_bindings {
-        if matches!(binding.target, SkillBindingTarget::Bot(_)) {
-            merged.insert(binding.skill_name.as_str(), binding);
+    if let Some(target_bot) = ctx.target_bot {
+        for binding in bot_bindings {
+            if binding.target == SkillBindingTarget::Bot(target_bot) {
+                merged.insert(binding.skill_name.as_str(), binding);
+            }
         }
     }
 
@@ -671,7 +705,15 @@ pub fn resolve_effective_skills(
         if !binding.enabled {
             continue;
         }
-        if let Some(manifest) = manifest_index.get(&(skill_name, binding.content_digest)) {
+        let best_manifest = manifests
+            .iter()
+            .filter(|m| {
+                m.name() == skill_name
+                    && m.content_digest() == binding.content_digest
+                    && manifest_scope_compatible(m.scope(), binding.target, ctx)
+            })
+            .max_by_key(|m| m.revision());
+        if let Some(manifest) = best_manifest {
             out.push(EffectiveSkill {
                 skill_name: manifest.name().to_owned(),
                 content_digest: binding.content_digest,
@@ -723,10 +765,33 @@ impl SlashCommandSpec {
         if description.trim().is_empty() {
             return Err(HarnessSpecError::EmptySlashDescription);
         }
+        let normalized_target = match target {
+            SlashCommandTarget::Builtin(name) => {
+                let t = name.trim();
+                if t.is_empty() {
+                    return Err(HarnessSpecError::EmptySlashTarget);
+                }
+                SlashCommandTarget::Builtin(t.to_owned())
+            }
+            SlashCommandTarget::Skill(name) => {
+                let t = name.trim();
+                if t.is_empty() {
+                    return Err(HarnessSpecError::EmptySlashTarget);
+                }
+                SlashCommandTarget::Skill(t.to_owned())
+            }
+            SlashCommandTarget::TriggerAlias(name) => {
+                let t = name.trim();
+                if t.is_empty() {
+                    return Err(HarnessSpecError::EmptySlashTarget);
+                }
+                SlashCommandTarget::TriggerAlias(t.to_owned())
+            }
+        };
         Ok(Self {
             command,
             description: description.trim().to_owned(),
-            target,
+            target: normalized_target,
             min_autonomy,
         })
     }
@@ -931,8 +996,9 @@ mod tests {
         assert!(fsm.step(McpEvent::Tick, LogicalTime::new(1_000_000)).is_empty());
         assert!(matches!(fsm.state(), McpServerState::Warm { active_calls: 1, .. }));
 
-        // Complete call at t=1_000_000; tick at +299_999 stays Warm, at +300_000 enters Draining
+        // Complete call at t=1_000_000; stray completion at t=1_250_000 MUST NOT reset last_active_at!
         assert!(fsm.step(McpEvent::ToolCallCompleted, LogicalTime::new(1_000_000)).is_empty());
+        assert!(fsm.step(McpEvent::ToolCallCompleted, LogicalTime::new(1_250_000)).is_empty());
         assert!(fsm.step(McpEvent::Tick, LogicalTime::new(1_299_999)).is_empty());
         assert_eq!(
             fsm.step(McpEvent::Tick, LogicalTime::new(1_300_000)),
@@ -983,15 +1049,22 @@ mod tests {
     fn skills_slash_commands_and_hook_exit_specs_validate_and_resolve()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 42);
-        let bot = BotId::generate(&mut id_gen);
+        let bot_a = BotId::generate(&mut id_gen);
+        let bot_b = BotId::generate(&mut id_gen);
+        let ws_a = WorkspaceScopeId::from_digest(sha256(b"ws-a"));
+        let ws_b = WorkspaceScopeId::from_digest(sha256(b"ws-b"));
         let d_a = sha256(b"skill-a");
         let d_b = sha256(b"skill-b");
         let d_b_v2 = sha256(b"skill-b-v2");
+        let d_ws = sha256(b"skill-ws");
+        let d_bot_only = sha256(b"skill-bot-only");
 
         let manifests = vec![
             SkillManifest::new("alpha", "run alpha", SkillScope::Global, d_a, Revision::new(1))?,
             SkillManifest::new("beta", "run beta", SkillScope::Global, d_b, Revision::new(1))?,
-            SkillManifest::new("beta", "run beta v2", SkillScope::Bot(bot), d_b_v2, Revision::new(2))?,
+            SkillManifest::new("beta", "run beta v2", SkillScope::Bot(bot_a), d_b_v2, Revision::new(2))?,
+            SkillManifest::new("ws_tool", "workspace tool", SkillScope::Workspace(ws_a), d_ws, Revision::new(1))?,
+            SkillManifest::new("private_a", "bot_a only", SkillScope::Bot(bot_a), d_bot_only, Revision::new(1))?,
         ];
         let globals = vec![
             SkillBinding {
@@ -1006,28 +1079,79 @@ mod tests {
                 content_digest: d_b,
                 enabled: true,
             },
+            SkillBinding {
+                target: SkillBindingTarget::Global,
+                skill_name: "ws_tool".to_owned(),
+                content_digest: d_ws,
+                enabled: true,
+            },
+            // Global binding MUST NEVER activate a SkillScope::Bot(_) manifest
+            SkillBinding {
+                target: SkillBindingTarget::Global,
+                skill_name: "private_a".to_owned(),
+                content_digest: d_bot_only,
+                enabled: true,
+            },
         ];
         let bots = vec![
             SkillBinding {
-                target: SkillBindingTarget::Bot(bot),
+                target: SkillBindingTarget::Bot(bot_a),
                 skill_name: "alpha".to_owned(),
                 content_digest: d_a,
                 enabled: false,
             },
             SkillBinding {
-                target: SkillBindingTarget::Bot(bot),
+                target: SkillBindingTarget::Bot(bot_a),
                 skill_name: "beta".to_owned(),
                 content_digest: d_b_v2,
                 enabled: true,
             },
+            // Bot(B) binding trying to suppress beta or activate bot_a's private skill MUST NOT affect bot_a
+            SkillBinding {
+                target: SkillBindingTarget::Bot(bot_b),
+                skill_name: "beta".to_owned(),
+                content_digest: d_b,
+                enabled: false,
+            },
+            SkillBinding {
+                target: SkillBindingTarget::Bot(bot_b),
+                skill_name: "private_a".to_owned(),
+                content_digest: d_bot_only,
+                enabled: true,
+            },
         ];
-        let effective = resolve_effective_skills(&globals, &bots, &manifests);
-        assert_eq!(effective.len(), 1);
-        assert_eq!(effective[0].skill_name, "beta");
-        assert_eq!(effective[0].content_digest, d_b_v2);
-        assert_eq!(effective[0].source_target, SkillBindingTarget::Bot(bot));
 
-        // Slash commands
+        // Context: bot_a in ws_a -> gets beta(v2, bot_a) + ws_tool(ws_a); alpha suppressed; private_a blocked (Global binding cannot activate Bot scope)
+        let ctx_a_wsa = SkillResolutionContext {
+            target_bot: Some(bot_a),
+            workspace_scope_id: Some(ws_a),
+        };
+        let eff_a_wsa = resolve_effective_skills(&ctx_a_wsa, &globals, &bots, &manifests);
+        assert_eq!(eff_a_wsa.len(), 2);
+        assert_eq!(eff_a_wsa[0].skill_name, "beta");
+        assert_eq!(eff_a_wsa[0].content_digest, d_b_v2);
+        assert_eq!(eff_a_wsa[0].source_target, SkillBindingTarget::Bot(bot_a));
+        assert_eq!(eff_a_wsa[1].skill_name, "ws_tool");
+
+        // Context: bot_a in ws_b -> ws_a skill strictly excluded
+        let ctx_a_wsb = SkillResolutionContext {
+            target_bot: Some(bot_a),
+            workspace_scope_id: Some(ws_b),
+        };
+        let eff_a_wsb = resolve_effective_skills(&ctx_a_wsb, &globals, &bots, &manifests);
+        assert_eq!(eff_a_wsb.len(), 1);
+        assert_eq!(eff_a_wsb[0].skill_name, "beta");
+
+        // Context: bot_b in ws_b -> alpha active (not suppressed by bot_a!), beta suppressed by bot_b, private_a blocked (belongs to bot_a!)
+        let ctx_b_wsb = SkillResolutionContext {
+            target_bot: Some(bot_b),
+            workspace_scope_id: Some(ws_b),
+        };
+        let eff_b_wsb = resolve_effective_skills(&ctx_b_wsb, &globals, &bots, &manifests);
+        assert_eq!(eff_b_wsb.len(), 1);
+        assert_eq!(eff_b_wsb[0].skill_name, "alpha");
+
+        // Slash commands (including empty target rejection)
         assert!(
             SlashCommandSpec::new(
                 "/review-pr_1",
@@ -1036,6 +1160,24 @@ mod tests {
                 AutonomyLevel::L1,
             )
             .is_ok()
+        );
+        assert_eq!(
+            SlashCommandSpec::new(
+                "/empty-target",
+                "Bad target",
+                SlashCommandTarget::Skill("   ".to_owned()),
+                AutonomyLevel::L0,
+            ),
+            Err(HarnessSpecError::EmptySlashTarget)
+        );
+        assert_eq!(
+            SlashCommandSpec::new(
+                "/empty-builtin",
+                "Bad builtin",
+                SlashCommandTarget::Builtin("".to_owned()),
+                AutonomyLevel::L0,
+            ),
+            Err(HarnessSpecError::EmptySlashTarget)
         );
         assert!(
             SlashCommandSpec::new(

@@ -80,6 +80,9 @@ pub enum TriggerDecision {
         depth: u8,
         max_depth: u8,
     },
+    RejectedDuplicateTriggerId {
+        trigger_id: UuidV7,
+    },
     DeduplicatedReplay {
         replay_key: ContentDigest,
     },
@@ -127,7 +130,7 @@ struct PendingTriggerBucket {
 }
 
 /// Pure deterministic scheduler enforcing trigger depth limits, monotonic replay TTL
-/// deduplication, and unstarted-bucket coalescing.
+/// deduplication, and target-scoped unstarted-bucket coalescing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TriggerScheduler {
     max_depth: u8,
@@ -135,7 +138,7 @@ pub struct TriggerScheduler {
     coalesce_window_ms: u64,
     replay_cache: BTreeMap<ContentDigest, LogicalTime>,
     pending_by_id: BTreeMap<UuidV7, PendingTriggerBucket>,
-    pending_coalesce_index: BTreeMap<String, UuidV7>,
+    pending_coalesce_index: BTreeMap<(TriggerTarget, String), UuidV7>,
 }
 
 impl Default for TriggerScheduler {
@@ -186,14 +189,16 @@ impl TriggerScheduler {
         self.replay_cache.len()
     }
 
-    /// Evaluates an inbound [`Trigger`] against depth, replay TTL, and coalesce rules.
+    /// Evaluates an inbound [`Trigger`] against depth, replay TTL, pending ID uniqueness,
+    /// and target-scoped coalesce rules.
     ///
     /// Order of checks (fail-closed):
     /// 1. Depth ceiling (`trigger.depth > max_depth` rejected without mutating caches).
     /// 2. Prune expired replay keys (`now >= expires_at`); deduplicate matching `replay_key`.
-    /// 3. Record `replay_key` with `expires_at = now + replay_ttl_ms`.
-    /// 4. Coalesce into an unstarted matching `coalesce_key` bucket within `coalesce_window_ms`.
-    /// 5. Enqueue a fresh pending bucket.
+    /// 3. Reject duplicate `trigger_id` already present in `pending_by_id` without mutating caches.
+    /// 4. Record `replay_key` with `expires_at = now + replay_ttl_ms`.
+    /// 5. Coalesce into an unstarted matching `(target, coalesce_key)` bucket within `coalesce_window_ms`.
+    /// 6. Enqueue a fresh pending bucket.
     pub fn submit(&mut self, trigger: Trigger, now: LogicalTime) -> TriggerDecision {
         if trigger.depth > self.max_depth {
             return TriggerDecision::RejectedDepthExceeded {
@@ -210,26 +215,35 @@ impl TriggerScheduler {
             };
         }
 
+        if self.pending_by_id.contains_key(&trigger.trigger_id) {
+            return TriggerDecision::RejectedDuplicateTriggerId {
+                trigger_id: trigger.trigger_id,
+            };
+        }
+
         let expires_at = now.saturating_add(self.replay_ttl_ms);
         self.replay_cache.insert(trigger.replay_key, expires_at);
 
-        if let Some(ref key) = trigger.coalesce_key
-            && let Some(&pending_id) = self.pending_coalesce_index.get(key)
-            && let Some(bucket) = self.pending_by_id.get_mut(&pending_id)
-            && now >= bucket.first_received_at
-            && now.saturating_sub(bucket.first_received_at) <= self.coalesce_window_ms
-        {
-            bucket.merged_count = bucket.merged_count.saturating_add(1);
-            bucket.merged_trigger_ids.push(trigger.trigger_id);
-            return TriggerDecision::Coalesced {
-                pending_trigger_id: pending_id,
-                merged_count: bucket.merged_count,
-            };
+        if let Some(ref key) = trigger.coalesce_key {
+            let scoped_key = (trigger.target, key.clone());
+            if let Some(&pending_id) = self.pending_coalesce_index.get(&scoped_key)
+                && let Some(bucket) = self.pending_by_id.get_mut(&pending_id)
+                && now >= bucket.first_received_at
+                && now.saturating_sub(bucket.first_received_at) <= self.coalesce_window_ms
+            {
+                bucket.merged_count = bucket.merged_count.saturating_add(1);
+                bucket.merged_trigger_ids.push(trigger.trigger_id);
+                return TriggerDecision::Coalesced {
+                    pending_trigger_id: pending_id,
+                    merged_count: bucket.merged_count,
+                };
+            }
         }
 
         let trigger_id = trigger.trigger_id;
         if let Some(ref key) = trigger.coalesce_key {
-            self.pending_coalesce_index.insert(key.clone(), trigger_id);
+            self.pending_coalesce_index
+                .insert((trigger.target, key.clone()), trigger_id);
         }
         self.pending_by_id.insert(
             trigger_id,
@@ -244,15 +258,16 @@ impl TriggerScheduler {
     }
 
     /// Removes `trigger_id` from pending queues so it becomes in-flight and subsequent
-    /// events with the same `coalesce_key` open a fresh pending bucket.
+    /// events with the same `(target, coalesce_key)` open a fresh pending bucket.
     pub fn start_pending(&mut self, trigger_id: UuidV7) -> Result<StartedTrigger, TriggerError> {
         let Some(bucket) = self.pending_by_id.remove(&trigger_id) else {
             return Err(TriggerError::PendingTriggerNotFound { trigger_id });
         };
-        if let Some(ref key) = bucket.trigger.coalesce_key
-            && self.pending_coalesce_index.get(key) == Some(&trigger_id)
-        {
-            self.pending_coalesce_index.remove(key);
+        if let Some(ref key) = bucket.trigger.coalesce_key {
+            let scoped_key = (bucket.trigger.target, key.clone());
+            if self.pending_coalesce_index.get(&scoped_key) == Some(&trigger_id) {
+                self.pending_coalesce_index.remove(&scoped_key);
+            }
         }
         Ok(StartedTrigger {
             trigger: bucket.trigger,
@@ -1153,6 +1168,46 @@ mod tests {
             scheduler.submit(t4, LogicalTime::new(100 + DEFAULT_REPLAY_TTL_MS)),
             TriggerDecision::Enqueued { trigger_id: t4_id }
         );
+
+        // Same coalesce_key on a distinct session NEVER cross-coalesces
+        let other_session = SessionId::generate(&mut id_gen);
+        let t_other_id = id_gen.next_uuid_v7();
+        let t_other = Trigger {
+            trigger_id: t_other_id,
+            root_trigger_id: root,
+            source: TriggerSource::Webhook,
+            target: TriggerTarget::ExistingSession(other_session),
+            replay_key: sha256(b"evt-other-session"),
+            coalesce_key: Some("pr-42".to_owned()),
+            depth: 1,
+            received_at: LogicalTime::new(6_500),
+        };
+        assert_eq!(
+            scheduler.submit(t_other, LogicalTime::new(6_500)),
+            TriggerDecision::Enqueued {
+                trigger_id: t_other_id,
+            }
+        );
+
+        // Duplicate pending trigger_id with fresh replay_key is rejected without mutating replay cache
+        let cache_before = scheduler.replay_cache_len();
+        let dup_id_trigger = Trigger {
+            trigger_id: t_other_id,
+            root_trigger_id: root,
+            source: TriggerSource::Webhook,
+            target: TriggerTarget::ExistingSession(other_session),
+            replay_key: sha256(b"evt-fresh-dup-id"),
+            coalesce_key: None,
+            depth: 0,
+            received_at: LogicalTime::new(6_600),
+        };
+        assert_eq!(
+            scheduler.submit(dup_id_trigger, LogicalTime::new(6_600)),
+            TriggerDecision::RejectedDuplicateTriggerId {
+                trigger_id: t_other_id,
+            }
+        );
+        assert_eq!(scheduler.replay_cache_len(), cache_before);
         Ok(())
     }
 

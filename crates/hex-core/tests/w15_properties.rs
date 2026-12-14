@@ -23,13 +23,13 @@ use hex_core::{
     QuotaGateDecision, QuotaReserveGate, ReclaimBlockedReason, ReclaimGateFailure, ReclaimPrecheck,
     RecoveryAction, RecoveryReducer, RequestPriority, ResumeCheckpoint, Revision, SecretRefError,
     SecretRefPair, SecretRefScheme, SeededEntropy, Seq, SessionId, SkillBinding,
-    SkillBindingTarget, SkillManifest, SkillScope, SnapshotObservedFiles, SnapshotPrecheck,
-    SnapshotPrecheckError, SoulRev, SqliteSnapshotManifest, TimestampMs, Trigger, TriggerDecision,
-    TriggerScheduler, TriggerSource, TriggerTarget, TrustSuggestion, TurnId, UpgradeError,
-    UpgradeEvent, UpgradeFsm, UpgradePhase, UpgradeRollbackReason, WorkspaceScopeId, WorktreeId,
-    WorktreeLeaseManager, WorktreeLeaseSlot, WorktreeLifecycle, WorktreeSpec, WorktreeStateMachine,
-    dedupe_superseded_check_runs, detect_cache_regression, evaluate_hook_exit,
-    resolve_effective_skills, sha256,
+    SkillBindingTarget, SkillManifest, SkillResolutionContext, SkillScope, SnapshotObservedFiles,
+    SnapshotPrecheck, SnapshotPrecheckError, SoulRev, SqliteSnapshotManifest, TimestampMs, Trigger,
+    TriggerDecision, TriggerScheduler, TriggerSource, TriggerTarget, TrustSuggestion, TurnId,
+    UpgradeError, UpgradeEvent, UpgradeFsm, UpgradePhase, UpgradeRollbackReason, WorkspaceScopeId,
+    WorktreeId, WorktreeLeaseManager, WorktreeLeaseSlot, WorktreeLifecycle, WorktreeSpec,
+    WorktreeStateMachine, dedupe_superseded_check_runs, detect_cache_regression,
+    evaluate_hook_exit, resolve_effective_skills, sha256,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed};
@@ -162,10 +162,12 @@ fn checkpoint_phase_strategy() -> impl Strategy<Value = CheckpointPhaseChoice> {
 
 proptest! {
     #![proptest_config(fixed_config(1))]
-    /// W15-P01: Worktree lifecycle enforces all 4 liveness gates, symlink rejection,
-    /// ActiveTurnGuard, lease checks, monotonic reap timestamp, and terminal immutability.
+    /// W15-P01: Worktree lifecycle reliably exercises BOTH blocked reclaim AND clean
+    /// reclaim (`TombstonedInTrash` -> `MonotonicTimeRegression` -> `complete_reap` ->
+    /// `is_terminal`), plus `SharedCheckoutCannotBeReclaimed`.
     #[test]
     fn w15_p01_worktree_reclaim_gates_and_terminal_lifecycle(
+        force_clean in any::<bool>(),
         active_turns in 0u32..3,
         pending_writes in 0u32..3,
         lock_procs in 0u32..3,
@@ -179,23 +181,35 @@ proptest! {
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 101);
         let wt_id = WorktreeId::generate(&mut id_gen);
         let scope = WorkspaceScopeId::from_digest(sha256(b"common-dir-p01"));
-        let spec = WorktreeSpec {
-            worktree_id: wt_id,
-            common_dir_id: scope,
-            kind: CheckoutKind::ManagedWorktree,
-            branch_name: "hex/p01".to_owned(),
-            account_scope: None,
+        let spec_res = WorktreeSpec::new(
+            wt_id,
+            scope,
+            CheckoutKind::ManagedWorktree,
+            "hex/p01",
+            None,
+        );
+        prop_assert!(spec_res.is_ok());
+        let Ok(spec) = spec_res else {
+            return Ok(());
         };
         let mut fsm = WorktreeStateMachine::new(spec);
         let mut guard = ActiveTurnGuard::new();
-        let mut leases = WorktreeLeaseManager::new();
+        let mut leases = WorktreeLeaseManager::from_id_gen(&mut id_gen);
+
+        let effective_active = if force_clean { 0 } else { active_turns };
+        let effective_writes = if force_clean { 0 } else { pending_writes };
+        let effective_locks = if force_clean { 0 } else { lock_procs };
+        let effective_approvals = if force_clean { 0 } else { unsaved_approvals };
+        let effective_symlink = !force_clean && is_symlink;
+        let effective_guard_busy = !force_clean && guard_busy;
+        let effective_lease_held = !force_clean && lease_held;
 
         let turn_id = TurnId::generate(&mut id_gen);
-        if guard_busy {
+        if effective_guard_busy {
             prop_assert!(guard.register_turn(wt_id, CheckoutKind::ManagedWorktree, turn_id).is_ok());
         }
         let mut held_token: Option<LeaseToken> = None;
-        if lease_held {
+        if effective_lease_held {
             let tok = leases.acquire(LeaseTarget::Worktree {
                 worktree_id: wt_id,
                 slot: WorktreeLeaseSlot::Terminal,
@@ -206,11 +220,11 @@ proptest! {
         }
 
         let precheck = ReclaimPrecheck {
-            active_turns,
-            pending_write_effects: pending_writes,
-            lock_holding_subprocesses: lock_procs,
-            unsaved_approvals,
-            is_symlink_target: is_symlink,
+            active_turns: effective_active,
+            pending_write_effects: effective_writes,
+            lock_holding_subprocesses: effective_locks,
+            unsaved_approvals: effective_approvals,
+            is_symlink_target: effective_symlink,
         };
 
         // Must never tombstone from Active
@@ -225,27 +239,27 @@ proptest! {
 
         prop_assert!(fsm.begin_quiesce().is_ok());
 
-        let expected_failure_count = usize::from(active_turns > 0)
-            + usize::from(pending_writes > 0)
-            + usize::from(lock_procs > 0)
-            + usize::from(unsaved_approvals > 0)
-            + usize::from(is_symlink)
-            + usize::from(guard_busy)
-            + usize::from(lease_held);
+        let expected_failure_count = usize::from(effective_active > 0)
+            + usize::from(effective_writes > 0)
+            + usize::from(effective_locks > 0)
+            + usize::from(effective_approvals > 0)
+            + usize::from(effective_symlink)
+            + usize::from(effective_guard_busy)
+            + usize::from(effective_lease_held);
 
         let res = fsm.tombstone_to_trash(&precheck, &guard, &leases, LogicalTime::new(tombstone_ts));
         if expected_failure_count > 0 {
             match res {
                 Err(ReclaimBlockedReason::GatesFailed { failures }) => {
                     prop_assert_eq!(failures.len(), expected_failure_count);
-                    if is_symlink {
+                    if effective_symlink {
                         prop_assert!(failures.contains(&ReclaimGateFailure::SymlinkTargetRejected));
                     }
-                    if guard_busy {
+                    if effective_guard_busy {
                         let expected_busy = ReclaimGateFailure::ActiveTurnGuardBusy { active_turns: 1 };
                         prop_assert!(failures.contains(&expected_busy));
                     }
-                    if lease_held {
+                    if effective_lease_held {
                         let expected_lease = ReclaimGateFailure::ConflictingWorktreeLeases { active_leases: 1 };
                         prop_assert!(failures.contains(&expected_lease));
                     }
@@ -255,6 +269,27 @@ proptest! {
             prop_assert_eq!(fsm.lifecycle(), WorktreeLifecycle::Quiescing);
             prop_assert!(fsm.abort_quiesce().is_ok());
             prop_assert_eq!(fsm.lifecycle(), WorktreeLifecycle::Active);
+
+            // Clear all blockers and transition cleanly all the way to terminal Reaped
+            if effective_guard_busy {
+                prop_assert!(guard.release_turn(wt_id, turn_id).is_ok());
+            }
+            if let Some(tok) = held_token.take() {
+                prop_assert!(leases.release(tok).is_ok());
+            }
+            prop_assert!(fsm.begin_quiesce().is_ok());
+            let clean_res = fsm.tombstone_to_trash(
+                &ReclaimPrecheck::default(),
+                &guard,
+                &leases,
+                LogicalTime::new(tombstone_ts),
+            );
+            prop_assert_eq!(
+                clean_res,
+                Ok(WorktreeLifecycle::TombstonedInTrash {
+                    tombstoned_at: LogicalTime::new(tombstone_ts),
+                })
+            );
         } else {
             prop_assert_eq!(
                 res,
@@ -262,21 +297,45 @@ proptest! {
                     tombstoned_at: LogicalTime::new(tombstone_ts),
                 })
             );
-            let reg_res = fsm.complete_reap(LogicalTime::new(tombstone_ts - 1));
-            let reg_rejected = matches!(
-                reg_res,
-                Err(ReclaimBlockedReason::MonotonicTimeRegression { .. })
-            );
-            prop_assert!(reg_rejected, "reap before tombstone must fail");
+        }
 
-            let reap_at = LogicalTime::new(tombstone_ts.saturating_add(reap_delta));
+        // Verify monotonic regression guard + terminal Reaped state on every case
+        let reg_res = fsm.complete_reap(LogicalTime::new(tombstone_ts - 1));
+        let reg_rejected = matches!(
+            reg_res,
+            Err(ReclaimBlockedReason::MonotonicTimeRegression { .. })
+        );
+        prop_assert!(reg_rejected, "reap before tombstone must fail");
+
+        let reap_at = LogicalTime::new(tombstone_ts.saturating_add(reap_delta));
+        prop_assert_eq!(
+            fsm.complete_reap(reap_at),
+            Ok(WorktreeLifecycle::Reaped { reaped_at: reap_at })
+        );
+        prop_assert!(fsm.is_terminal());
+        prop_assert!(fsm.begin_quiesce().is_err());
+        prop_assert!(fsm.complete_reap(reap_at).is_err());
+
+        // Primary SharedCheckout can NEVER be tombstoned to trash even when clean
+        let shared_wt = WorktreeId::generate(&mut id_gen);
+        if let Ok(shared_spec) = WorktreeSpec::new(
+            shared_wt,
+            scope,
+            CheckoutKind::SharedCheckout,
+            "main",
+            None,
+        ) {
+            let mut shared_fsm = WorktreeStateMachine::new(shared_spec);
+            prop_assert!(shared_fsm.begin_quiesce().is_ok());
             prop_assert_eq!(
-                fsm.complete_reap(reap_at),
-                Ok(WorktreeLifecycle::Reaped { reaped_at: reap_at })
+                shared_fsm.tombstone_to_trash(
+                    &ReclaimPrecheck::default(),
+                    &guard,
+                    &leases,
+                    LogicalTime::new(tombstone_ts),
+                ),
+                Err(ReclaimBlockedReason::SharedCheckoutCannotBeReclaimed)
             );
-            prop_assert!(fsm.is_terminal());
-            prop_assert!(fsm.begin_quiesce().is_err());
-            prop_assert!(fsm.complete_reap(reap_at).is_err());
         }
 
         if let Some(tok) = held_token {
@@ -302,8 +361,9 @@ proptest! {
             WorktreeId::generate(&mut id_gen),
         ];
 
-        let mut mgr = WorktreeLeaseManager::new();
-        let mut foreign_mgr = WorktreeLeaseManager::new();
+        let mut mgr = WorktreeLeaseManager::from_id_gen(&mut id_gen);
+        let mut foreign_mgr = WorktreeLeaseManager::from_id_gen(&mut id_gen);
+        prop_assert_ne!(mgr.manager_id(), foreign_mgr.manager_id());
         let mut guard = ActiveTurnGuard::new();
         let mut held_tokens: Vec<LeaseToken> = Vec::new();
         let mut active_turn: Option<TurnId> = None;
@@ -611,7 +671,7 @@ proptest! {
 proptest! {
     #![proptest_config(fixed_config(5))]
     /// W15-P05: Push/Setup Hook inventory digest is permutation-invariant, disabled hooks
-    /// force `-c core.hooksPath=/dev/null`, and every TOCTOU mutation fails closed.
+    /// force `-c core.hooksPath=/dev/null`, and every TOCTOU & temporal boundary fails closed.
     #[test]
     fn w15_p05_push_hook_toctou_fail_closed(
         hooks_enabled in any::<bool>(),
@@ -620,7 +680,7 @@ proptest! {
         ino_a in 1u64..100_000,
         body_a in prop::collection::vec(any::<u8>(), 1..32),
         body_b in prop::collection::vec(any::<u8>(), 1..32),
-        mutate_mode in 0u8..6,
+        mutate_mode in 0u8..7,
     ) {
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 105);
         let mut ent = SeededEntropy::from_seed(501);
@@ -648,8 +708,12 @@ proptest! {
             },
         };
 
-        let inv_ab = HookInventory::new(vec![h1.clone(), h2.clone()]);
-        let inv_ba = HookInventory::new(vec![h2.clone(), h1.clone()]);
+        let inv_ab_res = HookInventory::new(vec![h1.clone(), h2.clone()]);
+        let inv_ba_res = HookInventory::new(vec![h2.clone(), h1.clone()]);
+        prop_assert!(inv_ab_res.is_ok() && inv_ba_res.is_ok());
+        let (Ok(inv_ab), Ok(inv_ba)) = (inv_ab_res, inv_ba_res) else {
+            return Ok(());
+        };
         prop_assert_eq!(inv_ab.combined_digest(), inv_ba.combined_digest());
 
         let decision = PushHookGate::evaluate_inventory(&inv_ab, hooks_enabled);
@@ -723,10 +787,16 @@ proptest! {
                             let is_inv = matches!(res, Err(HookVerifyError::InventoryMismatch { .. }));
                             prop_assert!(is_inv, "missing hook must fail closed");
                         }
-                        _ => {
+                        5 => {
                             let res = PushHookGate::verify_before_exec(&approval, &[h1, h2], LogicalTime::new(61));
                             let is_exp = matches!(res, Err(HookVerifyError::ApprovalExpired { .. }));
                             prop_assert!(is_exp, "expired approval must fail closed");
+                        }
+                        _ => {
+                            // Presented before approved_at (10) -> ApprovalNotYetValid
+                            let res = PushHookGate::verify_before_exec(&approval, &[h1, h2], LogicalTime::new(9));
+                            let is_early = matches!(res, Err(HookVerifyError::ApprovalNotYetValid { .. }));
+                            prop_assert!(is_early, "pre-approval timestamp must fail closed");
                         }
                     }
                 }
@@ -737,38 +807,66 @@ proptest! {
 
 proptest! {
     #![proptest_config(fixed_config(6))]
-    /// W15-P06: TriggerScheduler enforces depth ceiling first (zero cache mutation),
-    /// 7-day replay TTL deduplication, and unstarted-bucket coalescing semantics.
+    /// W15-P06: Exact shadow oracle for TriggerScheduler depth ceiling, target-scoped
+    /// coalescing (`Coalesced` vs `Enqueued`), duplicate pending `trigger_id` rejection,
+    /// and 7-day `replay_ttl_ms` boundary.
     #[test]
     fn w15_p06_trigger_scheduler_depth_replay_and_coalesce(
-        events in prop::collection::vec((0u8..6, 0u8..5, prop::option::of(0u8..2), 0u64..20_000, any::<bool>()), 1..30),
+        events in prop::collection::vec(
+            (0u8..6, 0u8..8, 0u8..2, prop::option::of(0u8..2), 0u64..20_000, any::<bool>(), any::<bool>()),
+            1..30,
+        ),
     ) {
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 106);
-        let session = SessionId::generate(&mut id_gen);
+        let sessions = [
+            SessionId::generate(&mut id_gen),
+            SessionId::generate(&mut id_gen),
+        ];
         let root = id_gen.next_uuid_v7();
         let mut scheduler = TriggerScheduler::default();
         let mut now_ms = 1_000u64;
-        let mut pending_ids: Vec<hex_core::UuidV7> = Vec::new();
-        let mut ref_replay: BTreeMap<hex_core::ContentDigest, u64> = BTreeMap::new();
 
-        for (depth, replay_bucket, coalesce_bucket, dt_ms, do_start) in events {
+        // Exact shadow oracle state
+        let mut ref_replay: BTreeMap<hex_core::ContentDigest, u64> = BTreeMap::new();
+        let mut ref_pending_ids: Vec<hex_core::UuidV7> = Vec::new();
+        let mut ref_pending_meta: BTreeMap<hex_core::UuidV7, (TriggerTarget, Option<String>, u32)> = BTreeMap::new();
+        let mut ref_coalesce: BTreeMap<(TriggerTarget, String), (hex_core::UuidV7, u64)> = BTreeMap::new();
+
+        for (depth, replay_bucket, sess_idx, coalesce_bucket, dt_ms, do_start, reuse_pending_id) in events {
             now_ms = now_ms.saturating_add(dt_ms);
             let now = LogicalTime::new(now_ms);
 
-            if do_start && !pending_ids.is_empty() {
-                let id = pending_ids.remove(0);
-                prop_assert!(scheduler.start_pending(id).is_ok());
+            if do_start && !ref_pending_ids.is_empty() {
+                let id = ref_pending_ids.remove(0);
+                let started = scheduler.start_pending(id);
+                prop_assert!(started.is_ok());
+                if let Some((target, ck, expected_merged)) = ref_pending_meta.remove(&id) {
+                    if let Ok(st) = started {
+                        prop_assert_eq!(st.merged_count, expected_merged);
+                    }
+                    if let Some(k) = ck
+                        && ref_coalesce.get(&(target, k.clone())).map(|(pid, _)| *pid) == Some(id)
+                    {
+                        ref_coalesce.remove(&(target, k));
+                    }
+                }
             }
 
+            let target = TriggerTarget::ExistingSession(sessions[usize::from(sess_idx)]);
             let replay_key = sha256(&[replay_bucket]);
-            let trigger_id = id_gen.next_uuid_v7();
+            let trigger_id = if reuse_pending_id && !ref_pending_ids.is_empty() {
+                ref_pending_ids[0]
+            } else {
+                id_gen.next_uuid_v7()
+            };
+            let coalesce_key = coalesce_bucket.map(|c| format!("ck-{c}"));
             let trigger = Trigger {
                 trigger_id,
                 root_trigger_id: root,
                 source: TriggerSource::Webhook,
-                target: TriggerTarget::ExistingSession(session),
+                target,
                 replay_key,
-                coalesce_key: coalesce_bucket.map(|c| format!("ck-{c}")),
+                coalesce_key: coalesce_key.clone(),
                 depth,
                 received_at: now,
             };
@@ -795,22 +893,87 @@ proptest! {
                 prop_assert_eq!(decision, TriggerDecision::DeduplicatedReplay { replay_key });
                 continue;
             }
+
+            if ref_pending_meta.contains_key(&trigger_id) {
+                prop_assert_eq!(
+                    decision,
+                    TriggerDecision::RejectedDuplicateTriggerId { trigger_id }
+                );
+                prop_assert_eq!(scheduler.replay_cache_len(), ref_replay.len());
+                prop_assert_eq!(scheduler.pending_count(), ref_pending_ids.len());
+                continue;
+            }
+
             ref_replay.insert(replay_key, now_ms.saturating_add(DEFAULT_REPLAY_TTL_MS));
 
-            match decision {
-                TriggerDecision::Enqueued { trigger_id: enq } => {
-                    prop_assert_eq!(enq, trigger_id);
-                    pending_ids.push(enq);
+            let expected_coalesce = coalesce_key.as_ref().and_then(|k| {
+                ref_coalesce.get(&(target, k.clone())).and_then(|&(pid, first_ms)| {
+                    if now_ms >= first_ms && now_ms.saturating_sub(first_ms) <= DEFAULT_COALESCE_WINDOW_MS {
+                        Some(pid)
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            if let Some(expected_pid) = expected_coalesce {
+                if let Some(meta) = ref_pending_meta.get_mut(&expected_pid) {
+                    meta.2 = meta.2.saturating_add(1);
+                    prop_assert_eq!(
+                        decision,
+                        TriggerDecision::Coalesced {
+                            pending_trigger_id: expected_pid,
+                            merged_count: meta.2,
+                        }
+                    );
                 }
-                TriggerDecision::Coalesced { pending_trigger_id, merged_count } => {
-                    prop_assert!(pending_ids.contains(&pending_trigger_id));
-                    prop_assert!(merged_count >= 2);
+            } else {
+                prop_assert_eq!(decision, TriggerDecision::Enqueued { trigger_id });
+                if let Some(k) = coalesce_key.clone() {
+                    ref_coalesce.insert((target, k), (trigger_id, now_ms));
                 }
-                other => prop_assert!(false, "unexpected decision {other:?}"),
+                ref_pending_ids.push(trigger_id);
+                ref_pending_meta.insert(trigger_id, (target, coalesce_key, 1));
             }
-            prop_assert_eq!(scheduler.pending_count(), pending_ids.len());
+            prop_assert_eq!(scheduler.pending_count(), ref_pending_ids.len());
         }
-        prop_assert_eq!(scheduler.coalesce_window_ms(), DEFAULT_COALESCE_WINDOW_MS);
+
+        // Explicit 7-day replay_ttl_ms boundary check: TTL-1 deduplicates, exact TTL re-enqueues
+        let boundary_key = sha256(b"ttl-boundary-probe");
+        let base_ts = now_ms.saturating_add(100_000);
+        let first_id = id_gen.next_uuid_v7();
+        let make_probe = |tid, ts| Trigger {
+            trigger_id: tid,
+            root_trigger_id: root,
+            source: TriggerSource::Schedule,
+            target: TriggerTarget::ExistingSession(sessions[0]),
+            replay_key: boundary_key,
+            coalesce_key: None,
+            depth: 0,
+            received_at: LogicalTime::new(ts),
+        };
+        prop_assert_eq!(
+            scheduler.submit(make_probe(first_id, base_ts), LogicalTime::new(base_ts)),
+            TriggerDecision::Enqueued { trigger_id: first_id }
+        );
+        let just_before_expiry = base_ts.saturating_add(DEFAULT_REPLAY_TTL_MS - 1);
+        prop_assert_eq!(
+            scheduler.submit(
+                make_probe(id_gen.next_uuid_v7(), just_before_expiry),
+                LogicalTime::new(just_before_expiry),
+            ),
+            TriggerDecision::DeduplicatedReplay {
+                replay_key: boundary_key,
+            }
+        );
+        let at_expiry = base_ts.saturating_add(DEFAULT_REPLAY_TTL_MS);
+        let second_id = id_gen.next_uuid_v7();
+        prop_assert_eq!(
+            scheduler.submit(make_probe(second_id, at_expiry), LogicalTime::new(at_expiry)),
+            TriggerDecision::Enqueued {
+                trigger_id: second_id,
+            }
+        );
     }
 }
 
@@ -958,7 +1121,8 @@ proptest! {
 proptest! {
     #![proptest_config(fixed_config(8))]
     /// W15-P08: McpServerFsm preserves lazy Dormant listing, active-call non-reap,
-    /// idle scale-to-zero, RSS hard trip, paired SecretRef isolation, and skill/hook specs.
+    /// stray completion non-spoofing, idle scale-to-zero, RSS hard trip, paired SecretRef
+    /// isolation, and bot/workspace-scoped skill resolution.
     #[test]
     fn w15_p08_mcp_fsm_secret_ref_and_harness_specs(
         ops in prop::collection::vec(mcp_op_strategy(), 1..35),
@@ -1018,7 +1182,12 @@ proptest! {
                     let _ = fsm.step(McpEvent::ServerReady, LogicalTime::new(now_ms));
                 }
                 McpOp::Complete => {
+                    let prev = fsm.state();
                     let _ = fsm.step(McpEvent::ToolCallCompleted, LogicalTime::new(now_ms));
+                    // Stray completion when active_calls == 0 must not alter Warm state or last_active_at
+                    if let McpServerState::Warm { active_calls: 0, .. } = prev {
+                        prop_assert_eq!(fsm.state(), prev);
+                    }
                 }
                 McpOp::Tick(dt) => {
                     now_ms = now_ms.saturating_add(dt);
@@ -1086,25 +1255,53 @@ proptest! {
         }
 
         let mut id_gen = DeterministicIdGen::new(1_734_150_000_000, 108);
-        let bot = BotId::generate(&mut id_gen);
+        let bot_a = BotId::generate(&mut id_gen);
+        let bot_b = BotId::generate(&mut id_gen);
+        let ws_a = WorkspaceScopeId::from_digest(sha256(b"ws-a"));
+        let ws_b = WorkspaceScopeId::from_digest(sha256(b"ws-b"));
         let dig = sha256(b"skill");
-        if let Ok(m) = SkillManifest::new("lint", "run lint", SkillScope::Global, dig, Revision::initial()) {
-            let eff = resolve_effective_skills(
-                &[SkillBinding {
+        let dig_ws = sha256(b"skill-ws");
+        if let (Ok(m_global), Ok(m_ws)) = (
+            SkillManifest::new("lint", "run lint", SkillScope::Global, dig, Revision::initial()),
+            SkillManifest::new("ws_lint", "ws lint", SkillScope::Workspace(ws_a), dig_ws, Revision::initial()),
+        ) {
+            let ctx_a = SkillResolutionContext {
+                target_bot: Some(bot_a),
+                workspace_scope_id: Some(ws_a),
+            };
+            let ctx_b = SkillResolutionContext {
+                target_bot: Some(bot_b),
+                workspace_scope_id: Some(ws_b),
+            };
+            let globals = [
+                SkillBinding {
                     target: SkillBindingTarget::Global,
                     skill_name: "lint".to_owned(),
                     content_digest: dig,
                     enabled: true,
-                }],
-                &[SkillBinding {
-                    target: SkillBindingTarget::Bot(bot),
-                    skill_name: "lint".to_owned(),
-                    content_digest: dig,
-                    enabled: !bot_suppress,
-                }],
-                &[m],
-            );
-            prop_assert_eq!(eff.is_empty(), bot_suppress);
+                },
+                SkillBinding {
+                    target: SkillBindingTarget::Global,
+                    skill_name: "ws_lint".to_owned(),
+                    content_digest: dig_ws,
+                    enabled: true,
+                },
+            ];
+            let bot_bindings = [SkillBinding {
+                target: SkillBindingTarget::Bot(bot_a),
+                skill_name: "lint".to_owned(),
+                content_digest: dig,
+                enabled: !bot_suppress,
+            }];
+            let manifests = [m_global, m_ws];
+            let eff_a = resolve_effective_skills(&ctx_a, &globals, &bot_bindings, &manifests);
+            prop_assert_eq!(eff_a.iter().any(|e| e.skill_name == "lint"), !bot_suppress);
+            prop_assert!(eff_a.iter().any(|e| e.skill_name == "ws_lint"));
+
+            // Bot(A) suppression NEVER affects Bot(B), and ws_a manifest NEVER leaks to ws_b
+            let eff_b = resolve_effective_skills(&ctx_b, &globals, &bot_bindings, &manifests);
+            prop_assert!(eff_b.iter().any(|e| e.skill_name == "lint"));
+            prop_assert!(!eff_b.iter().any(|e| e.skill_name == "ws_lint"));
         }
 
         let verdict = evaluate_hook_exit(exit_code, timed_out, HookExitPolicy::FailClosed);
@@ -1122,8 +1319,8 @@ proptest! {
 
 proptest! {
     #![proptest_config(fixed_config(9))]
-    /// W15-P09: Exact 2.5x SQLite snapshot precheck, signature-gated UpgradeFsm, and
-    /// strict fail-closed RecoveryReducer precedence.
+    /// W15-P09: Exact 2.5x SQLite snapshot precheck, signature- and timeout-gated
+    /// UpgradeFsm, and strict fail-closed RecoveryReducer precedence.
     #[test]
     fn w15_p09_snapshot_precheck_upgrade_fsm_and_recovery_precedence(
         main_db_bytes in 0u64..10_000_000,
@@ -1132,6 +1329,7 @@ proptest! {
         sig_valid in any::<bool>(),
         digest_valid in any::<bool>(),
         gate_ready in any::<bool>(),
+        commit_delay_ms in 10u64..2_000,
         phase_choice in checkpoint_phase_strategy(),
         attempt_count in 0u8..5,
         max_attempts in 0u8..5,
@@ -1212,13 +1410,23 @@ proptest! {
                 prop_assert!(started.is_ok());
                 if gate_ready {
                     prop_assert!(fsm.step(UpgradeEvent::ActivationGateReady, LogicalTime::new(40)).is_ok());
-                    prop_assert!(fsm.step(UpgradeEvent::Commit, LogicalTime::new(50)).is_ok());
+                }
+                let commit_ts = 30u64.saturating_add(commit_delay_ms);
+                let commit_res = fsm.step(UpgradeEvent::Commit, LogicalTime::new(commit_ts));
+                if commit_delay_ms >= 1_000 {
+                    // Timeout enforced on Commit even without preceding Tick
+                    prop_assert!(commit_res.is_ok());
+                    let timed_out = matches!(
+                        fsm.phase(),
+                        UpgradePhase::RolledBack { reason: UpgradeRollbackReason::TrialTimedOut { .. }, .. }
+                    );
+                    prop_assert!(timed_out, "commit past trial timeout must roll back");
+                    prop_assert_eq!(fsm.current_version(), "1.0.0");
+                } else if gate_ready {
+                    prop_assert!(commit_res.is_ok());
                     prop_assert_eq!(fsm.current_version(), "2.0.0");
                 } else {
-                    prop_assert_eq!(
-                        fsm.step(UpgradeEvent::Commit, LogicalTime::new(50)),
-                        Err(UpgradeError::ActivationGateNotReady)
-                    );
+                    prop_assert_eq!(commit_res, Err(UpgradeError::ActivationGateNotReady));
                     prop_assert_eq!(fsm.current_version(), "1.0.0");
                 }
             }

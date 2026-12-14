@@ -9,7 +9,7 @@
 //!   Git hook): causes arbitrary unreviewed code execution.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::auth::{
     AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
@@ -637,20 +637,62 @@ pub struct HookSnapshot {
     pub identity: FileIdentity,
 }
 
-/// Inventory of discovered repository hooks to evaluate before `git push` or worktree setup.
+/// Validated inventory of discovered repository hooks to evaluate before `git push` or worktree setup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HookInventory {
-    pub hooks: Vec<HookSnapshot>,
+    hooks: Vec<HookSnapshot>,
 }
 
 impl HookInventory {
+    /// Constructs a validated [`HookInventory`], rejecting empty/whitespace `relative_label`s
+    /// and duplicate `relative_label`s.
+    pub fn new(hooks: Vec<HookSnapshot>) -> Result<Self, HookGateError> {
+        let mut seen_labels: BTreeSet<String> = BTreeSet::new();
+        let mut normalized = Vec::with_capacity(hooks.len());
+        for mut hook in hooks {
+            let trimmed = hook.relative_label.trim();
+            if trimmed.is_empty() {
+                return Err(HookGateError::EmptyHookLabel { kind: hook.kind });
+            }
+            let owned = trimmed.to_owned();
+            if !seen_labels.insert(owned.clone()) {
+                return Err(HookGateError::DuplicateHookEntry {
+                    kind: hook.kind,
+                    relative_label: owned,
+                });
+            }
+            hook.relative_label = owned;
+            normalized.push(hook);
+        }
+        Ok(Self { hooks: normalized })
+    }
+
     #[must_use]
-    pub const fn new(hooks: Vec<HookSnapshot>) -> Self {
-        Self { hooks }
+    pub const fn empty() -> Self {
+        Self { hooks: Vec::new() }
+    }
+
+    #[must_use]
+    pub fn hooks(&self) -> &[HookSnapshot] {
+        &self.hooks
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.hooks.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.hooks.len()
     }
 
     /// Computes a deterministic, order-independent SHA-256 digest over sorted
     /// `(kind, relative_label, device_id, inode, sha256)` tuples.
+    ///
+    /// Display-only `preview_summary` text is intentionally excluded from the digest so
+    /// approval binding stays strictly tied to filesystem TOCTOU identity (`device_id`,
+    /// `inode`, `sha256`) and hook label/kind regardless of input ordering.
     #[must_use]
     pub fn combined_digest(&self) -> ContentDigest {
         let mut entries: Vec<(u8, &str, u64, u64, [u8; 32])> = self
@@ -689,10 +731,13 @@ pub enum HookGateDecision {
     PendingHumanApproval { combined_digest: ContentDigest },
 }
 
-/// Errors produced when binding a human approval to a [`HookInventory`].
+/// Errors produced when constructing a [`HookInventory`] or binding a human approval.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookGateError {
     EmptyInventory,
+    EmptyHookLabel {
+        kind: HookKind,
+    },
     DuplicateHookEntry {
         kind: HookKind,
         relative_label: String,
@@ -708,6 +753,9 @@ impl fmt::Display for HookGateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyInventory => f.write_str("cannot approve empty hook inventory"),
+            Self::EmptyHookLabel { kind } => {
+                write!(f, "hook entry of kind {kind:?} must have a non-empty relative_label")
+            }
             Self::DuplicateHookEntry {
                 kind,
                 relative_label,
@@ -732,6 +780,10 @@ impl From<AuthError> for HookGateError {
 /// Fail-closed pre-execution TOCTOU verification errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookVerifyError {
+    ApprovalNotYetValid {
+        now: LogicalTime,
+        approved_at: LogicalTime,
+    },
     ApprovalExpired {
         now: LogicalTime,
         expires_at: LogicalTime,
@@ -760,6 +812,9 @@ pub enum HookVerifyError {
 impl fmt::Display for HookVerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ApprovalNotYetValid { now, approved_at } => {
+                write!(f, "hook approval not yet valid (now={now} < approved_at={approved_at})")
+            }
             Self::ApprovalExpired { now, expires_at } => {
                 write!(f, "hook approval expired at {expires_at} (now={now})")
             }
@@ -894,13 +949,23 @@ impl PushHookGate {
         })
     }
 
-    /// Re-verifies monotonic TTL, exact hook set, and `(device_id, inode, sha256)` on every
-    /// hook immediately before execution (fail-closed against TOCTOU swaps).
+    /// Re-verifies monotonic validity `[approved_at, expires_at]`, exact hook set
+    /// (order-independent over `(kind, relative_label)`), and `(device_id, inode, sha256)` on
+    /// every hook immediately before execution (fail-closed against TOCTOU swaps).
+    ///
+    /// Display-only `preview_summary` is intentionally excluded from identity matching, matching
+    /// [`HookInventory::combined_digest`].
     pub fn verify_before_exec(
         approval: &PushHookApproval,
         observed_hooks: &[HookSnapshot],
         now: LogicalTime,
     ) -> Result<(), HookVerifyError> {
+        if now < approval.approved_at {
+            return Err(HookVerifyError::ApprovalNotYetValid {
+                now,
+                approved_at: approval.approved_at,
+            });
+        }
         if now > approval.expires_at {
             return Err(HookVerifyError::ApprovalExpired {
                 now,
@@ -909,8 +974,16 @@ impl PushHookGate {
         }
 
         let mut observed_map = BTreeMap::new();
+        let mut seen_labels = BTreeSet::new();
         for hook in observed_hooks {
-            let key = (hook.kind, hook.relative_label.clone());
+            let trimmed = hook.relative_label.trim();
+            if trimmed.is_empty() || !seen_labels.insert(trimmed) {
+                return Err(HookVerifyError::InventoryMismatch {
+                    expected_count: approval.expected_hooks.len(),
+                    observed_count: observed_hooks.len(),
+                });
+            }
+            let key = (hook.kind, trimmed.to_owned());
             if observed_map.insert(key, hook.identity).is_some() {
                 return Err(HookVerifyError::InventoryMismatch {
                     expected_count: approval.expected_hooks.len(),
@@ -1044,7 +1117,30 @@ mod tests {
                 sha256: sha256(b"#!/bin/sh\ncargo test\n"),
             },
         };
-        let inventory = HookInventory::new(vec![hook_a.clone()]);
+        let inventory = HookInventory::new(vec![hook_a.clone()])?;
+
+        // Empty and duplicate relative_labels rejected at HookInventory::new
+        let empty_label = HookSnapshot {
+            relative_label: "   ".to_owned(),
+            ..hook_a.clone()
+        };
+        assert_eq!(
+            HookInventory::new(vec![empty_label]),
+            Err(HookGateError::EmptyHookLabel {
+                kind: HookKind::PrePush,
+            })
+        );
+        let dup_other_kind = HookSnapshot {
+            kind: HookKind::PostCheckout,
+            ..hook_a.clone()
+        };
+        assert_eq!(
+            HookInventory::new(vec![hook_a.clone(), dup_other_kind]),
+            Err(HookGateError::DuplicateHookEntry {
+                kind: HookKind::PostCheckout,
+                relative_label: ".git/hooks/pre-push".to_owned(),
+            })
+        );
 
         // Disabled by user -> -c core.hooksPath=/dev/null
         assert_eq!(
@@ -1082,9 +1178,24 @@ mod tests {
             min_revocation_epoch: 1,
         };
         let approval = PushHookGate::approve_hooks(&inventory, permit, &verifier, &ctx, 50)?;
+        assert_eq!(approval.approved_at(), LogicalTime::new(20));
         assert_eq!(approval.expires_at(), LogicalTime::new(70));
 
-        // Exact match succeeds on boundary
+        // Presented before approved_at rejected with ApprovalNotYetValid
+        assert_eq!(
+            PushHookGate::verify_before_exec(
+                &approval,
+                std::slice::from_ref(&hook_a),
+                LogicalTime::new(19),
+            ),
+            Err(HookVerifyError::ApprovalNotYetValid {
+                now: LogicalTime::new(19),
+                approved_at: LogicalTime::new(20),
+            })
+        );
+
+        // Exact match succeeds on both lower and upper boundaries
+        assert!(PushHookGate::verify_before_exec(&approval, std::slice::from_ref(&hook_a), LogicalTime::new(20)).is_ok());
         assert!(PushHookGate::verify_before_exec(&approval, std::slice::from_ref(&hook_a), LogicalTime::new(70)).is_ok());
 
         // Expired at 71
