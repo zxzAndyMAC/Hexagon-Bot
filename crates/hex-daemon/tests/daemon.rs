@@ -240,10 +240,14 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
         client.request(&Request::Start(f, Mode::Restricted))?,
         Reply::Rejected
     ));
-    assert!(matches!(
-        client.request(&Request::Start(f, Mode::LocalUser))?,
-        Reply::Ok
-    ));
+    assert!(
+        matches!(
+            client.request(&Request::Start(f, Mode::LocalUser))?,
+            Reply::Ok
+        ),
+        "dispatch {:?}",
+        fs::read_to_string(dir.join("logs/global/current.jsonl"))
+    );
     let Reply::Started(next) = client.request(&Request::Switch(f, Switch::RateLimited))? else {
         return Err("switch".into());
     };
@@ -538,6 +542,25 @@ fn switchback_requires_context_receipt_and_matches_watermark() -> Test {
     let Reply::Started(b) = c.request(&Request::Switch(a, Switch::RateLimited))? else {
         return Err("switch".into());
     };
+    // A delayed duplicate is idempotent only for the exact original fence.
+    assert!(matches!(
+        c.request(&Request::Receipt(a, action, [3; 32]))?,
+        Reply::Ok
+    ));
+    for stale in [
+        Request::Receipt(a, action, [4; 32]),
+        Request::Receipt(b, action, [3; 32]),
+        Request::Receipt(
+            hex_daemon::store::Fence {
+                bot: hex_daemon::ids::BotId::fresh(),
+                ..a
+            },
+            action,
+            [3; 32],
+        ),
+    ] {
+        assert!(matches!(c.request(&stale)?, Reply::Rejected));
+    }
     c.delta(b, "answer-b")?;
     let expected = format!(
         "\"completed_tool_receipts\":{}\n\"identity_header\":{}\n\"digest_through_seq\":4\n\"messages\":[[2,\"question-a\"],[4,\"answer-b\"]]\n\"through\":5",
@@ -651,10 +674,11 @@ fn import_failure_or_missing_extension_never_grants_a_synced_binding() -> Test {
         else {
             return Err("open".into());
         };
-        assert!(matches!(
-            c.request(&Request::Start(a, Mode::LocalUser))?,
-            Reply::Ok
-        ));
+        assert!(
+            matches!(c.request(&Request::Start(a, Mode::LocalUser))?, Reply::Ok),
+            "dispatch {:?}",
+            fs::read_to_string(tmp.path().join("run").join("logs/global/current.jsonl"))
+        );
         if fault == "unsupported" {
             fs::write(tmp.path().join("no-extension"), "")?;
         }
@@ -699,10 +723,14 @@ fn managed_group_restore_does_not_disclose_peer_context() -> Test {
     let Reply::Started(right) = c.request(&Request::Begin(s.try_into()?, b.bot))? else {
         return Err("right".into());
     };
-    assert!(matches!(
-        c.request(&Request::Start(left, Mode::LocalUser))?,
-        Reply::Ok
-    ));
+    assert!(
+        matches!(
+            c.request(&Request::Start(left, Mode::LocalUser))?,
+            Reply::Ok
+        ),
+        "dispatch {:?}",
+        fs::read_to_string(tmp.path().join("run").join("logs/global/current.jsonl"))
+    );
     c.delta(left, "question-a")?;
     c.delta(right, "hidden-peer")?;
     let Reply::Started(next) = c.request(&Request::Switch(left, Switch::RateLimited))? else {
@@ -1016,10 +1044,13 @@ fn cleanup_barrier_survives_retry_rebind_and_reopen_until_confirmed() -> Test {
     let Reply::Started(a) = c.request(&Request::Workspace { backends })? else {
         return Err("open".into());
     };
-    assert!(matches!(
-        c.request(&Request::Start(a, Mode::LocalUser))?,
-        Reply::Ok
-    ));
+    let started = c.request(&Request::Start(a, Mode::LocalUser))?;
+    assert!(
+        matches!(started, Reply::Ok),
+        "Start {:?}, {:?}",
+        serde_json::to_value(started)?,
+        fs::read_to_string(tmp.path().join("run/logs/global/current.jsonl"))
+    );
     let wire = serde_json::to_value(c.request(&Request::Switch(a, Switch::RateLimited))?)?;
     let next: Fence = serde_json::from_value(wire["CleanupPending"].clone())?;
     let retry = |c: &mut Client| -> Test {
@@ -1266,5 +1297,92 @@ fn rejection_of_a_joined_payload_returns_each_ordinal_once() -> Test {
         assert_eq!(ack.deltas, [ordinal]);
         assert_eq!(ack.committed, seq);
     }
+    Ok(())
+}
+
+#[test]
+fn concurrent_cold_start_has_bounded_initialize_budget() -> Test {
+    let h = root()?;
+    common::compile_agent(h.path(), "agy")?;
+    let (mut p, path) = launch(&h.path().join("run"))?;
+    let key = AppKey::new([6; 32]);
+    let mut peer = Client::connect(&path, &key)?;
+    let mut c = Client::connect(&path, &key)?;
+    let backends = bind_pair(&mut c)?;
+    let Reply::Started(a) = c.request(&Request::Workspace { backends })? else {
+        return Err("open".into());
+    };
+    // Bound the whole Start latency from the client, including first exec.
+    // Sleeping inside the child stacks an uncontrolled OS delay on the case.
+    fs::write(h.path().join("hold-initialize"), "")?;
+    let at = Instant::now();
+    let start = std::thread::spawn(move || {
+        c.request(&Request::Start(a, hex_daemon::platform::Mode::LocalUser))
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(matches!(
+        peer.ping(ClientFrame::Ping { seq: 1 })?,
+        ServerFrame::Pong { seq: 1, .. }
+    ));
+    assert!(!start.is_finished());
+    std::thread::sleep(Duration::from_millis(2250).saturating_sub(at.elapsed()));
+    assert!(!start.is_finished());
+    fs::remove_file(h.path().join("hold-initialize"))?;
+    let reply = start.join().map_err(|_| "worker")??;
+    assert!(
+        matches!(reply, Reply::Ok),
+        "Start {:?} at {:?}, {:?}",
+        serde_json::to_value(reply)?,
+        at.elapsed(),
+        fs::read_to_string(h.path().join("run/logs/global/current.jsonl"))
+    );
+    assert!(at.elapsed() < Duration::from_secs(3));
+    peer.request(&Request::Shutdown)?;
+    assert!(p.child.wait()?.success());
+    Ok(())
+}
+#[test]
+fn dispatch_failure_distinguishes_timeout_eof_and_recheck() -> Test {
+    use hex_daemon::platform::Mode;
+    let h = root()?;
+    common::compile_agent(h.path(), "agy")?;
+    let dir = h.path().join("run");
+    let (mut p, path) = launch(&dir)?;
+    let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
+    let backends = bind_pair(&mut c)?;
+    let Reply::Started(a) = c.request(&Request::Workspace { backends })? else {
+        return Err("open".into());
+    };
+    for (stage, class) in [
+        ("initialize", "eof"),
+        ("initialize", "timeout"),
+        ("recheck", "denied"),
+    ] {
+        match class {
+            "eof" => fs::write(h.path().join("exit-early"), "")?,
+            "timeout" => {
+                fs::remove_file(h.path().join("exit-early"))?;
+                fs::write(h.path().join("initialize-delay"), "4500")?;
+            }
+            _ => fs::set_permissions(
+                h.path().join(".local/bin/agy"),
+                fs::Permissions::from_mode(0o600),
+            )?,
+        }
+        assert!(matches!(
+            c.request(&Request::Start(a, Mode::LocalUser))?,
+            Reply::Rejected
+        ));
+        let data = fs::read_to_string(dir.join("logs/global/current.jsonl"))?;
+        let last: serde_json::Value = serde_json::from_str(data.lines().last().ok_or("log")?)?;
+        assert_eq!(last["phase"], stage);
+        assert_eq!(last["failure"], class, "{last}");
+        assert!(last["elapsed_us"].as_u64().is_some_and(|v| v > 0));
+        assert!(
+            !data.contains("agy") && !data.contains("protocolVersion") && !data.contains("/tmp")
+        );
+    }
+    c.request(&Request::Shutdown)?;
+    assert!(p.child.wait()?.success());
     Ok(())
 }

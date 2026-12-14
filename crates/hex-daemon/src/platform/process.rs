@@ -309,6 +309,12 @@ impl Host<'_> {
         if mode != Mode::LocalUser {
             return Err(Error::Denied);
         }
+        let mark = |phase| {
+            if let Some(startup) = self.startup {
+                startup.mark(phase)
+            }
+        };
+        mark(super::Phase::Recheck);
         agent.recheck()?;
         let mut cmd = command(agent.path());
         cmd.stderr(Stdio::null())
@@ -324,6 +330,7 @@ impl Host<'_> {
             }
             Agent::Codex | Agent::Claude => {}
         }
+        mark(super::Phase::Consume);
         self.gate
             .consume(self.session, agent.id(), Op::Run, permit)?;
         if let Some(bytes) = secret {
@@ -342,6 +349,7 @@ impl Host<'_> {
             }])
             .map_err(|_| Error::Denied)?;
         }
+        mark(super::Phase::Spawn);
         let mut run = RunRef::launch(&mut cmd, false)?;
         run.credential_pipe = secret.is_some();
         Ok(run)

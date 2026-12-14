@@ -11,12 +11,18 @@ pub fn validate(text: &str) -> Result<()> {
     {
         return Err(Error::Denied);
     }
+    hex_core::SecretRedactor::new()
+        .inspect(text)
+        .map_err(|_| Error::Denied)?;
     let lower = text.to_uppercase().to_lowercase();
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
     if [
         "token",
         "password",
         "passphrase",
+        "oauth",
+        "keychain",
+        "refresh_token",
         "glpat-",
         "gho_",
         "ghs_",

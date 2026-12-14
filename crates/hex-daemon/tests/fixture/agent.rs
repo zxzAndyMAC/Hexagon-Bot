@@ -36,6 +36,21 @@ fn main() -> io::Result<()> {
     } else {
         let mut lines = io::stdin().lock().lines();
         if let Some(Ok(request)) = lines.next() {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::path::Path::new("hold-initialize").exists() {
+                if std::time::Instant::now() >= limit {
+                    return Err(io::Error::other("test barrier"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if let Ok(ms) = std::fs::read_to_string("initialize-delay") {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    ms.parse::<u64>().map_err(io::Error::other)?.min(5000),
+                ));
+            }
+            if std::path::Path::new("exit-early").exists() {
+                return Ok(());
+            }
             if request.contains("verify-pipe") || std::path::Path::new("verify-pipe").exists() {
                 use std::io::Read;
                 let mut synthetic = [0; 3];

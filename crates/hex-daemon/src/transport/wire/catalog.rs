@@ -1,0 +1,332 @@
+use super::*;
+use std::collections::HashSet;
+
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wire_records(kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,
+         PRIMARY KEY(kind,id));
+         CREATE TABLE IF NOT EXISTS wire_drivers(name TEXT PRIMARY KEY,id TEXT UNIQUE NOT NULL);")?;
+    if db.query_row("SELECT count(*) FROM wire_drivers", [], |r| {
+        r.get::<_, i64>(0)
+    })? == 0
+    {
+        let mut slots = vec![];
+        for name in ["offline", "backup"] {
+            let backend_id = BackendId::new(fresh());
+            db.execute(
+                "INSERT INTO wire_drivers VALUES(?,?)",
+                [name, backend_id.as_str()],
+            )?;
+            slots.push(FallbackSlot {
+                backend_id,
+                model_id: format!("demo-{name}"),
+                effort: None,
+                permission_profile: None,
+                health: FallbackSlotHealth::Ready,
+            });
+        }
+        let chain_id = save_chain(db, None, "Offline demo".into(), true, slots)?.chain_id;
+        save_bot(
+            db,
+            None,
+            "Offline demo".into(),
+            "accent".into(),
+            "Offline local text analysis".into(),
+            chain_id,
+            ToolPermissionProfile::ReadOnly,
+        )?;
+    }
+    Ok(())
+}
+pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
+    Ok(match q {
+        Q::ListBots => R::BotList {
+            bots: Bot::all(db)?,
+        },
+        Q::GetBot { bot_id } => R::BotDetail {
+            bot: Bot::get(db, &bot_id)?,
+        },
+        Q::ListGroups => R::GroupList {
+            groups: Group::all(db)?,
+        },
+        Q::GetGroup { group_id } => R::GroupDetail {
+            group: Group::get(db, &group_id)?,
+        },
+        Q::ListFallbackChains => R::FallbackChainList {
+            chains: FallbackChain::all(db)?,
+        },
+        _ => return Err(Error::Rpc(ErrorCode::Unsupported)),
+    })
+}
+fn estimate(text: &str) -> u32 {
+    (text.chars().count() as u32).div_ceil(4)
+}
+fn soul(markdown: String, old: Option<&Soul>) -> Result<Soul> {
+    clean(&markdown)?;
+    Ok(Soul {
+        estimated_tokens: estimate(&markdown),
+        markdown,
+        soul_rev: old
+            .map_or(SafeU64::ZERO, |s| s.soul_rev)
+            .checked_add(1)
+            .ok_or(Error::Invalid)?,
+        updated_at_ms: now()?,
+    })
+}
+fn label(s: &str) -> Result<()> {
+    valid(s.len() <= 128)?;
+    clean(s)
+}
+pub(super) fn save_bot(
+    db: &Connection,
+    id: Option<BotId>,
+    display_name: String,
+    color_token: String,
+    markdown: String,
+    fallback_chain_id: FallbackChainId,
+    tool_permissions: ToolPermissionProfile,
+) -> Result<Bot> {
+    label(&display_name)?;
+    label(&color_token)?;
+    let old = id.as_ref().map(|i| Bot::get(db, i)).transpose()?;
+    let chain = FallbackChain::get(db, &fallback_chain_id)?;
+    require(
+        chain.shared
+            || !Bot::all(db)?.iter().any(|b| {
+                b.fallback_chain_id == fallback_chain_id && Some(&b.bot_id) != id.as_ref()
+            }),
+    )?;
+    let ts = now()?;
+    let bot = Bot {
+        bot_id: id.unwrap_or_else(|| BotId::new(fresh())),
+        display_name,
+        color_token,
+        soul: soul(markdown, old.as_ref().map(|b| &b.soul))?,
+        fallback_chain_id,
+        tool_permissions,
+        created_at_ms: old.map_or(ts, |b| b.created_at_ms),
+        updated_at_ms: ts,
+    };
+    bot.save(db)?;
+    Ok(bot)
+}
+pub(super) fn save_chain(
+    db: &Connection,
+    id: Option<FallbackChainId>,
+    name: String,
+    shared: bool,
+    slots: Vec<FallbackSlot>,
+) -> Result<FallbackChain> {
+    label(&name)?;
+    valid((1..=32).contains(&slots.len()))?;
+    if let Some(id) = &id {
+        FallbackChain::get(db, id)?;
+        require(
+            shared
+                || Bot::all(db)?
+                    .iter()
+                    .filter(|b| &b.fallback_chain_id == id)
+                    .count()
+                    <= 1,
+        )?;
+    }
+    let mut seen = HashSet::new();
+    for s in &slots {
+        valid(seen.insert((&s.backend_id, &s.model_id)))?;
+        valid(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wire_drivers WHERE id=?)",
+            [s.backend_id.as_str()],
+            |r| r.get(0),
+        )?)?;
+        label(&s.model_id)?;
+        for x in [&s.effort, &s.permission_profile].into_iter().flatten() {
+            label(x)?;
+        }
+    }
+    let chain = FallbackChain {
+        chain_id: id.unwrap_or_else(|| FallbackChainId::new(fresh())),
+        name,
+        shared,
+        slots,
+        updated_at_ms: now()?,
+    };
+    chain.save(db)?;
+    Ok(chain)
+}
+pub(super) fn save_group(
+    db: &Connection,
+    id: Option<GroupId>,
+    display_name: String,
+    color_token: String,
+    member_bot_ids: Vec<BotId>,
+    policy: GroupPolicy,
+) -> Result<Group> {
+    label(&display_name)?;
+    label(&color_token)?;
+    let n = member_bot_ids.len();
+    valid(
+        (1..=32).contains(&n)
+            && policy.max_bot_hops > 0
+            && member_bot_ids.iter().collect::<HashSet<_>>().len() == n,
+    )?;
+    match &policy.routing_mode {
+        GroupRoutingMode::SmartRoute { max_active_bots } => valid(*max_active_bots > 0)?,
+        GroupRoutingMode::LeadBot { lead_bot_id } => valid(member_bot_ids.contains(lead_bot_id))?,
+        GroupRoutingMode::MentionOnly => {}
+    }
+    for b in &member_bot_ids {
+        Bot::get(db, b)?;
+    }
+    let old = id.as_ref().map(|i| Group::get(db, i)).transpose()?;
+    if let Some(i) = &id {
+        require(!SessionSummary::all(db)?.iter().any(|s| {
+            s.is_running && matches!(&s.target,SessionTarget::GroupChat{group_id} if group_id==i)
+        }))?;
+    }
+    let ts = now()?;
+    let group = Group {
+        group_id: id.unwrap_or_else(|| GroupId::new(fresh())),
+        display_name,
+        color_token,
+        member_bot_ids,
+        policy,
+        created_at_ms: old.map_or(ts, |g| g.created_at_ms),
+        updated_at_ms: ts,
+    };
+    group.save(db)?;
+    Ok(group)
+}
+pub(super) fn command(db: &Connection, c: C) -> Result<A> {
+    Ok(match c {
+        C::UpsertBot {
+            bot_id,
+            display_name,
+            color_token,
+            soul_markdown,
+            fallback_chain_id,
+            tool_permissions,
+        } => A::BotSaved {
+            bot: save_bot(
+                db,
+                bot_id,
+                display_name,
+                color_token,
+                soul_markdown,
+                fallback_chain_id,
+                tool_permissions,
+            )?,
+        },
+        C::UpsertGroup {
+            group_id,
+            display_name,
+            color_token,
+            member_bot_ids,
+            policy,
+        } => A::GroupSaved {
+            group: save_group(
+                db,
+                group_id,
+                display_name,
+                color_token,
+                member_bot_ids,
+                policy,
+            )?,
+        },
+        C::UpsertFallbackChain {
+            chain_id,
+            name,
+            shared,
+            slots,
+        } => A::FallbackChainSaved {
+            chain: save_chain(db, chain_id, name, shared, slots)?,
+        },
+        C::DeleteFallbackChain { chain_id } => {
+            require(
+                !Bot::all(db)?
+                    .iter()
+                    .any(|b| b.fallback_chain_id == chain_id),
+            )?;
+            FallbackChain::remove(db, &chain_id)?;
+            A::FallbackChainDeleted { chain_id }
+        }
+        C::DeleteGroup { group_id } => {
+            require(!SessionSummary::all(db)?.iter().any(
+                |s| matches!(&s.target,SessionTarget::GroupChat{group_id:id} if *id==group_id),
+            ))?;
+            Group::remove(db, &group_id)?;
+            A::GroupDeleted { group_id }
+        }
+        C::DeleteBot { bot_id } => {
+            require(
+                !Group::all(db)?
+                    .iter()
+                    .any(|g| g.member_bot_ids.contains(&bot_id))
+                    && !SessionSummary::all(db)?.iter().any(
+                        |s| matches!(&s.target,SessionTarget::DirectBot{bot_id:id} if *id==bot_id),
+                    ),
+            )?;
+            Bot::remove(db, &bot_id)?;
+            A::BotDeleted { bot_id }
+        }
+        C::UpdateBotSoul {
+            bot_id,
+            expected_soul_rev,
+            markdown,
+        } => {
+            let mut bot = Bot::get(db, &bot_id)?;
+            require(bot.soul.soul_rev == expected_soul_rev)?;
+            bot.soul = soul(markdown, Some(&bot.soul))?;
+            bot.updated_at_ms = bot.soul.updated_at_ms;
+            bot.save(db)?;
+            A::BotSoulUpdated {
+                bot_id,
+                soul: bot.soul,
+            }
+        }
+        C::PolishBotSoul { bot_id, mode } => {
+            let base = Bot::get(db, &bot_id)?.soul;
+            let proposed_markdown = match mode {
+                SoulPolishMode::Condense => base
+                    .markdown
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                SoulPolishMode::Clarify => base
+                    .markdown
+                    .lines()
+                    .map(|s| format!("- {}", s.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                SoulPolishMode::CustomInstruction { .. } => return Err(Error::Exhausted),
+            };
+            clean(&proposed_markdown)?;
+            A::BotSoulPolished {
+                result: SoulPolishResult {
+                    bot_id,
+                    base_soul_rev: base.soul_rev,
+                    diff_preview: format!("- {}\n+ {}", base.markdown, proposed_markdown),
+                    estimated_tokens_before: base.estimated_tokens,
+                    estimated_tokens_after: estimate(&proposed_markdown),
+                    proposed_markdown,
+                },
+            }
+        }
+        _ => return Err(Error::Rpc(ErrorCode::Unsupported)),
+    })
+}
+pub(super) fn demo_slots(db: &Connection) -> Result<Vec<FallbackSlot>> {
+    let mut stmt = db.prepare(
+        "SELECT name,id FROM wire_drivers WHERE name IN ('offline','backup') ORDER BY rowid",
+    )?;
+    Ok(stmt
+        .query_map([], |r| {
+            Ok(FallbackSlot {
+                backend_id: BackendId::new(r.get::<_, String>(1)?),
+                model_id: format!("demo-{}", r.get::<_, String>(0)?),
+                effort: None,
+                permission_profile: None,
+                health: FallbackSlotHealth::Ready,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}

@@ -299,3 +299,12 @@ impl AgentRef {
         Ok(())
     }
 }
+impl AgentRef {
+    pub(crate) fn fingerprint(&self) -> String {
+        self.pin
+            .fingerprint
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}

@@ -1,0 +1,528 @@
+//! Only the scheduler owns live FSMs. A transition works on a copy, published
+//! after the writer commits. Driver ticks never run under a socket lock.
+use super::*;
+use crate::transport::logs::{Component, Logs};
+use hex_core::{self as core, DecisionInput as Input, DomainEffect as Effect, LogicalTime};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+mod driver;
+mod handoff;
+type Lanes = HashMap<TurnId, Lane>;
+type Job = (C, mpsc::SyncSender<Result<A>>);
+pub(in crate::transport) struct Engine {
+    queue: Option<mpsc::SyncSender<Job>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.queue.take();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+impl Engine {
+    pub(in crate::transport) fn new(
+        store: Store,
+        changes: Changes,
+        logs: Logs,
+        ledger: crate::telemetry_store::Telemetry,
+    ) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Job>(64);
+        let worker = thread::Builder::new()
+            .name("offline-driver".into())
+            .spawn(move || {
+                let mut lanes = Lanes::new();
+                loop {
+                    let deadline = lanes.values().map(|l| l.due).min();
+                    let msg = match deadline {
+                        Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+                        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    };
+                    match msg {
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok((cmd, response)) => {
+                            let mut staged = lanes.clone();
+                            let result = store
+                                .db
+                                .write(move |db| {
+                                    let ack = apply(db, &mut staged, cmd)?;
+                                    Ok((ack, staged))
+                                })
+                                .map(|(ack, next)| {
+                                    lanes = next;
+                                    changes.notify();
+                                    ack
+                                });
+                            let _ = response.send(result);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    let now = Instant::now();
+                    let ready: Vec<_> = lanes
+                        .iter()
+                        .filter(|(_, l)| l.due <= now)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in ready {
+                        let Some(mut lane) = lanes.get(&id).cloned() else {
+                            continue;
+                        };
+                        let enabled = logs.enabled();
+                        let started = Instant::now();
+                        match store.db.write(move |db| {
+                            lane.advance(db)?;
+                            let s = if enabled {
+                                Some(SessionSummary::get(db, &lane.active.session_id)?)
+                            } else {
+                                None
+                            };
+                            Ok((lane, s))
+                        }) {
+                            Ok((lane, s)) => {
+                                if let Some(s) = s {
+                                    logs.trace(
+                                        if lane.pending.is_some() {
+                                            Component::Switchover
+                                        } else {
+                                            Component::Turn
+                                        },
+                                        started.elapsed(),
+                                        Some(&s),
+                                        Some(&lane.active.summary),
+                                    );
+                                }
+                                if lane.sent.is_some() || lane.pending.is_some() {
+                                    usage::notify(&store, &ledger);
+                                }
+                                if lane.state.is_terminal()
+                                    || lane.active.summary.state
+                                        == TurnState::PausedUnknownSideEffect
+                                {
+                                    lanes.remove(&id);
+                                } else {
+                                    lanes.insert(id, lane);
+                                }
+                                changes.notify();
+                            }
+                            Err(error) => {
+                                // Never repeat a driver step after a failed commit. If even
+                                // the failure cannot be recorded, restart recovery owns it.
+                                if let Some(mut lane) = lanes.remove(&id) {
+                                    let failed = store.db.write(move |db| {
+                                        let saved = Active::get(db, &id)?;
+                                        require(
+                                            saved.session_id == lane.active.session_id
+                                                && saved.summary == lane.active.summary,
+                                        )?;
+                                        lane.failed(db, code(error))
+                                    });
+                                    if failed.is_ok() {
+                                        changes.notify();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            queue: Some(tx),
+            worker: Some(worker),
+        })
+    }
+    pub(super) fn command(&self, c: C) -> Result<A> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.queue
+            .as_ref()
+            .ok_or(Error::Stopped)?
+            .send((c, tx))
+            .map_err(|_| Error::Stopped)?;
+        rx.recv().map_err(|_| Error::Stopped)?
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Active {
+    turn_id: TurnId,
+    session_id: SessionId,
+    summary: TurnSummary,
+}
+record!(Active, TurnId, turn_id);
+pub(super) fn active(db: &Connection, id: &SessionId) -> Result<Vec<TurnSummary>> {
+    Ok(Active::all(db)?
+        .into_iter()
+        .filter(|a| &a.session_id == id)
+        .map(|a| a.summary)
+        .collect())
+}
+impl Active {
+    fn emit(&self, db: &Connection, event: impl FnOnce(SafeU64) -> StreamDeltaEvent) -> Result<()> {
+        streams::emit(
+            db,
+            &StreamTopic::SessionTimeline {
+                session_id: self.session_id.clone(),
+            },
+            |seq| StreamPayload::SessionDelta { delta: event(seq) },
+        )?;
+        Ok(())
+    }
+    fn finish(&self, db: &Connection) -> Result<SessionSummary> {
+        Active::remove(db, &self.turn_id)?;
+        let mut s = SessionSummary::get(db, &self.session_id)?;
+        s.is_running = !active(db, &self.session_id)?.is_empty();
+        s.save(db)?;
+        Ok(s)
+    }
+    fn cancelled(&self, db: &Connection) -> Result<()> {
+        self.finish(db)?;
+        self.emit(db, |seq| StreamDeltaEvent::TurnCancelled {
+            session_id: self.session_id.clone(),
+            turn_id: self.turn_id.clone(),
+            bot_id: self.summary.bot_id.clone(),
+            attempt_epoch: self.summary.attempt_epoch,
+            seq,
+            cleanup: ProcessCleanupStatus::Confirmed,
+        })
+    }
+}
+pub(super) fn recover(db: &Connection) -> Result<()> {
+    // The offline driver owns no OS processes. Never resend an interrupted
+    // message or turn a persisted unknown action into successful cleanup.
+    for a in Active::all(db)? {
+        if a.summary.state != TurnState::PausedUnknownSideEffect {
+            a.cancelled(db)?;
+        }
+    }
+    Ok(())
+}
+fn parse<T: std::str::FromStr>(id: &str) -> Result<T> {
+    id.parse().map_err(|_| Error::Invalid)
+}
+#[derive(Serialize, Deserialize)]
+struct Choice {
+    id: String,
+    backend: BackendId,
+    model: String,
+}
+record!(Choice, String, id);
+fn apply(db: &Connection, lanes: &mut Lanes, c: C) -> Result<A> {
+    match c {
+        C::SendMessage {
+            session_id,
+            text,
+            attachments,
+            mentions,
+            override_backend_id,
+            override_model_id,
+        } => {
+            valid(!text.trim().is_empty() && text.len() <= 16384)?;
+            let mut s = SessionSummary::get(db, &session_id)?;
+            if active(db, &session_id)?
+                .iter()
+                .any(|t| t.state == TurnState::PausedUnknownSideEffect)
+            {
+                return Err(Error::OutcomeUnknown);
+            }
+            require(!s.is_running && lanes.len() < 64)?;
+            let bots = handoff::route(db, &s.target, &mentions)?;
+            valid(!bots.is_empty() && lanes.len() + bots.len() <= 64)?;
+            s.is_running = true;
+            let user_entry_seq = sessions::append(
+                db,
+                &mut s,
+                TimelineEntryKind::UserMessage {
+                    text: text.clone(),
+                    attachments,
+                    mentions,
+                },
+            )?;
+            let mut dispatched_turn_ids = vec![];
+            for (i, bot_id) in bots.iter().enumerate() {
+                let bot = Bot::get(db, bot_id)?;
+                let mut lane = Lane::start(
+                    db,
+                    &s,
+                    bot,
+                    text.clone(),
+                    override_backend_id.clone(),
+                    override_model_id.clone(),
+                )?;
+                lane.fault = i == 0 && text.trim() == "/demo 429";
+                let id = lane.active.turn_id.clone();
+                lanes.insert(id.clone(), lane);
+                dispatched_turn_ids.push(id);
+            }
+            Ok(A::MessageAccepted {
+                session_id,
+                user_entry_seq,
+                dispatched_turn_ids,
+            })
+        }
+        C::CancelTurn {
+            session_id,
+            turn_id,
+        } => {
+            let mut lane = lanes.remove(&turn_id).ok_or(Error::Stale)?;
+            require(lane.active.session_id == session_id)?;
+            lane.step(Input::Cancel);
+            require(lane.state.is_cancelled())?;
+            lane.active.cancelled(db)?;
+            Ok(A::TurnCancelAck {
+                session_id,
+                turn_id,
+                cleanup: ProcessCleanupStatus::Confirmed,
+            })
+        }
+        C::SwitchTurnBackend {
+            session_id,
+            turn_id,
+            bot_id,
+            target_backend_id,
+            target_model_id,
+            policy,
+        } => {
+            let s = SessionSummary::get(db, &session_id)?;
+            require(
+                handoff::route(db, &s.target, std::slice::from_ref(&bot_id))?.contains(&bot_id),
+            )?;
+            let lane = lanes.values_mut().find(|l| {
+                l.active.session_id == session_id
+                    && l.active.summary.bot_id == bot_id
+                    && turn_id.as_ref().is_none_or(|t| t == &l.active.turn_id)
+            });
+            if turn_id.is_some() {
+                require(lane.is_some())?;
+            }
+            let new_attempt_epoch = match policy {
+                MidTurnSwitchPolicy::NextTurnOnly => {
+                    let b = Bot::get(db, &bot_id)?;
+                    let chain = FallbackChain::get(db, &b.fallback_chain_id)?;
+                    valid(
+                        chain.slots.iter().any(|x| {
+                            x.backend_id == target_backend_id
+                                && x.model_id == target_model_id
+                                && x.health == FallbackSlotHealth::Ready
+                        }) && catalog::demo_slots(db)?.iter().any(|x| {
+                            x.backend_id == target_backend_id && x.model_id == target_model_id
+                        }),
+                    )?;
+                    Choice {
+                        id: format!("{session_id}/{bot_id}"),
+                        backend: target_backend_id,
+                        model: target_model_id,
+                    }
+                    .save(db)?;
+                    None
+                }
+                MidTurnSwitchPolicy::AbortAndHandoff => {
+                    let lane = lane.ok_or(Error::Stale)?;
+                    let target_slot_index = lane
+                        .state
+                        .chain()
+                        .slots()
+                        .iter()
+                        .position(|x| {
+                            x.backend_id.to_string() == target_backend_id.as_str()
+                                && x.model_id == target_model_id
+                        })
+                        .ok_or(Error::Exhausted)?;
+                    let effects = lane.step(Input::ManualSwitch {
+                        target_slot_index,
+                        expected_epoch: Some(lane.state.epoch()),
+                        capsule_required_tokens: lane.text.len() as u32,
+                        target_input_budget: 128000,
+                    });
+                    lane.drain(db, effects, SwitchoverReason::ManualSwitch)?;
+                    lane.fault = false;
+                    Some(safe(lane.state.epoch().get())?)
+                }
+            };
+            Ok(A::TurnBackendSwitched {
+                session_id,
+                bot_id,
+                new_attempt_epoch,
+                applied_policy: policy,
+            })
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+#[derive(Clone)]
+struct Lane {
+    sent: Option<String>,
+    attempt: String,
+    state: core::SwitchoverState,
+    active: Active,
+    text: String,
+    due: Instant,
+    start: Instant,
+    meter: core::SpeedMeter,
+    receipt: Option<ToolReceiptSummary>,
+    identity: core::CapsuleIdentityHeader,
+    fault: bool,
+    pending: Option<core::HandoffCapsule>,
+}
+impl Lane {
+    fn clock(&self) -> LogicalTime {
+        LogicalTime::new(self.start.elapsed().as_millis() as u64)
+    }
+    fn step(&mut self, input: Input) -> Vec<Effect> {
+        let (next, effects) = core::SwitchoverFsm::step(self.state.clone(), input, self.clock());
+        self.state = next;
+        effects
+    }
+    fn start(
+        db: &Connection,
+        s: &SessionSummary,
+        bot: Bot,
+        text: String,
+        b: Option<BackendId>,
+        m: Option<String>,
+    ) -> Result<Self> {
+        let identity = handoff::context(db, s, &bot)?;
+        let mut chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
+        let demo = catalog::demo_slots(db)?;
+        let ts = now()?;
+        chain.slots.retain(|slot| {
+            demo.iter()
+                .any(|d| d.backend_id == slot.backend_id && d.model_id == slot.model_id)
+                && match slot.health {
+                    FallbackSlotHealth::Ready => true,
+                    FallbackSlotHealth::CoolingDown { until_ms } => until_ms <= ts,
+                    _ => false,
+                }
+        });
+        let key = format!("{}/{}", s.session_id, bot.bot_id);
+        let (b, m) = if let Some(choice) = Choice::find(db, &key)? {
+            Choice::remove(db, &key)?;
+            if b.is_none() && m.is_none() {
+                (Some(choice.backend), Some(choice.model))
+            } else {
+                (b, m)
+            }
+        } else {
+            (b, m)
+        };
+        let index = chain
+            .slots
+            .iter()
+            .position(|x| {
+                b.as_ref().is_none_or(|b| *b == x.backend_id)
+                    && m.as_ref().is_none_or(|m| *m == x.model_id)
+            })
+            .ok_or(Error::Exhausted)?;
+        let primary = chain.slots.remove(index);
+        chain.slots.insert(0, primary.clone());
+        let slots = chain
+            .slots
+            .iter()
+            .map(|x| {
+                Ok(core::FallbackSlot {
+                    backend_id: parse(x.backend_id.as_str())?,
+                    model_id: x.model_id.clone(),
+                    pool_id: core::PoolId::new(x.backend_id.as_str()),
+                    effort: x.effort.clone(),
+                    permission_profile: x.permission_profile.clone(),
+                    context_window_tokens: 128000,
+                    allowed_data_egress: core::DataEgressScope::LocalOnly,
+                    capabilities: core::CapabilityMask::STREAMING,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let chain = core::FallbackChain::new(
+            parse(chain.chain_id.as_str())?,
+            core::Revision::initial(),
+            slots,
+            core::SwitchoverPolicy::default(),
+        );
+        let turn_id = TurnId::new(fresh());
+        let state = core::SwitchoverState::new(
+            parse(s.session_id.as_str())?,
+            parse(bot.bot_id.as_str())?,
+            parse(turn_id.as_str())?,
+            core::ExecutionEpoch::initial(),
+            chain,
+            core::ExecutionMode::HostMediated,
+        );
+        let summary = TurnSummary {
+            turn_id: turn_id.clone(),
+            bot_id: bot.bot_id,
+            attempt_epoch: safe(state.epoch().get())?,
+            backend_id: primary.backend_id,
+            model_id: primary.model_id,
+            state: TurnState::Streaming,
+            started_at_ms: ts,
+            finished_at_ms: None,
+        };
+        let active = Active {
+            turn_id,
+            session_id: s.session_id.clone(),
+            summary,
+        };
+        let start = Instant::now();
+        let mut lane = Self {
+            sent: None,
+            attempt: fresh(),
+            state,
+            active,
+            text,
+            due: start + Duration::from_millis(100),
+            start,
+            meter: core::SpeedMeter::new(LogicalTime::new(0)),
+            receipt: None,
+            identity,
+            fault: false,
+            pending: None,
+        };
+        let effects = lane.step(Input::Start);
+        lane.open(db, effects)?;
+        Ok(lane)
+    }
+    fn open(&mut self, db: &Connection, effects: Vec<Effect>) -> Result<()> {
+        let [
+            Effect::StartAttempt {
+                epoch,
+                backend_id,
+                slot_index,
+                ..
+            },
+        ] = effects.as_slice()
+        else {
+            return Err(Error::Exhausted);
+        };
+        self.sent = None;
+        self.attempt = fresh();
+        self.step(Input::Opened {
+            epoch: *epoch,
+            attempt_id: parse(&self.attempt)?,
+        });
+        require(*self.state.run_state() == core::RunState::Running)?;
+        let t = &mut self.active.summary;
+        t.backend_id = BackendId::new(backend_id.to_string());
+        t.attempt_epoch = safe(epoch.get())?;
+        t.model_id = self
+            .state
+            .chain()
+            .slot(*slot_index)
+            .ok_or(Error::Invalid)?
+            .model_id
+            .clone();
+        self.active.save(db)?;
+        let t = &self.active.summary;
+        self.active.emit(db, |seq| StreamDeltaEvent::TurnStarted {
+            session_id: self.active.session_id.clone(),
+            turn_id: t.turn_id.clone(),
+            bot_id: t.bot_id.clone(),
+            attempt_epoch: t.attempt_epoch,
+            backend_id: t.backend_id.clone(),
+            model_id: t.model_id.clone(),
+            seq,
+            timestamp_ms: t.started_at_ms,
+        })
+    }
+}

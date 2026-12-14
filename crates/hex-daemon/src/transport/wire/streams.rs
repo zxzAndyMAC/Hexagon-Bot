@@ -1,0 +1,342 @@
+use super::*;
+use rusqlite::params;
+use std::collections::VecDeque;
+
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wire_log(topic TEXT NOT NULL,seq INTEGER NOT NULL,body TEXT NOT NULL,
+         PRIMARY KEY(topic,seq));
+         CREATE TABLE IF NOT EXISTS wire_subscriptions(digest TEXT UNIQUE NOT NULL,epoch INTEGER NOT NULL);")?;
+    Ok(())
+}
+fn head(db: &Connection, key: &str) -> Result<SafeU64> {
+    safe(db.query_row(
+        "SELECT coalesce(max(seq),0) FROM wire_log WHERE topic=?",
+        [key],
+        |r| r.get::<_, i64>(0),
+    )? as u64)
+}
+pub(super) fn emit(
+    db: &Connection,
+    topic: &StreamTopic,
+    event: impl FnOnce(SafeU64) -> StreamPayload,
+) -> Result<SafeU64> {
+    let key = json(topic)?;
+    let seq = head(db, &key)?.checked_add(1).ok_or(Error::Invalid)?;
+    let body = json(&event(seq))?;
+    valid(body.len() < MAX_FRAME - 1024)?;
+    db.execute(
+        "INSERT INTO wire_log VALUES(?,?,?)",
+        params![key, seq.get() as i64, body],
+    )?;
+    Ok(seq)
+}
+
+struct Sub {
+    first: bool,
+    round: Option<cua::Challenge>,
+    id: SubscriptionId,
+    topic: StreamTopic,
+    cursor: SafeU64,
+    dirty: bool,
+    last: Vec<StreamPayload>,
+}
+#[derive(Default)]
+pub(in crate::transport) struct Streams(VecDeque<Sub>);
+impl Streams {
+    pub(super) fn remove(&mut self, id: &SubscriptionId) {
+        self.0.retain(|s| s.id != *id);
+    }
+    pub(super) fn subscribe(
+        &mut self,
+        id: SubscriptionId,
+        topic: StreamTopic,
+        since: Option<SafeU64>,
+    ) -> Result<()> {
+        valid(!id.as_str().is_empty() && id.as_str().len() <= 128 && self.0.len() < 32)?;
+        require(!self.0.iter().any(|s| s.id == id))?;
+        self.0.push_back(Sub {
+            first: true,
+            round: None,
+            id,
+            topic: topic.clone(),
+            cursor: if topic.delivery_mode() == StreamDeliveryMode::Snapshot {
+                SafeU64::ZERO
+            } else {
+                since.unwrap_or(SafeU64::ZERO)
+            },
+            dirty: true,
+            last: vec![],
+        });
+        Ok(())
+    }
+    pub(in crate::transport) fn pending(&self) -> bool {
+        self.0.iter().any(|s| s.dirty)
+    }
+    // Read one committed row per round. A stalled socket owns no shared lock,
+    // SQLite cursor or unbounded queue. Recheck inbound commands between events.
+    pub(in crate::transport) fn pump(
+        &mut self,
+        k: &Kernel,
+        s: &Session,
+        io: &mut impl Transport,
+    ) -> Result<()> {
+        let Some(i) = self.0.iter().position(|s| s.dirty) else {
+            return Ok(());
+        };
+        let mut sub = self.0.remove(i).ok_or(Error::Invalid)?;
+        k.authorize(s, s.subject(), Op::Read)?;
+        let topic = sub.topic.clone();
+        let cursor = sub.cursor;
+        // Subscribe has no epoch field. Detect a known old subscription
+        // identity, but never guess the epoch of a fresh identity from seq.
+        if sub.first && topic.delivery_mode() == StreamDeliveryMode::AppendOnlyLog {
+            let epoch = k.epoch;
+            let digest = hex_core::sha256(json(&(&sub.id, &topic))?.as_bytes()).to_hex();
+            let key = json(&topic)?;
+            let stale = k.store.db.write(move |db| {
+                use rusqlite::OptionalExtension;
+                let prior = db
+                    .query_row(
+                        "SELECT epoch FROM wire_subscriptions WHERE digest=?",
+                        [&digest],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                if cursor != SafeU64::ZERO && prior.is_some_and(|p| p != epoch.get() as i64) {
+                    return Ok(Some(head(db, &key)?));
+                }
+                db.execute(
+                    "INSERT OR REPLACE INTO wire_subscriptions VALUES(?,?)",
+                    params![digest, epoch.get() as i64],
+                )?;
+                db.execute(
+                    "DELETE FROM wire_subscriptions WHERE rowid <=
+                    (SELECT max(rowid)-4096 FROM wire_subscriptions)",
+                    [],
+                )?;
+                Ok(None)
+            })?;
+            if let Some(current_head_seq) = stale {
+                return super::super::send(
+                    io,
+                    &ServerFrame::ResyncRequired {
+                        subscription_id: sub.id,
+                        reason: "daemon instance changed".into(),
+                        current_head_seq,
+                    },
+                );
+            }
+        }
+        sub.first = false;
+        let data = match topic.delivery_mode() {
+            StreamDeliveryMode::AppendOnlyLog => {
+                k.store.db.call(move |db| read_log(db, topic, cursor))
+            }
+            StreamDeliveryMode::Snapshot => sub.snapshot(k),
+        };
+        match data {
+            Err(e) => return super::super::send(io, &failure(None, Some(sub.id), code(e))),
+            Ok((head, Some((seq, payload)))) => {
+                super::super::send(
+                    io,
+                    &ServerFrame::StreamEvent {
+                        subscription_id: sub.id.clone(),
+                        daemon_instance_epoch: k.epoch,
+                        seq,
+                        payload,
+                    },
+                )?;
+                if sub.topic == StreamTopic::CuaGlobalStatus {
+                    sub.round = k.cua.challenge(&sub.id, seq)?;
+                }
+                sub.cursor = seq;
+                sub.dirty = seq < head;
+            }
+            Ok((head, None)) if head != cursor => {
+                return super::super::send(
+                    io,
+                    &ServerFrame::ResyncRequired {
+                        subscription_id: sub.id,
+                        reason: "cursor outside contiguous history".into(),
+                        current_head_seq: head,
+                    },
+                );
+            }
+            Ok(_) => sub.dirty = false,
+        }
+        self.0.push_back(sub);
+        Ok(())
+    }
+}
+type Page = (SafeU64, Option<(SafeU64, StreamPayload)>);
+fn read_log(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<Page> {
+    use rusqlite::OptionalExtension;
+    let key = json(&topic)?;
+    let end = head(db, &key)?;
+    if end == SafeU64::ZERO && cursor == SafeU64::ZERO {
+        match topic {
+            StreamTopic::SessionTimeline { session_id } => {
+                SessionSummary::get(db, &session_id)?;
+            }
+            _ => return Err(Error::Rpc(ErrorCode::NotFound)),
+        }
+    }
+    if end <= cursor {
+        return Ok((end, None));
+    }
+    let next = cursor.checked_add(1).ok_or(Error::Invalid)?;
+    let row = db
+        .query_row(
+            "SELECT body FROM wire_log WHERE topic=? AND seq=?",
+            params![key, next.get() as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok((end, row.map(decode).transpose()?.map(|p| (next, p))))
+}
+
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use std::{
+    io::{Read, Write},
+    os::{fd::AsFd, unix::net::UnixStream},
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+#[derive(Default, Clone)]
+pub(in crate::transport) struct Changes(Arc<Mutex<Vec<Weak<UnixStream>>>>);
+impl Changes {
+    pub(in crate::transport) fn listen(&self) -> Result<Listener> {
+        let (read, write) = UnixStream::pair()?;
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
+        let write = Arc::new(write);
+        let mut list = self.0.lock().map_err(|_| Error::Stopped)?;
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(&write));
+        Ok(Listener {
+            read,
+            _write: write,
+        })
+    }
+    pub(super) fn notify(&self) {
+        if let Ok(list) = self.0.lock() {
+            for fd in list.iter().filter_map(Weak::upgrade) {
+                // WouldBlock means a wake is already pending. The log is authoritative.
+                let _ = fd.as_ref().write(&[1]);
+            }
+        }
+    }
+}
+pub(in crate::transport) struct Listener {
+    read: UnixStream,
+    _write: Arc<UnixStream>,
+}
+impl Listener {
+    pub(in crate::transport) fn wait(
+        &mut self,
+        io: &UnixStream,
+        subs: &mut Streams,
+        timeout: Option<Duration>,
+    ) -> Result<bool> {
+        let ms = if subs.pending() {
+            PollTimeout::ZERO
+        } else {
+            timeout.map_or(PollTimeout::NONE, |d| {
+                PollTimeout::from((d.as_millis() + 1).min(65535) as u16)
+            })
+        };
+        let mut fds = [
+            PollFd::new(io.as_fd(), PollFlags::POLLIN),
+            PollFd::new(self.read.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut fds, ms) {
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => return Ok(false),
+            Err(_) => return Err(Error::Stopped),
+        }
+        let input = fds[0].any().unwrap_or(false);
+        if fds[1].any().unwrap_or(false) {
+            let _ = self.read.read(&mut [0; 4096]);
+            for s in &mut subs.0 {
+                s.dirty = true;
+            }
+        }
+        Ok(input)
+    }
+}
+impl Sub {
+    fn snapshot(&mut self, k: &Kernel) -> Result<Page> {
+        let (rev, items) = match &self.topic {
+            StreamTopic::BackendStatus => (
+                None,
+                k.backends(false)?
+                    .into_iter()
+                    .map(|b| StreamPayload::BackendUpdated {
+                        backend: Box::new(b),
+                    })
+                    .collect(),
+            ),
+            StreamTopic::UsageMicroCard => (
+                None,
+                vec![StreamPayload::UsageMicroCard {
+                    tick: k.store.db.call(|db| usage::tick(db))?,
+                }],
+            ),
+            StreamTopic::CuaGlobalStatus => {
+                let (n, snapshot) = k.cua.global(k.epoch)?;
+                (Some(n), vec![StreamPayload::CuaGlobalStatus { snapshot }])
+            }
+            StreamTopic::CuaStatus { session_id } => (
+                None,
+                k.cua
+                    .global(k.epoch)?
+                    .1
+                    .active_runs
+                    .into_iter()
+                    .filter(|r| session_id.as_ref().is_none_or(|id| *id == r.session_id))
+                    .map(|snapshot| StreamPayload::CuaUpdated { snapshot })
+                    .collect(),
+            ),
+            _ => return Err(Error::Rpc(ErrorCode::Unsupported)),
+        };
+        self.last.retain(|p| items.contains(p));
+        let mut changed = items.into_iter().filter(|p| !self.last.contains(p));
+        let Some(payload) = changed.next() else {
+            return Ok((self.cursor, None));
+        };
+        let more = changed.next().is_some();
+        let seq = rev.unwrap_or(self.cursor.checked_add(1).ok_or(Error::Invalid)?);
+        self.last.push(payload.clone());
+        Ok((
+            seq.checked_add(u64::from(more)).ok_or(Error::Invalid)?,
+            Some((seq, payload)),
+        ))
+    }
+}
+impl Streams {
+    pub(super) fn ack(
+        &mut self,
+        k: &Kernel,
+        s: &Session,
+        epoch: SafeU64,
+        key: String,
+        registered: bool,
+    ) -> Result<A> {
+        require(epoch == k.epoch)?;
+        let (id, _) = key.rsplit_once(':').ok_or(Error::Invalid)?;
+        let sub = self
+            .0
+            .iter_mut()
+            .find(|sub| sub.id.as_str() == id && sub.topic == StreamTopic::CuaGlobalStatus)
+            .ok_or(Error::Denied)?;
+        let round = sub.round.as_mut().ok_or(Error::Stale)?;
+        require(key == format!("{id}:{}", round.seq) && id.parse::<hex_core::UuidV7>().is_ok())?;
+        k.cua.register(s.subject(), &sub.id, round, registered)?;
+        Ok(A::CuaShortcutAcked {
+            instance_epoch: epoch,
+            request_id: key,
+            registered,
+        })
+    }
+}
