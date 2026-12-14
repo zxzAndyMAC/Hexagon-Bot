@@ -50,6 +50,32 @@ pub(crate) fn truncated(cassette_src: &str, num: usize, denom: usize) -> String 
     serde_json::to_string(&v).unwrap()
 }
 
+/// cassette fingerprint pin 单一实现（spec §8.1/QA-B1）：pin=下方字面量
+/// 常量；比对对象=`Cassette::parse(src).fingerprint()`（canonical digest+
+/// 协议版本——覆盖帧序/字节块/截断点全部 wire 语义；codec 版本由 harness
+/// 拼接在 cassette.rs 注释）。**fail-fast 消费点=矩阵行测试的 cassette
+/// 构造点本体**——漂移即 panic 先于任何证据生成，不得用漂移 cassette
+/// 跑出「绿」再事后归因（与 golden case4 同族纪律：静默通过是比红灯
+/// 更坏的结局）。pin 漂移=改 cassette 者必须同时重证全部矩阵行结论。
+fn parse_pinned(src: &str, pin: &str, label: &str) -> Cassette {
+    let c = Cassette::parse(src).unwrap();
+    assert_eq!(
+        c.fingerprint(),
+        pin,
+        "cassette fingerprint drifted ({label}) — harness must fail fast, got {}",
+        c.fingerprint()
+    );
+    c
+}
+
+/// 矩阵行 canonical cassette pins（probe 实证锚定值，改动必红）。
+const PIN_FULL_21_7: &str =
+    "wire-v1:ff3e9170360726332b324b4787ae53db8c38487e008a9467afe88ba0d148c5b0";
+const PIN_TRUNC_2_5_OF_FULL: &str =
+    "wire-v1:5320ff6ef62b8454d83fd2b7d203118b72b3750f27f23ff17d49589d613571b0";
+const PIN_CKPT_21_900: &str =
+    "wire-v1:1128bf31c9306d8230b6b1e43c8d74652cfef8d969bf22b0dac122f62e248193";
+
 // ---------- runtime 构造 ----------
 
 pub(crate) fn cassette_provider(server: &CassetteServer) -> Arc<HttpProvider> {
@@ -242,7 +268,11 @@ pub(crate) fn count_where(conn: &rusqlite::Connection, table: &str, cond: &str) 
 #[test]
 fn text_only_turn_real_wire_full_chain() {
     let layout = FixtureLayout::build().unwrap();
-    let cassette = Cassette::parse(&anthropic_cassette(&["你好", "世界"], 21, 7)).unwrap();
+    let cassette = parse_pinned(
+        &anthropic_cassette(&["你好", "世界"], 21, 7),
+        PIN_FULL_21_7,
+        "text_only full cassette",
+    );
     let server = CassetteServer::start(vec![cassette]).unwrap();
     let provider = cassette_provider(&server);
     let rt = start_runtime(&layout, provider, "r2p1-full");
@@ -297,8 +327,8 @@ fn midstream_death_retries_with_usage_settled_per_attempt() {
     let full_src = anthropic_cassette(&["你好", "世界"], 21, 7);
     // 截断在 40%——message_start 已解析（usage evidence 在场）但流死于中段。
     let truncated_src = truncated(&full_src, 2, 5);
-    let c1 = Cassette::parse(&truncated_src).unwrap();
-    let c2 = Cassette::parse(&full_src).unwrap();
+    let c1 = parse_pinned(&truncated_src, PIN_TRUNC_2_5_OF_FULL, "midstream truncated cassette");
+    let c2 = parse_pinned(&full_src, PIN_FULL_21_7, "midstream full cassette");
     let server = CassetteServer::start(vec![c1, c2]).unwrap();
     let provider = cassette_provider(&server);
     let rt = start_runtime(&layout, provider, "r2p1-midstream");
@@ -404,7 +434,11 @@ fn intermediate_checkpoints_fire_and_terminal_continues_seq() {
     // ~8.1KB utf-8 文本分两段 delta——size 触发器（4KB）必至少 fire 一次。
     let c1: String = "字".repeat(1350);
     let c2: String = "字".repeat(1350);
-    let cassette = Cassette::parse(&anthropic_cassette(&[&c1, &c2], 21, 900)).unwrap();
+    let cassette = parse_pinned(
+        &anthropic_cassette(&[&c1, &c2], 21, 900),
+        PIN_CKPT_21_900,
+        "checkpoint 21/900 cassette",
+    );
     let server = CassetteServer::start(vec![cassette]).unwrap();
     let provider = cassette_provider(&server);
     let rt = start_runtime(&layout, provider, "r2p1-ckpt");
@@ -455,7 +489,11 @@ fn r2p1_crash_child() {
     let big: String = "字".repeat(2700);
     let c1: String = big.chars().take(1350).collect();
     let c2: String = big.chars().skip(1350).collect();
-    let cassette = Cassette::parse(&anthropic_cassette(&[&c1, &c2], 21, 900)).unwrap();
+    let cassette = parse_pinned(
+        &anthropic_cassette(&[&c1, &c2], 21, 900),
+        PIN_CKPT_21_900,
+        "checkpoint 21/900 cassette",
+    );
     let server = CassetteServer::start(vec![cassette]).unwrap();
     let provider = cassette_provider(&server);
     let rt = start_runtime(&layout, provider, "crash-midstream-child");
@@ -579,3 +617,4 @@ fn crash_midstream_outcome_unknown_checkpoints_preserved() {
     drop(conn);
     rt.shutdown();
 }
+
