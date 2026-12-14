@@ -1310,7 +1310,18 @@ dependencies = [
 name = "hex-browser"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "command-fds",
  "hex-core",
+ "nix",
+ "percent-encoding",
+ "png",
+ "serde",
+ "serde_json",
+ "sha2",
+ "static_assertions",
+ "tempfile",
+ "url",
 ]
 
 [[package]]
