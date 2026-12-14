@@ -14,7 +14,9 @@ import {
   type CanonicalSessionSnapshot,
   type CommandRequest,
   type CommandResponse,
+  type CuaEmergencyStopAck,
   type CuaRunSnapshot,
+  type DebugLogStatus,
   type FallbackChain,
   type Group,
   type MemoryEntry,
@@ -41,16 +43,27 @@ import {
 import {
   ProtocolErrorException,
   type HexClient,
+  type HostCommandAckHandler,
+  type HostErrorHandler,
+  type ResyncNotice,
+  type ResyncSnapshotHandler,
   type StreamHandlers,
   type StreamSubscriptionHandle,
   type SubscribeOptions,
 } from './client'
+
+interface DemoSubHandleState {
+  currentId: SubscriptionId
+  disposed: boolean
+  sub: DemoSub | null
+}
 
 interface DemoSub {
   id: SubscriptionId
   topic: StreamTopic
   handlers: StreamHandlers
   lastSeq: SafeU64 | null
+  handleState: DemoSubHandleState
 }
 
 export interface DemoTransportOptions {
@@ -58,11 +71,20 @@ export interface DemoTransportOptions {
   streamDelayMs?: number
   /** When set, `emergency_stop_cua` rejects with this ProtocolError (tests fail-closed behavior). */
   rejectEmergencyStop?: ProtocolError | null
+  /** Optional override for four-state CuaEmergencyStopAck testing/demo. */
+  emergencyStopAckOverride?: Partial<CuaEmergencyStopAck> | null
   /** Initial active CUA snapshot (defaults to a running built-in browser CUA demo). */
   initialCua?: CuaRunSnapshot | null
+  /** Initial D20 debug logging status override. */
+  initialDebugLogStatus?: Partial<DebugLogStatus>
 }
 
 const LOCAL_HOST = { kind: 'local_host' } as const
+const DEMO_REPO_HASH = 'e35aeb872baedcda2e80633d4e4dcd0e03710acd000000000000000000000001'
+const DEMO_REPO_SCOPE_ID = `git-${DEMO_REPO_HASH}`
+const DEMO_DIR_HASH = '7f9c2ba1d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081'
+const DEMO_DIR_SCOPE_ID = `dir-${DEMO_DIR_HASH}`
+const DEBUG_LOG_MAX_BYTES = 50 * 1024 * 1024
 
 function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.trim().length / 4))
@@ -76,9 +98,15 @@ export class DemoTransport implements HexClient {
   readonly mode = 'demo' as const
   private readonly streamDelayMs: number
   public rejectEmergencyStop: ProtocolError | null
+  public emergencyStopAckOverride: Partial<CuaEmergencyStopAck> | null
   private idCounter = 100
   private streamSeq = 10
+  private daemonInstanceEpoch: SafeU64 = 1
   private subs = new Map<SubscriptionId, DemoSub>()
+  private retiredSubIds = new Set<SubscriptionId>()
+  private resyncHandler: ResyncSnapshotHandler | null = null
+  private hostErrorHandler: HostErrorHandler | null = null
+  private hostCommandAckHandler: HostCommandAckHandler | null = null
   private timers = new Set<ReturnType<typeof setTimeout>>()
 
   private backends: AgentBackendStatus[]
@@ -90,10 +118,12 @@ export class DemoTransport implements HexClient {
   private drafts = new Map<string, AssemblyDraft>()
   private cuaRun: CuaRunSnapshot | null
   private microCardTick: UsageMicroCardTick
+  private debugLogStatus: DebugLogStatus
 
   constructor(options: DemoTransportOptions = {}) {
     this.streamDelayMs = options.streamDelayMs ?? 12
     this.rejectEmergencyStop = options.rejectEmergencyStop ?? null
+    this.emergencyStopAckOverride = options.emergencyStopAckOverride ?? null
     const baseTs = 1765700000000
 
     this.backends = [
@@ -434,8 +464,8 @@ export class DemoTransport implements HexClient {
 
     const repoScope: WorkspaceScope = {
       kind: 'git_repo',
-      scope_id: 'ws_hexagon_app',
-      common_dir_hash: 'e35aeb872baedcda2e80633d4e4dcd0e03710acd000000000000000000000001',
+      scope_id: DEMO_REPO_SCOPE_ID,
+      common_dir_hash: DEMO_REPO_HASH,
       display_name: 'hexagon-app',
       branch: 'main',
       dirty_count: 2,
@@ -444,7 +474,7 @@ export class DemoTransport implements HexClient {
     this.memories = [
       {
         memory_id: 'mem-ws-1',
-        scope: { kind: 'workspace', scope_id: 'ws_hexagon_app' },
+        scope: { kind: 'workspace', scope_id: DEMO_REPO_SCOPE_ID },
         kind: 'convention',
         source: 'manual',
         content: 'Use OKLCH semantic CSS variables only; never hardcode hex or rgb values.',
@@ -459,7 +489,7 @@ export class DemoTransport implements HexClient {
       },
       {
         memory_id: 'mem-ws-2',
-        scope: { kind: 'workspace', scope_id: 'ws_hexagon_app' },
+        scope: { kind: 'workspace', scope_id: DEMO_REPO_SCOPE_ID },
         kind: 'pitfall',
         source: 'auto_distilled',
         content: 'Always attach hex://server-frame listener before invoking hex_stream_subscribe.',
@@ -668,6 +698,150 @@ export class DemoTransport implements HexClient {
       measurement_source: 'observed_local',
       timestamp_ms: baseTs,
     }
+
+    const defaultWorkspaces = options.initialDebugLogStatus?.workspaces ?? [
+      {
+        workspace_scope_id: DEMO_REPO_SCOPE_ID,
+        display_name: 'hexagon-app',
+        bytes: 2_516_582, // ~2.4 MB
+        file_count: 4,
+      },
+      {
+        workspace_scope_id: DEMO_DIR_SCOPE_ID,
+        display_name: 'billing-service',
+        bytes: 419_430, // ~409.6 KB
+        file_count: 2,
+      },
+    ]
+    const globalBytes = options.initialDebugLogStatus?.global_bytes ?? 419_430 // ~409.6 KB -> total ~3.2 MB
+    const totalBytes =
+      options.initialDebugLogStatus?.total_bytes ??
+      globalBytes + defaultWorkspaces.reduce((sum, w) => sum + w.bytes, 0)
+    this.debugLogStatus = {
+      enabled: options.initialDebugLogStatus?.enabled ?? false,
+      total_bytes: totalBytes,
+      max_bytes: options.initialDebugLogStatus?.max_bytes ?? DEBUG_LOG_MAX_BYTES,
+      global_bytes: globalBytes,
+      workspaces: defaultWorkspaces.map((w) => ({ ...w })),
+    }
+  }
+
+  setResyncHandler(handler: ResyncSnapshotHandler | null): void {
+    this.resyncHandler = handler
+  }
+
+  setHostErrorHandler(handler: HostErrorHandler | null): void {
+    this.hostErrorHandler = handler
+  }
+
+  setHostCommandAckHandler(handler: HostCommandAckHandler | null): void {
+    this.hostCommandAckHandler = handler
+  }
+
+  getDaemonInstanceEpoch(): SafeU64 {
+    return this.daemonInstanceEpoch
+  }
+
+  /** Helper for tests/demos to trigger an unsolicited host error without subscription_id. */
+  public emitHostError(error: ProtocolError, requestId: string | null = null): void {
+    this.hostErrorHandler?.(error, requestId)
+  }
+
+  /** Helper for tests/demos to simulate a host-pushed CommandAck (e.g. native Shift+Cmd+. hotkey). */
+  public emitHostCommandAck(result: CommandResponse, requestId = 'host_hotkey_1'): void {
+    this.hostCommandAckHandler?.(result, requestId)
+  }
+
+  /** Helper for tests/demos to trigger same-instance ResyncRequired with new unique subscription_id rotation. */
+  public async simulateResyncRequired(options?: {
+    subscriptionId?: SubscriptionId
+    reason?: string
+    currentHeadSeq?: SafeU64
+  }): Promise<void> {
+    const previousSubs = [...this.subs.values()]
+    const targetSub =
+      (options?.subscriptionId ? this.subs.get(options.subscriptionId) : previousSubs[0]) ?? null
+    if (!targetSub) return
+    const headSeq = assertSafeU64(options?.currentHeadSeq ?? this.streamSeq, 'current_head_seq')
+
+    for (const sub of previousSubs) {
+      this.retiredSubIds.add(sub.id)
+      sub.lastSeq = null
+    }
+    this.subs.clear()
+
+    const notice: ResyncNotice = {
+      trigger: 'resync_required',
+      subscriptionId: targetSub.id,
+      reason: options?.reason ?? 'buffer_lagged',
+      currentHeadSeq: headSeq,
+      previousEpoch: this.daemonInstanceEpoch,
+      daemonInstanceEpoch: this.daemonInstanceEpoch,
+    }
+    await this.resyncHandler?.(notice)
+
+    for (const prev of previousSubs) {
+      if (prev.handleState.disposed) continue
+      const nextId = this.nextUniqueSubId(prev.topic)
+      const sinceSeq = prev.id === targetSub.id ? headSeq : null
+      const fresh: DemoSub = {
+        id: nextId,
+        topic: prev.topic,
+        handlers: prev.handlers,
+        lastSeq: sinceSeq,
+        handleState: prev.handleState,
+      }
+      prev.handleState.currentId = nextId
+      prev.handleState.sub = fresh
+      this.subs.set(nextId, fresh)
+    }
+  }
+
+  /** Helper for tests/demos to simulate a daemon restart (`daemon_instance_epoch` increment). */
+  public async simulateDaemonEpochChange(nextEpoch?: SafeU64): Promise<void> {
+    const previousEpoch = this.daemonInstanceEpoch
+    const epoch = assertSafeU64(nextEpoch ?? previousEpoch + 1, 'daemon_instance_epoch')
+    this.daemonInstanceEpoch = epoch
+
+    const previousSubs = [...this.subs.values()]
+    for (const sub of previousSubs) {
+      this.retiredSubIds.add(sub.id)
+      sub.lastSeq = null
+    }
+    this.subs.clear()
+
+    const notice: ResyncNotice = {
+      trigger: 'daemon_instance_epoch_changed',
+      subscriptionId: null,
+      reason: `daemon_instance_epoch changed (${previousEpoch} -> ${epoch})`,
+      currentHeadSeq: null,
+      previousEpoch,
+      daemonInstanceEpoch: epoch,
+    }
+    await this.resyncHandler?.(notice)
+
+    for (const prev of previousSubs) {
+      if (prev.handleState.disposed) continue
+      const nextId = this.nextUniqueSubId(prev.topic)
+      const fresh: DemoSub = {
+        id: nextId,
+        topic: prev.topic,
+        handlers: prev.handlers,
+        lastSeq: null,
+        handleState: prev.handleState,
+      }
+      prev.handleState.currentId = nextId
+      prev.handleState.sub = fresh
+      this.subs.set(nextId, fresh)
+    }
+  }
+
+  private nextUniqueSubId(topic: StreamTopic): SubscriptionId {
+    let candidate: SubscriptionId
+    do {
+      candidate = this.nextId(`sub_${topic.kind}`)
+    } while (this.subs.has(candidate) || this.retiredSubIds.has(candidate))
+    return candidate
   }
 
   private nextId(prefix: string): string {
@@ -729,6 +903,7 @@ export class DemoTransport implements HexClient {
             protocol_version: PROTOCOL_VERSION,
             min_supported_version: MIN_SUPPORTED_PROTOCOL_VERSION,
             max_safe_js_integer: MAX_SAFE_JS_INTEGER,
+            daemon_instance_epoch: this.daemonInstanceEpoch,
           },
           host: LOCAL_HOST,
         }
@@ -853,6 +1028,30 @@ export class DemoTransport implements HexClient {
         return {
           op: 'cua_run',
           run: this.cuaRun && this.cuaRun.session_id === req.session_id ? this.cuaRun : this.cuaRun,
+        }
+
+      case 'cua_global_snapshot': {
+        const activeRuns =
+          this.cuaRun && this.cuaRun.state !== 'idle' && this.cuaRun.state !== 'completed' && this.cuaRun.state !== 'aborted'
+            ? [this.cuaRun]
+            : []
+        return {
+          op: 'cua_global_snapshot',
+          snapshot: {
+            instance_epoch: this.daemonInstanceEpoch,
+            active_run_count: activeRuns.length,
+            active_runs: activeRuns,
+          },
+        }
+      }
+
+      case 'debug_log_status':
+        return {
+          op: 'debug_log_status',
+          status: {
+            ...this.debugLogStatus,
+            workspaces: this.debugLogStatus.workspaces.map((w) => ({ ...w })),
+          },
         }
     }
   }
@@ -1539,12 +1738,61 @@ export class DemoTransport implements HexClient {
         if (this.rejectEmergencyStop) {
           throw new ProtocolErrorException(this.rejectEmergencyStop)
         }
+        const ov = this.emergencyStopAckOverride
+        const outcome = ov?.outcome ?? 'stopped'
+        const scope =
+          ov?.scope ?? (req.session_id ? 'session_only' : 'local_cua_and_browser_write_leases')
+
+        // Fail-closed: NEVER alter running CUA state unless outcome === 'stopped'!
+        if (outcome === 'rejected') {
+          return {
+            op: 'cua_emergency_stopped',
+            ack: {
+              session_id: ov?.session_id ?? req.session_id ?? this.cuaRun?.session_id ?? null,
+              cua_run_id: ov?.cua_run_id ?? this.cuaRun?.cua_run_id ?? null,
+              outcome: 'rejected',
+              scope,
+              affected_run_count: ov?.affected_run_count ?? 0,
+              frozen_within_ms: ov?.frozen_within_ms ?? 0,
+              state: ov?.state ?? this.cuaRun?.state ?? 'idle',
+              cleanup: ov?.cleanup ?? 'unknown',
+              reason: ov?.reason ?? 'Emergency stop rejected by daemon policy',
+            },
+          }
+        }
+
+        if (outcome === 'draining' || outcome === 'quarantined') {
+          return {
+            op: 'cua_emergency_stopped',
+            ack: {
+              session_id: ov?.session_id ?? req.session_id ?? this.cuaRun?.session_id ?? null,
+              cua_run_id: ov?.cua_run_id ?? this.cuaRun?.cua_run_id ?? null,
+              outcome,
+              scope,
+              affected_run_count: ov?.affected_run_count ?? (this.cuaRun ? 1 : 0),
+              frozen_within_ms: ov?.frozen_within_ms ?? 42,
+              state: ov?.state ?? this.cuaRun?.state ?? 'running_background',
+              cleanup: ov?.cleanup ?? (outcome === 'quarantined' ? 'partial' : 'unknown'),
+              reason:
+                ov?.reason ??
+                (outcome === 'quarantined'
+                  ? 'Partial cleanup detected — quarantined for manual verification'
+                  : 'Draining active CUA write leases'),
+            },
+          }
+        }
+
+        // Only confirmed `stopped` transitions CUA run into paused_for_decision / aborted.
+        const nextState = ov?.state ?? 'paused_for_decision'
         if (this.cuaRun) {
           this.cuaRun = {
             ...this.cuaRun,
-            state: 'paused_for_decision',
+            state: nextState,
             status_summary: 'Frozen by emergency stop — awaiting decision',
-            decision_prompt: 'Resume, take over manually, or terminate this CUA task.',
+            decision_prompt:
+              nextState === 'paused_for_decision'
+                ? 'Resume, take over manually, or terminate this CUA task.'
+                : null,
             updated_at_ms: ts,
           }
           this.setCuaSnapshot(this.cuaRun)
@@ -1552,10 +1800,15 @@ export class DemoTransport implements HexClient {
         return {
           op: 'cua_emergency_stopped',
           ack: {
-            cua_run_id: this.cuaRun?.cua_run_id ?? null,
-            frozen_within_ms: 42,
-            state: this.cuaRun?.state ?? 'idle',
-            cleanup: 'confirmed',
+            session_id: ov?.session_id ?? req.session_id ?? this.cuaRun?.session_id ?? null,
+            cua_run_id: ov?.cua_run_id ?? this.cuaRun?.cua_run_id ?? null,
+            outcome: 'stopped',
+            scope,
+            affected_run_count: ov?.affected_run_count ?? (this.cuaRun ? 1 : 0),
+            frozen_within_ms: ov?.frozen_within_ms ?? 42,
+            state: this.cuaRun?.state ?? nextState,
+            cleanup: ov?.cleanup ?? 'confirmed',
+            reason: ov?.reason ?? null,
           },
         }
       }
@@ -1590,6 +1843,63 @@ export class DemoTransport implements HexClient {
         this.setCuaSnapshot(this.cuaRun)
         return { op: 'cua_control_ack', snapshot: this.cuaRun }
       }
+
+      case 'ack_cua_shortcut_ready': {
+        // Desktop shell owns CUA shortcut ACK; included for CommandRequest exhaustiveness only.
+        return {
+          op: 'cua_shortcut_acked',
+          instance_epoch: req.instance_epoch,
+          request_id: req.request_id,
+          registered: req.registered,
+        }
+      }
+
+      case 'set_debug_logging': {
+        this.debugLogStatus = {
+          ...this.debugLogStatus,
+          enabled: req.enabled,
+        }
+        return { op: 'debug_logging_updated', enabled: req.enabled }
+      }
+
+      case 'export_debug_bundle': {
+        const scopeId = req.workspace_scope_id ?? null
+        const targetWs = scopeId
+          ? this.debugLogStatus.workspaces.find((w) => w.workspace_scope_id === scopeId)
+          : null
+        const bytes = targetWs ? Math.max(1024, Math.round(targetWs.bytes * 0.4)) : Math.max(2048, Math.round(this.debugLogStatus.total_bytes * 0.4))
+        const suffix = targetWs ? targetWs.workspace_scope_id.slice(0, 16) : 'all'
+        return {
+          op: 'debug_bundle_exported',
+          archive_path: `/tmp/hexagon-debug-${suffix}-redacted.tar.gz`,
+          bytes,
+          redacted: true,
+        }
+      }
+
+      case 'clear_debug_logs': {
+        const scopeId = req.workspace_scope_id ?? null
+        if (scopeId) {
+          const targetWs = this.debugLogStatus.workspaces.find((w) => w.workspace_scope_id === scopeId)
+          const freed = targetWs?.bytes ?? 0
+          this.debugLogStatus = {
+            ...this.debugLogStatus,
+            workspaces: this.debugLogStatus.workspaces.filter((w) => w.workspace_scope_id !== scopeId),
+          }
+          this.debugLogStatus.total_bytes =
+            this.debugLogStatus.global_bytes +
+            this.debugLogStatus.workspaces.reduce((sum, w) => sum + w.bytes, 0)
+          return { op: 'debug_logs_cleared', freed_bytes: freed }
+        }
+        const freed = this.debugLogStatus.total_bytes
+        this.debugLogStatus = {
+          ...this.debugLogStatus,
+          total_bytes: 0,
+          global_bytes: 0,
+          workspaces: [],
+        }
+        return { op: 'debug_logs_cleared', freed_bytes: freed }
+      }
     }
   }
 
@@ -1598,12 +1908,27 @@ export class DemoTransport implements HexClient {
     handlers: StreamHandlers,
     options?: SubscribeOptions,
   ): Promise<StreamSubscriptionHandle> {
-    const id = options?.subscriptionId ?? this.nextId(`sub_${topic.kind}`)
+    const requestedId = options?.subscriptionId
+    if (requestedId !== undefined && this.subs.has(requestedId)) {
+      throw new ProtocolErrorException({
+        code: 'conflict',
+        message: `Duplicate active subscription_id: ${requestedId}`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    const id = requestedId ?? this.nextUniqueSubId(topic)
     const since =
       options?.sinceSeq !== undefined && options?.sinceSeq !== null
         ? assertSafeU64(options.sinceSeq, 'since_seq')
         : null
-    const sub: DemoSub = { id, topic, handlers, lastSeq: since }
+    const handleState: DemoSubHandleState = {
+      currentId: id,
+      disposed: false,
+      sub: null,
+    }
+    const sub: DemoSub = { id, topic, handlers, lastSeq: since, handleState }
+    handleState.sub = sub
     this.subs.set(id, sub)
 
     if (topic.kind === 'usage_micro_card') {
@@ -1630,18 +1955,31 @@ export class DemoTransport implements HexClient {
     return {
       subscriptionId: id,
       topic,
-      getLastSeq: () => sub.lastSeq,
-      unsubscribe: () => this.unsubscribe(id),
+      getCurrentSubscriptionId: () => handleState.currentId,
+      getLastSeq: () => handleState.sub?.lastSeq ?? null,
+      unsubscribe: () => {
+        handleState.disposed = true
+        return this.unsubscribe(handleState.currentId)
+      },
     }
   }
 
   async unsubscribe(subscriptionId: SubscriptionId): Promise<void> {
-    this.subs.delete(subscriptionId)
+    const existing = this.subs.get(subscriptionId)
+    if (existing) {
+      existing.handleState.disposed = true
+      this.subs.delete(subscriptionId)
+    }
+    this.retiredSubIds.add(subscriptionId)
   }
 
   async dispose(): Promise<void> {
     for (const t of this.timers) clearTimeout(t)
     this.timers.clear()
+    for (const [id, sub] of this.subs.entries()) {
+      sub.handleState.disposed = true
+      this.retiredSubIds.add(id)
+    }
     this.subs.clear()
   }
 
@@ -1662,7 +2000,7 @@ export class DemoTransport implements HexClient {
     }
 
     const triggerError = /trigger_error/i.test(userText)
-    const triggerFallback = /fallback|429/i.test(userText)
+    const triggerFallback = /\/demo\s+429|fallback|429/i.test(userText)
     const triggerUnknown = /unknown_side_effect/i.test(userText)
 
     this.schedule(() => {
@@ -1737,9 +2075,14 @@ export class DemoTransport implements HexClient {
           let activeBackend = backendId
           let activeModel = modelId
           if (triggerFallback) {
+            const bot = this.bots.find((b) => b.bot_id === botId) ?? this.bots[0]
+            const chain = bot ? this.fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id) : undefined
+            const nextSlot =
+              chain?.slots.find((s) => s.backend_id !== backendId && s.health.kind !== 'disabled') ??
+              chain?.slots[1]
             activeEpoch = 2
-            activeBackend = 'codex-acp'
-            activeModel = 'gpt-5-codex'
+            activeBackend = nextSlot?.backend_id ?? 'codex-acp'
+            activeModel = nextSlot?.model_id ?? 'gpt-5-codex'
             const trace = {
               session_id: sessionId,
               turn_id: turnId,

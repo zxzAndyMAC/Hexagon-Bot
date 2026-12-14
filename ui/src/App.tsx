@@ -11,11 +11,14 @@ import { ChatView } from './components/views/ChatView'
 import { BotsGroupsView } from './components/views/BotsGroupsView'
 import { EnginesUsageView } from './components/views/EnginesUsageView'
 import { InlineError } from './components/ui/inline-error'
+import { Button } from './components/ui/button'
 
 export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boolean; macOverride?: boolean }) {
   const { t } = useTranslation()
   const activeView = useAppStore((s) => s.activeView)
   const connectionError = useAppStore((s) => s.connectionError)
+  const hostAlert = useAppStore((s) => s.hostAlert)
+  const clearHostAlert = useAppStore((s) => s.clearHostAlert)
   const bootstrap = useAppStore((s) => s.bootstrap)
 
   useEffect(() => {
@@ -42,6 +45,13 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
         e.preventDefault()
         const cur = useAppStore.getState().commandPaletteOpen
         useAppStore.getState().setCommandPaletteOpen(!cur)
+        return
+      }
+
+      if (matches(e, bindingFor('openSettings'), mac)) {
+        e.preventDefault()
+        const cur = useAppStore.getState().settingsOpen
+        useAppStore.getState().setSettingsOpen(!cur)
         return
       }
 
@@ -96,6 +106,9 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
 
   return (
     <AppShell>
+      <div role="status" aria-live="assertive" className="sr-only" data-host-alert-live>
+        {hostAlert?.error.message ?? ''}
+      </div>
       {connectionError && (
         <div className="shrink-0 px-6 pt-3">
           <InlineError
@@ -103,6 +116,20 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
             code={connectionError.code}
             onRetry={() => void bootstrap()}
             retryLabel={t('common.retry')}
+          />
+        </div>
+      )}
+      {hostAlert && (
+        <div className="shrink-0 px-6 pt-3">
+          <InlineError
+            data-slot="host-alert"
+            title={hostAlert.error.message}
+            code={hostAlert.error.code}
+            actions={
+              <Button size="xs" variant="ghost" onClick={clearHostAlert}>
+                {t('common.close')}
+              </Button>
+            }
           />
         </div>
       )}

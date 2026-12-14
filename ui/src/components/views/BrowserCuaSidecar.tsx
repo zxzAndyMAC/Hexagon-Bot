@@ -14,6 +14,9 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
+import { Dot } from '@/components/ui/dot'
+import { InlineError } from '@/components/ui/inline-error'
+import { CuaStopAckStrip } from './CuaStopAckStrip'
 
 interface PreviewElement {
   id: string
@@ -72,11 +75,19 @@ export function BrowserCuaSidecar() {
   const attachElementAnnotation = useAppStore((s) => s.attachElementAnnotation)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
   const setActiveView = useAppStore((s) => s.setActiveView)
+  const cuaSnapshot = useAppStore((s) => s.cuaSnapshot)
+  const cuaError = useAppStore((s) => s.cuaError)
+  const lastCuaStopAck = useAppStore((s) => s.lastCuaStopAck)
+  const lastCuaStopSource = useAppStore((s) => s.lastCuaStopSource)
+  const emergencyStopCua = useAppStore((s) => s.emergencyStopCua)
+  const clearCuaError = useAppStore((s) => s.clearCuaError)
+  const clearLastCuaStopAck = useAppStore((s) => s.clearLastCuaStopAck)
 
   const [history, setHistory] = useState<string[]>([browserUrl])
   const [historyIdx, setHistoryIdx] = useState(0)
   const [urlDraft, setUrlDraft] = useState(browserUrl)
   const [loading, setLoading] = useState(false)
+  const [stoppingCua, setStoppingCua] = useState(false)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [selectedEl, setSelectedEl] = useState<PreviewElement | null>(null)
   const [note, setNote] = useState('')
@@ -230,6 +241,91 @@ export function BrowserCuaSidecar() {
           <Icon name="close" size={14} />
         </IconButton>
       </header>
+
+      {/* Sidecar Non-Preemptive CUA Status & Four-State Emergency Stop Receipt */}
+      {((cuaSnapshot && cuaSnapshot.state !== 'idle') || lastCuaStopAck || cuaError) && (
+        <div
+          data-slot="sidecar-cua-bar"
+          className="flex shrink-0 flex-col gap-2 border-b border-line bg-surface px-3 py-2"
+        >
+          {cuaSnapshot && cuaSnapshot.state !== 'idle' && (
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+              <Icon
+                name={cuaSnapshot.target.kind === 'builtin_browser' ? 'web' : 'computer'}
+                size={13}
+                className="text-ink-2"
+              />
+              <Badge
+                variant={
+                  cuaSnapshot.state === 'running_background'
+                    ? 'info'
+                    : cuaSnapshot.state === 'paused_for_decision'
+                      ? 'warn'
+                      : cuaSnapshot.state === 'human_takeover'
+                        ? 'flag'
+                        : cuaSnapshot.state === 'aborted'
+                          ? 'err'
+                          : 'ok'
+                }
+                data-sidecar-cua-state={cuaSnapshot.state}
+              >
+                {cuaSnapshot.state === 'running_background' && <Dot tone="info" pulse />}
+                {cuaSnapshot.state === 'running_background'
+                  ? t('cua.stateRunning')
+                  : cuaSnapshot.state === 'paused_for_decision'
+                    ? t('cua.statePaused')
+                    : cuaSnapshot.state === 'human_takeover'
+                      ? t('cua.stateTakeover')
+                      : cuaSnapshot.state === 'aborted'
+                        ? t('cua.stateAborted')
+                        : t('cua.stateCompleted')}
+              </Badge>
+              <span className="min-w-0 flex-1 truncate text-ink-2">{cuaSnapshot.status_summary}</span>
+              {cuaSnapshot.state === 'running_background' && (
+                <Button
+                  size="xs"
+                  variant="danger"
+                  loading={stoppingCua}
+                  data-sidecar-cua-stop
+                  onClick={async () => {
+                    if (stoppingCua) return
+                    setStoppingCua(true)
+                    try {
+                      await emergencyStopCua()
+                    } finally {
+                      setStoppingCua(false)
+                    }
+                  }}
+                >
+                  <Icon name="pause" size={12} />
+                  {t('cua.emergencyStop')}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {lastCuaStopAck && (
+            <CuaStopAckStrip
+              ack={lastCuaStopAck}
+              source={lastCuaStopSource}
+              onDismiss={clearLastCuaStopAck}
+            />
+          )}
+
+          {cuaError && (
+            <InlineError
+              data-sidecar-cua-error
+              title={cuaError.message}
+              code={cuaError.code}
+              actions={
+                <Button size="xs" variant="ghost" onClick={clearCuaError}>
+                  {t('common.close')}
+                </Button>
+              }
+            />
+          )}
+        </div>
+      )}
 
       {/* Canvas area */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-auto p-4">

@@ -5,6 +5,7 @@ import type {
   ProtocolError,
   QueryRequest,
   QueryResponse,
+  RequestId,
   SafeU64,
   StreamPayload,
   StreamTopic,
@@ -73,9 +74,30 @@ export interface SubscribeOptions {
 export interface StreamSubscriptionHandle {
   readonly subscriptionId: SubscriptionId
   readonly topic: StreamTopic
+  /** Returns the current active subscription_id (rotates to a brand-new unique ID after resync/recovery). */
+  getCurrentSubscriptionId: () => SubscriptionId
   getLastSeq: () => SafeU64 | null
   unsubscribe: () => Promise<void>
 }
+
+export interface ResyncNotice {
+  trigger: 'resync_required' | 'daemon_instance_epoch_changed' | 'backend_unavailable'
+  subscriptionId: SubscriptionId | null
+  reason: string
+  /**
+   * Authoritative stream head seq for same-instance `resync_required` ONLY.
+   * Strictly `null` for `daemon_instance_epoch_changed` and `backend_unavailable`
+   * (where resubscription MUST pass `sinceSeq: null`).
+   */
+  currentHeadSeq: SafeU64 | null
+  previousEpoch: SafeU64 | null
+  daemonInstanceEpoch: SafeU64 | null
+}
+
+export type ResyncSnapshotHandler = (notice: ResyncNotice) => Promise<void> | void
+export type HostErrorHandler = (error: ProtocolError, requestId: RequestId | null) => void
+export type HostCommandAckHandler = (result: CommandResponse, requestId: RequestId) => void
+export type CuaStopTriggerSource = 'ui_button' | 'host_hotkey'
 
 export interface HexClient {
   readonly mode: 'tauri' | 'demo'
@@ -87,6 +109,10 @@ export interface HexClient {
     options?: SubscribeOptions,
   ): Promise<StreamSubscriptionHandle>
   unsubscribe(subscriptionId: SubscriptionId): Promise<void>
+  setResyncHandler(handler: ResyncSnapshotHandler | null): void
+  setHostErrorHandler(handler: HostErrorHandler | null): void
+  setHostCommandAckHandler(handler: HostCommandAckHandler | null): void
+  getDaemonInstanceEpoch(): SafeU64 | null
   dispose(): Promise<void>
 }
 

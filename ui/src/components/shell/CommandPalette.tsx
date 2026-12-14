@@ -12,6 +12,7 @@ export function CommandPalette() {
   const { t } = useTranslation()
   const open = useAppStore((s) => s.commandPaletteOpen)
   const setOpen = useAppStore((s) => s.setCommandPaletteOpen)
+  const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const toggleSidebar = useAppStore((s) => s.toggleSidebar)
@@ -135,6 +136,11 @@ export function CommandPalette() {
             )}
 
             <CommandGroup heading={t('palette.groupPreferences')}>
+              <CommandItem onSelect={() => run(() => setSettingsOpen(true))}>
+                <Icon name="settings" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('settings.open')}</span>
+                <ShortcutKbd binding={bindingFor('openSettings')} />
+              </CommandItem>
               {(['light', 'dark', 'system'] as const).map((pref) => (
                 <CommandItem key={pref} onSelect={() => run(() => setThemePref(pref))}>
                   <Icon name={pref === 'light' ? 'sun' : pref === 'dark' ? 'moon' : 'computer'} size={14} className="text-ink-2" />
