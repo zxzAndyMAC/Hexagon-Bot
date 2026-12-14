@@ -408,3 +408,5 @@ impl<'a> Worktrees<'a> {
 }
 mod hooks;
 pub use hooks::{Action, HookPlan, Invocation};
+mod github;
+pub use github::*;
