@@ -4,8 +4,8 @@
 > Remove cleanly (`git rm -r .progress`) before merging `zero-base/v2` into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (base `main @ 00455b24` untouched; Step B `5b2ada02` -> W1A-PROTO `a3af217f` -> W1A-AGENT `9a6442ea`)
-- wave: `W1` Rolling Pipeline (`W1A-PROTO` & `W1A-AGENT` MERGED; `W1A-CORE` / `W1A-DAEMON` / `W1B-UI` / `W1B-DESKTOP` rolling)
+- branch: `zero-base/v2` (base `main @ 00455b24` untouched; Step B `5b2ada02` -> W1A-PROTO `a3af217f` -> W1A-AGENT `9a6442ea` -> W1B-UI `7715ee52`)
+- wave: `W1` Rolling Pipeline (`W1A-PROTO`, `W1A-AGENT` & `W1B-UI` MERGED; `W1A-CORE` / `W1A-DAEMON` / `W1B-DESKTOP` rolling)
 - build_env: `.cargo/config.toml` (`target-dir = "/Volumes/HexagonBuildCache/cargo-target"`, `jobs = 5`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`, `CARGO_HTTP_CAINFO="$CURL_CA_BUNDLE"`
 - standard_gates:
   - `nice -n 15 cargo check --workspace --all-targets --locked`
@@ -13,7 +13,10 @@
   - `nice -n 15 python3 scripts/check-workspace-dag.py`
   - `nice -n 15 cargo test --workspace --locked -- --test-threads=6`
   - `nice -n 15 node ui/scripts/check-tokens.mjs`
-- decisions: `./decisions.md` (D01-D19)
+  - `nice -n 15 node ui/scripts/check-i18n.mjs`
+  - `nice -n 15 npm --prefix ui run build`
+  - `nice -n 15 npm --prefix ui test -- --maxWorkers=4`
+- decisions: `./decisions.md` (D01-D22)
 
 ## ACTIVE TASKS
 | ID | Branch | State | Owned Paths | Next Gate / Resume | Shard |
@@ -21,7 +24,7 @@
 | W1A-CORE | `w1a/hex-core` | RUNNING | `crates/hex-core/**` | 6原语+SwitchoverFsm+双层记忆+P01-P10 proptest(<=5s) | `./tasks/w1a-core.md` |
 | W1A-AGENT | `w1a/hex-agent` | MERGED @ 9a6442eacd982c503001f429dab331602c5b19fd | `crates/hex-agent/**`, `crates/hex-telemetry/**` | 已合入（源 `0296d5ed`）；待 `W1A-CORE` 合入后接线 `hex-core` 真实类型 | `./tasks/w1a-agent.md` |
 | W1A-DAEMON | `w1a/hex-daemon` | RUNNING | `crates/hex-daemon/**` | SQLite WAL单写者 + UDS(<1ms) + AuthGate + macOS platform | `./tasks/w1a-daemon.md` |
-| W1B-UI | `w1b/ui` | QUEUED_NEXT | `ui/**` | 等 W1A-PROTO 合入即启：3+1 极简视图 + 原设计语言 + 7语种 i18n | `./tasks/w1b-ui.md` |
+| W1B-UI | `w1b/ui` | MERGED @ 7715ee52d2d621afa956f66caba03025a00c2d15 | `ui/**` | 已合入（源 `9057a29a`；7语种×309键、145/145 vitest、4视图极简壳）；待 `W1B-DESKTOP` 合入联调 | `./tasks/w1b-ui.md` |
 | W1B-DESKTOP | `w1b/hex-desktop` | QUEUED_NEXT | `crates/hex-desktop/**` | 等 W1A-PROTO 合入即启：Tauri 2 极薄壳 + UDS/daemon 桥接 | `./tasks/w1b-desktop.md` |
 
 ## PORTABLE CONTRACTS (Read Only What Your Task Needs)
