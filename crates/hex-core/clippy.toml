@@ -1,0 +1,9 @@
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "inject wall clock" },
+  { path = "std::time::Instant::now", reason = "inject monotonic clock" },
+  { path = "std::fs::read", reason = "use a storage port" },
+]
+disallowed-types = [
+  { path = "std::fs::File", reason = "use a storage port" },
+  { path = "std::process::Command", reason = "use a process port" },
+]

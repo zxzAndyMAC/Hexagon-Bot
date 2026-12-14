@@ -1,0 +1,11 @@
+[package]
+name = "hex-cua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex-core = { path = "../hex-core" }
+
+[lints]
+workspace = true

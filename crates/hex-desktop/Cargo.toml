@@ -1,0 +1,15 @@
+[package]
+name = "hex-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex-protocol = { path = "../hex-protocol" }
+tauri = "2"
+
+[build-dependencies]
+tauri-build = "2"
+
+[lints]
+workspace = true

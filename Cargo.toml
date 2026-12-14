@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/hex-core",
+  "crates/hex-protocol",
+  "crates/hex-agent",
+  "crates/hex-telemetry",
+  "crates/hex-cua",
+  "crates/hex-browser",
+  "crates/hex-daemon",
+  "crates/hex-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unknown_lints = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+await_holding_lock = "deny"
+let_underscore_future = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"

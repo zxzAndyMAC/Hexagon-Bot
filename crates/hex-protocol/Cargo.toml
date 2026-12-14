@@ -1,0 +1,14 @@
+[package]
+name = "hex-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+specta = { version = "=2.0.0-rc.29", features = ["derive"] }
+specta-serde = "=0.0.16"
+specta-typescript = "=0.0.16"
+
+[lints]
+workspace = true

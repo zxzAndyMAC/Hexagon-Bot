@@ -2,11 +2,11 @@
 *.log
 
 # Rust
-/target
+target/
 **/*.rs.bk
 
 # Tauri
-src-tauri/gen/
+crates/hex-desktop/gen/
 
 # Node / Vite / Playwright
 node_modules/

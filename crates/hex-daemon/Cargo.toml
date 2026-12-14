@@ -1,0 +1,16 @@
+[package]
+name = "hex-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex-core = { path = "../hex-core" }
+hex-protocol = { path = "../hex-protocol" }
+hex-agent = { path = "../hex-agent" }
+hex-telemetry = { path = "../hex-telemetry" }
+hex-cua = { path = "../hex-cua" }
+hex-browser = { path = "../hex-browser" }
+
+[lints]
+workspace = true
