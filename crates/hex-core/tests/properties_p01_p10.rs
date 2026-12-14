@@ -564,6 +564,67 @@ proptest! {
         prop_assert_eq!(unknown_cls.gate, FailureGate::ProbeOnly);
         prop_assert!(!unknown_cls.auto_switch);
     }
+
+    /// P03 hardening (P1-2 & P2-2a): URL fragment/query secrets, multi-whitespace Bearer,
+    /// escaped JSON assignments, canary Debug non-leakage, raw-byte canary detection, and
+    /// panic-freedom over arbitrary Unicode text.
+    #[test]
+    fn p03_redactor_p1_2_and_p2_2a_invariants(
+        frag_key in prop_oneof![
+            Just("access_token"),
+            Just("id_token"),
+            Just("jwt"),
+            Just("sig"),
+            Just("x-amz-signature"),
+            Just("client_secret"),
+        ],
+        secret_val in "[a-zA-Z0-9_-]{8,24}",
+        ws in prop_oneof![Just(" "), Just("\t"), Just("  \t "), Just("\n  "), Just("\r\n\t")],
+        canary_suffix in "[A-Z0-9]{8,16}",
+        any_unicode in "\\PC{0,64}",
+    ) {
+        let mut redactor = SecretRedactor::new();
+        let canary = format!("HEX-P22A-{canary_suffix}");
+        redactor.register_canary(canary.clone());
+
+        // Debug output never contains canary material
+        let dbg_out = format!("{redactor:?}");
+        prop_assert!(!dbg_out.contains(&canary));
+
+        // Raw non-UTF-8 byte buffer containing canary is always rejected
+        let mut raw = vec![0xFFu8, 0xFE, 0x00];
+        raw.extend_from_slice(canary.as_bytes());
+        raw.push(0x80);
+        prop_assert!(redactor.inspect_bytes(&raw).is_err());
+
+        // URL fragment credentials are never discarded
+        let frag_url = format!("https://app.example.com/cb#{frag_key}={secret_val}");
+        prop_assert!(redactor.inspect(&frag_url).is_err());
+
+        // Multi-whitespace Bearer tokens are always rejected
+        let bearer = format!("Bearer{ws}{secret_val}");
+        prop_assert!(redactor.inspect(&bearer).is_err());
+
+        // Escaped JSON & CamelCase JSON credential assignments are always rejected
+        let escaped_json = format!(r#"{{\"api_key\": \"{secret_val}\"}}"#);
+        prop_assert!(redactor.inspect(&escaped_json).is_err());
+        let camel_json = format!(r#"{{"accessToken": "{secret_val}"}}"#);
+        prop_assert!(redactor.inspect(&camel_json).is_err());
+
+        // Multiline YAML block scalars never leak in redact_for_diagnostic
+        let yaml_block = format!("api-key: |\n  {secret_val}");
+        prop_assert!(redactor.inspect(&yaml_block).is_err());
+        let diag = redactor.redact_for_diagnostic(&yaml_block);
+        prop_assert!(!diag.contains(&secret_val));
+
+        // CJK punctuation adjacent to URL secrets never bypasses inspection
+        let cjk_url = format!("请勿泄露：https://app.example.com/cb?a=1;b=2&{frag_key}={secret_val}");
+        prop_assert!(redactor.inspect(&cjk_url).is_err());
+
+        // Arbitrary Unicode never panics inspect or inspect_bytes
+        let _ = redactor.inspect(&any_unicode);
+        let _ = redactor.inspect_bytes(any_unicode.as_bytes());
+    }
 }
 
 #[derive(Clone, Debug)]
