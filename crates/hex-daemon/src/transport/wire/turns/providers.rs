@@ -43,6 +43,7 @@ struct Grant {
     id: Uuid,
     model: String,
     api: Protocol,
+    verified_until_ms: u64,
     endpoint: String,
     key: Uuid,
     pool: Uuid,
@@ -51,7 +52,7 @@ struct Grant {
 enum Binding {
     Native(NativeProfile),
     Loopback(SocketAddr),
-    Https(String, Uuid),
+    Https(String, Uuid, u64),
 }
 pub(in crate::transport) struct Route {
     pub id: BackendId,
@@ -104,7 +105,7 @@ impl Providers {
                     pool: g.pool.to_string(),
                     composer: g.composer,
                     api: g.api.api(),
-                    binding: Binding::Https(g.endpoint, g.key),
+                    binding: Binding::Https(g.endpoint, g.key, g.verified_until_ms),
                 });
             }
         }
@@ -145,6 +146,9 @@ impl Providers {
             Ok(())
         })
     }
+    pub(super) fn policy_id(&self) -> Result<Uuid> {
+        Ok(self.0.as_ref().ok_or(Error::Denied)?.session.subject())
+    }
     pub(super) fn bind(
         &self,
         id: &BackendId,
@@ -167,7 +171,8 @@ impl Providers {
                 guard.extend_from_slice(b"fixture-only-canary");
                 HttpBinding::loopback(r.api, *address)
             }
-            Binding::Https(url, key) => {
+            Binding::Https(url, key, until) => {
+                require(now()?.get() < *until)?;
                 let p = gate.issue(session, *key, Op::Keychain, Duration::from_secs(15))?;
                 gate.consume(session, *key, Op::Keychain, p)?;
                 *guard = Protected.read(*key)?;
@@ -182,12 +187,43 @@ impl Providers {
 }
 
 use crate::platform::{Agent, Pin};
+/// Fresh result from the authorized L2 provider-specific session probe.
+/// A successful launch or ACP initialize is not session evidence.
+pub struct NativeEvidence {
+    pub pin: Pin,
+    pub version: String,
+    pub observed: Instant,
+    pub auth: hex_agent::Auth,
+    pub session_ready: hex_agent::Ready,
+    pub protocol: core::ProtocolAxis,
+}
 pub struct NativeProfile {
+    pub approved_version: String,
+    pub probe: Arc<dyn Fn() -> Result<NativeEvidence> + Send + Sync>,
     pub id: Uuid,
     pub agent: Agent,
     pub pin: Pin,
 }
 impl NativeProfile {
+    fn evidence(&self) -> Result<NativeEvidence> {
+        let e = (self.probe)()?;
+        let expected = match self.agent {
+            Agent::Agy => core::ProtocolAxis::Acp,
+            Agent::Codex => core::ProtocolAxis::Cli,
+            _ => return Err(Error::Denied),
+        };
+        require(
+            e.version == self.approved_version
+                && e.pin == self.pin
+                && e.protocol == expected
+                && e.auth == hex_agent::Auth::Authenticated
+                && e.session_ready == hex_agent::Ready::Ready
+                && Instant::now()
+                    .checked_duration_since(e.observed)
+                    .is_some_and(|d| d < Duration::from_secs(30)),
+        )?;
+        Ok(e)
+    }
     fn verify(&self) -> Result<hex_agent::live::Installation> {
         let home = std::env::home_dir().ok_or(Error::Denied)?;
         let frozen = match self.agent {
@@ -217,6 +253,12 @@ impl NativeProfile {
 impl Providers {
     pub(in crate::transport) fn native(key: [u8; 32], profile: NativeProfile) -> Result<Self> {
         profile.verify()?;
+        let v = &profile.approved_version;
+        require(
+            v.len() <= 64
+                && v.split('.').count() == 3
+                && v.split('.').all(|x| x.parse::<u32>().is_ok()),
+        )?;
         let gate = AuthGate::new(key);
         let challenge = gate.challenge()?;
         let proof = crate::auth::AppKey::new(key).prove(challenge.bytes());
@@ -236,6 +278,37 @@ impl Providers {
     }
 }
 impl Route {
+    pub(super) fn readiness(
+        &self,
+    ) -> Result<(hex_agent::Auth, hex_agent::Ready, core::ProtocolAxis)> {
+        use hex_agent::{Auth, Ready};
+        match &self.binding {
+            Binding::Native(profile) => {
+                let e = profile.evidence()?;
+                Ok((e.auth, e.session_ready, e.protocol))
+            }
+            Binding::Https(_, _, until) if now()?.get() < *until => Ok((
+                Auth::Authenticated,
+                Ready::Ready,
+                core::ProtocolAxis::Unknown,
+            )),
+            Binding::Loopback(_) => {
+                Ok((Auth::NotRequired, Ready::Ready, core::ProtocolAxis::Unknown))
+            }
+            _ => Err(Error::Denied),
+        }
+    }
+    pub(in crate::transport) fn status(&self) -> (AuthState, Option<String>) {
+        match &self.binding {
+            Binding::Native(p) => match p.evidence() {
+                Ok(e) => (AuthState::Authenticated, Some(e.version)),
+                Err(_) => (AuthState::Unknown, None),
+            },
+            Binding::Loopback(_) => (AuthState::NotRequired, None),
+            Binding::Https(..) if self.readiness().is_ok() => (AuthState::Authenticated, None),
+            _ => (AuthState::Unknown, None),
+        }
+    }
     pub(super) fn draft_source(&self) -> Result<hex_agent::live::DraftSource> {
         use hex_agent::live::DraftSource;
         match self.binding {

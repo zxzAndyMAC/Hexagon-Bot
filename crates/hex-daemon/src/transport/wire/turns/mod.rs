@@ -20,7 +20,7 @@ mod handoff;
 const TICK: Duration = Duration::from_millis(1);
 type Lanes = HashMap<TurnId, Lane>;
 enum Job {
-    Command(C, mpsc::SyncSender<Result<A>>),
+    Command(Box<C>, mpsc::SyncSender<Result<A>>),
     Revoke(Vec<TurnId>),
 }
 pub(in crate::transport) struct Engine {
@@ -71,6 +71,7 @@ impl Engine {
                             continue;
                         }
                         Ok(Job::Command(cmd, response)) => {
+                            let cmd = *cmd;
                             // Acquire outside the SQLite actor. A checkout mutation
                             // may itself be waiting on a read from that actor.
                             let _admission = if matches!(cmd, C::SendMessage { .. }) {
@@ -214,7 +215,7 @@ impl Engine {
         self.queue
             .as_ref()
             .ok_or(Error::Stopped)?
-            .send(Job::Command(c, tx))
+            .send(Job::Command(Box::new(c), tx))
             .map_err(|_| Error::Stopped)?;
         rx.recv().map_err(|_| Error::Stopped)?
     }
@@ -288,7 +289,12 @@ pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<Vec<TurnI
 }
 pub(super) fn prepare(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS live_starts(
+        "CREATE TABLE IF NOT EXISTS live_grants(
+            request TEXT PRIMARY KEY,run TEXT UNIQUE NOT NULL,turn TEXT NOT NULL,
+            attempt TEXT NOT NULL,draft INTEGER NOT NULL,fingerprint TEXT NOT NULL,phase TEXT NOT NULL,origin TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_draft_request ON live_grants(turn) WHERE draft=1;
+        CREATE INDEX IF NOT EXISTS grant_turn ON live_grants(turn);
+        CREATE TABLE IF NOT EXISTS live_starts(
             run TEXT PRIMARY KEY, claimed INTEGER NOT NULL,command BLOB UNIQUE NOT NULL,
             turn TEXT NOT NULL,attempt TEXT NOT NULL,outbox TEXT UNIQUE NOT NULL); CREATE TABLE IF NOT EXISTS wire_handoff_v1(
         id TEXT PRIMARY KEY, seal TEXT NOT NULL, body TEXT NOT NULL);
@@ -303,10 +309,27 @@ pub(super) fn prepare(db: &Connection) -> Result<()> {
     Ok(())
 }
 pub(super) fn recover(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE live_grants SET phase='closed' WHERE phase IN ('reserved','claimed','dispatched')",
+        [],
+    )?;
     // The offline driver owns no OS processes. Never resend an interrupted
     // message or turn a persisted unknown action into successful cleanup.
-    for a in Active::all(db)? {
-        if a.summary.state != TurnState::PausedUnknownSideEffect {
+    for mut a in Active::all(db)? {
+        if a.summary.state == TurnState::PausedUnknownSideEffect {
+            continue;
+        }
+        // A durable native terminal alone cannot prove exit or group cleanup.
+        // Never substitute a cancellation or automatically retry such a turn.
+        if a.online
+            && db.execute(
+                "UPDATE live_grants SET phase='review' WHERE turn=? AND phase='draining'",
+                [a.turn_id.as_str()],
+            )? != 0
+        {
+            usage::stop(db, &a.turn_id)?;
+            a.pause_unknown(db)?;
+        } else {
             a.cancelled(db)?;
         }
     }
@@ -521,16 +544,12 @@ impl Lane {
             text.trim(),
             "/demo code" | "/demo 429" | "/demo unknown" | "/demo estimate"
         );
-        let online = !demo_command
-            && chain
-                .slots
-                .iter()
-                .any(|x| providers.route(&x.backend_id).is_some());
-        let local_demo = demo_command
-            && chain
-                .slots
-                .iter()
-                .any(|slot| providers.route(&slot.backend_id).is_some());
+        let has_live = chain
+            .slots
+            .iter()
+            .any(|x| providers.route(&x.backend_id).is_some());
+        let online = !demo_command && has_live;
+        let local_demo = demo_command && has_live;
         if local_demo {
             chain.slots = demo.clone();
         }

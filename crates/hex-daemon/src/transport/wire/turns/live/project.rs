@@ -49,6 +49,8 @@ impl Host {
         let tool = self.tool(event)?;
         let clock = self.now();
         let mut sample = None;
+        let mut late = false;
+        let mut measured = self.counts;
         let mut delta = None;
         for effect in effects {
             self.meter.effect(clock, effect);
@@ -58,13 +60,17 @@ impl Host {
                     self.guard(&self.output)?;
                     delta = Some(text.clone())
                 }
-                Effect::RecordUsage { delta, .. } => {
+                Effect::RecordUsage { delta, late_fenced } => {
+                    late = *late_fenced || delta.request_id != self.request_id;
                     let outcome = self
                         .projector
                         .ingest(*delta.clone())
                         .map_err(|_| Error::Invalid)?;
                     if !outcome.deduplicated {
-                        self.counts = self.projector.record(delta).ok_or(Error::Invalid)?.counts;
+                        measured = self.projector.record(delta).ok_or(Error::Invalid)?.counts;
+                        if !late {
+                            self.counts = measured;
+                        }
                         sample = Some(usage::Point {
                             attempt_id: parse(&delta.attempt_id.to_string())?,
                             request_id: parse(&delta.request_id.to_string())?,
@@ -72,8 +78,8 @@ impl Host {
                             seq: parse(delta.sample_id.as_ref().ok_or(Error::Invalid)?.as_str())?,
                             input_delta: outcome.billable_input_delta,
                             output_delta: outcome.billable_output_delta,
-                            cache_read: self.counts.cache_read.map(safe).transpose()?,
-                            cache_write: self.counts.cache_write.map(safe).transpose()?,
+                            cache_read: measured.cache_read.map(safe).transpose()?,
+                            cache_write: measured.cache_write.map(safe).transpose()?,
                             source: match delta.measurement_source {
                                 core::MeasurementSource::Exact => MeasurementSource::Exact,
                                 core::MeasurementSource::ObservedLocal => {
@@ -113,6 +119,9 @@ impl Host {
         let counts = self.counts;
         let mut lane = self.lane.clone();
         lane.state = state.clone();
+        let retiring = effects
+            .iter()
+            .any(|e| matches!(e, Effect::PersistStartIntent { .. }));
         let effects = effects.to_vec();
         let reason = match event.map(|e| &e.payload) {
             Some(agent::Payload::Terminal(agent::Stop::Failed(f))) => {
@@ -127,35 +136,30 @@ impl Host {
         };
         let notify = sample.is_some();
         let run = self.run.to_string();
+        let grant = self.grant()?;
+        let direct = self.cwd.is_none();
+        let text = if completed && direct && self.lane.draft.is_none() {
+            Some(std::mem::take(&mut self.output))
+        } else {
+            None
+        };
+        let through = self.through;
+        let final_rate = metrics.live_tok_s.unwrap_or(0.);
         let stop = self.token.clone();
         let (saved, imported) = self.rt.store.db.write(move |db| {
             let mut imported = None;
             let a = &lane.active;
             let t = &a.summary;
             if let Some(point) = sample {
-                let (workspace, group) = if let Some(id) = &lane.draft {
-                    (compose::Draft::get(db, id)?.scope, None)
-                } else {
-                    let s = SessionSummary::get(db, &a.session_id)?;
-                    (
-                        s.workspace.scope_id().cloned(),
-                        match s.target {
-                            SessionTarget::GroupChat { group_id } => Some(group_id),
-                            _ => None,
-                        },
-                    )
-                };
-                let normalized = counts.normalize();
+                let origin = usage::Sample::reservation(
+                    db,
+                    &point.request_id.to_string(),
+                    &point.attempt_id.to_string(),
+                )?;
+                let normalized = measured.normalize();
                 usage::Sample {
                     attempt: point.key(),
                     point: Some(point),
-                    session: a.session_id.clone(),
-                    workspace,
-                    bot: t.bot_id.clone(),
-                    group,
-                    backend: t.backend_id.clone(),
-                    model: t.model_id.clone(),
-                    at: now()?,
                     input: safe(
                         normalized
                             .uncached_input
@@ -164,18 +168,23 @@ impl Host {
                             .saturating_add(normalized.cache_write.unwrap_or(0)),
                     )?,
                     output: safe(normalized.output_total.unwrap_or(0))?,
-                    active,
-                    ttft,
+                    active: if late { SafeU64::ZERO } else { active },
+                    ttft: if late { SafeU64::ZERO } else { ttft },
+                    ..origin
                 }
                 .save(db)?;
-                if stop.is_cancelled() || lane.check(db).is_err() {
+                if late || stop.is_cancelled() || lane.check(db).is_err() {
                     return Ok((lane, imported));
                 }
+            }
+            if late {
+                return Ok((lane, imported));
             }
             lane.check(db)?;
             require(!stop.is_cancelled())?;
             if let Some(id) = &lane.draft {
                 if matches!(effects.as_slice(), [Effect::StartAttempt { .. }]) {
+                    grant.reserve(db, &lane)?;
                     compose::online::preview(db, id.clone(), "Generating draft".into())?;
                 }
                 return Ok((lane, imported));
@@ -192,6 +201,7 @@ impl Host {
                     journal::settle(db, &lane)?;
                 }
                 let a = &lane.active;
+                grant.reserve(db, &lane)?;
                 let command = journal::command(db, &lane, "live_start")?;
                 db.execute(
                     "INSERT INTO live_starts VALUES(?,0,?,?,?,?)",
@@ -216,6 +226,24 @@ impl Host {
                 let old = t.attempt_epoch.get();
                 lane.drain(db, effects, reason)?;
                 journal::switch(db, &mut lane, old)?;
+                return Ok((lane, imported));
+            }
+            if completed {
+                if let Some(text) = text {
+                    grant.advance(db, &lane, "dispatched", "completed")?;
+                    finish(
+                        db,
+                        &lane,
+                        text,
+                        safe(counts.output.unwrap_or(0))?,
+                        active,
+                        final_rate,
+                        through,
+                    )?;
+                } else {
+                    // Opaque processes still owe a verified group exit.
+                    grant.advance(db, &lane, "dispatched", "draining")?;
+                }
                 return Ok((lane, imported));
             }
             if let Some(tool) = tool {
@@ -265,6 +293,9 @@ impl Host {
             owner.lane = Some(self.lane.clone());
         }
         drop(owner);
+        if retiring {
+            usage::retire(&self.rt.store, &self.rt.ledger, self.request_id.to_string())?;
+        }
         if imported.is_some() {
             self.imported = imported;
         }
@@ -279,45 +310,71 @@ impl Host {
         Ok(())
     }
     pub(super) fn complete(&mut self) -> Result<()> {
+        if self.cwd.is_none() {
+            return Ok(());
+        }
         let lane = self.lane.clone();
-        require(lane.receipt.is_none())?;
-        require(!self.output.is_empty())?;
+        let grant = self.grant()?;
         let text = std::mem::take(&mut self.output);
-        let output_tokens = safe(self.counts.output.unwrap_or(0))?;
-        let active_generation_ms = safe(self.meter.metrics().active_generation_ms)?;
-        let live_tok_per_sec = self.meter.metrics().live_tok_s.unwrap_or(0.);
+        let through = self.through;
+        let count = safe(self.counts.output.unwrap_or(0))?;
+        let active = safe(self.meter.metrics().active_generation_ms)?;
+        let rate = self.meter.metrics().live_tok_s.unwrap_or(0.);
         self.rt.store.db.write(move |db| {
-            lane.check(db)?;
-            let a = &lane.active;
-            let t = &a.summary;
-            let mut s = a.finish(db)?;
-            let committed_seq = sessions::append(
-                db,
-                &mut s,
-                TimelineEntryKind::AssistantMessage {
-                    bot_id: t.bot_id.clone(),
-                    turn_id: t.turn_id.clone(),
-                    attempt_epoch: t.attempt_epoch,
-                    backend_id: t.backend_id.clone(),
-                    model_id: t.model_id.clone(),
-                    text,
-                    reasoning_summary: None,
-                    tool_receipts: lane.receipt.clone().into_iter().collect(),
-                },
-            )?;
-            a.emit(db, |seq| StreamDeltaEvent::TurnCompleted {
-                session_id: a.session_id.clone(),
-                turn_id: a.turn_id.clone(),
-                bot_id: t.bot_id.clone(),
-                attempt_epoch: t.attempt_epoch,
-                seq,
-                committed_seq,
-                active_generation_ms,
-                output_tokens,
-                live_tok_per_sec,
-            })
+            grant.advance(db, &lane, "draining", "completed")?;
+            finish(db, &lane, text, count, active, rate, through)
         })?;
         self.rt.changes.notify();
         Ok(())
     }
+}
+fn finish(
+    db: &Connection,
+    lane: &Lane,
+    text: String,
+    output_tokens: SafeU64,
+    active_generation_ms: SafeU64,
+    live_tok_per_sec: f64,
+    through: SafeU64,
+) -> Result<()> {
+    require(!text.is_empty() && lane.receipt.is_none())?;
+    let a = &lane.active;
+    let t = &a.summary;
+    let mut s = a.finish(db)?;
+    let committed_seq = sessions::append(
+        db,
+        &mut s,
+        TimelineEntryKind::AssistantMessage {
+            bot_id: t.bot_id.clone(),
+            turn_id: t.turn_id.clone(),
+            attempt_epoch: t.attempt_epoch,
+            backend_id: t.backend_id.clone(),
+            model_id: t.model_id.clone(),
+            text,
+            reasoning_summary: None,
+            tool_receipts: lane.receipt.clone().into_iter().collect(),
+        },
+    )?;
+    // Switched attempts already have an import receipt. For a fresh stateless
+    // turn, confirm the rebuilt history only with the committed response.
+    // Do not claim a concurrent group member's intervening entries.
+    if lane.state.epoch() == core::ExecutionEpoch::initial() {
+        let synced = if committed_seq.get() == through.get() + 1 {
+            committed_seq
+        } else {
+            through
+        };
+        journal::synced(db, lane, synced)?;
+    }
+    a.emit(db, |seq| StreamDeltaEvent::TurnCompleted {
+        session_id: a.session_id.clone(),
+        turn_id: a.turn_id.clone(),
+        bot_id: t.bot_id.clone(),
+        attempt_epoch: t.attempt_epoch,
+        seq,
+        committed_seq,
+        active_generation_ms,
+        output_tokens,
+        live_tok_per_sec,
+    })
 }

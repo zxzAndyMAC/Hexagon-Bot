@@ -12,6 +12,7 @@ use hex_agent::{
 use hex_telemetry::{timing::Generation, usage::UsageProjector};
 use std::collections::VecDeque;
 use uuid::Uuid;
+mod grant;
 mod manual;
 mod port;
 mod project;
@@ -129,6 +130,9 @@ struct Host {
     queue: VecDeque<agent::Outbound>,
     bound: Option<agent::TurnDispatch>,
     run: core::UuidV7,
+    request_id: core::RequestId,
+    dispatched: bool,
+    through: SafeU64,
     verifier: core::PlatformHandleVerifier,
     issuer: core::PlatformHandleIssuer,
     redactor: core::SecretRedactor,
@@ -169,6 +173,9 @@ impl Host {
             queue: Default::default(),
             bound: None,
             run: uid(),
+            request_id: core::RequestId::from_uuid(uid()),
+            dispatched: false,
+            through: SafeU64::ZERO,
             issuer,
             verifier,
             redactor: core::SecretRedactor::new(),
@@ -190,7 +197,8 @@ impl Host {
         let mut prompt = self.prompt(None)?;
         loop {
             let stop = self.request(&mut runtime, prompt.clone());
-            if !self.manual(&mut runtime)? && stop? == agent::Stop::Completed {
+            let manual = self.manual(&mut runtime)?;
+            if manual.is_none() && stop? == agent::Stop::Completed {
                 // A transport return cannot authorize completion. Require the
                 // reducer's committed outcome and, for native, the exit proof.
                 require(self.completed)?;
@@ -198,9 +206,12 @@ impl Host {
             }
             require(self.output.is_empty() && self.lane.receipt.is_none())?;
             self.token = self.control.renew()?;
+            self.cwd = None;
             self.bound = None;
             self.queue.clear();
             self.run = uid();
+            self.request_id = core::RequestId::from_uuid(uid());
+            self.dispatched = false;
             self.secret = Default::default();
             self.reasoning.clear();
             self.counts = Default::default();
@@ -230,11 +241,19 @@ impl Host {
                     },
                 )
                 .map_err(|_| Error::Stale)?;
+            self.rt
+                .providers
+                .route(&self.lane.active.summary.backend_id)
+                .ok_or(Error::Denied)?
+                .readiness()?;
             // Activate commits the import, watermark and next Start together.
             runtime
                 .control(self, Input::Activate)
                 .map_err(|_| Error::Stale)?;
             prompt = self.imported.take().ok_or(Error::Stale)?;
+            if let Some(reply) = manual {
+                self.acknowledge_switch(reply);
+            }
         }
     }
     fn prompt(&self, kind: Option<DraftKind>) -> Result<core::HandoffCapsule> {
@@ -329,7 +348,7 @@ impl Host {
             ),
             backend_id: state.active_backend_id().ok_or(Error::Stale)?,
             slot: state.active_slot_index().ok_or(Error::Stale)?,
-            request: core::RequestId::from_uuid(uid()),
+            request: self.request_id,
             attempt: parse(&self.lane.attempt)?,
             membership_revision: core::MemberVersion::initial(),
         };
@@ -342,16 +361,12 @@ impl Host {
             driver.mode(),
             128000,
         );
-        if native {
-            backend.protocol = if transport == core::BackendTransport::Acp {
-                core::ProtocolAxis::Acp
-            } else {
-                core::ProtocolAxis::Cli
-            };
-        }
+        let (auth, ready, protocol) = route.readiness()?;
         backend.installation = core::InstallationAxis::Available;
-        backend.auth = agent::Auth::Authenticated;
-        backend.session_ready = agent::Ready::Ready;
+        backend.auth = auth;
+        backend.session_ready = ready;
+        backend.protocol = protocol;
+        self.through = safe(prompt.manifest.high_watermark.get())?;
         let spec = agent::OpenSpec {
             fence,
             backend,

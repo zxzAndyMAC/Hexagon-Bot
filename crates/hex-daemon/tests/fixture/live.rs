@@ -1,12 +1,19 @@
 use std::io::{self, BufRead, Read, Write};
 fn main() -> io::Result<()> {
+    if let Some(h) = std::env::home_dir() {
+        std::fs::write(h.join("native-start"), [])?;
+    }
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
     if std::env::args().nth(1).as_deref() == Some("acp") {
         if let Some(home) = std::env::home_dir()
-            && home.join("hold-acp").is_file() {
+            && home.join("hold-acp").is_file()
+        {
             input.read_line(&mut String::new())?;
-            let mut started = std::fs::OpenOptions::new().create(true).append(true).open(home.join("acp-starts"))?;
+            let mut started = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(home.join("acp-starts"))?;
             writeln!(started, "{}", std::process::id())?;
             // No initialize response until the daemon interrupts this process.
             std::thread::sleep(std::time::Duration::from_secs(10));

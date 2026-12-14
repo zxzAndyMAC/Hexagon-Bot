@@ -173,7 +173,7 @@ fn raw_probe_replies_once_and_tail_rejects_cross_block_secrets() -> Test {
     let response =
         b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
     let cmd = format!(
-        r#"stty raw -echo; printf '\033]7501;?\007\033]7501;?\007'; dd bs=1 count={} 2>/dev/null | wc -c; stty sane -echo; printf 'pass'; sleep .05; printf 'word: synthetic\nokay\n'; exit 0
+        r#"stty raw -echo; printf '\033]7501;?\007\033]7501;?\007'; dd bs=1 count={} 2>/dev/null | od -An -tx1 -v | tr -d ' \n'; printf '\nextra='; stty min 0 time 1; dd bs=1 count=1 2>/dev/null | wc -c | tr -d ' '; stty sane -echo; printf 'pass'; sleep .05; printf 'word: synthetic\nokay\n'; exit 0
 "#,
         response.len()
     );
@@ -182,7 +182,12 @@ fn raw_probe_replies_once_and_tail_rejects_cross_block_secrets() -> Test {
     while let Some(frame) = p.next_frame(Duration::from_secs(2))? {
         out.extend(frame.text);
     }
-    assert!(String::from_utf8(out)?.contains(&response.len().to_string()));
+    let out = String::from_utf8(out)?;
+    let exact = response
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert!(out.starts_with(&format!("{exact}\nextra=0\n")), "{out:?}");
     let tail = RestoredReadonly::load(
         &store,
         &gate,

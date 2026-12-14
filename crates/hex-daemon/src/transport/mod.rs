@@ -915,7 +915,7 @@ pub struct Revocation {
 pub use wire::{DraftOrigin, OfflineReason};
 
 /// L2 installation approval. Does not expose a native launch option on UDS.
-pub use wire::NativeProfile;
+pub use wire::{NativeEvidence, NativeProfile};
 pub fn serve_native(
     root: &Path,
     key: [u8; 32],

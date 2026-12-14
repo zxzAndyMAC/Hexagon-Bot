@@ -89,7 +89,7 @@ impl Lane {
         if uncertain {
             db.execute("INSERT INTO resume_checkpoints(command,action,turn,attempt,operation,payload,state) VALUES(?,?,?,?,'external','','review')",rusqlite::params![action,turn,turn,attempt])?;
             usage::stop(db, &a.turn_id)?;
-            self.pause_unknown(db)?;
+            self.active.pause_unknown(db)?;
         }
         Ok(())
     }

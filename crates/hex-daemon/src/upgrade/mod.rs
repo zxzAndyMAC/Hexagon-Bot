@@ -381,6 +381,7 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "wire_handoff_v1",
         "wire_imports_v1",
         "live_starts",
+        "live_grants",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);

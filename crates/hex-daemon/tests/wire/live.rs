@@ -309,13 +309,69 @@ fn native_child_entry() -> Test {
     let proof = AppKey::new([9; 32]).prove(c.bytes());
     let s = gate.accept(c, &proof)?;
     let permit = gate.issue(&s, id, Op::Run, Duration::from_secs(10))?;
+    let dir = home.clone();
+    let probe = std::sync::Arc::new(move || {
+        let reason = std::fs::read_to_string(dir.join("invalid-probe")).unwrap_or_default();
+        if reason == "barrier" {
+            if dir.join("prepared").is_file() {
+                std::fs::write(dir.join("at-dispatch"), [])?;
+                let t = Instant::now();
+                while !dir.join("release").is_file() {
+                    if t.elapsed() > Duration::from_secs(4) {
+                        return Err(hex_daemon::Error::Timeout);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                std::fs::write(dir.join("prepared"), [])?;
+            }
+        }
+        if reason == "unknown" {
+            return Err(hex_daemon::Error::Denied);
+        }
+        Ok(hex_daemon::transport::NativeEvidence {
+            pin,
+            version: if reason == "version" {
+                "0.0.1"
+            } else {
+                "1.0.0"
+            }
+            .into(),
+            observed: if reason == "stale" {
+                Instant::now() - Duration::from_secs(60)
+            } else {
+                Instant::now()
+            },
+            auth: if reason == "signed-out" {
+                hex_agent::Auth::SignedOut
+            } else {
+                hex_agent::Auth::Authenticated
+            },
+            session_ready: if reason == "session" {
+                hex_agent::Ready::Unknown
+            } else {
+                hex_agent::Ready::Ready
+            },
+            protocol: if agent == hex_daemon::platform::Agent::Agy {
+                hex_core::ProtocolAxis::Acp
+            } else {
+                hex_core::ProtocolAxis::Cli
+            },
+        })
+    });
     hex_daemon::transport::serve_native(
         &home.join(".hexagon/v2/run"),
         [42; 32],
         &gate,
         &s,
         permit,
-        hex_daemon::transport::NativeProfile { id, agent, pin },
+        hex_daemon::transport::NativeProfile {
+            id,
+            agent,
+            pin,
+            approved_version: "1.0.0".into(),
+            probe,
+        },
     )?;
     Ok(())
 }
@@ -660,17 +716,7 @@ fn switch_rollback_never_publishes_or_starts_target() -> Test {
     d.stop()
 }
 
-#[test]
-fn quota_changes_only_one_group_lane_and_anthropic_usage_is_normalized() -> Test {
-    let h = tempfile::tempdir()?;
-    let l = TcpListener::bind("127.0.0.1:0")?;
-    let b = TcpListener::bind("127.0.0.1:0")?;
-    let mut list = vec![direct(&l)?, direct(&b)?];
-    list[1]["api"] = json!("anthropic");
-    let d = boot(h.path(), json!(list))?;
-    let mut c = d.client()?;
-    let mut p = d.client()?;
-    configure(&mut c, &list)?;
+fn pair(c: &mut Peer) -> Test<SessionId> {
     let member = c.bots()?.remove(0);
     let A::BotSaved { bot } = c.cmd(C::UpsertBot {
         bot_id: None,
@@ -699,6 +745,21 @@ fn quota_changes_only_one_group_lane_and_anthropic_usage_is_normalized() -> Test
     let id = c.create(SessionTarget::GroupChat {
         group_id: group.group_id,
     })?;
+    Ok(id)
+}
+
+#[test]
+fn quota_changes_only_one_group_lane_and_anthropic_usage_is_normalized() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let mut list = vec![direct(&l)?, direct(&b)?];
+    list[1]["api"] = json!("anthropic");
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    configure(&mut c, &list)?;
+    let id = pair(&mut c)?;
     p.sub("group", timeline(&id), None)?;
     assert_eq!(c.chat(&id, "Propose tests")?.len(), 2);
     let mut one = accept(&l)?;
@@ -1224,14 +1285,14 @@ fn review_manual_switch_and_next_turn_return_with_visible_history() -> Test {
     ));
     closed(&mut first)?;
     let mut second = accept(&b)?;
-    assert!(
+    assert!(matches!(
         c.call(switch(
             Some(t.clone()),
             0,
             MidTurnSwitchPolicy::AbortAndHandoff
-        ))?
-        .is_err()
-    );
+        ))?,
+        Err(ErrorCode::BackendUnavailable)
+    ));
     assert!(a.accept().is_err());
     c.cmd(switch(
         Some(t.clone()),
@@ -1257,6 +1318,16 @@ fn review_manual_switch_and_next_turn_return_with_visible_history() -> Test {
     let (mut io, body) = accept_body(&a)?;
     assert!(body.contains("Answer-one") && body.contains("Answer-two"));
     assert!(!body.contains("thinking"));
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    let backend = uuid::Uuid::parse_str(list[0]["id"].as_str().ok_or("id")?)?;
+    let watermark = || {
+        db.query_row(
+            "SELECT coalesce(max(synced_through_seq),0) FROM backend_bindings WHERE backend_id=?",
+            [backend],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    assert_eq!(watermark()?, 0);
     headers(&mut io)?;
     delta(&mut io, json!({"content":"Answer-three"}))?;
     done(&mut io)?;
@@ -1264,6 +1335,8 @@ fn review_manual_switch_and_next_turn_return_with_visible_history() -> Test {
         p.turn("switch", 10)?.last(),
         Some(StreamDeltaEvent::TurnCompleted { .. })
     ));
+    assert_eq!(watermark()?, c.load(&id)?.head_seq.get() as i64);
+    drop(db);
     d.stop()
 }
 
@@ -1298,6 +1371,14 @@ fn review_unknown_billing_is_in_totals_and_exports_without_invented_subscription
             return Err("report".into());
         };
         assert_eq!(report.attribution.len(), usize::from(known));
+        if known {
+            assert!(matches!(
+                report.attribution[0].billing,
+                BillingMode::SubscriptionIncluded {
+                    estimated_usd: Some(0.)
+                }
+            ));
+        }
         assert_eq!(report.kpi.cost_source, MeasurementSource::Estimated);
         assert_eq!(
             report.kpi.total_output_tokens.get(),
@@ -1329,6 +1410,20 @@ fn review_unknown_billing_is_in_totals_and_exports_without_invented_subscription
                 let j: Value = serde_json::from_str(&export.content)?;
                 assert_eq!(j["unpriced"][0]["usd"], Value::Null);
                 assert_eq!(j["unpriced"][0]["output_tokens"], 4);
+            } else {
+                assert!(
+                    export
+                        .content
+                        .lines()
+                        .any(|line| line.ends_with(",unknown_pricing,"))
+                );
+                assert_eq!(
+                    export
+                        .content
+                        .lines()
+                        .any(|line| line.ends_with(",included,0")),
+                    known
+                );
             }
         }
     }
@@ -1389,4 +1484,445 @@ fn review_authoritative_quota_is_scoped_and_expires_in_query_and_subscription() 
     assert!(totals(&mut c)?.primary_quota.is_none());
     drop(ledger);
     d.stop()
+}
+
+#[test]
+fn review_claimed_draft_cannot_be_claimed_twice_or_reopened() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    l.set_nonblocking(true)?;
+    let list = vec![direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    // Competing claimant wins as soon as the reservation is visible.
+    db.execute_batch("CREATE TRIGGER competing_claim AFTER INSERT ON live_grants WHEN NEW.draft=1
+        BEGIN UPDATE live_grants SET phase='claimed' WHERE request=NEW.request AND phase='reserved'; END")?;
+    let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request("A useful bot"))? else {
+        return Err("start".into());
+    };
+    c.sub("unique", draft_topic(&draft_id), None)?;
+    c.event("unique", 1)?;
+    assert!(matches!(
+        c.event("unique", 2)?,
+        StreamPayload::ComposeDraft {
+            event: ComposeDraftStreamEvent::DraftFailed { .. }
+        }
+    ));
+    db.execute_batch("DROP TRIGGER competing_claim")?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM live_grants WHERE draft=1 AND phase='closed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    drop(db);
+    d.stop()?;
+    let d = boot(h.path(), json!(list))?;
+    d.client()?;
+    d.stop()?;
+    assert!(l.accept().is_err());
+    Ok(())
+}
+
+#[test]
+fn review_final_dispatch_rechecks_the_reserved_binding() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("binding", timeline(&id), None)?;
+    c.chat(&id, "Switch")?;
+    let mut io = accept(&l)?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    db.execute_batch(
+        "CREATE TRIGGER stale_binding AFTER UPDATE OF phase ON live_grants WHEN NEW.phase='claimed'
+        BEGIN UPDATE backend_bindings SET synced_through_seq=synced_through_seq+1; END",
+    )?;
+    quota(&mut io, 429)?;
+    let events = p.turn("binding", 1)?;
+    assert!(matches!(
+        events.last(),
+        Some(StreamDeltaEvent::TurnFailed { .. })
+    ));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM live_grants WHERE phase='claimed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    assert!(l.accept().is_err());
+    db.execute_batch("DROP TRIGGER stale_binding")?;
+    drop(db);
+    d.stop()
+}
+
+#[test]
+fn review_completed_effect_closes_the_same_reservation_before_restart() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?];
+    let mut d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    c.chat(&id, "Finish")?;
+    let mut io = accept(&l)?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    db.execute_batch(
+        "CREATE TRIGGER verify_terminal BEFORE UPDATE ON turns WHEN NEW.status='closed'
+       BEGIN SELECT CASE WHEN (SELECT count(*) FROM live_grants WHERE phase='completed')!=1
+       THEN RAISE(ABORT,'missing completion') END; END;",
+    )?;
+    headers(&mut io)?;
+    delta(&mut io, json!({"content":"durable"}))?;
+    done(&mut io)?;
+    let begin = Instant::now();
+    while db.query_row(
+        "SELECT count(*) FROM live_grants WHERE phase='completed'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? == 0
+    {
+        assert!(begin.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    d.0.kill()?;
+    d.0.wait()?;
+    db.execute_batch("DROP TRIGGER verify_terminal")?;
+    drop(db);
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    c.sub("durable", timeline(&id), None)?;
+    assert!(matches!(
+        c.turn("durable", 1)?.as_slice(),
+        [
+            StreamDeltaEvent::TurnStarted { .. },
+            StreamDeltaEvent::TextDelta { .. },
+            StreamDeltaEvent::TurnCompleted { .. }
+        ]
+    ));
+    let snapshot = c.load(&id)?;
+    assert!(!snapshot.summary.is_running);
+    assert!(
+        matches!(&snapshot.entries.last().ok_or("missing")?.kind,TimelineEntryKind::AssistantMessage{text,..} if text=="durable")
+    );
+    assert!(l.accept().is_err());
+    d.stop()
+}
+
+#[test]
+fn review_native_probe_must_match_version_and_confirm_a_session() -> Test {
+    let h = tempfile::tempdir()?;
+    let invalid = h.path().join("invalid-probe");
+    std::fs::write(&invalid, "unknown")?;
+    let (d, route) = native(h.path(), hex_daemon::platform::Agent::Codex)?;
+    let mut c = d.client()?;
+    let R::BackendList { backends } = c.query(Q::ListBackends { kind_filter: None })? else {
+        return Err("scan".into());
+    };
+    let item = backends
+        .iter()
+        .find(|b| b.backend_id.as_str() == route["id"])
+        .ok_or("missing")?;
+    assert_eq!(item.orthogonal.auth, AuthState::Unknown);
+    std::fs::remove_file(&invalid)?;
+    let id = configure(&mut c, &[route])?;
+    let mut p = d.client()?;
+    p.sub("probe", timeline(&id), None)?;
+    let mut start = 1;
+    for value in ["unknown", "version", "signed-out", "session", "stale"] {
+        std::fs::write(&invalid, value)?;
+        c.chat(&id, "Denied")?;
+        let events = p.turn("probe", start)?;
+        assert!(matches!(
+            events.last(),
+            Some(StreamDeltaEvent::TurnFailed { .. })
+        ));
+        start += events.len() as u64;
+    }
+    assert!(!h.path().join("native-start").exists());
+    std::fs::remove_file(&invalid)?;
+    c.chat(&id, "Ready")?;
+    assert!(matches!(
+        p.turn("probe", start)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    assert!(h.path().join("native-start").exists());
+    d.stop()
+}
+
+#[test]
+fn review_unbind_between_claim_and_dispatch_does_not_launch() -> Test {
+    let h = tempfile::tempdir()?;
+    let (d, route) = native(h.path(), hex_daemon::platform::Agent::Codex)?;
+    let mut c = d.client()?;
+    let mut owner = d.client()?;
+    let id = configure(&mut c, &[route])?;
+    let dir = h.path().join("workspace");
+    std::fs::create_dir(&dir)?;
+    let workspace = owner.bind(&dir)?;
+    c.cmd(C::BindWorkspace {
+        session_id: id.clone(),
+        workspace: workspace.clone(),
+    })?;
+    std::fs::write(h.path().join("invalid-probe"), "barrier")?;
+    c.chat(&id, "Wait for a grant")?;
+    let start = Instant::now();
+    while !h.path().join("at-dispatch").exists() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM live_grants WHERE phase='claimed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    owner.unbind(&workspace)?;
+    owner.bind(&dir)?;
+    std::fs::write(h.path().join("release"), [])?;
+    assert!(!c.load(&id)?.summary.is_running);
+    drop(db);
+    d.stop()?;
+    assert!(!h.path().join("native-start").exists());
+    Ok(())
+}
+
+#[test]
+fn review_late_usage_after_successor_dispatch_is_fenced_and_attributed_once() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let bot = c.bots()?.remove(0).bot_id;
+    p.sub("late", timeline(&id), None)?;
+    c.chat(&id, "Switch")?;
+    quota(&mut accept(&l)?, 429)?;
+    let mut successor = accept(&l)?;
+    let root = h.path().join(".hexagon/v2");
+    let db = rusqlite::Connection::open(root.join("db/main.sqlite"))?;
+    let (request, attempt): (String, String) = db.query_row(
+        "SELECT request,attempt FROM live_grants WHERE phase='fenced'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let request = uuid::Uuid::parse_str(&request)?;
+    let ledger = hex_daemon::telemetry_store::Telemetry::open(&root.join("run"))?;
+    let gate = AuthGate::new([3; 32]);
+    let challenge = gate.challenge()?;
+    let proof = AppKey::new([3; 32]).prove(challenge.bytes());
+    let session = gate.accept(challenge, &proof)?;
+    for expected in [true, false] {
+        let permit = gate.issue(&session, request, Op::Write, Duration::from_secs(2))?;
+        assert_eq!(
+            ledger.reconcile_fenced(
+                &gate,
+                &session,
+                permit,
+                request,
+                99,
+                hex_core::TokenCounts {
+                    input: Some(11),
+                    output: Some(7),
+                    ..Default::default()
+                }
+            )?,
+            expected
+        );
+    }
+    let stale = totals(&mut c)?;
+    assert_eq!(stale.total_output_tokens.get(), 7);
+    assert_eq!(stale.live_tok_per_sec, 0.);
+    assert_eq!(
+        c.load(&id)?.active_turns[0].backend_id.as_str(),
+        list[1]["id"]
+    );
+    let accounting = rusqlite::Connection::open(root.join("db/telemetry.sqlite"))?;
+    let body: String = accounting.query_row(
+        "SELECT body FROM wire_usage WHERE attempt=?",
+        [format!("{attempt}/{request}/0")],
+        |r| r.get(0),
+    )?;
+    let sample: Value = serde_json::from_str(&body)?;
+    assert_eq!(sample["backend"], list[0]["id"]);
+    assert_eq!(sample["bot"], bot.as_str());
+    assert_eq!(
+        accounting.query_row(
+            "SELECT count(*) FROM usage_records WHERE request_id=?",
+            [request],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    headers(&mut successor)?;
+    delta(&mut successor, json!({"content":"new"}))?;
+    done(&mut successor)?;
+    let events = p.turn("late", 1)?;
+    assert_eq!(events.len(), 5);
+    assert_eq!(totals(&mut c)?.total_output_tokens.get(), 11);
+    drop((ledger, db, accounting));
+    d.stop()
+}
+
+#[test]
+fn review_manual_ack_waits_for_target_reservation() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let bot_id = c.bots()?.remove(0).bot_id;
+    let turn = c.chat(&id, "Switch")?.remove(0);
+    let mut io = accept(&l)?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    db.execute_batch("CREATE TRIGGER reject_start BEFORE INSERT ON live_starts BEGIN SELECT RAISE(ABORT,'injected'); END")?;
+    let result = c.call(C::SwitchTurnBackend {
+        session_id: id.clone(),
+        bot_id,
+        turn_id: Some(turn),
+        policy: MidTurnSwitchPolicy::AbortAndHandoff,
+        target_backend_id: BackendId::new(list[1]["id"].as_str().ok_or("missing")?),
+        target_model_id: "demo-chat".into(),
+    })?;
+    assert!(result.is_err(), "ack before reservation");
+    closed(&mut io)?;
+    assert!(l.accept().is_err());
+    db.execute_batch("DROP TRIGGER reject_start")?;
+    drop(db);
+    d.stop()
+}
+
+#[test]
+fn review_group_capsule_rebuild_never_imports_peer_messages() -> Test {
+    let h = tempfile::tempdir()?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&a)?, direct(&b)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    configure(&mut c, &list)?;
+    let id = pair(&mut c)?;
+    p.sub("isolated", timeline(&id), None)?;
+    assert_eq!(c.chat(&id, "group question")?.len(), 2);
+    let (mut left, body) = accept_body(&a)?;
+    let (mut right, _) = accept_body(&a)?;
+    let bot_id = c
+        .bots()?
+        .into_iter()
+        .find(|b| b.display_name == "Analyst")
+        .ok_or("member")?
+        .bot_id;
+    if !body.contains("Plan checks") {
+        std::mem::swap(&mut left, &mut right);
+    }
+    let switch = |i: usize, policy| C::SwitchTurnBackend {
+        session_id: id.clone(),
+        bot_id: bot_id.clone(),
+        turn_id: None,
+        policy,
+        target_backend_id: BackendId::new(list[i]["id"].as_str().unwrap_or_default()),
+        target_model_id: "demo-chat".into(),
+    };
+    c.cmd(switch(1, MidTurnSwitchPolicy::AbortAndHandoff))?;
+    closed(&mut left)?;
+    let mut target = accept(&b)?;
+    headers(&mut target)?;
+    delta(&mut target, json!({"content":"own-message"}))?;
+    done(&mut target)?;
+    headers(&mut right)?;
+    delta(&mut right, json!({"content":"peer-message"}))?;
+    done(&mut right)?;
+    let mut events = p.turn("isolated", 1)?;
+    events.extend(p.turn("isolated", events.len() as u64 + 1)?);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, StreamDeltaEvent::Switchover { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, StreamDeltaEvent::TurnCompleted { .. }))
+            .count(),
+        2
+    );
+    c.cmd(switch(0, MidTurnSwitchPolicy::NextTurnOnly))?;
+    let mut cmd = send_text(&id, "return");
+    if let C::SendMessage { mentions, .. } = &mut cmd {
+        mentions.push(bot_id);
+    }
+    c.cmd(cmd)?;
+    let (mut io, body) = accept_body(&a)?;
+    assert!(body.contains("own-message") && !body.contains("peer-message"));
+    headers(&mut io)?;
+    delta(&mut io, json!({"content":"returned"}))?;
+    done(&mut io)?;
+    p.turn("isolated", events.len() as u64 + 1)?;
+    assert!(a.accept().is_err() && b.accept().is_err());
+    d.stop()
+}
+
+#[test]
+fn review_restart_after_native_terminal_without_exit_proof_requires_review() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?];
+    let mut d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    c.chat(&id, "Wait")?;
+    let mut io = accept(&l)?;
+    // Build the exact committed native-drain crash image without leaving a
+    // child process behind when the daemon is killed.
+    d.0.kill()?;
+    d.0.wait()?;
+    closed(&mut io)?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    assert_eq!(
+        db.execute(
+            "UPDATE live_grants SET phase='draining' WHERE phase='dispatched'",
+            []
+        )?,
+        1
+    );
+    drop(db);
+    for _ in 0..2 {
+        let d = boot(h.path(), json!(list))?;
+        let mut c = d.client()?;
+        c.sub("restart", timeline(&id), None)?;
+        assert!(matches!(
+            c.turn("restart", 1)?.as_slice(),
+            [
+                StreamDeltaEvent::TurnStarted { .. },
+                StreamDeltaEvent::TurnFailed {
+                    failure: SwitchoverFailureKind::UnknownSideEffectInFlight,
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(
+            c.call(send_text(&id, "again"))?,
+            Err(ErrorCode::UnknownSideEffectInFlight)
+        );
+        d.stop()?;
+        assert!(l.accept().is_err());
+    }
+    Ok(())
 }

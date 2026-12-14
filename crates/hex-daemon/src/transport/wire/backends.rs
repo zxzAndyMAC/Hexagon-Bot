@@ -196,6 +196,15 @@ impl Kernel {
                 drop(cache);
                 for backend in &mut list {
                     if let Some(route) = self.providers.route(&backend.backend_id) {
+                        let (auth, version) = route.status();
+                        backend.orthogonal.auth = auth;
+                        if let InstallationState::Available { version: v, .. } =
+                            &mut backend.orthogonal.installation
+                        {
+                            *v = version
+                        }
+                        backend.ui_status =
+                            derive_backend_ui_status(&backend.orthogonal, None, false, None);
                         backend.quota = self.quota_for(route)?;
                     }
                 }
@@ -240,7 +249,13 @@ impl Kernel {
                         false,
                     );
                     b.kind = BackendKind::DirectLlm;
-                    b.orthogonal.auth = AuthState::Configured;
+                    let (auth, version) = route.status();
+                    b.orthogonal.auth = auth;
+                    if let InstallationState::Available { version: v, .. } =
+                        &mut b.orthogonal.installation
+                    {
+                        *v = version
+                    }
                     if let Some(engine) = route.native() {
                         b.display_name = engine.binary().into();
                         let acp = engine == Agent::Agy;

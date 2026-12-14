@@ -106,6 +106,10 @@ pub(super) fn finish(db: &Connection, row: &mut Draft, error: ErrorCode) -> Resu
         row.confirmed.is_none()
             && (row.status == Status::Generating || (cancelled && row.status == Status::Ready)),
     )?;
+    db.execute(
+        "UPDATE live_grants SET phase='closed' WHERE draft=1 AND turn=?",
+        [row.draft_id.as_str()],
+    )?;
     row.status = if cancelled {
         Status::Cancelled
     } else {
@@ -141,6 +145,7 @@ pub(super) fn step(db: &Connection, draft: AssemblyDraft) -> Result<()> {
     let mut row = Draft::get(db, &draft_id)?;
     require(row.status == Status::Generating)?;
     if draft.complete {
+        db.execute("UPDATE live_grants SET phase='completed' WHERE draft=1 AND turn=? AND phase='dispatched'",[row.draft_id.as_str()])?;
         row.status = Status::Ready;
         row.save(db)?;
     }

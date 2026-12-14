@@ -105,15 +105,7 @@ fn drain(store: &Store, db: &mut Connection) -> Result<()> {
     // stores the latest absolute request snapshot, never the sum of snapshots.
     pending.sort_by_key(|s| s.point.as_ref().map(|p| p.seq));
     for sample in pending {
-        let key = if let Some(p) = &sample.point {
-            let domain = if p.draft { 2 } else { 0 };
-            tx.execute("INSERT INTO usage_records VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(attempt_id,request_id,accounting_domain,event_seq_or_sample_id) DO NOTHING",rusqlite::params![uuid::Uuid::now_v7(),p.attempt_id,p.request_id,domain,p.seq,p.input_delta,p.output_delta,p.source as i32])?;
-            format!("{}/{}/{}", p.attempt_id, p.request_id, domain)
-        } else {
-            sample.attempt.clone()
-        };
-        tx.execute("INSERT INTO wire_usage VALUES(?,?,?) ON CONFLICT(attempt) DO UPDATE SET ts=excluded.ts,body=excluded.body WHERE json_extract(excluded.body,'$.point.seq')>json_extract(wire_usage.body,'$.point.seq')",
-            rusqlite::params![key, sample.at.get() as i64, json(&sample)?])?;
+        write_sample(&tx, &sample)?;
         keys.push(sample.attempt);
     }
     tx.commit()?;
@@ -434,4 +426,125 @@ impl Kernel {
             row_count: (report.attribution.len() + unpriced.len()) as u32,
         })
     }
+}
+
+impl Sample {
+    pub(super) fn reservation(db: &Connection, request: &str, attempt: &str) -> Result<Self> {
+        decode(db.query_row(
+            "SELECT origin FROM live_grants WHERE request=? AND attempt=?",
+            [request, attempt],
+            |r| r.get(0),
+        )?)
+    }
+}
+// Copy the immutable attribution after the main switch commits and before
+// starting its successor. This channel cannot send, wake, or complete a turn.
+pub(super) fn retire(store: &Store, ledger: &Telemetry, request: String) -> Result<()> {
+    let lookup = request.clone();
+    let (attempt, origin): (String, String) = store.db.call(move |db| {
+        Ok(db.query_row(
+            "SELECT attempt,origin FROM live_grants WHERE request=? AND phase='fenced'",
+            [&lookup],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    })?;
+
+    let store = store.clone();
+    ledger.0.call(move|db| {
+        drain(&store,db)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS retired_requests(request TEXT PRIMARY KEY,attempt TEXT NOT NULL,origin TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS wire_usage(attempt TEXT PRIMARY KEY,ts INTEGER NOT NULL,body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS wire_time ON wire_usage(ts);")?;
+        db.execute("INSERT OR IGNORE INTO retired_requests VALUES(?,?,?)",rusqlite::params![request,attempt,origin])?;
+        Ok(())
+    })
+}
+impl Telemetry {
+    /// Exact cumulative reconciliation from an authorized collector. The caller
+    /// supplies no routing metadata. No rates or UI events are generated here.
+    pub fn reconcile_fenced(
+        &self,
+        gate: &crate::auth::AuthGate,
+        session: &Session,
+        permit: crate::platform::Permit,
+        request: uuid::Uuid,
+        sample_id: u64,
+        counts: hex_core::TokenCounts,
+    ) -> Result<bool> {
+        use rusqlite::OptionalExtension;
+        gate.consume(session, request, Op::Write, permit)?;
+        let seq = i64::try_from(sample_id).map_err(|_| Error::Invalid)?;
+        valid(
+            seq > 0
+                && counts.input.is_some()
+                && counts.output.is_some()
+                && (!counts.cache_read_included_in_input
+                    || counts.cache_read.unwrap_or(0) <= counts.input.unwrap_or(0)),
+        )?;
+        self.0.write(move |db| {
+            let (attempt, body): (String, String) = db.query_row(
+                "SELECT attempt,origin FROM retired_requests WHERE request=?",
+                [request.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let attempt_id = uuid::Uuid::parse_str(&attempt).map_err(|_| Error::Invalid)?;
+            let key = format!("{attempt}/{request}/0");
+            let latest = db
+                .query_row(
+                    "SELECT body FROM wire_usage WHERE attempt=?",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mut sample: Sample = decode(latest.unwrap_or(body))?;
+            if sample.point.as_ref().is_some_and(|p| p.seq >= seq) {
+                return Ok(false);
+            }
+            let normalized = counts.normalize();
+            let input = safe(
+                normalized
+                    .uncached_input
+                    .unwrap_or(0)
+                    .saturating_add(normalized.cache_read.unwrap_or(0))
+                    .saturating_add(normalized.cache_write.unwrap_or(0)),
+            )?;
+            let output = safe(normalized.output_total.ok_or(Error::Invalid)?)?;
+            let point = Point {
+                attempt_id,
+                request_id: request,
+                draft: false,
+                seq,
+                input_delta: input.get() as i64 - sample.input.get() as i64,
+                output_delta: output.get() as i64 - sample.output.get() as i64,
+                cache_read: counts.cache_read.map(safe).transpose()?,
+                cache_write: counts.cache_write.map(safe).transpose()?,
+                source: MeasurementSource::Exact,
+            };
+            sample.input = input;
+            sample.output = output;
+            sample.attempt = point.key();
+            sample.point = Some(point);
+            write_sample(db, &sample)
+        })
+    }
+}
+
+fn write_sample(tx: &Connection, sample: &Sample) -> Result<bool> {
+    let key = if let Some(p) = &sample.point {
+        let domain = if p.draft { 2 } else { 0 };
+        let inserted=tx.execute(
+                "INSERT INTO usage_records VALUES(?,?,?,?,?,?,?,?)
+                 ON CONFLICT(attempt_id,request_id,accounting_domain,event_seq_or_sample_id) DO NOTHING",
+                rusqlite::params![uuid::Uuid::now_v7(),p.attempt_id,p.request_id,domain,p.seq,p.input_delta,p.output_delta,p.source as i32],
+            )?;
+        if inserted == 0 {
+            return Ok(false);
+        }
+        format!("{}/{}/{}", p.attempt_id, p.request_id, domain)
+    } else {
+        sample.attempt.clone()
+    };
+    tx.execute("INSERT INTO wire_usage VALUES(?,?,?) ON CONFLICT(attempt) DO UPDATE SET ts=excluded.ts,body=excluded.body WHERE json_extract(excluded.body,'$.point.seq')>json_extract(wire_usage.body,'$.point.seq')",
+            rusqlite::params![key, sample.at.get() as i64, json(sample)?])?;
+    Ok(true)
 }

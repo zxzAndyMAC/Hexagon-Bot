@@ -73,47 +73,45 @@ impl Workers {
         Ok(false)
     }
 }
+type Reply = mpsc::SyncSender<Result<A>>;
 impl Host {
-    pub(super) fn manual(&mut self, runtime: &mut agent::TurnRuntime) -> Result<bool> {
-        let request = self
-            .control
-            .1
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .request
-            .take();
+    pub(super) fn manual(&mut self, runtime: &mut agent::TurnRuntime) -> Result<Option<Reply>> {
+        // Closing this mailbox also prevents a late request from waiting
+        // for a worker which has already returned from its transport.
+        let request = {
+            let mut pending = self.control.1.lock().map_err(|_| Error::Stopped)?;
+            pending.lane = None;
+            pending.request.take()
+        };
         let Some((target_slot_index, reply)) = request else {
-            return Ok(false);
+            return Ok(None);
         };
         self.token = self.control.0.lock().map_err(|_| Error::Stopped)?.clone();
         let attempt = runtime.state().epoch();
-        let result = (|| {
-            require(!self.token.is_cancelled() && self.lane.receipt.is_none())?;
-            let capsule_required_tokens = self.lane.text.len() as u32;
-            runtime
-                .control(
-                    self,
-                    Input::ManualSwitch {
-                        target_slot_index,
-                        expected_epoch: Some(attempt),
-                        capsule_required_tokens,
-                        target_input_budget: 128000,
-                    },
-                )
-                .map_err(|_| Error::Stale)?;
-            require(self.lane.pending.is_some() && runtime.state().epoch() != attempt)?;
-            self.output.clear();
-            let a = &self.lane.active;
-            Ok(A::TurnBackendSwitched {
-                session_id: a.session_id.clone(),
-                bot_id: a.summary.bot_id.clone(),
-                new_attempt_epoch: Some(a.summary.attempt_epoch),
-                applied_policy: MidTurnSwitchPolicy::AbortAndHandoff,
-            })
-        })();
-        let ok = result.is_ok();
-        let _ = reply.send(result);
-        require(ok)?;
-        Ok(true)
+        require(!self.token.is_cancelled() && self.lane.receipt.is_none())?;
+        let capsule_required_tokens = self.lane.text.len() as u32;
+        runtime
+            .control(
+                self,
+                Input::ManualSwitch {
+                    target_slot_index,
+                    expected_epoch: Some(attempt),
+                    capsule_required_tokens,
+                    target_input_budget: 128000,
+                },
+            )
+            .map_err(|_| Error::Stale)?;
+        require(self.lane.pending.is_some() && runtime.state().epoch() != attempt)?;
+        self.output.clear();
+        Ok(Some(reply))
+    }
+    pub(super) fn acknowledge_switch(&self, reply: Reply) {
+        let a = &self.lane.active;
+        let _ = reply.send(Ok(A::TurnBackendSwitched {
+            session_id: a.session_id.clone(),
+            bot_id: a.summary.bot_id.clone(),
+            new_attempt_epoch: Some(a.summary.attempt_epoch),
+            applied_policy: MidTurnSwitchPolicy::AbortAndHandoff,
+        }));
     }
 }

@@ -101,6 +101,10 @@ pub(super) fn switch(db: &Connection, l: &mut Lane, old: u64) -> Result<()> {
             params![id(&l.attempt)?, turn, old as i64],
         )? == 1,
     )?;
+    db.execute(
+        "UPDATE live_grants SET phase='fenced' WHERE attempt=? AND phase='dispatched'",
+        [&l.attempt],
+    )?;
     command(db, l, "live_cancel")?;
     l.attempt = fresh();
     attempt(db, l)?;
@@ -143,6 +147,7 @@ pub(in crate::transport::wire::turns) fn synced(
 }
 pub(in crate::transport::wire::turns) fn finish(db: &Connection, a: &Active) -> Result<()> {
     let turn = id(&a.turn_id)?;
+    db.execute("UPDATE live_grants SET phase='closed' WHERE turn=? AND phase IN ('reserved','claimed','dispatched','draining')",[a.turn_id.as_str()])?;
     require(
         db.execute(
             "UPDATE turns SET status='closed' WHERE id=? AND status='live' AND attempt_epoch=?",

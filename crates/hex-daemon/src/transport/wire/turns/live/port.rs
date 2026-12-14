@@ -31,16 +31,22 @@ impl AgentHostPort for Host {
             && f.token.turn_id == self.lane.state.turn_id()
     }
     fn claim_start(&mut self, s: &agent::OpenSpec) -> agent::Result<()> {
-        if self.bound.is_some() || s.run.run_id() != self.run || !self.current(&s.fence) {
+        if self.bound.is_some()
+            || s.run.run_id() != self.run
+            || !self.current(&s.fence)
+            || self.request_id != s.fence.request
+            || s.fence.attempt.to_string() != self.lane.attempt
+        {
             return Err(Denied);
         }
         let lane = self.lane.clone();
         let run = self.run.to_string();
+        let grant = self.grant().map_err(|_| Denied)?;
         self.rt
             .store
             .db
             .write(move |db| {
-                lane.check(db)?;
+                grant.advance(db, &lane, "reserved", "claimed")?;
                 if lane.draft.is_some() {
                     return Ok(());
                 }
@@ -93,10 +99,11 @@ impl LiveHost for Host {
             return Err(Denied);
         }
         let lane = self.lane.clone();
+        let grant = self.grant().map_err(|_| Denied)?;
         self.rt
             .store
             .db
-            .call(move |db| lane.check(db))
+            .write(move |db| grant.advance(db, &lane, "claimed", "claimed"))
             .map_err(|_| Denied)?;
         let route = self
             .rt
@@ -126,12 +133,34 @@ impl LiveHost for Host {
             return Err(Denied);
         }
         if !self.queue.is_empty() {
+            let route = self
+                .rt
+                .providers
+                .route(&self.lane.active.summary.backend_id)
+                .ok_or(Denied)?;
+            route.readiness().map_err(|_| Denied)?;
             let lane = self.lane.clone();
+            let grant = self.grant().map_err(|_| Denied)?;
+            let cancel = self.token.clone();
+            let phase = if self.dispatched {
+                "dispatched"
+            } else {
+                "claimed"
+            };
+            // This is the last host call before submission. No network work
+            // occurs on the SQLite writer, and no grant survives a lost CAS.
             self.rt
                 .store
                 .db
-                .call(move |db| lane.check(db))
+                .write(move |db| {
+                    require(!cancel.is_cancelled())?;
+                    grant.advance(db, &lane, phase, "dispatched")
+                })
                 .map_err(|_| Denied)?;
+            if !self.current(f) {
+                return Err(Denied);
+            }
+            self.dispatched = true;
         }
         Ok(self.queue.pop_front())
     }

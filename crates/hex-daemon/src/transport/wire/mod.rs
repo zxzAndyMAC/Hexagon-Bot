@@ -562,4 +562,4 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
     uuid::Uuid::try_parse(key).unwrap_or(subject)
 }
 pub use compose::{DraftOrigin, OfflineReason};
-pub use turns::providers::NativeProfile;
+pub use turns::providers::{NativeEvidence, NativeProfile};
