@@ -12,6 +12,12 @@ use serde_json::Value;
 
 pub const STREAM_KIND: &str = "hexagon.r1-golden/v1";
 
+/// diff artifact forensic schema id（spec §3.5.2 六项合同，QA 封口 B1 修
+/// 复件）：机检钉死 artifact 形状——schema 演进必须显式 bump，否则
+/// selfcheck 静默钉住旧合同面（本次正是钉了 §10.3 五字段而非 §3.5.2
+/// forensic 六项的历史教训）。
+pub const DIFF_ARTIFACT_SCHEMA: &str = "hexagon.r2-golden-diff/v1";
+
 /// canonicalize 一个 fact stream（spec §5.3）：纯函数。
 /// - `fixture_root` 已 canonicalize 的绝对路径；串内出现一律占位化。
 /// - dynamic tail text 若能 parse 为含 env.unix_time 的 JSON object，只替换
@@ -152,6 +158,14 @@ pub struct CompareOutcome {
     pub diffs: Vec<FactDiff>,
     pub legacy_fact_count: usize,
     pub kernel_fact_count: usize,
+    /// 双侧 provenance side-band（spec §3.5.2）：与 facts 按下标对齐。
+    /// extractor 发射在 stream 顶层 "provenance" 键——comparator 比较面
+    /// 只读 facts 数组，provenance 永不进入 byte-exact 面（被否决方案：
+    /// 嵌进 fact 内再 canonicalize 剥离——污染比较面路径，一处漏剥即
+    /// 假绿/假红）。非 extraction 来路（合成 stream）则为空 vec，
+    /// artifact 写显式哨兵对象而非 null。
+    pub legacy_provenance: Vec<Value>,
+    pub kernel_provenance: Vec<Value>,
 }
 
 impl CompareOutcome {
@@ -159,20 +173,38 @@ impl CompareOutcome {
         self.diffs.is_empty()
     }
 
-    /// 失败 artifact（spec §5.4）：第一处 mismatch 的 path/双值/出处 +
-    /// 全 diff 清单。写 test temp dir，不重跑靠肉眼猜。
+    /// 失败 artifact（spec §5.4+§3.5.2 forensic 六项合同）：schema id +
+    /// 第一处 mismatch 显式 ordinal + 每 diff 双侧 provenance。
+    /// provenance 对象形状三取一——durable 行 `{"table":<表名>,"rowid":N}`；
+    /// durable 事件 `{"table":"kernel_events","event_seq":N}`；extractor 推导
+    /// （fixture/driver 无 durable 起源）`{"table":"extractor_derived","derivation":<构造说明>}`。
+    /// 非 extraction 来路或下标越界写显式哨兵——歧义 null 是 forensic
+    /// 退化成猜的通道（与本文件 missing-row 哨兵同一纪律）。
     pub fn artifact(&self) -> Value {
+        let sentinel = || {
+            serde_json::json!({
+                "table": "<absent:no-provenance>",
+                "derivation": "stream not produced by forensic extractor",
+            })
+        };
+        let prov_at = |prov: &[Value], idx: usize| -> Value {
+            prov.get(idx).cloned().unwrap_or_else(sentinel)
+        };
         serde_json::json!({
+            "schema": DIFF_ARTIFACT_SCHEMA,
             "stream": STREAM_KIND,
             "verdict": if self.is_empty() { "empty" } else { "nonempty" },
             "legacy_fact_count": self.legacy_fact_count,
             "kernel_fact_count": self.kernel_fact_count,
+            "first_mismatch_ordinal": self.diffs.first().map(|d| d.index),
             "diffs": self.diffs.iter().map(|d| serde_json::json!({
                 "index": d.index,
                 "kind": d.kind,
                 "json_path": d.json_path,
                 "legacy_value": d.legacy_value,
                 "kernel_value": d.kernel_value,
+                "legacy_provenance": prov_at(&self.legacy_provenance, d.index),
+                "kernel_provenance": prov_at(&self.kernel_provenance, d.index),
             })).collect::<Vec<_>>(),
         })
     }
@@ -225,10 +257,15 @@ pub fn compare(legacy: &Value, kernel: &Value) -> CompareOutcome {
             }),
         }
     }
+    let prov_of = |stream: &Value| -> Vec<Value> {
+        stream["provenance"].as_array().cloned().unwrap_or_default()
+    };
     CompareOutcome {
         diffs,
         legacy_fact_count: lfacts.len(),
         kernel_fact_count: kfacts.len(),
+        legacy_provenance: prov_of(legacy),
+        kernel_provenance: prov_of(kernel),
     }
 }
 

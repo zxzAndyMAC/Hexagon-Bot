@@ -249,22 +249,28 @@ pub fn extract_legacy_stream_at(run: &LegacyRun, approve: bool, root: &str) -> V
     let req0 = &run.recorded[0];
     let req1 = &run.recorded[1];
     let mut facts = vec![turn_admitted_fact(&tools_digest(req0, root))];
+    let mut prov = vec![prov_derived("recorded_request+tools_digest")];
     facts.push(model_request_fact(req0, 0, 0, root));
+    prov.push(prov_derived("recorded_request"));
     facts.push(model_output_fact(&run.script[0]));
+    prov.push(prov_derived("golden_script"));
     // usage durable rows：record_kind='request' 的模型行按 id 序。
-    let usage_rows: Vec<(i64, i64)> = {
+    // id 同查为 forensic provenance（QA-B1：rowid 必须 extraction 期捕获，
+    // 事后无法重建——行可能已漂移）。
+    let usage_rows: Vec<(i64, i64, i64)> = {
         let mut st = conn
             .prepare(
-                "SELECT prompt_tokens,completion_tokens FROM usage WHERE record_kind='request' ORDER BY id",
+                "SELECT id,prompt_tokens,completion_tokens FROM usage WHERE record_kind='request' ORDER BY id",
             )
             .unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
     };
     assert_eq!(usage_rows.len(), 2, "two model usage rows must be durable");
-    facts.push(usage_fact(0, true, true, usage_rows[0].0, usage_rows[0].1));
+    facts.push(usage_fact(0, true, true, usage_rows[0].1, usage_rows[0].2));
+    prov.push(prov_row("usage", usage_rows[0].0));
     // tool_batch_decided：script[0] tool_use 顺序 + permission class 行为派生
     // （出现 permission card 的 ordinal = risk_exec_default_ask；余 allow）。
     // item 键集合与 kernel tool_batch_decided payload 同形（byte-exact 面）。
@@ -276,12 +282,13 @@ pub fn extract_legacy_stream_at(run: &LegacyRun, approve: bool, root: &str) -> V
             {"ordinal": 2, "tool_call_id": "call_read_tail", "tool_name": "fs_read", "input": {"path":"tail.txt"}, "permission_class": "allow"},
         ],
     }));
+    prov.push(prov_derived("golden_script+permission_class_behavior"));
     // read tool_finished：tool_actions durable row——outcome/result bytes。
-    let (read_state, read_output): (String, String) = conn
+    let (read_rowid, read_state, read_output): (i64, String, String) = conn
         .query_row(
-            "SELECT state,output_json FROM tool_actions WHERE tool_call_id='call_read_seed'",
+            "SELECT rowid,state,output_json FROM tool_actions WHERE tool_call_id='call_read_seed'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
     assert_eq!(read_state, "succeeded");
@@ -294,6 +301,7 @@ pub fn extract_legacy_stream_at(run: &LegacyRun, approve: bool, root: &str) -> V
             "call_read_seed".into(), "fs_read", &read_output, None,
         )).unwrap(),
     }));
+    prov.push(prov_row("tool_actions", read_rowid));
     // permission_requested：pending_questions durable row。
     // permission card oracle 经 cards.rs 属主读路径（D04 门禁：raw SQL
     // 直查 pending_questions 只许落属主模块——cfg(test) 不豁免）。
@@ -307,6 +315,11 @@ pub fn extract_legacy_stream_at(run: &LegacyRun, approve: bool, root: &str) -> V
         "input": serde_json::from_str::<Value>(&card_input).unwrap_or(Value::Null),
         "reason_class": "risk_exec_default_ask",
     }));
+    // pending_questions 的 rowid 形状是字符串主键 id（qid）——该表以
+    // TEXT id 为行键，provenance 的 rowid 槽填行键原值（数值 rowid 只
+    // 在 INTEGER-PK 表使用；直查数值 rowid 要绕 cards.rs 属主读路径，
+    // 被否决——D04 纪律 cfg(test) 不豁免）。
+    prov.push(json!({"table": "pending_questions", "rowid": run.permission_qid}));
     // permission_resolved：driver decision record（第 4 级 oracle）。
     facts.push(json!({
         "kind": "permission_resolved",
@@ -315,14 +328,15 @@ pub fn extract_legacy_stream_at(run: &LegacyRun, approve: bool, root: &str) -> V
         "scope": "once",
         "actor_class": "owner",
     }));
+    prov.push(prov_derived("driver_decision"));
     // write tool_finished：approve=success durable output；deny=denied class
     // + canonical denied bytes（无 execution——result 是 resume placeholder）。
     if approve {
-        let (write_state, write_output): (String, String) = conn
+        let (write_rowid, write_state, write_output): (i64, String, String) = conn
             .query_row(
-                "SELECT state,output_json FROM tool_actions WHERE tool_call_id='call_write_out'",
+                "SELECT rowid,state,output_json FROM tool_actions WHERE tool_call_id='call_write_out'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
         assert_eq!(write_state, "succeeded");
@@ -335,6 +349,7 @@ pub fn extract_legacy_stream_at(run: &LegacyRun, approve: bool, root: &str) -> V
                 "call_write_out".into(), "fixture_write_file", &write_output, None,
             )).unwrap(),
         }));
+        prov.push(prov_row("tool_actions", write_rowid));
     } else {
         // 形状必须与真实 ContentBlock::ToolResult serde 序列化一致（含
         // load_action/images 键）——evaluation_resume::resume_error 是
@@ -352,17 +367,24 @@ pub fn extract_legacy_stream_at(run: &LegacyRun, approve: bool, root: &str) -> V
             "outcome_class": "denied",
             "result": serde_json::to_value(&denied_block).unwrap(),
         }));
+        // deny 路径无 execution——无 tool_actions durable 行，result 是
+        // resume placeholder 构造物，provenance 诚实标推导。
+        prov.push(prov_derived("denied_resume_placeholder"));
     }
     facts.push(feedback_fact(req1));
+    prov.push(prov_derived("recorded_request"));
     facts.push(model_request_fact(req1, 1, 0, root));
+    prov.push(prov_derived("recorded_request"));
     facts.push(model_output_fact(&run.script[1]));
-    facts.push(usage_fact(1, true, true, usage_rows[1].0, usage_rows[1].1));
+    prov.push(prov_derived("golden_script"));
+    facts.push(usage_fact(1, true, true, usage_rows[1].1, usage_rows[1].2));
+    prov.push(prov_row("usage", usage_rows[1].0));
     // turn_terminal：final assistant text——durable messages row（author a0）。
-    let final_text: String = conn
+    let (msg_rowid, final_text): (i64, String) = conn
         .query_row(
-            "SELECT body FROM messages WHERE author='a0' ORDER BY id DESC LIMIT 1",
+            "SELECT id,body FROM messages WHERE author='a0' ORDER BY id DESC LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     facts.push(json!({
@@ -370,7 +392,30 @@ pub fn extract_legacy_stream_at(run: &LegacyRun, approve: bool, root: &str) -> V
         "outcome": "finished",
         "final_text": final_text,
     }));
-    json!({"stream": crate::kernel::parity::STREAM_KIND, "facts": facts})
+    prov.push(prov_row("messages", msg_rowid));
+    assert_eq!(
+        facts.len(),
+        prov.len(),
+        "provenance side-band must align with facts by index"
+    );
+    json!({"stream": crate::kernel::parity::STREAM_KIND, "facts": facts, "provenance": prov})
+}
+
+/// forensic provenance 构造器（spec §3.5.2/QA-B1）：三形状——durable
+/// 行 {table,rowid}、durable 事件 {table,event_seq}、extractor 推导
+/// {table:"extractor_derived",derivation}。推导类事实双侧 provenance 必
+/// 同形同源（fixture/driver 是唯一起源）——若 mismatch 落在推导类
+/// fact 上，调查对象即 extractor/脚本本身而非 kernel 实现。
+fn prov_row(table: &str, rowid: i64) -> Value {
+    json!({"table": table, "rowid": rowid})
+}
+
+fn prov_event(seq: i64) -> Value {
+    json!({"table": "kernel_events", "event_seq": seq})
+}
+
+fn prov_derived(derivation: &str) -> Value {
+    json!({"table": "extractor_derived", "derivation": derivation})
 }
 
 // ---------- kernel runner + extractor ----------
@@ -553,34 +598,41 @@ pub fn extract_kernel_stream_at(run: &KernelRun, approve: bool, root: &str) -> V
     let req0 = &run.recorded[0];
     let req1 = &run.recorded[1];
     let mut facts = vec![turn_admitted_fact(&tools_digest(req0, root))];
+    let mut prov = vec![prov_derived("recorded_request+tools_digest")];
     facts.push(model_request_fact(req0, 0, 0, root));
+    prov.push(prov_derived("recorded_request"));
     facts.push(model_output_fact(&run.script[0]));
-    // usage durable rows：kernel_usage_entries 按创建序。
-    let usage_rows: Vec<(bool, bool, Option<i64>, Option<i64>)> = {
+    prov.push(prov_derived("golden_script"));
+    // usage durable rows：kernel_usage_entries 按创建序。rowid 同查为
+    // forensic provenance（QA-B1）。
+    let usage_rows: Vec<(i64, bool, bool, Option<i64>, Option<i64>)> = {
         let mut st = conn
             .prepare(
-                "SELECT prompt_known,completion_known,prompt_tokens,completion_tokens FROM kernel_usage_entries ORDER BY created_event_seq",
+                "SELECT rowid,prompt_known,completion_known,prompt_tokens,completion_tokens FROM kernel_usage_entries ORDER BY created_event_seq",
             )
             .unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
+        st.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
     };
     assert_eq!(usage_rows.len(), 2);
     facts.push(usage_fact(
         0,
-        usage_rows[0].0,
         usage_rows[0].1,
-        usage_rows[0].2.unwrap_or(-1),
+        usage_rows[0].2,
         usage_rows[0].3.unwrap_or(-1),
+        usage_rows[0].4.unwrap_or(-1),
     ));
+    prov.push(prov_row("kernel_usage_entries", usage_rows[0].0));
     // tool_batch_decided：durable event payload（kernel 业务事实面）。
-    let batch_payload: String = conn
+    let (batch_seq, batch_payload): (i64, String) = conn
         .query_row(
-            "SELECT payload_json FROM kernel_events WHERE kind='tool_batch_decided'",
+            "SELECT seq,payload_json FROM kernel_events WHERE kind='tool_batch_decided'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     let batch_payload: Value = serde_json::from_str(&batch_payload).unwrap();
@@ -588,12 +640,13 @@ pub fn extract_kernel_stream_at(run: &KernelRun, approve: bool, root: &str) -> V
         "kind": "tool_batch_decided",
         "items": batch_payload["items"],
     }));
+    prov.push(prov_event(batch_seq));
     // read tool_finished：batch item durable canonical result。
-    let read_result: String = conn
+    let (read_rowid, read_result): (i64, String) = conn
         .query_row(
-            "SELECT canonical_result_json FROM kernel_tool_batch_items WHERE ordinal=0",
+            "SELECT rowid,canonical_result_json FROM kernel_tool_batch_items WHERE ordinal=0",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     facts.push(json!({
@@ -602,12 +655,13 @@ pub fn extract_kernel_stream_at(run: &KernelRun, approve: bool, root: &str) -> V
         "outcome_class": "success",
         "result": serde_json::from_str::<Value>(&read_result).unwrap(),
     }));
+    prov.push(prov_row("kernel_tool_batch_items", read_rowid));
     // permission_requested：durable event payload。
-    let perm_payload: String = conn
+    let (perm_seq, perm_payload): (i64, String) = conn
         .query_row(
-            "SELECT payload_json FROM kernel_events WHERE kind='permission_requested'",
+            "SELECT seq,payload_json FROM kernel_events WHERE kind='permission_requested'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     let perm_payload: Value = serde_json::from_str(&perm_payload).unwrap();
@@ -618,6 +672,7 @@ pub fn extract_kernel_stream_at(run: &KernelRun, approve: bool, root: &str) -> V
         "input": perm_payload["input"],
         "reason_class": perm_payload["permission_class"],
     }));
+    prov.push(prov_event(perm_seq));
     facts.push(json!({
         "kind": "permission_resolved",
         "ordinal": 1,
@@ -625,12 +680,13 @@ pub fn extract_kernel_stream_at(run: &KernelRun, approve: bool, root: &str) -> V
         "scope": "once",
         "actor_class": "owner",
     }));
+    prov.push(prov_derived("driver_decision"));
     // write tool_finished：durable batch item canonical result。
-    let write_result: String = conn
+    let (write_rowid, write_result): (i64, String) = conn
         .query_row(
-            "SELECT canonical_result_json FROM kernel_tool_batch_items WHERE ordinal=1",
+            "SELECT rowid,canonical_result_json FROM kernel_tool_batch_items WHERE ordinal=1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     let write_result: Value = serde_json::from_str(&write_result).unwrap();
@@ -640,22 +696,27 @@ pub fn extract_kernel_stream_at(run: &KernelRun, approve: bool, root: &str) -> V
         "outcome_class": if approve { "success" } else { "denied" },
         "result": write_result,
     }));
+    prov.push(prov_row("kernel_tool_batch_items", write_rowid));
     facts.push(feedback_fact(req1));
+    prov.push(prov_derived("recorded_request"));
     facts.push(model_request_fact(req1, 1, 0, root));
+    prov.push(prov_derived("recorded_request"));
     facts.push(model_output_fact(&run.script[1]));
+    prov.push(prov_derived("golden_script"));
     facts.push(usage_fact(
         1,
-        usage_rows[1].0,
         usage_rows[1].1,
-        usage_rows[1].2.unwrap_or(-1),
+        usage_rows[1].2,
         usage_rows[1].3.unwrap_or(-1),
+        usage_rows[1].4.unwrap_or(-1),
     ));
+    prov.push(prov_row("kernel_usage_entries", usage_rows[1].0));
     // turn_terminal：durable kernel fact——final text 字节。
-    let terminal_payload: String = conn
+    let (terminal_seq, terminal_payload): (i64, String) = conn
         .query_row(
-            "SELECT payload_json FROM kernel_events WHERE kind='turn_terminal'",
+            "SELECT seq,payload_json FROM kernel_events WHERE kind='turn_terminal'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     let terminal_payload: Value = serde_json::from_str(&terminal_payload).unwrap();
@@ -664,7 +725,13 @@ pub fn extract_kernel_stream_at(run: &KernelRun, approve: bool, root: &str) -> V
         "outcome": terminal_payload["outcome"],
         "final_text": terminal_payload["final_text"],
     }));
-    json!({"stream": crate::kernel::parity::STREAM_KIND, "facts": facts})
+    prov.push(prov_event(terminal_seq));
+    assert_eq!(
+        facts.len(),
+        prov.len(),
+        "provenance side-band must align with facts by index"
+    );
+    json!({"stream": crate::kernel::parity::STREAM_KIND, "facts": facts, "provenance": prov})
 }
 
 // ---------- 验收用例（spec §5.5） ----------
@@ -699,6 +766,11 @@ fn write_artifact(layout: &FixtureLayout, name: &str, artifact: &Value) {
 /// 纯成本无任何新证据）。
 #[test]
 fn golden_parity_orchestrated() {
+    // spec §5.5 case 4 fail-fast 消费点（QA-B1 修复）：fingerprint 核验
+    // 必须在 golden 生成链控制流之内——独立 #[test] 不保障先于本链执行
+    // （并行 harness 调度不定序），脚本漂移时 golden 可能已用错误脚本
+    // 跑出「绿」。此处物理前置：漂移即 panic，case0/1/2 永不到达。
+    assert_script_fingerprint_pinned();
     // case0 控制组先行：非空即批次停止——cross 两行在控制流上不可达。
     case0_legacy_self_parity_is_empty();
     case1_approve_cross_parity_is_empty();
@@ -849,6 +921,16 @@ fn comparator_must_red_on_tail_placeholder_tampering() {
         !outcome.is_empty(),
         "comparator must go red on tampered placeholder"
     );
+    // 证据包 forensic artifact 真实样本取证缝（QA-B1：样本必须是比较器
+    // 真实输出非手写）——GOLDEN_ARTIFACT_OUT 设值时落盘；未设=纯负对照
+    // 语义无副作用。样本取自人为篡改 mismatch 恰恰覆盖非空 diff 全形状。
+    if let Ok(out) = std::env::var("GOLDEN_ARTIFACT_OUT") {
+        std::fs::write(
+            &out,
+            serde_json::to_string_pretty(&outcome.artifact()).unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 /// spec §5.5 case 3：duplicate owner decision——两边都不产生第二张卡或
@@ -954,9 +1036,16 @@ fn case3_duplicate_owner_decision_never_double_executes() {
 /// fingerprint 漂移即 harness 红灯，不得用错误脚本生成「绿」golden。
 #[test]
 fn case4_script_fingerprint_is_pinned() {
+    assert_script_fingerprint_pinned();
+}
+
+/// fingerprint pin/比对对象单一实现（QA-B1：pin 与比对对象明确化）。
+/// pin = golden_script_fingerprint() 字面量；比对对象 = golden_script()
+/// 全量语义字段的手工 canonical 形状（content blocks/stop/usage flags+
+/// counters——ChatResponse 无 Serialize，serde_json::to_value 直打会丢
+/// 枚举判别面）。两侧任一漂移即 panic；消费点见 orchestrated 首段。
+fn assert_script_fingerprint_pinned() {
     let script = golden_script();
-    // ChatResponse 无 Serialize——fingerprint 打在手工 canonical 形状上
-    // （content blocks/stop/usage flags+counters），覆盖脚本全部语义字段。
     let fp = crate::kernel::canon::digest_canon(&json!(script
         .iter()
         .map(|r| json!({
@@ -984,24 +1073,34 @@ fn golden_script_fingerprint() -> String {
     "80283cc4f8e6510b59471efbf31479150b9a238c0c257a58e31a27355fe3f9e2".into()
 }
 
-/// spec §10.3 diff artifact schema 机检（R1 反向义务行）：人为 mismatch
-/// 必须产出五字段（index/kind/json_path/legacy_value/kernel_value）全非空
-/// 的 forensic artifact——artifact 是 diff 处置的唯一证据通道，字段缺省
-/// 会让处置退化成猜。豁免腐蚀通道论证：若 schema 退化（某字段静默变
-/// optional），本测试红在 artifact 形状而不是某个 parity case 偶发。
+/// diff artifact forensic schema 机检（spec §3.5.2 六项合同，QA 封口
+/// B1 修复件）：人为 mismatch 必须产出 v1 schema artifact——顶层 schema
+/// id+first_mismatch_ordinal，每 diff 六字段（index/kind/json_path/
+/// legacy_value/kernel_value/双侧 provenance）齐备非空。历史教训：本
+/// selfcheck 曾钉 §10.3 五字段面而 §3.5.2 forensic 六项从未机检——
+/// 合同面钉错等于没有机检，QA 验收时才暴露。现钉严格侧六项；若架构师
+/// 裁决 §3.5.2 收窄，收窄动作必须显式改本测试而非静默放过。
 #[test]
 fn diff_artifact_schema_selfcheck() {
     use serde_json::json;
     // 人为构造三类 mismatch：kind 序漂移/值差异/行数不齐——覆盖 diff
-    // 产出全部三条路径（compare 的 kind-mismatch/first_diff_path/缺失行）。
+    // 产出全部三条路径。provenance side-band 随流携带（三行三 prov），
+    // 验证 join-by-index 与缺失行（index 越界）的哨兵路径。
     let legacy = json!({"stream": crate::kernel::parity::STREAM_KIND, "facts": [
         {"kind":"alpha","v":1},
         {"kind":"beta","v":"legacy"},
         {"kind":"gamma","v":3},
+    ], "provenance": [
+        {"table":"usage","rowid":11},
+        {"table":"tool_actions","rowid":22},
+        {"table":"messages","rowid":33},
     ]});
     let kernel = json!({"stream": crate::kernel::parity::STREAM_KIND, "facts": [
         {"kind":"alpha","v":1},
         {"kind":"beta","v":"kernel"},
+    ], "provenance": [
+        {"table":"kernel_usage_entries","rowid":7},
+        {"table":"kernel_events","event_seq":42},
     ]});
     let outcome = crate::kernel::parity::compare(&legacy, &kernel);
     assert!(
@@ -1009,12 +1108,24 @@ fn diff_artifact_schema_selfcheck() {
         "artificial mismatch must produce diffs"
     );
     let artifact = outcome.artifact();
-    // artifact 顶层 forensic provenance 键面在场。
+    // 顶层 forensic 键面+schema id（v1 字面量钉死——bump schema 必须
+    // 显式改本测试）。
+    assert_eq!(
+        artifact["schema"],
+        json!(crate::kernel::parity::DIFF_ARTIFACT_SCHEMA),
+        "artifact must carry pinned schema id"
+    );
+    assert_eq!(
+        artifact["schema"],
+        json!("hexagon.r2-golden-diff/v1"),
+        "schema id literal drift — bump must be deliberate"
+    );
     for key in [
         "stream",
         "verdict",
         "legacy_fact_count",
         "kernel_fact_count",
+        "first_mismatch_ordinal",
         "diffs",
     ] {
         assert!(
@@ -1025,19 +1136,71 @@ fn diff_artifact_schema_selfcheck() {
     assert_eq!(artifact["verdict"], json!("nonempty"));
     let diffs = artifact["diffs"].as_array().unwrap();
     assert!(!diffs.is_empty());
+    // first_mismatch_ordinal 显式语义：等于首 diff 的 fact index。
+    assert_eq!(
+        artifact["first_mismatch_ordinal"].as_u64().unwrap() as usize,
+        diffs[0]["index"].as_u64().unwrap() as usize,
+        "first_mismatch_ordinal must equal first diff index"
+    );
     for (i, d) in diffs.iter().enumerate() {
-        for field in ["index", "kind", "json_path", "legacy_value", "kernel_value"] {
+        // §3.5.2 六项合同字段逐钉。
+        for field in [
+            "index",
+            "kind",
+            "json_path",
+            "legacy_value",
+            "kernel_value",
+            "legacy_provenance",
+            "kernel_provenance",
+        ] {
             let v = d.get(field);
             assert!(v.is_some(), "diff[{i}] missing field {field}: {d}");
             let v = v.unwrap();
-            // 非空语义：字符串非空串、非字符串类型非 null。缺失行场景
-            // legacy/kernel_value 一侧可以是显式 null 吗？——不可：schema
-            // 要求五字段非空，缺失行由 comparator 写显式占位值（实证于
-            // 下行断言），否则 forensic 无法区分「值为 null」与「行缺席」。
             assert_ne!(v, &serde_json::Value::Null, "diff[{i}].{field} null: {d}");
             if let Some(st) = v.as_str() {
                 assert!(!st.is_empty(), "diff[{i}].{field} empty string");
             }
         }
+        // provenance 对象形状机检：table 非空串 + rowid/event_seq/
+        // derivation 至少一键在场（三形状合同见 parity.rs artifact 注释）。
+        for side in ["legacy_provenance", "kernel_provenance"] {
+            let prov = &d[side];
+            let table = prov["table"].as_str().unwrap_or("");
+            assert!(!table.is_empty(), "diff[{i}].{side}.table empty: {prov}");
+            let has_key = prov.get("rowid").is_some()
+                || prov.get("event_seq").is_some()
+                || prov.get("derivation").is_some();
+            assert!(has_key, "diff[{i}].{side} lacks row locator: {prov}");
+        }
     }
+    // join-by-index 实证：beta 行（index 1）双侧 provenance 来自流内
+    // side-band 原值。
+    let beta = diffs
+        .iter()
+        .find(|d| d["kind"] == json!("beta"))
+        .expect("beta value diff present");
+    assert_eq!(
+        beta["legacy_provenance"],
+        json!({"table":"tool_actions","rowid":22})
+    );
+    assert_eq!(
+        beta["kernel_provenance"],
+        json!({"table":"kernel_events","event_seq":42})
+    );
+    // 缺失行（index 2 gamma 仅 legacy 有）kernel 侧 provenance 越界——
+    // 显式哨兵非 null（歧义 null 是 forensic 退化成猜的通道）。
+    let len_diff = diffs
+        .iter()
+        .find(|d| d["kind"] == json!("stream_length"))
+        .expect("stream_length diff present");
+    assert_eq!(
+        len_diff["kernel_provenance"]["table"],
+        json!("<absent:no-provenance>"),
+        "out-of-range provenance must be explicit sentinel"
+    );
+    assert_eq!(
+        len_diff["legacy_provenance"],
+        json!({"table":"messages","rowid":33}),
+        "in-range provenance must join by diff index"
+    );
 }
