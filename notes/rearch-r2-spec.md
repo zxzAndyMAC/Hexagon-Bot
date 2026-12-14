@@ -1,6 +1,6 @@
 # R2-SPEC：internal substrate 切换实施规格
 
-- 状态：实施规格候选 v1.9（静窗面明示 image_dispatches——两诚实读者分歧实证 spec 缺陷）
+- 状态：实施规格候选 v1.10（diff artifact 六字段统一+crash 三连覆盖形状机列 manifest 裁决）
 - 日期：2026-12-11
 - 基线：main `5b674431f18cee865b80eedba652b2239330e409`；R1 实施证据 zxzAndyMAC/rearch-r1-impl @ `f852b61`
 - 分支：`zxzAndyMAC/rearch-r2-spec`
@@ -8,6 +8,7 @@
 
 ### 变更记录
 
+- v1.10（2026-12-13，QA 封口验收两歧义裁决）：(a) diff artifact 字段数统一为**六**——「五字段」是 first_mismatch_ordinal 补入后的陈旧计数笔误，实施者按六项严格侧施工正确，ordinal 是流序分叉的 forensic 锚（无它 provenance 不可定位），无字段可裁；(b) §10.4「R2 8 行」作废——版本演进中矩阵已 18 行，字面计数歧义是义务分解高风险；裁决为分类显式化+manifest 机列（row id→test name+gate class 机检双向对齐）。
 - v1.9（2026-12-13，静窗面歧义 delta）：§6.2「零 pending legacy usage 行」未点名 image_dispatches——字面读者（实施者）漏镜像、推理读者（walkthrough 受试者）按 union 覆盖推出矛盾，两诚实读者两覆盖形状是 spec 缺陷的定义性证据。delta：静窗面明示为「全部 usage-bearing pending 行」原则+当前枚举（usage+image_dispatches）双写，并附新表归队纪律。实施侧 writer 镜像已修复（impl 9d681db）。
 - v1.8（2026-12-12，混跑盲区裁决归口）：cap 作用域实证 per-project（`projects.usage_limit_cents`，全部会计查询 project_id 域）——跨项目混跑无洞（无共享预算可盲），项目内 flip-flop/在飞交错混跑是真洞但 **v1.4 已 spec 闭环**（§4.1 第二侵入面明文）；实施者发现的现状属实但性质是未实施不是设计缺口。真 spec 缺口在分包表未点名——delta：legacy 侧 additive union 读显式分配 R2-P5 remainder+验收矩阵行 R2C-MIXED-CAP。否决两个替代形态：迁移排序压缩混跑窗口（flip-back 是设计的安全阀，「混跑不发生」与 fallback 设计自相矛盾）、cap 分域（改变 owner 可见预算语义，v1.4 已否决同型）。风险论证：kernel 投影表 pre-epoch 为空故 pre-flip 行为逐位相同，爆炸半径有界。
 - v1.7（2026-12-12，INV-FORMAL 攻击备忘录 2.1 时敏条 delta）：决策输入事实化原则入 §4.1——writer 用环境输入否决**或放行** decider 批，输入快照随批事实化；复审者行级实证 admission 通过侧零携带致 cap 违规形状「不该过的过了」原理性不可审计。实施节奏裁决：P5 批次末追加（改动自含+无生产事实污染窗口+插入打乱成本不对称），批次验收闸附 replay 重建测试防疲劳裁掉。
@@ -177,7 +178,7 @@ reviewer 缺席需要一句加重：legacy reviewer 是安全判定面，kernel 
 ### 3.5 R1 验收硬化项吸收（R1 独立验收 PASS with concerns 的规格级输入）
 
 1. **case0 self-parity 次序必须是结构强制，不是纪律约定。** R1 实现靠测试名字典序+串行纪律，并行 harness 下 cross-parity 可与 case0 并发执行——控制组红时 cross-parity 结果不可解释却已被消费。R2 裁决：**单一 orchestrating test**——case0 与全部 cross-parity 用例在同一个测试进程的控制流内串行编排，case0 非空 diff 时 orchestrator 直接 fail 且不执行任何 cross-parity（不是 skip 标记而是根本不跑）；harness 内部并行化只允许发生在 case0 绿之后的 cross-parity 之间。被否决的替代：显式 harness barrier——barrier 仍是可误用的约定（新用例忘挂 barrier 即破），orchestrating test 把依赖关系编码进控制流本身，误用在结构上不可能。
-2. **comparator diff artifact 的 forensic provenance 机检化。** R1-SPEC §5.4 原要求（第一处 mismatch 的 JSON path、双边 normalized value、原始出处表/行或 event seq、artifact 落 test temp dir）在 R1 实现只兑现了红绿正确而 provenance 不足。R2 裁决：diff artifact 输出为 schema 化 JSON（`hexagon.r2-golden-diff/v1`：`json_path`、`legacy_value`、`kernel_value`、`legacy_provenance{table,rowid或event_seq}`、`kernel_provenance{table,rowid或event_seq}`、`first_mismatch_ordinal`），且 harness 带 artifact schema 自验测试——人为制造一个 mismatch，断言 artifact 五字段全非空。红绿有效但 forensic 不足的 comparator 在派工节奏下必然退化成「看 diff 猜原因」，豁免清单腐蚀通道（R1-REV concern 1 的论证）由此进入。
+2. **comparator diff artifact 的 forensic provenance 机检化。** R1-SPEC §5.4 原要求（第一处 mismatch 的 JSON path、双边 normalized value、原始出处表/行或 event seq、artifact 落 test temp dir）在 R1 实现只兑现了红绿正确而 provenance 不足。R2 裁决：diff artifact 输出为 schema 化 JSON（`hexagon.r2-golden-diff/v1`：`json_path`、`legacy_value`、`kernel_value`、`legacy_provenance{table,rowid或event_seq}`、`kernel_provenance{table,rowid或event_seq}`、`first_mismatch_ordinal`），且 harness 带 artifact schema 自验测试——人为制造一个 mismatch，断言 artifact 六字段全非空。红绿有效但 forensic 不足的 comparator 在派工节奏下必然退化成「看 diff 猜原因」，豁免清单腐蚀通道（R1-REV concern 1 的论证）由此进入。
 3. **INV-A1 裁决：lease decider 显式授权 witness，否决降措辞。** R1 实现的 lease decider 实际接受 `kernel_effects.state=pending` 作为可 lease 条件，授权前置是由状态机上游不变式隐含保证的——终审措辞「lease decider 只读 effect_authorized 投影」过度精确。裁决不降措辞而升实现，理由：INV-A1 是内核中央安全不变量，必须在**最后一道闸**（lease 决策点）自我执行，而不是依赖上游状态机正确性的传递论证——状态机不变式是证据，闸本身是执行；两者的事故半径不同（上游一个 bug 在隐含方案下直接击穿授权前置，在显式 witness 方案下被 lease 闸接住 fail-closed）。成本微不足道：snapshot 本已携带投影，lease decider 对 permissioned effect 独立核验 `effect_authorized` fact 存在且 event seq < lease seq 是纯函数几行。R2 全部 permissioned effect（T2/T3 毕业面）按此执行；R1-SPEC §8.1 继承的 proptest 靶点措辞同步硬化为「lease seq 前必须存在匹配 effect_authorized seq」的**独立查询**而非状态推断。R1 实现的对应修正是 implementation conformance follow-up——PM 已裁决归口：**排入 R2-P0 前置，写入 R2-P0 任务书首行**（同一内核代码单作者连续性；shadow 实现即将被 R2 演进，单独维护线是虚耗）。R2-REV N2 指出该修正不得悬空——归口裁决已闭环此项，spec 作者无异议，注记即可。
 
 ## 4. legacy fallback 共存形态（R2 最难设计题）
@@ -333,11 +334,16 @@ R1 11 行矩阵全继承（它们在 kernel 机制上仍然必须绿——回归
 
 ### 10.3 golden/parity 闸
 
-case0 self-parity→cross-parity 按 §3.5.1 单一 orchestrating test 结构强制；diff artifact 按 §3.5.2 schema 机检（人为 mismatch 五字段全非空）；cassette fingerprint mismatch fail-fast；usage/classifier 对拍空 diff。真实供应商 smoke 结果附报告但不门禁。
+case0 self-parity→cross-parity 按 §3.5.1 单一 orchestrating test 结构强制；diff artifact 按 §3.5.2 schema 机检（人为 mismatch 六字段全非空）；cassette fingerprint mismatch fail-fast；usage/classifier 对拍空 diff。真实供应商 smoke 结果附报告但不门禁。
 
 ### 10.4 crash/recovery 闸
 
-R1 11 行回归+R2 8 行 mandatory 全绿，三轮零 flake。
+R1 11 行回归+R2 mandatory 行全绿；**覆盖形状按 gate class 分解（v1.10 裁决——「R2 8 行」字面计数作废）**：
+
+- **crash-triple 类（三连零 flake 纪律，10 行）**：verdict 依赖竞态/崩溃窗口/进程生命周期的正确解析，单次绿可以是运气故须三轮——R2C-MIDSTREAM-DEATH、R2C-CRASH-MIDSTREAM、R2C-CANCEL-STREAM、R2C-EXPIRY-RACE、R2C-CLOCK-SKEW、R2C-EXPORTER-LAG、R2C-GHOST-RECONCILE、R2C-RUNTIME-STOP-SCAN、R2C-FLIPFLOP-BUDGET、R2C-LOSER-SETTLE。
+- **single-pass 类（单次门禁，8 行）**：确定性状态机/会计审计/replay 重建，一次绿即全证据（harness 正确前提下）——R2C-CANCEL-PERMWAIT、R2C-EPOCH-INFLIGHT、R2C-AGENT-SERIAL、R2C-GOV-PARALLEL、R2C-EPOCH-QUIET、R2C-UNION-PARTITION、R2C-ADMIT-SNAPSHOT、R2C-MIXED-CAP。
+- **判类原则（未来新增行的归类依据）**：行的 verdict 是否依赖竞态/崩溃窗口/进程生死时序的正确解析——是则 crash-triple，否则 single-pass；拿不准按 crash-triple 计（保守方向：多跑的代价是墙钟，漏跑的代价是 flake 掩盖真 bug）。
+- **manifest 机列（QA 建议采纳）**：矩阵实现须携带机读 manifest（row id→implementing test name+gate class），CI 机检双向对齐——spec 每个 R2C id 必有 manifest 条目，manifest 每行必有 spec 行；漂移即红。这是义务分解的机械化，防「spec 加了行实施不知道/测试改了名义务悬空」。
 
 ### 10.5 fallback/迁移闸
 
@@ -376,7 +382,7 @@ R2 验收产出必须包含一份 owner 可裁决形态的发布翻转证据包�
 | 状态词表扩展不重建 R1 表 | append-only trigger 下表重建是大手术；additive 纪律 | 迁移 additive 机检（R1 schema 测试继承） |
 | walkthrough 闸制度化 | §1 假设重估：复杂度未证伪即扩张是赌博 | P6 验收报告含实验记录（人选/计时/得分） |
 | case0 单一 orchestrating test 结构强制 | R1 独立验收 concern：字典序+串行纪律在并行 harness 可破 | orchestrator 控制流审计：case0 红时 cross-parity 根本未执行的测试证据 |
-| diff artifact forensic provenance schema | R1-SPEC §5.4 要求+R1 验收发现兑现不足；R1-REV concern 1 豁免腐蚀通道论证 | artifact schema 自验测试（人为 mismatch 五字段非空） |
+| diff artifact forensic provenance schema | R1-SPEC §5.4 要求+R1 验收发现兑现不足；R1-REV concern 1 豁免腐蚀通道论证 | artifact schema 自验测试（人为 mismatch 六字段非空） |
 | INV-A1 lease 显式授权 witness | R1 验收 concern：状态推断是传递论证不是闸；INV-A1 中央安全不变量 | lease decider 独立核验 effect_authorized seq<lease seq 的 proptest；人为绕过状态机的攻击用例 fail-closed |
 | 墙钟 ≤15% 预算 | REV1 strangler 预警 | measure.rs 同机对比进报告 |
 | 预算相干=统一账本非 turn 互斥 | R2-REV-DELTA 残余一：互斥是范畴错误——cap enforcing 在 admission 记账不在 turn 存活；多 agent 并行是产品形态不是边缘场景 | R2C-AGENT-SERIAL/GOV-PARALLEL/FLIPFLOP-BUDGET 三行；writer 事务内复核代码审计；union 防双计查询审计 |
