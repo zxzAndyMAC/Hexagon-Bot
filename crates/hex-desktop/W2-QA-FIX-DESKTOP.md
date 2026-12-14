@@ -1,8 +1,10 @@
 # W2-QA-FIX-DESKTOP · macOS 验证记录
 
-2026-12-14，美东时间，macOS 26.6.2 (25G83) arm64，Rust/Cargo 1.98.1。分支 `w2/qa-fix-desktop`，基点 `aae829f9d64d482b3829e336bb2d97373e2bd3e2`。最终门禁源码树（不含本报告）`0889ac601588264badda56d366dd80e206fdc6c0`。仅桌面 crate，未改清单、锁、协议、权限、CSP、daemon 或 UI。
+2026-12-14，美东时间，macOS 26.6.2 (25G83) arm64，Rust/Cargo 1.98.1。分支 `w2/qa-fix-desktop`，基点 `aae829f9d64d482b3829e336bb2d97373e2bd3e2`。首轮门禁源码树（不含本报告）`0889ac601588264badda56d366dd80e206fdc6c0`。仅桌面 crate，未改清单、锁、协议、权限、CSP、daemon 或 UI。
 
-## 结论与交接
+> 前半部分保留首轮 `8d556da6` 的复现实录。交付结论以文末「独立复核后的追加验证」为准，已补非空计划、Git 切换、写入判定和冻结 UI 的 WKWebView 实测。
+
+## 首轮结论与交接
 
 | 原验收项 | 本票实测 | 仍需联调 |
 | --- | --- | --- |
@@ -82,3 +84,66 @@ offset=65536 b64=23500 json=23785 wire=23789
 stop us [140, 146, 147, 148, 150, 150, 151, 151, 153, 158, 158, 161, 161, 161, 162, 163, 163, 164, 164, 166, 166, 172, 174, 176, 176, 178, 179, 181, 183, 186, 187, 188, 191, 196, 214, 219]
 read us [65, 66, 66, 66, 68, 68, 69, 70, 71, 72, 72, 73, 74, 74, 74, 74, 75, 76, 77, 78, 78, 79, 80, 80, 80, 81, 81, 82, 83, 83, 85, 86, 87, 87, 89, 100]
 ```
+
+## 独立复核后的追加验证
+
+2026-12-14 美东时间，在 `8d556da6ca29b3345912a5e4f181492f7b9b524c` 后追加，门禁源码树（含首轮报告、未加入本节）`4feb7a2cdd6b1aba52711c434658952e99922da3`。本轮没有更新配置、权限、清单、锁、协议或其他端代码。
+
+### 三个阻塞的反例与复测
+
+- 先在旧实现加入 [review.rs](src/tests/wire_contract/w2a/review.rs) 初始五项。17:26:35，`cargo test -p hex-desktop --locked review_ -- --test-threads=6` 返回 101，14 秒。五个新例全败，过滤词另外匹配一个通过的旧例。合法非空计划返回未知写，冻结协议的 `0/pre-push` 被拒，列树返回 InvalidFrame，认证中断代及对端发完证明即关闭都误报未知写。17:27:13，在 [D20 实物用例](src/tests/offline_sample/d20.rs) 末尾加入一次性 Git 检出，原实现也返回 UnknownSideEffectInFlight，退出 101，13 秒。仅修 SCM 后，三项结构回归通过，实物 D20 通过，两个写入回归仍失败。补写入判定后全绿。
+- [pair.rs](src/pair.rs) 对照 daemon `scm/hooks.rs` 的 scan、snapshot 和 `transport/wire/worktrees.rs` 的 hook_command。工作树、动作、开关与请求逐项配对。区分 Push 远端名与 Setup 相对标签。长标签仅接受 `setup/<tag>:<path_digest>`、`<十进制目录序号>/<对应 Git hook 名>/<tag>:<path_digest>`、`hook.<name>.command/<tag>:<path_digest>`。两个标签摘要、文件 SHA 和组合摘要均要求 64 位小写十六进制。保留协议短例和旧单名样例。设备号、inode、期限和审批标志按 DTO 传递，预览仍经脱敏。桌面不复算授权，也不执行 Hook。
+- `review_generated_inventory_reuses_authenticated_writer` 在同一条完成双向证明的 Mock UDS 上连续配对两次 Prepare。每份包含五种 Hook，按整个 ServerFrame 比较相等，没有第二次 accept，Peer 仍存活。实物 `full_host_idle_and_d20` 使用环境清空、无模板、禁用 Hook 的私有 Git 仓库，经原生绑定和列树取回 daemon 签发的身份。仅读取无执行位的七字节 setup.sh，两次 Prepare 均返回一个 WorktreeSetup、原样 offline 预览和强制人工审批。独立计算文件内容与路径字节的 SHA-256，均匹配，序列化计划无随机父目录标记。随后真实切换到 `fix/raw_path`，分支与显示标签相同，重新列树的完整记录与切换回执一致。实物验证同一 Peer，独立的 Mock 验证同一 socket。未执行回收、人工批准、推送或脚本，未在实物安装自定义 Hook。
+- [workspace.rs](src/workspace.rs) 将结构化组件和诊断分开。分支允许 `fix/raw_path` 及 Unicode 标识符，独立的展示文本不能借用分支规则。Tauri 成功序列化覆盖列表和切换。绝对路径、盘符、主目录、空段、遍历、编码分隔符与点、反斜杠、控制字符、file URL、疑似密钥、raw_path 赋值仍拒绝。自由文本的 raw_path 与斜杠规则不变。拒绝错种类、错误索引、自定义名称越界和畸形摘要。
+- [bridge.rs](src/bridge.rs) 的 dispatch 持有当次业务帧进度，渲染命令、私有绑定和原生向导共用。只有 send_tracked 的首次正写入才置位，首段长度前缀也算。认证、Ping 和前置检查不计。普通命令写前失联返回 BackendUnavailable，部分写入或完整写入后失联按未知写处理。明确关联的拒绝仍保留诊断与恢复字段。原快捷键活动周期撤销的保守行为仍由 `native_press_cannot_cross_idle_during_proof_or_reply` 约束。
+- `review_retired_before_command_during_proof_or_bind_ping` 覆盖认证和原生 Ping 两道屏障。`review_zero_bytes_on_parked_writer` 先半关闭已鉴权租约的写端，再复用，服务端读到 0 字节。另测认证后关闭和完整收帧后关闭。`review_partial_write_retired_before_ack` 在 macOS 接收首字节即断代，读到 EOF 后断言为合法帧的非空严格前缀，未放大通道。以上均检查无重连重放。迟到、错 ID、确定拒绝和原生绑定回执继续由 browser、scope 和 rpc 原测试覆盖。17:34:41 `::review::` 七项退出 0，10 秒，随后同一测试二进制六线程重复 20 轮，140/140 通过。半关闭验证业务零字节，不断言内核具体 errno。
+
+### 冻结 UI 联测
+
+从本地对象 `56cd8ba4dc55a2b58004d42e16bb3a5db26211f1`（父提交 `aae829f9`）导出 ui、packages 到外盘临时副本。MarkdownBody.tsx、codeHighlight.ts、index.css、store.ts、BrowserCuaSidecar.tsx 及锁文件与 Git 对象逐字节一致。仅在副本更换 React 入口，挂载实际组件和 TooltipProvider，注入受控 client，包装原生 URL 方法计数并调用原方法。测试壳 protocol_version 收集定值指标。系统 PATH、临时 HOME、CFFIXED_USER_HOME，沿用原策略与来源校验，TAURI_CONFIG 仅覆盖标识。无外部内容、真实 Chromium 或新 daemon 构建。
+
+| 观察点 | 浅色 | 深色 |
+| --- | --- | --- |
+| Rust 代码块 | hx-shiki，宽 1438，无 fallback 或内联 style | hx-shiki，宽 1438，无 fallback 或内联 style |
+| hx-tk-k 的 fn | oklch(0.55 0.17 300) | oklch(0.76 0.13 300) |
+| hx-tk-f 的 main、println! | oklch(0.55 0.16 250) | oklch(0.78 0.11 250) |
+| hx-tk-s 的字符串 | oklch(0.55 0.13 150) | oklch(0.78 0.12 150) |
+
+- 生产 Vite 资产，Shiki 4.4.1，同一 Rust 围栏，两次切换 html 的 data-theme 后各等 400 ms。四个有类 token，各主题三种 getComputedStyle 前景色。无脚本或样式策略报错。只验 Rust 和实际计算样式，未逐语言验收或重拍原 QA 整页。
+- 真实 Sidecar 发起 Open 时记录为 1280×750、dpr_milli 2000。受控帧使用前述 83,161 B PNG。实际 store 分块请求 max_bytes 全为 32768，共 13 次。序号 2、3、5 各按 0、32768、65536 取完，三个 Blob 逐字节匹配原图。每次实际 `img[data-browser-frame-img]` 均为 blob，decode 成功，192×144，布局宽 1376，canvas 首像素 (0,37,74,255)。换帧时撤销前两个 URL，关闭后第三个也撤销，图片节点消失，状态 closed、URL 为空。
+- 序号 1 的第二块滞留至序号 2 成图后才拒绝 NotFound，图仍为 2、错误为空。序号 4 的第二块在手动将 store 的 daemonInstanceEpoch 从 7 改为 8 后才成功返回，无新图、无错误、无后续块。序号 5 正常成图。此处验证受控 client 返回值到真实组件的路径，未将上述 UI 场景与真实 UDS、重连或浏览器采集串成端到端测试。
+- 同一壳另验 self、blob、data 三张本地图，均 192×144、布局宽 192、同一首像素。唯一策略违规为自有 127.0.0.1:49386 跨源哨兵的 img-src，EncodingError，监听零连接。originalPolicy 中 img-src 仅 self、data、blob，script-src 为 self 和三个哈希，未加脚本豁免。两次顶层 blob、data 导航尝试后仍在 tauri://localhost/，IPC 版本均为 1。
+- 离线 npm ci、npm --prefix ui run build 各退出 0，40、29 秒。构建提示既有 ::highlight 伪元素和包体大小警告。首次壳运行 8 秒，最终同源码壳重新构建 7 秒、运行 5 秒，均为 0，两个运行结果除 CSP 指令顺序和二进制哈希外一致。最终壳 SHA-256 `4a5d21420a84ca25b2e24930b68c73b7b65e27fa8f1471c305aff9e518e27dbf`。配置哈希与首轮相同。
+
+### 追加门禁与资源核对
+
+沿用首轮 D08，所有构建、测试、夹具及 Git 临时仓库串行使用外盘临时目录，Cargo 离线，测试线程 6，nice 15。下表取整秒墙钟。
+
+| 开始 | 命令 | 退出 | 墙钟 | 观察 |
+| --- | --- | ---: | ---: | --- |
+| 17:25:37 | `nice -n 15 cargo build -p hex-daemon --bin hex-daemon --locked` | 0 | 3 s | 冻结版，Cargo 2.75 s，仅一次 |
+| 17:35:16 | `nice -n 15 cargo fmt -p hex-desktop -- --check` | 0 | 1 s | 通过 |
+| 17:35:17 | `nice -n 15 cargo check --workspace --all-targets --locked` | 0 | 6 s | Cargo 5.85 s |
+| 17:35:23 | `nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | 4 s | Cargo 4.04 s |
+| 17:35:27 | `nice -n 15 python3 scripts/check-workspace-dag.py` | 0 | <1 s | workspace policy OK，resolved graph OK |
+| 17:35:27 | `nice -n 15 cargo test -p hex-desktop --locked -- --test-threads=6` | 101 | 14 s | 106 通过，1 超时，8 忽略 |
+| 17:35:41 | `nice -n 15 cargo test -p hex-desktop --locked -- --ignored --test-threads=6` | 0 | 4 s | 原 8 项实物全部通过，107 过滤 |
+| 17:36:27 | `nice -n 15 cargo test -p hex-desktop --locked cancel_during_bootstrap_reaps_only_owned_child -- --test-threads=6` | 0 | 1 s | 单测 0.47 s |
+| 17:36:28、17:36:46 | `nice -n 15 cargo test -p hex-desktop --locked -- --test-threads=6` | 0、0 | 各 11 s | 各 107 通过，0 失败，8 忽略，原 100 加 7 |
+
+首次全量的 `cancel_during_bootstrap_reaps_only_owned_child` 在 [tests.rs](src/tests.rs) 等待临时子进程创建 started 文件时返回 Elapsed。未改时限或该用例，单测及原参数两轮全量均未复现。未确定首次调度或启动延迟的原因，现场未见残留子进程。
+
+末轮分块压力的 36 次原生回调到 Mock UDS 收帧最近秩 p50/p95/max 为 **192/472/571 µs**，36 次并发普通读为 **85/180/246 µs**。最大 JSON 43,979 B，含前缀 43,983 B。与首轮相同的非物理按键边界。部分写入实测使用本机 macOS 流式 UDS 默认 8192 B 缓冲与约 63 KiB 业务帧，依赖接收端施加背压。
+
+```text
+png=83161
+offset=0 b64=43692 json=43975 wire=43979
+offset=32768 b64=43692 json=43979 wire=43983
+offset=65536 b64=23500 json=23785 wire=23789
+stop us [129, 138, 143, 146, 148, 148, 149, 153, 154, 165, 168, 169, 171, 173, 174, 181, 184, 192, 194, 197, 200, 205, 210, 214, 218, 229, 230, 249, 278, 282, 315, 324, 352, 422, 472, 571]
+read us [68, 69, 69, 71, 71, 72, 73, 75, 78, 78, 80, 81, 82, 82, 83, 83, 85, 85, 85, 85, 88, 89, 90, 90, 93, 95, 97, 98, 98, 100, 101, 110, 121, 123, 180, 246]
+```
+
+daemon 源树前后均为 `ea9bf6e1ac27d9e3be01d81d901435667e2595d6`，Cargo.lock 哈希与首轮一致。源、私有 HEX_TEST_DAEMON 副本、测试壳邻接副本 inode 分别为 2333937、2333948、2401499，均为 57,164,808 B，源和私有副本运行前后、壳副本的 SHA-256 均为 `8cf8881ea43cb1677223a86d69e9e16c45339f181e199625650c45e58dc51fa9`。实物仅使用私有副本、空继承环境、临时 HOME 与 CFFIXED_USER_HOME，每个宿主单独短 run 和新库。
+
+`git diff --check` 及范围检查通过。已清理本轮私有壳、Git 检出、UI 副本、临时 HOME 和可执行副本，无自有进程或套接字遗留。保留共享缓存与已忽略的 .cargo/config.toml。Mozilla.sccache 首尾均为 12 文件、3,038,830 B，增量 0 B。

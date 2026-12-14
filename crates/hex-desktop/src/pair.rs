@@ -250,20 +250,85 @@ fn public_tree(tree: &hex_protocol::WorktreeSummary) -> bool {
             .is_none_or(|a| public_text(&a.host) && public_text(&a.account_id))
 }
 
+fn sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// scm/hooks.rs emits <origin>/<context SHA-256>:<path SHA-256>.
+// A slash is structural only in these positions. Frozen protocol examples
+// also use the short indexed form (0/pre-push) without the digest pair.
+fn hook_label(kind: hex_protocol::ScmHookKind, label: &str) -> bool {
+    use hex_protocol::ScmHookKind::*;
+    let (origin, tagged) = if let Some((prefix, digest)) = label.split_once(':') {
+        let Some((origin, tag)) = prefix.rsplit_once('/') else {
+            return false;
+        };
+        if !sha256_hex(tag) || !sha256_hex(digest) {
+            return false;
+        }
+        (origin, true)
+    } else {
+        (label, false)
+    };
+    let file = match kind {
+        WorktreeSetup if tagged => return origin == "setup",
+        WorktreeSetup => {
+            return !origin.contains('/')
+                && !origin.chars().any(char::is_whitespace)
+                && crate::workspace::relative_label(origin);
+        }
+        CustomConfigHook => {
+            return tagged
+                && origin
+                    .strip_prefix("hook.")
+                    .and_then(|s| s.strip_suffix(".command"))
+                    .is_some_and(|name| {
+                        !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                            && crate::workspace::relative_label(name)
+                    });
+        }
+        PrePush => "pre-push",
+        PostCheckout => "post-checkout",
+        ReferenceTransaction => "reference-transaction",
+    };
+    match origin.split_once('/') {
+        Some((index, name)) => {
+            name == file
+                && index.bytes().all(|b| b.is_ascii_digit())
+                && index.parse::<usize>().is_ok()
+                && (index == "0" || !index.starts_with('0'))
+        }
+        None => !tagged && origin == file,
+    }
+}
+
 fn public_plan(plan: &hex_protocol::HookApprovalRequestSummary) -> bool {
     use hex_protocol::ScmHookActionKind;
-    let label = match &plan.action {
-        ScmHookActionKind::Push { remote } => remote,
-        ScmHookActionKind::WorktreeSetup { setup_label } => setup_label,
+    let action_ok = match &plan.action {
+        ScmHookActionKind::Push { remote } => {
+            !matches!(remote.as_str(), "" | "." | "..")
+                && !remote.starts_with('-')
+                && remote
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                && crate::workspace::relative_label(remote)
+        }
+        ScmHookActionKind::WorktreeSetup { setup_label } => {
+            crate::workspace::relative_label(setup_label)
+        }
     };
-    public_text(plan.plan_id.as_str())
+    !plan.plan_id.as_str().is_empty()
+        && public_text(plan.plan_id.as_str())
+        && !plan.worktree_id.as_str().is_empty()
         && public_text(plan.worktree_id.as_str())
-        && public_text(plan.combined_digest.as_str())
-        && (public_text(label) || safe_branch(label))
-        && plan
-            .hooks
-            .iter()
-            .all(|h| public_text(&h.relative_label) && public_text(h.identity.sha256.as_str()))
+        && sha256_hex(plan.combined_digest.as_str())
+        && action_ok
+        && plan.hooks.iter().all(|h| {
+            hook_label(h.kind, &h.relative_label) && sha256_hex(h.identity.sha256.as_str())
+        })
 }
 
 pub fn same_scope(a: &WorkspaceScope, b: &WorkspaceScope) -> bool {

@@ -93,10 +93,14 @@ pub(crate) fn diagnostic(
 // Defense in depth for the daemon's already redacted SCM fields. A Git
 // branch may have slash-separated components; free-form diagnostics may not.
 pub(crate) fn public_text(text: &str) -> bool {
-    if text.contains(['/', '\\']) || text.chars().any(char::is_control) {
+    let lower = text.to_ascii_lowercase();
+    !lower.contains("raw_path") && safe_component(&lower)
+}
+
+fn safe_component(lower: &str) -> bool {
+    if lower.contains(['/', '\\']) || lower.chars().any(char::is_control) {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
     if lower
         .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
         .any(|word| {
@@ -108,7 +112,6 @@ pub(crate) fn public_text(text: &str) -> bool {
         return false;
     }
     ![
-        "raw_path",
         "file:",
         "%2f",
         "%5c",
@@ -126,14 +129,33 @@ pub(crate) fn public_text(text: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-pub(crate) fn branch(text: &str) -> bool {
+// In a structured label, raw_path can form part of an identifier. Keep
+// rejecting assignments, prose and path escapes carrying that field name.
+pub(crate) fn relative_label(text: &str) -> bool {
     text.split('/').all(|part| {
-        !part.is_empty()
-            && part != ".."
-            && part != "."
-            && !part.contains([' ', ':', '~'])
-            && public_text(part)
+        let lower = part.to_ascii_lowercase();
+        !matches!(part, "" | "." | "..")
+            && !part.starts_with('~')
+            && !part.contains(':')
+            && !lower.contains("%2e")
+            && safe_component(&lower)
+            && (!lower.contains("raw_path")
+                || part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
     })
+}
+
+pub(crate) fn branch(text: &str) -> bool {
+    relative_label(text)
+        && !text.starts_with('-')
+        && !text.ends_with('.')
+        && !text.contains([' ', '~', '^', '?', '*', '['])
+        && !text.contains("..")
+        && !text.contains("@{")
+        && text
+            .split('/')
+            .all(|part| !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 // A protected checkout is a successful structured refusal. Preserve the

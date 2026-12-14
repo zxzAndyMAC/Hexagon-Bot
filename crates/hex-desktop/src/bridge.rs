@@ -195,25 +195,41 @@ impl Lane {
         cycle: Option<&Cycle>,
     ) -> Result<ServerFrame> {
         let id = self.validate(frame)?;
+        self.dispatch(peer, frame, id, started, cycle).await
+    }
+
+    // The owner of the cancellation race must also own the write marker.
+    // Authentication, epoch Ping and private onboarding are not this command.
+    async fn dispatch(
+        self,
+        peer: &Peer,
+        frame: &ClientFrame,
+        id: &RequestId,
+        started: Instant,
+        cycle: Option<&Cycle>,
+    ) -> Result<ServerFrame> {
+        let mut written = false;
         let result = tokio::select! {
             biased;
-            _ = peer.ended() => return Err(self.stale()),
+            _ = peer.ended() => return Err(self.stale(written)),
+            // An old native shortcut cycle may never confirm a fresh stop.
             _ = async {
                 if let Some(cycle) = cycle { cycle.retired().await; }
                 else { std::future::pending::<()>().await; }
-            } => return Err(self.stale()),
-            result = self.exchange(peer,frame,id,started,cycle) => result,
+            } => return Err(unconfirmed()),
+            result = self.exchange(peer, frame, id, started, cycle, &mut written) => result,
         };
         if (!peer.live() || cycle.is_some_and(|c| !c.active())) && result.is_ok() {
-            return Err(self.stale());
+            return Err(self.stale(written));
         }
         result
     }
 
-    fn stale(self) -> ProtocolError {
-        match self {
-            Self::Query => unavailable(),
-            Self::Command => unconfirmed(),
+    fn stale(self, written: bool) -> ProtocolError {
+        if written && self == Self::Command {
+            unconfirmed()
+        } else {
+            unavailable()
         }
     }
 
@@ -224,6 +240,7 @@ impl Lane {
         id: &RequestId,
         started: Instant,
         cycle: Option<&Cycle>,
+        written: &mut bool,
     ) -> Result<ServerFrame> {
         let mut lease;
         let mut stop;
@@ -256,7 +273,10 @@ impl Lane {
                 match result {
                     Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(expired()),
                     Ok(0) => return peer.transport(Err(unavailable())),
-                    Ok(n) => rest = &rest[n..],
+                    Ok(n) => {
+                        *written = true;
+                        rest = &rest[n..];
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                     Err(_) => {
                         peer.end(wire::End::Lost);
@@ -288,18 +308,19 @@ impl Lane {
                 }
                 return Err(e);
             }
-            if !peer.live() {
-                return Err(self.stale());
-            }
-            if let Err(e) = peer.transport(peer.send(&link.io, frame).await) {
-                if e.code == ErrorCode::InvalidFrame {
+            let data = match wire::encode(frame) {
+                Ok(data) => data,
+                Err(e) => {
                     link.park();
+                    return Err(e);
                 }
-                return if matches!(self, Self::Command) && e.code != ErrorCode::InvalidFrame {
-                    Err(unconfirmed())
+            };
+            if let Err(e) = peer.transport(peer.send_tracked(&link.io, &data, written).await) {
+                return Err(if *written && self == Self::Command {
+                    unconfirmed()
                 } else {
-                    Err(e)
-                };
+                    e
+                });
             }
             lease = Some(link);
             &mut lease.as_mut().ok_or_else(unavailable)?.io
@@ -374,14 +395,10 @@ pub(crate) async fn open_guide(peer: &Peer, backend_id: hex_protocol::BackendId)
             action: hex_protocol::GuideAction::StartPtyLogin,
         },
     };
-    tokio::select! {
-        biased;
-        _ = peer.ended() => Err(unconfirmed()),
-        reply = Lane::Command.exchange(peer, &frame, &id, Instant::now(), None) => {
-            reply?;
-            peer.live().then_some(()).ok_or_else(unconfirmed)
-        }
-    }
+    Lane::Command
+        .dispatch(peer, &frame, &id, Instant::now(), None)
+        .await?;
+    Ok(())
 }
 
 // This private host route alone can send a path. Ping on the very same
@@ -396,11 +413,9 @@ pub async fn bind(peer: &Peer, raw: &str) -> Result<WorkspaceScope> {
             raw_path: raw.into(),
         },
     };
-    let reply = tokio::select! {
-        biased;
-        _=peer.ended()=>return Err(unconfirmed()),
-        r=Lane::Command.exchange(peer,&frame,&id,Instant::now(),None)=>r?,
-    };
+    let reply = Lane::Command
+        .dispatch(peer, &frame, &id, Instant::now(), None)
+        .await?;
     let ServerFrame::CommandAck {
         result: CommandResponse::WorkspaceBound { scope },
         ..

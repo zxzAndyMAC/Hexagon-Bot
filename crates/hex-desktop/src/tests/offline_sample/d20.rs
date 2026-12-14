@@ -235,7 +235,7 @@ async fn exercise(s: &Sample, home: &std::path::Path, report: &mut impl Write) -
         &s.peer,
         &s.host.current().map_err(|_| "lost generation")?
     ));
-    Ok(())
+    scm_plan(s, home).await
 }
 
 #[tokio::test]
@@ -262,4 +262,102 @@ async fn full_host_idle_and_d20() -> Test {
     }
     outcome?;
     stopped
+}
+
+// No hook execution. Create a disposable checkout without templates or inherited
+// Git settings, then prepare twice using only daemon-issued scope and tree IDs.
+async fn scm_plan(s: &Sample, home: &Path) -> Test {
+    use sha2::Digest;
+    let root = home.join("checkout");
+    fs::create_dir(&root)?;
+    for args in [
+        &["init", "--template=", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=Offline",
+            "-c",
+            "user.email=fixture@offline.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+        &["branch", "fix/raw_path"],
+    ] {
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("TMPDIR", home)
+            .current_dir(&root)
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err("isolated git setup".into());
+        }
+    }
+    let scope = workspace::bind(&s.peer, &root)
+        .await
+        .map_err(|e| format!("checkout bind: {:?}", e.code))?;
+    let list = QueryRequest::ListWorktrees {
+        workspace_scope_id: scope.scope_id().ok_or("scope")?.clone(),
+    };
+    let QueryResponse::WorktreeList { worktrees, .. } = s.query(list.clone()).await? else {
+        return Err("list".into());
+    };
+    let id = worktrees.first().ok_or("tree")?.worktree_id.clone();
+    let file = root.join("setup.sh");
+    fs::write(&file, b"offline")?;
+    let hex = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    for _ in 0..2 {
+        let CommandResponse::ScmHookPlanPrepared {
+            plan,
+            requires_human_approval: true,
+        } = s
+            .command(CommandRequest::PrepareScmHookPlan {
+                worktree_id: id.clone(),
+                action: ScmHookActionKind::WorktreeSetup {
+                    setup_label: "setup.sh".into(),
+                },
+                hooks_enabled_by_user: true,
+            })
+            .await?
+        else {
+            return Err("plan".into());
+        };
+        let [hook] = plan.hooks.as_slice() else {
+            return Err("inventory".into());
+        };
+        assert_eq!(hook.kind, ScmHookKind::WorktreeSetup);
+        assert_eq!(hook.preview_summary, "offline");
+        assert_eq!(hook.identity.sha256.as_str(), hex(b"offline"));
+        let (prefix, digest) = hook.relative_label.split_once(':').ok_or("digest")?;
+        assert_eq!(prefix.strip_prefix("setup/").ok_or("setup")?.len(), 64);
+        assert_eq!(digest, hex(file.as_os_str().as_encoded_bytes()));
+        assert!(!serde_json::to_string(&plan)?.contains("w2-parent-"));
+    }
+    let CommandResponse::WorktreeSwitched { worktree } = s
+        .command(CommandRequest::SwitchWorktreeBranch {
+            worktree_id: id,
+            branch_name: "fix/raw_path".into(),
+        })
+        .await?
+    else {
+        return Err("switch".into());
+    };
+    assert_eq!(worktree.branch_name, "fix/raw_path");
+    assert_eq!(worktree.display_label, "fix/raw_path");
+    let QueryResponse::WorktreeList { worktrees, .. } = s.query(list).await? else {
+        return Err("relist".into());
+    };
+    assert_eq!(worktrees, [worktree]);
+    Ok(())
 }
