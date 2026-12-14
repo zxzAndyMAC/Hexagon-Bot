@@ -368,13 +368,13 @@ impl Store {
             Ok(())
         })
     }
-    fn jobs(&self, ready: bool, limit: i64) -> Result<Vec<Job>> {
+    fn jobs(&self, ready: bool, limit: i64, only: Option<String>) -> Result<Vec<Job>> {
         self.db.call(move |db| {
             let mut q = db.prepare(
                 "SELECT id,trash_path,dev,ino,original,admin,archive
-              FROM worktree_trash WHERE ready=? ORDER BY rowid LIMIT ?",
+              FROM worktree_trash WHERE ready=?1 AND (?3 IS NULL OR id=?3) ORDER BY rowid LIMIT ?2",
             )?;
-            let rows = q.query_map(params![ready, limit], |r| {
+            let rows = q.query_map(params![ready, limit, only], |r| {
                 Ok(Job {
                     id: r.get(0)?,
                     trash: PathBuf::from(r.get::<_, String>(1)?),
@@ -391,7 +391,7 @@ impl Store {
     // Only called during exclusive boot. Pending rows never enter the reaper.
     // If a user replaced the source or metadata, leave all assets untouched.
     pub(crate) fn recover_moves(&self) -> Result<()> {
-        for job in self.jobs(false, -1)? {
+        for job in self.jobs(false, -1, None)? {
             let key = job.id.clone();
             let pin: String = self.db.call(move |db| {
                 Ok(db.query_row(
@@ -448,9 +448,12 @@ impl Store {
         Ok(())
     }
     pub fn reap_worktrees(&self, limit: usize) -> Result<usize> {
+        self.reap_selected(limit, None)
+    }
+    pub(crate) fn reap_selected(&self, limit: usize, only: Option<String>) -> Result<usize> {
         let _guard = self.scm.reaper.lock().map_err(|_| Error::Stopped)?;
         let mut count = 0;
-        for job in self.jobs(true, limit.min(16) as i64)? {
+        for job in self.jobs(true, limit.min(16) as i64, only)? {
             if !missing(&job.trash)? {
                 if job.validate(&self.root).is_err() {
                     // Quarantine a replacement instead of starving later jobs.

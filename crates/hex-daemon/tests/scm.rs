@@ -180,6 +180,16 @@ fn hook_approval_is_single_use_and_rechecks_inventory() -> Test {
     let none = plan()?;
     scm.execute(&c, none, |cmd| {
         assert!(cmd.config.contains(&"core.hooksPath=/dev/null".to_owned()));
+        assert_eq!(
+            cmd.mandatory_config,
+            [
+                "core.fsmonitor=false",
+                "gc.auto=0",
+                "maintenance.auto=false",
+                "protocol.ext.allow=never",
+                "credential.helper="
+            ]
+        );
         Ok(())
     })?;
     let file = main.join(".git/hooks/pre-push");
@@ -207,6 +217,16 @@ fn hook_approval_is_single_use_and_rechecks_inventory() -> Test {
     let approved = gate.approve_hooks(&s, plan()?)?;
     scm.execute(&c, approved, |cmd| {
         assert!(cmd.config.is_empty());
+        assert_eq!(
+            cmd.mandatory_config,
+            [
+                "core.fsmonitor=false",
+                "gc.auto=0",
+                "maintenance.auto=false",
+                "protocol.ext.allow=never",
+                "credential.helper="
+            ]
+        );
         Ok(())
     })?;
     git(&main, &["config", "core.hooksPath", "custom"])?;
@@ -226,6 +246,16 @@ fn hook_approval_is_single_use_and_rechecks_inventory() -> Test {
     let disabled = scm.hooks(&c, setup, false)?;
     scm.execute(&c, disabled, |cmd| {
         assert!(cmd.config.contains(&"core.hooksPath=/dev/null".to_owned()));
+        assert_eq!(
+            cmd.mandatory_config,
+            [
+                "core.fsmonitor=false",
+                "gc.auto=0",
+                "maintenance.auto=false",
+                "protocol.ext.allow=never",
+                "credential.helper="
+            ]
+        );
         assert!(cmd.setup.is_none());
         Ok(())
     })?;
@@ -627,5 +657,52 @@ fn occupied_original_after_metadata_exdev_stays_pending_and_never_reaped() -> Te
         db.worktrees(&gate, &s).lifecycle(&c)?,
         hex_core::WorktreeLifecycle::Quiescing
     );
+    Ok(())
+}
+
+#[test]
+fn inert_included_git_policy_is_applied_before_planning() -> Test {
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    let path = root.join("repo");
+    repo(&path)?;
+    let db = Store::open(&root)?;
+    let (gate, s) = host()?;
+    let trees = db.worktrees(&gate, &s);
+    let checkout = trees.select(&path)?;
+    let include = root.join("fixture.config");
+    git(
+        &path,
+        &["config", "include.path", include.to_str().ok_or("path")?],
+    )?;
+    fs::write(&include, "[remote \"a.b\"]\n url = fixture\n")?;
+    trees.hooks(&checkout, Action::Push("local".into()), true)?;
+    for (section, key, value) in [
+        ("Core", "sshCommand", "inert"),
+        ("core", "askPass", "inert"),
+        ("core", "fsmonitor", "false"),
+        ("core", "pager", "inert"),
+        ("credential", "helper", ""),
+        ("credential \"scope\"", "username", "fixture"),
+        ("remote \"a.b\"", "receivepack", "inert"),
+        ("remote \"a\"", "uploadpack", "inert"),
+        ("protocol \"EXT\"", "allow", "never"),
+        ("filter \"a\"", "clean", "inert"),
+        ("submodule \"a.b\"", "update", "none"),
+        ("diff", "external", "inert"),
+        ("alias", "foo", "inert"),
+        ("remote \"a\"", "url", "ext::"),
+        ("url \"ext::\"", "insteadOf", "fixture"),
+        ("url \"fixture\"", "insteadOf", "ext::"),
+    ] {
+        fs::write(&include, format!("[{section}]\n {key} = {value}\n"))?;
+        assert!(
+            matches!(
+                trees.hooks(&checkout, Action::Push("local".into()), true),
+                Err(hex_daemon::Error::Denied)
+            ),
+            "{section}.{key}"
+        );
+    }
     Ok(())
 }

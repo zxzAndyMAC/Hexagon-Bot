@@ -48,10 +48,20 @@ fn real_worktree_shares_git_scope_and_plain_directory_does_not() -> Test {
 }
 
 use hex_daemon::store::{Store, Target};
+fn bind(db: &Store, path: &std::path::Path) -> Test {
+    use hex_daemon::auth::{AppKey, AuthGate};
+    let gate = AuthGate::new([11; 32]);
+    let challenge = gate.challenge()?;
+    let proof = AppKey::new([11; 32]).prove(challenge.bytes());
+    let s = gate.accept(challenge, &proof)?;
+    db.bind_directory(&gate, &s, path)?;
+    Ok(())
+}
 #[test]
 fn secrets_never_reach_markdown_or_search_and_workspace_is_isolated() -> Test {
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
+    bind(&db, dir.path())?;
     let bot = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
     let local = db.session(
         Target::Direct(bot),
@@ -86,6 +96,7 @@ fn supersession_is_scoped_and_tombstones_hide_everywhere_until_undo() -> Test {
     use Domain::*;
     let dir = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
+    bind(&db, dir.path())?;
     let bot = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
     let session = db.session(
         Target::Group(db.group(&[bot])?),
@@ -202,6 +213,8 @@ fn bound_workspaces_remain_private_across_reopen_until_explicit_global_write() -
     let left = tempfile::tempdir()?;
     let right = tempfile::tempdir()?;
     let db = Store::open(dir.path())?;
+    bind(&db, left.path())?;
+    bind(&db, right.path())?;
     let bot = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
     let a = db.session(
         Target::Direct(bot),
@@ -237,5 +250,24 @@ fn bound_workspaces_remain_private_across_reopen_until_explicit_global_write() -
         assert_eq!(view.search(None)?.len(), 2);
         assert_eq!(view.search(Some("metric"))?[0].body, "metric units");
     }
+    Ok(())
+}
+#[test]
+fn scope_alone_cannot_mint_memory_authority() -> Test {
+    let d = tempfile::tempdir()?;
+    let db = Store::open(d.path())?;
+    let b = db.bot(&[hex_daemon::ids::BackendId::fresh()])?;
+    let s = db.session(
+        Target::Direct(b),
+        Some(WorkspaceScope::resolve(Some(d.path()))?),
+    )?;
+    let memory = db.memory(s, b)?;
+    assert!(
+        memory
+            .save(Domain::Workspace, "must be denied", None)
+            .is_err()
+    );
+    memory.save(Domain::UserPreference, "allowed", None)?;
+    assert_eq!(memory.search(None)?.len(), 1);
     Ok(())
 }

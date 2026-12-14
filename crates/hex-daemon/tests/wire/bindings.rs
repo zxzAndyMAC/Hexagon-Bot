@@ -226,8 +226,8 @@ fn private_execution_needs_exact_selection_and_never_revives_old_fence() -> Test
     let h = home()?;
     repo(h.path())?;
     let main = h.path().join("repo");
-    common::compile_agent(&main, "agy")?;
-    let d = Daemon::launch(&main, false)?;
+    common::compile_agent(h.path(), "agy")?;
+    let d = Daemon::in_directory(h.path(), &main, false, false, None)?;
     let mut host = d.client()?;
     let mut c = Client::connect(&d.1, &AppKey::new([42; 32]))?;
     let backend = BackendId::fresh();
@@ -292,7 +292,7 @@ fn v1_upgrade_and_rollback_do_not_turn_history_into_authority() -> Test {
     let mut c = d.client()?;
     let id = c.direct()?;
     let mut legacy = c.load(&id)?.summary;
-    legacy.workspace = resolved(h.path())?;
+    legacy.workspace = resolved(&project(&h)?)?;
     d.stop()?;
     let file = h.path().join(".hexagon/v2/db/main.sqlite");
     {
@@ -323,7 +323,7 @@ fn v1_upgrade_and_rollback_do_not_turn_history_into_authority() -> Test {
     {
         let db = rusqlite::Connection::open(&file)?;
         db.execute_batch("CREATE TRIGGER fail_path BEFORE INSERT ON workspace_paths BEGIN SELECT raise(ABORT,'fixture'); END;")?;
-        assert!(c.bind(h.path()).is_err());
+        assert!(c.bind(&project(&h)?).is_err());
         assert!(d.client()?.bindings()?.is_empty());
         assert_eq!(
             c.call(note(mem.clone(), None, "rule rolled back"))?,
@@ -331,7 +331,7 @@ fn v1_upgrade_and_rollback_do_not_turn_history_into_authority() -> Test {
         );
         db.execute_batch("DROP TRIGGER fail_path;")?;
     }
-    let w = c.bind(h.path())?;
+    let w = c.bind(&project(&h)?)?;
     assert_eq!(
         c.call(send_text(&id, "still stale"))?,
         Err(ErrorCode::Unauthorized)
@@ -368,7 +368,7 @@ fn binding_state_across_two_peers_matches_last_committed_selection() -> Test {
         let h = home()?;
         let d = Daemon::launch(h.path(), false)?;
         let mut peers = [d.client()?, d.client()?];
-        let scope = peers[0].bind(h.path())?;
+        let scope = peers[0].bind(&project(&h)?)?;
         let key = scope.scope_id().ok_or("scope")?.clone();
         let mut live = true;
         let mut count = 0;
@@ -376,7 +376,7 @@ fn binding_state_across_two_peers_matches_last_committed_selection() -> Test {
             let c = &mut peers[usize::from(who)];
             match op {
                 0 => {
-                    c.bind(h.path())?;
+                    c.bind(&project(&h)?)?;
                     live = true;
                 }
                 1 => {
@@ -453,7 +453,7 @@ fn git_environment_and_damaged_nested_metadata_cannot_redirect_identity() -> Tes
     daemon.0.stdin.take().ok_or("stdin")?.write_all(&[42; 32])?;
     let mut c = daemon.client()?;
     assert!(matches!(
-        c.bind(h.path())?,
+        c.bind(&project(&h)?)?,
         WorkspaceScope::Directory { .. }
     ));
     assert!(c.bind(&nested).is_err());

@@ -175,6 +175,8 @@ enum Delivery {
 }
 #[derive(Clone)]
 struct Dispatch {
+    boundary: Arc<std::sync::RwLock<()>>,
+    workspace: Option<(crate::store::actor::Actor, WorkspaceGrant)>,
     grant: Grant,
     revision: Arc<Mutex<u64>>,
     delivery: Arc<Mutex<Delivery>>,
@@ -195,7 +197,12 @@ impl Dispatch {
         let current = self.binding.as_ref().is_none_or(|b| {
             Store::binding(&b.actor, b.business, b.workspace).is_ok_and(|v| v == b.generation)
         });
-        current && self.live()
+        current
+            && self.workspace.as_ref().is_none_or(|(actor, g)| {
+                let g = g.clone();
+                actor.call(move |db| g.check(db)).is_ok()
+            })
+            && self.live()
     }
     fn live(&self) -> bool {
         self.grant.live() && self.revision.lock().is_ok_and(|v| *v == self.expected)
@@ -220,6 +227,7 @@ struct Slot {
     fsm: McpServerFsm,
     running: Option<Running>,
     stopping: bool,
+    requested_drain: Option<LogicalTime>,
 }
 impl Slot {
     fn stop(&mut self, now: LogicalTime) -> Option<Running> {
@@ -230,6 +238,7 @@ impl Slot {
     }
 }
 struct Entry {
+    workspace: Option<WorkspaceGrant>,
     // One launcher per identity. Neither the monitor nor configuration
     // invalidation needs this mutex, even during a slow keychain callback.
     launch: Mutex<()>,
@@ -327,12 +336,14 @@ impl Pool {
 }
 type Monitor = (mpsc::Sender<()>, thread::JoinHandle<()>);
 pub(crate) struct Hub {
+    pub(crate) boundary: Arc<std::sync::RwLock<()>>,
     pool: Arc<Mutex<Pool>>,
     monitor: Mutex<Option<Monitor>>,
 }
 impl Default for Hub {
     fn default() -> Self {
         Self {
+            boundary: Default::default(),
             pool: Arc::new(Mutex::new(Pool {
                 slots: BTreeMap::new(),
                 metrics: Arc::new(Real(Instant::now())),
@@ -379,7 +390,63 @@ impl Drop for Hub {
         }
     }
 }
+#[derive(Clone, serde::Serialize)]
+struct WorkspaceGrant {
+    scope: String,
+    generation: String,
+}
+impl WorkspaceGrant {
+    fn check(&self, db: &rusqlite::Connection) -> Result<()> {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_bindings WHERE scope=? AND generation=?)",
+            [&self.scope, &self.generation],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+}
+impl Hub {
+    pub(crate) fn evict_workspace(&self, scope: &str, generation: &str) -> Result<()> {
+        let (entries, metrics) = {
+            let mut pool = self.pool.lock().map_err(|_| Error::Stopped)?;
+            let keys = pool
+                .slots
+                .iter()
+                .filter(|(_, e)| {
+                    e.workspace
+                        .as_ref()
+                        .is_some_and(|g| g.scope == scope && g.generation == generation)
+                })
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>();
+            (
+                keys.iter()
+                    .filter_map(|k| pool.slots.remove(k))
+                    .collect::<Vec<_>>(),
+                pool.metrics.clone(),
+            )
+        };
+        // No pool lock while invalidating a worker or waiting for its group.
+        let mut result = Ok(());
+        for entry in entries {
+            result = result.and(entry.invalidate(LogicalTime::new(metrics.now_ms())));
+        }
+        result
+    }
+}
+impl Entry {
+    fn invalidate(&self, now: LogicalTime) -> Result<()> {
+        let mut rev = self.revision.lock().map_err(|_| Error::Stopped)?;
+        *rev = rev.checked_add(1).ok_or(Error::Exhausted)?;
+        drop(rev);
+        let retired = self.slot()?.stop(now);
+        self.retire(retired)
+    }
+}
 pub struct Client<'a> {
+    workspace: Option<WorkspaceGrant>,
     store: &'a Store,
     gate: &'a AuthGate,
     s: &'a Session,
@@ -464,6 +531,27 @@ impl Store {
         if !server.program.is_absolute() || server.rss_limit == 0 {
             return Err(Error::Invalid);
         }
+        let workspace = server
+            .workspace
+            .map(|w| {
+                let digest = w.digest().to_hex();
+                self.db.call(move |db| {
+                    let mut q = db.prepare(
+                        "SELECT scope,generation FROM workspace_bindings WHERE scope IN (?,?)",
+                    )?;
+                    let mut rows = q.query([format!("git-{digest}"), format!("dir-{digest}")])?;
+                    let row = rows.next()?.ok_or(Error::Denied)?;
+                    let g = WorkspaceGrant {
+                        scope: row.get(0)?,
+                        generation: row.get(1)?,
+                    };
+                    if rows.next()?.is_some() {
+                        return Err(Error::Denied);
+                    }
+                    Ok(g)
+                })
+            })
+            .transpose()?;
         let server_fingerprint = sha256(
             &serde_json::to_vec(&(&server.program, &server.args, server.rss_limit))
                 .map_err(|_| Error::Invalid)?,
@@ -479,6 +567,7 @@ impl Store {
                 } else {
                     s.subject()
                 },
+                &workspace,
                 business.is_none().then_some(generation),
                 business.as_ref().map(|(_, binding)| binding),
                 server.policy.effective_level() as u8,
@@ -497,6 +586,7 @@ impl Store {
         )
         .to_hex();
         Ok(Client {
+            workspace,
             store: self,
             gate,
             s,
@@ -510,6 +600,9 @@ impl Store {
 }
 impl Client<'_> {
     fn check(&self) -> Result<()> {
+        if let Some(g) = self.workspace.clone() {
+            self.store.db.call(move |db| g.check(db))?;
+        }
         if self.gate.local_generation(self.s)? != self.generation
             || match &self.business {
                 Some((id, binding)) => {
@@ -538,7 +631,11 @@ impl Client<'_> {
         let body = serde_json::to_string(&tools).map_err(|_| Error::Invalid)?;
         let pool = self.store.mcp.pool.clone();
         let grant = self.grant();
+        let scope = self.workspace.clone();
         self.store.db.write(move |db| {
+            if let Some(g) = scope {
+                g.check(db)?;
+            }
             if !grant.live() {
                 return Err(Error::Denied);
             }
@@ -564,7 +661,11 @@ impl Client<'_> {
     pub fn tools(&self) -> Result<Vec<Tool>> {
         self.check()?;
         let key = self.key.clone();
+        let scope = self.workspace.clone();
         let body: String = self.store.db.call(move |db| {
+            if let Some(g) = scope {
+                g.check(db)?;
+            }
             Ok(db.query_row(
                 "SELECT coalesce((SELECT tools FROM mcp_index WHERE identity=?),'[]')",
                 [key],
@@ -608,13 +709,19 @@ impl Client<'_> {
         };
         Ok(entry.slot()?.fsm.state())
     }
-    fn authorize(&self, name: &str, dispatch: &Dispatch) -> Result<()> {
-        if !self.tools()?.iter().any(|t| t.name == name) || !dispatch.live() {
+    fn authorize(&self, name: Option<&str>, dispatch: &Dispatch) -> Result<()> {
+        let tools = self.tools()?;
+        if name.is_some_and(|n| !tools.iter().any(|t| t.name == n)) || !dispatch.live() {
             return Err(Error::Denied);
         }
         Ok(())
     }
-    fn start(&self, name: &str, dispatch: &Dispatch, permit: Arc<Permit>) -> Result<Running> {
+    fn start(
+        &self,
+        name: Option<&str>,
+        dispatch: &Dispatch,
+        permit: Arc<Permit>,
+    ) -> Result<Running> {
         let executable = self.server.executable()?;
         let secret = if let Some(credential) = self.server.credential.clone() {
             let slot = credential
@@ -628,7 +735,7 @@ impl Client<'_> {
                 .name("mcp-resolve".into())
                 .spawn(move || {
                     let _reservation = reservation;
-                    if grant.live() {
+                    if grant.allowed() {
                         let value = (credential.resolve)(slot).map_err(|_| Error::Denied);
                         // A late return can only drop a zeroizing value. The
                         // resolver never owns a Worker, a Store or a send path.
@@ -647,6 +754,9 @@ impl Client<'_> {
         } else {
             None
         };
+        // Recheck after vault I/O and order the last hop against a
+        // successful unbind. Never hold this guard over vault I/O.
+        let boundary = dispatch.boundary.read().map_err(|_| Error::Denied)?;
         self.authorize(name, dispatch)?;
         if self.server.executable()? != executable || !dispatch.live() {
             return Err(Error::Denied);
@@ -655,12 +765,92 @@ impl Client<'_> {
             worker: stdio::Worker::spawn(self.server, secret)?,
             _permit: permit,
         };
+        drop(boundary);
         self.authorize(name, dispatch)?;
         Ok(running)
     }
     pub fn call(&self, name: &str, args: Value) -> Result<Value> {
+        self.execute(Some(name), args)
+    }
+    /// MCP discovery is the only wake probe. Never synthesize a tool invocation.
+    pub(crate) fn wake(&self) -> Result<()> {
+        let result = self.execute(None, Value::Null)?;
+        if !result["tools"].is_array() {
+            self.reclaim()?;
+            return Err(Error::Invalid);
+        }
+        if let Some(e) = self.entry()? {
+            let metrics = self.metrics()?;
+            e.sample(metrics.as_ref())?;
+        }
+        Ok(())
+    }
+    fn metrics(&self) -> Result<Arc<dyn Metrics>> {
+        Ok(self
+            .store
+            .mcp
+            .pool
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .metrics
+            .clone())
+    }
+    pub(crate) fn snapshot(&self) -> Result<(McpServerState, u64, u64)> {
+        let now = self.metrics()?.now_ms();
+        let Some(entry) = self.entry()? else {
+            return Ok((McpServerState::Dormant, 0, now));
+        };
+        let slot = entry.slot()?;
+        let state = slot.requested_drain.map_or_else(
+            || slot.fsm.state(),
+            |drain_started_at| McpServerState::Draining { drain_started_at },
+        );
+        Ok((state, slot.fsm.spawn_count(), now))
+    }
+    pub(crate) fn scope(&self) -> Option<&str> {
+        self.workspace.as_ref().map(|g| g.scope.as_str())
+    }
+    pub(crate) fn identity(&self) -> (&str, String) {
+        (&self.key, self.mux.server_fingerprint.to_hex())
+    }
+    pub(crate) fn reclaim(&self) -> Result<()> {
+        let Some(entry) = self.entry()? else {
+            return Ok(());
+        };
+        let metrics = self.metrics()?;
+        let retired = {
+            let mut slot = entry.slot()?;
+            match slot.fsm.state() {
+                McpServerState::Dormant | McpServerState::Tripped { .. } => return Ok(()),
+                McpServerState::Warm {
+                    active_calls: 0,
+                    last_active_at,
+                    ..
+                } => {
+                    // The core exposes only Tick for graceful scale-down.
+                    // Advance that transition locally, projecting the actual
+                    // request time until the worker has been reaped.
+                    slot.requested_drain = Some(LogicalTime::new(metrics.now_ms()));
+                    let deadline = last_active_at.saturating_add(DEFAULT_MCP_IDLE_TIMEOUT_MS);
+                    slot.fsm.step(McpEvent::Tick, deadline);
+                }
+                _ => return Err(Error::Stale),
+            }
+            slot.stopping = true;
+            slot.grants.clear();
+            slot.running.take()
+        };
+        drop(retired);
+        let mut slot = entry.slot()?;
+        slot.fsm
+            .step(McpEvent::ProcessExited, LogicalTime::new(metrics.now_ms()));
+        slot.stopping = false;
+        slot.requested_drain = None;
+        Ok(())
+    }
+    fn execute(&self, name: Option<&str>, args: Value) -> Result<Value> {
         let tools = self.tools()?;
-        if !tools.iter().any(|t| t.name == name) {
+        if name.is_some_and(|n| !tools.iter().any(|t| t.name == n)) {
             return Err(Error::Denied);
         }
         let hub = &self.store.mcp;
@@ -680,6 +870,7 @@ impl Client<'_> {
                 .entry(self.key.clone())
                 .or_insert_with(|| {
                     Arc::new(Entry {
+                        workspace: self.workspace.clone(),
                         launch: Mutex::new(()),
                         revision: Arc::new(Mutex::new(0)),
                         slot: Mutex::new(Slot {
@@ -687,6 +878,7 @@ impl Client<'_> {
                             fsm: McpServerFsm::new(spec),
                             running: None,
                             stopping: false,
+                            requested_drain: None,
                         }),
                     })
                 })
@@ -697,6 +889,8 @@ impl Client<'_> {
         let (rx, serial, receipt) = {
             let _launch = entry.launch.lock().map_err(|_| Error::Stopped)?;
             let dispatch = Dispatch {
+                boundary: hub.boundary.clone(),
+                workspace: self.workspace.clone().map(|g| (self.store.db.clone(), g)),
                 grant: self.grant(),
                 #[cfg(test)]
                 pressure: metrics.clone(),
@@ -793,5 +987,11 @@ impl Client<'_> {
             mpsc::RecvTimeoutError::Timeout => Error::Timeout,
             _ => Error::Stopped,
         })?
+    }
+}
+
+impl Credential {
+    pub(crate) fn reference(&self) -> &SecretRef {
+        &self.reference
     }
 }

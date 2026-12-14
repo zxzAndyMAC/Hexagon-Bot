@@ -286,7 +286,7 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
-            db.execute("UPDATE resume_checkpoints SET state='completed',receipt=? WHERE action=? AND attempt=? AND operation='external'",params![digest,key,f.attempt])?;
+            db.execute("UPDATE resume_checkpoints SET state='completed',receipt=? WHERE action=? AND attempt=? AND operation='external' AND state NOT IN ('completed','cancelled')",params![digest,key,f.attempt])?;
             Ok(())
         })
     }
@@ -337,7 +337,7 @@ impl Store {
     }
 }
 
-fn fence_cancelled(db: &Connection, f: Fence) -> Result<()> {
+pub(crate) fn fence_cancelled(db: &Connection, f: Fence) -> Result<()> {
     db.execute("UPDATE turns SET status='cancelled' WHERE id=?", [f.turn])?;
     db.execute(
         "UPDATE attempts SET status='cancelled',fenced=1 WHERE id=?",

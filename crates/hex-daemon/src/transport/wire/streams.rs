@@ -135,11 +135,15 @@ impl Streams {
                 );
             }
         }
-        let data = match topic.delivery_mode() {
-            StreamDeliveryMode::AppendOnlyLog => {
-                k.store.db.call(move |db| read_log(db, topic, cursor))
+        let data = if let StreamTopic::PtyOutput { pty_session_id } = &topic {
+            k.pty_page(s, pty_session_id, cursor)
+        } else {
+            match topic.delivery_mode() {
+                StreamDeliveryMode::AppendOnlyLog => {
+                    k.store.db.call(move |db| read_log(db, topic, cursor))
+                }
+                StreamDeliveryMode::Snapshot => sub.snapshot(k, s),
             }
-            StreamDeliveryMode::Snapshot => sub.snapshot(k),
         };
         sub.first = false;
         match data {
@@ -176,7 +180,7 @@ impl Streams {
         Ok(())
     }
 }
-type Page = (SafeU64, Option<(SafeU64, StreamPayload)>);
+pub(super) type Page = (SafeU64, Option<(SafeU64, StreamPayload)>);
 fn read_log(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<Page> {
     use rusqlite::OptionalExtension;
     let key = json(&topic)?;
@@ -300,8 +304,12 @@ impl Listener {
     }
 }
 impl Sub {
-    fn snapshot(&mut self, k: &Kernel) -> Result<Page> {
+    fn snapshot(&mut self, k: &Kernel, s: &Session) -> Result<Page> {
         let (rev, items) = match &self.topic {
+            StreamTopic::BrowserStatus { session_id } => {
+                let (rev, event) = k.browser_status(s, session_id)?;
+                (Some(rev), vec![StreamPayload::BrowserStatus { event }])
+            }
             StreamTopic::BackendStatus => (
                 None,
                 k.backends(self.first)?

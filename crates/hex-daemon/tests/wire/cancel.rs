@@ -216,7 +216,7 @@ fn unbind_cancels_scoped_proposals_and_stops_generator() -> Test {
     let h = home()?;
     let (d, mut host) = composer_daemon(h.path())?;
     let mut c = d.client()?;
-    let scope = c.bind(h.path())?;
+    let scope = c.bind(&project(&h)?)?;
     let request = || {
         let mut cmd = compose_request("project");
         if let C::StartComposeDraft { request } = &mut cmd {
@@ -265,7 +265,7 @@ fn unbind_cancels_scoped_proposals_and_stops_generator() -> Test {
         c.call(request())?,
         Err(ErrorCode::UnboundWorkspaceMemoryDenied)
     );
-    c.bind(h.path())?;
+    c.bind(&project(&h)?)?;
     assert_eq!(c.call(confirm(draft))?, Err(ErrorCode::Conflict));
     d.stop()
 }

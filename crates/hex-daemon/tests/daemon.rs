@@ -22,14 +22,27 @@ impl Drop for Process {
     }
 }
 fn root() -> std::io::Result<tempfile::TempDir> {
-    tempfile::Builder::new().prefix("hx").tempdir_in("/tmp")
+    let tmp = tempfile::Builder::new().prefix("hx").tempdir_in("/tmp")?;
+    fs::create_dir(tmp.path().join("home"))?;
+    Ok(tmp)
 }
 fn launch(dir: &std::path::Path) -> Result<(Process, PathBuf), Box<dyn std::error::Error>> {
+    // First exec of the freshly linked test binary can dominate every
+    // concurrent startup before main. Touch it with no root or key first:
+    // this exits at argument validation and cannot create a store or socket.
+    static IMAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    assert!(*IMAGE.get_or_init(|| {
+        Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+            .env_clear()
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.code() == Some(1))
+    }));
     let mut p = Process {
         child: Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
             .arg(dir)
             .current_dir(dir.parent().ok_or("parent")?)
-            .env("HOME", dir.parent().ok_or("parent")?)
+            .env("HOME", dir.parent().ok_or("parent")?.join("home"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -38,9 +51,19 @@ fn launch(dir: &std::path::Path) -> Result<(Process, PathBuf), Box<dyn std::erro
     p.child.stdin.take().ok_or("stdin")?.write_all(&[6; 32])?;
     let sock = dir.join("daemon.sock");
     let start = Instant::now();
+    let mut entered = None;
     while !sock.exists() || UnixStream::connect(&sock).is_err() {
-        if p.child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(5) {
-            return Err("startup".into());
+        if entered.is_none() && dir.exists() {
+            entered = Some(start.elapsed());
+        }
+        let status = p.child.try_wait()?;
+        if status.is_some() || start.elapsed() > Duration::from_secs(5) {
+            return Err(format!(
+                "startup elapsed={:?} run_dir={entered:?} socket={} status={status:?}",
+                start.elapsed(),
+                sock.exists()
+            )
+            .into());
         }
         std::thread::sleep(Duration::from_micros(100));
     }
@@ -218,7 +241,7 @@ fn bound_agent_is_restarted_only_for_committed_generation_and_reconnect_loses_bi
     use hex_daemon::platform::{Agent, Mode};
     let temp = root()?;
     let dir = temp.path().join("run");
-    common::compile_agent(temp.path(), "agy")?;
+    common::compile_agent(&temp.path().join("home"), "agy")?;
     let (_p, path) = launch(&dir)?;
     let key = AppKey::new([6; 32]);
     let mut client = Client::connect(&path, &key)?;
@@ -323,8 +346,8 @@ fn temporary_guide_is_connection_private_and_has_no_transcript() -> Test {
     use hex_daemon::platform::Agent;
     let temp = root()?;
     let dir = temp.path().join("run");
-    common::compile_agent(temp.path(), "codex")?;
-    fs::write(temp.path().join("split-pty"), b"")?;
+    common::compile_agent(&temp.path().join("home"), "codex")?;
+    fs::write(temp.path().join("home/split-pty"), b"")?;
     let (_p, path) = launch(&dir)?;
     let key = AppKey::new([6; 32]);
     let mut client = Client::connect(&path, &key)?;
@@ -356,7 +379,7 @@ fn temporary_guide_is_connection_private_and_has_no_transcript() -> Test {
         client.guide_read(),
         Err(hex_daemon::Error::Timeout)
     ));
-    fs::remove_file(temp.path().join("split-pty"))?;
+    fs::remove_file(temp.path().join("home/split-pty"))?;
     assert!(
         client
             .guide_read_min(11, Duration::from_secs(2))?
@@ -547,7 +570,7 @@ fn bind_pair(
 fn switchback_requires_context_receipt_and_matches_watermark() -> Test {
     use hex_daemon::platform::Mode;
     let tmp = root()?;
-    common::compile_agent(tmp.path(), "agy")?;
+    common::compile_agent(&tmp.path().join("home"), "agy")?;
     let (_p, path) = launch(&tmp.path().join("run"))?;
     let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
     let backends = bind_pair(&mut c)?;
@@ -687,7 +710,7 @@ fn switchback_requires_context_receipt_and_matches_watermark() -> Test {
 fn import_failure_or_missing_extension_never_grants_a_synced_binding() -> Test {
     use hex_daemon::platform::Mode;
     let tmp = root()?;
-    common::compile_agent(tmp.path(), "agy")?;
+    common::compile_agent(&tmp.path().join("home"), "agy")?;
     let (_p, path) = launch(&tmp.path().join("run"))?;
     let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
     let pair = bind_pair(&mut c)?;
@@ -731,7 +754,7 @@ fn import_failure_or_missing_extension_never_grants_a_synced_binding() -> Test {
 fn managed_group_restore_does_not_disclose_peer_context() -> Test {
     use hex_daemon::platform::Mode;
     let tmp = root()?;
-    common::compile_agent(tmp.path(), "agy")?;
+    common::compile_agent(&tmp.path().join("home"), "agy")?;
     let (_p, path) = launch(&tmp.path().join("run"))?;
     let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
     let pair = bind_pair(&mut c)?;
@@ -809,7 +832,7 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
         )?);
     }
     let tmp = root()?;
-    common::compile_agent(tmp.path(), "agy")?;
+    common::compile_agent(&tmp.path().join("home"), "agy")?;
     fs::write(tmp.path().join("verify-pipe"), b"")?;
     let dir = tmp.path().join("run");
     let mut p = Process {
@@ -819,7 +842,7 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
                 "synthetic_keychain_roundtrip_is_local_to_one_authenticated_client",
             ])
             .current_dir(tmp.path())
-            .env("HOME", tmp.path())
+            .env("HOME", tmp.path().join("home"))
             .env("HEX_TEST_EPHEMERAL_VAULT", &dir)
             .stdout(Stdio::null())
             .spawn()?,
@@ -1039,7 +1062,18 @@ fn cleanup_barrier_survives_retry_rebind_and_reopen_until_confirmed() -> Test {
         )?);
     }
     let tmp = root()?;
-    common::compile_agent(tmp.path(), "agy")?;
+    common::compile_agent(&tmp.path().join("home"), "agy")?;
+    // This case measures dispatch counts across a cleanup barrier. Pay the
+    // fresh Mach-O first-exec cost before the Start deadline, without entering
+    // ACP. concurrent_cold_start_has_bounded_initialize_budget stays cold.
+    assert!(
+        Command::new(tmp.path().join("home/.local/bin/agy"))
+            .arg("--fixture-ready")
+            .env_clear()
+            .current_dir(tmp.path())
+            .status()?
+            .success()
+    );
     let starts = tmp.path().join("starts");
     fs::write(&starts, b"")?;
     let path = tmp.path().join("run/daemon.sock");
@@ -1052,7 +1086,7 @@ fn cleanup_barrier_survives_retry_rebind_and_reopen_until_confirmed() -> Test {
                     "cleanup_barrier_survives_retry_rebind_and_reopen_until_confirmed",
                 ])
                 .current_dir(tmp.path())
-                .env("HOME", tmp.path())
+                .env("HOME", tmp.path().join("home"))
                 .env("HEX_TEST_CONFIRMATION", tmp.path().join("run"))
                 .stdout(Stdio::null())
                 .spawn()?,
@@ -1334,7 +1368,7 @@ fn rejection_of_a_joined_payload_returns_each_ordinal_once() -> Test {
 #[test]
 fn concurrent_cold_start_has_bounded_initialize_budget() -> Test {
     let h = root()?;
-    common::compile_agent(h.path(), "agy")?;
+    common::compile_agent(&h.path().join("home"), "agy")?;
     let (mut p, path) = launch(&h.path().join("run"))?;
     let key = AppKey::new([6; 32]);
     let mut peer = Client::connect(&path, &key)?;
@@ -1377,7 +1411,7 @@ fn concurrent_cold_start_has_bounded_initialize_budget() -> Test {
 fn dispatch_failure_distinguishes_timeout_eof_and_recheck() -> Test {
     use hex_daemon::platform::Mode;
     let h = root()?;
-    common::compile_agent(h.path(), "agy")?;
+    common::compile_agent(&h.path().join("home"), "agy")?;
     let dir = h.path().join("run");
     let (mut p, path) = launch(&dir)?;
     let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
@@ -1398,7 +1432,7 @@ fn dispatch_failure_distinguishes_timeout_eof_and_recheck() -> Test {
                 fs::write(h.path().join("initialize-delay"), "4500")?;
             }
             _ => fs::set_permissions(
-                h.path().join(".local/bin/agy"),
+                h.path().join("home/.local/bin/agy"),
                 fs::Permissions::from_mode(0o600),
             )?,
         }

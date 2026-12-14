@@ -27,6 +27,34 @@ use uuid::Uuid;
 type Master = Arc<Mutex<Option<File>>>;
 pub struct Input(std::sync::Weak<Mutex<Option<File>>>);
 impl Input {
+    pub(crate) fn resize(&self, size: hex_protocol::PtyDimensions) -> Result<()> {
+        let owner = self.0.upgrade().ok_or(Error::Stopped)?;
+        let fd = owner
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .as_ref()
+            .ok_or(Error::Stopped)?
+            .try_clone()?;
+        // nix has no safe TIOCSWINSZ wrapper. Use the system utility on a
+        // duplicate master, never a path or a command supplied by the shell.
+        let status = Command::new("/bin/stty")
+            .env_clear()
+            .args([
+                "rows",
+                &size.rows.to_string(),
+                "cols",
+                &size.cols.to_string(),
+            ])
+            .stdin(fd)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Error::Stopped)
+        }
+    }
     /// Independent O_NONBLOCK lane. Never queues input for later delivery.
     pub fn send(&self, bytes: &[u8]) -> Result<()> {
         if bytes.len() > 512 {
@@ -47,11 +75,44 @@ pub struct RestoredReadonly {
 }
 fn history(store: &Store) -> Result<rusqlite::Connection> {
     use rusqlite::OpenFlags as F;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let root = crate::upgrade::data_root(&store.root);
+    let parent = root.symlink_metadata()?;
+    let uid = nix::unistd::geteuid().as_raw();
+    if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o7777 != 0o700 {
+        return Err(Error::Denied);
+    }
+    let path = root.canonicalize()?.join("terminal.sqlite");
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&path)?;
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 || m.uid() != uid || m.mode() & 0o7777 != 0o600 {
+        return Err(Error::Denied);
+    }
     let db = rusqlite::Connection::open_with_flags(
-        crate::upgrade::data_root(&store.root).join("terminal.sqlite"),
-        F::SQLITE_OPEN_READ_WRITE | F::SQLITE_OPEN_CREATE | F::SQLITE_OPEN_NOFOLLOW,
+        &path,
+        F::SQLITE_OPEN_READ_WRITE | F::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.busy_timeout(Duration::from_millis(500))?;
+    let opened = path.symlink_metadata()?;
+    if (m.dev(), m.ino()) != (opened.dev(), opened.ino()) {
+        return Err(Error::Denied);
+    }
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+    )?;
+    if db.query_row("PRAGMA trusted_schema", [], |r| r.get::<_, bool>(0))?
+        || db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))? != "wal"
+        || db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))? != 2
+    {
+        return Err(Error::Denied);
+    }
     db.execute_batch("CREATE TABLE IF NOT EXISTS tails(id BLOB PRIMARY KEY, text TEXT NOT NULL CHECK(length(CAST(text AS BLOB))<=65536));")?;
     Ok(db)
 }
@@ -161,7 +222,35 @@ impl Terminal {
         permit: Permit,
     ) -> Result<Self> {
         gate.consume(s, id, Op::Run, permit)?;
-        let p = openpty(None, None).map_err(|_| Error::Denied)?;
+        Self::launch(
+            std::path::Path::new("/"),
+            None,
+            Some(Writer::start(store, id)?),
+        )
+    }
+    pub(crate) fn managed(
+        cwd: &std::path::Path,
+        size: hex_protocol::PtyDimensions,
+    ) -> Result<Self> {
+        // The authenticated wire owns a bounded, memory-only ring. No second
+        // SQLite writer, scrollback on disk, or restored process identity.
+        Self::launch(
+            cwd,
+            Some(nix::pty::Winsize {
+                ws_col: size.cols,
+                ws_row: size.rows,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+            None,
+        )
+    }
+    fn launch(
+        cwd: &std::path::Path,
+        size: Option<nix::pty::Winsize>,
+        writer: Option<Writer>,
+    ) -> Result<Self> {
+        let p = openpty(size.as_ref(), None).map_err(|_| Error::Denied)?;
         for fd in [&p.master, &p.slave] {
             fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(|_| Error::Denied)?;
         }
@@ -179,7 +268,7 @@ impl Terminal {
             .env("PATH", "/usr/bin:/bin")
             .env("PS1", "")
             .env("PS2", "")
-            .current_dir("/")
+            .current_dir(cwd)
             .stdin(p.slave.try_clone()?)
             .stdout(p.slave.try_clone()?)
             .stderr(p.slave);
@@ -191,7 +280,7 @@ impl Terminal {
             born: Instant::now(),
             probe: None,
             scroll: Default::default(),
-            writer: Some(Writer::start(store, id)?),
+            writer,
             saved: Instant::now(),
             statuses: Default::default(),
             updated: None,
@@ -201,6 +290,9 @@ impl Terminal {
         Ok(Input(Arc::downgrade(&self.master)))
     }
     /// Each pull grants at most 64 KiB. No reader, no credits, no queue.
+    pub(crate) fn wire_offsets(&self) -> &[usize] {
+        &self.decoder.offsets
+    }
     pub fn next_frame(&mut self, wait: Duration) -> Result<Option<Frame>> {
         let mut fd = self
             .master
@@ -226,9 +318,10 @@ impl Terminal {
             self.stop()?;
             return Ok(None);
         }
-        let mut frame = self.decoder.feed(
+        let mut frame = self.decoder.parse(
             &buf[..n],
             hex_core::LogicalTime::new(self.born.elapsed().as_millis() as u64),
+            self.writer.is_none(),
         );
         self.scroll.push(&frame.text);
         if self.saved.elapsed() >= Duration::from_millis(500)
@@ -259,6 +352,7 @@ impl Terminal {
                     self.probe = Some(Instant::now());
                     self.input()?.send(b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\")?;
                 }
+                Event::Status(_) if self.writer.is_none() => commands.push(e),
                 Event::Status(s) => {
                     if s.state == "clear" {
                         self.statuses.remove(&s.id);

@@ -148,6 +148,20 @@ impl RunRef {
             }
         }
     }
+    /// Bound a one-shot hook without releasing wait ownership of its
+    /// leader. EOF alone is never success, even after the deadline.
+    pub(crate) fn finish_hook(&mut self, wait: Duration) -> Result<()> {
+        let drained = self.drain(wait);
+        let report = self.stop();
+        if drained
+            && report.group_cleanup == Cleanup::Confirmed
+            && report.leader_exit.is_some_and(|s| s.success())
+        {
+            Ok(())
+        } else {
+            Err(Error::OutcomeUnknown)
+        }
+    }
     pub fn stop(&mut self) -> StopReport {
         if let Some(report) = self.report {
             return report;

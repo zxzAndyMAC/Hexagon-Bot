@@ -36,6 +36,10 @@ pub(super) fn schema(db: &Connection) -> Result<()> {
  operation TEXT NOT NULL CHECK(operation IN ('note','approval','external')),
  payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 3),
  state TEXT NOT NULL DEFAULT 'queued', receipt BLOB, UNIQUE(turn,action));
+ CREATE TABLE IF NOT EXISTS recovery_resolutions(
+ checkpoint BLOB PRIMARY KEY NOT NULL REFERENCES resume_checkpoints(command),
+ decision_key TEXT UNIQUE NOT NULL, payload TEXT NOT NULL, answer TEXT NOT NULL,
+ session BLOB NOT NULL, seq INTEGER NOT NULL, FOREIGN KEY(session,seq) REFERENCES canonical_events(session_id,seq));
  CREATE INDEX IF NOT EXISTS resume_queue ON resume_checkpoints(state);
  CREATE TABLE IF NOT EXISTS command_receipts(
  command BLOB PRIMARY KEY REFERENCES resume_checkpoints(command) NOT NULL,
@@ -239,7 +243,7 @@ fn eligible(db: &Connection, key: Uuid, f: Fence) -> Result<bool> {
         |r|r.get(0),
     ).optional()?.unwrap_or(false))
 }
-fn dispatch(db: &Connection, key: Uuid, f: Fence) -> Result<()> {
+pub(crate) fn dispatch(db: &Connection, key: Uuid, f: Fence) -> Result<()> {
     let (payload, kind, accepted): (String, Option<String>, Option<i64>) = db.query_row(
         "SELECT c.payload,o.kind,r.seq FROM resume_checkpoints c
         LEFT JOIN command_receipts r ON r.command=c.command AND r.session=?

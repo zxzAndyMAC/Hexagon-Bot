@@ -191,6 +191,14 @@ impl<'a> Worktrees<'a> {
         )
     }
     pub fn select(&self, path: &Path) -> Result<Checkout> {
+        self.lookup(path, None)
+    }
+    // Git enumeration is not a picker gesture. Only a previously granted
+    // directory in this exact generation can be reopened by the wire.
+    pub(crate) fn bound(&self, path: &Path, generation: &str) -> Result<Checkout> {
+        self.lookup(path, Some(generation.to_owned()))
+    }
+    fn lookup(&self, path: &Path, expected: Option<String>) -> Result<Checkout> {
         let _admission = self
             .db
             .scm
@@ -205,8 +213,16 @@ impl<'a> Worktrees<'a> {
             return Err(Error::Denied);
         }
         let session_generation = self.gate.local_generation(self.session)?;
-        let selection = self.gate.select(self.session, text(path)?)?;
-        let id = selection.id()?.clone();
+        let selection = if expected.is_none() {
+            Some(self.gate.select(self.session, text(path)?)?)
+        } else {
+            None
+        };
+        let id = hex_protocol::WorkspaceScopeId::new(
+            WorkspaceScope::resolve(Some(path))?
+                .id()
+                .ok_or(Error::Denied)?,
+        );
         let scope = WorkspaceScopeId::from_digest(
             id.as_str()
                 .strip_prefix("git-")
@@ -217,7 +233,10 @@ impl<'a> Worktrees<'a> {
         let identity = workspace::fingerprint(path)?;
         let dir = identity.clone();
         let (generation, key, kind) = self.db.db.write(move |db| {
-            selection.register(db)?;
+            if let Some(selection)=selection{selection.register(db)?;}
+            if let Some(g)=expected && !workspace::selected(db,&id,&g,&dir)? {
+                return Err(Error::Denied)
+            }
             let key = db
                 .query_row(
                     "SELECT id FROM managed_worktrees WHERE directory=?",
@@ -418,14 +437,80 @@ impl<'a> Worktrees<'a> {
     pub fn check_mutation(&self, c: &Checkout, kind: GitMutationKind) -> Result<()> {
         self.mutate(c, kind, None, || Ok(()))
     }
+    pub(crate) fn inspect(&self, c: &Checkout) -> Result<(String, String, u32)> {
+        self.verify(c)?;
+        let head = git(&c.path, &["rev-parse", "HEAD"])?;
+        let branch = git(&c.path, &["symbolic-ref", "--short", "HEAD"])?;
+        let count = self.state()?.active.active_turn_count(c.spec.worktree_id());
+        let scope = format!("git-{}", c.spec.common_dir_id());
+        let dir = c.identity.clone();
+        let runs:u32=self.db.db.call(move|db|Ok(db.query_row("SELECT
+            (SELECT count(*) FROM turns t JOIN sessions s ON t.session_id=s.id LEFT JOIN workspace_native n ON n.session=s.id
+             WHERE t.status='running' AND s.workspace_scope_id=?1 AND (n.directory IS NULL OR n.directory=?2))+
+            (SELECT count(*) FROM wire_records r JOIN workspace_sessions ws ON r.id=ws.id JOIN workspace_bindings b USING(generation)
+             WHERE b.scope=?1 AND r.kind='SessionSummary' AND json_extract(r.body,'$.is_running'))",params![scope,dir],|r|r.get(0))?))?;
+        Ok((head, branch, runs.saturating_add(count as u32)))
+    }
     pub fn switch(&self, c: &Checkout, name: &str) -> Result<()> {
         self.mutate(c, GitMutationKind::CheckoutBranch, None, || {
             branch(&c.path, name)?;
+            let old = git(&c.path, &["rev-parse", "HEAD"])?;
+            let old_branch = git(&c.path, &["symbolic-ref", "--short", "HEAD"])?;
             git(&c.path, &["switch", "--no-guess", "--", name])?;
+            if c.spec.kind() == CheckoutKind::ManagedWorktree {
+                let id = c.spec.worktree_id().to_string();
+                let head = git(&c.path, &["rev-parse", "HEAD"])?;
+                let name = name.to_owned();
+                self.db.db.write(move |db| {
+                    let changed = db.execute(
+                        "UPDATE managed_worktrees SET head=?,branch=?
+                         WHERE id=? AND head=? AND branch=?",
+                        params![head, name, id, old, old_branch],
+                    )?;
+                    if changed != 1 {
+                        return Err(Error::OutcomeUnknown);
+                    }
+                    Ok(())
+                })?;
+            }
             Ok(())
         })
     }
     pub fn create(&self, source: &Checkout, path: &Path, name: &str) -> Result<()> {
+        self.create_from(source, path, name, None)
+    }
+    pub(crate) fn managed_metadata(
+        &self,
+        source: &Checkout,
+        path: &Path,
+    ) -> Result<Option<(String, String, String)>> {
+        self.verify(source)?;
+        let directory = workspace::fingerprint(path)?;
+        let common = git(
+            &source.path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        let expected = Path::new(&common).canonicalize()?.join("worktrees");
+        self.db.db.call(move |db| {
+            let item = db
+                .query_row(
+                    "SELECT id,head,branch,admin FROM managed_worktrees WHERE directory=?",
+                    [directory],
+                    |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get::<_, String>(3)?)),
+                )
+                .optional()?;
+            Ok(item.and_then(|(summary, admin)| {
+                (Path::new(&admin).parent() == Some(expected.as_path())).then_some(summary)
+            }))
+        })
+    }
+    pub(crate) fn create_from(
+        &self,
+        source: &Checkout,
+        path: &Path,
+        name: &str,
+        base: Option<&str>,
+    ) -> Result<()> {
         self.mutate(source, GitMutationKind::CheckoutBranch, None, || {
             branch(&source.path, name)?;
             let parent = path.parent().ok_or(Error::Invalid)?;
@@ -445,10 +530,40 @@ impl<'a> Worktrees<'a> {
                 &["show-ref", "--verify", &format!("refs/heads/{name}")],
             )
             .is_ok();
+            let commit = if let Some(base) = base {
+                if base.starts_with('-')
+                    || base.is_empty()
+                    || !base
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+                {
+                    return Err(Error::Invalid);
+                }
+                let oid = git(
+                    &source.path,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--end-of-options",
+                        &format!("{base}^{{commit}}"),
+                    ],
+                )?;
+                if exists
+                    && git(
+                        &source.path,
+                        &["rev-parse", "--verify", &format!("refs/heads/{name}")],
+                    )? != oid
+                {
+                    return Err(Error::Stale);
+                }
+                oid
+            } else {
+                "HEAD".into()
+            };
             let args = if exists {
                 vec!["worktree", "add", "--", dst, name]
             } else {
-                vec!["worktree", "add", "-b", name, "--", dst, "HEAD"]
+                vec!["worktree", "add", "-b", name, "--", dst, &commit]
             };
             git(&source.path, &args)?;
             let directory = workspace::fingerprint(path)?;
@@ -456,6 +571,8 @@ impl<'a> Worktrees<'a> {
             let identity = workspace::fingerprint(Path::new(&admin))?;
             let head = git(path, &["rev-parse", "HEAD"])?;
             let name = name.to_owned();
+            // Registration describes lifecycle only. A new directory
+            // requires its own trusted picker selection for workspace I/O.
             self.db.db.write(move |db| {
                 db.execute(
                     "INSERT INTO managed_worktrees VALUES(?,?,?,?,?,?)",

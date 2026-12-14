@@ -13,6 +13,7 @@ pub struct HookPlan {
     tree: WorktreeId,
     enabled: bool,
     inventory: HookInventory,
+    context: String,
     proof: Option<(Instant, PushHookApproval)>,
 }
 impl HookPlan {
@@ -40,7 +41,10 @@ impl HookPlan {
 /// Trusted adapter receives separate '-c' values, never a shell command.
 /// Setup bytes are the verified bytes, not a filename to reopen.
 pub struct Invocation {
+    /// Hook-only switches. Human approval may release these and only these.
+    context: String,
     pub config: Vec<String>,
+    pub mandatory_config: &'static [&'static str],
     pub setup: Option<Vec<u8>>,
     pub remote: Option<String>,
 }
@@ -90,6 +94,14 @@ fn snapshot(path: &Path, kind: HookKind, label: String) -> Result<Option<(HookSn
 fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
     let mut hooks = vec![];
     let mut cmd = Invocation {
+        context: String::new(),
+        mandatory_config: &[
+            "core.fsmonitor=false",
+            "gc.auto=0",
+            "maintenance.auto=false",
+            "protocol.ext.allow=never",
+            "credential.helper=",
+        ],
         config: vec![],
         setup: None,
         remote: None,
@@ -111,6 +123,32 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
 
     for row in data.split_terminator('\0') {
         let (key, value) = row.split_once('\n').unwrap_or((row, ""));
+        // Git folds section and variable names. Subsections may contain
+        // dots and retain case. In url.<base>.insteadOf the replacement
+        // target is in the key, not the value.
+        let lower = key.to_ascii_lowercase();
+        let (section, rest) = lower.split_once('.').ok_or(Error::Denied)?;
+        let (sub, field) = rest.rsplit_once('.').unwrap_or(("", rest));
+        let external = |text: &str| {
+            text.trim_start()
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("ext::"))
+        };
+        if matches!(
+            lower.as_str(),
+            "core.sshcommand" | "core.askpass" | "core.fsmonitor" | "core.pager" | "diff.external"
+        ) || matches!(section, "credential" | "filter" | "alias")
+            || (section == "protocol" && (sub == "ext" || sub.starts_with("ext.")))
+            || (section == "remote"
+                && (matches!(field, "receivepack" | "uploadpack")
+                    || matches!(field, "url" | "pushurl") && external(value)))
+            || (section == "submodule" && field == "update")
+            || (section == "url"
+                && matches!(field, "insteadof" | "pushinsteadof")
+                && (external(sub) || external(value)))
+        {
+            return Err(Error::Denied);
+        }
         if key == "core.hookspath" {
             if value.is_empty() || value.starts_with(['~', '%']) {
                 return Err(Error::Denied);
@@ -163,6 +201,7 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
         .map_err(|_| Error::Invalid)?,
     )
     .to_hex();
+    cmd.context = tag.clone();
     dirs.sort();
     dirs.dedup();
     for (index, dir) in dirs.iter().enumerate() {
@@ -229,7 +268,7 @@ impl Worktrees<'_> {
     pub fn hooks(&self, c: &Checkout, action: Action, enabled: bool) -> Result<HookPlan> {
         self.verify(c)?;
         let generation = self.gate.local_generation(self.session)?;
-        let (inventory, _) = scan(c, &action)?;
+        let (inventory, invocation) = scan(c, &action)?;
         Ok(HookPlan {
             action,
             subject: c.subject,
@@ -237,6 +276,7 @@ impl Worktrees<'_> {
             tree: c.spec.worktree_id(),
             enabled,
             inventory,
+            context: invocation.context,
             proof: None,
         })
     }
@@ -251,6 +291,7 @@ impl Worktrees<'_> {
             if c.subject != plan.subject
                 || c.spec.worktree_id() != plan.tree
                 || self.gate.local_generation(self.session)? != plan.generation
+                || cmd.context != plan.context
                 || observed != plan.inventory
             {
                 return Err(Error::Denied);
@@ -278,5 +319,63 @@ impl Worktrees<'_> {
             }
             executor(cmd)
         })
+    }
+}
+
+impl HookPlan {
+    pub(crate) fn inventory(&self) -> &HookInventory {
+        &self.inventory
+    }
+}
+impl Checkout {
+    // The only wire execution boundary. Keep mandatory Git policy separate
+    // from hook toggles and pass it to Git AND to verified setup bytes.
+    pub(crate) fn invoke(&self, cmd: Invocation) -> Result<()> {
+        use std::io::{Seek, Write};
+        let mut process = if let Some(remote) = cmd.remote {
+            let mut git = command(&self.path);
+            git.args(["push", "--", &remote]);
+            git
+        } else if let Some(bytes) = cmd.setup {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&bytes)?;
+            file.rewind()?;
+            let mut shell = Command::new("/bin/sh");
+            shell
+                .env_clear()
+                .current_dir(&self.path)
+                .arg("-s")
+                .stdin(file);
+            shell
+        } else {
+            // Setup with hooks disabled is deliberately skipped.
+            return Ok(());
+        };
+        process
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_COUNT",
+                (cmd.mandatory_config.len() + cmd.config.len()).to_string(),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (i, pair) in cmd
+            .config
+            .iter()
+            .map(String::as_str)
+            .chain(cmd.mandatory_config.iter().copied())
+            .enumerate()
+        {
+            let (k, v) = pair.split_once('=').ok_or(Error::Invalid)?;
+            process
+                .env(format!("GIT_CONFIG_KEY_{i}"), k)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), v);
+        }
+        crate::platform::RunRef::launch(&mut process, true)
+            .map_err(|_| Error::OutcomeUnknown)?
+            .finish_hook(Duration::from_secs(30))
     }
 }

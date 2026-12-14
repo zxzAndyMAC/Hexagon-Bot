@@ -55,7 +55,7 @@ fn direct(server: &TcpListener) -> Test<Value> {
         json!({"id":uuid::Uuid::now_v7(),"model":"demo-chat","api":"chat","address":server.local_addr()?,"composer":true}),
     )
 }
-fn configure(c: &mut Peer, list: &[Value]) -> Test<SessionId> {
+pub(super) fn configure(c: &mut Peer, list: &[Value]) -> Test<SessionId> {
     let R::BackendList { backends } = c.query(Q::ListBackends { kind_filter: None })? else {
         return Err("scan".into());
     };
@@ -378,7 +378,7 @@ fn native_child_entry() -> Test {
     )?;
     Ok(())
 }
-fn native(h: &Path, agent: hex_daemon::platform::Agent) -> Test<(Daemon, Value)> {
+pub(super) fn native(h: &Path, agent: hex_daemon::platform::Agent) -> Test<(Daemon, Value)> {
     let id = uuid::Uuid::now_v7();
     std::fs::create_dir_all(h.join(".local/bin"))?;
     assert!(

@@ -39,6 +39,7 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
         sessions::init(db)?;
         workspace::init(db)?;
         streams::init(db)?;
+        browser::init(db)?;
         turns::prepare(db)?;
         compose::validate(db)?;
         // Compile the actual upsert (including uniqueness and trigger
@@ -117,7 +118,16 @@ impl Kernel {
                 ..
             } => Op::Install,
             ClientFrame::Command {
-                command: C::SendMessage { .. } | C::SwitchTurnBackend { .. } | C::CancelTurn { .. },
+                command:
+                    C::StartPtySession { .. }
+                    | C::WritePtyInput { .. }
+                    | C::ResizePtySession { .. }
+                    | C::TerminatePtySession { .. }
+                    | C::ControlMcpServer { .. }
+                    | C::ExecuteApprovedScmHook { .. }
+                    | C::SendMessage { .. }
+                    | C::SwitchTurnBackend { .. }
+                    | C::CancelTurn { .. },
                 ..
             } => Op::Run,
             ClientFrame::Command { .. } => Op::Write,
@@ -160,7 +170,7 @@ impl Kernel {
             },
             ClientFrame::Query { request_id, query } => answer(
                 request_id,
-                self.query(query, runtime),
+                self.query(s, query, runtime),
                 |request_id, result| ServerFrame::QueryResult { request_id, result },
             ),
             ClientFrame::Command {
@@ -207,6 +217,15 @@ impl Kernel {
                 self.guide(runtime, backend_id, action),
                 |request_id, result| ServerFrame::CommandAck { request_id, result },
             ),
+            ClientFrame::Command {
+                request_id,
+                command,
+            } if browser::handles(&command) => {
+                let result = self.browser(s, &request_id, command);
+                answer(request_id, result, |request_id, result| {
+                    ServerFrame::CommandAck { request_id, result }
+                })
+            }
             ClientFrame::Command {
                 request_id,
                 command,
@@ -260,6 +279,24 @@ impl Kernel {
         io.transmit(&encoded)
     }
 }
+mod browser;
+mod resources;
+mod worktrees;
+pub use resources::{HostServices, HumanReview};
+mod recovery;
+pub(super) use resources::Resources;
+mod github;
+mod multiplexer;
+mod skills;
+mod terminal;
+fn tier(level: u8) -> AutonomyTier {
+    match level {
+        0 => AutonomyTier::L0,
+        1 => AutonomyTier::L1,
+        2 => AutonomyTier::L2,
+        _ => AutonomyTier::L3,
+    }
+}
 mod catalog;
 mod cua;
 pub use cua::CuaSupervisor;
@@ -301,8 +338,36 @@ fn code(e: Error) -> ErrorCode {
     }
 }
 impl Kernel {
-    fn query(&self, q: Q, runtime: &super::Runtime<'_>) -> Result<R> {
+    fn query(&self, s: &Session, q: Q, runtime: &super::Runtime<'_>) -> Result<R> {
         match q {
+            Q::GetBrowserFrameSummary { session_id } => {
+                let (_, event) = self.browser_status(s, &session_id)?;
+                Ok(R::BrowserFrameSummary {
+                    session_id,
+                    state: event.state,
+                    frame: event.latest_frame,
+                })
+            }
+            Q::GetBrowserDiagnostics { session_id, limit } => {
+                self.diagnostics(s, session_id, limit)
+            }
+            Q::FetchGitHubSummary { .. } => {
+                self.gate.application(s)?;
+                self.host.github.as_ref().ok_or(Error::Denied)?(q)
+            }
+            Q::ListMcpServers { workspace_scope_id } => self.servers(s, workspace_scope_id),
+            Q::ListSkills {
+                workspace_scope_id,
+                bot_id,
+            } => self.list_skills(s, workspace_scope_id, bot_id),
+            Q::ListWorktrees { workspace_scope_id } => self.worktree_list(s, workspace_scope_id),
+            Q::GetUpgradeStatus => Ok(R::UpgradeStatus {
+                status: crate::upgrade::status(&self.store)?,
+            }),
+            Q::ListRecoveryCheckpoints { include_terminal } => self
+                .store
+                .db
+                .call(move |db| recovery::list(db, include_terminal)),
             Q::ListBoundWorkspaces => Ok(R::BoundWorkspaces {
                 workspaces: self.store.db.call(|db| workspace::list(db))?,
             }),
@@ -368,6 +433,26 @@ impl Kernel {
     }
     fn command(&self, s: &Session, c: C) -> Result<A> {
         match c {
+            C::ControlMcpServer { server_id, action } => {
+                return self.control_server(s, server_id, action);
+            }
+            C::BindBotSkill { .. } | C::UnbindBotSkill { .. } => return self.skill(s, c),
+            C::PrepareScmHookPlan { .. } | C::ExecuteApprovedScmHook { .. } => {
+                return self.hook_command(s, c);
+            }
+            C::CreateManagedWorktree { .. }
+            | C::SwitchWorktreeBranch { .. }
+            | C::ReclaimManagedWorktree { .. } => return self.worktree_command(s, c),
+            C::ResolveRecoveryCheckpoint {
+                command_id,
+                action_id,
+                decision,
+                new_command_id,
+            } => return self.resolve(s, command_id, action_id, decision, new_command_id),
+            C::StartPtySession { .. }
+            | C::WritePtyInput { .. }
+            | C::ResizePtySession { .. }
+            | C::TerminatePtySession { .. } => return self.terminal(s, c),
             C::CancelTurn {
                 ref session_id,
                 ref turn_id,
@@ -402,15 +487,47 @@ impl Kernel {
                 let _native = self.native.barrier.write().map_err(|_| Error::Denied)?;
                 let scope = workspace_scope_id.clone();
                 let _guard = self.logs.binding_change(None)?;
-                let (ack, interrupt, turns) = self.store.db.write(move |db| {
+                let barrier = self
+                    .store
+                    .mcp
+                    .boundary
+                    .write()
+                    .map_err(|_| Error::Stopped)?;
+                let (ack, interrupt, turns, generation) = self.store.db.write(move |db| {
+                    use rusqlite::OptionalExtension;
+                    let generation = db
+                        .query_row(
+                            "SELECT generation FROM workspace_bindings WHERE scope=?",
+                            [workspace_scope_id.as_str()],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?;
                     closing.commit(db, &workspace_scope_id)?;
                     let turns = turns::revoke(db, &workspace_scope_id)?;
                     let ids = compose::revoke(db, &workspace_scope_id)?;
-                    Ok((A::WorkspaceUnbound { workspace_scope_id }, ids, turns))
+                    Ok((
+                        A::WorkspaceUnbound { workspace_scope_id },
+                        ids,
+                        turns,
+                        generation,
+                    ))
                 })?;
+                drop(barrier);
                 drop(_guard);
-                self.turns.interrupt(turns)?;
+                // Binding removal has committed. A failed drain cannot undo
+                // that revocation or suppress any independent cancellation.
+                let cleanup = if let Some(generation) = generation {
+                    let evict = self.store.mcp.evict_workspace(scope.as_str(), &generation);
+                    let close = self
+                        .resources
+                        .revoke(&scope, &generation, self.cleanup_check);
+                    evict.and(close)
+                } else {
+                    Ok(())
+                };
+                let interrupted = self.turns.interrupt(turns);
                 self.native.stop(scope.as_str());
+
                 if let Some(online) = &self.online {
                     for id in &interrupt {
                         online.interrupt(id);
@@ -422,12 +539,16 @@ impl Kernel {
                     }
                 }
                 self.changes.notify();
+                cleanup
+                    .and(interrupted)
+                    .map_err(|_| Error::OutcomeUnknown)?;
                 return Ok(ack);
             }
             C::BindWorkspacePath { raw_path } => {
                 let selection = self.gate.select(s, &raw_path)?;
+                let path = selection.path.clone();
                 let _guard = self.logs.binding_change(Some(selection.id()?))?;
-                return self.store.db.write(move |db| {
+                let (scope, generation) = self.store.db.write(move |db| {
                     turns::admission::check_bind(db, selection.id()?)?;
                     let scope = selection.register(db)?;
                     // The frozen query has no cursor. Never commit a binding
@@ -435,8 +556,16 @@ impl Kernel {
                     if json(&workspace::list(db)?)?.len() > MAX_FRAME - 1024 {
                         return Err(Error::Rpc(ErrorCode::QuotaExhausted));
                     }
-                    Ok(A::WorkspaceBound { scope })
-                });
+                    let generation =
+                        workspace::generation(db, scope.scope_id().ok_or(Error::Invalid)?)?;
+                    Ok((scope, generation))
+                })?;
+                self.resources.remember(
+                    scope.scope_id().ok_or(Error::Invalid)?,
+                    path,
+                    generation,
+                )?;
+                return Ok(A::WorkspaceBound { scope });
             }
             C::ProbeAllBackends {
                 include_login_shell_path,

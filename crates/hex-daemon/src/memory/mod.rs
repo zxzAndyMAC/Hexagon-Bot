@@ -151,6 +151,8 @@ pub struct Entry {
     pub body: String,
 }
 pub struct Memory {
+    workspace_scope: Option<String>,
+    generation: Option<String>,
     store: Store,
     fence: Option<crate::store::Fence>,
     owners: [Option<String>; 6],
@@ -225,17 +227,21 @@ impl Store {
         Ok(view)
     }
     pub fn memory(&self, session: crate::ids::SessionId, bot: crate::ids::BotId) -> Result<Memory> {
-        let (group, workspace): (Option<Uuid>, Option<String>) = self.db.call(move |db| {
-            Ok(db.query_row(
-                "SELECT CASE WHEN target_kind='group' THEN target_id END,workspace_scope_id
+        let (group, workspace, generation): (Option<Uuid>, Option<String>, Option<String>) =
+            self.db.call(move |db| {
+                Ok(db.query_row(
+                    "SELECT CASE WHEN target_kind='group' THEN target_id END,workspace_scope_id,
+                 (SELECT generation FROM workspace_bindings WHERE scope=sessions.workspace_scope_id)
                  FROM sessions WHERE id=?1 AND ((target_kind='bot' AND target_id=?2) OR
                  (target_kind='group' AND EXISTS(SELECT 1 FROM group_members WHERE
                  group_id=target_id AND bot_id=?2)))",
-                params![session, bot],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })?;
+                    params![session, bot],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })?;
         Ok(Memory {
+            workspace_scope: workspace.clone(),
+            generation,
             store: self.clone(),
             fence: None,
             owners: [
@@ -252,15 +258,21 @@ impl Store {
 impl Memory {
     fn change<T: Send + 'static>(
         &self,
+        domain: Domain,
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let root = self.store.root.clone();
+        let scope = self.workspace_scope.clone();
+        let generation = self.generation.clone();
         let fence = self.fence;
         // SQLite is authoritative. Publish a complete projection under the
         // writer lock and repair any interrupted rename on every open.
         self.store.db.write(move |db| {
             if let Some(f) = fence {
                 crate::store::check(db, f)?;
+            }
+            if matches!(domain, Domain::Workspace) && !bound(db, scope, generation)? {
+                return Err(Error::Denied);
             }
             let value = f(db)?;
             let bytes = projection(db)?;
@@ -277,7 +289,7 @@ impl Memory {
         validate(body)?;
         let owner = self.owners[domain as usize].clone().ok_or(Error::Denied)?;
         let body = body.to_owned();
-        self.change(move |db| {
+        self.change(domain, move |db| {
             let id = Uuid::now_v7();
             if let Some(old) = supersedes
                 && !db.query_row(
@@ -298,11 +310,16 @@ impl Memory {
     }
     pub fn search(&self, term: Option<&str>) -> Result<Vec<Entry>> {
         let fence = self.fence;
-        let owners = self.owners.clone();
+        let mut owners = self.owners.clone();
+        let scope = self.workspace_scope.clone();
+        let generation = self.generation.clone();
         let term = term.map(|s| format!("\"{}\"", s.replace('"', "\"\"")));
         self.store.db.call(move |db| {
             if let Some(f) = fence {
                 crate::store::check(db, f)?;
+            }
+            if !bound(db, scope, generation)? {
+                owners[2] = None;
             }
             let mut q = db.prepare(
                 "SELECT id,body FROM visible_memory WHERE owner=CASE domain WHEN 0 THEN ?1
@@ -344,7 +361,7 @@ pub fn can_undo(deleted: i64, now: i64) -> bool {
 impl Memory {
     pub fn delete(&self, domain: Domain, id: Uuid) -> Result<()> {
         let owner = self.owners[domain as usize].clone().ok_or(Error::Denied)?;
-        self.change(move |db| {
+        self.change(domain, move |db| {
             if db.execute(
                 "UPDATE memories SET tombstoned_at=? WHERE id=? AND domain=? AND owner=? AND
                  id IN (SELECT id FROM visible_memory)",
@@ -358,7 +375,7 @@ impl Memory {
     }
     pub fn undo(&self, domain: Domain, id: Uuid) -> Result<()> {
         let owner = self.owners[domain as usize].clone().ok_or(Error::Denied)?;
-        self.change(move |db| {
+        self.change(domain, move |db| {
             let deleted = db.query_row(
                 "SELECT tombstoned_at FROM memories WHERE id=? AND domain=? AND owner=?",
                 params![id, domain as i32, owner],
@@ -371,4 +388,15 @@ impl Memory {
             Ok(())
         })
     }
+}
+
+fn bound(db: &Connection, scope: Option<String>, generation: Option<String>) -> Result<bool> {
+    let (Some(scope), Some(generation)) = (scope, generation) else {
+        return Ok(false);
+    };
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_bindings WHERE scope=? AND generation=?)",
+        [scope, generation],
+        |r| r.get(0),
+    )?)
 }

@@ -179,7 +179,7 @@ fn legacy_global_dispatch_never_becomes_global_authority() -> Test {
     let h = home()?;
     let d = Daemon::launch(h.path(), true)?;
     let mut c = d.client()?;
-    let scope = c.bind(h.path())?;
+    let scope = c.bind(&project(&h)?)?;
     c.unbind(&scope)?;
     d.stop()?;
     let dir = h.path().join(".hexagon/v2/logs/global");
@@ -230,9 +230,9 @@ fn exact_receipt_after_revoke_is_reconciliation_only() -> Test {
     let open = Request::Workspace {
         backends: vec![BackendId::fresh()],
     };
-    let d = Daemon::launch(h.path(), false)?;
+    let d = Daemon::in_directory(h.path(), &project(&h)?, false, false, None)?;
     let mut host = d.client()?;
-    let w = host.bind(h.path())?;
+    let w = host.bind(&project(&h)?)?;
     let mut c = Client::connect(&d.1, &key)?;
     let Reply::Started(old) = c.request(&open)? else {
         return Err("old".into());
@@ -242,7 +242,7 @@ fn exact_receipt_after_revoke_is_reconciliation_only() -> Test {
     host.unbind(&w)?;
     d.stop()?;
 
-    let d = Daemon::launch(h.path(), false)?;
+    let d = Daemon::in_directory(h.path(), &project(&h)?, false, false, None)?;
     let mut host = d.client()?;
     let mut c = Client::connect(&d.1, &key)?;
     let receipt = |f| Request::Receipt(f, k, [9; 32]);
@@ -314,9 +314,9 @@ fn exact_receipt_after_revoke_is_reconciliation_only() -> Test {
     );
     d.stop()?;
 
-    let d = Daemon::launch(h.path(), false)?;
+    let d = Daemon::in_directory(h.path(), &project(&h)?, false, false, None)?;
     let mut host = d.client()?;
-    assert_eq!(host.bind(h.path())?, w);
+    assert_eq!(host.bind(&project(&h)?)?, w);
     let mut c = Client::connect(&d.1, &key)?;
     denied(&mut c)?;
     let Reply::Started(next) = c.request(&open)? else {
@@ -351,7 +351,7 @@ fn seven_legacy_segments_preserve_history_and_business_until_offline_relocation(
     let h = home()?;
     let d = Daemon::launch(h.path(), true)?;
     let mut c = d.client()?;
-    let scope = c.bind(h.path())?;
+    let scope = c.bind(&project(&h)?)?;
     d.stop()?;
 
     // Only synthetic files inside this test's private HOME, with no live
@@ -393,7 +393,7 @@ fn seven_legacy_segments_preserve_history_and_business_until_offline_relocation(
     };
     verify(&mut c)?;
     c.unbind(&scope)?;
-    assert_eq!(c.bind(h.path())?, scope);
+    assert_eq!(c.bind(&project(&h)?)?, scope);
     let A::DebugLogsCleared { freed_bytes } = c.cmd(C::ClearDebugLogs {
         workspace_scope_id: None,
     })?

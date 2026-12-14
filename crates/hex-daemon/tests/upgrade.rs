@@ -714,3 +714,39 @@ fn trial_snapshot_names_match_header_even_when_candidate_semver_is_unchanged() -
     }
     Ok(())
 }
+
+#[test]
+fn wire_receipts_require_snapshot_and_restore_exact_pre_wire_store() -> Test {
+    for fault in [false, true] {
+        let d = tempfile::tempdir()?;
+        let run = run_dir(&d)?;
+        drop(Store::open(&run)?);
+        let file = d.path().join("db/main.sqlite");
+        let db = Connection::open(&file)?;
+        db.execute_batch("DROP TABLE browser_dispatch; DROP TABLE recovery_resolutions; CREATE TABLE original(x); INSERT INTO original VALUES(77)")?;
+        if fault {
+            Connection::open(d.path().join("db/telemetry.sqlite"))?
+                .execute_batch("PRAGMA application_id=17")?;
+        }
+        drop(db);
+        let original = fs::read(&file)?;
+        if fault {
+            assert!(Store::open(&run).is_err());
+            assert!(fs::read_to_string(run.join("upgrade-state.json"))?.contains("RolledBack"));
+            assert!(fs::read(&file)? == original);
+        } else {
+            drop(Store::open(&run)?);
+            drop(upgrade::open(&run, &Full)?);
+        }
+        assert_eq!(fs::read_dir(d.path().join("snapshots"))?.count(), 1);
+        let db = Connection::open(&file)?;
+        for table in ["browser_dispatch", "recovery_resolutions"] {
+            assert_eq!(db.table_exists(None, table)?, !fault)
+        }
+        assert_eq!(
+            db.query_row("SELECT x FROM original", [], |r| r.get::<_, i64>(0))?,
+            77
+        );
+    }
+    Ok(())
+}

@@ -63,7 +63,8 @@ type CacheKey = (AccountScope, String, String);
 pub struct GitHub<T> {
     http: T,
     gate: QuotaReserveGate,
-    cache: BTreeMap<CacheKey, (String, Value)>,
+    cache: BTreeMap<CacheKey, (String, Value, bool)>,
+    pub(crate) page: (bool, bool),
 }
 fn slug(s: &str) -> bool {
     !matches!(s, "" | "." | "..")
@@ -98,7 +99,7 @@ impl<T: Http + Send> SourceControlProvider for GitHub<T> {
         let enterprise = !matches!(scope.host(), "api.github.com" | "github.com");
         let (method, path, body) = match query {
             Query::Batch { number } if number > 0 => {
-                let query = "query($owner:String!, $name:String!, $number:Int!) { repository(owner:$owner,name:$name){ pullRequest(number:$number){number title state} issue(number:$number){number title state} } }";
+                let query = "query($owner:String!, $name:String!, $number:Int!) { repository(owner:$owner,name:$name){ pullRequest(number:$number){number title state isDraft updatedAt headRefName baseRefName author{login}} issue(number:$number){number title state updatedAt author{login} labels(first:100){nodes{name}}} } }";
                 (
                     "POST",
                     if enterprise {
@@ -139,7 +140,7 @@ impl<T: Http + Send> SourceControlProvider for GitHub<T> {
         if method == "POST" {
             headers.push(("Content-Type".into(), "application/json".into()))
         }
-        if let Some((etag, _)) = self.cache.get(&key) {
+        if let Some((etag, _, _)) = self.cache.get(&key) {
             headers.push(("If-None-Match".into(), etag.clone()))
         }
         let r = self
@@ -158,8 +159,11 @@ impl<T: Http + Send> SourceControlProvider for GitHub<T> {
             return self
                 .cache
                 .get(&key)
-                .filter(|(tag, _)| r.header("ETag").is_none_or(|v| v == tag))
-                .map(|(_, v)| v.clone())
+                .filter(|(tag, _, _)| r.header("ETag").is_none_or(|v| v == tag))
+                .map(|(_, v, next)| {
+                    self.page = (true, *next);
+                    v.clone()
+                })
                 .ok_or(ApiError::Status(304));
         }
         if let (Some(limit), Some(left), Some(reset)) = (
@@ -192,6 +196,10 @@ impl<T: Http + Send> SourceControlProvider for GitHub<T> {
             }
             v = v.get_mut("data").ok_or(ApiError::Malformed)?.take();
         }
+        self.page = (
+            false,
+            r.header("Link").is_some_and(|s| s.contains("rel=\"next\"")),
+        );
         self.cache.remove(&key);
         if let Some(etag) = r
             .header("ETag")
@@ -201,7 +209,8 @@ impl<T: Http + Send> SourceControlProvider for GitHub<T> {
             if self.cache.len() >= 256 {
                 self.cache.pop_first();
             }
-            self.cache.insert(key, (etag.into(), v.clone()));
+            self.cache
+                .insert(key, (etag.into(), v.clone(), self.page.1));
         }
         Ok(v)
     }
@@ -212,6 +221,7 @@ impl<T: Http + Send> GitHub<T> {
             http,
             gate: Default::default(),
             cache: Default::default(),
+            page: (false, false),
         }
     }
     pub fn quota(&self, s: &AccountScope) -> Option<AccountQuotaSnapshot> {
@@ -225,15 +235,6 @@ impl<T: Http + Send> GitHub<T> {
         priority: RequestPriority,
     ) -> ApiResult<Vec<CheckRunSample>> {
         let mut runs = vec![];
-        let mut missing = std::collections::BTreeSet::new();
-        let group = |r: &CheckRunSample| {
-            (
-                r.pipeline_id.clone(),
-                r.trigger_event.clone(),
-                r.check_name.clone(),
-                r.attempt,
-            )
-        };
         for page in 1..=32 {
             let v = self
                 .fetch(
@@ -248,50 +249,11 @@ impl<T: Http + Send> GitHub<T> {
                 .await?;
             let rows = v["check_runs"].as_array().ok_or(ApiError::Malformed)?;
             for row in rows {
-                let run_id = row["id"].as_u64().ok_or(ApiError::Malformed)?;
-                let status = match (row["conclusion"].as_str(), row["status"].as_str()) {
-                    (Some("cancelled"), _) => CheckRunStatus::Cancelled,
-                    (_, Some("completed")) => CheckRunStatus::Completed,
-                    (_, Some("in_progress")) => CheckRunStatus::InProgress,
-                    (_, Some("queued" | "pending" | "requested" | "waiting")) => {
-                        CheckRunStatus::Queued
-                    }
-                    _ => return Err(ApiError::Malformed),
-                };
-                // REST lacks workflow/event for some apps. Prefer under-deduplication
-                // to erasing unrelated failures from identically named checks.
-                let pipeline = row
-                    .get("workflow_id")
-                    .or_else(|| row.pointer("/check_suite/id"))
-                    .map(Value::to_string)
-                    .unwrap_or_else(|| run_id.to_string());
                 let started = row["started_at"]
                     .as_str()
-                    .and_then(|s| {
-                        s.chars()
-                            .filter(char::is_ascii_digit)
-                            .take(14)
-                            .collect::<String>()
-                            .parse()
-                            .ok()
-                    })
+                    .and_then(timestamp)
                     .unwrap_or_default();
-                let sample = CheckRunSample {
-                    run_id,
-                    pipeline_id: pipeline,
-                    trigger_event: row["event"].as_str().unwrap_or("unknown").into(),
-                    check_name: row["name"].as_str().ok_or(ApiError::Malformed)?.into(),
-                    attempt: row["run_attempt"]
-                        .as_u64()
-                        .unwrap_or(1)
-                        .try_into()
-                        .map_err(|_| ApiError::Malformed)?,
-                    started_at: LogicalTime::new(started),
-                    status,
-                };
-                if started == 0 {
-                    missing.insert(group(&sample));
-                }
+                let sample = check_sample(row, started)?;
                 runs.push(sample);
             }
             if rows.len() < 100
@@ -299,17 +261,127 @@ impl<T: Http + Send> GitHub<T> {
                     .as_u64()
                     .is_some_and(|n| n <= runs.len() as u64)
             {
-                // Never rank an ISO timestamp against a run ID. Only for
-                // incomplete groups tie the time rank of this attempt, so
-                // core's run_id tie-break applies independent of page order.
-                for sample in &mut runs {
-                    if missing.contains(&group(sample)) {
-                        sample.started_at = LogicalTime::new(0);
-                    }
-                }
-                return Ok(dedupe_superseded_check_runs(&runs));
+                return Ok(rank_checks(runs));
             }
         }
         Err(ApiError::Malformed)
+    }
+}
+
+pub(crate) fn rank_checks(mut runs: Vec<CheckRunSample>) -> Vec<CheckRunSample> {
+    let mut missing = std::collections::BTreeSet::new();
+    let group = |r: &CheckRunSample| {
+        (
+            r.pipeline_id.clone(),
+            r.trigger_event.clone(),
+            r.check_name.clone(),
+            r.attempt,
+        )
+    };
+    for sample in &runs {
+        if sample.started_at.as_u64() == 0 {
+            missing.insert(group(sample));
+        }
+    }
+    // Never rank an ISO timestamp against a run ID. Only for
+    // incomplete groups tie the time rank of this attempt, so
+    // core's run_id tie-break applies independent of page order.
+    for sample in &mut runs {
+        if missing.contains(&group(sample)) {
+            sample.started_at = LogicalTime::new(0);
+        }
+    }
+    dedupe_superseded_check_runs(&runs)
+}
+
+pub(crate) fn check_sample(row: &Value, started: u64) -> ApiResult<CheckRunSample> {
+    let run_id = row["id"].as_u64().ok_or(ApiError::Malformed)?;
+    let status = match (row["conclusion"].as_str(), row["status"].as_str()) {
+        (Some("cancelled"), _) => CheckRunStatus::Cancelled,
+        (_, Some("completed")) => CheckRunStatus::Completed,
+        (_, Some("in_progress")) => CheckRunStatus::InProgress,
+        (_, Some("queued" | "pending" | "requested" | "waiting")) => CheckRunStatus::Queued,
+        _ => return Err(ApiError::Malformed),
+    };
+    // REST lacks workflow/event for some apps. Prefer under-deduplication
+    // to erasing unrelated failures from identically named checks.
+    let pipeline = row
+        .get("workflow_id")
+        .or_else(|| row.pointer("/check_suite/id"))
+        .map(Value::to_string)
+        .unwrap_or_else(|| run_id.to_string());
+    let sample = CheckRunSample {
+        run_id,
+        pipeline_id: pipeline,
+        trigger_event: row["event"].as_str().unwrap_or("unknown").into(),
+        check_name: row["name"].as_str().ok_or(ApiError::Malformed)?.into(),
+        attempt: row["run_attempt"]
+            .as_u64()
+            .unwrap_or(1)
+            .try_into()
+            .map_err(|_| ApiError::Malformed)?,
+        started_at: LogicalTime::new(started),
+        status,
+    };
+
+    Ok(sample)
+}
+
+/// REST and GraphQL return UTC seconds. Keep ordering and the wire epoch
+/// consistent. A decimal YYYYMMDDhhmmss is not a Unix timestamp.
+pub(crate) fn timestamp(input: &str) -> Option<u64> {
+    if !input.is_ascii()
+        || input.len() != 20
+        || &input[4..5] != "-"
+        || &input[7..8] != "-"
+        || &input[10..11] != "T"
+        || &input[13..14] != ":"
+        || &input[16..17] != ":"
+        || &input[19..] != "Z"
+    {
+        return None;
+    }
+    let field = |a, b| input.get(a..b)?.parse::<u64>().ok();
+    let (y, m, d, h, min, s) = (
+        field(0, 4)?,
+        field(5, 7)?,
+        field(8, 10)?,
+        field(11, 13)?,
+        field(14, 16)?,
+        field(17, 19)?,
+    );
+    if y < 1970 || !(1..=12).contains(&m) || h > 23 || min > 59 || s > 59 {
+        return None;
+    }
+    let leap = y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let months = [
+        31,
+        28 + u64::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let index = m as usize - 1;
+    if d == 0 || d > months[index] {
+        return None;
+    }
+    let days = |x: u64| 365 * x + x / 4 - x / 100 + x / 400;
+    let day = days(y - 1) - days(1969) + months[..index].iter().sum::<u64>() + d - 1;
+    Some((((day * 24 + h) * 60 + min) * 60 + s) * 1000)
+}
+impl<T> GitHub<T> {
+    pub(crate) fn background(&self, scope: &AccountScope) -> ApiResult<bool> {
+        Ok(matches!(
+            self.gate
+                .evaluate_request(scope, RequestPriority::BackgroundPoll, now()?),
+            QuotaGateDecision::Allowed
+        ))
     }
 }
