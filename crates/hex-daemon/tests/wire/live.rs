@@ -948,10 +948,10 @@ fn demo_with_live_override_never_contacts_provider() -> Test {
         next.last(),
         Some(StreamDeltaEvent::TurnCompleted { .. })
     ));
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
     d.stop()
 }
 
