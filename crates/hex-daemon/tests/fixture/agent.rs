@@ -3,7 +3,10 @@ use std::io::{self, BufRead, IsTerminal, Write};
 fn main() -> io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("separate") {
         std::thread::sleep(std::time::Duration::from_millis(400));
-        return std::fs::write("separate-finished", b"done");
+        // The parent treats existence as completion. Publish only after the
+        // full marker is written so an observer cannot see the empty inode.
+        std::fs::write("separate-pending", b"done")?;
+        return std::fs::rename("separate-pending", "separate-finished");
     }
     if std::path::Path::new("starts").exists() {
         std::fs::OpenOptions::new()
