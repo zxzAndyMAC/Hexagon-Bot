@@ -826,8 +826,10 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
     };
     let path = dir.join("daemon.sock");
     let start = Instant::now();
-    while !path.exists() {
-        if start.elapsed() > Duration::from_secs(4) {
+    // bind creates the socket node before listen accepts connections.
+    // Require the same readiness probe as launch(), within this fixture's budget.
+    while !path.exists() || UnixStream::connect(&path).is_err() {
+        if p.child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(4) {
             return Err("startup".into());
         }
         std::thread::sleep(Duration::from_millis(5))
