@@ -223,7 +223,7 @@ fn scratch(parent: &Path) -> Result<tempfile::TempDir> {
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir_in(parent)?)
 }
-fn prepare(db: &Path, snaps: &Path, cap: u64) -> Result<Phase> {
+fn prepare(db: &Path, snaps: &Path, cap: u64, source: &str) -> Result<Phase> {
     private(snaps)?;
     let mut size = 0_u64;
     for name in FILES {
@@ -263,7 +263,7 @@ fn prepare(db: &Path, snaps: &Path, cap: u64) -> Result<Phase> {
     if read(&tmp.path().join("manifest.json"))? != bytes {
         return Err(Error::Invalid);
     }
-    let snapshot_dir = format!("v0-{}", now()?);
+    let snapshot_dir = format!("{source}-{}", now()?);
     let path = snaps.join(&snapshot_dir);
     if path.try_exists()? {
         return Err(Error::Denied);
@@ -272,7 +272,7 @@ fn prepare(db: &Path, snaps: &Path, cap: u64) -> Result<Phase> {
     File::open(snaps)?.sync_all()?;
     Ok(Phase::TrialPrepared {
         candidate_ver: VERSION.into(),
-        from_ver: "v0".into(),
+        from_ver: source.into(),
         snapshot_dir,
         manifest_sha256: sha256(&bytes).to_hex(),
     })
@@ -282,14 +282,15 @@ fn restore(run: &Path, db: &Path, phase: &Phase, observer: &dyn Observer) -> Res
         snapshot_dir,
         manifest_sha256,
         candidate_ver,
-        ..
+        from_ver,
     } = phase
     else {
         return Err(Error::Invalid);
     };
-    if !snapshot_dir
-        .strip_prefix("v0-")
-        .is_some_and(|s| s.parse::<u64>().is_ok())
+    if !matches!(from_ver.as_str(), "v0" | "v1" | "v2")
+        || !snapshot_dir
+            .strip_prefix(&format!("{from_ver}-"))
+            .is_some_and(|s| s.parse::<u64>().is_ok())
     {
         return Err(Error::Invalid);
     }
@@ -545,7 +546,7 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
     if !existing && (wal || shm || initialized) {
         return Err(Error::Denied);
     }
-    let trial = if existing {
+    let source = if existing {
         // Read-only SQLite may initialize SHM. Inspect a disposable copy when
         // sidecars exist, and immutable main alone otherwise.
         let tmp;
@@ -579,12 +580,24 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
         {
             return Err(Error::Invalid);
         }
-        needs_migration
+        // The snapshot describes the source layout, not the daemon
+        // semver. W1W databases without the header are contractually v0.
+        if needs_migration {
+            let layout: i64 = if conn.table_exists(None, "schema_meta")? {
+                conn.query_row("PRAGMA user_version", [], |r| r.get(0))?
+            } else {
+                0
+            };
+            Some(format!("v{layout}"))
+        } else {
+            None
+        }
     } else {
-        false
+        None
     };
-    let phase = if trial {
-        let p = prepare(db, &root.join("snapshots"), observer.capacity())?;
+    let trial = source.is_some();
+    let phase = if let Some(source) = source {
+        let p = prepare(db, &root.join("snapshots"), observer.capacity(), &source)?;
         observer.reached(Window::Published)?;
         save(run, p.clone())?;
         Some(p)
@@ -617,7 +630,10 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
             // the identical SQLite-only transaction against an isolated copy.
             // No callbacks, outbox dispatch or writes to the live DB here.
             let tmp = scratch(db)?;
-            let file = tmp.path().join("probe.sqlite");
+            // VACUUM INTO inherits SQLITE_OPEN_NOFOLLOW. Resolve trusted
+            // parent aliases (e.g. macOS /tmp) before appending the fresh
+            // basename. The run/db leaves still reject symbolic links.
+            let file = tmp.path().canonicalize()?.join("probe.sqlite");
             store.db.call(move |live| {
                 live.execute("VACUUM INTO ?", [file.to_str().ok_or(Error::Invalid)?])?;
                 let mut probe = Connection::open(file)?;

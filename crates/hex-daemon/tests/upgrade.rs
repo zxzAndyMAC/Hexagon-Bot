@@ -660,3 +660,57 @@ fn committed_v2_missing_tables_requires_protected_trial_and_healthy_telemetry() 
     }
     Ok(())
 }
+
+#[test]
+fn protected_schema_repair_works_below_a_symlinked_temp_parent() -> Test {
+    let d = tempfile::tempdir()?;
+    let home = d.path().join("home");
+    fs::create_dir(&home)?;
+    let alias = d.path().join("alias");
+    std::os::unix::fs::symlink(&home, &alias)?;
+    let run = alias.join("run");
+    fs::create_dir(&run)?;
+    drop(Store::open(&run)?);
+    let file = home.join("db/main.sqlite");
+    Connection::open(&file)?.execute_batch(
+        "DROP TABLE workspace_native; DROP TABLE workspace_paths;
+            DROP TABLE workspace_sessions; DROP TABLE workspace_bindings;",
+    )?;
+    drop(Store::open(&run)?);
+    let db = Connection::open(file)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM workspace_bindings", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(fs::read_dir(home.join("snapshots"))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn trial_snapshot_names_match_header_even_when_candidate_semver_is_unchanged() -> Test {
+    for ver in ["v0", "v2"] {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let file = root.join("main.sqlite");
+        if ver == "v0" {
+            legacy(root)?
+        } else {
+            drop(Store::open(root)?);
+            Connection::open(&file)?.execute_batch("DROP TABLE message_index")?;
+        }
+        let saved = fs::read(&file)?;
+        crash(root, "Prepared")?;
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("upgrade-state.json"))?)?;
+        assert_eq!(state["phase"], "TrialPrepared");
+        assert_eq!(state["from_ver"], ver);
+        let name = state["snapshot_dir"].as_str().ok_or("dir")?;
+        assert!(name.starts_with(&format!("{ver}-")));
+        assert!(fs::read(root.join("snapshots").join(name).join("main.sqlite"))? == saved);
+        assert!(Store::open(root).is_err());
+        assert!(fs::read(&file)? == saved);
+        assert!(fs::read_to_string(root.join("upgrade-state.json"))?.contains("RolledBack"));
+    }
+    Ok(())
+}
