@@ -13,6 +13,7 @@ import { ToastPill } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { DemoTransport, formatDraftTitle } from '@/transport/demoTransport'
 import { ProtocolErrorException, type HexClient } from '@/transport/client'
+import type { SkillManifestSummary } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import {
   browserPhysicalPixels,
@@ -3197,5 +3198,121 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
     expect(errToast.code).toBe('unauthorized')
     expect(errToast.text.toLowerCase()).toContain('authorization')
     expect(errToast.text.toLowerCase()).not.toContain('primary working checkout')
+  })
+
+  it('B3d: EnginesUsageView and BotsGroupsView show neutral workspace skills rebind hint when empty or global-only, hide when workspace skills exist, with zero error toasts or auto-rebind', async () => {
+    const el = await mountApp()
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const pickSpy = vi.spyOn(demo, 'pickAndBindWorkspace')
+
+    const expectedHint = 'If workspace skills are missing, re-select the working folder and refresh'
+    const globalSkill: SkillManifestSummary = {
+      name: 'global-lint',
+      trigger_description: 'Global style check',
+      scope: { kind: 'global' },
+      content_digest: 'a'.repeat(64),
+      revision: 1,
+      slash_command: null,
+      lifecycle_hook: null,
+    }
+    const workspaceSkill: SkillManifestSummary = {
+      name: 'workspace-deploy',
+      trigger_description: 'Workspace deploy helper',
+      scope: { kind: 'workspace', workspace_scope_id: `git-${'b'.repeat(64)}` },
+      content_digest: 'b'.repeat(64),
+      revision: 1,
+      slash_command: null,
+      lifecycle_hook: null,
+    }
+
+    const assertNoErrorOrAutoRebind = () => {
+      expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+      expect(pickSpy).not.toHaveBeenCalled()
+      expect(
+        cmdSpy.mock.calls.some(
+          ([c]) =>
+            c.op === 'bind_workspace' ||
+            c.op === 'switch_workspace' ||
+            c.op === 'bind_workspace_path',
+        ),
+      ).toBe(false)
+    }
+
+    const assertNeutralHint = (hintEl: Element | null) => {
+      expect(hintEl).not.toBeNull()
+      expect(hintEl!.textContent).toBe(expectedHint)
+      expect(hintEl!.className).toContain('text-[11.5px]')
+      expect(hintEl!.className).toContain('text-ink-3')
+      expect(hintEl!.className).not.toMatch(/\b(text-err|text-warn|bg-err|bg-warn|text-red)\b/)
+    }
+
+    // 1. Empty skillManifests ([]) -> both views show neutral muted hint
+    await act(async () => {
+      useAppStore.setState({ skillManifests: [], toasts: [] })
+      useAppStore.getState().setActiveView('usage')
+    })
+    await flush()
+    assertNeutralHint(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
+    )
+
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+    await flush()
+    assertNeutralHint(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-skills-workspace-rebind-hint]'),
+    )
+    assertNoErrorOrAutoRebind()
+
+    // 2. Global-only skillManifests -> both views render global skill AND neutral muted hint
+    await act(async () => {
+      useAppStore.setState({ skillManifests: [globalSkill], toasts: [] })
+      useAppStore.getState().setActiveView('usage')
+    })
+    await flush()
+    expect(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skill-manifest="global-lint"]'),
+    ).not.toBeNull()
+    assertNeutralHint(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
+    )
+
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+    await flush()
+    expect(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-bot-skill="global-lint"]'),
+    ).not.toBeNull()
+    assertNeutralHint(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-skills-workspace-rebind-hint]'),
+    )
+    assertNoErrorOrAutoRebind()
+
+    // 3. Workspace-scoped skill present -> both views hide the hint
+    await act(async () => {
+      useAppStore.setState({ skillManifests: [globalSkill, workspaceSkill], toasts: [] })
+      useAppStore.getState().setActiveView('usage')
+    })
+    await flush()
+    expect(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skill-manifest="workspace-deploy"]'),
+    ).not.toBeNull()
+    expect(
+      el.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
+    ).toBeNull()
+
+    await act(async () => {
+      useAppStore.getState().setActiveView('bots')
+    })
+    await flush()
+    expect(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-bot-skill="workspace-deploy"]'),
+    ).not.toBeNull()
+    expect(
+      el.querySelector('[data-slot="bot-skills-strip"] [data-skills-workspace-rebind-hint]'),
+    ).toBeNull()
+    assertNoErrorOrAutoRebind()
   })
 })

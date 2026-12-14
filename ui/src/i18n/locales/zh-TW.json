@@ -607,7 +607,8 @@
     "botStripHint": "點選一鍵為目前 Bot 掛載或解綁能力",
     "boundToast": "已為 Bot 掛載 Skill：{{name}}",
     "unboundToast": "已解綁 Skill：{{name}}",
-    "empty": "尚未發現可用的 Skills"
+    "empty": "尚未發現可用的 Skills",
+    "workspaceReselectHint": "找不到工作區技能時，請重新選擇工作目錄後重新整理"
   },
   "pty": {
     "title": "受管終端",
