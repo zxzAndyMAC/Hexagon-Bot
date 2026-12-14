@@ -24,7 +24,9 @@
     "unknown": "不明",
     "estimatedPrefix": "~",
     "unsaved": "未保存の変更があります",
-    "discard": "破棄"
+    "discard": "破棄",
+    "technicalDetails": "技術詳細",
+    "errorCodeLabel": "エラーコード"
   },
   "keys": {
     "newChat": "新しい会話",
@@ -95,7 +97,12 @@
     "groupTargets": "Bot とグループ",
     "groupPreferences": "設定",
     "switchTheme": "テーマを切り替え：{{theme}}",
-    "switchLang": "言語を切り替え：{{lang}}"
+    "switchLang": "言語を切り替え：{{lang}}",
+    "cmdToggleDebug": "デバッグログの切り替え",
+    "cmdExportDebug": "マスク済み診断バンドルを書き出す",
+    "cmdProbeEngines": "すべてのエンジンを検出",
+    "cmdBindWorkspace": "作業ディレクトリをバインド",
+    "cmdAiCompose": "AI で一言から Bot / グループを作成"
   },
   "chat": {
     "greetingTitle": "準備完了です。何から始めましょうか？",
@@ -134,7 +141,7 @@
     "attachBindDir": "ディレクトリを紐付け",
     "attachOpenBrowser": "Web 要素に注釈",
     "removeAttachment": "添付を削除",
-    "untrustedBadge": "UntrustedWebContent",
+    "untrustedBadge": "Web引用（参考のみ）",
     "untrustedNotice": "信頼されない Web コンテンツ — 純粋なデータ参照のみ（自動送信・自動承認しません）",
     "reasoningTitle": "思考プロセス",
     "reasoningLive": "思考中…",
@@ -155,7 +162,22 @@
     "errorInspectUnknown": "不明な副作用を確認",
     "mentionEmpty": "メンション可能な Bot がありません",
     "pathEmpty": "一致するパスがありません",
-    "contextUsage": "コンテキスト {{pct}}%"
+    "contextUsage": "コンテキスト {{pct}}%",
+    "starterUnbound1": "要件とマイルストーンを整理した企画メモを作成する",
+    "starterUnbound2": "複数の Bot でアイデアを多角的にレビューする",
+    "starterUnbound3": "内蔵ブラウザで画面を確認し UI の課題を洗い出す",
+    "scrollToBottom": "一番下へ戻る",
+    "scrollToLatest": "新着メッセージ · 一番下へ",
+    "popoverKeyboardHint": "↑↓ 選択 · Enter/Tab 挿入 · Esc 閉じる",
+    "pathUnboundHint": "この会話には作業ディレクトリがまだバインドされていません。",
+    "pathBindDirectoryAction": "作業ディレクトリをバインド",
+    "pathDemoModeHint": "デモモード：このプレビュー会話で確認されたパスのみ表示します。",
+    "pathBoundEmptyHint": "# に続けて相対パスを入力するとバインド先ファイルを参照できます。",
+    "targetNewSessionHint": "会話履歴があるため、対象を切り替えると新しいセッションを開始します。",
+    "targetNewSessionTag": "新規セッション",
+    "copyMessage": "メッセージをコピー",
+    "retryMessage": "このターンを再試行",
+    "codePlainText": "プレーンテキスト"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -228,7 +250,18 @@
     "groupMaxHops": "最大 Bot 間ホップ数：{{count}}",
     "groupSharedMemoryTitle": "グループ共有メモリ",
     "groupStartChat": "グループ対話を開始",
-    "botStartChat": "この Bot と対話"
+    "botStartChat": "この Bot と対話",
+    "composeGroupName": "グループ名",
+    "composeRoutingLabel": "推奨ルーティング方式",
+    "composeMembersHint": "生成されたメンバー（{{count}}名）— チップをクリックして名前と Soul を編集",
+    "renameAction": "名前を変更",
+    "renameLabel": "新しい表示名",
+    "botDeletedToast": "Bot「{{name}}」を削除しました",
+    "botRestoredToast": "Bot「{{name}}」を復元しました",
+    "groupDeletedToast": "グループ「{{name}}」を削除しました",
+    "groupRestoredToast": "グループ「{{name}}」を復元しました",
+    "fallbackSelectEngine": "エンジンを選択",
+    "fallbackSelectModel": "モデルを選択"
   },
   "engines": {
     "sectionBackends": "エンジン検出とオンボーディング",
@@ -313,7 +346,20 @@
     "colCost": "費用 / 課金",
     "billingIncluded": "サブスク内",
     "jumpToSession": "インスタントチャットでこのセッションを開く",
-    "usageEmpty": "この期間の使用量データはありません"
+    "usageEmpty": "この期間の使用量データはありません",
+    "diagnosticsToggle": "診断詳細",
+    "diagInstallAvailable": "インストール済み",
+    "diagInstallMissing": "未インストール",
+    "diagAuthAuthenticated": "ログイン済み",
+    "diagAuthConfigured": "設定済み",
+    "diagAuthNotRequired": "認証不要",
+    "guideDescNotInstalled": "このエンジンはまだローカルにインストールされていません。下の公式インストール手順を確認してください。",
+    "guideDescAmbiguous": "複数のローカルバイナリが見つかりました。信頼できるパスを固定してください。",
+    "guideDescCliAuth": "OAuth またはターミナルログインでこのローカルエンジンを有効化してください。",
+    "guideDescApiKey": "OS キーチェーンの資格情報参照を登録してこの API エンジンを安全に接続します。",
+    "guideDescReady": "このエンジンは利用可能です。必要に応じて再認証や詳細設定を行えます。",
+    "guideDescQuota": "このエンジンの利用枠が上限に達しています。リセットを待つかアカウントを確認してください。",
+    "guideAdvancedOptions": "その他の認証と詳細オプション"
   },
   "browser": {
     "title": "内蔵ブラウザと CUA",
@@ -327,7 +373,7 @@
     "fullWidth": "全幅表示",
     "exitFullWidth": "並べて表示",
     "demoBanner": "オフライン対話プレビュー（実機 CDP 接続待機中）",
-    "annotateHint": "ハイライトされた要素をクリックすると、UntrustedWebContent カードとして入力欄へ挿入します。",
+    "annotateHint": "ハイライトされた要素をクリックすると、参考用の Web 引用として入力欄へ挿入します。",
     "annotateNotePlaceholder": "この要素へのメモを入力…",
     "annotateInsert": "入力欄へ挿入",
     "annotateInserted": "Web 要素カードを入力欄へ挿入しました（自動送信されません）",
@@ -335,7 +381,9 @@
     "devtoolsNetwork": "Network",
     "devtoolsElements": "Elements",
     "sendToAgent": "Agent に調査依頼",
-    "devtoolsSent": "診断コンテキストを入力欄へ追加しました（自動送信されません）"
+    "devtoolsSent": "診断コンテキストを入力欄へ追加しました（自動送信されません）",
+    "previewBadge": "ページプレビュー",
+    "diagnosePrefix": "この Web ページの問題を診断してください（Web引用・参考のみ）：{{summary}}"
   },
   "cua": {
     "targetBrowser": "内蔵ブラウザ",
@@ -404,6 +452,9 @@
     "clearWorkspaceToast": "{{workspace}} のデバッグログを削除しました（{{size}} 解放）",
     "clearAllToast": "すべてのデバッグログを削除しました（{{size}} 解放）",
     "workspaceUnboundBadge": "解除済み",
-    "invalidScopeError": "ログ操作を拒否しました：不明または解除済みのワークスペース識別子です"
+    "invalidScopeError": "ログ操作を拒否しました：不明または解除済みのワークスペース識別子です",
+    "copyExportPath": "パスをコピー",
+    "exportPathCopied": "診断バンドルのパスをコピーしました",
+    "unboundActionTooltip": "このディレクトリはバインド解除されています。ログの書き出しや削除を行うには先に再バインドしてください。"
   }
 }

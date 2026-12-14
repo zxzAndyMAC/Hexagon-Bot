@@ -1,11 +1,12 @@
 // View 4: Built-in Browser & Non-Preemptive CUA Sidecar (interaction.md §3.4).
 // Features: navigation bar, offline interactive preview canvas, Element Annotation mode (alt+mod+E)
-// emitting UntrustedWebContent ElementAnnotation into View 1 composer (NEVER auto-sends),
+// emitting untrusted web ElementAnnotation into View 1 composer (NEVER auto-sends),
 // and DevTools drawer (alt+mod+I) with Console / Network / Elements + "Send to Agent to Diagnose".
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { ElementAnnotation } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { bindingFor, isComposingEvent } from '@/keymap'
 import { toastOk } from '@/toast'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -15,6 +16,7 @@ import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
 import { Dot } from '@/components/ui/dot'
+import { ShortcutKbd } from '@/components/ui/kbd'
 import { InlineError } from '@/components/ui/inline-error'
 import { CuaStopAckStrip } from './CuaStopAckStrip'
 
@@ -80,6 +82,7 @@ export function BrowserCuaSidecar() {
   const lastCuaStopAck = useAppStore((s) => s.lastCuaStopAck)
   const lastCuaStopSource = useAppStore((s) => s.lastCuaStopSource)
   const emergencyStopCua = useAppStore((s) => s.emergencyStopCua)
+  const controlCuaRun = useAppStore((s) => s.controlCuaRun)
   const clearCuaError = useAppStore((s) => s.clearCuaError)
   const clearLastCuaStopAck = useAppStore((s) => s.clearLastCuaStopAck)
 
@@ -164,7 +167,7 @@ export function BrowserCuaSidecar() {
       frame_seq: 1,
     }
     attachElementAnnotation(annotation)
-    insertComposerText(`Diagnose this browser finding (UntrustedWebContent): ${summary}`)
+    insertComposerText(t('browser.diagnosePrefix', { summary }))
     setActiveView('chat')
     toastOk(t('browser.devtoolsSent'))
   }
@@ -242,11 +245,14 @@ export function BrowserCuaSidecar() {
         </IconButton>
       </header>
 
-      {/* Sidecar Non-Preemptive CUA Status & Four-State Emergency Stop Receipt */}
+      {/* Sidecar Non-Preemptive CUA Status & Four-State Emergency Stop Receipt (P1-4 exclusive CUA host when open) */}
       {((cuaSnapshot && cuaSnapshot.state !== 'idle') || lastCuaStopAck || cuaError) && (
         <div
           data-slot="sidecar-cua-bar"
-          className="flex shrink-0 flex-col gap-2 border-b border-line bg-surface px-3 py-2"
+          className={[
+            'flex shrink-0 flex-col gap-2 border-b border-line bg-surface px-3 py-2',
+            cuaSnapshot?.state === 'human_takeover' ? 'ring-1 ring-primary ring-inset' : '',
+          ].join(' ')}
         >
           {cuaSnapshot && cuaSnapshot.state !== 'idle' && (
             <div className="flex flex-wrap items-center gap-2 text-[12px]">
@@ -281,26 +287,52 @@ export function BrowserCuaSidecar() {
                         : t('cua.stateCompleted')}
               </Badge>
               <span className="min-w-0 flex-1 truncate text-ink-2">{cuaSnapshot.status_summary}</span>
-              {cuaSnapshot.state === 'running_background' && (
-                <Button
-                  size="xs"
-                  variant="danger"
-                  loading={stoppingCua}
-                  data-sidecar-cua-stop
-                  onClick={async () => {
-                    if (stoppingCua) return
-                    setStoppingCua(true)
-                    try {
-                      await emergencyStopCua()
-                    } finally {
-                      setStoppingCua(false)
-                    }
-                  }}
-                >
-                  <Icon name="pause" size={12} />
-                  {t('cua.emergencyStop')}
-                </Button>
-              )}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {cuaSnapshot.state === 'running_background' && (
+                  <Button
+                    size="xs"
+                    variant="danger"
+                    loading={stoppingCua}
+                    data-sidecar-cua-stop
+                    onClick={async () => {
+                      if (stoppingCua) return
+                      setStoppingCua(true)
+                      try {
+                        await emergencyStopCua()
+                      } finally {
+                        setStoppingCua(false)
+                      }
+                    }}
+                  >
+                    <Icon name="pause" size={12} />
+                    {t('cua.emergencyStop')}
+                    <ShortcutKbd binding={bindingFor('pauseCua')} />
+                  </Button>
+                )}
+                {cuaSnapshot.state === 'paused_for_decision' && (
+                  <>
+                    <Button size="xs" variant="primary" onClick={() => void controlCuaRun('resume')}>
+                      {t('cua.resume')}
+                    </Button>
+                    <Button size="xs" onClick={() => void controlCuaRun('take_over')}>
+                      {t('cua.takeOver')}
+                    </Button>
+                    <Button size="xs" variant="ghost" className="text-red-ink" onClick={() => void controlCuaRun('terminate')}>
+                      {t('cua.terminate')}
+                    </Button>
+                  </>
+                )}
+                {cuaSnapshot.state === 'human_takeover' && (
+                  <>
+                    <Button size="xs" variant="primary" onClick={() => void controlCuaRun('hand_back_to_agent')}>
+                      {t('cua.handBack')}
+                    </Button>
+                    <Button size="xs" variant="ghost" className="text-red-ink" onClick={() => void controlCuaRun('terminate')}>
+                      {t('cua.terminate')}
+                    </Button>
+                  </>
+                )}
+              </div>
             </div>
           )}
 
@@ -317,6 +349,7 @@ export function BrowserCuaSidecar() {
               data-sidecar-cua-error
               title={cuaError.message}
               code={cuaError.code}
+              details={cuaError.details}
               actions={
                 <Button size="xs" variant="ghost" onClick={clearCuaError}>
                   {t('common.close')}
@@ -344,7 +377,9 @@ export function BrowserCuaSidecar() {
         <Card className="relative flex flex-col gap-3 p-4" data-browser-canvas>
           <div className="flex items-center justify-between border-b border-line-soft pb-2">
             <span className="font-mono text-[11.5px] text-ink-3">{browserUrl}</span>
-            <Badge variant="line">DOM Preview</Badge>
+            <Badge variant="line" data-browser-preview-badge>
+              {t('browser.previewBadge')}
+            </Badge>
           </div>
 
           {PREVIEW_ELEMENTS.map((el) => {
@@ -388,8 +423,22 @@ export function BrowserCuaSidecar() {
                 {selectedEl.domSnippet}
               </pre>
               <Input
+                autoFocus
+                data-annotate-note-input
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isComposingEvent(e)) return
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    insertAnnotation()
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setSelectedEl(null)
+                    setNote('')
+                  }
+                }}
                 placeholder={t('browser.annotateNotePlaceholder')}
                 aria-label={t('browser.annotateNotePlaceholder')}
               />

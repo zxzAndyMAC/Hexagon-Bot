@@ -114,6 +114,7 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
           <InlineError
             title={connectionError.message}
             code={connectionError.code}
+            details={connectionError.details}
             onRetry={() => void bootstrap()}
             retryLabel={t('common.retry')}
           />
@@ -125,6 +126,7 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
             data-slot="host-alert"
             title={hostAlert.error.message}
             code={hostAlert.error.code}
+            details={hostAlert.error.details}
             actions={
               <Button size="xs" variant="ghost" onClick={clearHostAlert}>
                 {t('common.close')}

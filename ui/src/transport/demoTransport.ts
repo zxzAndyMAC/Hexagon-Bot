@@ -1527,34 +1527,77 @@ export class DemoTransport implements HexClient {
           /group|squad|team|群|チーム|equipo|équipe/i.test(req.request.prompt)
         const cleanTitle = req.request.prompt.trim().slice(0, 28) || 'Custom Specialist'
         const readyCount = this.backends.filter((b) => b.ui_status.primary === 'ready').length
+        const draftBots = wantsGroup
+          ? [
+              {
+                temp_id: 'tmp-bot-1',
+                display_name: `${cleanTitle} Lead`,
+                color_token: 'c5',
+                soul_markdown: `# ${cleanTitle} Lead\n\nGoal: ${req.request.prompt.trim()}\n\n- Break down tasks and coordinate specialists.`,
+                recommended_slots: [
+                  {
+                    backend_id: 'claude-code',
+                    model_id: 'claude-sonnet-4-5',
+                    effort: 'high',
+                    permission_profile: 'standard_workspace',
+                    health: { kind: 'ready' as const },
+                  },
+                  {
+                    backend_id: 'codex-acp',
+                    model_id: 'gpt-5-codex',
+                    effort: 'medium',
+                    permission_profile: 'standard_workspace',
+                    health: { kind: 'ready' as const },
+                  },
+                ],
+                tool_permissions: { kind: 'standard_workspace' as const },
+              },
+              {
+                temp_id: 'tmp-bot-2',
+                display_name: `${cleanTitle} Reviewer`,
+                color_token: 'c4',
+                soul_markdown: `# ${cleanTitle} Reviewer\n\nGoal: Verify outputs, edge cases, and quality for ${req.request.prompt.trim()}.`,
+                recommended_slots: [
+                  {
+                    backend_id: 'codex-acp',
+                    model_id: 'gpt-5-codex',
+                    effort: 'medium',
+                    permission_profile: 'read_only',
+                    health: { kind: 'ready' as const },
+                  },
+                ],
+                tool_permissions: { kind: 'read_only' as const },
+              },
+            ]
+          : [
+              {
+                temp_id: 'tmp-bot-1',
+                display_name: cleanTitle,
+                color_token: 'c5',
+                soul_markdown: `# ${cleanTitle}\n\nGoal: ${req.request.prompt.trim()}\n\n- Keep execution concise and deterministic.`,
+                recommended_slots: [
+                  {
+                    backend_id: 'claude-code',
+                    model_id: 'claude-sonnet-4-5',
+                    effort: 'high',
+                    permission_profile: 'standard_workspace',
+                    health: { kind: 'ready' as const },
+                  },
+                  {
+                    backend_id: 'codex-acp',
+                    model_id: 'gpt-5-codex',
+                    effort: 'medium',
+                    permission_profile: 'standard_workspace',
+                    health: { kind: 'ready' as const },
+                  },
+                ],
+                tool_permissions: { kind: 'standard_workspace' as const },
+              },
+            ]
         const partial: AssemblyDraft = {
           draft_id: draftId,
           kind: wantsGroup ? 'group' : 'bot',
-          bots: [
-            {
-              temp_id: 'tmp-bot-1',
-              display_name: wantsGroup ? `${cleanTitle} Lead` : cleanTitle,
-              color_token: 'c5',
-              soul_markdown: `# ${cleanTitle}\n\nGoal: ${req.request.prompt.trim()}\n\n- Keep execution concise and deterministic.`,
-              recommended_slots: [
-                {
-                  backend_id: 'claude-code',
-                  model_id: 'claude-sonnet-4-5',
-                  effort: 'high',
-                  permission_profile: 'standard_workspace',
-                  health: { kind: 'ready' },
-                },
-                {
-                  backend_id: 'codex-acp',
-                  model_id: 'gpt-5-codex',
-                  effort: 'medium',
-                  permission_profile: 'standard_workspace',
-                  health: { kind: 'ready' },
-                },
-              ],
-              tool_permissions: { kind: 'standard_workspace' },
-            },
-          ],
+          bots: draftBots,
           group: wantsGroup
             ? {
                 display_name: cleanTitle,
@@ -1563,7 +1606,7 @@ export class DemoTransport implements HexClient {
                   routing_mode: { kind: 'smart_route', max_active_bots: 2 },
                   max_bot_hops: 3,
                 },
-                member_temp_ids: ['tmp-bot-1'],
+                member_temp_ids: draftBots.map((b) => b.temp_id),
               }
             : null,
           rationale: `Matched ${readyCount} ready local engine(s) with ordered failover.`,

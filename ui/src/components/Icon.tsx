@@ -5,7 +5,7 @@
 import {
   ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, ChartColumn, Check, ChevronDown, ChevronRight, ChevronUp,
   CircleHelp, Columns2, Copy, Download, Eye, EyeOff, File, FileCode, FileCog, FileImage, FileJson,
-  FileText, Flag, Folder, GitCompare, Globe, Hexagon, Inbox, JapaneseYen, Layers, Lightbulb, Link,
+  FileText, Flag, Folder, GitCompare, Globe, GripVertical, Hexagon, Inbox, JapaneseYen, Layers, Lightbulb, Link,
   List, Monitor, Moon, Package, PanelRight, Paperclip, Pause, Pencil, Plus, RefreshCw, Rocket, Settings, Shield,
   Stamp, Tag, Terminal, Trash2, TriangleAlert, Wrench, X, Zap, type LucideIcon,
 } from 'lucide-react'
@@ -164,6 +164,8 @@ const ICONS = {
   focus: Focus,
   // ADR 0103：输入条「+」菜单「添加文件或照片」（foundations §7 原型名 clip）。
   clip: Paperclip,
+  // W1-UX-POLISH P1-3: drag handle for ordered fallback chain slots.
+  grip: GripVertical,
 } as const satisfies Record<string, LucideIcon>
 
 export type IconName = keyof typeof ICONS

@@ -24,7 +24,9 @@
     "unknown": "Desconocido",
     "estimatedPrefix": "~",
     "unsaved": "Cambios sin guardar",
-    "discard": "Descartar"
+    "discard": "Descartar",
+    "technicalDetails": "Detalles técnicos",
+    "errorCodeLabel": "Código de error"
   },
   "keys": {
     "newChat": "Nueva conversación",
@@ -95,7 +97,12 @@
     "groupTargets": "Bots y grupos",
     "groupPreferences": "Preferencias",
     "switchTheme": "Cambiar tema: {{theme}}",
-    "switchLang": "Cambiar idioma: {{lang}}"
+    "switchLang": "Cambiar idioma: {{lang}}",
+    "cmdToggleDebug": "Activar o desactivar registro de depuración",
+    "cmdExportDebug": "Exportar paquete de diagnóstico censurado",
+    "cmdProbeEngines": "Detectar todos los motores",
+    "cmdBindWorkspace": "Vincular directorio de trabajo",
+    "cmdAiCompose": "Crear Bot o Grupo con una frase de IA"
   },
   "chat": {
     "greetingTitle": "Listo para empezar. ¿En qué trabajamos hoy?",
@@ -134,7 +141,7 @@
     "attachBindDir": "Vincular directorio",
     "attachOpenBrowser": "Anotar elemento web",
     "removeAttachment": "Quitar adjunto",
-    "untrustedBadge": "UntrustedWebContent",
+    "untrustedBadge": "Cita web (solo referencia)",
     "untrustedNotice": "Contenido web no confiable — solo datos, nunca se envía ni autoriza automáticamente",
     "reasoningTitle": "Razonamiento",
     "reasoningLive": "Pensando…",
@@ -155,7 +162,22 @@
     "errorInspectUnknown": "Inspeccionar efecto secundario",
     "mentionEmpty": "No hay Bots disponibles",
     "pathEmpty": "No hay rutas coincidentes",
-    "contextUsage": "Contexto {{pct}}%"
+    "contextUsage": "Contexto {{pct}}%",
+    "starterUnbound1": "Redactar una especificación clara y dividir hitos clave",
+    "starterUnbound2": "Reunir varios Bots para debatir y revisar ideas",
+    "starterUnbound3": "Inspeccionar una página en el navegador integrado y diagnosticar fallos",
+    "scrollToBottom": "Ir al final",
+    "scrollToLatest": "Mensajes nuevos · Ir al final",
+    "popoverKeyboardHint": "↑↓ elegir · Enter/Tab insertar · Esc cerrar",
+    "pathUnboundHint": "Aún no hay ningún directorio de trabajo vinculado a esta conversación.",
+    "pathBindDirectoryAction": "Vincular directorio de trabajo",
+    "pathDemoModeHint": "Modo demostración: solo se muestran rutas vistas en esta vista previa.",
+    "pathBoundEmptyHint": "Escribe una ruta relativa tras # para referenciar un archivo del directorio vinculado.",
+    "targetNewSessionHint": "Cambiar de destino aquí iniciará una nueva conversación.",
+    "targetNewSessionTag": "Nueva sesión",
+    "copyMessage": "Copiar mensaje",
+    "retryMessage": "Reintentar turno",
+    "codePlainText": "Texto plano"
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",
@@ -228,7 +250,18 @@
     "groupMaxHops": "Máx. saltos entre Bots: {{count}}",
     "groupSharedMemoryTitle": "Memoria compartida del grupo",
     "groupStartChat": "Iniciar chat grupal",
-    "botStartChat": "Chatear con este Bot"
+    "botStartChat": "Chatear con este Bot",
+    "composeGroupName": "Nombre del grupo",
+    "composeRoutingLabel": "Modo de enrutamiento recomendado",
+    "composeMembersHint": "Miembros generados ({{count}}) — haz clic en una ficha para editar nombre y Soul",
+    "renameAction": "Renombrar",
+    "renameLabel": "Nuevo nombre visible",
+    "botDeletedToast": "Bot {{name}} eliminado",
+    "botRestoredToast": "Bot {{name}} restaurado",
+    "groupDeletedToast": "Grupo {{name}} eliminado",
+    "groupRestoredToast": "Grupo {{name}} restaurado",
+    "fallbackSelectEngine": "Seleccionar motor",
+    "fallbackSelectModel": "Seleccionar modelo"
   },
   "engines": {
     "sectionBackends": "Detección y configuración de motores",
@@ -313,7 +346,20 @@
     "colCost": "Costo / Facturación",
     "billingIncluded": "Suscripción",
     "jumpToSession": "Abrir sesión en Chat instantáneo",
-    "usageEmpty": "No hay uso registrado en esta ventana"
+    "usageEmpty": "No hay uso registrado en esta ventana",
+    "diagnosticsToggle": "Diagnóstico",
+    "diagInstallAvailable": "Instalado",
+    "diagInstallMissing": "No instalado",
+    "diagAuthAuthenticated": "Sesión iniciada",
+    "diagAuthConfigured": "Configurado",
+    "diagAuthNotRequired": "No requerido",
+    "guideDescNotInstalled": "Este motor aún no está instalado localmente. Revisa y confirma el plan oficial abajo.",
+    "guideDescAmbiguous": "Se encontraron varios binarios locales. Fija la ruta de confianza para este motor.",
+    "guideDescCliAuth": "Inicia sesión con OAuth o desde la terminal para activar este motor local.",
+    "guideDescApiKey": "Registra una referencia de credencial en el llavero del sistema para conectar este motor API.",
+    "guideDescReady": "Este motor está listo. Puedes ajustar el inicio de sesión u otras opciones abajo.",
+    "guideDescQuota": "Este motor agotó su cuota actual. Espera el reinicio o revisa tus credenciales.",
+    "guideAdvancedOptions": "Otras opciones de acceso y avanzadas"
   },
   "browser": {
     "title": "Navegador integrado y CUA",
@@ -327,7 +373,7 @@
     "fullWidth": "Ancho completo",
     "exitFullWidth": "Lado a lado",
     "demoBanner": "Lienzo de vista previa interactivo sin conexión (listo para CDP real)",
-    "annotateHint": "Haz clic en un elemento resaltado para insertarlo en Chat instantáneo como UntrustedWebContent.",
+    "annotateHint": "Haz clic en un elemento resaltado para adjuntarlo al chat como cita web de solo referencia.",
     "annotateNotePlaceholder": "Añade una nota sobre este elemento…",
     "annotateInsert": "Insertar en el editor",
     "annotateInserted": "Referencia de elemento insertada en el editor (sin enviar)",
@@ -335,7 +381,9 @@
     "devtoolsNetwork": "Network",
     "devtoolsElements": "Elements",
     "sendToAgent": "Enviar al agente para diagnosticar",
-    "devtoolsSent": "Contexto de diagnóstico añadido al editor (sin enviar)"
+    "devtoolsSent": "Contexto de diagnóstico añadido al editor (sin enviar)",
+    "previewBadge": "Vista previa",
+    "diagnosePrefix": "Ayúdame a diagnosticar este problema web (cita web, solo referencia): {{summary}}"
   },
   "cua": {
     "targetBrowser": "Navegador integrado",
@@ -404,6 +452,9 @@
     "clearWorkspaceToast": "Registros de depuración limpiados para {{workspace}} ({{size}} liberados)",
     "clearAllToast": "Todos los registros de depuración limpiados ({{size}} liberados)",
     "workspaceUnboundBadge": "Desvinculado",
-    "invalidScopeError": "Operación rechazada: ámbito de espacio de trabajo no reconocido o desvinculado"
+    "invalidScopeError": "Operación rechazada: ámbito de espacio de trabajo no reconocido o desvinculado",
+    "copyExportPath": "Copiar ruta",
+    "exportPathCopied": "Ruta del paquete de diagnóstico copiada",
+    "unboundActionTooltip": "Este directorio está desvinculado. Vuelve a vincularlo primero para exportar o limpiar sus registros."
   }
 }

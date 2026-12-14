@@ -1922,8 +1922,17 @@ describe('TauriTransport locked IPC contract & W1W resync/security guardrails', 
       })
     })
     expect(useAppStore.getState().cuaSnapshot?.cua_run_id).toBe('cua-live-99')
-    expect(host.querySelector('[data-cua-state="running_background"]')).not.toBeNull()
+    // Behavior change from W1-UX-POLISH P1-4: when sidecar is open, sidecar top bar exclusively hosts
+    // CUA status (main-area floating capsule is hidden); closing sidecar reveals main-area capsule.
     expect(host.querySelector('[data-sidecar-cua-state="running_background"]')).not.toBeNull()
+    expect(host.querySelector('[data-slot="cua-capsule"]')).toBeNull()
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(false)
+    })
+    expect(host.querySelector('[data-cua-state="running_background"]')).not.toBeNull()
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+    })
 
     // 4. Run finishes and returns to idle zero-snapshot -> capsule & sidecar cleanly return to idle!
     await act(async () => {

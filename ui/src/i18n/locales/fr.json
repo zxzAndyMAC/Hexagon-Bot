@@ -24,7 +24,9 @@
     "unknown": "Inconnu",
     "estimatedPrefix": "~",
     "unsaved": "Modifications non enregistrées",
-    "discard": "Ignorer"
+    "discard": "Ignorer",
+    "technicalDetails": "Détails techniques",
+    "errorCodeLabel": "Code d'erreur"
   },
   "keys": {
     "newChat": "Nouvelle conversation",
@@ -95,7 +97,12 @@
     "groupTargets": "Bots et groupes",
     "groupPreferences": "Préférences",
     "switchTheme": "Changer de thème : {{theme}}",
-    "switchLang": "Changer de langue : {{lang}}"
+    "switchLang": "Changer de langue : {{lang}}",
+    "cmdToggleDebug": "Activer ou désactiver les journaux de débogage",
+    "cmdExportDebug": "Exporter le paquet de diagnostic anonymisé",
+    "cmdProbeEngines": "Détecter tous les moteurs",
+    "cmdBindWorkspace": "Lier un répertoire de travail",
+    "cmdAiCompose": "Créer un Bot ou Groupe en une phrase avec l'IA"
   },
   "chat": {
     "greetingTitle": "Prêt à travailler. Par quoi commençons-nous ?",
@@ -134,7 +141,7 @@
     "attachBindDir": "Lier un dossier",
     "attachOpenBrowser": "Annoter un élément web",
     "removeAttachment": "Retirer la pièce jointe",
-    "untrustedBadge": "UntrustedWebContent",
+    "untrustedBadge": "Citation web (référence uniquement)",
     "untrustedNotice": "Contenu web non fiable — données uniquement, jamais envoyé ni autorisé automatiquement",
     "reasoningTitle": "Raisonnement",
     "reasoningLive": "Réflexion…",
@@ -155,7 +162,22 @@
     "errorInspectUnknown": "Inspecter l'effet secondaire",
     "mentionEmpty": "Aucun Bot disponible",
     "pathEmpty": "Aucun chemin correspondant",
-    "contextUsage": "Contexte {{pct}}%"
+    "contextUsage": "Contexte {{pct}}%",
+    "starterUnbound1": "Rédiger une spécification claire et découper les jalons",
+    "starterUnbound2": "Réunir plusieurs Bots pour explorer et critiquer une idée",
+    "starterUnbound3": "Inspecter une page dans le navigateur intégré et diagnostiquer l'interface",
+    "scrollToBottom": "Revenir en bas",
+    "scrollToLatest": "Nouveaux messages · Revenir en bas",
+    "popoverKeyboardHint": "↑↓ choisir · Entrée/Tab insérer · Échap fermer",
+    "pathUnboundHint": "Aucun répertoire de travail n'est encore lié à cette conversation.",
+    "pathBindDirectoryAction": "Lier un répertoire de travail",
+    "pathDemoModeHint": "Mode démo : seuls les chemins observés dans cette prévisualisation sont proposés.",
+    "pathBoundEmptyHint": "Saisissez un chemin relatif après # pour référencer un fichier du répertoire lié.",
+    "targetNewSessionHint": "Changer de cible ici ouvrira une nouvelle conversation.",
+    "targetNewSessionTag": "Nouvelle session",
+    "copyMessage": "Copier le message",
+    "retryMessage": "Réessayer le tour",
+    "codePlainText": "Texte brut"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -228,7 +250,18 @@
     "groupMaxHops": "Sauts max entre Bots : {{count}}",
     "groupSharedMemoryTitle": "Mémoire partagée du groupe",
     "groupStartChat": "Démarrer une discussion de groupe",
-    "botStartChat": "Discuter avec ce Bot"
+    "botStartChat": "Discuter avec ce Bot",
+    "composeGroupName": "Nom du groupe",
+    "composeRoutingLabel": "Mode de routage recommandé",
+    "composeMembersHint": "Membres générés ({{count}}) — cliquez sur une puce pour modifier le nom et le Soul",
+    "renameAction": "Renommer",
+    "renameLabel": "Nouveau nom affiché",
+    "botDeletedToast": "Bot {{name}} supprimé",
+    "botRestoredToast": "Bot {{name}} restauré",
+    "groupDeletedToast": "Groupe {{name}} supprimé",
+    "groupRestoredToast": "Groupe {{name}} restauré",
+    "fallbackSelectEngine": "Choisir un moteur",
+    "fallbackSelectModel": "Choisir un modèle"
   },
   "engines": {
     "sectionBackends": "Détection et configuration des moteurs",
@@ -313,7 +346,20 @@
     "colCost": "Coût / Facturation",
     "billingIncluded": "Abonnement",
     "jumpToSession": "Ouvrir la session dans Discussion instantanée",
-    "usageEmpty": "Aucune consommation enregistrée sur cette période"
+    "usageEmpty": "Aucune consommation enregistrée sur cette période",
+    "diagnosticsToggle": "Diagnostics",
+    "diagInstallAvailable": "Installé",
+    "diagInstallMissing": "Non installé",
+    "diagAuthAuthenticated": "Connecté",
+    "diagAuthConfigured": "Configuré",
+    "diagAuthNotRequired": "Non requis",
+    "guideDescNotInstalled": "Ce moteur n'est pas encore installé localement. Vérifiez et confirmez le plan officiel ci-dessous.",
+    "guideDescAmbiguous": "Plusieurs binaires locaux ont été détectés. Épinglez le chemin auquel vous faites confiance.",
+    "guideDescCliAuth": "Connectez-vous via OAuth ou le terminal pour activer ce moteur local.",
+    "guideDescApiKey": "Enregistrez une référence du trousseau système pour connecter ce moteur API en toute sécurité.",
+    "guideDescReady": "Ce moteur est prêt. Vous pouvez ajuster la connexion ou les options avancées ci-dessous.",
+    "guideDescQuota": "Le quota de ce moteur est épuisé. Attendez la réinitialisation ou vérifiez votre compte.",
+    "guideAdvancedOptions": "Autres méthodes de connexion et options avancées"
   },
   "browser": {
     "title": "Navigateur intégré et CUA",
@@ -327,7 +373,7 @@
     "fullWidth": "Pleine largeur",
     "exitFullWidth": "Côte à côte",
     "demoBanner": "Canevas d'aperçu interactif hors ligne (prêt pour connexion CDP réelle)",
-    "annotateHint": "Cliquez sur un élément surligné pour l'insérer dans la discussion en tant que UntrustedWebContent.",
+    "annotateHint": "Cliquez sur un élément surligné pour l'insérer dans la discussion en tant que citation web de référence.",
     "annotateNotePlaceholder": "Ajouter une note sur cet élément…",
     "annotateInsert": "Insérer dans la saisie",
     "annotateInserted": "Référence d'élément insérée dans la saisie (non envoyée)",
@@ -335,7 +381,9 @@
     "devtoolsNetwork": "Network",
     "devtoolsElements": "Elements",
     "sendToAgent": "Envoyer à l'agent pour diagnostic",
-    "devtoolsSent": "Contexte de diagnostic ajouté à la saisie (non envoyé)"
+    "devtoolsSent": "Contexte de diagnostic ajouté à la saisie (non envoyé)",
+    "previewBadge": "Aperçu de la page",
+    "diagnosePrefix": "Aidez-moi à diagnostiquer ce problème web (citation web, référence uniquement) : {{summary}}"
   },
   "cua": {
     "targetBrowser": "Navigateur intégré",
@@ -404,6 +452,9 @@
     "clearWorkspaceToast": "Journaux de débogage effacés pour {{workspace}} ({{size}} libérés)",
     "clearAllToast": "Tous les journaux de débogage effacés ({{size}} libérés)",
     "workspaceUnboundBadge": "Délié",
-    "invalidScopeError": "Opération refusée : identifiant d'espace de travail non reconnu ou délié"
+    "invalidScopeError": "Opération refusée : identifiant d'espace de travail non reconnu ou délié",
+    "copyExportPath": "Copier le chemin",
+    "exportPathCopied": "Chemin du paquet de diagnostic copié",
+    "unboundActionTooltip": "Ce répertoire est dissocié. Liez-le à nouveau avant d'exporter ou de vider ses journaux."
   }
 }

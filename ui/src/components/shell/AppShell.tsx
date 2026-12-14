@@ -14,7 +14,6 @@ import {
   SIDECAR_DEFAULT_WIDTH,
   SIDECAR_MIN_WIDTH,
 } from '@/layout'
-import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
 import { Icon, type IconName } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -22,7 +21,6 @@ import { Input } from '@/components/ui/input'
 import { Dot } from '@/components/ui/dot'
 import { Progress } from '@/components/ui/progress'
 import { ResizeHandle } from '@/components/ui/resize-handle'
-import { NativeSelect } from '@/components/ui/native-select'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { BrowserCuaSidecar } from '@/components/views/BrowserCuaSidecar'
@@ -37,7 +35,7 @@ const NAV_ITEMS: { id: MainView; icon: IconName; labelKey: string; action: 'view
 ]
 
 export function AppShell({ children }: { children: ReactNode }) {
-  const { t, i18n } = useTranslation()
+  const { t } = useTranslation()
   const activeView = useAppStore((s) => s.activeView)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const sidebarWidth = useAppStore((s) => s.sidebarWidth)
@@ -56,6 +54,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const settingsOpen = useAppStore((s) => s.settingsOpen)
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
   const debugLoggingEnabled = useAppStore((s) => Boolean(s.debugLogStatus?.enabled))
+  const cuaAnnouncement = useAppStore((s) => s.cuaAnnouncement)
 
   const sessions = useAppStore((s) => s.sessions)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
@@ -374,23 +373,6 @@ export function AppShell({ children }: { children: ReactNode }) {
             >
               <Icon name="settings" size={15} />
             </IconButton>
-
-            {!sidebarCollapsed && (
-              <div className="ml-auto w-[76px]">
-                <NativeSelect
-                  aria-label={t('lang.label')}
-                  value={(i18n.language as Locale) || 'en'}
-                  onChange={(e) => void setLang(e.target.value as Locale)}
-                  className="h-7 px-1.5 text-[11.5px]"
-                >
-                  {SUPPORTED.map((loc) => (
-                    <option key={loc} value={loc}>
-                      {LOCALE_LABELS[loc]}
-                    </option>
-                  ))}
-                </NativeSelect>
-              </div>
-            )}
           </div>
         </div>
       </aside>
@@ -428,6 +410,11 @@ export function AppShell({ children }: { children: ReactNode }) {
         onToggle={toggleSidebar}
       />
 
+      {/* Single shell-level assertive live region for CUA announcements regardless of sidecar state */}
+      <div role="status" aria-live="assertive" className="sr-only" data-cua-live>
+        {cuaAnnouncement}
+      </div>
+
       {/* Center Workspace (>= 480px unless sidecar is full-width) */}
       {!(sidecarOpen && sidecarFullWidth) && (
         <main
@@ -435,10 +422,12 @@ export function AppShell({ children }: { children: ReactNode }) {
           className="relative flex h-full min-w-[480px] flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
           style={{ ['--col-w' as string]: sidecarOpen ? '560px' : '720px' }}
         >
-          {/* Floating Non-Preemptive CUA Capsule */}
-          <div className="pointer-events-none absolute top-3 right-4 z-[19] max-w-[min(520px,calc(100%-32px))]">
-            <CuaStatusCapsule />
-          </div>
+          {/* Floating Non-Preemptive CUA Capsule (P1-4: hidden when sidecar is open so sidecar top bar exclusively hosts CUA chrome) */}
+          {!sidecarOpen && (
+            <div className="pointer-events-none absolute top-3 right-4 z-[19] max-w-[min(520px,calc(100%-32px))]">
+              <CuaStatusCapsule />
+            </div>
+          )}
           {children}
         </main>
       )}
