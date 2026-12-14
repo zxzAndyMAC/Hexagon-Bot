@@ -9,3 +9,6 @@ hex-core = { path = "../hex-core" }
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3.27.0"
