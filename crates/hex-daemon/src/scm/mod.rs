@@ -59,7 +59,8 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = command(path);
     // hooksPath alone cannot suppress configuration-based hooks. Deny
     // mutations in their presence until an approved executor handles them.
-    if matches!(args.first(), Some(&"switch" | &"worktree" | &"status")) && !args.contains(&"list")
+    if matches!(args.first(), Some(&"switch" | &"worktree" | &"status"))
+        && !args.starts_with(&["worktree", "list"])
     {
         let config = command(path)
             .args([
@@ -111,11 +112,13 @@ struct State {
 pub(crate) struct Registry {
     state: Mutex<State>,
     reaper: Mutex<()>,
+    pub(crate) admission: std::sync::RwLock<()>,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
             reaper: Mutex::new(()),
+            admission: Default::default(),
             state: Mutex::new(State {
                 ids: HashMap::new(),
                 leases: WorktreeLeaseManager::new(uuid()),
@@ -128,6 +131,7 @@ pub struct Checkout {
     path: PathBuf,
     identity: String,
     generation: String,
+    session_generation: u64,
     subject: Uuid,
     spec: WorktreeSpec,
 }
@@ -191,6 +195,7 @@ impl<'a> Worktrees<'a> {
         {
             return Err(Error::Denied);
         }
+        let session_generation = self.gate.local_generation(self.session)?;
         let selection = self.gate.select(self.session, text(path)?)?;
         let id = selection.id()?.clone();
         let scope = WorkspaceScopeId::from_digest(
@@ -240,12 +245,14 @@ impl<'a> Worktrees<'a> {
             identity,
             generation,
             subject: self.session.subject(),
+            session_generation,
             spec,
         })
     }
     fn verify(&self, c: &Checkout) -> Result<()> {
         self.local()?;
         if c.subject != self.session.subject()
+            || self.gate.local_generation(self.session)? != c.session_generation
             || c.path.canonicalize()? != c.path
             || workspace::fingerprint(&c.path)? != c.identity
             || WorkspaceScope::resolve(Some(&c.path))?
@@ -300,13 +307,28 @@ impl<'a> Worktrees<'a> {
     fn busy(&self, c: &Checkout) -> Result<bool> {
         let dir = c.identity.clone();
         let scope = format!("git-{}", c.spec.common_dir_id());
-        self.db.db.call(move|db|{
- let native:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN turns t ON s.id=t.session_id
- LEFT JOIN workspace_native n ON n.session=s.id WHERE s.workspace_scope_id=? AND (n.directory IS NULL OR n.directory=?)
- AND (t.status='running' OR EXISTS(SELECT 1 FROM effects e WHERE e.turn_id=t.id AND e.status='OutcomeUnknown')
- OR EXISTS(SELECT 1 FROM cleanup_barriers b WHERE b.session_id=s.id)))",params![scope,dir],|r|r.get(0))?;
- Ok(native)
- })
+        self.db.db.call(move |db| {
+            let native: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN turns t ON s.id=t.session_id
+                 LEFT JOIN workspace_native n ON n.session=s.id
+                 WHERE s.workspace_scope_id=? AND (n.directory IS NULL OR n.directory=?)
+                 AND (t.status='running'
+                   OR EXISTS(SELECT 1 FROM effects e WHERE e.turn_id=t.id AND e.status='OutcomeUnknown')
+                   OR EXISTS(SELECT 1 FROM cleanup_barriers b WHERE b.session_id=s.id)
+                   OR EXISTS(SELECT 1 FROM resume_checkpoints c WHERE c.turn=t.id AND c.operation='approval'
+                             AND c.state IN ('review','queued'))))",
+                params![scope,dir], |r| r.get(0),
+            )?;
+            if native || !db.table_exists(None,"wire_records")? { return Ok(native) }
+            // Public wire sessions have a scope, never a path capability.
+            // Conservatively protect the whole common directory for these.
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM wire_records r JOIN workspace_sessions s ON r.id=s.id
+                 JOIN workspace_bindings b USING(generation)
+                 WHERE b.scope=? AND r.kind='SessionSummary' AND json_extract(r.body,'$.is_running'))",
+                [scope], |r|r.get(0),
+            )?)
+        })
     }
     // serialize preflight and lease acquisition. The core precheck tests
     // can_acquire(delete), so it must run BEFORE acquiring our own delete lease.
@@ -317,6 +339,12 @@ impl<'a> Worktrees<'a> {
         check: Option<ReclaimPrecheck>,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        let _exclusive = self
+            .db
+            .scm
+            .admission
+            .try_write()
+            .map_err(|_| Error::Denied)?;
         let mut st = self.state()?;
         self.verify(c)?;
         let id = c.spec.worktree_id();

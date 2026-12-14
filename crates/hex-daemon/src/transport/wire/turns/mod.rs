@@ -50,6 +50,17 @@ impl Engine {
                     match msg {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Ok((cmd, response)) => {
+                            // Acquire outside the SQLite actor. A checkout mutation
+                            // may itself be waiting on a read from that actor.
+                            let _admission = if matches!(cmd, C::SendMessage { .. }) {
+                                let Ok(guard) = store.scm.admission.try_read() else {
+                                    let _ = response.send(Err(Error::Denied));
+                                    continue;
+                                };
+                                Some(guard)
+                            } else {
+                                None
+                            };
                             let mut staged = lanes.clone();
                             let result = store
                                 .db

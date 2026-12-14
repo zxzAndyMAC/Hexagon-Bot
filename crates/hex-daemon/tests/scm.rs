@@ -221,3 +221,42 @@ fn hook_approval_is_single_use_and_rechecks_inventory() -> Test {
     ));
     Ok(())
 }
+
+use proptest::{prelude::*, test_runner::RngSeed};
+proptest! {
+ #![proptest_config(ProptestConfig{cases:10,rng_seed:RngSeed::Fixed(0x1515_2026_1214),failure_persistence:None,..Default::default()})]
+ #[test]
+ fn any_live_gate_prevents_tombstone_and_rotating_session_invalidates_directory(
+ bit in 0..5usize, count in 1..=u32::MAX
+ ){
+ use hex_core::scm_worktree::{ReclaimPrecheck,GitMutationKind::*};
+ let d=tempfile::tempdir()?;
+ let root=d.path().canonicalize()?;
+ let main=root.join("repo");
+ repo(&main).map_err(|_|TestCaseError::fail("repo"))?;
+ let db=Store::open(&root)?;
+ let (gate,s)=host()?;
+ let git=db.worktrees(&gate,&s);
+ let shared=git.select(&main)?;
+ let guard=git.turn(&shared)?;
+ for op in [CheckoutBranch,Rebase,Reset,Rollback]{
+ prop_assert!(git.check_mutation(&shared,op).is_err());
+ }
+ drop(guard);
+ let path=root.join("trees/topic");
+ git.create(&shared,&path,"topic")?;
+ let c=git.select(&path)?;
+ let mut live=ReclaimPrecheck::default();
+ match bit{
+ 0=>live.active_turns=count,
+ 1=>live.pending_write_effects=count,
+ 2=>live.lock_holding_subprocesses=count,
+ 3=>live.unsaved_approvals=count,
+ _=>live.is_symlink_target=true,
+ }
+ prop_assert!(git.reclaim(&c,live).is_err());
+ gate.rotate(&s)?;
+ prop_assert!(git.list(&c).is_err());
+ prop_assert!(path.exists());
+ }
+}

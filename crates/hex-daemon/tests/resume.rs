@@ -117,3 +117,36 @@ fn commands_with_same_action_across_turns_are_distinct() -> Test {
     db.receipt(b, key, [8; 32])?;
     Ok(())
 }
+
+use proptest::{prelude::*, test_runner::RngSeed};
+proptest! {
+ #![proptest_config(ProptestConfig{cases:24,rng_seed:RngSeed::Fixed(0x1500_2026_1214),failure_persistence:None,..Default::default()})]
+ #[test]
+ fn one_claim_across_racing_producers_and_repeated_boot(
+ clients in 2..7usize, stops in prop::bool::ANY, unknown in prop::bool::ANY, boots in 1..4usize
+ ){
+ let d=tempfile::tempdir()?;
+ let db=Store::open(d.path())?;
+ let f=start(&db)?;
+ let key=ActionId::fresh();
+ let barrier=std::sync::Barrier::new(clients);
+ let winners=std::thread::scope(|pool|{
+ let tasks=(0..clients).map(|_|pool.spawn(||{
+ barrier.wait();
+ db.queue_note(f,key,"once").is_ok()
+ })).collect::<Vec<_>>();
+ tasks.into_iter().map(|t|t.join().unwrap_or(false) as usize).sum::<usize>()
+ });
+ prop_assert_eq!(winners,1);
+ if unknown{db.intent(f,ActionId::fresh())?}
+ if stops{db.cancel(f)?}
+ drop(db);
+ for _ in 0..boots{
+ let db=Store::open(d.path())?;
+ let count=db.since(f.session,0)?.iter().filter(|e|e.body=="once").count();
+ prop_assert_eq!(count,usize::from(!stops&&!unknown));
+ let expected=if stops{(S::Cancelled,0)}else if unknown{(S::Review,0)}else{(S::Completed,1)};
+ prop_assert_eq!(db.recovery(f,key)?,expected);
+ }
+ }
+}

@@ -162,6 +162,7 @@ impl Store {
         })
     }
     pub fn begin(&self, session: SessionId, bot: BotId) -> Result<Fence> {
+        let _admission = self.scm.admission.try_read().map_err(|_| Error::Denied)?;
         self.db.write(move |db| {
             let backend = db.query_row(
                 "SELECT backend_id FROM fallback_slots JOIN bots b ON

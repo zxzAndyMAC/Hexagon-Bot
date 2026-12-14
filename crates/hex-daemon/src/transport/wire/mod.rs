@@ -363,6 +363,12 @@ impl Kernel {
                 return Ok(A::ComposerDraftCancelled { draft_id });
             }
             C::UnbindWorkspace { workspace_scope_id } => {
+                let _grant = self
+                    .store
+                    .scm
+                    .admission
+                    .try_read()
+                    .map_err(|_| Error::Denied)?;
                 let _native = self.native.barrier.write().map_err(|_| Error::Denied)?;
                 let scope = workspace_scope_id.clone();
                 let _guard = self.logs.binding_change(None)?;
