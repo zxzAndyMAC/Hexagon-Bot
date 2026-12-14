@@ -460,3 +460,44 @@ fn usage_keeps_late_cost_on_original_request_and_rejects_scope_drift() {
     assert_eq!(meter.ledger().uncertain_records().len(), 1);
     assert_eq!(meter.ledger().total_output_tokens(), 6);
 }
+
+#[test]
+fn request_effects_keep_wall_clock_and_reconciliation_out_of_window() {
+    let mut g = Generation::new(0);
+    let mut delta = request("direct");
+    g.effect(
+        hex_core::LogicalTime::new(100),
+        &hex_core::DomainEffect::EmitVisibleText {
+            epoch: delta.attempt_epoch,
+            text: "hi".into(),
+        },
+    );
+    delta.basis = Basis::Cumulative;
+    delta.counts.output = Some(4);
+    g.effect(
+        at(1),
+        &hex_core::DomainEffect::RecordUsage {
+            delta: Box::new(delta.clone()),
+            late_fenced: false,
+        },
+    );
+    g.effect(
+        at(2),
+        &hex_core::DomainEffect::RecordUsage {
+            delta: Box::new(delta.clone()),
+            late_fenced: true,
+        },
+    );
+    delta.origin = UsageEventOrigin::Reconcile;
+    delta.counts.output = Some(80);
+    g.record_usage(at(2), &delta);
+    assert_eq!(g.metrics().window_tok_s, None);
+    delta.origin = UsageEventOrigin::Live;
+    delta.basis = Basis::Final;
+    delta.counts.output = Some(18);
+    g.record_usage(at(3), &delta);
+    assert_eq!(g.metrics().window_tok_s, Some(7.0));
+    assert_eq!(g.metrics().ttft_ms, Some(100));
+    g.record(4100, Phase::Stop);
+    assert_eq!(g.metrics().window_tok_s, None);
+}
