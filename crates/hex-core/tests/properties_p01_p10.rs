@@ -605,9 +605,21 @@ proptest! {
         let bearer = format!("Bearer{ws}{secret_val}");
         prop_assert!(redactor.inspect(&bearer).is_err());
 
-        // Escaped JSON credential assignments are always rejected
+        // Escaped JSON & CamelCase JSON credential assignments are always rejected
         let escaped_json = format!(r#"{{\"api_key\": \"{secret_val}\"}}"#);
         prop_assert!(redactor.inspect(&escaped_json).is_err());
+        let camel_json = format!(r#"{{"accessToken": "{secret_val}"}}"#);
+        prop_assert!(redactor.inspect(&camel_json).is_err());
+
+        // Multiline YAML block scalars never leak in redact_for_diagnostic
+        let yaml_block = format!("api-key: |\n  {secret_val}");
+        prop_assert!(redactor.inspect(&yaml_block).is_err());
+        let diag = redactor.redact_for_diagnostic(&yaml_block);
+        prop_assert!(!diag.contains(&secret_val));
+
+        // CJK punctuation adjacent to URL secrets never bypasses inspection
+        let cjk_url = format!("请勿泄露：https://app.example.com/cb?a=1;b=2&{frag_key}={secret_val}");
+        prop_assert!(redactor.inspect(&cjk_url).is_err());
 
         // Arbitrary Unicode never panics inspect or inspect_bytes
         let _ = redactor.inspect(&any_unicode);
