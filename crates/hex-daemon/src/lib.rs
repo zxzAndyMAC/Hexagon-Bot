@@ -2,14 +2,7 @@
 
 //! Hexagon daemon orchestration shell.
 
-pub mod auth {
-    use hex_core::SecretHandle;
-
-    #[must_use]
-    pub fn has_handle(handle: &SecretHandle) -> bool {
-        !handle.key_id().is_empty()
-    }
-}
+pub mod auth;
 
 pub mod codec {
     use hex_protocol::{
@@ -33,42 +26,37 @@ pub mod codec {
     }
 }
 
-pub mod memory {
-    use hex_core::SessionId;
+pub mod memory;
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct MemoryScope {
-        pub session_id: SessionId,
-    }
+pub mod platform;
+
+pub mod store;
+
+pub mod transport;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("storage error")]
+    Database(#[from] rusqlite::Error),
+    #[error("I/O error")]
+    Io(#[from] std::io::Error),
+    #[error("I/O deadline expired")]
+    Timeout,
+    #[error("stream closed")]
+    Eof,
+    #[error("writer stopped")]
+    Stopped,
+    #[error("invalid request")]
+    Invalid,
+    #[error("stale attempt")]
+    Stale,
+    #[error("chain exhausted")]
+    Exhausted,
+    #[error("authorization denied")]
+    Denied,
+    #[error("unresolved write")]
+    OutcomeUnknown,
 }
-
-pub mod platform {
-    use hex_agent::AgentError;
-    use hex_browser::BrowserError;
-    use hex_cua::CuaError;
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum PlatformError {
-        Agent(AgentError),
-        Browser(BrowserError),
-        Cua(CuaError),
-    }
-}
-
-pub mod store {
-    use hex_telemetry::QuotaSnapshot;
-
-    #[must_use]
-    pub fn is_authoritative(snapshot: &QuotaSnapshot) -> bool {
-        snapshot.authoritative
-    }
-}
-
-pub mod transport {
-    use hex_protocol::PROTOCOL_VERSION;
-
-    #[must_use]
-    pub const fn protocol_version() -> u32 {
-        PROTOCOL_VERSION
-    }
-}
+pub type Result<T> = std::result::Result<T, Error>;
+pub mod ids;
+pub mod telemetry_store;
