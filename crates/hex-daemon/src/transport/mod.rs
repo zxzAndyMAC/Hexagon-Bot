@@ -547,6 +547,26 @@ pub fn serve_live(root: &Path, key: [u8; 32], synthetic: Option<&[u8]>) -> Resul
         Some(LiveSource::Live(providers)),
     )
 }
+/// Instrument only the numeric loopback transport. No account, native
+/// executable or Keychain policy is available on this test launcher.
+pub use wire::{LoopbackControls, LoopbackStage};
+pub fn serve_observed_loopback(
+    root: &Path,
+    key: [u8; 32],
+    data: &[u8],
+    controls: LoopbackControls,
+) -> Result<()> {
+    let providers = wire::Providers::observed(key, data, controls)?;
+    serve_configured(
+        root,
+        key,
+        None,
+        Box::new(crate::platform::Protected),
+        || true,
+        Default::default(),
+        Some(LiveSource::Live(providers)),
+    )
+}
 enum LiveSource {
     Socket(UnixStream),
     Live(wire::Providers),

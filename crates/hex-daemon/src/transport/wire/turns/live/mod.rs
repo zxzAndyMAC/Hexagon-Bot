@@ -69,23 +69,26 @@ impl Workers {
         let session_id = session.clone();
         let turn_id = id.clone();
         let ack = rt.store.db.write(move |db| {
-            let active = Active::get(db, &turn_id)?;
+            let mut active = Active::get(db, &turn_id)?;
             require(
                 active.session_id == session_id
                     && active.summary.state != TurnState::PausedUnknownSideEffect,
             )?;
+            if active.preserve_terminal(db)? {
+                return Ok(None);
+            }
             active.cancelled(db)?;
-            Ok(A::TurnCancelAck {
+            Ok(Some(A::TurnCancelAck {
                 session_id,
                 turn_id,
                 cleanup: ProcessCleanupStatus::Unknown,
-            })
+            }))
         })?;
         if let Some((token, _)) = self.0.get(id) {
             token.cancel()
         }
         rt.changes.notify();
-        Ok(ack)
+        ack.ok_or(Error::OutcomeUnknown)
     }
     pub(super) fn start(&mut self, rt: Runtime, lane: Lane) {
         let id = lane.active.turn_id.clone();
@@ -116,7 +119,15 @@ impl Runtime {
         let _ = self.store.db.write(move |db| {
             let saved = Active::get(db, &lane.active.turn_id)?;
             require(saved.summary.state != TurnState::PausedUnknownSideEffect)?;
+            // The revoker owns the cancellation terminal once Closing wins.
+            let session = SessionSummary::get(db, &saved.session_id)?;
+            if let Some(id) = session.workspace.scope_id() {
+                admission::check_bind(db, id)?;
+            }
             lane.active = saved;
+            if lane.active.preserve_terminal(db)? {
+                return Ok(());
+            }
             lane.failed(db, ErrorCode::BackendUnavailable)
         });
         self.changes.notify();
@@ -132,6 +143,7 @@ struct Host {
     run: core::UuidV7,
     request_id: core::RequestId,
     dispatched: bool,
+    lease: Option<admission::Lease>,
     through: SafeU64,
     verifier: core::PlatformHandleVerifier,
     issuer: core::PlatformHandleIssuer,
@@ -175,6 +187,7 @@ impl Host {
             run: uid(),
             request_id: core::RequestId::from_uuid(uid()),
             dispatched: false,
+            lease: None,
             through: SafeU64::ZERO,
             issuer,
             verifier,
@@ -411,6 +424,7 @@ impl Host {
             .open_live(self, driver.as_ref(), spec, attr, token)
             .map_err(|_| Error::Denied)?
             .run_blocking(&mut observed);
+        self.lease.take();
         if native {
             let group = self.token.group_exit().ok_or(Error::OutcomeUnknown)?;
             require(

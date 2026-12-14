@@ -222,3 +222,20 @@ fn review_osc_invalid_escape_recovers_and_limits_whole_frames() {
         }
     }
 }
+
+#[test]
+fn revision_invalid_double_escape_st_preserves_visible_suffix() {
+    let raw = b"\x1b]7501;state=done\x1b\x1b\\visible\x1b]7501;state=working\x07";
+    for size in 1..=raw.len() {
+        let mut decoder = Decoder::default();
+        let mut events = vec![];
+        let mut text = vec![];
+        for part in raw.chunks(size) {
+            let frame = decoder.feed(part, LogicalTime::new(1));
+            events.extend(frame.events);
+            text.extend(frame.text);
+        }
+        assert_eq!(text, b"visible");
+        assert!(matches!(events.as_slice(),[Event::Status(s)] if s.state=="working"));
+    }
+}

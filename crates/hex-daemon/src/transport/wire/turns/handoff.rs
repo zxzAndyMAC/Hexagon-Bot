@@ -462,23 +462,27 @@ impl Lane {
 // excluding raw reasoning, receipts and messages addressed to another member.
 pub(super) fn history(db: &Connection, lane: &Lane) -> Result<(u64, String)> {
     let a = &lane.active;
-    let s = SessionSummary::get(db, &a.session_id)?;
-    let mut q =
-        db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC LIMIT 128")?;
+    visible_history(db, &a.session_id, &a.summary.bot_id)
+}
+pub(super) fn visible_history(
+    db: &Connection,
+    session: &SessionId,
+    bot: &BotId,
+) -> Result<(u64, String)> {
+    let s = SessionSummary::get(db, session)?;
+    let mut q = db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC")?;
     let mut lines = vec![];
     let mut bytes = 0;
     let mut own = false;
-    for row in q.query_map([a.session_id.as_str()], |r| r.get(0))? {
+    for row in q.query_map([session.as_str()], |r| r.get(0))? {
         let entry: TimelineEntry = decode(row?)?;
         let text = match entry.kind {
-            TimelineEntryKind::AssistantMessage { bot_id, text, .. }
-                if bot_id == a.summary.bot_id =>
-            {
+            TimelineEntryKind::AssistantMessage { bot_id, text, .. } if &bot_id == bot => {
                 own = true;
                 format!("assistant {text}")
             }
             TimelineEntryKind::UserMessage { text, mentions, .. }
-                if own && (mentions.is_empty() || mentions.contains(&a.summary.bot_id)) =>
+                if own && (mentions.is_empty() || mentions.contains(bot)) =>
             {
                 own = false;
                 format!("user {text}")
@@ -487,8 +491,10 @@ pub(super) fn history(db: &Connection, lane: &Lane) -> Result<(u64, String)> {
             _ => continue,
         };
         bytes += text.len() + 1;
-        if bytes > 8192 {
-            break;
+        // Do not acknowledge a prefix when any visible exchange would be
+        // missing. Reserve space for identity, goal and transport framing.
+        if bytes > 96 * 1024 {
+            return Err(Error::Exhausted);
         }
         lines.push(text);
     }

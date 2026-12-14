@@ -35,6 +35,7 @@ struct Mock {
     model: String,
     api: Protocol,
     address: SocketAddr,
+    verified_until_ms: Option<u64>,
     composer: bool,
 }
 #[derive(Deserialize)]
@@ -51,7 +52,7 @@ struct Grant {
 }
 enum Binding {
     Native(NativeProfile),
-    Loopback(SocketAddr),
+    Loopback(SocketAddr, Option<u64>),
     Https(String, Uuid, u64),
 }
 pub(in crate::transport) struct Route {
@@ -62,7 +63,21 @@ pub(in crate::transport) struct Route {
     pub api: Api,
     binding: Binding,
 }
+#[derive(Clone, Copy, Debug)]
+pub enum LoopbackStage {
+    Claimed,
+    Dequeued,
+    Admitted,
+    Closing,
+    Manual,
+}
+pub struct LoopbackControls {
+    pub clock: Arc<std::sync::atomic::AtomicU64>,
+    pub hook: Arc<dyn Fn(LoopbackStage) -> Result<()> + Send + Sync>,
+}
 struct Policy {
+    registry: admission::Registry,
+    controls: Option<LoopbackControls>,
     gate: AuthGate,
     session: Session,
     routes: Vec<Route>,
@@ -85,7 +100,7 @@ impl Providers {
                     pool: m.id.to_string(),
                     composer: m.composer,
                     api: m.api.api(),
-                    binding: Binding::Loopback(m.address),
+                    binding: Binding::Loopback(m.address, m.verified_until_ms),
                 });
             }
         } else {
@@ -117,6 +132,8 @@ impl Providers {
             parse::<core::BackendId>(r.id.as_str())?;
         }
         Ok(Self(Some(Arc::new(Policy {
+            registry: Default::default(),
+            controls: None,
             gate,
             session,
             routes,
@@ -167,7 +184,7 @@ impl Providers {
                 gate.consume(session, scope, Op::Run, run)?;
                 return Ok(Transport::Native(install));
             }
-            Binding::Loopback(address) => {
+            Binding::Loopback(address, _) => {
                 guard.extend_from_slice(b"fixture-only-canary");
                 HttpBinding::loopback(r.api, *address)
             }
@@ -264,6 +281,8 @@ impl Providers {
         let proof = crate::auth::AppKey::new(key).prove(challenge.bytes());
         let session = gate.accept(challenge, &proof)?;
         Ok(Self(Some(Arc::new(Policy {
+            registry: Default::default(),
+            controls: None,
             gate,
             session,
             routes: vec![Route {
@@ -292,7 +311,7 @@ impl Route {
                 Ready::Ready,
                 core::ProtocolAxis::Unknown,
             )),
-            Binding::Loopback(_) => {
+            Binding::Loopback(..) => {
                 Ok((Auth::NotRequired, Ready::Ready, core::ProtocolAxis::Unknown))
             }
             _ => Err(Error::Denied),
@@ -304,7 +323,7 @@ impl Route {
                 Ok(e) => (AuthState::Authenticated, Some(e.version)),
                 Err(_) => (AuthState::Unknown, None),
             },
-            Binding::Loopback(_) => (AuthState::NotRequired, None),
+            Binding::Loopback(..) => (AuthState::NotRequired, None),
             Binding::Https(..) if self.readiness().is_ok() => (AuthState::Authenticated, None),
             _ => (AuthState::Unknown, None),
         }
@@ -312,7 +331,7 @@ impl Route {
     pub(super) fn draft_source(&self) -> Result<hex_agent::live::DraftSource> {
         use hex_agent::live::DraftSource;
         match self.binding {
-            Binding::Loopback(_) => Ok(DraftSource::Fixture),
+            Binding::Loopback(..) => Ok(DraftSource::Fixture),
             Binding::Https(..) => Ok(DraftSource::Https(self.api)),
             Binding::Native(_) => Err(Error::Denied),
         }
@@ -334,5 +353,55 @@ impl Providers {
             .gate
             .issue(&p.session, scope, Op::Read, Duration::from_secs(1))?;
         p.gate.consume(&p.session, scope, Op::Read, token)
+    }
+}
+
+impl Providers {
+    pub(in crate::transport) fn observed(
+        key: [u8; 32],
+        data: &[u8],
+        controls: LoopbackControls,
+    ) -> Result<Self> {
+        let mut p = Self::load(key, Some(data))?;
+        Arc::get_mut(p.0.as_mut().ok_or(Error::Denied)?)
+            .ok_or(Error::Denied)?
+            .controls = Some(controls);
+        Ok(p)
+    }
+    pub(in crate::transport::wire) fn observe(&self, stage: LoopbackStage) -> Result<()> {
+        if let Some(c) = self.0.as_ref().and_then(|p| p.controls.as_ref()) {
+            (c.hook)(stage)?;
+        }
+        Ok(())
+    }
+}
+
+impl Providers {
+    pub(super) fn registry(&self) -> Option<&admission::Registry> {
+        self.0.as_ref().map(|p| &p.registry)
+    }
+    pub(super) fn binding_stamp(&self, id: &BackendId) -> Result<String> {
+        let r = self.route(id).ok_or(Error::Denied)?;
+        let descriptor = match &r.binding {
+            Binding::Https(url, key, until) => json(&("https", url, key, until))?,
+            Binding::Loopback(addr, until) => json(&("fixture", addr, until))?,
+            Binding::Native(p) => json(&("native", p.pin, &p.approved_version))?,
+        };
+        let data = json(&(descriptor, &r.model, &r.pool, r.composer, r.api as u8))?;
+        Ok(core::sha256(data.as_bytes()).to_hex())
+    }
+    pub(super) fn valid_now(&self, id: &BackendId) -> Result<()> {
+        let r = self.route(id).ok_or(Error::Denied)?;
+        match &r.binding {
+            Binding::Https(_, _, until) => require(now()?.get() < *until),
+            Binding::Loopback(_, Some(until)) => {
+                let current = match self.0.as_ref().and_then(|p| p.controls.as_ref()) {
+                    Some(c) => c.clock.load(std::sync::atomic::Ordering::SeqCst),
+                    None => now()?.get(),
+                };
+                require(current < *until)
+            }
+            _ => Ok(()),
+        }
     }
 }

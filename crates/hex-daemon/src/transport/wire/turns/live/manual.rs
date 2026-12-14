@@ -68,6 +68,9 @@ impl Workers {
             // Cancel only this transport. The fresh token is already reachable
             // by an immediately following workspace revoke or CancelTurn.
             std::mem::take(&mut *token).cancel();
+            drop(token);
+            drop(mailbox);
+            rt.providers.observe(LoopbackStage::Manual)?;
             return Ok(true);
         }
         Ok(false)

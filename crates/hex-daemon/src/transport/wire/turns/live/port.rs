@@ -29,6 +29,15 @@ impl AgentHostPort for Host {
             && self.bound.as_ref().is_none_or(|x| x == f)
             && f.token.epoch == self.lane.state.epoch()
             && f.token.turn_id == self.lane.state.turn_id()
+            && (!self.dispatched
+                || (self.lease.as_ref().is_none_or(admission::Lease::admit)
+                    && self.rt.providers.observe(LoopbackStage::Admitted).is_ok()
+                    && !self.token.is_cancelled()
+                    && self
+                        .rt
+                        .providers
+                        .valid_now(&self.lane.active.summary.backend_id)
+                        .is_ok()))
     }
     fn claim_start(&mut self, s: &agent::OpenSpec) -> agent::Result<()> {
         if self.bound.is_some()
@@ -42,13 +51,17 @@ impl AgentHostPort for Host {
         let lane = self.lane.clone();
         let run = self.run.to_string();
         let grant = self.grant().map_err(|_| Denied)?;
-        self.rt
+        let providers = self.rt.providers.clone();
+        let cancel = self.token.clone();
+        self.lease = self
+            .rt
             .store
             .db
             .write(move |db| {
                 grant.advance(db, &lane, "reserved", "claimed")?;
+                let lease = providers.register(db, &lane, grant.request.clone(), cancel)?;
                 if lane.draft.is_some() {
-                    return Ok(());
+                    return Ok(lease);
                 }
                 require(
                     db.execute(
@@ -62,7 +75,8 @@ impl AgentHostPort for Host {
                 AND command=(SELECT command FROM live_starts WHERE run=?)",
                         [run],
                     )? == 1,
-                )
+                )?;
+                Ok(lease)
             })
             .map_err(|_| Denied)?;
         self.bound = Some(s.fence.clone());
@@ -142,6 +156,10 @@ impl LiveHost for Host {
             let lane = self.lane.clone();
             let grant = self.grant().map_err(|_| Denied)?;
             let cancel = self.token.clone();
+            self.rt
+                .providers
+                .observe(LoopbackStage::Claimed)
+                .map_err(|_| Denied)?;
             let phase = if self.dispatched {
                 "dispatched"
             } else {
@@ -161,6 +179,10 @@ impl LiveHost for Host {
                 return Err(Denied);
             }
             self.dispatched = true;
+            self.rt
+                .providers
+                .observe(LoopbackStage::Dequeued)
+                .map_err(|_| Denied)?;
         }
         Ok(self.queue.pop_front())
     }

@@ -209,7 +209,7 @@ use std::{
     io::{Read, Write},
     os::{fd::AsFd, unix::net::UnixStream},
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 #[derive(Default, Clone)]
 pub(in crate::transport) struct Changes(Arc<Mutex<Vec<Weak<UnixStream>>>>);
@@ -225,6 +225,7 @@ impl Changes {
         Ok(Listener {
             read,
             _write: write,
+            refresh: Instant::now() + Duration::from_millis(500),
         })
     }
     pub(super) fn notify(&self) {
@@ -239,6 +240,7 @@ impl Changes {
 pub(in crate::transport) struct Listener {
     read: UnixStream,
     _write: Arc<UnixStream>,
+    refresh: Instant,
 }
 impl Listener {
     pub(in crate::transport) fn wait(
@@ -254,11 +256,12 @@ impl Listener {
                 StreamTopic::UsageMicroCard | StreamTopic::BackendStatus
             )
         };
-        let timeout = if subs.0.iter().any(metered) {
+        let watching = subs.0.iter().any(metered);
+        let timeout = if watching {
             Some(
                 timeout
                     .unwrap_or(Duration::MAX)
-                    .min(Duration::from_millis(500)),
+                    .min(self.refresh.saturating_duration_since(Instant::now())),
             )
         } else {
             timeout
@@ -275,16 +278,16 @@ impl Listener {
             PollFd::new(self.read.as_fd(), PollFlags::POLLIN),
         ];
         match poll(&mut fds, ms) {
-            Ok(0) if ms != PollTimeout::ZERO => {
-                for sub in &mut subs.0 {
-                    if metered(sub) {
-                        sub.dirty = true;
-                    }
-                }
-            }
             Ok(_) => {}
             Err(nix::errno::Errno::EINTR) => return Ok(false),
             Err(_) => return Err(Error::Stopped),
+        }
+        // Incoming Pings can indefinitely prevent an idle poll timeout.
+        if watching && Instant::now() >= self.refresh {
+            self.refresh = Instant::now() + Duration::from_millis(500);
+            for sub in subs.0.iter_mut().filter(|sub| metered(sub)) {
+                sub.dirty = true;
+            }
         }
         let input = fds[0].any().unwrap_or(false);
         if fds[1].any().unwrap_or(false) {

@@ -244,6 +244,7 @@ pub(in crate::transport::wire) fn check(db: &Connection, id: &DraftId) -> Result
     let row = Draft::get(db, id)?;
     require(row.status == Status::Generating)?;
     if let Some(scope) = &row.scope {
+        turns::admission::check_bind(db, scope)?;
         require(Some(workspace::generation(db, scope)?) == row.generation)?;
     }
     Ok(row)

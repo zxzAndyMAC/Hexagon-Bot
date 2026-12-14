@@ -8,6 +8,7 @@ pub(super) struct Grant {
     pub request: String,
     run: String,
     policy: Uuid,
+    providers: Providers,
 }
 impl Host {
     pub(super) fn grant(&self) -> Result<Grant> {
@@ -15,6 +16,7 @@ impl Host {
             request: self.request_id.to_string(),
             run: self.run.to_string(),
             policy: self.rt.providers.policy_id()?,
+            providers: self.rt.providers.clone(),
         })
     }
 }
@@ -55,6 +57,9 @@ impl Grant {
             )?;
             (scope, generation, prior)
         };
+        if let Some(g) = &generation {
+            admission::open(db, g)?;
+        }
         let slot = lane.state.active_slot_index().ok_or(Error::Stale)?;
         let route = lane.state.chain().slot(slot).ok_or(Error::Stale)?;
         require(
@@ -63,7 +68,7 @@ impl Grant {
         let fingerprint = json(&(
             &self.request,
             &self.run,
-            self.policy,
+            (self.policy, self.providers.binding_stamp(&t.backend_id)?),
             &a.session_id,
             &t.bot_id,
             &t.turn_id,
@@ -125,6 +130,10 @@ impl Grant {
         Ok(())
     }
     pub fn advance(&self, db: &Connection, lane: &Lane, from: &str, to: &str) -> Result<()> {
+        let fingerprint = self.fingerprint(db, lane)?;
+        if to == "dispatched" {
+            self.providers.valid_now(&lane.active.summary.backend_id)?;
+        }
         require(
             db.execute(
                 "UPDATE live_grants SET phase=? WHERE request=? AND run=? AND turn=?
@@ -136,7 +145,7 @@ impl Grant {
                     lane.active.turn_id.as_str(),
                     lane.attempt,
                     lane.draft.is_some(),
-                    self.fingerprint(db, lane)?,
+                    fingerprint,
                     from
                 ],
             )? == 1,

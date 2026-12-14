@@ -60,7 +60,7 @@ pub(crate) fn activate(db: &rusqlite::Connection) -> Result<(SafeU64, bool)> {
     usage::init(db)?;
     turns::recover(db)?;
     compose::recover(db)?;
-    turns::prune_choices(db)?;
+    turns::prune_choices(db, None)?;
     let epoch: i64 = db.query_row(EPOCH, [now()?.get() as i64], |r| r.get(0))?;
     Ok((safe(epoch as u64)?, enabled(db)?))
 }
@@ -381,6 +381,9 @@ impl Kernel {
                 return Ok(A::ComposerDraftCancelled { draft_id });
             }
             C::UnbindWorkspace { workspace_scope_id } => {
+                let closing = self
+                    .providers
+                    .close_workspace(&self.store, workspace_scope_id.clone())?;
                 let _grant = self
                     .store
                     .scm
@@ -391,7 +394,7 @@ impl Kernel {
                 let scope = workspace_scope_id.clone();
                 let _guard = self.logs.binding_change(None)?;
                 let (ack, interrupt, turns) = self.store.db.write(move |db| {
-                    workspace::revoke(db, &workspace_scope_id)?;
+                    closing.commit(db, &workspace_scope_id)?;
                     let turns = turns::revoke(db, &workspace_scope_id)?;
                     let ids = compose::revoke(db, &workspace_scope_id)?;
                     Ok((A::WorkspaceUnbound { workspace_scope_id }, ids, turns))
@@ -416,6 +419,7 @@ impl Kernel {
                 let selection = self.gate.select(s, &raw_path)?;
                 let _guard = self.logs.binding_change(Some(selection.id()?))?;
                 return self.store.db.write(move |db| {
+                    turns::admission::check_bind(db, selection.id()?)?;
                     let scope = selection.register(db)?;
                     // The frozen query has no cursor. Never commit a binding
                     // that makes the complete picker list unrecoverable.
@@ -463,6 +467,7 @@ impl Kernel {
         ) {
             return self.turns.command(c);
         }
+        let providers = self.providers.clone();
         self.store.db.write(move |db| {
             let result = compose::command(db, c)?;
             if matches!(
@@ -474,7 +479,7 @@ impl Kernel {
                     | A::GroupSaved { .. }
                     | A::GroupDeleted { .. }
             ) {
-                turns::prune_choices(db)?;
+                turns::prune_choices(db, Some(&providers))?;
             }
             if json(&result)?.len() > MAX_FRAME - 1024 {
                 return Err(Error::Invalid);
@@ -562,4 +567,4 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
     uuid::Uuid::try_parse(key).unwrap_or(subject)
 }
 pub use compose::{DraftOrigin, OfflineReason};
-pub use turns::providers::{NativeEvidence, NativeProfile};
+pub use turns::providers::{LoopbackControls, LoopbackStage, NativeEvidence, NativeProfile};

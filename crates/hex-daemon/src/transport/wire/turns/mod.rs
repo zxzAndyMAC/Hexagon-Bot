@@ -10,6 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub(in crate::transport::wire) mod admission;
 mod driver;
 pub(in crate::transport::wire) mod live;
 pub(in crate::transport) mod providers;
@@ -43,6 +44,11 @@ impl Engine {
         ledger: crate::telemetry_store::Telemetry,
         providers: Providers,
     ) -> Result<Self> {
+        usage::retire(&store, &ledger, None)?;
+        let available = providers.clone();
+        store
+            .db
+            .write(move |db| prune_choices(db, Some(&available)))?;
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
         let worker = thread::Builder::new()
             .name("offline-driver".into())
@@ -258,7 +264,25 @@ impl Active {
         s.save(db)?;
         Ok(s)
     }
+    // Completion has already been reduced. Until cleanup is confirmed, a
+    // cancellation or crash must retain the unresolved terminal for review.
+    fn preserve_terminal(&mut self, db: &Connection) -> Result<bool> {
+        if self.online
+            && db.execute(
+                "UPDATE live_grants SET phase='review' WHERE turn=? AND phase='draining'",
+                [self.turn_id.as_str()],
+            )? != 0
+        {
+            usage::stop(db, &self.turn_id)?;
+            self.pause_unknown(db)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     fn cancelled(&self, db: &Connection) -> Result<()> {
+        if self.clone().preserve_terminal(db)? {
+            return Ok(());
+        }
         self.finish(db)?;
         self.emit(db, |seq| StreamDeltaEvent::TurnCancelled {
             session_id: self.session_id.clone(),
@@ -315,23 +339,11 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     )?;
     // The offline driver owns no OS processes. Never resend an interrupted
     // message or turn a persisted unknown action into successful cleanup.
-    for mut a in Active::all(db)? {
+    for a in Active::all(db)? {
         if a.summary.state == TurnState::PausedUnknownSideEffect {
             continue;
         }
-        // A durable native terminal alone cannot prove exit or group cleanup.
-        // Never substitute a cancellation or automatically retry such a turn.
-        if a.online
-            && db.execute(
-                "UPDATE live_grants SET phase='review' WHERE turn=? AND phase='draining'",
-                [a.turn_id.as_str()],
-            )? != 0
-        {
-            usage::stop(db, &a.turn_id)?;
-            a.pause_unknown(db)?;
-        } else {
-            a.cancelled(db)?;
-        }
+        a.cancelled(db)?;
     }
     Ok(())
 }
@@ -358,6 +370,9 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
             valid(!text.trim().is_empty() && text.len() <= 16384)?;
             let mut s = SessionSummary::get(db, &session_id)?;
             workspace::check(db, &s)?;
+            if let Some(scope) = s.workspace.scope_id() {
+                admission::check_bind(db, scope)?;
+            }
             if active(db, &session_id)?
                 .iter()
                 .any(|t| t.state == TurnState::PausedUnknownSideEffect)
@@ -425,6 +440,9 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
         } => {
             let s = SessionSummary::get(db, &session_id)?;
             workspace::check(db, &s)?;
+            if let Some(scope) = s.workspace.scope_id() {
+                admission::check_bind(db, scope)?;
+            }
             require(
                 handoff::route(db, &s.target, std::slice::from_ref(&bot_id))?.contains(&bot_id),
             )?;
@@ -448,18 +466,17 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
                 MidTurnSwitchPolicy::NextTurnOnly => {
                     let b = Bot::get(db, &bot_id)?;
                     let chain = FallbackChain::get(db, &b.fallback_chain_id)?;
-                    valid(
-                        chain.slots.iter().any(|x| {
-                            x.backend_id == target_backend_id
-                                && x.model_id == target_model_id
-                                && x.health == FallbackSlotHealth::Ready
-                        }) && (providers
-                            .route(&target_backend_id)
-                            .is_some_and(|r| r.model == target_model_id)
-                            || catalog::demo_slots(db)?.iter().any(|x| {
-                                x.backend_id == target_backend_id && x.model_id == target_model_id
-                            })),
-                    )?;
+                    let demo = catalog::demo_slots(db)?;
+                    let online = providers.live_chain(&chain);
+                    valid(chain.slots.iter().any(|x| {
+                        x.backend_id == target_backend_id
+                            && x.model_id == target_model_id
+                            && x.health == FallbackSlotHealth::Ready
+                            && providers.selectable(x, online, &demo)
+                    }))?;
+                    if online {
+                        handoff::visible_history(db, &session_id, &bot_id)?;
+                    }
                     Choice {
                         id: format!("{session_id}/{bot_id}"),
                         backend: target_backend_id,
@@ -544,28 +561,19 @@ impl Lane {
             text.trim(),
             "/demo code" | "/demo 429" | "/demo unknown" | "/demo estimate"
         );
-        let has_live = chain
-            .slots
-            .iter()
-            .any(|x| providers.route(&x.backend_id).is_some());
+        let has_live = providers.live_chain(&chain);
         let online = !demo_command && has_live;
         let local_demo = demo_command && has_live;
         if local_demo {
             chain.slots = demo.clone();
         }
         chain.slots.retain(|slot| {
-            (if online {
-                providers
-                    .route(&slot.backend_id)
-                    .is_some_and(|r| r.model == slot.model_id)
-            } else {
-                demo.iter()
-                    .any(|d| d.backend_id == slot.backend_id && d.model_id == slot.model_id)
-            }) && match slot.health {
-                FallbackSlotHealth::Ready => true,
-                FallbackSlotHealth::CoolingDown { until_ms } => until_ms <= ts,
-                _ => false,
-            }
+            providers.selectable(slot, online, &demo)
+                && match slot.health {
+                    FallbackSlotHealth::Ready => true,
+                    FallbackSlotHealth::CoolingDown { until_ms } => until_ms <= ts,
+                    _ => false,
+                }
         });
         let key = format!("{}/{}", s.session_id, bot.bot_id);
         // A deliberate local demo neither bills nor consumes a pending live model selection.
@@ -729,7 +737,8 @@ impl Lane {
 
 // Consume invalid choices in the catalog transaction. Removing one inside a
 // rejected SendMessage would roll the deletion back with the user entry.
-pub(super) fn prune_choices(db: &Connection) -> Result<()> {
+pub(super) fn prune_choices(db: &Connection, providers: Option<&Providers>) -> Result<()> {
+    let demo = catalog::demo_slots(db)?;
     for choice in Choice::all(db)? {
         let (session, bot) = choice.id.split_once('/').ok_or(Error::Invalid)?;
         let id = BotId::new(bot);
@@ -747,6 +756,7 @@ pub(super) fn prune_choices(db: &Connection) -> Result<()> {
                 s.backend_id == choice.backend
                     && s.model_id == choice.model
                     && s.health == FallbackSlotHealth::Ready
+                    && providers.is_none_or(|p| p.selectable(s, p.live_chain(&chain), &demo))
             })
         {
             continue;
@@ -754,4 +764,22 @@ pub(super) fn prune_choices(db: &Connection) -> Result<()> {
         Choice::remove(db, &choice.id)?;
     }
     Ok(())
+}
+
+impl Providers {
+    fn live_chain(&self, chain: &FallbackChain) -> bool {
+        chain
+            .slots
+            .iter()
+            .any(|x| self.route(&x.backend_id).is_some())
+    }
+    fn selectable(&self, slot: &FallbackSlot, online: bool, demo: &[FallbackSlot]) -> bool {
+        if online {
+            self.route(&slot.backend_id)
+                .is_some_and(|r| r.model == slot.model_id)
+        } else {
+            demo.iter()
+                .any(|d| d.backend_id == slot.backend_id && d.model_id == slot.model_id)
+        }
+    }
 }

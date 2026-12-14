@@ -56,6 +56,13 @@ fn main() -> io::Result<()> {
             "{}",
             r#"{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}"#
         )?;
+        if prompt.contains("Delay exit") {
+            if let Some(home) = std::env::home_dir() {
+                std::fs::write(home.join("draining"), std::process::id().to_string())?;
+            }
+            out.flush()?;
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
     }
     Ok(())
 }

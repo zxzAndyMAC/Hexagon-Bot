@@ -1558,6 +1558,17 @@ fn review_final_dispatch_rechecks_the_reserved_binding() -> Test {
         )?,
         0
     );
+    // The import preceded this externally injected binding mutation. Its
+    // immutable receipt and published watermark must not follow the mutation.
+    let (confirmed, tampered): (i64, i64) = db.query_row(
+        "SELECT through_seq,synced_through_seq FROM wire_imports_v1 CROSS JOIN backend_bindings",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(tampered, confirmed + 1);
+    assert!(
+        matches!(events.as_slice(),[StreamDeltaEvent::TurnStarted{..},StreamDeltaEvent::Switchover{trace,..},StreamDeltaEvent::TurnStarted{..},StreamDeltaEvent::TurnFailed{..}] if trace.synced_through_seq.map(|x|x.get())==Some(confirmed as u64))
+    );
     assert!(l.accept().is_err());
     db.execute_batch("DROP TRIGGER stale_binding")?;
     drop(db);
@@ -1925,4 +1936,730 @@ fn review_restart_after_native_terminal_without_exit_proof_requires_review() -> 
         assert!(l.accept().is_err());
     }
     Ok(())
+}
+
+#[test]
+fn revision_mixed_chain_rejects_unexecutable_demo_choice() -> Test {
+    let h = tempfile::tempdir()?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&a)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let demo = c.chains()?.remove(0).slots.remove(0);
+    let id = configure(&mut c, &list)?;
+    let mut chain = c.chains()?.remove(0);
+    chain.slots.push(demo.clone());
+    c.cmd(C::UpsertFallbackChain {
+        chain_id: Some(chain.chain_id),
+        name: "Mixed".into(),
+        shared: true,
+        slots: chain.slots,
+    })?;
+    let bot_id = c.bots()?.remove(0).bot_id;
+    assert!(
+        c.call(C::SwitchTurnBackend {
+            session_id: id.clone(),
+            bot_id,
+            turn_id: None,
+            policy: MidTurnSwitchPolicy::NextTurnOnly,
+            target_backend_id: demo.backend_id,
+            target_model_id: demo.model_id
+        })?
+        .is_err()
+    );
+    let mut p = d.client()?;
+    p.sub("mix", timeline(&id), None)?;
+    let mut n = 1;
+    for _ in 0..2 {
+        c.chat(&id, "ordinary")?;
+        let mut io = accept(&a)?;
+        headers(&mut io)?;
+        delta(&mut io, json!({"content":"real"}))?;
+        done(&mut io)?;
+        let events = p.turn("mix", n)?;
+        n += events.len() as u64;
+        assert!(matches!(
+            events.last(),
+            Some(StreamDeltaEvent::TurnCompleted { .. })
+        ));
+    }
+    d.stop()
+}
+
+#[test]
+fn revision_history_long_visible_range_or_explicit_refusal() -> Test {
+    let h = tempfile::tempdir()?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&a)?, direct(&b)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let bot_id = c.bots()?.remove(0).bot_id;
+    let mut p = d.client()?;
+    p.sub("long", timeline(&id), None)?;
+    let mut n = 1;
+    for i in 0..66 {
+        let mut cmd = send_text(&id, "Question");
+        if let C::SendMessage {
+            override_backend_id,
+            override_model_id,
+            ..
+        } = &mut cmd
+        {
+            *override_backend_id = Some(BackendId::new(list[1]["id"].as_str().ok_or("id")?));
+            *override_model_id = Some("demo-chat".into());
+        }
+        c.cmd(cmd)?;
+        let (mut io, body) = accept_body(&b)?;
+        if i > 0 {
+            assert!(body.contains("first-answer"), "lost earliest answer at {i}");
+        }
+        let content = match i {
+            0 => format!("first-answer{}", "a".repeat(5120)),
+            1 => format!("second-answer{}", "b".repeat(5120)),
+            2 => format!("{}-large", "c".repeat(8900)),
+            _ => format!("reply-{i}"),
+        };
+        headers(&mut io)?;
+        delta(&mut io, json!({"content":content}))?;
+        done(&mut io)?;
+        let events = p.turn("long", n)?;
+        n += events.len() as u64;
+        assert!(matches!(
+            events.last(),
+            Some(StreamDeltaEvent::TurnCompleted { .. })
+        ));
+    }
+    c.cmd(C::SwitchTurnBackend {
+        session_id: id.clone(),
+        bot_id,
+        turn_id: None,
+        policy: MidTurnSwitchPolicy::NextTurnOnly,
+        target_backend_id: BackendId::new(list[0]["id"].as_str().ok_or("id")?),
+        target_model_id: "demo-chat".into(),
+    })?;
+    c.chat(&id, "Back")?;
+    let (mut io, body) = accept_body(&a)?;
+    for value in ["first-answer", "second-answer", "-large", "reply-65"] {
+        assert!(body.contains(value));
+    }
+    headers(&mut io)?;
+    delta(&mut io, json!({"content":"finish"}))?;
+    done(&mut io)?;
+    p.turn("long", n)?;
+    d.stop()
+}
+#[test]
+fn revision_quota_expires_during_continuous_ping() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    configure(&mut c, &list)?;
+    let mut p = d.client()?;
+    p.sub("account", StreamTopic::UsageMicroCard, None)?;
+    let tick = |p: &mut Peer, n| -> Test<_> {
+        let StreamPayload::UsageMicroCard { tick } = p.event("account", n)? else {
+            return Err("tick".into());
+        };
+        Ok(tick.primary_remaining_percent)
+    };
+    assert!(tick(&mut p, 1)?.is_none());
+    let ledger = hex_daemon::telemetry_store::Telemetry::open(&h.path().join(".hexagon/v2/run"))?;
+    let gate = AuthGate::new([3; 32]);
+    let challenge = gate.challenge()?;
+    let proof = AppKey::new([3; 32]).prove(challenge.bytes());
+    let session = gate.accept(challenge, &proof)?;
+    let submit = |i: usize, sample: Value| -> Test {
+        let id = uuid::Uuid::parse_str(list[i]["id"].as_str().ok_or("id")?)?;
+        let token = gate.issue(&session, id, Op::Write, Duration::from_secs(1))?;
+        assert!(ledger.observe_subscription(
+            &gate,
+            &session,
+            token,
+            id,
+            hex_telemetry::quota::Source::AppServer,
+            &sample
+        )?);
+        Ok(())
+    };
+    submit(1, json!({"primary":{"usedPercent":80}}))?;
+    assert!(totals(&mut c)?.primary_quota.is_none());
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        + 3;
+    submit(0, json!({"primary":{"usedPercent":22.5,"resetsAt":reset}}))?;
+    assert!(
+        totals(&mut c)?.primary_quota.is_some(),
+        "missing query immediately after sample"
+    );
+    assert_eq!(tick(&mut p, 2).map_err(|_| "no fresh tick")?, Some(77.5));
+    let primary = totals(&mut c)?.primary_quota.ok_or("missing quota")?;
+    assert!(primary.authoritative && primary.backend_id.as_str() == list[0]["id"]);
+    assert_eq!(primary.remaining_percent, Some(77.5));
+    let mut expired = false;
+    for seq in 0..42 {
+        p.send(&ClientFrame::Ping { seq })?;
+        match p.read::<ServerFrame>()? {
+            ServerFrame::Pong { .. } => {}
+            ServerFrame::StreamEvent {
+                payload: StreamPayload::UsageMicroCard { tick },
+                seq,
+                ..
+            } if seq.get() == 3 && tick.primary_remaining_percent.is_none() => {
+                expired = true;
+                break;
+            }
+            _ => return Err("unexpected".into()),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(expired);
+    assert!(totals(&mut c)?.primary_quota.is_none());
+    drop(ledger);
+    d.stop()
+}
+
+#[test]
+fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() -> Test {
+    let h = tempfile::tempdir()?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&a)?, direct(&b)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let mut p = d.client()?;
+    p.sub("retry", timeline(&id), None)?;
+    c.chat(&id, "retry then switch")?;
+    let mut io = accept(&a)?;
+    io.write_all(b"HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"type\":\"overloaded_error\"}}")?;
+    drop(io);
+    quota(&mut accept(&a)?, 429)?;
+    let mut io = accept(&b)?;
+    headers(&mut io)?;
+    delta(&mut io, json!({"content":"answer"}))?;
+    done(&mut io)?;
+    p.turn("retry", 1)?;
+    let root = h.path().join(".hexagon/v2");
+    let db = rusqlite::Connection::open(root.join("db/main.sqlite"))?;
+    let ids = db
+        .prepare("SELECT request FROM live_grants WHERE phase='fenced' ORDER BY rowid")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(ids.len(), 2);
+    let accounting = rusqlite::Connection::open(root.join("db/telemetry.sqlite"))?;
+    let count = || {
+        accounting.query_row("SELECT count(*) FROM retired_requests", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    assert_eq!(count()?, 2);
+    d.stop()?;
+    // Crash image after the durable main-db fence, before the separate copy.
+    accounting.execute("DELETE FROM retired_requests", [])?;
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    assert_eq!(count()?, 2);
+    let ledger = hex_daemon::telemetry_store::Telemetry::open(&root.join("run"))?;
+    let gate = AuthGate::new([3; 32]);
+    let challenge = gate.challenge()?;
+    let proof = AppKey::new([3; 32]).prove(challenge.bytes());
+    let session = gate.accept(challenge, &proof)?;
+    for req in ids {
+        let request = uuid::Uuid::parse_str(&req)?;
+        for (seq, expected) in [(99, true), (100, true), (100, false)] {
+            let permit = gate.issue(&session, request, Op::Write, Duration::from_secs(2))?;
+            assert_eq!(
+                ledger.reconcile_fenced(
+                    &gate,
+                    &session,
+                    permit,
+                    request,
+                    seq,
+                    hex_core::TokenCounts {
+                        input: Some(10),
+                        output: Some(seq - 94),
+                        cache_read: (seq == 99).then_some(3),
+                        cache_write: (seq == 99).then_some(1),
+                        cache_read_included_in_input: seq == 99,
+                        ..Default::default()
+                    }
+                )?,
+                expected
+            );
+        }
+    }
+    let k = totals(&mut c)?;
+    assert_eq!(
+        (
+            k.total_input_tokens.get(),
+            k.total_output_tokens.get(),
+            k.total_cache_read_tokens.get(),
+            k.total_cache_write_tokens.get()
+        ),
+        (30, 16, 6, 2)
+    );
+    assert!(a.accept().is_err() && b.accept().is_err());
+    drop((accounting, ledger, db));
+    d.stop()
+}
+
+#[test]
+fn revision_cancel_native_terminal_before_exit_is_not_a_cancellation() -> Test {
+    let h = tempfile::tempdir()?;
+    let (d, route) = native(h.path(), hex_daemon::platform::Agent::Codex)?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &[route])?;
+    let turn_id = c.chat(&id, "Delay exit")?.remove(0);
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    let start = Instant::now();
+    while !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM live_grants WHERE phase='draining')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let result = c.call(C::CancelTurn {
+        session_id: id.clone(),
+        turn_id,
+    })?;
+    assert_eq!(result, Err(ErrorCode::UnknownSideEffectInFlight));
+    let pid = std::fs::read_to_string(h.path().join("draining"))?.parse::<i32>()?;
+    let mut p = d.client()?;
+    p.sub("drain", timeline(&id), None)?;
+    assert!(matches!(
+        p.turn("drain", 1)?.last(),
+        Some(StreamDeltaEvent::TurnFailed {
+            failure: SwitchoverFailureKind::UnknownSideEffectInFlight,
+            ..
+        })
+    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(db);
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    assert_eq!(
+        d.client()?.call(send_text(&id, "repeat"))?,
+        Err(ErrorCode::UnknownSideEffectInFlight)
+    );
+    d.stop()
+}
+
+#[test]
+fn revision_loopback_entry() -> Test {
+    use hex_daemon::transport::{LoopbackControls, serve_observed_loopback};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let Some(home) = std::env::var_os("HEX_OBSERVED_LOOPBACK") else {
+        return Ok(());
+    };
+    let home = PathBuf::from(home);
+    let (list, point): (Value, String) = serde_json::from_reader(std::io::stdin())?;
+    let clock = Arc::new(AtomicU64::new(98));
+    let update = clock.clone();
+    let root = home.join(".hexagon/v2/run");
+    let hook = Arc::new(move |stage| {
+        let stage = format!("{stage:?}");
+        if stage == "Closing" {
+            std::fs::write(home.join("closing"), [])?;
+        }
+        if stage == "Manual" {
+            std::fs::write(home.join("manual"), [])?;
+        }
+        if stage != point || home.join("blocked").exists() {
+            return Ok(());
+        }
+        std::fs::write(home.join("blocked"), [])?;
+        let start = Instant::now();
+        loop {
+            if let Ok(n) = std::fs::read_to_string(home.join("release"))
+                && let Ok(value) = n.parse::<u64>()
+            {
+                update.store(value, Ordering::SeqCst);
+                std::fs::write(home.join("resumed"), [])?;
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_secs(6) {
+                return Err(hex_daemon::Error::Timeout);
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    });
+    serve_observed_loopback(
+        &root,
+        [42; 32],
+        &serde_json::to_vec(&list)?,
+        LoopbackControls { clock, hook },
+    )?;
+    Ok(())
+}
+
+fn observed(home: &Path, list: &[Value], point: &str) -> Test<Daemon> {
+    let root = home.join(".hexagon/v2/run");
+    std::fs::create_dir_all(root.parent().ok_or("dir")?)?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "live::revision_loopback_entry"])
+        .env_clear()
+        .env("HOME", home)
+        .env("HEX_OBSERVED_LOOPBACK", home)
+        .env("TMPDIR", std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("pipe")?
+        .write_all(&serde_json::to_vec(&(list, point))?)?;
+    Ok(Daemon(child, root.join("daemon.sock")))
+}
+
+fn barrier(home: &Path, name: &str) -> Test {
+    let start = Instant::now();
+    while !home.join(name).exists() {
+        if start.elapsed() > Duration::from_secs(3) {
+            return Err(format!("barrier {name}").into());
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    Ok(())
+}
+
+#[test]
+fn revision_queued_expiry_rechecked_at_dispatch() -> Test {
+    for at in [100, 101, 99] {
+        let h = tempfile::tempdir()?;
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        l.set_nonblocking(true)?;
+        let mut list = vec![direct(&l)?];
+        list[0]["verified_until_ms"] = json!(100);
+        let d = observed(h.path(), &list, "Claimed")?;
+        let mut c = d.client()?;
+        let id = configure(&mut c, &list)?;
+        let mut p = d.client()?;
+        p.sub("expiry", timeline(&id), None)?;
+        c.chat(&id, "queued")?;
+        barrier(h.path(), "blocked")?;
+        let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+        db.execute_batch("CREATE TABLE dispatched(n); CREATE TRIGGER submitted AFTER UPDATE OF phase ON live_grants WHEN NEW.phase='dispatched' BEGIN INSERT INTO dispatched VALUES(1); END; BEGIN IMMEDIATE")?;
+        std::fs::write(h.path().join("release"), at.to_string())?;
+        barrier(h.path(), "resumed")?;
+        db.execute_batch("COMMIT")?;
+        if at < 100 {
+            let mut io = accept(&l)?;
+            headers(&mut io)?;
+            delta(&mut io, json!({"content":"ok"}))?;
+            done(&mut io)?;
+        }
+        let events = p.turn("expiry", 1)?;
+        assert_eq!(
+            matches!(events.last(), Some(StreamDeltaEvent::TurnCompleted { .. })),
+            at < 100
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM dispatched", [], |r| r
+                .get::<_, i64>(0))?,
+            i64::from(at < 100)
+        );
+        if at >= 100 {
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    StreamDeltaEvent::TurnStarted { .. },
+                    StreamDeltaEvent::TurnFailed { .. }
+                ]
+            ));
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM backend_bindings", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+        }
+        assert!(l.accept().is_err());
+        drop(db);
+        d.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn revision_manual_while_claimed_closes_unsent_reservation() -> Test {
+    let h = tempfile::tempdir()?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    a.set_nonblocking(true)?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&a)?, direct(&b)?];
+    let d = observed(h.path(), &list, "Claimed")?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let bot_id = c.bots()?.remove(0).bot_id;
+    let mut p = d.client()?;
+    p.sub("manual", timeline(&id), None)?;
+    let turn_id = c.chat(&id, "switch")?.remove(0);
+    barrier(h.path(), "blocked")?;
+    let switch = std::thread::spawn(move || {
+        c.cmd(C::SwitchTurnBackend {
+            session_id: id,
+            bot_id,
+            turn_id: Some(turn_id),
+            policy: MidTurnSwitchPolicy::AbortAndHandoff,
+            target_backend_id: BackendId::new(list[1]["id"].as_str().unwrap_or_default()),
+            target_model_id: "demo-chat".into(),
+        })
+        .is_ok()
+    });
+    barrier(h.path(), "manual")?;
+    std::fs::write(h.path().join("release"), "99")?;
+    assert!(switch.join().map_err(|_| "join")?);
+    let mut io = accept(&b)?;
+    headers(&mut io)?;
+    delta(&mut io, json!({"content":"secondary"}))?;
+    done(&mut io)?;
+    assert!(matches!(
+        p.turn("manual", 1)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    assert!(a.accept().is_err() && b.accept().is_err());
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM live_grants WHERE phase='closed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    drop(db);
+    d.stop()
+}
+
+#[test]
+fn revision_unbind_before_and_after_admission() -> Test {
+    for stage in ["Dequeued", "Admitted"] {
+        let h = tempfile::tempdir()?;
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        l.set_nonblocking(true)?;
+        let list = vec![direct(&l)?];
+        let d = observed(h.path(), &list, stage)?;
+        let mut c = d.client()?;
+        let mut owner = d.client()?;
+        let id = configure(&mut c, &list)?;
+        let dir = h.path().join("scope");
+        let other = h.path().join("other");
+        std::fs::create_dir(&dir)?;
+        std::fs::create_dir(&other)?;
+        let w = owner.bind(&dir)?;
+        c.cmd(C::BindWorkspace {
+            session_id: id.clone(),
+            workspace: w.clone(),
+        })?;
+        c.chat(&id, "pause")?;
+        barrier(h.path(), "blocked")?;
+        let work = std::thread::spawn(move || owner.unbind(&w).is_ok());
+        barrier(h.path(), "closing")?;
+        if stage == "Admitted" {
+            let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM workspace_bindings", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            assert!(!work.is_finished());
+            assert!(c.bind(&dir).is_err());
+            let other_scope = c.bind(&other)?;
+            c.unbind(&other_scope)?;
+            std::fs::write(h.path().join("release"), "99")?;
+        }
+        assert!(work.join().map_err(|_| "unbind")?);
+        c.bind(&dir)?;
+        if stage == "Dequeued" {
+            std::fs::write(h.path().join("release"), "99")?;
+        }
+        barrier(h.path(), "resumed")?;
+        assert!(!c.load(&id)?.summary.is_running);
+        d.stop()?;
+        assert!(l.accept().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn revision_closing_timeout_denies_new_work_until_retry() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    l.set_nonblocking(true)?;
+    let list = vec![direct(&l)?];
+    let d = observed(h.path(), &list, "Admitted")?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let mut owner = d.client()?;
+    let dir = h.path().join("scope");
+    std::fs::create_dir(&dir)?;
+    let w = owner.bind(&dir)?;
+    c.cmd(C::BindWorkspace {
+        session_id: id.clone(),
+        workspace: w.clone(),
+    })?;
+    c.chat(&id, "admitted")?;
+    barrier(h.path(), "blocked")?;
+    let scope = w.scope_id().ok_or("scope")?.clone();
+    assert!(
+        owner
+            .call(C::UnbindWorkspace {
+                workspace_scope_id: scope.clone()
+            })?
+            .is_err()
+    );
+    assert!(owner.bind(&dir).is_err());
+    assert!(
+        owner
+            .call(C::StartComposeDraft {
+                request: ComposeDraftRequest {
+                    prompt: "Create Bot".into(),
+                    preferred_kind: Some(ComposeDraftKind::Bot),
+                    workspace_scope_id: Some(scope),
+                    preferred_backend_id: None
+                }
+            })?
+            .is_err()
+    );
+    std::fs::write(h.path().join("release"), "99")?;
+    barrier(h.path(), "resumed")?;
+    owner.unbind(&w)?;
+    owner.bind(&dir)?;
+    d.stop()?;
+    assert!(l.accept().is_err());
+    Ok(())
+}
+
+#[test]
+fn revision_queued_and_dequeued_drafts_never_send_after_unbind() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    l.set_nonblocking(true)?;
+    let list = vec![direct(&l)?];
+    let d = observed(h.path(), &list, "Dequeued")?;
+    let mut c = d.client()?;
+    let mut owner = d.client()?;
+    let dir = h.path().join("scope");
+    std::fs::create_dir(&dir)?;
+    let w = owner.bind(&dir)?;
+    let request = || C::StartComposeDraft {
+        request: ComposeDraftRequest {
+            prompt: "Generate an assistant".into(),
+            preferred_kind: Some(ComposeDraftKind::Bot),
+            workspace_scope_id: w.scope_id().cloned(),
+            preferred_backend_id: None,
+        },
+    };
+    let A::ComposeDraftStarted { draft_id } = c.cmd(request())? else {
+        return Err("draft".into());
+    };
+    barrier(h.path(), "blocked")?;
+    c.cmd(request())?;
+    owner.unbind(&w)?;
+    owner.bind(&dir)?;
+    std::fs::write(h.path().join("release"), "99")?;
+    barrier(h.path(), "resumed")?;
+    c.cmd(C::CancelComposerDraft { draft_id })?;
+    d.stop()?;
+    assert!(l.accept().is_err());
+    Ok(())
+}
+
+#[test]
+fn revision_oversize_visible_history_never_advertises_success() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?, direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = configure(&mut c, &list)?;
+    p.sub("capacity", timeline(&id), None)?;
+    let mut n = 1;
+    // Keep each entry under the immutable 32 KiB timeline limit.
+    for _ in 0..4 {
+        c.chat(&id, "long reply")?;
+        let mut io = accept(&l)?;
+        headers(&mut io)?;
+        delta(&mut io, json!({"content":"x".repeat(26000)}))?;
+        done(&mut io)?;
+        let events = p.turn("capacity", n)?;
+        n += events.len() as u64;
+        assert!(matches!(
+            events.last(),
+            Some(StreamDeltaEvent::TurnCompleted { .. })
+        ));
+    }
+    let bot_id = c.bots()?.remove(0).bot_id;
+    let result = c.call(C::SwitchTurnBackend {
+        session_id: id.clone(),
+        bot_id,
+        turn_id: None,
+        policy: MidTurnSwitchPolicy::NextTurnOnly,
+        target_backend_id: BackendId::new(list[1]["id"].as_str().ok_or("id")?),
+        target_model_id: "demo-chat".into(),
+    })?;
+    assert_eq!(result, Err(ErrorCode::BackendUnavailable));
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM backend_bindings", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    assert!(l.accept().is_err());
+    drop(db);
+    d.stop()
+}
+
+#[test]
+fn revision_acp_unbind_reaps_before_reply_without_followup_writes() -> Test {
+    let h = tempfile::tempdir()?;
+    std::fs::write(h.path().join("hold-acp"), [])?;
+    let (d, route) = native(h.path(), hex_daemon::platform::Agent::Agy)?;
+    let mut c = d.client()?;
+    let mut owner = d.client()?;
+    let id = configure(&mut c, &[route])?;
+    let dir = h.path().join("workspace");
+    std::fs::create_dir(&dir)?;
+    let w = owner.bind(&dir)?;
+    c.cmd(C::BindWorkspace {
+        session_id: id.clone(),
+        workspace: w.clone(),
+    })?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    db.execute_batch("CREATE TABLE writes(n); INSERT INTO writes VALUES(0); CREATE TRIGGER count_writes AFTER UPDATE OF phase ON live_grants WHEN NEW.phase='dispatched' BEGIN UPDATE writes SET n=n+1; END;")?;
+    drop(db);
+    c.chat(&id, "Wait")?;
+    barrier(h.path(), "acp-starts")?;
+    owner.unbind(&w)?;
+    let starts = std::fs::read_to_string(h.path().join("acp-starts"))?;
+    assert_eq!(starts.lines().count(), 1);
+    let pid = nix::unistd::Pid::from_raw(starts.trim().parse()?);
+    assert_eq!(
+        nix::sys::signal::kill(pid, None),
+        Err(nix::errno::Errno::ESRCH)
+    );
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    assert_eq!(
+        db.query_row("SELECT n FROM writes", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    drop(db);
+    owner.bind(&dir)?;
+    assert!(c.load(&id)?.active_turns.is_empty());
+    d.stop()
 }

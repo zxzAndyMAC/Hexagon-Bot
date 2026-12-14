@@ -81,10 +81,11 @@ impl Decoder {
                 (Osc, 27) => Terminator,
                 // ESC followed by BEL invalidates this OSC but still ends it.
                 (Terminator, 7) => Plain,
-                (Terminator, _) => {
+                (Terminator, next) => {
                     self.payload.clear();
                     self.payload.push(0);
-                    Osc
+                    // The second ESC can still introduce ST for the invalid packet.
+                    if next == 27 { Terminator } else { Osc }
                 }
                 (Osc, _) => {
                     if self.payload.len() < 4094 {

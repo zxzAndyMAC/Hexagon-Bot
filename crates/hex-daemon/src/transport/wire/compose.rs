@@ -98,6 +98,7 @@ fn begin(db: &Connection, r: ComposeDraftRequest) -> Result<(Draft, String, Vec<
     clean(&r.prompt)?;
     valid(r.prompt.len() <= 2048)?;
     if let Some(scope_id) = &r.workspace_scope_id {
+        turns::admission::check_bind(db, scope_id)?;
         notes::allowed(
             db,
             &MemoryScope::Workspace {

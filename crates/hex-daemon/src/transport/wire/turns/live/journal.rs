@@ -102,7 +102,7 @@ pub(super) fn switch(db: &Connection, l: &mut Lane, old: u64) -> Result<()> {
         )? == 1,
     )?;
     db.execute(
-        "UPDATE live_grants SET phase='fenced' WHERE attempt=? AND phase='dispatched'",
+        "UPDATE live_grants SET phase=CASE WHEN phase='dispatched' THEN 'fenced' ELSE 'closed' END WHERE attempt=? AND phase IN ('reserved','claimed','dispatched')",
         [&l.attempt],
     )?;
     command(db, l, "live_cancel")?;

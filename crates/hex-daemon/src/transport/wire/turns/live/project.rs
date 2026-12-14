@@ -78,6 +78,7 @@ impl Host {
                             seq: parse(delta.sample_id.as_ref().ok_or(Error::Invalid)?.as_str())?,
                             input_delta: outcome.billable_input_delta,
                             output_delta: outcome.billable_output_delta,
+                            inclusive: measured.cache_read_included_in_input,
                             cache_read: measured.cache_read.map(safe).transpose()?,
                             cache_write: measured.cache_write.map(safe).transpose()?,
                             source: match delta.measurement_source {
@@ -288,13 +289,14 @@ impl Host {
             }
             Ok((lane, imported))
         })?;
+        let source_attempt = self.lane.attempt.clone();
         self.lane = saved;
         if self.lane.draft.is_none() {
             owner.lane = Some(self.lane.clone());
         }
         drop(owner);
         if retiring {
-            usage::retire(&self.rt.store, &self.rt.ledger, self.request_id.to_string())?;
+            usage::retire(&self.rt.store, &self.rt.ledger, Some(source_attempt))?;
         }
         if imported.is_some() {
             self.imported = imported;

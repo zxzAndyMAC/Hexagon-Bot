@@ -31,6 +31,8 @@ pub(super) struct Point {
     pub seq: i64,
     pub input_delta: i64,
     pub output_delta: i64,
+    #[serde(default)]
+    pub inclusive: bool,
     pub cache_read: Option<SafeU64>,
     pub cache_write: Option<SafeU64>,
     pub source: MeasurementSource,
@@ -439,23 +441,27 @@ impl Sample {
 }
 // Copy the immutable attribution after the main switch commits and before
 // starting its successor. This channel cannot send, wake, or complete a turn.
-pub(super) fn retire(store: &Store, ledger: &Telemetry, request: String) -> Result<()> {
-    let lookup = request.clone();
-    let (attempt, origin): (String, String) = store.db.call(move |db| {
-        Ok(db.query_row(
-            "SELECT attempt,origin FROM live_grants WHERE request=? AND phase='fenced'",
-            [&lookup],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?)
+pub(super) fn retire(store: &Store, ledger: &Telemetry, attempt: Option<String>) -> Result<()> {
+    // The durable fence itself is the outbox. Replay on boot repairs a
+    // crash between databases, including every dispatched retry of a turn.
+    let rows=store.db.call(move|db|{
+        let mut stmt=db.prepare("SELECT request,attempt,origin FROM live_grants WHERE phase='fenced' AND (?1 IS NULL OR attempt=?1)")?;
+        Ok(stmt.query_map([attempt],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
-
+    if rows.is_empty() {
+        return Ok(());
+    }
     let store = store.clone();
     ledger.0.call(move|db| {
         drain(&store,db)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS retired_requests(request TEXT PRIMARY KEY,attempt TEXT NOT NULL,origin TEXT NOT NULL);
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS retired_requests(request TEXT PRIMARY KEY,attempt TEXT NOT NULL,origin TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS wire_usage(attempt TEXT PRIMARY KEY,ts INTEGER NOT NULL,body TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS wire_time ON wire_usage(ts);")?;
-        db.execute("INSERT OR IGNORE INTO retired_requests VALUES(?,?,?)",rusqlite::params![request,attempt,origin])?;
+        for (request,attempt,origin) in rows {
+            tx.execute("INSERT INTO retired_requests VALUES(?,?,?) ON CONFLICT(request) DO NOTHING",rusqlite::params![request,attempt,origin])?;
+        }
+        tx.commit()?;
         Ok(())
     })
 }
@@ -500,6 +506,16 @@ impl Telemetry {
             if sample.point.as_ref().is_some_and(|p| p.seq >= seq) {
                 return Ok(false);
             }
+            let mut counts = counts;
+            if let Some(old) = &sample.point {
+                counts.cache_read = counts.cache_read.or(old.cache_read.map(|n| n.get()));
+                counts.cache_write = counts.cache_write.or(old.cache_write.map(|n| n.get()));
+                counts.cache_read_included_in_input |= old.inclusive;
+            }
+            valid(
+                !counts.cache_read_included_in_input
+                    || counts.cache_read.unwrap_or(0) <= counts.input.unwrap_or(0),
+            )?;
             let normalized = counts.normalize();
             let input = safe(
                 normalized
@@ -516,6 +532,7 @@ impl Telemetry {
                 seq,
                 input_delta: input.get() as i64 - sample.input.get() as i64,
                 output_delta: output.get() as i64 - sample.output.get() as i64,
+                inclusive: counts.cache_read_included_in_input,
                 cache_read: counts.cache_read.map(safe).transpose()?,
                 cache_write: counts.cache_write.map(safe).transpose()?,
                 source: MeasurementSource::Exact,
