@@ -4,8 +4,8 @@
 > Remove cleanly (`git rm -r .progress`) before merging `zero-base/v2` into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (base `main @ 00455b24` untouched; Step B `5b2ada02` -> W1A-PROTO `a3af217f` -> W1A-AGENT `9a6442ea` -> W1B-UI `7715ee52` -> W1A-CORE `dfe7b547` -> W1B-DESKTOP `b50791df` -> W1A-DAEMON `b28a4e29` -> W1W-PROTO `0d396084` -> W1W-AGENT `b7d4d422`)
-- wave: `W1-WIRE` (first runnable macOS Demo: **`W1W-PROTO` MERGED @ `0d396084`**, **`W1W-AGENT` MERGED @ `b7d4d422`**, active parallel tracks: `W1W-DAEMON / W1W-DESKTOP / W1W-UI`; prior `W1` 6/6 tracks all merged)
+- branch: `zero-base/v2` (base `main @ 00455b24` untouched; Step B `5b2ada02` -> W1A-PROTO `a3af217f` -> W1A-AGENT `9a6442ea` -> W1B-UI `7715ee52` -> W1A-CORE `dfe7b547` -> W1B-DESKTOP `b50791df` -> W1A-DAEMON `b28a4e29` -> W1W-PROTO `0d396084` -> W1W-AGENT `b7d4d422` -> W1W-UI `2cde4229`)
+- wave: `W1-WIRE` (first runnable macOS Demo: **`W1W-PROTO` MERGED @ `0d396084`**, **`W1W-AGENT` MERGED @ `b7d4d422`**, **`W1W-UI` MERGED @ `2cde4229`** — cumulative **271 Rust + 155 Vitest = 426** automated tests green; remaining parallel tracks: `W1W-DESKTOP`, `W1W-DAEMON`; upcoming: `W1W-SCOPE`; prior `W1` 6/6 tracks all merged)
 - build_env: `.cargo/config.toml` (`target-dir = "/Volumes/HexagonBuildCache/cargo-target"`, `jobs = 5`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`, `CARGO_HTTP_CAINFO="$CURL_CA_BUNDLE"`
 - standard_gates:
   - `nice -n 15 cargo check --workspace --all-targets --locked`
@@ -27,7 +27,11 @@
 | W1B-UI | `w1b/ui` | MERGED @ 7715ee52d2d621afa956f66caba03025a00c2d15 | `ui/**` | 已合入（源 `9057a29a`；7语种×309键、145/145 vitest、4视图极简壳）；待 `W1A-DAEMON` 合入后与 `W1B-DESKTOP` 进入 `W1-WIRE` 联调 | `./tasks/w1b-ui.md` |
 | W1B-DESKTOP | `w1b/hex-desktop` | MERGED @ b50791df | `crates/hex-desktop/**` | 已合入（源 `w1b/hex-desktop @ b9ecabda920289544a07ff109c314574c48e8902`；merge `b50791df6e7026cbb8e046818f3285c71c0da524`）；`W1-WIRE` 前仅余 `W1A-DAEMON` | `./tasks/w1b-desktop.md` |
 | W1W-PROTO | `w1w/hex-protocol` | MERGED @ 0d396084 | `crates/hex-protocol/**`, `packages/protocol-ts/**` | 已 FF 合入（`0d39608484e83172827c2906e57933d8fef11537`；CUA global epoch/4-state stop、`ResyncRequired`、D20 debug log RPCs）；ready to run `W1W-DAEMON / W1W-DESKTOP / W1W-UI` in parallel | `-` |
-| W1W-AGENT | `w1w/hex-agent-wire` | MERGED @ b7d4d422 | `crates/hex-agent/**`, `crates/hex-telemetry/**` | 已 --no-ff 合入（源 `w1w/hex-agent-wire @ 271317d5`；merge `b7d4d4223578c17528855badabfde06703c50372`；接入真实 `hex-core::SwitchoverFsm` / action / measurement 契约）；并行轨道 `W1W-DAEMON / W1W-DESKTOP / W1W-UI` 进行中 | `-` |
+| W1W-AGENT | `w1w/hex-agent-wire` | MERGED @ b7d4d422 | `crates/hex-agent/**`, `crates/hex-telemetry/**` | 已 --no-ff 合入（源 `w1w/hex-agent-wire @ 271317d5`；merge `b7d4d4223578c17528855badabfde06703c50372`；接入真实 `hex-core::SwitchoverFsm` / action / measurement 契约）；剩余并行轨道 `W1W-DESKTOP / W1W-DAEMON` 进行中 | `-` |
+| W1W-UI | `w1w/ui-wire` | MERGED @ 2cde4229 | `ui/src/**` | 已 --no-ff 合入（源 `w1w/ui-wire @ 2ab0aab0`；merge `2cde4229a38ef8b88a235aee9be8ee1a32cc2a95`；D20 debug logs、7×358 i18n、ResyncRequired 隔离与 4-state emergency stop；累计 **271 Rust + 155 Vitest = 426** 自动化测试全绿）；剩余并行轨道 `W1W-DESKTOP / W1W-DAEMON` 进行中，后续 `W1W-SCOPE` 待启 | `-` |
+| W1W-DESKTOP | `w1w/hex-desktop-wire` | IN_PROGRESS | `crates/hex-desktop/**` | 并行轨道进行中；合入后与 `W1W-DAEMON` 汇合进入 `W1W-SCOPE` | `-` |
+| W1W-DAEMON | `w1w/hex-daemon-wire` | IN_PROGRESS | `crates/hex-daemon/**` | 并行轨道进行中；合入后与 `W1W-DESKTOP` 汇合进入 `W1W-SCOPE` | `-` |
+| W1W-SCOPE | - | UPCOMING | `crates/**`, `ui/**` | 待 `W1W-DESKTOP` 与 `W1W-DAEMON` 合入后启动 | `-` |
 
 ## PORTABLE CONTRACTS (Read Only What Your Task Needs)
 - `./contracts/arch.md` — 8-Crate 4-layer DAG, perf gates, 10 guardrails, v1.2 6 seams (W1.5/W2)
