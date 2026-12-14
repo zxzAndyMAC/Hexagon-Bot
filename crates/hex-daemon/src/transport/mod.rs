@@ -93,6 +93,7 @@ pub enum Request {
     ReadGuide,
     WriteGuide,
     SaveSecret(BackendId),
+    Enrollment(BackendId),
     DeleteSecret(BackendId),
     Revoke(BackendId),
     Inspect(Agent, BackendId, bool),
@@ -135,6 +136,7 @@ pub enum Reply {
     },
     Candidates(Discovery, Vec<Pin>),
     Saved(Uuid),
+    Enrollment(Uuid, String),
     Entries(Vec<Entry>),
     Recorded(bool),
     Binding(crate::store::Resume),
@@ -280,6 +282,8 @@ struct Kernel {
     cleanup_check: fn() -> bool,
     vault: crate::platform::Vault<crate::platform::LocalStore>,
     accounts: std::sync::Mutex<std::collections::HashMap<BackendId, onboarding::Account>>,
+    composer: Option<wire::Generator>,
+    plans: wire::Plans,
     installer: Option<Preview>,
     owners: Owners,
     gate: AuthGate,
@@ -473,6 +477,7 @@ pub fn serve_with_store(
         Box::new(store),
         || true,
         Default::default(),
+        None,
     )
 }
 /// A trusted host may require extra evidence in addition to PGID disappearance.
@@ -484,6 +489,7 @@ pub fn serve_with_cleanup_check(root: &Path, key: [u8; 32], check: fn() -> bool)
         Box::new(crate::platform::Protected),
         check,
         Default::default(),
+        None,
     )
 }
 /// Trusted composition root for a local executor. No driver is installed by the executable.
@@ -495,6 +501,19 @@ pub fn serve_with_cua(root: &Path, key: [u8; 32], cua: CuaSupervisor) -> Result<
         Box::new(crate::platform::Protected),
         || true,
         cua,
+        None,
+    )
+}
+/// Only a local launcher can supply this inherited, anonymous endpoint.
+pub fn serve_with_composer(root: &Path, key: [u8; 32], socket: UnixStream) -> Result<()> {
+    serve_configured(
+        root,
+        key,
+        None,
+        Box::new(crate::platform::Protected),
+        || true,
+        Default::default(),
+        Some(socket),
     )
 }
 fn serve_configured(
@@ -504,6 +523,7 @@ fn serve_configured(
     store: crate::platform::LocalStore,
     cleanup_check: fn() -> bool,
     cua: CuaSupervisor,
+    generator: Option<UnixStream>,
 ) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(root) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
@@ -542,6 +562,9 @@ fn serve_configured(
     let logs = logs::Logs::new(root, enabled)?;
     let changes = wire::Changes::default();
     cua.attach(changes.clone())?;
+    let composer = generator
+        .map(|socket| wire::Generator::launch(socket, main.clone(), changes.clone()))
+        .transpose()?;
     let kernel = Arc::new(Kernel {
         epoch,
         backends: Default::default(),
@@ -552,6 +575,8 @@ fn serve_configured(
         cleanup_check,
         vault: crate::platform::Vault::new(store),
         accounts: Default::default(),
+        plans: Default::default(),
+        composer,
         installer,
         owners: Owners::default(),
         gate: AuthGate::new(key),
@@ -619,6 +644,7 @@ impl Kernel {
             }
             Request::Begin(session, bot) => Ok(Reply::Started(db.begin(session, bot)?)),
             Request::Inspect(agent, profile, system) => runtime.inspect(agent, profile, system),
+            Request::Enrollment(backend) => runtime.enrollment(backend),
             Request::Login(backend) => runtime.login(backend),
             Request::GuideReport => Ok(Reply::Stopped(
                 runtime.guide_stop.take().ok_or(Error::Denied)?,
@@ -726,7 +752,9 @@ impl Request {
             Login(id) => ((*id).into(), Op::Login),
             Install(id) => (*id, Op::Install),
             PreviewInstall => (subject, Op::Install),
-            SaveSecret(id) | DeleteSecret(id) | Revoke(id) => ((*id).into(), Op::Keychain),
+            Enrollment(id) | SaveSecret(id) | DeleteSecret(id) | Revoke(id) => {
+                ((*id).into(), Op::Keychain)
+            }
             GuideReport | CloseGuide | WriteGuide | ReadGuide => (subject, Op::Login),
             Open { .. } | Workspace { .. } | Group(_) | WorkspaceGroup(_) | Shutdown => {
                 (subject, Op::Write)

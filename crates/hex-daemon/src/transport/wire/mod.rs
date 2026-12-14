@@ -30,7 +30,10 @@ pub(super) fn boot(store: &Store) -> Result<(SafeU64, bool)> {
         backends::init(db)?;
         sessions::init(db)?;
         streams::init(db)?;
+        usage::init(db)?;
         turns::recover(db)?;
+        compose::recover(db)?;
+        turns::prune_choices(db)?;
         let epoch: i64 = db.query_row(
             "INSERT INTO wire_epoch VALUES(1,?) ON CONFLICT(singleton)
              DO UPDATE SET epoch=max(epoch+1,excluded.epoch) RETURNING epoch",
@@ -139,11 +142,11 @@ impl Kernel {
                 host: ExecutionHostId::local(),
                 daemon_instance_epoch: self.epoch,
             },
-            ClientFrame::Query { request_id, query } => {
-                answer(request_id, self.query(query), |request_id, result| {
-                    ServerFrame::QueryResult { request_id, result }
-                })
-            }
+            ClientFrame::Query { request_id, query } => answer(
+                request_id,
+                self.query(query, runtime),
+                |request_id, result| ServerFrame::QueryResult { request_id, result },
+            ),
             ClientFrame::Command {
                 request_id,
                 command:
@@ -162,6 +165,24 @@ impl Kernel {
                     ServerFrame::CommandAck { request_id, result }
                 })
             }
+            ClientFrame::Command {
+                request_id,
+                command:
+                    C::BindBackendCredential {
+                        backend_id,
+                        credential_handle_id,
+                        redacted_fingerprint,
+                    },
+            } => answer(
+                request_id,
+                self.bind_reference(
+                    runtime,
+                    backend_id,
+                    credential_handle_id,
+                    redacted_fingerprint,
+                ),
+                |request_id, result| ServerFrame::CommandAck { request_id, result },
+            ),
             ClientFrame::Command {
                 request_id,
                 command: C::GuideBackend { backend_id, action },
@@ -228,9 +249,11 @@ mod turns;
 pub(super) use streams::Changes;
 pub(super) use turns::Engine;
 mod compose;
+pub(super) use compose::Generator;
 mod streams;
 pub(super) use streams::Streams;
 mod backends;
+pub(super) use backends::Plans;
 mod notes;
 mod records;
 pub(super) mod sessions;
@@ -259,7 +282,7 @@ fn code(e: Error) -> ErrorCode {
     }
 }
 impl Kernel {
-    fn query(&self, q: Q) -> Result<R> {
+    fn query(&self, q: Q, runtime: &super::Runtime<'_>) -> Result<R> {
         match q {
             Q::GetUsageReport { window, dimension } => Ok(R::UsageReport {
                 report: Box::new(self.usage(window, dimension)?),
@@ -272,6 +295,10 @@ impl Kernel {
                     .backends(false)?
                     .into_iter()
                     .filter(|b| kind_filter.is_none_or(|k| b.kind == k))
+                    .map(|mut b| {
+                        self.project_reference(runtime, &mut b);
+                        b
+                    })
                     .collect(),
             }),
             Q::CuaGlobalSnapshot => Ok(R::CuaGlobalSnapshot {
@@ -320,14 +347,20 @@ impl Kernel {
     fn command(&self, c: C) -> Result<A> {
         match c {
             C::ProbeAllBackends {
-                include_login_shell_path: _,
+                include_login_shell_path,
             } => {
                 return Ok(A::BackendsProbed {
-                    backends: self.backends(true)?,
+                    backends: self.scan(true, include_login_shell_path)?,
                     probed_at_ms: now()?,
                 });
             }
-            C::BindBackendCredential { .. } => return Err(Error::Denied),
+            C::StartComposeDraft { request } if self.composer.is_some() => {
+                return self
+                    .composer
+                    .as_ref()
+                    .ok_or(Error::Stopped)?
+                    .start(&self.store, request);
+            }
             C::ControlCuaRun { cua_run_id, action } => return self.cua.control(cua_run_id, action),
             C::EmergencyStopCua { session_id } => return self.cua.stop(session_id),
             C::SetDebugLogging { enabled } => return self.logs.toggle(&self.store, enabled),
@@ -345,6 +378,17 @@ impl Kernel {
         }
         self.store.db.write(move |db| {
             let result = compose::command(db, c)?;
+            if matches!(
+                result,
+                A::FallbackChainSaved { .. }
+                    | A::FallbackChainDeleted { .. }
+                    | A::BotSaved { .. }
+                    | A::BotDeleted { .. }
+                    | A::GroupSaved { .. }
+                    | A::GroupDeleted { .. }
+            ) {
+                turns::prune_choices(db)?;
+            }
             if json(&result)?.len() > MAX_FRAME - 1024 {
                 return Err(Error::Invalid);
             }

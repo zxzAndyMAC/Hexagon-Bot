@@ -74,6 +74,7 @@ impl Engine {
                             continue;
                         };
                         let enabled = logs.enabled();
+                        let importing = lane.pending.is_some();
                         let started = Instant::now();
                         match store.db.write(move |db| {
                             lane.advance(db)?;
@@ -87,7 +88,7 @@ impl Engine {
                             Ok((lane, s)) => {
                                 if let Some(s) = s {
                                     logs.trace(
-                                        if lane.pending.is_some() {
+                                        if importing {
                                             Component::Switchover
                                         } else {
                                             Component::Turn
@@ -172,6 +173,7 @@ impl Active {
         Ok(())
     }
     fn finish(&self, db: &Connection) -> Result<SessionSummary> {
+        usage::stop(db, &self.turn_id)?;
         Active::remove(db, &self.turn_id)?;
         let mut s = SessionSummary::get(db, &self.session_id)?;
         s.is_running = !active(db, &self.session_id)?.is_empty();
@@ -191,6 +193,13 @@ impl Active {
     }
 }
 pub(super) fn recover(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wire_handoff_v1(
+        id TEXT PRIMARY KEY, seal TEXT NOT NULL, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wire_imports_v1(
+        id TEXT PRIMARY KEY REFERENCES wire_handoff_v1(id),seal TEXT NOT NULL,
+        attempt TEXT UNIQUE NOT NULL,through_seq INTEGER NOT NULL);",
+    )?;
     // The offline driver owns no OS processes. Never resend an interrupted
     // message or turn a persisted unknown action into successful cleanup.
     for a in Active::all(db)? {
@@ -365,7 +374,7 @@ struct Lane {
     receipt: Option<ToolReceiptSummary>,
     identity: core::CapsuleIdentityHeader,
     fault: bool,
-    pending: Option<core::HandoffCapsule>,
+    pending: Option<handoff::Pending>,
 }
 impl Lane {
     fn clock(&self) -> LogicalTime {
@@ -525,4 +534,33 @@ impl Lane {
             timestamp_ms: t.started_at_ms,
         })
     }
+}
+
+// Consume invalid choices in the catalog transaction. Removing one inside a
+// rejected SendMessage would roll the deletion back with the user entry.
+pub(super) fn prune_choices(db: &Connection) -> Result<()> {
+    for choice in Choice::all(db)? {
+        let (session, bot) = choice.id.split_once('/').ok_or(Error::Invalid)?;
+        let id = BotId::new(bot);
+        let session = SessionSummary::get(db, &SessionId::new(session))?;
+        let member = match session.target {
+            SessionTarget::DirectBot { bot_id } => bot_id == id,
+            SessionTarget::GroupChat { group_id } => {
+                Group::get(db, &group_id)?.member_bot_ids.contains(&id)
+            }
+        };
+        if member
+            && let Some(bot) = Bot::find(db, &id)?
+            && let Some(chain) = FallbackChain::find(db, &bot.fallback_chain_id)?
+            && chain.slots.iter().any(|s| {
+                s.backend_id == choice.backend
+                    && s.model_id == choice.model
+                    && s.health == FallbackSlotHealth::Ready
+            })
+        {
+            continue;
+        }
+        Choice::remove(db, &choice.id)?;
+    }
+    Ok(())
 }

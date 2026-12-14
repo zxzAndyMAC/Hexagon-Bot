@@ -22,12 +22,27 @@ impl Drop for Daemon {
 }
 impl Daemon {
     fn launch(home: &Path, debug: bool) -> Test<Self> {
+        Self::configured(home, debug, false, None)
+    }
+    fn configured(home: &Path, debug: bool, staged: bool, search: Option<&Path>) -> Test<Self> {
         let root = home.join(".hexagon/v2/run");
         std::fs::create_dir_all(root.parent().ok_or("root")?)?;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
-            .arg(&root)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hex-daemon"));
+        cmd.arg(&root).env_clear();
+        if staged {
+            // Inert Apple signed fixture. Publish only under this temporary
+            // HOME. Never run it or access a real release or installation.
+            let file = home.join("staged-fixture");
+            std::fs::copy("/usr/bin/true", &file)?;
+            std::fs::create_dir_all(home.join(".local/bin"))?;
+            let digest = hex_core::sha256(&std::fs::read(&file)?).to_hex();
+            cmd.arg(file).arg("0.0.1").arg(digest);
+        }
+        if let Some(path) = search {
+            cmd.env("PATH", path);
+        }
+        let mut child = cmd
             .current_dir(home)
-            .env_clear()
             .env("HOME", home)
             .env("HEX_DEBUG", if debug { "1" } else { "0" })
             .stdin(Stdio::piped())
@@ -913,7 +928,15 @@ fn scoped_diagnostics_hot_switch_export_and_free() -> Test {
         search: Some("OAuth sk-DO-NOT-LOG".into()),
         limit: None,
     })?;
-    p.turn("trace", 1)?;
+    let events = p.turn("trace", 1)?;
+    let trace = events
+        .iter()
+        .find_map(|e| match e {
+            StreamDeltaEvent::Switchover { trace, .. } => Some(trace),
+            _ => None,
+        })
+        .ok_or("switch")?;
+    assert_eq!(trace.synced_through_seq, Some(2.into()));
     c.cmd(C::SetDebugLogging { enabled: false })?;
     let before = c.logs()?;
     assert!(!before.enabled && before.global_bytes.get() > 0 && before.workspaces.len() == 1);
@@ -932,6 +955,17 @@ fn scoped_diagnostics_hot_switch_export_and_free() -> Test {
     assert!(lines.contains("switchover") && lines.contains(id.as_str()));
     for line in lines.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
+        if v["component"] == "switchover" {
+            assert_eq!(
+                v["backend_id"],
+                trace.to_backend_id.as_ref().ok_or("target")?.as_str()
+            );
+            assert_eq!(v["attempt_epoch"], trace.to_attempt_epoch.get());
+            assert_eq!(v["turn_id"], trace.turn_id.as_str());
+            assert_eq!(v["bot_id"], trace.bot_id.as_str());
+            assert_eq!(v["session_id"], id.as_str());
+            assert_eq!(v["seq"], 3);
+        }
         for key in [
             "ts_ms",
             "level",
@@ -1086,6 +1120,16 @@ fn idle_global_snapshot_and_stop_never_claim_success() -> Test {
     assert_eq!(ack.affected_run_count, 0);
     assert!(ack.reason.is_some());
     let session_id = p.direct()?;
+    p.sub(
+        "idle",
+        StreamTopic::CuaStatus {
+            session_id: Some(session_id.clone()),
+        },
+        None,
+    )?;
+    assert!(
+        matches!(p.read()?,ServerFrame::Error{subscription_id:Some(s),error,..} if s.as_str()=="idle"&&error.code==ErrorCode::NotFound)
+    );
     assert_eq!(
         p.query(Q::GetCuaRun { session_id })?,
         R::CuaRun { run: None }
@@ -1261,7 +1305,7 @@ fn backend_snapshots_probe_pin_and_deny_untrusted_actions() -> Test {
     let bad = dir.join("opencode");
     std::fs::write(&bad, b"invalid")?;
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700))?;
-    let d = Daemon::launch(h.path(), false)?;
+    let d = Daemon::configured(h.path(), false, true, None)?;
     let mut c = d.client()?;
     let mut p = d.client()?;
     p.sub("backends", StreamTopic::BackendStatus, Some(SafeU64::MAX))?;
@@ -1412,6 +1456,7 @@ fn concurrent_rotation_reopen_caps_all_partitions_and_refuses_links() -> Test {
         })?;
     }
     assert_eq!(p.logs()?.total_bytes.get(), cap);
+    assert_eq!(p.logs()?.max_bytes.get(), 50_000_000);
     let mut jobs = vec![];
     for _ in 0..6 {
         let mut c = d.client()?;
@@ -1423,6 +1468,7 @@ fn concurrent_rotation_reopen_caps_all_partitions_and_refuses_links() -> Test {
         assert_eq!(j.join().ok(), Some(true));
     }
     let status = p.logs()?;
+    assert!(status.total_bytes.get() <= 50_000_000);
     assert!(
         status.total_bytes.get() <= cap
             && status.global_bytes.get() > 0
@@ -1553,7 +1599,12 @@ fn control_requires_live_admission_and_termination_freezes() -> Test {
     p.sub(&id, StreamTopic::CuaGlobalStatus, None)?;
     let (n, s) = p.global_event(&id)?;
     assert!(p.ack(&id, n, s.instance_epoch, true)?);
+    assert!(!driver.permitted(&run)?);
     assert!(driver.admit(&run)?);
+    assert!(
+        matches!(c.global()?.active_runs.as_slice(),[s] if s.state==CuaRunState::PausedForDecision)
+    );
+    assert!(!driver.permitted(&run)?);
     let mut watch = Peer::connect(&path)?;
     watch.sub(
         "one",
@@ -1579,9 +1630,19 @@ fn control_requires_live_admission_and_termination_freezes() -> Test {
     let (n, s) = p.global_event(&id)?;
     assert!(p.ack(&id, n, s.instance_epoch, true)?);
     assert!(driver.permitted(&run)?);
+    assert!(
+        matches!(watch.event("one",3)?,StreamPayload::CuaUpdated{snapshot} if snapshot.state==CuaRunState::RunningBackground)
+    );
     c.cmd(control(CuaControlAction::Terminate))?;
+    assert!(
+        matches!(watch.event("one",4)?,StreamPayload::CuaUpdated{snapshot} if snapshot.state==CuaRunState::PausedForDecision)
+    );
     assert!(!driver.permitted(&run)?);
     driver.cleanup(&run, ProcessCleanupStatus::Confirmed)?;
+    assert!(
+        matches!(watch.event("one",5)?,StreamPayload::CuaUpdated{snapshot} if snapshot.cua_run_id==run && snapshot.state==CuaRunState::Aborted)
+    );
+    watch.epoch()?;
     c.send(&"Shutdown")?;
     assert_eq!(c.read::<String>()?, "Ok");
     server.join().map_err(|_| "server")??;
@@ -1815,5 +1876,961 @@ fn persisted_toggle_restart_and_mid_turn_recovery() -> Test {
         p.turn("recovered", 1)?.last(),
         Some(StreamDeltaEvent::TurnCancelled { .. })
     ));
+    d.stop()
+}
+
+#[test]
+fn interrupted_handoff_never_reports_a_watermark() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), true)?;
+    let mut c = d.client()?;
+    let id = c.direct()?;
+    let target = c.chains()?.remove(0).slots.remove(1);
+    let bot_id = c.bots()?.remove(0).bot_id;
+    let turn_id = c.chat(&id, "interrupt transfer")?.remove(0);
+    let A::TurnBackendSwitched {
+        new_attempt_epoch: Some(epoch),
+        ..
+    } = c.cmd(C::SwitchTurnBackend {
+        session_id: id.clone(),
+        bot_id,
+        turn_id: Some(turn_id.clone()),
+        target_backend_id: target.backend_id.clone(),
+        target_model_id: target.model_id.clone(),
+        policy: MidTurnSwitchPolicy::AbortAndHandoff,
+    })?
+    else {
+        return Err("switch".into());
+    };
+    let snapshot = c.load(&id)?;
+    assert_eq!(snapshot.active_turns[0].backend_id, target.backend_id);
+    assert_eq!(snapshot.active_turns[0].model_id, target.model_id);
+    assert_eq!(snapshot.active_turns[0].attempt_epoch, epoch);
+    assert_eq!(snapshot.active_turns[0].state, TurnState::Switching);
+    assert_eq!(snapshot.entries.len(), 1);
+    drop(d);
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    assert!(c.load(&id)?.active_turns.is_empty());
+    c.sub("reopen", timeline(&id), None)?;
+    let events = c.turn("reopen", 1)?;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamDeltaEvent::Switchover { .. }))
+    );
+    assert!(
+        matches!(events.last(),Some(StreamDeltaEvent::TurnCancelled{turn_id:id,attempt_epoch,..}) if id==&turn_id&&epoch==*attempt_epoch)
+    );
+    d.stop()
+}
+
+#[test]
+fn next_choice_is_invalidated_on_edit_but_survives_reordering() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let id = c.direct()?;
+    let bot_id = c.bots()?.remove(0).bot_id;
+    let chain = c.chains()?.remove(0);
+    let [a, b] = [chain.slots[0].clone(), chain.slots[1].clone()];
+    let edit = |slots| C::UpsertFallbackChain {
+        chain_id: Some(chain.chain_id.clone()),
+        name: chain.name.clone(),
+        shared: true,
+        slots,
+    };
+    let choose = || C::SwitchTurnBackend {
+        session_id: id.clone(),
+        turn_id: None,
+        bot_id: bot_id.clone(),
+        policy: MidTurnSwitchPolicy::NextTurnOnly,
+        target_backend_id: b.backend_id.clone(),
+        target_model_id: b.model_id.clone(),
+    };
+    c.cmd(choose())?;
+    c.cmd(edit(vec![a.clone()]))?;
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    p.sub("choice", timeline(&id), None)?;
+    let mut seq = 1;
+    let mut send = |c: &mut Peer, expected: &FallbackSlot| -> Test {
+        c.chat(&id, "test")?;
+        let events = p.turn("choice", seq)?;
+        seq += events.len() as u64;
+        assert!(
+            matches!(events.first(),Some(StreamDeltaEvent::TurnStarted{backend_id,model_id,..}) if backend_id==&expected.backend_id && model_id==&expected.model_id)
+        );
+        Ok(())
+    };
+    send(&mut c, &a)?;
+    send(&mut c, &a)?;
+    c.cmd(edit(vec![b.clone(), a.clone()]))?;
+    c.cmd(choose())?;
+    c.cmd(edit(vec![a.clone(), b.clone()]))?;
+    send(&mut c, &b)?;
+    send(&mut c, &a)?;
+    c.cmd(choose())?;
+    c.cmd(edit(vec![a.clone()]))?;
+    c.cmd(edit(vec![a.clone(), b.clone()]))?;
+    send(&mut c, &a)?;
+    d.stop()
+}
+#[test]
+fn live_card_drains_on_cancel_completion_and_restart() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let mut stream = d.client()?;
+    let id = c.direct()?;
+    let get = |p: &mut Peer, seq| -> Test<f64> {
+        let StreamPayload::UsageMicroCard { tick } = p.event("tick", seq)? else {
+            return Err("tick".into());
+        };
+        Ok(tick.live_tok_per_sec)
+    };
+    p.sub("tick", StreamTopic::UsageMicroCard, None)?;
+    assert_eq!(get(&mut p, 1)?, 0.);
+    stream.sub("turn", timeline(&id), None)?;
+    c.chat(&id, "finish")?;
+    assert!(get(&mut p, 2)? > 0.);
+    stream.turn("turn", 1)?;
+    let mut observer = d.client()?;
+    observer.sub("tick", StreamTopic::UsageMicroCard, None)?;
+    assert_eq!(get(&mut observer, 1)?, 0.);
+    assert_eq!(get(&mut p, 3)?, 0.);
+    p.epoch()?;
+    let turn_id = c.chat(&id, "cancel")?.remove(0);
+    assert!(get(&mut p, 4)? > 0.);
+    c.cmd(C::CancelTurn {
+        session_id: id.clone(),
+        turn_id,
+    })?;
+    assert_eq!(get(&mut p, 5)?, 0.);
+    p.epoch()?;
+    c.chat(&id, "crash")?;
+    assert!(get(&mut p, 6)? > 0.);
+    drop(d);
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    c.sub("tick", StreamTopic::UsageMicroCard, None)?;
+    assert_eq!(get(&mut c, 1)?, 0.);
+    let R::UsageReport { report } = c.query(Q::GetUsageReport {
+        window: UsageWindow::OneHour,
+        dimension: UsageAttributionDimension::SessionWorkspace,
+    })?
+    else {
+        return Err("report".into());
+    };
+    assert_eq!(report.kpi.total_input_tokens.get(), 3);
+    assert_eq!(report.kpi.live_tok_per_sec, 0.);
+    assert!(report.attribution[0].avg_tok_per_sec > 0.);
+    d.stop()
+}
+#[test]
+fn unchanged_active_set_still_requires_new_shortcut_round() -> Test {
+    use hex_daemon::transport::{CuaSupervisor, serve_with_cua};
+    let h = home()?;
+    let root = h.path().join("run");
+    let path = root.join("daemon.sock");
+    let driver = CuaSupervisor::default();
+    let svc = driver.clone();
+    let server = std::thread::spawn(move || serve_with_cua(&root, [42; 32], svc));
+    let mut c = Peer::connect(&path)?;
+    let mut p = Peer::connect(&path)?;
+    let a = c.direct()?;
+    let b = c.direct()?;
+    let target = CuaTarget::MacOsApp {
+        bundle_id: "local.test".into(),
+        app_name: "Test".into(),
+        window_id: 1.into(),
+    };
+    let run = driver.prepare(a.clone(), target.clone())?;
+    let id = next_id();
+    p.sub(&id, StreamTopic::CuaGlobalStatus, None)?;
+    let (seq, s) = p.global_event(&id)?;
+    assert!(p.ack(&id, seq, s.instance_epoch, true)?);
+    assert!(driver.admit(&run)?);
+    assert!(!driver.permitted(&run)?);
+    c.cmd(C::ControlCuaRun {
+        cua_run_id: run.clone(),
+        action: CuaControlAction::Resume,
+    })?;
+    let (seq, s) = p.global_event(&id)?;
+    assert_eq!(s.active_runs[0].state, CuaRunState::RunningBackground);
+    assert!(!driver.permitted(&run)?);
+    assert!(p.ack(&id, seq, s.instance_epoch, true)?);
+    assert!(driver.permitted(&run)?);
+    p.epoch()?;
+    // Hold the subscription reader inside a fragmented frame while the
+    // other authenticated peer creates and withdraws a reservation.
+    let ping = serde_json::to_vec(&ClientFrame::Ping { seq: 77 })?;
+    p.0.write_all(&(ping.len() as u32).to_be_bytes())?;
+    p.0.write_all(&ping[..ping.len() - 1])?;
+    std::thread::sleep(Duration::from_millis(40));
+    let other = driver.prepare(b.clone(), target)?;
+    assert!(!driver.permitted(&run)?);
+    let stop = c.stop_cua(Some(b))?;
+    assert_eq!(
+        (
+            stop.outcome,
+            stop.state,
+            stop.cleanup,
+            stop.affected_run_count
+        ),
+        (
+            CuaStopOutcome::Stopped,
+            CuaRunState::Aborted,
+            ProcessCleanupStatus::Confirmed,
+            1
+        )
+    );
+    assert!(stop.reason.is_some() && !driver.permitted(&other)?);
+    assert_eq!(s, c.global()?);
+    p.0.write_all(&ping[ping.len() - 1..])?;
+    assert!(matches!(p.read()?, ServerFrame::Pong { seq: 77, .. }));
+    let (next, s2) = p.global_event(&id)?;
+    assert_eq!(s, s2);
+    assert!(next > seq);
+    assert!(!p.ack(&id, seq, s.instance_epoch, true)?);
+    assert!(!driver.permitted(&run)?);
+    assert!(p.ack(&id, next, s.instance_epoch, true)?);
+    assert!(driver.permitted(&run)?);
+    p.epoch()?;
+    drop(p);
+    let until = Instant::now() + Duration::from_secs(1);
+    while driver.permitted(&run)? && Instant::now() < until {
+        std::thread::yield_now();
+    }
+    assert!(!driver.permitted(&run)?);
+    let ack = c.stop_cua(Some(a))?;
+    assert_eq!(
+        (ack.outcome, ack.state, ack.cleanup, ack.affected_run_count),
+        (
+            CuaStopOutcome::Draining,
+            CuaRunState::PausedForDecision,
+            ProcessCleanupStatus::Partial,
+            1
+        )
+    );
+    assert!(ack.reason.is_some() && !driver.permitted(&run)?);
+    driver.cleanup(&run, ProcessCleanupStatus::Unknown)?;
+    let ack = c.stop_cua(None)?;
+    assert_eq!(
+        (ack.outcome, ack.state, ack.cleanup, ack.affected_run_count),
+        (
+            CuaStopOutcome::Quarantined,
+            CuaRunState::PausedForDecision,
+            ProcessCleanupStatus::Unknown,
+            1
+        )
+    );
+    assert!(ack.reason.is_some() && !driver.permitted(&run)?);
+    driver.cleanup(&run, ProcessCleanupStatus::Confirmed)?;
+    let ack = c.stop_cua(None)?;
+    assert_eq!(
+        (ack.outcome, ack.state, ack.cleanup, ack.affected_run_count),
+        (
+            CuaStopOutcome::Rejected,
+            CuaRunState::Idle,
+            ProcessCleanupStatus::Unknown,
+            0
+        )
+    );
+    assert!(ack.reason.is_some() && !driver.permitted(&run)?);
+    c.send(&"Shutdown")?;
+    assert_eq!(c.read::<String>()?, "Ok");
+    server.join().map_err(|_| "server")??;
+    Ok(())
+}
+
+#[test]
+fn export_checks_valid_raw_line_before_uuid_normalization() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), true)?;
+    let mut c = d.client()?;
+    c.direct()?;
+    let file = h.path().join(".hexagon/v2/logs/global/current.jsonl");
+    let lines = std::fs::read_to_string(&file)?;
+    let mut line: serde_json::Value = serde_json::from_str(lines.lines().next().ok_or("log")?)?;
+    let id = "01234567-89ab-7cde-8FAB-CDEF01234569";
+    assert!(uuid::Uuid::try_parse(id).is_ok());
+    line["session_id"] = id.into();
+    let raw = format!("{line}\n");
+    assert!(hex_core::SecretRedactor::new().inspect(&raw).is_err());
+    std::fs::write(&file, raw)?;
+    assert!(
+        c.call(C::ExportDebugBundle {
+            workspace_scope_id: None
+        })?
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read_dir(h.path().join(".hexagon/v2/exports"))?.count(),
+        0
+    );
+    d.stop()
+}
+impl Peer {
+    fn backend(&mut self, name: &str) -> Test<BackendId> {
+        let R::BackendList { backends } = self.query(Q::ListBackends { kind_filter: None })? else {
+            return Err("list".into());
+        };
+        Ok(backends
+            .into_iter()
+            .find(|b| b.display_name == name)
+            .ok_or("backend")?
+            .backend_id)
+    }
+}
+#[test]
+fn no_release_no_install_plan() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let backend_id = c.backend("codex")?;
+    assert_eq!(
+        c.call(C::GuideBackend {
+            backend_id,
+            action: GuideAction::RequestInstallPlan
+        })?,
+        Err(ErrorCode::BackendUnavailable)
+    );
+    d.stop()
+}
+#[test]
+fn verified_staging_survives_command_reconnect_and_is_one_shot() -> Test {
+    let h = home()?;
+    let d = Daemon::configured(h.path(), false, true, None)?;
+    let mut c = d.client()?;
+    let id = c.backend("codex")?;
+    let request = C::GuideBackend {
+        backend_id: id.clone(),
+        action: GuideAction::RequestInstallPlan,
+    };
+    let A::BackendGuideResult {
+        result: GuideResult::InstallPlanReady { plan },
+    } = c.cmd(request.clone())?
+    else {
+        return Err("plan".into());
+    };
+    assert_eq!(plan.expected_version.as_deref(), Some("0.0.1"));
+    assert_eq!(plan.backend_id, id);
+    drop(c);
+    let confirm = C::GuideBackend {
+        backend_id: id,
+        action: GuideAction::ConfirmInstall {
+            plan_id: plan.plan_id.clone(),
+        },
+    };
+    let result = d.client()?.cmd(confirm.clone())?;
+    assert!(
+        matches!(result,A::BackendGuideResult{result:GuideResult::InstallStarted{backend_id,run_ref_id}} if backend_id==plan.backend_id&&run_ref_id==plan.plan_id)
+    );
+    assert_eq!(
+        std::fs::read(h.path().join(".local/bin/codex"))?,
+        std::fs::read(h.path().join("staged-fixture"))?
+    );
+    assert!(d.client()?.call(confirm)?.is_err());
+    assert!(d.client()?.call(request)?.is_err());
+    d.stop()
+}
+#[test]
+fn explicit_probe_uses_host_path_and_owned_pty_only() -> Test {
+    use hex_daemon::{
+        platform::Agent,
+        transport::{Reply, Request},
+    };
+    let h = home()?;
+    common::compile_agent(h.path(), "codex")?;
+    let bin = h.path().join(".local/bin/codex");
+    let path = h.path().join("host-search");
+    std::fs::create_dir(&path)?;
+    std::fs::copy(&bin, path.join("devin"))?;
+    let d = Daemon::configured(h.path(), false, false, Some(&path))?;
+    let mut c = d.client()?;
+    for include in [false, true, false] {
+        let A::BackendsProbed { backends, .. } = c.cmd(C::ProbeAllBackends {
+            include_login_shell_path: include,
+        })?
+        else {
+            return Err("probe".into());
+        };
+        let devin = backends
+            .iter()
+            .find(|b| b.display_name == "devin")
+            .ok_or("devin")?;
+        assert_eq!(
+            matches!(
+                devin.orthogonal.installation,
+                InstallationState::Available { .. }
+            ),
+            include
+        );
+    }
+    let backend_id = c.backend("codex")?;
+    let login = C::GuideBackend {
+        backend_id: backend_id.clone(),
+        action: GuideAction::StartPtyLogin,
+    };
+    assert!(d.client()?.call(login.clone())?.is_err());
+    let id = uuid::Uuid::parse_str(backend_id.as_str())?.try_into()?;
+    c.send(&Request::Inspect(Agent::Codex, id, false))?;
+    let Reply::Candidates(_, pins) = c.read()? else {
+        return Err("candidate".into());
+    };
+    c.send(&Request::Bind(id, pins[0]))?;
+    assert!(matches!(c.read()?, Reply::Ok));
+    assert!(
+        matches!(c.cmd(login.clone())?,A::BackendGuideResult{result:GuideResult::PtyLoginOpened{backend_id:b,pty_session_id}} if b==backend_id&&!pty_session_id.is_empty())
+    );
+    assert!(c.call(login)?.is_err());
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        c.send(&Request::ReadGuide)?;
+        match c.read()? {
+            Reply::Pending if Instant::now() < until => continue,
+            Reply::Ok => break,
+            _ => return Err("PTY not ready".into()),
+        }
+    }
+    let mut len = [0; 4];
+    c.0.read_exact(&mut len)?;
+    let size = u32::from_be_bytes(len) as usize;
+    assert!(size <= 4096);
+    let mut buf = vec![0; size];
+    c.0.read_exact(&mut buf)?;
+    assert!(buf.starts_with(b"fixture-tty"));
+    c.send(&Request::CloseGuide)?;
+    assert!(matches!(c.read()?, Reply::Ok));
+    d.stop()
+}
+#[test]
+fn enrollment_reference_requires_live_owner_and_matching_backend() -> Test {
+    use hex_daemon::{
+        platform::{Agent, SecretStore},
+        transport::{Reply, Request, Transport, serve_with_store},
+    };
+    struct Synthetic;
+    impl SecretStore for Synthetic {
+        fn put(&self, _: uuid::Uuid, b: &[u8]) -> hex_daemon::Result<()> {
+            assert_eq!(b, b"fixture-only");
+            Ok(())
+        }
+        fn read(&self, _: uuid::Uuid) -> hex_daemon::Result<zeroize::Zeroizing<Vec<u8>>> {
+            Err(hex_daemon::Error::Denied)
+        }
+        fn remove(&self, _: uuid::Uuid) -> hex_daemon::Result<()> {
+            Ok(())
+        }
+    }
+    let h = home()?;
+    common::compile_agent(h.path(), "agy")?;
+    let root = h.path().join(".hexagon/v2/run");
+    std::fs::create_dir_all(root.parent().ok_or("root")?)?;
+    let path = root.join("daemon.sock");
+    let server = std::thread::spawn(move || serve_with_store(&root, [42; 32], None, Synthetic));
+    let mut c = Peer::connect(&path)?;
+    let backend_id = c.backend("agy")?;
+    let id = uuid::Uuid::parse_str(backend_id.as_str())?.try_into()?;
+    c.send(&Request::Inspect(Agent::Agy, id, false))?;
+    let Reply::Candidates(_, pins) = c.read()? else {
+        return Err("candidate".into());
+    };
+    c.send(&Request::Bind(id, *pins.first().ok_or("pin")?))?;
+    assert!(matches!(c.read()?, Reply::Ok));
+    c.send(&Request::SaveSecret(id))?;
+    c.0.transmit(b"fixture-only")?;
+    assert!(matches!(c.read()?, Reply::Ok));
+    c.send(&Request::Enrollment(id))?;
+    let Reply::Enrollment(handle, fingerprint) = c.read()? else {
+        return Err("enrollment".into());
+    };
+    let bind = C::BindBackendCredential {
+        backend_id: backend_id.clone(),
+        credential_handle_id: handle.to_string().into(),
+        redacted_fingerprint: fingerprint,
+    };
+    let mut other = Peer::connect(&path)?;
+    assert!(other.call(bind.clone())?.is_err());
+    let mut wrong = bind.clone();
+    if let C::BindBackendCredential {
+        redacted_fingerprint,
+        ..
+    } = &mut wrong
+    {
+        *redacted_fingerprint = "wrong".into();
+    }
+    assert!(c.call(wrong)?.is_err());
+    assert!(
+        matches!(c.cmd(bind.clone())?,A::BackendCredentialBound{backend_id:b,credential_handle_id:h} if b==backend_id&&h.as_str()==handle.to_string())
+    );
+    let list = |peer: &mut Peer| -> Test<Option<CredentialHandleId>> {
+        let R::BackendList { backends } = peer.query(Q::ListBackends { kind_filter: None })? else {
+            return Err("list".into());
+        };
+        Ok(backends
+            .into_iter()
+            .find(|x| x.backend_id == backend_id)
+            .ok_or("backend")?
+            .credential_handle_id)
+    };
+    assert!(list(&mut other)?.is_none());
+    assert_eq!(list(&mut c)?, Some(handle.to_string().into()));
+    c.send(&Request::DeleteSecret(id))?;
+    assert!(matches!(c.read()?, Reply::Ok));
+    assert!(list(&mut c)?.is_none());
+    assert!(c.call(bind)?.is_err());
+    c.send(&"Shutdown")?;
+    assert_eq!(c.read::<String>()?, "Ok");
+    server.join().map_err(|_| "server")??;
+    Ok(())
+}
+
+fn composer_daemon(h: &Path) -> Test<(Daemon, Peer)> {
+    use std::os::fd::OwnedFd;
+    let root = h.join(".hexagon/v2/run");
+    std::fs::create_dir_all(root.parent().ok_or("root")?)?;
+    let (host, child) = UnixStream::pair()?;
+    host.set_read_timeout(Some(Duration::from_secs(4)))?;
+    let child = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+        .arg(&root)
+        .arg("--local-composer-v1")
+        .current_dir(h)
+        .env_clear()
+        .env("HOME", h)
+        .stdin(Stdio::from(OwnedFd::from(child)))
+        .spawn()?;
+    let mut host = Peer(host);
+    host.0.write_all(&[42; 32])?;
+    host.send(&serde_json::json!({"type":"ready","version":1}))?;
+    Ok((Daemon(child, root.join("daemon.sock")), host))
+}
+fn compose_request(prompt: &str) -> C {
+    C::StartComposeDraft {
+        request: ComposeDraftRequest {
+            prompt: prompt.into(),
+            preferred_kind: Some(ComposeDraftKind::Bot),
+            workspace_scope_id: None,
+            preferred_backend_id: None,
+        },
+    }
+}
+#[test]
+fn local_generator_streams_before_ready_and_replays_confirm_once() -> Test {
+    let h = home()?;
+    let (d, mut adapter) = composer_daemon(h.path())?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let baseline = c.bots()?.len();
+    for (index, prompt) in ["plan my trip", "organize books"].into_iter().enumerate() {
+        let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request(prompt))? else {
+            return Err("start".into());
+        };
+        let request: serde_json::Value = adapter.read()?;
+        assert_eq!(request["prompt"], prompt);
+        assert_eq!(request["draft_id"], draft_id.as_str());
+        let topic = StreamTopic::ComposeDraft {
+            draft_id: draft_id.clone(),
+        };
+        p.sub("gen", topic.clone(), None)?;
+        p.epoch()?;
+        let label = prompt.split_whitespace().last().ok_or("prompt")?;
+        let part = |kind: &str, soul: &str| serde_json::json!({"type":kind,"draft_id":draft_id,"members":[{"name":label,"soul":soul}],"rationale":"Controlled test generator"});
+        let input = part("delta", "work");
+        adapter.send(&input)?;
+        let first = p.event("gen", 1)?;
+        assert!(serde_json::to_vec(&first)?.len() < 64 * 1024);
+        let StreamPayload::ComposeDraft {
+            event: ComposeDraftStreamEvent::DraftDelta { mut partial, .. },
+        } = first.clone()
+        else {
+            return Err("partial".into());
+        };
+        assert_eq!(partial.bots[0].display_name, label);
+        assert_eq!(partial.bots[0].soul_markdown, "work");
+        assert!(!partial.complete);
+        partial.complete = true;
+        let confirm = |edited_draft| C::ConfirmComposeDraft {
+            request: ConfirmDraftRequest {
+                draft_id: draft_id.clone(),
+                edited_draft,
+                start_session: false,
+            },
+        };
+        assert!(c.call(confirm(partial))?.is_err());
+        assert_eq!(c.bots()?.len(), baseline + index);
+        adapter.send(&part("ready", prompt))?;
+        let end = p.event("gen", 2)?;
+        let StreamPayload::ComposeDraft {
+            event: ComposeDraftStreamEvent::DraftReady { draft, .. },
+        } = end.clone()
+        else {
+            return Err("ready".into());
+        };
+        assert_eq!(draft.bots[0].soul_markdown, prompt);
+        assert_eq!(
+            draft.bots[0].tool_permissions,
+            ToolPermissionProfile::ReadOnly
+        );
+        assert_eq!(c.bots()?.len(), baseline + index);
+        p.unsub("gen")?;
+        p.sub("replay", topic, None)?;
+        assert_eq!(p.event("replay", 1)?, first);
+        assert_eq!(p.event("replay", 2)?, end);
+        p.unsub("replay")?;
+        let saved = c.cmd(confirm(draft.clone()))?;
+        assert_eq!(c.cmd(confirm(draft))?, saved);
+        assert_eq!(c.bots()?.len(), baseline + index + 1);
+    }
+    d.stop()
+}
+#[test]
+fn generator_cancel_failure_invalid_output_and_interruption_are_terminal() -> Test {
+    let h = home()?;
+    let (d, mut adapter) = composer_daemon(h.path())?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    for (what, expected) in [
+        ("cancelled", ErrorCode::UserCancelled),
+        ("failed", ErrorCode::BackendUnavailable),
+        ("ready", ErrorCode::SecretRedactionBlocked),
+    ] {
+        let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request("organize notes"))? else {
+            return Err("start".into());
+        };
+        let _: serde_json::Value = adapter.read()?;
+        let topic = StreamTopic::ComposeDraft {
+            draft_id: draft_id.clone(),
+        };
+        p.sub("errors", topic.clone(), None)?;
+        let mut reply = serde_json::json!({"type":what,"draft_id":draft_id});
+        if what == "ready" {
+            reply["members"] =
+                serde_json::json!([{"name":"helper","soul":"sk-test-marker-0123456789"}]);
+            reply["rationale"] = "test".into();
+        }
+        adapter.send(&reply)?;
+        let out = p.event("errors", 1)?;
+        assert!(
+            matches!(&out,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftFailed{error,..}} if error.code==expected)
+        );
+        assert!(!serde_json::to_string(&out)?.contains("test-marker"));
+        p.unsub("errors")?;
+        p.sub("resub", topic, None)?;
+        assert_eq!(p.event("resub", 1)?, out);
+        p.unsub("resub")?;
+    }
+    let A::ComposeDraftStarted { draft_id } = c.cmd(compose_request("incomplete"))? else {
+        return Err("start".into());
+    };
+    let _: serde_json::Value = adapter.read()?;
+    let topic = StreamTopic::ComposeDraft {
+        draft_id: draft_id.clone(),
+    };
+    p.sub("partial", topic.clone(), None)?;
+    adapter.send(&serde_json::json!({"type":"delta","draft_id":draft_id,"members":[{"name":"helper","soul":"take notes"}],"rationale":"test"}))?;
+    let first = p.event("partial", 1)?;
+    drop(d);
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    c.sub("again", topic, None)?;
+    assert_eq!(c.event("again", 1)?, first);
+    assert!(
+        matches!(c.event("again",2)?,StreamPayload::ComposeDraft{event:ComposeDraftStreamEvent::DraftFailed{error,..}} if error.code==ErrorCode::BackendUnavailable)
+    );
+    assert_eq!(c.bots()?.len(), 1);
+    d.stop()
+}
+#[test]
+fn manual_import_receipt_is_required_for_trace_and_attribution() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), true)?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    let id = c.direct()?;
+    let target = c.chains()?.remove(0).slots.remove(1);
+    let bot_id = c.bots()?.remove(0).bot_id;
+    let switch = |turn_id| C::SwitchTurnBackend {
+        session_id: id.clone(),
+        bot_id: bot_id.clone(),
+        turn_id: Some(turn_id),
+        target_backend_id: target.backend_id.clone(),
+        target_model_id: target.model_id.clone(),
+        policy: MidTurnSwitchPolicy::AbortAndHandoff,
+    };
+    p.sub("watch", timeline(&id), None)?;
+    let turn = c.chat(&id, "manual")?.remove(0);
+    c.cmd(switch(turn.clone()))?;
+    let events = p.turn("watch", 1)?;
+    let trace = events
+        .iter()
+        .find_map(|e| match e {
+            StreamDeltaEvent::Switchover { trace, .. } => Some(trace),
+            _ => None,
+        })
+        .ok_or("trace")?;
+    assert_eq!(trace.reason, SwitchoverReason::ManualSwitch);
+    assert_eq!(trace.synced_through_seq, Some(1.into()));
+    assert!(trace.handoff_used);
+    assert_eq!(trace.to_backend_id.as_ref(), Some(&target.backend_id));
+    assert_eq!(trace.to_model_id.as_ref(), Some(&target.model_id));
+    assert_eq!(trace.turn_id, turn);
+    let R::UsageReport { report } = c.query(Q::GetUsageReport {
+        window: UsageWindow::OneHour,
+        dimension: UsageAttributionDimension::BackendModel,
+    })?
+    else {
+        return Err("report".into());
+    };
+    assert_eq!(report.attribution.len(), 1);
+    assert_eq!(
+        report.attribution[0].backend_id.as_ref(),
+        Some(&target.backend_id)
+    );
+    assert_eq!(
+        report.attribution[0].model_id.as_ref(),
+        Some(&target.model_id)
+    );
+    // An injected commit error exercises the rollback boundary. Only the
+    // public timeline, canonical snapshot and exported log are assertions.
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/run/main.sqlite"))?;
+    db.execute_batch("CREATE TRIGGER reject_import BEFORE INSERT ON wire_imports_v1 BEGIN SELECT RAISE(ABORT,'test import'); END;")?;
+    let other = c.chat(&id, "fail")?.remove(0);
+    c.cmd(switch(other.clone()))?;
+    let second = p.turn("watch", events.len() as u64 + 1)?;
+    assert!(
+        matches!(second.last(),Some(StreamDeltaEvent::TurnFailed{turn_id,..}) if turn_id==&other)
+    );
+    assert!(
+        !second
+            .iter()
+            .any(|e| matches!(e, StreamDeltaEvent::Switchover { .. }))
+    );
+    let snap = c.load(&id)?;
+    assert_eq!(
+        snap.entries
+            .iter()
+            .filter(|e| matches!(e.kind, TimelineEntryKind::SwitchoverNotice { .. }))
+            .count(),
+        1
+    );
+    assert!(snap.active_turns.is_empty());
+    let A::DebugBundleExported { archive_path, .. } = c.cmd(C::ExportDebugBundle {
+        workspace_scope_id: None,
+    })?
+    else {
+        return Err("export".into());
+    };
+    let lines = std::fs::read_to_string(archive_path)?;
+    let traces = lines
+        .lines()
+        .filter(|l| l.contains("switchover"))
+        .collect::<Vec<_>>();
+    assert_eq!(traces.len(), 1);
+    let row: serde_json::Value = serde_json::from_str(traces[0])?;
+    assert_eq!(row["turn_id"], turn.as_str());
+    assert_eq!(row["bot_id"], bot_id.as_str());
+    assert_eq!(row["backend_id"], target.backend_id.as_str());
+    assert_eq!(row["attempt_epoch"], trace.to_attempt_epoch.get());
+    assert_eq!(row["seq"], 2);
+    drop(db);
+    d.stop()
+}
+
+#[test]
+fn simultaneous_rates_remove_only_the_cancelled_lane() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let ids = [c.direct()?, c.direct()?];
+    let mut watchers = [d.client()?, d.client()?];
+    let mut turns = vec![];
+    for (peer, id) in watchers.iter_mut().zip(&ids) {
+        peer.sub("live", timeline(id), None)?;
+        turns.push(c.chat(id, "count")?.remove(0));
+    }
+    for peer in &mut watchers {
+        peer.event("live", 1)?;
+        peer.event("live", 2)?;
+        assert!(matches!(
+            peer.event("live", 3)?,
+            StreamPayload::SessionDelta {
+                delta: StreamDeltaEvent::TextDelta { .. }
+            }
+        ));
+    }
+    let mut live = d.client()?;
+    live.sub("meter", StreamTopic::UsageMicroCard, None)?;
+    let tick = |s: &mut Peer, seq| -> Test<f64> {
+        let StreamPayload::UsageMicroCard { tick } = s.event("meter", seq)? else {
+            return Err("rate".into());
+        };
+        Ok(tick.live_tok_per_sec)
+    };
+    let both = tick(&mut live, 1)?;
+    c.cmd(C::CancelTurn {
+        session_id: ids[0].clone(),
+        turn_id: turns[0].clone(),
+    })?;
+    let one = tick(&mut live, 2)?;
+    assert!(one > 0. && one < both);
+    assert_eq!(tick(&mut live, 3)?, 0.);
+    live.epoch()?;
+    d.stop()
+}
+
+#[test]
+fn shortcut_proof_cannot_cross_process_epoch_even_if_seq_repeats() -> Test {
+    use hex_daemon::transport::{CuaSupervisor, serve_with_cua};
+    let h = home()?;
+    let id = next_id();
+    let mut old = None;
+    for _ in 0..2 {
+        let root = h.path().join("run");
+        let path = root.join("daemon.sock");
+        let driver = CuaSupervisor::default();
+        let svc = driver.clone();
+        let server = std::thread::spawn(move || serve_with_cua(&root, [42; 32], svc));
+        let mut c = Peer::connect(&path)?;
+        let mut p = Peer::connect(&path)?;
+        let session = c.direct()?;
+        let run = driver.prepare(
+            session.clone(),
+            CuaTarget::MacOsApp {
+                bundle_id: "test.local".into(),
+                app_name: "fake".into(),
+                window_id: 1.into(),
+            },
+        )?;
+        p.sub(&id, StreamTopic::CuaGlobalStatus, None)?;
+        let (seq, s) = p.global_event(&id)?;
+        if let Some((n, epoch)) = old {
+            assert_eq!(n, seq);
+            assert!(s.instance_epoch > epoch);
+            assert!(!p.ack(&id, n, epoch, true)?);
+            assert!(!driver.admit(&run)?);
+        }
+        assert!(p.ack(&id, seq, s.instance_epoch, true)?);
+        old = Some((seq, s.instance_epoch));
+        let mut watch = Peer::connect(&path)?;
+        watch.sub(
+            "run",
+            StreamTopic::CuaStatus {
+                session_id: Some(session.clone()),
+            },
+            None,
+        )?;
+        watch.event("run", 1)?;
+        assert_eq!(c.stop_cua(Some(session))?.outcome, CuaStopOutcome::Stopped);
+        assert!(
+            matches!(watch.event("run",2)?,StreamPayload::CuaUpdated{snapshot} if snapshot.state==CuaRunState::Aborted && snapshot.cua_run_id==run)
+        );
+        assert!(!driver.permitted(&run)?);
+        c.send(&"Shutdown")?;
+        assert_eq!(c.read::<String>()?, "Ok");
+        server.join().map_err(|_| "shutdown")??;
+    }
+    Ok(())
+}
+
+#[test]
+fn model_group_cannot_assign_permissions_or_auto_activate() -> Test {
+    let h = home()?;
+    let (d, mut adapter) = composer_daemon(h.path())?;
+    let mut c = d.client()?;
+    let mut p = d.client()?;
+    for injected in [false, true] {
+        let A::ComposeDraftStarted { draft_id } = c.cmd(C::StartComposeDraft {
+            request: ComposeDraftRequest {
+                prompt: "make a logistics group".into(),
+                preferred_kind: Some(ComposeDraftKind::Group),
+                preferred_backend_id: None,
+                workspace_scope_id: None,
+            },
+        })?
+        else {
+            return Err("start".into());
+        };
+        let req: serde_json::Value = adapter.read()?;
+        assert_eq!(req["draft_id"], draft_id.as_str());
+        let topic = StreamTopic::ComposeDraft {
+            draft_id: draft_id.clone(),
+        };
+        p.sub("group", topic, None)?;
+        let mut ready = serde_json::json!({"type":"ready","draft_id":draft_id,
+            "title":"Logistics","members":[{"name":"Planner","soul":"Make plans"},{"name":"Reviewer","soul":"Check routes"}],"rationale":"Controlled adapter"});
+        if injected {
+            ready["members"][0]["tool_permissions"] = "write".into();
+        }
+        adapter.send(&ready)?;
+        let event = p.event("group", 1)?;
+        assert_eq!(c.bots()?.len(), 1);
+        assert!(matches!(c.query(Q::ListGroups)?,R::GroupList{groups} if groups.is_empty()));
+        if injected {
+            assert!(matches!(
+                event,
+                StreamPayload::ComposeDraft {
+                    event: ComposeDraftStreamEvent::DraftFailed { .. }
+                }
+            ));
+        } else {
+            let StreamPayload::ComposeDraft {
+                event: ComposeDraftStreamEvent::DraftReady { draft, .. },
+            } = event
+            else {
+                return Err("ready".into());
+            };
+            assert_eq!(draft.bots.len(), 2);
+            assert_eq!(draft.group.ok_or("group")?.member_temp_ids.len(), 2);
+            assert!(
+                draft
+                    .bots
+                    .iter()
+                    .all(|b| b.tool_permissions == ToolPermissionProfile::ReadOnly)
+            );
+        }
+        p.unsub("group")?;
+    }
+    d.stop()
+}
+#[test]
+fn plan_expires_and_cannot_cross_boot_or_staging_change() -> Test {
+    let h = home()?;
+    let request = |id: BackendId| C::GuideBackend {
+        backend_id: id,
+        action: GuideAction::RequestInstallPlan,
+    };
+    let get = |d: &Daemon| -> Test<C> {
+        let mut c = d.client()?;
+        let id = c.backend("codex")?;
+        let A::BackendGuideResult {
+            result: GuideResult::InstallPlanReady { plan },
+        } = c.cmd(request(id.clone()))?
+        else {
+            return Err("plan".into());
+        };
+        Ok(C::GuideBackend {
+            backend_id: id,
+            action: GuideAction::ConfirmInstall {
+                plan_id: plan.plan_id,
+            },
+        })
+    };
+    let d = Daemon::configured(h.path(), false, true, None)?;
+    let old = get(&d)?;
+    d.stop()?;
+    let d = Daemon::configured(h.path(), false, true, None)?;
+    assert!(d.client()?.call(old)?.is_err());
+    let expiring = get(&d)?;
+    std::thread::sleep(Duration::from_millis(30050));
+    assert!(d.client()?.call(expiring)?.is_err());
+    let changed = get(&d)?;
+    std::fs::write(h.path().join("staged-fixture"), b"modified")?;
+    assert!(d.client()?.call(changed)?.is_err());
+    assert!(!h.path().join(".local/bin/codex").exists());
     d.stop()
 }

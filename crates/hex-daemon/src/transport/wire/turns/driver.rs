@@ -60,9 +60,10 @@ impl Lane {
                 delta: text.clone(),
             })?;
             let live_tok_per_sec = self.meter.live_tok_per_sec(clock).ok_or(Error::Invalid)?;
-            usage::Latest {
-                id: "live".into(),
-                tick: UsageMicroCardTick {
+            usage::publish(
+                db,
+                &active.turn_id,
+                UsageMicroCardTick {
                     live_tok_per_sec,
                     primary_backend_id: Some(t.backend_id.clone()),
                     primary_backend_name: Some(t.model_id.clone()),
@@ -70,8 +71,7 @@ impl Lane {
                     measurement_source: MeasurementSource::Estimated,
                     timestamp_ms: now()?,
                 },
-            }
-            .save(db)?;
+            )?;
             self.account(
                 db,
                 &active,

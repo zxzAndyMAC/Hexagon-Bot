@@ -17,7 +17,9 @@ struct State {
     changes: Changes,
     owner: Option<(Uuid, SubscriptionId, Instant)>,
 }
+pub(super) type Terminal = Arc<std::sync::OnceLock<CuaRunSnapshot>>;
 struct Run {
+    terminal: Terminal,
     snapshot: CuaRunSnapshot,
     phase: Lease,
 }
@@ -27,6 +29,21 @@ enum Lease {
     Issued,
     Draining,
     Quarantined,
+}
+impl Run {
+    fn finish(&self, ts: SafeU64) {
+        let mut end = self.snapshot.clone();
+        (end.state, end.status_summary) = if self.phase == Lease::Issued {
+            (CuaRunState::Completed, "Cleanup confirmed".into())
+        } else {
+            (
+                CuaRunState::Aborted,
+                "Reservation or execution stopped".into(),
+            )
+        };
+        end.updated_at_ms = ts;
+        let _ = self.terminal.set(end);
+    }
 }
 impl State {
     fn update(&mut self) {
@@ -82,6 +99,7 @@ impl CuaSupervisor {
         state.runs.push(Run {
             snapshot,
             phase: Lease::Waiting,
+            terminal: Default::default(),
         });
         state.update();
         Ok(cua_run_id)
@@ -108,7 +126,7 @@ impl CuaSupervisor {
             && state.runs.iter().any(|r| {
                 r.snapshot.cua_run_id == *id
                     && r.phase == Lease::Issued
-                    && !matches!(r.snapshot.state, CuaRunState::HumanTakeover)
+                    && r.snapshot.state == CuaRunState::RunningBackground
             }))
     }
     pub fn cleanup(&self, id: &CuaRunId, cleanup: ProcessCleanupStatus) -> Result<()> {
@@ -119,6 +137,7 @@ impl CuaSupervisor {
             .position(|r| r.snapshot.cua_run_id == *id && r.phase != Lease::Waiting)
             .ok_or(Error::Stale)?;
         if cleanup == ProcessCleanupStatus::Confirmed {
+            state.runs[index].finish(now()?);
             state.runs.remove(index);
         } else {
             let run = &mut state.runs[index];
@@ -129,6 +148,32 @@ impl CuaSupervisor {
         }
         state.update();
         Ok(())
+    }
+    // A subscriber retains a receipt only for runs it has observed. Fill it
+    // under the same lock as removal so coalescing cannot erase termination.
+    pub(super) fn observe(
+        &self,
+        session: Option<&SessionId>,
+        observed: &mut std::collections::HashMap<CuaRunId, Terminal>,
+    ) -> Result<Vec<StreamPayload>> {
+        let state = self.state()?;
+        let mut items = vec![];
+        for terminal in observed.values() {
+            if let Some(snapshot) = terminal.get() {
+                items.push(StreamPayload::CuaUpdated {
+                    snapshot: snapshot.clone(),
+                });
+            }
+        }
+        for run in &state.runs {
+            if session.is_none_or(|s| s == &run.snapshot.session_id) {
+                observed.insert(run.snapshot.cua_run_id.clone(), run.terminal.clone());
+                items.push(StreamPayload::CuaUpdated {
+                    snapshot: run.snapshot.clone(),
+                });
+            }
+        }
+        Ok(items)
     }
     pub(super) fn global(&self, epoch: SafeU64) -> Result<(SafeU64, CuaGlobalSnapshot)> {
         let state = self.state()?;
@@ -231,6 +276,7 @@ impl CuaSupervisor {
                         outcome = CuaStopOutcome::Stopped;
                     }
                     changed = true;
+                    run.finish(ts);
                     return false;
                 }
                 Lease::Quarantined => outcome = CuaStopOutcome::Quarantined,

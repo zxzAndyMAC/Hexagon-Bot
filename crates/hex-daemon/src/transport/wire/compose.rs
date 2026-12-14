@@ -1,12 +1,24 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+mod generator;
+pub(in crate::transport) use generator::Generator;
+pub(super) use generator::recover;
+#[derive(Serialize, Deserialize, Default, PartialEq, Eq)]
+enum Status {
+    #[default]
+    Ready,
+    Generating,
+    Failed,
+}
 #[derive(Serialize, Deserialize)]
 struct Draft {
     draft_id: DraftId,
     kind: ComposeDraftKind,
     scope: Option<WorkspaceScopeId>,
     confirmed: Option<(String, A)>,
+    #[serde(default)]
+    status: Status,
 }
 record!(Draft, DraftId, draft_id);
 
@@ -67,7 +79,10 @@ impl Composer for Offline {
         })
     }
 }
-fn start(db: &Connection, r: ComposeDraftRequest, composer: &dyn Composer) -> Result<A> {
+pub(super) fn exists(db: &Connection, id: &DraftId) -> Result<()> {
+    Draft::get(db, id).map(|_| ())
+}
+fn begin(db: &Connection, r: ComposeDraftRequest) -> Result<(Draft, String, Vec<FallbackSlot>)> {
     clean(&r.prompt)?;
     valid(r.prompt.len() <= 2048)?;
     if let Some(scope_id) = &r.workspace_scope_id {
@@ -94,7 +109,22 @@ fn start(db: &Connection, r: ComposeDraftRequest, composer: &dyn Composer) -> Re
             .ok_or(Error::Exhausted)?;
         slots.rotate_left(index);
     }
-    let draft = composer.propose(draft_id.clone(), &r.prompt, kind, slots)?;
+    Ok((
+        Draft {
+            draft_id,
+            kind,
+            scope: r.workspace_scope_id,
+            confirmed: None,
+            status: Status::Generating,
+        },
+        r.prompt,
+        slots,
+    ))
+}
+fn start(db: &Connection, r: ComposeDraftRequest, composer: &dyn Composer) -> Result<A> {
+    let (mut row, prompt, slots) = begin(db, r)?;
+    let draft_id = row.draft_id.clone();
+    let draft = composer.propose(draft_id.clone(), &prompt, row.kind, slots)?;
     let topic = StreamTopic::ComposeDraft {
         draft_id: draft_id.clone(),
     };
@@ -116,17 +146,13 @@ fn start(db: &Connection, r: ComposeDraftRequest, composer: &dyn Composer) -> Re
             draft,
         },
     })?;
-    Draft {
-        draft_id: draft_id.clone(),
-        kind,
-        scope: r.workspace_scope_id,
-        confirmed: None,
-    }
-    .save(db)?;
+    row.status = Status::Ready;
+    row.save(db)?;
     Ok(A::ComposeDraftStarted { draft_id })
 }
 fn confirm(db: &Connection, r: ConfirmDraftRequest) -> Result<A> {
     let mut saved = Draft::get(db, &r.draft_id)?;
+    require(saved.status == Status::Ready)?;
     // Only the fields validated by save_chain/bot/group may persist. The
     // wire request also includes user-editable rationale and temporary IDs.
     let digest = hex_core::sha256(json(&r)?.as_bytes()).to_hex();

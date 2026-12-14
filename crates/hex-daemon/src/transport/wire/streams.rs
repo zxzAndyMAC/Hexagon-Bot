@@ -40,6 +40,7 @@ struct Sub {
     cursor: SafeU64,
     dirty: bool,
     last: Vec<StreamPayload>,
+    observed: std::collections::HashMap<CuaRunId, cua::Terminal>,
 }
 #[derive(Default)]
 pub(in crate::transport) struct Streams(VecDeque<Sub>);
@@ -67,6 +68,7 @@ impl Streams {
             },
             dirty: true,
             last: vec![],
+            observed: Default::default(),
         });
         Ok(())
     }
@@ -179,6 +181,7 @@ fn read_log(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<Page
             StreamTopic::SessionTimeline { session_id } => {
                 SessionSummary::get(db, &session_id)?;
             }
+            StreamTopic::ComposeDraft { draft_id } => compose::exists(db, &draft_id)?,
             _ => return Err(Error::Rpc(ErrorCode::NotFound)),
         }
     }
@@ -287,19 +290,19 @@ impl Sub {
                 let (n, snapshot) = k.cua.global(k.epoch)?;
                 (Some(n), vec![StreamPayload::CuaGlobalStatus { snapshot }])
             }
-            StreamTopic::CuaStatus { session_id } => (
-                None,
-                k.cua
-                    .global(k.epoch)?
-                    .1
-                    .active_runs
-                    .into_iter()
-                    .filter(|r| session_id.as_ref().is_none_or(|id| *id == r.session_id))
-                    .map(|snapshot| StreamPayload::CuaUpdated { snapshot })
-                    .collect(),
-            ),
+            StreamTopic::CuaStatus { session_id } => {
+                let items = k.cua.observe(session_id.as_ref(), &mut self.observed)?;
+                if items.is_empty() && self.cursor == SafeU64::ZERO {
+                    return Err(Error::Rpc(ErrorCode::NotFound));
+                }
+                (None, items)
+            }
             _ => return Err(Error::Rpc(ErrorCode::Unsupported)),
         };
+        // A coalesced A → A+B → A still revokes the old shortcut proof.
+        if rev.is_some_and(|n| n > self.cursor) {
+            self.last.clear();
+        }
         self.last.retain(|p| items.contains(p));
         let mut changed = items.into_iter().filter(|p| !self.last.contains(p));
         let Some(payload) = changed.next() else {
@@ -307,6 +310,14 @@ impl Sub {
         };
         let more = changed.next().is_some();
         let seq = rev.unwrap_or(self.cursor.checked_add(1).ok_or(Error::Invalid)?);
+        if let StreamPayload::CuaUpdated { snapshot } = &payload
+            && matches!(
+                snapshot.state,
+                CuaRunState::Aborted | CuaRunState::Completed
+            )
+        {
+            self.observed.remove(&snapshot.cua_run_id);
+        }
         self.last.push(payload.clone());
         Ok((
             seq.checked_add(u64::from(more)).ok_or(Error::Invalid)?,

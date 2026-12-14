@@ -21,23 +21,43 @@ pub(super) struct Sample {
     pub ttft: SafeU64,
 }
 record!(Sample, String, attempt);
-#[derive(Serialize, Deserialize)]
-pub(super) struct Latest {
-    pub id: String,
-    pub tick: UsageMicroCardTick,
+// Rates are ephemeral, unlike usage intents. Each live lane owns one
+// contribution on the single SQLite writer, atomically with its turn.
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "DELETE FROM wire_records WHERE kind='Latest';
+       CREATE TEMP TABLE live_rates(turn TEXT PRIMARY KEY, tick TEXT NOT NULL);",
+    )?;
+    Ok(())
 }
-record!(Latest, String, id);
+pub(super) fn publish(db: &Connection, id: &TurnId, tick: UsageMicroCardTick) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO live_rates VALUES(?,?)",
+        rusqlite::params![id.as_str(), json(&tick)?],
+    )?;
+    Ok(())
+}
+pub(super) fn stop(db: &Connection, id: &TurnId) -> Result<()> {
+    db.execute("DELETE FROM live_rates WHERE turn=?", [id.as_str()])?;
+    Ok(())
+}
 pub(super) fn tick(db: &Connection) -> Result<UsageMicroCardTick> {
-    Ok(Latest::find(db, &"live".to_owned())?
-        .map(|l| l.tick)
-        .unwrap_or(UsageMicroCardTick {
-            live_tok_per_sec: 0.,
-            primary_backend_id: None,
-            primary_backend_name: None,
-            primary_remaining_percent: None,
-            measurement_source: MeasurementSource::Estimated,
-            timestamp_ms: SafeU64::ZERO,
-        }))
+    let mut stmt = db.prepare("SELECT tick FROM live_rates ORDER BY rowid")?;
+    let mut current = UsageMicroCardTick {
+        live_tok_per_sec: 0.,
+        primary_backend_id: None,
+        primary_backend_name: None,
+        primary_remaining_percent: None,
+        measurement_source: MeasurementSource::Estimated,
+        timestamp_ms: SafeU64::ZERO,
+    };
+    let mut rate = 0.;
+    for row in stmt.query_map([], |r| r.get(0))? {
+        current = decode(row?)?;
+        rate += current.live_tok_per_sec;
+    }
+    current.live_tok_per_sec = rate;
+    Ok(current)
 }
 pub(super) fn notify(store: &Store, ledger: &Telemetry) {
     let store = store.clone();
@@ -208,7 +228,7 @@ impl Kernel {
                 });
             }
             let kpi = UsageKpiSummary {
-                live_tok_per_sec: all.speed(),
+                live_tok_per_sec: store.db.call(|db| tick(db))?.live_tok_per_sec,
                 live_tok_per_sec_sparkline: spark,
                 total_input_tokens: safe(all.input)?,
                 total_output_tokens: safe(all.output)?,

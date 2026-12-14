@@ -100,8 +100,27 @@ pub(super) fn context(
         memory_snippets: selected.into_iter().take(16).map(|m| m.2).collect(),
     })
 }
-impl Lane {
-    fn capsule(&self, s: &SessionSummary) -> Result<core::HandoffCapsule> {
+// The core capsule deliberately has no wire serialization. Persist its
+// variable inputs under a versioned schema and seal the entire transfer,
+// including the target identity, separately from the import receipt.
+#[derive(Serialize, Deserialize)]
+struct Transfer {
+    id: String,
+    trace: SwitchoverTraceEvent,
+    source_attempt: String,
+    through: SafeU64,
+    group: Option<GroupId>,
+    workspace: WorkspaceScope,
+    goal: String,
+    soul_rev: u64,
+    soul: String,
+    memory: Vec<String>,
+    receipt: Option<ToolReceiptSummary>,
+}
+impl Transfer {
+    fn capsule(&self) -> Result<core::HandoffCapsule> {
+        let t = &self.trace;
+        let bot_id = parse(t.bot_id.as_str())?;
         let mut receipts = vec![];
         if let Some(r) = &self.receipt {
             receipts.push(core::CapsuleToolReceipt {
@@ -111,24 +130,24 @@ impl Lane {
                 result_digest: core::sha256(r.summary.as_bytes()),
             });
         }
-        let group_id = match &s.target {
-            SessionTarget::GroupChat { group_id } => Some(parse(group_id.as_str())?),
-            _ => None,
-        };
         let capsule = core::HandoffCapsule::build(core::HandoffCapsuleInput {
-            capsule_id: parse(&fresh())?,
-            session_id: self.state.session_id(),
-            group_id,
-            bot_id: self.state.bot_id(),
-            turn_id: self.state.turn_id(),
-            source_epoch: core::ExecutionEpoch::new(self.active.summary.attempt_epoch.get()),
-            high_watermark: core::Seq::new(s.last_seq.get()),
+            capsule_id: parse(&self.id)?,
+            session_id: parse(t.session_id.as_str())?,
+            group_id: self
+                .group
+                .as_ref()
+                .map(|id| parse(id.as_str()))
+                .transpose()?,
+            bot_id,
+            turn_id: parse(t.turn_id.as_str())?,
+            source_epoch: core::ExecutionEpoch::new(t.from_attempt_epoch.get()),
+            high_watermark: core::Seq::new(self.through.get()),
             policy_revision: core::Revision::initial(),
-            goal: self.text.clone(),
+            goal: self.goal.clone(),
             constraints: vec!["Read only".into()],
             reply_slot: "assistant".into(),
             workspace_snapshot: core::WorkspaceSnapshot {
-                scope: workspace(&s.workspace)?,
+                scope: workspace(&self.workspace)?,
                 git_branch: None,
                 git_head: None,
                 dirty_files: vec![],
@@ -136,14 +155,26 @@ impl Lane {
             decisions: vec![],
             completed_tool_receipts: receipts,
             pending_effects: vec![],
-            timeline_digest: format!("Through entry {}", s.last_seq),
-            identity_header: self.identity.clone(),
+            timeline_digest: format!("Through entry {}", self.through),
+            identity_header: core::CapsuleIdentityHeader {
+                bot_id,
+                soul_rev: core::SoulRev::new(self.soul_rev),
+                soul_markdown: self.soul.clone(),
+                memory_snippets: self.memory.clone(),
+            },
             payload_bytes: vec![],
         });
         core::verify_capsule(Some(&capsule), &core::SecretRedactor::new())
             .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
         Ok(capsule)
     }
+}
+#[derive(Clone)]
+pub(super) struct Pending {
+    id: String,
+    seal: core::ContentDigest,
+}
+impl Lane {
     // Synthetic quota observations belong to one demo lane. They never
     // enter the account ledger or interrupt another in-flight request.
     pub(super) fn quota_exhausted(&self, exact: bool) -> bool {
@@ -252,12 +283,9 @@ impl Lane {
         require(
             old.get() == self.active.summary.attempt_epoch.get() && *epoch == self.state.epoch(),
         )?;
-        let mut s = SessionSummary::get(db, &self.active.session_id)?;
-        let capsule = match self.capsule(&s) {
-            Ok(c) => c,
-            Err(e) if reason == SwitchoverReason::ManualSwitch => return Err(e),
-            Err(e) => return self.failed(db, code(e)),
-        };
+        let s = SessionSummary::get(db, &self.active.session_id)?;
+        let persisted = Active::get(db, &self.active.turn_id)?;
+        require(persisted.summary == self.active.summary && persisted.session_id == s.session_id)?;
         let target = self.state.chain().slot(*slot_index).ok_or(Error::Invalid)?;
         let t = &mut self.active.summary;
         let trace = SwitchoverTraceEvent {
@@ -271,14 +299,82 @@ impl Lane {
             to_backend_id: Some(BackendId::new(target.backend_id.to_string())),
             to_model_id: Some(target.model_id.clone()),
             reason,
-            handoff_used: true,
-            synced_through_seq: Some(s.last_seq),
+            handoff_used: false,
+            synced_through_seq: None,
             timestamp_ms: now()?,
             summary: format!("Offline demo · {reason:?}"),
         };
+        let transfer = Transfer {
+            id: fresh(),
+            trace: trace.clone(),
+            source_attempt: self.attempt.clone(),
+            through: s.last_seq,
+            group: match s.target {
+                SessionTarget::GroupChat { group_id } => Some(group_id),
+                _ => None,
+            },
+            workspace: s.workspace,
+            goal: self.text.clone(),
+            soul_rev: self.identity.soul_rev.get(),
+            soul: self.identity.soul_markdown.clone(),
+            memory: self.identity.memory_snippets.clone(),
+            receipt: self.receipt.clone(),
+        };
+        transfer.capsule()?;
+        let body = json(&transfer)?;
+        let seal = core::sha256(body.as_bytes());
+        db.execute(
+            "INSERT INTO wire_handoff_v1 VALUES(?,?,?)",
+            rusqlite::params![transfer.id, seal.to_hex(), body],
+        )?;
+        usage::stop(db, &t.turn_id)?;
         t.state = TurnState::Switching;
         t.attempt_epoch = trace.to_attempt_epoch;
+        t.backend_id = trace.to_backend_id.clone().ok_or(Error::Invalid)?;
+        t.model_id = target.model_id.clone();
         self.active.save(db)?;
+        self.pending = Some(Pending {
+            id: transfer.id,
+            seal,
+        });
+        // This is the offline adapter's asynchronous import step. Publication
+        // of the new fence must finish before it may consume the transfer.
+        self.due = Instant::now() + Duration::from_millis(180);
+        Ok(())
+    }
+    pub(super) fn resume(&mut self, db: &Connection) -> Result<()> {
+        let pending = self.pending.take().ok_or(Error::Stale)?;
+        let body: String = db.query_row(
+            "SELECT body FROM wire_handoff_v1 WHERE id=? AND seal=?",
+            rusqlite::params![pending.id, pending.seal.to_hex()],
+            |r| r.get(0),
+        )?;
+        require(core::sha256(body.as_bytes()) == pending.seal)?;
+        let transfer: Transfer = decode(body)?;
+        let capsule = transfer.capsule()?;
+        let t = &self.active.summary;
+        require(
+            transfer.id == pending.id
+                && transfer.source_attempt == self.attempt
+                && capsule.manifest.session_id == self.state.session_id()
+                && capsule.manifest.source_epoch.next() == Some(self.state.epoch())
+                && capsule.manifest.bot_id == self.state.bot_id()
+                && capsule.manifest.turn_id == self.state.turn_id()
+                && transfer.trace.to_backend_id.as_ref() == Some(&t.backend_id)
+                && transfer.trace.to_model_id.as_ref() == Some(&t.model_id)
+                && transfer.trace.to_attempt_epoch == t.attempt_epoch
+                && t.state == TurnState::Switching,
+        )?;
+        // The offline adapter imports the verified goal, identity and exact
+        // prior receipt. No outstanding process survives a driver tick.
+        self.text = capsule.goal;
+        self.identity = capsule.identity_header;
+        self.receipt = transfer.receipt;
+        let mut trace = transfer.trace;
+        trace.synced_through_seq = Some(transfer.through);
+        trace.handoff_used = true;
+        trace.timestamp_ms = now()?;
+        let mut s = SessionSummary::get(db, &self.active.session_id)?;
         sessions::append(
             db,
             &mut s,
@@ -288,28 +384,6 @@ impl Lane {
         )?;
         self.active
             .emit(db, |seq| StreamDeltaEvent::Switchover { seq, trace })?;
-        self.pending = Some(capsule);
-        self.due = Instant::now();
-        Ok(())
-    }
-    pub(super) fn resume(&mut self, db: &Connection) -> Result<()> {
-        // The scheduler is the only driver. There is no outstanding I/O or child
-        // once the previous tick returns. Drain is already durable at this point.
-        let capsule = self.pending.take().ok_or(Error::Stale)?;
-        require(
-            capsule.manifest.source_epoch.next() == Some(self.state.epoch())
-                && capsule.manifest.bot_id == self.state.bot_id()
-                && capsule.manifest.turn_id == self.state.turn_id(),
-        )?;
-        self.text = capsule.goal;
-        if let Some(receipt) = &mut self.receipt {
-            let fact = capsule
-                .completed_tool_receipts
-                .first()
-                .ok_or(Error::Stale)?;
-            require(fact.result_digest == core::sha256(receipt.summary.as_bytes()))?;
-            receipt.summary = fact.summary.clone();
-        }
         self.step(Input::CleanupConfirmed {
             partial_opaque_cleanup: false,
         });
@@ -317,6 +391,15 @@ impl Lane {
         self.active.summary.state = TurnState::Streaming;
         self.active.summary.started_at_ms = now()?;
         self.open(db, effects)?;
+        db.execute(
+            "INSERT INTO wire_imports_v1 VALUES(?,?,?,?)",
+            rusqlite::params![
+                pending.id,
+                pending.seal.to_hex(),
+                self.attempt,
+                transfer.through.get() as i64
+            ],
+        )?;
         self.meter = core::SpeedMeter::new(self.clock());
         if self.receipt.is_some() {
             self.meter.generation_started(self.clock());

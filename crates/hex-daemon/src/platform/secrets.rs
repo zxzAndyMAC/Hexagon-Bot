@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 /// fn display(x: hex_daemon::platform::SecretHandle){let _=format!("{x}");}
 /// ```
 pub struct SecretHandle {
+    reference: Uuid,
     key: Uuid,
     purpose: Uuid,
     vault: Uuid,
@@ -95,6 +96,7 @@ impl<B: SecretStore> Vault<B> {
     }
     fn handle(&self, host: &Host<'_>, purpose: Uuid, key: Uuid) -> SecretHandle {
         SecretHandle {
+            reference: Uuid::now_v7(),
             key,
             purpose,
             vault: self.id,
@@ -174,6 +176,17 @@ impl<B: SecretStore> Vault<B> {
 }
 
 impl SecretHandle {
+    // A public label is never the vault key. Issue a new reference on
+    // every enrollment, even if the same backend is enrolled again.
+    pub(crate) fn reference(&self, subject: Uuid, purpose: Uuid) -> Result<Uuid> {
+        if self.owner != subject
+            || self.purpose != purpose
+            || !*self.active.lock().map_err(|_| Error::Denied)?
+        {
+            return Err(Error::Denied);
+        }
+        Ok(self.reference)
+    }
     pub(crate) fn owned_by(&self, subject: Uuid) -> bool {
         self.owner == subject
     }

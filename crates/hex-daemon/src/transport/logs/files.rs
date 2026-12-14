@@ -13,7 +13,7 @@ use std::{
     time::SystemTime,
 };
 
-const CAP: u64 = 50 * 1024 * 1024;
+const CAP: u64 = 50_000_000;
 const FILES: usize = 7;
 const SEGMENT: u64 = 8 * 1024 * 1024;
 const CURRENT: &str = "current.jsonl";
@@ -233,6 +233,11 @@ impl Logs {
                     // Reconstruct from the closed schema. Reject unknown fields, forged
                     // extra lines, opaque data or a redaction finding; never copy raw bytes.
                     let line: Line = serde_json::from_slice(&buf).map_err(|_| Error::Denied)?;
+                    // Deserializing a UUID normalizes case and separators. Inspect
+                    // the original bytes too, before canonicalizing for export.
+                    hex_core::SecretRedactor::new()
+                        .inspect_bytes(&buf)
+                        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
                     let bytes = line.encode()?;
                     total += bytes.len() as u64;
                     if total > CAP {

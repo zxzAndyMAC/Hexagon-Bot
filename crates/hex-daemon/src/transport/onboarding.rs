@@ -94,6 +94,18 @@ impl Client {
     }
 }
 impl Runtime<'_> {
+    pub fn enrollment(&self, id: BackendId) -> Result<Reply> {
+        let agent = self.bindings.get(&id).ok_or(Error::Denied)?;
+        let accounts = self.kernel.accounts.lock().map_err(|_| Error::Denied)?;
+        let handle = accounts.get(&id).ok_or(Error::Denied)?.live()?;
+        let reference = handle.reference(self.session.subject(), agent.id())?;
+        // Fingerprint the opaque reference, never the underlying credential.
+        let fingerprint = format!(
+            "ref-{}",
+            &hex_core::sha256(reference.as_bytes()).to_hex()[..12]
+        );
+        Ok(Reply::Enrollment(reference, fingerprint))
+    }
     pub fn login(&mut self, id: BackendId) -> Result<Reply> {
         if self.guide.is_some() {
             return Err(Error::Denied);

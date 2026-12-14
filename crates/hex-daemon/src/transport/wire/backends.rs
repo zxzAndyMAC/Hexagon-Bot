@@ -3,7 +3,33 @@
 use super::*;
 use crate::platform::{self, Agent, Installation, Pin};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 use std::{ffi::OsString, path::PathBuf};
+#[derive(Default)]
+pub(in crate::transport) struct Plans(
+    std::sync::Mutex<std::collections::HashMap<String, (BackendId, Instant)>>,
+);
+impl Plans {
+    // The desktop proves the same app secret on a fresh socket for each
+    // command. Plans are single-use and confined to this boot and release.
+    const TTL: Duration = Duration::from_secs(30);
+    fn issue(&self, id: &BackendId) -> Result<String> {
+        let mut plans = self.0.lock().map_err(|_| Error::Stopped)?;
+        plans.retain(|_, (_, at)| at.elapsed() < Self::TTL);
+        require(plans.len() < 32)?;
+        let key = fresh();
+        plans.insert(key.clone(), (id.clone(), Instant::now()));
+        Ok(key)
+    }
+    fn consume(&self, key: &str, id: &BackendId) -> Result<()> {
+        let mut plans = self.0.lock().map_err(|_| Error::Stopped)?;
+        let (backend, at) = plans.remove(key).ok_or(Error::Denied)?;
+        if backend != *id || at.elapsed() >= Self::TTL {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+}
 const AGENTS: [Agent; 6] = [
     Agent::Codex,
     Agent::Claude,
@@ -88,7 +114,7 @@ fn status(
     }
 }
 impl Kernel {
-    fn home(&self) -> Result<PathBuf> {
+    pub(in crate::transport) fn home(&self) -> Result<PathBuf> {
         let root = self.store.root.canonicalize()?;
         if root.ends_with(".hexagon/v2/run") {
             return root
@@ -106,17 +132,27 @@ impl Kernel {
         a: Agent,
         id: &BackendId,
         pin: Option<Pin>,
+        host_search: bool,
     ) -> Result<platform::Inspection> {
         let profile = uuid::Uuid::try_parse(id.as_str())
             .map_err(|_| Error::Invalid)?
             .try_into()?;
-        let mut path = std::env::var_os("PATH").unwrap_or_default();
+        // Only the trusted launching host may supply additional search roots.
+        // Never launch a shell or source a user profile to obtain them.
+        let mut path = if host_search {
+            std::env::var_os("PATH").unwrap_or_default()
+        } else {
+            OsString::new()
+        };
         path.push(OsString::from(
             ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
         ));
         platform::inspect(a, &self.home()?, &path, profile, 1, pin)
     }
     pub(super) fn backends(&self, refresh: bool) -> Result<Vec<AgentBackendStatus>> {
+        self.scan(refresh, false)
+    }
+    pub(super) fn scan(&self, refresh: bool, host_search: bool) -> Result<Vec<AgentBackendStatus>> {
         let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
         if !cache.is_empty() && !refresh {
             return Ok(cache.clone());
@@ -153,7 +189,7 @@ impl Kernel {
                 ));
                 continue;
             };
-            let report = self.inspect_agent(a, &id, pin)?;
+            let report = self.inspect_agent(a, &id, pin, host_search)?;
             let ts = safe(report.observed_at)?;
             let installation = match report.installation {
                 Installation::Missing => InstallationState::Missing,
@@ -201,7 +237,7 @@ impl Kernel {
             GuideAction::PinBinaryPath { binary_path } => {
                 // Compare literal canonical candidate paths. Never resolve the DTO or
                 // run a binary supplied by the caller.
-                let report = self.inspect_agent(a, &backend_id, None)?;
+                let report = self.inspect_agent(a, &backend_id, None, true)?;
                 let selected = (0..report.count())
                     .filter_map(|i| report.candidate(i))
                     .find(|r| r.path().to_str() == Some(binary_path.as_str()))
@@ -218,31 +254,20 @@ impl Kernel {
                 }
             }
             GuideAction::RequestInstallPlan if a == Agent::Codex => {
-                let (plan_id, official_source_url, expected_version) = if self.installer.is_some() {
-                    let super::super::Reply::InstallDetails {
-                        confirmation,
-                        source,
-                        version,
-                        ..
-                    } = runtime.preview()?
-                    else {
-                        return Err(Error::Denied);
-                    };
-                    (confirmation.to_string(), source, Some(version))
-                } else {
-                    (
-                        fresh(),
-                        "https://github.com/openai/codex/releases".into(),
-                        None,
-                    )
-                };
+                let install = self.installer.as_ref().ok_or(Error::Exhausted)?;
+                install.verify().map_err(|_| Error::Exhausted)?;
                 GuideResult::InstallPlanReady {
                     plan: InstallGuidePlan {
-                        plan_id,
+                        plan_id: self.plans.issue(&backend_id)?,
                         backend_id,
-                        official_source_url,
-                        expected_version,
-                        target_dir: self.home()?.join(".local/bin").display().to_string(),
+                        official_source_url: install.source(),
+                        expected_version: Some(install.version().into()),
+                        target_dir: install
+                            .destination()
+                            .parent()
+                            .ok_or(Error::Invalid)?
+                            .display()
+                            .to_string(),
                         display_command: "Install a host-staged Codex release".into(),
                         signature_verification_hint:
                             "Requires a staged release with matching digest and signature".into(),
@@ -251,10 +276,33 @@ impl Kernel {
                 }
             }
             GuideAction::ConfirmInstall { plan_id } if a == Agent::Codex => {
-                runtime.install(uuid::Uuid::try_parse(&plan_id).map_err(|_| Error::Denied)?)?;
+                self.plans.consume(&plan_id, &backend_id)?;
+                let install = self.installer.as_ref().ok_or(Error::Exhausted)?;
+                let permit = self.gate.issue(
+                    runtime.session,
+                    install.id(),
+                    Op::Install,
+                    Duration::from_secs(5),
+                )?;
+                platform::Host::new(&self.gate, runtime.session).publish(install, permit)?;
+                self.backends.lock().map_err(|_| Error::Stopped)?.clear();
+                self.changes.notify();
                 GuideResult::InstallStarted {
                     backend_id,
                     run_ref_id: plan_id,
+                }
+            }
+            GuideAction::StartPtyLogin
+                if matches!(
+                    a,
+                    Agent::Codex | Agent::Claude | Agent::OpenCode | Agent::Devin
+                ) =>
+            {
+                let profile = self.profile(runtime, &known)?;
+                runtime.login(profile)?;
+                GuideResult::PtyLoginOpened {
+                    backend_id,
+                    pty_session_id: fresh(),
                 }
             }
             GuideAction::OpenKeychainPrompt { service_label: _ } => {
@@ -267,5 +315,71 @@ impl Kernel {
             _ => return Err(Error::Rpc(ErrorCode::Unsupported)),
         };
         Ok(A::BackendGuideResult { result })
+    }
+}
+
+impl Kernel {
+    fn profile(
+        &self,
+        runtime: &super::super::Runtime<'_>,
+        backend: &AgentBackendStatus,
+    ) -> Result<crate::ids::BackendId> {
+        let profile = uuid::Uuid::try_parse(backend.backend_id.as_str())
+            .map_err(|_| Error::Denied)?
+            .try_into()?;
+        let selected = runtime.bindings.get(&profile).ok_or(Error::Denied)?;
+        let InstallationState::Available {
+            binary_fingerprint: Some(digest),
+            ..
+        } = &backend.orthogonal.installation
+        else {
+            return Err(Error::Denied);
+        };
+        if selected.agent().binary() != backend.display_name
+            || digest.as_str() != selected.fingerprint()
+        {
+            return Err(Error::Denied);
+        }
+        Ok(profile)
+    }
+    pub(super) fn bind_reference(
+        &self,
+        runtime: &mut super::super::Runtime<'_>,
+        backend_id: BackendId,
+        credential_handle_id: CredentialHandleId,
+        redacted_fingerprint: String,
+    ) -> Result<A> {
+        let backend = self
+            .backends(false)?
+            .into_iter()
+            .find(|b| b.backend_id == backend_id)
+            .ok_or(Error::Denied)?;
+        let profile = self.profile(runtime, &backend)?;
+        let super::super::Reply::Enrollment(reference, label) = runtime.enrollment(profile)? else {
+            return Err(Error::Denied);
+        };
+        if reference.to_string() != credential_handle_id.as_str() || label != redacted_fingerprint {
+            return Err(Error::Denied);
+        }
+        runtime.references.insert(profile, reference);
+        Ok(A::BackendCredentialBound {
+            backend_id,
+            credential_handle_id,
+        })
+    }
+    pub(super) fn project_reference(
+        &self,
+        runtime: &super::super::Runtime<'_>,
+        b: &mut AgentBackendStatus,
+    ) {
+        if let Ok(profile) = self.profile(runtime, b)
+            && let Some(id) = runtime.references.get(&profile)
+            && let Ok(super::super::Reply::Enrollment(reference, _)) = runtime.enrollment(profile)
+            && reference == *id
+        {
+            b.credential_handle_id = Some(reference.to_string().into());
+            b.orthogonal.auth = AuthState::Configured;
+            b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
+        }
     }
 }

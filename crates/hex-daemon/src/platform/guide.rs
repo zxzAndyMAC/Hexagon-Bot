@@ -146,7 +146,7 @@ impl Preview {
             self.version
         )
     }
-    fn verify(&self) -> Result<()> {
+    pub(crate) fn verify(&self) -> Result<()> {
         let directory = self.destination.parent().ok_or(Error::Invalid)?;
         if directory.canonicalize()? != directory
             || self.destination.symlink_metadata().is_ok()
@@ -180,7 +180,7 @@ impl Preview {
     }
 }
 impl Host<'_> {
-    pub fn install(&self, preview: &Preview, permit: Permit) -> Result<Guide> {
+    fn stage(&self, preview: &Preview, permit: Permit) -> Result<tempfile::NamedTempFile> {
         use std::os::unix::fs::PermissionsExt;
         self.gate
             .check(self.session, preview.id(), Op::Install, &permit)?;
@@ -204,6 +204,18 @@ impl Host<'_> {
         frozen.verify()?;
         self.gate
             .consume(self.session, preview.id(), Op::Install, permit)?;
+        Ok(stage)
+    }
+    /// Public commands may close the socket immediately after the ACK. Publish
+    /// the same verified staging inode synchronously without a connection-owned
+    /// child. hard_link fails if a competing publisher created the destination.
+    pub(crate) fn publish(&self, preview: &Preview, permit: Permit) -> Result<()> {
+        let stage = self.stage(preview, permit)?;
+        std::fs::hard_link(stage.path(), preview.destination())?;
+        Ok(())
+    }
+    pub fn install(&self, preview: &Preview, permit: Permit) -> Result<Guide> {
+        let stage = self.stage(preview, permit)?;
         let mut cmd = command(Path::new("/bin/ln"));
         cmd.arg("-h").arg(stage.path()).arg(&preview.destination);
         let mut guide = Guide::open(&mut cmd)?;

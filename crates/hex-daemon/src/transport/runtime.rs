@@ -10,6 +10,7 @@ pub(super) struct Runtime<'a> {
     pub(super) session: &'a Session,
     candidates: HashMap<BackendId, Inspection>,
     pub(super) bindings: HashMap<BackendId, AgentRef>,
+    pub(super) references: HashMap<BackendId, Uuid>,
     pub(super) revoked: HashMap<BackendId, Revocation>,
     pub(super) guide_stop: Option<Termination>,
     pub(super) guide: Option<platform::Guide>,
@@ -36,6 +37,7 @@ impl<'a> Runtime<'a> {
             bindings: HashMap::new(),
             active: HashMap::new(),
             revoked: HashMap::new(),
+            references: HashMap::new(),
             guide_stop: None,
             guide: None,
             preview: None,
@@ -48,7 +50,7 @@ impl<'a> Runtime<'a> {
         let report = if system {
             platform::inspect_system(agent, backend, 1, None)?
         } else {
-            let home = PathBuf::from(std::env::var_os("HOME").ok_or(Error::Denied)?);
+            let home = self.kernel.home()?;
             platform::inspect(agent, &home, std::ffi::OsStr::new(""), backend, 1, None)?
         };
         let pins = (0..report.count())
