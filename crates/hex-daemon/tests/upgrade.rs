@@ -2,6 +2,10 @@ use hex_daemon::store::Store;
 use rusqlite::Connection;
 use std::{fs, path::Path};
 type Test = Result<(), Box<dyn std::error::Error>>;
+// These independent boot fixtures do not test concurrent loader startup.
+// Bound simultaneous cold execs of the large daemon binary on the build volume.
+// Hold the permit before spawning so the original socket deadline is unchanged.
+static DAEMON_EXEC: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn legacy(root: &Path) -> Test {
     let db = Connection::open(root.join("main.sqlite"))?;
     db.execute_batch(include_str!("../src/store/main.sql"))?;
@@ -71,6 +75,7 @@ fn crashes_outside_trial_leave_an_openable_database() -> Test {
     Ok(())
 }
 fn crash(root: &Path, phase: &str) -> Test {
+    let _exec = DAEMON_EXEC.lock().map_err(|_| "exec")?;
     let status = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
@@ -140,6 +145,8 @@ fn refuses_low_space_and_future_headers_without_mutating_main() -> Test {
         "PRAGMA user_version=0",
         "PRAGMA user_version=123",
         "PRAGMA user_version=1; CREATE TABLE schema_meta(protocol_version,min_daemon_semver,app_format_epoch); INSERT INTO schema_meta VALUES(1,'100.0.0',1)",
+        "UPDATE schema_meta SET protocol_version=2147483647,min_daemon_semver='0.0.0'",
+        "UPDATE schema_meta SET protocol_version=1,app_format_epoch=2",
     ] {
         Connection::open(&file)?.execute_batch(sql)?;
         let original = fs::read(&file)?;
@@ -184,6 +191,7 @@ fn failed_wire_health_gate_rolls_back_before_socket_publication() -> Test {
     legacy(&run)?;
     Connection::open(run.join("main.sqlite"))?
         .execute_batch("CREATE TABLE wire_epoch(broken TEXT)")?;
+    let _exec = DAEMON_EXEC.lock().map_err(|_| "exec")?;
     let mut p = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
         .arg(&run)
         .env("HOME", tmp.path())
@@ -225,6 +233,7 @@ fn actual_daemon_consumes_safe_checkpoint_before_serving() -> Test {
     let key = ActionId::fresh();
     db.queue_note(f, key, "recover locally")?;
     drop(db);
+    let _exec = DAEMON_EXEC.lock().map_err(|_| "exec")?;
     let mut p = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
         .arg(&run)
         .env("HOME", d.path())
@@ -237,8 +246,15 @@ fn actual_daemon_consumes_safe_checkpoint_before_serving() -> Test {
             if let Ok(c) = Client::connect(&run.join("daemon.sock"), &AppKey::new([4; 32])) {
                 break c;
             }
-            if p.try_wait()?.is_some() || start.elapsed().as_secs() > 5 {
-                return Err("startup".into());
+            if let Some(exit) = p.try_wait()? {
+                return Err(format!("startup exited {exit} after {:?}", start.elapsed()).into());
+            }
+            if start.elapsed().as_secs() > 5 {
+                return Err(format!(
+                    "startup timeout, socket present={}",
+                    run.join("daemon.sock").exists()
+                )
+                .into());
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
@@ -307,5 +323,218 @@ fn idle_launcher_state_and_modern_db_location_do_not_create_a_second_main() -> T
     assert!(!run.join("main.sqlite").exists());
     assert!(db.join("main.sqlite").exists());
     assert!(d.path().join("snapshots").exists());
+    Ok(())
+}
+
+fn run_dir(d: &tempfile::TempDir) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    use std::os::unix::fs::DirBuilderExt;
+    let p = d.path().join("run");
+    fs::DirBuilder::new().mode(0o700).create(&p)?;
+    Ok(p)
+}
+#[test]
+fn new_install_and_legacy_choose_one_pair_and_one_lock() -> Test {
+    use hex_daemon::telemetry_store::Telemetry;
+    for old in [false, true] {
+        let d = tempfile::tempdir()?;
+        let run = run_dir(&d)?;
+        let modern = d.path().join("db");
+        if old {
+            legacy(&run)?;
+        }
+        let (dir, other) = if old {
+            (&run, &modern)
+        } else {
+            (&modern, &run)
+        };
+        let store = Store::open(&run)?;
+        let writer = store.clone();
+        drop(store);
+        drop(Telemetry::open(&run)?);
+        for name in ["main.sqlite", "telemetry.sqlite"] {
+            assert!(dir.join(name).is_file(), "{name} old={old}");
+            assert!(!other.join(name).exists());
+        }
+        assert!(matches!(Store::open(&run), Err(hex_daemon::Error::Denied)));
+        if !old {
+            assert!(Store::open(dir).is_err());
+        }
+        writer.bot(&[hex_daemon::ids::BackendId::fresh()])?;
+        drop(writer);
+        drop(Store::open(&run)?);
+        if old {
+            let snap = fs::read_dir(d.path().join("snapshots"))?
+                .next()
+                .ok_or("snapshot")??
+                .path();
+            assert!(!snap.join("telemetry.sqlite").exists());
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(other)?;
+        }
+        for name in [
+            "main.sqlite",
+            "telemetry.sqlite",
+            "main.sqlite-wal",
+            "telemetry.sqlite-shm",
+        ] {
+            fs::write(other.join(name), b"conflict")?;
+            assert!(Store::open(&run).is_err(), "{name}");
+            assert!(Telemetry::open(&run).is_err());
+            assert_eq!(fs::read(other.join(name))?, b"conflict");
+            fs::remove_file(other.join(name))?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn wal_group_budget_counts_every_byte() -> Test {
+    struct Limit(u64);
+    impl Observer for Limit {
+        fn capacity(&self) -> u64 {
+            self.0
+        }
+    }
+    let d = tempfile::tempdir()?;
+    let r = d.path();
+    legacy(r)?;
+    crash(r, "Wal")?;
+    let mut bytes = 0u64;
+    for n in ["main.sqlite", "main.sqlite-wal", "main.sqlite-shm"] {
+        let size = r.join(n).metadata()?.len();
+        assert!(size > 0);
+        bytes += size;
+    }
+    let need = (bytes * 5).div_ceil(2);
+    assert!(matches!(
+        upgrade::open(r, &Limit(need - 1)),
+        Err(hex_daemon::Error::Exhausted)
+    ));
+    drop(upgrade::open(r, &Limit(need))?);
+    assert_eq!(
+        Connection::open(r.join("main.sqlite"))?
+            .query_row("SELECT x FROM keep", [], |r| r.get::<_, i64>(0))?,
+        99
+    );
+    Ok(())
+}
+#[test]
+fn standalone_health_failure_quarantines_before_daemon() -> Test {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let tmp = tempfile::tempdir()?;
+    let run = run_dir(&tmp)?;
+    legacy(&run)?;
+    let file = run.join("main.sqlite");
+    Connection::open(&file)?.execute_batch("CREATE TABLE wire_epoch(broken TEXT)")?;
+    let bytes = fs::read(&file)?;
+    assert!(Store::open(&run).is_err());
+    assert_eq!(bytes, fs::read(&file)?);
+    assert!(fs::read_to_string(run.join("upgrade-state.json"))?.contains("RolledBack"));
+    let _exec = DAEMON_EXEC.lock().map_err(|_| "exec")?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+        .arg(&run)
+        .env("HOME", tmp.path())
+        .stdin(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().ok_or("stdin")?.write_all(&[5; 32])?;
+    assert!(!child.wait()?.success());
+    assert!(!run.join("daemon.sock").exists());
+    assert_eq!(bytes, fs::read(file)?);
+    Ok(())
+}
+#[test]
+fn trial_cannot_consume_wire_or_resume_work_and_recovery_is_reentrant() -> Test {
+    use hex_daemon::{
+        ids::{ActionId, BackendId},
+        store::Target,
+    };
+    for window in ["Validated", "Committed", "WireRecovered"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let store = Store::open(root)?;
+        let b = store.bot(&[BackendId::fresh()])?;
+        let s = store.session(Target::Direct(b), None)?;
+        let f = store.begin(s, b)?;
+        store.queue_note(f, ActionId::fresh(), "postcommit")?;
+        drop(store);
+        let file = root.join("main.sqlite");
+        let db = Connection::open(&file)?;
+        db.execute_batch(r#"PRAGMA user_version=1;
+        CREATE TABLE IF NOT EXISTS wire_records(kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL, PRIMARY KEY(kind,id));
+        INSERT INTO wire_records VALUES('Draft','d','{"draft_id":"d","kind":"bot","status":"Generating"}'),
+        ('SessionSummary','s','{"session_id":"s","host_id":{"kind":"local_host"},"title":"demo","target":{"kind":"direct_bot","bot_id":"b"},"workspace":{"kind":"unbound"},"last_seq":0,"is_running":true,"created_at_ms":0,"updated_at_ms":0}'),
+        ('Active','t','{"turn_id":"t","session_id":"s","summary":{"turn_id":"t","bot_id":"b","attempt_epoch":0,"backend_id":"k","model_id":"m","state":"streaming","started_at_ms":0}}')"#)?;
+        drop(db);
+        crash(root, window)?;
+        let phase = fs::read_to_string(root.join("upgrade-state.json"))?;
+        assert!(phase.contains(if window == "Validated" {
+            "TrialPrepared"
+        } else {
+            "Committed"
+        }));
+        let db = Connection::open(&file)?;
+        let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0));
+        assert_eq!(
+            count("SELECT count(*) FROM resume_checkpoints WHERE state='queued' AND attempts=0")?,
+            1
+        );
+        let pending = i64::from(window != "WireRecovered");
+        assert_eq!(
+            count("SELECT count(*) FROM wire_records WHERE kind='Active'")?,
+            pending
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM wire_records WHERE kind='Draft' AND body LIKE '%Generating%'"
+            )?,
+            pending
+        );
+        drop(db);
+        if window == "Validated" {
+            assert!(Store::open(root).is_err());
+            assert!(fs::read_to_string(root.join("upgrade-state.json"))?.contains("RolledBack"));
+            let db = Connection::open(&file)?;
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM resume_checkpoints WHERE state='queued' AND attempts=0",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+        } else {
+            drop(Store::open(root)?);
+            let store = Store::open(root)?;
+            assert_eq!(
+                store
+                    .since(s, 0)?
+                    .iter()
+                    .filter(|e| e.body == "postcommit")
+                    .count(),
+                1
+            );
+            let db = Connection::open(&file)?;
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM wire_log", [], |r| r.get::<_, i64>(0))?,
+                2
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn executable_wire_gate_rejects_epoch_trigger_before_commit() -> Test {
+    let d = tempfile::tempdir()?;
+    legacy(d.path())?;
+    let file = d.path().join("main.sqlite");
+    Connection::open(&file)?.execute_batch("CREATE TABLE wire_epoch(singleton INTEGER PRIMARY KEY,epoch INTEGER);
+      CREATE TRIGGER fail_epoch BEFORE INSERT ON wire_epoch BEGIN SELECT RAISE(ABORT,'epoch rejected'); END;")?;
+    let bytes = fs::read(&file)?;
+    assert!(Store::open(d.path()).is_err());
+    assert!(fs::read_to_string(d.path().join("upgrade-state.json"))?.contains("RolledBack"));
+    assert_eq!(bytes, fs::read(file)?);
     Ok(())
 }

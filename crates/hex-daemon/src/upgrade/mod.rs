@@ -23,6 +23,8 @@ pub enum Window {
     Published,
     Prepared,
     Migrated,
+    Validated,
+    WireRecovered,
     Restoring,
     Committed,
     Claimed,
@@ -378,6 +380,12 @@ pub(crate) fn migrate(tx: &Connection) -> Result<()> {
     resume::schema(tx)
 }
 pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
+    let path = run.canonicalize()?;
+    // A direct path (including an alias) to db/ must never acquire its
+    // own independent lock around the same production database.
+    if path.ends_with("db") || path.ends_with("run") != run.ends_with("run") {
+        return Err(Error::Denied);
+    }
     let lock = File::options()
         .write(true)
         .create(true)
@@ -386,7 +394,7 @@ pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(run.join("daemon.lock"))?;
     lock.try_lock().map_err(|_| Error::Denied)?;
-    locked(run, lock, observer, |_| Ok(())).map(|(store, ())| store)
+    locked(run, lock, observer).map(|boot| boot.store)
 }
 // Release the advisory lock explicitly after the last writer has joined.
 // Waiting for the last descriptor close can couple immediate reopen to a
@@ -397,25 +405,51 @@ impl Drop for Lease {
         let _ = self.0.unlock();
     }
 }
-pub(crate) fn locked<T>(
-    run: &Path,
-    lock: File,
-    observer: &dyn Observer,
-    activate: impl FnOnce(&Store) -> Result<T>,
-) -> Result<(Store, T)> {
+pub(crate) struct Boot {
+    pub store: Store,
+    pub epoch: hex_protocol::SafeU64,
+    pub enabled: bool,
+    pub telemetry: crate::telemetry_store::Telemetry,
+}
+
+pub(crate) fn database_dir(run: &Path) -> Result<std::path::PathBuf> {
+    if run.canonicalize()?.ends_with("db")
+        || run.canonicalize()?.ends_with("run") != run.ends_with("run")
+    {
+        return Err(Error::Denied);
+    }
+    if !run.ends_with("run") {
+        return Ok(run.to_owned());
+    }
+    let modern = data_root(run).join("db");
+    // A sidecar alone is evidence too. Never silently split a pair across
+    // roots or open a new main on top of a stranded WAL.
+    let occupied = |dir: &Path| -> Result<bool> {
+        let mut present = false;
+        for base in ["main.sqlite", "telemetry.sqlite"] {
+            for suffix in ["", "-wal", "-shm"] {
+                present |= checked(&dir.join(format!("{base}{suffix}")))?.is_some();
+            }
+        }
+        Ok(present)
+    };
+    let legacy = occupied(run)?;
+    if legacy && matches!(modern.symlink_metadata(),Err(e) if e.kind()==ErrorKind::NotFound) {
+        return Ok(run.to_owned());
+    }
+    private(&modern)?;
+    match (legacy, occupied(&modern)?) {
+        (true, true) => Err(Error::Denied),
+        (true, false) => Ok(run.to_owned()),
+        _ => Ok(modern),
+    }
+}
+pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<Boot> {
     let lock = Arc::new(Lease(lock));
     let state = run.join("upgrade-state.json");
     let root = data_root(run);
-    let modern = root.join("db");
-    let db = if run.ends_with("run") && modern.join(FILES[0]).try_exists()? {
-        if run.join(FILES[0]).try_exists()? {
-            return Err(Error::Denied);
-        }
-        private(&modern)?;
-        modern.as_path()
-    } else {
-        run
-    };
+    let dir = database_dir(run)?;
+    let db = dir.as_path();
     let mut initialized = checked(&state)?.is_some();
     if initialized {
         let previous: State = serde_json::from_slice(&read(&state)?).map_err(|_| Error::Invalid)?;
@@ -513,11 +547,30 @@ pub(crate) fn locked<T>(
         }
         // A healthy SQLite file can still have an incompatible wire schema.
         // The socket, command workers and recovery outbox remain closed.
-        let ready = activate(&store)?;
-        Ok((store, ready))
+        crate::transport::wire::prepare(&store)?;
+        if trial {
+            // Preparing SQL cannot detect a runtime trigger failure. Exercise
+            // the identical SQLite-only transaction against an isolated copy.
+            // No callbacks, outbox dispatch or writes to the live DB here.
+            let tmp = scratch(db)?;
+            let file = tmp.path().join("probe.sqlite");
+            store.db.call(move |live| {
+                live.execute("VACUUM INTO ?", [file.to_str().ok_or(Error::Invalid)?])?;
+                let mut probe = Connection::open(file)?;
+                probe.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF")?;
+                let tx =
+                    probe.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                crate::transport::wire::activate(&tx)?;
+                tx.commit()?;
+                Ok(())
+            })?;
+        }
+        let telemetry = crate::telemetry_store::Telemetry::open_database(db)?;
+        observer.reached(Window::Validated)?;
+        Ok((store, telemetry))
     })();
     match result {
-        Ok((store, ready)) => {
+        Ok((store, telemetry)) => {
             if trial || !initialized {
                 save(
                     run,
@@ -528,9 +581,19 @@ pub(crate) fn locked<T>(
                 )?;
                 observer.reached(Window::Committed)?
             }
+            // Recovery is a separate, reentrant phase. Never restore over
+            // committed business data on a post-commit startup failure.
+            let (epoch, enabled) = crate::transport::wire::recover(&store)?;
+            observer.reached(Window::WireRecovered)?;
+            store.repair_memory()?;
             store.recover_moves()?;
             resume::recover(&store, observer)?;
-            Ok((store, ready))
+            Ok(Boot {
+                store,
+                epoch,
+                enabled,
+                telemetry,
+            })
         }
         Err(e) => {
             if let Some(p) = phase {

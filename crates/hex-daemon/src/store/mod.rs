@@ -19,7 +19,6 @@ pub struct Store {
     pub(crate) db: Actor,
     pub(crate) mcp: std::sync::Arc<crate::mcp::Hub>,
     pub(crate) scm: std::sync::Arc<crate::scm::Registry>,
-    _lease: std::sync::Arc<crate::upgrade::Lease>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fence {
@@ -101,11 +100,11 @@ impl Store {
         let store = Self {
             mcp: Default::default(),
             scm: Default::default(),
-            _lease: lease,
             root: root.to_path_buf(),
             db: Actor::open(
                 &db_root.join("main.sqlite"),
                 *b"HXDB",
+                Some(lease),
                 include_str!("main.sql"),
             )?,
         };
@@ -119,7 +118,6 @@ impl Store {
             )?;
             Ok(())
         })?;
-        store.repair_memory()?;
         Ok(store)
     }
     pub fn bot(&self, backends: &[BackendId]) -> Result<BotId> {

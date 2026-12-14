@@ -6,6 +6,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS wire_records(kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,
          PRIMARY KEY(kind,id));
          CREATE TABLE IF NOT EXISTS wire_drivers(name TEXT PRIMARY KEY,id TEXT UNIQUE NOT NULL);")?;
+    Ok(())
+}
+pub(super) fn seed(db: &Connection) -> Result<()> {
     if db.query_row("SELECT count(*) FROM wire_drivers", [], |r| {
         r.get::<_, i64>(0)
     })? == 0

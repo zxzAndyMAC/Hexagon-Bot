@@ -1873,7 +1873,7 @@ fn ledger_lock_does_not_hold_turn_scheduler_or_drop_usage() -> Test {
     let mut c = d.client()?;
     let mut p = d.client()?;
     let id = c.direct()?;
-    let locked = rusqlite::Connection::open(h.path().join(".hexagon/v2/run/telemetry.sqlite"))?;
+    let locked = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/telemetry.sqlite"))?;
     locked.execute_batch("BEGIN IMMEDIATE")?;
     p.sub("live", timeline(&id), None)?;
     c.chat(&id, "meter")?;
@@ -2646,7 +2646,7 @@ fn manual_import_receipt_is_required_for_trace_and_attribution() -> Test {
     );
     // An injected commit error exercises the rollback boundary. Only the
     // public timeline, canonical snapshot and exported log are assertions.
-    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/run/main.sqlite"))?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
     db.execute_batch("CREATE TRIGGER reject_import BEFORE INSERT ON wire_imports_v1 BEGIN SELECT RAISE(ABORT,'test import'); END;")?;
     let other = c.chat(&id, "fail")?.remove(0);
     c.cmd(switch(other.clone()))?;

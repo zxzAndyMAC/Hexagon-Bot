@@ -951,7 +951,7 @@ fn synthetic_keychain_roundtrip_is_local_to_one_authenticated_client() -> Test {
     ));
     // Only inject a write failure in the private test DB. Observe all
     // revocation behavior and recovery through the authenticated socket.
-    let fault = rusqlite::Connection::open(dir.join("main.sqlite"))?;
+    let fault = rusqlite::Connection::open(dir.with_file_name("db").join("main.sqlite"))?;
     fault.execute_batch(
         "CREATE TRIGGER synthetic_failure BEFORE UPDATE ON turns
         BEGIN SELECT raise(ABORT,'fixture'); END;",
@@ -1172,7 +1172,7 @@ fn revoke_after_independent_change(
         owner.request(&Request::StartWithCredential(old, Mode::LocalUser))?,
         Reply::Capabilities(_)
     ));
-    let fault = rusqlite::Connection::open(dir.join("main.sqlite"))?;
+    let fault = rusqlite::Connection::open(dir.with_file_name("db").join("main.sqlite"))?;
     fault.execute_batch(
         "CREATE TRIGGER interrupt_revoke BEFORE UPDATE ON turns
         BEGIN SELECT raise(ABORT,'fixture'); END;",
@@ -1304,7 +1304,7 @@ fn rejection_of_a_joined_payload_returns_each_ordinal_once() -> Test {
     let (_p, path) = launch(&dir)?;
     let mut c = Client::connect(&path, &AppKey::new([6; 32]))?;
     let f = begin(&mut c)?;
-    let fault = rusqlite::Connection::open(dir.join("main.sqlite"))?;
+    let fault = rusqlite::Connection::open(dir.with_file_name("db").join("main.sqlite"))?;
     fault.execute_batch(
         "CREATE TRIGGER reject_joined BEFORE INSERT ON canonical_events
          WHEN new.body='joined' BEGIN SELECT raise(ABORT,'fixture'); END;",

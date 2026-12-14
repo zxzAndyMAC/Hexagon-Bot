@@ -294,7 +294,7 @@ fn v1_upgrade_and_rollback_do_not_turn_history_into_authority() -> Test {
     let mut legacy = c.load(&id)?.summary;
     legacy.workspace = resolved(h.path())?;
     d.stop()?;
-    let file = h.path().join(".hexagon/v2/run/main.sqlite");
+    let file = h.path().join(".hexagon/v2/db/main.sqlite");
     {
         let db = rusqlite::Connection::open(&file)?;
         // Model the pre-migration W1W tables and a client-authored session.
