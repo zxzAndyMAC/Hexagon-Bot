@@ -54,7 +54,12 @@ impl Actor {
                 tx.execute_batch("PRAGMA user_version=1")?;
             }
             (1, id) if id == expected => {}
+            (0 | 2, id)
+                if identity == *b"HXDB" && (id == expected || (id == 0 && version == 0)) => {}
             _ => return Err(Error::Invalid),
+        }
+        if identity == *b"HXDB" {
+            crate::upgrade::migrate(&tx)?;
         }
         tx.commit()?;
         let (queue, rx) = mpsc::sync_channel::<Job>(128);

@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub struct Store {
     pub(crate) root: std::path::PathBuf,
     pub(crate) db: Actor,
+    _lease: std::sync::Arc<std::fs::File>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fence {
@@ -88,10 +89,18 @@ fn emit(db: &Connection, f: Fence, kind: &str, body: &str) -> Result<i64> {
 }
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
+        crate::upgrade::open(root, &crate::upgrade::System)
+    }
+    pub(crate) fn start(
+        root: &Path,
+        db_root: &Path,
+        lease: std::sync::Arc<std::fs::File>,
+    ) -> Result<Self> {
         let store = Self {
+            _lease: lease,
             root: root.to_path_buf(),
             db: Actor::open(
-                &root.join("main.sqlite"),
+                &db_root.join("main.sqlite"),
                 *b"HXDB",
                 include_str!("main.sql"),
             )?,

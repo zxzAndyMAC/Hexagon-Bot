@@ -1,0 +1,503 @@
+//! Local schema activation. Binary download and signature verification belong
+//! to the launcher. Never fabricate a DownloadVerified event for a DB change.
+use crate::{Error, Result, store::Store};
+use hex_core::{ContentDigest, sha256, upgrade_recovery::*};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const FILES: [&str; 3] = ["main.sqlite", "main.sqlite-wal", "main.sqlite-shm"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    Published,
+    Prepared,
+    Migrated,
+    Restoring,
+    Committed,
+}
+/// Observers can reduce available capacity or interrupt boot, never grant
+/// extra space or skip the snapshot.
+pub trait Observer {
+    fn capacity(&self) -> u64 {
+        u64::MAX
+    }
+    fn reached(&self, _: Window) -> Result<()> {
+        Ok(())
+    }
+}
+pub struct System;
+impl Observer for System {}
+#[derive(Serialize, Deserialize)]
+struct State {
+    schema_version: u8,
+    #[serde(flatten)]
+    phase: Phase,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "phase")]
+enum Phase {
+    TrialPrepared {
+        candidate_ver: String,
+        from_ver: String,
+        snapshot_dir: String,
+        manifest_sha256: String,
+    },
+    Committed {
+        active_ver: String,
+        committed_at_ms: u64,
+    },
+    Idle {
+        last_outcome: Outcome,
+    },
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "outcome")]
+enum Outcome {
+    RolledBack {
+        failed_target_ver: String,
+        snapshot_dir: String,
+        reason: String,
+    },
+}
+fn now() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Invalid)?
+        .as_millis()
+        .try_into()
+        .map_err(|_| Error::Invalid)
+}
+pub(crate) fn data_root(run: &Path) -> &Path {
+    if run.ends_with("run") {
+        run.parent().unwrap_or(run)
+    } else {
+        run
+    }
+}
+pub(crate) fn private(path: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => File::open(path.parent().ok_or(Error::Invalid)?)?.sync_all()?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    let m = path.symlink_metadata()?;
+    if !m.is_dir() || m.uid() != nix::unistd::geteuid().as_raw() || m.mode() & 0o777 != 0o700 {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+fn checked(path: &Path) -> Result<Option<File>> {
+    match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => {
+            let m = f.metadata()?;
+            if !m.is_file() || m.nlink() != 1 || m.uid() != nix::unistd::geteuid().as_raw() {
+                return Err(Error::Denied);
+            }
+            Ok(Some(f))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+fn read(path: &Path) -> Result<Vec<u8>> {
+    let mut buf = vec![];
+    checked(path)?
+        .ok_or(Error::Invalid)?
+        .take(16385)
+        .read_to_end(&mut buf)?;
+    if buf.len() > 16384 {
+        return Err(Error::Invalid);
+    }
+    Ok(buf)
+}
+fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut t = tempfile::NamedTempFile::new_in(dir)?;
+    t.write_all(bytes)?;
+    t.as_file().sync_all()?;
+    t.persist(dir.join(name)).map_err(|e| e.error)?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+fn save(run: &Path, phase: Phase) -> Result<()> {
+    publish(
+        run,
+        "upgrade-state.json",
+        &serde_json::to_vec(&State {
+            schema_version: 1,
+            phase,
+        })
+        .map_err(|_| Error::Invalid)?,
+    )
+}
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Entry {
+    bytes: u64,
+    sha256: String,
+}
+type Group = std::collections::BTreeMap<String, Entry>;
+fn group(dir: &Path, copy: Option<&Path>) -> Result<Group> {
+    let mut files = Group::new();
+    for name in FILES {
+        let Some(mut src) = checked(&dir.join(name))? else {
+            continue;
+        };
+        let mut out = copy
+            .map(|dir| {
+                File::options()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(dir.join(name))
+            })
+            .transpose()?;
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buf = [0; 65536];
+        let mut bytes = 0;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+            bytes += n as u64;
+            if let Some(f) = &mut out {
+                f.write_all(&buf[..n])?
+            }
+        }
+        if let Some(f) = out {
+            f.sync_all()?
+        }
+        let digest = ContentDigest::from_bytes(
+            hash.finish()
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+        );
+        files.insert(
+            name.into(),
+            Entry {
+                bytes,
+                sha256: digest.to_hex(),
+            },
+        );
+    }
+    Ok(files)
+}
+fn manifest(g: &Group) -> Result<SqliteSnapshotManifest> {
+    let sum = |name: &str| {
+        g.get(name)
+            .map(|e| {
+                e.sha256
+                    .parse::<ContentDigest>()
+                    .map_err(|_| Error::Invalid)
+            })
+            .transpose()
+    };
+    Ok(SqliteSnapshotManifest {
+        main_db_bytes: g.get(FILES[0]).ok_or(Error::Invalid)?.bytes,
+        main_sha256: sum(FILES[0])?.ok_or(Error::Invalid)?,
+        wal_sha256: sum(FILES[1])?,
+        shm_sha256: sum(FILES[2])?,
+    })
+}
+fn prepare(db: &Path, snaps: &Path, cap: u64) -> Result<Phase> {
+    private(snaps)?;
+    let mut size = 0_u64;
+    for name in FILES {
+        if let Some(f) = checked(&db.join(name))? {
+            size = size
+                .checked_add(f.metadata()?.len())
+                .ok_or(Error::Invalid)?
+        }
+    }
+    let disk = nix::sys::statvfs::statvfs(snaps).map_err(|_| Error::Denied)?;
+    let free = (disk.blocks_available() as u64)
+        .saturating_mul(disk.fragment_size() as u64)
+        .min(cap);
+    if SnapshotPrecheck::required_disk_bytes(size) > u128::from(free) {
+        return Err(Error::Exhausted);
+    }
+    let tmp = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(snaps)?;
+    let files = group(db, Some(tmp.path()))?;
+    let observed = group(tmp.path(), None)?;
+    if observed != files || group(db, None)? != files {
+        return Err(Error::Invalid);
+    }
+    let m = manifest(&observed)?;
+    let _proof = SnapshotPrecheck::verify(
+        &manifest(&files)?,
+        &SnapshotObservedFiles {
+            old_daemon_stopped: true,
+            available_disk_bytes: free,
+            main_sha256: m.main_sha256,
+            wal_sha256: m.wal_sha256,
+            shm_sha256: m.shm_sha256,
+        },
+    )
+    .map_err(|_| Error::Invalid)?;
+    let bytes = serde_json::to_vec(&files).map_err(|_| Error::Invalid)?;
+    publish(tmp.path(), "manifest.json", &bytes)?;
+    if read(&tmp.path().join("manifest.json"))? != bytes {
+        return Err(Error::Invalid);
+    }
+    let snapshot_dir = format!("v0-{}", now()?);
+    let path = snaps.join(&snapshot_dir);
+    if path.try_exists()? {
+        return Err(Error::Denied);
+    }
+    fs::rename(tmp.path(), path)?;
+    File::open(snaps)?.sync_all()?;
+    Ok(Phase::TrialPrepared {
+        candidate_ver: VERSION.into(),
+        from_ver: "v0".into(),
+        snapshot_dir,
+        manifest_sha256: sha256(&bytes).to_hex(),
+    })
+}
+fn restore(run: &Path, db: &Path, phase: &Phase, observer: &dyn Observer) -> Result<()> {
+    let Phase::TrialPrepared {
+        snapshot_dir,
+        manifest_sha256,
+        candidate_ver,
+        ..
+    } = phase
+    else {
+        return Err(Error::Invalid);
+    };
+    if !snapshot_dir
+        .strip_prefix("v0-")
+        .is_some_and(|s| s.parse::<u64>().is_ok())
+    {
+        return Err(Error::Invalid);
+    }
+    let base = data_root(run).join("snapshots");
+    let src = base.join(snapshot_dir);
+    private(&base)?;
+    private(&src)?;
+    let bytes = read(&src.join("manifest.json"))?;
+    if sha256(&bytes).to_hex() != *manifest_sha256 {
+        return Err(Error::Invalid);
+    }
+    let files: Group = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    if manifest(&files)?.main_db_bytes == 0 || group(&src, None)? != files {
+        return Err(Error::Invalid);
+    }
+    let stage = tempfile::tempdir_in(db)?;
+    if group(&src, Some(stage.path()))? != files || group(stage.path(), None)? != files {
+        return Err(Error::Invalid);
+    }
+    for name in FILES {
+        checked(&db.join(name))?;
+    }
+    // No SQLite opens between replacements. A crash here leaves TrialPrepared
+    // durable and the immutable group intact for a full retry.
+    for name in FILES.into_iter().rev() {
+        let path = db.join(name);
+        if files.contains_key(name) {
+            fs::rename(stage.path().join(name), path)?
+        } else if path.try_exists()? {
+            fs::remove_file(path)?
+        }
+        if name == FILES[1] {
+            observer.reached(Window::Restoring)?
+        }
+    }
+    File::open(db)?.sync_all()?;
+    if group(db, None)? != files {
+        return Err(Error::Invalid);
+    }
+    save(
+        run,
+        Phase::Idle {
+            last_outcome: Outcome::RolledBack {
+                failed_target_ver: candidate_ver.clone(),
+                snapshot_dir: snapshot_dir.clone(),
+                reason: "activation interrupted or rejected".into(),
+            },
+        },
+    )
+}
+fn version(s: &str) -> Result<[u64; 3]> {
+    s.split('.')
+        .map(|n| n.parse().map_err(|_| Error::Invalid))
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| Error::Invalid)
+}
+fn inspect(db: &Connection) -> Result<bool> {
+    let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let app: i32 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    if !(0..=2).contains(&v) || !(app == i32::from_be_bytes(*b"HXDB") || (app == 0 && v == 0)) {
+        return Err(Error::Denied);
+    }
+    if !db.table_exists(None, "schema_meta")? {
+        return Ok(true);
+    }
+    let (n,p,min,e):(i64,u32,String,i64)=db.query_row("SELECT count(*),max(protocol_version),max(min_daemon_semver),max(app_format_epoch) FROM schema_meta",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    if n != 1 || p > hex_protocol::PROTOCOL_VERSION || version(&min)? > version(VERSION)? || e > 1 {
+        return Err(Error::Denied);
+    }
+    Ok(v < 2)
+}
+pub(crate) fn migrate(tx: &Connection) -> Result<()> {
+    if inspect(tx)? {
+        tx.pragma_update(None, "application_id", i32::from_be_bytes(*b"HXDB"))?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_meta(protocol_version INTEGER NOT NULL,min_daemon_semver TEXT NOT NULL,app_format_epoch INTEGER NOT NULL);
+ DELETE FROM schema_meta;
+ CREATE UNIQUE INDEX IF NOT EXISTS singleton_header ON schema_meta((1));
+ PRAGMA user_version=2;")?;
+        tx.execute(
+            "INSERT INTO schema_meta VALUES(?,?,1)",
+            rusqlite::params![hex_protocol::PROTOCOL_VERSION, VERSION],
+        )?;
+    }
+    Ok(())
+}
+pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(run.join("daemon.lock"))?;
+    lock.try_lock().map_err(|_| Error::Denied)?;
+    locked(run, Arc::new(lock), observer)
+}
+pub(crate) fn locked(run: &Path, lock: Arc<File>, observer: &dyn Observer) -> Result<Store> {
+    let state = run.join("upgrade-state.json");
+    let root = data_root(run);
+    let modern = root.join("db");
+    let db = if run.ends_with("run") && modern.join(FILES[0]).try_exists()? {
+        if run.join(FILES[0]).try_exists()? {
+            return Err(Error::Denied);
+        }
+        private(&modern)?;
+        modern.as_path()
+    } else {
+        run
+    };
+    if checked(&state)?.is_some() {
+        let previous: State = serde_json::from_slice(&read(&state)?).map_err(|_| Error::Invalid)?;
+        if previous.schema_version != 1 {
+            return Err(Error::Invalid);
+        }
+        match previous.phase {
+            p @ Phase::TrialPrepared { .. } => {
+                restore(run, db, &p, observer)?;
+                return Err(Error::Stopped);
+            }
+            Phase::Idle {
+                last_outcome:
+                    Outcome::RolledBack {
+                        failed_target_ver, ..
+                    },
+            } if failed_target_ver == VERSION => return Err(Error::Stopped),
+            Phase::Committed { active_ver, .. } if version(&active_ver)? > version(VERSION)? => {
+                return Err(Error::Denied);
+            }
+            _ => (),
+        }
+    }
+    let path = db.join(FILES[0]);
+    let existing = checked(&path)?
+        .map(|f| f.metadata())
+        .transpose()?
+        .is_some_and(|m| m.len() > 0);
+    let wal = checked(&db.join(FILES[1]))?.is_some();
+    let shm = checked(&db.join(FILES[2]))?.is_some();
+    if !existing && (wal || shm || state.try_exists()?) {
+        return Err(Error::Denied);
+    }
+    let trial = if existing {
+        // Read-only SQLite may initialize SHM. Inspect a disposable copy when
+        // sidecars exist, and immutable main alone otherwise.
+        let tmp;
+        let conn = if wal || shm {
+            tmp = tempfile::tempdir_in(db)?;
+            group(db, Some(tmp.path()))?;
+            Connection::open_with_flags(
+                tmp.path().join(FILES[0]),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?
+        } else {
+            let uri = path
+                .canonicalize()?
+                .to_str()
+                .ok_or(Error::Invalid)?
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('#', "%23");
+            Connection::open_with_flags(
+                format!("file:{uri}?immutable=1"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )?
+        };
+        if !conn.table_exists(None, "sessions")? || !conn.table_exists(None, "memories")? {
+            return Err(Error::Invalid);
+        }
+        inspect(&conn)?
+    } else {
+        false
+    };
+    let phase = if trial {
+        let p = prepare(db, &root.join("snapshots"), observer.capacity())?;
+        observer.reached(Window::Published)?;
+        save(run, p.clone())?;
+        Some(p)
+    } else {
+        None
+    };
+    let result = (|| {
+        if trial {
+            observer.reached(Window::Prepared)?
+        }
+        let store = Store::start(run, db, lock.clone())?;
+        if trial {
+            observer.reached(Window::Migrated)?;
+            store.db.call(|db| {
+                let ok: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+                if ok != "ok" || inspect(db)? {
+                    return Err(Error::Invalid);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(store)
+    })();
+    match result {
+        Ok(store) => {
+            if trial || !state.try_exists()? {
+                save(
+                    run,
+                    Phase::Committed {
+                        active_ver: VERSION.into(),
+                        committed_at_ms: now()?,
+                    },
+                )?;
+                observer.reached(Window::Committed)?
+            }
+            Ok(store)
+        }
+        Err(e) => {
+            if let Some(p) = phase {
+                restore(run, db, &p, observer)?
+            }
+            Err(e)
+        }
+    }
+}

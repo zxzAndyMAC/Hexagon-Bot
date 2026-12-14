@@ -3,6 +3,7 @@
 //! Hexagon daemon orchestration shell.
 
 pub mod auth;
+pub mod upgrade;
 
 pub mod memory;
 
