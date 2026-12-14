@@ -14,6 +14,7 @@ export CURL_CA_BUNDLE="${CURL_CA_BUNDLE:-/etc/ssl/cert.pem}"
 export TMPDIR=/Volumes/HexagonBuildCache/tmp RUST_TEST_THREADS=6 CARGO_HTTP_CAINFO="$CURL_CA_BUNDLE"
 nice -n 15 cargo fmt -p hex-daemon -- --check
 nice -n 15 rustfmt --edition 2024 --check crates/hex-daemon/tests/fixture/agent.rs
+nice -n 15 python3 -B crates/hex-daemon/benches/test_daemon.py
 nice -n 15 cargo check --workspace --all-targets
 nice -n 15 cargo clippy --workspace --all-targets -- -D warnings
 nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -228,7 +229,7 @@ entitlements, real provider restore support and end-user installation remain
 untested. An ordinary process group cannot establish that every detached
 descendant or shared service has exited.
 
-## Review candidate · release benchmark and desktop reproduction
+## Historical review candidate 43bc8ca6 · release benchmark and desktop reproduction
 
 The release was freshly linked from clean source
 `43bc8ca69c8b6bdf31a756058052cc1880400a54` in
@@ -279,7 +280,7 @@ Cold observations in acquisition order, milliseconds
 9.385042 6.283167 6.883417 6.189083 6.272875 6.304250
 ```
 
-## Review candidate · local gates
+## Historical review candidate 43bc8ca6 · local gates
 
 The complete rerun used the commands above, on the unchanged release
 source commit with documentation edits only. All of these gates exited
@@ -311,3 +312,116 @@ No timeout, assertion or source code was changed between those runs.
 The intermittent failure was not independently attributed.
 After the suite no matching daemon or fixture processes remained.
 The measured shared executable still had the same digest.
+
+## Follow-up after f7a4714b · review index
+
+Tested source `a008d422137e077cde1ac6791cd8807721104436` directly follows
+`f7a4714b8eef2ebca3c3cf59948d04cf2e106413` on `w1a/hex-daemon`. Source
+paths below are relative to crates/hex-daemon. All fixtures use synthetic
+inputs. The public desktop mutual proof, Ping/Pong and Shutdown are unchanged.
+Private daemon messages are confined to this crate.
+
+| Behavior | Public regression and observed failure | Implementation and verified result |
+| --- | --- | --- |
+| Reconnect at an already acknowledged cursor | tests/daemon.rs 520, 640, 682 and tests/fixture/agent.rs. The strengthened agent rejected the same-generation restore after a successful switchback | src/store/switch.rs 260 and src/transport/runtime.rs 115. Fresh processes invalidate an earlier native binding and fence writes before launch. The fixture checks the exact action UUID, all 32 digest bytes, previous identity, digest cursor 4, visible messages at 2 and 4, import cursor 5 and disabled effects. A deliberate mismatch clears native eligibility and blocks new intent. Retry carries a second completed receipt even without a cursor advance. Duplicate intent and peer context are rejected |
+| Unconfirmed group | tests/daemon.rs 973. With confirmation withheld the old retry returned no pending fence and bypassed cleanup | src/store/switch.rs 44 and 233, src/transport/runtime.rs 115 and 210. The managed transition records a durable session/bot barrier in the same transaction. A trusted host check can only add restrictions to the real group existence check. The fixture recorded one initial start and zero successor launches through retry, rebind and daemon reopen. Releasing the check allowed exactly one successor. Persisted group numbers never authorize signalling |
+| Revocation | tests/daemon.rs 722. A racing second save succeeded while deletion was blocked. A repeated successful revoke initially lost the report. A denied credential start also left the turn unable to record an intent | src/platform/secrets.rs 149, src/transport/onboarding.rs 187 and src/transport/mod.rs 717. Bind succeeds for the second client before grant denial. Keychain deletion failure is injected via a synthetic store, and cancellation failure via a temporary trigger only in the isolated test database. The tests observe results over UDS. Each consumer stops even after cancellation failure. Retry resumes incomplete work and a completed duplicate returns its own prior report. A delayed owner cannot delete a replacement |
+| Batch identity | tests/daemon.rs 1065. An immediate oversize rejection was returned to a different bot's synchronous request | src/transport/mod.rs 169, 202, 227 and 290. Per-connection Delta ordinals and the full fence identify committed and rejected submissions. The valid batch survives overflow. Ping, switch barriers and EOF tests still pass |
+| Backend role | tests/daemon.rs 1052. UUIDv4 was accepted by binding messages | src/ids.rs, src/platform/discovery.rs and src/transport. Profile, pins, selection, accounts, login and credential commands use BackendId. E0308 rejects binding a BotId. JSON still carries a UUID string |
+| Multi-bot scheduling | tests/properties.rs 118. Additional coverage passed without a production change | Two turns reuse the same action ID with distinct digests. The virtual schedule checks receipt replay, mismatch rejection, capsule separation, stale writes, per-bot cursors and late billing. The four shrinking properties retain the fixed seed documented above |
+| Inspection and target state | tests/daemon.rs 195 and 722. Observation time and target readiness were absent | src/platform/discovery.rs 88 and 170, src/transport/runtime.rs 43. The result now includes Unix milliseconds, reason and candidate source categories. Codesign does not establish publisher identity. Initialization establishes ACP only. Auth stays unknown and targetReady and publisherVerified stay false |
+| Stop and guide | tests/platform.rs 119, 195, 237 and tests/daemon.rs 195, 295. The former stop result lacked a reason. A controlled split broke the single-read marker check | src/platform/process.rs 115, 140 and 237, src/transport/onboarding.rs 50 and 133. Unsupported protocol cancellation has no process side effect. Stop records EOF, leader status, group and overall cleanup separately. GuideReport exposes the retained stop result. Pending only represents poll timeout. The negative access checks require Denied |
+| Workspace recall | tests/memory.rs 200. The added isolation case passed on existing code | Two real directories use the same bot, separate sessions and distinct workspace scopes. After reopen, neither unfiltered nor FTS recall includes peer content. Cross-domain supersession fails. Only an explicitly saved global preference appears in both views on a second reopen |
+| Measurement policy | benches/test_daemon.py initially failed with TypeError and ImportError. A zero-sample CLI invocation exits 1 | benches/daemon.py checks each unrounded RSS sample against the inclusive decimal MB interval. Invalid or missing input fails. Readiness, Ping P99 and RSS all contribute to the exit status |
+
+The PTY fixture withholds output through the full two-second client deadline,
+then releases a marker in two writes. The same connection reads it without
+a transcript. The platform test covers a zero deadline, EOF after stop and
+a failed write to the closed terminal. The two tests ran five consecutive
+times with wall times 5.10, 3.78, 3.77, 3.76 and 3.72 seconds. All ten
+test executions passed. The earlier intermittent Stopped had conflated poll
+errors and timeout. Its particular cause cannot be recovered from that result.
+No earlier timeout or test threshold was increased.
+
+```sh
+# Use the same exported environment as in the reproduction section.
+for i in 1 2 3 4 5
+do
+  nice -n 15 cargo test --locked -p hex-daemon --test daemon --test platform -- temporary_guide explicit_guide --test-threads=6 || break
+done
+```
+
+No real account, Keychain item, login, installation, remote provider,
+vendor target session or protocol cancellation was exercised. The synthetic
+import adapter makes no claim of vendor support. The revocation retry record
+survives client disconnect in the daemon, with a fresh authorized matching
+pin required for delete-only recovery. It is not persisted across daemon
+loss. Unobservable detached descendants and shared services remain outside
+the owned PGID proof. The additional confirmation test withholds evidence
+using a host restriction, without signalling an unrelated group.
+
+### Final local gates on a008d422
+
+All commands used the environment at the top and ran serially. Wall
+times include lock waits. Each command in this table exited 0.
+
+| Gate | Coverage | Seconds |
+| --- | --- | ---: |
+| Cargo format check | hex-daemon only | 0.12 |
+| Standalone rustfmt check | tests/fixture/agent.rs | 0.02 |
+| Python benchmark decision suite | 4 passed | 0.08 |
+| Workspace check | 8 packages, all targets | 2.45 |
+| Workspace Clippy | All targets with warnings denied | 1.88 |
+| Workspace Clippy locked | Same with locked resolution | 0.23 |
+| DAG | workspace policy OK, resolved graph OK | 0.33 |
+| Package tests | 57 passed, zero failed, ignored or filtered | 17.07 |
+
+The test count includes 1 crash, 1 authentication, 19 daemon, 7 memory,
+7 platform, 4 property, 10 store and 8 compile-fail tests. The Python
+decision suite also runs inside a single daemon test.
+
+### Measured executable and external process benchmark
+
+The clean source was `a008d422137e077cde1ac6791cd8807721104436` in
+`/Users/andyzheng/orca/workspaces/hexagon/w1a-daemon-impl`.
+The fresh locked optimized release build took 4.17 seconds. The exact
+file was `/Volumes/HexagonBuildCache/cargo-target/release/hex-daemon`.
+Check its SHA-256 before using a shared path. A rebuild, copy or subsequent
+execution can change launch conditions. The commands at the top include
+the exact invocation and before/after checks. The macOS host, 30 fresh
+directories, authenticated readiness, 10,000 sequential Pings, nearest
+rank and 60-second idle period followed by 480 RSS observations at 250 ms
+intervals follow the historical procedure. There was no warmup, cache
+reset, post-hoc filtering or memory padding.
+
+| Metric | N | Min | P50 | P95 | P99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Process to verified readiness, ms | 30 | 6.2977 | 7.1434 | 12.1085 | 480.4278 | 480.4278 |
+| Popen, ms | 30 | 0.8867 | 1.1369 | 2.0771 | 2.2314 | 2.2314 |
+| Popen return to connect, ms | 30 | 5.2883 | 5.9031 | 9.8175 | 478.3283 | 478.3283 |
+| Connect to verified proof, ms | 30 | 0.0784 | 0.0978 | 0.1496 | 0.2140 | 0.2140 |
+| Ping, ms | 10000 | 0.0125 | 0.0153 | 0.0203 | 0.0234 | 0.0927 |
+| Idle RSS, decimal MB | 480 | 6.6683 | 6.7338 | 6.7338 | 6.7338 | 6.7338 |
+
+SHA-256 before and after the benchmark was identical,
+`c30163b1520096d68bb3727932b9dcd0aabf50f040423c66f40a7ccfa3286af3`.
+All 30 launches reached authenticated readiness and shut down. The process
+benchmark exited **1** after 180.76 seconds. The first launch exceeded
+100 ms, the other 29 met the bound, Ping P99 passed and all RSS samples
+were below 10 MB. Both the readiness and RSS gates failed independently.
+The client and fixture temporary directories were scoped to their runs.
+A final process check found no matching test daemon or fixture.
+
+The first sample took 1.958125 ms in Popen, 478.328334 ms from return
+to connect and 0.141291 ms for the verified handshake. The middle interval
+includes OS startup and daemon initialization. Only the earlier temporary
+probes measured main entry. Their results cannot attribute individual
+components of this launch. All 30 observations in order, in milliseconds
+
+```text
+480.427750 6.810792 6.297709 7.494791 7.082666 6.871875
+7.204625 7.114916 7.298250 7.351209 7.143375 7.197833
+6.547625 6.784333 7.839542 12.108500 9.646625 7.881333
+8.174584 6.971542 6.685292 6.885458 7.366209 7.451291
+7.004916 7.209500 7.106000 6.854542 6.825500 8.661416
+```
