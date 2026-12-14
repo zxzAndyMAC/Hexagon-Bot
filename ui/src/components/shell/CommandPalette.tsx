@@ -1,0 +1,156 @@
+// Global Command Palette (mod+K) reusing shared Dialog + Command (cmdk).
+import { useTranslation } from 'react-i18next'
+import { useAppStore } from '@/store'
+import { bindingFor } from '@/keymap'
+import { LOCALE_LABELS, SUPPORTED, setLang } from '@/i18n'
+import { Icon } from '@/components/Icon'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
+import { Kbd, ShortcutKbd } from '@/components/ui/kbd'
+
+export function CommandPalette() {
+  const { t } = useTranslation()
+  const open = useAppStore((s) => s.commandPaletteOpen)
+  const setOpen = useAppStore((s) => s.setCommandPaletteOpen)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+  const createNewSession = useAppStore((s) => s.createNewSession)
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar)
+  const toggleBrowserSidecar = useAppStore((s) => s.toggleBrowserSidecar)
+  const toggleFocusMode = useAppStore((s) => s.toggleFocusMode)
+  const setThemePref = useAppStore((s) => s.setThemePref)
+  const sessions = useAppStore((s) => s.sessions)
+  const selectSession = useAppStore((s) => s.selectSession)
+  const bots = useAppStore((s) => s.bots)
+  const groups = useAppStore((s) => s.groups)
+
+  const run = (fn: () => void) => {
+    setOpen(false)
+    fn()
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent className="w-[min(560px,calc(100vw-32px))] gap-0 overflow-hidden p-0" data-slot="command-palette">
+        <DialogTitle className="sr-only">{t('palette.title')}</DialogTitle>
+        <DialogDescription className="sr-only">{t('palette.placeholder')}</DialogDescription>
+        <Command>
+          <CommandInput placeholder={t('palette.placeholder')} trailing={<Kbd>Esc</Kbd>} />
+          <CommandList>
+            <CommandEmpty>{t('palette.empty')}</CommandEmpty>
+
+            <CommandGroup heading={t('palette.groupNavigation')}>
+              <CommandItem onSelect={() => run(() => setActiveView('chat'))}>
+                <Icon name="message" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('sidebar.navChat')}</span>
+                <ShortcutKbd binding={bindingFor('viewChat')} />
+              </CommandItem>
+              <CommandItem onSelect={() => run(() => setActiveView('bots'))}>
+                <Icon name="bot" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('sidebar.navBots')}</span>
+                <ShortcutKbd binding={bindingFor('viewBots')} />
+              </CommandItem>
+              <CommandItem onSelect={() => run(() => setActiveView('usage'))}>
+                <Icon name="chart-column" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('sidebar.navUsage')}</span>
+                <ShortcutKbd binding={bindingFor('viewUsage')} />
+              </CommandItem>
+            </CommandGroup>
+
+            <CommandGroup heading={t('palette.groupActions')}>
+              <CommandItem onSelect={() => run(() => { void createNewSession() })}>
+                <Icon name="plus" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('keys.newChat')}</span>
+                <ShortcutKbd binding={bindingFor('newChat')} />
+              </CommandItem>
+              <CommandItem onSelect={() => run(toggleBrowserSidecar)}>
+                <Icon name="web" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('keys.toggleBrowserSidecar')}</span>
+                <ShortcutKbd binding={bindingFor('toggleBrowserSidecar')} />
+              </CommandItem>
+              <CommandItem onSelect={() => run(toggleSidebar)}>
+                <Icon name="panel-left" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('keys.toggleSidebar')}</span>
+                <ShortcutKbd binding={bindingFor('toggleSidebar')} />
+              </CommandItem>
+              <CommandItem onSelect={() => run(toggleFocusMode)}>
+                <Icon name="focus" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('keys.focusMode')}</span>
+                <ShortcutKbd binding={bindingFor('focusMode')} />
+              </CommandItem>
+            </CommandGroup>
+
+            {sessions.length > 0 && (
+              <CommandGroup heading={t('palette.groupSessions')}>
+                {sessions.slice(0, 8).map((sess) => (
+                  <CommandItem
+                    key={sess.session_id}
+                    onSelect={() =>
+                      run(() => {
+                        setActiveView('chat')
+                        void selectSession(sess.session_id)
+                      })
+                    }
+                  >
+                    <Icon name="message" size={14} className="text-ink-3" />
+                    <span className="flex-1 truncate">{sess.title}</span>
+                    {sess.workspace.kind !== 'unbound' && (
+                      <span className="font-mono text-[11px] text-ink-3">{sess.workspace.display_name}</span>
+                    )}
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
+
+            {(bots.length > 0 || groups.length > 0) && (
+              <CommandGroup heading={t('palette.groupTargets')}>
+                {bots.map((bot) => (
+                  <CommandItem
+                    key={bot.bot_id}
+                    onSelect={() =>
+                      run(() => {
+                        void createNewSession({ kind: 'direct_bot', bot_id: bot.bot_id }, { kind: 'unbound' }, bot.display_name)
+                      })
+                    }
+                  >
+                    <Icon name="bot" size={14} className="text-ink-2" />
+                    <span className="flex-1">{bot.display_name}</span>
+                    <span className="text-[11.5px] text-ink-3">{t('chat.targetDirect')}</span>
+                  </CommandItem>
+                ))}
+                {groups.map((grp) => (
+                  <CommandItem
+                    key={grp.group_id}
+                    onSelect={() =>
+                      run(() => {
+                        void createNewSession({ kind: 'group_chat', group_id: grp.group_id }, { kind: 'unbound' }, grp.display_name)
+                      })
+                    }
+                  >
+                    <Icon name="users" size={14} className="text-ink-2" />
+                    <span className="flex-1">{grp.display_name}</span>
+                    <span className="text-[11.5px] text-ink-3">{t('chat.targetGroup')}</span>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
+
+            <CommandGroup heading={t('palette.groupPreferences')}>
+              {(['light', 'dark', 'system'] as const).map((pref) => (
+                <CommandItem key={pref} onSelect={() => run(() => setThemePref(pref))}>
+                  <Icon name={pref === 'light' ? 'sun' : pref === 'dark' ? 'moon' : 'computer'} size={14} className="text-ink-2" />
+                  <span className="flex-1">{t('palette.switchTheme', { theme: t(`theme.${pref}`) })}</span>
+                </CommandItem>
+              ))}
+              {SUPPORTED.map((loc) => (
+                <CommandItem key={loc} onSelect={() => run(() => { void setLang(loc) })}>
+                  <Icon name="web" size={14} className="text-ink-2" />
+                  <span className="flex-1">{t('palette.switchLang', { lang: LOCALE_LABELS[loc] })}</span>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          </CommandList>
+        </Command>
+      </DialogContent>
+    </Dialog>
+  )
+}

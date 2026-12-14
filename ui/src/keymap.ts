@@ -1,108 +1,177 @@
-// 键位注册表：action id → 规范形 `mod+X`。
-// mod 渲染按平台展开：macOS ⌘，其他 Ctrl。
+// Unified v2 keyboard shortcut registry (docs/design/spec/interaction.md §4, ADR 0051).
+// Canonical format: `mod+X` (`mod` renders as ⌘ on macOS, Ctrl+ on Windows/Linux).
 
 export type ActionId =
-  | 'commandPalette'
+  | 'newChat'
+  | 'viewChat'
+  | 'viewBots'
+  | 'viewUsage'
   | 'toggleSidebar'
-  | 'toggleCanvas'
+  | 'toggleBrowserSidecar'
+  | 'toggleSidecarFullWidth'
   | 'focusMode'
-  | 'closeTab'
-  | 'nextTab'
-  | 'prevTab'
-  | 'settings'
+  | 'aiCreateBotOrGroup'
+  | 'toggleElementAnnotate'
+  | 'toggleDevTools'
+  | 'pauseCua'
+  | 'commandPalette'
   | 'focusToasts'
 
-const DEFAULTS: Record<ActionId, string> = {
-  commandPalette: 'mod+K',
+export const DEFAULTS: Record<ActionId, string> = {
+  newChat: 'mod+N',
+  viewChat: 'mod+1',
+  viewBots: 'mod+2',
+  viewUsage: 'mod+3',
   toggleSidebar: 'mod+B',
-  toggleCanvas: 'alt+mod+B',
+  toggleBrowserSidecar: 'alt+mod+B',
+  toggleSidecarFullWidth: 'mod+\\',
   focusMode: 'mod+.',
-  closeTab: 'mod+W',
-  nextTab: 'mod+shift+]',
-  prevTab: 'mod+shift+[',
-  settings: 'mod+,',
+  aiCreateBotOrGroup: 'mod+G',
+  toggleElementAnnotate: 'alt+mod+E',
+  toggleDevTools: 'alt+mod+I',
+  pauseCua: 'shift+mod+.',
+  commandPalette: 'mod+K',
   focusToasts: 'F6',
 }
 
-// navigator.platform 已弃用（MDN）：优先 userAgentData；
-// 无该字段的浏览器退到 UA 嗅探。仅用于 ⌘/Ctrl 展示与红绿灯让位——
-// 判错的代价是视觉错位，不是功能失效，容错优先。
-const uaData = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData
-export const isMac = uaData ? uaData.platform === 'macOS' : /Mac|iPhone|iPad/.test(navigator.userAgent)
+// Prefer userAgentData when available; fall back to navigator.userAgent sniffing.
+const uaData =
+  typeof navigator !== 'undefined'
+    ? (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData
+    : undefined
+export const isMac =
+  typeof navigator === 'undefined'
+    ? false
+    : uaData
+      ? uaData.platform === 'macOS'
+      : /Mac|iPhone|iPad/.test(navigator.userAgent)
 
-/** 设置页「键盘」分区的全量动作表（顺序 = 展示顺序） */
+/** Ordered action list for palette & keymap inspection. */
 export const ACTIONS: { id: ActionId; labelKey: string }[] = [
-  { id: 'commandPalette', labelKey: 'keys.palette' },
-  { id: 'toggleSidebar', labelKey: 'keys.sidebar' },
-  { id: 'toggleCanvas', labelKey: 'keys.canvas' },
+  { id: 'newChat', labelKey: 'keys.newChat' },
+  { id: 'viewChat', labelKey: 'keys.viewChat' },
+  { id: 'viewBots', labelKey: 'keys.viewBots' },
+  { id: 'viewUsage', labelKey: 'keys.viewUsage' },
+  { id: 'toggleSidebar', labelKey: 'keys.toggleSidebar' },
+  { id: 'toggleBrowserSidecar', labelKey: 'keys.toggleBrowserSidecar' },
+  { id: 'toggleSidecarFullWidth', labelKey: 'keys.toggleSidecarFullWidth' },
   { id: 'focusMode', labelKey: 'keys.focusMode' },
-  { id: 'closeTab', labelKey: 'keys.closeTab' },
-  { id: 'nextTab', labelKey: 'keys.nextTab' },
-  { id: 'prevTab', labelKey: 'keys.prevTab' },
-  { id: 'settings', labelKey: 'keys.settings' },
+  { id: 'aiCreateBotOrGroup', labelKey: 'keys.aiCreateBotOrGroup' },
+  { id: 'toggleElementAnnotate', labelKey: 'keys.toggleElementAnnotate' },
+  { id: 'toggleDevTools', labelKey: 'keys.toggleDevTools' },
+  { id: 'pauseCua', labelKey: 'keys.pauseCua' },
+  { id: 'commandPalette', labelKey: 'keys.commandPalette' },
   { id: 'focusToasts', labelKey: 'keys.focusToasts' },
 ]
 
 export function bindingFor(a: ActionId): string {
+  if (typeof localStorage === 'undefined') return DEFAULTS[a]
   return localStorage.getItem(`hexagon.key.${a}`) ?? DEFAULTS[a]
 }
 
-export function setBinding(a: ActionId, b: string) {
-  localStorage.setItem(`hexagon.key.${a}`, b)
+export function setBinding(a: ActionId, b: string): void {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(`hexagon.key.${a}`, b)
+  }
 }
 
-export function resetBinding(a: ActionId) {
-  localStorage.removeItem(`hexagon.key.${a}`)
+export function resetBinding(a: ActionId): void {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem(`hexagon.key.${a}`)
+  }
 }
 
-function shortcutKey(e: KeyboardEvent | React.KeyboardEvent): string {
-  // macOS Option changes key (P → ∏), so character-only matching would silently
-  // disable shortcuts. Resolve only Command+Option letter/digit codes; matches
-  // still checks every modifier exactly (especially Ctrl vs Command).
-  if (isMac && e.metaKey && e.altKey && /^(Key[A-Z]|Digit[0-9])$/.test(e.code)) {
+function shortcutKey(e: KeyboardEvent | React.KeyboardEvent, mac = isMac): string {
+  // macOS Option alters printable characters (e.g., Opt+B -> ∫, Opt+E -> Dead).
+  if (mac && e.metaKey && e.altKey && /^(Key[A-Z]|Digit[0-9])$/.test(e.code)) {
     return e.code.replace(/^(Key|Digit)/, '').toLowerCase()
   }
-  // Shift turns [ ] into { } on US layout; restore physical bracket keys.
-  if (e.shiftKey && (e.code === 'BracketLeft' || e.code === 'BracketRight')) return e.code === 'BracketLeft' ? '[' : ']'
+  // Shift+. yields '>' on US keyboards; normalize back to '.'.
+  if (e.shiftKey && (e.code === 'Period' || e.key === '>')) {
+    return '.'
+  }
+  if (e.code === 'Backslash') {
+    return '\\'
+  }
+  if (e.shiftKey && (e.code === 'BracketLeft' || e.code === 'BracketRight')) {
+    return e.code === 'BracketLeft' ? '[' : ']'
+  }
   return e.key === ' ' ? 'space' : e.key.length === 1 ? e.key.toLowerCase() : e.key
 }
 
-/** KeyboardEvent → 规范形 `mod+x`；纯修饰键返回 null（继续等下一个键） */
-export function normalizeEvent(e: KeyboardEvent | React.KeyboardEvent): string | null {
+/** KeyboardEvent -> canonical `mod+x`; returns null for bare modifier keys. */
+export function normalizeEvent(e: KeyboardEvent | React.KeyboardEvent, mac = isMac): string | null {
   if (['Meta', 'Control', 'Shift', 'Alt'].includes(e.key)) return null
   const mods: string[] = []
-  if (e.metaKey || e.ctrlKey) mods.push('mod')
   if (e.altKey) mods.push('alt')
   if (e.shiftKey) mods.push('shift')
-  const key = shortcutKey(e)
+  if (mac ? e.metaKey : e.ctrlKey) mods.push('mod')
+  const key = shortcutKey(e, mac)
   return [...mods, key].join('+')
 }
 
-/** `mod+Enter` → `⌘↵`（mac）/ `Ctrl+Enter`（其他） */
-export function formatBinding(b: string): string {
+/** `mod+Enter` -> `⌘↵` (macOS) / `Ctrl+Enter` (Windows/Linux). */
+export function formatBinding(b: string, mac = isMac): string {
   const parts = b.split('+')
   const key = parts[parts.length - 1]
   const mods = parts.slice(0, -1)
   const sym = (m: string) =>
-    m === 'mod' ? (isMac ? '⌘' : 'Ctrl+') : m === 'shift' ? (isMac ? '⇧' : 'Shift+') : m === 'alt' ? (isMac ? '⌥' : 'Alt+') : m
-  const keySym = { Enter: isMac ? '↵' : 'Enter', Backspace: isMac ? '⌫' : 'Backspace', Escape: 'Esc', '\\': '\\', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→' }[key] ?? key.toUpperCase()
+    m === 'mod'
+      ? mac
+        ? '⌘'
+        : 'Ctrl+'
+      : m === 'shift'
+        ? mac
+          ? '⇧'
+          : 'Shift+'
+        : m === 'alt'
+          ? mac
+            ? '⌥'
+            : 'Alt+'
+          : m
+  const keySym =
+    (
+      {
+        Enter: mac ? '↵' : 'Enter',
+        Backspace: mac ? '⌫' : 'Backspace',
+        Escape: 'Esc',
+        '\\': '\\',
+        '.': '.',
+        ArrowUp: '↑',
+        ArrowDown: '↓',
+        ArrowLeft: '←',
+        ArrowRight: '→',
+      } as Record<string, string>
+    )[key] ?? key.toUpperCase()
   return mods.map(sym).join('') + keySym
 }
 
-/** 键盘事件是否命中绑定 */
-export function matches(e: KeyboardEvent | React.KeyboardEvent, binding: string): boolean {
+/** Checks whether a keyboard event matches a canonical binding string. */
+export function matches(e: KeyboardEvent | React.KeyboardEvent, binding: string, mac = isMac): boolean {
   const parts = binding.split('+')
   const key = parts[parts.length - 1].toLowerCase()
   const wantMod = parts.includes('mod')
   const wantShift = parts.includes('shift')
   const wantAlt = parts.includes('alt')
-  // mod 平台精确化：macOS 的 mod 只认 metaKey，其他平台只认 ctrlKey，
-  // 且另一把修饰键不得同时按下（fail-closed，防 Ctrl+↵ 在 mac 上误触）。
-  const modHit = isMac ? e.metaKey : e.ctrlKey
-  const otherMod = isMac ? e.ctrlKey : e.metaKey
+  // Fail-closed platform modifier check: macOS mod = metaKey only, non-mac mod = ctrlKey only.
+  const modHit = mac ? e.metaKey : e.ctrlKey
+  const otherMod = mac ? e.ctrlKey : e.metaKey
   if (modHit !== wantMod || otherMod) return false
   if (e.shiftKey !== wantShift) return false
   if (e.altKey !== wantAlt) return false
-  const evKey = shortcutKey(e).toLowerCase()
+  const evKey = shortcutKey(e, mac).toLowerCase()
   return evKey === key.toLowerCase()
+}
+
+export function isComposingEvent(e: KeyboardEvent | React.KeyboardEvent): boolean {
+  const native = 'nativeEvent' in e ? e.nativeEvent : e
+  return Boolean(native.isComposing || (native as KeyboardEvent).keyCode === 229)
+}
+
+export function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (target.isContentEditable) return true
+  return Boolean(target.closest('[contenteditable="true"]'))
 }

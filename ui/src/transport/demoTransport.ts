@@ -1,0 +1,2044 @@
+// Deterministic in-memory DemoTransport for browser preview & Vitest behavioral tests.
+// Exercises all Views 1-4 contracts directly against @hexagon/protocol-ts types.
+import {
+  assertSafeU64,
+  MAX_SAFE_JS_INTEGER,
+  MEMORY_UNDO_WINDOW_MS,
+  MIN_SUPPORTED_PROTOCOL_VERSION,
+  PROTOCOL_VERSION,
+  type AgentBackendStatus,
+  type AssemblyDraft,
+  type BackendId,
+  type Bot,
+  type BotId,
+  type CanonicalSessionSnapshot,
+  type CommandRequest,
+  type CommandResponse,
+  type CuaRunSnapshot,
+  type FallbackChain,
+  type Group,
+  type MemoryEntry,
+  type MemoryId,
+  type ProtocolError,
+  type QueryRequest,
+  type QueryResponse,
+  type SafeU64,
+  type SessionId,
+  type SessionSummary,
+  type StreamPayload,
+  type StreamTopic,
+  type SubscriptionId,
+  type TimelineEntry,
+  type UsageAttributionDimension,
+  type UsageAttributionRow,
+  type UsageExportFormat,
+  type UsageMicroCardTick,
+  type UsageReport,
+  type UsageSeriesPoint,
+  type UsageWindow,
+  type WorkspaceScope,
+} from '@hexagon/protocol-ts'
+import {
+  ProtocolErrorException,
+  type HexClient,
+  type StreamHandlers,
+  type StreamSubscriptionHandle,
+  type SubscribeOptions,
+} from './client'
+
+interface DemoSub {
+  id: SubscriptionId
+  topic: StreamTopic
+  handlers: StreamHandlers
+  lastSeq: SafeU64 | null
+}
+
+export interface DemoTransportOptions {
+  /** Delay between streamed delta chunks in ms (default 12ms; use 0 in tests). */
+  streamDelayMs?: number
+  /** When set, `emergency_stop_cua` rejects with this ProtocolError (tests fail-closed behavior). */
+  rejectEmergencyStop?: ProtocolError | null
+  /** Initial active CUA snapshot (defaults to a running built-in browser CUA demo). */
+  initialCua?: CuaRunSnapshot | null
+}
+
+const LOCAL_HOST = { kind: 'local_host' } as const
+
+function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil(text.trim().length / 4))
+}
+
+function nowMs(): SafeU64 {
+  return Date.now()
+}
+
+export class DemoTransport implements HexClient {
+  readonly mode = 'demo' as const
+  private readonly streamDelayMs: number
+  public rejectEmergencyStop: ProtocolError | null
+  private idCounter = 100
+  private streamSeq = 10
+  private subs = new Map<SubscriptionId, DemoSub>()
+  private timers = new Set<ReturnType<typeof setTimeout>>()
+
+  private backends: AgentBackendStatus[]
+  private fallbackChains: FallbackChain[]
+  private bots: Bot[]
+  private groups: Group[]
+  private sessions = new Map<SessionId, CanonicalSessionSnapshot>()
+  private memories: MemoryEntry[]
+  private drafts = new Map<string, AssemblyDraft>()
+  private cuaRun: CuaRunSnapshot | null
+  private microCardTick: UsageMicroCardTick
+
+  constructor(options: DemoTransportOptions = {}) {
+    this.streamDelayMs = options.streamDelayMs ?? 12
+    this.rejectEmergencyStop = options.rejectEmergencyStop ?? null
+    const baseTs = 1765700000000
+
+    this.backends = [
+      {
+        backend_id: 'claude-code',
+        host_id: LOCAL_HOST,
+        display_name: 'Claude Code CLI',
+        kind: 'cli',
+        capabilities: {
+          streaming: true,
+          native_tools: true,
+          mcp_injection: true,
+          session_resume: true,
+          multimodal_vision: true,
+          exact_usage_tokens: true,
+          quota_probe: true,
+          cua_compatible: true,
+          cancel_inflight: true,
+        },
+        orthogonal: {
+          installation: {
+            kind: 'available',
+            resolved_path: '/opt/homebrew/bin/claude',
+            version: '1.0.32',
+            binary_fingerprint: 'a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1234567890abcdef',
+          },
+          auth: 'authenticated',
+          protocol: { kind: 'cli' },
+          profile_name: 'default',
+          driver_version: '0.2.0',
+          privilege_boundary: 'local_user_privilege',
+          inspected_at_ms: baseTs,
+        },
+        ui_status: { primary: 'ready', sub_badges: [], cooling_down_until_ms: null },
+        available_models: ['claude-sonnet-4-5', 'claude-opus-4-1'],
+        quota: {
+          backend_id: 'claude-code',
+          host_id: LOCAL_HOST,
+          status: { kind: 'available' },
+          remaining_percent: 74,
+          remaining_units: 740,
+          reset_at_ms: baseTs + 3_600_000 * 4,
+          source: 'observed_local',
+          authoritative: true,
+          freshness_at_ms: baseTs,
+        },
+        credential_handle_id: 'kc_claude_default',
+      },
+      {
+        backend_id: 'codex-acp',
+        host_id: LOCAL_HOST,
+        display_name: 'Codex ACP Agent',
+        kind: 'acp',
+        capabilities: {
+          streaming: true,
+          native_tools: true,
+          mcp_injection: true,
+          session_resume: true,
+          multimodal_vision: true,
+          exact_usage_tokens: false,
+          quota_probe: true,
+          cua_compatible: true,
+          cancel_inflight: true,
+        },
+        orthogonal: {
+          installation: {
+            kind: 'available',
+            resolved_path: '/usr/local/bin/codex',
+            version: '0.18.0',
+            binary_fingerprint: '1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff',
+          },
+          auth: 'unknown',
+          protocol: { kind: 'acp' },
+          profile_name: 'work',
+          driver_version: '0.2.0',
+          privilege_boundary: 'local_user_privilege',
+          inspected_at_ms: baseTs,
+        },
+        ui_status: {
+          primary: 'unauthenticated',
+          sub_badges: ['auth_unknown'],
+          cooling_down_until_ms: null,
+        },
+        available_models: ['gpt-5-codex', 'o4-mini'],
+        quota: {
+          backend_id: 'codex-acp',
+          host_id: LOCAL_HOST,
+          status: { kind: 'available' },
+          remaining_percent: 88,
+          remaining_units: 880,
+          reset_at_ms: baseTs + 3_600_000 * 12,
+          source: 'estimated',
+          authoritative: false,
+          freshness_at_ms: baseTs,
+        },
+        credential_handle_id: null,
+      },
+      {
+        backend_id: 'gemini-cli',
+        host_id: LOCAL_HOST,
+        display_name: 'Gemini CLI',
+        kind: 'cli',
+        capabilities: {
+          streaming: true,
+          native_tools: true,
+          mcp_injection: true,
+          session_resume: false,
+          multimodal_vision: true,
+          exact_usage_tokens: true,
+          quota_probe: false,
+          cua_compatible: false,
+          cancel_inflight: true,
+        },
+        orthogonal: {
+          installation: {
+            kind: 'ambiguous',
+            candidate_paths: ['/opt/homebrew/bin/gemini', '/Users/dev/.npm-global/bin/gemini'],
+            pinned_path: null,
+          },
+          auth: 'signed_out',
+          protocol: { kind: 'unknown' },
+          profile_name: null,
+          driver_version: '0.2.0',
+          privilege_boundary: 'local_user_privilege',
+          inspected_at_ms: baseTs,
+        },
+        ui_status: {
+          primary: 'not_installed',
+          sub_badges: ['ambiguous_binary'],
+          cooling_down_until_ms: null,
+        },
+        available_models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+        quota: null,
+        credential_handle_id: null,
+      },
+      {
+        backend_id: 'opencode-cli',
+        host_id: LOCAL_HOST,
+        display_name: 'OpenCode Helper',
+        kind: 'cli',
+        capabilities: {
+          streaming: true,
+          native_tools: true,
+          mcp_injection: false,
+          session_resume: false,
+          multimodal_vision: false,
+          exact_usage_tokens: false,
+          quota_probe: false,
+          cua_compatible: false,
+          cancel_inflight: true,
+        },
+        orthogonal: {
+          installation: {
+            kind: 'blocked',
+            reason: 'macOS code signature verification failed (quarantine flag present)',
+          },
+          auth: 'not_required',
+          protocol: { kind: 'unknown' },
+          profile_name: null,
+          driver_version: '0.2.0',
+          privilege_boundary: 'restricted_helper',
+          inspected_at_ms: baseTs,
+        },
+        ui_status: {
+          primary: 'not_installed',
+          sub_badges: ['blocked_signature'],
+          cooling_down_until_ms: null,
+        },
+        available_models: ['qwen3-coder'],
+        quota: null,
+        credential_handle_id: null,
+      },
+      {
+        backend_id: 'anthropic-api',
+        host_id: LOCAL_HOST,
+        display_name: 'Anthropic Direct API',
+        kind: 'direct_llm',
+        capabilities: {
+          streaming: true,
+          native_tools: true,
+          mcp_injection: true,
+          session_resume: false,
+          multimodal_vision: true,
+          exact_usage_tokens: true,
+          quota_probe: true,
+          cua_compatible: false,
+          cancel_inflight: true,
+        },
+        orthogonal: {
+          installation: { kind: 'available', resolved_path: null, version: '2025-05', binary_fingerprint: null },
+          auth: 'configured',
+          protocol: { kind: 'acp' },
+          profile_name: 'api-prod',
+          driver_version: '0.2.0',
+          privilege_boundary: 'restricted_helper',
+          inspected_at_ms: baseTs,
+        },
+        ui_status: {
+          primary: 'quota_exhausted',
+          sub_badges: ['degraded'],
+          cooling_down_until_ms: baseTs + 900_000,
+        },
+        available_models: ['claude-sonnet-4-5', 'claude-haiku-3-5'],
+        quota: {
+          backend_id: 'anthropic-api',
+          host_id: LOCAL_HOST,
+          status: { kind: 'exhausted', reset_at_ms: baseTs + 900_000 },
+          remaining_percent: 0,
+          remaining_units: 0,
+          reset_at_ms: baseTs + 900_000,
+          source: 'exact',
+          authoritative: true,
+          freshness_at_ms: baseTs,
+        },
+        credential_handle_id: 'kc_anthropic_api',
+      },
+    ]
+
+    this.fallbackChains = [
+      {
+        chain_id: 'chain-primary',
+        name: 'Primary Coding Chain',
+        shared: true,
+        slots: [
+          {
+            backend_id: 'claude-code',
+            model_id: 'claude-sonnet-4-5',
+            effort: 'high',
+            permission_profile: 'standard_workspace',
+            health: { kind: 'ready' },
+          },
+          {
+            backend_id: 'codex-acp',
+            model_id: 'gpt-5-codex',
+            effort: 'medium',
+            permission_profile: 'standard_workspace',
+            health: { kind: 'ready' },
+          },
+          {
+            backend_id: 'anthropic-api',
+            model_id: 'claude-haiku-3-5',
+            effort: 'low',
+            permission_profile: 'read_only',
+            health: { kind: 'cooling_down', until_ms: baseTs + 900_000 },
+          },
+        ],
+        updated_at_ms: baseTs,
+      },
+      {
+        chain_id: 'chain-review',
+        name: 'Fast Review Chain',
+        shared: true,
+        slots: [
+          {
+            backend_id: 'codex-acp',
+            model_id: 'gpt-5-codex',
+            effort: 'high',
+            permission_profile: 'read_only',
+            health: { kind: 'ready' },
+          },
+          {
+            backend_id: 'claude-code',
+            model_id: 'claude-opus-4-1',
+            effort: 'high',
+            permission_profile: 'read_only',
+            health: { kind: 'ready' },
+          },
+        ],
+        updated_at_ms: baseTs,
+      },
+    ]
+
+    this.bots = [
+      {
+        bot_id: 'bot-architect',
+        display_name: 'Architect',
+        color_token: 'c2',
+        soul: {
+          markdown:
+            '# Architect\n\nFocus on clean boundaries, minimal state, and explicit failure modes.\n\n- Verify invariants before editing.\n- Keep changes scoped and reversible.',
+          soul_rev: 3,
+          estimated_tokens: 34,
+          updated_at_ms: baseTs,
+        },
+        fallback_chain_id: 'chain-primary',
+        tool_permissions: { kind: 'standard_workspace' },
+        created_at_ms: baseTs - 86_400_000,
+        updated_at_ms: baseTs,
+      },
+      {
+        bot_id: 'bot-coder',
+        display_name: 'Builder',
+        color_token: 'c3',
+        soul: {
+          markdown:
+            '# Builder\n\nWrite crisp, well-tested TypeScript and Rust code.\n\n- Prefer small composable helpers.\n- Always attach regression tests.',
+          soul_rev: 2,
+          estimated_tokens: 28,
+          updated_at_ms: baseTs,
+        },
+        fallback_chain_id: 'chain-primary',
+        tool_permissions: { kind: 'standard_workspace' },
+        created_at_ms: baseTs - 86_400_000,
+        updated_at_ms: baseTs,
+      },
+      {
+        bot_id: 'bot-reviewer',
+        display_name: 'Reviewer',
+        color_token: 'c4',
+        soul: {
+          markdown:
+            '# Reviewer\n\nAudit diffs for race conditions, fail-closed gaps, and accessibility regressions.',
+          soul_rev: 1,
+          estimated_tokens: 19,
+          updated_at_ms: baseTs,
+        },
+        fallback_chain_id: 'chain-review',
+        tool_permissions: { kind: 'read_only' },
+        created_at_ms: baseTs - 86_400_000,
+        updated_at_ms: baseTs,
+      },
+    ]
+
+    this.groups = [
+      {
+        group_id: 'group-core',
+        display_name: 'Core Engineering Squad',
+        color_token: 'c6',
+        member_bot_ids: ['bot-architect', 'bot-coder', 'bot-reviewer'],
+        policy: {
+          routing_mode: { kind: 'smart_route', max_active_bots: 2 },
+          max_bot_hops: 3,
+        },
+        created_at_ms: baseTs - 43_200_000,
+        updated_at_ms: baseTs,
+      },
+    ]
+
+    const repoScope: WorkspaceScope = {
+      kind: 'git_repo',
+      scope_id: 'ws_hexagon_app',
+      common_dir_hash: 'e35aeb872baedcda2e80633d4e4dcd0e03710acd000000000000000000000001',
+      display_name: 'hexagon-app',
+      branch: 'main',
+      dirty_count: 2,
+    }
+
+    this.memories = [
+      {
+        memory_id: 'mem-ws-1',
+        scope: { kind: 'workspace', scope_id: 'ws_hexagon_app' },
+        kind: 'convention',
+        source: 'manual',
+        content: 'Use OKLCH semantic CSS variables only; never hardcode hex or rgb values.',
+        provenance: 'Edited by user',
+        confidence: 1,
+        pinned: true,
+        supersedes: null,
+        tombstoned_at_ms: null,
+        undo_deadline_ms: null,
+        created_at_ms: baseTs - 20_000_000,
+        updated_at_ms: baseTs - 10_000_000,
+      },
+      {
+        memory_id: 'mem-ws-2',
+        scope: { kind: 'workspace', scope_id: 'ws_hexagon_app' },
+        kind: 'pitfall',
+        source: 'auto_distilled',
+        content: 'Always attach hex://server-frame listener before invoking hex_stream_subscribe.',
+        provenance: 'Distilled from session sess-demo-repo',
+        confidence: 0.94,
+        pinned: false,
+        supersedes: null,
+        tombstoned_at_ms: null,
+        undo_deadline_ms: null,
+        created_at_ms: baseTs - 15_000_000,
+        updated_at_ms: baseTs - 5_000_000,
+      },
+      {
+        memory_id: 'mem-global-1',
+        scope: { kind: 'bot_experience', bot_id: 'bot-architect' },
+        kind: 'recipe',
+        source: 'auto_distilled',
+        content: 'Start reviews by checking concurrency boundaries and fail-closed defaults.',
+        provenance: 'Cross-workspace pattern',
+        confidence: 0.89,
+        pinned: true,
+        supersedes: null,
+        tombstoned_at_ms: null,
+        undo_deadline_ms: null,
+        created_at_ms: baseTs - 30_000_000,
+        updated_at_ms: baseTs - 8_000_000,
+      },
+      {
+        memory_id: 'mem-global-2',
+        scope: { kind: 'user_preference' },
+        kind: 'preference',
+        source: 'manual',
+        content: 'Prefer concise, direct answers with concrete file references.',
+        provenance: 'User preference',
+        confidence: 1,
+        pinned: false,
+        supersedes: null,
+        tombstoned_at_ms: null,
+        undo_deadline_ms: null,
+        created_at_ms: baseTs - 40_000_000,
+        updated_at_ms: baseTs - 12_000_000,
+      },
+      {
+        memory_id: 'mem-group-1',
+        scope: { kind: 'group_convention', group_id: 'group-core' },
+        kind: 'convention',
+        source: 'manual',
+        content: 'Architect defines contracts first; Reviewer verifies edge cases before sign-off.',
+        provenance: 'Group charter',
+        confidence: 1,
+        pinned: true,
+        supersedes: null,
+        tombstoned_at_ms: null,
+        undo_deadline_ms: null,
+        created_at_ms: baseTs - 25_000_000,
+        updated_at_ms: baseTs - 6_000_000,
+      },
+    ]
+
+    const welcomeSession: CanonicalSessionSnapshot = {
+      summary: {
+        session_id: 'sess-welcome',
+        host_id: LOCAL_HOST,
+        title: 'Quick Start',
+        target: { kind: 'direct_bot', bot_id: 'bot-architect' },
+        workspace: { kind: 'unbound' },
+        last_seq: 0,
+        is_running: false,
+        active_cua_state: null,
+        created_at_ms: baseTs,
+        updated_at_ms: baseTs,
+      },
+      from_seq: 0,
+      head_seq: 0,
+      truncated: false,
+      entries: [],
+      active_turns: [],
+      active_cua: null,
+    }
+
+    const repoEntries: TimelineEntry[] = [
+      {
+        seq: 1,
+        session_id: 'sess-demo-repo',
+        timestamp_ms: baseTs - 180_000,
+        kind: {
+          kind: 'user_message',
+          text: 'Inspect the transport layer and verify fallback switchover handling.',
+          attachments: [],
+          mentions: [],
+        },
+      },
+      {
+        seq: 2,
+        session_id: 'sess-demo-repo',
+        timestamp_ms: baseTs - 170_000,
+        kind: {
+          kind: 'switchover_notice',
+          trace: {
+            session_id: 'sess-demo-repo',
+            turn_id: 'turn-seed-1',
+            bot_id: 'bot-architect',
+            from_attempt_epoch: 1,
+            to_attempt_epoch: 2,
+            from_backend_id: 'anthropic-api',
+            from_model_id: 'claude-sonnet-4-5',
+            to_backend_id: 'claude-code',
+            to_model_id: 'claude-sonnet-4-5',
+            reason: 'rate_limited',
+            handoff_used: true,
+            synced_through_seq: 1,
+            timestamp_ms: baseTs - 170_000,
+            summary: 'Anthropic API 429 → auto-switched to Claude Code CLI with HandoffCapsule',
+          },
+        },
+      },
+      {
+        seq: 3,
+        session_id: 'sess-demo-repo',
+        timestamp_ms: baseTs - 155_000,
+        kind: {
+          kind: 'assistant_message',
+          bot_id: 'bot-architect',
+          turn_id: 'turn-seed-1',
+          attempt_epoch: 2,
+          backend_id: 'claude-code',
+          model_id: 'claude-sonnet-4-5',
+          text: 'Verified the transport bridge and fallback chain:\n\n1. `hex://server-frame` listener attaches before `hex_stream_subscribe`.\n2. Per-subscription `last_seq` deduplicates replayed frames.\n3. Fail-closed guard halts automatic retry when `outcome_unknown` is detected.',
+          reasoning_summary: {
+            summary_text: 'Checked Tauri invoke contracts, stream seq monotonicity, and fail-closed write fences.',
+            duration_ms: 2400,
+            tok_per_sec: 68.4,
+          },
+          tool_receipts: [
+            {
+              call_id: 'call-read-1',
+              tool_name: 'fs_read',
+              tier: 'read_chip',
+              status: 'committed',
+              summary: 'ui/src/transport/tauriTransport.ts',
+              affected_target: 'ui/src/transport/tauriTransport.ts',
+            },
+            {
+              call_id: 'call-cmd-1',
+              tool_name: 'shell_exec',
+              tier: 'write_or_command_card',
+              status: 'committed',
+              summary: 'vitest run transport.test.ts — 6 passed (0.8s)',
+              affected_target: 'ui/src/transport',
+            },
+          ],
+        },
+      },
+    ]
+
+    const defaultCua: CuaRunSnapshot =
+      options.initialCua !== undefined
+        ? (options.initialCua as CuaRunSnapshot)
+        : {
+            cua_run_id: 'cua-demo-1',
+            session_id: 'sess-demo-repo',
+            host_id: LOCAL_HOST,
+            target: {
+              kind: 'builtin_browser',
+              target_id: 'tab-1',
+              url: 'http://localhost:1420/demo-app',
+            },
+            state: 'running_background',
+            status_summary: 'Checking checkout form layout contrast in background tab',
+            decision_prompt: null,
+            started_at_ms: baseTs - 45_000,
+            updated_at_ms: baseTs,
+          }
+
+    this.cuaRun = options.initialCua === null ? null : defaultCua
+
+    const repoSession: CanonicalSessionSnapshot = {
+      summary: {
+        session_id: 'sess-demo-repo',
+        host_id: LOCAL_HOST,
+        title: 'Transport & Fallback Audit',
+        target: { kind: 'direct_bot', bot_id: 'bot-architect' },
+        workspace: repoScope,
+        last_seq: 3,
+        is_running: false,
+        active_cua_state: this.cuaRun?.state ?? null,
+        created_at_ms: baseTs - 300_000,
+        updated_at_ms: baseTs - 155_000,
+      },
+      from_seq: 0,
+      head_seq: 3,
+      truncated: false,
+      entries: repoEntries,
+      active_turns: [],
+      active_cua: this.cuaRun,
+    }
+
+    this.sessions.set(welcomeSession.summary.session_id, welcomeSession)
+    this.sessions.set(repoSession.summary.session_id, repoSession)
+
+    this.microCardTick = {
+      live_tok_per_sec: 64.2,
+      primary_backend_id: 'claude-code',
+      primary_backend_name: 'Claude Code CLI',
+      primary_remaining_percent: 74,
+      measurement_source: 'observed_local',
+      timestamp_ms: baseTs,
+    }
+  }
+
+  private nextId(prefix: string): string {
+    this.idCounter += 1
+    return `${prefix}-${this.idCounter}`
+  }
+
+  private schedule(fn: () => void, delayMs: number): void {
+    if (delayMs <= 0) {
+      queueMicrotask(fn)
+      return
+    }
+    const t = setTimeout(() => {
+      this.timers.delete(t)
+      fn()
+    }, delayMs)
+    this.timers.add(t)
+  }
+
+  private emit(predicate: (topic: StreamTopic) => boolean, payload: StreamPayload): SafeU64 {
+    this.streamSeq += 1
+    const seq = this.streamSeq
+    for (const sub of this.subs.values()) {
+      if (!predicate(sub.topic)) continue
+      if (sub.lastSeq !== null && seq <= sub.lastSeq) continue
+      sub.lastSeq = seq
+      sub.handlers.onEvent(payload, seq)
+    }
+    return seq
+  }
+
+  /** Helper for tests to inject custom stream events into subscribed demo listeners. */
+  public emitTestEvent(topicKind: StreamTopic['kind'], payload: StreamPayload): SafeU64 {
+    return this.emit((t) => t.kind === topicKind, payload)
+  }
+
+  /** Helper for tests/UI demo to switch active CUA snapshot (e.g. builtin_browser <-> macos_app). */
+  public setCuaSnapshot(snapshot: CuaRunSnapshot | null): void {
+    this.cuaRun = snapshot
+    if (snapshot) {
+      const sess = this.sessions.get(snapshot.session_id)
+      if (sess) {
+        sess.active_cua = snapshot
+        sess.summary.active_cua_state = snapshot.state
+      }
+      this.emit(
+        (t) => t.kind === 'cua_status' && (!t.session_id || t.session_id === snapshot.session_id),
+        { channel: 'cua_updated', snapshot },
+      )
+    }
+  }
+
+  async query(req: QueryRequest): Promise<QueryResponse> {
+    switch (req.op) {
+      case 'protocol_info':
+        return {
+          op: 'protocol_info',
+          info: {
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+            max_safe_js_integer: MAX_SAFE_JS_INTEGER,
+          },
+          host: LOCAL_HOST,
+        }
+
+      case 'list_sessions': {
+        const q = (req.search ?? '').trim().toLowerCase()
+        let list = [...this.sessions.values()].map((s) => ({ ...s.summary }))
+        if (q) {
+          list = list.filter((s) => {
+            const ws = s.workspace.kind !== 'unbound' ? s.workspace.display_name.toLowerCase() : ''
+            return s.title.toLowerCase().includes(q) || ws.includes(q)
+          })
+        }
+        list.sort((a, b) => b.updated_at_ms - a.updated_at_ms)
+        if (req.limit != null) list = list.slice(0, req.limit)
+        return { op: 'session_list', sessions: list }
+      }
+
+      case 'load_session': {
+        const snap = this.sessions.get(req.session_id)
+        if (!snap) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `Session ${req.session_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const since = req.since_seq ?? 0
+        const entries = since > 0 ? snap.entries.filter((e) => e.seq > since) : [...snap.entries]
+        return {
+          op: 'session_loaded',
+          snapshot: {
+            ...snap,
+            from_seq: since,
+            entries,
+            active_cua: this.cuaRun && this.cuaRun.session_id === snap.summary.session_id ? this.cuaRun : snap.active_cua,
+          },
+        }
+      }
+
+      case 'list_bots':
+        return { op: 'bot_list', bots: this.bots.map((b) => ({ ...b, soul: { ...b.soul } })) }
+
+      case 'get_bot': {
+        const bot = this.bots.find((b) => b.bot_id === req.bot_id)
+        if (!bot) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `Bot ${req.bot_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        return { op: 'bot_detail', bot: { ...bot, soul: { ...bot.soul } } }
+      }
+
+      case 'list_groups':
+        return { op: 'group_list', groups: this.groups.map((g) => ({ ...g })) }
+
+      case 'get_group': {
+        const group = this.groups.find((g) => g.group_id === req.group_id)
+        if (!group) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `Group ${req.group_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        return { op: 'group_detail', group: { ...group } }
+      }
+
+      case 'list_fallback_chains':
+        return {
+          op: 'fallback_chain_list',
+          chains: this.fallbackChains.map((c) => ({ ...c, slots: c.slots.map((s) => ({ ...s })) })),
+        }
+
+      case 'query_memories': {
+        const q = (req.search ?? '').trim().toLowerCase()
+        const entries = this.memories.filter((m) => {
+          if (!req.include_tombstoned && m.tombstoned_at_ms != null) return false
+          if (req.scope) {
+            if (m.scope.kind !== req.scope.kind) return false
+            if (m.scope.kind === 'workspace' && req.scope.kind === 'workspace' && m.scope.scope_id !== req.scope.scope_id) {
+              return false
+            }
+            if (m.scope.kind === 'bot_experience' && req.scope.kind === 'bot_experience' && m.scope.bot_id !== req.scope.bot_id) {
+              return false
+            }
+            if (m.scope.kind === 'group_convention' && req.scope.kind === 'group_convention' && m.scope.group_id !== req.scope.group_id) {
+              return false
+            }
+          }
+          if (q && !m.content.toLowerCase().includes(q)) return false
+          return true
+        })
+        return { op: 'memory_list', entries: entries.map((m) => ({ ...m })) }
+      }
+
+      case 'list_backends': {
+        const filtered = req.kind_filter
+          ? this.backends.filter((b) => b.kind === req.kind_filter)
+          : this.backends
+        return { op: 'backend_list', backends: filtered.map((b) => ({ ...b })) }
+      }
+
+      case 'get_usage_report':
+        return {
+          op: 'usage_report',
+          report: this.buildUsageReport(req.window, req.dimension),
+        }
+
+      case 'export_usage_report':
+        return {
+          op: 'usage_export',
+          export: this.buildUsageExport(req.window, req.format),
+        }
+
+      case 'get_cua_run':
+        return {
+          op: 'cua_run',
+          run: this.cuaRun && this.cuaRun.session_id === req.session_id ? this.cuaRun : this.cuaRun,
+        }
+    }
+  }
+
+  async command(req: CommandRequest): Promise<CommandResponse> {
+    const ts = nowMs()
+    switch (req.op) {
+      case 'create_session': {
+        const id = this.nextId('sess')
+        const summary: SessionSummary = {
+          session_id: id,
+          host_id: LOCAL_HOST,
+          title: req.title?.trim() || 'New Conversation',
+          target: req.target,
+          workspace: req.workspace,
+          last_seq: 0,
+          is_running: false,
+          active_cua_state: null,
+          created_at_ms: ts,
+          updated_at_ms: ts,
+        }
+        this.sessions.set(id, {
+          summary,
+          from_seq: 0,
+          head_seq: 0,
+          truncated: false,
+          entries: [],
+          active_turns: [],
+          active_cua: null,
+        })
+        return { op: 'session_created', session: summary }
+      }
+
+      case 'bind_workspace':
+      case 'switch_workspace': {
+        const snap = this.requireSession(req.session_id)
+        const prev = snap.summary.workspace
+        snap.summary.workspace = req.workspace
+        snap.summary.updated_at_ms = ts
+        const seq = snap.head_seq + 1
+        snap.head_seq = seq
+        snap.summary.last_seq = seq
+        snap.entries.push({
+          seq,
+          session_id: req.session_id,
+          timestamp_ms: ts,
+          kind: { kind: 'workspace_changed', previous: prev, current: req.workspace },
+        })
+        return { op: 'workspace_updated', session_id: req.session_id, workspace: req.workspace, seq }
+      }
+
+      case 'detach_workspace': {
+        const snap = this.requireSession(req.session_id)
+        const prev = snap.summary.workspace
+        const next: WorkspaceScope = { kind: 'unbound' }
+        snap.summary.workspace = next
+        snap.summary.updated_at_ms = ts
+        const seq = snap.head_seq + 1
+        snap.head_seq = seq
+        snap.summary.last_seq = seq
+        snap.entries.push({
+          seq,
+          session_id: req.session_id,
+          timestamp_ms: ts,
+          kind: { kind: 'workspace_changed', previous: prev, current: next },
+        })
+        return { op: 'workspace_updated', session_id: req.session_id, workspace: next, seq }
+      }
+
+      case 'send_message': {
+        const snap = this.requireSession(req.session_id)
+        const userSeq = snap.head_seq + 1
+        snap.head_seq = userSeq
+        snap.summary.last_seq = userSeq
+        snap.summary.updated_at_ms = ts
+        if (snap.entries.length === 0 && req.text.trim()) {
+          snap.summary.title = req.text.trim().slice(0, 42)
+        }
+        snap.entries.push({
+          seq: userSeq,
+          session_id: req.session_id,
+          timestamp_ms: ts,
+          kind: {
+            kind: 'user_message',
+            text: req.text,
+            attachments: req.attachments,
+            mentions: req.mentions,
+          },
+        })
+
+        const botId =
+          req.mentions[0] ??
+          (snap.summary.target.kind === 'direct_bot'
+            ? snap.summary.target.bot_id
+            : this.groups.find((g) => g.group_id === (snap.summary.target.kind === 'group_chat' ? snap.summary.target.group_id : ''))
+                ?.member_bot_ids[0] ?? 'bot-architect')
+        const turnId = this.nextId('turn')
+        const backendId = req.override_backend_id ?? 'claude-code'
+        const modelId = req.override_model_id ?? 'claude-sonnet-4-5'
+        snap.summary.is_running = true
+
+        this.streamDemoReply(snap, botId, turnId, backendId, modelId, req.text)
+
+        return {
+          op: 'message_accepted',
+          session_id: req.session_id,
+          user_entry_seq: userSeq,
+          dispatched_turn_ids: [turnId],
+        }
+      }
+
+      case 'cancel_turn': {
+        const snap = this.requireSession(req.session_id)
+        snap.summary.is_running = false
+        this.emit((t) => t.kind === 'session_timeline' && t.session_id === req.session_id, {
+          channel: 'session_delta',
+          delta: {
+            kind: 'turn_cancelled',
+            session_id: req.session_id,
+            turn_id: req.turn_id,
+            bot_id: 'bot-architect',
+            attempt_epoch: 1,
+            seq: this.streamSeq + 1,
+            cleanup: 'confirmed',
+          },
+        })
+        return {
+          op: 'turn_cancel_ack',
+          session_id: req.session_id,
+          turn_id: req.turn_id,
+          cleanup: 'confirmed',
+        }
+      }
+
+      case 'switch_turn_backend': {
+        const snap = this.requireSession(req.session_id)
+        const nextEpoch = req.policy === 'abort_and_handoff' ? 2 : null
+        const traceSeq = snap.head_seq + 1
+        snap.head_seq = traceSeq
+        snap.summary.last_seq = traceSeq
+        const trace = {
+          session_id: req.session_id,
+          turn_id: req.turn_id ?? this.nextId('turn'),
+          bot_id: req.bot_id,
+          from_attempt_epoch: 1,
+          to_attempt_epoch: nextEpoch ?? 1,
+          from_backend_id: 'claude-code',
+          from_model_id: 'claude-sonnet-4-5',
+          to_backend_id: req.target_backend_id,
+          to_model_id: req.target_model_id,
+          reason: 'manual_switch' as const,
+          handoff_used: req.policy === 'abort_and_handoff',
+          synced_through_seq: traceSeq - 1,
+          timestamp_ms: ts,
+          summary: `Switched to ${req.target_backend_id} (${req.target_model_id})`,
+        }
+        snap.entries.push({
+          seq: traceSeq,
+          session_id: req.session_id,
+          timestamp_ms: ts,
+          kind: { kind: 'switchover_notice', trace },
+        })
+        this.emit((t) => t.kind === 'session_timeline' && t.session_id === req.session_id, {
+          channel: 'session_delta',
+          delta: { kind: 'switchover', seq: traceSeq, trace },
+        })
+        return {
+          op: 'turn_backend_switched',
+          session_id: req.session_id,
+          bot_id: req.bot_id,
+          new_attempt_epoch: nextEpoch,
+          applied_policy: req.policy,
+        }
+      }
+
+      case 'upsert_bot': {
+        const existingIdx = req.bot_id ? this.bots.findIndex((b) => b.bot_id === req.bot_id) : -1
+        if (existingIdx >= 0) {
+          const prev = this.bots[existingIdx]
+          const updated: Bot = {
+            ...prev,
+            display_name: req.display_name,
+            color_token: req.color_token,
+            fallback_chain_id: req.fallback_chain_id,
+            tool_permissions: req.tool_permissions,
+            soul: {
+              markdown: req.soul_markdown,
+              soul_rev: prev.soul.soul_rev + 1,
+              estimated_tokens: estimateTokens(req.soul_markdown),
+              updated_at_ms: ts,
+            },
+            updated_at_ms: ts,
+          }
+          this.bots[existingIdx] = updated
+          return { op: 'bot_saved', bot: updated }
+        }
+        const bot: Bot = {
+          bot_id: req.bot_id ?? this.nextId('bot'),
+          display_name: req.display_name,
+          color_token: req.color_token,
+          soul: {
+            markdown: req.soul_markdown,
+            soul_rev: 1,
+            estimated_tokens: estimateTokens(req.soul_markdown),
+            updated_at_ms: ts,
+          },
+          fallback_chain_id: req.fallback_chain_id,
+          tool_permissions: req.tool_permissions,
+          created_at_ms: ts,
+          updated_at_ms: ts,
+        }
+        this.bots.push(bot)
+        return { op: 'bot_saved', bot }
+      }
+
+      case 'delete_bot': {
+        this.bots = this.bots.filter((b) => b.bot_id !== req.bot_id)
+        return { op: 'bot_deleted', bot_id: req.bot_id }
+      }
+
+      case 'update_bot_soul': {
+        const bot = this.bots.find((b) => b.bot_id === req.bot_id)
+        if (!bot) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `Bot ${req.bot_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        if (bot.soul.soul_rev !== req.expected_soul_rev) {
+          throw new ProtocolErrorException({
+            code: 'conflict',
+            message: `Soul revision mismatch (expected ${req.expected_soul_rev}, current ${bot.soul.soul_rev})`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        bot.soul = {
+          markdown: req.markdown,
+          soul_rev: bot.soul.soul_rev + 1,
+          estimated_tokens: estimateTokens(req.markdown),
+          updated_at_ms: ts,
+        }
+        bot.updated_at_ms = ts
+        return { op: 'bot_soul_updated', bot_id: bot.bot_id, soul: { ...bot.soul } }
+      }
+
+      case 'polish_bot_soul': {
+        const bot = this.bots.find((b) => b.bot_id === req.bot_id)
+        if (!bot) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `Bot ${req.bot_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const before = bot.soul.estimated_tokens
+        const proposed =
+          req.mode.kind === 'condense'
+            ? `# ${bot.display_name}\n\n- Keep changes minimal and verifiable.\n- Surface risks and edge cases clearly.`
+            : `${bot.soul.markdown.trim()}\n\n## Guardrails\n- Prefer explicit contracts over implicit conventions.\n- Never guess when verification is cheap.`
+        const after = estimateTokens(proposed)
+        return {
+          op: 'bot_soul_polished',
+          result: {
+            bot_id: bot.bot_id,
+            base_soul_rev: bot.soul.soul_rev,
+            proposed_markdown: proposed,
+            diff_preview: `- ${before} tokens\n+ ${after} tokens (${req.mode.kind})`,
+            estimated_tokens_before: before,
+            estimated_tokens_after: after,
+          },
+        }
+      }
+
+      case 'upsert_group': {
+        const idx = req.group_id ? this.groups.findIndex((g) => g.group_id === req.group_id) : -1
+        if (idx >= 0) {
+          const updated: Group = {
+            ...this.groups[idx],
+            display_name: req.display_name,
+            color_token: req.color_token,
+            member_bot_ids: [...req.member_bot_ids],
+            policy: req.policy,
+            updated_at_ms: ts,
+          }
+          this.groups[idx] = updated
+          return { op: 'group_saved', group: updated }
+        }
+        const group: Group = {
+          group_id: req.group_id ?? this.nextId('group'),
+          display_name: req.display_name,
+          color_token: req.color_token,
+          member_bot_ids: [...req.member_bot_ids],
+          policy: req.policy,
+          created_at_ms: ts,
+          updated_at_ms: ts,
+        }
+        this.groups.push(group)
+        return { op: 'group_saved', group }
+      }
+
+      case 'delete_group': {
+        this.groups = this.groups.filter((g) => g.group_id !== req.group_id)
+        return { op: 'group_deleted', group_id: req.group_id }
+      }
+
+      case 'upsert_fallback_chain': {
+        const idx = req.chain_id ? this.fallbackChains.findIndex((c) => c.chain_id === req.chain_id) : -1
+        if (idx >= 0) {
+          const updated: FallbackChain = {
+            ...this.fallbackChains[idx],
+            name: req.name,
+            shared: req.shared,
+            slots: req.slots.map((s) => ({ ...s })),
+            updated_at_ms: ts,
+          }
+          this.fallbackChains[idx] = updated
+          return { op: 'fallback_chain_saved', chain: updated }
+        }
+        const created: FallbackChain = {
+          chain_id: req.chain_id ?? this.nextId('chain'),
+          name: req.name,
+          shared: req.shared,
+          slots: req.slots.map((s) => ({ ...s })),
+          updated_at_ms: ts,
+        }
+        this.fallbackChains.push(created)
+        return { op: 'fallback_chain_saved', chain: created }
+      }
+
+      case 'delete_fallback_chain': {
+        this.fallbackChains = this.fallbackChains.filter((c) => c.chain_id !== req.chain_id)
+        return { op: 'fallback_chain_deleted', chain_id: req.chain_id }
+      }
+
+      case 'start_compose_draft': {
+        const draftId = this.nextId('draft')
+        const wantsGroup =
+          req.request.preferred_kind === 'group' ||
+          /group|squad|team|群|チーム|equipo|équipe/i.test(req.request.prompt)
+        const cleanTitle = req.request.prompt.trim().slice(0, 28) || 'Custom Specialist'
+        const readyCount = this.backends.filter((b) => b.ui_status.primary === 'ready').length
+        const partial: AssemblyDraft = {
+          draft_id: draftId,
+          kind: wantsGroup ? 'group' : 'bot',
+          bots: [
+            {
+              temp_id: 'tmp-bot-1',
+              display_name: wantsGroup ? `${cleanTitle} Lead` : cleanTitle,
+              color_token: 'c5',
+              soul_markdown: `# ${cleanTitle}\n\nGoal: ${req.request.prompt.trim()}\n\n- Keep execution concise and deterministic.`,
+              recommended_slots: [
+                {
+                  backend_id: 'claude-code',
+                  model_id: 'claude-sonnet-4-5',
+                  effort: 'high',
+                  permission_profile: 'standard_workspace',
+                  health: { kind: 'ready' },
+                },
+                {
+                  backend_id: 'codex-acp',
+                  model_id: 'gpt-5-codex',
+                  effort: 'medium',
+                  permission_profile: 'standard_workspace',
+                  health: { kind: 'ready' },
+                },
+              ],
+              tool_permissions: { kind: 'standard_workspace' },
+            },
+          ],
+          group: wantsGroup
+            ? {
+                display_name: cleanTitle,
+                color_token: 'c6',
+                policy: {
+                  routing_mode: { kind: 'smart_route', max_active_bots: 2 },
+                  max_bot_hops: 3,
+                },
+                member_temp_ids: ['tmp-bot-1'],
+              }
+            : null,
+          rationale: `Matched ${readyCount} ready local engine(s) with ordered failover.`,
+          ready_backend_count: readyCount,
+          complete: false,
+        }
+        const finalDraft: AssemblyDraft = { ...partial, complete: true }
+        this.drafts.set(draftId, finalDraft)
+
+        this.schedule(() => {
+          this.emit((t) => t.kind === 'compose_draft' && t.draft_id === draftId, {
+            channel: 'compose_draft',
+            event: { kind: 'draft_delta', draft_id: draftId, seq: 1, partial },
+          })
+          this.schedule(() => {
+            this.emit((t) => t.kind === 'compose_draft' && t.draft_id === draftId, {
+              channel: 'compose_draft',
+              event: { kind: 'draft_ready', draft_id: draftId, seq: 2, draft: finalDraft },
+            })
+          }, this.streamDelayMs)
+        }, this.streamDelayMs)
+
+        return { op: 'compose_draft_started', draft_id: draftId }
+      }
+
+      case 'confirm_compose_draft': {
+        const { edited_draft, start_session } = req.request
+        const createdBots: Bot[] = []
+        const tempToReal = new Map<string, BotId>()
+        for (const bd of edited_draft.bots) {
+          const chainId = this.nextId('chain')
+          this.fallbackChains.push({
+            chain_id: chainId,
+            name: `${bd.display_name} Chain`,
+            shared: false,
+            slots: bd.recommended_slots,
+            updated_at_ms: ts,
+          })
+          const botId = this.nextId('bot')
+          const bot: Bot = {
+            bot_id: botId,
+            display_name: bd.display_name,
+            color_token: bd.color_token,
+            soul: {
+              markdown: bd.soul_markdown,
+              soul_rev: 1,
+              estimated_tokens: estimateTokens(bd.soul_markdown),
+              updated_at_ms: ts,
+            },
+            fallback_chain_id: chainId,
+            tool_permissions: bd.tool_permissions,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+          }
+          this.bots.push(bot)
+          createdBots.push(bot)
+          tempToReal.set(bd.temp_id, botId)
+        }
+
+        let createdGroup: Group | null = null
+        if (edited_draft.group) {
+          const groupId = this.nextId('group')
+          createdGroup = {
+            group_id: groupId,
+            display_name: edited_draft.group.display_name,
+            color_token: edited_draft.group.color_token,
+            member_bot_ids: edited_draft.group.member_temp_ids
+              .map((tid) => tempToReal.get(tid))
+              .filter((id): id is BotId => Boolean(id)),
+            policy: edited_draft.group.policy,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+          }
+          this.groups.push(createdGroup)
+        }
+
+        let startedSession: SessionSummary | null = null
+        if (start_session) {
+          const sessId = this.nextId('sess')
+          startedSession = {
+            session_id: sessId,
+            host_id: LOCAL_HOST,
+            title: createdGroup?.display_name ?? createdBots[0]?.display_name ?? 'New Conversation',
+            target: createdGroup
+              ? { kind: 'group_chat', group_id: createdGroup.group_id }
+              : { kind: 'direct_bot', bot_id: createdBots[0]?.bot_id ?? 'bot-architect' },
+            workspace: { kind: 'unbound' },
+            last_seq: 0,
+            is_running: false,
+            active_cua_state: null,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+          }
+          this.sessions.set(sessId, {
+            summary: startedSession,
+            from_seq: 0,
+            head_seq: 0,
+            truncated: false,
+            entries: [],
+            active_turns: [],
+            active_cua: null,
+          })
+        }
+
+        return {
+          op: 'compose_draft_confirmed',
+          created_bots: createdBots,
+          created_group: createdGroup,
+          started_session: startedSession,
+        }
+      }
+
+      case 'upsert_memory': {
+        const idx = req.memory_id ? this.memories.findIndex((m) => m.memory_id === req.memory_id) : -1
+        if (idx >= 0) {
+          const updated: MemoryEntry = {
+            ...this.memories[idx],
+            scope: req.scope,
+            kind: req.kind,
+            content: req.content,
+            pinned: req.pinned,
+            updated_at_ms: ts,
+          }
+          this.memories[idx] = updated
+          return { op: 'memory_saved', entry: updated }
+        }
+        const created: MemoryEntry = {
+          memory_id: req.memory_id ?? this.nextId('mem'),
+          scope: req.scope,
+          kind: req.kind,
+          source: 'manual',
+          content: req.content,
+          provenance: 'Edited by user',
+          confidence: 1,
+          pinned: req.pinned,
+          supersedes: null,
+          tombstoned_at_ms: null,
+          undo_deadline_ms: null,
+          created_at_ms: ts,
+          updated_at_ms: ts,
+        }
+        this.memories.unshift(created)
+        return { op: 'memory_saved', entry: created }
+      }
+
+      case 'set_memory_pinned': {
+        const entry = this.requireMemory(req.memory_id)
+        entry.pinned = req.pinned
+        entry.updated_at_ms = ts
+        return { op: 'memory_saved', entry: { ...entry } }
+      }
+
+      case 'delete_memory': {
+        const entry = this.requireMemory(req.memory_id)
+        entry.tombstoned_at_ms = ts
+        entry.undo_deadline_ms = ts + MEMORY_UNDO_WINDOW_MS
+        return {
+          op: 'memory_deleted',
+          result: {
+            memory_id: entry.memory_id,
+            tombstoned_at_ms: ts,
+            undo_window_ms: MEMORY_UNDO_WINDOW_MS,
+          },
+        }
+      }
+
+      case 'undo_delete_memory': {
+        const entry = this.requireMemory(req.memory_id)
+        entry.tombstoned_at_ms = null
+        entry.undo_deadline_ms = null
+        entry.updated_at_ms = ts
+        return { op: 'memory_restored', entry: { ...entry } }
+      }
+
+      case 'probe_all_backends': {
+        this.backends = this.backends.map((b) => ({
+          ...b,
+          orthogonal: { ...b.orthogonal, inspected_at_ms: ts },
+        }))
+        for (const b of this.backends) {
+          this.emit((t) => t.kind === 'backend_status', {
+            channel: 'backend_updated',
+            backend: { ...b },
+          })
+        }
+        return { op: 'backends_probed', backends: this.backends.map((b) => ({ ...b })), probed_at_ms: ts }
+      }
+
+      case 'guide_backend': {
+        const backend = this.requireBackend(req.backend_id)
+        switch (req.action.kind) {
+          case 'request_install_plan':
+            return {
+              op: 'backend_guide_result',
+              result: {
+                kind: 'install_plan_ready',
+                plan: {
+                  plan_id: `plan-${backend.backend_id}`,
+                  backend_id: backend.backend_id,
+                  official_source_url: `https://docs.hexagon.local/install/${backend.backend_id}`,
+                  expected_version: 'latest',
+                  target_dir: '/opt/homebrew/bin',
+                  display_command: `brew install ${backend.backend_id}`,
+                  signature_verification_hint: 'Verify SHA-256 checksum & Apple notarization before executing',
+                  requires_user_confirmation: true,
+                },
+              },
+            }
+          case 'confirm_install':
+            backend.ui_status = { primary: 'ready', sub_badges: [], cooling_down_until_ms: null }
+            backend.orthogonal = {
+              ...backend.orthogonal,
+              installation: {
+                kind: 'available',
+                resolved_path: `/opt/homebrew/bin/${backend.backend_id}`,
+                version: '1.0.0',
+                binary_fingerprint: '0'.repeat(64),
+              },
+              auth: 'authenticated',
+              protocol: { kind: backend.kind === 'acp' ? 'acp' : 'cli' },
+              inspected_at_ms: ts,
+            }
+            this.emit((t) => t.kind === 'backend_status', { channel: 'backend_updated', backend: { ...backend } })
+            return {
+              op: 'backend_guide_result',
+              result: { kind: 'install_started', backend_id: backend.backend_id, run_ref_id: this.nextId('inst') },
+            }
+          case 'start_oauth_login':
+            backend.orthogonal = { ...backend.orthogonal, auth: 'authenticated', inspected_at_ms: ts }
+            backend.ui_status = { primary: 'ready', sub_badges: [], cooling_down_until_ms: null }
+            this.emit((t) => t.kind === 'backend_status', { channel: 'backend_updated', backend: { ...backend } })
+            return {
+              op: 'backend_guide_result',
+              result: {
+                kind: 'oauth_browser_launched',
+                backend_id: backend.backend_id,
+                challenge_id: this.nextId('oauth'),
+              },
+            }
+          case 'start_pty_login':
+            return {
+              op: 'backend_guide_result',
+              result: {
+                kind: 'pty_login_opened',
+                backend_id: backend.backend_id,
+                pty_session_id: this.nextId('pty'),
+              },
+            }
+          case 'open_keychain_prompt':
+            return {
+              op: 'backend_guide_result',
+              result: {
+                kind: 'keychain_enrollment_required',
+                backend_id: backend.backend_id,
+                keychain_service: req.action.service_label,
+                account_hint: backend.display_name,
+              },
+            }
+          case 'pin_binary_path':
+            backend.orthogonal = {
+              ...backend.orthogonal,
+              installation: {
+                kind: 'available',
+                resolved_path: req.action.binary_path,
+                version: '2.1.0',
+                binary_fingerprint: 'f'.repeat(64),
+              },
+              protocol: { kind: 'cli' },
+              inspected_at_ms: ts,
+            }
+            backend.ui_status = {
+              primary: backend.orthogonal.auth === 'authenticated' ? 'ready' : 'unauthenticated',
+              sub_badges: [],
+              cooling_down_until_ms: null,
+            }
+            this.emit((t) => t.kind === 'backend_status', { channel: 'backend_updated', backend: { ...backend } })
+            return {
+              op: 'backend_guide_result',
+              result: {
+                kind: 'binary_path_pinned',
+                backend_id: backend.backend_id,
+                resolved_path: req.action.binary_path,
+              },
+            }
+        }
+      }
+
+      case 'bind_backend_credential': {
+        const backend = this.requireBackend(req.backend_id)
+        backend.credential_handle_id = req.credential_handle_id
+        backend.orthogonal = { ...backend.orthogonal, auth: 'authenticated', inspected_at_ms: ts }
+        backend.ui_status = { primary: 'ready', sub_badges: [], cooling_down_until_ms: null }
+        this.emit((t) => t.kind === 'backend_status', { channel: 'backend_updated', backend: { ...backend } })
+        return {
+          op: 'backend_credential_bound',
+          backend_id: backend.backend_id,
+          credential_handle_id: req.credential_handle_id,
+        }
+      }
+
+      case 'emergency_stop_cua': {
+        if (this.rejectEmergencyStop) {
+          throw new ProtocolErrorException(this.rejectEmergencyStop)
+        }
+        if (this.cuaRun) {
+          this.cuaRun = {
+            ...this.cuaRun,
+            state: 'paused_for_decision',
+            status_summary: 'Frozen by emergency stop — awaiting decision',
+            decision_prompt: 'Resume, take over manually, or terminate this CUA task.',
+            updated_at_ms: ts,
+          }
+          this.setCuaSnapshot(this.cuaRun)
+        }
+        return {
+          op: 'cua_emergency_stopped',
+          ack: {
+            cua_run_id: this.cuaRun?.cua_run_id ?? null,
+            frozen_within_ms: 42,
+            state: this.cuaRun?.state ?? 'idle',
+            cleanup: 'confirmed',
+          },
+        }
+      }
+
+      case 'control_cua_run': {
+        if (!this.cuaRun || this.cuaRun.cua_run_id !== req.cua_run_id) {
+          throw new ProtocolErrorException({
+            code: 'not_found',
+            message: `CUA run ${req.cua_run_id} not found`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const nextState =
+          req.action === 'resume' || req.action === 'hand_back_to_agent'
+            ? 'running_background'
+            : req.action === 'take_over'
+              ? 'human_takeover'
+              : 'aborted'
+        this.cuaRun = {
+          ...this.cuaRun,
+          state: nextState,
+          status_summary:
+            nextState === 'running_background'
+              ? 'Running non-preemptively in background'
+              : nextState === 'human_takeover'
+                ? 'Human takeover active — Agent paused'
+                : 'CUA run terminated by user',
+          decision_prompt: null,
+          updated_at_ms: ts,
+        }
+        this.setCuaSnapshot(this.cuaRun)
+        return { op: 'cua_control_ack', snapshot: this.cuaRun }
+      }
+    }
+  }
+
+  async subscribe(
+    topic: StreamTopic,
+    handlers: StreamHandlers,
+    options?: SubscribeOptions,
+  ): Promise<StreamSubscriptionHandle> {
+    const id = options?.subscriptionId ?? this.nextId(`sub_${topic.kind}`)
+    const since =
+      options?.sinceSeq !== undefined && options?.sinceSeq !== null
+        ? assertSafeU64(options.sinceSeq, 'since_seq')
+        : null
+    const sub: DemoSub = { id, topic, handlers, lastSeq: since }
+    this.subs.set(id, sub)
+
+    if (topic.kind === 'usage_micro_card') {
+      this.schedule(() => {
+        if (!this.subs.has(id)) return
+        const seq = this.streamSeq + 1
+        this.streamSeq = seq
+        sub.lastSeq = seq
+        handlers.onEvent({ channel: 'usage_micro_card', tick: { ...this.microCardTick, timestamp_ms: nowMs() } }, seq)
+      }, 0)
+    }
+
+    if (topic.kind === 'cua_status' && this.cuaRun) {
+      const snap = this.cuaRun
+      this.schedule(() => {
+        if (!this.subs.has(id)) return
+        const seq = this.streamSeq + 1
+        this.streamSeq = seq
+        sub.lastSeq = seq
+        handlers.onEvent({ channel: 'cua_updated', snapshot: snap }, seq)
+      }, 0)
+    }
+
+    return {
+      subscriptionId: id,
+      topic,
+      getLastSeq: () => sub.lastSeq,
+      unsubscribe: () => this.unsubscribe(id),
+    }
+  }
+
+  async unsubscribe(subscriptionId: SubscriptionId): Promise<void> {
+    this.subs.delete(subscriptionId)
+  }
+
+  async dispose(): Promise<void> {
+    for (const t of this.timers) clearTimeout(t)
+    this.timers.clear()
+    this.subs.clear()
+  }
+
+  private streamDemoReply(
+    snap: CanonicalSessionSnapshot,
+    botId: BotId,
+    turnId: string,
+    backendId: BackendId,
+    modelId: string,
+    userText: string,
+  ): void {
+    const sessionId = snap.summary.session_id
+    const emitDelta = (delta: Extract<StreamPayload, { channel: 'session_delta' }>['delta']) => {
+      this.emit((t) => t.kind === 'session_timeline' && t.session_id === sessionId, {
+        channel: 'session_delta',
+        delta,
+      })
+    }
+
+    const triggerError = /trigger_error/i.test(userText)
+    const triggerFallback = /fallback|429/i.test(userText)
+    const triggerUnknown = /unknown_side_effect/i.test(userText)
+
+    this.schedule(() => {
+      emitDelta({
+        kind: 'turn_started',
+        session_id: sessionId,
+        turn_id: turnId,
+        bot_id: botId,
+        attempt_epoch: 1,
+        backend_id: backendId,
+        model_id: modelId,
+        seq: this.streamSeq + 1,
+        timestamp_ms: nowMs(),
+      })
+
+      this.schedule(() => {
+        emitDelta({
+          kind: 'reasoning_delta',
+          session_id: sessionId,
+          turn_id: turnId,
+          bot_id: botId,
+          attempt_epoch: 1,
+          seq: this.streamSeq + 1,
+          delta: 'Analyzing request scope, workspace state, and safe verification steps…',
+          elapsed_ms: 820,
+          live_tok_per_sec: 71.5,
+        })
+
+        this.schedule(() => {
+          const readReceipt = {
+            call_id: this.nextId('call'),
+            tool_name: 'fs_read',
+            tier: 'read_chip' as const,
+            status: 'committed' as const,
+            summary: 'packages/protocol-ts/src/bindings.ts',
+            affected_target: 'packages/protocol-ts/src/bindings.ts',
+          }
+          emitDelta({
+            kind: 'tool_event',
+            session_id: sessionId,
+            turn_id: turnId,
+            bot_id: botId,
+            attempt_epoch: 1,
+            seq: this.streamSeq + 1,
+            receipt: readReceipt,
+          })
+
+          if (triggerError) {
+            snap.summary.is_running = false
+            emitDelta({
+              kind: 'turn_failed',
+              session_id: sessionId,
+              turn_id: turnId,
+              bot_id: botId,
+              attempt_epoch: 1,
+              seq: this.streamSeq + 1,
+              failure: 'chain_exhausted',
+              error: {
+                code: 'quota_exhausted',
+                message: 'All configured engines in the fallback chain are currently exhausted.',
+                retryable: true,
+                recovery_action: { kind: 'open_engine_center', backend_id: backendId },
+              },
+              per_slot_reasons: [
+                { backend_id: backendId, model_id: modelId, code: 'quota_exhausted', detail: 'Quota 0% remaining' },
+              ],
+            })
+            return
+          }
+
+          let activeEpoch = 1
+          let activeBackend = backendId
+          let activeModel = modelId
+          if (triggerFallback) {
+            activeEpoch = 2
+            activeBackend = 'codex-acp'
+            activeModel = 'gpt-5-codex'
+            const trace = {
+              session_id: sessionId,
+              turn_id: turnId,
+              bot_id: botId,
+              from_attempt_epoch: 1,
+              to_attempt_epoch: 2,
+              from_backend_id: backendId,
+              from_model_id: modelId,
+              to_backend_id: activeBackend,
+              to_model_id: activeModel,
+              reason: 'rate_limited' as const,
+              handoff_used: true,
+              synced_through_seq: snap.head_seq,
+              timestamp_ms: nowMs(),
+              summary: `${backendId} 429 → auto-switched to ${activeBackend} (${activeModel})`,
+            }
+            const swSeq = snap.head_seq + 1
+            snap.head_seq = swSeq
+            snap.summary.last_seq = swSeq
+            snap.entries.push({
+              seq: swSeq,
+              session_id: sessionId,
+              timestamp_ms: nowMs(),
+              kind: { kind: 'switchover_notice', trace },
+            })
+            emitDelta({ kind: 'switchover', seq: swSeq, trace })
+          }
+
+          const writeReceipt = {
+            call_id: this.nextId('call'),
+            tool_name: 'apply_patch',
+            tier: 'write_or_command_card' as const,
+            status: triggerUnknown ? ('outcome_unknown' as const) : ('committed' as const),
+            summary: triggerUnknown
+              ? 'Patch write interrupted before commit confirmation'
+              : 'Validated changes and ran targeted checks (pass)',
+            affected_target: 'ui/src/App.tsx',
+          }
+          emitDelta({
+            kind: 'tool_event',
+            session_id: sessionId,
+            turn_id: turnId,
+            bot_id: botId,
+            attempt_epoch: activeEpoch,
+            seq: this.streamSeq + 1,
+            receipt: writeReceipt,
+          })
+
+          const replyText = `Done. Processed your request: "${userText.slice(0, 80)}".\n\n- Active engine: \`${activeBackend}\` (\`${activeModel}\`)\n- Workspace: \`${snap.summary.workspace.kind === 'unbound' ? 'unbound' : snap.summary.workspace.display_name}\``
+          emitDelta({
+            kind: 'text_delta',
+            session_id: sessionId,
+            turn_id: turnId,
+            bot_id: botId,
+            attempt_epoch: activeEpoch,
+            seq: this.streamSeq + 1,
+            delta: replyText,
+          })
+
+          this.schedule(() => {
+            const committedSeq = snap.head_seq + 1
+            snap.head_seq = committedSeq
+            snap.summary.last_seq = committedSeq
+            snap.summary.is_running = false
+            snap.summary.updated_at_ms = nowMs()
+            snap.entries.push({
+              seq: committedSeq,
+              session_id: sessionId,
+              timestamp_ms: nowMs(),
+              kind: {
+                kind: 'assistant_message',
+                bot_id: botId,
+                turn_id: turnId,
+                attempt_epoch: activeEpoch,
+                backend_id: activeBackend,
+                model_id: activeModel,
+                text: replyText,
+                reasoning_summary: {
+                  summary_text: 'Analyzed request scope, workspace state, and verification plan.',
+                  duration_ms: 1120,
+                  tok_per_sec: 74.8,
+                },
+                tool_receipts: [readReceipt, writeReceipt],
+              },
+            })
+            emitDelta({
+              kind: 'turn_completed',
+              session_id: sessionId,
+              turn_id: turnId,
+              bot_id: botId,
+              attempt_epoch: activeEpoch,
+              seq: this.streamSeq + 1,
+              committed_seq: committedSeq,
+              active_generation_ms: 1480,
+              output_tokens: 112,
+              live_tok_per_sec: 75.6,
+            })
+          }, this.streamDelayMs)
+        }, this.streamDelayMs)
+      }, this.streamDelayMs)
+    }, this.streamDelayMs)
+  }
+
+  private buildUsageReport(window: UsageWindow, dimension: UsageAttributionDimension): UsageReport {
+    const mult = window === 'one_hour' ? 1 : window === 'twenty_four_hours' ? 6 : window === 'seven_days' ? 28 : 95
+    const now = nowMs()
+    const stepMs = window === 'one_hour' ? 300_000 : window === 'twenty_four_hours' ? 3_600_000 : 86_400_000
+    const pointsCount = 8
+    const series: UsageSeriesPoint[] = Array.from({ length: pointsCount }, (_, i) => ({
+      bucket_start_ms: now - (pointsCount - 1 - i) * stepMs,
+      input_tokens: Math.round((4200 + i * 780) * mult),
+      output_tokens: Math.round((1650 + i * 320) * mult),
+      cache_read_tokens: Math.round((2900 + i * 510) * mult),
+      estimated_cost_usd: Number(((0.18 + i * 0.04) * mult).toFixed(2)),
+    }))
+
+    const attribution: UsageAttributionRow[] =
+      dimension === 'backend_model'
+        ? [
+            {
+              dimension,
+              row_key: 'claude-code:claude-sonnet-4-5',
+              label: 'Claude Code CLI · claude-sonnet-4-5',
+              backend_id: 'claude-code',
+              model_id: 'claude-sonnet-4-5',
+              input_tokens: 48200 * mult,
+              output_tokens: 16400 * mult,
+              cache_read_tokens: 34100 * mult,
+              cache_hit_ratio: 0.71,
+              avg_tok_per_sec: 72.4,
+              active_generation_ms: 226_000 * mult,
+              billing: { kind: 'subscription_included', estimated_usd: Number((1.42 * mult).toFixed(2)) },
+              source: 'observed_local',
+            },
+            {
+              dimension,
+              row_key: 'codex-acp:gpt-5-codex',
+              label: 'Codex ACP · gpt-5-codex',
+              backend_id: 'codex-acp',
+              model_id: 'gpt-5-codex',
+              input_tokens: 21500 * mult,
+              output_tokens: 8900 * mult,
+              cache_read_tokens: 11200 * mult,
+              cache_hit_ratio: 0.52,
+              avg_tok_per_sec: 61.8,
+              active_generation_ms: 144_000 * mult,
+              billing: { kind: 'api_metered_usd', usd: Number((0.96 * mult).toFixed(2)) },
+              source: 'estimated',
+            },
+          ]
+        : dimension === 'bot_or_group'
+          ? [
+              {
+                dimension,
+                row_key: 'bot-architect',
+                label: 'Architect',
+                input_tokens: 41000 * mult,
+                output_tokens: 14200 * mult,
+                cache_read_tokens: 29400 * mult,
+                cache_hit_ratio: 0.72,
+                avg_tok_per_sec: 70.1,
+                active_generation_ms: 202_000 * mult,
+                billing: { kind: 'subscription_included', estimated_usd: Number((1.21 * mult).toFixed(2)) },
+                source: 'observed_local',
+              },
+              {
+                dimension,
+                row_key: 'group-core',
+                label: 'Core Engineering Squad',
+                input_tokens: 28700 * mult,
+                output_tokens: 11100 * mult,
+                cache_read_tokens: 15900 * mult,
+                cache_hit_ratio: 0.55,
+                avg_tok_per_sec: 64.5,
+                active_generation_ms: 168_000 * mult,
+                billing: { kind: 'api_metered_usd', usd: Number((1.17 * mult).toFixed(2)) },
+                source: 'estimated',
+              },
+            ]
+          : [
+              {
+                dimension,
+                row_key: 'sess-demo-repo',
+                label: 'Transport & Fallback Audit',
+                session_id: 'sess-demo-repo',
+                workspace_display_name: 'hexagon-app',
+                input_tokens: 52300 * mult,
+                output_tokens: 18400 * mult,
+                cache_read_tokens: 38200 * mult,
+                cache_hit_ratio: 0.73,
+                avg_tok_per_sec: 71.2,
+                active_generation_ms: 258_000 * mult,
+                billing: { kind: 'subscription_included', estimated_usd: Number((1.68 * mult).toFixed(2)) },
+                source: 'observed_local',
+              },
+              {
+                dimension,
+                row_key: 'sess-welcome',
+                label: 'Quick Start',
+                session_id: 'sess-welcome',
+                workspace_display_name: null,
+                input_tokens: 17400 * mult,
+                output_tokens: 6900 * mult,
+                cache_read_tokens: 7100 * mult,
+                cache_hit_ratio: 0.41,
+                avg_tok_per_sec: 59.3,
+                active_generation_ms: 112_000 * mult,
+                billing: { kind: 'api_metered_usd', usd: Number((0.7 * mult).toFixed(2)) },
+                source: 'estimated',
+              },
+            ]
+
+    return {
+      window,
+      generated_at_ms: now,
+      kpi: {
+        live_tok_per_sec: this.microCardTick.live_tok_per_sec,
+        live_tok_per_sec_sparkline: [
+          48, 52, 55, 61, 58, 63, 66, 62, 69, 71, 68, 64, 60, 65, 67, 72, 74, 70, 66, 68, 63, 65, 66, 64,
+        ],
+        total_input_tokens: 69700 * mult,
+        total_output_tokens: 25300 * mult,
+        total_cache_read_tokens: 45300 * mult,
+        total_cache_write_tokens: 6400 * mult,
+        estimated_cost_usd: Number((2.38 * mult).toFixed(2)),
+        cost_source: 'estimated',
+        primary_quota: this.backends[0]?.quota ?? null,
+        cache_hit_ratio: 0.65,
+        avg_ttft_ms: 420,
+        total_active_generation_ms: 370_000 * mult,
+      },
+      series,
+      attribution,
+    }
+  }
+
+  private buildUsageExport(window: UsageWindow, format: UsageExportFormat) {
+    const report = this.buildUsageReport(window, 'session_workspace')
+    if (format === 'json') {
+      return {
+        window,
+        format,
+        filename: `hexagon-usage-${window}.json`,
+        mime_type: 'application/json',
+        content: JSON.stringify(report, null, 2),
+        row_count: report.attribution.length,
+      }
+    }
+    const header = 'label,session_id,input_tokens,output_tokens,cache_read_tokens,avg_tok_per_sec,source'
+    const lines = report.attribution.map(
+      (r) =>
+        `"${r.label.replace(/"/g, '""')}",${r.session_id ?? ''},${r.input_tokens},${r.output_tokens},${r.cache_read_tokens},${r.avg_tok_per_sec ?? ''},${r.source}`,
+    )
+    return {
+      window,
+      format,
+      filename: `hexagon-usage-${window}.csv`,
+      mime_type: 'text/csv',
+      content: [header, ...lines].join('\n'),
+      row_count: report.attribution.length,
+    }
+  }
+
+  private requireSession(id: SessionId): CanonicalSessionSnapshot {
+    const s = this.sessions.get(id)
+    if (!s) {
+      throw new ProtocolErrorException({
+        code: 'not_found',
+        message: `Session ${id} not found`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    return s
+  }
+
+  private requireMemory(id: MemoryId): MemoryEntry {
+    const m = this.memories.find((x) => x.memory_id === id)
+    if (!m) {
+      throw new ProtocolErrorException({
+        code: 'not_found',
+        message: `Memory ${id} not found`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    return m
+  }
+
+  private requireBackend(id: BackendId): AgentBackendStatus {
+    const b = this.backends.find((x) => x.backend_id === id)
+    if (!b) {
+      throw new ProtocolErrorException({
+        code: 'not_found',
+        message: `Backend ${id} not found`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    return b
+  }
+}
