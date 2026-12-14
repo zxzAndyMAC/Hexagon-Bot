@@ -607,7 +607,8 @@
     "botStripHint": "Haz clic para activar o desactivar Skills para este Bot",
     "boundToast": "Skill vinculada: {{name}}",
     "unboundToast": "Skill desvinculada: {{name}}",
-    "empty": "No se encontraron Skills todavía"
+    "empty": "No se encontraron Skills todavía",
+    "workspaceReselectHint": "Si no aparecen las habilidades del espacio de trabajo, vuelve a seleccionar la carpeta de trabajo y actualiza"
   },
   "pty": {
     "title": "Terminal gestionada",

@@ -238,6 +238,7 @@ export function EnginesUsageView() {
   const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
   const controlMcpServer = useAppStore((s) => s.controlMcpServer)
   const skillManifests = useAppStore((s) => s.skillManifests)
+  const hasWorkspaceSkills = skillManifests.some((sk) => sk.scope.kind === 'workspace')
   const refreshSkills = useAppStore((s) => s.refreshSkills)
 
   const [guideTarget, setGuideTarget] = useState<AgentBackendStatus | null>(null)
@@ -1141,6 +1142,14 @@ export function EnginesUsageView() {
                     </div>
                   ))}
                 </div>
+              )}
+              {(skillManifests.length === 0 || !hasWorkspaceSkills) && (
+                <p
+                  data-skills-workspace-rebind-hint
+                  className="mt-2 text-[11.5px] text-ink-3"
+                >
+                  {t('skills.workspaceReselectHint')}
+                </p>
               )}
             </CardContent>
           </Card>

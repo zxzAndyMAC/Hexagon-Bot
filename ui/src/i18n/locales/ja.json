@@ -607,7 +607,8 @@
     "botStripHint": "クリックしてこの Bot の Skill を有効 / 無効化します",
     "boundToast": "Skill をアタッチしました：{{name}}",
     "unboundToast": "Skill を解除しました：{{name}}",
-    "empty": "検出された Skills はありません"
+    "empty": "検出された Skills はありません",
+    "workspaceReselectHint": "ワークスペースのスキルが見つからない場合は、作業フォルダを選び直して更新してください"
   },
   "pty": {
     "title": "管理ターミナル",

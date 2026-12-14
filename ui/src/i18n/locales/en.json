@@ -607,7 +607,8 @@
     "botStripHint": "Click to enable or disable Skills for this Bot",
     "boundToast": "Attached skill {{name}}",
     "unboundToast": "Detached skill {{name}}",
-    "empty": "No skills discovered yet"
+    "empty": "No skills discovered yet",
+    "workspaceReselectHint": "If workspace skills are missing, re-select the working folder and refresh"
   },
   "pty": {
     "title": "Managed Terminal",

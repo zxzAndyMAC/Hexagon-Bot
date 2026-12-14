@@ -607,7 +607,8 @@
     "botStripHint": "点击一键为当前 Bot 挂载或解绑能力",
     "boundToast": "已为 Bot 挂载 Skill：{{name}}",
     "unboundToast": "已解绑 Skill：{{name}}",
-    "empty": "暂未发现可用的 Skills"
+    "empty": "暂未发现可用的 Skills",
+    "workspaceReselectHint": "找不到工作区技能时，请重新选择工作目录后刷新"
   },
   "pty": {
     "title": "受管终端",
