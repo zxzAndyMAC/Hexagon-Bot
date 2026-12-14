@@ -1,3 +1,206 @@
+# W1W daemon verification
+
+本节对应 `w1w/hex-daemon-wire`，基线 `68145423324c52725fcc557ab8819a5b51d9a645`，下方 W1A 保留历史口径。仅修改 hex-daemon，原锁文件与其他包不变。受控驱动只做本地内存计算，未使用真实账户、供应商、系统按键或原生 CUA。
+
+## 桌面离线入口
+
+1. 以私有临时 HOME 和其下的 `.hexagon/v2/run` 启动 `hex-daemon <run>`，cwd 设为此临时 HOME，stdin 私有管道交付一次性 32 字节随机应用密钥并关闭。客户端连接 `<run>/daemon.sock`，按 `tests/wire.rs::Peer::connect` 完成双向认证。每帧 4 字节大端长度加 JSON，最大 64 KiB。命令、查询按 request_id 关联。会话和流都允许同连接交错。
+2. Ping → ProtocolInfo → CuaGlobalSnapshot → 用全新 UUIDv7 订阅 CuaGlobalStatus(None)，验证 Pong、ProtocolInfo、首帧和内层 epoch 一致。订阅首帧直接是 StreamEvent。空闲 count 为 0，不发 ACK。
+3. 新库 ListBots 选择 Offline demo。CreateSession 传 DirectBot、Unbound 和空标题选项。LoadSession 后以新 ID 和 since_seq=None 订 SessionTimeline，再 SendMessage，附件和提及留空。另订 UsageMicroCard 看实时速率。文本 `/demo 429` 在只读字数工具返回后触发一次受控额度耗尽。观察 ToolEvent、Switchover、TextDelta、TurnCompleted 和递增 attempt_epoch。重复提交新消息是新 turn。手动切换用 ListFallbackChains 中另一个槽与当前 turn 和 Bot，取消用 CancelTurn。
+4. StartComposeDraft 传 Group 与一句描述，订 ComposeDraft(None) 取 DraftDelta 和 DraftReady，编辑后用同一 draft_id ConfirmComposeDraft，start_session=true。向新会话发 `/demo 429` 时只有首 Bot 切换。确认完全相同的请求跨重启复用回执。离线 Composer 按输入构造带明确标签的模板，没有调用模型。`/demo estimate` 验证估算额度不会触发切换。`/demo unknown` 在隔离会话模拟未知写，阻止继续执行，重启也不重放。
+5. 退订用 Unsubscribe。私有 Shutdown 控制帧返回 Ok，等待子进程退出 0。最小复测用下文环境运行 `nice -n 15 cargo test -p hex-daemon --test wire --locked -- --test-threads=6`。
+
+## 冻结协议索引
+
+按 `crates/hex-protocol/src/frames.rs` 逐项列出。路径从 `src/transport/wire/` 起，入口为 `Kernel::route` 和 AuthGate。测试名是 `tests/wire.rs` 的唯一过滤前缀。除明确标记的受控宿主外均用独立客户端和真实子进程。拒绝项仅证明拒绝契约。
+
+| QueryRequest | 路径和结果 | 证据 |
+| --- | --- | --- |
+| ProtocolInfo | boot 事务递增 epoch，query 返回本实例版本 | authenticated_instance |
+| ListSessions | sessions::query 搜索、排序、限量并投影 CUA | logical_workspace |
+| LoadSession | sessions::query 分页账本和活动 turn，关联受管 CUA | load_subscribe、control_requires |
+| ListBots | catalog::query 读取 Bot | editable_roster |
+| GetBot | catalog::query 按 BotId 读 soul 修订 | editable_roster |
+| ListGroups | catalog::query 读取群 | editable_roster |
+| GetGroup | catalog::query 按 GroupId 读群 | editable_roster |
+| ListFallbackChains | catalog::query 读有序槽 | editable_roster |
+| QueryMemories | notes::query 授权、过滤、置顶、脱敏 | shared_worktree |
+| ListBackends | backends 缓存状态和类型过滤 | backend_snapshots |
+| GetUsageReport | usage::drain 和 usage 窗口聚合 | usage_tick、ledger_lock |
+| ExportUsageReport | export_usage 生成 JSON 或 CSV | usage_tick |
+| GetCuaRun | CuaSupervisor::global 按会话过滤 | idle_global、control_requires |
+| CuaGlobalSnapshot | CuaSupervisor::global 受管状态 | idle_global、shortcut_rounds |
+| DebugLogStatus | ../logs/files::status 按管理分区计数 | scoped_diagnostics、concurrent_rotation |
+
+| CommandRequest | 路径和结果 | 证据 |
+| --- | --- | --- |
+| CreateSession | sessions::create 校验目标和逻辑分区，事务保存 | logical_workspace |
+| BindWorkspace | sessions::change 校验空绑定并追加历史 | logical_workspace |
+| SwitchWorkspace | sessions::change 替换已有绑定并追加历史 | logical_workspace |
+| DetachWorkspace | sessions::change 退回 Unbound | logical_workspace |
+| SendMessage | turns::apply → 核心 FSM → driver → 账本和流 | load_subscribe、quota_drains |
+| CancelTurn | turns 检查 session 与 turn，取消并清理 | manual_switch |
+| SwitchTurnBackend | turns 校验 Bot 和槽，下一轮或终止交接 | manual_switch |
+| UpsertBot | catalog::save_bot 校验链和内容 | editable_roster |
+| DeleteBot | catalog::command 检查引用再删除 | editable_roster |
+| UpdateBotSoul | catalog::command 修订号栅栏 | editable_roster |
+| PolishBotSoul | 本地整理与压缩，定制模型指令不可用 | editable_roster 仅压缩 |
+| UpsertGroup | catalog::save_group 校验成员和路由 | editable_roster |
+| DeleteGroup | catalog::command 检查引用再删除 | editable_roster |
+| UpsertFallbackChain | catalog::save_chain 原子保存有序槽 | editable_roster |
+| DeleteFallbackChain | catalog::command 检查引用再删除 | editable_roster |
+| StartComposeDraft | compose::start → Offline::propose → 两条日志 | draft_replay |
+| ConfirmComposeDraft | compose::confirm 原子创建和摘要去重 | draft_replay、quota_drains |
+| UpsertMemory | notes::save 先检查内容再写 | shared_worktree、generated_secrets |
+| SetMemoryPinned | notes::edit 和 save | shared_worktree |
+| DeleteMemory | notes 写墓碑和 5000 ms 截止时间 | shared_worktree |
+| UndoDeleteMemory | notes 校验墓碑、时间和作用域 | shared_worktree |
+| ProbeAllBackends | inspect_agent → platform::inspect 刷新真实候选 | backend_snapshots |
+| GuideBackend | 仅允许已校验的候选路径，Codex 计划与同连接确认，Keychain 登记说明，登录未接 | backend_snapshots 覆盖固定路径、计划、无效确认、登记提示和登录拒绝。无真实安装 |
+| BindBackendCredential | 拒绝无宿主授权的 DTO，未接真实凭据绑定 | backend_snapshots 拒绝 |
+| EmergencyStopCua | CuaSupervisor::stop 按范围冻结和报告 | idle_global、shortcut_rounds |
+| ControlCuaRun | CuaSupervisor::control 接管、交回、终止 | control_requires 受控宿主 |
+| AckCuaShortcutReady | Streams::ack → CuaSupervisor::register | shortcut_rounds、control_requires 受控宿主 |
+| SetDebugLogging | ../logs/files::toggle 持久化并热切换 | scoped_diagnostics、persisted_toggle |
+| ExportDebugBundle | ../logs/files::export 二次检查后输出 JSONL | scoped_diagnostics |
+| ClearDebugLogs | ../logs/files::clear 校验分区和释放量 | scoped_diagnostics |
+
+| 帧或 StreamTopic | 路径和语义 | 证据 |
+| --- | --- | --- |
+| Ping、Shutdown、错误 | route、私有控制、malformed 和上限检查 | authenticated_instance、malformed_and |
+| Subscribe、Unsubscribe | Streams::subscribe、pump、remove，慢读者隔离 | seeded_cross、load_subscribe |
+| SessionTimeline | streams::read_log 持久追加，断档或越界终止 | load_subscribe、old_subscription |
+| ComposeDraft | 同一追加日志，内外序号一致 | draft_replay |
+| UsageMicroCard | Sub::snapshot 读取实时 tick | usage_tick、live_speed |
+| BackendStatus | Sub::snapshot 每个后端一帧 | backend_snapshots |
+| CuaStatus | Sub::snapshot 每个匹配的受管运行一帧 | control_requires 受控宿主 |
+| CuaGlobalStatus | Sub::snapshot 全量首帧含零，变更才推送 | idle_global、shortcut_rounds |
+
+## 隔离和恢复语义
+
+- 同一私有 root 持锁，主库在事务中取当前毫秒与上次 epoch 加一的最大值，转为 SafeU64。删除数据库后没有永久代际证明。按主题独立编号，账本 head_seq 包含用户消息和工作区事件，不能作日志游标。首次 None 全量从 1 回放，再接实时。快照始终首发最新值，之后只发变化，CuaStatus 没有空载荷，空闲以 CuaGlobalStatus 为准。连接由 poll 和非阻塞唤醒对驱动，无定时心跳。单次最多取一条提交记录，不把慢客户端的积压复制到全局内存。断开的慢读者重新订阅。
+- 日志取严格大于游标的下一条。超界、缺口或保留的旧代订阅标识配正游标会返回 ResyncRequired 并退役。保留最近 4096 个 ID 与 topic 的摘要。冻结 Subscribe 没有入站 epoch，换新 ID、超出保留范围或外部重置且游标仍合法时无法判断其来源。客户端应先对比 Pong，换代后重载快照并换 ID 加 None。同代失步则重载快照，用新 ID 和返回的 current_head_seq 续接。查询与订阅之间新增的日志仍在持久历史中。客户端按流序号去重，避免把重放文本再拼入已提交消息。
+- CUA 宿主用独立持久双工连接，普通 UI 不应代理宿主命令。只有同连接全局订阅有待命轮次，request_id 内外都取 UUIDv7 字符串加 ASCII 冒号和十进制 seq。有效期 2 秒，ACK 不触发新帧。同值重复重放且不续期，异值拒绝。false、换轮、空闲、断线、过期、退订或代际不符都不能放行。同一轮复用标识只读。每次写还需检查许可，超时应以新 ID 重新订阅。协议共享本地应用认证，没有独立 UI 身份声明。实际可执行文件没有 OS 执行器。非空路径只经 serve_with_cua 和测试宿主走真实认证 UDS，未触碰系统快捷键。未发放的预约可 Stopped，已发放先 Draining，清理未知 Quarantined，零活跃 Rejected。无虚构的停止或替换 decision_prompt。
+- 只读 Git 与临时 worktree 用 memory::WorkspaceScope::resolve 计算真实共同目录。公开 DTO 校验命名空间和摘要一致性，逻辑工作区只参与分区与上下文。handoff::workspace 仅保留摘要和固定标签。显示名不会解析为路径。backend_snapshots 同时在显示名指向的自建目录与 daemon cwd 放置启动计数文件，固定已签名的夹具后尝试覆盖后端，预期 BackendUnavailable、账本不变且两处均未执行。原生选目录及可信映射归 W1W-SCOPE。QueryMemories 没有 session_id，工作区编辑需要至少一个现存绑定，召回按具体会话、群与 Bot 过滤。墓碑立即退出召回，显式包含时只在撤销窗口内可见，未承诺物理擦除 WAL。
+- 调度器在副本上调用 hex_core::SwitchoverFsm::step，写事务提交后发布。每个故障只送一次 DriverFailed。受控 QuotaTracker 精确硬限制才跳过，估算不会。CancelAttempt 与 PersistStartIntent 同步写入切换记录，下一 tick 验证交接身份和回执，旧同步驱动无遗留 I/O 后 CleanupConfirmed 再 Activate。真实子进程的 PGID 和清理屏障仍由原私有 Runtime 控制。迟到重复回执、不同摘要、不同 Bot 与替代 attempt 见 tests/daemon.rs 的 switchback_requires_context_receipt_and_matches_watermark 和原 properties.rs。未知写停在只读核对状态。无未知写的离线中断在重启时取消。普通聊天文本本身按产品语义持久化，诊断绝不记录正文。
+- 对照 `271317d59d844239c2d8e8e1663356b5b117bee9` 的 W1A.md 与 quota_429_drains_before_next_slot_and_reuses_receipt。新增调度不调用并行版本的 TurnRuntime、OpenSpec、旧 Receipt、QuotaBook::view 或 telemetry 的 QuotaSnapshot。原 platform::PlatformError 仍包装 AgentError，原 store::is_authoritative 仅访问旧导出类型的 authoritative。未把并行分支编入本次门禁。以后接入自行推进故障的 TurnRuntime 时必须由其独占 DriverFailed。
+- 生成计量由 SpeedMeter 提供，按总输出量乘 1000 除以总 active_generation_ms，工具和等待不计入分母。离线分词按空白估算，成本为本地零费用，额度为空，独立模拟额度不会计入消费。主库同一事务写计量意图，独立账本按 attempt 幂等入账，受锁时查询再排空。窗口覆盖 1 小时、24 小时、7 天、30 天。测试覆盖 1 小时、30 天、三种归因和两种导出。快照保留最近一次 tick。
+- 安装轴查六个预定义本机名称，复用平台固定目录、签名、指纹检查。单凭安装不推断已登录或协议握手。不启动登录 shell，include_login_shell_path 不扩展查找。已确认候选可固定。Keychain 仅返回登记说明。PTY 与 OAuth 登录返回 Unsupported。实际 Codex 安装需要宿主预置且回执匹配，全程未安装。只有内置离线后端可接受公开聊天调度，其他链槽不可执行。未使用任意 argv、真实密钥、远程调用、原生 UI 或用户数据。
+- D20 默认 `~/.hexagon/v2/logs/{global,workspaces/<scope>}`，独立测试根则取其下 logs。总上限 50 MiB，单段 8 MiB，跨分区至多七个受管段含当前文件，淘汰最旧段。目录和文件相对打开并拒绝链接，数据白名单序列化后经过 SecretRedactor，导出重新解析、拒绝未知字段、再次检查，失败回收不完整文件。导出在同级 exports，清理仅针对受管日志。关闭时跳过调试行构造，保留启动失败的枚举与阶段计时。HEX_DEBUG=1 仅覆盖本次冷启，显式切换写入偏好。未承诺识别任意未知秘密格式。
+
+## 从反例到回归
+
+先按单个 public RPC 或进程行为跑 `cargo test -p hex-daemon --test wire --locked -- <过滤前缀> --test-threads=6`。下表记录实际开发红灯，各项实现后定向转绿，最终结果统一见下文。
+
+| 首个失败或反例 | 变化及回归 |
+| --- | --- |
+| authenticated_instance 缺失关联 ID，editable_roster 的 ListFallbackChains 与 logical_workspace 的 CreateSession 返回 Unsupported | 真实解码和同连接路由，WAL 存储、重新打开、并发身份栅栏 |
+| shared_worktree 未绑定时仅收到 Unsupported，generated_secrets 缩减到 sk- 和 0A0A | 校验绑定再写，SecretRedactor 加本地严格检查。固定种子 291718 共 40 例 |
+| draft_replay 与 load_subscribe 订阅不可用，old_subscription 重启后收到旧记录 | 日志与业务同提交，持久摘要识别代际。seeded_cross 固定 0x00d2_0429 共 32 例，含慢读者、额外连接和退订 |
+| quota_drains 群请求 ValidationFailed，manual_switch 不可用，uncertain_fixture 意外终止 | 核心按 Bot 路由，单次 429、切换清理、未知写重启阻断 |
+| usage_tick 不可用，live_speed 收到时已结束，ledger_lock 约 4 秒后 WouldBlock | 先发布生成中计量，再结束。独立账本异步幂等入账，持锁时聊天仍能完成 |
+| backend_snapshots 不可用，malformed_and 收到旧 Rejected | 签名夹具与真实探测，保留畸形公开请求的合法关联 ID |
+| idle_global 不可用，shortcut_rounds 最初缺宿主接缝 E0432，control_requires 不可用 | 加入受控宿主接缝和四态，另覆盖预览到订阅间活动、同代两轮、错误代际、拒绝、过期、断连 |
+| scoped_diagnostics 不可用，persisted_toggle 重开后 enabled=false | D20 落盘、导出和原子切换，持久化偏好。concurrent_rotation 预置七个分区合计恰好 50 MiB，六连接并发，覆盖重开、软硬链接 |
+| 强化后 3/3 失败。退订重用同 ID 的 ACK 被接受，LoadSession 的 active_cua 缺失，草稿无用 rationale 标记出现在文件 | 同轮签发去重、加入实时投影、确认请求只保存摘要，三项复跑通过 |
+| 旧 Python 客户端把非零 epoch 判为 invalid response | 检查 SafeU64 范围和同一进程全程一致性，仍核对完整 Pong |
+
+### 进程首次 Start
+
+协调端提供的 `int-w1w-agent-diag.md` 在未改基线六线程冷编译首轮为 21/22。cleanup_barrier_survives_retry_rebind_and_reopen_until_confirmed 初次 Start 非 Ok，当时无阶段数据，无法反推原因。本地未复现该原断言的同一失败。以下只对实测反例归因。
+
+- 从隔离临时 HOME 启动真实二进制，真实 UDS、签名夹具、LocalUser Start 和并行另一客户端 Ping。最初让子进程读到 initialize 后等待 2100 ms，旧 2 秒单段预算两次 Rejected，分别 2.136149542 和 2.141379667 秒。带诊断重跑 2.134352708 秒，initialize / timeout，内部 2133536 µs。累计 marks_us 为 `[0,11941,11997,12008,12265,17408,17411,17644,2133535,0,0,0]`。先前步骤已通过，含签名复查、授权消费与 spawn。该例不支持 TTL 或 PGID 失败的解释。耗时包括失败后的子进程清理。早退探针另有一次超时，不能据此认定历史失败就是早退。
+- 同期 CARGO_INCREMENTAL=0 六线程全组曾 20/24，6.65 秒，涉及 bound_agent_is_restarted、import_failure、managed_group_restore 及新增受控延迟。给旧断言附加安全诊断后重跑 23/24，4.87 秒，仅新增受控延迟失败。仅裁剪符号仍为 23/24，5.17 秒。原三项当时没有阶段数据。
+- 每个测试二进制只编译一次夹具，私有目录写独立 inode，不预跑。Start 从 dispatch 起算至 initialize 共享 2700 ms 上限，包含 recheck 与 spawn，给 3 秒客户端留清理和回包余量。后续恢复仍有原有独立时限。授权 TTL、签名、身份和 PGID 屏障保持原值，无重试。首轮 24/24，编译 4.36 秒，测试 5.19 秒。
+- 后续重链一轮 23/24，编译 7.05 秒，测试 5.94 秒，墙钟 13.85 秒，退出 101。只有新增延迟用例失败。2.815665292 秒返回 Rejected，initialize / timeout，累计 `[2,16573,16730,16760,17024,23662,23663,23883,2814946,0,0,0]` µs。固定睡眠叠加了未受控的首执行耗时。最终由客户端从请求发出起持有 2250 ms 的文件屏障，放行前检查 Start 尚未结束，放行后仍断言 Ok 和总计小于 3 秒。另保留 4500 ms 真超时、早退 EOF、失去执行权限的 recheck / denied 负例。进程请求仍返回原 Rejected。
+- 诊断由运行中的 Runtime::dispatch 记录。marks_us 顺序为 policy、workspace、barrier、grant、import、recheck、consume、spawn、initialize、protocol、restore、commit。保留枚举阶段、白名单失败类别、仅数字时长和标识，不输出原始流、环境、路径、命令行或正文。诊断写失败不改变业务结果。
+
+## 最终门禁
+
+源提交 `ac23569fa4d91fc782d85f0b9e4f5d0d1786828c`。macOS 26.6.2 (25G83)，Apple M3 Pro arm64，11 逻辑核，18 GiB 内存，rustc 与 cargo 1.98.1，系统 Python 3.9.6，DAG 使用现有 Python 3.12。工作区本地未提交配置为五个构建任务、指定 sccache 与外盘专用 target，未清共享缓存。串行从仓库根执行。
+
+```sh
+export TMPDIR=/Volumes/HexagonBuildCache/tmp RUST_TEST_THREADS=6
+export SCCACHE_DIR=/Volumes/HexagonBuildCache/sccache
+export SCCACHE_SERVER_UDS="$TMPDIR/hex-sccache.sock" CARGO_NET_OFFLINE=true
+if [ -n "$CURL_CA_BUNDLE" ]; then export CARGO_HTTP_CAINFO="$CURL_CA_BUNDLE"; fi
+(
+  export CARGO_INCREMENTAL=0
+  for round in 1 2 3 4 5; do
+    nice -n 15 cargo test -p hex-daemon --test daemon --locked -- --test-threads=6 || exit 1
+  done
+)
+nice -n 15 cargo fmt -p hex-daemon -- --check
+nice -n 15 rustfmt --edition 2024 --check crates/hex-daemon/tests/fixture/agent.rs
+nice -n 15 python3 -B crates/hex-daemon/benches/test_daemon.py
+nice -n 15 cargo check --workspace --all-targets --locked
+nice -n 15 cargo clippy --workspace --all-targets --locked -- -D warnings
+PATH="/Users/andyzheng/miniconda3/bin:$PATH" nice -n 15 python3 scripts/check-workspace-dag.py
+nice -n 15 cargo test -p hex-daemon --locked -- --test-threads=6
+```
+
+两组连续五轮均为每轮原 22 加新增 2 项，全部退出 0。A 组首轮重编译测试目标，不是清缓存的工作区全冷编译。A 后仅给另一个 wire 集成测试文件增加权限、GetCuaRun 和 GuideBackend 断言并格式化，B 组最终重跑时 daemon 测试目标已热。每轮均在新进程中编译和启动独立测试夹具。秒数依次为 Cargo 构建、测试、墙钟。
+
+| 轮 | A 组 24/24 | B 组 24/24 | 每组退出码 |
+| --- | --- | --- | --- |
+| 1 | 1.83 / 6.50 / 9.07 | 0.19 / 5.05 / 5.29 | 0 |
+| 2 | 0.16 / 5.09 / 5.30 | 0.10 / 4.99 / 5.14 | 0 |
+| 3 | 0.10 / 5.59 / 5.75 | 0.10 / 4.96 / 5.11 | 0 |
+| 4 | 0.12 / 5.05 / 5.23 | 0.11 / 4.93 / 5.07 | 0 |
+| 5 | 0.10 / 5.17 / 5.32 | 0.11 / 4.97 / 5.11 | 0 |
+
+| 最终检查 | 退出码 | 墙钟秒 | 结果 |
+| --- | --- | --- | --- |
+| cargo fmt 与独立 fixture rustfmt | 0、0 | 0.16、0.02 | 通过 |
+| Python 基准判定 | 0 | 0.05 | 4/4 |
+| workspace check | 0 | 0.84 | 全目标通过 |
+| workspace clippy | 0 | 0.57 | 全目标通过，警告视为错误 |
+| DAG | 0 | 0.38 | workspace policy OK，resolved graph OK |
+| daemon 全量 | 0 | 19.34 | 86/86，0 忽略。lib 1、auth 1、daemon 24、memory 7、platform 7、properties 4、store 11、wire 23、文档 8。保留原 61，新增 25 |
+
+## 桌面独立证据，仅限开发样本
+
+单独引用 `git show 78d8dfe0dee641c41ab1afb0391233406ec2c494:crates/hex-desktop/VERIFICATION.md | sed -n '5,61p'`。桌面对早期 debug 开发样本 SHA-256 `e6d6ff4bbe4c517549780b0d0c266ddc3a7f20c3780c1cba3b057deab006e9dd` 的 4 项隔离实物测试通过。末轮 10 次启动为 19.649–323.713 ms，3/10 超过 100 ms。已验证空闲首帧和零活跃 Rejected、聊天与草稿。D20 仅限临时夹具和回显分区 ID，未证明可信目录授权或完整脱敏效果。活跃 S:seq、Draining、Stopped 和 Quarantined 在本票仅按本地受控驱动报告，桌面此处仅 Mock。该结果不外推至下文最终 release。桌面确认独立副本摘要后已核对源样本 inode 869715 和摘要，仅回收指定 sample 目录的文件与空目录。
+
+## 性能实测
+
+以源提交 `ac23569fa4d91fc782d85f0b9e4f5d0d1786828c` 在上述环境执行 release 构建，24.58 秒，退出 0。未预热，未清系统缓存，未改系统保护，测量包括新链接后的第一轮。每轮使用不同的私有临时 HOME、cwd、run 和一次性应用密钥。计时从 Popen 前到验证服务端证明完成。RSS 取 ps 的 KiB 乘 1024 再除以 10⁶。Python 客户端只在最后一次连接中逐个请求 Ping，含 JSON 序列化和解析。分位数采用最近秩。重复实验请使用新的输出路径，采样器拒绝覆盖。原始数组在本目录的 benches 下。
+
+```sh
+target=/Volumes/HexagonBuildCache/targets/w1w-daemon
+bin="$target/release/hex-daemon"
+out=$(mktemp -d "$target/verification-XXXXXXXX")
+nice -n 15 cargo build -p hex-daemon --release --locked
+nice -n 15 shasum -a 256 "$bin"
+HEX_BENCH_RAW="$out/w1w-release.json" nice -n 15 python3 -B crates/hex-daemon/benches/daemon.py "$bin"
+echo "$?"
+nice -n 15 shasum -a 256 "$bin"
+nice -n 15 cp -n "$bin" "$out/hex-daemon"
+cmp "$bin" "$out/hex-daemon"
+nice -n 15 shasum -a 256 "$out/hex-daemon"
+HEX_BENCH_RAW="$out/w1w-copy.json" nice -n 15 python3 -B crates/hex-daemon/benches/daemon.py "$out/hex-daemon" 1 1000 0 1
+echo "$?"
+nice -n 15 shasum -a 256 "$out/hex-daemon" "$bin"
+```
+
+初步定位样本 `w1w-preliminary.json` 为并行打开两个数据库之前的未提交开发构建，实物标识为测前后 SHA-256 `22723eec5b5c413d9647b8266aaeddd01d577a8c706e4a9146dfae617d566a0d`，同一 release 路径，参数 `3 3 0 1`，退出 1，子进程均 0。启动 477.147292、8.826334、8.237042 ms。首轮至管道已读 472.536083 ms，观察后余 4.611209 ms。仅用于定位，未当作最终结果。
+
+最终产物 `/Volumes/HexagonBuildCache/targets/w1w-daemon/release/hex-daemon` inode 923145，副本在同一 target 的 `verification-R1BSGfxD/hex-daemon` inode 925888。均为 7120352 字节。源测前、源测后、复制后副本、运行后副本和最终源的 SHA-256 五次一致，均为 `991157c4014e95852fc8876c4157234a3925ac31d836cd21011ba71bb04020a0`，cmp 退出 0。副本仅用于此测量。
+
+| 项目 | n | 最小 | P50 | P95 | P99 | 最大 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 新链接第一次就绪 ms | 1 | 571.796666 | 571.796666 | 571.796666 | 571.796666 | 571.796666 |
+| 源后续热启 ms | 29 | 7.354958 | 8.463875 | 10.264084 | 18.408791 | 18.408791 |
+| 同摘要复制后第一次就绪 ms | 1 | 271.858084 | 271.858084 | 271.858084 | 271.858084 | 271.858084 |
+| 源已鉴权 Ping ms | 10000 | 0.012291 | 0.016500 | 0.021083 | 0.039334 | 0.351167 |
+| 副本已鉴权 Ping ms | 1000 | 0.012875 | 0.014083 | 0.021667 | 0.034167 | 0.151209 |
+| 源空闲 RSS MB | 480 | 7.651328 | 7.667712 | 7.667712 | 7.667712 | 7.667712 |
+
+- `benches/w1w-release.json` 按启动顺序记录 30 轮，首样保留。空闲 60 秒后每 250 ms 采样，共 480 点。就绪 1/30 超过 100 ms，Ping P99 通过，RSS 低于历史 10–25 MB 区间，未填充。基准退出 1，30 个子进程均为 0。原始文件 SHA-256 `448259ae107ac9398e0a7c67f485938bbeb133d09a33f9ebbb9625ea698fb81f`。
+- `benches/w1w-copy.json` 只取副本首次，基准退出 1，子进程退出 0。就绪超标，Ping 通过。附带的 10.272768 MB 单点没有等待空闲，不并入 RSS 结论。原始文件 SHA-256 `da63d1e07e9c45f53daadc44634a12f3fbd8bbeea3d7f526915b008963ba1a18`。
+- 新链接和副本从启动到第一次观察 stdin 管道被读空分别为 566.914750 和 266.911334 ms，之后至认证完成分别 4.881916 和 4.946750 ms。观察使用 FIONREAD 只看字节数，包括进程调度、进入 main 和观察延迟，不能据此单独归因于签名检查或某项系统机制。可控路径已将独立账本和主库并行打开，后端探测延迟至请求。29 次热启在管道已读后 P50 为 2.858708 ms，最大 12.288208 ms。现有数据未证实新链接或复制后的首次启动达标。
+- 另用相同 release 在隔离 HOME 中由独立 Python 客户端双向鉴权，依次订阅 UsageMicroCard、CuaGlobalStatus、BackendStatus、CuaStatus(None)，初始帧数依次 1、1、8、0。Ping 栅栏后用 select 连续观测 5.004736917 秒，各秒额外帧数 `[0,0,0,0,0]`，Shutdown 和子进程退出均正常。仅为空闲无变化场景。
+
 # W1A daemon verification
 
 Base commit `5b2ada02907931683a6c543953a0c22d8d03bb48` on macOS 26.6.2
