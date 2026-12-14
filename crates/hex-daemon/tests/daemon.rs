@@ -1040,6 +1040,15 @@ fn cleanup_barrier_survives_retry_rebind_and_reopen_until_confirmed() -> Test {
     }
     let tmp = root()?;
     common::compile_agent(tmp.path(), "agy")?;
+    // This case measures dispatch counts across a cleanup barrier. Pay the
+    // fresh Mach-O first-exec cost before the Start deadline, without entering
+    // ACP. concurrent_cold_start_has_bounded_initialize_budget stays cold.
+    assert!(Command::new(tmp.path().join(".local/bin/agy"))
+        .arg("--fixture-ready")
+        .env_clear()
+        .current_dir(tmp.path())
+        .status()?
+        .success());
     let starts = tmp.path().join("starts");
     fs::write(&starts, b"")?;
     let path = tmp.path().join("run/daemon.sock");

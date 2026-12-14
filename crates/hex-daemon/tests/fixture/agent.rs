@@ -1,6 +1,9 @@
 // A private signed Mach-O used only in an isolated temporary home.
 use std::io::{self, BufRead, IsTerminal, Write};
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--fixture-ready") {
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("separate") {
         std::thread::sleep(std::time::Duration::from_millis(400));
         // The parent treats existence as completion. Publish only after the
