@@ -38,6 +38,7 @@ import { PixelGrid, Shimmer } from '@/components/ui/spinner'
 import { InlineError } from '@/components/ui/inline-error'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { WorktreeGitHubPanel } from './WorktreeGitHubPanel'
 
 const RAW_SCOPE_ID_RE = /^(git|dir)-[0-9a-f]{16,}$/i
 
@@ -410,7 +411,9 @@ export function ChatView() {
   const setSessionBackendOverride = useAppStore((s) => s.setSessionBackendOverride)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
+  const setSidecarTab = useAppStore((s) => s.setSidecarTab)
   const setBrowserAnnotateMode = useAppStore((s) => s.setBrowserAnnotateMode)
+  const workspacePopoverRequestSeq = useAppStore((s) => s.workspacePopoverRequestSeq)
 
   const [dragOver, setDragOver] = useState(false)
   const [openComposerPopover, setOpenComposerPopoverState] = useState<ComposerPopover>(null)
@@ -484,6 +487,13 @@ export function ChatView() {
     el.style.height = `${clamped}px`
     el.style.overflowY = measured > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden'
   }, [draft, activeSessionId])
+
+  // Open Workspace / Worktree popover when triggered from Cmd+K palette.
+  useEffect(() => {
+    if (workspacePopoverRequestSeq > 0) {
+      setComposerPopover('workspace')
+    }
+  }, [workspacePopoverRequestSeq, setComposerPopover])
 
   useEffect(
     () => () => {
@@ -1359,7 +1369,7 @@ export function ChatView() {
               )}
               <PopoverContent
                 align="start"
-                className="w-80 p-3"
+                className="max-h-[70vh] w-[360px] overflow-y-auto p-3"
                 data-slot="workspace-popover"
                 onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
               >
@@ -1434,6 +1444,18 @@ export function ChatView() {
                       })
                     )}
                   </div>
+
+                  {workspace.kind === 'git_repo' && (
+                    <WorktreeGitHubPanel
+                      workspace={workspace}
+                      compact
+                      onOpenSidecarGit={() => {
+                        setComposerPopover(null)
+                        setSidecarTab('git')
+                        setSidecarOpen(true)
+                      }}
+                    />
+                  )}
 
                   {workspace.kind !== 'unbound' && activeSessionId && (
                     <Button

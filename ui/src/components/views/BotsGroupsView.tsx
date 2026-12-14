@@ -260,6 +260,11 @@ export function BotsGroupsView() {
   const restoreGroup = useAppStore((s) => s.restoreGroup)
   const saveGroup = useAppStore((s) => s.saveGroup)
   const createNewSession = useAppStore((s) => s.createNewSession)
+  const skillManifests = useAppStore((s) => s.skillManifests)
+  const skillBindings = useAppStore((s) => s.skillBindings)
+  const skillUpdatingKey = useAppStore((s) => s.skillUpdatingKey)
+  const bindBotSkill = useAppStore((s) => s.bindBotSkill)
+  const unbindBotSkill = useAppStore((s) => s.unbindBotSkill)
 
   const [composePrompt, setComposePrompt] = useState('')
   const [composeMode, setComposeMode] = useState<'auto' | ComposeDraftKind>('auto')
@@ -1251,6 +1256,59 @@ export function BotsGroupsView() {
                       </pre>
                     </div>
                   )}
+
+                  {/* Lightweight Bot Skills capsule strip (inside Card 1 so Bot detail stays <= 3 flat cards) */}
+                  <div
+                    data-slot="bot-skills-strip"
+                    className="flex flex-col gap-1.5 border-t border-line-soft pt-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium text-ink">{t('skills.botStripTitle')}</span>
+                      <span className="text-[11.5px] text-ink-3">{t('skills.botStripHint')}</span>
+                    </div>
+                    {skillManifests.length === 0 ? (
+                      <span className="text-[12px] text-ink-3">{t('skills.empty')}</span>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {skillManifests.map((sk) => {
+                          const isBound = skillBindings.some(
+                            (b) =>
+                              b.target.kind === 'bot' &&
+                              b.target.bot_id === selectedBot.bot_id &&
+                              b.skill_name === sk.name &&
+                              b.enabled,
+                          )
+                          const busy = skillUpdatingKey === `${selectedBot.bot_id}:${sk.name}`
+                          const wsScopeId =
+                            activeWorkspaceScope && activeWorkspaceScope.kind !== 'unbound'
+                              ? activeWorkspaceScope.scope_id
+                              : null
+                          return (
+                            <Button
+                              key={sk.name}
+                              type="button"
+                              size="xs"
+                              variant={isBound ? 'primary' : 'default'}
+                              loading={busy}
+                              aria-pressed={isBound}
+                              data-bot-skill={sk.name}
+                              data-skill-bound={isBound ? 'true' : 'false'}
+                              onClick={() => {
+                                if (isBound) {
+                                  void unbindBotSkill(selectedBot.bot_id, sk.name, wsScopeId)
+                                } else {
+                                  void bindBotSkill(selectedBot.bot_id, sk.name, sk.content_digest, wsScopeId)
+                                }
+                              }}
+                            >
+                              {isBound && <Icon name="check" size={11} />}
+                              <span className="font-mono">{sk.name}</span>
+                            </Button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </CardContent>
               </Card>
 

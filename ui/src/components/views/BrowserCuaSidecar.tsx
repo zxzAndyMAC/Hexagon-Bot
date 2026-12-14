@@ -1,10 +1,22 @@
-// View 4: Built-in Browser & Non-Preemptive CUA Sidecar (interaction.md §3.4).
-// Features: navigation bar, offline interactive preview canvas, Element Annotation mode (alt+mod+E)
-// emitting untrusted web ElementAnnotation into View 1 composer (NEVER auto-sends),
-// and DevTools drawer (alt+mod+I) with Console / Network / Elements + "Send to Agent to Diagnose".
-import { useState } from 'react'
+// View 4: Wave 2A Built-in Debugging & CSP-Immune Visual Annotation Browser + Non-Preemptive CUA Sidecar
+// (interaction.md §3.4 + UX-AUDIT-DEMO §3).
+// - Strict 48px (h-12) minimalist top bar: Back / Forward / Reload + URL + Annotate (alt+mod+E) +
+//   DevTools diagnostics (alt+mod+I) + Full-width + Close (always calls close_browser_session).
+// - Host-side transparent <svg data-slot="browser-overlay"> over captured frame summary:
+//   annotate mode clicks compute ImagePoint -> annotate_browser_element -> human confirmation popover ->
+//   inserts untrusted web reference into View 1 composer (NEVER auto-sends).
+//   Interactive mode clicks/input dispatch dispatch_browser_input.
+// - Diagnostics drawer renders live Console / Network / Elements from get_browser_diagnostics.
+// - Optional secondary Git & PR tab ONLY when workspace.kind === 'git_repo' (100% hidden otherwise).
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { ElementAnnotation } from '@hexagon/protocol-ts'
+import type {
+  BrowserAnnotationDraft,
+  BrowserSessionLifecycleState,
+  ElementAnnotation,
+  FrameId,
+  ImagePoint,
+} from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { bindingFor, isComposingEvent } from '@/keymap'
 import { toastOk } from '@/toast'
@@ -19,6 +31,7 @@ import { Dot } from '@/components/ui/dot'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { InlineError } from '@/components/ui/inline-error'
 import { CuaStopAckStrip } from './CuaStopAckStrip'
+import { WorktreeGitHubPanel } from './WorktreeGitHubPanel'
 
 interface PreviewElement {
   id: string
@@ -28,20 +41,28 @@ interface PreviewElement {
   bbox: { x: number; y: number; width: number; height: number }
 }
 
+interface OverlayPin {
+  id: number
+  x: number
+  y: number
+  bbox: { x: number; y: number; width: number; height: number }
+  selector: string
+}
+
 const PREVIEW_ELEMENTS: PreviewElement[] = [
-  {
-    id: 'checkout-btn',
-    label: 'Primary Checkout CTA',
-    cssSelector: 'button[data-testid="checkout-submit"]',
-    domSnippet: '<button data-testid="checkout-submit" class="btn-primary">Pay $42.00</button>',
-    bbox: { x: 48, y: 120, width: 180, height: 38 },
-  },
   {
     id: 'email-input',
     label: 'Receipt Email Field',
     cssSelector: 'input#billing-email',
     domSnippet: '<input id="billing-email" type="email" aria-invalid="true" />',
     bbox: { x: 48, y: 64, width: 260, height: 34 },
+  },
+  {
+    id: 'checkout-btn',
+    label: 'Primary Checkout CTA',
+    cssSelector: 'button[data-testid="checkout-submit"]',
+    domSnippet: '<button data-testid="checkout-submit" class="btn-primary">Pay $42.00</button>',
+    bbox: { x: 48, y: 120, width: 180, height: 38 },
   },
   {
     id: 'error-banner',
@@ -52,18 +73,30 @@ const PREVIEW_ELEMENTS: PreviewElement[] = [
   },
 ]
 
-const DEMO_CONSOLE_LOGS = [
-  { id: 'c1', level: 'error', text: 'TypeError: Cannot read properties of undefined (reading "discountCents") at checkout.ts:84' },
-  { id: 'c2', level: 'warn', text: 'Form submission blocked: invalid coupon payload' },
-]
-
-const DEMO_NETWORK_ROWS = [
-  { id: 'n1', method: 'POST', url: '/api/v2/checkout/validate', status: 422, durationMs: 148 },
-  { id: 'n2', method: 'GET', url: '/api/v2/cart', status: 200, durationMs: 42 },
-]
+function lifecycleBadgeMeta(
+  state: BrowserSessionLifecycleState,
+  t: (k: string) => string,
+): { variant: 'ok' | 'info' | 'warn' | 'err' | 'neutral'; label: string } {
+  switch (state) {
+    case 'ready':
+      return { variant: 'ok', label: t('browser.stateReady') }
+    case 'opening':
+      return { variant: 'info', label: t('browser.stateOpening') }
+    case 'closing':
+      return { variant: 'warn', label: t('browser.stateClosing') }
+    case 'quarantined_cleanup_unconfirmed':
+      return { variant: 'err', label: t('browser.stateQuarantined') }
+    case 'closed':
+      return { variant: 'neutral', label: t('browser.stateClosed') }
+  }
+}
 
 export function BrowserCuaSidecar() {
   const { t } = useTranslation()
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const snapshots = useAppStore((s) => s.snapshots)
+  const sidecarTab = useAppStore((s) => s.sidecarTab)
+  const setSidecarTab = useAppStore((s) => s.setSidecarTab)
   const browserUrl = useAppStore((s) => s.browserUrl)
   const setBrowserUrl = useAppStore((s) => s.setBrowserUrl)
   const annotateMode = useAppStore((s) => s.browserAnnotateMode)
@@ -74,6 +107,16 @@ export function BrowserCuaSidecar() {
   const fullWidth = useAppStore((s) => s.sidecarFullWidth)
   const toggleFullWidth = useAppStore((s) => s.toggleSidecarFullWidth)
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
+  const browserLifecycle = useAppStore((s) => s.browserLifecycle)
+  const browserFrame = useAppStore((s) => s.browserFrame)
+  const browserDiagnostics = useAppStore((s) => s.browserDiagnostics)
+  const openBrowserSession = useAppStore((s) => s.openBrowserSession)
+  const closeBrowserSession = useAppStore((s) => s.closeBrowserSession)
+  const navigateBrowser = useAppStore((s) => s.navigateBrowser)
+  const captureBrowserFrame = useAppStore((s) => s.captureBrowserFrame)
+  const refreshBrowserDiagnostics = useAppStore((s) => s.refreshBrowserDiagnostics)
+  const annotateBrowserElement = useAppStore((s) => s.annotateBrowserElement)
+  const dispatchBrowserInput = useAppStore((s) => s.dispatchBrowserInput)
   const attachElementAnnotation = useAppStore((s) => s.attachElementAnnotation)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
   const setActiveView = useAppStore((s) => s.setActiveView)
@@ -86,6 +129,11 @@ export function BrowserCuaSidecar() {
   const clearCuaError = useAppStore((s) => s.clearCuaError)
   const clearLastCuaStopAck = useAppStore((s) => s.clearLastCuaStopAck)
 
+  const workspace = activeSessionId ? (snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const }) : { kind: 'unbound' as const }
+  const isGitRepo = workspace.kind === 'git_repo'
+  const effectiveTab: 'browser' | 'git' = isGitRepo ? sidecarTab : 'browser'
+  const sessionKey = activeSessionId ?? 'sess-browser-default'
+
   const [history, setHistory] = useState<string[]>([browserUrl])
   const [historyIdx, setHistoryIdx] = useState(0)
   const [urlDraft, setUrlDraft] = useState(browserUrl)
@@ -93,10 +141,39 @@ export function BrowserCuaSidecar() {
   const [stoppingCua, setStoppingCua] = useState(false)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [selectedEl, setSelectedEl] = useState<PreviewElement | null>(null)
+  const [pendingDraft, setPendingDraft] = useState<BrowserAnnotationDraft | null>(null)
+  const [pins, setPins] = useState<OverlayPin[]>([])
   const [note, setNote] = useState('')
+  const [pageInputDraft, setPageInputDraft] = useState('')
   const [devTab, setDevTab] = useState<'console' | 'network' | 'elements'>('console')
 
-  const navigate = (raw: string) => {
+  // Lifecycle invariant: open managed browser session on mount/session switch, and ALWAYS
+  // dispatch close_browser_session on unmount or session switch so 0 lingering processes remain.
+  useEffect(() => {
+    void openBrowserSession(sessionKey, { width: 1280, height: 800, dpr_milli: 2000 })
+    return () => {
+      void closeBrowserSession(sessionKey)
+    }
+  }, [sessionKey, openBrowserSession, closeBrowserSession])
+
+  useEffect(() => {
+    if (devToolsOpen) {
+      void refreshBrowserDiagnostics(sessionKey)
+    }
+  }, [devToolsOpen, sessionKey, refreshBrowserDiagnostics])
+
+  const currentFrameId = (): FrameId =>
+    browserFrame?.frame_id ?? {
+      session_id: sessionKey,
+      target_generation: 1,
+      document_epoch: 1,
+      sequence: 1,
+    }
+
+  const viewportWidth = browserFrame?.viewport.width ?? 1280
+  const viewportHeight = browserFrame?.viewport.height ?? 800
+
+  const navigate = async (raw: string) => {
     const nextUrl = raw.trim() || 'http://localhost:1420/demo-app'
     const nextHist = [...history.slice(0, historyIdx + 1), nextUrl]
     setHistory(nextHist)
@@ -104,49 +181,150 @@ export function BrowserCuaSidecar() {
     setBrowserUrl(nextUrl)
     setUrlDraft(nextUrl)
     setLoading(true)
-    setTimeout(() => setLoading(false), 120)
+    try {
+      await navigateBrowser(sessionKey, { kind: 'navigate', url: nextUrl })
+    } finally {
+      setLoading(false)
+    }
   }
 
-  const goBack = () => {
+  const goBack = async () => {
     if (historyIdx <= 0) return
     const next = historyIdx - 1
     setHistoryIdx(next)
     setBrowserUrl(history[next])
     setUrlDraft(history[next])
+    await navigateBrowser(sessionKey, { kind: 'back' })
   }
 
-  const goForward = () => {
+  const goForward = async () => {
     if (historyIdx >= history.length - 1) return
     const next = historyIdx + 1
     setHistoryIdx(next)
     setBrowserUrl(history[next])
     setUrlDraft(history[next])
+    await navigateBrowser(sessionKey, { kind: 'forward' })
   }
 
-  const reload = () => {
+  const reload = async () => {
     setLoading(true)
-    setTimeout(() => setLoading(false), 120)
+    try {
+      await navigateBrowser(sessionKey, { kind: 'reload' })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const recordPinFromDraft = (draft: BrowserAnnotationDraft) => {
+    const b = draft.annotation.bbox
+    setPins((prev) => [
+      ...prev.slice(-8),
+      {
+        id: prev.length + 1,
+        x: draft.page_x,
+        y: draft.page_y,
+        bbox: {
+          x: b.x ?? Math.max(0, draft.page_x - 40),
+          y: b.y ?? Math.max(0, draft.page_y - 16),
+          width: b.width ?? 120,
+          height: b.height ?? 36,
+        },
+        selector: draft.annotation.css_selector,
+      },
+    ])
+  }
+
+  const handleOverlayClick = async (e: React.MouseEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect()
+    const boxW = rect.width > 0 ? rect.width : 400
+    const boxH = rect.height > 0 ? rect.height : 240
+    const relX = rect.width > 0 ? Math.max(0, Math.min(boxW, e.clientX - rect.left)) : 120
+    const relY = rect.height > 0 ? Math.max(0, Math.min(boxH, e.clientY - rect.top)) : 132
+    const point: ImagePoint = {
+      x: Math.round(relX),
+      y: Math.round(relY),
+      width: Math.round(boxW),
+      height: Math.round(boxH),
+    }
+
+    if (annotateMode) {
+      const draft = await annotateBrowserElement(sessionKey, currentFrameId(), point, note)
+      if (draft) {
+        setPendingDraft(draft)
+        setSelectedEl({
+          id: `pin-${draft.timestamp_ms}`,
+          label: draft.name ?? draft.tag,
+          cssSelector: draft.annotation.css_selector,
+          domSnippet: draft.annotation.dom_snippet,
+          bbox: {
+            x: draft.annotation.bbox.x ?? point.x ?? 48,
+            y: draft.annotation.bbox.y ?? point.y ?? 120,
+            width: draft.annotation.bbox.width ?? 180,
+            height: draft.annotation.bbox.height ?? 38,
+          },
+        })
+        setNote('')
+        recordPinFromDraft(draft)
+      }
+    } else {
+      await dispatchBrowserInput(sessionKey, {
+        kind: 'click',
+        frame_id: currentFrameId(),
+        point,
+      })
+    }
+  }
+
+  const handlePreviewElementClick = async (el: PreviewElement) => {
+    const point: ImagePoint = {
+      x: el.bbox.x + Math.round(el.bbox.width / 2),
+      y: el.bbox.y + Math.round(el.bbox.height / 2),
+      width: 400,
+      height: 240,
+    }
+    if (annotateMode) {
+      // Open popover immediately while requesting CDP-backed BrowserAnnotationDraft.
+      setSelectedEl(el)
+      setNote('')
+      const draft = await annotateBrowserElement(sessionKey, currentFrameId(), point, '')
+      if (draft) {
+        setPendingDraft(draft)
+        recordPinFromDraft(draft)
+      }
+    } else {
+      await dispatchBrowserInput(sessionKey, {
+        kind: 'click',
+        frame_id: currentFrameId(),
+        point,
+      })
+    }
   }
 
   const insertAnnotation = () => {
-    if (!selectedEl) return
-    const annotation: ElementAnnotation = {
-      trust: 'untrusted_web_content',
-      url: browserUrl,
-      css_selector: selectedEl.cssSelector,
-      fallback_locator: selectedEl.label,
-      dom_snippet: selectedEl.domSnippet,
-      bbox: selectedEl.bbox,
-      viewport_dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
-      cropped_png_ref: null,
-      user_note: note.trim() || selectedEl.label,
-      document_epoch: 1,
-      frame_seq: 1,
-    }
+    if (!selectedEl && !pendingDraft) return
+    const annotation: ElementAnnotation = pendingDraft
+      ? {
+          ...pendingDraft.annotation,
+          user_note: note.trim() || pendingDraft.annotation.user_note,
+        }
+      : {
+          trust: 'untrusted_web_content',
+          url: browserUrl,
+          css_selector: selectedEl!.cssSelector,
+          fallback_locator: selectedEl!.label,
+          dom_snippet: selectedEl!.domSnippet,
+          bbox: selectedEl!.bbox,
+          viewport_dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+          cropped_png_ref: null,
+          user_note: note.trim() || selectedEl!.label,
+          document_epoch: currentFrameId().document_epoch,
+          frame_seq: currentFrameId().sequence,
+        }
     // Strictly inserts untrusted web reference into View 1 composer; NEVER auto-sends.
     attachElementAnnotation(annotation)
     setActiveView('chat')
     setSelectedEl(null)
+    setPendingDraft(null)
     setNote('')
     setAnnotate(false)
     toastOk(t('browser.annotateInserted'))
@@ -163,8 +341,8 @@ export function BrowserCuaSidecar() {
       viewport_dpr: 1,
       cropped_png_ref: null,
       user_note: summary,
-      document_epoch: 1,
-      frame_seq: 1,
+      document_epoch: currentFrameId().document_epoch,
+      frame_seq: currentFrameId().sequence,
     }
     attachElementAnnotation(annotation)
     insertComposerText(t('browser.diagnosePrefix', { summary }))
@@ -172,21 +350,37 @@ export function BrowserCuaSidecar() {
     toastOk(t('browser.devtoolsSent'))
   }
 
+  const handleCloseSidecar = () => {
+    setSidecarOpen(false)
+  }
+
+  const lifecycleMeta = lifecycleBadgeMeta(browserLifecycle, t)
+  const consoleEntries = browserDiagnostics?.console ?? []
+  const networkEntries = browserDiagnostics?.network ?? []
+
   return (
     <section
       data-slot="browser-sidecar"
       aria-label={t('browser.title')}
       className="flex h-full min-w-0 flex-col bg-page text-ink"
     >
-      {/* Navigation & Toolbar */}
-      <header className="flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-surface px-2.5">
-        <IconButton label={t('browser.back')} size="sm" disabled={historyIdx <= 0} onClick={goBack}>
+      {/* Strict 48px (h-12) minimalist top bar */}
+      <header
+        data-slot="browser-topbar"
+        className="flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-surface px-2.5"
+      >
+        <IconButton label={t('browser.back')} size="sm" disabled={historyIdx <= 0} onClick={() => void goBack()}>
           <Icon name="arrow-left" size={14} />
         </IconButton>
-        <IconButton label={t('browser.forward')} size="sm" disabled={historyIdx >= history.length - 1} onClick={goForward}>
+        <IconButton
+          label={t('browser.forward')}
+          size="sm"
+          disabled={historyIdx >= history.length - 1}
+          onClick={() => void goForward()}
+        >
           <Icon name="arrow-right" size={14} />
         </IconButton>
-        <IconButton label={t('browser.reload')} size="sm" loading={loading} onClick={reload}>
+        <IconButton label={t('browser.reload')} size="sm" loading={loading} onClick={() => void reload()}>
           <Icon name="refresh" size={14} />
         </IconButton>
 
@@ -194,10 +388,11 @@ export function BrowserCuaSidecar() {
           className="min-w-0 flex-1"
           onSubmit={(e) => {
             e.preventDefault()
-            navigate(urlDraft)
+            void navigate(urlDraft)
           }}
         >
           <Input
+            data-browser-url-input
             aria-label={t('browser.urlPlaceholder')}
             value={urlDraft}
             onChange={(e) => setUrlDraft(e.target.value)}
@@ -239,11 +434,34 @@ export function BrowserCuaSidecar() {
           label={t('common.close')}
           action="toggleBrowserSidecar"
           size="sm"
-          onClick={() => setSidecarOpen(false)}
+          data-browser-close-btn
+          onClick={handleCloseSidecar}
         >
           <Icon name="close" size={14} />
         </IconButton>
       </header>
+
+      {/* Optional View 4 tab switcher — 100% hidden unless workspace.kind === 'git_repo' */}
+      {isGitRepo && (
+        <div
+          data-slot="sidecar-mode-bar"
+          className="flex shrink-0 items-center justify-between border-b border-line-soft bg-page px-3 py-1.5"
+        >
+          <Segmented
+            value={effectiveTab}
+            onValueChange={(v) => setSidecarTab(v === 'git' ? 'git' : 'browser')}
+            aria-label={t('browser.title')}
+          >
+            <SegmentedItem value="browser" data-sidecar-tab="browser">
+              {t('browser.tabBrowser')}
+            </SegmentedItem>
+            <SegmentedItem value="git" data-sidecar-tab="git">
+              {t('browser.tabGit')}
+            </SegmentedItem>
+          </Segmented>
+          <span className="truncate font-mono text-[11px] text-ink-3">{workspace.display_name}</span>
+        </div>
+      )}
 
       {/* Sidecar Non-Preemptive CUA Status & Four-State Emergency Stop Receipt (P1-4 exclusive CUA host when open) */}
       {((cuaSnapshot && cuaSnapshot.state !== 'idle') || lastCuaStopAck || cuaError) && (
@@ -360,197 +578,356 @@ export function BrowserCuaSidecar() {
         </div>
       )}
 
-      {/* Canvas area */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-auto p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2">
-          <span className="flex items-center gap-1.5">
-            <Icon name="web" size={14} className="text-ink-3" />
-            {t('browser.demoBanner')}
-          </span>
-          {annotateMode && <Badge variant="info">{t('browser.annotateActive')}</Badge>}
+      {effectiveTab === 'git' && isGitRepo ? (
+        <div className="min-h-0 flex-1 overflow-auto p-4">
+          <WorktreeGitHubPanel workspace={workspace} />
         </div>
-
-        {annotateMode && (
-          <p className="mb-3 text-[12px] text-accent-ink">{t('browser.annotateHint')}</p>
-        )}
-
-        <Card className="relative flex flex-col gap-3 p-4" data-browser-canvas>
-          <div className="flex items-center justify-between border-b border-line-soft pb-2">
-            <span className="font-mono text-[11.5px] text-ink-3">{browserUrl}</span>
-            <Badge variant="line" data-browser-preview-badge>
-              {t('browser.previewBadge')}
-            </Badge>
-          </div>
-
-          {PREVIEW_ELEMENTS.map((el) => {
-            const isHovered = annotateMode && hoveredId === el.id
-            const isSelected = selectedEl?.id === el.id
-            return (
-              <button
-                key={el.id}
-                type="button"
-                data-preview-element={el.id}
-                onMouseEnter={() => setHoveredId(el.id)}
-                onMouseLeave={() => setHoveredId((prev) => (prev === el.id ? null : prev))}
-                onClick={() => {
-                  if (annotateMode) {
-                    setSelectedEl(el)
-                    setNote('')
-                  }
-                }}
-                className={[
-                  'hx-focus flex flex-col items-start gap-1 rounded-[var(--r-sm)] bg-canvas px-3 py-2.5 text-left transition-colors',
-                  annotateMode ? 'cursor-crosshair' : 'cursor-default',
-                  isHovered || isSelected ? 'ring-2 ring-primary' : 'ring-1 ring-line',
-                ].join(' ')}
-              >
-                <span className="text-[13px] font-medium text-ink">{el.label}</span>
-                <code className="font-mono text-[11.5px] text-ink-3">{el.cssSelector}</code>
-              </button>
-            )
-          })}
-
-          {annotateMode && selectedEl && (
-            <div
-              data-slot="annotate-popover"
-              className="mt-2 flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-overlay)]"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <Badge variant="warn">{t('chat.untrustedBadge')}</Badge>
-                <span className="truncate font-mono text-[11.5px] text-ink-2">{selectedEl.cssSelector}</span>
-              </div>
-              <pre className="overflow-x-auto rounded-[var(--r-xs)] bg-inset p-2 font-mono text-[11px] text-ink-2">
-                {selectedEl.domSnippet}
-              </pre>
-              <Input
-                autoFocus
-                data-annotate-note-input
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                onKeyDown={(e) => {
-                  if (isComposingEvent(e)) return
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    insertAnnotation()
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    setSelectedEl(null)
-                    setNote('')
-                  }
-                }}
-                placeholder={t('browser.annotateNotePlaceholder')}
-                aria-label={t('browser.annotateNotePlaceholder')}
-              />
-              <div className="flex justify-end gap-2">
-                <Button size="xs" variant="ghost" onClick={() => setSelectedEl(null)}>
-                  {t('common.cancel')}
-                </Button>
-                <Button size="xs" variant="primary" data-annotate-insert onClick={insertAnnotation}>
-                  {t('browser.annotateInsert')}
+      ) : (
+        <>
+          {/* Browser Frame & Host-Side Transparent SVG Overlay */}
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-auto p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2">
+              <span className="flex items-center gap-1.5">
+                <Icon name="web" size={14} className="text-ink-3" />
+                <Badge variant={lifecycleMeta.variant} data-browser-lifecycle={browserLifecycle}>
+                  {lifecycleMeta.label}
+                </Badge>
+                {browserFrame && (
+                  <span className="font-mono text-[11px] text-ink-3 tabular-nums" data-browser-frame-meta>
+                    {t('browser.frameInfo', {
+                      width: viewportWidth,
+                      height: viewportHeight,
+                      seq: browserFrame.frame_id.sequence,
+                    })}
+                  </span>
+                )}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {annotateMode && <Badge variant="info">{t('browser.annotateActive')}</Badge>}
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  data-browser-capture-btn
+                  onClick={() => void captureBrowserFrame(sessionKey)}
+                >
+                  <Icon name="refresh" size={11} />
+                  {t('browser.captureFrame')}
                 </Button>
               </div>
             </div>
-          )}
-        </Card>
-      </div>
 
-      {/* DevTools Drawer */}
-      {devToolsOpen && (
-        <div
-          data-slot="browser-devtools"
-          className="flex min-h-[180px] max-h-[42%] shrink-0 flex-col border-t border-line bg-surface"
-        >
-          <div className="flex items-center justify-between border-b border-line-soft px-3 py-1.5">
-            <Segmented
-              value={devTab}
-              onValueChange={(v) => setDevTab(v as 'console' | 'network' | 'elements')}
-              aria-label={t('browser.devtools')}
-            >
-              <SegmentedItem value="console">{t('browser.devtoolsConsole')}</SegmentedItem>
-              <SegmentedItem value="network">{t('browser.devtoolsNetwork')}</SegmentedItem>
-              <SegmentedItem value="elements">{t('browser.devtoolsElements')}</SegmentedItem>
-            </Segmented>
-            <IconButton label={t('common.close')} size="sm" onClick={toggleDevTools}>
-              <Icon name="close" size={14} />
-            </IconButton>
-          </div>
+            {annotateMode && (
+              <p className="mb-3 text-[12px] text-accent-ink">{t('browser.overlayHint')}</p>
+            )}
 
-          <div className="flex-1 overflow-auto p-2.5 font-mono text-[12px]">
-            {devTab === 'console' && (
-              <div className="flex flex-col gap-2">
-                {DEMO_CONSOLE_LOGS.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className="flex items-start justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
-                  >
-                    <span className={entry.level === 'error' ? 'text-red-ink' : 'text-orange-ink'}>
-                      [{entry.level}] {entry.text}
+            <Card className="relative flex flex-col gap-3 p-4" data-browser-canvas>
+              <div className="flex items-center justify-between border-b border-line-soft pb-2">
+                <span className="truncate font-mono text-[11.5px] text-ink-3">
+                  {browserFrame?.origin ?? browserUrl}
+                </span>
+                <Badge variant="line" data-browser-preview-badge>
+                  {t('browser.previewBadge')}
+                </Badge>
+              </div>
+
+              {/* Captured Browser Frame Surface + Host-Side Transparent CSP-Immune SVG Overlay */}
+              <div className="relative rounded-[var(--r-sm)] bg-canvas p-3 ring-1 ring-line">
+                <div className="flex flex-col gap-2.5">
+                  {PREVIEW_ELEMENTS.map((el) => {
+                    const isHovered = annotateMode && hoveredId === el.id
+                    const isSelected = selectedEl?.id === el.id
+                    return (
+                      <button
+                        key={el.id}
+                        type="button"
+                        data-preview-element={el.id}
+                        onMouseEnter={() => setHoveredId(el.id)}
+                        onMouseLeave={() => setHoveredId((prev) => (prev === el.id ? null : prev))}
+                        onClick={() => void handlePreviewElementClick(el)}
+                        className={[
+                          'hx-focus relative z-10 flex flex-col items-start gap-1 rounded-[var(--r-sm)] bg-surface px-3 py-2 text-left transition-colors',
+                          annotateMode ? 'cursor-crosshair' : 'cursor-pointer',
+                          isHovered || isSelected ? 'ring-2 ring-primary' : 'ring-1 ring-line',
+                        ].join(' ')}
+                      >
+                        <span className="text-[13px] font-medium text-ink">{el.label}</span>
+                        <code className="font-mono text-[11.5px] text-ink-3">{el.cssSelector}</code>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                {/* Transparent Host-Side SVG Annotation Overlay (CSP-immune; renders bounding boxes & numbered pins) */}
+                <svg
+                  data-slot="browser-overlay"
+                  data-annotate-active={annotateMode ? 'true' : 'false'}
+                  viewBox="0 0 400 240"
+                  role="img"
+                  aria-label={t('browser.overlayHint')}
+                  onClick={(e) => void handleOverlayClick(e)}
+                  className={[
+                    'absolute inset-0 h-full w-full rounded-[var(--r-sm)]',
+                    annotateMode ? 'z-20 cursor-crosshair' : 'z-0 pointer-events-auto cursor-pointer',
+                  ].join(' ')}
+                >
+                  {PREVIEW_ELEMENTS.map((el) => (
+                    <rect
+                      key={`box-${el.id}`}
+                      x={el.bbox.x}
+                      y={el.bbox.y}
+                      width={Math.min(el.bbox.width, 340)}
+                      height={el.bbox.height}
+                      rx={6}
+                      fill="none"
+                      stroke="var(--accent)"
+                      strokeOpacity={annotateMode ? 0.55 : 0.12}
+                      strokeWidth={1.5}
+                      strokeDasharray="4 3"
+                    />
+                  ))}
+                  {pins.map((pin) => (
+                    <g key={pin.id} data-overlay-pin={pin.id}>
+                      <rect
+                        x={pin.bbox.x}
+                        y={pin.bbox.y}
+                        width={Math.min(pin.bbox.width, 340)}
+                        height={pin.bbox.height}
+                        rx={6}
+                        fill="var(--accent-tint)"
+                        fillOpacity={0.35}
+                        stroke="var(--accent)"
+                        strokeWidth={2}
+                      />
+                      <circle cx={pin.x} cy={pin.y} r={10} fill="var(--accent-strong)" />
+                      <text
+                        x={pin.x}
+                        y={pin.y + 3.5}
+                        textAnchor="middle"
+                        fontSize={10}
+                        fontWeight={600}
+                        fill="white"
+                      >
+                        {pin.id}
+                      </text>
+                    </g>
+                  ))}
+                </svg>
+              </div>
+
+              {/* Interactive text input dispatch (active when not annotating) */}
+              {!annotateMode && (
+                <form
+                  className="flex items-center gap-1.5"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const text = pageInputDraft.trim()
+                    if (!text) return
+                    void dispatchBrowserInput(sessionKey, {
+                      kind: 'insert_text',
+                      frame_id: currentFrameId(),
+                      text,
+                    })
+                    setPageInputDraft('')
+                  }}
+                >
+                  <Input
+                    data-browser-text-input
+                    value={pageInputDraft}
+                    onChange={(e) => setPageInputDraft(e.target.value)}
+                    placeholder={t('browser.inputPlaceholder')}
+                    aria-label={t('browser.inputPlaceholder')}
+                    className="h-7 flex-1 text-[12px]"
+                  />
+                  <Button size="xs" type="submit" disabled={!pageInputDraft.trim()} data-browser-text-submit>
+                    {t('browser.sendInput')}
+                  </Button>
+                </form>
+              )}
+
+              {annotateMode && (selectedEl || pendingDraft) && (
+                <div
+                  data-slot="annotate-popover"
+                  className="mt-2 flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-overlay)]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <Badge variant="warn">{t('chat.untrustedBadge')}</Badge>
+                    <span className="truncate font-mono text-[11.5px] text-ink-2">
+                      {pendingDraft?.annotation.css_selector ?? selectedEl?.cssSelector}
                     </span>
-                    <Button
-                      size="xs"
-                      data-devtools-send={entry.id}
-                      onClick={() =>
-                        sendDevToolsToAgent(entry.text, 'console', entry.text)
+                  </div>
+                  <pre className="overflow-x-auto rounded-[var(--r-xs)] bg-inset p-2 font-mono text-[11px] text-ink-2">
+                    {pendingDraft?.annotation.dom_snippet ?? selectedEl?.domSnippet}
+                  </pre>
+                  <Input
+                    autoFocus
+                    data-annotate-note-input
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (isComposingEvent(e)) return
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault()
+                        insertAnnotation()
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setSelectedEl(null)
+                        setPendingDraft(null)
+                        setNote('')
                       }
-                    >
-                      {t('browser.sendToAgent')}
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {devTab === 'network' && (
-              <div className="flex flex-col gap-2">
-                {DEMO_NETWORK_ROWS.map((req) => (
-                  <div
-                    key={req.id}
-                    className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
-                  >
-                    <div className="flex items-center gap-2">
-                      <Badge variant={req.status >= 400 ? 'err' : 'ok'}>{req.status}</Badge>
-                      <span className="text-ink">{req.method}</span>
-                      <span className="text-ink-2">{req.url}</span>
-                      <span className="text-ink-3 tabular-nums">{req.durationMs}ms</span>
-                    </div>
+                    }}
+                    placeholder={t('browser.annotateNotePlaceholder')}
+                    aria-label={t('browser.annotateNotePlaceholder')}
+                  />
+                  <div className="flex justify-end gap-2">
                     <Button
                       size="xs"
-                      onClick={() =>
-                        sendDevToolsToAgent(
-                          `${req.method} ${req.url} returned HTTP ${req.status}`,
-                          `network:${req.url}`,
-                          `${req.method} ${req.url} -> ${req.status} (${req.durationMs}ms)`,
-                        )
-                      }
+                      variant="ghost"
+                      onClick={() => {
+                        setSelectedEl(null)
+                        setPendingDraft(null)
+                      }}
                     >
-                      {t('browser.sendToAgent')}
+                      {t('common.cancel')}
+                    </Button>
+                    <Button size="xs" variant="primary" data-annotate-insert onClick={insertAnnotation}>
+                      {t('browser.annotateInsert')}
                     </Button>
                   </div>
-                ))}
-              </div>
-            )}
-
-            {devTab === 'elements' && (
-              <div className="flex flex-col gap-2">
-                {PREVIEW_ELEMENTS.map((el) => (
-                  <div
-                    key={el.id}
-                    className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
-                  >
-                    <span className="truncate text-ink-2">{el.domSnippet}</span>
-                    <Button
-                      size="xs"
-                      onClick={() => sendDevToolsToAgent(el.label, el.cssSelector, el.domSnippet)}
-                    >
-                      {t('browser.sendToAgent')}
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            )}
+                </div>
+              )}
+            </Card>
           </div>
-        </div>
+
+          {/* Live Diagnostics Drawer (backed by get_browser_diagnostics) */}
+          {devToolsOpen && (
+            <div
+              data-slot="browser-devtools"
+              className="flex min-h-[180px] max-h-[42%] shrink-0 flex-col border-t border-line bg-surface"
+            >
+              <div className="flex items-center justify-between border-b border-line-soft px-3 py-1.5">
+                <Segmented
+                  value={devTab}
+                  onValueChange={(v) => setDevTab(v as 'console' | 'network' | 'elements')}
+                  aria-label={t('browser.devtools')}
+                >
+                  <SegmentedItem value="console">{t('browser.devtoolsConsole')}</SegmentedItem>
+                  <SegmentedItem value="network">{t('browser.devtoolsNetwork')}</SegmentedItem>
+                  <SegmentedItem value="elements">{t('browser.devtoolsElements')}</SegmentedItem>
+                </Segmented>
+                <div className="flex items-center gap-1">
+                  <IconButton
+                    label={t('common.refresh')}
+                    size="sm"
+                    onClick={() => void refreshBrowserDiagnostics(sessionKey)}
+                  >
+                    <Icon name="refresh" size={13} />
+                  </IconButton>
+                  <IconButton label={t('common.close')} size="sm" onClick={toggleDevTools}>
+                    <Icon name="close" size={14} />
+                  </IconButton>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-auto p-2.5 font-mono text-[12px]">
+                {devTab === 'console' && (
+                  <div className="flex flex-col gap-2">
+                    {consoleEntries.length === 0 ? (
+                      <div className="py-3 text-center font-sans text-[12px] text-ink-3">
+                        {t('browser.diagnosticsEmpty')}
+                      </div>
+                    ) : (
+                      consoleEntries.map((entry, idx) => {
+                        const rowId = `c${idx + 1}`
+                        return (
+                          <div
+                            key={`${rowId}-${entry.timestamp_ms}`}
+                            data-console-entry={rowId}
+                            className="flex items-start justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <span className={entry.level === 'error' ? 'text-red-ink' : 'text-orange-ink'}>
+                                [{entry.level}] {entry.text}
+                              </span>
+                            </div>
+                            <Button
+                              size="xs"
+                              data-devtools-send={rowId}
+                              onClick={() => sendDevToolsToAgent(entry.text, 'console', entry.text)}
+                            >
+                              {t('browser.sendToAgent')}
+                            </Button>
+                          </div>
+                        )
+                      })
+                    )}
+                  </div>
+                )}
+
+                {devTab === 'network' && (
+                  <div className="flex flex-col gap-2">
+                    {networkEntries.length === 0 ? (
+                      <div className="py-3 text-center font-sans text-[12px] text-ink-3">
+                        {t('browser.diagnosticsEmpty')}
+                      </div>
+                    ) : (
+                      networkEntries.map((req) => (
+                        <div
+                          key={req.request_id}
+                          data-network-entry={req.request_id}
+                          className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-2">
+                            <Badge variant={(req.status ?? 0) >= 400 || req.failed_error ? 'err' : 'ok'}>
+                              {req.status ?? 'ERR'}
+                            </Badge>
+                            <span className="text-ink">{req.method}</span>
+                            <span className="truncate text-ink-2">{req.origin}</span>
+                            {req.elapsed_ms != null && (
+                              <span className="text-ink-3 tabular-nums">{req.elapsed_ms}ms</span>
+                            )}
+                          </div>
+                          <Button
+                            size="xs"
+                            data-devtools-network-send={req.request_id}
+                            onClick={() =>
+                              sendDevToolsToAgent(
+                                `${req.method} ${req.origin} (${req.status ?? req.failed_error ?? 'err'})`,
+                                `network:${req.request_id}`,
+                                `${req.method} ${req.origin} -> ${req.status ?? req.failed_error ?? 'err'}`,
+                              )
+                            }
+                          >
+                            {t('browser.sendToAgent')}
+                          </Button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {devTab === 'elements' && (
+                  <div className="flex flex-col gap-2">
+                    {PREVIEW_ELEMENTS.map((el) => (
+                      <div
+                        key={el.id}
+                        className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
+                      >
+                        <span className="truncate text-ink-2">{el.domSnippet}</span>
+                        <Button
+                          size="xs"
+                          onClick={() => sendDevToolsToAgent(el.label, el.cssSelector, el.domSnippet)}
+                        >
+                          {t('browser.sendToAgent')}
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </>
       )}
     </section>
   )

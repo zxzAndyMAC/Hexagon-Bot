@@ -16,13 +16,16 @@ import type {
   BackendUiSubBadge,
   InstallGuidePlan,
   InstallationState,
+  McpServerState,
   ProtocolError,
   ProtocolState,
+  SkillScope,
   UsageAttributionDimension,
   UsageWindow,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
+import { formatBytes } from '@/lib/formatBytes'
 import { iconKeyForBackend } from '@/providerIcons'
 import { Icon, type IconName } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
@@ -169,6 +172,35 @@ function guideSummaryCopy(backend: AgentBackendStatus, t: (k: string) => string)
   return t('engines.guideDescCliAuth')
 }
 
+function mcpStateMeta(
+  state: McpServerState,
+  t: (k: string) => string,
+): { variant: 'ok' | 'info' | 'warn' | 'err' | 'neutral'; dot: 'on' | 'info' | 'warn' | 'err' | 'off'; label: string } {
+  switch (state.kind) {
+    case 'dormant':
+      return { variant: 'neutral', dot: 'off', label: t('mcp.stateDormant') }
+    case 'starting':
+      return { variant: 'info', dot: 'info', label: t('mcp.stateStarting') }
+    case 'warm':
+      return { variant: 'ok', dot: 'on', label: t('mcp.stateWarm') }
+    case 'draining':
+      return { variant: 'warn', dot: 'warn', label: t('mcp.stateDraining') }
+    case 'tripped':
+      return { variant: 'err', dot: 'err', label: t('mcp.stateTripped') }
+  }
+}
+
+function skillScopeLabel(scope: SkillScope, t: (k: string) => string): string {
+  switch (scope.kind) {
+    case 'global':
+      return t('skills.scopeGlobal')
+    case 'workspace':
+      return t('skills.scopeWorkspace')
+    case 'bot':
+      return t('skills.scopeBot')
+  }
+}
+
 function triggerFileDownload(filename: string, mimeType: string, content: string): void {
   if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
     return
@@ -200,6 +232,12 @@ export function EnginesUsageView() {
   const exportUsageReport = useAppStore((s) => s.exportUsageReport)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const selectSession = useAppStore((s) => s.selectSession)
+  const mcpServers = useAppStore((s) => s.mcpServers)
+  const mcpControllingId = useAppStore((s) => s.mcpControllingId)
+  const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
+  const controlMcpServer = useAppStore((s) => s.controlMcpServer)
+  const skillManifests = useAppStore((s) => s.skillManifests)
+  const refreshSkills = useAppStore((s) => s.refreshSkills)
 
   const [guideTarget, setGuideTarget] = useState<AgentBackendStatus | null>(null)
   const [installPlan, setInstallPlan] = useState<InstallGuidePlan | null>(null)
@@ -949,6 +987,155 @@ export function EnginesUsageView() {
                 </table>
               ) : (
                 <Empty icon="chart-column" title={t('engines.usageEmpty')} />
+              )}
+            </CardContent>
+          </Card>
+        </section>
+
+        {/* SECONDARY SECTION: D18/D19 Centralized MCP Multiplexer & Global Skills Index */}
+        <section
+          id="mcp-skills-section"
+          data-slot="mcp-skills-section"
+          aria-label={t('mcp.sectionTitle')}
+          className="flex flex-col gap-4 border-t border-line pt-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-[18px] font-semibold tracking-[-.01em] text-ink">
+                {t('mcp.sectionTitle')}
+              </h2>
+              <p className="text-[12px] text-ink-3">{t('mcp.sectionSubtitle')}</p>
+            </div>
+            <Button
+              size="xs"
+              variant="default"
+              data-mcp-refresh-btn
+              onClick={() => {
+                void refreshMcpServers(null)
+                void refreshSkills(null, null)
+              }}
+            >
+              <Icon name="refresh" size={12} />
+              {t('common.refresh')}
+            </Button>
+          </div>
+
+          {mcpServers.length === 0 ? (
+            <Empty icon="plug" title={t('mcp.empty')} />
+          ) : (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2" data-slot="mcp-server-grid">
+              {mcpServers.map((srv) => {
+                const st = mcpStateMeta(srv.state, t)
+                const busy = mcpControllingId === srv.server_id
+                const idleSecs =
+                  srv.scale_to_zero_remaining_ms != null
+                    ? Math.max(0, Math.ceil(srv.scale_to_zero_remaining_ms / 1000))
+                    : null
+                return (
+                  <Card
+                    key={srv.server_id}
+                    data-mcp-server-card={srv.server_id}
+                    data-mcp-state={srv.state.kind}
+                    className="flex flex-col gap-2.5 p-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Icon name="plug" size={15} className="shrink-0 text-ink-2" />
+                        <span className="truncate text-[13.5px] font-semibold text-ink">{srv.name}</span>
+                      </div>
+                      <Badge variant={st.variant} data-mcp-status-badge={srv.state.kind}>
+                        <Dot tone={st.dot} pulse={srv.state.kind === 'starting' || srv.state.kind === 'draining'} />
+                        {st.label}
+                      </Badge>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-2">
+                      <Badge variant="line" data-mcp-tool-count>
+                        {t('mcp.cachedTools', { count: srv.cached_tool_count })}
+                      </Badge>
+                      <span className="font-mono tabular-nums" data-mcp-rss>
+                        {t('mcp.rssMemory', {
+                          used: formatBytes(srv.observed_rss_bytes),
+                          max: formatBytes(srv.max_rss_bytes),
+                        })}
+                      </span>
+                      {idleSecs != null && (
+                        <span className="font-mono text-ink-3 tabular-nums" data-mcp-idle-countdown>
+                          {t('mcp.idleCountdown', { seconds: idleSecs })}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <Button
+                        size="xs"
+                        variant={srv.state.kind === 'dormant' || srv.state.kind === 'tripped' ? 'primary' : 'default'}
+                        loading={busy}
+                        disabled={busy || srv.state.kind === 'warm' || srv.state.kind === 'starting'}
+                        data-mcp-start-btn={srv.server_id}
+                        onClick={() => void controlMcpServer(srv.server_id, { kind: 'wake' })}
+                      >
+                        {t('mcp.actionStart')}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="default"
+                        loading={busy}
+                        disabled={busy || (!srv.enabled && srv.state.kind === 'dormant')}
+                        data-mcp-stop-btn={srv.server_id}
+                        onClick={() => void controlMcpServer(srv.server_id, { kind: 'disable' })}
+                      >
+                        {t('mcp.actionStop')}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        loading={busy}
+                        disabled={busy || srv.state.kind === 'dormant'}
+                        data-mcp-reclaim-btn={srv.server_id}
+                        onClick={() => void controlMcpServer(srv.server_id, { kind: 'reclaim' })}
+                      >
+                        {t('mcp.actionReclaim')}
+                      </Button>
+                    </div>
+                  </Card>
+                )
+              })}
+            </div>
+          )}
+
+          {/* Global / Workspace Skills Catalog */}
+          <Card data-slot="skills-catalog-card">
+            <CardHeader className="pb-2">
+              <CardTitle>{t('skills.sectionTitle')}</CardTitle>
+              <p className="text-[12px] text-ink-3">{t('skills.sectionSubtitle')}</p>
+            </CardHeader>
+            <CardContent>
+              {skillManifests.length === 0 ? (
+                <div className="rounded-[var(--r-sm)] bg-inset px-3 py-3 text-center text-[12px] text-ink-3">
+                  {t('skills.empty')}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 md:grid-cols-2" data-slot="skills-catalog-list">
+                  {skillManifests.map((sk) => (
+                    <div
+                      key={`${sk.name}-${sk.content_digest}`}
+                      data-skill-manifest={sk.name}
+                      className="flex flex-col gap-1 rounded-[var(--r-sm)] bg-inset px-3 py-2.5 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[12.5px] font-medium text-ink">{sk.name}</span>
+                        <div className="flex items-center gap-1">
+                          {sk.slash_command && (
+                            <Badge variant="info">{sk.slash_command.command}</Badge>
+                          )}
+                          <Badge variant="line">{skillScopeLabel(sk.scope, t)}</Badge>
+                        </div>
+                      </div>
+                      <p className="text-[12px] text-ink-2">{sk.trigger_description}</p>
+                    </div>
+                  ))}
+                </div>
               )}
             </CardContent>
           </Card>

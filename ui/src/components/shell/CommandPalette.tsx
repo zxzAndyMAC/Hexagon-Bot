@@ -20,6 +20,7 @@ export function CommandPalette() {
   const toggleFocusMode = useAppStore((s) => s.toggleFocusMode)
   const setThemePref = useAppStore((s) => s.setThemePref)
   const sessions = useAppStore((s) => s.sessions)
+  const snapshots = useAppStore((s) => s.snapshots)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const selectSession = useAppStore((s) => s.selectSession)
   const bots = useAppStore((s) => s.bots)
@@ -29,6 +30,23 @@ export function CommandPalette() {
   const exportDebugBundle = useAppStore((s) => s.exportDebugBundle)
   const probeAllBackends = useAppStore((s) => s.probeAllBackends)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
+  const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
+  const setSidecarTab = useAppStore((s) => s.setSidecarTab)
+  const requestWorkspacePopoverOpen = useAppStore((s) => s.requestWorkspacePopoverOpen)
+  const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
+  const refreshSkills = useAppStore((s) => s.refreshSkills)
+  const ptyDrawerOpen = useAppStore((s) => s.ptyDrawerOpen)
+  const ptySession = useAppStore((s) => s.ptySession)
+  const setPtyDrawerOpen = useAppStore((s) => s.setPtyDrawerOpen)
+  const startPtySession = useAppStore((s) => s.startPtySession)
+  const refreshUpgradeStatus = useAppStore((s) => s.refreshUpgradeStatus)
+  const refreshRecoveryCheckpoints = useAppStore((s) => s.refreshRecoveryCheckpoints)
+  const pushToast = useAppStore((s) => s.pushToast)
+
+  const activeWorkspace = activeSessionId
+    ? (snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const })
+    : { kind: 'unbound' as const }
+  const isGitRepo = activeWorkspace.kind === 'git_repo'
 
   const run = (fn: () => void) => {
     setOpen(false)
@@ -136,10 +154,110 @@ export function CommandPalette() {
                 <Icon name="export" size={14} className="text-ink-2" />
                 <span className="flex-1">{t('palette.cmdExportDebug')}</span>
               </CommandItem>
-              <CommandItem onSelect={() => run(toggleBrowserSidecar)}>
+              <CommandItem
+                data-cmd-open-browser
+                keywords={['browser', 'cua', 'annotate', 'sidecar', 'devtools']}
+                onSelect={() =>
+                  run(() => {
+                    setSidecarTab('browser')
+                    toggleBrowserSidecar()
+                  })
+                }
+              >
                 <Icon name="web" size={14} className="text-ink-2" />
-                <span className="flex-1">{t('keys.toggleBrowserSidecar')}</span>
+                <span className="flex-1">{t('palette.cmdOpenBrowser')}</span>
                 <ShortcutKbd binding={bindingFor('toggleBrowserSidecar')} />
+              </CommandItem>
+              <CommandItem
+                data-cmd-switch-worktree
+                keywords={['git', 'worktree', 'branch', 'switch', 'create']}
+                onSelect={() =>
+                  run(() => {
+                    if (isGitRepo) {
+                      requestWorkspacePopoverOpen()
+                    } else {
+                      pushToast({ tone: 'info', text: t('palette.gitRequiredHint') })
+                      requestWorkspacePopoverOpen()
+                    }
+                  })
+                }
+              >
+                <Icon name="branch" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdSwitchWorktree')}</span>
+              </CommandItem>
+              <CommandItem
+                data-cmd-view-github
+                keywords={['github', 'pr', 'pull request', 'checks', 'ci', 'git']}
+                onSelect={() =>
+                  run(() => {
+                    if (isGitRepo) {
+                      setSidecarTab('git')
+                      setSidecarOpen(true)
+                    } else {
+                      pushToast({ tone: 'info', text: t('palette.gitRequiredHint') })
+                      requestWorkspacePopoverOpen()
+                    }
+                  })
+                }
+              >
+                <Icon name="diff" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdViewGitHub')}</span>
+              </CommandItem>
+              <CommandItem
+                data-cmd-manage-mcp-skills
+                keywords={['mcp', 'skills', 'servers', 'tools', 'multiplexer']}
+                onSelect={() =>
+                  run(() => {
+                    setActiveView('usage')
+                    void refreshMcpServers(null)
+                    void refreshSkills(null, null)
+                    setTimeout(() => {
+                      document.getElementById('mcp-skills-section')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+                    }, 0)
+                  })
+                }
+              >
+                <Icon name="plug" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdManageMcpSkills')}</span>
+              </CommandItem>
+              <CommandItem
+                data-cmd-open-pty
+                keywords={['terminal', 'pty', 'shell', 'console', 'osc']}
+                onSelect={() =>
+                  run(() => {
+                    if (ptyDrawerOpen) {
+                      setPtyDrawerOpen(false)
+                    } else if (!ptySession || ptySession.state !== 'running') {
+                      void startPtySession({ cols: 100, rows: 24 })
+                    } else {
+                      setPtyDrawerOpen(true)
+                    }
+                  })
+                }
+              >
+                <Icon name="terminal" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdOpenPty')}</span>
+              </CommandItem>
+              <CommandItem
+                data-cmd-check-updates-recovery
+                keywords={['update', 'upgrade', 'version', 'recovery', 'checkpoint', 'restart']}
+                onSelect={() =>
+                  run(() => {
+                    void Promise.all([refreshUpgradeStatus(), refreshRecoveryCheckpoints(false)]).then(([, queue]) => {
+                      const unresolved = (queue?.entries ?? []).filter(
+                        (e) => e.status !== 'completed' && e.status !== 'cancelled' && e.disposition.kind !== 'terminal',
+                      )
+                      if (unresolved.length > 0) {
+                        setSettingsOpen(false)
+                      } else {
+                        setSettingsOpen(true)
+                      }
+                    })
+                  })
+                }
+              >
+                <Icon name="shield" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdCheckUpdatesRecovery')}</span>
               </CommandItem>
               <CommandItem onSelect={() => run(toggleSidebar)}>
                 <Icon name="panel-left" size={14} className="text-ink-2" />
