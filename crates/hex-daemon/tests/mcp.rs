@@ -589,3 +589,215 @@ fn replacing_program_during_resolution_denies_launch() -> Test {
     assert!(c.pid()?.is_none());
     Ok(())
 }
+
+const RECEIPTS: &str = r#"import os,sys,json,time
+for line in sys.stdin:
+ q=json.loads(line)
+ r=dict(jsonrpc="2.0",id=q.get("id"))
+ if q["method"]=="initialize":r["result"]={"capabilities":{}}
+ elif q["method"]=="tools/call":
+  x=q["params"]["arguments"]
+  with open(sys.argv[1],"a") as f:f.write(x+"\n")
+  if x=="disconnect":sys.exit(7)
+  if x in ("hold","successor"):
+   while not os.path.exists(sys.argv[1]+".go"):time.sleep(0.002)
+  if x=="failed":r["error"]={"code":-32603,"message":"not for caller"}
+  elif x=="both":r.update(result=True,error={"code":-32603,"message":"bad"})
+  elif x=="wrong":r.update(result=True,id=q["id"]+1)
+  elif x=="invalid":r["error"]=None
+  elif x!="missing":r["result"]=os.getpid()
+ else:continue
+ print(json.dumps(r),flush=True)
+"#;
+
+fn receipts(path: &std::path::Path) -> Server {
+    let mut s = config();
+    s.workspace = None;
+    s.args = vec![
+        "-I".into(),
+        "-u".into(),
+        "-c".into(),
+        RECEIPTS.into(),
+        path.display().to_string(),
+    ];
+    s
+}
+
+#[test]
+fn delivered_calls_require_a_matching_receipt_even_without_revocation() -> Test {
+    use hex_daemon::Error;
+    for mode in [
+        "disconnect",
+        "wrong",
+        "missing",
+        "invalid",
+        "both",
+        "failed",
+        "ok",
+    ] {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("calls");
+        let db = Store::open(d.path())?;
+        let (gate, a) = host()?;
+        let cfg = receipts(&path);
+        let c = db.mcp(&gate, &a, &cfg)?;
+        c.cache(index())?;
+        assert!(matches!(
+            c.call("unknown", json!("unsent")),
+            Err(Error::Denied)
+        ));
+        assert!(!path.exists());
+        let result = c.call("run", json!(mode));
+        match mode {
+            "failed" => assert!(matches!(result, Err(Error::Stopped))),
+            "ok" => assert_eq!(result?, json!(c.pid()?.ok_or("pid")?)),
+            _ => assert!(
+                matches!(result, Err(Error::OutcomeUnknown)),
+                "{mode} {result:?}"
+            ),
+        }
+        assert_eq!(std::fs::read_to_string(path)?, format!("{mode}\n"));
+    }
+    Ok(())
+}
+
+#[test]
+fn delivered_timeout_is_unknown_and_not_replayed() -> Test {
+    let d = tempfile::tempdir()?;
+    let path = d.path().join("calls");
+    let db = Store::open(d.path())?;
+    let (gate, a) = host()?;
+    let cfg = receipts(&path);
+    let c = db.mcp(&gate, &a, &cfg)?;
+    c.cache(index())?;
+    let result = c.call("run", json!("hold"));
+    assert_eq!(std::fs::read_to_string(path)?, "hold\n");
+    assert!(
+        matches!(result, Err(hex_daemon::Error::OutcomeUnknown)),
+        "{result:?}"
+    );
+    assert!(c.pid()?.is_none());
+    assert!(matches!(c.state()?, McpServerState::Tripped { .. }));
+    Ok(())
+}
+
+#[test]
+fn last_grant_reaped_before_completion_preserves_delivery_and_successor() -> Test {
+    use hex_daemon::{ids::BackendId, store::Target};
+    use std::{
+        sync::{Mutex, mpsc},
+        thread,
+        time::Duration,
+    };
+    // Hold only the old caller's completion timestamp. The monitor can
+    // reap it and a new call can consume its own credit independently.
+    struct Clock {
+        now: AtomicU64,
+        pause: Mutex<Option<thread::ThreadId>>,
+        reached: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Metrics for Clock {
+        fn now_ms(&self) -> u64 {
+            let pause = self
+                .pause
+                .lock()
+                .is_ok_and(|mut id| id.take_if(|v| *v == thread::current().id()).is_some());
+            if pause {
+                let _ = self.reached.send(());
+                if let Ok(rx) = self.release.lock() {
+                    let _ = rx.recv_timeout(Duration::from_secs(8));
+                }
+            }
+            self.now.load(SeqCst)
+        }
+        fn rss(&self, _: u32) -> hex_daemon::Result<u64> {
+            Ok(100)
+        }
+    }
+    for replace in [false, true] {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("calls");
+        let db = Store::open(d.path())?;
+        let (gate, a) = host()?;
+        let b = connection(&gate)?;
+        let cfg = receipts(&path);
+        let bot = db.bot(&[BackendId::fresh()])?;
+        let one = db.session(Target::Direct(bot), None)?;
+        let two = db.session(Target::Direct(bot), None)?;
+        let (reached, wait) = mpsc::channel();
+        let (go, release) = mpsc::channel();
+        let clock = Arc::new(Clock {
+            now: AtomicU64::new(0),
+            pause: Mutex::new(None),
+            reached,
+            release: Mutex::new(release),
+        });
+        db.mcp_metrics(clock.clone(), 1)?;
+        let old = db.shared_mcp(&gate, &a, one, &cfg)?;
+        let peer = db.shared_mcp(&gate, &b, two, &cfg)?;
+        old.cache(index())?;
+        thread::scope(|pool| -> Test {
+            let job = pool.spawn(|| old.call("run", json!("hold")));
+            assert!(until(
+                || std::fs::read_to_string(&path).is_ok_and(|s| s == "hold\n")
+            ));
+            let pid = old.pid()?.ok_or("old pid")?;
+            *clock.pause.lock().map_err(|_| "clock")? = Some(job.thread().id());
+            gate.revoke(&a)?;
+            db.sample_mcp()?;
+            wait.recv_timeout(Duration::from_secs(4))?;
+            assert_eq!(peer.pid()?, None);
+            assert!(matches!(peer.state()?, McpServerState::Tripped { .. }));
+            let next = if replace {
+                clock.now.store(30000, SeqCst);
+                let j = pool.spawn(|| peer.call("run", json!("successor")));
+                assert!(until(
+                    || std::fs::read_to_string(&path).is_ok_and(|s| s == "hold\nsuccessor\n")
+                ));
+                Some((j, peer.pid()?.ok_or("new pid")?))
+            } else {
+                None
+            };
+            go.send(())?;
+            let outcome = job.join().map_err(|_| "old thread")?;
+            if let Some((j, current)) = next {
+                let state = peer.state()?;
+                std::fs::write(path.with_extension("go"), b"")?;
+                assert_ne!(current, pid);
+                assert!(matches!(
+                    state,
+                    McpServerState::Warm {
+                        active_calls: 1,
+                        ..
+                    }
+                ));
+                assert_eq!(j.join().map_err(|_| "new thread")??, json!(current));
+                assert_eq!(peer.pid()?, Some(current));
+                assert!(matches!(
+                    peer.state()?,
+                    McpServerState::Warm {
+                        active_calls: 0,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(peer.pid()?.is_none());
+            }
+            assert_eq!(
+                std::fs::read_to_string(&path)?,
+                if replace {
+                    "hold\nsuccessor\n"
+                } else {
+                    "hold\n"
+                }
+            );
+            assert!(
+                matches!(outcome, Err(hex_daemon::Error::OutcomeUnknown)),
+                "{outcome:?}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

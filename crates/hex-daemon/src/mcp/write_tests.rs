@@ -47,7 +47,7 @@ for line in sys.stdin:
  if q["method"]=="initialize": v={"capabilities":{"tools":{}}}
  elif q["method"]=="tools/call":
   if q["params"]["arguments"]!="peer":
-   open(sys.argv[1],"w").close()
+   with open(sys.argv[1],"a") as out:out.write("call\n")
    if sys.argv[3] in ("sent","reindex"):
     while not os.path.exists(sys.argv[2]):time.sleep(0.002)
   v=os.getpid()
@@ -163,7 +163,7 @@ fn shared_pipe_revocation_at_delivery() -> Test {
         });
         if sent {
             let start = Instant::now();
-            while !marker.exists() {
+            while !fs::read_to_string(&marker).is_ok_and(|text| text == "call\n") {
                 if start.elapsed() > Duration::from_secs(4) {
                     return Err("missing request".into());
                 }
@@ -188,14 +188,17 @@ fn shared_pipe_revocation_at_delivery() -> Test {
         let outcome = job.join().map_err(|_| "thread")?;
         if mode == "retry" {
             assert_eq!(outcome?, pid);
-            assert!(marker.exists());
+            assert_eq!(fs::read_to_string(&marker)?, "call\n");
             return Ok(());
         }
-        assert_eq!(marker.exists(), sent, "late dispatch {mode}");
         if sent {
-            assert!(matches!(outcome, Err(Error::OutcomeUnknown)))
+            assert!(
+                matches!(outcome, Err(Error::OutcomeUnknown)),
+                "{mode} {outcome:?}"
+            );
+        } else {
+            assert!(matches!(outcome, Err(Error::Denied)), "{mode} {outcome:?}");
         }
-        assert!(outcome.is_err(), "{mode}");
         if mode == "publish" || mode == "reindex" {
             peer.cache(index_for_test())?;
         }
@@ -205,6 +208,12 @@ fn shared_pipe_revocation_at_delivery() -> Test {
             assert!(peer.call("run", json!("peer")).is_err());
         } else {
             assert_eq!(peer.call("run", json!("peer"))?, pid);
+        }
+        // A subsequent peer reply drains any prior frames on a live pipe.
+        if sent {
+            assert_eq!(fs::read_to_string(&marker)?, "call\n");
+        } else {
+            assert!(!marker.exists(), "late dispatch {mode}");
         }
         Ok(())
     })

@@ -17,7 +17,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -165,11 +165,19 @@ impl Grant {
             .is_some_and(|g| g.lock().is_ok_and(|v| *v == Some(self.generation)))
     }
 }
+// Only the final atomic pipe write can move Pending to Delivered. A
+// timeout seals the call against a late write even if a monitor has
+// already taken the Worker and is still joining its stdio thread.
+enum Delivery {
+    Pending,
+    Delivered,
+    Closed,
+}
 #[derive(Clone)]
 struct Dispatch {
     grant: Grant,
     revision: Arc<Mutex<u64>>,
-    delivered: Arc<AtomicBool>,
+    delivery: Arc<Mutex<Delivery>>,
     expected: u64,
     binding: Option<Binding>,
     #[cfg(test)]
@@ -240,6 +248,18 @@ impl Entry {
             self.slot()?.stopping = false;
         }
         Ok(())
+    }
+    fn complete(&self, serial: u64, now: LogicalTime, lost: bool) -> Result<()> {
+        let mut slot = self.slot()?;
+        // A reaped generation owes no more credits. Never debit or stop
+        // its replacement, even when the old receiver timed out.
+        if slot.fsm.spawn_count() != serial || slot.running.is_none() {
+            return Ok(());
+        }
+        slot.fsm.step(McpEvent::ToolCallCompleted, now);
+        let retired = if lost { slot.stop(now) } else { None };
+        drop(slot);
+        self.retire(retired)
     }
     fn sample(&self, metrics: &dyn Metrics) -> Result<()> {
         let (pid, serial) = {
@@ -682,7 +702,7 @@ impl Client<'_> {
                 pressure: metrics.clone(),
                 revision: entry.revision.clone(),
                 expected: *entry.revision.lock().map_err(|_| Error::Stopped)?,
-                delivered: Arc::new(AtomicBool::new(false)),
+                delivery: Arc::new(Mutex::new(Delivery::Pending)),
                 binding: self.business.as_ref().map(|(id, b)| Binding {
                     actor: self.store.db.clone(),
                     business: *id,
@@ -750,28 +770,25 @@ impl Client<'_> {
             }
         };
         let reply = rx.recv_timeout(Duration::from_secs(15));
-        let time = now();
-        let mut slot = entry.slot()?;
-        if slot.fsm.spawn_count() != serial || slot.running.is_none() {
-            return Err(Error::Stopped);
-        }
-        slot.fsm.step(McpEvent::ToolCallCompleted, time);
-        let retired = if reply.is_err() {
-            slot.stop(time)
-        } else {
-            None
+        let delivered = {
+            let mut state = receipt.delivery.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(
+                std::mem::replace(&mut *state, Delivery::Closed),
+                Delivery::Delivered
+            )
         };
-        drop(slot);
-        entry.retire(retired)?;
-        if !receipt.live() || self.check().is_err() {
-            // After a complete frame, withdrawal cannot prove nonexecution
-            // and must not disclose a late result to a revoked caller.
-            return Err(if receipt.delivered.load(Ordering::Acquire) {
-                Error::OutcomeUnknown
-            } else {
-                Error::Denied
-            });
+        let cleanup = entry.complete(serial, now(), reply.is_err());
+        // Delivery belongs to this call, independently of whether the
+        // monitor removed its slot. Only a matching, validated and still
+        // authorized response can settle a fully written request.
+        let authorized = self.check().is_ok() && receipt.live();
+        if delivered && (reply.is_err() || !authorized || cleanup.is_err()) {
+            return Err(Error::OutcomeUnknown);
         }
+        if !authorized {
+            return Err(Error::Denied);
+        }
+        cleanup?;
         reply.map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => Error::Timeout,
             _ => Error::Stopped,

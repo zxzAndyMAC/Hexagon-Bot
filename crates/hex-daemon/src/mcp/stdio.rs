@@ -137,9 +137,13 @@ fn deliver(
     if *live != Some(dispatch.grant.generation) || *revision != dispatch.expected {
         return None;
     }
+    let mut delivery = dispatch.delivery.lock().ok()?;
+    if !matches!(*delivery, Delivery::Pending) {
+        return None;
+    }
     let result = input.write(bytes);
     if final_part && matches!(result,Ok(n) if n==bytes.len()) {
-        dispatch.delivered.store(true, Ordering::Release);
+        *delivery = Delivery::Delivered;
     }
     Some(result)
 }
@@ -303,13 +307,28 @@ fn drive(
                     cursor = 0;
                     ready = true;
                 } else {
+                    // An ID alone is not a receipt. A malformed envelope
+                    // loses the channel and cannot establish nonexecution.
+                    let failed = match (v.get("result"), v.get("error")) {
+                        (Some(_), None) => false,
+                        (None, Some(e))
+                            if (e["code"].is_i64() || e["code"].is_u64())
+                                && e["message"].is_string() =>
+                        {
+                            true
+                        }
+                        _ => return Err(Error::Invalid),
+                    };
+                    if v.get("method").is_some() {
+                        return Err(Error::Invalid);
+                    }
                     let tx = pending.remove(&id).ok_or(Error::Invalid)?;
                     let result = if !clean(&v, &guard) {
                         Err(Error::Denied)
-                    } else if v.get("error").is_some() {
+                    } else if failed {
                         Err(Error::Stopped)
                     } else {
-                        v.get_mut("result").map(Value::take).ok_or(Error::Invalid)
+                        Ok(v["result"].take())
                     };
                     let _ = tx.send(result);
                 }
