@@ -938,10 +938,7 @@ async fn guide_deadline_preserves_an_unconfirmed_write_without_replay() -> Test 
                 onboard::supervise(&m.peer, Writer(ack), &mut done, deadline),
                 async {
                     assert_eq!(value(&mut io).await?, "WriteGuide");
-                    assert_eq!(
-                        wire::read(&mut io).await.map_err(|_| "chunk")?,
-                        b"fixture"
-                    );
+                    assert_eq!(wire::read(&mut io).await.map_err(|_| "chunk")?, b"fixture");
                     if let Some(reply) = reply {
                         send(&mut io, &reply).await?;
                         if reply == "Ok" {

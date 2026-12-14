@@ -1,5 +1,7 @@
 # #140 桌面宿主交接
 
+> 以下为 eada42ee 首轮记录。新版 UI、83d8dee daemon、两轴修复、最终产物和运行命令见 [定向复验](W1W-SCOPE-RECHECK.md)。
+
 分支 `w1w/scope-desktop`，基点 `978d45907ad912652896f7e01dab969211d2e1e7`。本地 macOS 26.6.2 arm64，Rust / Cargo 1.98.1，Python 3.12.9 跑 DAG，系统 Python 3.9.6 跑应用夹具，Node 24.18.0。调用签名、返回值和断代行为见 [README](README.md)。
 
 ## 选择与约束

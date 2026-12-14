@@ -4,7 +4,7 @@
 
 主窗使用 WKWebView，页面加载完成才显示。最小宽度 1080 来自交互规范的 240 + 480 + 360，最小高度取 640。菜单栏图标可恢复主窗。`⚠ ⇧⌘.` 提示本次运行出现过热键注册、释放、就绪回执异常或原生急停未获确认。使用 Carbon 单键组合注册，无全局按键监听。Tauri 能力限定本地主 WebView 的七个自定义调用及事件监听、移除监听与拖动。导航、invoke、事件目标均校验主窗、主 WebView 和来源，嵌入模式只接受 `tauri://localhost`。
 
-本票验收记录、独立构建和下一轮人工验证步骤见 [W1W-SCOPE.md](W1W-SCOPE.md)。
+本轮验收、独立构建和下一轮人工验证步骤见 [桌面定向复验](W1W-SCOPE-RECHECK.md)。[首轮交接](W1W-SCOPE.md) 保留为历史记录。
 
 ## 调用约定
 
@@ -70,5 +70,5 @@
 ## 引导与草稿
 
 - `ProbeAllBackends.include_login_shell_path` 原样传递。true 可使用受管 PATH，来源为系统目录、Homebrew、已核验 HOME 下的常见 CLI 安装目录和 nvm、fnm 版本目录。拒绝相对路径与含 PATH 分隔符的 HOME，不加载 shell、用户脚本或继承进程 PATH。探测成功只代表发现候选。
-- `ListBackends`、原生 `StartPtyLogin`、`OpenKeychainPrompt`、`BindBackendCredential` 复用专属连接。生产页面没有受信 PTY 消费者，通用命令在发送前对 `StartPtyLogin` 返回 `unsupported`。Rust 调用 `onboard::login` 须提供原生消费者，显式登录前重新查询，私有 `Inspect/Bind` 只采用匹配原 profile、CLI 类型、签名指纹的唯一候选。原生 `Guide` 仅在原连接收发 1–4096 字节的临时内容与关闭请求，不开放 JS 命令。轮询待续、EOF、描述符错误 `internal` 和拒绝 `unauthorized` 分开处理。消费结束、调用方取消或 5 分钟超时后由宿主发送 `CloseGuide`。半帧中断或关闭未确认时废弃整代连接，断代后的在途写入按未知结果处理。PTY 引用只表示已打开。没有交互终端界面、系统凭据登记、OAuth 实现或预置安装包。仅核对已有私有 Enrollment 引用和指纹，转交 daemon 裁决。登录、安装、登记均不根据退出码或探测状态推断成功。
+- `ListBackends`、原生 `StartPtyLogin`、`OpenKeychainPrompt`、`BindBackendCredential` 复用专属连接。生产页面没有受信 PTY 消费者，通用命令在发送前对 `StartPtyLogin` 返回 `unsupported`。Rust 调用 `onboard::login` 须提供原生消费者，显式登录前重新查询，私有 `Inspect/Bind` 只采用匹配原 profile、CLI 类型、签名指纹的唯一候选。原生 `Guide` 仅在原连接收发 1–4096 字节的临时内容与关闭请求，不开放 JS 命令。轮询待续、EOF、描述符错误 `internal` 和拒绝 `unauthorized` 分开处理。消费结束、调用方取消或 5 分钟超时后由宿主发送 `CloseGuide`。半帧中断或关闭未确认时废弃整代连接，断代后的在途写入按未知结果处理。若总超时时写帧已开始发送且未获有效回执，仍返回 `unknown_side_effect_in_flight`。daemon 的私有 WriteGuide 对短写与拒绝均回 Rejected，不能据此推断零字节已写入，宿主不自动重发。PTY 引用只表示已打开。没有交互终端界面、系统凭据登记、OAuth 实现或预置安装包。仅核对已有私有 Enrollment 引用和指纹，转交 daemon 裁决。登录、安装、登记均不根据退出码或探测状态推断成功。
 - 生产构造器的 `provider` 为 `None`，不带 `--local-composer-v1`，daemon 选择离线模板。无模型配置 UI、环境变量或自动外部执行。获授权提供方和计量接口尚缺。受控测试仅在 Rust 侧注入异步提供方，双工通道不开放到页面。启动时 stdin 继承 socketpair 子端，先发送 32 字节密钥再发四字节大端长度和 JSON `{"type":"ready","version":1,"offline_fallback":true}`。Job 为 `{draft_id,kind,prompt}`，提案只含成员 name/soul、rationale、可选 title。每帧上限 64 KiB，每任务最多 128 帧，生成等候每次 12 秒，传输写限 3 秒。取消命令经独立 UDS，收到匹配的私有 cancel 即释放生成任务并回 cancelled。已终止任务不重复回。失步关闭适配端，在途失败，后续可由 daemon 降级。只有显式 `ConfirmComposeDraft` 才可提交，不从 rationale、后端数量或 ready 推断模型来源。
