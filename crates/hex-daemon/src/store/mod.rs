@@ -1,0 +1,336 @@
+use hex_telemetry::QuotaSnapshot;
+
+#[must_use]
+pub fn is_authoritative(snapshot: &QuotaSnapshot) -> bool {
+    snapshot.authoritative
+}
+pub(crate) mod actor;
+use crate::{Error, Result};
+use actor::Actor;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Store {
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) db: Actor,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fence {
+    pub session: Uuid,
+    pub turn: Uuid,
+    pub bot: Uuid,
+    pub epoch: i64,
+    pub attempt: Uuid,
+    pub backend: Uuid,
+}
+pub enum Target {
+    Direct(Uuid),
+    Group(Uuid),
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub id: Uuid,
+    pub seq: i64,
+    pub attempt: Uuid,
+    pub kind: String,
+    pub body: String,
+}
+
+fn current(db: &Connection, s: Uuid, t: Uuid, b: Uuid) -> Result<Fence> {
+    db.query_row(
+        "SELECT a.id,a.attempt_epoch,a.backend_id FROM turns t JOIN attempts a ON
+                 t.id=a.turn_id AND t.attempt_epoch=a.attempt_epoch WHERE t.session_id=? AND
+                 t.id=? AND t.bot_id=? AND t.status='running' AND a.fenced=0 AND
+                 a.status='running'",
+        params![s, t, b],
+        |r| {
+            Ok(Fence {
+                session: s,
+                turn: t,
+                bot: b,
+                attempt: r.get(0)?,
+                epoch: r.get(1)?,
+                backend: r.get(2)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(Error::Stale)
+}
+pub(crate) fn check(db: &Connection, f: Fence) -> Result<()> {
+    if current(db, f.session, f.turn, f.bot)? != f {
+        return Err(Error::Stale);
+    }
+    Ok(())
+}
+fn emit(db: &Connection, f: Fence, kind: &str, body: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "INSERT INTO canonical_events SELECT ?,?,coalesce(max(seq),0)+1,?,?,? FROM
+                 canonical_events WHERE session_id=? RETURNING seq",
+        params![Uuid::now_v7(), f.session, f.attempt, kind, body, f.session],
+        |r| r.get(0),
+    )?)
+}
+impl Store {
+    pub fn open(root: &Path) -> Result<Self> {
+        let store = Self {
+            root: root.to_path_buf(),
+            db: Actor::open(
+                &root.join("main.sqlite"),
+                *b"HXDB",
+                include_str!("main.sql"),
+            )?,
+        };
+        store.repair_memory()?;
+        Ok(store)
+    }
+    pub fn bot(&self, backends: &[Uuid]) -> Result<Uuid> {
+        if backends.is_empty() || backends.iter().any(|id| id.get_version_num() != 7) {
+            return Err(Error::Invalid);
+        }
+        let slots = backends.to_vec();
+        self.db.write(move |db| {
+            let (bot, chain) = (Uuid::now_v7(), Uuid::now_v7());
+            db.execute("INSERT INTO fallback_chains VALUES(?)", [chain])?;
+            for (i, backend) in slots.into_iter().enumerate() {
+                db.execute(
+                    "INSERT INTO fallback_slots VALUES(?,?,?,?)",
+                    params![Uuid::now_v7(), chain, i as i64, backend],
+                )?;
+            }
+            db.execute("INSERT INTO bots VALUES(?,?)", [bot, chain])?;
+            Ok(bot)
+        })
+    }
+    pub fn session(
+        &self,
+        target: Target,
+        scope: Option<crate::memory::WorkspaceScope>,
+    ) -> Result<Uuid> {
+        self.db.write(move |db| {
+            let (kind, bot, table) = match target {
+                Target::Direct(id) => ("bot", id, "bots"),
+                Target::Group(id) => ("group", id, "groups"),
+            };
+            let id = Uuid::now_v7();
+            if db.execute(
+                &format!("INSERT INTO sessions SELECT ?,?,id,? FROM {table} WHERE id=?"),
+                params![id, kind, scope.and_then(|s| s.id()), bot],
+            )? != 1
+            {
+                return Err(Error::Invalid);
+            }
+            Ok(id)
+        })
+    }
+    pub fn begin(&self, session: Uuid, bot: Uuid) -> Result<Fence> {
+        self.db.write(move |db| {
+            let backend = db.query_row(
+                "SELECT backend_id FROM fallback_slots JOIN bots b ON
+                 b.chain_id=fallback_slots.chain_id JOIN sessions s ON ((s.target_kind='bot'
+                 AND s.target_id=b.id) OR (s.target_kind='group' AND EXISTS(SELECT 1 FROM
+                 group_members WHERE group_id=s.target_id AND bot_id=b.id))) WHERE s.id=?
+                 AND b.id=? AND position=0",
+                params![session, bot],
+                |r| r.get(0),
+            )?;
+            let f = Fence {
+                session,
+                turn: Uuid::now_v7(),
+                bot,
+                epoch: 0,
+                attempt: Uuid::now_v7(),
+                backend,
+            };
+            db.execute(
+                "INSERT INTO turns(id,session_id,bot_id) VALUES(?,?,?)",
+                params![f.turn, session, bot],
+            )?;
+            db.execute(
+                "INSERT INTO attempts(id,turn_id,attempt_epoch,backend_id) VALUES(?,?,0,?)",
+                params![f.attempt, f.turn, backend],
+            )?;
+            clear(db, f)?;
+            emit(db, f, "start", "")?;
+            Ok(f)
+        })
+    }
+    pub fn append(&self, f: Fence, body: &str) -> Result<i64> {
+        let text = body.to_owned();
+        self.db.write(move |db| {
+            check(db, f)?;
+            emit(db, f, "message", &text)
+        })
+    }
+    pub fn current(&self, s: Uuid, t: Uuid, b: Uuid) -> Result<Fence> {
+        self.db.call(move |db| current(db, s, t, b))
+    }
+    pub fn since(&self, s: Uuid, seq: i64) -> Result<Vec<Event>> {
+        self.db.call(move |db| {
+            let mut q = db.prepare(
+                "SELECT id,seq,attempt_id,kind,body FROM canonical_events WHERE session_id=?
+                 AND seq>? ORDER BY seq LIMIT 256",
+            )?;
+            Ok(q.query_map(params![s, seq], |r| {
+                Ok(Event {
+                    id: r.get(0)?,
+                    seq: r.get(1)?,
+                    attempt: r.get(2)?,
+                    kind: r.get(3)?,
+                    body: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
+
+mod switch;
+pub use switch::{HandoffCapsule, Resume, Switch};
+impl Store {
+    pub fn group(&self, members: &[Uuid]) -> Result<Uuid> {
+        if members.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let members = members.to_vec();
+        self.db.write(move |db| {
+            let id = Uuid::now_v7();
+            db.execute("INSERT INTO groups VALUES(?)", [id])?;
+            for bot in members {
+                db.execute(
+                    "INSERT INTO group_members VALUES(?,?,?)",
+                    params![Uuid::now_v7(), id, bot],
+                )?;
+            }
+            Ok(id)
+        })
+    }
+}
+
+// Once an external write could have escaped, even process death is not
+// evidence of failure. Only a matching receipt releases this bot's barrier.
+fn clear(db: &Connection, f: Fence) -> Result<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM effects e JOIN turns t ON t.id=e.turn_id WHERE
+                 t.session_id=? AND t.bot_id=? AND e.status='OutcomeUnknown')",
+        params![f.session, f.bot],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Error::OutcomeUnknown);
+    }
+    Ok(())
+}
+impl Store {
+    pub fn intent(&self, f: Fence, key: Uuid) -> Result<()> {
+        self.db.write(move |db| {
+            check(db, f)?;
+            clear(db, f)?;
+            if db.execute(
+                "INSERT INTO effects VALUES(?,?,?,?,'OutcomeUnknown',NULL) ON
+                 CONFLICT(turn_id,action_key) DO NOTHING",
+                params![Uuid::now_v7(), f.turn, f.attempt, key],
+            )? != 1
+            {
+                return Err(Error::Denied);
+            }
+            Ok(())
+        })
+    }
+    pub fn receipt(&self, f: Fence, key: Uuid, digest: [u8; 32]) -> Result<()> {
+        self.db.write(move |db| {
+            if db.execute(
+                "UPDATE effects SET status='Committed',digest=?1 WHERE turn_id=?2 AND
+                 attempt_id=?3 AND action_key=?4 AND (digest IS NULL OR digest=?1) AND
+                 EXISTS(SELECT 1 FROM turns t JOIN attempts a ON a.turn_id=t.id WHERE
+                 t.id=?2 AND a.id=?3 AND t.session_id=?5 AND t.bot_id=?6 AND
+                 a.attempt_epoch=?7 AND a.backend_id=?8)",
+                params![
+                    digest, f.turn, f.attempt, key, f.session, f.bot, f.epoch, f.backend
+                ],
+            )? != 1
+            {
+                return Err(Error::Denied);
+            }
+            Ok(())
+        })
+    }
+    pub fn cancel(&self, f: Fence) -> Result<()> {
+        self.db.write(move |db| {
+            check(db, f)?;
+            db.execute("UPDATE turns SET status='cancelled' WHERE id=?", [f.turn])?;
+            db.execute(
+                "UPDATE attempts SET status='cancelled',fenced=1 WHERE id=?",
+                [f.attempt],
+            )?;
+            emit(db, f, "cancel", "")?;
+            Ok(())
+        })
+    }
+}
+
+impl Store {
+    pub fn check_workspace(&self, f: Fence, scope: crate::memory::WorkspaceScope) -> Result<()> {
+        self.db.call(move |db| {
+            check(db, f)?;
+            let id = scope.id().ok_or(Error::Denied)?;
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND workspace_scope_id=?)",
+                params![f.session, id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Denied);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod crash {
+    use super::*;
+    use std::process::Command;
+    const FIXTURE: &str = "HX_PRIVATE_CRASH_FIXTURE";
+
+    #[test]
+    fn before_commit_process_death_restores_whole_old_generation()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if let Some(path) = std::env::var_os(FIXTURE) {
+            let root = Path::new(&path);
+            let old: Fence = serde_json::from_slice(&std::fs::read(root.join("fence"))?)?;
+            let store = Store::open(root)?;
+            // Fault injection at the SQLite boundary, after every staged write.
+            store.db.call(|db| {
+                db.commit_hook(Some(|| -> bool { std::process::exit(77) }))?;
+                Ok(())
+            })?;
+            store.switch(old, Switch::RateLimited)?;
+            return Err("commit unexpectedly returned".into());
+        }
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path())?;
+        let bot = db.bot(&[Uuid::now_v7(), Uuid::now_v7()])?;
+        let session = db.session(Target::Direct(bot), None)?;
+        let f = db.begin(session, bot)?;
+        std::fs::write(dir.path().join("fence"), serde_json::to_vec(&f)?)?;
+        drop(db);
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "store::crash::before_commit_process_death_restores_whole_old_generation",
+            ])
+            .env(FIXTURE, dir.path())
+            .stdout(std::process::Stdio::null())
+            .status()?;
+        assert_eq!(status.code(), Some(77));
+        let db = Store::open(dir.path())?;
+        assert_eq!(db.current(session, f.turn, bot)?, f);
+        assert_eq!(db.since(session, 0)?.len(), 1);
+        let next = db.switch(f, Switch::RateLimited)?;
+        assert_eq!(next.epoch, 1);
+        assert_eq!(db.handoff(next.attempt)?.identity_header, f);
+        Ok(())
+    }
+}

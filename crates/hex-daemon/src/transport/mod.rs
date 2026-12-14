@@ -1,0 +1,478 @@
+use hex_protocol::PROTOCOL_VERSION;
+
+#[must_use]
+pub const fn protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
+use crate::{
+    Error, Result,
+    auth::{AppKey, AuthGate, Op, Session},
+    store::Store,
+    telemetry_store::Telemetry,
+};
+use crate::{
+    memory::{Domain, Entry, WorkspaceScope},
+    telemetry_store::{Source, Usage},
+};
+use hex_protocol::{ClientFrame, ServerFrame};
+use nix::{
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+    unistd::{geteuid, getpeereid},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, Permissions},
+    io::{ErrorKind, Read, Write},
+    net::Shutdown,
+    os::{
+        fd::AsFd,
+        unix::{
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+const MAX_FRAME: usize = 64 * 1024;
+
+/// One complete, bounded frame. A future paired link implements the same
+/// interface and must supply its remote session to the same dispatcher.
+pub trait Transport {
+    fn readable(&self, timeout: Option<Duration>) -> Result<bool>;
+    fn receive(&mut self) -> Result<Vec<u8>>;
+    fn transmit(&mut self, bytes: &[u8]) -> Result<()>;
+}
+pub trait PairedRelay: Transport {
+    fn authenticate(&mut self, gate: &AuthGate) -> Result<Session>;
+}
+impl Transport for UnixStream {
+    fn readable(&self, timeout: Option<Duration>) -> Result<bool> {
+        let timeout = timeout.map_or(PollTimeout::NONE, |t| {
+            PollTimeout::from((t.as_millis() + 1).min(u16::MAX as u128) as u16)
+        });
+        let mut fds = [PollFd::new(self.as_fd(), PollFlags::POLLIN)];
+        Ok(poll(&mut fds, timeout).map_err(|_| Error::Stopped)? > 0)
+    }
+    fn receive(&mut self) -> Result<Vec<u8>> {
+        let mut header = [0; 4];
+        self.read_exact(&mut header)?;
+        let size = u32::from_be_bytes(header) as usize;
+        if !(1..=MAX_FRAME).contains(&size) {
+            return Err(Error::Invalid);
+        }
+        let mut buf = vec![0; size];
+        self.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+    fn transmit(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > MAX_FRAME {
+            return Err(Error::Invalid);
+        }
+        let mut data = zeroize::Zeroizing::new(Vec::with_capacity(4 + bytes.len()));
+        data.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        data.extend_from_slice(bytes);
+        Ok(self.write_all(&data)?)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    Group(Vec<Uuid>),
+    Begin(Uuid, Uuid),
+    Login(Uuid),
+    PreviewInstall,
+    Install(Uuid),
+    CloseGuide,
+    ReadGuide,
+    WriteGuide,
+    SaveSecret(Uuid),
+    DeleteSecret(Uuid),
+    Inspect(Agent, Uuid, bool),
+    Bind(Uuid, Pin),
+    Start(Fence, Mode),
+    Running(Fence),
+    Remember(Fence, Domain, String, Option<Uuid>),
+    Forget(Fence, Domain, Uuid),
+    Undo(Fence, Domain, Uuid),
+    Search(Fence, Option<String>),
+    Account(Usage),
+    Quota(Uuid, u32, Source),
+    Intent(Fence, Uuid),
+    Receipt(Fence, Uuid, [u8; 32]),
+    Cancel(Fence),
+    Synced(Fence, Uuid, i64),
+    Resume(Fence),
+    Workspace { backends: Vec<Uuid> },
+    Shutdown,
+    Open { backends: Vec<Uuid> },
+    Switch(Fence, Switch),
+    Since(Uuid, i64),
+    Delta(Fence, String),
+}
+#[derive(Serialize, Deserialize)]
+pub enum Reply {
+    Pending,
+    InstallDetails {
+        confirmation: Uuid,
+        source: String,
+        version: String,
+        destination: PathBuf,
+    },
+    Candidates(Installation, Vec<Pin>),
+    Saved(Uuid),
+    Entries(Vec<Entry>),
+    Recorded(bool),
+    Binding(crate::store::Resume),
+    Ok,
+    Rejected,
+    Started(Fence),
+    Events(Vec<Event>),
+    Committed(i64),
+}
+fn send(io: &mut impl Transport, value: &impl Serialize) -> Result<()> {
+    io.transmit(&serde_json::to_vec(value).map_err(|_| Error::Invalid)?)
+}
+fn recv<T: serde::de::DeserializeOwned>(io: &mut impl Transport) -> Result<T> {
+    serde_json::from_slice(&io.receive()?).map_err(|_| Error::Invalid)
+}
+fn prepare(socket: &UnixStream) -> Result<()> {
+    if getpeereid(socket).map_err(|_| Error::Denied)?.0 != geteuid() {
+        return Err(Error::Denied);
+    }
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+    Ok(())
+}
+pub struct Client(UnixStream);
+impl Client {
+    pub fn connect(path: &Path, key: &AppKey) -> Result<Self> {
+        let mut socket = UnixStream::connect(path)?;
+        prepare(&socket)?;
+        let mut nonce = [0; 32];
+        socket.read_exact(&mut nonce)?;
+        let client = key.client_nonce()?;
+        socket.write_all(&[key.prove(&nonce), client].concat())?;
+        let mut ack = [0; 32];
+        socket.read_exact(&mut ack)?;
+        key.verify_server(&client, &nonce, &ack)?;
+        Ok(Self(socket))
+    }
+    pub fn ping(&mut self, frame: ClientFrame) -> Result<ServerFrame> {
+        send(&mut self.0, &frame)?;
+        recv(&mut self.0)
+    }
+    pub fn delta(&mut self, f: Fence, text: &str) -> Result<()> {
+        send(&mut self.0, &Request::Delta(f, text.into()))
+    }
+    pub fn batch(&mut self) -> Result<Reply> {
+        recv(&mut self.0)
+    }
+    pub fn request(&mut self, r: &Request) -> Result<Reply> {
+        send(&mut self.0, r)?;
+        recv(&mut self.0)
+    }
+}
+
+mod onboarding;
+mod runtime;
+use crate::platform::Preview;
+use crate::platform::{Agent, Installation, Mode, Pin};
+use runtime::{Owners, Runtime};
+struct Kernel {
+    installer: Option<Preview>,
+    owners: Owners,
+    gate: AuthGate,
+    store: Store,
+    telemetry: Telemetry,
+}
+impl Kernel {
+    fn authorize(&self, s: &Session, scope: Uuid, op: Op) -> Result<()> {
+        let permit = self.gate.issue(s, scope, op, Duration::from_secs(1))?;
+        self.gate.consume(s, scope, op, permit)
+    }
+    fn connection(&self, socket: &mut UnixStream, mut wake: UnixStream) -> Result<()> {
+        prepare(socket)?;
+        let challenge = self.gate.challenge()?;
+        socket.write_all(challenge.bytes())?;
+        let mut proof = [0; 32];
+        socket.read_exact(&mut proof)?;
+        let nonce = *challenge.bytes();
+        let session = self.gate.accept(challenge, &proof)?;
+        let mut client = [0; 32];
+        socket.read_exact(&mut client)?;
+        socket.write_all(self.gate.server_mac(&client, &nonce).as_ref())?;
+        let result = self.dispatch(socket, &session, &mut wake);
+        self.gate.revoke(&session)?;
+        result
+    }
+    fn dispatch(&self, io: &mut impl Transport, s: &Session, wake: &mut impl Write) -> Result<()> {
+        let mut runtime = Runtime::new(self, s);
+        let mut batch: Option<(Instant, Fence, String)> = None;
+        loop {
+            if let Some((deadline, ..)) = &batch {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    if let Some((_, f, text)) = batch.take() {
+                        self.authorize(s, f.attempt, Op::Write)?;
+                        send(
+                            io,
+                            &self
+                                .store
+                                .append(f, &text)
+                                .map(Reply::Committed)
+                                .unwrap_or(Reply::Rejected),
+                        )?;
+                    }
+                    continue;
+                }
+                if !io.readable(Some(left))? {
+                    continue;
+                }
+            } else {
+                io.readable(None)?;
+            }
+            let bytes = io.receive()?;
+            if let Ok(frame) = serde_json::from_slice::<ClientFrame>(&bytes) {
+                self.authorize(s, s.subject(), Op::Ping)?;
+                send(io, &crate::codec::handle_frame(frame))?;
+                continue;
+            }
+            let request = serde_json::from_slice::<Request>(&bytes);
+            if let Ok(cmd) = &request {
+                let (target, operation) = cmd.policy(s.subject());
+                self.authorize(s, target, operation)?;
+            }
+            match request {
+                Ok(Request::Shutdown) => {
+                    send(io, &Reply::Ok)?;
+                    wake.write_all(&[1])?;
+                    return Ok(());
+                }
+                Ok(Request::Delta(f, part)) => {
+                    let (_, active, text) = batch.get_or_insert_with(|| {
+                        (Instant::now() + Duration::from_millis(50), f, String::new())
+                    });
+                    if *active != f || text.len() + part.len() > 16384 {
+                        return Err(Error::Invalid);
+                    }
+                    text.push_str(&part);
+                    if serde_json::to_vec(&text).map_err(|_| Error::Invalid)?.len() > 60000 {
+                        return Err(Error::Invalid);
+                    }
+                }
+                Ok(Request::ReadGuide) => runtime.read_guide(io)?,
+                Ok(Request::WriteGuide) => runtime.input(io, None)?,
+                Ok(Request::SaveSecret(id)) => runtime.input(io, Some(id))?,
+                Ok(cmd) => send(
+                    io,
+                    &self.execute(cmd, &mut runtime).unwrap_or(Reply::Rejected),
+                )?,
+                Err(_) => send(io, &Reply::Rejected)?,
+            }
+        }
+    }
+}
+struct Endpoint(PathBuf);
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+pub fn serve(root: &Path, key: [u8; 32]) -> Result<()> {
+    serve_with_release(root, key, None)
+}
+pub fn serve_with_release(root: &Path, key: [u8; 32], installer: Option<Preview>) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(root) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
+        _ => {}
+    }
+    let meta = root.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o777 != 0o700 {
+        return Err(Error::Denied);
+    }
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(root.join("daemon.lock"))?;
+    lock.try_lock().map_err(|_| Error::Denied)?;
+    let path = root.join("daemon.sock");
+    if let Ok(m) = path.symlink_metadata() {
+        if !m.file_type().is_socket() || m.uid() != geteuid().as_raw() {
+            return Err(Error::Denied);
+        }
+        fs::remove_file(&path)?;
+    }
+    let kernel = Arc::new(Kernel {
+        installer,
+        owners: Owners::default(),
+        gate: AuthGate::new(key),
+        store: Store::open(root)?,
+        telemetry: Telemetry::open(root)?,
+    });
+    let listener = UnixListener::bind(&path)?;
+    let _guard = Endpoint(path.clone());
+    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    let (stop, wake) = UnixStream::pair()?;
+    let mut workers: Vec<(UnixStream, thread::JoinHandle<()>)> = vec![];
+    loop {
+        let mut fds = [
+            PollFd::new(listener.as_fd(), PollFlags::POLLIN),
+            PollFd::new(stop.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut fds, PollTimeout::NONE) {
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return Err(Error::Stopped),
+            Ok(_) => {}
+        }
+        if fds[1].any().unwrap_or(false) {
+            break;
+        }
+        let (mut socket, _) = listener.accept()?;
+        workers.retain(|(_, h)| !h.is_finished());
+        if workers.len() >= 32 {
+            continue;
+        }
+        let kernel = kernel.clone();
+        let wake = wake.try_clone()?;
+        workers.push((
+            socket.try_clone()?,
+            thread::Builder::new().spawn(move || {
+                let _ = kernel.connection(&mut socket, wake);
+                let _ = socket.shutdown(Shutdown::Both);
+            })?,
+        ));
+    }
+    for (socket, h) in workers {
+        let _ = socket.shutdown(Shutdown::Both);
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+use crate::store::{Event, Fence, Switch, Target};
+use std::time::Instant;
+use uuid::Uuid;
+impl Kernel {
+    fn execute(&self, cmd: Request, runtime: &mut Runtime<'_>) -> Result<Reply> {
+        let db = &self.store;
+        match cmd {
+            Request::Group(members) => {
+                let id = db.group(&members)?;
+                Ok(Reply::Saved(db.session(Target::Group(id), None)?))
+            }
+            Request::Begin(session, bot) => Ok(Reply::Started(db.begin(session, bot)?)),
+            Request::Inspect(agent, profile, system) => runtime.inspect(agent, profile, system),
+            Request::Login(backend) => runtime.login(backend),
+            Request::CloseGuide => runtime.close_guide(),
+            Request::DeleteSecret(backend) => runtime.delete_secret(backend),
+            Request::PreviewInstall => runtime.preview(),
+            Request::Install(id) => runtime.install(id),
+            Request::Bind(backend, pin) => runtime.bind(backend, pin),
+            Request::Start(f, mode) => runtime.start(f, mode),
+            Request::Running(f) => runtime.running(f),
+            Request::Remember(f, d, text, old) => {
+                Ok(Reply::Saved(db.memory_for(f)?.save(d, &text, old)?))
+            }
+            Request::Forget(f, d, id) => {
+                db.memory_for(f)?.delete(d, id)?;
+                Ok(Reply::Ok)
+            }
+            Request::Undo(f, d, id) => {
+                db.memory_for(f)?.undo(d, id)?;
+                Ok(Reply::Ok)
+            }
+            Request::Search(f, term) => {
+                Ok(Reply::Entries(db.memory_for(f)?.search(term.as_deref())?))
+            }
+            Request::Account(u) => Ok(Reply::Recorded(self.telemetry.record(u)?)),
+            Request::Quota(id, n, source) => {
+                self.telemetry.quota(id, n, source)?;
+                Ok(Reply::Ok)
+            }
+            Request::Intent(f, id) => {
+                db.intent(f, id)?;
+                Ok(Reply::Ok)
+            }
+            Request::Receipt(f, id, digest) => {
+                db.receipt(f, id, digest)?;
+                Ok(Reply::Ok)
+            }
+            Request::Cancel(f) => runtime.cancel(f),
+            Request::Synced(f, id, seq) => {
+                db.synced(f, id, seq)?;
+                Ok(Reply::Ok)
+            }
+            Request::Resume(f) => Ok(Reply::Binding(db.resume(f)?)),
+            Request::Workspace { backends } => {
+                let bot = db.bot(&backends)?;
+                let scope = WorkspaceScope::resolve(Some(&std::env::current_dir()?))?;
+                let session = db.session(Target::Direct(bot), Some(scope))?;
+                Ok(Reply::Started(db.begin(session, bot)?))
+            }
+            Request::Open { backends } => {
+                let bot = db.bot(&backends)?;
+                let session = db.session(Target::Direct(bot), None)?;
+                Ok(Reply::Started(db.begin(session, bot)?))
+            }
+            Request::Switch(f, why) => runtime.switch(f, why),
+            Request::Since(id, seq) => {
+                let mut page = vec![];
+                let mut remaining = MAX_FRAME - 16;
+                for event in db.since(id, seq)? {
+                    let len = serde_json::to_vec(&event)
+                        .map_err(|_| Error::Invalid)?
+                        .len()
+                        + 1;
+                    if len > remaining {
+                        if page.is_empty() {
+                            return Err(Error::Invalid);
+                        }
+                        break;
+                    }
+                    remaining -= len;
+                    page.push(event);
+                }
+                Ok(Reply::Events(page))
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+impl Request {
+    fn policy(&self, subject: Uuid) -> (Uuid, Op) {
+        use Request::*;
+        match self {
+            Begin(session, _) => (*session, Op::Write),
+            Since(session, _) => (*session, Op::Read),
+            Search(f, _) | Running(f) | Resume(f) => (f.attempt, Op::Read),
+            Switch(f, _)
+            | Delta(f, _)
+            | Intent(f, _)
+            | Receipt(f, _, _)
+            | Cancel(f)
+            | Synced(f, _, _)
+            | Remember(f, _, _, _)
+            | Forget(f, _, _)
+            | Undo(f, _, _) => (f.attempt, Op::Write),
+            Start(f, _) => (f.attempt, Op::Run),
+            Account(u) => (u.attempt_id, Op::Write),
+            Quota(id, _, _) | Bind(id, _) => (*id, Op::Write),
+            Inspect(_, id, _) => (*id, Op::Read),
+            Login(id) => (*id, Op::Login),
+            Install(id) => (*id, Op::Install),
+            PreviewInstall => (subject, Op::Install),
+            SaveSecret(id) | DeleteSecret(id) => (*id, Op::Keychain),
+            CloseGuide | WriteGuide | ReadGuide => (subject, Op::Login),
+            Open { .. } | Workspace { .. } | Group(_) | Shutdown => (subject, Op::Write),
+        }
+    }
+}

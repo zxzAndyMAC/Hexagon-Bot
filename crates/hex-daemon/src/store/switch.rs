@@ -1,0 +1,196 @@
+use super::*;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum Switch {
+    Manual(Uuid),
+    QuotaExhausted,
+    RateLimited,
+    AuthExpired,
+    BackendUnavailable,
+    ContextOverflow,
+    UserCancelled,
+    PermissionDeniedByUser,
+    UnknownSideEffectInFlight,
+    PolicyHardRefusal,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct HandoffCapsule {
+    pub completed_tool_receipts: Vec<(Uuid, [u8; 32])>,
+    pub identity_header: Fence,
+    pub digest_through_seq: i64,
+    pub timeline_digest: String,
+    pub workspace_snapshot: Option<String>,
+    pub superseded_partial_policy: String,
+}
+
+fn capsule(db: &Connection, attempt: Uuid) -> Result<HandoffCapsule> {
+    let data: String = db.query_row(
+        "SELECT capsule FROM handoffs WHERE attempt_id=?",
+        [attempt],
+        |r| r.get(0),
+    )?;
+    serde_json::from_str(&data).map_err(|_| Error::Invalid)
+}
+impl Store {
+    pub fn handoff(&self, attempt: Uuid) -> Result<HandoffCapsule> {
+        self.db.call(move |db| capsule(db, attempt))
+    }
+    /// Returning the next fence is the dispatch boundary. No callback can
+    /// observe the proposed generation while SQLite still holds the write lock.
+    pub fn switch(&self, old: Fence, why: Switch) -> Result<Fence> {
+        self.db
+            .write(move |db| {
+                check(db, old)?;
+                clear(db, old)?;
+                let manual = match why {
+                    Switch::Manual(id) if id != old.backend => Some(id),
+                    Switch::QuotaExhausted
+                    | Switch::RateLimited
+                    | Switch::AuthExpired
+                    | Switch::BackendUnavailable
+                    | Switch::ContextOverflow => None,
+                    _ => return Err(Error::Denied),
+                };
+                let Some(backend) = db
+                    .query_row(
+                        "SELECT s.backend_id FROM fallback_slots s JOIN bots b ON
+                 s.chain_id=b.chain_id WHERE b.id=?1 AND (s.backend_id=?2 OR (?2 IS NULL AND
+                 NOT EXISTS( SELECT 1 FROM attempts WHERE turn_id=?3 AND
+                 backend_id=s.backend_id) AND ?4+1<(SELECT count(*) FROM fallback_slots
+                 WHERE chain_id=b.chain_id))) ORDER BY s.position LIMIT 1",
+                        params![old.bot, manual, old.turn, old.epoch],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                else {
+                    if manual.is_some() {
+                        return Err(Error::Denied);
+                    }
+                    db.execute("UPDATE turns SET status='exhausted' WHERE id=?", [old.turn])?;
+                    db.execute(
+                        "UPDATE attempts SET status='exhausted',fenced=1 WHERE id=?",
+                        [old.attempt],
+                    )?;
+                    emit(db, old, "exhausted", "")?;
+                    return Ok(None);
+                };
+                let next = Fence {
+                    backend,
+                    attempt: Uuid::now_v7(),
+                    epoch: old.epoch.checked_add(1).ok_or(Error::Invalid)?,
+                    ..old
+                };
+                if db.execute(
+                    "UPDATE turns SET attempt_epoch=attempt_epoch+1 WHERE session_id=? AND id=?
+                 AND bot_id=? AND attempt_epoch=? AND status='running'",
+                    params![old.session, old.turn, old.bot, old.epoch],
+                )? != 1
+                {
+                    return Err(Error::Stale);
+                }
+                db.execute(
+                    "UPDATE attempts SET status='fenced',fenced=1 WHERE id=?",
+                    [old.attempt],
+                )?;
+                // Summarize structure only. Driver text and grants never enter a capsule.
+                let (seq, count, scope): (i64, i64, Option<String>) = db.query_row(
+                    "SELECT max(e.seq),count(*) FILTER(WHERE
+                 e.kind='message'),s.workspace_scope_id FROM canonical_events e JOIN
+                 sessions s ON s.id=e.session_id WHERE s.id=?",
+                    [old.session],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                let completed_tool_receipts = db
+                    .prepare(
+                        "SELECT action_key,digest FROM effects WHERE turn_id=? ORDER BY rowid",
+                    )?
+                    .query_map([old.turn], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let capsule = HandoffCapsule {
+                    completed_tool_receipts,
+                    identity_header: old,
+                    digest_through_seq: seq,
+                    timeline_digest: format!("{count} messages through {seq}"),
+                    workspace_snapshot: scope,
+                    superseded_partial_policy: "exclude".into(),
+                };
+                let frozen = serde_json::to_string(&capsule).map_err(|_| Error::Invalid)?;
+                db.execute(
+                    "INSERT INTO attempts(id,turn_id,attempt_epoch,backend_id) VALUES(?,?,?,?)",
+                    params![next.attempt, next.turn, next.epoch, next.backend],
+                )?;
+                db.execute(
+                    "INSERT INTO handoffs VALUES(?,?,?)",
+                    params![Uuid::now_v7(), next.attempt, frozen],
+                )?;
+                emit(db, next, "switch", "")?;
+                Ok(Some(next))
+            })?
+            .ok_or(Error::Exhausted)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Resume {
+    pub through: i64,
+    /// None requires rebuilding from the capsule and canonical suffix.
+    pub native: Option<Uuid>,
+    pub replay_after: i64,
+    pub rebuild: Option<Box<HandoffCapsule>>,
+}
+fn head(db: &Connection, f: Fence) -> Result<i64> {
+    check(db, f)?;
+    clear(db, f)?;
+    Ok(db.query_row(
+        "SELECT max(seq) FROM canonical_events WHERE session_id=?",
+        [f.session],
+        |r| r.get(0),
+    )?)
+}
+impl Store {
+    pub fn synced(&self, f: Fence, native: Uuid, through: i64) -> Result<()> {
+        self.db.write(move |db| {
+            if through != head(db, f)? {
+                return Err(Error::Stale);
+            }
+            db.execute(
+                "INSERT INTO backend_bindings VALUES(?,?,?,?,?,?) ON
+                 CONFLICT(session_id,bot_id,backend_id) DO UPDATE SET
+                 native_session_id=excluded.native_session_id,
+                 synced_through_seq=excluded.synced_through_seq",
+                params![Uuid::now_v7(), f.session, f.bot, f.backend, native, through],
+            )?;
+            Ok(())
+        })
+    }
+    pub fn resume(&self, f: Fence) -> Result<Resume> {
+        self.db.call(move |db| {
+            let through = head(db, f)?;
+            let binding: Option<(Uuid, i64)> = db
+                .query_row(
+                    "SELECT native_session_id,synced_through_seq FROM backend_bindings
+                 WHERE session_id=? AND bot_id=? AND backend_id=?",
+                    params![f.session, f.bot, f.backend],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let replay_after = binding.map_or(0, |(_, seq)| seq);
+            if replay_after > through {
+                return Err(Error::Invalid);
+            }
+            let native = binding.filter(|(_, seq)| *seq == through).map(|(id, _)| id);
+            let rebuild = if native.is_none() && f.epoch > 0 {
+                Some(Box::new(capsule(db, f.attempt)?))
+            } else {
+                None
+            };
+            Ok(Resume {
+                through,
+                native,
+                replay_after,
+                rebuild,
+            })
+        })
+    }
+}

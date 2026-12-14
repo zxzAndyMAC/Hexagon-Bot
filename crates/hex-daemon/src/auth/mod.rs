@@ -1,0 +1,203 @@
+use hex_core::SecretHandle;
+
+#[must_use]
+pub fn has_handle(handle: &SecretHandle) -> bool {
+    !handle.key_id().is_empty()
+}
+use crate::{Error, Result};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+pub struct AppKey(hmac::Key);
+impl AppKey {
+    pub fn new(mut key: [u8; 32]) -> Self {
+        let secret = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        key.zeroize();
+        Self(secret)
+    }
+    pub fn prove(&self, nonce: &[u8; 32]) -> [u8; 32] {
+        let mut proof = [0; 32];
+        proof.copy_from_slice(hmac::sign(&self.0, nonce).as_ref());
+        proof
+    }
+}
+pub struct Challenge {
+    gate: Uuid,
+    nonce: [u8; 32],
+    until: Instant,
+}
+impl Challenge {
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.nonce
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Ping,
+    Read,
+    Write,
+    Run,
+    Install,
+    Login,
+    Keychain,
+    Cdp,
+    Cua,
+}
+pub struct Authorized<Scope, Operation> {
+    subject: Uuid,
+    generation: u64,
+    scope: Scope,
+    op: Operation,
+    until: Instant,
+}
+pub struct Session {
+    gate: Uuid,
+    id: Uuid,
+    local: bool,
+    generation: Mutex<Option<u64>>,
+}
+impl Session {
+    pub fn subject(&self) -> Uuid {
+        self.id
+    }
+}
+#[derive(Clone)]
+pub struct AuthGate {
+    id: Uuid,
+    key: Arc<AppKey>,
+}
+impl AuthGate {
+    pub fn new(key: [u8; 32]) -> Self {
+        Self {
+            id: Uuid::now_v7(),
+            key: Arc::new(AppKey::new(key)),
+        }
+    }
+    pub fn challenge(&self) -> Result<Challenge> {
+        let mut nonce = [0; 32];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| Error::Denied)?;
+        Ok(Challenge {
+            gate: self.id,
+            nonce,
+            until: Instant::now() + Duration::from_secs(3),
+        })
+    }
+    pub fn accept(&self, c: Challenge, proof: &[u8; 32]) -> Result<Session> {
+        if c.gate != self.id || Instant::now() >= c.until {
+            return Err(Error::Denied);
+        }
+        hmac::verify(&self.key.0, c.bytes(), proof).map_err(|_| Error::Denied)?;
+        Ok(self.session(true))
+    }
+    fn session(&self, local: bool) -> Session {
+        Session {
+            gate: self.id,
+            id: Uuid::now_v7(),
+            local,
+            generation: Mutex::new(Some(0)),
+        }
+    }
+    /// Reservation for a paired remote transport. No P1 machine privileges.
+    pub fn remote(&self) -> Session {
+        self.session(false)
+    }
+    fn state<'a>(&self, s: &'a Session) -> Result<std::sync::MutexGuard<'a, Option<u64>>> {
+        if s.gate != self.id {
+            return Err(Error::Denied);
+        }
+        s.generation.lock().map_err(|_| Error::Denied)
+    }
+    pub fn revoke(&self, s: &Session) -> Result<()> {
+        *self.state(s)? = None;
+        Ok(())
+    }
+    pub fn rotate(&self, s: &Session) -> Result<()> {
+        let mut gen_id = self.state(s)?;
+        *gen_id = gen_id.and_then(|id| id.checked_add(1));
+        Ok(())
+    }
+    pub fn issue(
+        &self,
+        s: &Session,
+        scope: Uuid,
+        op: Op,
+        ttl: Duration,
+    ) -> Result<Authorized<Uuid, Op>> {
+        let generation = self.state(s)?.ok_or(Error::Denied)?;
+        if (!s.local && op != Op::Ping) || ttl.is_zero() || ttl > Duration::from_secs(30) {
+            return Err(Error::Denied);
+        }
+        Ok(Authorized {
+            subject: s.id,
+            generation,
+            scope,
+            op,
+            until: Instant::now() + ttl,
+        })
+    }
+    pub fn consume(
+        &self,
+        s: &Session,
+        scope: Uuid,
+        op: Op,
+        permit: Authorized<Uuid, Op>,
+    ) -> Result<()> {
+        self.check(s, scope, op, &permit)
+    }
+    pub(crate) fn check(
+        &self,
+        s: &Session,
+        scope: Uuid,
+        op: Op,
+        permit: &Authorized<Uuid, Op>,
+    ) -> Result<()> {
+        let generation = self.state(s)?;
+        if *generation != Some(permit.generation)
+            || permit.subject != s.id
+            || scope != permit.scope
+            || op != permit.op
+            || Instant::now() >= permit.until
+            || (!s.local && op != Op::Ping)
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+}
+
+impl AppKey {
+    pub(crate) fn client_nonce(&self) -> Result<[u8; 32]> {
+        let mut bytes = [0; 32];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| Error::Denied)?;
+        Ok(bytes)
+    }
+    pub(crate) fn verify_server(
+        &self,
+        client: &[u8; 32],
+        nonce: &[u8; 32],
+        tag: &[u8; 32],
+    ) -> Result<()> {
+        hmac::verify(&self.0, &server_message(client, nonce), tag).map_err(|_| Error::Denied)
+    }
+}
+fn server_message(client: &[u8; 32], nonce: &[u8; 32]) -> Vec<u8> {
+    [b"ready".as_slice(), client, nonce].concat()
+}
+impl AuthGate {
+    pub(crate) fn server_mac(&self, client: &[u8; 32], nonce: &[u8; 32]) -> hmac::Tag {
+        hmac::sign(&self.key.0, &server_message(client, nonce))
+    }
+}
