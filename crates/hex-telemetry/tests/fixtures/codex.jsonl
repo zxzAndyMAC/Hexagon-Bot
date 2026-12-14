@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"s","cwd":"/private/example"}}
+{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":999,"output_tokens":999},"last_token_usage":{"input_tokens":15,"cached_input_tokens":5,"output_tokens":5,"reasoning_output_tokens":2,"total_tokens":20}}}}

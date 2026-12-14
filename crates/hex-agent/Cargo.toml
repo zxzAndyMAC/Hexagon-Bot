@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 hex-core = { path = "../hex-core" }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 
 [lints]
 workspace = true
