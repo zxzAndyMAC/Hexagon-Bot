@@ -42,11 +42,15 @@ impl Lane {
         let epoch = self.state.epoch();
         let t = &active.summary;
         if self.sent.is_none() {
-            let text = format!(
-                "Offline demo · {} · {} memory entries",
-                receipt.summary,
-                self.identity.memory_snippets.len()
-            );
+            let text = if self.text.trim() == "/demo code" {
+                "```rust\nfn main() {\n    println!(\"Hello, Hexagon!\");\n}\n```".to_owned()
+            } else {
+                format!(
+                    "Offline demo · {} · {} memory entries",
+                    receipt.summary,
+                    self.identity.memory_snippets.len()
+                )
+            };
             let effects = self.step(Input::TextDelta { epoch, text });
             let [Effect::EmitVisibleText { text, .. }] = effects.as_slice() else {
                 return Err(Error::Stale);
@@ -147,34 +151,7 @@ impl Lane {
             effects.as_slice(),
             [Effect::RequestReadOnlyReconcile]
         ))?;
-        self.active.summary.state = TurnState::PausedUnknownSideEffect;
-        self.active.save(db)?;
-        let t = &self.active.summary;
-        let mut s = SessionSummary::get(db, &self.active.session_id)?;
-        let code = ErrorCode::UnknownSideEffectInFlight;
-        sessions::append(
-            db,
-            &mut s,
-            TimelineEntryKind::SystemNotice {
-                code: Some(code),
-                message: "Offline demo · simulated unresolved effect".into(),
-                severity: NoticeSeverity::Alert,
-            },
-        )?;
-        self.active.emit(db, |seq| StreamDeltaEvent::TurnFailed {
-            session_id: s.session_id.clone(),
-            turn_id: t.turn_id.clone(),
-            bot_id: t.bot_id.clone(),
-            attempt_epoch: t.attempt_epoch,
-            seq,
-            failure: SwitchoverFailureKind::UnknownSideEffectInFlight,
-            error: ProtocolError::new(code, "Read-only reconciliation required")
-                .with_recovery_action(ErrorRecoveryAction::InspectUnknownSideEffect {
-                    session_id: s.session_id,
-                    turn_id: t.turn_id.clone(),
-                }),
-            per_slot_reasons: vec![],
-        })
+        self.active.pause_unknown(db)
     }
     fn account(
         &self,
@@ -187,6 +164,7 @@ impl Lane {
         let t = &active.summary;
         let at = now()?;
         usage::Sample {
+            point: None,
             attempt: self.attempt.clone(),
             session: s.session_id.clone(),
             workspace: s.workspace.scope_id().cloned(),
@@ -200,6 +178,7 @@ impl Lane {
             at,
             input: safe(self.text.split_whitespace().count() as u64)?,
             output: output_tokens,
+            speed_output: Some(output_tokens),
             active: active_generation_ms,
             ttft: safe(self.meter.ttft_ms().unwrap_or(0))?,
         }
@@ -310,6 +289,42 @@ impl Lane {
             attempt_epoch: t.attempt_epoch,
             seq,
             receipt,
+        })
+    }
+}
+impl Active {
+    pub(super) fn pause_unknown(&mut self, db: &Connection) -> Result<()> {
+        self.summary.state = TurnState::PausedUnknownSideEffect;
+        self.save(db)?;
+        let t = &self.summary;
+        let mut s = SessionSummary::get(db, &self.session_id)?;
+        let code = ErrorCode::UnknownSideEffectInFlight;
+        sessions::append(
+            db,
+            &mut s,
+            TimelineEntryKind::SystemNotice {
+                code: Some(code),
+                message: if self.online {
+                    "Unverified native action".into()
+                } else {
+                    "Offline demo · simulated unresolved effect".into()
+                },
+                severity: NoticeSeverity::Alert,
+            },
+        )?;
+        self.emit(db, |seq| StreamDeltaEvent::TurnFailed {
+            session_id: s.session_id.clone(),
+            turn_id: t.turn_id.clone(),
+            bot_id: t.bot_id.clone(),
+            attempt_epoch: t.attempt_epoch,
+            seq,
+            failure: SwitchoverFailureKind::UnknownSideEffectInFlight,
+            error: ProtocolError::new(code, "Read-only reconciliation required")
+                .with_recovery_action(ErrorRecoveryAction::InspectUnknownSideEffect {
+                    session_id: s.session_id,
+                    turn_id: t.turn_id.clone(),
+                }),
+            per_slot_reasons: vec![],
         })
     }
 }

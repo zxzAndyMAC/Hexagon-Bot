@@ -125,3 +125,5 @@ impl Telemetry {
 fn amount(v: u64) -> Result<i64> {
     i64::try_from(v).map_err(|_| crate::Error::Invalid)
 }
+mod subscription;
+pub use subscription::Subscription;

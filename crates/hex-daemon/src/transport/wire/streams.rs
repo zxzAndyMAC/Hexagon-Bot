@@ -209,7 +209,7 @@ use std::{
     io::{Read, Write},
     os::{fd::AsFd, unix::net::UnixStream},
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 #[derive(Default, Clone)]
 pub(in crate::transport) struct Changes(Arc<Mutex<Vec<Weak<UnixStream>>>>);
@@ -225,6 +225,7 @@ impl Changes {
         Ok(Listener {
             read,
             _write: write,
+            refresh: Instant::now() + Duration::from_millis(500),
         })
     }
     pub(super) fn notify(&self) {
@@ -239,6 +240,7 @@ impl Changes {
 pub(in crate::transport) struct Listener {
     read: UnixStream,
     _write: Arc<UnixStream>,
+    refresh: Instant,
 }
 impl Listener {
     pub(in crate::transport) fn wait(
@@ -247,6 +249,23 @@ impl Listener {
         subs: &mut Streams,
         timeout: Option<Duration>,
     ) -> Result<bool> {
+        // Expiration is a state change even when there is no traffic.
+        let metered = |s: &Sub| {
+            matches!(
+                s.topic,
+                StreamTopic::UsageMicroCard | StreamTopic::BackendStatus
+            )
+        };
+        let watching = subs.0.iter().any(metered);
+        let timeout = if watching {
+            Some(
+                timeout
+                    .unwrap_or(Duration::MAX)
+                    .min(self.refresh.saturating_duration_since(Instant::now())),
+            )
+        } else {
+            timeout
+        };
         let ms = if subs.pending() {
             PollTimeout::ZERO
         } else {
@@ -262,6 +281,13 @@ impl Listener {
             Ok(_) => {}
             Err(nix::errno::Errno::EINTR) => return Ok(false),
             Err(_) => return Err(Error::Stopped),
+        }
+        // Incoming Pings can indefinitely prevent an idle poll timeout.
+        if watching && Instant::now() >= self.refresh {
+            self.refresh = Instant::now() + Duration::from_millis(500);
+            for sub in subs.0.iter_mut().filter(|sub| metered(sub)) {
+                sub.dirty = true;
+            }
         }
         let input = fds[0].any().unwrap_or(false);
         if fds[1].any().unwrap_or(false) {
@@ -288,7 +314,7 @@ impl Sub {
             StreamTopic::UsageMicroCard => (
                 None,
                 vec![StreamPayload::UsageMicroCard {
-                    tick: k.store.db.call(|db| usage::tick(db))?,
+                    tick: k.live_meter()?.0,
                 }],
             ),
             StreamTopic::CuaGlobalStatus => {

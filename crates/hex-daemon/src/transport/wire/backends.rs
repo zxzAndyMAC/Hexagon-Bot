@@ -159,11 +159,56 @@ impl Kernel {
         ));
         platform::inspect(a, &self.home()?, &path, profile, 1, pin)
     }
+    pub(super) fn quota_for(
+        &self,
+        route: &turns::providers::Route,
+    ) -> Result<Option<QuotaSnapshot>> {
+        if let Some(sample) = self
+            .telemetry
+            .fresh_subscription(uuid::Uuid::parse_str(&route.pool).map_err(|_| Error::Invalid)?)?
+        {
+            let reset_at_ms = sample.reset_ms.map(safe).transpose()?;
+            return Ok(Some(QuotaSnapshot {
+                backend_id: route.id.clone(),
+                host_id: ExecutionHostId::local(),
+                status: if sample.hard_skip {
+                    QuotaStatus::Exhausted { reset_at_ms }
+                } else if sample.remaining_bps < 1000 {
+                    QuotaStatus::Low
+                } else {
+                    QuotaStatus::Available
+                },
+                remaining_percent: Some(f32::from(sample.remaining_bps) / 100.),
+                remaining_units: None,
+                reset_at_ms,
+                source: MeasurementSource::Exact,
+                authoritative: true,
+                freshness_at_ms: safe(sample.observed_ms)?,
+            }));
+        }
+        Ok(None)
+    }
     pub(super) fn backends(&self, refresh: bool) -> Result<Vec<AgentBackendStatus>> {
         if !refresh {
             let cache = self.backends.lock().map_err(|_| Error::Stopped)?;
             if !cache.list.is_empty() {
-                return Ok(cache.list.clone());
+                let mut list = cache.list.clone();
+                drop(cache);
+                for backend in &mut list {
+                    if let Some(route) = self.providers.route(&backend.backend_id) {
+                        let (auth, version) = route.status();
+                        backend.orthogonal.auth = auth;
+                        if let InstallationState::Available { version: v, .. } =
+                            &mut backend.orthogonal.installation
+                        {
+                            *v = version
+                        }
+                        backend.ui_status =
+                            derive_backend_ui_status(&backend.orthogonal, None, false, None);
+                        backend.quota = self.quota_for(route)?;
+                    }
+                }
+                return Ok(list);
             }
         }
         self.scan(None)
@@ -190,6 +235,50 @@ impl Kernel {
         let mut list = vec![];
         let mut candidates = cache.candidates.clone();
         for (name, id, selection) in drivers {
+            if name.starts_with("live/") {
+                if let Some(route) = self.providers.route(&id) {
+                    let mut b = status(
+                        id,
+                        "Direct LLM",
+                        InstallationState::Available {
+                            resolved_path: None,
+                            version: None,
+                            binary_fingerprint: None,
+                        },
+                        self.epoch,
+                        false,
+                    );
+                    b.kind = BackendKind::DirectLlm;
+                    let (auth, version) = route.status();
+                    b.orthogonal.auth = auth;
+                    if let InstallationState::Available { version: v, .. } =
+                        &mut b.orthogonal.installation
+                    {
+                        *v = version
+                    }
+                    if let Some(engine) = route.native() {
+                        b.display_name = engine.binary().into();
+                        let acp = engine == Agent::Agy;
+                        b.kind = if acp {
+                            BackendKind::Acp
+                        } else {
+                            BackendKind::Cli
+                        };
+                        b.orthogonal.protocol = if acp {
+                            ProtocolState::Acp
+                        } else {
+                            ProtocolState::Cli
+                        };
+                    }
+                    b.quota = self.quota_for(route)?;
+                    b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
+                    b.capabilities.streaming = true;
+                    b.capabilities.cancel_inflight = true;
+                    b.available_models = vec![route.model.clone()];
+                    list.push(b);
+                }
+                continue;
+            }
             let previous = cache.list.iter().find(|b| b.backend_id == id);
             if probe.is_none()
                 && selection.is_none()
@@ -269,6 +358,7 @@ impl Kernel {
         backend_id: BackendId,
         action: GuideAction,
     ) -> Result<A> {
+        require(self.providers.route(&backend_id).is_none())?;
         let known = self
             .backends(!matches!(action, GuideAction::PinBinaryPath { .. }))?
             .into_iter()

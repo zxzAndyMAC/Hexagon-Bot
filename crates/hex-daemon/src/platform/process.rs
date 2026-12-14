@@ -161,7 +161,11 @@ impl RunRef {
         if term {
             thread::sleep(Duration::from_millis(100));
         }
-        let verified = self.owns_group();
+        // On Darwin an exited but unreaped leader may return ESRCH.
+        // launch verified the PGID and we still hold exclusive wait ownership.
+        let verified = self.owns_group()
+            || (self.child.id() == self.group.as_raw() as u32
+                && getpgid(Some(self.group)) == Err(Errno::ESRCH));
         if verified {
             let _ = killpg(self.group, Signal::SIGKILL);
         } else {
@@ -169,6 +173,12 @@ impl RunRef {
             let _ = self.child.kill();
         }
         let leader_exit = self.child.wait().ok();
+        // Only observe after wait. A descendant can remain visible until
+        // init reaps it, and the numeric PGID is no longer signal authority.
+        let until = Instant::now() + Duration::from_millis(600);
+        while verified && !Self::group_absent(self.group.as_raw()) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
         let group_cleanup = if leader_exit.is_none() {
             Cleanup::Unknown
         } else if killpg(self.group, None) == Err(Errno::ESRCH) {
@@ -245,7 +255,7 @@ impl RunRef {
         }
     }
 }
-pub(super) fn ready(fd: &impl AsFd, flags: PollFlags, end: Instant) -> Result<()> {
+pub(crate) fn ready(fd: &impl AsFd, flags: PollFlags, end: Instant) -> Result<()> {
     loop {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {

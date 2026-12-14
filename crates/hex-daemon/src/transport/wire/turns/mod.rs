@@ -10,13 +10,20 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub(in crate::transport::wire) mod admission;
 mod driver;
+pub(in crate::transport::wire) mod live;
+pub(in crate::transport) mod providers;
+use hex_agent::live::TurnCancel;
 mod handoff;
 // The speed meter resolves milliseconds. Separate dispatch, the committed
 // tool result and visible generation by one real clock tick each.
 const TICK: Duration = Duration::from_millis(1);
 type Lanes = HashMap<TurnId, Lane>;
-type Job = (C, mpsc::SyncSender<Result<A>>);
+enum Job {
+    Command(Box<C>, mpsc::SyncSender<Result<A>>),
+    Revoke(Vec<TurnId>),
+}
 pub(in crate::transport) struct Engine {
     queue: Option<mpsc::SyncSender<Job>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -35,12 +42,25 @@ impl Engine {
         changes: Changes,
         logs: Logs,
         ledger: crate::telemetry_store::Telemetry,
+        providers: Providers,
     ) -> Result<Self> {
+        usage::retire(&store, &ledger, None)?;
+        let available = providers.clone();
+        store
+            .db
+            .write(move |db| prune_choices(db, Some(&available)))?;
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
         let worker = thread::Builder::new()
             .name("offline-driver".into())
             .spawn(move || {
                 let mut lanes = Lanes::new();
+                let mut running = live::Workers::default();
+                let runtime = live::Runtime {
+                    store: store.clone(),
+                    changes: changes.clone(),
+                    ledger: ledger.clone(),
+                    providers,
+                };
                 loop {
                     let deadline = lanes.values().map(|l| l.due).min();
                     let msg = match deadline {
@@ -49,7 +69,15 @@ impl Engine {
                     };
                     match msg {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Ok((cmd, response)) => {
+                        Ok(Job::Revoke(ids)) => {
+                            for id in ids {
+                                running.interrupt(&id);
+                                lanes.remove(&id);
+                            }
+                            continue;
+                        }
+                        Ok(Job::Command(cmd, response)) => {
+                            let cmd = *cmd;
                             // Acquire outside the SQLite actor. A checkout mutation
                             // may itself be waiting on a read from that actor.
                             let _admission = if matches!(cmd, C::SendMessage { .. }) {
@@ -61,15 +89,44 @@ impl Engine {
                             } else {
                                 None
                             };
+                            running.collect();
+                            match running.manual(&runtime, &cmd, &response) {
+                                Ok(true) => continue,
+                                Err(e) => {
+                                    let _ = response.send(Err(e));
+                                    continue;
+                                }
+                                Ok(false) => {}
+                            }
+                            if let C::CancelTurn {
+                                session_id,
+                                turn_id,
+                            } = &cmd
+                                && !lanes.contains_key(turn_id)
+                                && runtime.providers.registry().is_some()
+                            {
+                                let _ =
+                                    response.send(running.cancel(&runtime, session_id, turn_id));
+                                continue;
+                            }
+                            let providers = runtime.providers.clone();
                             let mut staged = lanes.clone();
                             let result = store
                                 .db
                                 .write(move |db| {
-                                    let ack = apply(db, &mut staged, cmd)?;
+                                    let ack = apply(db, &mut staged, cmd, &providers)?;
                                     Ok((ack, staged))
                                 })
                                 .map(|(ack, next)| {
                                     lanes = next;
+                                    lanes.retain(|_, lane| {
+                                        if lane.online {
+                                            running.start(runtime.clone(), lane.clone());
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    });
                                     changes.notify();
                                     ack
                                 });
@@ -153,18 +210,27 @@ impl Engine {
             worker: Some(worker),
         })
     }
+    pub(super) fn interrupt(&self, ids: Vec<TurnId>) -> Result<()> {
+        self.queue
+            .as_ref()
+            .ok_or(Error::Stopped)?
+            .send(Job::Revoke(ids))
+            .map_err(|_| Error::Stopped)
+    }
     pub(super) fn command(&self, c: C) -> Result<A> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.queue
             .as_ref()
             .ok_or(Error::Stopped)?
-            .send((c, tx))
+            .send(Job::Command(Box::new(c), tx))
             .map_err(|_| Error::Stopped)?;
         rx.recv().map_err(|_| Error::Stopped)?
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Active {
+    #[serde(default)]
+    online: bool,
     turn_id: TurnId,
     session_id: SessionId,
     summary: TurnSummary,
@@ -189,6 +255,10 @@ impl Active {
         Ok(())
     }
     fn finish(&self, db: &Connection) -> Result<SessionSummary> {
+        if self.online {
+            live::journal::finish(db, self)?;
+            admission::release(db, &admission::owner_key(&self.turn_id, false))?;
+        }
         usage::stop(db, &self.turn_id)?;
         Active::remove(db, &self.turn_id)?;
         let mut s = SessionSummary::get(db, &self.session_id)?;
@@ -196,7 +266,26 @@ impl Active {
         s.save(db)?;
         Ok(s)
     }
+    // Completion has already been reduced. Until cleanup is confirmed, a
+    // cancellation or crash must retain the unresolved terminal for review.
+    fn preserve_terminal(&mut self, db: &Connection) -> Result<bool> {
+        if self.online
+            && db.execute(
+                "UPDATE live_grants SET phase='review' WHERE turn=? AND phase='draining'",
+                [self.turn_id.as_str()],
+            )? != 0
+        {
+            usage::stop(db, &self.turn_id)?;
+            admission::release(db, &admission::owner_key(&self.turn_id, false))?;
+            self.pause_unknown(db)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     fn cancelled(&self, db: &Connection) -> Result<()> {
+        if self.clone().preserve_terminal(db)? {
+            return Ok(());
+        }
         self.finish(db)?;
         self.emit(db, |seq| StreamDeltaEvent::TurnCancelled {
             session_id: self.session_id.clone(),
@@ -204,24 +293,37 @@ impl Active {
             bot_id: self.summary.bot_id.clone(),
             attempt_epoch: self.summary.attempt_epoch,
             seq,
-            cleanup: ProcessCleanupStatus::Confirmed,
+            cleanup: if self.online {
+                ProcessCleanupStatus::Unknown
+            } else {
+                ProcessCleanupStatus::Confirmed
+            },
         })
     }
 }
-pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
+pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<Vec<TurnId>> {
+    let mut ids = vec![];
     for a in Active::all(db)? {
         let session = SessionSummary::get(db, &a.session_id)?;
         if session.workspace.scope_id() == Some(id)
             && a.summary.state != TurnState::PausedUnknownSideEffect
         {
             a.cancelled(db)?;
+            ids.push(a.turn_id);
         }
     }
-    Ok(())
+    Ok(ids)
 }
 pub(super) fn prepare(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS wire_handoff_v1(
+        "CREATE TABLE IF NOT EXISTS live_grants(
+            request TEXT PRIMARY KEY,run TEXT UNIQUE NOT NULL,turn TEXT NOT NULL,
+            attempt TEXT NOT NULL,draft INTEGER NOT NULL,fingerprint TEXT NOT NULL,phase TEXT NOT NULL,origin TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_draft_request ON live_grants(turn) WHERE draft=1;
+        CREATE INDEX IF NOT EXISTS grant_turn ON live_grants(turn);
+        CREATE TABLE IF NOT EXISTS live_starts(
+            run TEXT PRIMARY KEY, claimed INTEGER NOT NULL,command BLOB UNIQUE NOT NULL,
+            turn TEXT NOT NULL,attempt TEXT NOT NULL,outbox TEXT UNIQUE NOT NULL); CREATE TABLE IF NOT EXISTS wire_handoff_v1(
         id TEXT PRIMARY KEY, seal TEXT NOT NULL, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wire_imports_v1(
         id TEXT PRIMARY KEY REFERENCES wire_handoff_v1(id),seal TEXT NOT NULL,
@@ -234,12 +336,17 @@ pub(super) fn prepare(db: &Connection) -> Result<()> {
     Ok(())
 }
 pub(super) fn recover(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE live_grants SET phase='closed' WHERE phase IN ('reserved','claimed','dispatched')",
+        [],
+    )?;
     // The offline driver owns no OS processes. Never resend an interrupted
     // message or turn a persisted unknown action into successful cleanup.
     for a in Active::all(db)? {
-        if a.summary.state != TurnState::PausedUnknownSideEffect {
-            a.cancelled(db)?;
+        if a.summary.state == TurnState::PausedUnknownSideEffect {
+            continue;
         }
+        a.cancelled(db)?;
     }
     Ok(())
 }
@@ -253,7 +360,7 @@ struct Choice {
     model: String,
 }
 record!(Choice, String, id);
-fn apply(db: &Connection, lanes: &mut Lanes, c: C) -> Result<A> {
+fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Result<A> {
     match c {
         C::SendMessage {
             session_id,
@@ -266,6 +373,9 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C) -> Result<A> {
             valid(!text.trim().is_empty() && text.len() <= 16384)?;
             let mut s = SessionSummary::get(db, &session_id)?;
             workspace::check(db, &s)?;
+            if let Some(scope) = s.workspace.scope_id() {
+                admission::check_bind(db, scope)?;
+            }
             if active(db, &session_id)?
                 .iter()
                 .any(|t| t.state == TurnState::PausedUnknownSideEffect)
@@ -295,6 +405,7 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C) -> Result<A> {
                     text.clone(),
                     override_backend_id.clone(),
                     override_model_id.clone(),
+                    providers,
                 )?;
                 lane.fault = i == 0 && text.trim() == "/demo 429";
                 let id = lane.active.turn_id.clone();
@@ -332,6 +443,9 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C) -> Result<A> {
         } => {
             let s = SessionSummary::get(db, &session_id)?;
             workspace::check(db, &s)?;
+            if let Some(scope) = s.workspace.scope_id() {
+                admission::check_bind(db, scope)?;
+            }
             require(
                 handoff::route(db, &s.target, std::slice::from_ref(&bot_id))?.contains(&bot_id),
             )?;
@@ -340,22 +454,32 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C) -> Result<A> {
                     && l.active.summary.bot_id == bot_id
                     && turn_id.as_ref().is_none_or(|t| t == &l.active.turn_id)
             });
-            if turn_id.is_some() {
-                require(lane.is_some())?;
+            if let Some(id) = &turn_id
+                && lane.is_none()
+            {
+                let live = Active::get(db, id)?;
+                require(
+                    live.online
+                        && live.session_id == session_id
+                        && live.summary.bot_id == bot_id
+                        && policy == MidTurnSwitchPolicy::NextTurnOnly,
+                )?;
             }
             let new_attempt_epoch = match policy {
                 MidTurnSwitchPolicy::NextTurnOnly => {
                     let b = Bot::get(db, &bot_id)?;
                     let chain = FallbackChain::get(db, &b.fallback_chain_id)?;
-                    valid(
-                        chain.slots.iter().any(|x| {
-                            x.backend_id == target_backend_id
-                                && x.model_id == target_model_id
-                                && x.health == FallbackSlotHealth::Ready
-                        }) && catalog::demo_slots(db)?.iter().any(|x| {
-                            x.backend_id == target_backend_id && x.model_id == target_model_id
-                        }),
-                    )?;
+                    let demo = catalog::demo_slots(db)?;
+                    let online = providers.live_chain(&chain);
+                    valid(chain.slots.iter().any(|x| {
+                        x.backend_id == target_backend_id
+                            && x.model_id == target_model_id
+                            && x.health == FallbackSlotHealth::Ready
+                            && providers.selectable(x, online, &demo)
+                    }))?;
+                    if online {
+                        handoff::visible_history(db, &session_id, &bot_id)?;
+                    }
                     Choice {
                         id: format!("{session_id}/{bot_id}"),
                         backend: target_backend_id,
@@ -399,6 +523,8 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C) -> Result<A> {
 }
 #[derive(Clone)]
 struct Lane {
+    draft: Option<DraftId>,
+    online: bool,
     sent: Option<String>,
     attempt: String,
     state: core::SwitchoverState,
@@ -428,14 +554,24 @@ impl Lane {
         text: String,
         b: Option<BackendId>,
         m: Option<String>,
+        providers: &Providers,
     ) -> Result<Self> {
         let identity = handoff::context(db, s, &bot)?;
         let mut chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
         let demo = catalog::demo_slots(db)?;
         let ts = now()?;
+        let demo_command = matches!(
+            text.trim(),
+            "/demo code" | "/demo 429" | "/demo unknown" | "/demo estimate"
+        );
+        let has_live = providers.live_chain(&chain);
+        let online = !demo_command && has_live;
+        let local_demo = demo_command && has_live;
+        if local_demo {
+            chain.slots = demo.clone();
+        }
         chain.slots.retain(|slot| {
-            demo.iter()
-                .any(|d| d.backend_id == slot.backend_id && d.model_id == slot.model_id)
+            providers.selectable(slot, online, &demo)
                 && match slot.health {
                     FallbackSlotHealth::Ready => true,
                     FallbackSlotHealth::CoolingDown { until_ms } => until_ms <= ts,
@@ -443,7 +579,10 @@ impl Lane {
                 }
         });
         let key = format!("{}/{}", s.session_id, bot.bot_id);
-        let (b, m) = if let Some(choice) = Choice::find(db, &key)? {
+        // A deliberate local demo neither bills nor consumes a pending live model selection.
+        let (b, m) = if local_demo {
+            (None, None)
+        } else if let Some(choice) = Choice::find(db, &key)? {
             Choice::remove(db, &key)?;
             if b.is_none() && m.is_none() {
                 (Some(choice.backend), Some(choice.model))
@@ -470,11 +609,19 @@ impl Lane {
                 Ok(core::FallbackSlot {
                     backend_id: parse(x.backend_id.as_str())?,
                     model_id: x.model_id.clone(),
-                    pool_id: core::PoolId::new(x.backend_id.as_str()),
+                    pool_id: core::PoolId::new(
+                        providers
+                            .route(&x.backend_id)
+                            .map_or(x.backend_id.as_str(), |r| r.pool.as_str()),
+                    ),
                     effort: x.effort.clone(),
                     permission_profile: x.permission_profile.clone(),
                     context_window_tokens: 128000,
-                    allowed_data_egress: core::DataEgressScope::LocalOnly,
+                    allowed_data_egress: if online {
+                        core::DataEgressScope::Unrestricted
+                    } else {
+                        core::DataEgressScope::LocalOnly
+                    },
                     capabilities: core::CapabilityMask::STREAMING,
                 })
             })
@@ -492,7 +639,14 @@ impl Lane {
             parse(turn_id.as_str())?,
             core::ExecutionEpoch::initial(),
             chain,
-            core::ExecutionMode::HostMediated,
+            if providers
+                .route(&primary.backend_id)
+                .is_some_and(|r| r.native().is_some())
+            {
+                core::ExecutionMode::Opaque
+            } else {
+                core::ExecutionMode::HostMediated
+            },
         );
         let summary = TurnSummary {
             turn_id: turn_id.clone(),
@@ -505,12 +659,15 @@ impl Lane {
             finished_at_ms: None,
         };
         let active = Active {
+            online,
             turn_id,
             session_id: s.session_id.clone(),
             summary,
         };
         let start = Instant::now();
         let mut lane = Self {
+            draft: None,
+            online,
             sent: None,
             attempt: fresh(),
             state,
@@ -524,6 +681,12 @@ impl Lane {
             fault: false,
             pending: None,
         };
+        if online {
+            require(Active::all(db)?.len() < 64)?;
+            lane.active.save(db)?;
+            live::journal::begin(db, &lane, s)?;
+            return Ok(lane);
+        }
         let effects = lane.step(Input::Start);
         lane.open(db, effects)?;
         Ok(lane)
@@ -557,6 +720,9 @@ impl Lane {
             .ok_or(Error::Invalid)?
             .model_id
             .clone();
+        self.started(db)
+    }
+    fn started(&self, db: &Connection) -> Result<()> {
         self.active.save(db)?;
         let t = &self.active.summary;
         self.active.emit(db, |seq| StreamDeltaEvent::TurnStarted {
@@ -574,7 +740,8 @@ impl Lane {
 
 // Consume invalid choices in the catalog transaction. Removing one inside a
 // rejected SendMessage would roll the deletion back with the user entry.
-pub(super) fn prune_choices(db: &Connection) -> Result<()> {
+pub(super) fn prune_choices(db: &Connection, providers: Option<&Providers>) -> Result<()> {
+    let demo = catalog::demo_slots(db)?;
     for choice in Choice::all(db)? {
         let (session, bot) = choice.id.split_once('/').ok_or(Error::Invalid)?;
         let id = BotId::new(bot);
@@ -592,6 +759,7 @@ pub(super) fn prune_choices(db: &Connection) -> Result<()> {
                 s.backend_id == choice.backend
                     && s.model_id == choice.model
                     && s.health == FallbackSlotHealth::Ready
+                    && providers.is_none_or(|p| p.selectable(s, p.live_chain(&chain), &demo))
             })
         {
             continue;
@@ -599,4 +767,22 @@ pub(super) fn prune_choices(db: &Connection) -> Result<()> {
         Choice::remove(db, &choice.id)?;
     }
     Ok(())
+}
+
+impl Providers {
+    fn live_chain(&self, chain: &FallbackChain) -> bool {
+        chain
+            .slots
+            .iter()
+            .any(|x| self.route(&x.backend_id).is_some())
+    }
+    fn selectable(&self, slot: &FallbackSlot, online: bool, demo: &[FallbackSlot]) -> bool {
+        if online {
+            self.route(&slot.backend_id)
+                .is_some_and(|r| r.model == slot.model_id)
+        } else {
+            demo.iter()
+                .any(|d| d.backend_id == slot.backend_id && d.model_id == slot.model_id)
+        }
+    }
 }

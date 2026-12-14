@@ -60,7 +60,7 @@ pub(crate) fn activate(db: &rusqlite::Connection) -> Result<(SafeU64, bool)> {
     usage::init(db)?;
     turns::recover(db)?;
     compose::recover(db)?;
-    turns::prune_choices(db)?;
+    turns::prune_choices(db, None)?;
     let epoch: i64 = db.query_row(EPOCH, [now()?.get() as i64], |r| r.get(0))?;
     Ok((safe(epoch as u64)?, enabled(db)?))
 }
@@ -265,9 +265,9 @@ mod cua;
 pub use cua::CuaSupervisor;
 mod turns;
 pub(super) use streams::Changes;
-pub(super) use turns::Engine;
+pub(super) use turns::{Engine, providers::Providers};
 mod compose;
-pub(super) use compose::Generator;
+pub(super) use compose::{Generator, online::Online};
 mod streams;
 pub(super) use streams::Streams;
 mod backends;
@@ -368,9 +368,21 @@ impl Kernel {
     }
     fn command(&self, s: &Session, c: C) -> Result<A> {
         match c {
+            C::CancelTurn {
+                ref session_id,
+                ref turn_id,
+            } => {
+                self.providers
+                    .stop_turn(&self.store, session_id.clone(), turn_id.clone())?;
+                return self.turns.command(c);
+            }
             C::CancelComposerDraft { draft_id } => {
+                self.providers.stop_draft(&self.store, draft_id.clone())?;
                 let id = draft_id.clone();
                 self.store.db.write(move |db| compose::cancel(db, &id))?;
+                if let Some(online) = &self.online {
+                    online.interrupt(&draft_id);
+                }
                 if let Some(generator) = &self.composer {
                     generator.interrupt(&draft_id);
                 }
@@ -378,6 +390,9 @@ impl Kernel {
                 return Ok(A::ComposerDraftCancelled { draft_id });
             }
             C::UnbindWorkspace { workspace_scope_id } => {
+                let closing = self
+                    .providers
+                    .close_workspace(&self.store, workspace_scope_id.clone())?;
                 let _grant = self
                     .store
                     .scm
@@ -387,14 +402,20 @@ impl Kernel {
                 let _native = self.native.barrier.write().map_err(|_| Error::Denied)?;
                 let scope = workspace_scope_id.clone();
                 let _guard = self.logs.binding_change(None)?;
-                let (ack, interrupt) = self.store.db.write(move |db| {
-                    workspace::revoke(db, &workspace_scope_id)?;
-                    turns::revoke(db, &workspace_scope_id)?;
+                let (ack, interrupt, turns) = self.store.db.write(move |db| {
+                    closing.commit(db, &workspace_scope_id)?;
+                    let turns = turns::revoke(db, &workspace_scope_id)?;
                     let ids = compose::revoke(db, &workspace_scope_id)?;
-                    Ok((A::WorkspaceUnbound { workspace_scope_id }, ids))
+                    Ok((A::WorkspaceUnbound { workspace_scope_id }, ids, turns))
                 })?;
                 drop(_guard);
+                self.turns.interrupt(turns)?;
                 self.native.stop(scope.as_str());
+                if let Some(online) = &self.online {
+                    for id in &interrupt {
+                        online.interrupt(id);
+                    }
+                }
                 if let Some(generator) = &self.composer {
                     for id in interrupt {
                         generator.interrupt(&id);
@@ -407,6 +428,7 @@ impl Kernel {
                 let selection = self.gate.select(s, &raw_path)?;
                 let _guard = self.logs.binding_change(Some(selection.id()?))?;
                 return self.store.db.write(move |db| {
+                    turns::admission::check_bind(db, selection.id()?)?;
                     let scope = selection.register(db)?;
                     // The frozen query has no cursor. Never commit a binding
                     // that makes the complete picker list unrecoverable.
@@ -424,6 +446,14 @@ impl Kernel {
                     probed_at_ms: now()?,
                 });
             }
+            C::StartComposeDraft { request } if self.online.is_some() => {
+                self.authorize(s, s.subject(), Op::Run)?;
+                return self
+                    .online
+                    .as_ref()
+                    .ok_or(Error::Stopped)?
+                    .start(self, request);
+            }
             C::StartComposeDraft { request } if self.composer.is_some() => {
                 return self
                     .composer
@@ -440,12 +470,10 @@ impl Kernel {
             }
             _ => {}
         }
-        if matches!(
-            c,
-            C::SendMessage { .. } | C::CancelTurn { .. } | C::SwitchTurnBackend { .. }
-        ) {
+        if matches!(c, C::SendMessage { .. } | C::SwitchTurnBackend { .. }) {
             return self.turns.command(c);
         }
+        let providers = self.providers.clone();
         self.store.db.write(move |db| {
             let result = compose::command(db, c)?;
             if matches!(
@@ -457,7 +485,7 @@ impl Kernel {
                     | A::GroupSaved { .. }
                     | A::GroupDeleted { .. }
             ) {
-                turns::prune_choices(db)?;
+                turns::prune_choices(db, Some(&providers))?;
             }
             if json(&result)?.len() > MAX_FRAME - 1024 {
                 return Err(Error::Invalid);
@@ -544,3 +572,5 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
     };
     uuid::Uuid::try_parse(key).unwrap_or(subject)
 }
+pub use compose::{DraftOrigin, OfflineReason};
+pub use turns::providers::{LoopbackControls, LoopbackStage, NativeEvidence, NativeProfile};

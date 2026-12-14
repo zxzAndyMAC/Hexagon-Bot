@@ -352,6 +352,9 @@ fn version(s: &str) -> Result<[u64; 3]> {
 // build. Detect additive migrations *before* the first writable open.
 // Keep this inventory aligned with startup DDL (not lazy telemetry tables).
 fn needs_schema(db: &Connection) -> Result<bool> {
+    if resume::old_outbox(db)? {
+        return Ok(true);
+    }
     for table in [
         "workspace_bindings",
         "workspace_paths",
@@ -377,6 +380,8 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "wire_subscriptions",
         "wire_handoff_v1",
         "wire_imports_v1",
+        "live_starts",
+        "live_grants",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);
