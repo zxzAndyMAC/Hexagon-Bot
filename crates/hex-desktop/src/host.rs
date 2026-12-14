@@ -28,6 +28,7 @@ use tokio::{
 
 pub struct Host {
     driver: Driver,
+    pub(crate) provider: Option<crate::composer::Provider>,
     home: PathBuf,
     binary: PathBuf,
     managed: Mutex<Option<Managed>>,
@@ -39,6 +40,7 @@ pub struct Host {
 
 struct Managed {
     child: Child,
+    port: Option<crate::composer::Port>,
     #[cfg(test)]
     phases: [Duration; 5],
     peer: Arc<Peer>,
@@ -77,6 +79,65 @@ fn trusted_binary(binary: &Path) -> Result<&Path> {
         return Err(denied());
     }
     Ok(dir)
+}
+
+// Finder launches omit most user CLI directories. This is a deterministic
+// snapshot for the owned daemon only, never a login shell or a PATH lookup
+// for the daemon itself.
+pub(crate) fn search_path(home: &Path) -> Result<std::ffi::OsString> {
+    if !home.is_absolute() {
+        return Err(denied());
+    }
+    let mut dirs = [
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    .map(PathBuf::from)
+    .to_vec();
+    dirs.extend(
+        [
+            ".local/bin",
+            ".cargo/bin",
+            ".opencode/bin",
+            ".volta/bin",
+            ".npm-global/bin",
+            ".antigravity/antigravity/bin",
+        ]
+        .map(|d| home.join(d)),
+    );
+    for (root, leaf) in [
+        (".nvm/versions/node", "bin"),
+        (".fnm/node-versions", "installation/bin"),
+        (".local/share/fnm/node-versions", "installation/bin"),
+        (
+            "Library/Application Support/fnm/node-versions",
+            "installation/bin",
+        ),
+    ] {
+        if let Ok(entries) = fs::read_dir(home.join(root)) {
+            let mut versions = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name();
+                    let version = name.to_str()?.strip_prefix('v')?;
+                    if version.is_empty()
+                        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    {
+                        return None;
+                    }
+                    let bin = e.path().join(leaf);
+                    bin.is_dir().then_some(bin)
+                })
+                .collect::<Vec<_>>();
+            versions.sort();
+            dirs.extend(versions.into_iter().take(64));
+        }
+    }
+    std::env::join_paths(dirs).map_err(|_| denied())
 }
 
 fn prepare(home: &Path) -> Result<PathBuf> {
@@ -132,6 +193,7 @@ impl Host {
     pub fn with_driver(home: PathBuf, binary: PathBuf, driver: Driver) -> Self {
         Self {
             driver,
+            provider: None,
             home,
             binary,
             managed: Mutex::new(None),
@@ -158,19 +220,30 @@ impl Host {
         let key = wire::random()?;
         #[cfg(test)]
         let spawning = Instant::now();
-        let child = Command::new(&self.binary)
-            .arg(&run)
+        let mut command = Command::new(&self.binary);
+        command.arg(&run);
+        let adapter = if let Some(provider) = &self.provider {
+            let (socket, stdin) = crate::composer::pair()?;
+            command.arg("--local-composer-v1").stdin(stdin);
+            Some((socket, provider.clone()))
+        } else {
+            command.stdin(Stdio::piped());
+            None
+        };
+        let child = command
             .current_dir(dir)
             .env_clear()
             .env("HOME", &self.home)
-            .stdin(Stdio::piped())
+            .env("PATH", search_path(&self.home)?)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| unavailable())?;
+        drop(command);
         let peer = Arc::new(Peer::new(run, child.id(), key));
         let mut owned = Managed {
             child,
+            port: None,
             peer,
             #[cfg(test)]
             phases: [Duration::ZERO; 5],
@@ -180,13 +253,17 @@ impl Host {
         }
         #[cfg(test)]
         let spawned = Instant::now();
-        owned
-            .child
-            .stdin
-            .take()
-            .ok_or_else(unavailable)?
-            .write_all(owned.peer.key.as_ref())
-            .map_err(|_| unavailable())?;
+        if let Some((socket, provider)) = adapter {
+            owned.port = Some(crate::composer::connect(socket, &owned.peer.key, provider).await?);
+        } else {
+            owned
+                .child
+                .stdin
+                .take()
+                .ok_or_else(unavailable)?
+                .write_all(owned.peer.key.as_ref())
+                .map_err(|_| unavailable())?;
+        }
         loop {
             if *self.closing.borrow()
                 || owned.child.try_wait().map_err(|_| unavailable())?.is_some()
@@ -350,6 +427,7 @@ impl Host {
             .ok_or_else(|| std::io::Error::other("child stdin"))?;
         *self.managed.lock().await = Some(Managed {
             child,
+            port: None,
             peer: peer.clone(),
             phases: [Duration::ZERO; 5],
         });
@@ -413,17 +491,11 @@ impl Host {
 }
 
 pub async fn ping(peer: &Peer) -> Result<Duration> {
-    let result = async {
-        let mut io = peer.connect().await?;
-        let (elapsed, epoch) = ping_on(&mut io).await?;
-        peer.check_epoch(epoch)?;
-        Ok(elapsed)
-    }
-    .await;
-    if result.is_err() {
-        peer.end(wire::End::Lost);
-    }
-    result
+    let mut link = peer.lease(&ClientFrame::Ping { seq: 0 }).await?;
+    let (elapsed, epoch) = ping_on(&mut link.io).await?;
+    peer.check_epoch(epoch)?;
+    link.park();
+    Ok(elapsed)
 }
 
 pub async fn ping_on(io: &mut UnixStream) -> Result<(Duration, SafeU64)> {

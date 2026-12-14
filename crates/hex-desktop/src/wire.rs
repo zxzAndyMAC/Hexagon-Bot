@@ -91,13 +91,24 @@ pub struct Peer {
     pub pid: u32,
     pub key: Secret,
     pub epoch: SafeU64,
-    ended: tokio::sync::watch::Sender<Option<End>>,
+    pub(crate) ended: tokio::sync::watch::Sender<Option<End>>,
+    pub links: crate::links::Links,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     Lost,
     Shutdown,
+}
+
+pub(crate) fn end_once(signal: &tokio::sync::watch::Sender<Option<End>>, why: End) {
+    signal.send_if_modified(|state| {
+        if state.is_some() {
+            return false;
+        }
+        *state = Some(why);
+        true
+    });
 }
 
 impl Peer {
@@ -107,6 +118,7 @@ impl Peer {
             pid,
             key,
             epoch: SafeU64::ZERO,
+            links: Default::default(),
             ended: tokio::sync::watch::channel(None).0,
         }
     }
@@ -114,13 +126,7 @@ impl Peer {
     // Each authenticated generation owns a one-way cancellation signal. A late
     // failure on an old socket can never invalidate its replacement.
     pub fn end(&self, why: End) {
-        self.ended.send_if_modified(|state| {
-            if state.is_some() {
-                return false;
-            }
-            *state = Some(why);
-            true
-        });
+        end_once(&self.ended, why);
     }
 
     pub fn live(&self) -> bool {
@@ -156,14 +162,35 @@ impl Peer {
     }
 
     pub async fn send(&self, io: &UnixStream, frame: &ClientFrame) -> Result<()> {
-        let data = encode(frame)?;
+        self.send_value(io, frame).await
+    }
+
+    pub(crate) async fn send_value(&self, io: &UnixStream, value: &impl Serialize) -> Result<()> {
+        self.send_bytes(io, &encode(value)?).await
+    }
+    pub(crate) async fn send_bytes(&self, io: &UnixStream, data: &[u8]) -> Result<()> {
+        let mut started = false;
+        self.send_tracked(io, data, &mut started).await
+    }
+
+    // Record progress in the owner's state before yielding. Dropping the
+    // send future must not lose evidence of an already-started frame.
+    pub(crate) async fn send_tracked(
+        &self,
+        io: &UnixStream,
+        data: &[u8],
+        started: &mut bool,
+    ) -> Result<()> {
         timeout(LIMIT, async {
-            let mut remaining = data.as_slice();
+            let mut remaining = data;
             while !remaining.is_empty() {
                 io.writable().await.map_err(|_| unavailable())?;
                 match self.try_live_write(None, || io.try_write(remaining)) {
                     Some(Ok(0)) | None => return Err(unavailable()),
-                    Some(Ok(n)) => remaining = &remaining[n..],
+                    Some(Ok(n)) => {
+                        *started = true;
+                        remaining = &remaining[n..];
+                    }
                     Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                     Some(Err(_)) => return Err(unavailable()),
                 }
@@ -266,7 +293,7 @@ pub async fn send(io: &mut UnixStream, frame: &ClientFrame) -> Result<()> {
         .map_err(|_| unavailable())?
 }
 
-async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
+pub(crate) async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
     // An idle subscription may be silent. Bound time from the first byte onward.
     let first = io.read_u8().await.map_err(|_| unavailable())?;
     timeout(LIMIT, async {

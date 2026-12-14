@@ -2,7 +2,9 @@
 
 在可信应用目录中将 `hex-desktop` 与可执行的 `hex-daemon` 并置。壳不搜索 PATH，不从 UI 接收路径或启动参数。开发时先在可信的 `http://localhost:1420` 启动 UI，再运行 `cargo run -p hex-desktop`。生产构建须先提供 `ui/dist`，从可信发布清单导出构建变量 `HEX_BUNDLED_DAEMON_SHA256`（最终签名后的 sidecar 字节摘要），再用 `cargo build -p hex-desktop --release --features custom-protocol --locked` 内嵌产物。不可将连接开发服务器的构建分发给用户。打包和签名由集成阶段负责。嵌入模式要求 `.app/Contents/MacOS/hex-daemon`，校验构建时固定的 SHA-256，在启动前与写入密钥前复查文件身份。缺少摘要、替换文件或位置不符均拒绝。运行时同名环境变量无效。开发模式仅限非嵌入 debug 构建。
 
-主窗使用 WKWebView，页面加载完成才显示。最小宽度 1080 来自交互规范的 240 + 480 + 360，最小高度取 640。菜单栏图标可恢复主窗。`⚠ ⇧⌘.` 提示本次运行出现过热键注册、释放、就绪回执异常或原生急停未获确认。使用 Carbon 单键组合注册，无全局按键监听。Tauri 能力限定本地主 WebView 的六个自定义调用及事件监听、移除监听与拖动。导航、invoke、事件目标均校验主窗、主 WebView 和来源，嵌入模式只接受 `tauri://localhost`。
+主窗使用 WKWebView，页面加载完成才显示。最小宽度 1080 来自交互规范的 240 + 480 + 360，最小高度取 640。菜单栏图标可恢复主窗。`⚠ ⇧⌘.` 提示本次运行出现过热键注册、释放、就绪回执异常或原生急停未获确认。使用 Carbon 单键组合注册，无全局按键监听。Tauri 能力限定本地主 WebView 的七个自定义调用及事件监听、移除监听与拖动。导航、invoke、事件目标均校验主窗、主 WebView 和来源，嵌入模式只接受 `tauri://localhost`。
+
+本轮验收、独立构建和下一轮人工验证步骤见 [桌面定向复验](W1W-SCOPE-RECHECK.md)。[首轮交接](W1W-SCOPE.md) 保留为历史记录。
 
 ## 调用约定
 
@@ -10,6 +12,7 @@
 
 | 调用 | 结果 |
 | --- | --- |
+| `pick_and_bind_workspace()` | 只接受空参数。原生选择器取消返回 `{"status":"cancelled"}`，成功返回 `{"status":"bound","scope":WorkspaceScope}` |
 | `hex_query({ frame })` | 完整的 Query ClientFrame → 同 request_id 的 QueryResult |
 | `hex_command({ frame })` | 完整的 Command ClientFrame → 同 request_id 的 CommandAck |
 | `hex_stream_subscribe({ topic?, sinceSeq?, subscriptionId? })` | 返回协议 ID 字符串，表示本地已安排订阅。后端事件与拒绝均异步投递 |
@@ -17,17 +20,24 @@
 | `hex_connection_status()` | 按需 Ping，返回 `{ state, daemon_pid, daemon_instance_epoch, rtt_ms, shortcut_registered, shortcut_warning, error }`。connected 时 PID 经核验，disconnected 时 PID、代际与 RTT 为 null 并带 ProtocolError |
 | `protocol_version()` | 本地协议版本，不能代替 Ping |
 
-分流、传输及对应请求的远端错误以 `ProtocolError` reject。未通过 Tauri 参数反序列化的输入会先被框架拒绝。写请求只发送一次，丢失或不匹配的回执按 `unknown_side_effect_in_flight` 处理。后端明确的 `"Rejected"` 映射为 `unsupported`。仅生命周期允许 `"Shutdown"` 和 `"Ok"`。不把私有查询当作协议订阅。
+分流、传输及对应请求的远端错误以 `ProtocolError` reject。未通过 Tauri 参数反序列化的输入会先被框架拒绝。写请求只发送一次，丢失或不匹配的回执按 `unknown_side_effect_in_flight` 处理。后端明确的 `"Rejected"` 映射为 `unsupported`。私有生命周期和引导使用各自的响应类型。公开命令不接受私有回执。
 
 - 缺省 topic 为 `{ kind: "usage_micro_card" }`。省略 ID 时生成 UUIDv7，未指定 ID 的用量微卡为唯一默认订阅。无参取消只影响该订阅。
 - 其他主题建议显式分配独立 ID，包括 `backend_status`、`cua_status`（session_id 可为 null）、`cua_global_status`、`session_timeline` 和 `compose_draft`。匿名调用按主窗和主题去重。同 ID 同主题且初始游标相同才返回原 ID，不重置游标。换主题或重设游标须先 await 取消。冲突、错 ID、错主题和错实体均拒绝。
-- 取消和同 ID 复用都会等待旧任务完成宿主投递，等待期间不锁住其他 ID。终止错误的投递以 Tauri 的 `emit_to` 返回为界。已进入 WebView 队列的事件仍可能稍后送达，宿主不会等待 JS 回调。需要在 UI 隔离新旧事件时，每次重订分配新 ID 并按 ID 过滤。
+- 取消和同 ID 复用都会等待旧任务完成宿主投递，等待期间不锁住其他 ID。终止错误的投递以向可信主窗提交回调返回为界。已进入 WebView 队列的事件仍可能稍后送达，宿主不会等待 JS 回调。需要在 UI 隔离新旧事件时，每次重订分配新 ID 并按 ID 过滤。
 - 数值游标（含 0）只收更大 seq，上限 2^53−1。初始 `sinceSeq: null` 不做本地过滤。时间线、草稿由后端全量回放接实时，全局 CUA 先推当前快照。时间线的流序号与 LoadSession 的条目序号分开，不能用后者充当流游标。每个 ID 在 Tauri 成功提交事件后独立推进游标。
-- 32 个连接预算中，读和普通写各 8，原生急停和按钮急停各 1，UI 订阅最多 12，宿主全局观察和退出各 1。名额饱和直接返回 `rate_limited`。每次 RPC 独占连接，空闲全局流无轮询消息。
+- 每代最多 5 条普通读、5 条普通写，另留后端引导、目录授权、主动取消、按需健康检查各一条。每条只允许一个在途请求。另有最多 12 条 UI 订阅、宿主观察、两条急停和退出连接，合计 30，低于 daemon 的 32。宿主接纳至多 24 个并发查询，普通读在本代的 5 条连接上有界排队，`ListBackends` 只等本代引导连接。等候上限 3 秒，连接代失效立即退出，队列满或等候超时拒绝 `rate_limited`。空闲连接监听 EOF，不发心跳。
+- `hex_query` 的 `list_bound_workspaces` 对应 `bound_workspaces`。通用 `hex_command` 拒绝 `bind_workspace_path` 与宿主专属 `ack_cua_shortcut_ready`。解绑用 `unbind_workspace { workspace_scope_id }`，只接受同 ID 的 `workspace_unbound`。主动取消用 `cancel_composer_draft { draft_id }`，只接受同 ID 的 `composer_draft_cancelled`。`Unsubscribe` 只退出订阅。
+
+## 目录授权
+
+主窗内容区是全局目录放置目标。macOS 适配器先按 AppKit 原始拖入项核对单一本地目录，目录与网页 URL 混合时不交给 Wry。先用 `listen('hex://workspace-bound', handler)` 注册，成功回调只有 `event.payload = { scope }`。投递只面向手势发生时已注册的同一页面和同一监听实例，在主线程复核来源、页面、连接和注册身份。选择器通过 Promise 返回，不重复推送。悬停、移出、文件、多项、页面换代、绑定失败均不发布。重复选择在途返回 `rate_limited`，失联、晚到结果或无法核实的写入按未知结果处理，应用重查名单，不重发原命令。拒绝携带路径的额外参数。选择器非目录为 `validation_failed`，绑定错误只保留错误码和固定文本。
+
+原始路径仅用于本机选择与私有 UDS。Rust 对选中的目录用当前连接代和同一套接字上的 Pong 核对实例，生成 UUIDv7 请求，要求对应的 `WorkspaceBound`、非空标识、64 位十六进制摘要和无路径的展示名，再按 `ListBoundWorkspaces` 核对种类、标识与摘要。传递 daemon 原签发值。会话创建、绑定和切换引用已有工作区时再核对名单，仅转发匹配到的名单原值，丢弃页面提交的显示名等元数据。授权判定、目录解析、Git 同仓语义及竞态下的最终裁决归 daemon。
 
 ## UI 事件与恢复
 
-所有通知仍是可信主窗的 `hex://server-frame`。页面先监听再订阅，用独立 ID 过滤已在 WebView 排队的旧帧。主动取消等待宿主屏障，正常关闭和主动退订不发失联通知。
+协议通知仍是可信主窗的 `hex://server-frame`。页面先监听再订阅，用独立 ID 过滤已在 WebView 排队的旧帧。主动取消等待宿主屏障，正常关闭和主动退订不发失联通知。
 
 | 收到的帧 | UI 处理 |
 | --- | --- |
@@ -49,10 +59,16 @@
 
 ## D20
 
-`DebugLogStatus` 走查询通道，`SetDebugLogging`、`ExportDebugBundle`、`ClearDebugLogs` 走命令通道。核对请求 ID、响应类型、开关回显和导出脱敏标记。壳不读写日志、不派生目录哈希。已有 WorkspaceScope 字段的回显比对无法证明路径授权，可信目录入口归 W1W-SCOPE。只有按需启用的 `full_host_idle_and_d20` 测试会用两个自建非 Git 临时目录的规范路径计算夹具哈希，并在会话和日志状态都回显两组 ID 后验证定向导出与清理。
+`DebugLogStatus` 走查询通道，`SetDebugLogging`、`ExportDebugBundle`、`ClearDebugLogs` 走命令通道。核对请求 ID、响应类型、开关回显和导出脱敏标记。壳不读写日志、不派生目录哈希。实物测试仅在隔离 HOME 中用两个自建目录走宿主绑定，按 daemon 签发的 ID 验证定向导出、清理、解绑和失权。
 
 ## 选择与边界
 
-依据仓内 arch、spec、qa-inv、parity-cua 和 D05/D10/D17。沿用 Wave 0 验证过的 WKWebView 路径，避免空闲 Chromium。Orca / T3 Code 对标材料将输入延迟、焦点、空闲资源作为实测项，此处没有同机竞品结论。单连接排队会让慢写阻塞查询和急停，断线盲重发会重复副作用。独立 RPC 连接付出每次双向握手的开销，换取隔离。[Raycast 快捷键设置](https://manual.raycast.com/settings) 和 [Electron 全局快捷键接口](https://www.electronjs.org/docs/latest/api/global-shortcut) 说明跨焦点操作和系统占键冲突是两个独立问题。这里按全局活动短时占键，冲突时保留用户绑定，避免常驻挤占组合键。高危能力不会随订阅自动恢复。
+依据仓内 arch、spec、qa-inv、parity-cua 和 D05/D10/D17。沿用 Wave 0 验证过的 WKWebView 路径，避免空闲 Chromium。Orca / T3 Code 对标材料将输入延迟、焦点、空闲资源作为实测项，此处没有同机竞品结论。单连接排队会让慢写阻塞查询和急停，断线盲重发会重复副作用。按用途隔离并复用已鉴权连接，断开或取消未完成的交换时丢弃该代。[Raycast 快捷键设置](https://manual.raycast.com/settings) 和 [Electron 全局快捷键接口](https://www.electronjs.org/docs/latest/api/global-shortcut) 说明跨焦点操作和系统占键冲突是两个独立问题。这里按全局活动短时占键，冲突时保留用户绑定，避免常驻挤占组合键。高危能力不会随订阅自动恢复。
 
-只管理宿主启动的 Child。清空继承环境后只显式设置核验过的 HOME，首个参数传入同一目录下的运行路径。运行目录为 `~/.hexagon/v2/run`，0700，daemon.sock 为 0600。拒绝非属主、链接、异常类型、错误 UID/PID 和错误证明。Tokio 1.54.2 在 Darwin 通过 getpeereid 和 LOCAL_PEEREPID 实现 peer_cred。每次启动用独立私有管道向子进程 stdin 写入 32 字节随机密钥，主机内存中的长期副本退出时清零。每次连接校验双向 HMAC-SHA256，校验通过后才使用 1–65536 字节、u32 大端前缀的 JSON。没有共享密钥发现机制，外部实例不可接管。只有已持有的 Child 会收到认证退出请求或超时后的强制回收。残留 socket 仅由 daemon 持锁回收。
+只管理宿主启动的 Child。清空继承环境后只显式设置核验过的 HOME 及固定规则构造的绝对 PATH，首个参数传入同一目录下的运行路径。运行目录为 `~/.hexagon/v2/run`，0700，daemon.sock 为 0600。拒绝非属主、链接、异常类型、错误 UID/PID 和错误证明。Tokio 1.54.2 在 Darwin 通过 getpeereid 和 LOCAL_PEEREPID 实现 peer_cred。每次启动经独立私有管道或双工 socketpair 向子进程 stdin 写入 32 字节随机密钥，主机内存中的长期副本退出时清零。每次连接校验双向 HMAC-SHA256，校验通过后才使用 1–65536 字节、u32 大端前缀的 JSON。没有共享密钥发现机制，外部实例不可接管。只有已持有的 Child 会收到认证退出请求或超时后的强制回收。残留 socket 仅由 daemon 持锁回收。
+
+## 引导与草稿
+
+- `ProbeAllBackends.include_login_shell_path` 原样传递。true 可使用受管 PATH，来源为系统目录、Homebrew、已核验 HOME 下的常见 CLI 安装目录和 nvm、fnm 版本目录。拒绝相对路径与含 PATH 分隔符的 HOME，不加载 shell、用户脚本或继承进程 PATH。探测成功只代表发现候选。
+- `ListBackends`、原生 `StartPtyLogin`、`OpenKeychainPrompt`、`BindBackendCredential` 复用专属连接。生产页面没有受信 PTY 消费者，通用命令在发送前对 `StartPtyLogin` 返回 `unsupported`。Rust 调用 `onboard::login` 须提供原生消费者，显式登录前重新查询，私有 `Inspect/Bind` 只采用匹配原 profile、CLI 类型、签名指纹的唯一候选。原生 `Guide` 仅在原连接收发 1–4096 字节的临时内容与关闭请求，不开放 JS 命令。轮询待续、EOF、描述符错误 `internal` 和拒绝 `unauthorized` 分开处理。消费结束、调用方取消或 5 分钟超时后由宿主发送 `CloseGuide`。半帧中断或关闭未确认时废弃整代连接，断代后的在途写入按未知结果处理。若总超时时写帧已开始发送且未获有效回执，仍返回 `unknown_side_effect_in_flight`。daemon 的私有 WriteGuide 对短写与拒绝均回 Rejected，不能据此推断零字节已写入，宿主不自动重发。PTY 引用只表示已打开。没有交互终端界面、系统凭据登记、OAuth 实现或预置安装包。仅核对已有私有 Enrollment 引用和指纹，转交 daemon 裁决。登录、安装、登记均不根据退出码或探测状态推断成功。
+- 生产构造器的 `provider` 为 `None`，不带 `--local-composer-v1`，daemon 选择离线模板。无模型配置 UI、环境变量或自动外部执行。获授权提供方和计量接口尚缺。受控测试仅在 Rust 侧注入异步提供方，双工通道不开放到页面。启动时 stdin 继承 socketpair 子端，先发送 32 字节密钥再发四字节大端长度和 JSON `{"type":"ready","version":1,"offline_fallback":true}`。Job 为 `{draft_id,kind,prompt}`，提案只含成员 name/soul、rationale、可选 title。每帧上限 64 KiB，每任务最多 128 帧，生成等候每次 12 秒，传输写限 3 秒。取消命令经独立 UDS，收到匹配的私有 cancel 即释放生成任务并回 cancelled。已终止任务不重复回。失步关闭适配端，在途失败，后续可由 daemon 降级。只有显式 `ConfirmComposeDraft` 才可提交，不从 rationale、后端数量或 ready 推断模型来源。

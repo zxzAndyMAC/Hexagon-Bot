@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
 mod bridge;
+mod composer;
+mod events;
 mod host;
+mod links;
 mod monitor;
+pub mod onboard;
 mod pair;
 mod shortcut;
 mod streams;
@@ -10,6 +14,7 @@ mod streams;
 mod tests;
 mod trust;
 mod wire;
+mod workspace;
 
 use bridge::Lane;
 use hex_protocol::{
@@ -22,12 +27,12 @@ use shortcut::Shortcut;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
 use tauri::{
-    AppHandle, Emitter, Manager, RunEvent, State,
+    AppHandle, Manager, RunEvent, State,
     tray::{TrayIconBuilder, TrayIconEvent},
     webview::PageLoadEvent,
 };
@@ -56,6 +61,10 @@ struct Desktop {
     streams: streams::Streams,
     shortcut: Shortcut,
     loaded: AtomicBool,
+    page: AtomicU64,
+    listeners: events::Listeners,
+    selection: Semaphore,
+    cancellations: Semaphore,
     queries: Semaphore,
     commands: Semaphore,
     emergencies: Semaphore,
@@ -71,10 +80,15 @@ impl Desktop {
             host,
             shortcut,
             loaded: AtomicBool::new(false),
+            page: AtomicU64::new(0),
+            listeners: Default::default(),
+            selection: Semaphore::new(1),
+            cancellations: Semaphore::new(1),
             streams: Default::default(),
             // W1A accepts 32 connections. Leave space for 12 streams,
             // two urgent calls, the internal watch and shutdown.
-            queries: Semaphore::new(8),
+            // Admit two full startup/recovery batches. Links limits sockets separately.
+            queries: Semaphore::new(24),
             commands: Semaphore::new(8),
             emergencies: Semaphore::new(1),
         }
@@ -87,6 +101,10 @@ impl Desktop {
                 command: CommandRequest::EmergencyStopCua { .. },
                 ..
             } => &self.emergencies,
+            ClientFrame::Command {
+                command: CommandRequest::CancelComposerDraft { .. },
+                ..
+            } => &self.cancellations,
             ClientFrame::Command { .. } => &self.commands,
             _ => return Err(invalid()),
         }
@@ -94,7 +112,7 @@ impl Desktop {
         .map_err(|_| busy())
     }
 
-    async fn request(&self, lane: Lane, frame: ClientFrame) -> Result<ServerFrame> {
+    async fn request(&self, lane: Lane, mut frame: ClientFrame) -> Result<ServerFrame> {
         let started = Instant::now();
         lane.validate(&frame)?;
         let _permit = self.permit(&frame)?;
@@ -103,6 +121,19 @@ impl Desktop {
             return shortcut::dispatch(&peer, &frame, started).await;
         }
         let peer = self.host.bound().await?;
+        // A renderer-supplied session scope is only a reference to a
+        // previously issued grant. The daemon rechecks at commit as well.
+        if let ClientFrame::Command {
+            command:
+                CommandRequest::CreateSession { workspace, .. }
+                | CommandRequest::BindWorkspace { workspace, .. }
+                | CommandRequest::SwitchWorkspace { workspace, .. },
+            ..
+        } = &mut frame
+            && !workspace.is_unbound()
+        {
+            *workspace = bridge::verify_grant(&peer, workspace).await?;
+        }
         lane.call(&peer, &frame).await
     }
 }
@@ -124,16 +155,16 @@ async fn hex_command(state: State<'_, Desktop>, frame: ClientFrame) -> Result<Se
 
 fn emit(app: &AppHandle, frame: &ServerFrame) -> Result<()> {
     let window = app.get_webview_window("main").ok_or_else(unavailable)?;
-    if !trust::trusted(window.as_ref()) {
-        return Err(denied());
-    }
-    window
-        .emit_to(
-            tauri::EventTarget::webview_window("main"),
-            "hex://server-frame",
-            frame,
-        )
-        .map_err(|_| unavailable())
+    let state = app.state::<Desktop>();
+    let audience = state
+        .listeners
+        .audience(state.page.load(Ordering::Acquire), events::SERVER)?;
+    state.listeners.emit(
+        &window,
+        state.page.load(Ordering::Acquire),
+        &audience,
+        frame,
+    )
 }
 
 #[tauri::command]
@@ -190,6 +221,7 @@ async fn hex_connection_status(state: State<'_, Desktop>) -> Result<Status> {
     match state.host.peer().await {
         Err(e) => status.error = Some(e),
         Ok(peer) => match host::ping(&peer).await {
+            Err(e) if e.code == ErrorCode::RateLimited => return Err(e),
             Err(e) => status.error = Some(e),
             Ok(elapsed) => {
                 status.state = "connected";
@@ -226,6 +258,7 @@ fn reveal(app: &AppHandle, focus: bool) {
 fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
     tauri::generate_handler![
         protocol_version,
+        workspace::pick_and_bind_workspace,
         hex_query,
         hex_command,
         hex_stream_subscribe,
@@ -235,7 +268,7 @@ fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
 }
 fn main() -> tauri::Result<()> {
     let handler = commands();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("main-origin")
                 .on_navigation(trust::navigation)
@@ -271,6 +304,7 @@ fn main() -> tauri::Result<()> {
             shortcut::install(app.handle().clone(), host);
             Ok(())
         })
+        .on_window_event(workspace::native_event)
         .on_page_load(|view, payload| {
             if let Some(state) = view.try_state::<Desktop>()
                 && view.label() == "main"
@@ -278,27 +312,32 @@ fn main() -> tauri::Result<()> {
                 let ready = payload.event() == PageLoadEvent::Finished
                     && trust::navigation(view, payload.url());
                 state.loaded.store(ready, Ordering::Release);
+                if !ready {
+                    state.page.fetch_add(1, Ordering::AcqRel);
+                    state.listeners.clear();
+                }
                 if ready {
                     reveal(view.app_handle(), false);
                 }
             }
         })
-        .build(tauri::generate_context!())?
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
-                let state = app.state::<Desktop>();
-                state.host.begin_close();
-                state.shortcut.release(app);
-                tauri::async_runtime::block_on(async {
-                    // Never wait indefinitely for a WebView callback while exiting AppKit.
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(250),
-                        state.streams.close(),
-                    )
-                    .await;
-                    let _ = state.host.stop().await;
-                });
-            }
-        });
+        .build(tauri::generate_context!())?;
+    events::install(&app)?;
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            let state = app.state::<Desktop>();
+            state.host.begin_close();
+            state.shortcut.release(app);
+            tauri::async_runtime::block_on(async {
+                // Never wait indefinitely for a WebView callback while exiting AppKit.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    state.streams.close(),
+                )
+                .await;
+                let _ = state.host.stop().await;
+            });
+        }
+    });
     Ok(())
 }

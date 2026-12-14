@@ -749,9 +749,10 @@ async fn d20_read_bypasses_pending_write_and_rejects_wrong_pairing() -> Test {
     let (read_result, server) = tokio::join!(state.request(Lane::Query, q.clone()), async {
         let mut client = m.accept(true).await?;
         assert_eq!(read(&mut client).await?, q);
-        send(&mut client, &status).await
+        send(&mut client, &status).await?;
+        Test::Ok(client)
     });
-    server?;
+    let _reader = server?;
     assert_eq!(read_result, Ok(status));
     assert!(!slow.is_finished());
     let reply = ServerFrame::CommandAck {
@@ -764,7 +765,11 @@ async fn d20_read_bypasses_pending_write_and_rejects_wrong_pairing() -> Test {
         request_id: "toggle".into(),
         result: CommandResponse::DebugLoggingUpdated { enabled: false },
     };
-    assert!(exchange(&m, Lane::Command, &write, &wrong).await?.is_err());
+    assert!(
+        exchange(mock()?.as_ref(), Lane::Command, &write, &wrong)
+            .await?
+            .is_err()
+    );
     // Opaque fixture only. No paths, directory authorization or log operations.
     let export = CommandRequest::ExportDebugBundle {
         workspace_scope_id: None,
@@ -793,7 +798,7 @@ async fn d20_read_bypasses_pending_write_and_rejects_wrong_pairing() -> Test {
             result,
         };
         assert_eq!(
-            exchange(&m, Lane::Command, &request, &reply).await?,
+            exchange(mock()?.as_ref(), Lane::Command, &request, &reply).await?,
             Ok(reply)
         );
         let wrong = ServerFrame::CommandAck {
@@ -801,7 +806,7 @@ async fn d20_read_bypasses_pending_write_and_rejects_wrong_pairing() -> Test {
             result: bad,
         };
         assert!(
-            exchange(&m, Lane::Command, &request, &wrong)
+            exchange(mock()?.as_ref(), Lane::Command, &request, &wrong)
                 .await?
                 .is_err()
         );

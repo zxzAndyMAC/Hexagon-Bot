@@ -1,27 +1,17 @@
 //! Real daemon, isolated HOME, no UI or system shortcut registration.
 use super::*;
-use sha2::Digest;
 use std::{io::Write, path::Path};
 
-// Test-owned non-Git directories only. Echo checks demonstrate partition
-// routing, not trusted directory selection or authorization.
-fn fixture(root: &Path, name: &str) -> Test<WorkspaceScope> {
+// Only the daemon can issue the test scope. Never derive a fixture ID.
+pub(super) async fn fixture(s: &Sample, root: &Path, name: &str) -> Test<WorkspaceScope> {
     let dir = root.join(name);
     fs::create_dir(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    let canonical = dir.canonicalize()?;
-    assert_eq!(canonical, dir);
-    assert!(!canonical.ancestors().any(|p| p.join(".git").exists()));
-    let mut hash = String::with_capacity(64);
-    for byte in Sha256::digest(canonical.as_os_str().as_encoded_bytes()) {
-        use std::fmt::Write;
-        write!(&mut hash, "{byte:02x}")?;
-    }
-    Ok(WorkspaceScope::Directory {
-        scope_id: format!("dir-{hash}").into(),
-        dir_hash: hash.into(),
-        display_name: name.into(),
-    })
+    let scope = workspace::bind(&s.peer, &dir)
+        .await
+        .map_err(|e| format!("bind: {:?}", e.code))?;
+    assert!(matches!(scope, WorkspaceScope::Directory { .. }));
+    Ok(scope)
 }
 async fn logged_turn(s: &Sample, bot_id: &BotId, workspace: WorkspaceScope) -> Test<SessionId> {
     let CommandResponse::SessionCreated { session } = s
@@ -105,8 +95,8 @@ async fn exercise(s: &Sample, home: &std::path::Path, report: &mut impl Write) -
     assert!(!initial.enabled && initial.total_bytes.get() == 0);
     toggle(s, true).await?;
     let bot_id = s.bots().await?.first().ok_or("offline bot")?.bot_id.clone();
-    let a = fixture(home, "partition-a")?;
-    let b = fixture(home, "partition-b")?;
+    let a = fixture(s, home, "partition-a").await?;
+    let b = fixture(s, home, "partition-b").await?;
     assert_ne!(a.scope_id(), b.scope_id());
     let global_sid = logged_turn(s, &bot_id, WorkspaceScope::Unbound).await?;
     let a_sid = logged_turn(s, &bot_id, a.clone()).await?;
@@ -170,6 +160,53 @@ async fn exercise(s: &Sample, home: &std::path::Path, report: &mut impl Write) -
             .iter()
             .find(|w| &w.workspace_scope_id == b_id)
             .ok_or("B missing")?
+    );
+    // Revocation must remove authority, including for D20 operations.
+    for id in [a_id, b_id] {
+        let result = s
+            .command(CommandRequest::UnbindWorkspace {
+                workspace_scope_id: id.clone(),
+            })
+            .await?;
+        assert_eq!(
+            result,
+            CommandResponse::WorkspaceUnbound {
+                workspace_scope_id: id.clone()
+            }
+        );
+        for command in [
+            CommandRequest::ExportDebugBundle {
+                workspace_scope_id: Some(id.clone()),
+            },
+            CommandRequest::ClearDebugLogs {
+                workspace_scope_id: Some(id.clone()),
+            },
+        ] {
+            let request = ClientFrame::Command {
+                request_id: request_id(),
+                command,
+            };
+            let error = Lane::Command
+                .call(&s.peer, &request)
+                .await
+                .err()
+                .ok_or("revoked D20 operation accepted")?;
+            writeln!(report, "revoked D20 {:?}", error.code)?;
+            assert!(
+                matches!(
+                    error.code,
+                    ErrorCode::Unauthorized
+                        | ErrorCode::NotFound
+                        | ErrorCode::UnboundWorkspaceMemoryDenied
+                ),
+                "revoked D20: {:?}",
+                error.code
+            );
+        }
+    }
+    assert_eq!(
+        s.query(QueryRequest::ListBoundWorkspaces).await?,
+        QueryResponse::BoundWorkspaces { workspaces: vec![] }
     );
     let cleared = s
         .command(CommandRequest::ClearDebugLogs {
