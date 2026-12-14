@@ -39,8 +39,21 @@
   **评估为可接受**，理由与风险边界详 notes/r2-flip-rollback-gap-report.md。
   owner 裁决项呈述，未擅自建 UI surface。
 
-## 执行面【待回填】
+## 执行面【待回填——最终 HEAD 权威腿在跑】
 
-- 全量 lib/cargo test、npm run check、npm test 结果
-- fast-forward 合并 main + main 顶端复跑结果
+已固化小节：
+- **fmt** green（cargo fmt --all --check）
+- **check-arch** green（含 R2C crash-manifest 18 行双向机检）
+- **clippy --workspace --all-targets -D warnings** green RC=0——
+  三清 remediation 冻结点预存红（归因诚实登记：exporter lint 债 2 件+
+  dead_code 2 件+type_complexity 1 件，皆 QA-PASS 复核未覆盖门禁腿
+  的遗留，非本批引入；本批清账因全绿是合并硬约束）
+- **创建链 wiring 测试** create_project_writes_release_flip_default_row 绿
+- **kani_proofs.rs 隔离处置**：外 agent spike 未跟踪资产致 --all-targets
+  编译红，移至证据盘 quarantine/ 保全（非删除），待归属处置后回位
+
+待回填：
+- cargo test --workspace 权威腿（最终 HEAD 144b444b）
+- vitest / test:browser / test:computer-use
+- fast-forward 合并 main + main 顶端复跑
 - push 远端
