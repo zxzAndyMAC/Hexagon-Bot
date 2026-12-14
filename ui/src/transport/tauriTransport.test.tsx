@@ -1342,14 +1342,17 @@ describe('TauriTransport locked IPC contract & W1W resync/security guardrails', 
       )
     })
 
-    // 1. Open workspace popover in Tauri mode -> path input disabled & explicit notice shown
+    // 1. Open workspace popover in Tauri mode -> exposes native Choose local folder button & host hint
+    // (Behavior change from W1W-SCOPE-UI: previously showed a disabled manual path input + unsupported
+    // notice before pick_and_bind_workspace existed; now exposes the native picker button and omits
+    // manual raw-path inputs completely in Tauri desktop mode.)
     const wsBtn = host.querySelector<HTMLButtonElement>('[data-workspace-capsule]')!
     await act(async () => {
       wsBtn.click()
     })
-    const pathInput = document.querySelector<HTMLInputElement>('[data-workspace-path-input]')!
-    expect(pathInput.disabled).toBe(true)
-    expect(document.querySelector('[data-slot="workspace-tauri-notice"]')).not.toBeNull()
+    expect(document.querySelector('[data-workspace-pick-btn]')).not.toBeNull()
+    expect(document.querySelector('[data-workspace-path-input]')).toBeNull()
+    expect(document.querySelector('[data-slot="workspace-tauri-hint"]')).not.toBeNull()
 
     // 2. Dragging & dropping a folder in Tauri mode MUST NOT dispatch any command!
     const chatView = host.querySelector<HTMLElement>('[data-slot="chat-view"]')!
@@ -1399,6 +1402,547 @@ describe('TauriTransport locked IPC contract & W1W resync/security guardrails', 
       op: 'clear_debug_logs',
       payload: { op: 'clear_debug_logs', workspace_scope_id: `git-${trustedHash}` },
     })
+
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  it('wires pick_and_bind_workspace (bound & silent cancel), hex://workspace-bound, ListBoundWorkspaces, UnbindWorkspace, D20 unbound rejection, and zero BindWorkspacePath', async () => {
+    await i18n.changeLanguage('en')
+    const hashA = 'b'.repeat(64)
+    const hashB = 'c'.repeat(64)
+    const hashC = 'd'.repeat(64)
+    const initialScope: WorkspaceScope = {
+      kind: 'git_repo',
+      scope_id: `git-${hashA}`,
+      common_dir_hash: hashA,
+      display_name: 'initial-repo',
+      branch: 'main',
+      dirty_count: 0,
+    }
+    const pickedScope: WorkspaceScope = {
+      kind: 'git_repo',
+      scope_id: `git-${hashB}`,
+      common_dir_hash: hashB,
+      display_name: 'picked-repo',
+      branch: 'feat/scope',
+      dirty_count: 1,
+    }
+    const droppedScope: WorkspaceScope = {
+      kind: 'directory',
+      scope_id: `dir-${hashC}`,
+      dir_hash: hashC,
+      display_name: 'dropped-folder',
+    }
+
+    let boundList: WorkspaceScope[] = [initialScope]
+    let currentSessionWorkspace: WorkspaceScope = { kind: 'unbound' }
+    let pickMode: 'cancelled' | 'bound' = 'cancelled'
+    let failNextUnbind = false
+    let workspaceBoundHandler: ((ev: { payload: { scope: WorkspaceScope } }) => void) | null = null
+    const invokeCalls: Array<{ cmd: string; args?: Record<string, unknown> }> = []
+    const commandOps: string[] = []
+
+    const makeSessionSummary = (ws: WorkspaceScope): SessionSummary => ({
+      session_id: 'sess-scope-1',
+      host_id: { kind: 'local_host' },
+      title: 'Scope Session',
+      target: { kind: 'direct_bot', bot_id: 'bot-1' },
+      workspace: ws,
+      last_seq: 1,
+      is_running: false,
+      active_cua_state: null,
+      created_at_ms: 1000,
+      updated_at_ms: 1000,
+    })
+
+    const debugStatus: DebugLogStatus = {
+      enabled: true,
+      total_bytes: 1024,
+      max_bytes: 50_000_000,
+      global_bytes: 256,
+      workspaces: [
+        { workspace_scope_id: `git-${hashA}`, display_name: 'initial-repo', bytes: 256, file_count: 1 },
+        { workspace_scope_id: `git-${hashB}`, display_name: 'picked-repo', bytes: 256, file_count: 1 },
+        { workspace_scope_id: `dir-${hashC}`, display_name: 'dropped-folder', bytes: 256, file_count: 1 },
+      ],
+    }
+
+    const bridge: TauriBridge = {
+      listen: async <T,>(event: string, handler: (ev: { payload: T }) => void) => {
+        if (event === 'hex://workspace-bound') {
+          workspaceBoundHandler = handler as unknown as (ev: { payload: { scope: WorkspaceScope } }) => void
+        }
+        return () => {}
+      },
+      invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+        invokeCalls.push({ cmd, args })
+        if (cmd === 'pick_and_bind_workspace') {
+          // Security invariant: renderer MUST pass zero path arguments to pick_and_bind_workspace.
+          expect(args).toBeUndefined()
+          if (pickMode === 'cancelled') {
+            return { status: 'cancelled' } as T
+          }
+          boundList = [pickedScope, ...boundList.filter((w) => w.kind === 'unbound' || w.scope_id !== pickedScope.scope_id)]
+          return { status: 'bound', scope: pickedScope } as T
+        }
+        if (cmd === 'hex_stream_subscribe') {
+          return (args?.subscriptionId as string) as T
+        }
+        if (cmd === 'hex_query') {
+          const frame = args?.frame as { request_id: string; query: { op: string } }
+          const op = frame.query.op
+          const reply = (result: Extract<ServerFrame, { type: 'query_result' }>['result']): T =>
+            ({ type: 'query_result', request_id: frame.request_id, result } as ServerFrame as T)
+          if (op === 'protocol_info') {
+            return reply({
+              op: 'protocol_info',
+              info: {
+                protocol_version: 1,
+                min_supported_version: 1,
+                max_safe_js_integer: 9_007_199_254_740_991,
+                daemon_instance_epoch: 1,
+              },
+              host: { kind: 'local_host' },
+            })
+          }
+          if (op === 'list_bound_workspaces') return reply({ op: 'bound_workspaces', workspaces: boundList })
+          if (op === 'list_sessions') return reply({ op: 'session_list', sessions: [makeSessionSummary(currentSessionWorkspace)] })
+          if (op === 'load_session') {
+            return reply({
+              op: 'session_loaded',
+              snapshot: {
+                summary: makeSessionSummary(currentSessionWorkspace),
+                from_seq: 0,
+                head_seq: 1,
+                truncated: false,
+                entries: [],
+                active_turns: [],
+                active_cua: null,
+              },
+            })
+          }
+          if (op === 'list_bots') return reply({ op: 'bot_list', bots: [] })
+          if (op === 'list_groups') return reply({ op: 'group_list', groups: [] })
+          if (op === 'list_fallback_chains') return reply({ op: 'fallback_chain_list', chains: [] })
+          if (op === 'list_backends') return reply({ op: 'backend_list', backends: [] })
+          if (op === 'query_memories') return reply({ op: 'memory_list', entries: [] })
+          if (op === 'get_usage_report') {
+            return reply({
+              op: 'usage_report',
+              report: {
+                window: 'twenty_four_hours',
+                generated_at_ms: 1000,
+                kpi: {
+                  live_tok_per_sec: null,
+                  live_tok_per_sec_sparkline: [],
+                  total_input_tokens: 0,
+                  total_output_tokens: 0,
+                  total_cache_read_tokens: 0,
+                  total_cache_write_tokens: 0,
+                  estimated_cost_usd: null,
+                  cost_source: 'exact',
+                  primary_quota: null,
+                  cache_hit_ratio: null,
+                  avg_ttft_ms: 0,
+                  total_active_generation_ms: 0,
+                },
+                series: [],
+                attribution: [],
+              },
+            })
+          }
+          if (op === 'cua_global_snapshot') {
+            return reply({
+              op: 'cua_global_snapshot',
+              snapshot: { instance_epoch: 1, active_run_count: 0, active_runs: [] },
+            })
+          }
+          if (op === 'debug_log_status') return reply({ op: 'debug_log_status', status: debugStatus })
+        }
+        if (cmd === 'hex_command') {
+          const frame = args?.frame as { request_id: string; command: Record<string, unknown> & { op: string } }
+          commandOps.push(frame.command.op)
+          const ack = (result: Extract<ServerFrame, { type: 'command_ack' }>['result']): T =>
+            ({ type: 'command_ack', request_id: frame.request_id, result } as ServerFrame as T)
+          if (frame.command.op === 'bind_workspace' || frame.command.op === 'switch_workspace') {
+            currentSessionWorkspace = frame.command.workspace as WorkspaceScope
+            return ack({ op: 'workspace_updated', session_id: 'sess-scope-1', workspace: currentSessionWorkspace, seq: 2 })
+          }
+          if (frame.command.op === 'unbind_workspace') {
+            if (failNextUnbind) {
+              return {
+                type: 'error',
+                request_id: frame.request_id,
+                subscription_id: null,
+                error: {
+                  code: 'internal',
+                  message: 'Simulated unbind failure',
+                  retryable: true,
+                  recovery_action: { kind: 'retry' },
+                },
+              } as ServerFrame as T
+            }
+            const targetId = frame.command.workspace_scope_id as string
+            boundList = boundList.filter((w) => w.kind === 'unbound' || w.scope_id !== targetId)
+            if (currentSessionWorkspace.kind !== 'unbound' && currentSessionWorkspace.scope_id === targetId) {
+              currentSessionWorkspace = { kind: 'unbound' }
+            }
+            return ack({ op: 'workspace_unbound', workspace_scope_id: targetId })
+          }
+          if (frame.command.op === 'export_debug_bundle') {
+            return ack({ op: 'debug_bundle_exported', archive_path: '/tmp/ok.tar.gz', bytes: 128, redacted: true })
+          }
+        }
+        return undefined as T
+      },
+    }
+
+    const transport = new TauriTransport(bridge)
+    await useAppStore.getState().setClient(transport)
+    await useAppStore.getState().bootstrap()
+
+    // Bootstrap fetched ListBoundWorkspaces and attached hex://workspace-bound listener
+    expect(useAppStore.getState().boundWorkspaces.map((w) => w.scope_id)).toEqual([`git-${hashA}`])
+    expect(workspaceBoundHandler).not.toBeNull()
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root: Root = createRoot(host)
+    await act(async () => {
+      root.render(
+        <TooltipProvider delayDuration={0}>
+          <App autoBootstrap={false} macOverride={true} />
+          <ToastHost />
+        </TooltipProvider>,
+      )
+    })
+
+    // 1. User clicks Choose local folder and cancels native picker -> MUST close silently with 0 errors/toasts
+    const wsBtn = host.querySelector<HTMLButtonElement>('[data-workspace-capsule]')!
+    await act(async () => {
+      wsBtn.click()
+    })
+    const pickBtn = document.querySelector<HTMLButtonElement>('[data-workspace-pick-btn]')!
+    expect(pickBtn).not.toBeNull()
+    await act(async () => {
+      pickBtn.click()
+    })
+    expect(useAppStore.getState().toasts).toHaveLength(0)
+    expect(useAppStore.getState().snapshots['sess-scope-1']?.summary.workspace).toEqual({ kind: 'unbound' })
+
+    // 2. User picks a folder and confirms -> authoritative scope binds to active session & boundWorkspaces
+    pickMode = 'bound'
+    await act(async () => {
+      pickBtn.click()
+    })
+    expect(useAppStore.getState().boundWorkspaces.some((w) => w.scope_id === `git-${hashB}`)).toBe(true)
+    expect(useAppStore.getState().snapshots['sess-scope-1']?.summary.workspace).toEqual(pickedScope)
+
+    // 3. Host emits hex://workspace-bound (native OS drag-and-drop) -> updates boundWorkspaces & active session
+    boundList = [droppedScope, ...boundList]
+    await act(async () => {
+      workspaceBoundHandler!({ payload: { scope: droppedScope } })
+      await new Promise((r) => setTimeout(r, 15))
+    })
+    expect(useAppStore.getState().boundWorkspaces.some((w) => w.scope_id === `dir-${hashC}`)).toBe(true)
+    expect(useAppStore.getState().snapshots['sess-scope-1']?.summary.workspace).toEqual(droppedScope)
+
+    // 4. Unbind failure keeps state untouched and surfaces honest error toast
+    failNextUnbind = true
+    await act(async () => {
+      const ok = await useAppStore.getState().unbindWorkspace(`dir-${hashC}`)
+      expect(ok).toBe(false)
+    })
+    expect(useAppStore.getState().boundWorkspaces.some((w) => w.scope_id === `dir-${hashC}`)).toBe(true)
+    expect(useAppStore.getState().snapshots['sess-scope-1']?.summary.workspace).toEqual(droppedScope)
+    expect(useAppStore.getState().toasts.some((t) => t.tone === 'err' && t.text.includes('Simulated unbind failure'))).toBe(true)
+
+    // 5. Successful UnbindWorkspace removes scope, refreshes sessions & D20 rejects unbound scope_id!
+    failNextUnbind = false
+    const commandsBeforeD20 = commandOps.length
+    await act(async () => {
+      const ok = await useAppStore.getState().unbindWorkspace(`dir-${hashC}`)
+      expect(ok).toBe(true)
+    })
+    expect(useAppStore.getState().boundWorkspaces.some((w) => w.scope_id === `dir-${hashC}`)).toBe(false)
+    expect(useAppStore.getState().snapshots['sess-scope-1']?.summary.workspace).toEqual({ kind: 'unbound' })
+    expect(commandOps.slice(commandsBeforeD20)).toEqual(['unbind_workspace'])
+
+    // Even though debugStatus.workspaces still lists dir-${hashC} historical bytes, D20 MUST refuse it!
+    const countBeforeRefusedD20 = commandOps.length
+    await act(async () => {
+      const res = await useAppStore.getState().exportDebugBundle(`dir-${hashC}`)
+      expect(res).toBeNull()
+      const cleared = await useAppStore.getState().clearDebugLogs(`dir-${hashC}`)
+      expect(cleared).toBeNull()
+    })
+    expect(commandOps.length).toBe(countBeforeRefusedD20)
+
+    // Still-bound workspace (`git-${hashB}`) remains allowed for D20 export!
+    await act(async () => {
+      const exported = await useAppStore.getState().exportDebugBundle(`git-${hashB}`)
+      expect(exported?.redacted).toBe(true)
+    })
+    expect(commandOps[commandOps.length - 1]).toBe('export_debug_bundle')
+
+    // 6. Security iron law: direct BindWorkspacePath from renderer fails closed with 0 IPC calls
+    const invokesBeforeForbidden = invokeCalls.length
+    await expect(
+      transport.command({ op: 'bind_workspace_path', raw_path: '/Users/dev/forged' }),
+    ).rejects.toMatchObject({ name: 'ProtocolErrorException', code: 'unauthorized' })
+    expect(invokeCalls.length).toBe(invokesBeforeForbidden)
+    expect(commandOps).not.toContain('bind_workspace_path')
+
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  it('subscribes to cua_global_status, survives idle zero-snapshot and NotFound without tearing down, and delivers subsequent active CUA lifecycle events', async () => {
+    await i18n.changeLanguage('en')
+    let frameHandler: ((ev: { payload: ServerFrame }) => void) | null = null
+    const subscribedTopics: Array<{ topic: Record<string, unknown>; subscriptionId: string }> = []
+    const unsubscribedIds: string[] = []
+
+    const bridge: TauriBridge = {
+      listen: async <T,>(event: string, handler: (ev: { payload: T }) => void) => {
+        if (event === 'hex://server-frame') {
+          frameHandler = handler as unknown as (ev: { payload: ServerFrame }) => void
+        }
+        return () => {}
+      },
+      invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'hex_stream_subscribe') {
+          const subId = args?.subscriptionId as string
+          subscribedTopics.push({ topic: args?.topic as Record<string, unknown>, subscriptionId: subId })
+          return subId as T
+        }
+        if (cmd === 'hex_stream_unsubscribe') {
+          unsubscribedIds.push(args?.subscriptionId as string)
+          return undefined as T
+        }
+        if (cmd === 'hex_query') {
+          const frame = args?.frame as { request_id: string; query: { op: string } }
+          const reply = (result: Extract<ServerFrame, { type: 'query_result' }>['result']): T =>
+            ({ type: 'query_result', request_id: frame.request_id, result } as ServerFrame as T)
+          switch (frame.query.op) {
+            case 'protocol_info':
+              return reply({
+                op: 'protocol_info',
+                info: {
+                  protocol_version: 1,
+                  min_supported_version: 1,
+                  max_safe_js_integer: 9_007_199_254_740_991,
+                  daemon_instance_epoch: 1,
+                },
+                host: { kind: 'local_host' },
+              })
+            case 'list_bound_workspaces':
+              return reply({ op: 'bound_workspaces', workspaces: [] })
+            case 'list_sessions':
+              return reply({
+                op: 'session_list',
+                sessions: [
+                  {
+                    session_id: 'sess-cua-idle',
+                    host_id: { kind: 'local_host' },
+                    title: 'Idle CUA Session',
+                    target: { kind: 'direct_bot', bot_id: 'bot-1' },
+                    workspace: { kind: 'unbound' },
+                    last_seq: 0,
+                    is_running: false,
+                    active_cua_state: null,
+                    created_at_ms: 1000,
+                    updated_at_ms: 1000,
+                  },
+                ],
+              })
+            case 'load_session':
+              return reply({
+                op: 'session_loaded',
+                snapshot: {
+                  summary: {
+                    session_id: 'sess-cua-idle',
+                    host_id: { kind: 'local_host' },
+                    title: 'Idle CUA Session',
+                    target: { kind: 'direct_bot', bot_id: 'bot-1' },
+                    workspace: { kind: 'unbound' },
+                    last_seq: 0,
+                    is_running: false,
+                    active_cua_state: null,
+                    created_at_ms: 1000,
+                    updated_at_ms: 1000,
+                  },
+                  from_seq: 0,
+                  head_seq: 0,
+                  truncated: false,
+                  entries: [],
+                  active_turns: [],
+                  active_cua: null,
+                },
+              })
+            case 'cua_global_snapshot':
+              return reply({
+                op: 'cua_global_snapshot',
+                snapshot: { instance_epoch: 1, active_run_count: 0, active_runs: [] },
+              })
+            case 'list_bots':
+              return reply({ op: 'bot_list', bots: [] })
+            case 'list_groups':
+              return reply({ op: 'group_list', groups: [] })
+            case 'list_fallback_chains':
+              return reply({ op: 'fallback_chain_list', chains: [] })
+            case 'list_backends':
+              return reply({ op: 'backend_list', backends: [] })
+            case 'query_memories':
+              return reply({ op: 'memory_list', entries: [] })
+            case 'get_usage_report':
+              return reply({
+                op: 'usage_report',
+                report: {
+                  window: 'twenty_four_hours',
+                  generated_at_ms: 1000,
+                  kpi: {
+                    live_tok_per_sec: null,
+                    live_tok_per_sec_sparkline: [],
+                    total_input_tokens: 0,
+                    total_output_tokens: 0,
+                    total_cache_read_tokens: 0,
+                    total_cache_write_tokens: 0,
+                    estimated_cost_usd: null,
+                    cost_source: 'exact',
+                    primary_quota: null,
+                    cache_hit_ratio: null,
+                    avg_ttft_ms: 0,
+                    total_active_generation_ms: 0,
+                  },
+                  series: [],
+                  attribution: [],
+                },
+              })
+            case 'debug_log_status':
+              return reply({
+                op: 'debug_log_status',
+                status: { enabled: false, total_bytes: 0, max_bytes: 50_000_000, global_bytes: 0, workspaces: [] },
+              })
+          }
+        }
+        return undefined as T
+      },
+    }
+
+    const transport = new TauriTransport(bridge)
+    await useAppStore.getState().setClient(transport)
+    await useAppStore.getState().bootstrap()
+
+    // Must subscribe strictly to `cua_global_status` (NEVER legacy single-run `cua_status`).
+    const cuaSub = subscribedTopics.find((s) => s.topic.kind === 'cua_global_status')
+    expect(cuaSub).toBeDefined()
+    expect(subscribedTopics.some((s) => s.topic.kind === 'cua_status')).toBe(false)
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root: Root = createRoot(host)
+    await act(async () => {
+      root.render(
+        <TooltipProvider delayDuration={0}>
+          <App autoBootstrap={false} macOverride={true} />
+        </TooltipProvider>,
+      )
+    })
+
+    // 1. Initial idle zero-snapshot arrives -> capsule stays hidden, zero errors
+    await act(async () => {
+      frameHandler!({
+        payload: {
+          type: 'stream_event',
+          subscription_id: cuaSub!.subscriptionId,
+          daemon_instance_epoch: 1,
+          seq: 1,
+          payload: {
+            channel: 'cua_global_status',
+            snapshot: { instance_epoch: 1, active_run_count: 0, active_runs: [] },
+          },
+        },
+      })
+    })
+    expect(useAppStore.getState().cuaSnapshot).toBeNull()
+    expect(useAppStore.getState().cuaGlobalSnapshot?.active_run_count).toBe(0)
+    expect(host.querySelector('[data-slot="cua-capsule"]')).toBeNull()
+
+    // 2. Defensive check: an idle NotFound error on CUA subscription MUST NOT unregister it or flash error!
+    await act(async () => {
+      frameHandler!({
+        payload: {
+          type: 'error',
+          request_id: null,
+          subscription_id: cuaSub!.subscriptionId,
+          error: {
+            code: 'not_found',
+            message: 'No active CUA run',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          },
+        },
+      })
+    })
+    expect(unsubscribedIds).not.toContain(cuaSub!.subscriptionId)
+    expect(useAppStore.getState().cuaError).toBeNull()
+
+    // 3. Later real active CUA run arrives on the SAME subscription -> capsule & sidecar update live!
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+      frameHandler!({
+        payload: {
+          type: 'stream_event',
+          subscription_id: cuaSub!.subscriptionId,
+          daemon_instance_epoch: 1,
+          seq: 2,
+          payload: {
+            channel: 'cua_global_status',
+            snapshot: {
+              instance_epoch: 1,
+              active_run_count: 1,
+              active_runs: [
+                {
+                  cua_run_id: 'cua-live-99',
+                  session_id: 'sess-cua-idle',
+                  host_id: { kind: 'local_host' },
+                  target: { kind: 'builtin_browser', target_id: 'tab-9', url: 'http://localhost:1420/live' },
+                  state: 'running_background',
+                  status_summary: 'Verifying checkout flow in background',
+                  decision_prompt: null,
+                  started_at_ms: 2000,
+                  updated_at_ms: 2100,
+                },
+              ],
+            },
+          },
+        },
+      })
+    })
+    expect(useAppStore.getState().cuaSnapshot?.cua_run_id).toBe('cua-live-99')
+    expect(host.querySelector('[data-cua-state="running_background"]')).not.toBeNull()
+    expect(host.querySelector('[data-sidecar-cua-state="running_background"]')).not.toBeNull()
+
+    // 4. Run finishes and returns to idle zero-snapshot -> capsule & sidecar cleanly return to idle!
+    await act(async () => {
+      frameHandler!({
+        payload: {
+          type: 'stream_event',
+          subscription_id: cuaSub!.subscriptionId,
+          daemon_instance_epoch: 1,
+          seq: 3,
+          payload: {
+            channel: 'cua_global_status',
+            snapshot: { instance_epoch: 1, active_run_count: 0, active_runs: [] },
+          },
+        },
+      })
+    })
+    expect(useAppStore.getState().cuaSnapshot).toBeNull()
+    expect(host.querySelector('[data-slot="cua-capsule"]')).toBeNull()
+    expect(host.querySelector('[data-slot="sidecar-cua-bar"]')).toBeNull()
 
     await act(async () => root.unmount())
     host.remove()

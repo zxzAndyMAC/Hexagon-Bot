@@ -221,11 +221,15 @@ export function BotsGroupsView() {
   const selectGroup = useAppStore((s) => s.selectGroup)
 
   const composeDraft = useAppStore((s) => s.composeDraft)
+  const composeDraftId = useAppStore((s) => s.composeDraftId)
   const composeLoading = useAppStore((s) => s.composeLoading)
+  const composeCancelling = useAppStore((s) => s.composeCancelling)
+  const composeCancelled = useAppStore((s) => s.composeCancelled)
   const composeError = useAppStore((s) => s.composeError)
   const startComposeDraft = useAppStore((s) => s.startComposeDraft)
   const updateComposeDraft = useAppStore((s) => s.updateComposeDraft)
   const confirmComposeDraft = useAppStore((s) => s.confirmComposeDraft)
+  const cancelComposeDraft = useAppStore((s) => s.cancelComposeDraft)
 
   const soulPolishPreview = useAppStore((s) => s.soulPolishPreview)
   const saveBotIdentityAndSoul = useAppStore((s) => s.saveBotIdentityAndSoul)
@@ -394,6 +398,19 @@ export function BotsGroupsView() {
           >
             {composeLoading ? t('bots.composeGenerating') : t('bots.composeAction')}
           </Button>
+          {(composeLoading || composeDraftId !== null) && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              data-compose-cancel-bar
+              loading={composeCancelling}
+              onClick={() => void cancelComposeDraft()}
+            >
+              <Icon name="close" size={13} />
+              {t('bots.composeCancel')}
+            </Button>
+          )}
           <Button
             size="sm"
             variant="ghost"
@@ -413,8 +430,19 @@ export function BotsGroupsView() {
         </form>
 
         {composeError && (
-          <div className="mt-2.5">
+          <div className="mt-2.5" data-slot="compose-error">
             <InlineError title={composeError.message} code={composeError.code} />
+          </div>
+        )}
+
+        {composeCancelled && !composeDraft && !composeLoading && !composeError && (
+          <div
+            role="status"
+            data-slot="compose-cancelled-notice"
+            className="mt-2.5 flex items-center gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2"
+          >
+            <Badge variant="neutral">{t('bots.composeCancelledBadge')}</Badge>
+            <span>{t('bots.composeCancelledNotice')}</span>
           </div>
         )}
 
@@ -429,17 +457,24 @@ export function BotsGroupsView() {
               <div className="flex items-center gap-2">
                 <Icon name="sparkle" size={15} className="text-accent-ink" />
                 <span className="text-[13.5px] font-semibold text-ink">{t('bots.composeTitle')}</span>
-                <Badge variant="ok">
+                <Badge
+                  variant={composeDraft.ready_backend_count > 0 ? 'ok' : 'neutral'}
+                  data-compose-ready-count={composeDraft.ready_backend_count}
+                >
                   {t('bots.composeReadyBackends', { count: composeDraft.ready_backend_count })}
                 </Badge>
               </div>
-              <span className="text-[12px] text-ink-3">{composeDraft.rationale}</span>
+              {/* Render verbatim rationale from daemon without inferring draft provenance or billing. */}
+              <span className="text-[12px] text-ink-2" data-compose-rationale>
+                {composeDraft.rationale}
+              </span>
             </div>
 
             {composeDraft.bots[0] && (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <Field label={t('bots.displayName')}>
                   <Input
+                    data-compose-draft-name
                     value={composeDraft.bots[0].display_name}
                     onChange={(e) => {
                       const nextBots = [...composeDraft.bots]
@@ -451,6 +486,7 @@ export function BotsGroupsView() {
                 <Field label={t('bots.soulLabel')}>
                   <Textarea
                     rows={3}
+                    data-compose-draft-soul
                     value={composeDraft.bots[0].soul_markdown}
                     onChange={(e) => {
                       const nextBots = [...composeDraft.bots]
@@ -471,14 +507,20 @@ export function BotsGroupsView() {
                 ))}
               </div>
               <div className="flex items-center gap-2">
-                <Button size="sm" variant="ghost" onClick={() => updateComposeDraft(null)}>
-                  {t('bots.composeDiscard')}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  data-compose-cancel
+                  loading={composeCancelling}
+                  onClick={() => void cancelComposeDraft()}
+                >
+                  {t('bots.composeCancel')}
                 </Button>
                 <Button
                   size="sm"
                   variant="primary"
                   data-compose-confirm
-                  disabled={!composeDraft.complete}
+                  disabled={!composeDraft.complete || composeCancelling}
                   onClick={() => void confirmComposeDraft(true)}
                 >
                   <Icon name="check" size={13} />

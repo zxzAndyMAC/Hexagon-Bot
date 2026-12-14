@@ -17,7 +17,6 @@ import type {
   ToolReceiptSummary,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { toastError } from '@/toast'
 import { collectTrustedWorkspaces, makeDemoWorkspaceFromPath } from '@/lib/workspaceScope'
 import { isComposingEvent } from '@/keymap'
 import { iconKeyForBackend } from '@/providerIcons'
@@ -245,6 +244,10 @@ function AttachmentCard({
 export function ChatView() {
   const { t } = useTranslation()
   const clientMode = useAppStore((s) => s.client.mode)
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const boundWorkspacesLoaded = useAppStore((s) => s.boundWorkspacesLoaded)
+  const pickingWorkspace = useAppStore((s) => s.pickingWorkspace)
+  const unbindingWorkspaceId = useAppStore((s) => s.unbindingWorkspaceId)
   const sessions = useAppStore((s) => s.sessions)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const snapshots = useAppStore((s) => s.snapshots)
@@ -260,6 +263,8 @@ export function ChatView() {
   const setSessionDraft = useAppStore((s) => s.setSessionDraft)
   const addAttachment = useAppStore((s) => s.addAttachment)
   const removeAttachment = useAppStore((s) => s.removeAttachment)
+  const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
+  const unbindWorkspace = useAppStore((s) => s.unbindWorkspace)
   const bindWorkspace = useAppStore((s) => s.bindWorkspace)
   const detachWorkspace = useAppStore((s) => s.detachWorkspace)
   const sendMessage = useAppStore((s) => s.sendMessage)
@@ -294,8 +299,11 @@ export function ChatView() {
   const target = snapshot?.summary.target
   const isTauriMode = clientMode === 'tauri'
   const trustedWorkspaces = useMemo(
-    () => collectTrustedWorkspaces(sessions, snapshots),
-    [sessions, snapshots],
+    () =>
+      boundWorkspacesLoaded
+        ? boundWorkspaces
+        : collectTrustedWorkspaces(sessions, snapshots, boundWorkspaces),
+    [boundWorkspacesLoaded, boundWorkspaces, sessions, snapshots],
   )
 
   const targetName = useMemo(() => {
@@ -355,10 +363,10 @@ export function ChatView() {
     e.preventDefault()
     setDragOver(false)
     if (!activeSessionId) return
-    // Trust boundary (W1W-DESKTOP msg_4207bc333f54): in real Tauri desktop mode, never derive
-    // or dispatch a frontend-hashed WorkspaceScope from DOM drag-and-drop.
+    // Trust boundary (D04 / W1-02): in real Tauri desktop mode, OS folder drops are handled
+    // exclusively by the desktop host (`hex://workspace-bound`). Renderer DOM drop MUST NEVER
+    // derive local path hashes or dispatch bind_workspace / bind_workspace_path.
     if (isTauriMode) {
-      toastError(t('chat.workspaceTauriUnsupported'))
       return
     }
     const droppedText =
@@ -453,7 +461,7 @@ export function ChatView() {
         >
           <Icon name="folder" size={24} />
           <span className="text-[14px] font-medium">
-            {isTauriMode ? t('chat.workspaceTauriUnsupported') : t('chat.workspaceDropHint')}
+            {t('chat.workspaceDropHint')}
           </span>
         </div>
       )}
@@ -757,106 +765,132 @@ export function ChatView() {
                   )}
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="start" className="w-76 p-3">
-                <div className="mb-2 text-[12.5px] font-medium text-ink">{t('chat.workspaceBindPrompt')}</div>
-                {isTauriMode ? (
-                  <div className="flex flex-col gap-2">
-                    {trustedWorkspaces.length > 0 && (
-                      <div className="flex flex-col gap-1" data-slot="trusted-workspace-list">
-                        <div className="text-[11px] font-medium text-ink-3">
-                          {t('chat.workspaceTrustedHeading')}
-                        </div>
-                        {trustedWorkspaces.map((ws) => (
-                          <button
-                            key={ws.scope_id}
-                            type="button"
-                            data-trusted-workspace={ws.scope_id}
-                            onClick={() => {
-                              if (!activeSessionId) return
-                              void bindWorkspace(activeSessionId, ws)
-                              setWorkspacePopoverOpen(false)
-                            }}
-                            className="hx-focus flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[12px] text-ink hover:bg-hover"
-                          >
-                            <Icon name="folder" size={13} className="shrink-0 text-ink-2" />
-                            <span className="min-w-0 flex-1 truncate font-mono">{ws.display_name}</span>
-                            {ws.kind === 'git_repo' && ws.branch && (
-                              <span className="font-mono text-[11px] text-ink-3">{ws.branch}</span>
-                            )}
-                          </button>
-                        ))}
+              <PopoverContent align="start" className="w-80 p-3">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-[12.5px] font-medium text-ink">{t('chat.workspaceBindPrompt')}</span>
+                  {!isTauriMode && (
+                    <Badge variant="neutral" data-slot="workspace-demo-badge">
+                      {t('chat.workspaceDemoBadge')}
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="flex flex-col gap-2.5">
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    loading={pickingWorkspace}
+                    data-workspace-pick-btn
+                    onClick={async () => {
+                      const res = await pickAndBindWorkspace(activeSessionId)
+                      if (res?.status === 'bound') {
+                        setWorkspacePopoverOpen(false)
+                      }
+                    }}
+                    className="w-full justify-center"
+                  >
+                    <Icon name="folder" size={12} />
+                    {t('chat.workspacePickFolder')}
+                  </Button>
+
+                  <div className="flex flex-col gap-1" data-slot="trusted-workspace-list">
+                    <div className="text-[11px] font-medium text-ink-3">
+                      {t('chat.workspaceTrustedHeading')}
+                    </div>
+                    {trustedWorkspaces.length === 0 ? (
+                      <div className="rounded-[var(--r-xs)] bg-inset px-2.5 py-2 text-[11.5px] text-ink-3">
+                        {t('chat.workspaceEmptyTrusted')}
                       </div>
+                    ) : (
+                      trustedWorkspaces.map((ws) => {
+                        const isCurrent = workspace.kind !== 'unbound' && workspace.scope_id === ws.scope_id
+                        return (
+                          <div
+                            key={ws.scope_id}
+                            className="flex items-center gap-1 rounded-[7px] pr-1 hover:bg-hover"
+                          >
+                            <button
+                              type="button"
+                              data-trusted-workspace={ws.scope_id}
+                              onClick={() => {
+                                if (!activeSessionId) return
+                                void bindWorkspace(activeSessionId, ws)
+                                setWorkspacePopoverOpen(false)
+                              }}
+                              className="hx-focus flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[12px] text-ink"
+                            >
+                              <Icon name="folder" size={13} className="shrink-0 text-ink-2" />
+                              <span className="min-w-0 flex-1 truncate font-mono">{ws.display_name}</span>
+                              {ws.kind === 'git_repo' && ws.branch && (
+                                <span className="font-mono text-[11px] text-ink-3">{ws.branch}</span>
+                              )}
+                              {isCurrent && <Icon name="check" size={12} className="shrink-0 text-accent-ink" />}
+                            </button>
+                            <IconButton
+                              label={t('chat.workspaceUnbindPersistentAria', { name: ws.display_name })}
+                              size="sm"
+                              loading={unbindingWorkspaceId === ws.scope_id}
+                              disabled={unbindingWorkspaceId !== null}
+                              data-workspace-unbind-persistent={ws.scope_id}
+                              onClick={() => void unbindWorkspace(ws.scope_id)}
+                            >
+                              <Icon name="trash" size={12} />
+                            </IconButton>
+                          </div>
+                        )
+                      })
                     )}
+                  </div>
 
-                    {workspace.kind !== 'unbound' && activeSessionId && (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="justify-start text-red-ink"
-                        data-workspace-unbind-btn
-                        onClick={() => {
-                          void detachWorkspace(activeSessionId)
-                          setWorkspacePopoverOpen(false)
-                        }}
-                      >
-                        <Icon name="close" size={12} />
-                        {t('chat.workspaceDetach')}
-                      </Button>
-                    )}
+                  {workspace.kind !== 'unbound' && activeSessionId && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="justify-start text-red-ink"
+                      data-workspace-unbind-btn
+                      onClick={() => {
+                        void detachWorkspace(activeSessionId)
+                        setWorkspacePopoverOpen(false)
+                      }}
+                    >
+                      <Icon name="close" size={12} />
+                      {t('chat.workspaceDetachSession')}
+                    </Button>
+                  )}
 
+                  {isTauriMode ? (
+                    <div
+                      role="note"
+                      data-slot="workspace-tauri-hint"
+                      className="rounded-[var(--r-xs)] bg-inset px-2.5 py-2 text-[11.5px] text-ink-2"
+                    >
+                      {t('chat.workspaceDropOrPickHint')}
+                    </div>
+                  ) : (
                     <form
-                      className="flex gap-1.5"
+                      className="flex gap-1.5 border-t border-line-soft pt-2"
                       onSubmit={(e) => {
                         e.preventDefault()
-                        toastError(t('chat.workspaceTauriUnsupported'))
+                        if (!activeSessionId || !workspaceInput.trim()) return
+                        void bindWorkspace(activeSessionId, makeDemoWorkspaceFromPath(workspaceInput))
+                        setWorkspaceInput('')
+                        setWorkspacePopoverOpen(false)
                       }}
                     >
                       <Input
                         value={workspaceInput}
-                        disabled
                         onChange={(e) => setWorkspaceInput(e.target.value)}
                         placeholder={t('chat.workspaceBindPlaceholder')}
                         aria-label={t('chat.workspaceBindPlaceholder')}
                         data-workspace-path-input
                         className="h-7 font-mono text-[12px]"
                       />
-                      <Button size="xs" variant="primary" type="submit" disabled data-workspace-bind-submit>
+                      <Button size="xs" variant="primary" type="submit" data-workspace-bind-submit>
                         {t('chat.workspaceBindApply')}
                       </Button>
                     </form>
-
-                    <div
-                      role="note"
-                      data-slot="workspace-tauri-notice"
-                      className="rounded-[var(--r-xs)] bg-inset px-2.5 py-2 text-[11.5px] text-ink-2"
-                    >
-                      {t('chat.workspaceTauriUnsupported')}
-                    </div>
-                  </div>
-                ) : (
-                  <form
-                    className="flex gap-1.5"
-                    onSubmit={(e) => {
-                      e.preventDefault()
-                      if (!activeSessionId || !workspaceInput.trim()) return
-                      void bindWorkspace(activeSessionId, makeDemoWorkspaceFromPath(workspaceInput))
-                      setWorkspaceInput('')
-                      setWorkspacePopoverOpen(false)
-                    }}
-                  >
-                    <Input
-                      value={workspaceInput}
-                      onChange={(e) => setWorkspaceInput(e.target.value)}
-                      placeholder={t('chat.workspaceBindPlaceholder')}
-                      aria-label={t('chat.workspaceBindPlaceholder')}
-                      data-workspace-path-input
-                      className="h-7 font-mono text-[12px]"
-                    />
-                    <Button size="xs" variant="primary" type="submit" data-workspace-bind-submit>
-                      {t('chat.workspaceBindApply')}
-                    </Button>
-                  </form>
-                )}
+                  )}
+                </div>
               </PopoverContent>
             </Popover>
 

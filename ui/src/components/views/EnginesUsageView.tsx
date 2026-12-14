@@ -13,6 +13,7 @@ import type {
   BackendUiPrimaryState,
   BackendUiSubBadge,
   InstallGuidePlan,
+  ProtocolError,
   UsageAttributionDimension,
   UsageWindow,
 } from '@hexagon/protocol-ts'
@@ -29,6 +30,7 @@ import { Progress } from '@/components/ui/progress'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
 import { Field, Input } from '@/components/ui/input'
 import { Empty } from '@/components/ui/empty'
+import { InlineError } from '@/components/ui/inline-error'
 import {
   Dialog,
   DialogContent,
@@ -134,7 +136,11 @@ export function EnginesUsageView() {
 
   const [guideTarget, setGuideTarget] = useState<AgentBackendStatus | null>(null)
   const [installPlan, setInstallPlan] = useState<InstallGuidePlan | null>(null)
-  const [apiKeyInput, setApiKeyInput] = useState('')
+  const [keychainEnrollment, setKeychainEnrollment] = useState<{ keychain_service: string; account_hint: string } | null>(null)
+  const [credentialHandleInput, setCredentialHandleInput] = useState('')
+  const [redactedFingerprintInput, setRedactedFingerprintInput] = useState('')
+  const [guideError, setGuideError] = useState<ProtocolError | null>(null)
+  const [guideNotice, setGuideNotice] = useState<string | null>(null)
   const [guideBusy, setGuideBusy] = useState(false)
 
   const filteredBackends = useMemo(() => {
@@ -145,11 +151,22 @@ export function EnginesUsageView() {
   const openGuide = async (backend: AgentBackendStatus) => {
     setGuideTarget(backend)
     setInstallPlan(null)
-    setApiKeyInput('')
+    setKeychainEnrollment(null)
+    setCredentialHandleInput('')
+    setRedactedFingerprintInput('')
+    setGuideError(null)
+    setGuideNotice(null)
     if (backend.ui_status.primary === 'not_installed' && backend.orthogonal.installation.kind === 'missing') {
-      const res = await guideBackend(backend.backend_id, { kind: 'request_install_plan' })
-      if (res && res.kind === 'install_plan_ready') {
-        setInstallPlan(res.plan)
+      setGuideBusy(true)
+      try {
+        const res = await guideBackend(backend.backend_id, { kind: 'request_install_plan' })
+        if (!res.ok) {
+          setGuideError(res.error)
+        } else if (res.result.kind === 'install_plan_ready') {
+          setInstallPlan(res.result.plan)
+        }
+      } finally {
+        setGuideBusy(false)
       }
     }
   }
@@ -157,10 +174,16 @@ export function EnginesUsageView() {
   const handleRequestInstallPlan = async () => {
     if (!guideTarget) return
     setGuideBusy(true)
+    setGuideError(null)
+    setGuideNotice(null)
     try {
       const res = await guideBackend(guideTarget.backend_id, { kind: 'request_install_plan' })
-      if (res && res.kind === 'install_plan_ready') {
-        setInstallPlan(res.plan)
+      if (!res.ok) {
+        setGuideError(res.error)
+        return
+      }
+      if (res.result.kind === 'install_plan_ready') {
+        setInstallPlan(res.result.plan)
       }
     } finally {
       setGuideBusy(false)
@@ -170,26 +193,122 @@ export function EnginesUsageView() {
   const handleConfirmInstall = async () => {
     if (!guideTarget || !installPlan) return
     setGuideBusy(true)
+    setGuideError(null)
+    setGuideNotice(null)
     try {
-      await guideBackend(guideTarget.backend_id, { kind: 'confirm_install', plan_id: installPlan.plan_id })
-      toastOk(t('engines.stateReady'))
+      const res = await guideBackend(guideTarget.backend_id, { kind: 'confirm_install', plan_id: installPlan.plan_id })
+      if (!res.ok) {
+        setGuideError(res.error)
+        return
+      }
+      toastOk(t('engines.guideInstallStarted'))
       setGuideTarget(null)
     } finally {
       setGuideBusy(false)
     }
   }
 
-  const handleBindApiKey = async () => {
-    if (!guideTarget || !apiKeyInput.trim()) return
+  const handlePinPath = async (binaryPath: string) => {
+    if (!guideTarget) return
     setGuideBusy(true)
+    setGuideError(null)
+    setGuideNotice(null)
     try {
-      // Security: never log or echo plaintext key. Create opaque handle + redacted tail only.
-      const trimmed = apiKeyInput.trim()
-      const tail = trimmed.length >= 4 ? trimmed.slice(-4) : '••••'
-      const redacted = `••••${tail}`
-      const handleId = `kc_${guideTarget.backend_id}_${Date.now()}`
-      setApiKeyInput('')
-      await bindBackendCredential(guideTarget.backend_id, handleId, redacted)
+      const res = await guideBackend(guideTarget.backend_id, { kind: 'pin_binary_path', binary_path: binaryPath })
+      if (!res.ok) {
+        setGuideError(res.error)
+        return
+      }
+      toastOk(t('common.saved'))
+      setGuideTarget(null)
+    } finally {
+      setGuideBusy(false)
+    }
+  }
+
+  const handleStartOAuth = async () => {
+    if (!guideTarget) return
+    setGuideBusy(true)
+    setGuideError(null)
+    setGuideNotice(null)
+    try {
+      // W1W-RECHECK Defect 1: NEVER show success toast or close dialog when StartOAuthLogin fails
+      // (e.g. Unsupported on daemon). Surface structured error honestly instead.
+      const res = await guideBackend(guideTarget.backend_id, { kind: 'start_oauth_login' })
+      if (!res.ok) {
+        setGuideError(res.error)
+        return
+      }
+      toastOk(t('engines.guideOAuthLaunched'))
+      setGuideTarget(null)
+    } finally {
+      setGuideBusy(false)
+    }
+  }
+
+  const handleStartPtyLogin = async () => {
+    if (!guideTarget) return
+    setGuideBusy(true)
+    setGuideError(null)
+    setGuideNotice(null)
+    try {
+      const res = await guideBackend(guideTarget.backend_id, { kind: 'start_pty_login' })
+      if (!res.ok) {
+        setGuideError(res.error)
+        return
+      }
+      if (res.result.kind === 'pty_login_opened') {
+        setGuideNotice(t('engines.guidePtyOpened', { sessionId: res.result.pty_session_id }))
+      }
+    } finally {
+      setGuideBusy(false)
+    }
+  }
+
+  const handleOpenKeychainPrompt = async () => {
+    if (!guideTarget) return
+    setGuideBusy(true)
+    setGuideError(null)
+    setGuideNotice(null)
+    try {
+      const res = await guideBackend(guideTarget.backend_id, {
+        kind: 'open_keychain_prompt',
+        service_label: guideTarget.display_name,
+      })
+      if (!res.ok) {
+        setGuideError(res.error)
+        return
+      }
+      if (res.result.kind === 'keychain_enrollment_required') {
+        setKeychainEnrollment({
+          keychain_service: res.result.keychain_service,
+          account_hint: res.result.account_hint,
+        })
+      }
+    } finally {
+      setGuideBusy(false)
+    }
+  }
+
+  const handleBindCredential = async () => {
+    if (!guideTarget) return
+    const handleId = credentialHandleInput.trim()
+    const fingerprint = redactedFingerprintInput.trim()
+    if (!handleId || !fingerprint) return
+    setGuideBusy(true)
+    setGuideError(null)
+    setGuideNotice(null)
+    try {
+      // W1W-RECHECK Defect 1: NEVER forge placeholder credential handles (`kc_<id>_<ts>`) or derive
+      // fingerprints from plaintext secrets in the renderer. Submit only host/Keychain-issued opaque
+      // references, and NEVER clear inputs or emit a success toast when binding fails.
+      const res = await bindBackendCredential(guideTarget.backend_id, handleId, fingerprint)
+      if (!res.ok) {
+        setGuideError(res.error)
+        return
+      }
+      setCredentialHandleInput('')
+      setRedactedFingerprintInput('')
       toastOk(t('common.saved'))
       setGuideTarget(null)
     } finally {
@@ -345,7 +464,7 @@ export function EnginesUsageView() {
                       <span className="font-mono text-[11px] text-ink-3">
                         {t('engines.lastProbed', { time: fmtTime(b.orthogonal.inspected_at_ms) })}
                       </span>
-                      <Button size="xs" onClick={() => void openGuide(b)}>
+                      <Button size="xs" data-open-guide-btn={b.backend_id} onClick={() => void openGuide(b)}>
                         {b.ui_status.primary === 'not_installed'
                           ? t('engines.actionInstall')
                           : b.ui_status.primary === 'unauthenticated'
@@ -637,6 +756,24 @@ export function EnginesUsageView() {
                 {guideTarget.kind.toUpperCase()} · {guideTarget.orthogonal.installation.kind} / {guideTarget.orthogonal.auth} / {guideTarget.orthogonal.protocol.kind}
               </DialogDescription>
 
+              {guideError && (
+                <InlineError
+                  data-slot="engine-guide-error"
+                  title={guideError.message}
+                  code={guideError.code}
+                />
+              )}
+
+              {guideNotice && (
+                <div
+                  role="status"
+                  data-slot="engine-guide-notice"
+                  className="rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2"
+                >
+                  {guideNotice}
+                </div>
+              )}
+
               {/* Ambiguous binary path pinning */}
               {guideTarget.orthogonal.installation.kind === 'ambiguous' && (
                 <div className="flex flex-col gap-2 rounded-[var(--r-card)] bg-inset p-3">
@@ -647,11 +784,9 @@ export function EnginesUsageView() {
                       <Button
                         size="xs"
                         variant="primary"
-                        onClick={async () => {
-                          await guideBackend(guideTarget.backend_id, { kind: 'pin_binary_path', binary_path: p })
-                          toastOk(t('common.saved'))
-                          setGuideTarget(null)
-                        }}
+                        loading={guideBusy}
+                        data-guide-pin-path={p}
+                        onClick={() => void handlePinPath(p)}
                       >
                         {t('engines.guidePinPath')}
                       </Button>
@@ -678,53 +813,99 @@ export function EnginesUsageView() {
                   </div>
                   <div className="text-ink-3">{installPlan.signature_verification_hint}</div>
                   <div className="pt-1">
-                    <Button size="sm" variant="primary" loading={guideBusy} onClick={() => void handleConfirmInstall()}>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      loading={guideBusy}
+                      data-guide-confirm-install
+                      onClick={() => void handleConfirmInstall()}
+                    >
                       {t('engines.guideConfirmInstall')}
                     </Button>
                   </div>
                 </div>
               ) : (
                 <div className="flex flex-wrap gap-2">
-                  <Button size="sm" loading={guideBusy} onClick={() => void handleRequestInstallPlan()}>
+                  <Button
+                    size="sm"
+                    loading={guideBusy}
+                    data-guide-request-install
+                    onClick={() => void handleRequestInstallPlan()}
+                  >
                     <Icon name="install" size={13} />
                     {t('engines.actionInstall')}
                   </Button>
                   <Button
                     size="sm"
-                    onClick={async () => {
-                      await guideBackend(guideTarget.backend_id, { kind: 'start_oauth_login' })
-                      toastOk(t('engines.stateReady'))
-                      setGuideTarget(null)
-                    }}
+                    loading={guideBusy}
+                    data-guide-oauth-btn
+                    onClick={() => void handleStartOAuth()}
                   >
                     <Icon name="web" size={13} />
                     {t('engines.guideOAuth')}
                   </Button>
                   <Button
                     size="sm"
-                    onClick={() => void guideBackend(guideTarget.backend_id, { kind: 'start_pty_login' })}
+                    loading={guideBusy}
+                    data-guide-pty-btn
+                    onClick={() => void handleStartPtyLogin()}
                   >
                     <Icon name="terminal" size={13} />
                     {t('engines.guidePtyLogin')}
                   </Button>
+                  <Button
+                    size="sm"
+                    loading={guideBusy}
+                    data-guide-keychain-btn
+                    onClick={() => void handleOpenKeychainPrompt()}
+                  >
+                    <Icon name="key" size={13} />
+                    {t('engines.guideKeychainEnroll')}
+                  </Button>
                 </div>
               )}
 
-              {/* Secret API Key input (strictly type="password", never printed to DOM/logs) */}
+              {keychainEnrollment && (
+                <div
+                  role="note"
+                  data-slot="engine-keychain-enrollment"
+                  className="rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2"
+                >
+                  {t('engines.guideKeychainEnrollmentHint', {
+                    service: keychainEnrollment.keychain_service,
+                    account: keychainEnrollment.account_hint,
+                  })}
+                </div>
+              )}
+
+              {/* Opaque Keychain Credential Reference Binding (zero forged handles, zero plaintext secrets) */}
               <form
-                className="flex flex-col gap-2 border-t border-line-soft pt-3"
+                className="flex flex-col gap-2.5 border-t border-line-soft pt-3"
                 onSubmit={(e) => {
                   e.preventDefault()
-                  void handleBindApiKey()
+                  void handleBindCredential()
                 }}
               >
-                <Field label={t('engines.guideApiKeyLabel')} help={t('engines.guideApiKeyHelp')}>
+                <Field label={t('engines.guideCredentialHandleLabel')} help={t('engines.guideCredentialHandleHelp')}>
                   <Input
-                    type="password"
+                    type="text"
                     autoComplete="off"
-                    value={apiKeyInput}
-                    onChange={(e) => setApiKeyInput(e.target.value)}
-                    placeholder={t('engines.guideApiKeyPlaceholder')}
+                    data-guide-credential-handle
+                    value={credentialHandleInput}
+                    onChange={(e) => setCredentialHandleInput(e.target.value)}
+                    placeholder={t('engines.guideCredentialHandlePlaceholder')}
+                    className="font-mono text-[12px]"
+                  />
+                </Field>
+                <Field label={t('engines.guideCredentialFingerprintLabel')}>
+                  <Input
+                    type="text"
+                    autoComplete="off"
+                    data-guide-credential-fingerprint
+                    value={redactedFingerprintInput}
+                    onChange={(e) => setRedactedFingerprintInput(e.target.value)}
+                    placeholder={t('engines.guideCredentialFingerprintPlaceholder')}
+                    className="font-mono text-[12px]"
                   />
                 </Field>
                 <DialogFooter>
@@ -736,10 +917,11 @@ export function EnginesUsageView() {
                     size="sm"
                     variant="primary"
                     loading={guideBusy}
-                    disabled={!apiKeyInput.trim()}
+                    data-guide-credential-submit
+                    disabled={!credentialHandleInput.trim() || !redactedFingerprintInput.trim()}
                   >
                     <Icon name="key" size={13} />
-                    {t('engines.guideApiKeySubmit')}
+                    {t('engines.guideCredentialSubmit')}
                   </Button>
                 </DialogFooter>
               </form>

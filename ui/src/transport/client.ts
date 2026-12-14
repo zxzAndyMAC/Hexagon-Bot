@@ -10,6 +10,7 @@ import type {
   StreamPayload,
   StreamTopic,
   SubscriptionId,
+  WorkspaceScope,
 } from '@hexagon/protocol-ts'
 import { isMac } from '@/keymap'
 
@@ -97,21 +98,33 @@ export interface ResyncNotice {
 export type ResyncSnapshotHandler = (notice: ResyncNotice) => Promise<void> | void
 export type HostErrorHandler = (error: ProtocolError, requestId: RequestId | null) => void
 export type HostCommandAckHandler = (result: CommandResponse, requestId: RequestId) => void
+export type WorkspaceBoundHandler = (scope: WorkspaceScope) => Promise<void> | void
 export type CuaStopTriggerSource = 'ui_button' | 'host_hotkey'
+
+export type PickWorkspaceResult =
+  | { status: 'bound'; scope: WorkspaceScope }
+  | { status: 'cancelled' }
+
+export interface WorkspaceBoundEventPayload {
+  scope: WorkspaceScope
+}
 
 export interface HexClient {
   readonly mode: 'tauri' | 'demo'
   query(req: QueryRequest): Promise<QueryResponse>
   command(req: CommandRequest): Promise<CommandResponse>
+  pickAndBindWorkspace(): Promise<PickWorkspaceResult>
   subscribe(
     topic: StreamTopic,
     handlers: StreamHandlers,
     options?: SubscribeOptions,
   ): Promise<StreamSubscriptionHandle>
   unsubscribe(subscriptionId: SubscriptionId): Promise<void>
+  ensureListenerReady?(): Promise<void>
   setResyncHandler(handler: ResyncSnapshotHandler | null): void
   setHostErrorHandler(handler: HostErrorHandler | null): void
   setHostCommandAckHandler(handler: HostCommandAckHandler | null): void
+  setWorkspaceBoundHandler(handler: WorkspaceBoundHandler | null): void
   getDaemonInstanceEpoch(): SafeU64 | null
   dispose(): Promise<void>
 }

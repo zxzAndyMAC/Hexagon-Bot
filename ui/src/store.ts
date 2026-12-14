@@ -13,8 +13,10 @@ import {
   type ComposeDraftKind,
   type CuaControlAction,
   type CuaEmergencyStopAck,
+  type CuaGlobalSnapshot,
   type CuaRunSnapshot,
   type DebugLogStatus,
+  type DraftId,
   type ElementAnnotation,
   type FallbackChain,
   type FallbackChainId,
@@ -51,7 +53,12 @@ import {
 } from '@hexagon/protocol-ts'
 import i18n from './i18n'
 import { formatBytes } from './lib/formatBytes'
-import { isTrustedDaemonWorkspace } from './lib/workspaceScope'
+import {
+  collectTrustedWorkspaces,
+  dedupeBoundWorkspaces,
+  isTrustedDaemonWorkspace,
+  type BoundWorkspaceScope,
+} from './lib/workspaceScope'
 import { themeSlice, type ThemeSlice } from './storeTheme'
 import type { ActionId } from './keymap'
 import type { ToastTone } from './components/ui/sonner'
@@ -60,6 +67,7 @@ import {
   normalizeProtocolError,
   type CuaStopTriggerSource,
   type HexClient,
+  type PickWorkspaceResult,
   type ResyncNotice,
   type StreamSubscriptionHandle,
 } from './transport'
@@ -117,6 +125,83 @@ interface SubscriptionRegistry {
   global: StreamSubscriptionHandle[]
   sessionSub: StreamSubscriptionHandle | null
   draftSub: StreamSubscriptionHandle | null
+  draftSubDraftId: DraftId | null
+}
+
+export type GuideBackendOutcome =
+  | { ok: true; result: GuideResult }
+  | { ok: false; error: ProtocolError }
+
+export type BindCredentialOutcome =
+  | { ok: true }
+  | { ok: false; error: ProtocolError }
+
+function isOverrideValidForSession(
+  sessionId: SessionId,
+  override: { backend_id: BackendId; model_id: string },
+  sessions: SessionSummary[],
+  snapshots: Record<SessionId, CanonicalSessionSnapshot>,
+  bots: Bot[],
+  groups: Group[],
+  fallbackChains: FallbackChain[],
+): boolean {
+  const summary = snapshots[sessionId]?.summary ?? sessions.find((s) => s.session_id === sessionId)
+  if (!summary) return false
+  const chainIds = new Set<FallbackChainId>()
+  const target = summary.target
+  if (target.kind === 'direct_bot') {
+    const bot = bots.find((b) => b.bot_id === target.bot_id)
+    if (!bot) return false
+    chainIds.add(bot.fallback_chain_id)
+  } else {
+    const group = groups.find((g) => g.group_id === target.group_id)
+    if (!group) return false
+    for (const botId of group.member_bot_ids) {
+      const bot = bots.find((b) => b.bot_id === botId)
+      if (bot) chainIds.add(bot.fallback_chain_id)
+    }
+  }
+  for (const cid of chainIds) {
+    const chain = fallbackChains.find((c) => c.chain_id === cid)
+    if (!chain) continue
+    if (
+      chain.slots.some(
+        (slot) =>
+          slot.health.kind !== 'disabled' &&
+          slot.backend_id === override.backend_id &&
+          slot.model_id === override.model_id,
+      )
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Prunes any per-session engine override whose (backend_id, model_id) slot is no longer an active
+ * enabled slot in the session's governing FallbackChain(s). Pure reorders preserve valid overrides;
+ * removing, disabling, mutating, or switching chains clears invalidated overrides permanently.
+ */
+function pruneInvalidOverrides(
+  overrides: Record<SessionId, { backend_id: BackendId; model_id: string } | null>,
+  sessions: SessionSummary[],
+  snapshots: Record<SessionId, CanonicalSessionSnapshot>,
+  bots: Bot[],
+  groups: Group[],
+  fallbackChains: FallbackChain[],
+): Record<SessionId, { backend_id: BackendId; model_id: string } | null> {
+  let changed = false
+  const next: Record<SessionId, { backend_id: BackendId; model_id: string } | null> = {}
+  for (const [sid, ov] of Object.entries(overrides)) {
+    if (!ov) continue
+    if (isOverrideValidForSession(sid, ov, sessions, snapshots, bots, groups, fallbackChains)) {
+      next[sid] = ov
+    } else {
+      changed = true
+    }
+  }
+  return changed ? next : overrides
 }
 
 export interface AppState extends ThemeSlice {
@@ -145,6 +230,10 @@ export interface AppState extends ThemeSlice {
   browserUrl: string
 
   // Domain entities (strictly @hexagon/protocol-ts types)
+  boundWorkspaces: BoundWorkspaceScope[]
+  boundWorkspacesLoaded: boolean
+  pickingWorkspace: boolean
+  unbindingWorkspaceId: WorkspaceScopeId | null
   sessions: SessionSummary[]
   activeSessionId: SessionId | null
   sessionSearch: string
@@ -162,8 +251,12 @@ export interface AppState extends ThemeSlice {
   selectedBotId: BotId | null
   selectedGroupId: GroupId | null
   composeDraft: AssemblyDraft | null
+  composeDraftId: DraftId | null
   composeLoading: boolean
+  composeCancelling: boolean
+  composeCancelled: boolean
   composeError: ProtocolError | null
+  cancelledDraftIds: Set<DraftId>
   soulPolishPreview: SoulPolishResult | null
 
   backends: AgentBackendStatus[]
@@ -175,6 +268,7 @@ export interface AppState extends ThemeSlice {
   usageMicroCard: UsageMicroCardTick | null
   lastExport: UsageExportPayload | null
 
+  cuaGlobalSnapshot: CuaGlobalSnapshot | null
   cuaSnapshot: CuaRunSnapshot | null
   cuaError: ProtocolError | null
   cuaAnnouncement: string
@@ -224,6 +318,10 @@ export interface AppState extends ThemeSlice {
   addAttachment: (sessionId: SessionId, attachment: MessageAttachment) => void
   removeAttachment: (sessionId: SessionId, index: number) => void
   setSessionBackendOverride: (sessionId: SessionId, override: { backend_id: BackendId; model_id: string } | null) => void
+  refreshBoundWorkspaces: () => Promise<void>
+  pickAndBindWorkspace: (sessionId?: SessionId | null) => Promise<PickWorkspaceResult | null>
+  applyHostBoundWorkspace: (scope: WorkspaceScope) => Promise<void>
+  unbindWorkspace: (workspaceScopeId: WorkspaceScopeId) => Promise<boolean>
   bindWorkspace: (sessionId: SessionId, workspace: WorkspaceScope) => Promise<void>
   detachWorkspace: (sessionId: SessionId) => Promise<void>
   sendMessage: (sessionId: SessionId, text?: string, mentions?: BotId[]) => Promise<void>
@@ -242,13 +340,16 @@ export interface AppState extends ThemeSlice {
   startComposeDraft: (prompt: string, preferredKind?: ComposeDraftKind | null) => Promise<void>
   updateComposeDraft: (draft: AssemblyDraft | null) => void
   confirmComposeDraft: (startSession?: boolean) => Promise<void>
+  cancelComposeDraft: () => Promise<boolean>
   saveBotIdentityAndSoul: (botId: BotId, displayName: string, markdown: string) => Promise<boolean>
+  updateBotFallbackChain: (botId: BotId, chainId: FallbackChainId) => Promise<boolean>
   polishBotSoul: (botId: BotId, mode: SoulPolishMode) => Promise<void>
   clearSoulPolishPreview: () => void
   createManualBot: (displayName: string) => Promise<Bot | null>
   createManualGroup: (displayName: string) => Promise<Group | null>
   saveGroup: (groupId: GroupId, displayName: string, memberBotIds: BotId[], policy: GroupPolicy) => Promise<void>
   saveFallbackChain: (chainId: FallbackChainId, name: string, shared: boolean, slots: FallbackSlot[]) => Promise<void>
+  deleteFallbackChain: (chainId: FallbackChainId) => Promise<boolean>
   refreshMemories: (scope?: MemoryScope | null) => Promise<void>
   upsertMemory: (scope: MemoryScope, kind: MemoryKind, content: string, pinned: boolean, memoryId?: MemoryId | null) => Promise<void>
   toggleMemoryPinned: (memoryId: MemoryId, pinned: boolean) => Promise<void>
@@ -257,8 +358,8 @@ export interface AppState extends ThemeSlice {
 
   setBackendFilter: (kind: BackendKind | null) => void
   probeAllBackends: () => Promise<void>
-  guideBackend: (backendId: BackendId, action: GuideAction) => Promise<GuideResult | null>
-  bindBackendCredential: (backendId: BackendId, credentialHandleId: string, redactedFingerprint: string) => Promise<void>
+  guideBackend: (backendId: BackendId, action: GuideAction) => Promise<GuideBackendOutcome>
+  bindBackendCredential: (backendId: BackendId, credentialHandleId: string, redactedFingerprint: string) => Promise<BindCredentialOutcome>
   setUsageWindow: (window: UsageWindow) => Promise<void>
   setUsageDimension: (dimension: UsageAttributionDimension) => Promise<void>
   refreshUsageReport: (window?: UsageWindow, dimension?: UsageAttributionDimension) => Promise<void>
@@ -292,6 +393,7 @@ const subRegistry: SubscriptionRegistry = {
   global: [],
   sessionSub: null,
   draftSub: null,
+  draftSubDraftId: null,
 }
 
 async function cleanupSubscriptions(): Promise<void> {
@@ -303,19 +405,74 @@ async function cleanupSubscriptions(): Promise<void> {
   subRegistry.global = []
   subRegistry.sessionSub = null
   subRegistry.draftSub = null
+  subRegistry.draftSubDraftId = null
   await Promise.allSettled(handles.map((h) => h.unsubscribe()))
 }
 
 export const useAppStore = create<AppState>((set, get) => {
+  const applyCuaGlobalSnapshot = (snapshot: CuaGlobalSnapshot) => {
+    set((s) => {
+      const preferred =
+        (s.activeSessionId
+          ? snapshot.active_runs.find((r) => r.session_id === s.activeSessionId)
+          : undefined) ??
+        snapshot.active_runs[0] ??
+        null
+      const bySession = new Map(snapshot.active_runs.map((r) => [r.session_id, r.state]))
+      return {
+        cuaGlobalSnapshot: snapshot,
+        cuaSnapshot: snapshot.active_run_count > 0 ? preferred : null,
+        sessions: s.sessions.map((sess) => ({
+          ...sess,
+          active_cua_state: bySession.get(sess.session_id) ?? null,
+        })),
+      }
+    })
+  }
+
+  const finalizeComposeDraftCancelled = (draftId: DraftId) => {
+    const alreadyCancelled = get().cancelledDraftIds.has(draftId)
+    if (subRegistry.draftSub && subRegistry.draftSubDraftId === draftId) {
+      const prev = subRegistry.draftSub
+      subRegistry.draftSub = null
+      subRegistry.draftSubDraftId = null
+      void prev.unsubscribe().catch(() => {})
+    }
+    set((s) => {
+      const nextCancelled = new Set(s.cancelledDraftIds)
+      nextCancelled.add(draftId)
+      const isActiveDraft = s.composeDraftId === draftId || s.composeDraft?.draft_id === draftId
+      if (alreadyCancelled && !isActiveDraft) {
+        return {
+          cancelledDraftIds: nextCancelled,
+          composeCancelling: false,
+        }
+      }
+      return {
+        cancelledDraftIds: nextCancelled,
+        composeDraft: isActiveDraft ? null : s.composeDraft,
+        composeDraftId: isActiveDraft ? null : s.composeDraftId,
+        composeLoading: isActiveDraft ? false : s.composeLoading,
+        composeCancelling: false,
+        // user_cancelled is a neutral terminal state, NEVER a red composeError!
+        composeError: isActiveDraft ? null : s.composeError,
+        composeCancelled: isActiveDraft ? true : s.composeCancelled,
+      }
+    })
+  }
+
   const bindClientHandlers = (client: HexClient) => {
     client.setResyncHandler(async (notice: ResyncNotice) => {
       if (get().client !== client) return
       const activeSessionId = get().activeSessionId
-      const [sessRes, backendsRes, debugRes, cuaGlobalRes, activeSessRes] = await Promise.all([
+      const [boundWsRes, sessRes, backendsRes, debugRes, cuaGlobalRes, chainsRes, botsRes, activeSessRes] = await Promise.all([
+        client.query({ op: 'list_bound_workspaces' }).catch(() => null),
         client.query({ op: 'list_sessions', search: null, limit: 100 }).catch(() => null),
         client.query({ op: 'list_backends', kind_filter: null }).catch(() => null),
         client.query({ op: 'debug_log_status' }).catch(() => null),
         client.query({ op: 'cua_global_snapshot' }).catch(() => null),
+        client.query({ op: 'list_fallback_chains' }).catch(() => null),
+        client.query({ op: 'list_bots' }).catch(() => null),
         activeSessionId
           ? client.query({ op: 'load_session', session_id: activeSessionId, since_seq: null, limit: null }).catch(() => null)
           : Promise.resolve(null),
@@ -325,6 +482,10 @@ export const useAppStore = create<AppState>((set, get) => {
       set((s) => {
         const nextSnapshots = { ...s.snapshots }
         const nextLiveTurns = { ...s.liveTurns }
+        const nextSessions = sessRes && sessRes.op === 'session_list' ? sessRes.sessions : s.sessions
+        const nextBots = botsRes && botsRes.op === 'bot_list' ? botsRes.bots : s.bots
+        const nextChains = chainsRes && chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : s.fallbackChains
+        let nextCuaGlobal = s.cuaGlobalSnapshot
         let nextCua = s.cuaSnapshot
         if (activeSessionId && activeSessRes && activeSessRes.op === 'session_loaded') {
           nextSnapshots[activeSessionId] = activeSessRes.snapshot
@@ -334,15 +495,40 @@ export const useAppStore = create<AppState>((set, get) => {
           }
         }
         if (cuaGlobalRes && cuaGlobalRes.op === 'cua_global_snapshot') {
-          nextCua = cuaGlobalRes.snapshot.active_runs[0] ?? null
+          nextCuaGlobal = cuaGlobalRes.snapshot
+          const preferred =
+            (activeSessionId
+              ? cuaGlobalRes.snapshot.active_runs.find((r) => r.session_id === activeSessionId)
+              : undefined) ??
+            cuaGlobalRes.snapshot.active_runs[0] ??
+            null
+          nextCua = cuaGlobalRes.snapshot.active_run_count > 0 ? preferred : null
         }
+        const nextOverrides = pruneInvalidOverrides(
+          s.overrideBackendBySession,
+          nextSessions,
+          nextSnapshots,
+          nextBots,
+          s.groups,
+          nextChains,
+        )
         return {
           daemonInstanceEpoch: notice.daemonInstanceEpoch ?? client.getDaemonInstanceEpoch(),
-          sessions: sessRes && sessRes.op === 'session_list' ? sessRes.sessions : s.sessions,
+          boundWorkspaces:
+            boundWsRes && boundWsRes.op === 'bound_workspaces'
+              ? dedupeBoundWorkspaces(boundWsRes.workspaces)
+              : s.boundWorkspaces,
+          boundWorkspacesLoaded:
+            boundWsRes && boundWsRes.op === 'bound_workspaces' ? true : s.boundWorkspacesLoaded,
+          sessions: nextSessions,
+          bots: nextBots,
+          fallbackChains: nextChains,
+          overrideBackendBySession: nextOverrides,
           backends: backendsRes && backendsRes.op === 'backend_list' ? backendsRes.backends : s.backends,
           debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
           snapshots: nextSnapshots,
           liveTurns: nextLiveTurns,
+          cuaGlobalSnapshot: nextCuaGlobal,
           cuaSnapshot: nextCua,
         }
       })
@@ -371,6 +557,11 @@ export const useAppStore = create<AppState>((set, get) => {
       if (result.op === 'cua_emergency_stopped') {
         get().applyCuaEmergencyStopAck(result.ack, 'host_hotkey')
       }
+    })
+
+    client.setWorkspaceBoundHandler(async (scope) => {
+      if (get().client !== client) return
+      await get().applyHostBoundWorkspace(scope)
     })
   }
 
@@ -404,6 +595,10 @@ export const useAppStore = create<AppState>((set, get) => {
   browserDevToolsOpen: false,
   browserUrl: 'http://localhost:1420/demo-app',
 
+  boundWorkspaces: [],
+  boundWorkspacesLoaded: false,
+  pickingWorkspace: false,
+  unbindingWorkspaceId: null,
   sessions: [],
   activeSessionId: null,
   sessionSearch: '',
@@ -421,8 +616,12 @@ export const useAppStore = create<AppState>((set, get) => {
   selectedBotId: null,
   selectedGroupId: null,
   composeDraft: null,
+  composeDraftId: null,
   composeLoading: false,
+  composeCancelling: false,
+  composeCancelled: false,
   composeError: null,
+  cancelledDraftIds: new Set(),
   soulPolishPreview: null,
 
   backends: [],
@@ -434,6 +633,7 @@ export const useAppStore = create<AppState>((set, get) => {
   usageMicroCard: null,
   lastExport: null,
 
+    cuaGlobalSnapshot: null,
     cuaSnapshot: null,
     cuaError: null,
     cuaAnnouncement: '',
@@ -456,6 +656,7 @@ export const useAppStore = create<AppState>((set, get) => {
       prevClient.setResyncHandler(null)
       prevClient.setHostErrorHandler(null)
       prevClient.setHostCommandAckHandler(null)
+      prevClient.setWorkspaceBoundHandler(null)
       await prevClient.dispose().catch(() => {})
       bindClientHandlers(client)
       sessionLoadToken += 1
@@ -465,6 +666,10 @@ export const useAppStore = create<AppState>((set, get) => {
         connectionError: null,
         daemonInstanceEpoch: null,
         hostAlert: null,
+        boundWorkspaces: [],
+        boundWorkspacesLoaded: false,
+        pickingWorkspace: false,
+        unbindingWorkspaceId: null,
         sessions: [],
         activeSessionId: null,
         snapshots: {},
@@ -480,6 +685,7 @@ export const useAppStore = create<AppState>((set, get) => {
         backends: [],
         usageReport: null,
         usageMicroCard: null,
+        cuaGlobalSnapshot: null,
         cuaSnapshot: null,
         cuaError: null,
         cuaAnnouncement: '',
@@ -492,7 +698,12 @@ export const useAppStore = create<AppState>((set, get) => {
         debugLogClearing: null,
         lastDebugBundleExport: null,
         composeDraft: null,
+        composeDraftId: null,
+        composeLoading: false,
+        composeCancelling: false,
+        composeCancelled: false,
         composeError: null,
+        cancelledDraftIds: new Set(),
         soulPolishPreview: null,
       })
     },
@@ -503,11 +714,15 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ bootstrapping: true, connectionError: null })
       try {
         await cleanupSubscriptions()
+        // Attach host listeners (hex://server-frame & hex://workspace-bound) before subscribing.
+        await client.ensureListenerReady?.()
         // Connection readiness probe strictly via protocol_info (no undefined events).
         const protoRes = await client.query({ op: 'protocol_info' })
         const daemonEpoch = protoRes.op === 'protocol_info' ? protoRes.info.daemon_instance_epoch : null
 
         // Subscribe global streams with monotonic never-reused subscriptionIds allocated by transport.
+        // W1W-RECHECK Defect 3: subscribe to `cua_global_status` (NOT single-run `cua_status`, which
+        // emits NotFound when idle and can drop future active CUA runs).
         const [usageSub, backendSub, cuaSub] = await Promise.all([
           client.subscribe(
             { kind: 'usage_micro_card' },
@@ -538,12 +753,20 @@ export const useAppStore = create<AppState>((set, get) => {
             { sinceSeq: null },
           ),
           client.subscribe(
-            { kind: 'cua_status', session_id: null },
+            { kind: 'cua_global_status' },
             {
               onEvent: (payload) => {
-                if (payload.channel === 'cua_updated') {
+                if (payload.channel === 'cua_global_status') {
+                  applyCuaGlobalSnapshot(payload.snapshot)
+                } else if (payload.channel === 'cua_updated') {
                   set({ cuaSnapshot: payload.snapshot })
                 }
+              },
+              onError: (error) => {
+                // Idle `not_found` MUST NEVER terminate/unregister the global CUA subscription or
+                // surface a false failure alert; keep the subscription alive for future active runs.
+                if (error.code === 'not_found') return
+                set({ cuaError: error })
               },
             },
             { sinceSeq: null },
@@ -551,21 +774,27 @@ export const useAppStore = create<AppState>((set, get) => {
         ])
         subRegistry.global = [usageSub, backendSub, cuaSub]
 
-        const [sessRes, botsRes, groupsRes, chainsRes, backendsRes, memRes, usageRes, debugRes] = await Promise.all([
-          client.query({ op: 'list_sessions', search: null, limit: 100 }),
-          client.query({ op: 'list_bots' }),
-          client.query({ op: 'list_groups' }),
-          client.query({ op: 'list_fallback_chains' }),
-          client.query({ op: 'list_backends', kind_filter: null }),
-          client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }),
-          client.query({
-            op: 'get_usage_report',
-            window: get().usageWindow,
-            dimension: get().usageDimension,
-          }),
-          client.query({ op: 'debug_log_status' }).catch(() => null),
-        ])
+        const [boundWsRes, sessRes, botsRes, groupsRes, chainsRes, backendsRes, memRes, usageRes, cuaGlobalRes, debugRes] =
+          await Promise.all([
+            client.query({ op: 'list_bound_workspaces' }).catch(() => null),
+            client.query({ op: 'list_sessions', search: null, limit: 100 }),
+            client.query({ op: 'list_bots' }),
+            client.query({ op: 'list_groups' }),
+            client.query({ op: 'list_fallback_chains' }),
+            client.query({ op: 'list_backends', kind_filter: null }),
+            client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }),
+            client.query({
+              op: 'get_usage_report',
+              window: get().usageWindow,
+              dimension: get().usageDimension,
+            }),
+            client.query({ op: 'cua_global_snapshot' }).catch(() => null),
+            client.query({ op: 'debug_log_status' }).catch(() => null),
+          ])
 
+        const boundWorkspacesLoaded = Boolean(boundWsRes && boundWsRes.op === 'bound_workspaces')
+        const boundWorkspaces =
+          boundWsRes && boundWsRes.op === 'bound_workspaces' ? dedupeBoundWorkspaces(boundWsRes.workspaces) : []
         const sessions = sessRes.op === 'session_list' ? sessRes.sessions : []
         const bots = botsRes.op === 'bot_list' ? botsRes.bots : []
         const groups = groupsRes.op === 'group_list' ? groupsRes.groups : []
@@ -574,11 +803,19 @@ export const useAppStore = create<AppState>((set, get) => {
         const memories = memRes.op === 'memory_list' ? memRes.entries : []
         const usageReport = usageRes.op === 'usage_report' ? usageRes.report : null
         const debugLogStatus = debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : null
+        const cuaGlobalSnapshot =
+          cuaGlobalRes && cuaGlobalRes.op === 'cua_global_snapshot' ? cuaGlobalRes.snapshot : null
+        const initialCuaRun =
+          cuaGlobalSnapshot && cuaGlobalSnapshot.active_run_count > 0
+            ? cuaGlobalSnapshot.active_runs[0] ?? null
+            : null
 
         set({
           connected: true,
           bootstrapping: false,
           daemonInstanceEpoch: daemonEpoch,
+          boundWorkspaces,
+          boundWorkspacesLoaded,
           sessions,
           bots,
           groups,
@@ -586,6 +823,8 @@ export const useAppStore = create<AppState>((set, get) => {
           backends,
           memories,
           usageReport,
+          cuaGlobalSnapshot,
+          cuaSnapshot: initialCuaRun,
           debugLogStatus,
           selectedBotId: bots[0]?.bot_id ?? null,
           selectedGroupId: null,
@@ -615,6 +854,7 @@ export const useAppStore = create<AppState>((set, get) => {
       client.setResyncHandler(null)
       client.setHostErrorHandler(null)
       client.setHostCommandAckHandler(null)
+      client.setWorkspaceBoundHandler(null)
       await client.dispose().catch(() => {})
     },
 
@@ -674,10 +914,17 @@ export const useAppStore = create<AppState>((set, get) => {
 
       if (res.op === 'session_loaded') {
         const snap = res.snapshot
-        set((s) => ({
-          snapshots: { ...s.snapshots, [sessionId]: snap },
-          cuaSnapshot: snap.active_cua ?? s.cuaSnapshot,
-        }))
+        set((s) => {
+          const fromGlobal = s.cuaGlobalSnapshot
+            ? (s.cuaGlobalSnapshot.active_runs.find((r) => r.session_id === sessionId) ??
+                s.cuaGlobalSnapshot.active_runs[0] ??
+                null)
+            : s.cuaSnapshot
+          return {
+            snapshots: { ...s.snapshots, [sessionId]: snap },
+            cuaSnapshot: snap.active_cua ?? fromGlobal,
+          }
+        })
 
         // SessionTimeline stream seq is independent from CanonicalSessionSnapshot.head_seq ledger space.
         // Always subscribe with fresh monotonic subscriptionId and sinceSeq: null.
@@ -715,10 +962,13 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   createNewSession: async (target, workspace = { kind: 'unbound' }, title) => {
-    const { client, bots, sessions, snapshots } = get()
-    // Fail-closed trust boundary (W1W-DESKTOP msg_4207bc333f54):
+    const { client, bots, sessions, snapshots, boundWorkspaces, boundWorkspacesLoaded } = get()
+    // Fail-closed trust boundary (W1W-DESKTOP msg_4207bc333f54 / W1W-SCOPE):
     // In real Tauri mode, never dispatch a frontend-derived WorkspaceScope not previously returned by daemon.
-    if (client.mode === 'tauri' && !isTrustedDaemonWorkspace(workspace, sessions, snapshots)) {
+    const trusted = boundWorkspacesLoaded
+      ? isTrustedDaemonWorkspace(workspace, [], {}, boundWorkspaces)
+      : isTrustedDaemonWorkspace(workspace, sessions, snapshots, boundWorkspaces)
+    if (client.mode === 'tauri' && !trusted) {
       get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
       return null
     }
@@ -798,11 +1048,178 @@ export const useAppStore = create<AppState>((set, get) => {
       overrideBackendBySession: { ...s.overrideBackendBySession, [sessionId]: override },
     })),
 
+  refreshBoundWorkspaces: async () => {
+    const { client } = get()
+    try {
+      const res = await client.query({ op: 'list_bound_workspaces' })
+      if (res.op === 'bound_workspaces') {
+        set({ boundWorkspaces: dedupeBoundWorkspaces(res.workspaces), boundWorkspacesLoaded: true })
+      }
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+    }
+  },
+
+  applyHostBoundWorkspace: async (scope) => {
+    if (scope.kind === 'unbound') return
+    set((s) => ({
+      boundWorkspaces: dedupeBoundWorkspaces([scope, ...s.boundWorkspaces]),
+      boundWorkspacesLoaded: true,
+    }))
+    const activeSessionId = get().activeSessionId
+    if (activeSessionId) {
+      await get().bindWorkspace(activeSessionId, scope)
+    }
+    const { client } = get()
+    const [boundWsRes, debugRes] = await Promise.all([
+      client.query({ op: 'list_bound_workspaces' }).catch(() => null),
+      client.query({ op: 'debug_log_status' }).catch(() => null),
+    ])
+    set((s) => ({
+      boundWorkspaces:
+        boundWsRes && boundWsRes.op === 'bound_workspaces'
+          ? dedupeBoundWorkspaces([scope, ...boundWsRes.workspaces])
+          : s.boundWorkspaces,
+      debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
+    }))
+  },
+
+  pickAndBindWorkspace: async (sessionId = null) => {
+    const { client } = get()
+    set({ pickingWorkspace: true })
+    try {
+      const result = await client.pickAndBindWorkspace()
+      if (result.status === 'cancelled') {
+        // User dismissed the native folder picker -> silent no-op, NEVER flash red error or error toast!
+        set({ pickingWorkspace: false })
+        return result
+      }
+      const { scope } = result
+      if (scope.kind !== 'unbound') {
+        set((s) => ({
+          boundWorkspaces: dedupeBoundWorkspaces([scope, ...s.boundWorkspaces]),
+          boundWorkspacesLoaded: true,
+        }))
+        const targetSessionId = sessionId ?? get().activeSessionId
+        if (targetSessionId) {
+          await get().bindWorkspace(targetSessionId, scope)
+        }
+        const [boundWsRes, debugRes] = await Promise.all([
+          client.query({ op: 'list_bound_workspaces' }).catch(() => null),
+          client.query({ op: 'debug_log_status' }).catch(() => null),
+        ])
+        set((s) => ({
+          boundWorkspaces:
+            boundWsRes && boundWsRes.op === 'bound_workspaces'
+              ? dedupeBoundWorkspaces([scope, ...boundWsRes.workspaces])
+              : s.boundWorkspaces,
+          debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
+        }))
+      }
+      set({ pickingWorkspace: false })
+      return result
+    } catch (err) {
+      set({ pickingWorkspace: false })
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return null
+    }
+  },
+
+  unbindWorkspace: async (workspaceScopeId) => {
+    const { client } = get()
+    set({ unbindingWorkspaceId: workspaceScopeId })
+    try {
+      const res = await client.command({
+        op: 'unbind_workspace',
+        workspace_scope_id: workspaceScopeId,
+      })
+      if (res.op !== 'workspace_unbound') {
+        set({ unbindingWorkspaceId: null })
+        return false
+      }
+
+      const activeSessionId = get().activeSessionId
+      const affectedSnapshotIds = Object.values(get().snapshots)
+        .filter(
+          (snap) =>
+            snap.summary.workspace.kind !== 'unbound' &&
+            snap.summary.workspace.scope_id === workspaceScopeId,
+        )
+        .map((snap) => snap.summary.session_id)
+      const reloadIds = new Set<SessionId>(affectedSnapshotIds)
+      if (activeSessionId) reloadIds.add(activeSessionId)
+
+      const [boundWsRes, sessRes, debugRes, ...reloadedSnaps] = await Promise.all([
+        client.query({ op: 'list_bound_workspaces' }).catch(() => null),
+        client.query({ op: 'list_sessions', search: null, limit: 100 }).catch(() => null),
+        client.query({ op: 'debug_log_status' }).catch(() => null),
+        ...[...reloadIds].map((sid) =>
+          client
+            .query({ op: 'load_session', session_id: sid, since_seq: null, limit: null })
+            .catch(() => null),
+        ),
+      ])
+
+      set((s) => {
+        const nextBound =
+          boundWsRes && boundWsRes.op === 'bound_workspaces'
+            ? dedupeBoundWorkspaces(boundWsRes.workspaces).filter((w) => w.scope_id !== workspaceScopeId)
+            : s.boundWorkspaces.filter((w) => w.scope_id !== workspaceScopeId)
+
+        const nextSessions =
+          sessRes && sessRes.op === 'session_list'
+            ? sessRes.sessions
+            : s.sessions.map((sess) =>
+                sess.workspace.kind !== 'unbound' && sess.workspace.scope_id === workspaceScopeId
+                  ? { ...sess, workspace: { kind: 'unbound' } as WorkspaceScope }
+                  : sess,
+              )
+
+        const nextSnapshots = { ...s.snapshots }
+        for (const r of reloadedSnaps) {
+          if (r && r.op === 'session_loaded') {
+            nextSnapshots[r.snapshot.summary.session_id] = r.snapshot
+          }
+        }
+        // Ensure any cached snapshot still referencing the unbound workspace is updated consistently.
+        for (const [sid, snap] of Object.entries(nextSnapshots)) {
+          if (snap.summary.workspace.kind !== 'unbound' && snap.summary.workspace.scope_id === workspaceScopeId) {
+            nextSnapshots[sid] = {
+              ...snap,
+              summary: { ...snap.summary, workspace: { kind: 'unbound' } },
+            }
+          }
+        }
+
+        return {
+          unbindingWorkspaceId: null,
+          boundWorkspaces: nextBound,
+          boundWorkspacesLoaded: true,
+          sessions: nextSessions,
+          snapshots: nextSnapshots,
+          debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
+        }
+      })
+      return true
+    } catch (err) {
+      // Honest failure: keep boundWorkspaces, sessions, snapshots & debugLogStatus untouched.
+      set({ unbindingWorkspaceId: null })
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
   bindWorkspace: async (sessionId, workspace) => {
-    const { client, sessions, snapshots } = get()
-    // Fail-closed trust boundary (W1W-DESKTOP msg_4207bc333f54):
+    const { client, sessions, snapshots, boundWorkspaces, boundWorkspacesLoaded } = get()
+    // Fail-closed trust boundary (W1W-DESKTOP msg_4207bc333f54 / W1W-SCOPE):
     // In real Tauri mode, only daemon-returned WorkspaceScopes (or unbound) may be bound.
-    if (client.mode === 'tauri' && !isTrustedDaemonWorkspace(workspace, sessions, snapshots)) {
+    const trusted = boundWorkspacesLoaded
+      ? isTrustedDaemonWorkspace(workspace, [], {}, boundWorkspaces)
+      : isTrustedDaemonWorkspace(workspace, sessions, snapshots, boundWorkspaces)
+    if (client.mode === 'tauri' && !trusted) {
       get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
       return
     }
@@ -814,6 +1231,10 @@ export const useAppStore = create<AppState>((set, get) => {
         const loadRes = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
         if (loadRes.op === 'session_loaded') {
           set((s) => ({
+            boundWorkspaces:
+              workspace.kind !== 'unbound'
+                ? dedupeBoundWorkspaces([workspace, ...s.boundWorkspaces])
+                : s.boundWorkspaces,
             snapshots: { ...s.snapshots, [sessionId]: loadRes.snapshot },
             sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
           }))
@@ -869,6 +1290,19 @@ export const useAppStore = create<AppState>((set, get) => {
         override_model_id: override?.model_id ?? null,
       })
       if (res.op === 'message_accepted') {
+        // W1W-RECHECK Defect 2: immediately clear consumed one-shot engine override so it
+        // NEVER leaks into the next turn's routing.
+        if (override) {
+          set((s) => {
+            const cur = s.overrideBackendBySession[sessionId]
+            if (cur && cur.backend_id === override.backend_id && cur.model_id === override.model_id) {
+              return {
+                overrideBackendBySession: { ...s.overrideBackendBySession, [sessionId]: null },
+              }
+            }
+            return s
+          })
+        }
         const loadRes = await state.client.query({
           op: 'load_session',
           session_id: sessionId,
@@ -919,7 +1353,9 @@ export const useAppStore = create<AppState>((set, get) => {
       set((s) => ({
         overrideBackendBySession: {
           ...s.overrideBackendBySession,
-          [sessionId]: { backend_id: backendId, model_id: modelId },
+          // abort_and_handoff applies immediately to the in-flight turn -> clear any residual next-turn override;
+          // next_turn_only stages the one-shot override for the next sendMessage (which clears it on accept).
+          [sessionId]: policy === 'next_turn_only' ? { backend_id: backendId, model_id: modelId } : null,
         },
       }))
     } catch (err) {
@@ -1145,11 +1581,19 @@ export const useAppStore = create<AppState>((set, get) => {
     const trimmed = prompt.trim()
     if (!trimmed) return
     const { client } = get()
-    set({ composeLoading: true, composeError: null })
+    set({
+      composeLoading: true,
+      composeCancelling: false,
+      composeCancelled: false,
+      composeError: null,
+      composeDraft: null,
+      composeDraftId: null,
+    })
 
     if (subRegistry.draftSub) {
       await subRegistry.draftSub.unsubscribe().catch(() => {})
       subRegistry.draftSub = null
+      subRegistry.draftSubDraftId = null
     }
 
     try {
@@ -1164,31 +1608,106 @@ export const useAppStore = create<AppState>((set, get) => {
       })
       if (res.op === 'compose_draft_started') {
         const draftId = res.draft_id
-        subRegistry.draftSub = await client.subscribe(
+        set({ composeDraftId: draftId })
+        const handle = await client.subscribe(
           { kind: 'compose_draft', draft_id: draftId },
           {
             onEvent: (payload) => {
               if (payload.channel !== 'compose_draft') return
               const ev = payload.event
+              // Monotonic anti-resurrection fence (W1W-SCOPE-DAEMON): once draft_id is in
+              // cancelledDraftIds, discard ANY late draft_delta / draft_ready and silently absorb
+              // duplicate user_cancelled terminal events.
+              if (get().cancelledDraftIds.has(ev.draft_id)) return
+              if (ev.draft_id !== get().composeDraftId) return
               if (ev.kind === 'draft_delta') {
-                set({ composeDraft: ev.partial, composeLoading: true })
+                set({ composeDraft: ev.partial, composeLoading: true, composeCancelled: false })
               } else if (ev.kind === 'draft_ready') {
-                set({ composeDraft: ev.draft, composeLoading: false })
+                set({ composeDraft: ev.draft, composeLoading: false, composeCancelled: false })
               } else if (ev.kind === 'draft_failed') {
-                set({ composeError: ev.error, composeLoading: false })
+                if (ev.error.code === 'user_cancelled') {
+                  finalizeComposeDraftCancelled(ev.draft_id)
+                } else {
+                  set({ composeError: ev.error, composeLoading: false, composeCancelled: false })
+                }
               }
             },
-            onError: (error) => set({ composeError: error, composeLoading: false }),
+            onError: (error) => {
+              if (get().cancelledDraftIds.has(draftId)) return
+              if (error.code === 'user_cancelled') {
+                finalizeComposeDraftCancelled(draftId)
+                return
+              }
+              set({ composeError: error, composeLoading: false })
+            },
           },
           { sinceSeq: null },
         )
+        // If cancelled while subscribe was awaiting, immediately tear down the new subscription.
+        if (get().cancelledDraftIds.has(draftId) || get().composeDraftId !== draftId) {
+          await handle.unsubscribe().catch(() => {})
+          return
+        }
+        subRegistry.draftSub = handle
+        subRegistry.draftSubDraftId = draftId
       }
     } catch (err) {
-      set({ composeLoading: false, composeError: normalizeProtocolError(err) })
+      set({ composeLoading: false, composeDraftId: null, composeError: normalizeProtocolError(err) })
     }
   },
 
   updateComposeDraft: (composeDraft) => set({ composeDraft }),
+
+  cancelComposeDraft: async () => {
+    const { client, composeDraftId, composeDraft } = get()
+    const draftId = composeDraftId ?? composeDraft?.draft_id ?? null
+    if (!draftId) {
+      if (subRegistry.draftSub) {
+        const prev = subRegistry.draftSub
+        subRegistry.draftSub = null
+        subRegistry.draftSubDraftId = null
+        await prev.unsubscribe().catch(() => {})
+      }
+      set({
+        composeDraft: null,
+        composeDraftId: null,
+        composeLoading: false,
+        composeCancelling: false,
+        composeError: null,
+      })
+      return true
+    }
+
+    // Already cancelled (e.g., draft_failed(user_cancelled) arrived first) -> idempotent no-op.
+    if (get().cancelledDraftIds.has(draftId)) {
+      finalizeComposeDraftCancelled(draftId)
+      return true
+    }
+
+    set({ composeCancelling: true, composeError: null })
+    try {
+      const res = await client.command({
+        op: 'cancel_composer_draft',
+        draft_id: draftId,
+      })
+      if (res.op === 'composer_draft_cancelled') {
+        finalizeComposeDraftCancelled(res.draft_id)
+        return true
+      }
+      set({ composeCancelling: false })
+      return false
+    } catch (err) {
+      // If stream delivered draft_failed(user_cancelled) while cancel command was in flight, absorb idempotently.
+      if (get().cancelledDraftIds.has(draftId)) {
+        finalizeComposeDraftCancelled(draftId)
+        return true
+      }
+      const error = normalizeProtocolError(err)
+      set({ composeCancelling: false, composeError: error })
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
 
   confirmComposeDraft: async (startSession = true) => {
     const { client, composeDraft } = get()
@@ -1206,6 +1725,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (subRegistry.draftSub) {
           await subRegistry.draftSub.unsubscribe().catch(() => {})
           subRegistry.draftSub = null
+          subRegistry.draftSubDraftId = null
         }
         const [botsRes, groupsRes, chainsRes, sessRes] = await Promise.all([
           client.query({ op: 'list_bots' }),
@@ -1215,7 +1735,10 @@ export const useAppStore = create<AppState>((set, get) => {
         ])
         set({
           composeDraft: null,
+          composeDraftId: null,
           composeLoading: false,
+          composeCancelling: false,
+          composeCancelled: false,
           bots: botsRes.op === 'bot_list' ? botsRes.bots : get().bots,
           groups: groupsRes.op === 'group_list' ? groupsRes.groups : get().groups,
           fallbackChains: chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : get().fallbackChains,
@@ -1260,9 +1783,59 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       const botsRes = await client.query({ op: 'list_bots' })
       if (botsRes.op === 'bot_list') {
-        set({ bots: botsRes.bots, soulPolishPreview: null })
+        set((s) => ({
+          bots: botsRes.bots,
+          soulPolishPreview: null,
+          overrideBackendBySession: pruneInvalidOverrides(
+            s.overrideBackendBySession,
+            s.sessions,
+            s.snapshots,
+            botsRes.bots,
+            s.groups,
+            s.fallbackChains,
+          ),
+        }))
       }
       return true
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
+    }
+  },
+
+  updateBotFallbackChain: async (botId, chainId) => {
+    const { client, bots } = get()
+    const bot = bots.find((b) => b.bot_id === botId)
+    if (!bot) return false
+    try {
+      const res = await client.command({
+        op: 'upsert_bot',
+        bot_id: bot.bot_id,
+        display_name: bot.display_name,
+        color_token: bot.color_token,
+        soul_markdown: bot.soul.markdown,
+        fallback_chain_id: chainId,
+        tool_permissions: bot.tool_permissions,
+      })
+      if (res.op === 'bot_saved') {
+        set((s) => {
+          const nextBots = s.bots.map((b) => (b.bot_id === res.bot.bot_id ? res.bot : b))
+          return {
+            bots: nextBots,
+            overrideBackendBySession: pruneInvalidOverrides(
+              s.overrideBackendBySession,
+              s.sessions,
+              s.snapshots,
+              nextBots,
+              s.groups,
+              s.fallbackChains,
+            ),
+          }
+        })
+        return true
+      }
+      return false
     } catch (err) {
       const error = normalizeProtocolError(err)
       get().pushToast({ tone: 'err', text: error.message, code: error.code })
@@ -1353,9 +1926,20 @@ export const useAppStore = create<AppState>((set, get) => {
         policy,
       })
       if (res.op === 'group_saved') {
-        set((s) => ({
-          groups: s.groups.map((g) => (g.group_id === groupId ? res.group : g)),
-        }))
+        set((s) => {
+          const nextGroups = s.groups.map((g) => (g.group_id === groupId ? res.group : g))
+          return {
+            groups: nextGroups,
+            overrideBackendBySession: pruneInvalidOverrides(
+              s.overrideBackendBySession,
+              s.sessions,
+              s.snapshots,
+              s.bots,
+              nextGroups,
+              s.fallbackChains,
+            ),
+          }
+        })
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
@@ -1373,13 +1957,60 @@ export const useAppStore = create<AppState>((set, get) => {
         slots,
       })
       if (res.op === 'fallback_chain_saved') {
-        set((s) => ({
-          fallbackChains: s.fallbackChains.map((c) => (c.chain_id === res.chain.chain_id ? res.chain : c)),
-        }))
+        set((s) => {
+          const exists = s.fallbackChains.some((c) => c.chain_id === res.chain.chain_id)
+          const nextChains = exists
+            ? s.fallbackChains.map((c) => (c.chain_id === res.chain.chain_id ? res.chain : c))
+            : [...s.fallbackChains, res.chain]
+          return {
+            fallbackChains: nextChains,
+            // W1W-RECHECK Defect 2: immediately clear any session override invalidated by chain edits.
+            overrideBackendBySession: pruneInvalidOverrides(
+              s.overrideBackendBySession,
+              s.sessions,
+              s.snapshots,
+              s.bots,
+              s.groups,
+              nextChains,
+            ),
+          }
+        })
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
       get().pushToast({ tone: 'err', text: error.message, code: error.code })
+    }
+  },
+
+  deleteFallbackChain: async (chainId) => {
+    try {
+      const res = await get().client.command({
+        op: 'delete_fallback_chain',
+        chain_id: chainId,
+      })
+      if (res.op === 'fallback_chain_deleted') {
+        set((s) => {
+          const nextChains = s.fallbackChains.filter((c) => c.chain_id !== res.chain_id)
+          return {
+            fallbackChains: nextChains,
+            // W1W-RECHECK Defect 2: immediately clear any session override invalidated by chain deletion.
+            overrideBackendBySession: pruneInvalidOverrides(
+              s.overrideBackendBySession,
+              s.sessions,
+              s.snapshots,
+              s.bots,
+              s.groups,
+              nextChains,
+            ),
+          }
+        })
+        return true
+      }
+      return false
+    } catch (err) {
+      const error = normalizeProtocolError(err)
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return false
     }
   },
 
@@ -1495,35 +2126,66 @@ export const useAppStore = create<AppState>((set, get) => {
     try {
       const res = await get().client.command({ op: 'guide_backend', backend_id: backendId, action })
       if (res.op === 'backend_guide_result') {
-        const listRes = await get().client.query({ op: 'list_backends', kind_filter: null })
-        if (listRes.op === 'backend_list') {
+        const listRes = await get().client.query({ op: 'list_backends', kind_filter: null }).catch(() => null)
+        if (listRes && listRes.op === 'backend_list') {
           set({ backends: listRes.backends })
         }
-        return res.result
+        return { ok: true, result: res.result }
       }
-      return null
+      const error: ProtocolError = {
+        code: 'invalid_frame',
+        message: `Unexpected command acknowledgement: ${res.op}`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      }
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return { ok: false, error }
     } catch (err) {
       const error = normalizeProtocolError(err)
       get().pushToast({ tone: 'err', text: error.message, code: error.code })
-      return null
+      return { ok: false, error }
     }
   },
 
   bindBackendCredential: async (backendId, credentialHandleId, redactedFingerprint) => {
+    const trimmedHandle = credentialHandleId.trim()
+    const trimmedFingerprint = redactedFingerprint.trim()
+    if (!trimmedHandle || !trimmedFingerprint) {
+      const error: ProtocolError = {
+        code: 'validation_failed',
+        message: i18n.t('engines.guideCredentialMissingFields'),
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      }
+      get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return { ok: false, error }
+    }
     try {
-      await get().client.command({
+      const res = await get().client.command({
         op: 'bind_backend_credential',
         backend_id: backendId,
-        credential_handle_id: credentialHandleId,
-        redacted_fingerprint: redactedFingerprint,
+        credential_handle_id: trimmedHandle,
+        redacted_fingerprint: trimmedFingerprint,
       })
-      const listRes = await get().client.query({ op: 'list_backends', kind_filter: null })
-      if (listRes.op === 'backend_list') {
+      if (res.op !== 'backend_credential_bound') {
+        const error: ProtocolError = {
+          code: 'invalid_frame',
+          message: `Unexpected command acknowledgement: ${res.op}`,
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        }
+        get().pushToast({ tone: 'err', text: error.message, code: error.code })
+        return { ok: false, error }
+      }
+      const listRes = await get().client.query({ op: 'list_backends', kind_filter: null }).catch(() => null)
+      if (listRes && listRes.op === 'backend_list') {
         set({ backends: listRes.backends })
       }
+      return { ok: true }
     } catch (err) {
       const error = normalizeProtocolError(err)
       get().pushToast({ tone: 'err', text: error.message, code: error.code })
+      return { ok: false, error }
     }
   },
 
@@ -1726,15 +2388,20 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   exportDebugBundle: async (workspaceScopeId = null) => {
-    const status = get().debugLogStatus
-    // Strict scope_id passthrough: only pass workspace_scope_id listed by DebugLogStatus.workspaces[] or null.
-    if (
-      workspaceScopeId !== null &&
-      status &&
-      !status.workspaces.some((w) => w.workspace_scope_id === workspaceScopeId)
-    ) {
-      get().pushToast({ tone: 'err', text: i18n.t('debugLogs.invalidScopeError') })
-      return null
+    const state = get()
+    const status = state.debugLogStatus
+    // Strict scope_id passthrough + active binding guard (D20 / W1W-SCOPE):
+    // Reject unrecognized scopes AND any workspace_scope_id that is no longer an actively bound workspace.
+    if (workspaceScopeId !== null) {
+      const activeBound = state.boundWorkspacesLoaded
+        ? state.boundWorkspaces
+        : collectTrustedWorkspaces(state.sessions, state.snapshots, state.boundWorkspaces)
+      const inDebugStatus = !status || status.workspaces.some((w) => w.workspace_scope_id === workspaceScopeId)
+      const inActiveBound = activeBound.some((w) => w.scope_id === workspaceScopeId)
+      if (!inDebugStatus || !inActiveBound) {
+        get().pushToast({ tone: 'err', text: i18n.t('debugLogs.invalidScopeError') })
+        return null
+      }
     }
     const key = workspaceScopeId ?? 'all'
     set({ debugLogExporting: key })
@@ -1775,14 +2442,20 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   clearDebugLogs: async (workspaceScopeId = null) => {
-    const status = get().debugLogStatus
-    if (
-      workspaceScopeId !== null &&
-      status &&
-      !status.workspaces.some((w) => w.workspace_scope_id === workspaceScopeId)
-    ) {
-      get().pushToast({ tone: 'err', text: i18n.t('debugLogs.invalidScopeError') })
-      return null
+    const state = get()
+    const status = state.debugLogStatus
+    // Strict scope_id passthrough + active binding guard (D20 / W1W-SCOPE):
+    // Reject unrecognized scopes AND any workspace_scope_id that is no longer an actively bound workspace.
+    if (workspaceScopeId !== null) {
+      const activeBound = state.boundWorkspacesLoaded
+        ? state.boundWorkspaces
+        : collectTrustedWorkspaces(state.sessions, state.snapshots, state.boundWorkspaces)
+      const inDebugStatus = !status || status.workspaces.some((w) => w.workspace_scope_id === workspaceScopeId)
+      const inActiveBound = activeBound.some((w) => w.scope_id === workspaceScopeId)
+      if (!inDebugStatus || !inActiveBound) {
+        get().pushToast({ tone: 'err', text: i18n.t('debugLogs.invalidScopeError') })
+        return null
+      }
     }
     const workspaceName = workspaceScopeId
       ? status?.workspaces.find((w) => w.workspace_scope_id === workspaceScopeId)?.display_name
