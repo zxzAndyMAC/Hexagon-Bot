@@ -410,3 +410,29 @@ fn accepted_delta_replays_receipt_and_rebuilds_local_index_after_failure() -> Te
     }
     Ok(())
 }
+
+#[test]
+fn message_cursor_cannot_skip_a_pending_earlier_projection() -> Test {
+    let d = tempfile::tempdir()?;
+    let db = Store::open(d.path())?;
+    let f = start(&db)?;
+    let conn = rusqlite::Connection::open(d.path().join("main.sqlite"))?;
+    conn.execute_batch("CREATE TRIGGER hold BEFORE INSERT ON message_index WHEN NEW.seq=2 BEGIN SELECT RAISE(ABORT,'hold'); END;")?;
+    let a = db.append(f, "first")?;
+    let b = db.append(f, "second")?;
+    assert_eq!((a, b), (2, 3));
+    let mut observed = db.indexed_messages(f.session, 0)?;
+    assert!(
+        observed.is_empty(),
+        "cursor advanced over pending sequence {observed:?}"
+    );
+    let cursor = observed.last().copied().unwrap_or(0);
+    conn.execute_batch("DROP TRIGGER hold")?;
+    drop(conn);
+    drop(db);
+    let db = Store::open(d.path())?;
+    observed.extend(db.indexed_messages(f.session, cursor)?);
+    assert_eq!(observed, vec![a, b]);
+    assert!(db.indexed_messages(f.session, b)?.is_empty());
+    Ok(())
+}

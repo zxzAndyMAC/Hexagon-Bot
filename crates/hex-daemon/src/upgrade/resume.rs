@@ -166,7 +166,15 @@ impl Store {
     pub fn indexed_messages(&self, session: crate::ids::SessionId, after: i64) -> Result<Vec<i64>> {
         self.db.call(move |db| {
             let mut q = db.prepare(
-                "SELECT seq FROM message_index WHERE session=? AND seq>? ORDER BY seq LIMIT 256",
+                // Never let an incremental consumer advance past a gap
+                // that can still be filled on restart. Terminally rejected
+                // commands cannot reappear and do not block later cursors.
+                "SELECT seq FROM message_index WHERE session=?1 AND seq>?2
+                 AND NOT EXISTS(SELECT 1 FROM command_receipts r
+                   JOIN outbox_effects o USING(command) JOIN resume_checkpoints c USING(command)
+                   WHERE r.session=?1 AND r.seq<=message_index.seq
+                   AND o.kind='index_message' AND c.state='queued')
+                 ORDER BY seq LIMIT 256",
             )?;
             Ok(q.query_map(params![session, after], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?)

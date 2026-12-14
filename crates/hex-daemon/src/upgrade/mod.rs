@@ -347,6 +347,48 @@ fn version(s: &str) -> Result<[u64; 3]> {
         .try_into()
         .map_err(|_| Error::Invalid)
 }
+// A candidate can share both semver and user_version with an earlier
+// build. Detect additive migrations *before* the first writable open.
+// Keep this inventory aligned with startup DDL (not lazy telemetry tables).
+fn needs_schema(db: &Connection) -> Result<bool> {
+    for table in [
+        "workspace_bindings",
+        "workspace_paths",
+        "workspace_native",
+        "workspace_sessions",
+        "managed_worktrees",
+        "shared_checkouts",
+        "worktree_trash",
+        "worktree_history",
+        "resume_checkpoints",
+        "command_heads",
+        "command_receipts",
+        "outbox_effects",
+        "message_index",
+        "cleanup_barriers",
+        "mcp_index",
+        "wire_epoch",
+        "wire_settings",
+        "wire_drivers",
+        "wire_records",
+        "wire_timeline",
+        "wire_log",
+        "wire_subscriptions",
+        "wire_handoff_v1",
+        "wire_imports_v1",
+    ] {
+        if !db.table_exists(None, table)? {
+            return Ok(true);
+        }
+    }
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='resume_queue')
+       OR EXISTS(SELECT 1 FROM effects e WHERE e.status='OutcomeUnknown' AND NOT EXISTS
+          (SELECT 1 FROM resume_checkpoints c WHERE c.turn=e.turn_id AND c.action=e.action_key))",
+        [],
+        |r| r.get(0),
+    )?)
+}
 fn inspect(db: &Connection) -> Result<bool> {
     let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let app: i32 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
@@ -527,7 +569,7 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
             )?
         };
-        let needs_migration = inspect(&conn)?;
+        let needs_migration = inspect(&conn)? || needs_schema(&conn)?;
         let empty: bool =
             conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
                 r.get(0)
@@ -568,6 +610,9 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
         // The socket, command workers and recovery outbox remain closed.
         crate::transport::wire::prepare(&store)?;
         if trial || (existing && !committed) {
+            if store.db.call(|db| needs_schema(db))? {
+                return Err(Error::Invalid);
+            }
             // Preparing SQL cannot detect a runtime trigger failure. Exercise
             // the identical SQLite-only transaction against an isolated copy.
             // No callbacks, outbox dispatch or writes to the live DB here.

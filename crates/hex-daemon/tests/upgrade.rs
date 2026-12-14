@@ -604,3 +604,59 @@ fn last_writer_retains_lock_across_processes_and_run_aliases_cannot_fork_layout(
     assert!(!alias.join("db").exists());
     Ok(())
 }
+
+#[test]
+fn committed_v2_missing_tables_requires_protected_trial_and_healthy_telemetry() -> Test {
+    for fault in ["disk", "wire", "meter", "ok"] {
+        let d = tempfile::tempdir()?;
+        let run = run_dir(&d)?;
+        // Simulate d44506ad's v2 layout and header, including a committed launcher.
+        legacy(&run)?;
+        drop(Store::open(&run)?);
+        let file = run.join("main.sqlite");
+        let db = Connection::open(&file)?;
+        db.execute_batch("DROP TABLE message_index; DROP TABLE outbox_effects; DROP TABLE command_receipts; DROP TABLE command_heads; DROP TABLE shared_checkouts;")?;
+        if fault == "wire" {
+            db.execute_batch("DROP TABLE wire_epoch; CREATE TABLE wire_epoch(broken TEXT)")?;
+        }
+        if fault == "meter" {
+            Connection::open(run.join("telemetry.sqlite"))?
+                .execute_batch("PRAGMA application_id=17")?;
+        }
+        drop(db);
+        let original = fs::read(&file)?;
+        let state = run.join("upgrade-state.json");
+        let previous = fs::read(&state)?;
+        let snapshots = d.path().join("snapshots");
+        let count = fs::read_dir(&snapshots)?.count();
+        match fault {
+            "disk" => {
+                assert!(matches!(
+                    upgrade::open(&run, &Full),
+                    Err(hex_daemon::Error::Exhausted)
+                ));
+                assert_eq!(fs::read(&state)?, previous);
+                assert_eq!(fs::read_dir(&snapshots)?.count(), count);
+            }
+            "ok" => {
+                drop(Store::open(&run)?);
+                drop(upgrade::open(&run, &Full)?);
+                assert_eq!(fs::read_dir(&snapshots)?.count(), count + 1);
+                assert!(Connection::open(&file)?.table_exists(None, "command_receipts")?);
+                continue;
+            }
+            _ => {
+                assert!(Store::open(&run).is_err());
+                assert!(
+                    fs::read_to_string(&state)?.contains("RolledBack"),
+                    "{fault}"
+                );
+                assert_eq!(fs::read_dir(&snapshots)?.count(), count + 1);
+                assert!(Store::open(&run).is_err());
+            }
+        }
+        assert!(fs::read(&file)? == original, "changed {fault}");
+        assert!(!Connection::open(&file)?.table_exists(None, "command_receipts")?);
+    }
+    Ok(())
+}
