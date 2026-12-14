@@ -64,9 +64,12 @@ pub struct Session {
     gate: Uuid,
     id: Uuid,
     local: bool,
-    generation: Mutex<Option<u64>>,
+    generation: Arc<Mutex<Option<u64>>>,
 }
 impl Session {
+    pub(crate) fn lifetime(&self) -> std::sync::Weak<Mutex<Option<u64>>> {
+        Arc::downgrade(&self.generation)
+    }
     pub fn subject(&self) -> Uuid {
         self.id
     }
@@ -106,7 +109,7 @@ impl AuthGate {
             gate: self.id,
             id: Uuid::now_v7(),
             local,
-            generation: Mutex::new(Some(0)),
+            generation: Arc::new(Mutex::new(Some(0))),
         }
     }
     /// Reservation for a paired remote transport. No P1 machine privileges.
@@ -200,5 +203,73 @@ fn server_message(client: &[u8; 32], nonce: &[u8; 32]) -> Vec<u8> {
 impl AuthGate {
     pub(crate) fn server_mac(&self, client: &[u8; 32], nonce: &[u8; 32]) -> hmac::Tag {
         hmac::sign(&self.key.0, &server_message(client, nonce))
+    }
+}
+
+pub(crate) struct EntropySource(pub bool);
+impl hex_core::Entropy for EntropySource {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        if SystemRandom::new().fill(dest).is_err() {
+            self.0 = false
+        }
+    }
+}
+impl AuthGate {
+    /// All successful local proofs on one gate authenticate the launcher's
+    /// application. This never replaces a connection ID in a permit.
+    pub(crate) fn application(&self, s: &Session) -> Result<Uuid> {
+        self.local_generation(s)?;
+        Ok(self.id)
+    }
+    pub(crate) fn local_generation(&self, s: &Session) -> Result<u64> {
+        if !s.local {
+            return Err(Error::Denied);
+        }
+        self.state(s)?.ok_or(Error::Denied)
+    }
+    /// Trusted host gesture only. An agent has neither the local session nor
+    /// the authority pair. Never expose this method as an agent tool.
+    pub fn approve_hooks(
+        &self,
+        s: &Session,
+        mut plan: crate::scm::HookPlan,
+    ) -> Result<crate::scm::HookPlan> {
+        use hex_core::{BotId, LogicalTime, UuidV7, autonomy_hooks::*};
+        let generation = self.local_generation(s)?;
+        let inventory = plan.pending().ok_or(Error::Denied)?;
+        let mut entropy = EntropySource(true);
+        let (authority, verifier) = HumanApprovalPair::bootstrap(&mut entropy);
+        if !entropy.0 {
+            return Err(Error::Stopped);
+        }
+        let subject =
+            BotId::from_uuid(UuidV7::try_from_bytes(s.id.into_bytes()).map_err(|_| Error::Denied)?);
+        let action_digest = inventory.combined_digest();
+        let now = LogicalTime::new(0);
+        let permit = authority
+            .issue_approval(HumanApprovalRequest {
+                subject,
+                action_digest,
+                fencing: None,
+                issued_at: now,
+                expires_at: now.saturating_add(30000),
+            })
+            .map_err(|_| Error::Denied)?;
+        let proof = PushHookGate::approve_hooks(
+            inventory,
+            permit,
+            &verifier,
+            &HumanApprovalVerifyCtx {
+                now,
+                expected_subject: subject,
+                expected_action_digest: action_digest,
+                expected_fencing: None,
+                min_revocation_epoch: verifier.min_revocation_epoch(),
+            },
+            30000,
+        )
+        .map_err(|_| Error::Denied)?;
+        plan.accept(s.id, generation, proof)?;
+        Ok(plan)
     }
 }

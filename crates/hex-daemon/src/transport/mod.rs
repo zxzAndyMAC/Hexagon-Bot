@@ -269,7 +269,7 @@ impl Client {
 
 mod onboarding;
 mod runtime;
-mod wire;
+pub(crate) mod wire;
 pub use wire::CuaSupervisor;
 mod logs;
 use crate::auth::workspace::{self as native_workspace, NativeGrant};
@@ -565,17 +565,12 @@ fn serve_configured(
         }
         fs::remove_file(&path)?;
     }
-    let (main, epoch, enabled, telemetry) = thread::scope(|scope| -> Result<_> {
-        let meter = scope.spawn(|| Telemetry::open(root));
-        let main = Store::open(root)?;
-        let (epoch, enabled) = wire::boot(&main)?;
-        Ok((
-            main,
-            epoch,
-            enabled,
-            meter.join().map_err(|_| Error::Stopped)??,
-        ))
-    })?;
+    let crate::upgrade::Boot {
+        store: main,
+        epoch,
+        enabled,
+        telemetry,
+    } = crate::upgrade::locked(root, lock, &crate::upgrade::System)?;
     let logs = logs::Logs::new(root, enabled, main.clone())?;
     let changes = wire::Changes::default();
     cua.attach(changes.clone())?;
@@ -583,6 +578,7 @@ fn serve_configured(
         .map(|socket| wire::Generator::launch(socket, main.clone(), changes.clone()))
         .transpose()?
         .flatten();
+    let _reaper = crate::scm::Reaper::start(main.clone())?;
     let kernel = Arc::new(Kernel {
         epoch,
         backends: Default::default(),

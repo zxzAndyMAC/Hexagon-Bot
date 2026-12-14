@@ -3,6 +3,8 @@
 //! Hexagon daemon orchestration shell.
 
 pub mod auth;
+pub mod scm;
+pub mod upgrade;
 
 pub mod memory;
 
@@ -36,7 +38,11 @@ pub enum Error {
     Denied,
     #[error("unresolved write")]
     OutcomeUnknown,
+    #[error("cross-volume rename blocked")]
+    CrossVolumeRenameBlocked,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 pub mod ids;
+pub mod mcp;
+pub mod skills;
 pub mod telemetry_store;

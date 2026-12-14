@@ -78,7 +78,7 @@ pub struct RunRef {
     may_detach: bool,
 }
 impl RunRef {
-    pub(super) fn launch(command: &mut Command, may_detach: bool) -> Result<Self> {
+    pub(crate) fn launch(command: &mut Command, may_detach: bool) -> Result<Self> {
         let mut child = command.process_group(0).spawn()?;
         let group = Pid::from_raw(child.id() as i32);
         if group.as_raw() <= 1 || getpgid(Some(group)) != Ok(group) {
@@ -93,6 +93,14 @@ impl RunRef {
             report: None,
             may_detach,
         })
+    }
+    pub(crate) fn take_stdio(
+        &mut self,
+    ) -> Result<(std::process::ChildStdin, std::process::ChildStdout)> {
+        Ok((
+            self.child.stdin.take().ok_or(Error::Denied)?,
+            self.child.stdout.take().ok_or(Error::Denied)?,
+        ))
     }
     pub(crate) fn stopped(&self) -> bool {
         self.report.is_some()

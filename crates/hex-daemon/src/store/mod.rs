@@ -17,6 +17,8 @@ use uuid::Uuid;
 pub struct Store {
     pub(crate) root: std::path::PathBuf,
     pub(crate) db: Actor,
+    pub(crate) mcp: std::sync::Arc<crate::mcp::Hub>,
+    pub(crate) scm: std::sync::Arc<crate::scm::Registry>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fence {
@@ -78,7 +80,7 @@ fn check_identity(db: &Connection, f: Fence) -> Result<()> {
     }
     Ok(())
 }
-fn emit(db: &Connection, f: Fence, kind: &str, body: &str) -> Result<i64> {
+pub(crate) fn emit(db: &Connection, f: Fence, kind: &str, body: &str) -> Result<i64> {
     Ok(db.query_row(
         "INSERT INTO canonical_events SELECT ?,?,coalesce(max(seq),0)+1,?,?,? FROM
                  canonical_events WHERE session_id=? RETURNING seq",
@@ -88,15 +90,27 @@ fn emit(db: &Connection, f: Fence, kind: &str, body: &str) -> Result<i64> {
 }
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
+        crate::upgrade::open(root, &crate::upgrade::System)
+    }
+    pub(crate) fn start(
+        root: &Path,
+        db_root: &Path,
+        lease: std::sync::Arc<crate::upgrade::Lease>,
+    ) -> Result<Self> {
         let store = Self {
+            mcp: Default::default(),
+            scm: Default::default(),
             root: root.to_path_buf(),
             db: Actor::open(
-                &root.join("main.sqlite"),
+                &db_root.join("main.sqlite"),
                 *b"HXDB",
+                Some(lease),
                 include_str!("main.sql"),
             )?,
         };
         store.db.write(|db| {
+            crate::scm::init(db)?;
+            crate::mcp::init(db)?;
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS cleanup_barriers(
                 id BLOB PRIMARY KEY NOT NULL,session_id BLOB NOT NULL,bot_id BLOB NOT NULL,
@@ -104,7 +118,6 @@ impl Store {
             )?;
             Ok(())
         })?;
-        store.repair_memory()?;
         Ok(store)
     }
     pub fn bot(&self, backends: &[BackendId]) -> Result<BotId> {
@@ -147,6 +160,7 @@ impl Store {
         })
     }
     pub fn begin(&self, session: SessionId, bot: BotId) -> Result<Fence> {
+        let _admission = self.scm.admission.try_read().map_err(|_| Error::Denied)?;
         self.db.write(move |db| {
             let backend = db.query_row(
                 "SELECT backend_id FROM fallback_slots JOIN bots b ON
@@ -179,11 +193,7 @@ impl Store {
         })
     }
     pub fn append(&self, f: Fence, body: &str) -> Result<i64> {
-        let text = body.to_owned();
-        self.db.write(move |db| {
-            check(db, f)?;
-            emit(db, f, "message", &text)
-        })
+        self.append_once(f, ActionId::fresh(), body)
     }
     pub fn current(&self, s: SessionId, t: TurnId, b: BotId) -> Result<Fence> {
         self.db.call(move |db| current(db, s, t, b))
@@ -256,7 +266,7 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
-            Ok(())
+            crate::upgrade::enqueue(db, f, key, "external", "")
         })
     }
     pub fn receipt(&self, f: Fence, key: ActionId, digest: [u8; 32]) -> Result<()> {
@@ -276,6 +286,7 @@ impl Store {
             {
                 return Err(Error::Denied);
             }
+            db.execute("UPDATE resume_checkpoints SET state='completed',receipt=? WHERE action=? AND attempt=? AND operation='external'",params![digest,key,f.attempt])?;
             Ok(())
         })
     }
@@ -332,6 +343,7 @@ fn fence_cancelled(db: &Connection, f: Fence) -> Result<()> {
         "UPDATE attempts SET status='cancelled',fenced=1 WHERE id=?",
         [f.attempt],
     )?;
+    db.execute("UPDATE resume_checkpoints SET state='cancelled' WHERE attempt=? AND state='queued' AND operation!='external'",[f.attempt])?;
     emit(db, f, "cancel", "")?;
     Ok(())
 }
@@ -349,6 +361,12 @@ pub(crate) fn revoke_native(db: &Connection, scope: &str) -> Result<()> {
         .query_map([scope], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (session, turn, bot) in live {
+        // Revocation invalidates authority. It is not a user cancellation
+        // receipt for a previously accepted command.
+        db.execute(
+            "UPDATE resume_checkpoints SET state='review' WHERE turn=? AND state='queued'",
+            [turn],
+        )?;
         fence_cancelled(db, current(db, session, turn, bot)?)?;
     }
     Ok(())

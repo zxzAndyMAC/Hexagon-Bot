@@ -7,7 +7,7 @@ use hex_protocol::{WorkspaceScope, WorkspaceScopeId};
 use rusqlite::Connection;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
-fn fingerprint(path: &Path) -> Result<String> {
+pub(crate) fn fingerprint(path: &Path) -> Result<String> {
     let meta = path.metadata()?;
     if !meta.is_dir() {
         return Err(Error::Invalid);
@@ -234,7 +234,13 @@ impl NativeGrant {
 }
 
 pub(crate) fn native(store: &Store, session: SessionId) -> Result<Option<String>> {
-    let (scope, directory) = store.db.call(move |db| {
+    native_db(&store.db, session)
+}
+pub(crate) fn native_db(
+    actor: &crate::store::actor::Actor,
+    session: SessionId,
+) -> Result<Option<String>> {
+    let (scope, directory) = actor.call(move |db| {
         db.query_row(
             "SELECT s.workspace_scope_id,p.directory FROM sessions s
           LEFT JOIN workspace_native p ON p.session=s.id
@@ -250,9 +256,13 @@ pub(crate) fn native(store: &Store, session: SessionId) -> Result<Option<String>
         )
         .map_err(|_| Error::Denied)
     })?;
-    if scope.is_some() && directory != Some(fingerprint(&std::env::current_dir()?.canonicalize()?)?)
-    {
-        return Err(Error::Denied);
+    if scope.is_some() {
+        // A gitfile can be replaced while the selected directory keeps
+        // exactly the same device and inode. Re-resolve outside the writer.
+        let cwd = std::env::current_dir()?.canonicalize()?;
+        if directory != Some(fingerprint(&cwd)?) || Resolved::resolve(Some(&cwd))?.id() != scope {
+            return Err(Error::Denied);
+        }
     }
     Ok(scope)
 }
@@ -285,6 +295,40 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn revocation_fences_the_attempt_and_marks_its_checkpoint_for_review() -> Result<()> {
+        use crate::{
+            ids::{ActionId, BackendId},
+            store::Target,
+            upgrade::RecoveryStatus,
+        };
+        let d = tempfile::tempdir()?;
+        let root = d.path().canonicalize()?;
+        let db = Store::open(&root)?;
+        let gate = AuthGate::new([42; 32]);
+        let selection = gate.select(&gate.session(true), root.to_str().ok_or(Error::Invalid)?)?;
+        let id = selection.id()?.clone();
+        db.db.write(move |db| selection.register(db))?;
+        let b = db.bot(&[BackendId::fresh()])?;
+        let session = db.session(Target::Direct(b), Some(Resolved::resolve(Some(&root))?))?;
+        db.db.write(move |db| {
+            db.execute(
+                "INSERT INTO workspace_native SELECT ?,generation,directory FROM workspace_paths",
+                [session],
+            )?;
+            Ok(())
+        })?;
+        let f = db.begin(session, b)?;
+        let key = ActionId::fresh();
+        db.queue_note(f, key, "revoked")?;
+        db.db.write(move |db| revoke(db, &id))?;
+        assert!(db.append(f, "late").is_err());
+        drop(db);
+        let db = Store::open(&root)?;
+        assert_eq!(db.recovery(f, key)?, (RecoveryStatus::Review, 0));
+        assert!(!db.since(session, 0)?.iter().any(|e| e.kind == "note"));
+        Ok(())
+    }
     #[test]
     fn discovery_requires_the_same_live_local_generation() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;

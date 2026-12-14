@@ -24,6 +24,12 @@ struct Draft {
     status: Status,
 }
 record!(Draft, DraftId, draft_id);
+pub(super) fn validate(db: &Connection) -> Result<()> {
+    for draft in Draft::all(db)? {
+        require(draft.status != Status::Generating || draft.confirmed.is_none())?;
+    }
+    Ok(())
+}
 
 // A provider adapter may generate a proposal, never perform a save. Human
 // edits and model output both cross the same validation at confirmation.

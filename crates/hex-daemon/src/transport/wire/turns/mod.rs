@@ -50,6 +50,17 @@ impl Engine {
                     match msg {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Ok((cmd, response)) => {
+                            // Acquire outside the SQLite actor. A checkout mutation
+                            // may itself be waiting on a read from that actor.
+                            let _admission = if matches!(cmd, C::SendMessage { .. }) {
+                                let Ok(guard) = store.scm.admission.try_read() else {
+                                    let _ = response.send(Err(Error::Denied));
+                                    continue;
+                                };
+                                Some(guard)
+                            } else {
+                                None
+                            };
                             let mut staged = lanes.clone();
                             let result = store
                                 .db
@@ -208,7 +219,7 @@ pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn recover(db: &Connection) -> Result<()> {
+pub(super) fn prepare(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS wire_handoff_v1(
         id TEXT PRIMARY KEY, seal TEXT NOT NULL, body TEXT NOT NULL);
@@ -216,6 +227,13 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
         id TEXT PRIMARY KEY REFERENCES wire_handoff_v1(id),seal TEXT NOT NULL,
         attempt TEXT UNIQUE NOT NULL,through_seq INTEGER NOT NULL);",
     )?;
+    for a in Active::all(db)? {
+        SessionSummary::get(db, &a.session_id)?;
+    }
+    Choice::all(db)?;
+    Ok(())
+}
+pub(super) fn recover(db: &Connection) -> Result<()> {
     // The offline driver owns no OS processes. Never resend an interrupted
     // message or turn a persisted unknown action into successful cleanup.
     for a in Active::all(db)? {

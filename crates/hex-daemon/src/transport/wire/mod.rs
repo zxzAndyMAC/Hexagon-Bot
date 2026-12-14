@@ -18,7 +18,16 @@ pub(in crate::transport) fn now() -> Result<SafeU64> {
     )
 }
 
-pub(super) fn boot(store: &Store) -> Result<(SafeU64, bool)> {
+const EPOCH: &str = "INSERT INTO wire_epoch VALUES(1,?) ON CONFLICT(singleton)
+             DO UPDATE SET epoch=max(epoch+1,excluded.epoch) RETURNING epoch";
+fn enabled(db: &rusqlite::Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT enabled FROM wire_settings WHERE id=1),0)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+pub(crate) fn prepare(store: &Store) -> Result<()> {
     store.db.write(|db| {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS wire_epoch(
@@ -27,27 +36,33 @@ pub(super) fn boot(store: &Store) -> Result<(SafeU64, bool)> {
                 id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL);",
         )?;
         catalog::init(db)?;
-        backends::init(db)?;
         sessions::init(db)?;
         workspace::init(db)?;
         streams::init(db)?;
-        usage::init(db)?;
-        turns::recover(db)?;
-        compose::recover(db)?;
-        turns::prune_choices(db)?;
-        let epoch: i64 = db.query_row(
-            "INSERT INTO wire_epoch VALUES(1,?) ON CONFLICT(singleton)
-             DO UPDATE SET epoch=max(epoch+1,excluded.epoch) RETURNING epoch",
-            [now()?.get() as i64],
-            |r| r.get(0),
-        )?;
-        let enabled = db.query_row(
-            "SELECT coalesce((SELECT enabled FROM wire_settings WHERE id=1),0)",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok((safe(epoch as u64)?, enabled))
+        turns::prepare(db)?;
+        compose::validate(db)?;
+        // Compile the actual upsert (including uniqueness and trigger
+        // checks) without advancing the epoch or consuming a draft.
+        db.prepare(EPOCH)?;
+        enabled(db)?;
+        db.prepare("SELECT name,id FROM wire_drivers")?;
+        db.prepare("SELECT topic,seq,body FROM wire_log")?;
+        db.prepare("SELECT session,seq,body FROM wire_timeline")?;
+        Ok(())
     })
+}
+pub(crate) fn recover(store: &Store) -> Result<(SafeU64, bool)> {
+    store.db.write(activate)
+}
+pub(crate) fn activate(db: &rusqlite::Connection) -> Result<(SafeU64, bool)> {
+    catalog::seed(db)?;
+    backends::init(db)?;
+    usage::init(db)?;
+    turns::recover(db)?;
+    compose::recover(db)?;
+    turns::prune_choices(db)?;
+    let epoch: i64 = db.query_row(EPOCH, [now()?.get() as i64], |r| r.get(0))?;
+    Ok((safe(epoch as u64)?, enabled(db)?))
 }
 fn failure(
     request_id: Option<RequestId>,
@@ -363,6 +378,12 @@ impl Kernel {
                 return Ok(A::ComposerDraftCancelled { draft_id });
             }
             C::UnbindWorkspace { workspace_scope_id } => {
+                let _grant = self
+                    .store
+                    .scm
+                    .admission
+                    .try_read()
+                    .map_err(|_| Error::Denied)?;
                 let _native = self.native.barrier.write().map_err(|_| Error::Denied)?;
                 let scope = workspace_scope_id.clone();
                 let _guard = self.logs.binding_change(None)?;

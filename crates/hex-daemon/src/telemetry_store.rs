@@ -42,9 +42,13 @@ pub struct StoredQuota {
 pub struct Telemetry(pub(crate) Actor);
 impl Telemetry {
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_database(&crate::upgrade::database_dir(root)?)
+    }
+    pub(crate) fn open_database(root: &Path) -> Result<Self> {
         Ok(Self(Actor::open(
             &root.join("telemetry.sqlite"),
             *b"HXTL",
+            None,
             "
             CREATE TABLE usage_records(
             id BLOB PRIMARY KEY NOT NULL,attempt_id BLOB NOT NULL,request_id BLOB NOT NULL,

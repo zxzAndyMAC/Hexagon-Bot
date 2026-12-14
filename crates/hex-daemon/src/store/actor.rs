@@ -10,6 +10,8 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 struct Writer {
     queue: Option<mpsc::SyncSender<Job>>,
     handle: Option<thread::JoinHandle<()>>,
+    // Held across queue drain and join, including the last Actor clone.
+    _lease: Option<Arc<crate::upgrade::Lease>>,
 }
 impl Drop for Writer {
     fn drop(&mut self) {
@@ -22,7 +24,12 @@ impl Drop for Writer {
 #[derive(Clone)]
 pub(crate) struct Actor(Arc<Writer>);
 impl Actor {
-    pub fn open(path: &Path, identity: [u8; 4], schema: &str) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        identity: [u8; 4],
+        lease: Option<Arc<crate::upgrade::Lease>>,
+        schema: &str,
+    ) -> Result<Self> {
         let mut db = Connection::open_with_flags(
             path.parent()
                 .ok_or(Error::Invalid)?
@@ -54,7 +61,12 @@ impl Actor {
                 tx.execute_batch("PRAGMA user_version=1")?;
             }
             (1, id) if id == expected => {}
+            (0 | 2, id)
+                if identity == *b"HXDB" && (id == expected || (id == 0 && version == 0)) => {}
             _ => return Err(Error::Invalid),
+        }
+        if identity == *b"HXDB" {
+            crate::upgrade::migrate(&tx)?;
         }
         tx.commit()?;
         let (queue, rx) = mpsc::sync_channel::<Job>(128);
@@ -68,6 +80,7 @@ impl Actor {
         Ok(Self(Arc::new(Writer {
             queue: Some(queue),
             handle: Some(handle),
+            _lease: lease,
         })))
     }
     pub fn call<T: Send + 'static>(
