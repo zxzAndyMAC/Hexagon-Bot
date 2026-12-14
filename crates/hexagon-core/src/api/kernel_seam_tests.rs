@@ -1079,7 +1079,8 @@ fn flipback_midflight_kernel_turn_completes_and_reentry_idempotent() {
                 // WAL 并发写：kernel writer BEGIN IMMEDIATE 短事务可能持锁，
                 // 无 busy_timeout 即 SQLITE_BUSY 假阳性——等待是测试姿态
                 // 不是生产语义改动。
-                conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
                 let flipped = conn
                     .execute(
                         "UPDATE kernel_runtime_modes SET mode_r2='off', updated_by='owner' WHERE project_id='p1'",
@@ -1192,7 +1193,10 @@ fn flipback_midflight_kernel_turn_completes_and_reentry_idempotent() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(kernel_turn_rows, 2, "re-flipped turn must route kernel again");
+    assert_eq!(
+        kernel_turn_rows, 2,
+        "re-flipped turn must route kernel again"
+    );
 
     // (4) 两纪元时间线连续：exporter drain 后 legacy 读模型同表见两纪元。
     let _ = crate::kernel::exporter::drain(&conn, "p1").unwrap();
@@ -1243,7 +1247,8 @@ fn off_mode_legacy_admission_still_blocked_by_kernel_inflight() {
         )
         .unwrap();
     let result = wb.run_instance("a0", "must be serial rejected");
-    let err = result.expect_err("kernel in-flight must block same-agent legacy admission even in off mode");
+    let err = result
+        .expect_err("kernel in-flight must block same-agent legacy admission even in off mode");
     assert!(
         err.to_string().contains("inflight_turn_exists"),
         "typed serial rejection expected: {err}"

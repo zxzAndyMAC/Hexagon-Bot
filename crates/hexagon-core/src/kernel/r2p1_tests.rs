@@ -327,7 +327,11 @@ fn midstream_death_retries_with_usage_settled_per_attempt() {
     let full_src = anthropic_cassette(&["你好", "世界"], 21, 7);
     // 截断在 40%——message_start 已解析（usage evidence 在场）但流死于中段。
     let truncated_src = truncated(&full_src, 2, 5);
-    let c1 = parse_pinned(&truncated_src, PIN_TRUNC_2_5_OF_FULL, "midstream truncated cassette");
+    let c1 = parse_pinned(
+        &truncated_src,
+        PIN_TRUNC_2_5_OF_FULL,
+        "midstream truncated cassette",
+    );
     let c2 = parse_pinned(&full_src, PIN_FULL_21_7, "midstream full cassette");
     let server = CassetteServer::start(vec![c1, c2]).unwrap();
     let provider = cassette_provider(&server);
@@ -617,4 +621,3 @@ fn crash_midstream_outcome_unknown_checkpoints_preserved() {
     drop(conn);
     rt.shutdown();
 }
-

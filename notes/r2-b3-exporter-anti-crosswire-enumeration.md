@@ -125,3 +125,21 @@
 - 字面量扫描闸绿（check-arch R2C 在跑）+ 本枚举零 UNCLASSIFIED——枚举完整性由机检背书。
 - builder 面 5 件全部在定义点完成谓词/排斥性审计；动态拼装人工审计名单=2 件可枚举小常数，满足 spec §4.3 enumeration 形态义务。
 - 反向义务：新增三表 SQL 拼装路径时本清单必须同步增生——扫描闸只守字面量+豁免标签，builder/动态面的增生守门是本清单的复检义务（post-R2 不变量转化候选同族）。
+
+## 补遗（R2-FLIP 批次 2026-12-14）：admission operational READ 面同族新审计点
+
+原枚举扫 UPDATE/DELETE 写面+builder/动态拼装。R2-FLIP flipback 测试
+实证捕获 READ 面穿越新族——**operational 决策读取把 kernel 投影行
+误作操作对象**：
+
+| 点 | 面 | 处置 |
+|---|---|---|
+| `kernel_seam::inflight_conflict` events turn_started 扫描 | admission 串行判别读 kernel 投影行→幻影 inflight（投影永无 root_turn_id 收束链） | 已修：source 排除谓词携带，kernel 持有事实归 kernel_turns 权威 |
+| `api.rs run_turn_agent_with_history` legacy 分支 kernel 侧检查 mode guard | flip off 后检查失效=双向串行破洞 | 已修：guard 移除无条件读 kernel_turns |
+| `actions.rs activation_superseded` turn_started 扫描 | **审计结论=语义正确不排除**：kernel turn 新激活对 legacy 挂起 action 的 supersede 语义真实成立（per-agent 串行保证 kernel turn 启动即 legacy 上下文死亡）；投影 payload 已带 subagent:false 形状兼容 | 免修，登记 |
+| `tools/effects/repository_reads.rs` execution_facts 依赖 join | kernel 行 execution_facts 恒 NULL 天然不命中 | 结构性免疫，登记 |
+| `trace/execution/index.rs` PENDING | 已带排除（R2 批次原工事） | 既有覆盖 |
+
+**增生纪律增补**：凡新增 operational 决策读取（admission/recovery/状态机
+判别）扫 events/messages/usage 表，谓词携带审计同写面纪律——kernel
+投影行只能服务 UI/上下文连续性读模型，永不进 operational 判别。
