@@ -1,3 +1,76 @@
+# W1W-DAEMON 离线聊天首正文复验（e60bce5d 后）
+
+分支 `w1w/hex-daemon-wire`，基线 `68145423324c52725fcc557ab8819a5b51d9a645`，本轮从 `e60bce5dcc4bd3a617b088b71b5b523869b65145` 继续。源码与测试提交 `96e29110f90e720616e70684956bc33548770de1`。只调整离线聊天调度并新增真实 UDS 回归，下文保留旧版实测及可复测命令。
+
+## 首正文与交互窗口
+
+[架构约定](../../.progress/contracts/arch.md) 第 2 节规定模拟后端 TurnSend 到首 Delta 的 P95 小于 10 ms，标准轮次传输量至多 4,000 字节。这里分别测首事件和首条含工具结果的正文，以后者单独核对用户实际可读内容的延迟。沿用原 [chat.py](benches/chat.py) 和消息，不加占位事件或针对输入选路。
+
+- 在真实 UDS 订阅后发出普通短消息。新用例 `offline_text_follows_committed_count_and_leaves_time_to_switch` 在旧实现读到首正文需 293.044583 ms，触发断言失败。调试版单次 100 ms 回归断言用来捕获原两处模拟等待。10 ms 的 P95 按 release 的完整 20 轮评估。
+- 原有独立事务和先后顺序不变。初次调度从 100 ms 改为 1 ms。普通计数工具完成后，从 180 ms 改为再过 1 ms 触发生成。SpeedMeter 的逻辑时钟精度是毫秒，保留分开的真实刻度使工具时间独立、有效生成时长非零，未强行改写计量值。模拟额度耗尽的故障分支仍在工具后等待 180 ms，交接事务和节奏未改。
+- 完成时刻不早于派发后 400 ms，也不早于正文后 120 ms，等待不计入已停止的生成计时。新用例核对 Committed 回执、正文中“2 words · 8 characters”及输出后 160 ms 仍能切换并完成，新代没有重复执行工具。原有正文后取消、手动切换、群聊隔离、429、用量及日志断言均保留。未增加第二条正文，现有流式节奏由工具、正文、完成事件体现。离线合成速率随计时缩短，不能用作供应商吞吐指标。
+- 更正上轮“同连接急停”的范围。active_shortcut_expiry 的全局订阅与快捷键确认连接 p 一直在线，另一认证连接 c 发起急停并收到 Draining，随后许可立即失效。该测试没有证明由确认连接自身发送急停。本次没有改 CUA 代码。
+
+## 本轮检查
+
+环境、命令和顺序沿用下文“最终验收”及“Release 可复测步骤”，只将复测临时目录前缀换成 latency。macOS 26.6.2 (25G83)，M3 Pro，11 逻辑核，18 GiB，Rust/Cargo 1.98.1，Python 3.9.6，DAG 3.12.9。D08 外盘五任务构建，重任务串行，不清缓存。定向检查 10/10，退出 0。
+
+```sh
+nice -n 15 cargo test -p hex-daemon --test wire --locked -- offline_text_follows manual_import manual_switch interrupted_handoff live_card usage_tick simultaneous_rates quota_drains scoped_diagnostics live_speed --test-threads=6
+```
+
+| 禁增量六线程轮次 | 构建秒 | 测试秒 | 墙钟秒 | 通过数 | 退出码 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 重编译 hex-daemon | 5.81 | 6.12 | 12.93 | 24/24 | 0 |
+| 2 热 | 0.10 | 4.93 | 5.07 | 24/24 | 0 |
+| 3 热 | 0.11 | 4.97 | 5.13 | 24/24 | 0 |
+| 4 热 | 0.09 | 4.95 | 5.09 | 24/24 | 0 |
+| 5 热 | 0.11 | 4.96 | 5.12 | 24/24 | 0 |
+
+五轮连续通过，保留依赖缓存，无预热或中途重试。四门禁结果如下，两轮之间没有代码、配置或断言改动。
+
+| 检查 | 初次墙钟秒 / 退出码 | 完整重跑墙钟秒 / 退出码 |
+| --- | --- | --- |
+| fmt 和独立 fixture rustfmt | 0.17 / 0，0.02 / 0 | 0.39 / 0，0.03 / 0 |
+| Python 判定 4/4 | 0.06 / 0 | 0.10 / 0 |
+| workspace check | 1.74 / 0 | 0.77 / 0 |
+| workspace clippy | 1.51 / 0 | 0.34 / 0 |
+| DAG | 0.33 / 0 | 0.33 / 0 |
+| daemon 全量 | 50.37 / 101，wire 46/47 后中止 | 42.47 / 0，110/110，0 忽略 |
+
+**仍有一次跨订阅事件顺序失败。** 初次全量测试中，既有 generator_lost_framing_disables_adapter_for_queued_jobs 在期待 current 的首帧时先收到 queued 的 seq=1、DraftFailed、BackendUnavailable，未继续读取第二帧。该测试在同一条 UDS 上依次订阅两个不同草稿，要求按订阅先后收帧。streams.rs 将已轮询订阅移至队尾，协议按每条日志保证顺序。该次记录无法判定另一帧是否缺失。与 e60bce5d 比较，草稿、订阅实现及原测试无差异。本轮仅处理聊天首正文，不改该用例，不将重跑通过视为此风险已排除。重跑全量含 lib 1、auth 1、daemon 24、memory 7、platform 7、properties 4、store 11、wire 47、文档 8。
+
+## 本轮 release 数据
+
+[20 轮聊天原始样本](benches/w1w-latency-chat.json) 与[旧版样本](benches/w1w-followup-chat.json) 采用同一条已鉴权 UDS 测量路径。每轮新会话，订阅和 Ping 就绪后从实际 SendMessage 发出前计时，至独立订阅客户端解析完整事件。包含 IPC、真实工具计数、事务、调度和客户端解析，不含认证、建会话和渲染。按升序第 19 项计算 P95。脚本和进程均退出 0。
+
+| 20 轮，单位 ms | 最小 | P50 | P95 | 最大 |
+| --- | ---: | ---: | ---: | ---: |
+| TurnStarted | 0.282667 | 1.129250 | 1.948292 | 2.056208 |
+| ToolEvent | 1.798792 | 2.424042 | 3.566875 | 4.569916 |
+| TextDelta | 3.219000 | 4.481792 | 5.097000 | 5.365791 |
+| TurnCompleted | 402.133375 | 409.026333 | 413.269709 | 413.525625 |
+
+首正文 P95 从 292.082291 ms 降至 5.097000 ms，20/20 均低于 10 ms。每轮四个时间线事件依次为 482、630、444 和 465–466 字节。加上 268 字节命令和 247 字节回执，双向总量 2536–2537 字节，含 4 字节长度前缀。未改协议、基准脚本或测量门槛。结论限于本机离线演练。
+
+release 构建 23.32 秒，墙钟 23.35 秒，退出 0。源 `/Volumes/HexagonBuildCache/targets/w1w-daemon/release/hex-daemon` inode 1039539，首副本 `latency-PziglenA/hex-daemon` inode 1040733，各 7404192 字节。cmp 相同，源测前后、副本测前后、聊天测后 SHA-256 均为 `8215ba1b64ecbdd53e44b33e8da9da9a4c53a102391cee6b74de7028599f9fc2`。
+
+| 测量 | n | 最小 | P50 | P95 | P99 | 最大 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 新链接首启 ms | 1 | 506.434083 | 506.434083 | 506.434083 | 506.434083 | 506.434083 |
+| 热启 ms | 29 | 8.135458 | 8.746583 | 9.488958 | 10.965417 | 10.965417 |
+| 首副本启动 ms | 1 | 272.073917 | 272.073917 | 272.073917 | 272.073917 | 272.073917 |
+| 源已鉴权 Ping ms | 10000 | 0.011667 | 0.015500 | 0.039625 | 0.060917 | 0.164125 |
+| 副本已鉴权 Ping ms | 1000 | 0.011834 | 0.013125 | 0.018250 | 0.025458 | 0.157625 |
+| 源空闲 RSS 十进制 MB | 480 | 7.782400 | 7.782400 | 10.371072 | 10.371072 | 10.371072 |
+
+- [源启动与空闲样本](benches/w1w-latency-release.json) 基准退出 1，墙钟 180.93 秒，30 个子进程均退出 0。未预热，1/30 就绪超过 100 ms。空闲 60 秒后每 250 ms 测一次 RSS，有 281 点低于历史区间下限 10 MB，按原规则失败。
+- [首副本样本](benches/w1w-latency-copy.json) 基准退出 1，墙钟 0.36 秒，子进程退出 0。首次就绪超过 100 ms。10.452992 MB 的单点未等待空闲。两次 Ping 均通过。
+- 新链接及副本首次观察到 stdin 读空已过 501.986625 和 266.876375 ms，之后至完成认证分别耗时 4.447458 和 5.197542 ms。包含系统调度及采样延迟，无法据此单独归因。此次只改运行期回复，冷启动仍未达标。
+- 已按 inode 和摘要核对并回收私有首副本、门禁输出与临时目录，保留常规 release 及三组原始样本。未运行实际供应商、登录或 CUA 操作。
+
+---
+
 # W1W-DAEMON 定向复验（6f5946cb 后）
 
 工作区 `/Users/andyzheng/orca/workspaces/hexagon/w1w-daemon-wire`，分支 `w1w/hex-daemon-wire`，固定基线 `68145423324c52725fcc557ab8819a5b51d9a645`。本轮从 `6f5946cb1001ae594dc607b1017d6858c8b9ef80` 继续，源码与回归提交 `1e09edaae545741b6421a54066bfff8f09cc506a`。只改 `crates/hex-daemon`。以下结论更新[上轮报告](W1W-RECHECK.md)中同主题的条目，旧样本和门禁事故仍按当次提交保留。
@@ -12,7 +85,7 @@
 | late_generator_after_bad_delta、late_generator_after_timeout | A 的敏感增量被拒或真实等待 15 秒后超时，A 的迟到帧使 B 首帧变为 DraftFailed / Conflict | A 各自返回 SecretRedactionBlocked 或 BackendUnavailable，不回显合成标记。B 已被生成器接收后再发 A.delta 和 A.ready，B 仍按序收到自己的增量和完成，A 不再追加 |
 | generator_lost_framing | 65537 字节长度头后首请求没有按通道失败返回，不能安全重用 | 当前与排队任务都收到 BackendUnavailable，适配器读到 EOF，独立应用连接可继续 Ping |
 | idle_cua_subscriptions、idle_global | 空闲的有效会话订阅收到 NotFound 并被移除 | 同一会话订阅及无过滤订阅先静默，再连续接收两轮运行，分别见到 Completed 和 Aborted。未知会话保留关联 NotFound 断言，空闲全局有权威零快照 |
-| active_shortcut_expiry | 已确认许可过期后只读到 WouldBlock，无法得到可确认的新轮次 | 真实 2 秒到期，1 秒处同值重复 ACK 不续期。以虚拟时刻逐一验证下一次到期前 1 ns、恰好到期和空闲后 60 秒。每次活跃换轮必须用新 seq 重新确认。急停前已有许可，同连接收到 Draining 时已立即失权 |
+| active_shortcut_expiry | 已确认许可过期后只读到 WouldBlock，无法得到可确认的新轮次 | 真实 2 秒到期，1 秒处同值重复 ACK 不续期。以虚拟时刻逐一验证下一次到期前 1 ns、恰好到期和空闲后 60 秒。每次活跃换轮必须用新 seq 重新确认。急停前已有许可，确认连接保持在线，另一认证连接发送急停并收到 Draining，许可立即失效 |
 | export_checks | 上轮已拦截，原断言只确认发生错误 | 合成高熵 UUID 通过行结构检查，导出明确返回 SecretRedactionBlocked，导出目录无残留 |
 
 ## 关键边界

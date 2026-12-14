@@ -1,4 +1,4 @@
-> 最新结果见 [W1W 定向复验](W1W-FOLLOWUP.md)，包含 109 项全量测试、首启复测和聊天性能。[独立复核修订](W1W-RECHECK.md) 保留 6f5946cb 的结果。下方保留 ab052a40 当时的结果。
+> 最新结果见 [W1W 定向复验](W1W-FOLLOWUP.md)，包含 110 项全量复测、首次失败记录及离线首正文实测。[独立复核修订](W1W-RECHECK.md) 保留 6f5946cb 的结果。下方保留 ab052a40 当时的结果。
 
 # W1W daemon verification
 
