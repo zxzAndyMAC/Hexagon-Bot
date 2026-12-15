@@ -415,7 +415,7 @@ fn build_anthropic_messages(prompt: &StructuredPrompt) -> Value {
     Value::Array(messages)
 }
 
-fn count_cache_control_breakpoints(v: &Value) -> usize {
+pub(crate) fn count_cache_control_breakpoints(v: &Value) -> usize {
     match v {
         Value::Object(map) => {
             usize::from(map.contains_key("cache_control"))

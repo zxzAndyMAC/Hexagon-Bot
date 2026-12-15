@@ -418,6 +418,8 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             .map_err(|_| Unavailable)?;
         let mut next = Some(first);
         let mut buf = Zeroizing::new([0u8; 8192]);
+        let steer_notify = self.host.steer_notify();
+        let mut acp_steer_deadline: Option<tokio::time::Instant> = None;
         loop {
             while let Some(io) = next.take() {
                 self.check()?;
@@ -445,15 +447,69 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                 }
                 next = self.take()?;
             }
-            let count = stdout.read(&mut *buf).await.map_err(|_| Unavailable)?;
+            self.flush_acp_steer_events(&mut acp_steer_deadline)?;
+            let steer_notified = steer_notify.as_ref().map(|n| n.notified());
+            tokio::pin!(steer_notified);
+            if let Some(fut) = steer_notified.as_mut().as_pin_mut() {
+                fut.enable();
+            }
+            if cli.is_none() {
+                self.try_dispatch_acp_steer(&mut stdin, &mut acp_steer_deadline)
+                    .await?;
+            }
+            let can_poll_steer = cli.is_none()
+                && steer_notify.is_some()
+                && self.session.acp_in_prompt_phase()
+                && self.session.steer_capability() == SteerCapability::OverlappingPrompt
+                && !self.session.acp_has_pending_steer();
+            let count = tokio::select! {
+                biased;
+                () = async {
+                    if let Some(dl) = acp_steer_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if acp_steer_deadline.is_some() => {
+                    acp_steer_deadline = None;
+                    if let Some((steer_id, disposition)) = self.session.expire_acp_steer_unknown() {
+                        let fence = self.session.dispatch().clone();
+                        self.host.resolve_steer(&fence, &steer_id, disposition)?;
+                    }
+                    continue;
+                }
+                () = async {
+                    if let Some(fut) = steer_notified.as_mut().as_pin_mut() {
+                        fut.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if can_poll_steer => {
+                    self.try_dispatch_acp_steer(&mut stdin, &mut acp_steer_deadline)
+                        .await?;
+                    continue;
+                }
+                read_res = stdout.read(&mut *buf) => match read_res {
+                    Ok(n) => n,
+                    Err(_) => {
+                        if let Some((steer_id, disposition)) = self.session.expire_acp_steer_unknown() {
+                            let fence = self.session.dispatch().clone();
+                            let _ = self.host.resolve_steer(&fence, &steer_id, disposition);
+                        }
+                        return Err(Unavailable);
+                    }
+                }
+            };
             if count == 0 {
                 self.eof()?;
+                self.flush_acp_steer_events(&mut acp_steer_deadline)?;
                 if self.session.terminal() != Some(&Stop::Completed) {
                     return Ok(());
                 }
                 break;
             }
             self.feed(&buf[..count])?;
+            self.flush_acp_steer_events(&mut acp_steer_deadline)?;
             if self.session.terminal().is_some() {
                 break;
             }

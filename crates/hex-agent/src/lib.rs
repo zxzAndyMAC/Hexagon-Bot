@@ -11,7 +11,10 @@ pub use harness::*;
 pub mod live;
 mod prompt;
 pub use prompt::*;
+mod prompt_rounds;
+pub use prompt_rounds::*;
 mod provider_catalog;
+mod round_capture;
 pub use provider_catalog::prior::*;
 pub mod provider_loopback;
 pub mod provider_presets;
@@ -23,13 +26,13 @@ mod stream;
 mod wire;
 pub use draft::*;
 pub use fault::*;
+pub use hex_core::{
+    ACP_STEER_GRACE_MS, AgentBackend, AuthAxis as Auth, EffectReceipt, ExecutionMode as Mode,
+    HandoffCapsule, RunRef, SessionReadyAxis as Ready, SteerCapability, UsageEventOrigin as Origin,
+};
 use hex_core::{
     ActionKey, AttemptId, BackendId, BackendTransport, FencingToken, LogicalTime, MemberVersion,
     PlatformHandleVerifier, RequestId, SecretHandle, SecretRedactor,
-};
-pub use hex_core::{
-    AgentBackend, AuthAxis as Auth, EffectReceipt, ExecutionMode as Mode, HandoffCapsule, RunRef,
-    SessionReadyAxis as Ready, UsageEventOrigin as Origin,
 };
 use serde_json::Value;
 pub use stream::*;
