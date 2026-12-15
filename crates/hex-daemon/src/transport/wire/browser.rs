@@ -496,16 +496,19 @@ impl Kernel {
             },
         ))
     }
+}
+impl Store {
     fn claim_browser_request(
         &self,
+        epoch: SafeU64,
         id: &SessionId,
         request: &RequestId,
         state: &'static str,
     ) -> Result<String> {
         let key = hex_core::sha256(json(&(id, request))?.as_bytes()).to_hex();
         let hash = key.clone();
-        let epoch = self.epoch.get() as i64;
-        self.store.db.write(move |db| {
+        let epoch = epoch.get() as i64;
+        self.db.write(move |db| {
             require(
                 db.execute(
                     "INSERT OR IGNORE INTO browser_dispatch VALUES(?,?,?)",
@@ -521,8 +524,7 @@ impl Kernel {
             Err(Error::OutcomeUnknown) => "unknown",
             Err(_) => "rejected",
         };
-        self.store
-            .db
+        self.db
             .write(move |db| {
                 require(
                     db.execute(
@@ -533,6 +535,39 @@ impl Kernel {
             })
             .map_err(|_| Error::OutcomeUnknown)
     }
+    fn prepare_browser_open(
+        &self,
+        epoch: SafeU64,
+        id: &SessionId,
+        request: &RequestId,
+        requested: BrowserViewport,
+        arm: impl FnOnce() -> Result<Delivery>,
+    ) -> Result<(Option<String>, Delivery)> {
+        // Fence exact replays even when cancellation wins before verify
+        // or no resize is required. Invalid viewports spend no reservation.
+        let resize = if requested == BrowserViewport::default() {
+            self.claim_browser_request(epoch, id, request, "open_requested")?;
+            None
+        } else {
+            Some(self.claim_browser_request(epoch, id, request, "dispatching")?)
+        };
+        match arm() {
+            Ok(delivery) => Ok((resize, delivery)),
+            Err(error) => {
+                self.reject_unsent_resize(resize);
+                Err(error)
+            }
+        }
+    }
+    // Only a reservation not yet claimed for set_viewport can be rejected
+    // here. Keep the original error and the replay fence even if UPDATE fails.
+    fn reject_unsent_resize(&self, resize: Option<String>) {
+        if let Some(key) = resize {
+            let _ = self.record_browser_write::<()>(key, &Err(Error::Invalid));
+        }
+    }
+}
+impl Kernel {
     fn open_browser(
         &self,
         s: &Session,
@@ -550,17 +585,14 @@ impl Kernel {
         let mut shared = browser.command_slot()?;
         require(shared.active.is_none() && !shared.quarantined)?;
         check_viewport(requested)?;
-        // Fence exact replays even when cancellation wins before verify
-        // or no resize is required. Invalid viewports spend no reservation.
-        let mut resize = if requested == BrowserViewport::default() {
-            self.claim_browser_request(&id, request, "open_requested")?;
-            None
-        } else {
-            Some(self.claim_browser_request(&id, request, "dispatching")?)
-        };
-        let token = cancel.clone();
-        let delivery = Delivery::arm(move || token.cancel())?;
-        browser.publish(&owner, State::Opening, None, None, None)?;
+        let (mut resize, delivery) =
+            self.store
+                .prepare_browser_open(self.epoch, &id, request, requested, || {
+                    let token = cancel.clone();
+                    let delivery = Delivery::arm(move || token.cancel())?;
+                    browser.publish(&owner, State::Opening, None, None, None)?;
+                    Ok(delivery)
+                })?;
         state.opening = Some(Opening {
             generation,
             owner: owner.clone(),
@@ -621,7 +653,7 @@ impl Kernel {
                 .claim_resize(generation, &mut resize)?;
             if let Some(key) = claimed {
                 let result = engine.set_viewport(viewport(requested)).map_err(map);
-                self.record_browser_write(key, &result)?;
+                self.store.record_browser_write(key, &result)?;
                 result?;
             }
             require(self.browser_owner(s, &id)? == owner)?;
@@ -641,11 +673,7 @@ impl Kernel {
                 let _ = browser.publish(&owner, State::Closing, None, None, None);
             }
             drop(state);
-            // An unconsumed reservation never reached set_viewport. Never
-            // overwrite a missing receipt for an already-sent viewport.
-            if let Some(key) = resize {
-                let _ = self.record_browser_write::<()>(key, &Err(Error::Invalid));
-            }
+            self.store.reject_unsent_resize(resize);
             let cleanup = browser.retire_opening(generation, slot)?;
             self.changes.notify();
             return Err(if cleanup == Cleanup::Confirmed {
@@ -682,7 +710,8 @@ impl Kernel {
                 // A Close is a one-shot request, not permission to close
                 // the same owner's next generation. This marker proves
                 // admission only, never successful cleanup.
-                self.claim_browser_request(&id, request, "close_requested")?;
+                self.store
+                    .claim_browser_request(self.epoch, &id, request, "close_requested")?;
                 browser.cancel_opening(state, deadline)?
             } else {
                 let mut slot = browser.command_slot()?;
@@ -694,7 +723,8 @@ impl Kernel {
                 if a.owner != owner {
                     return Err(Error::Denied);
                 }
-                self.claim_browser_request(&id, request, "close_requested")?;
+                self.store
+                    .claim_browser_request(self.epoch, &id, request, "close_requested")?;
                 browser.close(&mut slot)?
             };
             self.changes.notify();
@@ -729,7 +759,10 @@ impl Kernel {
             c,
             C::NavigateBrowser { .. } | C::DispatchBrowserInput { .. }
         ) {
-            Some(self.claim_browser_request(&id, request, "dispatching")?)
+            Some(
+                self.store
+                    .claim_browser_request(self.epoch, &id, request, "dispatching")?,
+            )
         } else {
             None
         };
@@ -739,7 +772,7 @@ impl Kernel {
         // receipt is unknown and drains the target. A failed screenshot
         // cannot change a known navigation or authorize redispatch.
         if let Some(key) = key
-            && let Err(e) = self.record_browser_write(key, &result)
+            && let Err(e) = self.store.record_browser_write(key, &result)
         {
             browser.close(&mut slot)?;
             self.changes.notify();
@@ -1136,6 +1169,40 @@ fn base64(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn failed_delivery_arm_rejects_only_the_unsent_viewport() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        let id = SessionId::from(Uuid::now_v7().to_string());
+        let view = BrowserViewport {
+            width: 1280,
+            height: 750,
+            dpr_milli: 2000,
+        };
+        let epoch = safe(1)?;
+        let request = RequestId::from("arm-failed");
+        // Simulate thread creation failure without exhausting host resources.
+        let failed = store.prepare_browser_open(epoch, &id, &request, view, || {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into())
+        });
+        assert!(matches!(failed, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
+        let state: String = store.db.call(|db| {
+            Ok(db.query_row("SELECT state FROM browser_dispatch", [], |row| row.get(0))?)
+        })?;
+        assert_eq!(state, "rejected");
+        let arm = || Delivery::arm(|| {});
+        assert!(matches!(
+            store.prepare_browser_open(epoch, &id, &request, view, arm),
+            Err(Error::Stale)
+        ));
+        let (next, mut delivery) =
+            store.prepare_browser_open(epoch, &id, &"fresh".into(), view, arm)?;
+        assert!(next.is_some());
+        delivery.finish()?;
+        store.reject_unsent_resize(next);
+        Ok(())
+    }
 
     #[test]
     fn blocked_delivery_is_inside_both_close_deadlines() -> Result<()> {

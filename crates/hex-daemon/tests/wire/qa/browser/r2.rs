@@ -529,7 +529,14 @@ fn r2_navigation() -> Test {
         None,
     )?;
     watch.event("frames", 1)?;
-    open(&d, &id, VIEW)?;
+    let start = Instant::now();
+    open(&d, &id, VIEW)
+        .map_err(|e| format!("navigation fixture Open after {:?}: {e}", start.elapsed()))?;
+    writeln!(
+        std::io::stderr(),
+        "navigation fixture Ready {:?}",
+        start.elapsed()
+    )?;
     assert!(matches!(
         d.client()?.query(summary.clone())?,
         R::BrowserFrameSummary {
@@ -539,7 +546,14 @@ fn r2_navigation() -> Test {
         }
     ));
     d.client()?.query(diagnostics.clone())?;
-    let mut old = capture(&d, &id)?;
+    let start = Instant::now();
+    let mut old = capture(&d, &id)
+        .map_err(|e| format!("initial capture after {:?}: {e}", start.elapsed()))?;
+    writeln!(
+        std::io::stderr(),
+        "navigation fixture initial frame {:?}",
+        start.elapsed()
+    )?;
     loop {
         let ServerFrame::StreamEvent {
             payload: StreamPayload::BrowserStatus { event },
@@ -705,10 +719,16 @@ fn r2_navigation() -> Test {
         Ok(())
     })();
     drop(done);
-    let requests = server.join().map_err(|_| "http")??;
-    d.client()?.cmd(C::CloseBrowserSession { session_id: id })?;
-    d.stop()?;
+    // Preserve the first failing RPC even if it already drained the engine.
+    let requests = server.join();
+    let close = d
+        .client()
+        .and_then(|mut c| c.cmd(C::CloseBrowserSession { session_id: id }));
+    let stop = d.stop();
     check?;
+    let requests = requests.map_err(|_| "http")??;
+    close?;
+    stop?;
     assert_eq!(
         requests,
         [
