@@ -59,8 +59,17 @@ pub(in crate::transport::wire) fn validate_bot(db: &Connection, bot: &mut Bot) -
         turns::admission::check_bind(db, scope)?;
     }
     patrol::validate(&bot.look_around)?;
-    bot.look_around.last_run_at_ms =
-        Bot::find(db, &bot.bot_id)?.and_then(|old| old.look_around.last_run_at_ms);
+    let old = Bot::find(db, &bot.bot_id)?;
+    bot.look_around.last_run_at_ms = old.as_ref().and_then(|b| b.look_around.last_run_at_ms);
+    if let Some(old) = old
+        && (old.soul.soul_rev != bot.soul.soul_rev
+            || old.tool_permissions != bot.tool_permissions
+            || old.capability_overrides != bot.capability_overrides
+            || old.default_workspace_id != bot.default_workspace_id
+            || old.look_around != bot.look_around)
+    {
+        turns::approval::bot_changed(db, &bot.bot_id)?;
+    }
     overrides(bot)?;
     // Estimates depend on live host registrations. Never restore a prior host's budget.
     bot.estimated_mcp_context_tokens = 0;
@@ -131,14 +140,8 @@ fn mcp_catalog(
 ) -> Result<(Vec<Global>, Vec<hex_core::CachedMcpToolSchema>)> {
     let mut globals = vec![];
     let mut schemas = vec![];
-    if k.host.servers.is_empty() {
-        return Ok((globals, schemas));
-    }
     for scope in std::iter::once(None).chain(scope.map(Some)) {
-        let R::McpServerList { servers } = k.servers(s, scope)? else {
-            return Err(Error::Invalid);
-        };
-        for server in servers {
+        for (server, registration) in k.mcp_servers(s, scope)? {
             let name = server.server_id.to_string();
             globals.push(Global {
                 target: Target::McpServer {
@@ -152,7 +155,7 @@ fn mcp_catalog(
                     ),
             });
             for tool in &server.cached_tools {
-                let schema = k.host.servers.iter().find_map(|r| r.schema(&server, tool));
+                let schema = registration.and_then(|r| r.schema(&server.server_id, tool));
                 globals.push(Global {
                     target: Target::McpTool {
                         server_name: name.clone(),
@@ -173,34 +176,51 @@ pub(in crate::transport::wire) fn check_host(
     s: &Session,
     session: &SessionId,
     mentions: &[BotId],
-) -> Result<()> {
+    reply: Option<ReplyTarget>,
+    advice: Option<context::routing::Advice>,
+) -> Result<(Option<WorkspaceScopeId>, Vec<Bot>)> {
     let id = session.clone();
     let mentions = mentions.to_vec();
     let (scope, bots) = k.store.db.call(move |db| {
         let session = SessionSummary::get(db, &id)?;
         workspace::check(db, &session)?;
-        let bots = turns::handoff::route(db, &session.target, &mentions)?
-            .iter()
-            .map(|id| Bot::get(db, id))
-            .collect::<Result<Vec<_>>>()?;
+        let bots =
+            context::routing::preview(db, &session, &mentions, reply.as_ref(), advice.as_ref())?
+                .iter()
+                .map(|id| Bot::get(db, id))
+                .collect::<Result<Vec<_>>>()?;
         Ok((session.workspace.scope_id().cloned(), bots))
     })?;
-    for bot in bots {
+    for bot in &bots {
+        k.check_capabilities(s, scope.clone(), bot)?;
+    }
+    Ok((scope, bots))
+}
+
+impl Kernel {
+    pub(in crate::transport::wire) fn check_capabilities(
+        &self,
+        s: &Session,
+        scope: Option<WorkspaceScopeId>,
+        bot: &Bot,
+    ) -> Result<()> {
+        self.turn_host.running()?;
+        self.gate.application(s)?;
         if !bot
             .capability_overrides
             .iter()
             .any(|o| o.mode == CapabilityOverrideMode::ForceEnable)
         {
-            continue;
+            return Ok(());
         }
-        let modes = overrides(&bot)?;
+        let modes = overrides(bot)?;
         let forced = |target: &Target| modes.get(target) == Some(&Mode::ForceEnable);
         if modes
             .keys()
             .any(|t| matches!(t, Target::Skill { .. }) && forced(t))
         {
             let R::SkillCatalog { bindings, .. } =
-                k.list_skills(s, scope.clone(), Some(bot.bot_id.clone()))?
+                self.list_skills(s, scope.clone(), Some(bot.bot_id.clone()))?
             else {
                 return Err(Error::Invalid);
             };
@@ -217,14 +237,14 @@ pub(in crate::transport::wire) fn check_host(
             .filter(|t| matches!(t, Target::McpServer { .. } | Target::McpTool { .. }) && forced(t))
             .peekable();
         if required.peek().is_some() {
-            let (catalog, _) = mcp_catalog(k, s, scope.clone())?;
+            let (catalog, _) = mcp_catalog(self, s, scope)?;
             let effective = CapabilityResolver::resolve(&catalog, &modes);
             if required.any(|t| !effective[t].effective_enabled) {
                 return Err(Error::Denied);
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(in crate::transport::wire) fn project_bot(
@@ -232,8 +252,13 @@ pub(in crate::transport::wire) fn project_bot(
     s: &Session,
     bot: &mut Bot,
 ) -> Result<()> {
+    let modes = overrides(bot)?;
+    if k.host.servers.is_empty() {
+        bot.estimated_mcp_context_tokens = 0;
+        return Ok(());
+    }
     let (globals, schemas) = mcp_catalog(k, s, bot.default_workspace_id.clone())?;
-    let resolved = CapabilityResolver::resolve(&globals, &overrides(bot)?);
+    let resolved = CapabilityResolver::resolve(&globals, &modes);
     bot.estimated_mcp_context_tokens = hex_core::estimate_mcp_token_budget(&resolved, &schemas)
         .total_estimated_tokens
         .try_into()

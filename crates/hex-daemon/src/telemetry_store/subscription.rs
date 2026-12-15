@@ -1,5 +1,6 @@
 //! The trusted collector binds one pool UUID to one account, project, plan and model set.
 use super::Telemetry;
+mod snapshot;
 use crate::{
     Error, Result,
     auth::{AuthGate, Op, Session},
@@ -12,6 +13,7 @@ use hex_telemetry::{
     quota::{self, Metric, QuotaBook, QuotaTrustTier as Tier, Source},
 };
 use rusqlite::{Connection, OptionalExtension, params};
+pub(super) use snapshot::{Database, open};
 use uuid::Uuid;
 
 pub struct Subscription {
@@ -136,7 +138,7 @@ impl Telemetry {
         let mut book = QuotaBook::default();
         book.ingest_tiered(Metric::Subscription, tier, sample);
         let view = book.multi_window_view(&scope, LogicalTime::new(received));
-        self.0.write(move |db| {
+        self.update_subscription(pool, move |db| {
             // Keep the sample time in the history key so forecasts survive a restart.
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS subscription_windows(
@@ -220,32 +222,15 @@ impl Telemetry {
         pool: Uuid,
     ) -> Result<Option<Subscription>> {
         gate.consume(session, pool, Op::Read, permit)?;
+        self.refresh_subscription(pool)?;
         self.fresh_subscription(pool)
     }
+}
 
-    pub(crate) fn fresh_subscription(&self, pool: Uuid) -> Result<Option<Subscription>> {
-        let windows = self.subscription_windows(pool)?;
-        let authoritative = windows
-            .iter()
-            .filter(|w| w.trust_tier == QuotaTrustTier::Authoritative);
-        let hard_skip = authoritative
-            .clone()
-            .any(|w| w.enforcement == QuotaEnforcement::HardStop);
-        Ok(authoritative
-            .min_by_key(|w| (w.remaining_bps, w.reset_at_ms))
-            .and_then(|w| {
-                Some(Subscription {
-                    hard_skip,
-                    remaining_bps: w.remaining_bps?,
-                    observed_ms: w.observed_at_ms.get(),
-                    reset_ms: w.reset_at_ms.map(SafeU64::get),
-                })
-            }))
-    }
-
-    pub(crate) fn subscription_windows(&self, pool: Uuid) -> Result<Vec<QuotaWindow>> {
-        self.0.call(move |db| read_windows(db, pool, clock()?))
-    }
+fn current(w: &QuotaWindow, at: u64) -> bool {
+    w.observed_at_ms.get() <= at
+        && w.valid_until_ms.is_some_and(|v| v.get() > at)
+        && w.reset_at_ms.is_none_or(|v| v.get() > at)
 }
 
 fn read_windows(db: &Connection, pool: Uuid, at: u64) -> Result<Vec<QuotaWindow>> {
@@ -340,16 +325,9 @@ fn read_windows(db: &Connection, pool: Uuid, at: u64) -> Result<Vec<QuotaWindow>
             last.burn_rate_eta_s = forecast(&burn)?;
         }
     }
-    windows.retain(|w| {
-        w.observed_at_ms.get() <= at
-            && w.valid_until_ms.is_some_and(|v| v.get() > at)
-            && w.reset_at_ms.is_none_or(|v| v.get() > at)
-    });
-    // Legacy rows cannot prove which window supplied the minimum.
-    if !windows
-        .iter()
-        .any(|w| w.trust_tier == QuotaTrustTier::Authoritative)
-        && exists(db, "subscription_samples")?
+    windows.retain(|w| current(w, at));
+    // Keep the legacy fallback until projection: a modern window can expire first.
+    if exists(db, "subscription_samples")?
         && let Some((remaining, observed, reset, stop)) = db
             .query_row(
                 "SELECT remaining,observed,reset,hard_skip FROM subscription_samples

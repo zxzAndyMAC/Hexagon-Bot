@@ -11,7 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 pub(in crate::transport::wire) mod admission;
+pub(super) mod approval;
 mod driver;
+mod input;
+mod relay;
+pub(super) mod spend;
+mod start;
+pub(super) use approval::clear_permissions;
+pub(super) use input::command;
 pub(in crate::transport::wire) mod live;
 pub(in crate::transport) mod providers;
 pub(in crate::transport::wire) mod selection;
@@ -21,12 +28,19 @@ pub(in crate::transport::wire) mod handoff;
 // tool result and visible generation by one real clock tick each.
 const TICK: Duration = Duration::from_millis(1);
 type Lanes = HashMap<TurnId, Lane>;
+type Relay = std::sync::Weak<mpsc::SyncSender<Job>>;
 enum Job {
-    Command(Box<C>, mpsc::SyncSender<Result<A>>),
+    Relay(Box<Lane>),
+    Command(
+        Box<C>,
+        Option<Box<input::InputData>>,
+        mpsc::SyncSender<Result<A>>,
+    ),
     Revoke(Vec<TurnId>),
 }
 pub(in crate::transport) struct Engine {
-    queue: Option<mpsc::SyncSender<Job>>,
+    decisions: std::sync::Mutex<()>,
+    queue: Option<std::sync::Arc<mpsc::SyncSender<Job>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Drop for Engine {
@@ -52,6 +66,8 @@ impl Engine {
             .db
             .write(move |db| prune_choices(db, Some(&available)))?;
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
+        let tx = std::sync::Arc::new(tx);
+        let relay = std::sync::Arc::downgrade(&tx);
         let worker = thread::Builder::new()
             .name("offline-driver".into())
             .spawn(move || {
@@ -71,6 +87,16 @@ impl Engine {
                     };
                     match msg {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok(Job::Relay(mut lane)) => {
+                            running.collect();
+                            lane.power =
+                                Some(runtime_state.turn(lane.state.turn_id(), changes.clone()));
+                            if lane.online {
+                                running.start(runtime.clone(), *lane, relay.clone());
+                            } else {
+                                lanes.insert(lane.active.turn_id.clone(), *lane);
+                            }
+                        }
                         Ok(Job::Revoke(ids)) => {
                             for id in ids {
                                 running.interrupt(&id);
@@ -78,7 +104,7 @@ impl Engine {
                             }
                             continue;
                         }
-                        Ok(Job::Command(cmd, response)) => {
+                        Ok(Job::Command(cmd, data, response)) => {
                             let cmd = *cmd;
                             // Acquire outside the SQLite actor. A checkout mutation
                             // may itself be waiting on a read from that actor.
@@ -116,7 +142,7 @@ impl Engine {
                             let result = store
                                 .db
                                 .write(move |db| {
-                                    let ack = apply(db, &mut staged, cmd, &providers)?;
+                                    let ack = apply(db, &mut staged, cmd, &providers, data)?;
                                     Ok((ack, staged))
                                 })
                                 .map(|(ack, next)| {
@@ -127,7 +153,11 @@ impl Engine {
                                                 .turn(lane.state.turn_id(), changes.clone())
                                         });
                                         if lane.online {
-                                            running.start(runtime.clone(), lane.clone());
+                                            running.start(
+                                                runtime.clone(),
+                                                lane.clone(),
+                                                relay.clone(),
+                                            );
                                             false
                                         } else {
                                             true
@@ -212,6 +242,7 @@ impl Engine {
                 }
             })?;
         Ok(Self {
+            decisions: Default::default(),
             queue: Some(tx),
             worker: Some(worker),
         })
@@ -224,11 +255,14 @@ impl Engine {
             .map_err(|_| Error::Stopped)
     }
     pub(super) fn command(&self, c: C) -> Result<A> {
+        self.submit(c, None)
+    }
+    fn submit(&self, c: C, data: Option<Box<input::InputData>>) -> Result<A> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.queue
             .as_ref()
             .ok_or(Error::Stopped)?
-            .send(Job::Command(Box::new(c), tx))
+            .send(Job::Command(Box::new(c), data, tx))
             .map_err(|_| Error::Stopped)?;
         rx.recv().map_err(|_| Error::Stopped)?
     }
@@ -326,6 +360,14 @@ impl Active {
         }
         usage::stop(db, &self.turn_id)?;
         Active::remove(db, &self.turn_id)?;
+        db.execute(
+            "DELETE FROM context_media WHERE session=? AND bot=? AND turn=?",
+            [
+                self.session_id.as_str(),
+                self.summary.bot_id.as_str(),
+                self.turn_id.as_str(),
+            ],
+        )?;
         selection::refresh(db, self)?;
         let mut s = SessionSummary::get(db, &self.session_id)?;
         s.is_running = !active(db, &self.session_id)?.is_empty();
@@ -341,6 +383,7 @@ impl Active {
                 [self.turn_id.as_str()],
             )? != 0
         {
+            approval::cancel_turn(db, self)?;
             usage::stop(db, &self.turn_id)?;
             admission::release(db, &admission::owner_key(&self.turn_id, false))?;
             self.pause_unknown(db)?;
@@ -352,6 +395,7 @@ impl Active {
         if self.clone().preserve_terminal(db)? {
             return Ok(());
         }
+        approval::cancel_turn(db, self)?;
         self.finish(db)?;
         self.emit(db, |seq| StreamDeltaEvent::TurnCancelled {
             session_id: self.session_id.clone(),
@@ -368,6 +412,11 @@ impl Active {
     }
 }
 pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<Vec<TurnId>> {
+    for session in SessionSummary::all(db)? {
+        if session.workspace.scope_id() == Some(id) {
+            clear_permissions(db, Some(&session.session_id))?;
+        }
+    }
     let mut ids = vec![];
     for a in Active::all(db)? {
         let session = SessionSummary::get(db, &a.session_id)?;
@@ -381,6 +430,8 @@ pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<Vec<TurnI
     Ok(ids)
 }
 pub(super) fn prepare(db: &Connection) -> Result<()> {
+    approval::init(db)?;
+    spend::init(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS live_grants(
             request TEXT PRIMARY KEY,run TEXT UNIQUE NOT NULL,turn TEXT NOT NULL,
@@ -402,6 +453,7 @@ pub(super) fn prepare(db: &Connection) -> Result<()> {
     Ok(())
 }
 pub(super) fn recover(db: &Connection) -> Result<()> {
+    clear_permissions(db, None)?;
     db.execute(
         "UPDATE live_grants SET phase='closed' WHERE phase IN ('reserved','claimed','dispatched')",
         [],
@@ -416,7 +468,7 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     }
     Ok(())
 }
-fn parse<T: std::str::FromStr>(id: &str) -> Result<T> {
+pub(in crate::transport::wire) fn parse<T: std::str::FromStr>(id: &str) -> Result<T> {
     id.parse().map_err(|_| Error::Invalid)
 }
 #[derive(Serialize, Deserialize)]
@@ -430,7 +482,13 @@ struct Choice {
     rev: Option<SafeU64>,
 }
 record!(Choice, String, id);
-fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Result<A> {
+fn apply(
+    db: &Connection,
+    lanes: &mut Lanes,
+    c: C,
+    providers: &Providers,
+    data: Option<Box<input::InputData>>,
+) -> Result<A> {
     if let C::SelectTurnModel {
         session_id,
         bot_id,
@@ -441,6 +499,7 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
         expected_rev,
     } = &c
     {
+        context::writable(db, session_id)?;
         selection::validate(db, &c, providers)?;
         if *policy == MidTurnSwitchPolicy::NextTurnOnly {
             if providers.route(backend_id).is_some() {
@@ -468,70 +527,13 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
                 policy: *policy,
             },
             providers,
+            None,
         )?;
         return selection::ack(db, session_id, bot_id);
     }
     match c {
-        C::SendMessage {
-            session_id,
-            text,
-            attachments,
-            mentions,
-            override_backend_id,
-            override_model_id,
-            reply_to,
-            attachment_tokens: _,
-            reply_target: _,
-        } => {
-            valid(!text.trim().is_empty() && text.len() <= 16384)?;
-            let mut s = SessionSummary::get(db, &session_id)?;
-            workspace::check(db, &s)?;
-            if let Some(scope) = s.workspace.scope_id() {
-                admission::check_bind(db, scope)?;
-            }
-            if active(db, &session_id)?
-                .iter()
-                .any(|t| t.state == TurnState::PausedUnknownSideEffect)
-            {
-                return Err(Error::OutcomeUnknown);
-            }
-            require(!s.is_running && lanes.len() < 64)?;
-            let bots = handoff::route(db, &s.target, &mentions)?;
-            valid(!bots.is_empty() && lanes.len() + bots.len() <= 64)?;
-            s.is_running = true;
-            let reply_to = w3_work::reply(db, &s, reply_to)?;
-            let user_entry_seq = sessions::append(
-                db,
-                &mut s,
-                TimelineEntryKind::UserMessage {
-                    text: text.clone(),
-                    attachments,
-                    mentions,
-                    reply_to,
-                },
-            )?;
-            let mut dispatched_turn_ids = vec![];
-            for (i, bot_id) in bots.iter().enumerate() {
-                let bot = Bot::get(db, bot_id)?;
-                let mut lane = Lane::start(
-                    db,
-                    &s,
-                    bot,
-                    text.clone(),
-                    override_backend_id.clone(),
-                    override_model_id.clone(),
-                    providers,
-                )?;
-                lane.fault = i == 0 && text.trim() == "/demo 429";
-                let id = lane.active.turn_id.clone();
-                lanes.insert(id.clone(), lane);
-                dispatched_turn_ids.push(id);
-            }
-            Ok(A::MessageAccepted {
-                session_id,
-                user_entry_seq,
-                dispatched_turn_ids,
-            })
+        C::SendMessage { .. } => {
+            input::dispatch(db, lanes, c, providers, *data.ok_or(Error::Denied)?)
         }
         C::CancelTurn {
             session_id,
@@ -556,6 +558,7 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
             target_model_id,
             policy,
         } => {
+            context::writable(db, &session_id)?;
             let s = SessionSummary::get(db, &session_id)?;
             workspace::check(db, &s)?;
             if let Some(scope) = s.workspace.scope_id() {
@@ -621,7 +624,11 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
                         target_slot_index,
                         expected_epoch: Some(lane.state.epoch()),
                         capsule_required_tokens: lane.text.len() as u32,
-                        target_input_budget: 128000,
+                        target_input_budget: context::input_budget(
+                            db,
+                            &target_backend_id,
+                            &target_model_id,
+                        )?,
                     });
                     lane.drain(db, effects, SwitchoverReason::ManualSwitch)?;
                     lane.fault = false;
@@ -640,8 +647,16 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
 }
 #[derive(Clone)]
 struct Lane {
+    group: core::GroupLoopGuard,
+    next: Option<Box<Lane>>,
+    steps: core::ToolStepGuard,
+    halted: bool,
+    resources: std::sync::Arc<input::Resources>,
+    rationale: Option<String>,
     power: Option<std::sync::Arc<w3_runtime::Lease>>,
     manual_effort: Option<(usize, Option<String>)>,
+    reasoning: Option<ReasoningFold>,
+    utility: Option<live::utility::Snapshot>,
     draft: Option<DraftId>,
     online: bool,
     sent: Option<String>,
@@ -653,11 +668,25 @@ struct Lane {
     start: Instant,
     meter: core::SpeedMeter,
     receipt: Option<ToolReceiptSummary>,
+    tool_progress: ToolProgress,
     identity: core::CapsuleIdentityHeader,
     fault: bool,
     pending: Option<handoff::Pending>,
 }
+#[derive(Clone, Copy, Default)]
+enum ToolProgress {
+    #[default]
+    None,
+    Question,
+    Published(SafeU64),
+}
 impl Lane {
+    fn has_tool(&self) -> bool {
+        self.active.summary.state == TurnState::PausedUnknownSideEffect
+            || self.receipt.is_some()
+            || !matches!(self.tool_progress, ToolProgress::None)
+    }
+
     fn effort(&self, index: usize) -> Option<&str> {
         if let Some((slot, effort)) = &self.manual_effort
             && *slot == index
@@ -673,168 +702,6 @@ impl Lane {
         let (next, effects) = core::SwitchoverFsm::step(self.state.clone(), input, self.clock());
         self.state = next;
         effects
-    }
-    fn start(
-        db: &Connection,
-        s: &SessionSummary,
-        bot: Bot,
-        text: String,
-        b: Option<BackendId>,
-        m: Option<String>,
-        providers: &Providers,
-    ) -> Result<Self> {
-        w3_bots::check_turn(db, s, &bot)?;
-        let identity = handoff::context(db, s, &bot)?;
-        let mut chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
-        let demo = catalog::demo_slots(db)?;
-        let ts = now()?;
-        let demo_command = matches!(
-            text.trim(),
-            "/demo code" | "/demo 429" | "/demo unknown" | "/demo estimate"
-        );
-        let has_live = providers.live_chain(&chain);
-        let online = !demo_command && has_live;
-        let local_demo = demo_command && has_live;
-        if local_demo {
-            chain.slots = demo.clone();
-        }
-        chain.slots.retain(|slot| {
-            providers.selectable(slot, online, &demo)
-                && match slot.health {
-                    FallbackSlotHealth::Ready => true,
-                    FallbackSlotHealth::CoolingDown { until_ms } => until_ms <= ts,
-                    _ => false,
-                }
-        });
-        let key = format!("{}/{}", s.session_id, bot.bot_id);
-        // A deliberate local demo neither bills nor consumes a pending live model selection.
-        let mut chosen = None;
-        let (b, m) = if local_demo {
-            (None, None)
-        } else if let Some(choice) = Choice::find(db, &key)? {
-            Choice::remove(db, &key)?;
-            if b.is_none() && m.is_none() {
-                if choice.rev.is_some() {
-                    require(choice.rev == Some(chain.updated_at_ms))?;
-                    chosen = Some(choice.effort);
-                }
-                (Some(choice.backend), Some(choice.model))
-            } else {
-                (b, m)
-            }
-        } else {
-            (b, m)
-        };
-        let index = chain
-            .slots
-            .iter()
-            .position(|x| {
-                b.as_ref().is_none_or(|b| *b == x.backend_id)
-                    && m.as_ref().is_none_or(|m| *m == x.model_id)
-            })
-            .ok_or(Error::Exhausted)?;
-        let mut primary = chain.slots.remove(index);
-        if let Some(effort) = chosen {
-            primary.effort = effort;
-        }
-        if online {
-            providers
-                .route(&primary.backend_id)
-                .ok_or(Error::Denied)?
-                .effort(primary.effort.as_deref())?;
-        }
-        chain.slots.insert(0, primary.clone());
-        let slots = chain
-            .slots
-            .iter()
-            .map(|x| {
-                Ok(core::FallbackSlot {
-                    backend_id: parse(x.backend_id.as_str())?,
-                    model_id: x.model_id.clone(),
-                    pool_id: core::PoolId::new(
-                        providers
-                            .route(&x.backend_id)
-                            .map_or_else(|| x.backend_id.to_string(), |r| r.pool.clone()),
-                    ),
-                    effort: x.effort.clone(),
-                    permission_profile: x.permission_profile.clone(),
-                    context_window_tokens: 128000,
-                    allowed_data_egress: if online {
-                        core::DataEgressScope::Unrestricted
-                    } else {
-                        core::DataEgressScope::LocalOnly
-                    },
-                    capabilities: core::CapabilityMask::STREAMING,
-                })
-            })
-            .collect::<Result<_>>()?;
-        let chain = core::FallbackChain::new(
-            parse(chain.chain_id.as_str())?,
-            core::Revision::initial(),
-            slots,
-            core::SwitchoverPolicy::default(),
-        );
-        let turn_id = TurnId::new(fresh());
-        let state = core::SwitchoverState::new(
-            parse(s.session_id.as_str())?,
-            parse(bot.bot_id.as_str())?,
-            parse(turn_id.as_str())?,
-            core::ExecutionEpoch::initial(),
-            chain,
-            if providers
-                .route(&primary.backend_id)
-                .is_some_and(|r| r.native().is_some())
-            {
-                core::ExecutionMode::Opaque
-            } else {
-                core::ExecutionMode::HostMediated
-            },
-        );
-        let summary = TurnSummary {
-            turn_id: turn_id.clone(),
-            bot_id: bot.bot_id,
-            attempt_epoch: safe(state.epoch().get())?,
-            backend_id: primary.backend_id,
-            model_id: primary.model_id,
-            state: TurnState::Streaming,
-            started_at_ms: ts,
-            finished_at_ms: None,
-        };
-        let active = Active {
-            sent_effort: None,
-            online,
-            turn_id,
-            session_id: s.session_id.clone(),
-            summary,
-        };
-        let start = Instant::now();
-        let mut lane = Self {
-            power: None,
-            manual_effort: None,
-            draft: None,
-            online,
-            sent: None,
-            attempt: fresh(),
-            state,
-            active,
-            text,
-            due: start + TICK,
-            start,
-            meter: core::SpeedMeter::new(LogicalTime::new(0)),
-            receipt: None,
-            identity,
-            fault: false,
-            pending: None,
-        };
-        if online {
-            require(Active::all(db)?.len() < 64)?;
-            lane.active.save(db)?;
-            live::journal::begin(db, &lane, s)?;
-            return Ok(lane);
-        }
-        let effects = lane.step(Input::Start);
-        lane.open(db, effects)?;
-        Ok(lane)
     }
     fn open(&mut self, db: &Connection, effects: Vec<Effect>) -> Result<()> {
         let [
@@ -880,7 +747,7 @@ impl Lane {
             model_id: t.model_id.clone(),
             seq,
             timestamp_ms: t.started_at_ms,
-            routing_rationale: None,
+            routing_rationale: self.rationale.clone(),
         })
     }
 }

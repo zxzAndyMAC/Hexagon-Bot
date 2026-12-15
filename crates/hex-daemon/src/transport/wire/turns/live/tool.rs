@@ -3,12 +3,21 @@
 use super::*;
 pub(super) enum Tool {
     Count,
+    Approval(String, serde_json::Value),
     Question(serde_json::Value),
-    Unverified,
+    Native(String, Option<Box<agent::ToolRichEvent>>),
 }
 impl Host {
     pub(super) fn tool(&self, event: Option<&agent::Event>) -> Result<Option<Tool>> {
         match event.map(|e| &e.payload) {
+            Some(agent::Payload::Intent { call, name, args }) if name == "request_approval" => {
+                require(self.lane.draft.is_none() && self.lane.utility.is_none())?;
+                self.rt
+                    .providers
+                    .allow_count(&self.lane.active.summary.backend_id)?;
+                self.guard(&json(args)?)?;
+                Ok(Some(Tool::Approval(call.clone(), args.clone())))
+            }
             Some(agent::Payload::Intent { name, args, .. }) if name == "ask_user" => {
                 require(self.lane.draft.is_none())?;
                 self.rt
@@ -26,89 +35,79 @@ impl Host {
                     .allow_count(&self.lane.active.summary.backend_id)?;
                 Ok(Some(Tool::Count))
             }
-            Some(agent::Payload::ToolObserved(_) | agent::Payload::WriteUnknown(_)) => {
-                Ok(Some(Tool::Unverified))
+            Some(agent::Payload::ToolRichEvent(e)) => {
+                Ok(Some(Tool::Native(e.original_call.clone(), Some(e.clone()))))
+            }
+            Some(agent::Payload::ToolObserved(call)) => Ok(Some(Tool::Native(call.clone(), None))),
+            Some(agent::Payload::WriteUnknown(key)) => {
+                Ok(Some(Tool::Native(key.action_slot.clone(), None)))
             }
             _ => Ok(None),
         }
     }
 }
 impl Lane {
+    pub(in crate::transport::wire::turns) fn reject_plan(
+        &self,
+        db: &Connection,
+        call_id: String,
+        target: String,
+    ) -> Result<SafeU64> {
+        let receipt = ToolReceiptSummary {
+            call_id,
+            tool_name: "propose_plan".into(),
+            tier: ToolExecutionTier::WriteOrCommandCard,
+            status: ToolExecutionStatus::Failed,
+            summary: approval::PLAN_CONFLICT.into(),
+            digest: None,
+            affected_target: Some(target),
+            payload: None,
+        };
+        self.active
+            .publish_approval(db, receipt, String::new(), Some(self))
+    }
+
     pub(super) fn observe_tool(&mut self, db: &Connection, tool: Tool) -> Result<()> {
+        if let Tool::Native(original, event) = tool {
+            return self.observed(db, original, event.map(|e| *e));
+        }
+        if !self.step_allowed(db)? {
+            return Ok(());
+        }
+        if let Tool::Approval(call, args) = tool {
+            let seq = approval::request(db, self, call, args)?;
+            self.tool_progress = ToolProgress::Published(seq);
+            return Ok(());
+        }
         if let Tool::Question(args) = tool {
-            return w3_bots::ask(db, &self.active.session_id, &self.active.summary, args);
+            w3_bots::ask(db, &self.active.session_id, &self.active.summary, args)?;
+            if matches!(self.tool_progress, ToolProgress::None) {
+                self.tool_progress = ToolProgress::Question;
+            }
+            return Ok(());
         }
         if self.receipt.is_some() && matches!(tool, Tool::Count) {
             return Ok(());
         }
-        let uncertain = matches!(tool, Tool::Unverified);
         let turn = parse::<Uuid>(self.active.turn_id.as_str())?;
         let attempt = parse::<Uuid>(&self.attempt)?;
         let action = Uuid::now_v7();
-        // The read-only count has one logical slot per turn, independent of a
-        // provider's call ID. No provider-controlled bytes become receipt text.
-        let (name, summary, tier, status) = if uncertain {
-            (
-                "native",
-                "Read-only reconciliation required".into(),
-                ToolExecutionTier::WriteOrCommandCard,
-                ToolExecutionStatus::OutcomeUnknown,
-            )
-        } else {
-            (
-                "count",
-                "Read-only proposal not dispatched".to_owned(),
-                ToolExecutionTier::ReadChip,
-                ToolExecutionStatus::Failed,
-            )
-        };
-        let digest: Option<String> = None;
         db.execute(
-            "INSERT INTO effects VALUES(?,?,?,?,?,?)",
-            rusqlite::params![
-                action,
-                turn,
-                attempt,
-                turn,
-                if uncertain {
-                    "OutcomeUnknown"
-                } else {
-                    "Rejected"
-                },
-                digest
-            ],
+            "INSERT INTO effects VALUES(?,?,?,?,'Rejected',NULL)",
+            rusqlite::params![action, turn, attempt, turn],
         )?;
         let receipt = ToolReceiptSummary {
             call_id: action.to_string(),
-            tool_name: name.into(),
-            tier,
-            status,
-            summary,
-            digest: digest.map(Sha256Hex::new),
+            tool_name: "count".into(),
+            tier: ToolExecutionTier::ReadChip,
+            status: ToolExecutionStatus::Failed,
+            summary: "Read-only proposal not dispatched".into(),
+            digest: None,
             affected_target: None,
             payload: None,
         };
         self.receipt = Some(receipt.clone());
-        let a = &self.active;
-        let t = &a.summary;
-        a.emit(db, |seq| StreamDeltaEvent::ToolEvent {
-            session_id: a.session_id.clone(),
-            turn_id: a.turn_id.clone(),
-            bot_id: t.bot_id.clone(),
-            attempt_epoch: t.attempt_epoch,
-            seq,
-            receipt,
-        })?;
-        if uncertain {
-            let session = SessionSummary::get(db, &a.session_id)?;
-            workspace::check(db, &session)?;
-            let scope = session.workspace.scope_id();
-            let generation = scope.map(|id| workspace::generation(db, id)).transpose()?;
-            db.execute("INSERT INTO resume_checkpoints(command,action,turn,attempt,operation,payload,state,scope,generation) VALUES(?,?,?,?,'external','','review',?,?)",
-                rusqlite::params![action,turn,turn,attempt,scope.map(|s|s.as_str()),generation])?;
-            usage::stop(db, &a.turn_id)?;
-            self.active.pause_unknown(db)?;
-        }
+        self.active.publish_tool(db, receipt, None)?;
         Ok(())
     }
 }
@@ -130,6 +129,86 @@ pub(super) fn question_tool() -> agent::ToolDefinition {
                     }
                 }}
             }
+        }),
+    }
+}
+
+impl Active {
+    pub(in crate::transport::wire::turns) fn publish_approval(
+        &self,
+        db: &Connection,
+        receipt: ToolReceiptSummary,
+        text: String,
+        lane: Option<&Lane>,
+    ) -> Result<SafeU64> {
+        if let Some(lane) = lane {
+            require(
+                self.session_id == lane.active.session_id && self.summary == lane.active.summary,
+            )?;
+        }
+        self.publish(
+            db,
+            receipt,
+            Some(text),
+            lane.and_then(|l| l.rationale.clone()),
+        )?
+        .ok_or(Error::Invalid)
+    }
+
+    pub(in crate::transport::wire::turns) fn publish_tool(
+        &self,
+        db: &Connection,
+        receipt: ToolReceiptSummary,
+        text: Option<String>,
+    ) -> Result<Option<SafeU64>> {
+        self.publish(db, receipt, text, None)
+    }
+
+    fn publish(
+        &self,
+        db: &Connection,
+        receipt: ToolReceiptSummary,
+        text: Option<String>,
+        routing_rationale: Option<String>,
+    ) -> Result<Option<SafeU64>> {
+        let t = &self.summary;
+        let committed = text
+            .map(|text| {
+                let mut s = SessionSummary::get(db, &self.session_id)?;
+                sessions::append(
+                    db,
+                    &mut s,
+                    TimelineEntryKind::AssistantMessage {
+                        bot_id: t.bot_id.clone(),
+                        turn_id: t.turn_id.clone(),
+                        attempt_epoch: t.attempt_epoch,
+                        backend_id: t.backend_id.clone(),
+                        model_id: t.model_id.clone(),
+                        text,
+                        reasoning_summary: None,
+                        tool_receipts: vec![receipt.clone()],
+                        routing_rationale,
+                    },
+                )
+            })
+            .transpose()?;
+        self.emit(db, |seq| StreamDeltaEvent::ToolEvent {
+            session_id: self.session_id.clone(),
+            turn_id: t.turn_id.clone(),
+            bot_id: t.bot_id.clone(),
+            attempt_epoch: t.attempt_epoch,
+            seq,
+            receipt,
+        })?;
+        Ok(committed)
+    }
+}
+pub(super) fn approval_tool() -> agent::ToolDefinition {
+    agent::ToolDefinition {
+        name: "request_approval".into(),
+        schema: serde_json::json!({
+            "type":"object","additionalProperties":false,"required":["operation","target"],
+            "properties":{"operation":{"type":"string","enum":["propose_plan","run_look_around"]},"target":{"type":"string"}}
         }),
     }
 }

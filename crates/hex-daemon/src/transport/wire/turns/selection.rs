@@ -370,3 +370,11 @@ pub(super) fn confirmation(api: Api, model: &str, spec: &EffortSpec) -> Result<C
         support,
     })
 }
+
+pub(in crate::transport::wire) fn next_choice(
+    db: &Connection,
+    session: &SessionId,
+    bot: &BotId,
+) -> Result<Option<(BackendId, String)>> {
+    Ok(Choice::find(db, &key(session, bot))?.map(|c| (c.backend, c.model)))
+}

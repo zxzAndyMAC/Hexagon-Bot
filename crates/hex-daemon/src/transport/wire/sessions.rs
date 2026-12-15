@@ -12,9 +12,24 @@ pub(super) fn create(
     workspace: WorkspaceScope,
     title: Option<String>,
 ) -> Result<SessionSummary> {
-    let name = match &target {
-        SessionTarget::DirectBot { bot_id } => Bot::get(db, bot_id)?.display_name,
-        SessionTarget::GroupChat { group_id } => Group::get(db, group_id)?.display_name,
+    create_session(db, target, workspace, title, false)
+}
+fn create_session(
+    db: &Connection,
+    target: SessionTarget,
+    workspace: WorkspaceScope,
+    title: Option<String>,
+    is_instant: bool,
+) -> Result<SessionSummary> {
+    let (name, avatar) = match &target {
+        SessionTarget::DirectBot { bot_id } => {
+            let bot = Bot::get(db, bot_id)?;
+            (bot.display_name, bot.avatar)
+        }
+        SessionTarget::GroupChat { group_id } => {
+            let group = Group::get(db, group_id)?;
+            (group.display_name, group.avatar)
+        }
     };
     let title = title.unwrap_or(name);
     valid(title.len() <= 256)?;
@@ -32,16 +47,159 @@ pub(super) fn create(
         updated_at_ms: ts,
         pinned: false,
         archived: false,
-        is_instant: false,
+        is_instant,
         has_needs_you: false,
         permission_mode: SessionPermissionMode::default(),
         parent_session_id: None,
-        avatar_hash: None,
+        avatar_hash: avatar.map(|a| a.hash),
     };
     workspace::attach(db, &session)?;
     session.save(db)?;
     Ok(session)
 }
+const ENTRY_LIMIT: usize = 32 * 1024;
+const TRUNCATED: &str = "… [truncated]";
+
+// Remove whole scalars from the end, accounting for compact JSON escapes.
+fn shorten(value: &mut String, excess: usize, keep: usize) -> usize {
+    let mut removed = 0;
+    let mut cut = value.len();
+    for (i, c) in value.char_indices().rev() {
+        if i < keep || removed >= excess + TRUNCATED.len() {
+            break;
+        }
+        removed += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            c if c < ' ' => 6,
+            _ => c.len_utf8(),
+        };
+        cut = i;
+    }
+    if removed <= TRUNCATED.len() {
+        return excess;
+    }
+    value.truncate(cut);
+    value.push_str(TRUNCATED);
+    excess.saturating_sub(removed - TRUNCATED.len())
+}
+
+fn encode_entry(entry: &mut TimelineEntry) -> Result<String> {
+    let body = json(entry)?;
+    if body.len() <= ENTRY_LIMIT {
+        return Ok(body);
+    }
+    let TimelineEntryKind::AssistantMessage {
+        text,
+        reasoning_summary,
+        ..
+    } = &mut entry.kind
+    else {
+        return Err(Error::Invalid);
+    };
+    // Keep the answer in preference to the fold, but retain its public opening.
+    // Identity, routing and receipts are never truncation candidates.
+    let mut excess = body.len() - ENTRY_LIMIT;
+    if let Some(fold) = reasoning_summary {
+        excess = shorten(&mut fold.summary_text, excess, 256);
+        if w3_work::inspect(&fold.summary_text).is_err() {
+            *reasoning_summary = None;
+        }
+    }
+    if excess > 0 {
+        shorten(text, excess, 1);
+        w3_work::inspect(text)?;
+    }
+    let body = json(entry)?;
+    valid(body.len() <= ENTRY_LIMIT)?;
+    Ok(body)
+}
+
+// The stream and timeline stay immutable. Only the committed approval card
+// can gain a public summary on a subsequent snapshot read.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ApprovalFold {
+    session_id: SessionId,
+    seq: SafeU64,
+    turn_id: TurnId,
+    attempt_epoch: SafeU64,
+    bot_id: BotId,
+    fold: ReasoningFold,
+}
+
+impl ApprovalFold {
+    fn project(self, entry: &mut TimelineEntry) -> bool {
+        if self.session_id == entry.session_id
+            && self.seq == entry.seq
+            && let TimelineEntryKind::AssistantMessage {
+                bot_id,
+                turn_id,
+                attempt_epoch,
+                reasoning_summary,
+                tool_receipts,
+                ..
+            } = &mut entry.kind
+            && *bot_id == self.bot_id
+            && *turn_id == self.turn_id
+            && *attempt_epoch == self.attempt_epoch
+            && !tool_receipts.is_empty()
+            && reasoning_summary.is_none()
+        {
+            *reasoning_summary = Some(self.fold);
+            return true;
+        }
+        false
+    }
+}
+
+pub(super) fn complete_approval(
+    db: &Connection,
+    session: &SessionId,
+    seq: SafeU64,
+    turn: &TurnSummary,
+    fold: &ReasoningFold,
+) -> Result<()> {
+    let mut entry: TimelineEntry = decode(db.query_row(
+        "SELECT body FROM wire_timeline WHERE session=? AND seq=?",
+        params![session.as_str(), seq.get() as i64],
+        |r| r.get(0),
+    )?)?;
+    let projection = |fold| ApprovalFold {
+        session_id: session.clone(),
+        seq,
+        turn_id: turn.turn_id.clone(),
+        attempt_epoch: turn.attempt_epoch,
+        bot_id: turn.bot_id.clone(),
+        fold,
+    };
+    if !projection(fold.clone()).project(&mut entry) {
+        return Ok(());
+    }
+    let excess = json(&entry)?.len().saturating_sub(ENTRY_LIMIT);
+    let TimelineEntryKind::AssistantMessage {
+        reasoning_summary: Some(fold),
+        ..
+    } = &mut entry.kind
+    else {
+        return Err(Error::Invalid);
+    };
+    // Display metadata may not displace a receipt or roll back verified usage.
+    if (excess > 0 && shorten(&mut fold.summary_text, excess, 1) > 0)
+        || fold.summary_text.trim().is_empty()
+        || w3_work::inspect(&fold.summary_text).is_err()
+    {
+        return Ok(());
+    }
+    let body = json(&projection(fold.clone()))?;
+    if excess > 0 && json(&entry)?.len() > ENTRY_LIMIT {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO wire_records(kind,id,body) VALUES('ApprovalFold',?,?)",
+        params![format!("{session}/{}", seq.get()), body],
+    )?;
+    Ok(())
+}
+
 pub(super) fn append(
     db: &Connection,
     s: &mut SessionSummary,
@@ -49,24 +207,31 @@ pub(super) fn append(
 ) -> Result<SafeU64> {
     let seq = s.last_seq.checked_add(1).ok_or(Error::Invalid)?;
     let timestamp_ms = now()?;
-    let entry = TimelineEntry {
+    let mut entry = TimelineEntry {
         seq,
         session_id: s.session_id.clone(),
         timestamp_ms,
         kind,
     };
+    let body = encode_entry(&mut entry)?;
     w3_work::observe(db, s, &entry)?;
-    let body = json(&entry)?;
-    valid(body.len() <= 32768)?;
     db.execute(
         "INSERT INTO wire_timeline VALUES(?,?,?)",
         params![s.session_id.as_str(), seq.get() as i64, body],
     )?;
+    settings::avatars::index_previews(db, &entry)?;
     s.last_seq = seq;
     s.updated_at_ms = timestamp_ms;
     s.save(db)?;
     Ok(seq)
 }
+pub(super) fn clear_permissions(db: &Connection, session: &mut SessionSummary) -> Result<()> {
+    turns::clear_permissions(db, Some(&session.session_id))?;
+    // Clearing pending approvals may have updated the stored summary.
+    session.has_needs_you = SessionSummary::get(db, &session.session_id)?.has_needs_you;
+    Ok(())
+}
+
 fn change(
     db: &Connection,
     session_id: SessionId,
@@ -75,6 +240,11 @@ fn change(
 ) -> Result<A> {
     let mut s = SessionSummary::get(db, &session_id)?;
     require(!s.is_running && s.workspace.is_unbound() == bind)?;
+    context::writable(db, &session_id)?;
+    turns::clear_permissions(db, Some(&session_id))?;
+    if s.workspace.scope_id() != workspace.scope_id() {
+        w3_bots::hide_questions(db, &s)?;
+    }
     let previous = std::mem::replace(&mut s.workspace, workspace.clone());
     workspace::attach(db, &s)?;
     let seq = append(
@@ -85,6 +255,8 @@ fn change(
             current: workspace.clone(),
         },
     )?;
+    // Question visibility depends on both the new binding generation and the saved summary.
+    w3_bots::refresh_pending(db, &session_id)?;
     Ok(A::WorkspaceUpdated {
         session_id,
         workspace,
@@ -97,9 +269,9 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
             target,
             workspace,
             title,
-            is_instant: _,
+            is_instant,
         } => Ok(A::SessionCreated {
-            session: create(db, target, workspace, title)?,
+            session: create_session(db, target, workspace, title, is_instant)?,
         }),
         C::BindWorkspace {
             session_id,
@@ -123,7 +295,7 @@ pub(super) fn matches_search(s: &str, q: &Option<String>) -> bool {
     q.as_ref()
         .is_none_or(|q| s.to_lowercase().contains(&q.to_lowercase()))
 }
-fn project_labels(db: &Connection, sessions: &mut [SessionSummary]) -> Result<()> {
+pub(super) fn project_labels(db: &Connection, sessions: &mut [SessionSummary]) -> Result<()> {
     let labels = workspace::labels(db)?;
     for s in sessions {
         let (scope, name) = match &mut s.workspace {
@@ -173,13 +345,14 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
         Q::ListSessions {
             search,
             limit,
-            include_archived: _,
+            include_archived,
         } => {
             let mut sessions = SessionSummary::all(db)?;
+            sessions.retain(|s| include_archived || !s.archived);
             project_labels(db, &mut sessions)?;
             sessions.retain(|s| matches_search(&s.title, &search));
             sessions.reverse();
-            sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
+            sessions.sort_by_key(|s| std::cmp::Reverse((s.pinned, s.updated_at_ms)));
             sessions.truncate(limit.unwrap_or(50) as usize);
             Ok(R::SessionList { sessions })
         }
@@ -192,29 +365,36 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
             project_labels(db, std::slice::from_mut(&mut summary))?;
             let from_seq = since_seq.unwrap_or(SafeU64::ZERO);
             let head_seq = summary.last_seq;
-            valid(from_seq <= head_seq && limit != Some(0))?;
+            valid(from_seq <= head_seq)?;
             let mut stmt = db.prepare(
-                "SELECT body FROM wire_timeline WHERE session=? AND seq>? ORDER BY seq LIMIT ?",
+                "SELECT t.body,r.body FROM wire_timeline t LEFT JOIN wire_records r
+                 ON r.kind='ApprovalFold' AND r.id=t.session || '/' || t.seq
+                 WHERE t.session=? AND t.seq>? ORDER BY t.seq LIMIT ?",
             )?;
             let mut entries = vec![];
-            let mut bytes = 0;
+            let mut bytes = 1; // Opening bracket, then one delimiter per entry.
             for row in stmt.query_map(
                 params![
                     session_id.as_str(),
                     from_seq.get() as i64,
                     limit.unwrap_or(100)
                 ],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
             )? {
-                let body = row?;
-                bytes += body.len() + 1;
-                if bytes > 45000 {
-                    break;
-                }
+                let (body, fold) = row?;
                 let mut entry: TimelineEntry = decode(body)?;
+                if let Some(fold) = fold {
+                    decode::<ApprovalFold>(fold)?.project(&mut entry);
+                }
                 if let TimelineEntryKind::WorkspaceChanged { previous, current } = &mut entry.kind {
                     project_history(previous, None);
                     project_history(current, Some(&summary.workspace));
+                }
+                let len = json(&entry)?.len();
+                valid(len <= ENTRY_LIMIT)?;
+                bytes += len + 1;
+                if bytes > 45000 {
+                    break;
                 }
                 entries.push(entry);
             }
@@ -235,4 +415,19 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
         }
         _ => catalog::query(db, q),
     }
+}
+
+pub(super) fn persist(db: &Connection, s: &mut SessionSummary) -> Result<()> {
+    s.updated_at_ms = now()?.max(s.updated_at_ms.checked_add(1).ok_or(Error::Invalid)?);
+    s.save(db)
+}
+
+pub(super) fn rename_group(db: &Connection, id: &GroupId, title: &str) -> Result<()> {
+    for mut session in SessionSummary::all(db)? {
+        if matches!(&session.target,SessionTarget::GroupChat{group_id} if group_id==id) {
+            session.title = title.to_owned();
+            persist(db, &mut session)?;
+        }
+    }
+    Ok(())
 }

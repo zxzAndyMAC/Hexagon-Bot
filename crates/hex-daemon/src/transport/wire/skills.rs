@@ -40,6 +40,7 @@ struct View<'a> {
     context: h::SkillResolutionContext,
     picks: Vec<std::path::PathBuf>,
     catalog: Catalog<'a>,
+    created: Vec<SkillManifestSummary>,
 }
 impl View<'_> {
     fn key(&self, name: &str) -> Result<String> {
@@ -109,19 +110,32 @@ impl View<'_> {
         })
     }
     fn apply(&mut self, b: &SkillBindingSummary) -> Result<()> {
-        self.catalog.bind(
-            &self.context,
-            h::SkillBinding {
-                target: h::SkillBindingTarget::Bot(self.context.target_bot.ok_or(Error::Denied)?),
-                skill_name: b.skill_name.clone(),
-                content_digest: b
-                    .content_digest
-                    .as_str()
-                    .parse()
-                    .map_err(|_| Error::Invalid)?,
-                enabled: b.enabled,
-            },
-        )?;
+        let binding = h::SkillBinding {
+            target: h::SkillBindingTarget::Bot(self.context.target_bot.ok_or(Error::Denied)?),
+            skill_name: b.skill_name.clone(),
+            content_digest: b
+                .content_digest
+                .as_str()
+                .parse()
+                .map_err(|_| Error::Invalid)?,
+            enabled: b.enabled,
+        };
+        if b.enabled
+            && let Some(m) = self
+                .created
+                .iter()
+                .find(|m| m.name == b.skill_name && m.content_digest == b.content_digest)
+        {
+            require(
+                self.discover()?
+                    .iter()
+                    .filter(|m| m.name == b.skill_name && m.content_digest == b.content_digest)
+                    .count()
+                    == 1,
+            )?;
+            return settings::manifests::eligible(m, &self.context, &binding);
+        }
+        self.catalog.bind(&self.context, binding)?;
         if b.enabled {
             // Exercise the same eligibility and digest check as consumption.
             // No manifest body enters a response or an execution channel.
@@ -130,11 +144,21 @@ impl View<'_> {
         Ok(())
     }
     fn discover(&self) -> Result<Vec<SkillManifestSummary>> {
-        self.catalog
+        let mut found = self
+            .catalog
             .discover(&self.context)?
             .into_iter()
             .map(|s| self.project(s))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        for entry in &self.created {
+            require(
+                !found
+                    .iter()
+                    .any(|m| m.name == entry.name && m.scope == entry.scope),
+            )?;
+            found.push(entry.clone());
+        }
+        Ok(found)
     }
 }
 fn current(db: &Connection, owner: &Owner, bot: Option<&BotId>) -> Result<()> {
@@ -156,7 +180,10 @@ impl Kernel {
     ) -> Result<View<'a>> {
         let owner = self.owner(s, None, scope.clone())?;
         let (o, b) = (owner.clone(), bot.clone());
-        self.store.db.call(move |db| current(db, &o, b.as_ref()))?;
+        let created = self.store.db.call(move |db| {
+            current(db, &o, b.as_ref())?;
+            settings::manifests::visible(db, &o, b.as_ref(), mount)
+        })?;
         let context = h::SkillResolutionContext {
             target_bot: bot
                 .as_ref()
@@ -204,9 +231,37 @@ impl Kernel {
             bot,
             context,
             catalog,
+            created,
             picks,
         })
     }
+
+    pub(super) fn check_skill_creation(
+        &self,
+        s: &Session,
+        scope: &SkillScope,
+        name: &str,
+    ) -> Result<()> {
+        let (workspace, bot) = match scope {
+            SkillScope::Global => (None, None),
+            SkillScope::Workspace { workspace_scope_id } => {
+                (Some(workspace_scope_id.clone()), None)
+            }
+            SkillScope::Bot { bot_id } => (None, Some(bot_id.clone())),
+        };
+        let view = self.skill_view(s, workspace, bot, true)?;
+        require(
+            !view
+                .discover()?
+                .iter()
+                .any(|m| m.name == name && &m.scope == scope),
+        )?;
+        if !view.picks.is_empty() {
+            require(self.skill_paths(&view.owner)? == view.picks)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn list_skills(
         &self,
         s: &Session,

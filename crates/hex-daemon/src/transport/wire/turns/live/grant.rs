@@ -9,6 +9,8 @@ pub(super) struct Grant {
     run: String,
     policy: Uuid,
     providers: Providers,
+    accepted_at: SafeU64,
+    accepted_route: Option<std::sync::Arc<providers::Route>>,
 }
 impl Host {
     pub(super) fn grant(&self) -> Result<Grant> {
@@ -17,14 +19,34 @@ impl Host {
             run: self.run.to_string(),
             policy: self.rt.providers.policy_id()?,
             providers: self.rt.providers.clone(),
+            accepted_route: self
+                .rt
+                .providers
+                .route(&self.lane.active.summary.backend_id),
+            accepted_at: now()?,
         })
     }
 }
 impl Grant {
-    fn fingerprint(&self, db: &Connection, lane: &Lane) -> Result<String> {
+    fn fingerprint(&self, db: &Connection, lane: &Lane, completing: bool) -> Result<String> {
         lane.check(db)?;
         let a = &lane.active;
         let t = &a.summary;
+        // A catalog refresh may already have projected an expired proof away.
+        // Only terminal TTL uses admission time. SQL and the live binding stamp stay current.
+        let (binding, at) = if completing {
+            (
+                self.accepted_route.clone().ok_or(Error::Denied)?,
+                self.accepted_at,
+            )
+        } else {
+            (
+                self.providers.route(&t.backend_id).ok_or(Error::Denied)?,
+                now()?,
+            )
+        };
+        require(binding.id == t.backend_id)?;
+        lane.resources.check_at(&self.providers, &binding, at)?;
         let (scope, generation, prior) = if let Some(id) = &lane.draft {
             let row = compose::online::check(db, id)?;
             let generation = row
@@ -65,10 +87,12 @@ impl Grant {
         require(
             route.backend_id.to_string() == t.backend_id.as_str() && route.model_id == t.model_id,
         )?;
-        self.providers
-            .route(&t.backend_id)
-            .ok_or(Error::Denied)?
-            .verify_service(db, &t.model_id, lane.draft.is_some())?;
+        binding.verify_service(
+            db,
+            &t.model_id,
+            lane.draft.is_some() || lane.utility.is_some(),
+            at,
+        )?;
         let fingerprint = json(&(
             &self.request,
             &self.run,
@@ -127,15 +151,15 @@ impl Grant {
                 self.run,
                 a.turn_id.as_str(),
                 lane.attempt,
-                lane.draft.is_some(),
-                self.fingerprint(db, lane)?,
+                lane.draft.is_some() || lane.utility.is_some(),
+                self.fingerprint(db, lane, false)?,
                 json(&origin)?
             ],
         )?;
         Ok(())
     }
     pub fn advance(&self, db: &Connection, lane: &Lane, from: &str, to: &str) -> Result<()> {
-        let fingerprint = self.fingerprint(db, lane)?;
+        let fingerprint = self.fingerprint(db, lane, (from, to) == ("dispatched", "completed"))?;
         if to == "dispatched" {
             self.providers.valid_now(&lane.active.summary.backend_id)?;
         }
@@ -149,7 +173,7 @@ impl Grant {
                     self.run,
                     lane.active.turn_id.as_str(),
                     lane.attempt,
-                    lane.draft.is_some(),
+                    lane.draft.is_some() || lane.utility.is_some(),
                     fingerprint,
                     from
                 ],
@@ -157,3 +181,7 @@ impl Grant {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "../providers/settlement.rs"]
+mod settlement;

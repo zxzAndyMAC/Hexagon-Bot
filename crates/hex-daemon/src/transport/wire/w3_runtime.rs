@@ -224,6 +224,9 @@ fn quota(k: &Kernel, backend: &Option<BackendId>) -> Result<(Vec<QuotaWindow>, S
             windows.push(w);
         }
     }
+    if backend.is_none() {
+        windows.extend(k.store.db.call(|db| services::spend_warning(db))?);
+    }
     valid(json(&windows)?.len() < MAX_FRAME - 1024)?;
     let observed = windows
         .iter()

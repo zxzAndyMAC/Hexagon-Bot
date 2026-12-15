@@ -39,17 +39,19 @@ pub struct StoredQuota {
 }
 
 #[derive(Clone)]
-pub struct Telemetry(pub(crate) Actor);
+pub struct Telemetry(std::sync::Arc<subscription::Database>);
 impl Telemetry {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_database(&crate::upgrade::database_dir(root)?)
     }
     pub(crate) fn open_database(root: &Path) -> Result<Self> {
-        Ok(Self(Actor::open(
-            &root.join("telemetry.sqlite"),
-            *b"HXTL",
-            None,
-            "
+        let path = root.join("telemetry.sqlite");
+        subscription::open(&path, || {
+            Actor::open(
+                &path,
+                *b"HXTL",
+                None,
+                "
             CREATE TABLE usage_records(
             id BLOB PRIMARY KEY NOT NULL,attempt_id BLOB NOT NULL,request_id BLOB NOT NULL,
             accounting_domain INTEGER NOT NULL,event_seq_or_sample_id INTEGER NOT NULL,
@@ -58,10 +60,14 @@ impl Telemetry {
             CREATE TABLE quota_snapshots(id BLOB PRIMARY KEY NOT NULL,account BLOB NOT NULL,
             remaining INTEGER NOT NULL,source INTEGER NOT NULL);
             CREATE INDEX by_account ON quota_snapshots(account);",
-        )?))
+            )
+        })
+    }
+    pub(crate) fn actor(&self) -> &Actor {
+        &self.0.actor
     }
     pub fn record(&self, u: Usage) -> Result<bool> {
-        self.0.write(move |db| {
+        self.actor().write(move |db| {
             Ok(db.execute(
                 "INSERT INTO usage_records VALUES(?,?,?,?,?,?,?,?) ON
                  CONFLICT(attempt_id,request_id,accounting_domain,event_seq_or_sample_id) DO
@@ -80,7 +86,7 @@ impl Telemetry {
         })
     }
     pub fn output(&self, attempt: AttemptId, d: Domain) -> Result<i64> {
-        self.0.call(move |db| {
+        self.actor().call(move |db| {
             Ok(db.query_row(
                 "SELECT coalesce(sum(output_tokens),0) FROM usage_records WHERE attempt_id=?
                  AND accounting_domain=?",
@@ -90,7 +96,7 @@ impl Telemetry {
         })
     }
     pub fn quota(&self, account: Uuid, remaining: u32, source: Source) -> Result<()> {
-        self.0.write(move |db| {
+        self.actor().write(move |db| {
             db.execute(
                 "INSERT INTO quota_snapshots VALUES(?,?,?,?)",
                 params![Uuid::now_v7(), account, remaining, source as i32],
@@ -99,7 +105,7 @@ impl Telemetry {
         })
     }
     pub fn latest(&self, account: Uuid) -> Result<StoredQuota> {
-        self.0.call(move |db| {
+        self.actor().call(move |db| {
             Ok(db.query_row(
                 "SELECT remaining,source FROM quota_snapshots WHERE account=? ORDER BY
                  rowid DESC LIMIT 1",

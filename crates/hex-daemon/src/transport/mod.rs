@@ -15,7 +15,10 @@ use crate::{
     memory::{Domain, Entry, WorkspaceScope},
     telemetry_store::{Source, Usage},
 };
-use hex_protocol::{ClientFrame, ServerFrame};
+use hex_protocol::{
+    AttachmentKind, AttachmentPurpose, AttachmentToken, ClientFrame, SafeU64, ServerFrame,
+    Sha256Hex,
+};
 use nix::{
     poll::{PollFd, PollFlags, PollTimeout, poll},
     unistd::{geteuid, getpeereid},
@@ -85,6 +88,31 @@ fn encode_frame(bytes: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
+    ResolveWorkspaceTarget {
+        session_id: hex_protocol::SessionId,
+        scope_id: hex_protocol::WorkspaceScopeId,
+        rel_path: String,
+    },
+    BeginMedia {
+        purpose: AttachmentPurpose,
+        session_id: Option<hex_protocol::SessionId>,
+        asset_kind: AttachmentKind,
+        display_name: String,
+        mime_type: String,
+        byte_len: SafeU64,
+        sha256: Sha256Hex,
+    },
+    AppendMedia {
+        upload_id: Uuid,
+        offset: SafeU64,
+        data_base64: String,
+    },
+    FinishMedia {
+        upload_id: Uuid,
+    },
+    AbortMedia {
+        upload_id: Uuid,
+    },
     DepositCredential {
         receipt_id: Uuid,
         binding_digest: [u8; 32],
@@ -140,6 +168,27 @@ pub enum Request {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
+    WorkspaceTargetResolved {
+        canonical_path: PathBuf,
+        dev: u64,
+        ino: u64,
+        is_dir: bool,
+    },
+    MediaStarted {
+        upload_id: Uuid,
+    },
+    MediaProgress {
+        upload_id: Uuid,
+        next_offset: SafeU64,
+    },
+    MediaStaged {
+        attachment_token: AttachmentToken,
+        purpose: AttachmentPurpose,
+        asset_kind: AttachmentKind,
+        sha256: Sha256Hex,
+        byte_len: SafeU64,
+        ttl_secs: u32,
+    },
     CredentialDeposited {
         fingerprint_redacted: String,
     },
@@ -296,6 +345,8 @@ use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
+    turn_host: Arc<wire::context::TurnHost>,
+    assets: Arc<crate::assets::AssetStore>,
     receipts: wire::receipts::Book,
     drafts: wire::services::Drafts,
     runtime_state: wire::w3_runtime::State,
@@ -337,9 +388,12 @@ impl Kernel {
         let mut client = [0; 32];
         socket.read_exact(&mut client)?;
         socket.write_all(self.gate.server_mac(&client, &nonce).as_ref())?;
+        let connection = self.media_connection(&session)?;
         let result = self.dispatch(socket, &session, &mut wake);
+        let cleanup = self.assets.disconnect(connection);
         self.cua.disconnect(session.subject(), None);
         self.gate.revoke(&session)?;
+        cleanup?;
         result
     }
     fn dispatch(&self, io: &mut UnixStream, s: &Session, wake: &mut impl Write) -> Result<()> {
@@ -403,6 +457,19 @@ impl Kernel {
                             }),
                         )?;
                     }
+                }
+                Ok(
+                    cmd @ (Request::BeginMedia { .. }
+                    | Request::AppendMedia { .. }
+                    | Request::FinishMedia { .. }
+                    | Request::AbortMedia { .. }),
+                ) => {
+                    let reply = if bytes.len() + 4 <= 52 * 1024 {
+                        self.media(s, cmd).unwrap_or(Reply::Rejected)
+                    } else {
+                        Reply::Rejected
+                    };
+                    send(io, &reply)?;
                 }
                 Ok(Request::DepositCredential {
                     receipt_id,
@@ -601,7 +668,7 @@ pub fn serve_live(root: &Path, key: [u8; 32], synthetic: Option<&[u8]>) -> Resul
         Box::new(crate::platform::Protected),
         || true,
         Default::default(),
-        Some(LiveSource::Live(providers)),
+        Some(LiveSource::Live(providers, None)),
     )
 }
 /// Instrument only the numeric loopback transport. No account, native
@@ -621,7 +688,7 @@ pub fn serve_observed_loopback(
         Box::new(crate::platform::Protected),
         || true,
         Default::default(),
-        Some(LiveSource::Live(providers)),
+        Some(LiveSource::Live(providers, None)),
     )
 }
 pub use wire::{
@@ -643,7 +710,7 @@ pub fn serve_host(root: &Path, key: [u8; 32], services: HostServices) -> Result<
 enum LiveSource {
     Host(Box<HostServices>),
     Socket(UnixStream),
-    Live(wire::Providers),
+    Live(wire::Providers, Option<Box<HostServices>>),
 }
 fn serve_configured(
     root: &Path,
@@ -686,6 +753,9 @@ fn serve_configured(
         enabled,
         telemetry,
     } = crate::upgrade::locked(root, lock, &crate::upgrade::System)?;
+    let assets = Arc::new(crate::assets::AssetStore::open(
+        &crate::upgrade::data_root(root).canonicalize()?,
+    )?);
     let logs = logs::Logs::new(root, enabled, main.clone())?;
     let changes = wire::Changes::default();
     cua.attach(changes.clone())?;
@@ -704,7 +774,12 @@ fn serve_configured(
                 )?,
             )
         }
-        Some(LiveSource::Live(p)) => (None, p),
+        Some(LiveSource::Live(p, services)) => {
+            if let Some(services) = services {
+                host = *services;
+            }
+            (None, p)
+        }
         Some(LiveSource::Socket(s)) => (Some(s), Default::default()),
         None => (
             None,
@@ -721,6 +796,8 @@ fn serve_configured(
     resources.browser.prepare(root)?;
     let runtime_state = wire::w3_runtime::State::load(&main)?;
     let kernel = Arc::new(Kernel {
+        turn_host: Default::default(),
+        assets,
         receipts: Default::default(),
         drafts: Default::default(),
         resources,
@@ -758,10 +835,12 @@ fn serve_configured(
         store: main,
         telemetry,
     });
+    let turn_host = kernel.turn_host.attach(&kernel)?;
     let listener = UnixListener::bind(&path)?;
     let _guard = Endpoint(path.clone());
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
     let (stop, wake) = UnixStream::pair()?;
+    let mut last_sweep = Instant::now();
     let mut workers: Vec<(UnixStream, thread::JoinHandle<()>)> = vec![];
     loop {
         let mut fds = [
@@ -774,6 +853,10 @@ fn serve_configured(
         kernel.native.reap();
         kernel.runtime_state.tick(&kernel.changes);
         kernel.expire_deposits(false)?;
+        if last_sweep.elapsed() >= Duration::from_secs(30) {
+            kernel.assets.sweep_expired(Instant::now())?;
+            last_sweep = Instant::now();
+        }
         match poll(&mut fds, 250_u16) {
             Ok(0) => continue,
             Err(nix::errno::Errno::EINTR) => continue,
@@ -798,6 +881,7 @@ fn serve_configured(
             })?,
         ));
     }
+    drop(turn_host);
     kernel.resources.browser.stop_opening();
     for (socket, h) in workers {
         let _ = socket.shutdown(Shutdown::Both);
@@ -829,6 +913,11 @@ impl Kernel {
                 .transpose()?,
         };
         match cmd {
+            Request::ResolveWorkspaceTarget {
+                session_id,
+                scope_id,
+                rel_path,
+            } => self.resolve_workspace_target(runtime.session, session_id, scope_id, &rel_path),
             Request::WorkspaceGroup(members) => {
                 let grant = NativeGrant::cwd(db)?;
                 let id = db.group(&members)?;
@@ -976,7 +1065,12 @@ impl Request {
             Install(id) => (*id, Op::Install),
             PreviewInstall => (subject, Op::Install),
             DepositCredential { receipt_id, .. } => (*receipt_id, Op::Keychain),
-            AttestHumanApproval { .. } => (subject, Op::Write),
+            ResolveWorkspaceTarget { .. } => (subject, Op::Read),
+            BeginMedia { .. }
+            | AppendMedia { .. }
+            | FinishMedia { .. }
+            | AbortMedia { .. }
+            | AttestHumanApproval { .. } => (subject, Op::Write),
             Enrollment(id) | SaveSecret(id) | DeleteSecret(id) | Revoke(id) => {
                 ((*id).into(), Op::Keychain)
             }
@@ -1068,8 +1162,33 @@ pub fn serve_native_with_selection(
     profile: NativeProfile,
     proof: Option<&hex_agent::cli_selection::Evidence<'_>>,
 ) -> Result<()> {
+    serve_native_host(
+        root,
+        key,
+        gate,
+        session,
+        permit,
+        (profile, proof),
+        HostServices::default(),
+    )
+}
+
+/// Only the native composition root may supply evidence for this approved installation.
+pub fn serve_native_host(
+    root: &Path,
+    key: [u8; 32],
+    gate: &AuthGate,
+    session: &Session,
+    permit: crate::platform::Permit,
+    (profile, proof): (
+        NativeProfile,
+        Option<&hex_agent::cli_selection::Evidence<'_>>,
+    ),
+    mut host: HostServices,
+) -> Result<()> {
     gate.consume(session, profile.id, Op::Run, permit)?;
-    let providers = wire::Providers::native(key, profile, proof)?;
+    let providers =
+        wire::Providers::native(key, profile, proof, std::mem::take(&mut host.evidence))?;
     serve_configured(
         root,
         key,
@@ -1077,6 +1196,6 @@ pub fn serve_native_with_selection(
         Box::new(crate::platform::Protected),
         || true,
         Default::default(),
-        Some(LiveSource::Live(providers)),
+        Some(LiveSource::Live(providers, Some(Box::new(host)))),
     )
 }

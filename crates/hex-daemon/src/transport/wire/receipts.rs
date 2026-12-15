@@ -9,6 +9,10 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod grant;
+mod probe;
+use probe::MINIMAL;
+
 type Digest = [u8; 32];
 pub(super) fn digest(value: &impl serde::Serialize) -> Result<Digest> {
     Ok(*hex_core::sha256(json(value)?.as_bytes()).as_bytes())
@@ -69,67 +73,13 @@ impl Kernel {
             generation,
         })
     }
-    pub(in crate::transport) fn attest(
-        &self,
-        s: &Session,
-        kind: String,
-        target: String,
-        resource: Digest,
-        expected: String,
-        decision: Digest,
-    ) -> Result<Reply> {
-        let (workspace, inner, candidate) = match kind.as_str() {
-            "BackendUpdateConfirm" => {
-                let plan = w3_runtime::approval_plan(self, s, &BackendUpdatePlanId::new(&target))?;
-                if !plan.runnable
-                    || update_resource(&plan)? != resource
-                    || plan.expected_pin.as_str() != expected
-                    || update_decision(&plan)? != decision
-                {
-                    return Err(Error::Denied);
-                }
-                (None, digest(&plan)?, None)
-            }
-            "NeedsYouHookApproval" | "NeedsYouRecoveryConfirm" => {
-                let entry = w3_bots::needs_entry(self, s, &NeedsYouEntryId::new(&target))?;
-                if !entry.requires_host_approval_receipt
-                    || digest(&entry)? != resource
-                    || entry.rev.get().to_string() != expected
-                {
-                    return Err(Error::Denied);
-                }
-                let candidate = match (&entry.detail, kind.as_str()) {
-                    (NeedsYouDetail::HookApproval { .. }, "NeedsYouHookApproval") => None,
-                    (NeedsYouDetail::RecoveryCheckpoint { .. }, "NeedsYouRecoveryConfirm") => {
-                        Some(CommandId::new(fresh()))
-                    }
-                    _ => return Err(Error::Denied),
-                };
-                let inner = w3_bots::needs_resource(self, s, &entry)?;
-                (entry.workspace_scope_id, inner, candidate)
-            }
-            _ => return Err(Error::Denied),
-        };
-        let scope = self.receipt_scope(s, workspace)?;
-        let mut map = self.receipts.approvals.lock().map_err(|_| Error::Denied)?;
-        map.retain(|_, a| a.until > Instant::now());
-        valid(map.len() < 128)?;
-        let receipt = Uuid::now_v7();
-        map.insert(
-            receipt,
-            Approval {
-                inner,
-                candidate,
-                scope,
-                until: Instant::now() + Duration::from_secs(30),
-                kind,
-                target,
-                resource,
-                expected,
-                decision,
-            },
-        );
-        Ok(Reply::ApprovalAttested(receipt))
+    fn pop_approval(&self, receipt: &ApprovalReceiptId) -> Result<Approval> {
+        self.receipts
+            .approvals
+            .lock()
+            .map_err(|_| Error::Denied)?
+            .remove(&id(receipt.as_str())?)
+            .ok_or(Error::Denied)
     }
     fn consume_approval(
         &self,
@@ -137,13 +87,7 @@ impl Kernel {
         receipt: &ApprovalReceiptId,
         workspace: Option<WorkspaceScopeId>,
     ) -> Result<Approval> {
-        let a = self
-            .receipts
-            .approvals
-            .lock()
-            .map_err(|_| Error::Denied)?
-            .remove(&id(receipt.as_str())?)
-            .ok_or(Error::Denied)?;
+        let a = self.pop_approval(receipt)?;
         if a.scope != self.receipt_scope(s, workspace)? || a.until <= Instant::now() {
             return Err(Error::Denied);
         }

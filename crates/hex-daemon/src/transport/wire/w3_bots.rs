@@ -21,7 +21,7 @@ impl Record for Connector {
 }
 
 pub(super) fn init(db: &Connection) -> Result<()> {
-    inbox::Question::all(db)?;
+    overflow::init(db)?;
     ProjectEntry::all(db)?;
     Connector::all(db)?;
     LookAroundSuggestion::all(db)?;
@@ -65,14 +65,17 @@ fn save_project(db: &Connection, mut project: ProjectEntry) -> Result<ProjectEnt
     frame(&projects(db, true)?)?;
     Ok(project)
 }
+
+const LIST_BYTES: usize = MAX_FRAME - 1024;
 fn frame<T: Serialize>(items: &T) -> Result<()> {
-    if json(items)?.len() > MAX_FRAME - 1024 {
+    if json(items)?.len() > LIST_BYTES {
         return Err(Error::Rpc(ErrorCode::QuotaExhausted));
     }
     Ok(())
 }
 
 pub(super) fn unbind(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
+    overflow::revoke(db, id)?;
     for p in ProjectEntry::all(db)? {
         if p.workspace.scope_id() == Some(id) {
             ProjectEntry::remove(db, &p.project_id)?;
@@ -82,6 +85,7 @@ pub(super) fn unbind(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
         if bot.default_workspace_id.as_ref() == Some(id) {
             bot.default_workspace_id = None;
             bot.updated_at_ms = now()?;
+            turns::approval::bot_changed(db, &bot.bot_id)?;
             bot.save(db)?;
         }
     }
@@ -94,6 +98,7 @@ pub(super) fn unbind(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
 }
 
 pub(super) fn delete_bot(db: &Connection, id: &BotId) -> Result<()> {
+    turns::approval::bot_changed(db, id)?;
     for mut p in ProjectEntry::all(db)? {
         if p.default_bot_id.as_ref() == Some(id) {
             p.default_bot_id = None;
@@ -471,7 +476,15 @@ pub(super) use capabilities::{
 };
 
 mod patrol;
+pub(super) use patrol::trigger as run_patrol;
+
+mod overflow;
+pub(super) use overflow::{check_halt_capacity, hide_questions, queue_halt, seal_questions};
 
 mod inbox;
 pub(in crate::transport) use inbox::needs_entry;
-pub(super) use inbox::{ask, needs_decision, needs_resource};
+pub(super) use inbox::{
+    answered_questions, ask, check_inbox, members_removed, needs_decision, needs_resource,
+    refresh_pending,
+};
+pub(super) use turns::approval::pending_tool;

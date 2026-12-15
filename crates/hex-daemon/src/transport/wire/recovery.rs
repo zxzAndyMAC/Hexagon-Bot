@@ -6,12 +6,16 @@ use RecoveryCheckpointStatus as State;
 use RecoveryDispositionKind as Disposition;
 use RecoveryHumanReviewReason as Reason;
 use uuid::Uuid;
+// Native calls now have per-attempt action keys. Match the durable live start
+// even after closure, since migrated offline effects can also share a command ID.
 const ROWS: &str =
     "SELECT c.command,c.action,t.session_id,c.turn,t.bot_id,c.attempt,a.attempt_epoch,a.backend_id,
  c.scope,c.generation,c.operation,c.attempts,c.state,
  EXISTS(SELECT 1 FROM effects e WHERE e.turn_id=c.turn AND e.action_key=c.action
  AND e.attempt_id=c.attempt AND e.status='OutcomeUnknown' AND e.digest IS NULL),
- c.turn=c.action AND EXISTS(SELECT 1 FROM effects e WHERE e.id=c.command AND e.action_key=c.turn
+ EXISTS(SELECT 1 FROM resume_checkpoints start JOIN outbox_effects o ON o.command=start.command
+ WHERE start.turn=c.turn AND o.kind='live_start')
+ AND EXISTS(SELECT 1 FROM effects e WHERE e.id=c.command AND e.action_key=c.action
  AND e.turn_id=c.turn AND e.attempt_id=c.attempt),
  t.status='live' AND a.status='live' AND t.attempt_epoch=a.attempt_epoch AND a.fenced=0
  FROM resume_checkpoints c JOIN turns t ON c.turn=t.id

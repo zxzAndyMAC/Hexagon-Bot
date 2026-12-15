@@ -1,10 +1,38 @@
+mod completion;
 use super::*;
+use completion::finish;
+
+impl Active {
+    fn emit_delta(
+        &self,
+        db: &Connection,
+        delta: String,
+        event: impl Fn(SafeU64, String) -> StreamDeltaEvent,
+    ) -> Result<()> {
+        // A JSON-escaped control character can occupy six bytes on the wire.
+        const CHUNK: usize = (MAX_FRAME - 4096) / 6;
+        if delta.len() <= CHUNK || json(&delta)?.len() <= MAX_FRAME - 4096 {
+            return self.emit(db, |seq| event(seq, delta));
+        }
+        let mut rest = delta.as_str();
+        while !rest.is_empty() {
+            let (piece, tail) = rest.split_at(rest.floor_char_boundary(CHUNK));
+            self.emit(db, |seq| event(seq, piece.to_owned()))?;
+            rest = tail;
+        }
+        Ok(())
+    }
+}
+
 impl Lane {
     pub(super) fn check(&self, db: &Connection) -> Result<()> {
         admission::open(
             db,
             &admission::owner_key(&self.active.turn_id, self.draft.is_some()),
         )?;
+        if let Some(snapshot) = &self.utility {
+            return snapshot.check(db);
+        }
         if let Some(id) = &self.draft {
             return compose::online::check(db, id).map(|_| ());
         }
@@ -14,6 +42,9 @@ impl Lane {
         )?;
         let s = SessionSummary::get(db, &saved.session_id)?;
         workspace::check(db, &s)?;
+        if let Some(root) = &self.resources.root {
+            root.check(db, s.workspace.scope_id().ok_or(Error::Denied)?)?;
+        }
         let id = &saved.summary.bot_id;
         let bot = Bot::get(db, id)?;
         require(
@@ -51,6 +82,7 @@ impl Host {
         let mailbox = self.control.1.clone();
         let mut owner = mailbox.lock().map_err(|_| Error::Stopped)?;
         let tool = self.tool(event)?;
+        require(self.lane.utility.is_none() || tool.is_none())?;
         let clock = self.now();
         let mut sample = None;
         let mut late = false;
@@ -66,13 +98,28 @@ impl Host {
                 }
                 Effect::RecordUsage { delta, late_fenced } => {
                     late = *late_fenced || delta.request_id != self.request_id;
+                    // Repeated cumulative cache snapshots are not bucket corrections.
+                    if delta.basis == core::CounterBasis::Cumulative
+                        && delta.sample_id.is_some()
+                        && self.projector.record(delta).is_some_and(|previous| {
+                            previous.counts == delta.counts
+                                && previous.incomplete == delta.incomplete
+                                && previous.measurement_source == delta.measurement_source
+                                && previous.billing_mode == delta.billing_mode
+                                && previous.observed_at <= delta.observed_at
+                        })
+                    {
+                        continue;
+                    }
                     let outcome = self
                         .projector
                         .ingest(*delta.clone())
                         .map_err(|_| Error::Invalid)?;
                     if !outcome.deduplicated {
-                        measured = self.projector.record(delta).ok_or(Error::Invalid)?.counts;
+                        let record = self.projector.record(delta).ok_or(Error::Invalid)?;
+                        measured = record.counts;
                         if !late {
+                            self.actual = spend::actual(self.price.as_ref(), record);
                             self.counts = measured;
                         }
                         sample = Some(usage::Point {
@@ -99,10 +146,28 @@ impl Host {
                 _ => {}
             }
         }
-        let thinking = if let Some(agent::Payload::ThinkingDelta(s)) = event.map(|e| &e.payload) {
-            self.reasoning.push_str(s);
-            self.guard(&self.reasoning)?;
-            Some(s.clone())
+        let thinking = if let Some(agent::Payload::ThinkingDelta(s)) = event.map(|e| &e.payload)
+            && self.lane.draft.is_none()
+            && self.lane.utility.is_none()
+            && let Some(route) = self
+                .rt
+                .providers
+                .route(&self.lane.active.summary.backend_id)
+        {
+            match (route.native(), route.api) {
+                (Some(crate::platform::Agent::Codex), _) | (None, agent::Api::OpenAiResponses) => {
+                    self.reasoning.push_str(s);
+                    self.guard(&self.reasoning)?;
+                    Some(s.clone())
+                }
+                // Chat's existing public progress event does not constitute a summary.
+                (None, agent::Api::OpenAiChat) => {
+                    self.guard(s)?;
+                    Some(s.clone())
+                }
+                // The Anthropic thinking block and opaque ACP thoughts are private.
+                _ => None,
+            }
         } else {
             None
         };
@@ -153,7 +218,8 @@ impl Host {
         };
         let terminal = matches!(event.map(|e| &e.payload), Some(agent::Payload::Terminal(_)))
             && !late
-            && self.lane.draft.is_none();
+            && self.lane.draft.is_none()
+            && self.lane.utility.is_none();
         let observed = terminal
             .then(|| {
                 self.rt
@@ -161,18 +227,29 @@ impl Host {
                     .route(&self.lane.active.summary.backend_id)
             })
             .flatten();
+        if completed && !self.reasoning.is_empty() && observed.is_some() {
+            lane.reasoning = Some(ReasoningFold {
+                summary_text: std::mem::take(&mut self.reasoning),
+                duration_ms: active,
+                tok_per_sec: rate.filter(|v| v.is_finite()),
+            });
+        }
         let notify = sample.is_some();
         let run = self.run.to_string();
-        let grant = self.grant()?;
         let direct = self.cwd.is_none();
-        let text = if completed && direct && self.lane.draft.is_none() {
-            Some(std::mem::take(&mut self.output))
-        } else {
-            None
-        };
+        let text =
+            if completed && direct && self.lane.draft.is_none() && self.lane.utility.is_none() {
+                Some(std::mem::take(&mut self.output))
+            } else {
+                None
+            };
         let through = self.through;
         let final_rate = metrics.live_tok_s.unwrap_or(0.);
         let stop = self.token.clone();
+        let actual = self.actual;
+        let self_is_dispatched = self.dispatched;
+        let providers = self.rt.providers.clone();
+        let grant = self.grant()?;
         let (saved, imported) = self.rt.store.db.write(move |db| {
             let mut imported = None;
             let a = &lane.active;
@@ -210,6 +287,24 @@ impl Host {
             }
             lane.check(db)?;
             require(!stop.is_cancelled())?;
+            if completed {
+                require(
+                    self_is_dispatched
+                        && !lane.halted
+                        && t.state != TurnState::PausedUnknownSideEffect,
+                )?;
+                if direct {
+                    spend::settle(db, &grant.request, actual)?;
+                }
+            }
+            if lane.utility.is_some() {
+                if matches!(effects.as_slice(), [Effect::StartAttempt { .. }]) {
+                    grant.reserve(db, &lane)?;
+                } else if completed {
+                    grant.advance(db, &lane, "dispatched", "completed")?;
+                }
+                return Ok((lane, imported));
+            }
             if let Some(id) = &lane.draft {
                 if matches!(effects.as_slice(), [Effect::StartAttempt { .. }]) {
                     grant.reserve(db, &lane)?;
@@ -251,6 +346,8 @@ impl Host {
                     Effect::PersistStartIntent { .. }
                 ]
             ) {
+                // The reducer cannot see approvals and questions already committed by this host.
+                require(!lane.has_tool())?;
                 let old = t.attempt_epoch.get();
                 lane.drain(db, effects, reason)?;
                 journal::switch(db, &mut lane, old)?;
@@ -261,12 +358,11 @@ impl Host {
                     grant.advance(db, &lane, "dispatched", "completed")?;
                     finish(
                         db,
-                        &lane,
+                        &mut lane,
                         text,
-                        safe(counts.output.unwrap_or(0))?,
-                        active,
-                        final_rate,
+                        (safe(counts.output.unwrap_or(0))?, active, final_rate),
                         through,
+                        &providers,
                     )?;
                 } else {
                     // Opaque processes still owe a verified group exit.
@@ -283,7 +379,7 @@ impl Host {
                 return Ok((lane, imported));
             }
             if let Some(delta) = thinking {
-                a.emit(db, |seq| StreamDeltaEvent::ReasoningDelta {
+                a.emit_delta(db, delta, |seq, delta| StreamDeltaEvent::ReasoningDelta {
                     session_id: a.session_id.clone(),
                     turn_id: a.turn_id.clone(),
                     bot_id: t.bot_id.clone(),
@@ -295,7 +391,7 @@ impl Host {
                 })?;
             }
             if let Some(delta) = delta {
-                a.emit(db, |seq| StreamDeltaEvent::TextDelta {
+                a.emit_delta(db, delta, |seq, delta| StreamDeltaEvent::TextDelta {
                     session_id: a.session_id.clone(),
                     turn_id: a.turn_id.clone(),
                     bot_id: t.bot_id.clone(),
@@ -336,7 +432,8 @@ impl Host {
         if let Some(route) = observed {
             route.observed(completed);
         }
-        if self.lane.active.summary.state == TurnState::PausedUnknownSideEffect {
+        if self.lane.halted || self.lane.active.summary.state == TurnState::PausedUnknownSideEffect
+        {
             self.token.cancel()
         }
         self.rt.changes.notify();
@@ -345,73 +442,4 @@ impl Host {
         }
         Ok(())
     }
-    pub(super) fn complete(&mut self) -> Result<()> {
-        if self.cwd.is_none() {
-            return Ok(());
-        }
-        let lane = self.lane.clone();
-        let grant = self.grant()?;
-        let text = std::mem::take(&mut self.output);
-        let through = self.through;
-        let count = safe(self.counts.output.unwrap_or(0))?;
-        let active = safe(self.meter.metrics().active_generation_ms)?;
-        let rate = self.meter.metrics().live_tok_s.unwrap_or(0.);
-        self.rt.store.db.write(move |db| {
-            grant.advance(db, &lane, "draining", "completed")?;
-            finish(db, &lane, text, count, active, rate, through)
-        })?;
-        self.rt.changes.notify();
-        Ok(())
-    }
-}
-fn finish(
-    db: &Connection,
-    lane: &Lane,
-    text: String,
-    output_tokens: SafeU64,
-    active_generation_ms: SafeU64,
-    live_tok_per_sec: f64,
-    through: SafeU64,
-) -> Result<()> {
-    require(!text.is_empty() && lane.receipt.is_none())?;
-    let a = &lane.active;
-    let t = &a.summary;
-    let mut s = a.finish(db)?;
-    let committed_seq = sessions::append(
-        db,
-        &mut s,
-        TimelineEntryKind::AssistantMessage {
-            bot_id: t.bot_id.clone(),
-            turn_id: t.turn_id.clone(),
-            attempt_epoch: t.attempt_epoch,
-            backend_id: t.backend_id.clone(),
-            model_id: t.model_id.clone(),
-            text,
-            reasoning_summary: None,
-            tool_receipts: lane.receipt.clone().into_iter().collect(),
-            routing_rationale: None,
-        },
-    )?;
-    // Switched attempts already have an import receipt. For a fresh stateless
-    // turn, confirm the rebuilt history only with the committed response.
-    // Do not claim a concurrent group member's intervening entries.
-    if lane.state.epoch() == core::ExecutionEpoch::initial() {
-        let synced = if committed_seq.get() == through.get() + 1 {
-            committed_seq
-        } else {
-            through
-        };
-        journal::synced(db, lane, synced)?;
-    }
-    a.emit(db, |seq| StreamDeltaEvent::TurnCompleted {
-        session_id: a.session_id.clone(),
-        turn_id: a.turn_id.clone(),
-        bot_id: t.bot_id.clone(),
-        attempt_epoch: t.attempt_epoch,
-        seq,
-        committed_seq,
-        active_generation_ms,
-        output_tokens,
-        live_tok_per_sec,
-    })
 }

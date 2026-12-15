@@ -1,6 +1,7 @@
 //! The launcher owns native installations. Service routes become visible
 //! only after the single writer commits their approved endpoint and key reference.
 use super::*;
+mod evidence;
 use crate::{
     auth::{AuthGate, Session},
     platform::{Protected, SecretStore},
@@ -36,6 +37,7 @@ struct Mock {
     api: Protocol,
     address: SocketAddr,
     verified_until_ms: Option<u64>,
+    output_micro_usd_per_1m: Option<u64>,
     composer: bool,
 }
 #[derive(Deserialize)]
@@ -58,7 +60,7 @@ enum Binding {
         std::sync::atomic::AtomicBool,
     ),
     Native(NativeProfile, Option<Box<NativeModel>>),
-    Loopback(SocketAddr, Option<u64>),
+    Loopback(SocketAddr, Option<u64>, Option<u64>),
     Https(String, Uuid, u64),
 }
 pub(in crate::transport) struct Route {
@@ -110,7 +112,11 @@ impl Providers {
                     pool: m.id.to_string(),
                     composer: m.composer,
                     api: m.api.api(),
-                    binding: Binding::Loopback(m.address, m.verified_until_ms),
+                    binding: Binding::Loopback(
+                        m.address,
+                        m.verified_until_ms,
+                        m.output_micro_usd_per_1m,
+                    ),
                 });
             }
         } else {
@@ -170,10 +176,12 @@ impl Providers {
     pub(in crate::transport) fn install(&self, store: &Store) -> Result<()> {
         let providers = self.clone();
         store.db.write(move |db| {
+            let routes = providers.all();
+            context::install_tools(db, &routes)?;
             if providers.dynamic() {
-                selection::revalidate_efforts(db, &providers.all())?;
+                selection::revalidate_efforts(db, &routes)?;
             }
-            for r in providers.all() {
+            for r in routes {
                 let name = format!("live/{}", r.id);
                 db.execute(
                     "INSERT INTO wire_drivers VALUES(?,?) ON CONFLICT(name) DO NOTHING",
@@ -236,7 +244,7 @@ impl Providers {
                 gate.consume(session, scope, Op::Run, run)?;
                 return Ok(Transport::Native(install));
             }
-            Binding::Loopback(address, _) => {
+            Binding::Loopback(address, ..) => {
                 guard.extend_from_slice(b"fixture-only-canary");
                 HttpBinding::loopback(r.api, *address)
             }
@@ -323,6 +331,7 @@ impl NativeProfile {
         let frozen = match self.agent {
             Agent::Codex => hex_agent::live::Installation::codex(),
             Agent::Agy => hex_agent::live::Installation::agy(),
+            Agent::Claude | Agent::Gemini => return Err(Error::Rpc(ErrorCode::Unsupported)),
             _ => return Err(Error::Denied),
         }
         .map_err(|_| Error::Denied)?;
@@ -349,6 +358,7 @@ impl Providers {
         key: [u8; 32],
         profile: NativeProfile,
         proof: Option<&CliEvidence<'_>>,
+        evidence: Evidence,
     ) -> Result<Self> {
         let install = profile.verify()?;
         let (model, selection) = if let Some(proof) = proof {
@@ -388,7 +398,7 @@ impl Providers {
             gate,
             session,
             vault: None,
-            evidence: Default::default(),
+            evidence: Arc::new(evidence),
             routes: std::sync::RwLock::new(vec![Arc::new(Route {
                 id: BackendId::new(profile.id.to_string()),
                 model,
@@ -401,17 +411,26 @@ impl Providers {
     }
 }
 impl Route {
+    fn verified_at(&self, at: SafeU64) -> bool {
+        matches!(&self.binding,Binding::Service(v,_,Some(_),_) if v.enabled && matches!(&v.test_state,
+            ServiceTestState::Verified{checked_at_ms,model_id,verified_until_ms,..}
+            if model_id==&self.model && *checked_at_ms<=at && at<*verified_until_ms
+                && verified_until_ms.get()-checked_at_ms.get()<=300_000))
+    }
     pub(super) fn local_service(&self) -> bool {
         matches!(self.binding, Binding::Service(_, _, None, _))
     }
     pub(super) fn service_access(&self) -> Result<()> {
+        self.service_access_at(now()?)
+    }
+    fn service_access_at(&self, at: SafeU64) -> Result<()> {
         match &self.binding {
             Binding::Service(v, _, None, _) => {
                 HttpBinding::local_no_key(self.api, &v.endpoint_display)
                     .map_err(|_| Error::Denied)?;
                 Ok(())
             }
-            Binding::Service(_, _, Some(_), _) => Err(Error::Denied),
+            Binding::Service(_, _, Some(_), _) => require(self.verified_at(at)),
             _ => Ok(()),
         }
     }
@@ -420,11 +439,12 @@ impl Route {
         db: &Connection,
         model: &str,
         background: bool,
+        at: SafeU64,
     ) -> Result<()> {
-        if let Binding::Service(v, _, _, _) = &self.binding {
-            self.service_access()?;
+        if let Binding::Service(v, _, key, _) = &self.binding {
+            self.service_access_at(at)?;
             require(self.model == model && (!background || self.composer))?;
-            services::verify_local(db, v, &self.id, model, background)?;
+            services::verify_service(db, v, &self.id, model, background, *key, at)?;
         }
         Ok(())
     }
@@ -447,6 +467,13 @@ impl Route {
                 Ready::Ready,
                 core::ProtocolAxis::Unknown,
             )),
+            Binding::Service(_, _, Some(_), _) if now().is_ok_and(|at| self.verified_at(at)) => {
+                Ok((
+                    Auth::Authenticated,
+                    Ready::Ready,
+                    core::ProtocolAxis::Unknown,
+                ))
+            }
             Binding::Service(v, _, Some(_), _) => {
                 let auth = match v.test_state {
                     // A public catalog is not evidence of inference access.
@@ -551,6 +578,9 @@ impl Providers {
 }
 
 impl Providers {
+    pub(in crate::transport::wire) fn evidence(&self) -> Option<&Evidence> {
+        self.0.as_ref().map(|p| p.evidence.as_ref())
+    }
     pub(super) fn registry(&self) -> Option<&admission::Registry> {
         self.0.as_ref().map(|p| &p.registry)
     }
@@ -561,7 +591,7 @@ impl Providers {
                 json(&("service", &v.id, v.rev, &v.endpoint_display, key))?
             }
             Binding::Https(url, key, until) => json(&("https", url, key, until))?,
-            Binding::Loopback(addr, until) => json(&("fixture", addr, until))?,
+            Binding::Loopback(addr, until, rate) => json(&("fixture", addr, until, rate))?,
             Binding::Native(p, _) => json(&("native", p.pin, &p.approved_version))?,
         };
         let data = json(&(descriptor, &r.model, &r.pool, r.composer, r.api as u8))?;
@@ -572,7 +602,7 @@ impl Providers {
         match &r.binding {
             Binding::Service(..) => r.service_access(),
             Binding::Https(_, _, until) => require(now()?.get() < *until),
-            Binding::Loopback(_, Some(until)) => {
+            Binding::Loopback(_, Some(until), _) => {
                 let current = match self.0.as_ref().and_then(|p| p.controls.as_ref()) {
                     Some(c) => c.clock.load(std::sync::atomic::Ordering::SeqCst),
                     None => now()?.get(),
@@ -618,6 +648,7 @@ impl Providers {
             .filter(|p| p.vault.is_some())
             .ok_or(Error::Denied)?;
         let mut next = services::routes(&tx, &policy.evidence)?;
+        context::install_tools(&tx, &next)?;
         let mut routes = policy.routes.write().map_err(|_| Error::Denied)?;
         for old in routes.iter() {
             if let Some(new) = next

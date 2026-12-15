@@ -187,10 +187,9 @@ impl Kernel {
         &self,
         route: &turns::providers::Route,
     ) -> Result<Option<QuotaSnapshot>> {
-        if let Some(sample) = self
-            .telemetry
-            .fresh_subscription(uuid::Uuid::parse_str(&route.pool).map_err(|_| Error::Invalid)?)?
-        {
+        let pool = uuid::Uuid::parse_str(&route.pool).map_err(|_| Error::Invalid)?;
+        self.telemetry.refresh_subscription(pool)?;
+        if let Some(sample) = self.telemetry.fresh_subscription(pool)? {
             let reset_at_ms = sample.reset_ms.map(safe).transpose()?;
             return Ok(Some(QuotaSnapshot {
                 backend_id: route.id.clone(),

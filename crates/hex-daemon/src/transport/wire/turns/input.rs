@@ -1,0 +1,397 @@
+//! Privileged resources never enter a client command or the durable lane record.
+use super::*;
+use crate::platform::Agent;
+use hex_agent::Attachment;
+use std::{
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::PathBuf,
+    sync::Arc,
+};
+
+#[derive(Default)]
+pub(super) struct InputData {
+    admission: Option<String>,
+    pub advice: Option<context::routing::Advice>,
+    pub bots: Vec<Bot>,
+    pub scope: Option<WorkspaceScopeId>,
+    pub resources: Arc<Resources>,
+}
+
+#[derive(Default)]
+pub(super) struct Resources {
+    pub host: Option<Arc<context::TurnHost>>,
+    pub root: Option<Root>,
+    pub items: Vec<Attachment>,
+    images: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct Root {
+    path: PathBuf,
+    generation: String,
+    fingerprint: String,
+}
+
+impl Root {
+    fn load(k: &Kernel, s: &Session, id: &SessionId, scope: &WorkspaceScopeId) -> Result<Self> {
+        let owner = k.owner(s, Some(id.clone()), Some(scope.clone()))?;
+        let mut paths = k.skill_paths(&owner)?;
+        require(paths.len() == 1)?;
+        let path = paths.pop().ok_or(Error::Denied)?;
+        let fingerprint = workspace::fingerprint(&path)?;
+        Ok(Self {
+            path,
+            generation: owner.generation.ok_or(Error::Denied)?,
+            fingerprint,
+        })
+    }
+    pub fn check(&self, db: &Connection, scope: &WorkspaceScopeId) -> Result<()> {
+        require(workspace::selected(
+            db,
+            scope,
+            &self.generation,
+            &self.fingerprint,
+        )?)
+    }
+    pub fn prepare(&self, store: &Store, session: &SessionId) -> Result<CheckedRoot> {
+        require(self.path.canonicalize()? == self.path)?;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC)
+            .open(&self.path)?;
+        let meta = dir.metadata()?;
+        require(workspace::directory_fingerprint(&self.path, &meta)? == self.fingerprint)?;
+        let root = self.clone();
+        let session = session.clone();
+        store.db.call(move |db| {
+            let summary = SessionSummary::get(db, &session)?;
+            root.check(db, summary.workspace.scope_id().ok_or(Error::Denied)?)
+        })?;
+        Ok(CheckedRoot {
+            path: self.path.to_str().ok_or(Error::Denied)?.into(),
+            identity: (meta.dev(), meta.ino()),
+            _dir: dir,
+        })
+    }
+}
+
+pub(super) struct CheckedRoot {
+    path: String,
+    identity: (u64, u64),
+    // Pin the inode until the native attempt finishes, including ACP follow-ups.
+    _dir: std::fs::File,
+}
+impl CheckedRoot {
+    pub fn path(&self) -> Result<&str> {
+        let meta = std::fs::symlink_metadata(&self.path)?;
+        require(meta.is_dir() && (meta.dev(), meta.ino()) == self.identity)?;
+        Ok(&self.path)
+    }
+}
+
+pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
+    k.gate.application(s)?;
+    let C::SendMessage {
+        session_id,
+        attachments,
+        attachment_tokens,
+        text,
+        mentions,
+        reply_target,
+        ..
+    } = &c
+    else {
+        return super::approval::resolve(k, s, c);
+    };
+    valid(
+        !text.trim().is_empty()
+            && text.len() <= 16384
+            && !attachments
+                .iter()
+                .any(|a| matches!(a, MessageAttachment::StagedAsset { .. })),
+    )?;
+    k.principal(s)?;
+    let admission = if start::demo_command(text) {
+        None
+    } else {
+        let id = session_id.clone();
+        let providers = k.providers.clone();
+        let reply = reply_target.clone();
+        let mentions = mentions.clone();
+        let has_tokens = !attachment_tokens.is_empty();
+        k.store.db.call(move |db| {
+            let session = SessionSummary::get(db, &id)?;
+            workspace::check(db, &session)?;
+            start::preflight(
+                db,
+                &session,
+                &providers,
+                &mentions,
+                reply.as_ref(),
+                has_tokens,
+            )
+        })?
+    };
+    let result = submit(k, s, c, admission.clone());
+    // Failed dispatch rolls back the transfer to Active along with the user message.
+    if result.is_err()
+        && let Some(id) = admission
+    {
+        k.store.db.call(move |db| start::release(db, &id))?;
+    }
+    result
+}
+
+fn submit(k: &Kernel, s: &Session, mut c: C, admission: Option<String>) -> Result<A> {
+    let C::SendMessage {
+        session_id,
+        attachments,
+        attachment_tokens,
+        ..
+    } = &mut c
+    else {
+        return Err(Error::Invalid);
+    };
+    let mut resources = Resources {
+        host: Some(k.turn_host.clone()),
+        ..Default::default()
+    };
+    resources.redeem(
+        k,
+        s,
+        session_id,
+        attachments,
+        std::mem::take(attachment_tokens),
+    )?;
+    context::refresh_mcp(k, s, session_id)?;
+    let advice = context::routing::prepare(k, &c)?;
+    let C::SendMessage {
+        session_id,
+        mentions,
+        reply_target,
+        ..
+    } = &c
+    else {
+        return Err(Error::Invalid);
+    };
+    let (scope, bots) = w3_bots::check_host(
+        k,
+        s,
+        session_id,
+        mentions,
+        reply_target.clone(),
+        advice.clone(),
+    )?;
+    if let Some(scope) = &scope
+        && k.providers.all().iter().any(|r| r.native().is_some())
+    {
+        resources.root = Some(Root::load(k, s, session_id, scope)?);
+    }
+    k.turns.submit(
+        c,
+        Some(Box::new(InputData {
+            admission,
+            advice,
+            bots,
+            scope,
+            resources: Arc::new(resources),
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    tree: Vec<String>,
+    folder_truncated: bool,
+}
+
+impl Resources {
+    fn redeem(
+        &mut self,
+        k: &Kernel,
+        s: &Session,
+        id: &SessionId,
+        refs: &mut Vec<MessageAttachment>,
+        tokens: Vec<AttachmentToken>,
+    ) -> Result<()> {
+        valid(
+            tokens.len() + refs.len() <= 20
+                && tokens
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == tokens.len(),
+        )?;
+        let owner = k.media_owner(s)?;
+        let mut total = 0;
+        let mut text = 0;
+        for token in tokens {
+            let (asset, bytes) = k.assets.consume_for_delivery(owner, id, &token)?;
+            let MessageAttachment::StagedAsset {
+                asset_kind,
+                byte_len,
+                ..
+            } = &asset
+            else {
+                return Err(Error::Invalid);
+            };
+            valid(json(&asset)?.len() < 1024)?;
+            total += byte_len.get().max(bytes.len() as u64);
+            valid(total <= 20 * 1024 * 1024)?;
+            if *asset_kind != AttachmentKind::Image {
+                text += bytes.len();
+                valid(text <= 32768)?;
+            }
+            self.items.push(match asset_kind {
+                AttachmentKind::Image => {
+                    self.images += 1;
+                    valid(self.images <= 10)?;
+                    Attachment::Image {
+                        mime: "image/png".into(),
+                        bytes,
+                    }
+                }
+                AttachmentKind::Document => {
+                    let doc =
+                        String::from_utf8(bytes).map_err(|_| Error::Rpc(ErrorCode::Unsupported))?;
+                    valid(
+                        !doc.trim().is_empty()
+                            && !doc
+                                .chars()
+                                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
+                    )?;
+                    core::SecretRedactor::new()
+                        .inspect(&doc)
+                        .map_err(|_| Error::Denied)?;
+                    Attachment::Text(doc)
+                }
+                AttachmentKind::Folder => {
+                    let m: Manifest = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+                    Attachment::Folder {
+                        entries: m
+                            .tree
+                            .into_iter()
+                            .map(|p| p.trim_end_matches('/').into())
+                            .collect(),
+                        truncated: m.folder_truncated,
+                    }
+                }
+            });
+            refs.push(asset);
+        }
+        Ok(())
+    }
+    pub fn check(&self, providers: &Providers, id: &BackendId) -> Result<()> {
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        let route = providers
+            .route(id)
+            .ok_or(Error::Rpc(ErrorCode::Unsupported))?;
+        self.check_at(providers, &route, now()?)
+    }
+
+    pub fn check_at(
+        &self,
+        providers: &Providers,
+        route: &providers::Route,
+        at: SafeU64,
+    ) -> Result<()> {
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        if route.native() == Some(Agent::Agy)
+            || (self.images > 0 && !providers.vision_at(route, at)?)
+        {
+            return Err(Error::Rpc(ErrorCode::Unsupported));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn dispatch(
+    db: &Connection,
+    lanes: &mut Lanes,
+    c: C,
+    providers: &Providers,
+    data: InputData,
+) -> Result<A> {
+    let C::SendMessage {
+        session_id,
+        text,
+        attachments,
+        mentions,
+        override_backend_id,
+        override_model_id,
+        reply_to,
+        attachment_tokens: _,
+        reply_target,
+    } = c
+    else {
+        return Err(Error::Invalid);
+    };
+    valid(!text.trim().is_empty() && text.len() <= 16384)?;
+    let mut s = SessionSummary::get(db, &session_id)?;
+    workspace::check(db, &s)?;
+    if let Some(scope) = s.workspace.scope_id() {
+        admission::check_bind(db, scope)?;
+    }
+    if active(db, &session_id)?
+        .iter()
+        .any(|t| t.state == TurnState::PausedUnknownSideEffect)
+    {
+        return Err(Error::OutcomeUnknown);
+    }
+    require(!s.is_running && lanes.len() < 64)?;
+
+    let context::routing::Route { bots, rationale } = context::routing::route(
+        db,
+        &s,
+        &mentions,
+        reply_target.as_ref(),
+        data.advice.as_ref(),
+    )?;
+    require(s.workspace.scope_id() == data.scope.as_ref() && bots.len() == data.bots.len())?;
+    if let Some(root) = &data.resources.root {
+        root.check(db, data.scope.as_ref().ok_or(Error::Denied)?)?;
+    }
+    valid(!bots.is_empty() && lanes.len() + bots.len() <= 64)?;
+    if let Some(id) = &data.admission {
+        start::release(db, id)?;
+    }
+    s.is_running = true;
+    let reply_to = w3_work::reply(db, &s, reply_to)?;
+    let user_entry_seq = sessions::append(
+        db,
+        &mut s,
+        TimelineEntryKind::UserMessage {
+            text: text.clone(),
+            attachments,
+            mentions,
+            reply_to,
+        },
+    )?;
+    let mut dispatched_turn_ids = vec![];
+    for (i, bot_id) in bots.iter().enumerate() {
+        let bot = Bot::get(db, bot_id)?;
+        require(bot == data.bots[i])?;
+        let mut lane = Lane::start(
+            db,
+            &s,
+            bot,
+            text.clone(),
+            (override_backend_id.clone(), override_model_id.clone()),
+            (data.resources.clone(), rationale.clone()),
+            providers,
+        )?;
+        lane.fault = i == 0 && text.trim() == "/demo 429";
+        let id = lane.active.turn_id.clone();
+        lanes.insert(id.clone(), lane);
+        dispatched_turn_ids.push(id);
+    }
+    Ok(A::MessageAccepted {
+        session_id,
+        user_entry_seq,
+        dispatched_turn_ids,
+    })
+}

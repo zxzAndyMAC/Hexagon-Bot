@@ -57,6 +57,27 @@ impl AssetStore {
         session: &SessionId,
         token: &AttachmentToken,
     ) -> Result<(MessageAttachment, Option<ModelImage>)> {
+        let (asset, bytes) = self.consume_for_delivery(owner, session, token)?;
+        let model = matches!(
+            asset,
+            MessageAttachment::StagedAsset {
+                asset_kind: AttachmentKind::Image,
+                ..
+            }
+        )
+        .then_some(ModelImage {
+            bytes,
+            mime_type: "image/png",
+        });
+        Ok((asset, model))
+    }
+
+    pub(crate) fn consume_for_delivery(
+        &self,
+        owner: Owner,
+        session: &SessionId,
+        token: &AttachmentToken,
+    ) -> Result<(MessageAttachment, Vec<u8>)> {
         let (src, mut bytes, manifest) = self.consume(
             owner,
             token,
@@ -79,10 +100,7 @@ impl AssetStore {
             let fitted = image.fit(8000, SEND_CAP)?;
             let preview = image.fit(256, 256 * 1024)?;
             preview_hash = Some(Sha256Hex::new(files::publish(&self.previews, &preview)?));
-            model = Some(ModelImage {
-                bytes: fitted,
-                mime_type: "image/png",
-            });
+            model = Some(fitted);
         }
         let mut folder_file_count = None;
         let mut folder_truncated = false;
@@ -111,6 +129,6 @@ impl AssetStore {
         {
             return Err(Error::Invalid);
         }
-        Ok((asset, model))
+        Ok((asset, model.unwrap_or(bytes)))
     }
 }

@@ -3505,3 +3505,12 @@ mod w3_services;
 mod w3_work;
 #[path = "wire/wave.rs"]
 mod wave;
+
+#[path = "wire/p2_a.rs"]
+mod p2_a;
+#[path = "wire/p2_b.rs"]
+mod p2_b;
+#[path = "wire/p2_c.rs"]
+mod p2_c;
+#[path = "wire/p2_d.rs"]
+mod p2_d;
