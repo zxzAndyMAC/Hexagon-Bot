@@ -125,6 +125,9 @@ pub mod group_tasks;
 pub mod markdown_export;
 pub mod privacy_shield;
 pub mod condenser;
+pub mod guardian_triage;
+pub mod lock_hierarchy;
+pub mod mcp_compaction;
 pub mod patch_engine;
 pub mod steer_policy;
 
@@ -310,4 +313,20 @@ pub use patch_engine::{
 pub use steer_policy::{
     ACP_STEER_GRACE_MS, MAX_AUTO_STEER_DEPTH, SteerAction, SteerCapability, SteerEvalInput,
     SteerRejectReason, TurnSteerPhase, UnattendedGuardInput, evaluate_steer,
+};
+pub use guardian_triage::{
+    GuardianPermissionMode, GuardianRiskClass, GuardianTriageDecision, GuardianVerdict,
+    MAX_GUARDIAN_SUMMARY_BYTES, triage_tool_action,
+};
+pub use lock_hierarchy::{
+    AssertAscending, CheckoutMutex, CommonDirMutex, DeletionMutex, LOCK_LEVEL_CHECKOUT,
+    LOCK_LEVEL_COMMON_DIR, LOCK_LEVEL_DELETION, LOCK_LEVEL_TURN_START, LOCK_LEVEL_WORKTREE_LEASE,
+    LockOrderError, LockToken, OrderedGuard, OrderedMutex, OrderedMutexGuard, OrderedRwLock,
+    OrderedRwLockReadGuard, OrderedRwLockWriteGuard, TurnStartMutex, WorktreeLeaseMutex,
+    held_lock_levels,
+};
+pub use mcp_compaction::{
+    CompactedMcpToolSpec, MAX_MCP_TOOL_SPEC_BYTES, MAX_MCP_TOTAL_EXPOSURE_BYTES,
+    MAX_SESSION_ANCHORED_MCP_TOOLS, MCP_TOOL_SEARCH_DEFAULT_LIMIT, RawMcpToolSpec,
+    compact_mcp_tool_spec, rank_mcp_tools, requires_mcp_lazy_search,
 };

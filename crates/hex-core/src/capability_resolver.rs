@@ -12,6 +12,12 @@
 
 use std::collections::BTreeMap;
 
+pub use crate::mcp_compaction::{
+    CompactedMcpToolSpec, MAX_MCP_TOOL_SPEC_BYTES, MAX_MCP_TOTAL_EXPOSURE_BYTES,
+    MAX_SESSION_ANCHORED_MCP_TOOLS, MCP_TOOL_SEARCH_DEFAULT_LIMIT, RawMcpToolSpec,
+    compact_mcp_tool_spec, rank_mcp_tools, requires_mcp_lazy_search,
+};
+
 /// Token threshold strictly above which MCP lazy-load recommendation activates (`> 4_000`).
 pub const MCP_LAZY_LOAD_THRESHOLD_TOKENS: u64 = 4_000;
 
