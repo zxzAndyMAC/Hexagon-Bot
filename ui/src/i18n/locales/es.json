@@ -977,7 +977,24 @@
     "emptyDesc": "Los cambios de código del turno activo aparecerán aquí con reversión en un clic.",
     "openInIde": "Abrir en IDE",
     "revertCheckpoint": "Revertir punto de control",
-    "revertedToast": "Se revirtieron {{count}} archivo(s)"
+    "revertedToast": "Se revirtieron {{count}} archivo(s)",
+    "revertHunk": "Revertir bloque",
+    "hunkRevertedToast": "Bloque revertido en {{path}}",
+    "hunkRevertConflict": "El archivo cambió manualmente; se actualizó el diff más reciente",
+    "revertHunkDisabledRunning": "Espera a que termine el turno activo antes de revertir un bloque",
+    "revertHunkDisabledNoCheckpoint": "No hay punto de control disponible para este diff",
+    "revertHunkDisabledNoSha": "Falta el resumen del archivo; actualiza el diff primero",
+    "addLineComment": "Añadir comentario de línea",
+    "addLineCommentAria": "Añadir comentario en {{path}} línea {{line}}",
+    "commentPlaceholder": "Escribe un comentario de revisión para adjuntar al próximo mensaje…",
+    "addCommentSubmit": "Adjuntar comentario",
+    "removeAnnotationAria": "Eliminar comentario en {{path}} línea {{line}}",
+    "annotationEmptyError": "El comentario no puede estar vacío",
+    "annotationTooLongError": "El comentario supera {{maxBytes}} bytes UTF-8",
+    "annotationLimitError": "Hasta {{max}} comentarios de diff por mensaje",
+    "annotationInvalidPathError": "Ruta relativa de archivo no válida para la anotación",
+    "annotationInvalidLineError": "Rango de líneas no válido para la anotación",
+    "annotationInvalidCharsError": "El comentario contiene caracteres de control no admitidos"
   },
   "group": {
     "memberCount": "{{count}} miembros",
@@ -1286,7 +1303,17 @@
     "interruptSteer": "Interrumpir y dirigir",
     "restoreDraft": "Restaurar borrador guardado",
     "stashDraft": "Guardar borrador",
-    "swapStashDraft": "Intercambiar borrador"
+    "swapStashDraft": "Intercambiar borrador",
+    "liveSteer": "Dirigir",
+    "interruptAndRequeue": "Interrumpir y reencolar",
+    "interruptTurn": "Interrumpir",
+    "steerInjectedBadge": "Indicación inyectada en el turno activo",
+    "steerQueuedBadge": "En cola para ejecutarse tras el turno activo",
+    "steerInterruptedBadge": "Turno interrumpido y mensaje reencolado",
+    "steerUnknownNotice": "Enviado, estado desconocido: confirma antes de reenviar",
+    "steerSlashForbidden": "Los comandos con barra no se pueden usar para dirección en vivo",
+    "steerTooLarge": "El texto supera el límite de {{maxBytes}} bytes",
+    "steerTooManyAttachments": "Máximo {{max}} adjuntos por dirección en vivo"
   },
   "permissions": {
     "kind": {

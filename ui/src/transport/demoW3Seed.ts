@@ -3,6 +3,7 @@
 // 5h/7d quota windows, keep awake state, backend update metadata, look-around suggestions,
 // authoritative NeedsYou entries, workspace files with deterministic SHA-256 hex, and turn diffs.
 import type {
+  AgentBackendStatus,
   BackendUpdateInfo,
   CanonicalSessionSnapshot,
   ConnectorView,
@@ -15,6 +16,7 @@ import type {
   QuotaWindow,
   ServiceView,
   SessionId,
+  SteerCapability,
   TurnDiffSnapshot,
   WorkspaceScope,
 } from '@hexagon/protocol-ts'
@@ -472,21 +474,22 @@ export function makeDemoWorkspaceFiles(): DemoWorkspaceFile[] {
 export function makeDemoTurnDiff(sessionId: string, now: number): TurnDiffSnapshot {
   return {
     session_id: sessionId,
-    turn_id: null,
+    turn_id: 'turn-demo-diff-1',
     checkpoint_available: true,
     total_added_lines: 4,
-    total_removed_lines: 1,
+    total_removed_lines: 2,
     generated_at_ms: now,
     files: [
       {
         relative_path: 'src/transport/client.ts',
         added_lines: 4,
-        removed_lines: 1,
+        removed_lines: 2,
         binary: false,
+        current_sha256: demoSha256Hex('demo-diff:src/transport/client.ts:v1'),
         hunks: [
           {
             hunk_id: 'hunk-1',
-            header: '@@ -1,3 +1,6 @@',
+            header: '@@ -1,3 +1,5 @@',
             lines: [
               { kind: 'context', old_line: 1, new_line: 1, text: '// Typed transport contract' },
               { kind: 'removed', old_line: 2, new_line: null, text: 'export const PROTOCOL_READY = false' },
@@ -494,9 +497,35 @@ export function makeDemoTurnDiff(sessionId: string, now: number): TurnDiffSnapsh
               { kind: 'added', old_line: null, new_line: 3, text: 'export const WAVE_VERSION = 3' },
             ],
           },
+          {
+            hunk_id: 'hunk-2',
+            header: '@@ -12,2 +14,4 @@',
+            lines: [
+              { kind: 'context', old_line: 12, new_line: 14, text: 'export const DEFAULT_TIMEOUT_MS = 10_000' },
+              { kind: 'removed', old_line: 13, new_line: null, text: 'export const STEER_ENABLED = false' },
+              { kind: 'added', old_line: null, new_line: 15, text: 'export const STEER_ENABLED = true' },
+              { kind: 'added', old_line: null, new_line: 16, text: 'export const DIFF_ANNOTATIONS = true' },
+            ],
+          },
         ],
       },
     ],
+  }
+}
+
+const DEMO_STEER_CAPABILITY_BY_BACKEND: Record<string, SteerCapability> = {
+  'anthropic-api': 'active_tool_boundary',
+  'codex-acp': 'overlapping_prompt',
+  'claude-code': 'cancel_and_requeue',
+  'gemini-cli': 'cancel_and_requeue',
+  'opencode-cli': 'unsupported',
+}
+
+export function applyDemoSteerCapabilityDefaults(backends: AgentBackendStatus[]): void {
+  for (const backend of backends) {
+    if (backend.steer_capability === undefined) {
+      backend.steer_capability = DEMO_STEER_CAPABILITY_BY_BACKEND[backend.backend_id] ?? 'unsupported'
+    }
   }
 }
 

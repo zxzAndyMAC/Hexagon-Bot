@@ -3,6 +3,7 @@
 import { create } from 'zustand'
 import {
   MAX_BROWSER_FRAME_CHUNK_BYTES,
+  MAX_DIFF_ANNOTATIONS_PER_MESSAGE,
   MEMORY_UNDO_WINDOW_MS,
   type ActionId as ProtocolActionId,
   type AgentBackendStatus,
@@ -528,7 +529,7 @@ export interface AppState extends ThemeSlice, W3Slice {
     mentions?: BotId[],
     opts?: { isolateComposer?: boolean },
   ) => Promise<boolean>
-  cancelActiveTurn: (sessionId: SessionId) => Promise<void>
+  cancelActiveTurn: (sessionId: SessionId) => Promise<boolean>
   switchTurnBackend: (
     sessionId: SessionId,
     botId: BotId,
@@ -1299,7 +1300,8 @@ export const useAppStore = create<AppState>((set, get) => {
       prevClient.setWorkspaceBoundHandler(null)
       unbindDesktopClientEventHandlers(prevClient)
       get().clearInFlightSessionRefreshes()
-      get().clearQueueDispatchGuards()
+      get().resetComposerQueueTransient()
+      get().resetWorkbenchTransient()
       get().revokeAllMediaUrls()
       await get().unsubscribeGroupTasks()
       get().resetGroupTasksTransient()
@@ -1636,7 +1638,8 @@ export const useAppStore = create<AppState>((set, get) => {
       client.setWorkspaceBoundHandler(null)
       unbindDesktopClientEventHandlers(client)
       get().clearInFlightSessionRefreshes()
-      get().clearQueueDispatchGuards()
+      get().resetComposerQueueTransient()
+      get().resetWorkbenchTransient()
       get().revokeAllMediaUrls()
       await client.dispose().catch(() => {})
     },
@@ -3277,6 +3280,7 @@ export const useAppStore = create<AppState>((set, get) => {
     const attachments = isolateComposer ? [] : (state.attachmentsBySession[sessionId] ?? [])
     const richAttachments = isolateComposer ? [] : (state.richAttachmentsBySession[sessionId] ?? [])
     const replyTo = isolateComposer ? null : (state.replyToBySession[sessionId] ?? null)
+    const pendingDiffAnnotations = isolateComposer ? [] : (state.pendingDiffAnnotationsBySession[sessionId] ?? [])
     const attachmentTokens = richAttachments
       .map((att) => att.attachmentToken)
       .filter((tok): tok is string => Boolean(tok))
@@ -3315,6 +3319,7 @@ export const useAppStore = create<AppState>((set, get) => {
         attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: [] },
         richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: [] },
         replyToBySession: { ...s.replyToBySession, [sessionId]: null },
+        pendingDiffAnnotationsBySession: { ...s.pendingDiffAnnotationsBySession, [sessionId]: [] },
         sessionErrors: { ...s.sessionErrors, [sessionId]: null },
       }))
     } else {
@@ -3333,6 +3338,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ...(replyTo ? { reply_to: replyTo } : {}),
         ...(attachmentTokens.length > 0 ? { attachment_tokens: attachmentTokens } : {}),
         ...(wireReplyTarget ? { reply_target: wireReplyTarget } : {}),
+        ...(pendingDiffAnnotations.length > 0 ? { diff_annotations: pendingDiffAnnotations.map((a) => a.ref) } : {}),
       })
       if (res.op === 'message_accepted') {
         if (text.trim()) {
@@ -3382,6 +3388,15 @@ export const useAppStore = create<AppState>((set, get) => {
           attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: attachments },
           richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: richAttachments },
           replyToBySession: { ...s.replyToBySession, [sessionId]: replyTo },
+          pendingDiffAnnotationsBySession: {
+            ...s.pendingDiffAnnotationsBySession,
+            [sessionId]: [
+              ...pendingDiffAnnotations,
+              ...(s.pendingDiffAnnotationsBySession[sessionId] ?? []).filter(
+                (x) => !pendingDiffAnnotations.some((p) => p.id === x.id),
+              ),
+            ].slice(0, MAX_DIFF_ANNOTATIONS_PER_MESSAGE),
+          },
           sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
         }))
       } else {
@@ -3395,12 +3410,14 @@ export const useAppStore = create<AppState>((set, get) => {
 
   cancelActiveTurn: async (sessionId) => {
     const live = get().liveTurns[sessionId]
-    if (!live) return
+    if (!live) return true
     try {
       await get().client.command({ op: 'cancel_turn', session_id: sessionId, turn_id: live.turn_id })
+      return true
     } catch (err) {
       const error = normalizeProtocolError(err)
       pushErrorToast(error)
+      return false
     }
   },
 
@@ -3517,6 +3534,8 @@ export const useAppStore = create<AppState>((set, get) => {
           liveTurns: { ...s.liveTurns, [sessionId]: fresh },
           sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: true } : x)),
         }))
+        get().dismissSteerOutcome(sessionId)
+        get().clearCompletedWhileSteering(sessionId)
         break
       }
 
@@ -3588,6 +3607,10 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'turn_completed': {
+        const blockedByInFlightDispatch = get().isQueueDispatchInFlight(sessionId)
+        if (blockedByInFlightDispatch) {
+          get().markTurnCompletedWhileSteering(sessionId, delta.turn_id)
+        }
         set((s) => {
           const nextLive = { ...s.liveTurns }
           delete nextLive[sessionId]
@@ -3601,6 +3624,7 @@ export const useAppStore = create<AppState>((set, get) => {
           .finally(() => {
             // D42-1 / B1: Auto-relay next queued message once active turn completes, guarded against concurrent steer/relay.
             if (
+              !blockedByInFlightDispatch &&
               (get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0 &&
               !get().liveTurns[sessionId] &&
               !get().isQueueDispatchInFlight(sessionId)
@@ -3612,6 +3636,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'turn_failed': {
+        get().clearCompletedWhileSteering(sessionId)
         set((s) => {
           const nextLive = { ...s.liveTurns }
           delete nextLive[sessionId]
@@ -3628,6 +3653,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'turn_cancelled': {
+        get().clearCompletedWhileSteering(sessionId)
         set((s) => {
           const nextLive = { ...s.liveTurns }
           delete nextLive[sessionId]
@@ -3636,6 +3662,11 @@ export const useAppStore = create<AppState>((set, get) => {
             sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: false } : x)),
           }
         })
+        break
+      }
+
+      case 'turn_steered': {
+        get().recordTurnSteeredEvent(delta)
         break
       }
     }

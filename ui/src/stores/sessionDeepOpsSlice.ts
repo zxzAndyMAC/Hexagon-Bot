@@ -205,6 +205,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
           let nextActiveId: SessionId | null = null
           let wasActive = false
           writePersistedDraft(sessionId, '')
+          get().clearCompletedWhileSteering(sessionId)
           set((s) => {
             const remaining = s.sessions.filter((x) => x.session_id !== sessionId)
             wasActive = s.activeSessionId === sessionId
@@ -232,6 +233,16 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
             delete permissionModeBySession[sessionId]
             const queuedMessagesBySession = { ...s.queuedMessagesBySession }
             delete queuedMessagesBySession[sessionId]
+            const lastSteerOutcomeBySession = { ...s.lastSteerOutcomeBySession }
+            delete lastSteerOutcomeBySession[sessionId]
+            const steeringInFlightBySession = { ...s.steeringInFlightBySession }
+            delete steeringInFlightBySession[sessionId]
+            const pendingDiffAnnotationsBySession = { ...s.pendingDiffAnnotationsBySession }
+            delete pendingDiffAnnotationsBySession[sessionId]
+            const revertingHunkBySession = { ...s.revertingHunkBySession }
+            delete revertingHunkBySession[sessionId]
+            const turnDiffBySession = { ...s.turnDiffBySession }
+            delete turnDiffBySession[sessionId]
             const stashedDraftBySession = { ...s.stashedDraftBySession }
             delete stashedDraftBySession[sessionId]
             const workspacePolicyBySession = { ...s.workspacePolicyBySession }
@@ -260,6 +271,11 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
               replyToBySession,
               permissionModeBySession,
               queuedMessagesBySession,
+              lastSteerOutcomeBySession,
+              steeringInFlightBySession,
+              pendingDiffAnnotationsBySession,
+              revertingHunkBySession,
+              turnDiffBySession,
               stashedDraftBySession,
               workspacePolicyBySession,
               workspacePolicyLoadingBySession,

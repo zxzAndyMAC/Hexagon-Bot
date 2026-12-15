@@ -4,12 +4,15 @@ import {
   MAX_MEDIA_CHUNK_BYTES,
   MAX_TOOL_STEPS_PER_TURN,
   MIN_TOOL_STEPS_PER_TURN,
+  type AgentBackendStatus,
   type AppSettings,
   type AttachmentToken,
+  type BackendId,
   type Bot,
   type CanonicalSessionSnapshot,
   type CommandRequest,
   type CommandResponse,
+  type DiffAnnotationRef,
   type Group,
   type HandoffCapsule,
   type McpServerSummary,
@@ -23,8 +26,14 @@ import {
   type SessionSummary,
   type Sha256Hex,
   type SkillManifestSummary,
+  type SteerCapability,
+  type SteerDisposition,
+  type StreamPayload,
+  type StreamTopic,
+  type TurnDiffSnapshot,
 } from '@hexagon/protocol-ts'
-import { applyDemoPromptCacheDefaults, demoSha256Hex } from './demoW3Seed'
+import { applyDemoPromptCacheDefaults, applyDemoSteerCapabilityDefaults, demoSha256Hex } from './demoW3Seed'
+import { DemoW33aController } from './demoW33a'
 import {
   demoConsumeComposerTokens,
   demoPasteComposerImage,
@@ -49,6 +58,8 @@ import {
 
 export interface DemoW3HostContext {
   sessions: Map<SessionId, CanonicalSessionSnapshot>
+  backends: AgentBackendStatus[]
+  turnDiffs: Map<SessionId, TurnDiffSnapshot>
   bots: Bot[]
   groups: Group[]
   services: ServiceView[]
@@ -59,6 +70,8 @@ export interface DemoW3HostContext {
   nextId: (prefix: string) => string
   nowMs: () => number
   requireSession: (id: SessionId) => CanonicalSessionSnapshot
+  emit: (predicate: (topic: StreamTopic) => boolean, payload: StreamPayload) => void
+  nextStreamSeq: () => number
   bytesToBase64: (bytes: Uint8Array) => string
   demoPngBytes: Uint8Array
 }
@@ -75,12 +88,38 @@ export class DemoW3Controller {
   private avatarBlobs = new Map<Sha256Hex, { mimeType: string; bytes: Uint8Array }>()
   private previewBlobs = new Map<Sha256Hex, { mimeType: string; bytes: Uint8Array }>()
   private readonly host: DemoW3HostContext
+  public readonly w33a: DemoW33aController
 
   constructor(host: DemoW3HostContext) {
     this.host = host
     applyDemoPromptCacheDefaults(host.sessions)
+    applyDemoSteerCapabilityDefaults(host.backends)
+    this.w33a = new DemoW33aController({
+      backends: host.backends,
+      turnDiffs: host.turnDiffs,
+      nowMs: host.nowMs,
+      requireSession: host.requireSession,
+      emit: host.emit,
+      nextStreamSeq: host.nextStreamSeq,
+    })
     const seedPreviewHash = demoSha256Hex('demo-preview-png')
     this.previewBlobs.set(seedPreviewHash, { mimeType: 'image/png', bytes: host.demoPngBytes })
+  }
+
+  setBackendSteerCapability(backendId: BackendId, capability: SteerCapability): void {
+    this.w33a.setBackendSteerCapability(backendId, capability)
+  }
+
+  setNextSteerDisposition(disposition: SteerDisposition | null, reason: string | null = null): void {
+    this.w33a.setNextSteerDisposition(disposition, reason)
+  }
+
+  mutateTurnDiffFileSha(sessionId: SessionId, relPath: string, newSha?: Sha256Hex): Sha256Hex {
+    return this.w33a.mutateTurnDiffFileSha(sessionId, relPath, newSha)
+  }
+
+  recordSentDiffAnnotations(sessionId: SessionId, annotations: DiffAnnotationRef[]): void {
+    this.w33a.recordSentDiffAnnotations(sessionId, annotations)
   }
 
   private tokenHost(): DemoShellTokenHost {
@@ -534,7 +573,7 @@ export class DemoW3Controller {
       }
 
       default:
-        return null
+        return this.w33a.handleCommand(req)
     }
   }
 

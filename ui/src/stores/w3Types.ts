@@ -19,6 +19,7 @@ import type {
   ConnectorKind,
   ConnectorView,
   CredentialEnrollmentChallenge,
+  DiffAnnotationRef,
   Group,
   KeepAwakeMode,
   KeepAwakeState,
@@ -60,6 +61,8 @@ import type {
   SkillManifestSummary,
   SkillScope,
   SlashCommandSummary,
+  SteerDisposition,
+  StreamDeltaEvent,
   ToolApprovalId,
   ToolApprovalResolution,
   TurnDiffSnapshot,
@@ -128,6 +131,19 @@ export interface QueuedComposerMessage {
   createdAtMs: number
 }
 
+export interface SteerOutcomeRecord {
+  turnId: TurnId
+  disposition: SteerDisposition
+  preview: string
+  reason: string | null
+  updatedAtMs: number
+}
+
+export interface PendingDiffAnnotation {
+  id: string
+  ref: DiffAnnotationRef
+}
+
 export interface W3SliceHost {
   client: HexClient
   bots: Bot[]
@@ -159,7 +175,7 @@ export interface W3SliceHost {
     mentions?: BotId[],
     opts?: { isolateComposer?: boolean },
   ) => Promise<boolean>
-  cancelActiveTurn: (sessionId: SessionId) => Promise<void>
+  cancelActiveTurn: (sessionId: SessionId) => Promise<boolean>
   refreshWorktrees: (workspaceScopeId: WorkspaceScopeId) => Promise<WorktreeSummary[]>
   refreshMcpServers: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<void>
   refreshSkills: (workspaceScopeId?: WorkspaceScopeId | null, botId?: BotId | null) => Promise<void>
@@ -266,6 +282,8 @@ export interface WorkbenchSlice {
   ideJumpTarget: { path: string; line: number; nonce: number } | null
   workbenchTabs: WorkbenchTab[]
   activeWorkbenchTabId: string | null
+  revertingHunkBySession: Record<SessionId, string | null>
+  pendingDiffAnnotationsBySession: Record<SessionId, PendingDiffAnnotation[]>
 
   setReplyTo: (sessionId: SessionId, ref: ReplyReference | null) => void
   addRichAttachments: (sessionId: SessionId, items: RichComposerAttachment[]) => void
@@ -282,6 +300,20 @@ export interface WorkbenchSlice {
   setIdeActivePath: (relPath: string | null) => void
   loadTurnDiff: (sessionId: SessionId, turnId?: TurnId | null) => Promise<TurnDiffSnapshot | null>
   revertTurnCheckpoint: (sessionId: SessionId, turnId: TurnId) => Promise<boolean>
+  revertTurnHunk: (
+    sessionId: SessionId,
+    turnId: TurnId,
+    relPath: string,
+    hunkIndex: number,
+    expectedSha256: Sha256Hex,
+  ) => Promise<'reverted' | 'conflict' | 'failed'>
+  addDiffAnnotation: (
+    sessionId: SessionId,
+    ref: DiffAnnotationRef,
+  ) => { ok: true; item: PendingDiffAnnotation } | { ok: false; errorKey: string }
+  removeDiffAnnotation: (sessionId: SessionId, id: string) => void
+  clearDiffAnnotations: (sessionId: SessionId) => void
+  resetWorkbenchTransient: () => void
   compactSessionContext: (sessionId: SessionId, focusHint?: string | null) => Promise<boolean>
   setContextPolicy: (sessionId: SessionId, autoCompactThresholdPct?: number | null, workingBudgetTokens?: SafeU64 | null) => Promise<boolean>
   handoffSession: (sessionId: SessionId, focusHint?: string | null) => Promise<SessionSummary | null>
@@ -398,14 +430,28 @@ export interface ComposerQueueSlice {
   promptHistoryBySession: Record<SessionId, string[]>
   promptHistoryCursorBySession: Record<SessionId, number>
   stashedDraftBySession: Record<SessionId, string | null>
+  lastSteerOutcomeBySession: Record<SessionId, SteerOutcomeRecord | null>
+  steeringInFlightBySession: Record<SessionId, boolean>
 
   isQueueDispatchInFlight: (sessionId: SessionId) => boolean
+  markTurnCompletedWhileSteering: (sessionId: SessionId, turnId: TurnId) => void
+  consumeCompletedWhileSteering: (sessionId: SessionId, turnId: TurnId) => boolean
+  clearCompletedWhileSteering: (sessionId: SessionId) => void
   clearQueueDispatchGuards: () => void
+  resetComposerQueueTransient: () => void
   enqueueComposerMessage: (sessionId: SessionId, text: string, mentions?: BotId[]) => QueuedComposerMessage | null
   removeQueuedMessage: (sessionId: SessionId, id: string) => void
   editQueuedMessage: (sessionId: SessionId, id: string) => string | null
   relayNextQueuedMessage: (sessionId: SessionId) => Promise<boolean>
-  interruptAndSteerQueued: (sessionId: SessionId, id: string) => Promise<boolean>
+  steerActiveTurn: (
+    sessionId: SessionId,
+    turnId: TurnId,
+    text: string,
+    opts?: { queueItemId?: string; attachmentTokens?: AttachmentToken[] },
+  ) => Promise<SteerDisposition | null>
+  interruptAndRequeueQueued: (sessionId: SessionId, id: string) => Promise<boolean>
+  recordTurnSteeredEvent: (delta: Extract<StreamDeltaEvent, { kind: 'turn_steered' }>) => void
+  dismissSteerOutcome: (sessionId: SessionId) => void
   recordSentPrompt: (sessionId: SessionId, text: string) => void
   navigatePromptHistory: (sessionId: SessionId, direction: 'up' | 'down') => string | null
   resetPromptHistoryCursor: (sessionId: SessionId) => void

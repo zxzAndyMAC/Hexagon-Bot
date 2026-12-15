@@ -1272,6 +1272,8 @@ export class DemoTransport implements HexClient {
     this.workspaceFiles = makeDemoWorkspaceFiles()
     this.w3 = new DemoW3Controller({
       sessions: this.sessions,
+      backends: this.backends,
+      turnDiffs: this.turnDiffs,
       bots: this.bots,
       groups: this.groups,
       services: this.services,
@@ -1282,6 +1284,8 @@ export class DemoTransport implements HexClient {
       nextId: (prefix) => this.nextId(prefix),
       nowMs,
       requireSession: (id) => this.requireSession(id),
+      emit: (predicate, payload) => this.emit(predicate, payload),
+      nextStreamSeq: () => ++this.streamSeq,
       bytesToBase64,
       demoPngBytes: DEMO_FRAME_PNG_BYTES,
     })
@@ -2344,6 +2348,7 @@ export class DemoTransport implements HexClient {
           req.attachment_tokens && req.attachment_tokens.length > 0
             ? this.w3.consumeComposerTokens(req.session_id, req.attachment_tokens)
             : []
+        if (req.diff_annotations?.length) this.w3.recordSentDiffAnnotations(req.session_id, req.diff_annotations)
         const committedAttachments = [...req.attachments, ...consumedStaged]
 
         const userSeq = snap.head_seq + 1

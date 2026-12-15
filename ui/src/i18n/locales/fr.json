@@ -977,7 +977,24 @@
     "emptyDesc": "Les modifications du tour actif apparaîtront ici avec retour arrière en un clic.",
     "openInIde": "Ouvrir dans l’IDE",
     "revertCheckpoint": "Revenir au point",
-    "revertedToast": "{{count}} fichier(s) restauré(s)"
+    "revertedToast": "{{count}} fichier(s) restauré(s)",
+    "revertHunk": "Annuler le bloc",
+    "hunkRevertedToast": "Bloc annulé dans {{path}}",
+    "hunkRevertConflict": "Fichier modifié manuellement — le diff le plus récent a été rechargé",
+    "revertHunkDisabledRunning": "Attendez la fin du tour actif avant d’annuler un bloc",
+    "revertHunkDisabledNoCheckpoint": "Aucun point de restauration disponible pour ce diff",
+    "revertHunkDisabledNoSha": "Empreinte du fichier indisponible — actualisez d’abord le diff",
+    "addLineComment": "Ajouter un commentaire de ligne",
+    "addLineCommentAria": "Ajouter un commentaire sur {{path}} ligne {{line}}",
+    "commentPlaceholder": "Ajoutez un commentaire de revue à joindre au prochain message…",
+    "addCommentSubmit": "Joindre le commentaire",
+    "removeAnnotationAria": "Supprimer le commentaire sur {{path}} ligne {{line}}",
+    "annotationEmptyError": "Le commentaire ne peut pas être vide",
+    "annotationTooLongError": "Le commentaire dépasse {{maxBytes}} octets UTF-8",
+    "annotationLimitError": "Jusqu’à {{max}} commentaires de diff par message",
+    "annotationInvalidPathError": "Chemin relatif invalide pour l’annotation",
+    "annotationInvalidLineError": "Plage de lignes invalide pour l’annotation",
+    "annotationInvalidCharsError": "Le commentaire contient des caractères de contrôle non pris en charge"
   },
   "group": {
     "memberCount": "{{count}} membres",
@@ -1286,7 +1303,17 @@
     "interruptSteer": "Interrompre et rediriger",
     "restoreDraft": "Restaurer le brouillon",
     "stashDraft": "Mettre de côté",
-    "swapStashDraft": "Échanger le brouillon"
+    "swapStashDraft": "Échanger le brouillon",
+    "liveSteer": "Orienter",
+    "interruptAndRequeue": "Interrompre et remettre en file",
+    "interruptTurn": "Interrompre",
+    "steerInjectedBadge": "Instruction injectée dans le tour actif",
+    "steerQueuedBadge": "En file pour exécution après le tour actif",
+    "steerInterruptedBadge": "Tour interrompu et message remis en file",
+    "steerUnknownNotice": "Envoyé, statut inconnu — confirmez avant de renvoyer",
+    "steerSlashForbidden": "Les commandes slash sont interdites en orientation en direct",
+    "steerTooLarge": "Le texte dépasse la limite de {{maxBytes}} octets",
+    "steerTooManyAttachments": "Au maximum {{max}} pièces jointes par orientation"
   },
   "permissions": {
     "kind": {

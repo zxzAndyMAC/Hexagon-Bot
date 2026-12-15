@@ -1,14 +1,90 @@
-// Right Workbench Tabs, IDE Safe Read/Write (SHA-256 CAS), Turn Diff, Reply & Attachments Slice (<= 260 lines).
+// Right Workbench Tabs, IDE Safe Read/Write (SHA-256 CAS), Turn Diff, Single-Hunk Revert & @diff-comment Slice.
+import {
+  isSafeRelativeDiffPath,
+  MAX_DIFF_ANNOTATION_COMMENT_BYTES,
+  MAX_DIFF_ANNOTATIONS_PER_MESSAGE,
+  type DiffAnnotationRef,
+} from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { normalizeProtocolError } from '@/transport'
 import { revokeAttachmentObjectUrls, revokeTrackedObjectUrl } from '@/lib/attachments'
 import { nextW3CommandId, readW3Storage, writeW3Storage } from './storage'
-import type { W3Slice, W3SliceHost, WorkbenchSlice, WorkbenchTab } from './w3Types'
+import type { PendingDiffAnnotation, W3Slice, W3SliceHost, WorkbenchSlice, WorkbenchTab } from './w3Types'
+
+const diffUtf8Encoder = new TextEncoder()
+
+export function normalizeDiffCommentText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').trim()
+}
+
+export function diffCommentUtf8Bytes(text: string): number {
+  return diffUtf8Encoder.encode(text).length
+}
+
+function hasIllegalDiffCommentControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f)) {
+      return true
+    }
+  }
+  return false
+}
+
+const SAFE_HUNK_ID_RE = /^[A-Za-z0-9._:-]+$/
+
+export function validateDiffAnnotationRef(
+  ref: DiffAnnotationRef,
+  existingCount: number,
+): { ok: true; normalized: DiffAnnotationRef } | { ok: false; errorKey: string } {
+  if (existingCount >= MAX_DIFF_ANNOTATIONS_PER_MESSAGE) {
+    return { ok: false, errorKey: 'diff.annotationLimitError' }
+  }
+  if (!isSafeRelativeDiffPath(ref.rel_path)) {
+    return { ok: false, errorKey: 'diff.annotationInvalidPathError' }
+  }
+  if (
+    !Number.isInteger(ref.start_line) ||
+    !Number.isInteger(ref.end_line) ||
+    ref.start_line < 1 ||
+    ref.end_line < ref.start_line ||
+    ref.end_line > 0xffff_ffff
+  ) {
+    return { ok: false, errorKey: 'diff.annotationInvalidLineError' }
+  }
+  const trimmed = normalizeDiffCommentText(ref.comment)
+  if (trimmed.length === 0) {
+    return { ok: false, errorKey: 'diff.annotationEmptyError' }
+  }
+  if (diffCommentUtf8Bytes(trimmed) > MAX_DIFF_ANNOTATION_COMMENT_BYTES) {
+    return { ok: false, errorKey: 'diff.annotationTooLongError' }
+  }
+  if (hasIllegalDiffCommentControlChar(trimmed)) {
+    return { ok: false, errorKey: 'diff.annotationInvalidCharsError' }
+  }
+  const rawHunkId = ref.hunk_id?.trim() ?? ''
+  const safeHunkId =
+    rawHunkId.length > 0 && diffCommentUtf8Bytes(rawHunkId) <= 128 && SAFE_HUNK_ID_RE.test(rawHunkId)
+      ? rawHunkId
+      : null
+  return {
+    ok: true,
+    normalized: {
+      rel_path: ref.rel_path,
+      ...(safeHunkId ? { hunk_id: safeHunkId } : {}),
+      side: ref.side,
+      start_line: ref.start_line,
+      end_line: ref.end_line,
+      comment: trimmed,
+    },
+  }
+}
 
 export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
 ): WorkbenchSlice {
+  let diffAnnSeq = 0
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
@@ -33,6 +109,8 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     ideJumpTarget: null,
     workbenchTabs: readW3Storage<WorkbenchTab[]>('workbenchTabs', [{ id: 'wb-browser', kind: 'browser' }]),
     activeWorkbenchTabId: readW3Storage<string | null>('activeWorkbenchTabId', 'wb-browser'),
+    revertingHunkBySession: {},
+    pendingDiffAnnotationsBySession: {},
 
     setReplyTo: (sessionId, ref) => {
       set((s) => ({ replyToBySession: { ...s.replyToBySession, [sessionId]: ref } }) as Partial<T>)
@@ -238,31 +316,122 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     setIdeActivePath: (relPath) => set({ ideActivePath: relPath } as Partial<T>),
 
     loadTurnDiff: async (sessionId, turnId = null) => {
+      const client = get().client
       try {
-        const res = await get().client.query({ op: 'get_turn_diff', session_id: sessionId, turn_id: turnId })
+        const res = await client.query({ op: 'get_turn_diff', session_id: sessionId, turn_id: turnId })
+        if (get().client !== client) return null
         if (res.op === 'turn_diff') {
           set((s) => ({ turnDiffBySession: { ...s.turnDiffBySession, [sessionId]: res.diff } }) as Partial<T>)
           return res.diff
         }
         return null
       } catch (err) {
-        notifyErr(err)
+        if (get().client === client) notifyErr(err)
         return null
       }
     },
 
     revertTurnCheckpoint: async (sessionId, turnId) => {
+      const client = get().client
       try {
-        const res = await get().client.command({ op: 'revert_turn_checkpoint', session_id: sessionId, turn_id: turnId })
+        const res = await client.command({ op: 'revert_turn_checkpoint', session_id: sessionId, turn_id: turnId })
+        if (get().client !== client) return false
         if (res.op === 'turn_checkpoint_reverted') {
           get().pushToast({ tone: 'ok', text: i18n.t('diff.revertedToast', { count: res.reverted_files.length }) })
           return true
         }
         return false
       } catch (err) {
-        notifyErr(err)
+        if (get().client === client) notifyErr(err)
         return false
       }
+    },
+
+    revertTurnHunk: async (sessionId, turnId, relPath, hunkIndex, expectedSha256) => {
+      if (get().revertingHunkBySession[sessionId]) return 'failed'
+      const client = get().client
+      const hunkKey = `${relPath}:${hunkIndex}`
+      set((s) => ({
+        revertingHunkBySession: { ...s.revertingHunkBySession, [sessionId]: hunkKey },
+      }) as Partial<T>)
+      try {
+        const res = await client.command({
+          op: 'revert_turn_hunk',
+          session_id: sessionId,
+          turn_id: turnId,
+          rel_path: relPath,
+          hunk_index: hunkIndex,
+          expected_sha256: expectedSha256,
+        })
+        if (get().client !== client) return 'failed'
+        if (res.op === 'turn_hunk_reverted') {
+          await get().loadTurnDiff(sessionId, turnId)
+          if (get().client !== client) return 'failed'
+          get().pushToast({ tone: 'ok', text: i18n.t('diff.hunkRevertedToast', { path: relPath }) })
+          return 'reverted'
+        }
+        return 'failed'
+      } catch (err) {
+        if (get().client !== client) return 'failed'
+        const pe = normalizeProtocolError(err)
+        if (pe.code === 'conflict') {
+          get().pushToast({ tone: 'err', text: i18n.t('diff.hunkRevertConflict'), code: 'conflict' })
+          await get().loadTurnDiff(sessionId, turnId)
+          return 'conflict'
+        }
+        notifyErr(pe)
+        return 'failed'
+      } finally {
+        if (get().client === client) {
+          set((s) => ({
+            revertingHunkBySession: { ...s.revertingHunkBySession, [sessionId]: null },
+          }) as Partial<T>)
+        }
+      }
+    },
+
+    addDiffAnnotation: (sessionId, ref) => {
+      const existing = get().pendingDiffAnnotationsBySession[sessionId] ?? []
+      const validated = validateDiffAnnotationRef(ref, existing.length)
+      if (!validated.ok) return validated
+      diffAnnSeq += 1
+      const item: PendingDiffAnnotation = {
+        id: `dann_${Date.now()}_${diffAnnSeq}`,
+        ref: validated.normalized,
+      }
+      set((s) => ({
+        pendingDiffAnnotationsBySession: {
+          ...s.pendingDiffAnnotationsBySession,
+          [sessionId]: [...(s.pendingDiffAnnotationsBySession[sessionId] ?? []), item],
+        },
+      }) as Partial<T>)
+      return { ok: true, item }
+    },
+
+    removeDiffAnnotation: (sessionId, id) => {
+      set((s) => ({
+        pendingDiffAnnotationsBySession: {
+          ...s.pendingDiffAnnotationsBySession,
+          [sessionId]: (s.pendingDiffAnnotationsBySession[sessionId] ?? []).filter((a) => a.id !== id),
+        },
+      }) as Partial<T>)
+    },
+
+    clearDiffAnnotations: (sessionId) => {
+      set((s) => ({
+        pendingDiffAnnotationsBySession: {
+          ...s.pendingDiffAnnotationsBySession,
+          [sessionId]: [],
+        },
+      }) as Partial<T>)
+    },
+
+    resetWorkbenchTransient: () => {
+      set({
+        revertingHunkBySession: {},
+        pendingDiffAnnotationsBySession: {},
+        turnDiffBySession: {},
+      } as Partial<T>)
     },
 
     compactSessionContext: async (sessionId, focusHint = null) => {
