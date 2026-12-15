@@ -1,21 +1,10 @@
-// W33B-UI Full-Flow Vitest Regression Suite (<= 580L, 0 React act() warnings):
-// 1. Live mode SQLite draft RPC (GetSessionDraft / SaveSessionDraft) with 0 localStorage writes + race guard
-// 2. Demo mode localStorage fallback persistence & recovery across restart (0 SaveSessionDraft RPC)
-// 3. 400ms debounce + synchronous flush on session switch + 48 KiB combined budget inline warning
-// 4. Missing draft attachment transparent alert (Re-attach / Remove / retain across text edits) + resend_token & new-token rehydration
-// 5. Approval card Guardian metadata (all 3 sources + plain-text risk note, 0 HTML injection)
-// 6. MCP lazy_search_active badge + accessible exposed_schema_bytes formatting
-// 7. setClient & deleteSession full timer / transient cleanup (0 stale client leaks)
+// W33B-UI Full-Flow Vitest Regression Suite (<= 600L, 0 React act() warnings):
+// 1-4: Live SQLite draft RPC (0 localStorage) & race guard; Demo fallback; 400ms debounce, switch flush, 48 KiB guard & switch-back preservation; missing attachment alert, resend_token & new-token rehydration
+// 5-8: Guardian approval meta; MCP lazy badge; setClient/deleteSession cleanup; single-flight SaveSessionDraft, sendMessage inFlightSave barrier & Live stashed_text preservation
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import type {
-  CommandRequest,
-  GuardianReviewSource,
-  QueryRequest,
-  SessionDraft,
-  ToolReceiptSummary,
-} from '@hexagon/protocol-ts'
+import type { CommandRequest, GuardianReviewSource, QueryRequest, SessionDraft, ToolReceiptSummary } from '@hexagon/protocol-ts'
 import { ChatComposer } from '@/components/chat/ChatComposer'
 import { RichToolReceiptCard } from '@/components/chat/RichToolReceiptCard'
 import { ConnectorsMcpSkillsTab } from '@/components/settings/ConnectorsMcpSkillsTab'
@@ -79,36 +68,18 @@ async function flushMicrotasks(ticks = 6): Promise<void> {
   }
 }
 
-function ComposerHarness({
-  sessionId,
-  onOpenFilePicker = () => {},
-}: {
-  sessionId: string
-  onOpenFilePicker?: (folder: boolean) => void
-}) {
+function ComposerHarness({ sessionId, onOpenFilePicker = () => {} }: { sessionId: string; onOpenFilePicker?: (folder: boolean) => void }) {
   const sendMessage = useAppStore((s) => s.sendMessage)
   const backends = useAppStore((s) => s.backends)
   return (
     <TooltipProvider delayDuration={0}>
       <ChatComposer
-        sessionId={sessionId}
-        mac={false}
-        isTauriMode={true}
-        liveTurnActive={false}
-        workspace={{ kind: 'unbound' }}
-        observedWorkspacePaths={[]}
-        activeGroup={null}
-        activeGroupMembers={[]}
-        activeBackend={backends[0] ?? null}
-        activeModel="claude-sonnet-4-5"
-        backendPopoverOpen={false}
-        onBackendPopoverOpenChange={() => {}}
-        onPopoverCloseAutoFocus={() => {}}
-        textareaRef={{ current: null }}
-        onOpenFilePicker={onOpenFilePicker}
-        onSend={async (txt, mentions) => { await sendMessage(sessionId, txt, mentions) }}
-        onBackendSelect={() => {}}
-        onIngestCandidates={async () => {}}
+        sessionId={sessionId} mac={false} isTauriMode={true} liveTurnActive={false}
+        workspace={{ kind: 'unbound' }} observedWorkspacePaths={[]} activeGroup={null} activeGroupMembers={[]}
+        activeBackend={backends[0] ?? null} activeModel="claude-sonnet-4-5" backendPopoverOpen={false}
+        onBackendPopoverOpenChange={() => {}} onPopoverCloseAutoFocus={() => {}} textareaRef={{ current: null }}
+        onOpenFilePicker={onOpenFilePicker} onSend={async (txt, mentions) => { await sendMessage(sessionId, txt, mentions) }}
+        onBackendSelect={() => {}} onIngestCandidates={async () => {}}
       />
     </TooltipProvider>
   )
@@ -299,6 +270,13 @@ describe('W33B-UI: Campaign 2D Daemon SQLite Draft Persistence & Live/Demo Separ
     expect(warnEl?.getAttribute('data-draft-warning-code')).toBe('combined_too_large')
     expect(useAppStore.getState().draftsBySession[sidA]).toHaveLength(30 * 1024)
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'save_session_draft')).toBe(false)
+
+    // Switch away to sidB and back to sidA -> over-budget local draft & warning MUST NOT be overwritten by stale server draft
+    await act(async () => { await useAppStore.getState().selectSession(sidB) })
+    await act(async () => { await useAppStore.getState().selectSession(sidA) })
+    expect(useAppStore.getState().draftsBySession[sidA]).toHaveLength(30 * 1024)
+    expect(useAppStore.getState().draftSaveWarningBySession[sidA]?.code).toBe('combined_too_large')
+    expect(el.querySelector('[data-slot="draft-save-warning"]')).not.toBeNull()
 
     // Trim text back inside budget -> warning clears and autosave resumes
     await act(async () => {
@@ -511,39 +489,90 @@ describe('W33B-UI: Guardian Approval Metadata, MCP Lazy Search Badge & Lifecycle
     const backing1 = new DemoTransport({ streamDelayMs: 0 })
     const live1 = createLiveClientProxy(backing1)
     const cmdSpy1 = vi.spyOn(live1, 'command')
-
-    await act(async () => {
-      await useAppStore.getState().setClient(live1)
-      await useAppStore.getState().bootstrap()
-    })
+    await act(async () => { await useAppStore.getState().setClient(live1); await useAppStore.getState().bootstrap() })
     const [s1, s2] = useAppStore.getState().sessions
-    const sid1 = s1.session_id
-    const sid2 = s2.session_id
+    const [sid1, sid2] = [s1.session_id, s2.session_id]
 
-    // Arm debounce on sid2 and delete sid2 before timer fires -> 0 save_session_draft for deleted sid2
-    await act(async () => {
-      useAppStore.getState().setSessionDraft(sid2, 'About to delete')
-    })
+    await act(async () => { useAppStore.getState().setSessionDraft(sid2, 'About to delete') })
     cmdSpy1.mockClear()
-    await act(async () => {
-      const ok = await useAppStore.getState().deleteSession(sid2)
-      expect(ok).toBe(true)
-    })
+    await act(async () => { expect(await useAppStore.getState().deleteSession(sid2)).toBe(true) })
     await act(async () => { vi.advanceTimersByTime(DRAFT_DEBOUNCE_MS + 100) })
     expect(cmdSpy1.mock.calls.some(([c]) => c.op === 'save_session_draft' && c.session_id === sid2)).toBe(false)
 
-    // Arm debounce + warning on sid1 then swap client via setClient -> 0 leaked RPC on old live1
-    await act(async () => {
-      useAppStore.getState().setSessionDraft(sid1, 'Pending before client swap')
-    })
+    await act(async () => { useAppStore.getState().setSessionDraft(sid1, 'Pending before client swap') })
     cmdSpy1.mockClear()
-    const backing2 = new DemoTransport({ streamDelayMs: 0 })
-    const live2 = createLiveClientProxy(backing2)
-    await act(async () => {
-      await useAppStore.getState().setClient(live2)
-    })
+    await act(async () => { await useAppStore.getState().setClient(createLiveClientProxy(new DemoTransport({ streamDelayMs: 0 }))) })
     await act(async () => { vi.advanceTimersByTime(DRAFT_DEBOUNCE_MS + 200) })
     expect(cmdSpy1.mock.calls.some(([c]) => c.op === 'save_session_draft')).toBe(false)
     expect(useAppStore.getState().draftSaveWarningBySession).toEqual({})
+  })
+
+  it('8. Serializes in-flight SaveSessionDraft, gates sendMessage on plain-text inFlightSave, and preserves stashed_text after Live send', async () => {
+    vi.useFakeTimers()
+    const backing = new DemoTransport({ streamDelayMs: 0 })
+    const live = createLiveClientProxy(backing)
+    let holdNextSave = false
+    let releaseSave: (() => void) | null = null
+    let inFlightSaves = 0
+    let maxConcurrentSaves = 0
+    const order: string[] = []
+    const origCmd = live.command.bind(live)
+    vi.spyOn(live, 'command').mockImplementation(async (req) => {
+      if (req.op === 'save_session_draft') {
+        inFlightSaves += 1
+        maxConcurrentSaves = Math.max(maxConcurrentSaves, inFlightSaves)
+        order.push(`save_start:${req.text}`)
+        if (holdNextSave) {
+          holdNextSave = false
+          await new Promise<void>((r) => { releaseSave = r })
+        }
+        try { return await origCmd(req) } finally { inFlightSaves -= 1; order.push(`save_end:${req.text}`) }
+      }
+      if (req.op === 'send_message') order.push(`send:${req.text}`)
+      return origCmd(req)
+    })
+
+    await act(async () => { await useAppStore.getState().setClient(live); await useAppStore.getState().bootstrap() })
+    const [sA, sB] = useAppStore.getState().sessions
+    const [sidA, sidB] = [sA.session_id, sB.session_id]
+
+    // 1) Serialized single-flight: edit v1 (held) + edit v2 & flush -> max 1 concurrent save; release triggers follow-up v2
+    holdNextSave = true
+    await act(async () => { useAppStore.getState().setSessionDraft(sidA, 'v1') })
+    await act(async () => { vi.advanceTimersByTime(DRAFT_DEBOUNCE_MS) })
+    expect(inFlightSaves).toBe(1)
+    await act(async () => {
+      useAppStore.getState().setSessionDraft(sidA, 'v2')
+      void useAppStore.getState().flushPendingDraftSave(sidA)
+    })
+    expect(maxConcurrentSaves).toBe(1)
+    await act(async () => { releaseSave?.(); releaseSave = null })
+    await flushMicrotasks()
+    expect(maxConcurrentSaves).toBe(1)
+    expect(order).toContain('save_end:v2')
+
+    // 2) sendMessage barrier waits for in-flight plain-text SaveSessionDraft before dispatching send_message
+    order.length = 0
+    holdNextSave = true
+    await act(async () => { useAppStore.getState().setSessionDraft(sidA, 'v3-before-send') })
+    await act(async () => { vi.advanceTimersByTime(DRAFT_DEBOUNCE_MS) })
+    const sendPromise = useAppStore.getState().sendMessage(sidA)
+    await flushMicrotasks()
+    expect(order).toEqual(['save_start:v3-before-send'])
+    await act(async () => { releaseSave?.(); releaseSave = null; expect(await sendPromise).toBe(true) })
+    expect(order).toEqual(['save_start:v3-before-send', 'save_end:v3-before-send', 'send:v3-before-send'])
+
+    // 3) Live send preserves remaining stashed_text in daemon SQLite across session switch round-trip
+    await act(async () => {
+      useAppStore.getState().setSessionDraft(sidA, 'Keep stashed across send')
+      useAppStore.getState().toggleStashDraft(sidA)
+      useAppStore.getState().setSessionDraft(sidA, 'Main outgoing message')
+    })
+    await act(async () => { expect(await useAppStore.getState().sendMessage(sidA)).toBe(true) })
+    await act(async () => { vi.advanceTimersByTime(DRAFT_DEBOUNCE_MS) })
+    await flushMicrotasks()
+    await act(async () => { await useAppStore.getState().selectSession(sidB); await useAppStore.getState().selectSession(sidA) })
+    expect(useAppStore.getState().draftsBySession[sidA]).toBe('')
+    expect(useAppStore.getState().stashedDraftBySession[sidA]).toBe('Keep stashed across send')
   })
 })

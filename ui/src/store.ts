@@ -1238,6 +1238,7 @@ export const useAppStore = create<AppState>((set, get) => {
   liveTurns: {},
   sessionErrors: {},
   draftsBySession: initialClient.mode === 'demo' ? readPersistedDrafts() : {},
+  stashedDraftBySession: initialClient.mode === 'demo' ? readPersistedStashedDrafts() : {},
   pastedSnippetsBySession: {},
   attachmentsBySession: {},
   overrideBackendBySession: {},

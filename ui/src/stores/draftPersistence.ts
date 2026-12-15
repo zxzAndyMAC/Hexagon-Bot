@@ -1,5 +1,6 @@
 // Wave 3.3B Campaign 2D: Daemon SQLite draft persistence (`GetSessionDraft` / `SaveSessionDraft`)
-// with 400ms debounce, sync flush on session switch, 48 KiB budget guard, token rehydration, and Live/Demo split.
+// with 400ms debounce, single-flight serialization, sync flush on session switch, 48 KiB budget guard,
+// token rehydration without resurrecting deleted items, stashed-text preservation on send, and Live/Demo split.
 import {
   isValidSha256Hex, MAX_SESSION_DRAFT_ATTACHMENTS, MAX_SESSION_DRAFT_COMBINED_BYTES,
   MAX_SESSION_DRAFT_STASHED_BYTES, MAX_SESSION_DRAFT_TEXT_BYTES, MAX_SESSION_DRAFT_TOKEN_BYTES,
@@ -21,6 +22,15 @@ export function hasIllegalDraftControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i)
     if ((code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) || (code >= 0x7f && code <= 0x9f)) return true
+  }
+  return false
+}
+
+function hasInvalidTokenChar(tok: string): boolean {
+  if (/\s/.test(tok)) return true
+  for (let i = 0; i < tok.length; i += 1) {
+    const code = tok.charCodeAt(i)
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true
   }
   return false
 }
@@ -82,7 +92,7 @@ export function validateDraftForSave(
   if (stashedBytes > MAX_SESSION_DRAFT_STASHED_BYTES) return { code: 'stashed_too_large', messageKey: 'composerDraft.stashedTooLargeWarning', maxBytes: MAX_SESSION_DRAFT_STASHED_BYTES }
   if (textBytes + stashedBytes > MAX_SESSION_DRAFT_COMBINED_BYTES) return { code: 'combined_too_large', messageKey: 'composerDraft.combinedTooLargeWarning', maxBytes: MAX_SESSION_DRAFT_COMBINED_BYTES }
   if (tokens.length + retained.length > MAX_SESSION_DRAFT_ATTACHMENTS) return { code: 'too_many_attachments', messageKey: 'composerDraft.tooManyAttachmentsWarning', maxAttachments: MAX_SESSION_DRAFT_ATTACHMENTS }
-  if (tokens.some((tok) => tok.trim().length === 0 || draftUtf8Bytes(tok) > MAX_SESSION_DRAFT_TOKEN_BYTES || hasIllegalDraftControlChar(tok))) {
+  if (tokens.some((tok) => tok.length === 0 || draftUtf8Bytes(tok) > MAX_SESSION_DRAFT_TOKEN_BYTES || hasInvalidTokenChar(tok))) {
     return { code: 'invalid_control_chars', messageKey: 'composerDraft.invalidControlCharsWarning' }
   }
   return null
@@ -97,9 +107,12 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
   const hydrationSeq = new Map<SessionId, number>()
   const inFlightSave = new Map<SessionId, Promise<void>>()
   const inFlightTokenSave = new Map<SessionId, Promise<void>>()
+  const resaveQueued = new Set<SessionId>()
+  const sessionEpoch = new Map<SessionId, number>()
 
   const clearTimer = (sid: SessionId) => { const t = timers.get(sid); if (t !== undefined) { clearTimeout(t); timers.delete(sid) } }
   const bumpDirty = (sid: SessionId) => { dirtyGen.set(sid, (dirtyGen.get(sid) ?? 0) + 1) }
+  const bumpEpoch = (sid: SessionId) => { sessionEpoch.set(sid, (sessionEpoch.get(sid) ?? 0) + 1) }
   const setWarning = (sid: SessionId, warning: DraftSaveWarning | null) => {
     const cur = get().draftSaveWarningBySession[sid] ?? null
     if (cur?.code === warning?.code && cur?.messageKey === warning?.messageKey) return
@@ -118,9 +131,16 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     clearTimer(sid)
     const client = get().client
     if (client.mode === 'demo') return Promise.resolve()
+    const existing = inFlightSave.get(sid)
+    if (existing) {
+      resaveQueued.add(sid)
+      return existing
+    }
     const { text, stashedText, retainedAttachmentIds, newAttachmentTokens, warning } = readDraft(sid)
     if (warning) { setWarning(sid, warning); return Promise.resolve() }
     setWarning(sid, null)
+    const epochAtStart = sessionEpoch.get(sid) ?? 0
+    const retainedAtSend = new Set(retainedAttachmentIds)
     const cmd: Extract<CommandRequest, { op: 'save_session_draft' }> = {
       op: 'save_session_draft',
       session_id: sid,
@@ -135,19 +155,23 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     const run = (async () => {
       try {
         const res = await cmdPromise
-        if (get().client !== client || res.op !== 'session_draft_saved' || consumed.size === 0 || res.cleared) return
+        if (get().client !== client || (sessionEpoch.get(sid) ?? 0) !== epochAtStart || res.op !== 'session_draft_saved' || consumed.size === 0 || res.cleared) return
         const draftRes = await client.query({ op: 'get_session_draft', session_id: sid })
-        if (get().client !== client || draftRes.op !== 'session_draft') return
+        if (get().client !== client || (sessionEpoch.get(sid) ?? 0) !== epochAtStart || draftRes.op !== 'session_draft') return
         const hydrated = (draftRes.draft?.attachments ?? []).map(mapSessionDraftAttachmentToRich)
         set((s) => {
-          const extra = (s.richAttachmentsBySession[sid] ?? []).filter(
-            (a) => !a.persistedAttachmentId && (!a.attachmentToken || !consumed.has(a.attachmentToken)),
-          )
-          return { richAttachmentsBySession: { ...s.richAttachmentsBySession, [sid]: [...hydrated, ...extra] } } as Partial<T>
+          const cur = s.richAttachmentsBySession[sid] ?? []
+          const presentIds = new Set(cur.map((a) => a.persistedAttachmentId).filter((id): id is string => Boolean(id)))
+          const kept = hydrated.filter((h) => !h.persistedAttachmentId || !retainedAtSend.has(h.persistedAttachmentId) || presentIds.has(h.persistedAttachmentId))
+          const extra = cur.filter((a) => !a.persistedAttachmentId && (!a.attachmentToken || !consumed.has(a.attachmentToken)))
+          return { richAttachmentsBySession: { ...s.richAttachmentsBySession, [sid]: [...kept, ...extra] } } as Partial<T>
         })
       } catch { /* non-fatal autosave error; preserve local draft */ } finally {
         if (task && inFlightSave.get(sid) === task) inFlightSave.delete(sid)
         if (task && inFlightTokenSave.get(sid) === task) inFlightTokenSave.delete(sid)
+        if (get().client === client && (sessionEpoch.get(sid) ?? 0) === epochAtStart && resaveQueued.delete(sid)) {
+          void dispatchSave(sid)
+        }
       }
     })()
     task = run
@@ -166,7 +190,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     bumpDirty(sid)
     const { warning } = readDraft(sid)
     clearTimer(sid)
-    if (warning) { setWarning(sid, warning); return }
+    if (warning) { resaveQueued.delete(sid); setWarning(sid, warning); return }
     setWarning(sid, null)
     timers.set(sid, setTimeout(() => { void dispatchSave(sid) }, DRAFT_DEBOUNCE_MS))
   }
@@ -174,16 +198,22 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
   return {
     hydrateSessionDraft: async (sid: SessionId) => {
       const client = get().client
-      if (client.mode === 'demo' || timers.has(sid)) return
+      if (client.mode === 'demo' || timers.has(sid) || resaveQueued.has(sid) || Boolean(get().draftSaveWarningBySession[sid])) return
       const seq = (hydrationSeq.get(sid) ?? 0) + 1
       hydrationSeq.set(sid, seq)
       const startDirty = dirtyGen.get(sid) ?? 0
       const pending = inFlightSave.get(sid)
       if (pending) await pending.catch(() => {})
-      if (get().client !== client || hydrationSeq.get(sid) !== seq || (dirtyGen.get(sid) ?? 0) !== startDirty) return
+      if (
+        get().client !== client || hydrationSeq.get(sid) !== seq || (dirtyGen.get(sid) ?? 0) !== startDirty ||
+        timers.has(sid) || resaveQueued.has(sid) || Boolean(get().draftSaveWarningBySession[sid])
+      ) return
       try {
         const res = await client.query({ op: 'get_session_draft', session_id: sid })
-        if (get().client !== client || hydrationSeq.get(sid) !== seq || (dirtyGen.get(sid) ?? 0) !== startDirty || res.op !== 'session_draft') return
+        if (
+          get().client !== client || hydrationSeq.get(sid) !== seq || (dirtyGen.get(sid) ?? 0) !== startDirty ||
+          timers.has(sid) || resaveQueued.has(sid) || Boolean(get().draftSaveWarningBySession[sid]) || res.op !== 'session_draft'
+        ) return
         const draft = res.draft ?? null
         revokeAttachmentObjectUrls(get().richAttachmentsBySession[sid])
         set((s) => ({
@@ -198,23 +228,32 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     flushPendingDraftSave: (sid: SessionId) => (get().client.mode === 'demo' || !timers.has(sid) ? Promise.resolve() : dispatchSave(sid)),
     prepareSessionDraftForSend: async (sid: SessionId) => {
       clearTimer(sid)
+      resaveQueued.delete(sid)
       if (get().client.mode === 'demo') return
       bumpDirty(sid)
-      const pendingToken = inFlightTokenSave.get(sid)
-      if (pendingToken) await pendingToken.catch(() => {})
+      while (inFlightSave.has(sid)) {
+        resaveQueued.delete(sid)
+        await inFlightSave.get(sid)?.catch(() => {})
+      }
     },
     onSessionDraftSendOptimisticClear: (sid: SessionId) => {
-      clearTimer(sid)
+      clearTimer(sid); resaveQueued.delete(sid); bumpEpoch(sid)
       if (get().client.mode === 'demo') writePersistedDraft(sid, '')
       else setWarning(sid, null)
     },
-    onSessionDraftSendAccepted: (sid: SessionId) => { clearTimer(sid); setWarning(sid, null) },
+    onSessionDraftSendAccepted: (sid: SessionId) => {
+      clearTimer(sid); resaveQueued.delete(sid); bumpEpoch(sid); setWarning(sid, null)
+      if (get().client.mode !== 'demo' && (get().stashedDraftBySession[sid] ?? '').length > 0) {
+        onSessionDraftMutated(sid, 'stash')
+      }
+    },
     onSessionDraftSendFailed: (sid: SessionId, restoredDraft: string) => {
       if (get().client.mode === 'demo') writePersistedDraft(sid, restoredDraft)
       else onSessionDraftMutated(sid, 'text')
     },
     clearSessionDraftPersistence: (sid: SessionId) => {
-      clearTimer(sid); dirtyGen.delete(sid); hydrationSeq.delete(sid); inFlightSave.delete(sid); inFlightTokenSave.delete(sid); setWarning(sid, null)
+      clearTimer(sid); resaveQueued.delete(sid); bumpEpoch(sid); dirtyGen.delete(sid); hydrationSeq.delete(sid)
+      inFlightSave.delete(sid); inFlightTokenSave.delete(sid); setWarning(sid, null)
       if (get().client.mode === 'demo') {
         writePersistedDraft(sid, '')
         const stashed = readPersistedStashedDrafts()
@@ -222,13 +261,14 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       }
     },
     migrateSessionDraftPersistence: (fromSid: SessionId, toSid: SessionId, carriedDraft: string) => {
-      clearTimer(fromSid); dirtyGen.delete(fromSid); hydrationSeq.delete(fromSid); setWarning(fromSid, null)
+      clearTimer(fromSid); resaveQueued.delete(fromSid); bumpEpoch(fromSid); dirtyGen.delete(fromSid); hydrationSeq.delete(fromSid); setWarning(fromSid, null)
       if (get().client.mode === 'demo') { writePersistedDraft(fromSid, ''); if (carriedDraft) writePersistedDraft(toSid, carriedDraft) }
       else if (carriedDraft) onSessionDraftMutated(toSid, 'text')
     },
     resetDraftPersistenceTransient: () => {
       for (const t of timers.values()) clearTimeout(t)
       timers.clear(); dirtyGen.clear(); hydrationSeq.clear(); inFlightSave.clear(); inFlightTokenSave.clear()
+      resaveQueued.clear(); sessionEpoch.clear()
       set({ draftSaveWarningBySession: {} } as Partial<T>)
     },
   }

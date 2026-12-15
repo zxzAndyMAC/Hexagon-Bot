@@ -14,11 +14,10 @@ import {
   type TurnId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { isTauriRuntime, normalizeProtocolError } from '@/transport'
+import { normalizeProtocolError } from '@/transport'
 import {
   createDraftPersistenceHandlers,
   readPersistedDrafts,
-  readPersistedStashedDrafts,
   writePersistedDraft,
 } from './draftPersistence'
 import { readW3Storage, writeW3Storage } from './storage'
@@ -51,7 +50,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     queuedMessagesBySession: {},
     promptHistoryBySession: readW3Storage<Record<SessionId, string[]>>(PROMPT_HISTORY_KEY, {}),
     promptHistoryCursorBySession: {},
-    stashedDraftBySession: isTauriRuntime() ? {} : readPersistedStashedDrafts(),
+    stashedDraftBySession: {},
     draftSaveWarningBySession: {},
     lastSteerOutcomeBySession: {},
     steeringInFlightBySession: {},
