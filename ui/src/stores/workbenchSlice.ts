@@ -13,6 +13,10 @@ import type { PendingDiffAnnotation, W3Slice, W3SliceHost, WorkbenchSlice, Workb
 
 const diffUtf8Encoder = new TextEncoder()
 
+export function normalizeDiffCommentText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').trim()
+}
+
 export function diffCommentUtf8Bytes(text: string): number {
   return diffUtf8Encoder.encode(text).length
 }
@@ -26,6 +30,8 @@ function hasIllegalDiffCommentControlChar(text: string): boolean {
   }
   return false
 }
+
+const SAFE_HUNK_ID_RE = /^[A-Za-z0-9._:-]+$/
 
 export function validateDiffAnnotationRef(
   ref: DiffAnnotationRef,
@@ -41,11 +47,12 @@ export function validateDiffAnnotationRef(
     !Number.isInteger(ref.start_line) ||
     !Number.isInteger(ref.end_line) ||
     ref.start_line < 1 ||
-    ref.end_line < ref.start_line
+    ref.end_line < ref.start_line ||
+    ref.end_line > 0xffff_ffff
   ) {
     return { ok: false, errorKey: 'diff.annotationInvalidLineError' }
   }
-  const trimmed = ref.comment.trim()
+  const trimmed = normalizeDiffCommentText(ref.comment)
   if (trimmed.length === 0) {
     return { ok: false, errorKey: 'diff.annotationEmptyError' }
   }
@@ -55,11 +62,16 @@ export function validateDiffAnnotationRef(
   if (hasIllegalDiffCommentControlChar(trimmed)) {
     return { ok: false, errorKey: 'diff.annotationInvalidCharsError' }
   }
+  const rawHunkId = ref.hunk_id?.trim() ?? ''
+  const safeHunkId =
+    rawHunkId.length > 0 && diffCommentUtf8Bytes(rawHunkId) <= 128 && SAFE_HUNK_ID_RE.test(rawHunkId)
+      ? rawHunkId
+      : null
   return {
     ok: true,
     normalized: {
       rel_path: ref.rel_path,
-      ...(ref.hunk_id ? { hunk_id: ref.hunk_id } : {}),
+      ...(safeHunkId ? { hunk_id: safeHunkId } : {}),
       side: ref.side,
       start_line: ref.start_line,
       end_line: ref.end_line,
@@ -97,7 +109,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     ideJumpTarget: null,
     workbenchTabs: readW3Storage<WorkbenchTab[]>('workbenchTabs', [{ id: 'wb-browser', kind: 'browser' }]),
     activeWorkbenchTabId: readW3Storage<string | null>('activeWorkbenchTabId', 'wb-browser'),
-    revertingHunkKey: null,
+    revertingHunkBySession: {},
     pendingDiffAnnotationsBySession: {},
 
     setReplyTo: (sessionId, ref) => {
@@ -336,10 +348,12 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     },
 
     revertTurnHunk: async (sessionId, turnId, relPath, hunkIndex, expectedSha256) => {
-      if (get().revertingHunkKey !== null) return 'failed'
+      if (get().revertingHunkBySession[sessionId]) return 'failed'
       const client = get().client
       const hunkKey = `${relPath}:${hunkIndex}`
-      set({ revertingHunkKey: hunkKey } as Partial<T>)
+      set((s) => ({
+        revertingHunkBySession: { ...s.revertingHunkBySession, [sessionId]: hunkKey },
+      }) as Partial<T>)
       try {
         const res = await client.command({
           op: 'revert_turn_hunk',
@@ -369,7 +383,9 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         return 'failed'
       } finally {
         if (get().client === client) {
-          set({ revertingHunkKey: null } as Partial<T>)
+          set((s) => ({
+            revertingHunkBySession: { ...s.revertingHunkBySession, [sessionId]: null },
+          }) as Partial<T>)
         }
       }
     },
@@ -412,7 +428,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
 
     resetWorkbenchTransient: () => {
       set({
-        revertingHunkKey: null,
+        revertingHunkBySession: {},
         pendingDiffAnnotationsBySession: {},
         turnDiffBySession: {},
       } as Partial<T>)

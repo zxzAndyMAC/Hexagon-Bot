@@ -17,7 +17,9 @@ export function DiffWorkbenchPane() {
   const isLiveTurnRunning = useAppStore((s) =>
     s.activeSessionId ? Boolean(s.liveTurns[s.activeSessionId]) : false,
   )
-  const revertingHunkKey = useAppStore((s) => s.revertingHunkKey)
+  const revertingHunkKey = useAppStore((s) =>
+    s.activeSessionId ? s.revertingHunkBySession[s.activeSessionId] ?? null : null,
+  )
   const pendingAnnotations = useAppStore((s) =>
     s.activeSessionId ? s.pendingDiffAnnotationsBySession[s.activeSessionId] ?? EMPTY_ANNOTATIONS : EMPTY_ANNOTATIONS,
   )

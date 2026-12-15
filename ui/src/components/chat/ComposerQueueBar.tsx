@@ -46,7 +46,7 @@ export function ComposerQueueBar({
     steerCapability === 'active_tool_boundary' || steerCapability === 'overlapping_prompt'
   const supportsCancelAndRequeue = steerCapability === 'cancel_and_requeue'
 
-  if (!showQueue && !showStash && !showOutcome && !isStreaming) return null
+  if (!showQueue && !showStash && !showOutcome) return null
 
   const outcomeDotTone =
     lastSteerOutcome?.disposition === 'injected'
@@ -164,8 +164,9 @@ export function ComposerQueueBar({
                       aria-label={t('composerQueue.editItem')}
                       title={t('composerQueue.editItem')}
                       data-queued-edit={item.id}
+                      disabled={steerInFlight}
                       onClick={() => onEdit(item.id)}
-                      className="hx-focus inline-flex size-6 cursor-pointer items-center justify-center rounded text-ink-3 hover:bg-hover hover:text-ink"
+                      className="hx-focus inline-flex size-6 cursor-pointer items-center justify-center rounded text-ink-3 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40"
                     >
                       <Pencil className="size-3" />
                     </button>
@@ -174,8 +175,9 @@ export function ComposerQueueBar({
                       aria-label={t('common.remove')}
                       title={t('common.remove')}
                       data-queued-delete={item.id}
+                      disabled={steerInFlight}
                       onClick={() => onRemove(item.id)}
-                      className="hx-focus inline-flex size-6 cursor-pointer items-center justify-center rounded text-ink-3 hover:bg-hover hover:text-red-ink"
+                      className="hx-focus inline-flex size-6 cursor-pointer items-center justify-center rounded text-ink-3 hover:bg-hover hover:text-red-ink disabled:cursor-default disabled:opacity-40"
                     >
                       <Trash2 className="size-3" />
                     </button>
@@ -187,36 +189,23 @@ export function ComposerQueueBar({
         </div>
       )}
 
-      {(showStash || (!showQueue && isStreaming)) && (
-        <div className="flex items-center justify-end gap-1.5">
-          {!showQueue && isStreaming && (
-            <Button
-              size="xs"
-              variant="ghost"
-              data-steer-interrupt-btn
-              onClick={onInterrupt}
-            >
-              <Square className="size-2.5 fill-current" />
-              {t('composerQueue.interruptTurn')}
-            </Button>
-          )}
-          {showStash && (
-            <button
-              type="button"
-              data-composer-stash-btn
-              onClick={onToggleStash}
-              className="hx-focus inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-surface px-2.5 py-1 text-[11px] text-ink-2 shadow-[var(--shadow-card)] transition-colors hover:bg-hover hover:text-ink"
-            >
-              {hasDraft ? <Bookmark className="size-3" /> : <ArchiveRestore className="size-3" />}
-              <span>
-                {hasDraft
-                  ? hasStashedDraft
-                    ? t('composerQueue.swapStashDraft')
-                    : t('composerQueue.stashDraft')
-                  : t('composerQueue.restoreDraft')}
-              </span>
-            </button>
-          )}
+      {showStash && (
+        <div className="flex items-center justify-end">
+          <button
+            type="button"
+            data-composer-stash-btn
+            onClick={onToggleStash}
+            className="hx-focus inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-surface px-2.5 py-1 text-[11px] text-ink-2 shadow-[var(--shadow-card)] transition-colors hover:bg-hover hover:text-ink"
+          >
+            {hasDraft ? <Bookmark className="size-3" /> : <ArchiveRestore className="size-3" />}
+            <span>
+              {hasDraft
+                ? hasStashedDraft
+                  ? t('composerQueue.swapStashDraft')
+                  : t('composerQueue.stashDraft')
+                : t('composerQueue.restoreDraft')}
+            </span>
+          </button>
         </div>
       )}
     </div>

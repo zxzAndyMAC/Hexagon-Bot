@@ -13,7 +13,7 @@ import {
   type Sha256Hex,
   type TurnId,
 } from '@hexagon/protocol-ts'
-import { diffCommentUtf8Bytes } from '@/stores/workbenchSlice'
+import { diffCommentUtf8Bytes, normalizeDiffCommentText } from '@/stores/workbenchSlice'
 import type { PendingDiffAnnotation } from '@/stores/w3Types'
 import { Button } from '@/components/ui/button'
 
@@ -75,7 +75,7 @@ export function DiffHunkBlock({
         ? t('diff.revertHunkDisabledNoSha')
         : t('diff.revertHunk')
 
-  const commentBytes = diffCommentUtf8Bytes(commentText.trim())
+  const commentBytes = diffCommentUtf8Bytes(normalizeDiffCommentText(commentText))
   const isOverBytes = commentBytes > MAX_DIFF_ANNOTATION_COMMENT_BYTES
   const isAtLimit = totalPendingCount >= MAX_DIFF_ANNOTATIONS_PER_MESSAGE
   const activeErrorMessage = isAtLimit
@@ -198,6 +198,15 @@ export function DiffHunkBlock({
                   e.preventDefault()
                   handleSubmit()
                 }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    e.nativeEvent.stopPropagation?.()
+                    e.nativeEvent.stopImmediatePropagation?.()
+                    closeForm()
+                  }
+                }}
                 className="mx-3 my-1.5 flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset p-2 font-sans text-[12px] text-ink ring-1 ring-line-soft"
               >
                 <div className="flex items-center justify-between gap-2 text-[11px] text-ink-3">
@@ -228,12 +237,6 @@ export function DiffHunkBlock({
                     if (submitErrorKey) setSubmitErrorKey(null)
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      closeForm()
-                      return
-                    }
                     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                       e.preventDefault()
                       handleSubmit()

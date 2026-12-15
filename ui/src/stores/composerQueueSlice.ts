@@ -61,7 +61,8 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     lastSteerOutcomeBySession: {},
     steeringInFlightBySession: {},
 
-    isQueueDispatchInFlight: (sessionId: SessionId) => inFlightQueueDispatch.has(sessionId),
+    isQueueDispatchInFlight: (sessionId: SessionId) =>
+      inFlightQueueDispatch.has(sessionId) || Boolean(get().steeringInFlightBySession[sessionId]),
 
     clearQueueDispatchGuards: () => {
       inFlightQueueDispatch.clear()
@@ -119,7 +120,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     },
 
     relayNextQueuedMessage: async (sessionId: SessionId) => {
-      if (inFlightQueueDispatch.has(sessionId)) return false
+      if (inFlightQueueDispatch.has(sessionId) || get().steeringInFlightBySession[sessionId]) return false
       const list = get().queuedMessagesBySession[sessionId] ?? []
       if (list.length === 0) return false
       const [head, ...rest] = list
@@ -156,7 +157,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       text: string,
       opts?: { queueItemId?: string; attachmentTokens?: AttachmentToken[] },
     ): Promise<SteerDisposition | null> => {
-      if (get().steeringInFlightBySession[sessionId]) return null
+      if (get().steeringInFlightBySession[sessionId] || inFlightQueueDispatch.has(sessionId)) return null
       const trimmed = text.trim()
       if (!trimmed) return null
       if (trimmed.startsWith('/')) {
@@ -180,6 +181,8 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       }
 
       const client = get().client
+      inFlightQueueDispatch.add(sessionId)
+      let resolvedDisposition: SteerDisposition | null = null
       set((s) => ({
         steeringInFlightBySession: { ...s.steeringInFlightBySession, [sessionId]: true },
       }) as Partial<T>)
@@ -195,6 +198,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         if (get().client !== client) return null
         if (res.op !== 'turn_steered') return null
 
+        resolvedDisposition = res.disposition
         const outcome: SteerOutcomeRecord = {
           turnId: res.turn_id,
           disposition: res.disposition,
@@ -227,25 +231,39 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
               }
             : {}),
         }) as Partial<T>)
-        return res.disposition
       } catch (err) {
-        if (get().client !== client) return null
-        const pe = normalizeProtocolError(err)
-        if (pe.code !== 'user_cancelled') {
-          get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+        if (get().client === client) {
+          const pe = normalizeProtocolError(err)
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          }
         }
-        return null
       } finally {
+        inFlightQueueDispatch.delete(sessionId)
         if (get().client === client) {
           set((s) => ({
             steeringInFlightBySession: { ...s.steeringInFlightBySession, [sessionId]: false },
           }) as Partial<T>)
         }
       }
+
+      // If the active turn completed while `steer_turn` was in flight, drain remaining queue once
+      // ONLY for safe dispositions (`queued_after_active` or `injected`); NEVER for `unknown` / error.
+      if (
+        get().client === client &&
+        !get().liveTurns[sessionId] &&
+        (get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0 &&
+        (resolvedDisposition === 'queued_after_active' || resolvedDisposition === 'injected') &&
+        !inFlightQueueDispatch.has(sessionId)
+      ) {
+        void get().relayNextQueuedMessage(sessionId)
+      }
+
+      return resolvedDisposition
     },
 
     interruptAndRequeueQueued: async (sessionId: SessionId, id: string) => {
-      if (inFlightQueueDispatch.has(sessionId)) return false
+      if (inFlightQueueDispatch.has(sessionId) || get().steeringInFlightBySession[sessionId]) return false
       const list = get().queuedMessagesBySession[sessionId] ?? []
       const target = list.find((m) => m.id === id)
       if (!target) return false

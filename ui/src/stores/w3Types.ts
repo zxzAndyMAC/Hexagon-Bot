@@ -282,7 +282,7 @@ export interface WorkbenchSlice {
   ideJumpTarget: { path: string; line: number; nonce: number } | null
   workbenchTabs: WorkbenchTab[]
   activeWorkbenchTabId: string | null
-  revertingHunkKey: string | null
+  revertingHunkBySession: Record<SessionId, string | null>
   pendingDiffAnnotationsBySession: Record<SessionId, PendingDiffAnnotation[]>
 
   setReplyTo: (sessionId: SessionId, ref: ReplyReference | null) => void

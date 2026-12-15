@@ -3,6 +3,7 @@
 import { create } from 'zustand'
 import {
   MAX_BROWSER_FRAME_CHUNK_BYTES,
+  MAX_DIFF_ANNOTATIONS_PER_MESSAGE,
   MEMORY_UNDO_WINDOW_MS,
   type ActionId as ProtocolActionId,
   type AgentBackendStatus,
@@ -3387,7 +3388,15 @@ export const useAppStore = create<AppState>((set, get) => {
           attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: attachments },
           richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: richAttachments },
           replyToBySession: { ...s.replyToBySession, [sessionId]: replyTo },
-          pendingDiffAnnotationsBySession: { ...s.pendingDiffAnnotationsBySession, [sessionId]: pendingDiffAnnotations },
+          pendingDiffAnnotationsBySession: {
+            ...s.pendingDiffAnnotationsBySession,
+            [sessionId]: [
+              ...pendingDiffAnnotations,
+              ...(s.pendingDiffAnnotationsBySession[sessionId] ?? []).filter(
+                (x) => !pendingDiffAnnotations.some((p) => p.id === x.id),
+              ),
+            ].slice(0, MAX_DIFF_ANNOTATIONS_PER_MESSAGE),
+          },
           sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
         }))
       } else {

@@ -238,6 +238,8 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
             delete steeringInFlightBySession[sessionId]
             const pendingDiffAnnotationsBySession = { ...s.pendingDiffAnnotationsBySession }
             delete pendingDiffAnnotationsBySession[sessionId]
+            const revertingHunkBySession = { ...s.revertingHunkBySession }
+            delete revertingHunkBySession[sessionId]
             const turnDiffBySession = { ...s.turnDiffBySession }
             delete turnDiffBySession[sessionId]
             const stashedDraftBySession = { ...s.stashedDraftBySession }
@@ -271,6 +273,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
               lastSteerOutcomeBySession,
               steeringInFlightBySession,
               pendingDiffAnnotationsBySession,
+              revertingHunkBySession,
               turnDiffBySession,
               stashedDraftBySession,
               workspacePolicyBySession,
