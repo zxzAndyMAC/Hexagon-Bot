@@ -21,7 +21,7 @@ use crate::id::{
     BackendId, BotId, CapsuleId, ExecutionEpoch, GroupId, Revision, Seq, SessionId, SoulRev,
     TurnId,
 };
-use crate::memory::{SecretRedactor, WorkspaceScope};
+use crate::memory::{SecretFinding, SecretRedactor, WorkspaceScope};
 use crate::time::TimestampMs;
 
 /// Current canonical schema version for [`HandoffCapsule`] manifests.
@@ -780,6 +780,288 @@ impl HandoffCapsule {
         }
         Ok(())
     }
+
+    /// Builds a deterministic, fail-closed sanitized [`HandoffCapsule`] for cross-engine switchover.
+    ///
+    /// Enforces:
+    /// 1. Non-empty goal (`EmptyGoal`);
+    /// 2. Zero unverified CoT or vendor reasoning signatures across every field and `payload_bytes`
+    ///    (`UnverifiedReasoningRejected`);
+    /// 3. Zero secrets or synthetic canaries across every field and `payload_bytes` via
+    ///    [`SecretRedactor`] (`SecretDetected`);
+    /// 4. Optional input token budget check without silently truncating the goal (`BudgetExceeded`);
+    /// 5. Sealed SHA-256 manifest guaranteed to satisfy [`verify_capsule`].
+    pub fn build_sanitized_cross_engine(
+        req: StructuredHandoffRequest,
+        redactor: &SecretRedactor,
+    ) -> Result<Self, HandoffSanitizeError> {
+        if req.summary.goal.trim().is_empty() {
+            return Err(HandoffSanitizeError::EmptyGoal);
+        }
+        if req.contains_unverified_reasoning {
+            return Err(HandoffSanitizeError::UnverifiedReasoningRejected);
+        }
+
+        let mut text_fields: Vec<&str> = vec![
+            &req.summary.goal,
+            &req.reply_slot,
+            &req.timeline_digest,
+            &req.identity_header.soul_markdown,
+        ];
+        for item in &req.summary.change_summary {
+            text_fields.push(item);
+        }
+        for item in &req.summary.open_questions {
+            text_fields.push(item);
+        }
+        for item in &req.summary.constraints {
+            text_fields.push(item);
+        }
+        match &req.workspace_snapshot.scope {
+            WorkspaceScope::Unbound => {}
+            WorkspaceScope::GitRepo { display_name, .. }
+            | WorkspaceScope::Directory { display_name, .. } => {
+                text_fields.push(display_name);
+            }
+        }
+        if let Some(branch) = &req.workspace_snapshot.git_branch {
+            text_fields.push(branch);
+        }
+        if let Some(head) = &req.workspace_snapshot.git_head {
+            text_fields.push(head);
+        }
+        for file in &req.workspace_snapshot.dirty_files {
+            text_fields.push(file);
+        }
+        for receipt in &req.completed_tool_receipts {
+            text_fields.push(&receipt.action_slot);
+            text_fields.push(&receipt.tool_name);
+            text_fields.push(&receipt.summary);
+        }
+        for pending in &req.pending_effects {
+            text_fields.push(&pending.action_slot);
+            text_fields.push(&pending.tool_name);
+            text_fields.push(&pending.status_label);
+        }
+        for snippet in &req.identity_header.memory_snippets {
+            text_fields.push(snippet);
+        }
+
+        // Check unverified CoT / vendor thinking signatures across every field and payload.
+        for text in &text_fields {
+            if contains_unverified_reasoning_marker(text) {
+                return Err(HandoffSanitizeError::UnverifiedReasoningRejected);
+            }
+        }
+        if !req.payload_bytes.is_empty() {
+            let lossy = String::from_utf8_lossy(&req.payload_bytes);
+            if contains_unverified_reasoning_marker(&lossy) {
+                return Err(HandoffSanitizeError::UnverifiedReasoningRejected);
+            }
+        }
+
+        // Fail-closed secret & canary inspection across every field and payload.
+        for text in &text_fields {
+            if let Err(finding) = redactor.inspect(text) {
+                return Err(HandoffSanitizeError::SecretDetected(finding));
+            }
+        }
+        if !req.payload_bytes.is_empty()
+            && let Err(finding) = redactor.inspect_bytes(&req.payload_bytes)
+        {
+            return Err(HandoffSanitizeError::SecretDetected(finding));
+        }
+
+        // Encode structured summary items deterministically into capsule decisions and re-scan
+        // formatted strings so a canary spanning the `"change: "` / `"open_question: "` prefix
+        // can NEVER slip past build and fail `verify_capsule`.
+        let mut decisions = Vec::with_capacity(
+            req.summary
+                .change_summary
+                .len()
+                .saturating_add(req.summary.open_questions.len()),
+        );
+        for change in &req.summary.change_summary {
+            decisions.push(format!("change: {change}"));
+        }
+        for question in &req.summary.open_questions {
+            decisions.push(format!("open_question: {question}"));
+        }
+        for formatted in &decisions {
+            if contains_unverified_reasoning_marker(formatted) {
+                return Err(HandoffSanitizeError::UnverifiedReasoningRejected);
+            }
+            if let Err(finding) = redactor.inspect(formatted) {
+                return Err(HandoffSanitizeError::SecretDetected(finding));
+            }
+        }
+
+        if let Some(available) = req.max_budget_tokens {
+            let mut total_bytes: u64 = 0;
+            for text in &text_fields {
+                total_bytes = total_bytes.saturating_add(text.len() as u64);
+            }
+            total_bytes = total_bytes.saturating_add(req.payload_bytes.len() as u64);
+            let required_u64 = total_bytes.div_ceil(4);
+            let required = u32::try_from(required_u64).unwrap_or(u32::MAX);
+            if required > available {
+                return Err(HandoffSanitizeError::BudgetExceeded {
+                    required,
+                    available,
+                });
+            }
+        }
+
+        let capsule = Self::build(HandoffCapsuleInput {
+            capsule_id: req.capsule_id,
+            session_id: req.session_id,
+            group_id: req.group_id,
+            bot_id: req.bot_id,
+            turn_id: req.turn_id,
+            source_epoch: req.source_epoch,
+            high_watermark: req.high_watermark,
+            policy_revision: req.policy_revision,
+            goal: req.summary.goal,
+            constraints: req.summary.constraints,
+            reply_slot: req.reply_slot,
+            workspace_snapshot: req.workspace_snapshot,
+            decisions,
+            completed_tool_receipts: req.completed_tool_receipts,
+            pending_effects: req.pending_effects,
+            timeline_digest: req.timeline_digest,
+            identity_header: req.identity_header,
+            payload_bytes: req.payload_bytes,
+        });
+
+        // Defense-in-depth post-build verification guaranteeing `verify_capsule` succeeds.
+        if capsule.check_no_secrets(redactor).is_err() {
+            return Err(HandoffSanitizeError::SecretDetected(
+                SecretFinding::CanaryMarker,
+            ));
+        }
+
+        Ok(capsule)
+    }
+}
+
+/// Structured cross-engine handoff summary carried inside a sanitized [`HandoffCapsule`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuredHandoffSummary {
+    pub goal: String,
+    pub change_summary: Vec<String>,
+    pub open_questions: Vec<String>,
+    pub constraints: Vec<String>,
+}
+
+/// Input bundle for [`HandoffCapsule::build_sanitized_cross_engine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuredHandoffRequest {
+    pub capsule_id: CapsuleId,
+    pub session_id: SessionId,
+    pub group_id: Option<GroupId>,
+    pub bot_id: BotId,
+    pub turn_id: TurnId,
+    pub source_epoch: ExecutionEpoch,
+    pub high_watermark: Seq,
+    pub policy_revision: Revision,
+    pub reply_slot: String,
+    pub workspace_snapshot: WorkspaceSnapshot,
+    pub summary: StructuredHandoffSummary,
+    pub completed_tool_receipts: Vec<CapsuleToolReceipt>,
+    pub pending_effects: Vec<CapsulePendingEffect>,
+    pub timeline_digest: String,
+    pub identity_header: CapsuleIdentityHeader,
+    pub payload_bytes: Vec<u8>,
+    pub contains_unverified_reasoning: bool,
+    pub max_budget_tokens: Option<u32>,
+}
+
+/// Fail-closed rejection errors for [`HandoffCapsule::build_sanitized_cross_engine`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffSanitizeError {
+    SecretDetected(SecretFinding),
+    UnverifiedReasoningRejected,
+    EmptyGoal,
+    BudgetExceeded { required: u32, available: u32 },
+}
+
+impl fmt::Display for HandoffSanitizeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SecretDetected(finding) => {
+                write!(f, "handoff capsule rejected: secret detected ({finding:?})")
+            }
+            Self::UnverifiedReasoningRejected => f.write_str(
+                "handoff capsule rejected: unverified reasoning or vendor thinking signature",
+            ),
+            Self::EmptyGoal => f.write_str("handoff capsule rejected: goal must not be empty"),
+            Self::BudgetExceeded {
+                required,
+                available,
+            } => write!(
+                f,
+                "handoff capsule rejected: required {required} tokens exceeds available {available}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HandoffSanitizeError {}
+
+fn contains_unverified_reasoning_marker(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "thinking_signature",
+        "thinking-signature",
+        "thinkingsignature",
+        "encrypted_reasoning",
+        "encrypted-reasoning",
+        "encryptedreasoning",
+        "reasoning_signature",
+        "reasoning-signature",
+        "reasoningsignature",
+        "redacted_thinking",
+        "redacted-thinking",
+        "redactedthinking",
+    ];
+    let lower = text.to_ascii_lowercase();
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+
+    // Parse XML-like `<` or `</` + optional ASCII whitespace + (`thinking` | `thought`)
+    // followed by a tag delimiter (`>`, `/`, or ASCII whitespace).
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            let tail = &lower[j..];
+            let matched_len = if tail.starts_with("thinking") {
+                Some("thinking".len())
+            } else if tail.starts_with("thought") {
+                Some("thought".len())
+            } else {
+                None
+            };
+            if let Some(tag_len) = matched_len
+                && let Some(&delim) = bytes.get(j + tag_len)
+                && (delim == b'>' || delim == b'/' || delim.is_ascii_whitespace())
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Verifies an optional [`HandoffCapsule`], cleanly distinguishing `Missing`,
