@@ -24,11 +24,26 @@ export const MAX_SAFE_JS_INTEGER = 9_007_199_254_740_991 as const;
 /** Default memory tombstone undo window in milliseconds (`5s`). */
 export const MEMORY_UNDO_WINDOW_MS = 5_000 as const;
 
+/** Maximum raw media payload bytes transferred per chunked media query response (`32 KiB`). */
+export const MAX_MEDIA_CHUNK_BYTES = 32_768 as const;
+
 /** Maximum raw pixel payload bytes transferred per `BrowserFrameChunk` response (`32 KiB`). */
-export const MAX_BROWSER_FRAME_CHUNK_BYTES = 32_768 as const;
+export const MAX_BROWSER_FRAME_CHUNK_BYTES = MAX_MEDIA_CHUNK_BYTES;
+
+/** Maximum raw avatar image payload size accepted by host staging and `UploadAvatar` (`2 MiB`). */
+export const MAX_AVATAR_TOTAL_BYTES = 2_097_152 as const;
 
 /** Maximum UTF-8 character count permitted in `ReplyReference.excerpt` (`240` chars, D29-6). */
 export const MAX_REPLY_EXCERPT_CHARS = 240 as const;
+
+/** Minimum permitted `SpendGuardrails.max_tool_steps_per_turn` bound (`1`). */
+export const MIN_TOOL_STEPS_PER_TURN = 1 as const;
+
+/** Default `SpendGuardrails.max_tool_steps_per_turn` limit (`32`, contract `1..=200`). */
+export const DEFAULT_MAX_TOOL_STEPS_PER_TURN = 32 as const;
+
+/** Maximum permitted `SpendGuardrails.max_tool_steps_per_turn` bound (`200`). */
+export const MAX_TOOL_STEPS_PER_TURN = 200 as const;
 
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
@@ -202,18 +217,34 @@ export function encodeClientFrame(frame: ClientFrame): string {
   if (frame.type === "subscribe" && frame.since_seq !== undefined && frame.since_seq !== null) {
     assertSafeU64(frame.since_seq, "since_seq");
   }
-  if (frame.type === "query" && frame.query.op === "read_browser_frame_chunk") {
-    assertSafeU64(frame.query.sequence, "sequence");
-    assertSafeU64(frame.query.offset, "offset");
-    assertSafeU64(frame.query.max_bytes, "max_bytes");
+  if (frame.type === "query") {
+    if (frame.query.op === "read_browser_frame_chunk") {
+      assertSafeU64(frame.query.sequence, "sequence");
+      assertSafeU64(frame.query.offset, "offset");
+      assertSafeU64(frame.query.max_bytes, "max_bytes");
+    } else if (
+      frame.query.op === "read_attachment_preview" ||
+      frame.query.op === "read_avatar"
+    ) {
+      assertSafeU64(frame.query.offset, "offset");
+      assertSafeU64(frame.query.max_bytes, "max_bytes");
+    }
   }
   if (frame.type === "command") {
-    if (
-      frame.command.op === "send_message" &&
-      frame.command.reply_to !== undefined &&
-      frame.command.reply_to !== null
-    ) {
-      assertSafeU64(frame.command.reply_to.target_seq, "reply_to.target_seq");
+    if (frame.command.op === "send_message") {
+      if (frame.command.reply_to !== undefined && frame.command.reply_to !== null) {
+        assertSafeU64(frame.command.reply_to.target_seq, "reply_to.target_seq");
+      }
+      for (const att of frame.command.attachments) {
+        if (att.kind === "staged_asset") {
+          throw new Error(
+            "Inbound send_message.attachments must not contain staged_asset; pass host-minted attachment_tokens instead",
+          );
+        }
+        if (att.kind === "file_ref") {
+          assertSafeU64(att.byte_len, "attachments.byte_len");
+        }
+      }
     } else if (
       frame.command.op === "upsert_bot" &&
       frame.command.look_around !== undefined &&
@@ -265,6 +296,64 @@ export function encodeClientFrame(frame: ClientFrame): string {
       frame.command.config.last_run_at_ms !== null
     ) {
       assertSafeU64(frame.command.config.last_run_at_ms, "config.last_run_at_ms");
+    } else if (
+      frame.command.op === "set_context_policy" &&
+      frame.command.working_budget_tokens !== undefined &&
+      frame.command.working_budget_tokens !== null
+    ) {
+      assertSafeU64(frame.command.working_budget_tokens, "working_budget_tokens");
+    } else if (frame.command.op === "add_mcp_server") {
+      if (
+        frame.command.idle_timeout_ms !== undefined &&
+        frame.command.idle_timeout_ms !== null
+      ) {
+        assertSafeU64(frame.command.idle_timeout_ms, "idle_timeout_ms");
+      }
+      if (
+        frame.command.max_rss_bytes !== undefined &&
+        frame.command.max_rss_bytes !== null
+      ) {
+        assertSafeU64(frame.command.max_rss_bytes, "max_rss_bytes");
+      }
+    } else if (
+      frame.command.op === "create_skill" &&
+      frame.command.lifecycle_hook !== undefined &&
+      frame.command.lifecycle_hook !== null
+    ) {
+      assertSafeU64(frame.command.lifecycle_hook.timeout_ms, "lifecycle_hook.timeout_ms");
+    } else if (
+      frame.command.op === "update_app_settings" &&
+      frame.command.patch.spend_guardrails !== undefined &&
+      frame.command.patch.spend_guardrails !== null
+    ) {
+      const guardrails = frame.command.patch.spend_guardrails;
+      if (
+        guardrails.daily_warn_micro_usd !== undefined &&
+        guardrails.daily_warn_micro_usd !== null
+      ) {
+        assertSafeU64(
+          guardrails.daily_warn_micro_usd,
+          "patch.spend_guardrails.daily_warn_micro_usd",
+        );
+      }
+      if (
+        guardrails.daily_hard_cap_micro_usd !== undefined &&
+        guardrails.daily_hard_cap_micro_usd !== null
+      ) {
+        assertSafeU64(
+          guardrails.daily_hard_cap_micro_usd,
+          "patch.spend_guardrails.daily_hard_cap_micro_usd",
+        );
+      }
+      if (
+        guardrails.monthly_hard_cap_micro_usd !== undefined &&
+        guardrails.monthly_hard_cap_micro_usd !== null
+      ) {
+        assertSafeU64(
+          guardrails.monthly_hard_cap_micro_usd,
+          "patch.spend_guardrails.monthly_hard_cap_micro_usd",
+        );
+      }
     }
   }
   return JSON.stringify(frame);

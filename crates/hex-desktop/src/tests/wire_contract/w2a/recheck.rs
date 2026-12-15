@@ -177,6 +177,8 @@ fn reply_must_precede_the_accepted_message() {
             author_display: "a".into(),
             excerpt: "quote".into(),
         }),
+        attachment_tokens: vec![],
+        reply_target: None,
     };
     for n in [4u32, 5, 6] {
         let ack = A::MessageAccepted {
@@ -576,6 +578,8 @@ async fn first_turn_and_new_peer_preserve_unknown_without_implicit_probes() -> T
                 override_backend_id: Some("direct".into()),
                 override_model_id: Some("model".into()),
                 reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
             },
         };
         let error = ProtocolError::new(ErrorCode::Unauthorized, "Unauthorized");

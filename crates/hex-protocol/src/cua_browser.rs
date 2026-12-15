@@ -205,11 +205,11 @@ pub struct FrameId {
 }
 
 /// Maximum raw pixel payload bytes transferred in a single `QueryResponse::BrowserFrameChunk`
-/// frame (`32 KiB`).
+/// frame (`32 KiB`, aliased directly to [`crate::primitives::MAX_MEDIA_CHUNK_BYTES`]).
 ///
 /// Base64-encoded (`43,692` ASCII bytes) plus the JSON wire envelope stays strictly `<= 52 KiB`,
 /// safely beneath the `65,536 B` UDS frame hard limit.
-pub const MAX_BROWSER_FRAME_CHUNK_BYTES: u64 = 32_768;
+pub const MAX_BROWSER_FRAME_CHUNK_BYTES: u64 = crate::primitives::MAX_MEDIA_CHUNK_BYTES;
 
 /// On-demand captured frame summary returned over the wire.
 ///

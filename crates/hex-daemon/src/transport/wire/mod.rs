@@ -496,11 +496,28 @@ impl Kernel {
                 }
                 Ok(result)
             }
+            Q::ReadAttachmentPreview { .. } | Q::ReadAvatar { .. } | Q::GetAppSettings => {
+                Err(Error::Rpc(ErrorCode::Unsupported))
+            }
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
     fn command(&self, s: &Session, c: C) -> Result<A> {
         match c {
+            C::UpdateSessionMeta { .. }
+            | C::SetSessionPermissionMode { .. }
+            | C::HandoffSession { .. }
+            | C::ResolveToolApproval { .. }
+            | C::SetContextPolicy { .. }
+            | C::UploadAvatar { .. }
+            | C::DeleteAvatar { .. }
+            | C::SetImageGenerationRoute { .. }
+            | C::GenerateAvatar { .. }
+            | C::UpdateAppSettings { .. }
+            | C::AddMcpServer { .. }
+            | C::RemoveMcpServer { .. }
+            | C::CreateSkill { .. }
+            | C::DedupeMemories { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
             C::PrepareService { .. }
             | C::BeginCredentialEnrollment { .. }
             | C::CreateService { .. }

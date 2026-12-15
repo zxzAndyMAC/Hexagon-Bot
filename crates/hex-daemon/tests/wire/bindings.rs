@@ -162,6 +162,7 @@ fn diagnostics_exclude_revoked_partitions_even_without_filter() -> Test {
             target: SessionTarget::DirectBot { bot_id },
             workspace: w.clone(),
             title: None,
+            is_instant: false,
         })?
         else {
             return Err("session".into());
@@ -521,6 +522,7 @@ fn archived_segments_reserve_disk_budget_without_becoming_visible_or_deletable()
             },
             workspace: workspace.clone(),
             title: None,
+            is_instant: false,
         })?;
         c.cmd(C::SetDebugLogging { enabled: false })?;
         let log = root

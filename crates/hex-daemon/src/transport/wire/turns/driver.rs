@@ -130,6 +130,7 @@ impl Lane {
                 text: text.clone(),
                 reasoning_summary: None,
                 tool_receipts: vec![receipt],
+                routing_rationale: None,
             },
         )?;
         active.emit(db, |seq| StreamDeltaEvent::TurnCompleted {
@@ -291,6 +292,7 @@ impl Lane {
             summary,
             digest: Some(Sha256Hex::new(digest.to_hex())),
             affected_target: None,
+            payload: None,
         };
         self.receipt = Some(receipt.clone());
         let t = &self.active.summary;

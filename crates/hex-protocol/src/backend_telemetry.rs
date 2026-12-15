@@ -261,11 +261,17 @@ pub enum EffortSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct ModelDescriptor {
     pub id: String,
+    #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
     pub context_window: Option<u32>,
+    #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    #[serde(default)]
     pub supports_tools: bool,
+    #[serde(default)]
     pub supports_vision: bool,
+    #[serde(default)]
     pub effort_spec: EffortSpec,
 }
 

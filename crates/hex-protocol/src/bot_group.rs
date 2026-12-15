@@ -6,7 +6,7 @@ use specta::Type;
 
 use crate::primitives::{
     BackendId, BotId, ConnectorId, DraftId, FallbackChainId, GroupId, McpServerId, MemoryId,
-    ProtocolError, SafeU64, WorkspaceScopeId,
+    ProtocolError, SafeU64, Sha256Hex, WorkspaceScopeId,
 };
 
 /// Default memory undo toast window in milliseconds (`5s` per Z0-SPEC).
@@ -124,6 +124,33 @@ pub struct LookAroundConfig {
     pub last_run_at_ms: Option<SafeU64>,
 }
 
+/// Target entity owning a persisted custom or AI-generated avatar (D31/D39).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AvatarTarget {
+    Bot { bot_id: BotId },
+    Group { group_id: GroupId },
+}
+
+/// Normalized square crop region (`x`, `y`, `size` in `[0.0, 1.0]`) applied during avatar upload.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Type)]
+pub struct AvatarCrop {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+}
+
+/// Content-addressed avatar metadata attached to a [`Bot`] or [`Group`].
+///
+/// Binary avatar bytes remain on disk and are retrieved on demand in `<= MAX_MEDIA_CHUNK_BYTES`
+/// slices via `QueryRequest::ReadAvatar`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub struct AvatarSpec {
+    pub hash: Sha256Hex,
+    pub mime_type: String,
+    pub updated_at_ms: SafeU64,
+}
+
 /// Collaborative agent entity with hot-editable [`Soul`] and ordered [`FallbackChain`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct Bot {
@@ -143,6 +170,8 @@ pub struct Bot {
     pub estimated_mcp_context_tokens: u32,
     #[serde(default)]
     pub look_around: LookAroundConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<AvatarSpec>,
 }
 
 /// Group message routing mode aligned with View 2's three options.
@@ -172,6 +201,8 @@ pub struct Group {
     pub policy: GroupPolicy,
     pub created_at_ms: SafeU64,
     pub updated_at_ms: SafeU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<AvatarSpec>,
 }
 
 /// Target shape for View 2 AI one-sentence Describe-to-Assemble (`mod+G`).

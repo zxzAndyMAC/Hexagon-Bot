@@ -2,39 +2,37 @@
 > Works in ANY agent: read ONLY this file + the single `.progress/tasks/<id>.md` you resume + its `./contracts/` pointer. Remove cleanly (`git rm -r .progress`) before merging `zero-base/v2` into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (`MERGE_SHA` `4109254c` after `INT-W3-DAEMON` atop `116cda8e`; prior `INT-W3-DESKTOP` `27a515b9`; `INT-W3-GAP-SEAM` `1036ac18`; Stage 3.0 `f43b1d17`; Wave 2 `093d5a49`; `main @ 00455b24` untouched)
-- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2` (Demo v2.2 @ `093d5a49`) + Stage 3.0 + `INT-W3-GAP-SEAM` + **Stage 3.1 `W3-DESKTOP-V3` + `W3-DAEMON-V3` COMPLETE (`W3-UI-V3` remaining)**.
-  - **Latest merged (`INT-W3-DAEMON`)**:
-    - **`W3-DAEMON-V3` MERGED @ `4109254c`** (`w3/daemon-v3 @ 114c84a3ade7369eea05e9c1af67993c06280c45`, 61 files strictly under `crates/hex-daemon/**`, `+14083/-335`: Wave 3 daemon engine, receipts/services/bots/runtime/work ledger; `hex-daemon` `430/430` (+91 vs 339) + first Wave 3 `hex-daemon` x Wave 3 `hex-desktop` isolated `HEX_TEST_DAEMON` `8/8` real-process pass).
-    - Prior Stage 3.1: `W3-DESKTOP-V3` `27a515b9` (`28982813`, 30 `crates/hex-desktop/**` files, `159/159` + `8/8`), progress `116cda8e`.
-    - Prior `INT-W3-GAP-SEAM`: `W3-PROTO-AUTH-GAP` `5c4b4709` (`ef2e23df`), `W3-AGENT-LIVE-SEAM` `4c441552` (`4d14755b`), `ring 0.17` `1036ac18`, progress `ab834238`.
-    - Prior Stage 3.0: `W3-PROTO` `cf8942da` (`b5c76825`), `W3-CORE-TELEMETRY` `c28efe5e` (`1e747097`), `W3-AGENT-CATALOG` `c5ebb794` (`691da3de`), `W3-PROTO-D29` `f43b1d17` (`978c7130`).
-  - **Baseline**: Wave 2 `093d5a49` (`994`) + Stage 3.0 (`+67`) + `INT-W3-GAP-SEAM` (`+5`) + `INT-W3-DESKTOP` (`+46`) + `INT-W3-DAEMON` (`+91`: `hex-daemon` `339->430`) = **`1,203` cumulative** (`984 Rust + 8 实进程 + 211 Vitest`; `hex-daemon` `430/430`, `hex-desktop` `159/159` + Wave 3 `daemon x desktop` `8/8`).
+- branch: `zero-base/v2` (`MERGE_SHA` `4cc669bd` after `INT-W32A-PROTO` atop `9959dbce`; prior `INT-W3-DAEMON` `4109254c`; `INT-W3-DESKTOP` `27a515b9`; `INT-W3-GAP-SEAM` `1036ac18`; Stage 3.0 `f43b1d17`; Wave 2 `093d5a49`; `main @ 00455b24` untouched)
+- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2` (`093d5a49`) + Stage 3.0 + `INT-W3-GAP-SEAM` + Stage 3.1 `W3-DESKTOP-V3`/`W3-DAEMON-V3` + `W3-FIX-F64-ULP` + **Wave 3.2A-P0 `INT-W32A-PROTO` MERGED (Wave 3.2A P1 4-track parallel work unlocked; `W3-UI-V3` in-flight)**.
+  - **Latest merged (`INT-W32A-PROTO`)**:
+    - **`W32A-PROTO` MERGED @ `4cc669bd`** (`w32a/proto @ 4d08dbf7be105ff2aabcc6cb91eeb6717f415791`, 40 files under `hex-protocol`/`protocol-ts` + minimal `hex-daemon`/`hex-desktop` stubs, `+2226/-63`: 8 additive protocol extensions + zero-drift TS bindings + forged receipt guard; `hex-protocol` `28/28` (+3), `hex-desktop` `160/160` (+1), standalone `packages/protocol-ts` strict TS OK; Wave 3.2A P1 4-track parallel work unlocked).
+    - Prior: `W3-FIX-F64-ULP` `9959dbce` (`17acb485`); `W3-DAEMON-V3` `4109254c` (`114c84a3`, `430/430` + `8/8`); `W3-DESKTOP-V3` `27a515b9` (`28982813`, `159/159` + `8/8`); `INT-W3-GAP-SEAM` `1036ac18` (`5c4b4709`/`4c441552`); Stage 3.0 `f43b1d17` (`cf8942da`/`c28efe5e`/`c5ebb794`/`f43b1d17`).
+  - **Baseline**: Wave 2 `093d5a49` (`994`) + Stage 3.0 (`+67`) + `INT-W3-GAP-SEAM` (`+5`) + `INT-W3-DESKTOP` (`+46`) + `INT-W3-DAEMON` (`+91`) + `INT-W32A-PROTO` (`+4`: `hex-protocol` `25->28`, `hex-desktop` `159->160`) = **`1,207` cumulative** (`988 Rust + 8 实进程 + 211 Vitest`).
   - **Demo v2.2 / Releases**: Demo `v2.2` / `v2.1` / `v2` untouched under `/Volumes/HexagonBuildCache/releases/`.
   - **Open verifications**: D25 真机 `deepseek-flash` HTTP 200 & `agy` ACP exit 0 通过，Codex 宽限期退出待复验；真实 macOS `appRef -25204` 及 7 项独占校验未过，`W2B-CUA` 维持 default-deny。
 - build_env: `.cargo/config.toml` (`target-dir = "/Volumes/HexagonBuildCache/targets/zero-base-v2"`, `jobs = 5`, `SCCACHE_SERVER_UDS=/Volumes/HexagonBuildCache/tmp/hex-sccache.sock`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`
 - standard_gates: `cargo check --workspace --all-targets --locked` | `cargo clippy --workspace --all-targets --locked -- -D warnings` | `python3 scripts/check-workspace-dag.py` | `cargo test --workspace --locked -- --test-threads=6` | `node ui/scripts/check-tokens.mjs` | `node ui/scripts/check-i18n.mjs` | `npm --prefix ui run build` | `npm --prefix ui test -- --maxWorkers=4`
 - decisions: `./decisions.md` (D01-D31)
 
-## ACTIVE WAVE 3 TASKS
+## ACTIVE WAVE 3 / 3.2A TASKS
 | ID | Branch | State | Owned Paths | Summary / Next Gate |
 |---|---|---|---|---|
-| W3-PROTO | `w3/proto` | MERGED @ `cf8942da` | `crates/hex-protocol/**`, `packages/protocol-ts/**`, wiring | src `b5c76825`; 7 Wave 3 families & TS bindings (`hex-protocol` `22`) |
-| W3-CORE-TELEMETRY | `w3/core-telemetry` | MERGED @ `c28efe5e` | `crates/hex-core/**`, `crates/hex-telemetry/**` | src `1e747097`; domain invariants + 5h/7d quota (`150` + `39`) |
-| W3-AGENT-CATALOG | `w3/agent-catalog` | MERGED @ `c5ebb794` | `crates/hex-agent/**` | src `691da3de`; 59 presets + discovery + effort (`hex-agent` `128` + 2 ign) |
-| W3-PROTO-D29 | `w3/proto-d29` | MERGED @ `f43b1d17` | `crates/hex-protocol/**`, `packages/protocol-ts/**`, wiring | src `978c7130`; ReplyReference + workspace IDE file RPCs (`hex-protocol` `24`) |
-| W3-PROTO-AUTH-GAP | `w3/proto-auth-gap` | MERGED @ `5c4b4709` | `crates/hex-protocol/**`, `packages/protocol-ts/**`, wiring | src `ef2e23df`; 10 files, 5 auth/session/reply-ref gaps (`hex-protocol` `25`) |
-| W3-AGENT-LIVE-SEAM | `w3/agent-live-seam` | MERGED @ `4c441552` | `crates/hex-agent/src/live*` | src `4d14755b`; 4 files, `local_no_key` + `with_selection` (`hex-agent` `132` + 2 ign) |
-| W3-DESKTOP-RING | `zero-base/v2` | COMMITTED @ `1036ac18` | `crates/hex-desktop/Cargo.toml`, `Cargo.lock` | +1 line `ring = "0.17"` + offline lock refresh for `DepositCredential` AEAD |
-| W3-DESKTOP-V3 | `w3/desktop-v3` | MERGED @ `27a515b9` | `crates/hex-desktop/**` | src `28982813`; 30 files, Wave 3 desktop shell (`hex-desktop` `159/159` + `8/8` real-process) |
-| W3-DAEMON-V3 | `w3/daemon-v3` | MERGED @ `4109254c` | `crates/hex-daemon/**` | src `114c84a3`; 61 files, Wave 3 daemon engine (`hex-daemon` `430/430` + W3 `daemon x desktop` `8/8`) |
-| W3-UI-V3 | — | UNBLOCKED | `ui/src/**` | Unblocked by `INT-W3-GAP-SEAM` (`1036ac18`) |
+| W3-PROTO | `w3/proto` | MERGED @ `cf8942da` | `hex-protocol/**`, `protocol-ts/**` | src `b5c76825`; 7 Wave 3 families (`hex-protocol` `22`) |
+| W3-CORE-TELEMETRY | `w3/core-telemetry` | MERGED @ `c28efe5e` | `hex-core/**`, `hex-telemetry/**` | src `1e747097`; invariants + 5h/7d quota (`150` + `39`) |
+| W3-AGENT-CATALOG | `w3/agent-catalog` | MERGED @ `c5ebb794` | `hex-agent/**` | src `691da3de`; 59 presets + effort (`hex-agent` `128` + 2 ign) |
+| W3-PROTO-D29 | `w3/proto-d29` | MERGED @ `f43b1d17` | `hex-protocol/**`, `protocol-ts/**` | src `978c7130`; ReplyRef + IDE file RPCs (`hex-protocol` `24`) |
+| W3-PROTO-AUTH-GAP | `w3/proto-auth-gap` | MERGED @ `5c4b4709` | `hex-protocol/**`, `protocol-ts/**` | src `ef2e23df`; 5 auth/session gaps (`hex-protocol` `25`) |
+| W3-AGENT-LIVE-SEAM | `w3/agent-live-seam` | MERGED @ `4c441552` | `hex-agent/src/live*` | src `4d14755b`; `local_no_key` + selection (`hex-agent` `132` + 2 ign) |
+| W3-DESKTOP-RING | `zero-base/v2` | COMMITTED @ `1036ac18` | `hex-desktop/Cargo.toml`, `Cargo.lock` | `ring = "0.17"` for `DepositCredential` AEAD |
+| W3-DESKTOP-V3 | `w3/desktop-v3` | MERGED @ `27a515b9` | `crates/hex-desktop/**` | src `28982813`; 30 files, W3 shell (`159/159` + `8/8` real-proc) |
+| W3-DAEMON-V3 | `w3/daemon-v3` | MERGED @ `4109254c` | `crates/hex-daemon/**` | src `114c84a3`; 61 files, W3 engine (`430/430` + W3 `8/8`) |
+| W3-UI-V3 | `w3/ui-v3` | IN-FLIGHT | `ui/src/**` | Unblocked; completes `staged_asset` (`ChatView.tsx:315`) |
+| W32A-PROTO | `w32a/proto` | MERGED @ `4cc669bd` | `hex-protocol/**`, `protocol-ts/**`, stubs | src `4d08dbf7`; `28/28` proto + `160/160` desktop + strict TS; unlocks W3.2A P1 (4 tracks) |
 
 ## ARCHIVED WAVES (W0 / W1 / W1.5 / W2 Compacted)
-- **W1 (6/6)**: `PROTO` `a3af217f`, `CORE` `dfe7b547`, `AGENT` `9a6442ea`, `UI` `7715ee52`, `DESKTOP` `b50791df`, `DAEMON` `b28a4e29` (`./tasks/w1*.md`).
-- **W1-WIRE (5/5)**: `0d396084`/`b7d4d422`/`2cde4229`/`5ac2cbc8`/`f7d8ce83`. **W1W-SCOPE (4/4)**: `cad5a65c`. **W1 Polish**: `e2939b17`, `ffc00fe5`.
-- **W1.5 (9/9)**: `36ca40d4`, `8d4bd4da`, `ec14228d`, `42afcfad`, `19077daa`+`89c37e08`, `9481d753`, `f033496d`, `3043dec6`, `b6a65780` (`hex-daemon` `309/309`).
-- **W2 (`093d5a49` / Demo v2.2 `994/994`)**: `W2A-BROWSER` `9c67ebe3`, `W2B-CUA` `b649d4ee`, `W2-MACOS-RELEASE` `2f8487e8`, `W2-SEC-FIX-CORE` `d6216cd6`, `W2-QA-FIX-*` (`feccad5e`/`110cdfec`/`647cde9d`/`83bfaeac`/`1bc2fdc4`/`5ba0c3d7`), `W2-UI-MARKDOWN-COMPOSER` `5b4d9244`, `W2-R2-FIX-UI` `d44bc2ea` (`211` Vitest), `W2-R2-FIX-DAEMON` `d361b273` (`339` `hex-daemon`).
+- **W1 (6/6)**: `a3af217f`/`dfe7b547`/`9a6442ea`/`7715ee52`/`b50791df`/`b28a4e29` (`./tasks/w1*.md`). **W1-WIRE (5/5)**: `0d396084`..`f7d8ce83`. **W1W-SCOPE (4/4)**: `cad5a65c`. **W1 Polish**: `e2939b17`, `ffc00fe5`.
+- **W1.5 (9/9)**: `36ca40d4`/`8d4bd4da`/`ec14228d`/`42afcfad`/`19077daa`+`89c37e08`/`9481d753`/`f033496d`/`3043dec6`/`b6a65780` (`hex-daemon` `309/309`).
+- **W2 (`093d5a49` / Demo v2.2 `994/994`)**: `9c67ebe3` (browser), `b649d4ee` (CUA default-deny), `2f8487e8` (release), `d6216cd6` (sec-core), QA-fix (`feccad5e`..`5ba0c3d7`), `5b4d9244` (composer), `d44bc2ea` (`211` Vitest), `d361b273` (`339` daemon).
 
 ## PORTABLE CONTRACTS (Read Only What Your Task Needs)
 - `./contracts/arch.md` — 8-Crate 4-layer DAG, perf gates, 10 guardrails, v1.2 6 seams
