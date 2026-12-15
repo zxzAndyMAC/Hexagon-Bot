@@ -208,7 +208,7 @@ describe('B1 — Queue Auto-Relay Draft/Attachment Isolation, pastedSnippets & S
     expect(useAppStore.getState().queuedMessagesBySession[sid]).toHaveLength(1)
     expect(useAppStore.getState().pastedSnippetsBySession[sid] ?? []).toHaveLength(0)
 
-    // Concurrency guard: interruptAndSteerQueued + simultaneous turn_completed MUST NOT double-send
+    // Concurrency guard: interruptAndRequeueQueued + simultaneous turn_completed MUST NOT double-send
     const steerItem = useAppStore.getState().queuedMessagesBySession[sid][0]
     await act(async () => {
       useAppStore.setState((s) => ({
@@ -237,17 +237,17 @@ describe('B1 — Queue Auto-Relay Draft/Attachment Isolation, pastedSnippets & S
           live_tok_per_sec: 10,
           seq: 21,
         })
-        // Simulate concurrent auto-relay trying to fire while interruptAndSteerQueued is still in flight
+        // Simulate concurrent auto-relay trying to fire while interruptAndRequeueQueued is still in flight
         concurrentRelayBlocked =
           useAppStore.getState().isQueueDispatchInFlight(sid) &&
           !(await useAppStore.getState().relayNextQueuedMessage(sid))
       }
       return DemoTransport.prototype.command.call(demo, req)
     })
-    // Verify immediately upon interruptAndSteerQueued completion that the turn_completed fired during cancel_turn
+    // Verify immediately upon interruptAndRequeueQueued completion that the turn_completed fired during cancel_turn
     // was blocked by the per-session in-flight guard and steerItem was sent FIRST and strictly ONCE.
     await act(async () => {
-      await useAppStore.getState().interruptAndSteerQueued(sid, steerItem.id)
+      await useAppStore.getState().interruptAndRequeueQueued(sid, steerItem.id)
     })
     await flush()
     expect(concurrentRelayBlocked).toBe(true)

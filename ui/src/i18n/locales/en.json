@@ -977,7 +977,24 @@
     "emptyDesc": "Code edits from the active turn will appear here with 1-click checkpoint revert.",
     "openInIde": "Open in IDE",
     "revertCheckpoint": "Revert checkpoint",
-    "revertedToast": "Reverted {{count}} file(s) to checkpoint"
+    "revertedToast": "Reverted {{count}} file(s) to checkpoint",
+    "revertHunk": "Revert hunk",
+    "hunkRevertedToast": "Reverted hunk in {{path}}",
+    "hunkRevertConflict": "File changed manually — refreshed latest diff before reverting",
+    "revertHunkDisabledRunning": "Wait for the active turn to finish before reverting a hunk",
+    "revertHunkDisabledNoCheckpoint": "Checkpoint unavailable for this diff",
+    "revertHunkDisabledNoSha": "File digest unavailable — refresh diff first",
+    "addLineComment": "Add line comment",
+    "addLineCommentAria": "Add comment on {{path}} line {{line}}",
+    "commentPlaceholder": "Add review comment to attach to your next message…",
+    "addCommentSubmit": "Attach comment",
+    "removeAnnotationAria": "Remove comment on {{path}} line {{line}}",
+    "annotationEmptyError": "Comment cannot be empty",
+    "annotationTooLongError": "Comment exceeds {{maxBytes}} UTF-8 bytes",
+    "annotationLimitError": "Up to {{max}} diff comments per message",
+    "annotationInvalidPathError": "Invalid relative file path for annotation",
+    "annotationInvalidLineError": "Invalid line range for annotation",
+    "annotationInvalidCharsError": "Comment contains unsupported control characters"
   },
   "group": {
     "memberCount": "{{count}} members",
@@ -1286,7 +1303,17 @@
     "interruptSteer": "Interrupt & Steer",
     "restoreDraft": "Restore stashed draft",
     "stashDraft": "Stash draft",
-    "swapStashDraft": "Swap stashed draft"
+    "swapStashDraft": "Swap stashed draft",
+    "liveSteer": "Steer",
+    "interruptAndRequeue": "Interrupt & Requeue",
+    "interruptTurn": "Interrupt",
+    "steerInjectedBadge": "Steer injected into active turn",
+    "steerQueuedBadge": "Queued to run right after active turn",
+    "steerInterruptedBadge": "Interrupted turn and requeued message",
+    "steerUnknownNotice": "Sent, outcome unknown — confirm before resending",
+    "steerSlashForbidden": "Slash commands cannot be used for live steering",
+    "steerTooLarge": "Steer text exceeds {{maxBytes}} bytes",
+    "steerTooManyAttachments": "At most {{max}} attachments allowed per steer"
   },
   "permissions": {
     "kind": {

@@ -1,18 +1,30 @@
-// Wave 3 Turn Diff & Checkpoint Revert Workbench Pane (`GetTurnDiff` + `RevertTurnCheckpoint`).
+// Wave 3 + W33A Turn Diff, Single-Hunk CAS Revert & Inline @diff-comment Workbench Pane.
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
-import { RotateCcw, RefreshCw, ExternalLink } from 'lucide-react'
+import { ExternalLink, RefreshCw, RotateCcw } from 'lucide-react'
 import { useAppStore } from '@/store'
 import { Button } from '@/components/ui/button'
 import { Empty } from '@/components/ui/empty'
+import { DiffHunkBlock } from './DiffHunkBlock'
+
+const EMPTY_ANNOTATIONS: never[] = []
 
 export function DiffWorkbenchPane() {
   const { t } = useTranslation()
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const snapshots = useAppStore((s) => s.snapshots)
   const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
+  const isLiveTurnRunning = useAppStore((s) =>
+    s.activeSessionId ? Boolean(s.liveTurns[s.activeSessionId]) : false,
+  )
+  const revertingHunkKey = useAppStore((s) => s.revertingHunkKey)
+  const pendingAnnotations = useAppStore((s) =>
+    s.activeSessionId ? s.pendingDiffAnnotationsBySession[s.activeSessionId] ?? EMPTY_ANNOTATIONS : EMPTY_ANNOTATIONS,
+  )
   const loadTurnDiff = useAppStore((s) => s.loadTurnDiff)
   const revertTurnCheckpoint = useAppStore((s) => s.revertTurnCheckpoint)
+  const revertTurnHunk = useAppStore((s) => s.revertTurnHunk)
+  const addDiffAnnotation = useAppStore((s) => s.addDiffAnnotation)
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
 
   const diff = activeSessionId ? turnDiffBySession[activeSessionId] : null
@@ -53,6 +65,7 @@ export function DiffWorkbenchPane() {
               size="xs"
               variant="ghost"
               className="text-red-ink"
+              disabled={isLiveTurnRunning}
               onClick={() => void revertTurnCheckpoint(activeSessionId, diff.turn_id!)}
             >
               <RotateCcw className="size-3" />
@@ -92,34 +105,26 @@ export function DiffWorkbenchPane() {
                   </div>
                 </div>
                 <div className="overflow-x-auto font-mono text-[11.5px] leading-[1.55]">
-                  {file.hunks.map((hunk) => (
-                    <div key={hunk.hunk_id}>
-                      <div className="bg-canvas px-3 py-0.5 text-[11px] text-ink-3">{hunk.header}</div>
-                      {hunk.lines.map((ln, idx) => (
-                        <div
-                          key={idx}
-                          className={[
-                            'flex px-3 whitespace-pre',
-                            ln.kind === 'added'
-                              ? 'bg-green-tint/70 text-green-ink'
-                              : ln.kind === 'removed'
-                                ? 'bg-red-tint/70 text-red-ink'
-                                : 'text-ink-2',
-                          ].join(' ')}
-                        >
-                          <span className="w-8 shrink-0 select-none text-right pr-2 text-ink-3">
-                            {ln.old_line ?? ''}
-                          </span>
-                          <span className="w-8 shrink-0 select-none text-right pr-2 text-ink-3">
-                            {ln.new_line ?? ''}
-                          </span>
-                          <span className="w-4 shrink-0 select-none">
-                            {ln.kind === 'added' ? '+' : ln.kind === 'removed' ? '-' : ' '}
-                          </span>
-                          <span>{ln.text}</span>
-                        </div>
-                      ))}
-                    </div>
+                  {file.hunks.map((hunk, hunkIdx) => (
+                    <DiffHunkBlock
+                      key={`${activeSessionId}:${diff.turn_id ?? 'latest'}:${file.relative_path}:${hunk.hunk_id}`}
+                      relPath={file.relative_path}
+                      hunk={hunk}
+                      hunkIndex={hunkIdx}
+                      turnId={diff.turn_id ?? null}
+                      checkpointAvailable={diff.checkpoint_available}
+                      currentSha256={file.current_sha256 ?? null}
+                      isLiveTurnRunning={isLiveTurnRunning}
+                      revertingHunkKey={revertingHunkKey}
+                      pendingAnnotations={pendingAnnotations}
+                      totalPendingCount={pendingAnnotations.length}
+                      onRevertHunk={(relPath, idx, sha) => {
+                        if (diff.turn_id) {
+                          void revertTurnHunk(activeSessionId, diff.turn_id, relPath, idx, sha)
+                        }
+                      }}
+                      onAddAnnotation={(ref) => addDiffAnnotation(activeSessionId, ref)}
+                    />
                   ))}
                 </div>
               </div>

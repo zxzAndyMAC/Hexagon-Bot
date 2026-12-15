@@ -977,7 +977,24 @@
     "emptyDesc": "このターンのコード変更とチェックポイント復元がここに表示されます。",
     "openInIde": "IDE で開く",
     "revertCheckpoint": "チェックポイントに戻す",
-    "revertedToast": "{{count}} ファイルをチェックポイントに戻しました"
+    "revertedToast": "{{count}} ファイルをチェックポイントに戻しました",
+    "revertHunk": "ハンクを元に戻す",
+    "hunkRevertedToast": "{{path}} のハンクを元に戻しました",
+    "hunkRevertConflict": "ファイルが手動変更されたため元に戻せません。最新の差分を再読み込みしました",
+    "revertHunkDisabledRunning": "実行中のターンが完了してからハンクを戻してください",
+    "revertHunkDisabledNoCheckpoint": "この差分ではチェックポイントを利用できません",
+    "revertHunkDisabledNoSha": "ファイルのダイジェストがありません。先に差分を更新してください",
+    "addLineComment": "行コメントを追加",
+    "addLineCommentAria": "{{path}} の {{line}} 行目にコメントを追加",
+    "commentPlaceholder": "次のメッセージに添付するレビューコメントを入力…",
+    "addCommentSubmit": "コメントを添付",
+    "removeAnnotationAria": "{{path}} の {{line}} 行目のコメントを削除",
+    "annotationEmptyError": "コメントを入力してください",
+    "annotationTooLongError": "コメントは {{maxBytes}} バイト（UTF-8）以内にしてください",
+    "annotationLimitError": "1 メッセージあたり最大 {{max}} 件の差分コメントを添付できます",
+    "annotationInvalidPathError": "注釈の相対ファイルパスが無効です",
+    "annotationInvalidLineError": "注釈の行番号範囲が無効です",
+    "annotationInvalidCharsError": "コメントに利用できない制御文字が含まれています"
   },
   "group": {
     "memberCount": "{{count}} 名",
@@ -1286,7 +1303,17 @@
     "interruptSteer": "中断して送信",
     "restoreDraft": "退避した下書きを復元",
     "stashDraft": "下書きを退避",
-    "swapStashDraft": "退避した下書きと切替"
+    "swapStashDraft": "退避した下書きと切替",
+    "liveSteer": "ステア",
+    "interruptAndRequeue": "中断して再送信",
+    "interruptTurn": "中断",
+    "steerInjectedBadge": "実行中ターンに指示を反映しました",
+    "steerQueuedBadge": "現在のターン完了後に続けて実行されます",
+    "steerInterruptedBadge": "ターンを中断してメッセージを再送信しました",
+    "steerUnknownNotice": "送信済み・結果不明 — 再送前に状態を確認してください",
+    "steerSlashForbidden": "スラッシュコマンドはライブステアでは使用できません",
+    "steerTooLarge": "ステア指示は {{maxBytes}} バイト以内にしてください",
+    "steerTooManyAttachments": "ステアで添付できるのは最大 {{max}} 件までです"
   },
   "permissions": {
     "kind": {

@@ -977,7 +977,24 @@
     "emptyDesc": "当前轮次的代码修改将显示在此处，并支持一键回退快照。",
     "openInIde": "在 IDE 打开",
     "revertCheckpoint": "回退到此快照",
-    "revertedToast": "已将 {{count}} 个文件回退到快照"
+    "revertedToast": "已将 {{count}} 个文件回退到快照",
+    "revertHunk": "撤销块",
+    "hunkRevertedToast": "已撤销 {{path}} 中的代码块",
+    "hunkRevertConflict": "文件已被手动修改，无法直接撤销该块，已刷新最新 Diff",
+    "revertHunkDisabledRunning": "请等待当前回合结束后再撤销代码块",
+    "revertHunkDisabledNoCheckpoint": "当前 Diff 无可用快照",
+    "revertHunkDisabledNoSha": "缺少文件摘要，请先刷新 Diff",
+    "addLineComment": "添加行级批注",
+    "addLineCommentAria": "为 {{path}} 第 {{line}} 行添加批注",
+    "commentPlaceholder": "输入评审批注，将附带到下一条消息中…",
+    "addCommentSubmit": "添加批注",
+    "removeAnnotationAria": "移除 {{path}} 第 {{line}} 行的批注",
+    "annotationEmptyError": "批注内容不能为空",
+    "annotationTooLongError": "批注超过 {{maxBytes}} UTF-8 字节上限",
+    "annotationLimitError": "单条消息最多附带 {{max}} 条 Diff 批注",
+    "annotationInvalidPathError": "批注文件路径不合法",
+    "annotationInvalidLineError": "批注行号范围不合法",
+    "annotationInvalidCharsError": "批注包含不支持的控制字符"
   },
   "group": {
     "memberCount": "{{count}} 位成员",
@@ -1286,7 +1303,17 @@
     "interruptSteer": "打断并转向",
     "restoreDraft": "恢复暂存草稿",
     "stashDraft": "暂存草稿",
-    "swapStashDraft": "切换暂存草稿"
+    "swapStashDraft": "切换暂存草稿",
+    "liveSteer": "热纠偏",
+    "interruptAndRequeue": "中断重发",
+    "interruptTurn": "中断",
+    "steerInjectedBadge": "热纠偏已注入当前回合",
+    "steerQueuedBadge": "已顺延至当前回合结束后发送",
+    "steerInterruptedBadge": "已中断当前回合并重发消息",
+    "steerUnknownNotice": "已发出但状态未知，请确认后再重发",
+    "steerSlashForbidden": "Slash 命令不可用于热纠偏",
+    "steerTooLarge": "热纠偏内容超过 {{maxBytes}} 字节上限",
+    "steerTooManyAttachments": "单次热纠偏最多携带 {{max}} 个附件"
   },
   "permissions": {
     "kind": {

@@ -19,6 +19,7 @@ import {
 import { AttachmentCard } from './ChatMessageParts'
 import { ComposerAttachmentTray } from './ComposerAttachmentTray'
 import { ComposerQueueBar } from './ComposerQueueBar'
+import { DiffAnnotationChips } from './DiffAnnotationChips'
 import { ComposerMentionPopover, ComposerPasteCapsules, ComposerPathPopover, type PathOption } from './ChatComposerOverlays'
 import { ContextRingTrigger } from './ContextWindowPopover'
 import { UnifiedModelPickerPopover } from './UnifiedModelPickerPopover'
@@ -88,6 +89,11 @@ export function ChatComposer(props: ChatComposerProps) {
   const groupReplyTarget = useAppStore((s) => (sessionId ? s.groupReplyTargetBySession[sessionId] : undefined)) ?? { mode: 'smart' as const }
   const queuedMessages = useAppStore((s) => (sessionId ? s.queuedMessagesBySession[sessionId] : undefined)) ?? []
   const stashedDraft = useAppStore((s) => (sessionId ? s.stashedDraftBySession[sessionId] ?? null : null))
+  const liveTurn = useAppStore((s) => (sessionId ? s.liveTurns[sessionId] ?? null : null))
+  const backendOverride = useAppStore((s) => (sessionId ? s.overrideBackendBySession[sessionId] ?? null : null))
+  const lastSteerOutcome = useAppStore((s) => (sessionId ? s.lastSteerOutcomeBySession[sessionId] ?? null : null))
+  const steerInFlight = useAppStore((s) => (sessionId ? Boolean(s.steeringInFlightBySession[sessionId]) : false))
+  const pendingDiffAnnotations = useAppStore((s) => (sessionId ? s.pendingDiffAnnotationsBySession[sessionId] : undefined)) ?? []
   const sendShortcutMode = useAppStore((s) => s.appSettings.send_shortcut_mode ?? 'enter')
   const voiceModelId = useAppStore((s) => s.voiceConfig.activeModelId)
   const activeMediaBatchId = useAppStore((s) => s.activeMediaBatchId)
@@ -113,7 +119,10 @@ export function ChatComposer(props: ChatComposerProps) {
   const pasteNativeComposerImage = useAppStore((s) => s.pasteNativeComposerImage)
   const editQueuedMessage = useAppStore((s) => s.editQueuedMessage)
   const removeQueuedMessage = useAppStore((s) => s.removeQueuedMessage)
-  const interruptAndSteerQueued = useAppStore((s) => s.interruptAndSteerQueued)
+  const steerActiveTurn = useAppStore((s) => s.steerActiveTurn)
+  const interruptAndRequeueQueued = useAppStore((s) => s.interruptAndRequeueQueued)
+  const dismissSteerOutcome = useAppStore((s) => s.dismissSteerOutcome)
+  const removeDiffAnnotation = useAppStore((s) => s.removeDiffAnnotation)
   const navigatePromptHistory = useAppStore((s) => s.navigatePromptHistory)
   const resetPromptHistoryCursor = useAppStore((s) => s.resetPromptHistoryCursor)
   const toggleStashDraft = useAppStore((s) => s.toggleStashDraft)
@@ -124,7 +133,16 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   const [pathQuery, setPathQuery] = useState<string | null>(null)
-  const [popoverActiveIndex, setPopoverActiveIndex] = useState(0)
+  const [popoverIndexState, setPopoverIndexState] = useState<{ key: string; index: number }>({ key: '', index: 0 })
+  const popoverQueryKey = `${mentionQuery ?? ''}\0${pathQuery ?? ''}`
+  const popoverActiveIndex = popoverIndexState.key === popoverQueryKey ? popoverIndexState.index : 0
+  const setPopoverActiveIndex = (next: number | ((prev: number) => number)) => {
+    setPopoverIndexState((cur) => {
+      const base = cur.key === popoverQueryKey ? cur.index : 0
+      const resolved = typeof next === 'function' ? next(base) : next
+      return { key: popoverQueryKey, index: resolved }
+    })
+  }
   const [selectedMentions, setSelectedMentions] = useState<BotId[]>([])
   const [expandedPasteState, setExpandedPasteState] = useState<{ sessionId: string | null; ids: Record<string, boolean> }>({
     sessionId: null,
@@ -143,6 +161,11 @@ export function ChatComposer(props: ChatComposerProps) {
     Boolean(sessionId) &&
     (draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || richAttachments.length > 0)
   const hasReadyEngine = backends.length === 0 || backends.some((b) => b.ui_status.primary === 'ready')
+  const effectiveSteerBackend =
+    (liveTurn?.backend_id ? backends.find((b) => b.backend_id === liveTurn.backend_id) : null) ??
+    (backendOverride?.backend_id ? backends.find((b) => b.backend_id === backendOverride.backend_id) : null) ??
+    activeBackend
+  const steerCapability = effectiveSteerBackend?.steer_capability ?? 'unsupported'
 
   useEffect(() => {
     savedSelRef.current = null
@@ -211,10 +234,6 @@ export function ChatComposer(props: ChatComposerProps) {
     return matching
   }, [pathQuery, workspace.kind, observedWorkspacePaths])
 
-  useEffect(() => {
-    setPopoverActiveIndex(0)
-  }, [mentionQuery, pathQuery])
-
   const updateDraft = (val: string) => {
     if (!sessionId) return
     resetPromptHistoryCursor(sessionId)
@@ -275,6 +294,9 @@ export function ChatComposer(props: ChatComposerProps) {
         <ComposerQueueBar
           items={queuedMessages}
           isStreaming={liveTurnActive}
+          steerCapability={steerCapability}
+          steerInFlight={steerInFlight}
+          lastSteerOutcome={lastSteerOutcome}
           hasDraft={draft.trim().length > 0}
           hasStashedDraft={Boolean(stashedDraft)}
           onEdit={(id) => {
@@ -282,7 +304,15 @@ export function ChatComposer(props: ChatComposerProps) {
             textareaRef.current?.focus()
           }}
           onRemove={(id) => removeQueuedMessage(sessionId, id)}
-          onInterruptAndSteer={(id) => void interruptAndSteerQueued(sessionId, id)}
+          onLiveSteer={(id) => {
+            const target = queuedMessages.find((m) => m.id === id)
+            if (target && liveTurn) {
+              void steerActiveTurn(sessionId, liveTurn.turn_id, target.text, { queueItemId: target.id })
+            }
+          }}
+          onInterruptAndRequeue={(id) => void interruptAndRequeueQueued(sessionId, id)}
+          onInterrupt={() => void cancelActiveTurn(sessionId)}
+          onDismissSteerOutcome={() => dismissSteerOutcome(sessionId)}
           onToggleStash={() => {
             toggleStashDraft(sessionId)
             textareaRef.current?.focus()
@@ -397,6 +427,13 @@ export function ChatComposer(props: ChatComposerProps) {
             })
           }}
         />
+
+        {sessionId && (
+          <DiffAnnotationChips
+            items={pendingDiffAnnotations}
+            onRemove={(id) => removeDiffAnnotation(sessionId, id)}
+          />
+        )}
 
         <textarea
           ref={textareaRef}

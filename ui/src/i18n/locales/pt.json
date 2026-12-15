@@ -977,7 +977,24 @@
     "emptyDesc": "As alterações do turno ativo aparecerão aqui com reversão em um clique.",
     "openInIde": "Abrir no IDE",
     "revertCheckpoint": "Reverter checkpoint",
-    "revertedToast": "{{count}} arquivo(s) revertido(s)"
+    "revertedToast": "{{count}} arquivo(s) revertido(s)",
+    "revertHunk": "Reverter bloco",
+    "hunkRevertedToast": "Bloco revertido em {{path}}",
+    "hunkRevertConflict": "O arquivo foi alterado manualmente — o diff mais recente foi atualizado",
+    "revertHunkDisabledRunning": "Aguarde o turno ativo terminar antes de reverter um bloco",
+    "revertHunkDisabledNoCheckpoint": "Checkpoint indisponível para este diff",
+    "revertHunkDisabledNoSha": "Resumo do arquivo indisponível — atualize o diff primeiro",
+    "addLineComment": "Adicionar comentário na linha",
+    "addLineCommentAria": "Adicionar comentário em {{path}} linha {{line}}",
+    "commentPlaceholder": "Escreva um comentário de revisão para anexar à próxima mensagem…",
+    "addCommentSubmit": "Anexar comentário",
+    "removeAnnotationAria": "Remover comentário em {{path}} linha {{line}}",
+    "annotationEmptyError": "O comentário não pode ficar vazio",
+    "annotationTooLongError": "O comentário excede {{maxBytes}} bytes UTF-8",
+    "annotationLimitError": "Até {{max}} comentários de diff por mensagem",
+    "annotationInvalidPathError": "Caminho relativo de arquivo inválido para anotação",
+    "annotationInvalidLineError": "Intervalo de linhas inválido para anotação",
+    "annotationInvalidCharsError": "O comentário contém caracteres de controle não suportados"
   },
   "group": {
     "memberCount": "{{count}} membros",
@@ -1286,7 +1303,17 @@
     "interruptSteer": "Interromper e direcionar",
     "restoreDraft": "Restaurar rascunho",
     "stashDraft": "Guardar rascunho",
-    "swapStashDraft": "Alternar rascunho guardado"
+    "swapStashDraft": "Alternar rascunho guardado",
+    "liveSteer": "Direcionar",
+    "interruptAndRequeue": "Interromper e reenfileirar",
+    "interruptTurn": "Interromper",
+    "steerInjectedBadge": "Instrução injetada no turno ativo",
+    "steerQueuedBadge": "Na fila para executar após o turno ativo",
+    "steerInterruptedBadge": "Turno interrompido e mensagem reenfileirada",
+    "steerUnknownNotice": "Enviado, resultado desconhecido — confirme antes de reenviar",
+    "steerSlashForbidden": "Comandos com barra não podem ser usados no direcionamento ao vivo",
+    "steerTooLarge": "O texto excede o limite de {{maxBytes}} bytes",
+    "steerTooManyAttachments": "No máximo {{max}} anexos por direcionamento"
   },
   "permissions": {
     "kind": {

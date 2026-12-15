@@ -1,15 +1,32 @@
-// D42-1 Daily Usability Slice: Per-session queued messages while streaming, auto-relay on completion,
-// Edit / Delete / Interrupt & Steer, automatic localStorage unsent draft persistence,
-// ArrowUp/ArrowDown prompt history, and 1-click Stash / Restore Draft.
-import type { BotId, SessionId } from '@hexagon/protocol-ts'
+// D42-1 + W33A Daily Usability & Honest Live Steer Slice:
+// Per-session queued messages while streaming, auto-relay on completion,
+// real `SteerTurn` live steering with authoritative 4-state disposition (zero silent resend on `unknown`),
+// explicit `interruptAndRequeueQueued` for `cancel_and_requeue` backends,
+// automatic localStorage unsent draft persistence, prompt history, and Stash/Restore Draft.
+import {
+  MAX_STEER_ATTACHMENT_TOKENS,
+  MAX_STEER_TEXT_BYTES,
+  type AttachmentToken,
+  type BotId,
+  type SessionId,
+  type SteerDisposition,
+  type StreamDeltaEvent,
+  type TurnId,
+} from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { normalizeProtocolError } from '@/transport'
 import { readW3Storage, writeW3Storage } from './storage'
-import type { ComposerQueueSlice, QueuedComposerMessage, W3Slice, W3SliceHost } from './w3Types'
+import type { ComposerQueueSlice, QueuedComposerMessage, SteerOutcomeRecord, W3Slice, W3SliceHost } from './w3Types'
 
 const MAX_PROMPT_HISTORY_PER_SESSION = 50
 const PERSISTED_DRAFTS_KEY = 'persistedSessionDrafts'
 const PROMPT_HISTORY_KEY = 'promptHistoryBySession'
 const STASHED_DRAFTS_KEY = 'stashedDraftBySession'
+
+const utf8Encoder = new TextEncoder()
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).length
+}
 
 export function readPersistedDrafts(): Record<SessionId, string> {
   return readW3Storage<Record<SessionId, string>>(PERSISTED_DRAFTS_KEY, {})
@@ -41,11 +58,21 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     promptHistoryBySession: readW3Storage<Record<SessionId, string[]>>(PROMPT_HISTORY_KEY, {}),
     promptHistoryCursorBySession: {},
     stashedDraftBySession: readW3Storage<Record<SessionId, string | null>>(STASHED_DRAFTS_KEY, {}),
+    lastSteerOutcomeBySession: {},
+    steeringInFlightBySession: {},
 
     isQueueDispatchInFlight: (sessionId: SessionId) => inFlightQueueDispatch.has(sessionId),
 
     clearQueueDispatchGuards: () => {
       inFlightQueueDispatch.clear()
+    },
+
+    resetComposerQueueTransient: () => {
+      inFlightQueueDispatch.clear()
+      set({
+        lastSteerOutcomeBySession: {},
+        steeringInFlightBySession: {},
+      } as Partial<T>)
     },
 
     enqueueComposerMessage: (sessionId: SessionId, text: string, mentions: BotId[] = []) => {
@@ -96,6 +123,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       const list = get().queuedMessagesBySession[sessionId] ?? []
       if (list.length === 0) return false
       const [head, ...rest] = list
+      const client = get().client
       inFlightQueueDispatch.add(sessionId)
       set((s) => ({
         queuedMessagesBySession: {
@@ -105,6 +133,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       }) as Partial<T>)
       try {
         const ok = await get().sendMessage(sessionId, head.text, head.mentions, { isolateComposer: true })
+        if (get().client !== client) return false
         if (!ok) {
           set((s) => ({
             queuedMessagesBySession: {
@@ -121,11 +150,106 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       }
     },
 
-    interruptAndSteerQueued: async (sessionId: SessionId, id: string) => {
+    steerActiveTurn: async (
+      sessionId: SessionId,
+      turnId: TurnId,
+      text: string,
+      opts?: { queueItemId?: string; attachmentTokens?: AttachmentToken[] },
+    ): Promise<SteerDisposition | null> => {
+      if (get().steeringInFlightBySession[sessionId]) return null
+      const trimmed = text.trim()
+      if (!trimmed) return null
+      if (trimmed.startsWith('/')) {
+        get().pushToast({ tone: 'err', text: i18n.t('composerQueue.steerSlashForbidden') })
+        return null
+      }
+      if (utf8ByteLength(trimmed) > MAX_STEER_TEXT_BYTES) {
+        get().pushToast({
+          tone: 'err',
+          text: i18n.t('composerQueue.steerTooLarge', { maxBytes: MAX_STEER_TEXT_BYTES }),
+        })
+        return null
+      }
+      const attachmentTokens = opts?.attachmentTokens ?? []
+      if (attachmentTokens.length > MAX_STEER_ATTACHMENT_TOKENS) {
+        get().pushToast({
+          tone: 'err',
+          text: i18n.t('composerQueue.steerTooManyAttachments', { max: MAX_STEER_ATTACHMENT_TOKENS }),
+        })
+        return null
+      }
+
+      const client = get().client
+      set((s) => ({
+        steeringInFlightBySession: { ...s.steeringInFlightBySession, [sessionId]: true },
+      }) as Partial<T>)
+
+      try {
+        const res = await client.command({
+          op: 'steer_turn',
+          session_id: sessionId,
+          turn_id: turnId,
+          text: trimmed,
+          ...(attachmentTokens.length > 0 ? { attachment_tokens: attachmentTokens } : {}),
+        })
+        if (get().client !== client) return null
+        if (res.op !== 'turn_steered') return null
+
+        const outcome: SteerOutcomeRecord = {
+          turnId: res.turn_id,
+          disposition: res.disposition,
+          preview: trimmed.slice(0, 120),
+          reason: res.reason ?? null,
+          updatedAtMs: Date.now(),
+        }
+        const queueItemId = opts?.queueItemId
+        // Honest disposition routing:
+        // - `injected` / `interrupted_for_requeue`: remove from queue (delivered or superseded).
+        // - `queued_after_active`: keep in queue so normal turn-completion drain sends it once.
+        // - `unknown`: MUST remove from auto-drain queue to prevent duplicate silent resend!
+        const shouldRemoveQueued =
+          Boolean(queueItemId) &&
+          (res.disposition === 'injected' ||
+            res.disposition === 'unknown' ||
+            res.disposition === 'interrupted_for_requeue')
+
+        set((s) => ({
+          lastSteerOutcomeBySession: {
+            ...s.lastSteerOutcomeBySession,
+            [sessionId]: outcome,
+          },
+          ...(shouldRemoveQueued
+            ? {
+                queuedMessagesBySession: {
+                  ...s.queuedMessagesBySession,
+                  [sessionId]: (s.queuedMessagesBySession[sessionId] ?? []).filter((m) => m.id !== queueItemId),
+                },
+              }
+            : {}),
+        }) as Partial<T>)
+        return res.disposition
+      } catch (err) {
+        if (get().client !== client) return null
+        const pe = normalizeProtocolError(err)
+        if (pe.code !== 'user_cancelled') {
+          get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+        }
+        return null
+      } finally {
+        if (get().client === client) {
+          set((s) => ({
+            steeringInFlightBySession: { ...s.steeringInFlightBySession, [sessionId]: false },
+          }) as Partial<T>)
+        }
+      }
+    },
+
+    interruptAndRequeueQueued: async (sessionId: SessionId, id: string) => {
       if (inFlightQueueDispatch.has(sessionId)) return false
       const list = get().queuedMessagesBySession[sessionId] ?? []
       const target = list.find((m) => m.id === id)
       if (!target) return false
+      const client = get().client
       inFlightQueueDispatch.add(sessionId)
       // Remove chosen item from queue first so turn completion won't double-send it.
       set((s) => ({
@@ -136,7 +260,9 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       }) as Partial<T>)
       try {
         await get().cancelActiveTurn(sessionId)
+        if (get().client !== client) return false
         const ok = await get().sendMessage(sessionId, target.text, target.mentions, { isolateComposer: true })
+        if (get().client !== client) return false
         if (!ok) {
           set((s) => ({
             queuedMessagesBySession: {
@@ -151,6 +277,34 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       } finally {
         inFlightQueueDispatch.delete(sessionId)
       }
+    },
+
+    recordTurnSteeredEvent: (delta: Extract<StreamDeltaEvent, { kind: 'turn_steered' }>) => {
+      set((s) => {
+        const prev = s.lastSteerOutcomeBySession[delta.session_id]
+        return {
+          lastSteerOutcomeBySession: {
+            ...s.lastSteerOutcomeBySession,
+            [delta.session_id]: {
+              turnId: delta.turn_id,
+              disposition: delta.disposition,
+              preview: delta.preview,
+              reason: prev && prev.turnId === delta.turn_id ? prev.reason : null,
+              updatedAtMs: delta.timestamp_ms,
+            },
+          },
+        } as Partial<T>
+      })
+    },
+
+    dismissSteerOutcome: (sessionId: SessionId) => {
+      if (!get().lastSteerOutcomeBySession[sessionId]) return
+      set((s) => ({
+        lastSteerOutcomeBySession: {
+          ...s.lastSteerOutcomeBySession,
+          [sessionId]: null,
+        },
+      }) as Partial<T>)
     },
 
     recordSentPrompt: (sessionId: SessionId, text: string) => {

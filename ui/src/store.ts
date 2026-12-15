@@ -1299,7 +1299,8 @@ export const useAppStore = create<AppState>((set, get) => {
       prevClient.setWorkspaceBoundHandler(null)
       unbindDesktopClientEventHandlers(prevClient)
       get().clearInFlightSessionRefreshes()
-      get().clearQueueDispatchGuards()
+      get().resetComposerQueueTransient()
+      get().resetWorkbenchTransient()
       get().revokeAllMediaUrls()
       await get().unsubscribeGroupTasks()
       get().resetGroupTasksTransient()
@@ -1636,7 +1637,8 @@ export const useAppStore = create<AppState>((set, get) => {
       client.setWorkspaceBoundHandler(null)
       unbindDesktopClientEventHandlers(client)
       get().clearInFlightSessionRefreshes()
-      get().clearQueueDispatchGuards()
+      get().resetComposerQueueTransient()
+      get().resetWorkbenchTransient()
       get().revokeAllMediaUrls()
       await client.dispose().catch(() => {})
     },
@@ -3277,6 +3279,7 @@ export const useAppStore = create<AppState>((set, get) => {
     const attachments = isolateComposer ? [] : (state.attachmentsBySession[sessionId] ?? [])
     const richAttachments = isolateComposer ? [] : (state.richAttachmentsBySession[sessionId] ?? [])
     const replyTo = isolateComposer ? null : (state.replyToBySession[sessionId] ?? null)
+    const pendingDiffAnnotations = isolateComposer ? [] : (state.pendingDiffAnnotationsBySession[sessionId] ?? [])
     const attachmentTokens = richAttachments
       .map((att) => att.attachmentToken)
       .filter((tok): tok is string => Boolean(tok))
@@ -3315,6 +3318,7 @@ export const useAppStore = create<AppState>((set, get) => {
         attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: [] },
         richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: [] },
         replyToBySession: { ...s.replyToBySession, [sessionId]: null },
+        pendingDiffAnnotationsBySession: { ...s.pendingDiffAnnotationsBySession, [sessionId]: [] },
         sessionErrors: { ...s.sessionErrors, [sessionId]: null },
       }))
     } else {
@@ -3333,6 +3337,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ...(replyTo ? { reply_to: replyTo } : {}),
         ...(attachmentTokens.length > 0 ? { attachment_tokens: attachmentTokens } : {}),
         ...(wireReplyTarget ? { reply_target: wireReplyTarget } : {}),
+        ...(pendingDiffAnnotations.length > 0 ? { diff_annotations: pendingDiffAnnotations.map((a) => a.ref) } : {}),
       })
       if (res.op === 'message_accepted') {
         if (text.trim()) {
@@ -3382,6 +3387,7 @@ export const useAppStore = create<AppState>((set, get) => {
           attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: attachments },
           richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: richAttachments },
           replyToBySession: { ...s.replyToBySession, [sessionId]: replyTo },
+          pendingDiffAnnotationsBySession: { ...s.pendingDiffAnnotationsBySession, [sessionId]: pendingDiffAnnotations },
           sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
         }))
       } else {
@@ -3517,6 +3523,7 @@ export const useAppStore = create<AppState>((set, get) => {
           liveTurns: { ...s.liveTurns, [sessionId]: fresh },
           sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: true } : x)),
         }))
+        get().dismissSteerOutcome(sessionId)
         break
       }
 
@@ -3636,6 +3643,11 @@ export const useAppStore = create<AppState>((set, get) => {
             sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: false } : x)),
           }
         })
+        break
+      }
+
+      case 'turn_steered': {
+        get().recordTurnSteeredEvent(delta)
         break
       }
     }

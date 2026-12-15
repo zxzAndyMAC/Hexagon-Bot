@@ -977,7 +977,24 @@
     "emptyDesc": "目前輪次的程式碼修改將顯示於此，並支援一鍵還原快照。",
     "openInIde": "在 IDE 開啟",
     "revertCheckpoint": "還原至此快照",
-    "revertedToast": "已將 {{count}} 個檔案還原至快照"
+    "revertedToast": "已將 {{count}} 個檔案還原至快照",
+    "revertHunk": "還原區塊",
+    "hunkRevertedToast": "已還原 {{path}} 中的程式碼區塊",
+    "hunkRevertConflict": "檔案已被手動修改，無法直接還原該區塊，已重新整理最新 Diff",
+    "revertHunkDisabledRunning": "請等待目前回合結束後再還原程式碼區塊",
+    "revertHunkDisabledNoCheckpoint": "目前 Diff 無可用快照",
+    "revertHunkDisabledNoSha": "缺少檔案摘要，請先重新整理 Diff",
+    "addLineComment": "新增行級批註",
+    "addLineCommentAria": "為 {{path}} 第 {{line}} 行新增批註",
+    "commentPlaceholder": "輸入審查批註，將附帶於下一則訊息中…",
+    "addCommentSubmit": "加入批註",
+    "removeAnnotationAria": "移除 {{path}} 第 {{line}} 行的批註",
+    "annotationEmptyError": "批註內容不可為空",
+    "annotationTooLongError": "批註超過 {{maxBytes}} UTF-8 位元組上限",
+    "annotationLimitError": "單則訊息最多附帶 {{max}} 條 Diff 批註",
+    "annotationInvalidPathError": "批註檔案路徑不合法",
+    "annotationInvalidLineError": "批註行號範圍不合法",
+    "annotationInvalidCharsError": "批註包含不支援的控制字元"
   },
   "group": {
     "memberCount": "{{count}} 位成員",
@@ -1286,7 +1303,17 @@
     "interruptSteer": "中斷並轉向",
     "restoreDraft": "還原暫存草稿",
     "stashDraft": "暫存草稿",
-    "swapStashDraft": "切換暫存草稿"
+    "swapStashDraft": "切換暫存草稿",
+    "liveSteer": "即時導正",
+    "interruptAndRequeue": "中斷重送",
+    "interruptTurn": "中斷",
+    "steerInjectedBadge": "即時導正已注入目前回合",
+    "steerQueuedBadge": "已排程於目前回合結束後送出",
+    "steerInterruptedBadge": "已中斷目前回合併重新送出訊息",
+    "steerUnknownNotice": "已送出但狀態未知，請確認後再重送",
+    "steerSlashForbidden": "Slash 指令不可用於即時導正",
+    "steerTooLarge": "即時導正內容超過 {{maxBytes}} 位元組上限",
+    "steerTooManyAttachments": "單次即時導正最多攜帶 {{max}} 個附件"
   },
   "permissions": {
     "kind": {
