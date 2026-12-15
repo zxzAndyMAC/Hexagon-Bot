@@ -76,6 +76,7 @@ impl AgentDriver for AcpBackend {
                 phase: Phase::Initialize,
                 id,
                 session: self.load_session.clone(),
+                steer: crate::live::acp_steer::AcpSteerState::new(id.saturating_add(2)),
             }),
             Some(init),
         )
@@ -94,6 +95,7 @@ pub(crate) struct Acp {
     pub phase: Phase,
     id: u64,
     pub session: Option<String>,
+    pub(crate) steer: crate::live::acp_steer::AcpSteerState,
 }
 impl Acp {
     pub fn receive(
@@ -144,6 +146,8 @@ impl Acp {
                     _ => {}
                 }
             }
+        } else if self.steer.handle_response(v) {
+            return Ok((out, send));
         } else if v["id"].as_u64() == Some(self.id) {
             if v.get("error").is_some() {
                 return Err(AgentError::Incompatible);
@@ -159,6 +163,7 @@ impl Acp {
                         return Err(AgentError::Incompatible);
                     }
                     self.id += 1;
+                    self.steer.observe_initialize(r, self.id.saturating_add(1));
                     let mut params = json!({"cwd":self.cwd,"mcpServers":[]});
                     let method = if let Some(s) = &self.session {
                         if r["agentCapabilities"]["loadSession"] != true {
@@ -185,14 +190,17 @@ impl Acp {
                         json!({"jsonrpc":"2.0","id":self.id,"method":"session/prompt","params":{"sessionId":self.session,"prompt":[{"type":"text","text":prompt}]}}),
                     )?);
                 }
-                Phase::Prompt => out.push(Payload::Terminal(match r["stopReason"].as_str() {
-                    Some("end_turn") => Stop::Completed,
-                    Some("max_tokens") => Stop::Truncated,
-                    Some("max_turn_requests") => Stop::TurnLimit,
-                    Some("cancelled") => Stop::Cancelled,
-                    Some("refusal") => Stop::Refused,
-                    _ => return Err(InvalidFrame),
-                })),
+                Phase::Prompt => {
+                    self.steer.expire_pending_into_settled();
+                    out.push(Payload::Terminal(match r["stopReason"].as_str() {
+                        Some("end_turn") => Stop::Completed,
+                        Some("max_tokens") => Stop::Truncated,
+                        Some("max_turn_requests") => Stop::TurnLimit,
+                        Some("cancelled") => Stop::Cancelled,
+                        Some("refusal") => Stop::Refused,
+                        _ => return Err(InvalidFrame),
+                    }));
+                }
             }
         }
         Ok((out, send))

@@ -12,6 +12,8 @@ struct Tool {
     initial: Value,
 }
 
+use crate::round_capture::RoundAccumulator;
+
 pub(crate) struct ApiStream {
     allowed: BTreeMap<String, Value>,
     calls: std::collections::HashSet<String>,
@@ -27,6 +29,7 @@ pub(crate) struct ApiStream {
     response: Option<String>,
     sequence: Option<u64>,
     anthropic_start_usage_seen: bool,
+    capture: RoundAccumulator,
 }
 impl ApiStream {
     pub fn new(api: Api, tools: &[ToolDefinition]) -> Self {
@@ -48,7 +51,25 @@ impl ApiStream {
             response: None,
             sequence: None,
             anthropic_start_usage_seen: false,
+            capture: RoundAccumulator::default(),
         }
+    }
+    pub(crate) fn take_round_capture(&mut self) -> TurnRoundCapture {
+        self.capture.take_capture(self.api)
+    }
+    pub(crate) fn reset_for_next_round(&mut self) {
+        self.calls.clear();
+        self.chat_end = None;
+        self.status = None;
+        self.retry = None;
+        self.retry_ms = None;
+        self.data.clear();
+        self.tools.clear();
+        self.stop = Stop::Completed;
+        self.response = None;
+        self.sequence = None;
+        self.anthropic_start_usage_seen = false;
+        self.capture = RoundAccumulator::default();
     }
     fn provider(&self) -> Provider {
         match self.api {
@@ -112,6 +133,7 @@ impl ApiStream {
         {
             return Err(AgentError::Denied);
         }
+        self.capture.record_call(&tool.call, &tool.name, &args);
         Ok(Payload::Intent {
             call: tool.call,
             name: tool.name,
@@ -183,9 +205,11 @@ impl ApiStream {
             }
             let d = &choice["delta"];
             if let Some(text) = d["reasoning_content"].as_str() {
+                self.capture.push_openai_reasoning(text)?;
                 out.push(Payload::ThinkingDelta(text.into()));
             }
             if let Some(text) = d["content"].as_str().filter(|s| !s.is_empty()) {
+                self.capture.push_openai_text(text);
                 out.push(Payload::Delta("assistant".into(), text.into()));
             }
             if let Some(calls) = d["tool_calls"].as_array() {
@@ -302,10 +326,16 @@ impl ApiStream {
                 out.push(ThinkingDelta(string(&v["delta"])?))
             }
             (Api::OpenAiResponses, "response.output_text.delta") => {
-                out.push(Delta(item()?, string(&v["delta"])?))
+                let id = item()?;
+                let text = string(&v["delta"])?;
+                self.capture.push_responses_delta(&id, &text);
+                out.push(Delta(id, text));
             }
             (Api::OpenAiResponses, "response.output_text.done") => {
-                out.push(Snapshot(item()?, string(&v["text"])?))
+                let id = item()?;
+                let text = string(&v["text"])?;
+                self.capture.push_responses_snapshot(&id, &text);
+                out.push(Snapshot(id, text));
             }
             (Api::OpenAiResponses, "response.output_text.annotation.added") => {
                 out.push(Citation(item()?))
@@ -350,18 +380,55 @@ impl ApiStream {
             }
             (Api::AnthropicMessages, "content_block_start") => {
                 let b = &v["content_block"];
-                if b["type"] == "tool_use" {
-                    self.start_tool(index()?, b)?
-                } else if b["type"] == "text" && b["text"] != "" {
-                    out.push(Snapshot(index()?, string(&b["text"])?))
+                match b["type"].as_str() {
+                    Some("tool_use") => self.start_tool(index()?, b)?,
+                    Some("text") => {
+                        let idx_u64 = v["index"].as_u64().ok_or(InvalidFrame)?;
+                        if b["text"] != "" {
+                            let text = string(&b["text"])?;
+                            self.capture.push_anthropic_text(idx_u64, &text);
+                            out.push(Snapshot(idx_u64.to_string(), text));
+                        }
+                    }
+                    Some("thinking") => {
+                        let idx_u64 = v["index"].as_u64().ok_or(InvalidFrame)?;
+                        let thinking = b["thinking"].as_str().unwrap_or_default();
+                        let signature = b["signature"].as_str().unwrap_or_default();
+                        self.capture
+                            .start_anthropic_thinking(idx_u64, thinking, signature)?;
+                    }
+                    Some("redacted_thinking") => {
+                        // In-memory capture only: NEVER emit redacted_thinking via ThinkingDelta.
+                        let idx_u64 = v["index"].as_u64().ok_or(InvalidFrame)?;
+                        let data = string(&b["data"])?;
+                        self.capture.push_anthropic_redacted(idx_u64, data)?;
+                    }
+                    _ => {}
                 }
             }
             (Api::AnthropicMessages, "content_block_delta") => {
                 let d = &v["delta"];
                 match d["type"].as_str() {
-                    Some("text_delta") => out.push(Delta(index()?, string(&d["text"])?)),
+                    Some("text_delta") => {
+                        let idx_u64 = v["index"].as_u64().ok_or(InvalidFrame)?;
+                        let text = string(&d["text"])?;
+                        self.capture.push_anthropic_text(idx_u64, &text);
+                        out.push(Delta(idx_u64.to_string(), text));
+                    }
                     Some("citations_delta") => out.push(Citation(index()?)),
-                    Some("thinking_delta") => out.push(ThinkingDelta(string(&d["thinking"])?)),
+                    Some("thinking_delta") => {
+                        let idx_u64 = v["index"].as_u64().ok_or(InvalidFrame)?;
+                        let delta = string(&d["thinking"])?;
+                        self.capture
+                            .push_anthropic_thinking_delta(idx_u64, &delta)?;
+                        out.push(ThinkingDelta(delta));
+                    }
+                    Some("signature_delta") => {
+                        // In-memory capture only: NEVER emit signature_delta via ThinkingDelta.
+                        let idx_u64 = v["index"].as_u64().ok_or(InvalidFrame)?;
+                        let sig = string(&d["signature"])?;
+                        self.capture.push_anthropic_signature_delta(idx_u64, &sig)?;
+                    }
                     Some("input_json_delta") => {
                         out.push(self.fragment(&index()?, &d["partial_json"])?)
                     }
@@ -369,9 +436,12 @@ impl ApiStream {
                 }
             }
             (Api::AnthropicMessages, "content_block_stop") => {
-                let k = index()?;
+                let idx_u64 = v["index"].as_u64().ok_or(InvalidFrame)?;
+                let k = idx_u64.to_string();
                 if self.tools.contains_key(&k) {
                     out.push(self.finish_tool(&k, None)?)
+                } else {
+                    self.capture.finish_anthropic_thinking(idx_u64);
                 }
             }
             (Api::AnthropicMessages, "message_delta") => {
@@ -414,6 +484,8 @@ pub struct Session {
     line: Vec<u8>,
     seq: u64,
     terminal: Option<Stop>,
+    defer_completed_terminal: bool,
+    round_completed: bool,
     cr: bool,
 }
 impl Session {
@@ -470,6 +542,8 @@ impl Session {
             line: vec![],
             seq: 0,
             terminal: None,
+            defer_completed_terminal: false,
+            round_completed: false,
             cr: false,
         };
         if let Some(io) = first {
@@ -507,6 +581,95 @@ impl Session {
     pub fn terminal(&self) -> Option<&Stop> {
         self.terminal.as_ref()
     }
+    /// Honest live-steering capability currently known for this session protocol.
+    pub fn steer_capability(&self) -> SteerCapability {
+        match &self.protocol {
+            Protocol::Api(_) => SteerCapability::ActiveToolBoundary,
+            Protocol::Acp(a) => a.steer.capability(),
+            Protocol::Cli(_) => SteerCapability::CancelAndRequeue,
+            Protocol::Fake(_) | Protocol::Display => SteerCapability::Unsupported,
+        }
+    }
+    /// Sends one ACP `_session/steering` JSON-RPC request while the session is in `Phase::Prompt`.
+    pub fn start_acp_steer(
+        &mut self,
+        host: &mut dyn AgentHostPort,
+        steer_id: String,
+        text: &str,
+    ) -> Result<()> {
+        let frame = self.acp_build_steer(steer_id, text, host.redactor())?;
+        self.send(host, frame)
+    }
+    /// Drains settled ACP steering outcomes (`Injected` / `QueuedAfterActive` / `Unknown`).
+    pub fn take_acp_steer_dispositions(&mut self) -> Vec<(String, live::SteerDisposition)> {
+        match &mut self.protocol {
+            Protocol::Acp(a) => a.steer.drain_settled(),
+            _ => Vec::new(),
+        }
+    }
+    /// Expires an unanswered ACP steer as honest `Unknown` (grace window elapsed or pipe closed).
+    pub fn expire_acp_steer_unknown(&mut self) -> Option<(String, live::SteerDisposition)> {
+        match &mut self.protocol {
+            Protocol::Acp(a) => a.steer.settle_pending_unknown(),
+            _ => None,
+        }
+    }
+    /// Returns the captured in-memory thinking/text/tool-calls of the latest API streaming round.
+    pub fn take_api_round_capture(&mut self) -> TurnRoundCapture {
+        match &mut self.protocol {
+            Protocol::Api(api) => api.take_round_capture(),
+            _ => TurnRoundCapture::default(),
+        }
+    }
+    pub(crate) fn set_defer_completed_terminal(&mut self, defer: bool) {
+        self.defer_completed_terminal = defer;
+        self.round_completed = false;
+    }
+    pub(crate) fn take_round_completed(&mut self) -> bool {
+        std::mem::replace(&mut self.round_completed, false)
+    }
+    pub(crate) fn commit_terminal(&mut self, h: &mut dyn AgentHostPort, stop: Stop) -> Result<()> {
+        self.defer_completed_terminal = false;
+        self.round_completed = false;
+        self.emit(h, Payload::Terminal(stop))
+    }
+    pub(crate) fn advance_api_round(&mut self, next_fence: TurnDispatch) {
+        self.spec.fence = next_fence;
+        self.seq = 0;
+        self.line.clear();
+        self.cr = false;
+        self.round_completed = false;
+        if let Protocol::Api(api) = &mut self.protocol {
+            api.reset_for_next_round();
+        }
+    }
+    pub(crate) fn acp_take_announced_capability(&mut self) -> Option<SteerCapability> {
+        match &mut self.protocol {
+            Protocol::Acp(a) => a.steer.take_announced_capability(),
+            _ => None,
+        }
+    }
+    pub(crate) fn acp_in_prompt_phase(&self) -> bool {
+        matches!(&self.protocol, Protocol::Acp(a) if a.phase == Phase::Prompt && self.terminal.is_none())
+    }
+    pub(crate) fn acp_has_pending_steer(&self) -> bool {
+        matches!(&self.protocol, Protocol::Acp(a) if a.steer.has_pending())
+    }
+    pub(crate) fn acp_build_steer(
+        &mut self,
+        steer_id: String,
+        text: &str,
+        redactor: &SecretRedactor,
+    ) -> Result<Outbound> {
+        let Protocol::Acp(a) = &mut self.protocol else {
+            return Err(AgentError::Incompatible);
+        };
+        if a.phase != Phase::Prompt || self.terminal.is_some() {
+            return Err(AgentError::Stale);
+        }
+        let session_id = a.session.as_deref().ok_or(AgentError::Stale)?;
+        a.steer.start_steer(session_id, steer_id, text, redactor)
+    }
     fn emit(&mut self, h: &mut dyn AgentHostPort, mut payload: Payload) -> Result<()> {
         // A host callback may cancel while processing one frame of a batch.
         // In particular a flush error must not publish Interrupted or trigger
@@ -532,6 +695,13 @@ impl Session {
                 Payload::Usage { .. } | Payload::ReceiptConfirmed(..) | Payload::WriteUnknown(_)
             )
         {
+            return Ok(());
+        }
+        if !stale
+            && self.defer_completed_terminal
+            && matches!(payload, Payload::Terminal(Stop::Completed))
+        {
+            self.round_completed = true;
             return Ok(());
         }
         if let Payload::Terminal(stop) = &payload {
@@ -574,6 +744,9 @@ impl Session {
             return Ok(());
         }
         for &b in bytes {
+            if self.round_completed {
+                break;
+            }
             if let Some(cancel) = &self.cancel {
                 if self.terminal.is_some() {
                     break;
@@ -674,11 +847,15 @@ impl Session {
         Ok(())
     }
     pub fn eof(&mut self, h: &mut dyn AgentHostPort) -> Result<()> {
+        self.defer_completed_terminal = false;
         if !self.line.is_empty()
             && let Err(e) = self.flush(h)
         {
             self.emit(h, Payload::Terminal(Stop::Interrupted))?;
             return Err(e);
+        }
+        if let Protocol::Acp(a) = &mut self.protocol {
+            a.steer.expire_pending_into_settled();
         }
         let end = match &self.protocol {
             Protocol::Api(api) if api.status.is_some_and(|n| !(200..300).contains(&n)) => {

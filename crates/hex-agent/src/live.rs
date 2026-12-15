@@ -10,17 +10,22 @@ use std::{
 };
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
+pub(crate) mod acp_steer;
 mod composer;
 mod discovery;
 mod image_gen;
 mod network;
 pub use image_gen::ImageGenBinding;
 mod probe;
+mod tool_loop;
 use crate::attachments::Media;
 pub use composer::*;
 pub use discovery::*;
 use network::http_client;
 pub use probe::*;
+pub use tool_loop::{
+    SteerDisposition, SteerPayload, ToolCallExecution, ToolCallIntent, ToolExecutionOutcome,
+};
 #[cfg(unix)]
 mod native;
 #[cfg(unix)]
@@ -42,7 +47,7 @@ impl TurnCancel {
     /// One token per request. Callable from another thread during connect, read or write.
     pub fn cancel(&self) {
         self.0.stopped.store(true, Ordering::Release);
-        self.0.wake.notify_one();
+        self.0.wake.notify_waiters();
     }
     pub fn is_cancelled(&self) -> bool {
         self.0.stopped.load(Ordering::Acquire)
@@ -78,9 +83,12 @@ impl TurnCancel {
         }
     }
 
-    async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
+        let notified = self.0.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if !self.is_cancelled() {
-            self.0.wake.notified().await;
+            notified.await;
         }
     }
 }
@@ -193,6 +201,68 @@ pub trait LiveHost: RuntimeHost {
     /// AgentHostPort::send queues only. Dequeue once for this exact binding,
     /// rechecking the fence at submission. Never retry an ambiguous send.
     fn take(&mut self, run: &RunRef, fence: &TurnDispatch) -> Result<Option<Outbound>>;
+    /// Maximum tool/steer continuation rounds permitted in one turn (default 32, clamped 1..=200).
+    fn max_tool_steps(&self) -> u16 {
+        32
+    }
+    /// Mint a fresh `RequestId` for each subsequent LLM HTTP round inside a multi-tool turn
+    /// so `UsageLedger` records every round without `(attempt_id, request_id, domain)` conflict.
+    fn next_tool_round_request(&mut self, _fence: &TurnDispatch) -> Result<RequestId> {
+        Err(AgentError::Incompatible)
+    }
+    /// Execute one host-mediated tool call (with AutonomyPolicy / PrivacyShield / approval wait).
+    fn execute_tool(
+        &mut self,
+        _fence: &TurnDispatch,
+        _call: ToolCallIntent,
+    ) -> Result<ToolCallExecution> {
+        Err(AgentError::Incompatible)
+    }
+    /// Optional async-awaitable tool/approval seam; defaults to synchronous [`Self::execute_tool`].
+    fn begin_tool_execution(
+        &mut self,
+        fence: &TurnDispatch,
+        call: ToolCallIntent,
+    ) -> Result<ToolExecutionOutcome> {
+        self.execute_tool(fence, call)
+            .map(ToolExecutionOutcome::Ready)
+    }
+    /// Non-blocking tool-boundary or ACP check for a pending live steer (`h2A` queue).
+    fn poll_steer(&mut self, _fence: &TurnDispatch) -> Result<Option<SteerPayload>> {
+        Ok(None)
+    }
+    /// Confirm that a polled steer was serialized into the next round request.
+    fn confirm_steer_injected(&mut self, _fence: &TurnDispatch, _steer_id: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Optional wake handle signaled when a live steer enters the host's `SteerMailbox`.
+    fn steer_notify(&self) -> Option<Arc<Notify>> {
+        None
+    }
+    /// Optional hook reporting the runtime-negotiated steering capability (e.g. ACP `initialize`).
+    fn report_steer_capability(
+        &mut self,
+        _fence: &TurnDispatch,
+        _capability: SteerCapability,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Authoritative disposition callback for a live steer attempt (`Injected` / `QueuedAfterActive` / `Unknown`).
+    fn resolve_steer(
+        &mut self,
+        fence: &TurnDispatch,
+        steer_id: &str,
+        disposition: SteerDisposition,
+    ) -> Result<()> {
+        if disposition == SteerDisposition::Injected {
+            self.confirm_steer_injected(fence, steer_id)?;
+        }
+        Ok(())
+    }
+    /// Configurable ACP `_session/steering` grace window in milliseconds (default: `ACP_STEER_GRACE_MS` = 1,500ms).
+    fn acp_steer_grace_ms(&self) -> u64 {
+        ACP_STEER_GRACE_MS
+    }
 }
 #[derive(Default)]
 pub struct Observation {
@@ -313,6 +383,13 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             ()=tokio::time::sleep(timeout)=>Err(AgentError::Timeout),
             result=self.transfer(observed)=>result,
         };
+        let fence = self.session.dispatch().clone();
+        for (steer_id, disposition) in self.session.take_acp_steer_dispositions() {
+            let _ = self.host.resolve_steer(&fence, &steer_id, disposition);
+        }
+        if let Some((steer_id, disposition)) = self.session.expire_acp_steer_unknown() {
+            let _ = self.host.resolve_steer(&fence, &steer_id, disposition);
+        }
         if self.session.terminal().is_none() {
             let stop = if cancel.is_cancelled() {
                 Stop::Cancelled
@@ -369,57 +446,6 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             _ => Err(Denied),
         }
     }
-    async fn http(
-        &mut self,
-        b: HttpBinding,
-        mut req: HttpRequest,
-        media: Media,
-        observed: &mut Observation,
-    ) -> Result<()> {
-        use reqwest::header::RETRY_AFTER;
-        let slot = self.lane.current_slot(self.session.dispatch())?;
-        if req.body["model"] != slot.model_id {
-            return Err(Denied);
-        }
-        let audit = req.finalize(b.api, b.requested, b.confirmed.as_ref())?;
-        let limit = media.encode(b.api, &mut req)?;
-        let request = post(&b, req, limit).await?;
-        if !b.key.is_empty()
-            && let Protocol::Api(stream) = &mut self.session.protocol
-        {
-            stream.echo_guard = Some(b.key);
-        }
-        self.check()?;
-        observed.effort = Some(audit);
-        observed.submitted = true;
-        let mut response = request.send().await.map_err(|_| Unavailable)?;
-        let status = response.status().as_u16();
-        observed.status = Some(status);
-        let retry = response
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|v| v.to_str().ok()?.trim().parse().ok());
-        self.session.headers(status, retry)?;
-        if let Protocol::Api(stream) = &mut self.session.protocol {
-            stream.retry_ms = response
-                .headers()
-                .get("retry-after-ms")
-                .and_then(|v| v.to_str().ok()?.trim().parse().ok());
-        }
-        while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable)? {
-            self.feed(&chunk)?;
-            if self.session.terminal().is_some() {
-                if let Some(draft) = &mut self.lane.draft
-                    && let Protocol::Api(stream) = &mut self.session.protocol
-                {
-                    draft.echo_guard = stream.echo_guard.take();
-                }
-                return Ok(());
-            }
-            tokio::task::yield_now().await;
-        }
-        self.eof()
-    }
 }
 
 fn authenticate(
@@ -450,14 +476,13 @@ fn authenticate(
     Ok(request.header(name, auth))
 }
 
-async fn post(b: &HttpBinding, req: HttpRequest, limit: usize) -> Result<reqwest::RequestBuilder> {
+async fn post(b: &HttpBinding, req: &HttpRequest, limit: usize) -> Result<reqwest::RequestBuilder> {
     let body = serde_json::to_vec(&req.body).map_err(|_| Denied)?;
-    drop(req.body);
     if body.len() > limit {
         return Err(AgentError::TooLarge);
     }
     let mut request = http_client(&b.url).await?.post(b.url.clone());
-    for (name, value) in req.headers {
+    for &(name, value) in &req.headers {
         request = request.header(name, value);
     }
     if !b.key.is_empty() {

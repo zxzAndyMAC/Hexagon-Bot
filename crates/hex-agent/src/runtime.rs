@@ -28,6 +28,7 @@ struct Request {
     items: HashMap<String, String>,
     last_seq: u64,
     first_text: Option<LogicalTime>,
+    prior_round_output: bool,
 }
 
 /// Host must atomically CAS state, event sequence and outbox, checking the full
@@ -229,6 +230,7 @@ impl TurnRuntime {
             items: HashMap::new(),
             last_seq: 0,
             first_text: None,
+            prior_round_output: false,
         };
         let epoch = f.token.epoch;
         let attempt_id = f.attempt;
@@ -261,6 +263,52 @@ impl TurnRuntime {
         self.active = Some(id);
         Ok(session)
     }
+    /// Advance the active same-turn multi-tool lane to a newly minted `RequestId` so each HTTP
+    /// round owns a distinct `(attempt_id, request_id, accounting_domain)` slot in `UsageLedger`.
+    pub(crate) fn advance_tool_round(
+        &mut self,
+        current: &TurnDispatch,
+        next_request: RequestId,
+        now: LogicalTime,
+    ) -> Result<TurnDispatch> {
+        if !self.current(current) {
+            return Err(AgentError::Stale);
+        }
+        if next_request == current.request || self.requests.contains_key(&next_request) {
+            return Err(AgentError::Conflict);
+        }
+        let prev = self
+            .requests
+            .get(&current.request)
+            .ok_or(AgentError::Stale)?;
+        let next_fence = TurnDispatch {
+            request: next_request,
+            ..current.clone()
+        };
+        let next_attr = Attribution {
+            record_id: UsageRecordId::from_uuid(next_request.as_uuid()),
+            account: prev.attribution.account.clone(),
+            workspace: prev.attribution.workspace,
+            domain: prev.attribution.domain.clone(),
+            billing: prev.attribution.billing.clone(),
+        };
+        let next_req = Request {
+            fence: next_fence.clone(),
+            attribution: next_attr,
+            host: prev.host.clone(),
+            model: prev.model.clone(),
+            dispatch_at: now,
+            speed: SpeedMeter::new(now),
+            items: HashMap::new(),
+            last_seq: 0,
+            first_text: None,
+            prior_round_output: true,
+        };
+        self.requests.insert(next_request, next_req);
+        self.active = Some(next_request);
+        Ok(next_fence)
+    }
+
     /// Use this port for every feed/tick/cancel/eof, including retired sessions.
     pub fn port<'a>(&'a mut self, host: &'a mut dyn RuntimeHost) -> LanePort<'a> {
         LanePort { lane: self, host }
@@ -453,7 +501,7 @@ impl TurnRuntime {
                 Input::DriverFailed {
                     epoch,
                     signal,
-                    has_emitted_output: !r.items.is_empty(),
+                    has_emitted_output: r.prior_round_output || !r.items.is_empty(),
                 }
             }
             // The host must validate intent schema and map to a stable slot

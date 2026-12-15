@@ -93,7 +93,7 @@ async fn probe(
     if audit.encoded != audit.requested {
         return Err(Denied);
     }
-    let request = post(b, req, FRAME).await?;
+    let request = post(b, &req, FRAME).await?;
     if cancel.is_cancelled() {
         return Err(Stale);
     }
