@@ -598,6 +598,219 @@ impl AutonomyPolicy {
     }
 }
 
+/// Four-tier session authorization mode aligned 1:1 with D2 [`AutonomyLevel`] (`L0..=L3`) (D35-5).
+///
+/// Ordered monotonically from least permissive (`ReadOnlyPlan`) to most permissive (`FullAutonomy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SessionPermissionMode {
+    ReadOnlyPlan,
+    #[default]
+    ControlledApproval,
+    WorkspaceAuto,
+    FullAutonomy,
+}
+
+impl SessionPermissionMode {
+    /// Total 1:1 mapping from [`SessionPermissionMode`] to D2 [`AutonomyLevel`].
+    #[must_use]
+    pub const fn to_autonomy_level(self) -> AutonomyLevel {
+        match self {
+            Self::ReadOnlyPlan => AutonomyLevel::L0,
+            Self::ControlledApproval => AutonomyLevel::L1,
+            Self::WorkspaceAuto => AutonomyLevel::L2,
+            Self::FullAutonomy => AutonomyLevel::L3,
+        }
+    }
+
+    /// Total 1:1 inverse mapping from D2 [`AutonomyLevel`] to [`SessionPermissionMode`].
+    #[must_use]
+    pub const fn from_autonomy_level(level: AutonomyLevel) -> Self {
+        match level {
+            AutonomyLevel::L0 => Self::ReadOnlyPlan,
+            AutonomyLevel::L1 => Self::ControlledApproval,
+            AutonomyLevel::L2 => Self::WorkspaceAuto,
+            AutonomyLevel::L3 => Self::FullAutonomy,
+        }
+    }
+
+    /// Monotonically narrows `self` against the global D2 ceiling and optional parent effective level.
+    #[must_use]
+    pub fn resolve_effective(
+        self,
+        global_d2_ceiling: AutonomyLevel,
+        parent_effective: Option<AutonomyLevel>,
+    ) -> Self {
+        resolve_effective_mode(self, global_d2_ceiling, parent_effective)
+    }
+
+    /// Evaluates a [`ToolRiskClass`] under this effective mode (Push/Setup hooks always require human approval).
+    #[must_use]
+    pub const fn evaluate_tool_risk(
+        self,
+        risk: ToolRiskClass,
+        is_push_or_setup_hook: bool,
+    ) -> ToolPermissionVerdict {
+        evaluate_tool_risk(self, risk, is_push_or_setup_hook)
+    }
+}
+
+impl From<SessionPermissionMode> for AutonomyLevel {
+    fn from(value: SessionPermissionMode) -> Self {
+        value.to_autonomy_level()
+    }
+}
+
+impl From<AutonomyLevel> for SessionPermissionMode {
+    fn from(value: AutonomyLevel) -> Self {
+        Self::from_autonomy_level(value)
+    }
+}
+
+impl fmt::Display for SessionPermissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadOnlyPlan => f.write_str("read_only_plan"),
+            Self::ControlledApproval => f.write_str("controlled_approval"),
+            Self::WorkspaceAuto => f.write_str("workspace_auto"),
+            Self::FullAutonomy => f.write_str("full_autonomy"),
+        }
+    }
+}
+
+/// Five explicit tool risk categories governed by the D35-5 authorization matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ToolRiskClass {
+    ReadOnlyProbe,
+    WorkspaceWrite,
+    CommandExec,
+    ExternalSideEffect,
+    DestructiveMutation,
+}
+
+/// Deterministic gate verdict returned by [`SessionPermissionPolicy::evaluate_tool_risk`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolPermissionVerdict {
+    AutoAllow,
+    RequireScopedApproval,
+    RequireHumanApproval,
+    DenyReadOnlyPlan,
+}
+
+/// Single-source-of-truth D35-5 session authorization narrowing and 4x5 tool-risk policy matrix.
+///
+/// Fail-closed cost model:
+/// - False negative (requiring scoped or human approval): costs one user confirmation click.
+/// - False positive (auto-allowing a destructive mutation, push/setup hook, or exceeding a global
+///   or parent ceiling): causes unreviewed side effects or privilege escalation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionPermissionPolicy;
+
+impl SessionPermissionPolicy {
+    /// Computes `min(requested, global_d2_ceiling, parent_effective.unwrap_or(L3))`.
+    #[must_use]
+    pub fn resolve_effective_mode(
+        requested: SessionPermissionMode,
+        global_d2_ceiling: AutonomyLevel,
+        parent_effective: Option<AutonomyLevel>,
+    ) -> SessionPermissionMode {
+        resolve_effective_mode(requested, global_d2_ceiling, parent_effective)
+    }
+
+    /// Evaluates the D35-5 4x5 `(SessionPermissionMode x ToolRiskClass)` matrix plus Push/Setup Hook override.
+    #[must_use]
+    pub const fn evaluate_tool_risk(
+        effective_mode: SessionPermissionMode,
+        risk: ToolRiskClass,
+        is_push_or_setup_hook: bool,
+    ) -> ToolPermissionVerdict {
+        evaluate_tool_risk(effective_mode, risk, is_push_or_setup_hook)
+    }
+}
+
+/// Single-source-of-truth monotonic mode narrowing against global D2 ceiling and parent effective bound.
+///
+/// Guarantees `effective.to_autonomy_level() <= global_d2_ceiling` and
+/// `effective.to_autonomy_level() <= parent_effective` (when `Some`).
+#[must_use]
+pub fn resolve_effective_mode(
+    requested: SessionPermissionMode,
+    global_d2_ceiling: AutonomyLevel,
+    parent_effective: Option<AutonomyLevel>,
+) -> SessionPermissionMode {
+    let ceiling_clamped =
+        AutonomyPolicy::new(global_d2_ceiling, requested.to_autonomy_level()).effective_level();
+    let effective = match parent_effective {
+        Some(parent) => AutonomyPolicy::delegate_narrowed(parent, ceiling_clamped),
+        None => ceiling_clamped,
+    };
+    SessionPermissionMode::from_autonomy_level(effective)
+}
+
+/// Single-source-of-truth D35-5 4x5 tool-risk evaluation matrix.
+///
+/// Push/Setup Hooks ALWAYS return [`ToolPermissionVerdict::RequireHumanApproval`], even under
+/// [`SessionPermissionMode::FullAutonomy`], preserving `Authorized<HumanPrincipal, ApproveOp>`.
+#[must_use]
+pub const fn evaluate_tool_risk(
+    effective_mode: SessionPermissionMode,
+    risk: ToolRiskClass,
+    is_push_or_setup_hook: bool,
+) -> ToolPermissionVerdict {
+    if is_push_or_setup_hook {
+        return ToolPermissionVerdict::RequireHumanApproval;
+    }
+
+    match (effective_mode, risk) {
+        (SessionPermissionMode::ReadOnlyPlan, ToolRiskClass::ReadOnlyProbe) => {
+            ToolPermissionVerdict::AutoAllow
+        }
+        (
+            SessionPermissionMode::ReadOnlyPlan,
+            ToolRiskClass::WorkspaceWrite
+            | ToolRiskClass::CommandExec
+            | ToolRiskClass::ExternalSideEffect
+            | ToolRiskClass::DestructiveMutation,
+        ) => ToolPermissionVerdict::DenyReadOnlyPlan,
+
+        (SessionPermissionMode::ControlledApproval, ToolRiskClass::ReadOnlyProbe) => {
+            ToolPermissionVerdict::AutoAllow
+        }
+        (
+            SessionPermissionMode::ControlledApproval,
+            ToolRiskClass::WorkspaceWrite | ToolRiskClass::CommandExec,
+        ) => ToolPermissionVerdict::RequireScopedApproval,
+        (
+            SessionPermissionMode::ControlledApproval,
+            ToolRiskClass::ExternalSideEffect | ToolRiskClass::DestructiveMutation,
+        ) => ToolPermissionVerdict::RequireHumanApproval,
+
+        (
+            SessionPermissionMode::WorkspaceAuto,
+            ToolRiskClass::ReadOnlyProbe | ToolRiskClass::WorkspaceWrite,
+        ) => ToolPermissionVerdict::AutoAllow,
+        (
+            SessionPermissionMode::WorkspaceAuto,
+            ToolRiskClass::CommandExec | ToolRiskClass::ExternalSideEffect,
+        ) => ToolPermissionVerdict::RequireScopedApproval,
+        (SessionPermissionMode::WorkspaceAuto, ToolRiskClass::DestructiveMutation) => {
+            ToolPermissionVerdict::RequireHumanApproval
+        }
+
+        (
+            SessionPermissionMode::FullAutonomy,
+            ToolRiskClass::ReadOnlyProbe
+            | ToolRiskClass::WorkspaceWrite
+            | ToolRiskClass::CommandExec,
+        ) => ToolPermissionVerdict::AutoAllow,
+        (SessionPermissionMode::FullAutonomy, ToolRiskClass::ExternalSideEffect) => {
+            ToolPermissionVerdict::RequireScopedApproval
+        }
+        (SessionPermissionMode::FullAutonomy, ToolRiskClass::DestructiveMutation) => {
+            ToolPermissionVerdict::RequireHumanApproval
+        }
+    }
+}
+
 /// Filesystem identity anchor (`(device_id, inode, sha256)`) used to defeat TOCTOU swaps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileIdentity {

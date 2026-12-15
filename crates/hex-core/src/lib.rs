@@ -111,12 +111,14 @@ pub mod telemetry;
 pub mod time;
 pub mod autonomy_hooks;
 pub mod capability_resolver;
+pub mod context_budget;
 pub mod effort_policy;
 pub mod harness_primitives;
 pub mod keep_awake;
 pub mod look_around;
 pub mod prompt_trigger;
 pub mod scm_worktree;
+pub mod spend_guard;
 pub mod upgrade_recovery;
 
 pub use auth::{
@@ -140,9 +142,11 @@ pub use fallback::{
     SlotSkipReason, SpendLimitScope, SwitchoverMode, SwitchoverPolicy, classify_failure,
 };
 pub use group::{
-    AssemblyDraft, BotHandoffDecision, DEFAULT_MAX_BOT_HOPS, DraftBotSpec, DraftConfirmation,
-    DraftError, Group, GroupError, GroupPolicy, HandoffRejectReason, RouteDecision, RoutingMode,
-    UnroutedReason, UserWave, WaveControl,
+    AiRouteDecisionInput, AiRouteValidationError, AssemblyDraft, BotHandoffDecision,
+    DEFAULT_MAX_BOT_HOPS, DraftBotSpec, DraftConfirmation, DraftError, Group, GroupError,
+    GroupPolicy, HandoffRejectReason, ReplyRouteDecision, ReplyRouteSource, ReplyTarget,
+    ReplyUnroutedReason, RouteDecision, RoutingMode, UnroutedReason, UserWave,
+    ValidatedAiRouteDecision, WaveControl, validate_ai_route_decision,
 };
 pub use hash::{ContentDigest, DigestParseError, Sha256, sha256};
 pub use id::{
@@ -185,7 +189,21 @@ pub use autonomy_hooks::{
     HookInventory, HookKind, HookSnapshot, HookVerifyError, HumanApprovalAuthority,
     HumanApprovalPair, HumanApprovalRequest, HumanApprovalVerifier, HumanApprovalVerifyCtx,
     HumanOnlyPrincipal, HumanPrincipal, McpPrincipal, PushHookApproval, PushHookGate,
-    TrustSuggestion,
+    SessionPermissionMode, SessionPermissionPolicy, ToolPermissionVerdict, ToolRiskClass,
+    TrustSuggestion, evaluate_tool_risk, resolve_effective_mode,
+};
+pub use context_budget::{
+    AutoCompactThresholdPct, CompactionStatus, ContextBudgetCalculator, ContextBudgetError,
+    ContextBudgetReport, ContextSegmentSharesBps, ContextSegments,
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, MAX_AUTO_COMPACT_THRESHOLD_PCT,
+    MIN_AUTO_COMPACT_THRESHOLD_PCT, resolve_model_context_window,
+};
+pub use spend_guard::{
+    CircuitBreakerVerdict, CircuitHaltReason, CircuitWarnReason, DEFAULT_MAX_GROUP_HOPS,
+    DEFAULT_MAX_PING_PONG_CYCLES, DEFAULT_MAX_TOOL_STEPS_PER_TURN, ExecutionCircuitBreaker,
+    GroupLoopGuard, LoopBreakReason, LoopGuardDecision, MICRO_USD_PER_USD, SpendGuardDecision,
+    SpendGuardError, SpendGuardScope, SpendLedgerSnapshot, SpendLimitBand, SpendPolicy,
+    ToolStepDecision, ToolStepGuard,
 };
 pub use harness_primitives::{
     DEFAULT_MCP_IDLE_TIMEOUT_MS, EffectiveSkill, HarnessSpecError, HookExitPolicy, HookExitVerdict,
