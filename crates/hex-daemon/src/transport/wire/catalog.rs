@@ -32,11 +32,11 @@ pub(super) fn seed(db: &Connection) -> Result<()> {
         save_bot(
             db,
             None,
-            "Offline demo".into(),
-            "accent".into(),
+            ("Offline demo".into(), "accent".into()),
             "Offline local text analysis".into(),
             chain_id,
             ToolPermissionProfile::ReadOnly,
+            Default::default(),
         )?;
     }
     Ok(())
@@ -80,14 +80,20 @@ fn label(s: &str) -> Result<()> {
     valid(s.len() <= 128)?;
     clean(s)
 }
+#[derive(Default)]
+pub(super) struct BotSettings {
+    default_workspace_id: Option<WorkspaceScopeId>,
+    capability_overrides: Option<Vec<CapabilityOverride>>,
+    look_around: Option<LookAroundConfig>,
+}
 pub(super) fn save_bot(
     db: &Connection,
     id: Option<BotId>,
-    display_name: String,
-    color_token: String,
+    (display_name, color_token): (String, String),
     markdown: String,
     fallback_chain_id: FallbackChainId,
     tool_permissions: ToolPermissionProfile,
+    settings: BotSettings,
 ) -> Result<Bot> {
     label(&display_name)?;
     label(&color_token)?;
@@ -109,16 +115,19 @@ pub(super) fn save_bot(
         tool_permissions,
         created_at_ms: old.as_ref().map_or(ts, |b| b.created_at_ms),
         updated_at_ms: ts,
-        default_workspace_id: old.as_ref().and_then(|b| b.default_workspace_id.clone()),
-        capability_overrides: old
-            .as_ref()
-            .map_or_else(Vec::new, |b| b.capability_overrides.clone()),
+        default_workspace_id: settings
+            .default_workspace_id
+            .or_else(|| old.as_ref().and_then(|b| b.default_workspace_id.clone())),
+        capability_overrides: settings.capability_overrides.unwrap_or_else(|| {
+            old.as_ref()
+                .map_or_else(Vec::new, |b| b.capability_overrides.clone())
+        }),
         estimated_mcp_context_tokens: old.as_ref().map_or(0, |b| b.estimated_mcp_context_tokens),
-        look_around: old
-            .as_ref()
-            .map_or_else(LookAroundConfig::default, |b| b.look_around.clone()),
+        look_around: settings
+            .look_around
+            .unwrap_or_else(|| old.map_or_else(LookAroundConfig::default, |b| b.look_around)),
     };
-    w3_bots::validate_bot(db,&mut bot)?;
+    w3_bots::validate_bot(db, &mut bot)?;
     bot.save(db)?;
     Ok(bot)
 }
@@ -131,9 +140,14 @@ pub(super) fn save_chain(
 ) -> Result<FallbackChain> {
     label(&name)?;
     valid((1..=32).contains(&slots.len()))?;
-    let mut updated_at_ms=now()?;
+    let mut updated_at_ms = now()?;
     if let Some(id) = &id {
-        updated_at_ms=updated_at_ms.max(FallbackChain::get(db,id)?.updated_at_ms.checked_add(1).ok_or(Error::Invalid)?);
+        updated_at_ms = updated_at_ms.max(
+            FallbackChain::get(db, id)?
+                .updated_at_ms
+                .checked_add(1)
+                .ok_or(Error::Invalid)?,
+        );
         require(
             shared
                 || Bot::all(db)?
@@ -218,18 +232,22 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
             soul_markdown,
             fallback_chain_id,
             tool_permissions,
-            default_workspace_id: _,
-            capability_overrides: _,
-            look_around: _,
+            default_workspace_id,
+            capability_overrides,
+            look_around,
         } => A::BotSaved {
             bot: save_bot(
                 db,
                 bot_id,
-                display_name,
-                color_token,
+                (display_name, color_token),
                 soul_markdown,
                 fallback_chain_id,
                 tool_permissions,
+                BotSettings {
+                    default_workspace_id,
+                    capability_overrides,
+                    look_around,
+                },
             )?,
         },
         C::UpsertGroup {
@@ -281,7 +299,7 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
                         |s| matches!(&s.target,SessionTarget::DirectBot{bot_id:id} if *id==bot_id),
                     ),
             )?;
-            w3_bots::delete_bot(db,&bot_id)?;
+            w3_bots::delete_bot(db, &bot_id)?;
             Bot::remove(db, &bot_id)?;
             A::BotDeleted { bot_id }
         }

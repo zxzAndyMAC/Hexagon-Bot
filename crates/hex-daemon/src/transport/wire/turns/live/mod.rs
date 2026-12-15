@@ -337,10 +337,13 @@ impl Host {
                     tools: if self.lane.draft.is_some() {
                         vec![]
                     } else {
-                        vec![agent::ToolDefinition {
-                            name: "count".into(),
-                            schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-                        },tool::question_tool()]
+                        vec![
+                            agent::ToolDefinition {
+                                name: "count".into(),
+                                schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+                            },
+                            tool::question_tool(),
+                        ]
                     },
                 }),
                 core::BackendTransport::DirectLlm,
@@ -424,8 +427,8 @@ impl Host {
             .map_err(|_| Error::Denied)?
             .run_blocking(&mut observed);
         self.lease.take();
-        if let Some(audit)=observed.effort{
-            require(audit.requested==audit.encoded)?;
+        if let Some(audit) = observed.effort {
+            require(audit.requested == audit.encoded)?;
         }
         if native {
             let group = self.token.group_exit().ok_or(Error::OutcomeUnknown)?;
@@ -485,6 +488,7 @@ pub(in crate::transport::wire) fn generate(
     );
     let turn_id = TurnId::new(id.as_str());
     let active = Active {
+        sent_effort: None,
         online: true,
         turn_id: turn_id.clone(),
         session_id: SessionId::new(id.as_str()),
@@ -500,7 +504,8 @@ pub(in crate::transport::wire) fn generate(
         },
     };
     let lane = Lane {
-        power:None,manual_effort:None,
+        power: None,
+        manual_effort: None,
         draft: Some(id),
         online: true,
         sent: None,

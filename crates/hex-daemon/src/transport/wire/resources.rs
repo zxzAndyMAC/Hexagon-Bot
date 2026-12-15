@@ -259,8 +259,13 @@ pub struct HostServices {
     pub(super) review: Option<Review>,
 }
 impl HostServices {
-    pub fn with_service_effort(mut self,id:ServiceId,rev:SafeU64,proof:hex_agent::ConfirmedEffort)->Self{
-        self.efforts.push((id,rev,proof));
+    pub fn with_service_effort(
+        mut self,
+        id: ServiceId,
+        rev: SafeU64,
+        proof: hex_agent::ConfirmedEffort,
+    ) -> Self {
+        self.efforts.push((id, rev, proof));
         self
     }
     pub fn with_review(mut self, f: impl Fn(&HumanReview) -> bool + Send + Sync + 'static) -> Self {

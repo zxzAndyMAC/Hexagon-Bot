@@ -125,6 +125,17 @@ impl Host {
         let counts = self.counts;
         let mut lane = self.lane.clone();
         lane.state = state.clone();
+        let submitted =
+            if (delta.is_some() || thinking.is_some()) && lane.active.sent_effort.is_none() {
+                lane.active.sent_effort = lane
+                    .state
+                    .active_slot_index()
+                    .and_then(|i| lane.effort(i))
+                    .map(str::to_owned);
+                lane.active.sent_effort.is_some()
+            } else {
+                false
+            };
         let retiring = effects
             .iter()
             .any(|e| matches!(e, Effect::PersistStartIntent { .. }));
@@ -252,6 +263,10 @@ impl Host {
                     grant.advance(db, &lane, "dispatched", "draining")?;
                 }
                 return Ok((lane, imported));
+            }
+            if submitted {
+                a.save(db)?;
+                selection::refresh(db, a)?;
             }
             if let Some(tool) = tool {
                 lane.observe_tool(db, tool)?;

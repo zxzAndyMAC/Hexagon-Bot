@@ -8,6 +8,8 @@ record!(LookAroundSuggestion, LookAroundSuggestionId, suggestion_id);
 struct Connector {
     view: ConnectorView,
     plan: Option<ConnectorAuthPlan>,
+    #[serde(default)]
+    vault_key: Option<uuid::Uuid>,
     epoch: SafeU64,
 }
 impl Record for Connector {
@@ -70,7 +72,12 @@ fn frame<T: Serialize>(items: &T) -> Result<()> {
     Ok(())
 }
 
-fn forget_scope(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
+pub(super) fn unbind(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
+    for p in ProjectEntry::all(db)? {
+        if p.workspace.scope_id() == Some(id) {
+            ProjectEntry::remove(db, &p.project_id)?;
+        }
+    }
     for mut bot in Bot::all(db)? {
         if bot.default_workspace_id.as_ref() == Some(id) {
             bot.default_workspace_id = None;
@@ -84,15 +91,6 @@ fn forget_scope(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(super) fn unbind(db: &Connection, id: &WorkspaceScopeId) -> Result<()> {
-    for p in ProjectEntry::all(db)? {
-        if p.workspace.scope_id() == Some(id) {
-            ProjectEntry::remove(db, &p.project_id)?;
-        }
-    }
-    forget_scope(db, id)
 }
 
 pub(super) fn delete_bot(db: &Connection, id: &BotId) -> Result<()> {
@@ -183,6 +181,7 @@ fn prepare(
                 rev: rev.checked_add(1).ok_or(Error::Invalid)?,
             },
             plan: Some(pending),
+            vault_key: None,
             epoch,
         }
         .save(db)?;
@@ -200,6 +199,69 @@ fn prepare(
     Ok(A::ConnectorAuthPrepared { plan })
 }
 
+fn complete(
+    k: &Kernel,
+    s: &Session,
+    command: CommandId,
+    connector_id: ConnectorId,
+    challenge: String,
+    receipt: Option<CredentialReceiptId>,
+) -> Result<A> {
+    let receipt = receipt.ok_or(Error::Denied)?;
+    let epoch = k.epoch;
+    let claimed = receipt.to_string();
+    // Resolve the receipt only against connector plans, never against service enrollments.
+    let (plan, rev) = k.store.db.call(move |db| {
+        Connector::all(db)?
+            .into_iter()
+            .find_map(|c| {
+                c.plan
+                    .filter(|p| p.challenge_id == claimed && c.epoch == epoch)
+                    .map(|p| (p, c.view.rev))
+            })
+            .ok_or(Error::Denied)
+    })?;
+    let key = k.take_connector(s, &plan, &receipt)?;
+    let result = k.store.db.write(move |db| {
+        if connector_id != plan.connector_id
+            || challenge != plan.challenge_id
+            || now()? >= plan.expires_at_ms
+        {
+            return Err(Error::Denied);
+        }
+        let mut c = Connector::get(db, &connector_id)?;
+        if c.epoch != epoch
+            || c.view.rev != rev
+            || c.view.status != ConnectorStatus::PendingAuth
+            || c.view.kind != plan.kind
+            || c.plan.as_ref() != Some(&plan)
+            || c.vault_key.is_some()
+        {
+            return Err(Error::Denied);
+        }
+        let command = uuid::Uuid::try_parse(command.as_str()).map_err(|_| Error::Invalid)?;
+        valid(command.get_version_num() == 7)?;
+        let inserted = db.execute(
+            "INSERT INTO wire_records(kind,id,body) VALUES('ConnectorCompletion',?,?)
+             ON CONFLICT(kind,id) DO NOTHING",
+            rusqlite::params![command.to_string(), json(&connector_id)?],
+        )?;
+        require(inserted == 1)?;
+        c.view.status = ConnectorStatus::Connected;
+        c.view.scopes = plan.requested_scopes;
+        c.view.rev = rev.checked_add(1).ok_or(Error::Invalid)?;
+        c.vault_key = Some(key);
+        c.plan = None;
+        c.save(db)?;
+        frame(&connectors(db, epoch)?)?;
+        Ok(A::ConnectorAuthCompleted { connector: c.view })
+    });
+    if result.is_err() {
+        k.erase_key(s, key)?;
+    }
+    result
+}
+
 fn disconnect(
     k: &Kernel,
     s: &Session,
@@ -207,17 +269,21 @@ fn disconnect(
     expected_rev: SafeU64,
 ) -> Result<A> {
     let id = connector_id.clone();
-    let old = k.store.db.write(move |db| {
+    let (old, key) = k.store.db.write(move |db| {
         let mut c = Connector::get(db, &id)?;
         require(c.view.rev == expected_rev)?;
         let old = c.plan.take();
+        let key = c.vault_key.take();
         c.view.status = ConnectorStatus::Disconnected;
         c.view.scopes.clear();
         c.view.account_display = None;
         c.view.rev = expected_rev.checked_add(1).ok_or(Error::Invalid)?;
         c.save(db)?;
-        Ok(old)
+        Ok((old, key))
     })?;
+    if let Some(key) = key {
+        k.erase_key(s, key)?;
+    }
     if let Some(plan) = old {
         k.drop_enrollment(s, &plan.challenge_id)?;
     }
@@ -280,6 +346,22 @@ fn apply(k: &Kernel, s: &Session, c: C) -> Result<A> {
     } = c
     {
         return prepare(k, s, connector_id, kind, requested_scopes, workspace_hint);
+    }
+    if let C::CompleteConnectorAuth {
+        command_id,
+        connector_id,
+        challenge_id,
+        credential_receipt_id,
+    } = c
+    {
+        return complete(
+            k,
+            s,
+            command_id,
+            connector_id,
+            challenge_id,
+            credential_receipt_id,
+        );
     }
     if let C::DisconnectConnector {
         connector_id,
@@ -359,9 +441,6 @@ fn apply(k: &Kernel, s: &Session, c: C) -> Result<A> {
             }
             p.pinned = pinned.unwrap_or(p.pinned);
             p.archived = archived.unwrap_or(p.archived);
-            if p.archived {
-                forget_scope(db, p.workspace.scope_id().ok_or(Error::Invalid)?)?;
-            }
             Ok(A::ProjectUpdated {
                 project: save_project(db, p)?,
             })
@@ -372,7 +451,7 @@ fn apply(k: &Kernel, s: &Session, c: C) -> Result<A> {
         } => {
             let p = ProjectEntry::get(db, &project_id)?;
             require(p.rev == expected_rev)?;
-            forget_scope(db, p.workspace.scope_id().ok_or(Error::Invalid)?)?;
+            // Removing a bookmark does not revoke the underlying workspace grant.
             ProjectEntry::remove(db, &project_id)?;
             Ok(A::ProjectRemoved { project_id })
         }

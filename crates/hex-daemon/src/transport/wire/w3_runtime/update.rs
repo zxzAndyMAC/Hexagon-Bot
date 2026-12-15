@@ -239,13 +239,22 @@ pub(super) fn check(k: &Kernel, filter: Option<BackendId>) -> Result<Vec<Backend
         updates.push(BackendUpdateInfo {
             backend_id: b.backend_id,
             installed_version,
-            latest_version,
             channel: channel.into(),
             install_path_kind: kind,
             status,
             release_summary_lines: Vec::new(),
             checked_at_ms: now()?,
-            reason: None,
+            reason: latest_version.is_none().then(|| {
+                match kind {
+                    Kind::Homebrew => "Manage updates in Homebrew.",
+                    Kind::Npm => "Manage updates in npm.",
+                    Kind::AppBundleReadOnly => "Use the application's signed updater.",
+                    Kind::NixOrMiseReadOnly => "Manage updates in the original environment.",
+                    _ => "No verified release available. Check the original installation source.",
+                }
+                .to_owned()
+            }),
+            latest_version,
         });
     }
     Ok(updates)

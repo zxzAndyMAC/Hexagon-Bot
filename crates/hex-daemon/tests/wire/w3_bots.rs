@@ -245,6 +245,47 @@ fn mcp_budget_uses_only_digest_matched_registered_schema_and_never_wakes_server(
             })?,
             R::BotDetail { bot }
         );
+
+        let overrides = vec![
+            CapabilityOverride {
+                target: CapabilityOverrideTarget::McpServer {
+                    server_id: id.clone(),
+                },
+                mode: CapabilityOverrideMode::ForceDisable,
+            },
+            CapabilityOverride {
+                target: CapabilityOverrideTarget::McpTool {
+                    server_id: id.clone(),
+                    tool_name: "run".into(),
+                },
+                mode: CapabilityOverrideMode::ForceEnable,
+            },
+        ];
+        let bot = peer.bots()?.remove(0);
+        let edit = |items| upsert(&bot, Some(bot.bot_id.clone()), None, Some(items), None);
+        let A::BotSaved { bot: disabled } = peer.cmd(edit(overrides.clone()))? else {
+            return Err("overrides".into());
+        };
+        assert_eq!(disabled.estimated_mcp_context_tokens, 0);
+        let session = peer.direct()?;
+        assert_eq!(
+            peer.call(send_text(&session, "Check"))?,
+            Err(ErrorCode::Unauthorized)
+        );
+        let A::BotSaved { bot: enabled } = peer.cmd(edit(overrides[1..].to_vec()))? else {
+            return Err("tool".into());
+        };
+        assert_eq!(
+            enabled.estimated_mcp_context_tokens,
+            if cached { 31 } else { 0 }
+        );
+        if !cached {
+            assert_eq!(
+                peer.call(send_text(&session, "Check"))?,
+                Err(ErrorCode::Unauthorized)
+            );
+        }
+        peer.cmd(edit(vec![]))?;
         wave::control(&mut peer, &id, McpServerControlAction::Disable)?;
         assert_eq!(peer.bots()?.remove(0).estimated_mcp_context_tokens, 0);
         assert_eq!(
@@ -479,6 +520,9 @@ fn patrol_configuration_survives_bot_edits_and_rejects_forged_last_run() -> Test
         soul_markdown: b.soul.markdown,
         fallback_chain_id: b.fallback_chain_id,
         tool_permissions: b.tool_permissions,
+        default_workspace_id: None,
+        capability_overrides: None,
+        look_around: None,
     })?
     else {
         return Err("save".into());
@@ -733,5 +777,330 @@ fn recovery_rechecks_private_checkpoint_material_even_when_the_view_is_unchanged
     assert_eq!(p.call(cmd.clone())?, Err(ErrorCode::Unauthorized));
     assert_eq!(p.call(cmd)?, Err(ErrorCode::Unauthorized));
     assert_eq!(inbox(&mut p)?, entries);
+    d.stop()
+}
+
+fn upsert(
+    base: &Bot,
+    bot_id: Option<BotId>,
+    scope: Option<WorkspaceScopeId>,
+    overrides: Option<Vec<CapabilityOverride>>,
+    config: Option<LookAroundConfig>,
+) -> C {
+    C::UpsertBot {
+        bot_id,
+        display_name: "Review Bot".into(),
+        color_token: base.color_token.clone(),
+        soul_markdown: base.soul.markdown.clone(),
+        fallback_chain_id: base.fallback_chain_id.clone(),
+        tool_permissions: base.tool_permissions,
+        default_workspace_id: scope,
+        capability_overrides: overrides,
+        look_around: config,
+    }
+}
+#[test]
+fn bot_inputs_persist_and_turn_admission_rechecks_the_selected_bot() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut p = d.client()?;
+    let base = p.bots()?.remove(0);
+    let scope = p.bind(&project(&h)?)?.scope_id().cloned();
+    let overrides = vec![CapabilityOverride {
+        target: CapabilityOverrideTarget::Skill {
+            skill_name: "review".into(),
+        },
+        mode: CapabilityOverrideMode::ForceEnable,
+    }];
+    let config = LookAroundConfig {
+        enabled: true,
+        max_suggestions_per_run: 1,
+        ..Default::default()
+    };
+    let A::BotSaved { bot: initial } = p.cmd(upsert(&base, None, None, None, None))? else {
+        return Err("initial".into());
+    };
+    assert_eq!(initial.default_workspace_id, None);
+    let A::BotSaved { bot } = p.cmd(upsert(
+        &base,
+        Some(initial.bot_id),
+        scope.clone(),
+        Some(overrides.clone()),
+        Some(config.clone()),
+    ))?
+    else {
+        return Err("save".into());
+    };
+    assert_eq!(bot.default_workspace_id, scope);
+    assert_eq!(bot.capability_overrides, overrides);
+    assert_eq!(bot.look_around, config);
+    assert_eq!(p.bots()?.remove(0), base);
+    let id = bot.bot_id.clone();
+    let session = p.create(SessionTarget::DirectBot { bot_id: id.clone() })?;
+    assert_eq!(
+        p.call(send_text(&session, "Check"))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    assert!(p.load(&session)?.entries.is_empty());
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut p = d.client()?;
+    assert_eq!(
+        p.query(Q::GetBot { bot_id: id.clone() })?,
+        R::BotDetail { bot }
+    );
+    let A::BotSaved { bot: partial } = p.cmd(upsert(&base, Some(id.clone()), None, None, None))?
+    else {
+        return Err("partial".into());
+    };
+    assert_eq!(partial.default_workspace_id, scope);
+    assert_eq!(partial.capability_overrides, overrides);
+    assert_eq!(partial.look_around, config);
+    let edit = |overrides| upsert(&base, Some(id.clone()), scope.clone(), overrides, None);
+    assert_eq!(
+        p.call(edit(Some([overrides.clone(), overrides.clone()].concat())))?,
+        Err(ErrorCode::ValidationFailed)
+    );
+    let A::BotSaved { bot } = p.cmd(edit(Some(vec![])))? else {
+        return Err("edit".into());
+    };
+    assert!(bot.capability_overrides.is_empty());
+    assert_eq!(bot.look_around, config);
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut p = d.client()?;
+    assert_eq!(
+        p.query(Q::GetBot { bot_id: id.clone() })?,
+        R::BotDetail { bot }
+    );
+    p.cmd(C::UnbindWorkspace {
+        workspace_scope_id: scope.clone().ok_or("scope")?,
+    })?;
+    assert_eq!(p.call(edit(None))?, Err(ErrorCode::Unauthorized));
+    let R::BotDetail { bot } = p.query(Q::GetBot { bot_id: id })? else {
+        return Err("read".into());
+    };
+    assert_eq!(bot.default_workspace_id, None);
+    p.cmd(send_text(&session, "Check"))?;
+    d.stop()
+}
+fn begin_connector(p: &mut Peer, connector_id: Option<ConnectorId>) -> Test<ConnectorAuthPlan> {
+    let A::ConnectorAuthPrepared { plan } = p.cmd(C::PrepareConnectorAuth {
+        connector_id,
+        kind: ConnectorKind::GitHub,
+        requested_scopes: vec!["repo:read".into()],
+        workspace_hint: None,
+    })?
+    else {
+        return Err("prepare".into());
+    };
+    Ok(plan)
+}
+fn complete_connector(plan: &ConnectorAuthPlan) -> C {
+    C::CompleteConnectorAuth {
+        command_id: next_id().into(),
+        connector_id: plan.connector_id.clone(),
+        challenge_id: plan.challenge_id.clone(),
+        credential_receipt_id: Some(plan.challenge_id.clone().into()),
+    }
+}
+#[test]
+fn connector_completion_requires_a_private_deposit_bound_to_this_challenge() -> Test {
+    let h = home()?;
+    let d = w3_services::VaultHost::start(h.path())?;
+    let mut p = d.client()?;
+    let plan = begin_connector(&mut p, None)?;
+    assert_eq!(
+        p.call(complete_connector(&plan))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    let mut no_receipt = complete_connector(&plan);
+    if let C::CompleteConnectorAuth {
+        credential_receipt_id,
+        ..
+    } = &mut no_receipt
+    {
+        *credential_receipt_id = None;
+    }
+    assert_eq!(p.call(no_receipt)?, Err(ErrorCode::Unauthorized));
+    let other = begin_connector(&mut p, None)?;
+    let plan = begin_connector(&mut p, Some(plan.connector_id))?;
+    w3_services::deposit(&mut d.client()?, &plan.challenge_id, &plan)?;
+    assert_eq!(d.key_count()?, 1);
+    let mut wrong = complete_connector(&plan);
+    if let C::CompleteConnectorAuth { connector_id, .. } = &mut wrong {
+        *connector_id = other.connector_id.clone();
+    }
+    assert_eq!(p.call(wrong)?, Err(ErrorCode::Unauthorized));
+    assert_eq!(d.key_count()?, 0);
+    assert_eq!(
+        p.call(complete_connector(&plan))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    assert!(
+        connectors(&mut p)?
+            .iter()
+            .all(|c| c.status == ConnectorStatus::PendingAuth && c.scopes.is_empty())
+    );
+    let plan = begin_connector(&mut p, Some(plan.connector_id))?;
+    assert_eq!(d.key_count()?, 0);
+    w3_services::deposit(&mut d.client()?, &plan.challenge_id, &plan)?;
+    let complete = complete_connector(&plan);
+    let A::ConnectorAuthCompleted { connector } = p.cmd(complete.clone())? else {
+        return Err("complete".into());
+    };
+    assert_eq!(connector.status, ConnectorStatus::Connected);
+    assert_eq!(connector.scopes, plan.requested_scopes);
+    assert!(connector.account_display.is_none());
+    assert_eq!(d.key_count()?, 1);
+    assert!(p.call(complete)?.is_err());
+    let base = p.bots()?.remove(0);
+    let overrides = vec![CapabilityOverride {
+        target: CapabilityOverrideTarget::Connector {
+            connector_id: plan.connector_id.clone(),
+        },
+        mode: CapabilityOverrideMode::ForceEnable,
+    }];
+    p.cmd(upsert(
+        &base,
+        Some(base.bot_id.clone()),
+        None,
+        Some(overrides),
+        None,
+    ))?;
+    let session = p.direct()?;
+    p.cmd(C::DisconnectConnector {
+        connector_id: plan.connector_id,
+        expected_rev: connector.rev,
+    })?;
+    assert_eq!(d.key_count()?, 0);
+    assert_eq!(
+        p.call(send_text(&session, "Check"))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    assert!(connectors(&mut p)?.iter().all(|c| c.scopes.is_empty()));
+    d.stop()
+}
+
+#[test]
+fn connector_rollback_consumes_the_proof_and_discards_the_new_vault_reference() -> Test {
+    let h = home()?;
+    let d = w3_services::VaultHost::start(h.path())?;
+    let mut p = d.client()?;
+    let plan = begin_connector(&mut p, None)?;
+    d.stop()?;
+    rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?
+      .execute_batch("CREATE TRIGGER abort_connector BEFORE UPDATE ON wire_records WHEN NEW.kind='Connector' AND json_extract(NEW.body,'$.view.status')='connected' BEGIN SELECT RAISE(ABORT,'fixture'); END")?;
+    let d = w3_services::VaultHost::start(h.path())?;
+    let mut p = d.client()?;
+    assert_eq!(
+        connectors(&mut p)?.remove(0).status,
+        ConnectorStatus::Expired
+    );
+    assert!(p.call(complete_connector(&plan))?.is_err());
+    let plan = begin_connector(&mut p, Some(plan.connector_id))?;
+    w3_services::deposit(&mut d.client()?, &plan.challenge_id, &plan)?;
+    assert_eq!(d.key_count()?, 1);
+    assert!(p.call(complete_connector(&plan))?.is_err());
+    assert_eq!(d.key_count()?, 0);
+    assert_eq!(
+        p.call(complete_connector(&plan))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    assert_ne!(
+        connectors(&mut p)?.remove(0).status,
+        ConnectorStatus::Connected
+    );
+    d.stop()
+}
+
+#[test]
+fn bookmarks_keep_defaults_and_only_committed_unbinding_revokes_the_matched_scope() -> Test {
+    let h = home()?;
+    let first = project(&h)?;
+    let second = h.path().join("other");
+    std::fs::create_dir(&second)?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut p = d.client()?;
+    let base = p.bots()?.remove(0);
+    let a = p.bind(&first)?;
+    let b = p.bind(&second)?;
+    let A::ProjectAdded { project } = p.cmd(C::AddProject {
+        workspace: a.clone(),
+        display_name: Some("Blocked".into()),
+        default_bot_id: None,
+        rules_markdown: None,
+        pinned: false,
+    })?
+    else {
+        return Err("project".into());
+    };
+    let create = |p: &mut Peer, ws: &WorkspaceScope| -> Test<BotId> {
+        let A::BotSaved { bot } = p.cmd(upsert(&base, None, ws.scope_id().cloned(), None, None))?
+        else {
+            return Err("bot".into());
+        };
+        Ok(bot.bot_id)
+    };
+    let left = create(&mut p, &a)?;
+    let right = create(&mut p, &b)?;
+    let check = |p: &mut Peer, left_expected: Option<&WorkspaceScopeId>| -> Test {
+        let bots = p.bots()?;
+        let scope = |id: &BotId| -> Test<Option<&WorkspaceScopeId>> {
+            Ok(bots
+                .iter()
+                .find(|v| &v.bot_id == id)
+                .ok_or("bot")?
+                .default_workspace_id
+                .as_ref())
+        };
+        assert_eq!(scope(&left)?, left_expected);
+        assert_eq!(scope(&right)?, b.scope_id());
+        Ok(())
+    };
+    check(&mut p, a.scope_id())?;
+    d.stop()?;
+    rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?
+        .execute_batch("CREATE TRIGGER abort_unbind AFTER UPDATE ON wire_records WHEN NEW.kind='Bot' AND json_extract(NEW.body,'$.default_workspace_id') IS NULL  BEGIN SELECT RAISE(ABORT,'fixture'); END")?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut p = d.client()?;
+    let remove = |expected_rev| C::RemoveProject {
+        project_id: project.project_id.clone(),
+        expected_rev,
+    };
+    let revoke = C::UnbindWorkspace {
+        workspace_scope_id: a.scope_id().ok_or("scope")?.clone(),
+    };
+    let A::ProjectUpdated { project: changed } = p.cmd(C::UpdateProject {
+        project_id: project.project_id.clone(),
+        expected_rev: project.rev,
+        display_name: Some("Ready".into()),
+        default_bot_id: None,
+        rules_markdown: None,
+        pinned: None,
+        archived: None,
+    })?
+    else {
+        return Err("edit".into());
+    };
+    assert_eq!(p.call(remove(project.rev))?, Err(ErrorCode::Conflict));
+    check(&mut p, a.scope_id())?;
+    p.cmd(remove(changed.rev))?;
+    check(&mut p, a.scope_id())?;
+    assert!(p.call(revoke.clone())?.is_err());
+    check(&mut p, a.scope_id())?;
+    d.stop()?;
+    rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?
+        .execute_batch("DROP TRIGGER abort_unbind")?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut p = d.client()?;
+    check(&mut p, a.scope_id())?;
+    p.cmd(revoke)?;
+    check(&mut p, None)?;
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut p = d.client()?;
+    p.bind(&first)?;
+    check(&mut p, None)?;
     d.stop()
 }

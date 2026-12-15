@@ -12,16 +12,24 @@ fn attach(c: &mut Peer, root: &Path) -> Test<(SessionId, WorkspaceScopeId)> {
     Ok((id, scope))
 }
 
-fn read(scope: &WorkspaceScopeId, path: &str) -> Q {
+fn read(id: &SessionId, scope: &WorkspaceScopeId, path: &str) -> Q {
     Q::ReadWorkspaceFile {
+        session_id: id.clone(),
         scope_id: scope.clone(),
         rel_path: path.into(),
         max_bytes: None,
     }
 }
 
-fn write(scope: &WorkspaceScopeId, path: &str, text: &str, expected: Option<Sha256Hex>) -> C {
+fn write(
+    id: &SessionId,
+    scope: &WorkspaceScopeId,
+    path: &str,
+    text: &str,
+    expected: Option<Sha256Hex>,
+) -> C {
     C::WriteWorkspaceFile {
+        session_id: id.clone(),
         scope_id: scope.clone(),
         rel_path: path.into(),
         content_utf8: text.into(),
@@ -36,15 +44,28 @@ fn selected_text_file_has_live_authority_and_compare_and_swap() -> Test {
     fs::write(root.join("note"), "before")?;
     let d = Daemon::launch(h.path(), false)?;
     let mut c = d.client()?;
-    let (_, scope) = attach(&mut c, &root)?;
-    let R::WorkspaceFileContent { file } = c.query(read(&scope, "note"))? else {
+    let (id, scope) = attach(&mut c, &root)?;
+    let other = c.direct()?;
+    assert!(c.ask(read(&other, &scope, "note"))?.is_err());
+    assert!(
+        c.call(write(&other, &scope, "denied", "no", None))?
+            .is_err()
+    );
+    assert!(!root.join("denied").exists());
+    let R::WorkspaceFileContent { file } = c.query(read(&id, &scope, "note"))? else {
         return Err("file".into());
     };
     assert_eq!(file.content_utf8, "before");
     assert_eq!(file.sha256.as_str(), hex_core::sha256(b"before").to_hex());
-    c.cmd(write(&scope, "note", "after", Some(file.sha256.clone())))?;
+    c.cmd(write(
+        &id,
+        &scope,
+        "note",
+        "after",
+        Some(file.sha256.clone()),
+    ))?;
     assert_eq!(
-        c.call(write(&scope, "note", "late", Some(file.sha256)))?,
+        c.call(write(&id, &scope, "note", "late", Some(file.sha256)))?,
         Err(ErrorCode::Conflict)
     );
     assert_eq!(fs::read_to_string(root.join("note"))?, "after");
@@ -62,7 +83,8 @@ fn reply_must_reference_this_ledger_and_survive_restart() -> Test {
     c.chat(&id, "quoted words")?;
     p.turn("source", 1)?;
     let reference = ReplyReference {
-        message_id: format!("{}:1", id.as_str()),
+        target_session_id: id.clone(),
+        target_seq: 1.into(),
         author_display: "User".into(),
         excerpt: "quoted words".into(),
     };
@@ -226,10 +248,10 @@ fn ordinary_ide_save_is_never_an_agent_edit() -> Test {
     let mut p = d.client()?;
     p.sub("edit", timeline(&id), None)?;
     let turn = c.chat(&id, "read notes")?.remove(0);
-    c.cmd(write(&scope, "note", "my edit", None))?;
+    c.cmd(write(&id, &scope, "note", "my edit", None))?;
     p.turn("edit", 1)?;
     assert_eq!(
-        c.call(write(&scope, "note", "overwrite", None))?,
+        c.call(write(&id, &scope, "note", "overwrite", None))?,
         Err(ErrorCode::Conflict)
     );
     let R::TurnDiff { diff } = c.query(Q::GetTurnDiff {
@@ -364,6 +386,7 @@ fn path_and_generation_are_checked_for_every_operation() -> Test {
     fs::hard_link(&outside, root.join("hard"))?;
     fs::write(root.join("src/note"), "ok")?;
     let list = |dir: &str| Q::ListWorkspaceFiles {
+        session_id: id.clone(),
         scope_id: scope.clone(),
         rel_dir: Some(dir.into()),
         max_entries: Some(8),
@@ -388,12 +411,12 @@ fn path_and_generation_are_checked_for_every_operation() -> Test {
         let path = format!("{}{}{}", "src/".repeat(n), "../".repeat(n + 1), suffix);
         let mut c = peer.borrow_mut();
         prop_assert!(
-            c.ask(read(&scope, &path))
+            c.ask(read(&id, &scope, &path))
                 .map_err(|_| TestCaseError::fail("read"))?
                 .is_err()
         );
         prop_assert!(
-            c.call(write(&scope, &path, "x", None))
+            c.call(write(&id, &scope, &path, "x", None))
                 .map_err(|_| TestCaseError::fail("write"))?
                 .is_err()
         );
@@ -411,9 +434,10 @@ fn path_and_generation_are_checked_for_every_operation() -> Test {
         "C:\\outside",
         ".git/config",
     ] {
-        assert!(c.ask(read(&scope, path))?.is_err());
+        assert!(c.ask(read(&id, &scope, path))?.is_err());
         assert!(
             c.call(write(
+                &id,
                 &scope,
                 path,
                 "bad",
@@ -426,9 +450,10 @@ fn path_and_generation_are_checked_for_every_operation() -> Test {
     assert_eq!(fs::read_to_string(&outside)?, "keep");
     for payload in [vec![0], vec![0xff], vec![b'a'; 48 * 1024 + 1]] {
         fs::write(root.join("invalid"), &payload)?;
-        assert!(c.ask(read(&scope, "invalid"))?.is_err());
+        assert!(c.ask(read(&id, &scope, "invalid"))?.is_err());
         assert!(
             c.call(write(
+                &id,
                 &scope,
                 "invalid",
                 "bad",
@@ -442,25 +467,25 @@ fn path_and_generation_are_checked_for_every_operation() -> Test {
         "x".repeat(48 * 1024 + 1),
         "sk-test-marker-0123456789".into(),
     ] {
-        assert!(c.call(write(&scope, "new", &payload, None))?.is_err());
+        assert!(c.call(write(&id, &scope, "new", &payload, None))?.is_err());
         assert!(!root.join("new").exists());
     }
-    let mut limited = read(&scope, "src/note");
+    let mut limited = read(&id, &scope, "src/note");
     if let Q::ReadWorkspaceFile { max_bytes, .. } = &mut limited {
         *max_bytes = Some(1);
     }
     assert!(c.ask(limited)?.is_err());
     fs::write(root.join("sensitive"), "sk-test-marker-0123456789")?;
     assert!(matches!(
-        c.ask(read(&scope, "sensitive"))?,
+        c.ask(read(&id, &scope, "sensitive"))?,
         Err(ErrorCode::SecretRedactionBlocked)
     ));
     let w = c.load(&id)?.summary.workspace;
     c.unbind(&w)?;
     c.bind(&root)?;
     assert!(c.ask(list(""))?.is_err());
-    assert!(c.ask(read(&scope, "src/note"))?.is_err());
-    assert!(c.call(write(&scope, "new", "late", None))?.is_err());
+    assert!(c.ask(read(&id, &scope, "src/note"))?.is_err());
+    assert!(c.call(write(&id, &scope, "new", "late", None))?.is_err());
     d.stop()
 }
 
@@ -551,11 +576,12 @@ fn excerpt_must_match_the_real_author_and_unicode_selection() -> Test {
     p.sub("quote", timeline(&id), None)?;
     c.chat(&id, &"界".repeat(241))?;
     let next = 1 + p.turn("quote", 1)?.len() as u64;
-    let quote = |seq: u64, author: &str, text: String| {
+    let quote = |seq: u32, author: &str, text: String| {
         let mut cmd = send_text(&id, "response");
         if let C::SendMessage { reply_to, .. } = &mut cmd {
             *reply_to = Some(ReplyReference {
-                message_id: format!("{}:{seq}", id.as_str()),
+                target_session_id: id.clone(),
+                target_seq: seq.into(),
                 author_display: author.into(),
                 excerpt: text,
             });
@@ -609,9 +635,10 @@ fn two_peers_cannot_both_commit_against_one_digest() -> Test {
     let d = Daemon::launch(h.path(), false)?;
     let mut a = d.client()?;
     let mut b = d.client()?;
-    let (_, scope) = attach(&mut a, &root)?;
+    let (id, scope) = attach(&mut a, &root)?;
     let update = |text| {
         write(
+            &id,
             &scope,
             "shared",
             text,
@@ -680,5 +707,194 @@ fn stale_host_decision_and_unverified_digest_never_create_a_checkpoint() -> Test
         return Err("diff".into());
     };
     assert!(diff.files.is_empty() && !diff.checkpoint_available);
+    d.stop()
+}
+
+fn rejection(c: &mut Peer, frame: serde_json::Value) -> Test<ErrorCode> {
+    c.send(&frame)?;
+    match c.read::<ServerFrame>()? {
+        ServerFrame::Error {
+            request_id: Some(id),
+            error,
+            ..
+        } if id.as_str() == "raw" => Ok(error.code),
+        _ => Err("invalid input must be rejected with its request id".into()),
+    }
+}
+
+#[test]
+fn only_typed_reply_identity_can_select_the_source() -> Test {
+    use serde_json::json;
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let id = c.direct()?;
+    let other = c.direct()?;
+    let mut p = d.client()?;
+    p.sub("typed", timeline(&id), None)?;
+    c.chat(&id, "source")?;
+    p.turn("typed", 1)?;
+    let mut frame =
+        json!({"type":"command","request_id":"raw","command":send_text(&id,"typed reply")});
+    frame["command"]["reply_to"] =
+        json!({"message_id":format!("{id}:1"),"author_display":"User","excerpt":"source"});
+    for fields in [
+        json!({}),
+        json!({"target_session_id":id}),
+        json!({"target_seq":1}),
+    ] {
+        let mut invalid = frame.clone();
+        invalid["command"]["reply_to"]
+            .as_object_mut()
+            .ok_or("ref")?
+            .extend(fields.as_object().ok_or("fields")?.clone());
+        assert_eq!(rejection(&mut c, invalid)?, ErrorCode::InvalidFrame);
+    }
+    for (target, n) in [(&other, 1), (&id, 0), (&id, 3)] {
+        let mut invalid = frame.clone();
+        invalid["command"]["reply_to"]["target_session_id"] = json!(target);
+        invalid["command"]["reply_to"]["target_seq"] = json!(n);
+        assert_eq!(rejection(&mut c, invalid)?, ErrorCode::ValidationFailed);
+    }
+    assert_eq!(c.load(&id)?.entries.len(), 2);
+    frame["command"]["reply_to"]["target_session_id"] = json!(id);
+    frame["command"]["reply_to"]["target_seq"] = json!(1);
+    frame["command"]["reply_to"]["message_id"] = json!(format!("{other}:123"));
+    c.send(&frame)?;
+    assert!(matches!(
+        c.read::<ServerFrame>()?,
+        ServerFrame::CommandAck {
+            result: A::MessageAccepted { .. },
+            ..
+        }
+    ));
+    let replay = c.load(&id)?;
+    assert!(
+        matches!(&replay.entries[2].kind,TimelineEntryKind::UserMessage{reply_to:Some(r),..} if r.target_session_id==id && r.target_seq.get()==1)
+    );
+    assert!(!serde_json::to_string(&replay)?.contains("message_id"));
+    d.stop()
+}
+
+#[test]
+fn reselected_scope_cannot_lend_its_generation_to_a_stale_session() -> Test {
+    use serde_json::json;
+    let h = home()?;
+    let root = project(&h)?;
+    fs::write(root.join("note"), "original")?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let (old, scope) = attach(&mut c, &root)?;
+    let old_workspace = c.load(&old)?.summary.workspace;
+    c.unbind(&old_workspace)?;
+    let (current, reselected) = attach(&mut c, &root)?;
+    assert_eq!(scope, reselected);
+    let list = |id: &SessionId| Q::ListWorkspaceFiles {
+        session_id: id.clone(),
+        scope_id: scope.clone(),
+        rel_dir: None,
+        max_entries: None,
+    };
+    for (kind, operation) in [
+        ("query", json!(list(&current))),
+        ("query", json!(read(&current, &scope, "note"))),
+        (
+            "command",
+            json!(write(&current, &scope, "blocked", "no", None)),
+        ),
+    ] {
+        let mut frame = json!({"type":kind,"request_id":"raw"});
+        frame[kind] = operation;
+        frame[kind]
+            .as_object_mut()
+            .ok_or("rpc")?
+            .remove("session_id");
+        assert_eq!(rejection(&mut c, frame)?, ErrorCode::InvalidFrame);
+    }
+    assert!(matches!(c.ask(list(&old))?, Err(ErrorCode::Unauthorized)));
+    assert!(matches!(
+        c.ask(read(&old, &scope, "note"))?,
+        Err(ErrorCode::Unauthorized)
+    ));
+    assert_eq!(
+        c.call(write(&old, &scope, "blocked", "no", None))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    assert!(!root.join("blocked").exists());
+    c.query(list(&current))?;
+    let R::WorkspaceFileContent { file } = c.query(read(&current, &scope, "note"))? else {
+        return Err("file".into());
+    };
+    c.cmd(write(
+        &current,
+        &scope,
+        "note",
+        "current",
+        Some(file.sha256),
+    ))?;
+    assert_eq!(fs::read_to_string(root.join("note"))?, "current");
+    d.stop()
+}
+
+#[test]
+fn group_reply_uses_the_real_member_at_that_sequence() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let draft = c.draft(ComposeDraftKind::Group)?;
+    let A::ComposeDraftConfirmed {
+        created_bots,
+        started_session: Some(session),
+        ..
+    } = c.cmd(C::ConfirmComposeDraft {
+        request: ConfirmDraftRequest {
+            draft_id: draft.draft_id.clone(),
+            edited_draft: draft,
+            start_session: true,
+        },
+    })?
+    else {
+        return Err("group".into());
+    };
+    let id = session.session_id;
+    let [first, second] = created_bots.as_slice() else {
+        return Err("members".into());
+    };
+    let mut p = d.client()?;
+    p.sub("member", timeline(&id), None)?;
+    let message = |reference| {
+        let mut cmd = send_text(&id, "group question");
+        if let C::SendMessage {
+            mentions, reply_to, ..
+        } = &mut cmd
+        {
+            mentions.push(second.bot_id.clone());
+            *reply_to = reference;
+        }
+        cmd
+    };
+    c.cmd(message(None))?;
+    p.turn("member", 1)?;
+    let source = c.load(&id)?;
+    let entry = &source.entries[1];
+    let TimelineEntryKind::AssistantMessage { bot_id, text, .. } = &entry.kind else {
+        return Err("assistant".into());
+    };
+    assert_eq!(*bot_id, second.bot_id);
+    let mut reference = ReplyReference {
+        target_session_id: id.clone(),
+        target_seq: entry.seq,
+        author_display: first.display_name.clone(),
+        excerpt: text.chars().take(24).collect(),
+    };
+    assert_eq!(
+        c.call(message(Some(reference.clone())))?,
+        Err(ErrorCode::ValidationFailed)
+    );
+    reference.author_display = second.display_name.clone();
+    c.cmd(message(Some(reference.clone())))?;
+    assert!(
+        matches!(&c.load(&id)?.entries[2].kind,TimelineEntryKind::UserMessage{reply_to:Some(r),..} if r==&reference)
+    );
     d.stop()
 }

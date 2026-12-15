@@ -98,8 +98,9 @@ pub(in crate::transport::wire) fn check_turn(
         }
         let available = match target {
             Target::Connector { connector_id } => {
-                Connector::find(db, &ConnectorId::new(connector_id))?
-                    .is_some_and(|c| c.view.status == ConnectorStatus::Connected)
+                Connector::find(db, &ConnectorId::new(connector_id))?.is_some_and(|c| {
+                    c.view.status == ConnectorStatus::Connected && c.vault_key.is_some()
+                })
             }
             Target::Skill { name } => {
                 skills::bound(db, session.workspace.scope_id(), &bot.bot_id, name)?

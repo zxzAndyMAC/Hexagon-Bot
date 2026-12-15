@@ -362,7 +362,21 @@ fn native_child_entry() -> Test {
             },
         })
     });
-    hex_daemon::transport::serve_native(
+    use hex_agent::cli_selection::{Evidence, Product, Target};
+    let evidence = if home.join("with-selection").is_file() {
+        Some(Evidence {
+            target: Target {
+                product: Product::Codex,
+                version: "1.0.0",
+                binary: hex_core::sha256(&std::fs::read(home.join(".local/bin/codex"))?),
+                model: "native",
+            },
+            levels: &[hex_agent::EffortLevel::High],
+        })
+    } else {
+        None
+    };
+    hex_daemon::transport::serve_native_with_selection(
         &home.join(".hexagon/v2/run"),
         [42; 32],
         &gate,
@@ -375,6 +389,7 @@ fn native_child_entry() -> Test {
             approved_version: "1.0.0".into(),
             probe,
         },
+        evidence.as_ref(),
     )?;
     Ok(())
 }

@@ -12,9 +12,9 @@ use std::{
 };
 pub(in crate::transport::wire) mod admission;
 mod driver;
-pub(in crate::transport::wire) mod selection;
 pub(in crate::transport::wire) mod live;
 pub(in crate::transport) mod providers;
+pub(in crate::transport::wire) mod selection;
 use hex_agent::live::TurnCancel;
 pub(in crate::transport::wire) mod handoff;
 // The speed meter resolves milliseconds. Separate dispatch, the committed
@@ -44,7 +44,7 @@ impl Engine {
         logs: Logs,
         ledger: crate::telemetry_store::Telemetry,
         providers: Providers,
-        runtime_state:w3_runtime::State,
+        runtime_state: w3_runtime::State,
     ) -> Result<Self> {
         usage::retire(&store, &ledger, None)?;
         let available = providers.clone();
@@ -122,7 +122,10 @@ impl Engine {
                                 .map(|(ack, next)| {
                                     lanes = next;
                                     lanes.retain(|_, lane| {
-                                        lane.power.get_or_insert_with(||runtime_state.turn(lane.state.turn_id(),changes.clone()));
+                                        lane.power.get_or_insert_with(|| {
+                                            runtime_state
+                                                .turn(lane.state.turn_id(), changes.clone())
+                                        });
                                         if lane.online {
                                             running.start(runtime.clone(), lane.clone());
                                             false
@@ -233,12 +236,28 @@ impl Engine {
 #[derive(Clone, Serialize, Deserialize)]
 struct Active {
     #[serde(default)]
+    sent_effort: Option<String>,
+    #[serde(default)]
     online: bool,
     turn_id: TurnId,
     session_id: SessionId,
     summary: TurnSummary,
 }
 record!(Active, TurnId, turn_id);
+pub(super) fn idle_service(db: &Connection, id: &ServiceId) -> Result<()> {
+    let mut query = db.prepare("SELECT backend FROM route_bindings WHERE service=?")?;
+    let routes = query
+        .query_map([id.as_str()], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for active in Active::all(db)? {
+        require(
+            !routes
+                .iter()
+                .any(|r| r == active.summary.backend_id.as_str()),
+        )?;
+    }
+    require(!db.query_row("SELECT EXISTS(SELECT 1 FROM live_grants g JOIN route_bindings r ON r.backend=json_extract(g.origin,'$.backend') WHERE r.service=? AND g.draft=1 AND g.phase IN ('reserved','claimed','dispatched'))",[id.as_str()],|row|row.get::<_,bool>(0))?)
+}
 pub(super) fn active(db: &Connection, id: &SessionId) -> Result<Vec<TurnSummary>> {
     Ok(Active::all(db)?
         .into_iter()
@@ -307,7 +326,7 @@ impl Active {
         }
         usage::stop(db, &self.turn_id)?;
         Active::remove(db, &self.turn_id)?;
-        selection::refresh(db,self)?;
+        selection::refresh(db, self)?;
         let mut s = SessionSummary::get(db, &self.session_id)?;
         s.is_running = !active(db, &self.session_id)?.is_empty();
         s.save(db)?;
@@ -406,19 +425,51 @@ struct Choice {
     backend: BackendId,
     model: String,
     #[serde(default)]
-    effort:Option<String>,
+    effort: Option<String>,
+    #[serde(default)]
+    rev: Option<SafeU64>,
 }
 record!(Choice, String, id);
 fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Result<A> {
-    if let C::SelectTurnModel{session_id,bot_id,backend_id,model_id,policy,effort,..}=&c{
-        selection::validate(db,&c,providers)?;
-        if *policy==MidTurnSwitchPolicy::NextTurnOnly{
-            if providers.route(backend_id).is_some(){handoff::visible_history(db,session_id,bot_id)?;}
-            Choice{id:format!("{session_id}/{bot_id}"),backend:backend_id.clone(),model:model_id.clone(),effort:effort.clone()}.save(db)?;
-            return selection::publish(db,session_id,bot_id,None,*policy);
+    if let C::SelectTurnModel {
+        session_id,
+        bot_id,
+        backend_id,
+        model_id,
+        policy,
+        effort,
+        expected_rev,
+    } = &c
+    {
+        selection::validate(db, &c, providers)?;
+        if *policy == MidTurnSwitchPolicy::NextTurnOnly {
+            if providers.route(backend_id).is_some() {
+                handoff::visible_history(db, session_id, bot_id)?;
+            }
+            Choice {
+                id: format!("{session_id}/{bot_id}"),
+                backend: backend_id.clone(),
+                model: model_id.clone(),
+                effort: effort.clone(),
+                rev: Some(*expected_rev),
+            }
+            .save(db)?;
+            return selection::publish(db, session_id, bot_id, None, *policy);
         }
-        apply(db,lanes,C::SwitchTurnBackend{session_id:session_id.clone(),bot_id:bot_id.clone(),turn_id:None,target_backend_id:backend_id.clone(),target_model_id:model_id.clone(),policy:*policy},providers)?;
-        return selection::ack(db,session_id,bot_id)
+        apply(
+            db,
+            lanes,
+            C::SwitchTurnBackend {
+                session_id: session_id.clone(),
+                bot_id: bot_id.clone(),
+                turn_id: None,
+                target_backend_id: backend_id.clone(),
+                target_model_id: model_id.clone(),
+                policy: *policy,
+            },
+            providers,
+        )?;
+        return selection::ack(db, session_id, bot_id);
     }
     match c {
         C::SendMessage {
@@ -446,7 +497,7 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
             let bots = handoff::route(db, &s.target, &mentions)?;
             valid(!bots.is_empty() && lanes.len() + bots.len() <= 64)?;
             s.is_running = true;
-            let reply_to=w3_work::reply(db,&s,reply_to)?;
+            let reply_to = w3_work::reply(db, &s, reply_to)?;
             let user_entry_seq = sessions::append(
                 db,
                 &mut s,
@@ -545,7 +596,9 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
                     Choice {
                         id: format!("{session_id}/{bot_id}"),
                         backend: target_backend_id,
-                        model: target_model_id,effort:None,
+                        model: target_model_id,
+                        effort: None,
+                        rev: None,
                     }
                     .save(db)?;
                     None
@@ -585,8 +638,8 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
 }
 #[derive(Clone)]
 struct Lane {
-    power:Option<std::sync::Arc<w3_runtime::Lease>>,
-    manual_effort:Option<(usize,Option<String>)>,
+    power: Option<std::sync::Arc<w3_runtime::Lease>>,
+    manual_effort: Option<(usize, Option<String>)>,
     draft: Option<DraftId>,
     online: bool,
     sent: Option<String>,
@@ -603,8 +656,12 @@ struct Lane {
     pending: Option<handoff::Pending>,
 }
 impl Lane {
-    fn effort(&self,index:usize)->Option<&str>{
-        if let Some((slot,effort))=&self.manual_effort && *slot==index{return effort.as_deref()}
+    fn effort(&self, index: usize) -> Option<&str> {
+        if let Some((slot, effort)) = &self.manual_effort
+            && *slot == index
+        {
+            return effort.as_deref();
+        }
         self.state.chain().slot(index)?.effort.as_deref()
     }
     fn clock(&self) -> LogicalTime {
@@ -624,7 +681,7 @@ impl Lane {
         m: Option<String>,
         providers: &Providers,
     ) -> Result<Self> {
-        w3_bots::check_turn(db,s,&bot)?;
+        w3_bots::check_turn(db, s, &bot)?;
         let identity = handoff::context(db, s, &bot)?;
         let mut chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
         let demo = catalog::demo_slots(db)?;
@@ -649,13 +706,16 @@ impl Lane {
         });
         let key = format!("{}/{}", s.session_id, bot.bot_id);
         // A deliberate local demo neither bills nor consumes a pending live model selection.
-        let mut chosen=None;
+        let mut chosen = None;
         let (b, m) = if local_demo {
             (None, None)
         } else if let Some(choice) = Choice::find(db, &key)? {
             Choice::remove(db, &key)?;
             if b.is_none() && m.is_none() {
-                chosen=Some(choice.effort);
+                if choice.rev.is_some() {
+                    require(choice.rev == Some(chain.updated_at_ms))?;
+                    chosen = Some(choice.effort);
+                }
                 (Some(choice.backend), Some(choice.model))
             } else {
                 (b, m)
@@ -672,8 +732,15 @@ impl Lane {
             })
             .ok_or(Error::Exhausted)?;
         let mut primary = chain.slots.remove(index);
-        if let Some(effort)=chosen{primary.effort=effort;}
-        if online{providers.route(&primary.backend_id).ok_or(Error::Denied)?.effort(primary.effort.as_deref())?;}
+        if let Some(effort) = chosen {
+            primary.effort = effort;
+        }
+        if online {
+            providers
+                .route(&primary.backend_id)
+                .ok_or(Error::Denied)?
+                .effort(primary.effort.as_deref())?;
+        }
         chain.slots.insert(0, primary.clone());
         let slots = chain
             .slots
@@ -683,7 +750,9 @@ impl Lane {
                     backend_id: parse(x.backend_id.as_str())?,
                     model_id: x.model_id.clone(),
                     pool_id: core::PoolId::new(
-                        providers.route(&x.backend_id).map_or_else(||x.backend_id.to_string(),|r|r.pool.clone()),
+                        providers
+                            .route(&x.backend_id)
+                            .map_or_else(|| x.backend_id.to_string(), |r| r.pool.clone()),
                     ),
                     effort: x.effort.clone(),
                     permission_profile: x.permission_profile.clone(),
@@ -730,6 +799,7 @@ impl Lane {
             finished_at_ms: None,
         };
         let active = Active {
+            sent_effort: None,
             online,
             turn_id,
             session_id: s.session_id.clone(),
@@ -737,7 +807,8 @@ impl Lane {
         };
         let start = Instant::now();
         let mut lane = Self {
-            power:None,manual_effort:None,
+            power: None,
+            manual_effort: None,
             draft: None,
             online,
             sent: None,
@@ -796,7 +867,7 @@ impl Lane {
     }
     fn started(&self, db: &Connection) -> Result<()> {
         self.active.save(db)?;
-        selection::refresh(db,&self.active)?;
+        selection::refresh(db, &self.active)?;
         let t = &self.active.summary;
         self.active.emit(db, |seq| StreamDeltaEvent::TurnStarted {
             session_id: self.active.session_id.clone(),
@@ -814,6 +885,7 @@ impl Lane {
 // Consume invalid choices in the catalog transaction. Removing one inside a
 // rejected SendMessage would roll the deletion back with the user entry.
 pub(super) fn prune_choices(db: &Connection, providers: Option<&Providers>) -> Result<()> {
+    selection::prune(db)?;
     let demo = catalog::demo_slots(db)?;
     for choice in Choice::all(db)? {
         let (session, bot) = choice.id.split_once('/').ok_or(Error::Invalid)?;
@@ -828,6 +900,7 @@ pub(super) fn prune_choices(db: &Connection, providers: Option<&Providers>) -> R
         if member
             && let Some(bot) = Bot::find(db, &id)?
             && let Some(chain) = FallbackChain::find(db, &bot.fallback_chain_id)?
+            && choice.rev.is_none_or(|rev| rev == chain.updated_at_ms)
             && chain.slots.iter().any(|s| {
                 s.backend_id == choice.backend
                     && s.model_id == choice.model

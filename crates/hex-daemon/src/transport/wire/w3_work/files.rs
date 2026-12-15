@@ -90,16 +90,6 @@ pub(super) struct Root {
 }
 
 impl Root {
-    pub fn selected(k: &Kernel, s: &Session, scope: WorkspaceScopeId) -> Result<Self> {
-        let id = scope.clone();
-        let session=k.store.db.call(move|db|{
-            let mut stmt=db.prepare("SELECT id FROM workspace_sessions JOIN workspace_bindings USING(generation) WHERE scope=? LIMIT 2")?;
-            let ids=stmt.query_map([id.as_str()],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let [id]=ids.as_slice() else {return Err(Error::Denied)};
-            Ok(SessionId::new(id))
-        })?;
-        Self::load(k, s, session, scope)
-    }
     pub fn load(
         k: &Kernel,
         s: &Session,

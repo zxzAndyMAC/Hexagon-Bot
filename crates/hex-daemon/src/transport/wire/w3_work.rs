@@ -33,9 +33,8 @@ pub(super) fn reply(
     inspect(&r.author_display)?;
     inspect(&r.excerpt)?;
     valid(!r.excerpt.trim().is_empty() && r.excerpt.chars().count() <= MAX_REPLY_EXCERPT_CHARS)?;
-    let (target, seq) = r.message_id.split_once(':').ok_or(Error::Invalid)?;
-    let seq = seq.parse::<u64>().map_err(|_| Error::Invalid)?;
-    valid(target == s.session_id.as_str() && seq > 0 && seq <= s.last_seq.get())?;
+    let seq = r.target_seq.get();
+    valid(r.target_session_id == s.session_id && seq > 0 && seq <= s.last_seq.get())?;
     let source: TimelineEntry = decode(
         db.query_row(
             "SELECT body FROM wire_timeline WHERE session=? AND seq=?",
@@ -45,6 +44,7 @@ pub(super) fn reply(
         .optional()?
         .ok_or(Error::Invalid)?,
     )?;
+    valid(source.session_id == s.session_id && source.seq == r.target_seq)?;
     let (author, text) = match source.kind {
         TimelineEntryKind::UserMessage { text, .. } => ("User".to_owned(), text),
         TimelineEntryKind::AssistantMessage { bot_id, text, .. } => {
@@ -230,15 +230,17 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
             turn_id,
         } => ledger::diff(k, s, session_id, turn_id),
         Q::ListWorkspaceFiles {
+            session_id,
             scope_id,
             rel_dir,
             max_entries,
-        } => files::Root::selected(k, s, scope_id)?.list(k, rel_dir, max_entries),
+        } => files::Root::load(k, s, session_id, scope_id)?.list(k, rel_dir, max_entries),
         Q::ReadWorkspaceFile {
+            session_id,
             scope_id,
             rel_path,
             max_bytes,
-        } => files::Root::selected(k, s, scope_id)?.read(k, rel_path, max_bytes),
+        } => files::Root::load(k, s, session_id, scope_id)?.read(k, rel_path, max_bytes),
         _ => Err(Error::Invalid),
     }
 }
@@ -272,13 +274,17 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             turn_id,
         } => ledger::revert(k, s, session_id, turn_id),
         C::WriteWorkspaceFile {
+            session_id,
             scope_id,
             rel_path,
             content_utf8,
             expected_sha256,
-        } => {
-            files::Root::selected(k, s, scope_id)?.write(k, rel_path, content_utf8, expected_sha256)
-        }
+        } => files::Root::load(k, s, session_id, scope_id)?.write(
+            k,
+            rel_path,
+            content_utf8,
+            expected_sha256,
+        ),
         _ => Err(Error::Invalid),
     }?;
     k.changes.notify();
