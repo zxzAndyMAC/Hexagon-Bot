@@ -254,6 +254,7 @@ pub async fn control(
     valid: &(dyn Fn() -> bool + Sync),
 ) -> Result<Reply> {
     let mut link = peer.private_link().await?;
+    link.isolate();
     let data = wire::encode(proof)?;
     let mut started = false;
     peer.send_tracked(&link.io, &data, &mut started, valid)

@@ -26,6 +26,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+// Newly staged executables can take longer than one RPC to expose a socket.
+// Authentication, Feed::open and each RPC still have their own deadlines.
+const COLD_START: Duration = Duration::from_secs(10);
+
 pub struct Host {
     driver: Driver,
     pub(crate) provider: Option<crate::composer::Provider>,
@@ -317,7 +321,7 @@ impl Host {
     // publishing a ready generation or enabling application commands.
     #[cfg(test)]
     pub async fn sample(&self) -> Result<Arc<Peer>> {
-        let (mut owned, mut io) = timeout(wire::LIMIT, self.launch())
+        let (mut owned, mut io) = timeout(COLD_START, self.launch())
             .await
             .map_err(|_| unavailable())??;
         let (_, epoch) = ping_on(&mut io).await?;
@@ -351,7 +355,7 @@ impl Host {
                 old.peer.end(wire::End::Lost);
             }
             self.ready.send_replace(None);
-            let (managed, feed) = timeout(wire::LIMIT, self.bootstrap())
+            let (managed, feed) = timeout(COLD_START, self.bootstrap())
                 .await
                 .map_err(|_| unavailable())??;
             *slot = Some(managed);

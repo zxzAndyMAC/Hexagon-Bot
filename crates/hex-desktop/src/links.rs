@@ -52,6 +52,7 @@ struct Guard<'a> {
     // Drop the mutex first so a woken waiter always has a free slot.
     _reader: Option<SemaphorePermit<'a>>,
     peer: &'a Peer,
+    isolated: bool,
 }
 
 fn free_slot(pool: &[Slot]) -> Result<MutexGuard<'_, Option<Idle>>> {
@@ -137,6 +138,7 @@ impl Peer {
             slot,
             _reader: reader,
             peer: self,
+            isolated: false,
         };
         let io = if let Some(take) = guard.slot.take() {
             let (tx, rx) = oneshot::channel();
@@ -152,6 +154,12 @@ impl Peer {
 }
 
 impl Lease<'_> {
+    // A local probe deadline or revoked prompt closes only its own socket.
+    // Auth failure, wrong epoch and transport loss still retire the peer.
+    pub fn isolate(&mut self) {
+        self.guard.isolated = true;
+    }
+
     // While parked, EOF or unsolicited bytes revoke the generation even
     // without another invocation. No idle Ping or reconnect in this task.
     pub fn park(mut self) {
@@ -177,7 +185,7 @@ impl Lease<'_> {
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        if self.slot.is_none() {
+        if self.slot.is_none() && !self.isolated {
             self.peer.end(End::Lost);
         }
     }

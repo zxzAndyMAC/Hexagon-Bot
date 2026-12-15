@@ -133,6 +133,29 @@ async fn enrollment_requires_private_deposit_before_public_ack_and_burns_on_fail
             assert!(grant.matches(&create(Some(c.credential_receipt_id.clone()))));
             assert!(!grant.matches(&create(Some("forged".into()))));
             assert!(!grant.matches(&create(None)));
+            let saved = |fingerprint: &str| ServerFrame::CommandAck {
+                request_id: "original".into(),
+                result: A::ServiceSaved {
+                    service: ServiceView {
+                        id: "service".into(),
+                        rev: 1.into(),
+                        preset_id: None,
+                        brand_key: None,
+                        name: "Offline".into(),
+                        protocol: c.protocol,
+                        endpoint_display: c.endpoint_preview.clone(),
+                        enabled: true,
+                        key_state: ServiceKeyState::Stored {
+                            fingerprint_redacted: fingerprint.into(),
+                        },
+                        test_state: ServiceTestState::Untested,
+                        model_count: 0,
+                        is_background_utility: false,
+                    },
+                },
+            };
+            assert!(!grant.confirms(&saved("ref-ffffffffffff")));
+            assert!(grant.confirms(&saved("ref-0123456789ab")));
         } else if mode == 4 {
             assert_eq!(actual, Err(native::cancelled()));
         } else {

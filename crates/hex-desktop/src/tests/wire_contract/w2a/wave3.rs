@@ -656,6 +656,7 @@ async fn managed_default_launch_uses_only_run_and_private_bootstrap() -> Test {
 test "$#" -eq 1 && test "$1" = "$HOME/.hexagon/v2/run" || exit 2
 test -z "$CARGO_TARGET_DIR$TMPDIR$RUST_TEST_THREADS" || exit 3
 n=$(/usr/bin/wc -c)
+/bin/sleep 3.15
 test "$n" -eq 32 && echo ok >checked
 "#,
     )?;
@@ -928,4 +929,185 @@ fn reply_is_anchored_to_session_and_unicode_excerpt_limit() {
     assert!(!v3::reply(&"s".into(), &r));
     r.excerpt = "api_key=synthetic".into();
     assert!(!v3::reply(&"s".into(), &r));
+}
+
+#[tokio::test]
+async fn all_29_authenticated_sockets_include_monitor_and_both_stops() -> Test {
+    let m = mock()?;
+    let d = desktop(&m);
+    let mut monitor = watch(&m, 0, 1).await?;
+    let key = Shortcut::mock(|_| true);
+    monitor.apply(&key).await?;
+    let ack = monitor.ack(17, true).await?;
+    send(&mut monitor.io, &ack).await?;
+    let mut streams = Vec::new();
+    for i in 0..12 {
+        streams
+            .push(Pipe::open(&m, &d, StreamTopic::KeepAwake, &format!("power-{i}"), None).await?);
+    }
+    assert_eq!(
+        d.streams
+            .subscribe(
+                m.clone(),
+                Arc::new(|_| Ok(())),
+                Some(StreamTopic::ServiceEvents),
+                None,
+                None
+            )
+            .await,
+        Err(busy())
+    );
+    let q = |query| ClientFrame::Query {
+        request_id: "q".into(),
+        query,
+    };
+    let c = |command| ClientFrame::Command {
+        request_id: "c".into(),
+        command,
+    };
+    let slow = q(Q::FetchServiceModels {
+        service_or_draft_id: "s".into(),
+        cursor: None,
+    });
+    let mut requests = vec![q(Q::ListServices); 5];
+    requests.extend(vec![slow.clone(); 3]);
+    requests.extend([
+        c(input("x".into())),
+        c(input("y".into())),
+        c(C::CancelComposerDraft {
+            draft_id: "d".into(),
+        }),
+        c(C::BindWorkspacePath {
+            raw_path: "unused".into(),
+        }),
+        ClientFrame::Ping { seq: 0 },
+    ]);
+    let mut sockets = Vec::new();
+    for request in &requests {
+        let (client, server) = tokio::join!(m.peer.lease(request), m.accept(true));
+        sockets.push((client.map_err(|_| "slot")?, server?));
+    }
+    let (private, server) = tokio::join!(m.peer.private_link(), m.accept(true));
+    sockets.push((private.map_err(|_| "control")?, server?));
+    assert!(matches!(m.peer.private_link().await,Err(e) if e==busy()));
+    assert!(matches!(m.peer.lease(&slow).await,Err(e) if e==busy()));
+    let slots = Arc::new(Semaphore::new(1));
+    let native = native_press(&key, &slots);
+    let (ui, served) = tokio::join!(d.request(Lane::Command, bridge::emergency()), async {
+        let mut first = m.accept(true).await?;
+        let mut second = m.accept(true).await?;
+        assert_eq!(
+            streams.len() + sockets.len() + [&monitor.io, &first, &second].len(),
+            29
+        );
+        assert_eq!(
+            d.request(Lane::Command, bridge::emergency()).await,
+            Err(busy())
+        );
+        for io in [&mut first, &mut second] {
+            let ClientFrame::Command {
+                request_id,
+                command: C::EmergencyStopCua { .. },
+            } = read(io).await?
+            else {
+                return Err("stop".into());
+            };
+            send(io, &outcome(request_id, CuaStopOutcome::Stopped)).await?;
+        }
+        Test::Ok(())
+    });
+    served?;
+    assert!(ui.is_ok());
+    assert!(matches!(native.await?, ServerFrame::CommandAck { .. }));
+    for pipe in &mut streams {
+        pipe.cancel(&d).await?;
+    }
+    m.peer.end(wire::End::Shutdown);
+    monitor.task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bot_default_workspace_none_preserves_only_on_update() -> Test {
+    let scope = WorkspaceScopeId::new("a".repeat(64));
+    let bot = |id: &str, default_workspace_id| A::BotSaved {
+        bot: Bot {
+            bot_id: id.into(),
+            display_name: "Member".into(),
+            color_token: "accent".into(),
+            fallback_chain_id: "chain".into(),
+            tool_permissions: ToolPermissionProfile::ReadOnly,
+            soul: Soul {
+                markdown: "Be concise.".into(),
+                soul_rev: 1.into(),
+                estimated_tokens: 3,
+                updated_at_ms: 1.into(),
+            },
+            default_workspace_id,
+            capability_overrides: vec![],
+            estimated_mcp_context_tokens: 0,
+            look_around: Default::default(),
+            created_at_ms: 1.into(),
+            updated_at_ms: 1.into(),
+        },
+    };
+    let upsert = |bot_id, default_workspace_id| C::UpsertBot {
+        bot_id,
+        display_name: "Member".into(),
+        color_token: "accent".into(),
+        soul_markdown: "Be concise.".into(),
+        fallback_chain_id: "chain".into(),
+        tool_permissions: ToolPermissionProfile::ReadOnly,
+        default_workspace_id,
+        capability_overrides: None,
+        look_around: None,
+    };
+    let mut raw = serde_json::to_value(upsert(Some("b".into()), None))?;
+    assert_eq!(
+        raw.get("default_workspace_id"),
+        Some(&serde_json::Value::Null)
+    );
+    let m = mock()?;
+    let d = desktop(&m);
+    let mut io = None;
+    for omitted in [false, true] {
+        if omitted {
+            raw.as_object_mut()
+                .ok_or("object")?
+                .remove("default_workspace_id");
+        }
+        for prior in [Some(scope.clone()), None] {
+            let frame = ClientFrame::Command {
+                request_id: "rpc".into(),
+                command: serde_json::from_value(raw.clone())?,
+            };
+            let ack = ServerFrame::CommandAck {
+                request_id: "rpc".into(),
+                result: bot("b", prior),
+            };
+            let (actual, server) = tokio::join!(d.request(Lane::Command, frame.clone()), async {
+                if io.is_none() {
+                    io = Some(m.accept(true).await?);
+                }
+                let link = io.as_mut().ok_or("link")?;
+                assert_eq!(read(link).await?, frame);
+                send(link, &ack).await
+            });
+            server?;
+            assert_eq!(actual, Ok(ack));
+            assert!(m.peer.live());
+        }
+    }
+    let with = || bot("b", Some(scope.clone()));
+    let without = || bot("b", None);
+    assert!(pair::command(&upsert(None, None), &without()));
+    assert!(!pair::command(&upsert(None, None), &with()));
+    assert!(!pair::command(&upsert(Some("wrong".into()), None), &with()));
+    for id in [None, Some("b".into())] {
+        let cmd = upsert(id, Some(scope.clone()));
+        assert!(pair::command(&cmd, &with()));
+        assert!(!pair::command(&cmd, &without()));
+        assert!(!pair::command(&cmd, &bot("b", Some("other".into()))));
+    }
+    Ok(())
 }

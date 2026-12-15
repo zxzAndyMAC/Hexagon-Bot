@@ -29,7 +29,7 @@ pub enum Binding {
         prepared: PreparedServiceDraft,
         target: Option<ServiceId>,
         revision: Option<SafeU64>,
-        stored: Option<CredentialEnrollmentChallenge>,
+        stored: Option<(CredentialEnrollmentChallenge, String)>,
     },
     Connector(ConnectorAuthPlan),
 }
@@ -50,10 +50,22 @@ impl Grant {
                     prepared, stored, ..
                 } => {
                     current(prepared.expires_at_ms)
-                        && stored.as_ref().is_none_or(|c| future(c.expires_at_ms))
+                        && stored.as_ref().is_none_or(|(c, _)| future(c.expires_at_ms))
                 }
                 Binding::Connector(plan) => current(plan.expires_at_ms),
             }
+    }
+
+    pub fn confirms(&self, frame: &ServerFrame) -> bool {
+        let Binding::Draft {
+            prepared, stored, ..
+        } = &self.binding
+        else {
+            return false;
+        };
+        matches!(frame,ServerFrame::CommandAck{result:CommandResponse::ServiceSaved{service},..}
+            if service.protocol==prepared.protocol && stored.as_ref().is_none_or(|(_,registered)|
+                matches!(&service.key_state,ServiceKeyState::Stored{fingerprint_redacted} if fingerprint_redacted==registered)))
     }
 
     pub fn matches(&self, c: &CommandRequest) -> bool {
@@ -91,7 +103,7 @@ impl Grant {
                         _ => false,
                     }
                     && match (stored, credential_receipt_id) {
-                        (Some(challenge), Some(receipt)) => {
+                        (Some((challenge, _)), Some(receipt)) => {
                             receipt == &challenge.credential_receipt_id
                         }
                         (None, None) => !prepared.requires_credential_enrollment,
@@ -216,7 +228,7 @@ pub async fn begin<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
         return Err(denied());
     }
     let secret = prompt(body).await?;
-    deposit(
+    let fingerprint = deposit(
         peer,
         c.credential_receipt_id.as_str(),
         approval::digest(c)?,
@@ -225,7 +237,7 @@ pub async fn begin<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     )
     .await?;
     if let Binding::Draft { stored, .. } = &mut grant.binding {
-        *stored = Some(c.clone());
+        *stored = Some((c.clone(), fingerprint));
     }
     peer.grants.store(grant)?;
     Ok(ack)
@@ -237,7 +249,7 @@ async fn deposit(
     digest: [u8; 32],
     secret: Zeroizing<Vec<u8>>,
     valid: &(dyn Fn() -> bool + Sync),
-) -> Result<()> {
+) -> Result<String> {
     if !valid() || !approval::v7(id) {
         return Err(denied());
     }
@@ -258,7 +270,7 @@ async fn deposit(
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             }) =>
         {
-            Ok(())
+            Ok(fingerprint_redacted)
         }
         _ => Err(denied()),
     }

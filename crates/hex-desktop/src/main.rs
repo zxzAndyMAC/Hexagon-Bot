@@ -207,9 +207,13 @@ impl Desktop {
                 if !grant.matches(command) {
                     return Err(denied());
                 }
-                return lane
+                let ack = lane
                     .authorized(&peer, &frame, &|| grant.valid(self.page()))
-                    .await;
+                    .await?;
+                return grant
+                    .confirms(&ack)
+                    .then_some(ack)
+                    .ok_or_else(bridge::unconfirmed);
             }
             let reply = lane.call_at(&peer, &frame, started, None).await?;
             if let ServerFrame::CommandAck { result, .. } = &reply {

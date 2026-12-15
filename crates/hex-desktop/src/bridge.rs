@@ -413,6 +413,9 @@ impl Lane {
             &mut stop
         } else {
             let mut link = peer.lease(frame).await?;
+            if probe(frame) {
+                link.isolate();
+            }
             if matches!(
                 frame,
                 ClientFrame::Command {
@@ -439,6 +442,8 @@ impl Lane {
             if let Err(e) = peer.send_tracked(&link.io, &data, written, valid).await {
                 if e.code == ErrorCode::BackendUnavailable {
                     peer.end(wire::End::Lost);
+                } else if e.code == ErrorCode::Unauthorized {
+                    link.isolate();
                 }
                 return Err(if *written && self == Self::Command {
                     unconfirmed()

@@ -461,7 +461,9 @@ pub fn command(c: &C, a: &A) -> bool {
         ) => {
             bot_id.as_ref().is_none_or(|id| id == &bot.bot_id)
                 && fallback_chain_id == &bot.fallback_chain_id
-                && default_workspace_id == &bot.default_workspace_id
+                // None preserves a prior default only on update (#232 e2697).
+                && ((bot_id.is_some() && default_workspace_id.is_none())
+                    || default_workspace_id == &bot.default_workspace_id)
                 && capability_overrides
                     .as_ref()
                     .is_none_or(|v| v == &bot.capability_overrides)
