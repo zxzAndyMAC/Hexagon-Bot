@@ -62,7 +62,7 @@ export function CuaStopAckStrip({
 
   const containerTone =
     ack.outcome === 'quarantined'
-      ? 'bg-violet-tint text-violet-ink'
+      ? 'bg-orange-tint text-orange-ink'
       : ack.outcome === 'rejected'
         ? 'bg-red-tint text-red-ink'
         : ack.outcome === 'draining'

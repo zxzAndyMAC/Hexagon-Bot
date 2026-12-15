@@ -1,0 +1,66 @@
+// Thin Wave 3 store slice composer combining high-cohesion domain slices (D40).
+import { createProjectsNeedsYouSlice } from './stores/projectsNeedsYouSlice'
+import { createServicesSlice } from './stores/servicesSlice'
+import { createUiPrefsSlice } from './stores/uiPrefsSlice'
+import { createWorkbenchSlice } from './stores/workbenchSlice'
+import type { W3Slice, W3SliceHost } from './stores/w3Types'
+
+export type {
+  EnginesFilterKey,
+  EnginesSubTab,
+  EnginesViewMode,
+  GroupReplyTarget,
+  LocalGroupTask,
+  PermissionMode,
+  SessionSortMode,
+  SettingsTab,
+  VoiceConfig,
+  W3Slice,
+  W3SliceHost,
+  WorkbenchTab,
+  WorkbenchTabKind,
+} from './stores/w3Types'
+
+export function createW3Slice<T extends W3Slice & W3SliceHost>(
+  set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
+  get: () => T,
+): W3Slice {
+  return {
+    ...createServicesSlice(set, get),
+    ...createProjectsNeedsYouSlice(set, get),
+    ...createWorkbenchSlice(set, get),
+    ...createUiPrefsSlice(set, get),
+
+    refreshW3Core: async () => {
+      const client = get().client
+      const [projRes, presetRes, svcRes, connRes, nyRes, quotaRes, awakeRes, updRes, suggRes, cliRes] =
+        await Promise.all([
+          client.query({ op: 'list_projects', include_archived: false }).catch(() => null),
+          client.query({ op: 'list_provider_presets' }).catch(() => null),
+          client.query({ op: 'list_services' }).catch(() => null),
+          client.query({ op: 'list_connectors' }).catch(() => null),
+          client.query({ op: 'list_needs_you', workspace_scope_id: null, include_resolved: false }).catch(() => null),
+          client.query({ op: 'get_quota_windows', backend_id: null }).catch(() => null),
+          client.query({ op: 'get_keep_awake' }).catch(() => null),
+          client.query({ op: 'check_backend_update', backend_id: null }).catch(() => null),
+          client.query({ op: 'list_look_around_suggestions', bot_id: null, include_resolved: false }).catch(() => null),
+          client.cliStatus ? client.cliStatus().catch(() => null) : Promise.resolve(null),
+        ])
+      if (get().client !== client) return
+      set({
+        projects: projRes && projRes.op === 'project_list' ? projRes.projects : get().projects,
+        providerPresets: presetRes && presetRes.op === 'provider_preset_list' ? presetRes.presets : get().providerPresets,
+        services: svcRes && svcRes.op === 'service_list' ? svcRes.services : get().services,
+        connectors: connRes && connRes.op === 'connector_list' ? connRes.connectors : get().connectors,
+        needsYouEntries: nyRes && nyRes.op === 'needs_you_list' ? nyRes.entries : get().needsYouEntries,
+        quotaWindows: quotaRes && quotaRes.op === 'quota_windows' ? quotaRes.windows : get().quotaWindows,
+        quotaObservedAtMs: quotaRes && quotaRes.op === 'quota_windows' ? quotaRes.observed_at_ms : get().quotaObservedAtMs,
+        keepAwakeState: awakeRes && awakeRes.op === 'keep_awake' ? awakeRes.state : get().keepAwakeState,
+        backendUpdates: updRes && updRes.op === 'backend_update_list' ? updRes.updates : get().backendUpdates,
+        lookAroundSuggestions:
+          suggRes && suggRes.op === 'look_around_suggestion_list' ? suggRes.suggestions : get().lookAroundSuggestions,
+        cliStatus: cliRes ? cliRes.status : get().cliStatus,
+      } as Partial<T>)
+    },
+  }
+}

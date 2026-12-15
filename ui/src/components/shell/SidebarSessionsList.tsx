@@ -1,0 +1,357 @@
+// D39-4 Left Sidebar Searchable Session List with 24px Bot/2x2 Group Avatars, Pin & 4-Mode Sort/Group.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
+import { useTranslation } from 'react-i18next'
+import { ArrowUpDown, Check, ChevronDown, ChevronRight, Pin, PinOff } from 'lucide-react'
+import type { SessionSummary } from '@hexagon/protocol-ts'
+import { useAppStore, type SessionSortMode } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { Icon } from '@/components/Icon'
+import { Input } from '@/components/ui/input'
+import { getCustomAvatar } from '@/lib/customAvatars'
+import { BotAvatarWithPresence, type BotPresenceStatus } from '@/components/ui/BotAvatarWithPresence'
+import { GroupAvatar } from '@/components/ui/GroupAvatar'
+import { computeDownwardPopoverStyle } from './popoverPosition'
+
+export function SidebarSessionsList() {
+  const { t } = useTranslation()
+  const activeView = useAppStore((s) => s.activeView)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+  const sessions = useAppStore((s) => s.sessions)
+  const bots = useAppStore((s) => s.bots)
+  const groups = useAppStore((s) => s.groups)
+  const customAvatars = useAppStore((s) => s.customAvatars)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const sessionSearch = useAppStore((s) => s.sessionSearch)
+  const setSessionSearch = useAppStore((s) => s.setSessionSearch)
+  const selectSession = useAppStore((s) => s.selectSession)
+  const sessionSortMode = useAppStore((s) => s.sessionSortMode)
+  const setSessionSortMode = useAppStore((s) => s.setSessionSortMode)
+  const pinnedSessionIds = useAppStore((s) => s.pinnedSessionIds)
+  const togglePinSession = useAppStore((s) => s.togglePinSession)
+
+  const [sortOpen, setSortOpen] = useState(false)
+  const [sortPos, setSortPos] = useState<CSSProperties | null>(null)
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({})
+  const sortAnchorRef = useRef<HTMLButtonElement | null>(null)
+  const sortPopRef = useRef<HTMLDivElement | null>(null)
+
+  useLayoutEffect(() => {
+    if (!sortOpen) return
+    const update = () => setSortPos(computeDownwardPopoverStyle(sortAnchorRef.current, 210, true))
+    update()
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [sortOpen])
+
+  useEffect(() => {
+    if (!sortOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSortOpen(false)
+    }
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (sortAnchorRef.current?.contains(target) || sortPopRef.current?.contains(target)) return
+      setSortOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    document.addEventListener('mousedown', onDown)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      document.removeEventListener('mousedown', onDown)
+    }
+  }, [sortOpen])
+
+  const filteredSessions = useMemo(() => {
+    const q = sessionSearch.trim().toLowerCase()
+    if (!q) return sessions
+    return sessions.filter((s) => {
+      const ws =
+        s.workspace.kind !== 'unbound'
+          ? readableWorkspaceName(s.workspace, t('chat.workspaceBoundLabel')).toLowerCase()
+          : ''
+      return s.title.toLowerCase().includes(q) || ws.includes(q)
+    })
+  }, [sessions, sessionSearch, t])
+
+  const pinnedSet = useMemo(() => new Set(pinnedSessionIds), [pinnedSessionIds])
+
+  const sortPinnedRecent = useCallback(
+    (items: SessionSummary[]) =>
+      [...items].sort((a, b) => {
+        const pa = pinnedSet.has(a.session_id)
+        const pb = pinnedSet.has(b.session_id)
+        if (pa !== pb) return pa ? -1 : 1
+        return b.updated_at_ms - a.updated_at_ms
+      }),
+    [pinnedSet],
+  )
+
+  const sections = useMemo(() => {
+    const list = filteredSessions
+    if (sessionSortMode === 'recent') {
+      const pinned = sortPinnedRecent(list.filter((s) => pinnedSet.has(s.session_id)))
+      const rest = sortPinnedRecent(list.filter((s) => !pinnedSet.has(s.session_id)))
+      const out: { key: string; label: string; items: SessionSummary[]; collapsible: boolean }[] = []
+      if (pinned.length > 0) out.push({ key: 'recent:pinned', label: t('sessions.groupPinned'), items: pinned, collapsible: true })
+      if (rest.length > 0) out.push({ key: 'recent:all', label: t('sessions.groupRecent'), items: rest, collapsible: false })
+      return out
+    }
+    if (sessionSortMode === 'category') {
+      const active: SessionSummary[] = []
+      const groupChats: SessionSummary[] = []
+      const singleBot: SessionSummary[] = []
+      const instant: SessionSummary[] = []
+      for (const s of list) {
+        if (s.is_running) active.push(s)
+        else if (s.target.kind === 'group_chat') groupChats.push(s)
+        else if (s.workspace.kind === 'unbound') instant.push(s)
+        else singleBot.push(s)
+      }
+      return [
+        { key: 'cat:active', label: t('sessions.catActive'), items: sortPinnedRecent(active), collapsible: true },
+        { key: 'cat:group', label: t('sessions.catGroup'), items: sortPinnedRecent(groupChats), collapsible: true },
+        { key: 'cat:single', label: t('sessions.catSingle'), items: sortPinnedRecent(singleBot), collapsible: true },
+        { key: 'cat:instant', label: t('sessions.catInstant'), items: sortPinnedRecent(instant), collapsible: true },
+      ].filter((g) => g.items.length > 0)
+    }
+    if (sessionSortMode === 'project') {
+      const buckets = new Map<string, { key: string; label: string; items: SessionSummary[]; collapsible: boolean }>()
+      for (const s of list) {
+        const wsKey = s.workspace.kind !== 'unbound' ? s.workspace.scope_id : '__unbound__'
+        const wsLabel =
+          s.workspace.kind !== 'unbound'
+            ? readableWorkspaceName(s.workspace, t('chat.workspaceBoundLabel'))
+            : t('sessions.unboundProject')
+        const existing = buckets.get(wsKey) ?? { key: `proj:${wsKey}`, label: wsLabel, items: [], collapsible: true }
+        existing.items.push(s)
+        buckets.set(wsKey, existing)
+      }
+      return [...buckets.values()].map((b) => ({ ...b, items: sortPinnedRecent(b.items) }))
+    }
+    const running = sortPinnedRecent(list.filter((s) => s.is_running))
+    const pinned = sortPinnedRecent(list.filter((s) => !s.is_running && pinnedSet.has(s.session_id)))
+    const idle = sortPinnedRecent(list.filter((s) => !s.is_running && !pinnedSet.has(s.session_id)))
+    return [
+      { key: 'st:running', label: t('sessions.statusRunning'), items: running, collapsible: true },
+      { key: 'st:pinned', label: t('sessions.groupPinned'), items: pinned, collapsible: true },
+      { key: 'st:idle', label: t('sessions.statusIdle'), items: idle, collapsible: true },
+    ].filter((g) => g.items.length > 0)
+  }, [filteredSessions, sessionSortMode, pinnedSet, sortPinnedRecent, t])
+
+  const renderSessionAvatar = (sess: SessionSummary) => {
+    if (sess.target.kind === 'group_chat') {
+      const targetGroupId = sess.target.group_id
+      const grp = groups.find((g) => g.group_id === targetGroupId)
+      const members = (grp?.member_bot_ids ?? [])
+        .map((bid) => bots.find((b) => b.bot_id === bid))
+        .filter((b): b is NonNullable<typeof b> => Boolean(b))
+        .map((b) => ({
+          id: b.bot_id,
+          name: b.display_name,
+          colorToken: b.color_token,
+          customAvatar: getCustomAvatar(customAvatars, 'bot', b.bot_id),
+          status: (sess.is_running ? 'working' : 'idle') as BotPresenceStatus,
+        }))
+      return (
+        <GroupAvatar
+          name={grp?.display_name ?? sess.title}
+          members={members}
+          customAvatar={getCustomAvatar(customAvatars, 'group', grp?.group_id)}
+          variant="list"
+          cutoutBg="page"
+          isStreaming={sess.is_running}
+        />
+      )
+    }
+    const bot = bots.find((b) => b.bot_id === (sess.target.kind === 'direct_bot' ? sess.target.bot_id : ''))
+    return (
+      <BotAvatarWithPresence
+        id={bot?.bot_id ?? sess.session_id}
+        name={bot?.display_name ?? sess.title}
+        colorToken={bot?.color_token}
+        customAvatar={getCustomAvatar(customAvatars, 'bot', bot?.bot_id)}
+        status={sess.is_running ? 'working' : 'idle'}
+        variant="list"
+        cutoutBg="page"
+      />
+    )
+  }
+
+  return (
+    <div className="mt-3 flex min-h-0 flex-1 flex-col border-t border-line-soft pt-2.5">
+      <div className="flex items-center gap-1 px-2 pb-2">
+        <div className="min-w-0 flex-1">
+          <Input
+            value={sessionSearch}
+            onChange={(e) => setSessionSearch(e.target.value)}
+            placeholder={t('sidebar.searchSessions')}
+            aria-label={t('sidebar.searchSessions')}
+            leading={<Icon name="search" size={13} className="text-ink-3" />}
+            className="h-7 text-[12px]"
+          />
+        </div>
+        <button
+          ref={sortAnchorRef}
+          type="button"
+          data-session-sort-trigger
+          aria-label={t('sessions.sortLabel')}
+          title={t('sessions.sortLabel')}
+          onClick={() => setSortOpen((v) => !v)}
+          className={[
+            'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors',
+            sortOpen || sessionSortMode !== 'recent' ? 'bg-hover-2 text-ink' : 'hover:bg-hover hover:text-ink',
+          ].join(' ')}
+        >
+          <ArrowUpDown className="size-3.5" />
+        </button>
+      </div>
+
+      <div role="listbox" aria-label={t('palette.groupSessions')} className="flex-1 overflow-y-auto px-2 pb-2">
+        {filteredSessions.length === 0 ? (
+          <div className="px-2 py-4 text-center text-[12px] text-ink-3">
+            {sessions.length === 0 ? t('sidebar.sessionsEmpty') : t('sidebar.sessionsNoMatch')}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {sections.map((sec) => {
+              const isCollapsed = Boolean(collapsedSections[sec.key])
+              return (
+                <div key={sec.key} data-session-section={sec.key}>
+                  {(sections.length > 1 || sec.collapsible) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        sec.collapsible && setCollapsedSections((prev) => ({ ...prev, [sec.key]: !prev[sec.key] }))
+                      }
+                      className="mb-0.5 flex w-full cursor-pointer items-center justify-between px-1.5 py-0.5 text-[10.5px] font-medium text-ink-3 hover:text-ink-2"
+                    >
+                      <span className="flex items-center gap-1 truncate">
+                        {sec.collapsible &&
+                          (isCollapsed ? <ChevronRight className="size-3" /> : <ChevronDown className="size-3" />)}
+                        <span className="truncate">{sec.label}</span>
+                      </span>
+                      <span className="font-mono text-[10px] tabular-nums">{sec.items.length}</span>
+                    </button>
+                  )}
+                  {!isCollapsed && (
+                    <div className="flex flex-col gap-0.5">
+                      {sec.items.map((sess) => {
+                        const selected = activeSessionId === sess.session_id && activeView === 'chat'
+                        const isPinned = pinnedSet.has(sess.session_id)
+                        return (
+                          <div
+                            key={sess.session_id}
+                            className={[
+                              'group/row relative flex items-center gap-2 rounded-[var(--r-sm)] px-2 py-1.5 transition-colors',
+                              selected ? 'bg-hover-2 text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                            ].join(' ')}
+                          >
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={selected}
+                              data-session-item={sess.session_id}
+                              onClick={() => {
+                                setActiveView('chat')
+                                void selectSession(sess.session_id)
+                              }}
+                              className="hx-focus flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                            >
+                              {renderSessionAvatar(sess)}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1">
+                                  <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">
+                                    {sess.title}
+                                  </span>
+                                  {sess.active_cua_state === 'running_background' && (
+                                    <span title={t('sidebar.cuaActive')} className="text-accent-ink">
+                                      <Icon name="computer" size={11} />
+                                    </span>
+                                  )}
+                                </div>
+                                {sess.workspace.kind !== 'unbound' && (
+                                  <div className="flex items-center gap-1 text-[10.5px] text-ink-3">
+                                    <Icon name="folder" size={10} />
+                                    <span className="truncate font-mono" data-sidebar-workspace-name>
+                                      {readableWorkspaceName(sess.workspace, t('chat.workspaceBoundLabel'))}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              data-pin-session-btn={sess.session_id}
+                              aria-label={isPinned ? t('sessions.unpin') : t('sessions.pin')}
+                              title={isPinned ? t('sessions.unpin') : t('sessions.pin')}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                togglePinSession(sess.session_id)
+                              }}
+                              className={[
+                                'shrink-0 cursor-pointer rounded p-1 text-ink-3 transition-opacity hover:bg-hover-2 hover:text-ink',
+                                isPinned ? 'opacity-100 text-ink-2' : 'opacity-0 group-hover/row:opacity-100',
+                              ].join(' ')}
+                            >
+                              {isPinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {sortOpen &&
+        sortPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={sortPopRef}
+            style={sortPos}
+            role="menu"
+            data-slot="session-sort-menu"
+            className="hx-reveal z-[75] rounded-[var(--r-card)] bg-surface p-1.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
+          >
+            <div className="px-2 py-1 text-[10.5px] font-semibold text-ink-3">{t('sessions.sortLabel')}</div>
+            {(
+              [
+                { mode: 'recent', labelKey: 'sessions.sortRecent' },
+                { mode: 'category', labelKey: 'sessions.sortCategory' },
+                { mode: 'project', labelKey: 'sessions.sortProject' },
+                { mode: 'status', labelKey: 'sessions.sortStatus' },
+              ] as { mode: SessionSortMode; labelKey: string }[]
+            ).map((opt) => (
+              <button
+                key={opt.mode}
+                type="button"
+                role="menuitemradio"
+                aria-checked={sessionSortMode === opt.mode}
+                data-sort-option={opt.mode}
+                onClick={() => {
+                  setSessionSortMode(opt.mode)
+                  setSortOpen(false)
+                }}
+                className={[
+                  'flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2 py-1.5 text-[12px]',
+                  sessionSortMode === opt.mode
+                    ? 'bg-hover-2 font-medium text-ink'
+                    : 'text-ink-2 hover:bg-hover hover:text-ink',
+                ].join(' ')}
+              >
+                <span>{t(opt.labelKey)}</span>
+                {sessionSortMode === opt.mode && <Check className="size-3.5 text-accent-ink" />}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
+    </div>
+  )
+}

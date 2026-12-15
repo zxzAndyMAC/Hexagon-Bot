@@ -30,6 +30,7 @@ import { formatBytes } from '@/lib/formatBytes'
 import { iconKeyForBackend } from '@/providerIcons'
 import { Icon, type IconName } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
+import { EnginesToolbarAndUpdates } from './EnginesToolbarAndUpdates'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
@@ -251,11 +252,26 @@ export function EnginesUsageView() {
   const [guideBusy, setGuideBusy] = useState(false)
   const [guideAdvancedOpen, setGuideAdvancedOpen] = useState(false)
   const [expandedDiagnostics, setExpandedDiagnostics] = useState<Record<string, boolean>>({})
+  const [engineSearch, setEngineSearch] = useState('')
+  const enginesActiveTab = useAppStore((s) => s.enginesActiveTab)
+  const enginesFilter = useAppStore((s) => s.enginesFilter)
+  const enginesViewMode = useAppStore((s) => s.enginesViewMode)
 
   const filteredBackends = useMemo(() => {
-    if (!backendFilter) return backends
-    return backends.filter((b) => b.kind === backendFilter)
-  }, [backends, backendFilter])
+    const q = engineSearch.trim().toLowerCase()
+    return backends.filter((b) => {
+      if (backendFilter && b.kind !== backendFilter) return false
+      if (enginesFilter === 'ready' && b.ui_status.primary !== 'ready') return false
+      if (enginesFilter === 'action_needed' && b.ui_status.primary === 'ready') return false
+      if (enginesFilter === 'acp' && b.kind !== 'acp') return false
+      if (enginesFilter === 'cli' && b.kind !== 'cli') return false
+      if (enginesFilter === 'direct' && b.kind !== 'direct_llm') return false
+      if (q && !b.display_name.toLowerCase().includes(q) && !b.backend_id.toLowerCase().includes(q)) {
+        return false
+      }
+      return true
+    })
+  }, [backends, backendFilter, enginesFilter, engineSearch])
 
   // Derive per-backend observed average tok/s from usage attribution when available.
   const speedByBackend = useMemo(() => {
@@ -531,7 +547,14 @@ export function EnginesUsageView() {
   return (
     <div data-slot="engines-usage-view" className="flex h-full flex-col overflow-y-auto p-6">
       <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-6">
+        <EnginesToolbarAndUpdates
+          backends={backends}
+          searchQuery={engineSearch}
+          onSearchChange={setEngineSearch}
+        />
+
         {/* UPPER HALF: Unified Engine Probe & Onboarding (P0-2 calm cards) */}
+        {enginesActiveTab !== 'usage' && (
         <section aria-label={t('engines.sectionBackends')} className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h1 className="text-[18px] font-semibold tracking-[-.01em] text-ink">
@@ -562,7 +585,14 @@ export function EnginesUsageView() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3" data-slot="backend-grid">
+          <div
+            className={
+              enginesViewMode === 'list'
+                ? 'flex flex-col gap-2'
+                : 'grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3'
+            }
+            data-slot="backend-grid"
+          >
             {filteredBackends.map((b) => {
               const pMeta = primaryBadgeMeta(b.ui_status.primary, t)
               const quotaEst = b.quota?.source === 'estimated'
@@ -732,8 +762,10 @@ export function EnginesUsageView() {
             })}
           </div>
         </section>
+        )}
 
         {/* LOWER HALF: Usage & Cost Analytics (token-monitor parity) */}
+        {enginesActiveTab !== 'engines' && (
         <section aria-label={t('engines.sectionUsage')} className="flex flex-col gap-4 border-t border-line pt-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-[18px] font-semibold tracking-[-.01em] text-ink">
@@ -995,6 +1027,7 @@ export function EnginesUsageView() {
             </CardContent>
           </Card>
         </section>
+        )}
 
         {/* SECONDARY SECTION: D18/D19 Centralized MCP Multiplexer & Global Skills Index */}
         <section

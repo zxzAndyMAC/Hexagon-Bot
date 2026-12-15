@@ -386,7 +386,7 @@ body {
 .chip.amber { color: var(--orange-ink); border-color: color-mix(in oklch, var(--orange) calc(30% * var(--tint-ring)), transparent); background: var(--orange-tint); }
 .chip.ok { color: var(--green-ink); border-color: color-mix(in oklch, var(--green) calc(28% * var(--tint-ring)), transparent); background: var(--green-tint); }
 .chip.err { color: var(--red-ink); border-color: color-mix(in oklch, var(--red) calc(26% * var(--tint-ring)), transparent); background: var(--red-tint); }
-.chip.flag { color: var(--violet-ink); border-color: color-mix(in oklch, var(--violet) calc(24% * var(--tint-ring)), transparent); background: var(--violet-tint); }
+.chip.flag { color: var(--ink-2); border-color: var(--line-strong); background: var(--inset); }
 /* 电脑动作卡缩略上的目标圈（components D8，control#action；ui-redesign gap D8 2026-10-17）：原型形制——22px 圆、
    2px --red 实环 + 6px --red 25% 晕。位置由 computerTargetRing.ringPoint 换算，不可证即不渲染此元素。 */
 .computer-target-ring { box-shadow: 0 0 0 2px var(--red), 0 0 0 6px color-mix(in oklch, var(--red) 25%, transparent); }
@@ -441,9 +441,9 @@ body {
   box-shadow: 0 0 0 1px color-mix(in oklch, var(--accent) calc(24% * var(--tint-ring)), transparent);
 }
 .atom-token[data-kind='path'] {
-  color: var(--violet-ink);
-  background: var(--violet-tint);
-  box-shadow: 0 0 0 1px color-mix(in oklch, var(--violet) calc(24% * var(--tint-ring)), transparent);
+  color: var(--ink);
+  background: var(--inset);
+  box-shadow: 0 0 0 1px var(--line-strong);
 }
 
 button.btn {
@@ -849,4 +849,82 @@ input, textarea { font: inherit; color: var(--ink); }
 .task-plan [data-slot="trace-collapsible-trigger"] { min-height: 24px; }
 @media (prefers-reduced-motion: reduce) {
   .task-plan [data-slot] { animation: none; transition: none; }
+}
+
+/* W3-UI-V3 D33 / D36 / D37 utility classes (zero new CSS variables; 100% existing 142 OKLCH tokens) */
+@keyframes hx-reveal {
+  from { opacity: 0; transform: translateY(4px) scale(0.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.hx-reveal { animation: hx-reveal 160ms var(--ease) both; }
+
+@keyframes hx-ring-breathe {
+  0%, 100% { box-shadow: 0 0 0 2px var(--accent); opacity: 0.92; }
+  50% { box-shadow: 0 0 0 2px color-mix(in oklch, var(--accent) 45%, transparent); opacity: 0.55; }
+}
+.hx-avatar-working-ring { animation: hx-ring-breathe 1.6s ease-in-out infinite; }
+
+.hx-msg-rail-line {
+  width: 2px;
+  flex: 1 1 0%;
+  min-height: 12px;
+  border-radius: var(--r-pill);
+  background: var(--line-strong);
+  transition: background-color 150ms var(--ease);
+}
+.group:hover .hx-msg-rail-line { background: var(--ink-3); }
+
+.hx-role-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  background: var(--inset);
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+
+.hx-group-msg-surface {
+  border-radius: 12px;
+  border-top-left-radius: 4px;
+  padding: 12px 16px;
+  background: var(--inset);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+[data-theme='dark'] .hx-group-msg-surface,
+[data-theme='night'] .hx-group-msg-surface {
+  background: color-mix(in oklch, var(--surface) 78%, var(--canvas));
+  box-shadow: var(--shadow-card);
+}
+
+.hx-ide-textarea {
+  user-select: text;
+  -webkit-user-select: text;
+  pointer-events: auto;
+}
+.hx-ide-textarea::selection {
+  background: color-mix(in oklch, var(--accent) 34%, transparent);
+  color: var(--ink);
+}
+
+@keyframes hx-voice-bar {
+  0%, 100% { transform: scaleY(0.28); opacity: 0.65; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+.hx-voice-bar {
+  transform-origin: center;
+  animation: hx-voice-bar 0.85s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hx-reveal,
+  .hx-avatar-working-ring,
+  .hx-voice-bar {
+    animation: none !important;
+  }
 }

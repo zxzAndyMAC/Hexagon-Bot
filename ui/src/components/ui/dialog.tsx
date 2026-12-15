@@ -66,7 +66,7 @@ const dialogIconVariants = cva("grid size-7 shrink-0 place-items-center rounded-
     tone: {
       warn: "bg-orange-tint text-orange",
       err: "bg-red-tint text-red",
-      flag: "bg-violet-tint text-violet",
+      flag: "bg-inset text-ink-2",
       info: "bg-accent-tint text-accent-ink",
       ok: "bg-green-tint text-green",
       mute: "bg-canvas text-ink-2",

@@ -1,5 +1,6 @@
 // Transport-agnostic HexClient interface consuming @hexagon/protocol-ts zero-drift bindings.
 import type {
+  BackendUpdatePlanId,
   CommandRequest,
   CommandResponse,
   ProtocolError,
@@ -7,6 +8,7 @@ import type {
   QueryResponse,
   RequestId,
   SafeU64,
+  Sha256Hex,
   StreamPayload,
   StreamTopic,
   SubscriptionId,
@@ -109,10 +111,31 @@ export interface WorkspaceBoundEventPayload {
   scope: WorkspaceScope
 }
 
+export type CliInstallStatus = 'installed' | 'available' | 'blocked' | 'unavailable'
+
+export interface CliStatusResult {
+  status: CliInstallStatus
+}
+
+export interface ConfirmBackendUpdateArgs {
+  planId: BackendUpdatePlanId
+  expectedPin: Sha256Hex
+}
+
 export interface HexClient {
   readonly mode: 'tauri' | 'demo'
   query(req: QueryRequest): Promise<QueryResponse>
   command(req: CommandRequest): Promise<CommandResponse>
+  /** Wave 3 privileged native-attested command channel (`hex_native_command({ frame })`). */
+  nativeCommand?(req: CommandRequest): Promise<CommandResponse>
+  /** Wave 3 dedicated backend update confirmation invoke (`hex_confirm_backend_update({ requestId, planId, expectedPin })`). */
+  confirmBackendUpdate?(args: ConfirmBackendUpdateArgs): Promise<CommandResponse>
+  /** Zero-arg CLI status probe (`hex_cli_status({})`). */
+  cliStatus?(): Promise<CliStatusResult>
+  /** Zero-arg CLI installer (`hex_install_cli({})`). */
+  installCli?(): Promise<CliStatusResult>
+  /** Zero-arg native notification opt-in (`hex_enable_notifications({})`). */
+  enableNotifications?(): Promise<boolean>
   pickAndBindWorkspace(): Promise<PickWorkspaceResult>
   subscribe(
     topic: StreamTopic,

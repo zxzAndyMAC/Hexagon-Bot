@@ -8,6 +8,8 @@ import { bindingFor, isComposingEvent, isMac, matches } from './keymap'
 import { isMacDesktopTauri } from './transport'
 import { AppShell } from './components/shell/AppShell'
 import { ChatView } from './components/views/ChatView'
+import { NeedsYouView } from './components/views/NeedsYouView'
+import { ProjectsView } from './components/views/ProjectsView'
 import { BotsGroupsView } from './components/views/BotsGroupsView'
 import { EnginesUsageView } from './components/views/EnginesUsageView'
 import { InlineError } from './components/ui/inline-error'
@@ -139,6 +141,8 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
         </div>
       )}
       {activeView === 'chat' && <ChatView macOverride={macOverride} />}
+      {activeView === 'needs-you' && <NeedsYouView />}
+      {activeView === 'projects' && <ProjectsView />}
       {activeView === 'bots' && <BotsGroupsView />}
       {activeView === 'usage' && <EnginesUsageView />}
     </AppShell>

@@ -36,6 +36,9 @@ import { isWorkspaceScope } from '@/lib/workspaceScope'
 import {
   normalizeProtocolError,
   ProtocolErrorException,
+  type CliInstallStatus,
+  type CliStatusResult,
+  type ConfirmBackendUpdateArgs,
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
@@ -48,6 +51,47 @@ import {
   type WorkspaceBoundEventPayload,
   type WorkspaceBoundHandler,
 } from './client'
+
+/** Fail-closed prohibited direct command ops on BOTH `hex_command` AND `hex_native_command` (w3-ipc-contract). */
+const PROHIBITED_DIRECT_OPS = new Set<CommandRequest['op']>([
+  'bind_workspace_path',
+  'execute_approved_scm_hook',
+  'resolve_recovery_checkpoint',
+  'confirm_backend_update',
+])
+
+const VALID_CLI_STATUSES = new Set<CliInstallStatus>(['installed', 'available', 'blocked', 'unavailable'])
+
+function normalizeResolveNeedsYou(
+  req: Extract<CommandRequest, { op: 'resolve_needs_you' }>,
+): Extract<CommandRequest, { op: 'resolve_needs_you' }> {
+  // 233 e2644: empty or whitespace-only note -> null; non-empty note MUST be preserved verbatim without trimming.
+  const rawNote = req.note ?? null
+  const normalizedNote = rawNote !== null && rawNote.trim().length > 0 ? rawNote : null
+  const normalizedDecision =
+    req.decision.kind === 'confirm_recovery'
+      ? { ...req.decision, new_command_id: null }
+      : req.decision
+  return {
+    op: 'resolve_needs_you',
+    item_id: req.item_id,
+    decision: normalizedDecision,
+    note: normalizedNote,
+    host_approval_receipt_id: null,
+  }
+}
+
+function normalizeCompleteConnectorAuth(
+  req: Extract<CommandRequest, { op: 'complete_connector_auth' }>,
+): Extract<CommandRequest, { op: 'complete_connector_auth' }> {
+  return {
+    op: 'complete_connector_auth',
+    command_id: req.command_id,
+    connector_id: req.connector_id,
+    challenge_id: req.challenge_id,
+    credential_receipt_id: null,
+  }
+}
 
 export type TauriInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
 export type TauriUnlistenFn = () => void
@@ -604,48 +648,191 @@ export class TauriTransport implements HexClient {
     }
   }
 
-  async command(req: CommandRequest): Promise<CommandResponse> {
-    // Fail-closed security boundary (D04 / W1-02): raw path binding is host-only and MUST NEVER
-    // be dispatched directly by renderer code over hex_command.
-    if (req.op === 'bind_workspace_path') {
-      throw new ProtocolErrorException({
-        code: 'unauthorized',
-        message: 'Host-only workspace path binding cannot be dispatched from renderer',
-        retryable: false,
-        recovery_action: { kind: 'none' },
-      })
-    }
-    const bridge = await this.getBridge()
-    const requestId = this.nextRequestId('c')
-    // Record UI-initiated request_id BEFORE invoke so any matching broadcast CommandAck is not double-consumed.
+  private trackUiRequestId(requestId: string): void {
     this.uiCommandRequestIds.add(requestId)
     if (this.uiCommandRequestIds.size > 1000) {
       const oldest = this.uiCommandRequestIds.values().next().value
       if (oldest) this.uiCommandRequestIds.delete(oldest)
     }
-    const frame = createCommandFrame(requestId, req)
+  }
+
+  private unwrapCommandAck(res: unknown, invokeName: string, expectedRequestId?: string): CommandResponse {
+    if (!isServerFrame(res)) {
+      throw new ProtocolErrorException({
+        code: 'invalid_frame',
+        message: `Received malformed ServerFrame from ${invokeName}`,
+        retryable: true,
+        recovery_action: { kind: 'retry' },
+      })
+    }
+    if (isServerErrorFrame(res)) {
+      throw new ProtocolErrorException(res.error)
+    }
+    if (!isCommandAckFrame(res)) {
+      throw new ProtocolErrorException({
+        code: 'invalid_frame',
+        message: `Expected command_ack frame, received ${res.type}`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    if (expectedRequestId !== undefined && res.request_id !== expectedRequestId) {
+      throw new ProtocolErrorException({
+        code: 'invalid_frame',
+        message: `Mismatched request_id echoed from ${invokeName}`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    return res.result
+  }
+
+  async command(req: CommandRequest): Promise<CommandResponse> {
+    // Fail-closed security boundary: deprecated/host-only commands MUST NEVER be dispatched over hex_command.
+    if (PROHIBITED_DIRECT_OPS.has(req.op)) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: `Prohibited command "${req.op}" cannot be dispatched over hex_command`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    // Privileged native-attested commands & forged receipts MUST fail-closed on hex_command.
+    if (
+      req.op === 'begin_credential_enrollment' ||
+      (req.op === 'complete_connector_auth' && req.credential_receipt_id != null) ||
+      (req.op === 'resolve_needs_you' && req.host_approval_receipt_id != null)
+    ) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: `Command "${req.op}" requires hex_native_command or null host receipt`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+
+    const sanitizedReq: CommandRequest =
+      req.op === 'resolve_needs_you'
+        ? normalizeResolveNeedsYou(req)
+        : req.op === 'complete_connector_auth'
+          ? normalizeCompleteConnectorAuth(req)
+          : req
+
+    const bridge = await this.getBridge()
+    const requestId = this.nextRequestId('c')
+    // Record UI-initiated request_id BEFORE invoke so any matching broadcast CommandAck is not double-consumed.
+    this.trackUiRequestId(requestId)
+    const frame = createCommandFrame(requestId, sanitizedReq)
     try {
       const res = await bridge.invoke<ServerFrame>('hex_command', { frame })
-      if (!isServerFrame(res)) {
-        throw new ProtocolErrorException({
-          code: 'invalid_frame',
-          message: 'Received malformed ServerFrame from hex_command',
-          retryable: true,
-          recovery_action: { kind: 'retry' },
-        })
+      return this.unwrapCommandAck(res, 'hex_command')
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async nativeCommand(req: CommandRequest): Promise<CommandResponse> {
+    if (PROHIBITED_DIRECT_OPS.has(req.op)) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: `Prohibited command "${req.op}" cannot be dispatched over hex_native_command`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    // Only the three host-attested commands are allowed on hex_native_command (approval.rs::intent).
+    if (
+      req.op !== 'begin_credential_enrollment' &&
+      req.op !== 'complete_connector_auth' &&
+      req.op !== 'resolve_needs_you'
+    ) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: `Command "${req.op}" is not permitted on hex_native_command`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    if (
+      (req.op === 'complete_connector_auth' && req.credential_receipt_id != null) ||
+      (req.op === 'resolve_needs_you' && req.host_approval_receipt_id != null)
+    ) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: `Renderer MUST NOT supply forged receipt IDs on hex_native_command`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+
+    const sanitizedReq: CommandRequest =
+      req.op === 'resolve_needs_you'
+        ? normalizeResolveNeedsYou(req)
+        : req.op === 'complete_connector_auth'
+          ? normalizeCompleteConnectorAuth(req)
+          : req
+
+    const bridge = await this.getBridge()
+    const requestId = this.nextRequestId('c')
+    this.trackUiRequestId(requestId)
+    const frame = createCommandFrame(requestId, sanitizedReq)
+    try {
+      const res = await bridge.invoke<ServerFrame>('hex_native_command', { frame })
+      return this.unwrapCommandAck(res, 'hex_native_command')
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async confirmBackendUpdate(args: ConfirmBackendUpdateArgs): Promise<CommandResponse> {
+    const bridge = await this.getBridge()
+    const requestId = this.nextRequestId('c')
+    this.trackUiRequestId(requestId)
+    try {
+      // Exact camelCase contract with crates/hex-desktop/src/approval.rs::Update (deny_unknown_fields).
+      const res = await bridge.invoke<ServerFrame>('hex_confirm_backend_update', {
+        requestId,
+        planId: args.planId,
+        expectedPin: args.expectedPin,
+      })
+      return this.unwrapCommandAck(res, 'hex_confirm_backend_update', requestId)
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async cliStatus(): Promise<CliStatusResult> {
+    const bridge = await this.getBridge()
+    try {
+      // Zero-arg strict empty object contract with crates/hex-desktop/src/main.rs.
+      const res = await bridge.invoke<{ status?: unknown }>('hex_cli_status', {})
+      if (res && typeof res === 'object' && typeof res.status === 'string' && VALID_CLI_STATUSES.has(res.status as CliInstallStatus)) {
+        return { status: res.status as CliInstallStatus }
       }
-      if (isServerErrorFrame(res)) {
-        throw new ProtocolErrorException(res.error)
+      return { status: 'unavailable' }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async installCli(): Promise<CliStatusResult> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<{ status?: unknown }>('hex_install_cli', {})
+      if (res && typeof res === 'object' && typeof res.status === 'string' && VALID_CLI_STATUSES.has(res.status as CliInstallStatus)) {
+        return { status: res.status as CliInstallStatus }
       }
-      if (!isCommandAckFrame(res)) {
-        throw new ProtocolErrorException({
-          code: 'invalid_frame',
-          message: `Expected command_ack frame, received ${res.type}`,
-          retryable: false,
-          recovery_action: { kind: 'none' },
-        })
-      }
-      return res.result
+      return { status: 'unavailable' }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async enableNotifications(): Promise<boolean> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_enable_notifications', {})
+      return Boolean(res)
     } catch (err) {
       throw new ProtocolErrorException(normalizeProtocolError(err))
     }

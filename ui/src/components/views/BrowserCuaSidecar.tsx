@@ -757,6 +757,32 @@ export function BrowserCuaSidecar() {
                 </Badge>
               </div>
 
+              {/* R3 real-machine QA tail fix: reopened session lands safely on about:blank while keeping prior URL in bar.
+                  Never silently auto-navigate; show explicit gentle prompt to press Enter or click Load. */}
+              {isReady &&
+                (!browserFrame || browserFrame.origin === 'about:blank' || browserFrame.origin === 'null') &&
+                urlDraft.trim().length > 0 &&
+                urlDraft.trim() !== 'about:blank' && (
+                  <div
+                    role="status"
+                    data-browser-about-blank-hint
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Icon name="info" size={13} className="shrink-0 text-ink-3" />
+                      <span className="truncate">{t('browser.newSessionReadyPressEnter')}</span>
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="default"
+                      data-browser-load-current-btn
+                      onClick={() => void navigate(urlDraft)}
+                    >
+                      {t('browser.loadCurrentAddress')}
+                    </Button>
+                  </div>
+                )}
+
               {!isReady ? (
                 /* Honest non-ready state: zero hardcoded checkout previews, clear Reopen/Retry action */
                 <div

@@ -35,7 +35,14 @@ import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Avatar } from '@/components/ui/avatar'
+import { customAvatarKey, getCustomAvatar } from '@/lib/customAvatars'
+import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
+import { GroupAvatar } from '@/components/ui/GroupAvatar'
+import { AvatarSetupDialog } from '@/components/ui/AvatarSetupDialog'
+import { SelectableOptionCard } from '@/components/ui/SelectableOptionCard'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { BotCapabilitiesPanel } from './BotCapabilitiesPanel'
+import { GroupMembersEditorCard } from './GroupMembersEditorCard'
 import { Field, Input, Textarea } from '@/components/ui/input'
 import { NativeSelect } from '@/components/ui/native-select'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
@@ -267,6 +274,14 @@ export function BotsGroupsView() {
   const skillUpdatingKey = useAppStore((s) => s.skillUpdatingKey)
   const bindBotSkill = useAppStore((s) => s.bindBotSkill)
   const unbindBotSkill = useAppStore((s) => s.unbindBotSkill)
+  const customAvatars = useAppStore((s) => s.customAvatars)
+  const setCustomAvatar = useAppStore((s) => s.setCustomAvatar)
+
+  const [avatarDialogTarget, setAvatarDialogTarget] = useState<
+    | { mode: 'bot'; entityId: string; entityName: string; colorToken?: string }
+    | { mode: 'group'; entityId: string; entityName: string }
+    | null
+  >(null)
 
   const [composePrompt, setComposePrompt] = useState('')
   const [composeMode, setComposeMode] = useState<'auto' | ComposeDraftKind>('auto')
@@ -832,7 +847,7 @@ export function BotsGroupsView() {
                         className={[
                           'inline-flex items-center rounded-full transition-colors',
                           isSelected
-                            ? 'bg-accent-tint text-accent-ink ring-1 ring-primary'
+                            ? 'border-2 border-[var(--accent)] bg-surface text-ink'
                             : 'bg-surface text-ink-2 shadow-[var(--shadow-xs)] hover:bg-hover hover:text-ink',
                         ].join(' ')}
                       >
@@ -990,7 +1005,21 @@ export function BotsGroupsView() {
                           active ? 'font-medium text-ink' : '',
                         ].join(' ')}
                       >
-                        <Icon name="users" size={14} className="shrink-0 text-ink-2" />
+                        <GroupAvatar
+                          name={g.display_name}
+                          members={g.member_bot_ids
+                            .map((id) => bots.find((b) => b.bot_id === id))
+                            .filter((b): b is Bot => Boolean(b))
+                            .map((m) => ({
+                              id: m.bot_id,
+                              name: m.display_name,
+                              colorToken: m.color_token,
+                              customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
+                            }))}
+                          customAvatar={getCustomAvatar(customAvatars, 'group', g.group_id)}
+                          variant="list"
+                          cutoutBg="page"
+                        />
                         <span className="min-w-0 flex-1 truncate">{g.display_name}</span>
                         <span className="font-mono text-[11px] text-ink-3 group-hover/row:hidden group-focus-within/row:hidden">
                           {g.member_bot_ids.length}
@@ -1138,7 +1167,22 @@ export function BotsGroupsView() {
               <Card data-bot-card="identity">
                 <CardHeader className="flex flex-row items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <Avatar agentId={selectedBot.bot_id} name={selectedBot.display_name} size={30} />
+                    <BotAvatarWithPresence
+                      id={selectedBot.bot_id}
+                      name={selectedBot.display_name}
+                      colorToken={selectedBot.color_token}
+                      customAvatar={getCustomAvatar(customAvatars, 'bot', selectedBot.bot_id)}
+                      variant="detail"
+                      editable
+                      onEditAvatar={() =>
+                        setAvatarDialogTarget({
+                          mode: 'bot',
+                          entityId: selectedBot.bot_id,
+                          entityName: selectedBot.display_name,
+                          colorToken: selectedBot.color_token,
+                        })
+                      }
+                    />
                     <div>
                       <CardTitle>{t('bots.cardIdentityTitle')}</CardTitle>
                       <div className="flex items-center gap-2 text-[11.5px] text-ink-2">
@@ -1594,10 +1638,37 @@ export function BotsGroupsView() {
                   )}
                 </CardContent>
               </Card>
+
+              <BotCapabilitiesPanel bot={selectedBot} />
             </div>
           ) : selectedGroup ? (
             /* Group Detail */
             <div className="mx-auto flex max-w-[760px] flex-col gap-5" data-slot="group-detail">
+              <GroupMembersEditorCard
+                group={selectedGroup}
+                bots={bots}
+                onEditAvatar={() =>
+                  setAvatarDialogTarget({
+                    mode: 'group',
+                    entityId: selectedGroup.group_id,
+                    entityName: selectedGroup.display_name,
+                  })
+                }
+                onUpdateMembers={async (nextMembers) => {
+                  await saveGroup(selectedGroup.group_id, selectedGroup.display_name, nextMembers, selectedGroup.policy)
+                }}
+                onQuickCreateBot={async () => {
+                  const created = await createManualBot(t('bots.newBotDefaultName', { index: bots.length + 1 }))
+                  if (created) {
+                    await saveGroup(
+                      selectedGroup.group_id,
+                      selectedGroup.display_name,
+                      [...selectedGroup.member_bot_ids, created.bot_id],
+                      selectedGroup.policy,
+                    )
+                  }
+                }}
+              />
               <Card>
                 <CardHeader className="flex flex-row items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
@@ -1675,10 +1746,12 @@ export function BotsGroupsView() {
                       ).map((opt) => {
                         const selected = selectedGroup.policy.routing_mode.kind === opt.kind
                         return (
-                          <button
+                          <SelectableOptionCard
                             key={opt.kind}
-                            type="button"
+                            selected={selected}
                             data-routing-mode={opt.kind}
+                            title={opt.title}
+                            description={opt.desc}
                             onClick={() => {
                               const routing_mode =
                                 opt.kind === 'smart_route'
@@ -1691,16 +1764,7 @@ export function BotsGroupsView() {
                                       } as const)
                               void updateGroupPolicy({ ...selectedGroup.policy, routing_mode })
                             }}
-                            className={[
-                              'hx-focus flex cursor-pointer flex-col gap-1 rounded-[var(--r-card)] p-3 text-left transition-colors',
-                              selected
-                                ? 'bg-accent-tint ring-1 ring-primary'
-                                : 'bg-inset hover:bg-hover',
-                            ].join(' ')}
-                          >
-                            <span className="text-[13px] font-medium text-ink">{opt.title}</span>
-                            <span className="text-[11.5px] text-ink-2">{opt.desc}</span>
-                          </button>
+                          />
                         )
                       })}
                     </div>
@@ -1749,6 +1813,37 @@ export function BotsGroupsView() {
           )}
         </div>
       </div>
+
+      {avatarDialogTarget && (
+        <AvatarSetupDialog
+          open
+          onOpenChange={(next) => {
+            if (!next) setAvatarDialogTarget(null)
+          }}
+          mode={avatarDialogTarget.mode}
+          entityId={avatarDialogTarget.entityId}
+          entityName={avatarDialogTarget.entityName}
+          colorToken={avatarDialogTarget.mode === 'bot' ? avatarDialogTarget.colorToken : undefined}
+          groupMembers={
+            avatarDialogTarget.mode === 'group' && selectedGroup
+              ? selectedGroup.member_bot_ids
+                  .map((id) => bots.find((b) => b.bot_id === id))
+                  .filter((b): b is Bot => Boolean(b))
+                  .map((m) => ({
+                    id: m.bot_id,
+                    name: m.display_name,
+                    colorToken: m.color_token,
+                    customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
+                  }))
+              : []
+          }
+          currentAvatar={getCustomAvatar(customAvatars, avatarDialogTarget.mode, avatarDialogTarget.entityId)}
+          onSave={(meta) => {
+            setCustomAvatar(customAvatarKey(avatarDialogTarget.mode, avatarDialogTarget.entityId), meta)
+            setAvatarDialogTarget(null)
+          }}
+        />
+      )}
     </div>
   )
 }

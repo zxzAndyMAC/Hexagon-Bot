@@ -18,7 +18,17 @@ import type {
   ToolReceiptSummary,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { toastOk } from '@/toast'
+import { toastInfo, toastOk } from '@/toast'
+import { formatBytes } from '@/lib/formatBytes'
+import {
+  collectFromDataTransferSnapshot,
+  collectFromFileList,
+  collectFromFolderFileList,
+  extractClipboardImages,
+  processIncomingAttachments,
+  snapshotDataTransfer,
+  type IncomingAttachmentCandidate,
+} from '@/lib/attachments'
 import {
   collectTrustedWorkspaces,
   makeDemoWorkspaceFromPath,
@@ -48,11 +58,26 @@ import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { CodeChip } from '@/components/ui/code-chip'
 import { Avatar } from '@/components/ui/avatar'
+import { getCustomAvatar } from '@/lib/customAvatars'
+import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
+import { GroupAvatar } from '@/components/ui/GroupAvatar'
+import { HexagonLogo } from '@/components/ui/HexagonLogo'
 import { Input } from '@/components/ui/input'
 import { PixelGrid, Shimmer } from '@/components/ui/spinner'
 import { InlineError } from '@/components/ui/inline-error'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { MessageContextMenu } from '@/components/chat/ChatContextMenus'
+import { ComposerAttachmentTray } from '@/components/chat/ComposerAttachmentTray'
+import { ContextRingTrigger } from '@/components/chat/ContextWindowPopover'
+import { UnifiedModelPickerPopover } from '@/components/chat/UnifiedModelPickerPopover'
+import { GroupChatHeaderControls } from '@/components/chat/GroupChatOverlays'
+import {
+  GroupReplyTargetControl,
+  PermissionShieldControl,
+  QuickReplyBar,
+  VoiceMicButton,
+} from '@/components/chat/ChatComposerExtras'
 import { WorktreeGitHubPanel } from './WorktreeGitHubPanel'
 
 const COUNT_RECEIPT_RE = /^(\d+)\s+words?\s*·\s*(\d+)\s+characters?$/i
@@ -153,11 +178,13 @@ function ToolReceiptList({
   turnId,
   forcedExpandedCalls,
   highlightedCallId,
+  onOpenFile,
 }: {
   receipts: ToolReceiptSummary[]
   turnId: string
   forcedExpandedCalls: Record<string, boolean>
   highlightedCallId: string | null
+  onOpenFile?: (path: string) => void
 }) {
   const { t } = useTranslation()
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
@@ -170,11 +197,22 @@ function ToolReceiptList({
     <div className="my-2 flex flex-col gap-1.5" data-slot="tool-receipts">
       {readChips.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5" data-tier="read_chip">
-          {readChips.map((r) => (
-            <CodeChip key={r.call_id} file={Boolean(r.affected_target)}>
-              {`${r.tool_name} · ${formatReadChipSummary(r, t)}`}
-            </CodeChip>
-          ))}
+          {readChips.map((r) =>
+            r.affected_target && onOpenFile ? (
+              <button
+                key={r.call_id}
+                type="button"
+                onClick={() => onOpenFile(r.affected_target!)}
+                className="hx-focus cursor-pointer rounded-[var(--r-xs)]"
+              >
+                <CodeChip file>{`${r.tool_name} · ${formatReadChipSummary(r, t)}`}</CodeChip>
+              </button>
+            ) : (
+              <CodeChip key={r.call_id} file={Boolean(r.affected_target)}>
+                {`${r.tool_name} · ${formatReadChipSummary(r, t)}`}
+              </CodeChip>
+            ),
+          )}
         </div>
       )}
 
@@ -235,7 +273,17 @@ function ToolReceiptList({
                 {r.affected_target && (
                   <div className="mb-1 flex items-center gap-1.5 font-mono text-[11.5px]">
                     <FileTypeIcon name={r.affected_target} kind="file" size={13} />
-                    <span>{r.affected_target}</span>
+                    {onOpenFile ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenFile(r.affected_target!)}
+                        className="hx-focus cursor-pointer text-left underline decoration-line hover:text-ink"
+                      >
+                        {r.affected_target}
+                      </button>
+                    ) : (
+                      <span>{r.affected_target}</span>
+                    )}
                   </div>
                 )}
                 <div className="font-mono text-[11.5px]">{r.summary}</div>
@@ -286,19 +334,77 @@ function SwitchoverBanner({
   )
 }
 
-function AttachmentCard({
+export function AttachmentCard({
   attachment,
   onRemove,
+  onOpenFile,
 }: {
   attachment: MessageAttachment
   onRemove?: () => void
+  onOpenFile?: (path: string) => void
 }) {
   const { t } = useTranslation()
   if (attachment.kind === 'file_ref') {
     return (
       <span className="inline-flex items-center gap-1.5 rounded-[var(--r-sm)] bg-inset px-2 py-1 text-[12px] text-ink shadow-[inset_0_0_0_1px_var(--line)]">
         <FileTypeIcon name={attachment.display_path} kind="file" size={13} />
-        <span className="font-mono text-[11.5px]">{attachment.display_path}</span>
+        {onOpenFile ? (
+          <button
+            type="button"
+            onClick={() => onOpenFile(attachment.display_path)}
+            className="hx-focus cursor-pointer font-mono text-[11.5px] hover:underline"
+          >
+            {attachment.display_path}
+          </button>
+        ) : (
+          <span className="font-mono text-[11.5px]">{attachment.display_path}</span>
+        )}
+        {onRemove && (
+          <button
+            type="button"
+            aria-label={t('chat.removeAttachment')}
+            onClick={onRemove}
+            className="hx-focus cursor-pointer rounded-[var(--r-xs)] text-ink-3 hover:text-ink"
+          >
+            <Icon name="close" size={12} />
+          </button>
+        )}
+      </span>
+    )
+  }
+  if (attachment.kind === 'staged_asset') {
+    const detailParts: string[] = []
+    if (attachment.asset_kind === 'folder' && attachment.folder_file_count != null) {
+      detailParts.push(
+        `${attachment.folder_file_count}${attachment.folder_truncated ? '+' : ''} ${t('attachments.filesUnit')}`,
+      )
+    } else if (attachment.asset_kind === 'image' && attachment.width != null && attachment.height != null) {
+      detailParts.push(`${attachment.width}×${attachment.height}`)
+    }
+    detailParts.push(formatBytes(attachment.byte_len))
+    if (attachment.asset_kind === 'folder' && attachment.folder_truncated) {
+      detailParts.push(t('attachments.truncatedLabel'))
+    }
+    return (
+      <span
+        data-slot="staged-asset-card"
+        data-asset-kind={attachment.asset_kind}
+        data-attachment-id={attachment.attachment_id}
+        className="inline-flex items-center gap-1.5 rounded-[var(--r-sm)] bg-inset px-2 py-1 text-[12px] text-ink shadow-[inset_0_0_0_1px_var(--line)]"
+      >
+        {attachment.asset_kind === 'folder' ? (
+          <Icon name="folder" size={13} className="shrink-0 text-ink-3" />
+        ) : attachment.asset_kind === 'image' ? (
+          <Icon name="image" size={13} className="shrink-0 text-ink-3" />
+        ) : (
+          <FileTypeIcon name={attachment.display_name} kind="file" size={13} />
+        )}
+        <span className="max-w-[220px] truncate font-mono text-[11.5px]">
+          {attachment.asset_kind === 'folder' ? `${attachment.display_name}/` : attachment.display_name}
+        </span>
+        <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
+          {detailParts.join(' · ')}
+        </span>
         {onRemove && (
           <button
             type="button"
@@ -345,10 +451,12 @@ function AttachmentCard({
 function MessageActionBar({
   text,
   onRetry,
+  onReply,
   retryDisabled,
 }: {
   text: string
   onRetry?: () => void
+  onReply?: () => void
   retryDisabled?: boolean
 }) {
   const { t } = useTranslation()
@@ -375,6 +483,16 @@ function MessageActionBar({
       data-slot="message-actions"
       className="flex items-center gap-0.5 rounded-[var(--r-sm)] bg-surface p-0.5 opacity-0 shadow-[var(--shadow-xs)] ring-1 ring-line transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
     >
+      {onReply && (
+        <IconButton
+          label={t('chat.quickReply')}
+          size="sm"
+          data-msg-reply
+          onClick={onReply}
+        >
+          <Icon name="undo" size={12} />
+        </IconButton>
+      )}
       <IconButton
         label={copied ? t('common.copied') : t('chat.copyMessage')}
         size="sm"
@@ -442,8 +560,28 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const setSidecarTab = useAppStore((s) => s.setSidecarTab)
   const setBrowserAnnotateMode = useAppStore((s) => s.setBrowserAnnotateMode)
   const workspacePopoverRequestSeq = useAppStore((s) => s.workspacePopoverRequestSeq)
+  const customAvatars = useAppStore((s) => s.customAvatars)
+  const replyToBySession = useAppStore((s) => s.replyToBySession)
+  const setReplyTo = useAppStore((s) => s.setReplyTo)
+  const richAttachmentsBySession = useAppStore((s) => s.richAttachmentsBySession)
+  const addRichAttachments = useAppStore((s) => s.addRichAttachments)
+  const removeRichAttachment = useAppStore((s) => s.removeRichAttachment)
+  const recentMentionIds = useAppStore((s) => s.recentMentionIds)
+  const recordMentionUse = useAppStore((s) => s.recordMentionUse)
+  const permissionModeBySession = useAppStore((s) => s.permissionModeBySession)
+  const setPermissionMode = useAppStore((s) => s.setPermissionMode)
+  const groupReplyTargetBySession = useAppStore((s) => s.groupReplyTargetBySession)
+  const setGroupReplyTarget = useAppStore((s) => s.setGroupReplyTarget)
+  const compactSessionContext = useAppStore((s) => s.compactSessionContext)
+  const voiceConfig = useAppStore((s) => s.voiceConfig)
+  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
+  const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
+  const openVirtualPreviewFile = useAppStore((s) => s.openVirtualPreviewFile)
 
   const [dragOver, setDragOver] = useState(false)
+  const dragCounterRef = useRef(0)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
   const [openComposerPopover, setOpenComposerPopoverState] = useState<ComposerPopover>(null)
   const openComposerPopoverRef = useRef<ComposerPopover>(null)
   const suppressCloseAutoFocusRef = useRef(false)
@@ -493,11 +631,35 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     [activeSessionId, pastedSnippetsBySession],
   )
   const attachments = activeSessionId ? attachmentsBySession[activeSessionId] ?? [] : []
+  const richAttachments = useMemo(
+    () => (activeSessionId ? richAttachmentsBySession[activeSessionId] ?? [] : []),
+    [activeSessionId, richAttachmentsBySession],
+  )
+  const activeReplyTo = activeSessionId ? replyToBySession[activeSessionId] ?? null : null
+  const permissionMode = activeSessionId
+    ? permissionModeBySession[activeSessionId] ?? 'controlled_approval'
+    : 'controlled_approval'
+  const groupReplyTarget = activeSessionId
+    ? groupReplyTargetBySession[activeSessionId] ?? { mode: 'smart' as const }
+    : { mode: 'smart' as const }
   const backendOverride = activeSessionId ? overrideBackendBySession[activeSessionId] : null
 
   const entries: TimelineEntry[] = useMemo(() => snapshot?.entries ?? [], [snapshot?.entries])
   const workspace = snapshot?.summary.workspace ?? { kind: 'unbound' }
   const target = snapshot?.summary.target
+  const activeGroup = useMemo(
+    () => (target?.kind === 'group_chat' ? groups.find((g) => g.group_id === target.group_id) ?? null : null),
+    [target, groups],
+  )
+  const activeGroupMembers = useMemo(
+    () =>
+      activeGroup
+        ? activeGroup.member_bot_ids
+            .map((id) => bots.find((b) => b.bot_id === id))
+            .filter((b): b is NonNullable<typeof b> => Boolean(b))
+        : [],
+    [activeGroup, bots],
+  )
   const isTauriMode = clientMode === 'tauri'
   const isColdStart = entries.length === 0 && !liveTurn
 
@@ -654,13 +816,30 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     return [...seen]
   }, [workspace.kind, entries])
 
-  const filteredMentions = useMemo(
-    () =>
-      bots.filter((b) =>
-        mentionQuery == null ? true : b.display_name.toLowerCase().includes(mentionQuery),
-      ),
-    [bots, mentionQuery],
-  )
+  const filteredMentions = useMemo(() => {
+    const matched = bots.filter((b) =>
+      mentionQuery == null ? true : b.display_name.toLowerCase().includes(mentionQuery),
+    )
+    const recencyMap = new Map(recentMentionIds.map((id, idx) => [id, idx]))
+    return [...matched].sort((a, b) => {
+      const ra = recencyMap.get(a.bot_id)
+      const rb = recencyMap.get(b.bot_id)
+      if (ra !== undefined && rb !== undefined) return ra - rb
+      if (ra !== undefined) return -1
+      if (rb !== undefined) return 1
+      return 0
+    })
+  }, [bots, mentionQuery, recentMentionIds])
+
+  const recentMentionSplitIndex = useMemo(() => {
+    if (recentMentionIds.length === 0) return -1
+    const recSet = new Set(recentMentionIds)
+    let lastRecent = -1
+    filteredMentions.forEach((b, idx) => {
+      if (recSet.has(b.bot_id)) lastRecent = idx
+    })
+    return lastRecent >= 0 && lastRecent < filteredMentions.length - 1 ? lastRecent : -1
+  }, [filteredMentions, recentMentionIds])
 
   const pathOptions = useMemo(() => {
     if (pathQuery === null) return []
@@ -696,6 +875,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     const replaced = draft.replace(/@[^\s]*$/, `@${name} `)
     setSessionDraft(activeSessionId, replaced === draft ? `${draft}@${name} ` : replaced)
     setSelectedMentions((prev) => (prev.includes(botId) ? prev : [...prev, botId]))
+    recordMentionUse(botId)
     setMentionQuery(null)
     textareaRef.current?.focus()
   }
@@ -717,7 +897,45 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
   const canSend =
     Boolean(activeSessionId) &&
-    (draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0)
+    (draft.trim().length > 0 ||
+      pastedSnippets.length > 0 ||
+      attachments.length > 0 ||
+      richAttachments.length > 0)
+
+  const handleOpenFileInIde = useCallback(
+    (relPath: string) => {
+      if (!activeSessionId || workspace.kind === 'unbound') return
+      void openWorkspaceFile(activeSessionId, workspace.scope_id, relPath)
+    },
+    [activeSessionId, workspace, openWorkspaceFile],
+  )
+
+  const ingestCandidates = useCallback(
+    async (candidates: IncomingAttachmentCandidate[]) => {
+      if (!activeSessionId || candidates.length === 0) return
+      const res = await processIncomingAttachments(
+        candidates,
+        richAttachments,
+        t('attachments.filesUnit'),
+        t('attachments.truncatedLabel'),
+      )
+      if (res.accepted.length > 0) {
+        addRichAttachments(activeSessionId, res.accepted)
+      }
+      if (res.skipped.length > 0) {
+        toastInfo(t('attachments.skippedNotice', { count: res.skipped.length }))
+      }
+    },
+    [activeSessionId, richAttachments, addRichAttachments, t],
+  )
+
+  const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>, isFolder = false) => {
+    const fileList = e.target.files ? Array.from(e.target.files) : []
+    e.target.value = ''
+    if (fileList.length === 0) return
+    const candidates = isFolder ? collectFromFolderFileList(fileList) : collectFromFileList(fileList)
+    await ingestCandidates(candidates)
+  }
 
   const previewText = useMemo(
     () => composeOutgoingMessage(draft, pastedSnippets),
@@ -792,8 +1010,20 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
   const handleDropFolder = async (e: React.DragEvent) => {
     e.preventDefault()
+    dragCounterRef.current = 0
     setDragOver(false)
     if (!activeSessionId) return
+
+    // D38: First inspect dropped files / folders via synchronous DataTransfer snapshot.
+    const snap = snapshotDataTransfer(e.dataTransfer)
+    if (snap.entries.length > 0 || snap.fallbackFiles.length > 0) {
+      const candidates = await collectFromDataTransferSnapshot(snap)
+      if (candidates.length > 0) {
+        await ingestCandidates(candidates)
+        return
+      }
+    }
+
     // Trust boundary (D04 / W1-02): in real Tauri desktop mode, OS folder drops are handled
     // exclusively by the desktop host (`hex://workspace-bound`). Renderer DOM drop MUST NEVER
     // derive local path hashes or dispatch bind_workspace / bind_workspace_path.
@@ -943,21 +1173,72 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   return (
     <div
       data-slot="chat-view"
-      onDragOver={(e) => {
+      onDragEnter={(e) => {
         e.preventDefault()
+        dragCounterRef.current += 1
         setDragOver(true)
       }}
-      onDragLeave={() => setDragOver(false)}
+      onDragOver={(e) => {
+        e.preventDefault()
+      }}
+      onDragLeave={() => {
+        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1)
+        if (dragCounterRef.current === 0) setDragOver(false)
+      }}
       onDrop={(e) => void handleDropFolder(e)}
       className="relative flex h-full flex-col overflow-hidden"
     >
-      {/* Drag-and-drop workspace binding overlay */}
+      {/* Hidden native inputs for D38 instant multi-file & folder picking */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        data-composer-file-input
+        onChange={(e) => void handleFileInputChange(e, false)}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        // @ts-expect-error non-standard webkitdirectory attribute for browser/WebView folder pick
+        webkitdirectory=""
+        className="hidden"
+        data-composer-folder-input
+        onChange={(e) => void handleFileInputChange(e, true)}
+      />
+
+      {/* D31 + D39-3 Group Chat Header Strip (non-persistent overlays for Members & Tasks) */}
+      {activeGroup && activeSessionId && (
+        <div
+          data-slot="group-chat-header"
+          className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line-soft bg-page px-5"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <GroupAvatar
+              name={activeGroup.display_name}
+              members={activeGroupMembers.map((m) => ({
+                id: m.bot_id,
+                name: m.display_name,
+                colorToken: m.color_token,
+                customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
+              }))}
+              customAvatar={getCustomAvatar(customAvatars, 'group', activeGroup.group_id)}
+              variant="header"
+              isStreaming={Boolean(liveTurn)}
+            />
+            <GroupChatHeaderControls group={activeGroup} sessionId={activeSessionId} />
+          </div>
+        </div>
+      )}
+
+      {/* Drag-and-drop attachment / workspace binding overlay (D37/D38) */}
       {dragOver && (
         <div
           data-slot="workspace-drop-overlay"
-          className="pointer-events-none absolute inset-3 z-20 flex flex-col items-center justify-center gap-2 rounded-[var(--r-panel)] border-2 border-dashed border-primary bg-accent-tint text-accent-ink"
+          className="pointer-events-none absolute inset-3 z-20 flex flex-col items-center justify-center gap-2 rounded-[var(--r-panel)] border-2 border-dashed border-[var(--accent)] bg-surface/95 text-ink shadow-[var(--shadow-overlay)]"
         >
-          <Icon name="folder" size={24} />
+          <Icon name="folder" size={24} className="text-accent-ink" />
           <span className="text-[14px] font-medium">{t('chat.workspaceDropHint')}</span>
         </div>
       )}
@@ -983,7 +1264,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
           {isColdStart ? (
             <div data-slot="cold-start" className="my-auto flex flex-col items-center py-6 text-center">
               <span className="mb-4 grid size-10 place-items-center rounded-[12px] bg-ink text-page">
-                <Icon name="hex" size={20} />
+                <HexagonLogo size={20} />
               </span>
               <h1 className="text-[22px] font-medium tracking-[-.02em] text-ink">
                 {t('chat.greetingTitle')}
@@ -1015,30 +1296,60 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               {entries.map((entry, entryIdx) => {
                 const k = entry.kind
                 if (k.kind === 'user_message') {
+                  const triggerReply = (selectedText?: string | null) => {
+                    if (!activeSessionId) return
+                    const excerpt = (selectedText?.trim() || k.text.trim()).slice(0, 120)
+                    setReplyTo(activeSessionId, {
+                      target_session_id: activeSessionId,
+                      target_seq: entry.seq,
+                      author_display: t('common.you'),
+                      excerpt,
+                    })
+                    textareaRef.current?.focus()
+                  }
                   return (
                     <div
                       key={entry.seq}
                       data-entry-kind="user_message"
                       className="group/msg relative flex flex-col items-end gap-1.5"
                     >
-                      <div className="flex items-start justify-end gap-1.5 max-w-[85%]">
+                      <div className="flex max-w-[85%] items-start justify-end gap-1.5">
                         <div className="pt-1">
                           <MessageActionBar
                             text={k.text}
+                            onReply={() => triggerReply()}
                             onRetry={() => void handleSend(k.text)}
                             retryDisabled={Boolean(liveTurn)}
                           />
                         </div>
-                        <div className="min-w-0 rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink">
+                        <MessageContextMenu
+                          messageKey={`user-${entry.seq}`}
+                          body={k.text}
+                          onQuickReply={triggerReply}
+                          className="min-w-0 rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink"
+                        >
+                          {k.reply_to && (
+                            <div
+                              data-slot="quoted-reply"
+                              className="mb-1.5 rounded-[var(--r-xs)] border-l-2 border-l-[var(--accent)] bg-inset/70 px-2 py-1 text-[11.5px] text-ink-2"
+                            >
+                              <div className="font-medium text-ink">{k.reply_to.author_display}</div>
+                              <div className="truncate text-ink-3">{k.reply_to.excerpt}</div>
+                            </div>
+                          )}
                           <div className="hx-md-user">
                             <MarkdownBody preserveLineBreaks>{k.text}</MarkdownBody>
                           </div>
-                        </div>
+                        </MessageContextMenu>
                       </div>
                       {k.attachments.length > 0 && (
                         <div className="flex max-w-[82%] flex-col gap-1.5">
                           {k.attachments.map((att, idx) => (
-                            <AttachmentCard key={idx} attachment={att} />
+                            <AttachmentCard
+                              key={idx}
+                              attachment={att}
+                              onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
+                            />
                           ))}
                         </div>
                       )}
@@ -1095,16 +1406,44 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   }
                 }
 
+                const botObj = bots.find((b) => b.bot_id === k.bot_id)
+                const triggerAssistantReply = (selectedText?: string | null) => {
+                  if (!activeSessionId) return
+                  const excerpt = (selectedText?.trim() || k.text.trim()).slice(0, 120)
+                  setReplyTo(activeSessionId, {
+                    target_session_id: activeSessionId,
+                    target_seq: entry.seq,
+                    author_display: botName(k.bot_id),
+                    excerpt,
+                  })
+                  textareaRef.current?.focus()
+                }
+
                 return (
                   <article
                     key={entry.seq}
                     data-entry-kind="assistant_message"
                     className="group/msg relative flex gap-3"
                   >
-                    <Avatar agentId={k.bot_id} name={botName(k.bot_id)} size={24} className="mt-0.5 shrink-0" />
-                    <div className="min-w-0 flex-1">
+                    {/* D33 32px left avatar gutter + 2px neutral rail */}
+                    <div className="flex w-8 shrink-0 flex-col items-center">
+                      <BotAvatarWithPresence
+                        id={k.bot_id}
+                        name={botName(k.bot_id)}
+                        customAvatar={getCustomAvatar(customAvatars, 'bot', k.bot_id)}
+                        status="idle"
+                        variant="message"
+                      />
+                      <div className="hx-msg-rail-line mt-1.5 w-[2px] flex-1 rounded-full" />
+                    </div>
+                    <div className="min-w-0 flex-1 pb-1">
                       <div className="mb-1 flex items-center gap-2 text-[12px]">
                         <span className="font-medium text-ink">{botName(k.bot_id)}</span>
+                        {botObj?.soul?.markdown?.startsWith('# ') && (
+                          <span className="hx-role-pill max-w-[160px] truncate">
+                            {botObj.soul.markdown.split('\n')[0].replace(/^#\s+/, '')}
+                          </span>
+                        )}
                         {switched ? (
                           <Badge variant="info" data-switchover-badge>
                             <Icon name="bolt" size={11} />
@@ -1113,14 +1452,18 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                         ) : (
                           <span
                             data-message-engine-meta
-                            className="font-mono text-[11px] text-ink-3 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
+                            className="inline-flex items-center gap-1 font-mono text-[11px] text-ink-3 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
                           >
-                            {k.backend_id} · {k.model_id}
+                            <ProviderIcon iconKey={iconKeyForBackend(k.backend_id)} size={14} />
+                            <span>
+                              {k.backend_id} · {k.model_id}
+                            </span>
                           </span>
                         )}
                         <div className="ml-auto">
                           <MessageActionBar
                             text={k.text}
+                            onReply={() => triggerAssistantReply()}
                             onRetry={retryPrompt ? () => void handleSend(retryPrompt!) : undefined}
                             retryDisabled={Boolean(liveTurn)}
                           />
@@ -1138,10 +1481,16 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                         turnId={k.turn_id}
                         forcedExpandedCalls={forcedExpandedCalls}
                         highlightedCallId={highlightedCallId}
+                        onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
                       />
-                      <div className="msg-body max-w-none border-0 bg-transparent p-0 text-[14px] leading-[1.6] text-ink">
+                      <MessageContextMenu
+                        messageKey={`asst-${entry.seq}`}
+                        body={k.text}
+                        onQuickReply={triggerAssistantReply}
+                        className="msg-body max-w-none border-0 bg-transparent p-0 text-[14px] leading-[1.6] text-ink"
+                      >
                         <MarkdownBody>{k.text}</MarkdownBody>
-                      </div>
+                      </MessageContextMenu>
                     </div>
                   </article>
                 )
@@ -1155,7 +1504,16 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   data-attempt-epoch={liveTurn.attempt_epoch}
                   className="group/msg flex gap-3"
                 >
-                  <Avatar agentId={liveTurn.bot_id} name={botName(liveTurn.bot_id)} size={24} className="mt-0.5 shrink-0" />
+                  <div className="flex w-8 shrink-0 flex-col items-center">
+                    <BotAvatarWithPresence
+                      id={liveTurn.bot_id}
+                      name={botName(liveTurn.bot_id)}
+                      customAvatar={getCustomAvatar(customAvatars, 'bot', liveTurn.bot_id)}
+                      status="working"
+                      variant="message"
+                    />
+                    <div className="hx-msg-rail-line mt-1.5 w-[2px] flex-1 rounded-full" />
+                  </div>
                   <div className="min-w-0 flex-1">
                     <div className="mb-1 flex items-center gap-2 text-[12px]">
                       <span className="font-medium text-ink">{botName(liveTurn.bot_id)}</span>
@@ -1186,6 +1544,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                       turnId={liveTurn.turn_id}
                       forcedExpandedCalls={forcedExpandedCalls}
                       highlightedCallId={highlightedCallId}
+                      onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
                     />
                     {liveTurn.text ? (
                       <div className="msg-body live max-w-none border-0 bg-transparent p-0 text-[14px] leading-[1.6] text-ink">
@@ -1277,23 +1636,27 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                 filteredMentions.map((b, idx) => {
                   const selected = idx === activeMentionIdx
                   return (
-                    <button
-                      key={b.bot_id}
-                      id={`mention-opt-${idx}`}
-                      role="option"
-                      aria-selected={selected}
-                      data-mention-option={b.bot_id}
-                      type="button"
-                      onMouseEnter={() => setPopoverActiveIndex(idx)}
-                      onClick={() => insertMention(b.bot_id, b.display_name)}
-                      className={[
-                        'flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[13px]',
-                        selected ? 'bg-hover text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
-                      ].join(' ')}
-                    >
-                      <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
-                      <span className="truncate">@{b.display_name}</span>
-                    </button>
+                    <div key={b.bot_id}>
+                      <button
+                        id={`mention-opt-${idx}`}
+                        role="option"
+                        aria-selected={selected}
+                        data-mention-option={b.bot_id}
+                        type="button"
+                        onMouseEnter={() => setPopoverActiveIndex(idx)}
+                        onClick={() => insertMention(b.bot_id, b.display_name)}
+                        className={[
+                          'flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-left text-[13px]',
+                          selected ? 'bg-hover text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                        ].join(' ')}
+                      >
+                        <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
+                        <span className="truncate">@{b.display_name}</span>
+                      </button>
+                      {idx === recentMentionSplitIndex && (
+                        <div className="my-1 border-t border-line-soft" data-slot="mention-recency-divider" />
+                      )}
+                    </div>
                   )
                 })
               )}
@@ -1328,7 +1691,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     onClick={() => void triggerBindFromPathPopover()}
                     className={[
                       'hx-focus flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 text-left text-[12.5px] font-medium text-accent-ink',
-                      activePathIdx === 0 ? 'bg-accent-tint' : 'hover:bg-accent-tint',
+                      activePathIdx === 0 ? 'bg-hover' : 'hover:bg-hover',
                     ].join(' ')}
                   >
                     <Icon name="folder" size={14} />
@@ -1672,106 +2035,50 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               </IconButton>
             )}
 
-            {/* Engine / Model Capsule (P0-4: 1-step direct model select when idle, 2-option mid-turn switch only when streaming) */}
-            <Popover
+            {/* Group Reply Target Selector (group chats only) */}
+            {activeGroup && activeSessionId && (
+              <GroupReplyTargetControl
+                members={activeGroupMembers}
+                target={groupReplyTarget}
+                onChange={(nextTarget) => setGroupReplyTarget(activeSessionId, nextTarget)}
+              />
+            )}
+
+            {/* Unified Agent -> Model -> Reasoning Effort Picker (D34, D35; preserves backend-popover selectors) */}
+            <UnifiedModelPickerPopover
+              sessionId={activeSessionId}
+              backends={backends}
+              activeBackend={activeBackend}
+              activeModel={activeModel}
+              liveTurnActive={Boolean(liveTurn)}
               open={openComposerPopover === 'backend'}
               onOpenChange={(open) =>
-                setComposerPopover(open ? 'backend' : openComposerPopoverRef.current === 'backend' ? null : openComposerPopoverRef.current)
+                setComposerPopover(
+                  open
+                    ? 'backend'
+                    : openComposerPopoverRef.current === 'backend'
+                      ? null
+                      : openComposerPopoverRef.current,
+                )
               }
-            >
-              <PopoverTrigger asChild>
-                <Button size="xs" variant="quiet" className="ml-auto" data-backend-capsule>
-                  <ProviderIcon iconKey={iconKeyForBackend(activeBackend?.backend_id)} size={16} />
-                  <span className="font-mono text-[11.5px]">
-                    {activeBackend?.display_name ?? t('chat.backendCapsule')} · {activeModel}
-                  </span>
-                  <Icon name="chevron-down" size={11} className="text-ink-3" />
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent
-                align="end"
-                className="max-h-[360px] w-80 overflow-y-auto p-2"
-                data-slot="backend-popover"
-                onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
-              >
-                <div className="mb-1.5 px-1.5 text-[11.5px] font-medium text-ink-2">
-                  {t('chat.backendSwitchTitle')}
-                </div>
-                <div className="flex flex-col gap-2">
-                  {backends.map((b) => {
-                    const models = b.available_models.length > 0 ? b.available_models : ['default']
-                    return (
-                      <div key={b.backend_id} className="flex flex-col gap-0.5">
-                        <div className="flex items-center gap-1.5 px-1.5 py-0.5 text-[11.5px] font-medium text-ink-3">
-                          <ProviderIcon iconKey={iconKeyForBackend(b.backend_id)} size={16} />
-                          <span className="truncate">{b.display_name}</span>
-                        </div>
-                        {models.map((model) => {
-                          const isActive =
-                            activeBackend?.backend_id === b.backend_id && activeModel === model
-                          if (!liveTurn) {
-                            return (
-                              <button
-                                key={`${b.backend_id}:${model}`}
-                                type="button"
-                                data-select-model={`${b.backend_id}:${model}`}
-                                data-active-model={isActive ? 'true' : undefined}
-                                aria-current={isActive ? 'true' : undefined}
-                                onClick={() => void handleBackendSelect(b.backend_id, model, 'next_turn_only')}
-                                className={[
-                                  'hx-focus flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2 text-left text-[12px] hover:bg-hover',
-                                  isActive ? 'bg-hover font-medium text-ink' : 'text-ink-2 hover:text-ink',
-                                ].join(' ')}
-                              >
-                                <span className="truncate font-mono">{model}</span>
-                                {isActive && <Icon name="check" size={13} className="shrink-0 text-accent-ink" />}
-                              </button>
-                            )
-                          }
-                          return (
-                            <div
-                              key={`${b.backend_id}:${model}`}
-                              data-select-model={`${b.backend_id}:${model}`}
-                              data-active-model={isActive ? 'true' : undefined}
-                              className={[
-                                'flex items-center justify-between gap-2 rounded-[7px] px-2 py-1.5',
-                                isActive ? 'bg-hover' : 'hover:bg-hover',
-                              ].join(' ')}
-                            >
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                {isActive && <Icon name="check" size={12} className="shrink-0 text-accent-ink" />}
-                                <span className="truncate font-mono text-[11.5px] text-ink">{model}</span>
-                              </div>
-                              {!isActive && (
-                                <div className="flex shrink-0 gap-1" data-midturn-switch-actions>
-                                  <Button
-                                    size="xs"
-                                    variant="default"
-                                    data-switch-next={`${b.backend_id}:${model}`}
-                                    onClick={() => void handleBackendSelect(b.backend_id, model, 'next_turn_only')}
-                                  >
-                                    {t('chat.backendSwitchNext')}
-                                  </Button>
-                                  <Button
-                                    size="xs"
-                                    variant="primary"
-                                    data-switch-now={`${b.backend_id}:${model}`}
-                                    onClick={() => void handleBackendSelect(b.backend_id, model, 'abort_and_handoff')}
-                                  >
-                                    {t('chat.backendSwitchNow')}
-                                  </Button>
-                                </div>
-                              )}
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )
-                  })}
-                </div>
-              </PopoverContent>
-            </Popover>
+              onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
+              onSelect={(backendId, modelId, policy) => void handleBackendSelect(backendId, modelId, policy)}
+            />
           </div>
+
+          {/* Quoted Quick Reply Bar (D29-11 + ReplyReference) */}
+          {activeSessionId && activeReplyTo && (
+            <QuickReplyBar replyTo={activeReplyTo} onClear={() => setReplyTo(activeSessionId, null)} />
+          )}
+
+          {/* D38 3-Tier Rich Attachment Tray (Images + Lightbox / Docs + IDE Preview / Folders) */}
+          {activeSessionId && richAttachments.length > 0 && (
+            <ComposerAttachmentTray
+              attachments={richAttachments}
+              onRemove={(id) => removeRichAttachment(activeSessionId, id)}
+              onPreviewText={(virtualPath, content) => openVirtualPreviewFile(virtualPath, content)}
+            />
+          )}
 
           {/* Attached Web Reference & File Reference Cards */}
           {attachments.length > 0 && (
@@ -1781,6 +2088,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   key={idx}
                   attachment={att}
                   onRemove={activeSessionId ? () => removeAttachment(activeSessionId, idx) : undefined}
+                  onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
                 />
               ))}
             </div>
@@ -1913,6 +2221,13 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               }}
               onPaste={(e) => {
                 if (!activeSessionId) return
+                // D38: Clipboard image paste (⌘V) takes priority when clipboard carries image binaries.
+                const pastedImages = extractClipboardImages(e.clipboardData)
+                if (pastedImages.length > 0) {
+                  e.preventDefault()
+                  void ingestCandidates(collectFromFileList(pastedImages))
+                  return
+                }
                 const pasted = e.clipboardData?.getData('text/plain') ?? ''
                 if (!pasted || !shouldCollapsePaste(pasted)) {
                   // Short paste (< 15 lines AND < 1500 chars) passes through natively without preventDefault().
@@ -2062,7 +2377,22 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               }
             >
               <PopoverTrigger asChild>
-                <IconButton label={t('chat.attachMenu')} size="sm" data-composer-attach-btn>
+                <IconButton
+                  label={t('chat.attachMenu')}
+                  size="sm"
+                  data-composer-attach-btn
+                  onClick={(e) => {
+                    if (e.shiftKey) {
+                      e.preventDefault()
+                      setComposerPopover(null)
+                      folderInputRef.current?.click()
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    folderInputRef.current?.click()
+                  }}
+                >
                   <Icon name="plus" size={15} />
                 </IconButton>
               </PopoverTrigger>
@@ -2072,6 +2402,30 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                 data-slot="attach-popover"
                 onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
               >
+                <button
+                  type="button"
+                  data-attach-upload-files
+                  onClick={() => {
+                    setComposerPopover(null)
+                    fileInputRef.current?.click()
+                  }}
+                  className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
+                >
+                  <Icon name="clip" size={14} className="text-ink-2" />
+                  <span>{t('attachments.uploadFiles')}</span>
+                </button>
+                <button
+                  type="button"
+                  data-attach-upload-folder
+                  onClick={() => {
+                    setComposerPopover(null)
+                    folderInputRef.current?.click()
+                  }}
+                  className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
+                >
+                  <Icon name="folder" size={14} className="text-ink-2" />
+                  <span>{t('attachments.uploadFolder')}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -2148,7 +2502,24 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               </TooltipContent>
             </Tooltip>
 
+            {activeSessionId && (
+              <PermissionShieldControl
+                mode={permissionMode}
+                onChange={(mode) => setPermissionMode(activeSessionId, mode)}
+              />
+            )}
+
             <div className="ml-auto flex items-center gap-1.5">
+              {activeSessionId && (
+                <ContextRingTrigger
+                  usage={snapshot?.context_usage}
+                  onCompact={() => compactSessionContext(activeSessionId)}
+                />
+              )}
+              <VoiceMicButton
+                configuredModelId={voiceConfig.activeModelId}
+                onOpenVoiceSettings={() => openSettingsOnTab('voice')}
+              />
               {liveTurn ? (
                 <Button
                   size="sm"

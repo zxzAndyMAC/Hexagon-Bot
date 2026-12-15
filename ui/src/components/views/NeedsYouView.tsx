@@ -1,0 +1,309 @@
+// Unified Needs You Inbox View (D28 / D37 / Wave 3 authoritative daemon entries ONLY).
+// Strictly renders daemon-issued NeedsYouEntry records; NEVER fabricates entries client-side.
+// Routes `requires_host_approval_receipt === true` through `hex_native_command({ frame })`
+// with `host_approval_receipt_id: null`, `ConfirmRecovery.new_command_id: null`, and exact note preservation.
+import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import type { NeedsYouDecision, NeedsYouEntry } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
+import { Icon } from '@/components/Icon'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Card } from '@/components/ui/card'
+import { Textarea } from '@/components/ui/input'
+import { Empty } from '@/components/ui/empty'
+import { SelectableOptionCard } from '@/components/ui/SelectableOptionCard'
+
+export function NeedsYouView() {
+  const { t } = useTranslation()
+  const entries = useAppStore((s) => s.needsYouEntries)
+  const resolvingId = useAppStore((s) => s.resolvingNeedsYouId)
+  const resolveNeedsYou = useAppStore((s) => s.resolveNeedsYou)
+  const refreshNeedsYou = useAppStore((s) => s.refreshNeedsYou)
+  const bots = useAppStore((s) => s.bots)
+
+  const [notesById, setNotesById] = useState<Record<string, string>>({})
+  const [selectedOptionsById, setSelectedOptionsById] = useState<Record<string, string[]>>({})
+
+  const toggleOption = (itemId: string, optionId: string, allowMultiple: boolean) => {
+    setSelectedOptionsById((prev) => {
+      const cur = prev[itemId] ?? []
+      if (!allowMultiple) return { ...prev, [itemId]: [optionId] }
+      return {
+        ...prev,
+        [itemId]: cur.includes(optionId) ? cur.filter((x) => x !== optionId) : [...cur, optionId],
+      }
+    })
+  }
+
+  const handleResolve = async (entry: NeedsYouEntry, decision: NeedsYouDecision) => {
+    const rawNote = notesById[entry.item_id] ?? ''
+    const result = await resolveNeedsYou(entry, decision, rawNote)
+    if (result === 'resolved') {
+      setNotesById((prev) => {
+        const next = { ...prev }
+        delete next[entry.item_id]
+        return next
+      })
+    }
+    // On 'cancelled' (`user_cancelled`), draft note and selection remain intact with zero red error banner.
+  }
+
+  return (
+    <section
+      data-slot="needs-you-view"
+      aria-label={t('needsYou.title')}
+      className="flex h-full min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--app-main)] px-8 py-6"
+    >
+      <div className="mx-auto flex w-full max-w-[920px] flex-col gap-5">
+        <header className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-ink">{t('needsYou.title')}</h1>
+            <p className="mt-0.5 text-[12.5px] text-ink-2">{t('needsYou.subtitle')}</p>
+          </div>
+          <Button size="sm" variant="default" onClick={() => void refreshNeedsYou(null)}>
+            <Icon name="refresh" size={13} />
+            {t('common.refresh')}
+          </Button>
+        </header>
+
+        {entries.length === 0 ? (
+          <Empty
+            icon="circle-check"
+            title={t('needsYou.emptyTitle')}
+            desc={t('needsYou.emptyDesc')}
+          />
+        ) : (
+          <div className="flex flex-col gap-3">
+            {entries.map((entry) => {
+              const busy = resolvingId === entry.item_id
+              const botName = entry.bot_id
+                ? bots.find((b) => b.bot_id === entry.bot_id)?.display_name
+                : undefined
+              const noteVal = notesById[entry.item_id] ?? ''
+              const selectedOpts = selectedOptionsById[entry.item_id] ?? []
+
+              return (
+                <Card
+                  key={entry.item_id}
+                  data-needs-you-card={entry.item_id}
+                  className={[
+                    'flex flex-col gap-3 p-4',
+                    entry.severity === 'high'
+                      ? 'border-l-2 border-l-[var(--red)]'
+                      : entry.severity === 'medium'
+                        ? 'border-l-2 border-l-[var(--orange)]'
+                        : '',
+                  ].join(' ')}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-[14px] font-semibold text-ink">{entry.title}</h2>
+                        <Badge variant={entry.severity === 'high' ? 'err' : entry.severity === 'medium' ? 'warn' : 'neutral'}>
+                          {t(`needsYou.severity.${entry.severity}`)}
+                        </Badge>
+                        {entry.requires_host_approval_receipt && (
+                          <Badge variant="line" data-needs-you-native-attested>
+                            <Icon name="shield" size={11} />
+                            {t('needsYou.nativeAttestedBadge')}
+                          </Badge>
+                        )}
+                        {botName && <span className="hx-role-pill">{botName}</span>}
+                      </div>
+                      <p className="mt-1 text-[12.5px] leading-relaxed text-ink-2">{entry.summary}</p>
+                    </div>
+                  </div>
+
+                  {/* Typed Detail Surface */}
+                  {entry.detail.kind === 'hook_approval' && (
+                    <div className="rounded-[var(--r-sm)] bg-inset p-3 text-[12px] ring-1 ring-line-soft">
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-ink-2">
+                        <span>
+                          {entry.detail.summary.action.kind === 'push'
+                            ? `git push ${entry.detail.summary.action.remote}`
+                            : entry.detail.summary.action.setup_label}
+                        </span>
+                        <span className="text-ink-3" title={entry.detail.summary.combined_digest}>
+                          SHA-256: {entry.detail.summary.combined_digest.slice(0, 16)}…
+                        </span>
+                      </div>
+                      {entry.detail.summary.hooks.length > 0 && (
+                        <ul className="mt-2 space-y-1 text-[11.5px] text-ink-2">
+                          {entry.detail.summary.hooks.map((h) => (
+                            <li key={h.identity.sha256} className="font-mono">
+                              • {h.relative_label} ({h.identity.sha256.slice(0, 12)}…)
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
+                  {entry.detail.kind === 'recovery_checkpoint' && (
+                    <div className="rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft">
+                      <div>{entry.detail.entry.summary}</div>
+                      {entry.detail.entry.has_unknown_external_write && (
+                        <div className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-orange-ink">
+                          <Icon name="warn" size={12} />
+                          {t('needsYou.unknownExternalWriteWarn')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {entry.detail.kind === 'look_around_suggestion' && (
+                    <div className="rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft">
+                      <div className="font-medium text-ink">{entry.detail.suggestion.title}</div>
+                      <p className="mt-1 text-ink-2">{entry.detail.suggestion.evidence_summary}</p>
+                    </div>
+                  )}
+
+                  {entry.detail.kind === 'bot_question' && (
+                    <div className="flex flex-col gap-2">
+                      <p className="text-[12.5px] font-medium text-ink">{entry.detail.question}</p>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {entry.detail.options.map((opt) => (
+                          <SelectableOptionCard
+                            key={opt.option_id}
+                            compact
+                            selected={selectedOpts.includes(opt.option_id)}
+                            onClick={() =>
+                              toggleOption(
+                                entry.item_id,
+                                opt.option_id,
+                                entry.detail.kind === 'bot_question' ? entry.detail.allow_multiple : false,
+                              )
+                            }
+                            title={opt.label}
+                            description={opt.description}
+                            selectedBadge={opt.recommended ? t('needsYou.recommended') : undefined}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Optional Note (exact raw string preserved when non-empty, null when blank) */}
+                  <Textarea
+                    rows={2}
+                    value={noteVal}
+                    onChange={(e) => setNotesById((prev) => ({ ...prev, [entry.item_id]: e.target.value }))}
+                    placeholder={t('needsYou.notePlaceholder')}
+                    aria-label={t('needsYou.notePlaceholder')}
+                    className="min-h-[54px] text-[12px]"
+                  />
+
+                  {/* Action Buttons (never attach context menus to approval buttons) */}
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {entry.detail.kind === 'hook_approval' && (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy}
+                          data-needs-you-deny={entry.item_id}
+                          onClick={() => void handleResolve(entry, { kind: 'deny' })}
+                        >
+                          {t('needsYou.deny')}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          loading={busy}
+                          data-needs-you-approve={entry.item_id}
+                          onClick={() => void handleResolve(entry, { kind: 'approve' })}
+                        >
+                          <Icon name="shield" size={12} />
+                          {t('needsYou.approve')}
+                        </Button>
+                      </>
+                    )}
+
+                    {entry.detail.kind === 'recovery_checkpoint' && (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() =>
+                            void handleResolve(entry, {
+                              kind: 'confirm_recovery',
+                              decision: 'abandon',
+                              new_command_id: null,
+                            })
+                          }
+                        >
+                          {t('recovery.abandon')}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          loading={busy}
+                          onClick={() =>
+                            void handleResolve(entry, {
+                              kind: 'confirm_recovery',
+                              decision: 'confirm_resume',
+                              new_command_id: null,
+                            })
+                          }
+                        >
+                          {t('recovery.confirmResume')}
+                        </Button>
+                      </>
+                    )}
+
+                    {entry.detail.kind === 'look_around_suggestion' && (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => void handleResolve(entry, { kind: 'dismiss' })}
+                        >
+                          {t('needsYou.dismiss')}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          loading={busy}
+                          onClick={() => void handleResolve(entry, { kind: 'approve' })}
+                        >
+                          {t('needsYou.acceptDispatch')}
+                        </Button>
+                      </>
+                    )}
+
+                    {entry.detail.kind === 'bot_question' && (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => void handleResolve(entry, { kind: 'dismiss' })}
+                        >
+                          {t('needsYou.dismiss')}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          loading={busy}
+                          disabled={selectedOpts.length === 0}
+                          onClick={() =>
+                            void handleResolve(entry, { kind: 'select_options', option_ids: selectedOpts })
+                          }
+                        >
+                          {t('needsYou.submitChoice')}
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </Card>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
