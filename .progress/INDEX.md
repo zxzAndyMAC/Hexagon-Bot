@@ -2,12 +2,13 @@
 > Works in ANY agent: read ONLY this file + the single `.progress/tasks/<id>.md` you resume + its `./contracts/` pointer. Remove cleanly (`git rm -r .progress`) before merging `zero-base/v2` into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (`MERGE_SHA` `4cc669bd` after `INT-W32A-PROTO` atop `9959dbce`; prior `INT-W3-DAEMON` `4109254c`; `INT-W3-DESKTOP` `27a515b9`; `INT-W3-GAP-SEAM` `1036ac18`; Stage 3.0 `f43b1d17`; Wave 2 `093d5a49`; `main @ 00455b24` untouched)
-- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2` (`093d5a49`) + Stage 3.0 + `INT-W3-GAP-SEAM` + Stage 3.1 `W3-DESKTOP-V3`/`W3-DAEMON-V3` + `W3-FIX-F64-ULP` + **Wave 3.2A-P0 `INT-W32A-PROTO` MERGED (Wave 3.2A P1 4-track parallel work unlocked; `W3-UI-V3` in-flight)**.
-  - **Latest merged (`INT-W32A-PROTO`)**:
-    - **`W32A-PROTO` MERGED @ `4cc669bd`** (`w32a/proto @ 4d08dbf7be105ff2aabcc6cb91eeb6717f415791`, 40 files under `hex-protocol`/`protocol-ts` + minimal `hex-daemon`/`hex-desktop` stubs, `+2226/-63`: 8 additive protocol extensions + zero-drift TS bindings + forged receipt guard; `hex-protocol` `28/28` (+3), `hex-desktop` `160/160` (+1), standalone `packages/protocol-ts` strict TS OK; Wave 3.2A P1 4-track parallel work unlocked).
-    - Prior: `W3-FIX-F64-ULP` `9959dbce` (`17acb485`); `W3-DAEMON-V3` `4109254c` (`114c84a3`, `430/430` + `8/8`); `W3-DESKTOP-V3` `27a515b9` (`28982813`, `159/159` + `8/8`); `INT-W3-GAP-SEAM` `1036ac18` (`5c4b4709`/`4c441552`); Stage 3.0 `f43b1d17` (`cf8942da`/`c28efe5e`/`c5ebb794`/`f43b1d17`).
-  - **Baseline**: Wave 2 `093d5a49` (`994`) + Stage 3.0 (`+67`) + `INT-W3-GAP-SEAM` (`+5`) + `INT-W3-DESKTOP` (`+46`) + `INT-W3-DAEMON` (`+91`) + `INT-W32A-PROTO` (`+4`: `hex-protocol` `25->28`, `hex-desktop` `159->160`) = **`1,207` cumulative** (`988 Rust + 8 实进程 + 211 Vitest`).
+- branch: `zero-base/v2` (`MERGE_SHA` `9eadc2dc` after `INT-W32A-CORE` atop `INT-W32A-PROTO-D41` `30e42ef4`; prior `INT-W32A-PROTO` `4cc669bd`; `INT-W3-DAEMON` `4109254c`; `INT-W3-DESKTOP` `27a515b9`; `INT-W3-GAP-SEAM` `1036ac18`; Stage 3.0 `f43b1d17`; Wave 2 `093d5a49`; `main @ 00455b24` untouched)
+- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2` (`093d5a49`) + Stage 3.0 + `INT-W3-GAP-SEAM` + Stage 3.1 + `W3-FIX-F64-ULP` + `INT-W32A-PROTO` + `INT-W32A-PROTO-D41` + **Wave 3.2A-P1 `INT-W32A-CORE` MERGED** (`W3-UI-V3` & remaining W3.2A-P1 tracks in-flight).
+  - **Latest merged (`INT-W32A-CORE` & `INT-W32A-PROTO-D41`)**:
+    - **`W32A-CORE` MERGED @ `9eadc2dc`** (`w32a/core @ 9e664c0422858b975513f24ceb08c6cf4968ce84`, 6 files under `crates/hex-core/**`, `+2895/-3`: D35-4 group routing, D35-5 permission matrix, D32 context budget, D41 spend/loop circuit breaker; `hex-core` `166/166` incl. `25` `compile_fail` doctests, `+16` vs `150`).
+    - **`W32A-PROTO-D41` MERGED @ `30e42ef4`** (`w32a/proto-d41 @ 2c2032b3`, 5 files under `hex-protocol`/`protocol-ts`, `+370/-3`: D41 P0 `AppSettings` + `SpendGuardrails`, `0` proxy; `hex-protocol` `29/29` (`+1`), `1,208` cumulative).
+    - Prior: `W32A-PROTO` `4cc669bd` (`4d08dbf7`, `28/28` proto + `160/160` desktop); `W3-FIX-F64-ULP` `9959dbce`; `W3-DAEMON-V3` `4109254c` (`430/430` + `8/8`); `W3-DESKTOP-V3` `27a515b9` (`159/159` + `8/8`); `INT-W3-GAP-SEAM` `1036ac18`; Stage 3.0 `f43b1d17`.
+  - **Baseline**: Wave 2 `093d5a49` (`994`) + Stage 3.0 (`+67`) + `INT-W3-GAP-SEAM` (`+5`) + `INT-W3-DESKTOP` (`+46`) + `INT-W3-DAEMON` (`+91`) + `INT-W32A-PROTO` (`+4`) + `INT-W32A-PROTO-D41` (`+1`: `hex-protocol` `28->29`, `1,208`) + `INT-W32A-CORE` (`+16`: `hex-core` `150->166` incl. `25` `compile_fail`) = **`1,224` cumulative** (`1,005 Rust + 8 实进程 + 211 Vitest`).
   - **Demo v2.2 / Releases**: Demo `v2.2` / `v2.1` / `v2` untouched under `/Volumes/HexagonBuildCache/releases/`.
   - **Open verifications**: D25 真机 `deepseek-flash` HTTP 200 & `agy` ACP exit 0 通过，Codex 宽限期退出待复验；真实 macOS `appRef -25204` 及 7 项独占校验未过，`W2B-CUA` 维持 default-deny。
 - build_env: `.cargo/config.toml` (`target-dir = "/Volumes/HexagonBuildCache/targets/zero-base-v2"`, `jobs = 5`, `SCCACHE_SERVER_UDS=/Volumes/HexagonBuildCache/tmp/hex-sccache.sock`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`
@@ -28,6 +29,8 @@
 | W3-DAEMON-V3 | `w3/daemon-v3` | MERGED @ `4109254c` | `crates/hex-daemon/**` | src `114c84a3`; 61 files, W3 engine (`430/430` + W3 `8/8`) |
 | W3-UI-V3 | `w3/ui-v3` | IN-FLIGHT | `ui/src/**` | Unblocked; completes `staged_asset` (`ChatView.tsx:315`) |
 | W32A-PROTO | `w32a/proto` | MERGED @ `4cc669bd` | `hex-protocol/**`, `protocol-ts/**`, stubs | src `4d08dbf7`; `28/28` proto + `160/160` desktop + strict TS; unlocks W3.2A P1 (4 tracks) |
+| W32A-PROTO-D41 | `w32a/proto-d41` | MERGED @ `30e42ef4` | `hex-protocol/**`, `protocol-ts/**` | src `2c2032b3`; D41 P0 `AppSettings` + `SpendGuardrails`, `0` proxy (`29/29` proto, `1,208` cum.) |
+| W32A-CORE | `w32a/core` | MERGED @ `9eadc2dc` | `crates/hex-core/**` | src `9e664c04`; 6 files, D35-4/D35-5/D32/D41 core (`166/166` incl. `25` `compile_fail`, `1,224` cum.) |
 
 ## ARCHIVED WAVES (W0 / W1 / W1.5 / W2 Compacted)
 - **W1 (6/6)**: `a3af217f`/`dfe7b547`/`9a6442ea`/`7715ee52`/`b50791df`/`b28a4e29` (`./tasks/w1*.md`). **W1-WIRE (5/5)**: `0d396084`..`f7d8ce83`. **W1W-SCOPE (4/4)**: `cad5a65c`. **W1 Polish**: `e2939b17`, `ffc00fe5`.
