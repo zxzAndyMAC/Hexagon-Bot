@@ -1707,6 +1707,8 @@ fn d18_d19_mcp_multiplexer_and_layered_skills_roundtrip() -> TestResult {
             max_rss_bytes: SafeU64::from_u32(268_435_456),
             spawn_count: SafeU64::from_u32(1),
             secret_refs: vec![secret_ref.clone()],
+            lazy_search_active: false,
+            exposed_schema_bytes: None,
         })
         .collect();
 
@@ -4729,6 +4731,9 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
             tier: AutonomyTier::L2,
             requires_host_approval_receipt: true,
             resolution: Some(ToolApprovalResolution::ApprovedOnce),
+            guardian_verdict: None,
+            guardian_source: None,
+            guardian_risk_note: None,
         },
     ];
     for (idx, payload) in payloads.into_iter().enumerate() {
@@ -5018,6 +5023,8 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
                 max_rss_bytes: SafeU64::from_u32(256 * 1024 * 1024),
                 spawn_count: SafeU64::ZERO,
                 secret_refs: Vec::new(),
+                lazy_search_active: false,
+                exposed_schema_bytes: None,
             },
         },
     })?;
@@ -6357,6 +6364,433 @@ fn w33a_steer_and_diff_hunk_contracts_and_compat() -> TestResult {
         assert!(
             ts_bindings.contains(symbol),
             "generated TypeScript bindings missing W33A symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult {
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_GUARDIAN_RISK_NOTE_BYTES, 512);
+    assert_eq!(MAX_SESSION_DRAFT_TEXT_BYTES, 32 * 1024);
+    assert_eq!(MAX_SESSION_DRAFT_STASHED_BYTES, 32 * 1024);
+    assert_eq!(MAX_SESSION_DRAFT_COMBINED_BYTES, 48 * 1024);
+    assert_eq!(MAX_SESSION_DRAFT_ATTACHMENTS, 8);
+    assert_eq!(MAX_SESSION_DRAFT_TOKEN_BYTES, 128);
+
+    let ts = SafeU64::new(1_766_100_000_000)?;
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01");
+    let approval_id = ToolApprovalId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02");
+    let sha_a = "a".repeat(64);
+    let sha_b = "b".repeat(64);
+
+    // 1. Legacy JSON backward-compatibility: omitting W33B fields deserializes cleanly to defaults.
+    let legacy_approval_json = r#"{
+        "kind":"approval",
+        "approval_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+        "tool_name":"bash",
+        "target":"rg foo | head -n 5",
+        "tier":"l1",
+        "requires_host_approval_receipt":false
+    }"#;
+    let decoded_approval: ToolReceiptPayload = from_str(legacy_approval_json)?;
+    match &decoded_approval {
+        ToolReceiptPayload::Approval {
+            resolution,
+            guardian_verdict,
+            guardian_source,
+            guardian_risk_note,
+            ..
+        } => {
+            assert_eq!(*resolution, None);
+            assert_eq!(*guardian_verdict, None);
+            assert_eq!(*guardian_source, None);
+            assert_eq!(*guardian_risk_note, None);
+        }
+        other => return Err(format!("unexpected ToolReceiptPayload: {other:?}").into()),
+    }
+    let legacy_approval_wire = roundtrip(&decoded_approval)?;
+    assert!(!legacy_approval_wire.contains("guardian_verdict"));
+    assert!(!legacy_approval_wire.contains("guardian_source"));
+    assert!(!legacy_approval_wire.contains("guardian_risk_note"));
+
+    let legacy_mcp_json = format!(
+        r#"{{
+            "server_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e03",
+            "name":"github-mcp",
+            "server_fingerprint":"{sha_a}",
+            "workspace_scope_id":null,
+            "enabled":true,
+            "shared_across_sessions":true,
+            "state":{{"kind":"dormant"}},
+            "cached_tool_count":0,
+            "cached_tools":[],
+            "idle_timeout_ms":300000,
+            "scale_to_zero_remaining_ms":null,
+            "observed_rss_bytes":0,
+            "max_rss_bytes":268435456,
+            "spawn_count":0,
+            "secret_refs":[]
+        }}"#
+    );
+    let decoded_mcp: McpServerSummary = from_str(&legacy_mcp_json)?;
+    assert!(!decoded_mcp.lazy_search_active);
+    assert_eq!(decoded_mcp.exposed_schema_bytes, None);
+    let legacy_mcp_wire = roundtrip(&decoded_mcp)?;
+    assert!(!legacy_mcp_wire.contains("exposed_schema_bytes"));
+
+    let minimal_save_draft_json = r#"{
+        "op":"save_session_draft",
+        "session_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01",
+        "text":"Draft in progress"
+    }"#;
+    let decoded_save: CommandRequest = from_str(minimal_save_draft_json)?;
+    match &decoded_save {
+        CommandRequest::SaveSessionDraft {
+            attachment_tokens,
+            retained_attachment_ids,
+            stashed_text,
+            ..
+        } => {
+            assert!(attachment_tokens.is_empty());
+            assert!(retained_attachment_ids.is_empty());
+            assert_eq!(*stashed_text, None);
+        }
+        other => return Err(format!("unexpected CommandRequest: {other:?}").into()),
+    }
+    let minimal_save_wire = roundtrip(&decoded_save)?;
+    assert!(!minimal_save_wire.contains("command_id"));
+    assert!(!minimal_save_wire.contains("attachment_tokens"));
+    assert!(!minimal_save_wire.contains("retained_attachment_ids"));
+    assert!(!minimal_save_wire.contains("stashed_text"));
+
+    let minimal_saved_ack_json = r#"{
+        "op":"session_draft_saved",
+        "session_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01",
+        "updated_at_ms":1766100000000,
+        "attachment_count":0
+    }"#;
+    let decoded_saved: CommandResponse = from_str(minimal_saved_ack_json)?;
+    match decoded_saved {
+        CommandResponse::SessionDraftSaved { cleared, .. } => assert!(!cleared),
+        other => return Err(format!("unexpected CommandResponse: {other:?}").into()),
+    }
+
+    let minimal_draft_json = format!(
+        r#"{{
+            "session_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01",
+            "text":"hello",
+            "attachments":[{{
+                "attachment_id":"{sha_a}",
+                "asset_kind":"document",
+                "display_name":"spec.md",
+                "mime_type":"text/markdown",
+                "byte_len":1024
+            }}],
+            "updated_at_ms":1766100000000
+        }}"#
+    );
+    let decoded_draft: SessionDraft = from_str(&minimal_draft_json)?;
+    assert_eq!(decoded_draft.stashed_text, None);
+    assert_eq!(decoded_draft.attachments.len(), 1);
+    assert!(!decoded_draft.attachments[0].folder_truncated);
+    assert!(!decoded_draft.attachments[0].missing);
+    assert_eq!(decoded_draft.attachments[0].resend_token, None);
+
+    // 2. All GuardianVerdictKind & GuardianReviewSource variants roundtrip with snake_case tags.
+    for (verdict, expected) in [
+        (GuardianVerdictKind::AllowLowRisk, r#""allow_low_risk""#),
+        (
+            GuardianVerdictKind::EscalateNeedsYou,
+            r#""escalate_needs_you""#,
+        ),
+        (GuardianVerdictKind::DenyPolicy, r#""deny_policy""#),
+    ] {
+        assert_eq!(roundtrip(&verdict)?, expected);
+    }
+    for (source, expected) in [
+        (
+            GuardianReviewSource::DeterministicRule,
+            r#""deterministic_rule""#,
+        ),
+        (
+            GuardianReviewSource::PrewarmedGuardian,
+            r#""prewarmed_guardian""#,
+        ),
+        (
+            GuardianReviewSource::FailClosedFallback,
+            r#""fail_closed_fallback""#,
+        ),
+    ] {
+        assert_eq!(roundtrip(&source)?, expected);
+    }
+
+    // Guardian annotations never fabricate human resolution (`resolution: None`).
+    let guardian_approval = ToolReceiptPayload::Approval {
+        approval_id,
+        tool_name: "bash".to_owned(),
+        target: "rg pattern src/ | head -n 20".to_owned(),
+        tier: AutonomyTier::L1,
+        requires_host_approval_receipt: false,
+        resolution: None,
+        guardian_verdict: Some(GuardianVerdictKind::EscalateNeedsYou),
+        guardian_source: Some(GuardianReviewSource::FailClosedFallback),
+        guardian_risk_note: Some("Guardian 400ms timeout; fail-closed to human review".to_owned()),
+    };
+    let guardian_wire = roundtrip(&guardian_approval)?;
+    assert!(guardian_wire.contains(r#""guardian_verdict":"escalate_needs_you""#));
+    assert!(guardian_wire.contains(r#""guardian_source":"fail_closed_fallback""#));
+    assert!(!guardian_wire.contains(r#""resolution""#));
+
+    // 3. Populated McpServerSummary lazy_search_active & exposed_schema_bytes roundtrip.
+    let lazy_mcp = McpServerSummary {
+        lazy_search_active: true,
+        exposed_schema_bytes: Some(SafeU64::from_u32(68_400)),
+        ..decoded_mcp
+    };
+    let lazy_mcp_wire = roundtrip(&lazy_mcp)?;
+    assert!(lazy_mcp_wire.contains(r#""lazy_search_active":true"#));
+    assert!(lazy_mcp_wire.contains(r#""exposed_schema_bytes":68400"#));
+
+    // 4. GetSessionDraft / SessionDraft / SaveSessionDraft / SessionDraftSaved roundtrip.
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-draft"),
+        query: QueryRequest::GetSessionDraft {
+            session_id: session_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-draft"),
+        result: QueryResponse::SessionDraft { draft: None },
+    })?;
+    let populated_draft = SessionDraft {
+        session_id: session_id.clone(),
+        text: "Investigate lock hierarchy".to_owned(),
+        stashed_text: Some("Stashed follow-up note".to_owned()),
+        attachments: vec![
+            SessionDraftAttachment {
+                attachment_id: sha_a.clone(),
+                asset_kind: AttachmentKind::Image,
+                display_name: "diagram.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                byte_len: SafeU64::from_u32(42_000),
+                width: Some(1280),
+                height: Some(720),
+                preview_hash: Some(Sha256Hex::new(sha_b.clone())),
+                folder_file_count: None,
+                folder_truncated: false,
+                missing: false,
+                resend_token: Some(AttachmentToken::new("tok_persisted_01")),
+            },
+            SessionDraftAttachment {
+                attachment_id: sha_b.clone(),
+                asset_kind: AttachmentKind::Document,
+                display_name: "deleted.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                byte_len: SafeU64::from_u32(12_345),
+                width: None,
+                height: None,
+                preview_hash: None,
+                folder_file_count: None,
+                folder_truncated: false,
+                missing: true,
+                resend_token: None,
+            },
+        ],
+        updated_at_ms: ts,
+    };
+    let draft_resp_wire = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-draft-hit"),
+        result: QueryResponse::SessionDraft {
+            draft: Some(populated_draft),
+        },
+    })?;
+    assert!(draft_resp_wire.contains(r#""missing":true"#));
+    assert!(draft_resp_wire.contains(r#""resend_token":"tok_persisted_01""#));
+
+    let save_cmd = ClientFrame::Command {
+        request_id: RequestId::new("c-save-draft"),
+        command: CommandRequest::SaveSessionDraft {
+            session_id: session_id.clone(),
+            text: "Investigate lock hierarchy".to_owned(),
+            attachment_tokens: vec![AttachmentToken::new("tok_new_01")],
+            retained_attachment_ids: vec![sha_a.clone()],
+            stashed_text: Some("Stashed note".to_owned()),
+        },
+    };
+    let save_wire = roundtrip(&save_cmd)?;
+    assert!(save_wire.contains(r#""op":"save_session_draft""#));
+    assert!(!save_wire.contains("command_id"));
+
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-save-draft"),
+        result: CommandResponse::SessionDraftSaved {
+            session_id: session_id.clone(),
+            updated_at_ms: ts,
+            attachment_count: 2,
+            cleared: false,
+        },
+    })?;
+    let cleared_wire = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-clear-draft"),
+        result: CommandResponse::SessionDraftSaved {
+            session_id: session_id.clone(),
+            updated_at_ms: ts,
+            attachment_count: 0,
+            cleared: true,
+        },
+    })?;
+    assert!(cleared_wire.contains(r#""cleared":true"#));
+
+    // 5. Full-load 48 KiB combined text + 8 attachments stays strictly < 65,536 B UDS frame cap.
+    let full_save_tokens = ClientFrame::Command {
+        request_id: RequestId::new("c-save-draft-full-tokens"),
+        command: CommandRequest::SaveSessionDraft {
+            session_id: session_id.clone(),
+            text: "a".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
+            attachment_tokens: (0..MAX_SESSION_DRAFT_ATTACHMENTS)
+                .map(|i| AttachmentToken::new(format!("tok_{i:02}_{}", "t".repeat(120))))
+                .collect(),
+            retained_attachment_ids: Vec::new(),
+            stashed_text: Some(
+                "b".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES),
+            ),
+        },
+    };
+    let full_save_tokens_wire = roundtrip(&full_save_tokens)?;
+    assert!(
+        full_save_tokens_wire.len() < 65_536,
+        "48 KiB full-load SaveSessionDraft (8 max tokens) frame = {} B must be < 65,536 B",
+        full_save_tokens_wire.len()
+    );
+
+    let full_save_retained = ClientFrame::Command {
+        request_id: RequestId::new("c-save-draft-full-retained"),
+        command: CommandRequest::SaveSessionDraft {
+            session_id: session_id.clone(),
+            text: "a".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
+            attachment_tokens: Vec::new(),
+            retained_attachment_ids: (0..MAX_SESSION_DRAFT_ATTACHMENTS)
+                .map(|i| format!("{i:064x}"))
+                .collect(),
+            stashed_text: Some(
+                "b".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES),
+            ),
+        },
+    };
+    let full_save_retained_wire = roundtrip(&full_save_retained)?;
+    assert!(
+        full_save_retained_wire.len() < 65_536,
+        "48 KiB full-load SaveSessionDraft (8 retained SHAs) frame = {} B must be < 65,536 B",
+        full_save_retained_wire.len()
+    );
+
+    let full_get_draft_resp = ServerFrame::QueryResult {
+        request_id: RequestId::new("q-draft-full"),
+        result: QueryResponse::SessionDraft {
+            draft: Some(SessionDraft {
+                session_id,
+                text: "a".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
+                stashed_text: Some(
+                    "b".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES),
+                ),
+                attachments: (0..MAX_SESSION_DRAFT_ATTACHMENTS)
+                    .map(|i| SessionDraftAttachment {
+                        attachment_id: format!("{i:064x}"),
+                        asset_kind: AttachmentKind::Image,
+                        display_name: format!("screenshot_{i:02}.png"),
+                        mime_type: "image/png".to_owned(),
+                        byte_len: SafeU64::from_u32(1_048_576),
+                        width: Some(1920),
+                        height: Some(1080),
+                        preview_hash: Some(Sha256Hex::new(sha_b.clone())),
+                        folder_file_count: None,
+                        folder_truncated: false,
+                        missing: false,
+                        resend_token: Some(AttachmentToken::new(format!(
+                            "tok_{i:02}_{}",
+                            "r".repeat(120)
+                        ))),
+                    })
+                    .collect(),
+                updated_at_ms: ts,
+            }),
+        },
+    };
+    let full_get_draft_wire = roundtrip(&full_get_draft_resp)?;
+    assert!(
+        full_get_draft_wire.len() < 65_536,
+        "48 KiB full-load SessionDraft response frame = {} B must be < 65,536 B",
+        full_get_draft_wire.len()
+    );
+
+    // 6. D15 SafeU64 overflow in new W33B fields fails closed.
+    let overflow_mcp = format!(
+        r#"{{
+            "server_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e03",
+            "name":"github-mcp",
+            "server_fingerprint":"{sha_a}",
+            "workspace_scope_id":null,
+            "enabled":true,
+            "shared_across_sessions":true,
+            "state":{{"kind":"dormant"}},
+            "cached_tool_count":0,
+            "cached_tools":[],
+            "idle_timeout_ms":300000,
+            "scale_to_zero_remaining_ms":null,
+            "observed_rss_bytes":0,
+            "max_rss_bytes":268435456,
+            "spawn_count":0,
+            "secret_refs":[],
+            "exposed_schema_bytes":9007199254740992
+        }}"#
+    );
+    assert!(from_str::<McpServerSummary>(&overflow_mcp).is_err());
+
+    let overflow_draft_saved = r#"{
+        "op":"session_draft_saved",
+        "session_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01",
+        "updated_at_ms":9007199254740992,
+        "attachment_count":0
+    }"#;
+    assert!(from_str::<CommandResponse>(overflow_draft_saved).is_err());
+
+    let overflow_draft_att = format!(
+        r#"{{
+            "attachment_id":"{sha_a}",
+            "asset_kind":"document",
+            "display_name":"doc.txt",
+            "mime_type":"text/plain",
+            "byte_len":9007199254740992
+        }}"#
+    );
+    assert!(from_str::<SessionDraftAttachment>(&overflow_draft_att).is_err());
+
+    // 7. Exported TypeScript bindings include all Wave 3.3B symbols and fields.
+    let ts_bindings = export_typescript()?;
+    for symbol in [
+        "export type GuardianVerdictKind =",
+        "export type GuardianReviewSource =",
+        "export type SessionDraftAttachment =",
+        "export type SessionDraft =",
+        "guardian_verdict?: GuardianVerdictKind | null;",
+        "guardian_source?: GuardianReviewSource | null;",
+        "guardian_risk_note?: string | null",
+        "lazy_search_active?: boolean,",
+        "exposed_schema_bytes?: SafeU64 | null,",
+        "missing?: boolean,",
+        "resend_token?: AttachmentToken | null,",
+        r#"op: "get_session_draft""#,
+        r#"op: "session_draft""#,
+        r#"op: "save_session_draft""#,
+        r#"op: "session_draft_saved""#,
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing W33B symbol `{symbol}`"
         );
     }
 

@@ -465,6 +465,9 @@ impl Ticket {
                     tier,
                     requires_host_approval_receipt,
                     resolution,
+                    guardian_verdict: None,
+                    guardian_source: None,
+                    guardian_risk_note: None,
                 },
             ),
         };

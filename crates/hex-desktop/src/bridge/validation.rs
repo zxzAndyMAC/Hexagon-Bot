@@ -100,6 +100,35 @@ fn valid_diff_annotations(annotations: &[hex_protocol::DiffAnnotationRef]) -> bo
         && annotations.iter().all(valid_diff_annotation)
 }
 
+fn valid_draft_text(text: &str, max_bytes: usize) -> bool {
+    text.len() <= max_bytes
+        && !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+fn validate_get_session_draft(session_id: &hex_protocol::SessionId) -> bool {
+    crate::approval::v7(session_id.as_str())
+}
+
+fn validate_save_session_draft(
+    session_id: &hex_protocol::SessionId,
+    text: &str,
+    attachment_tokens: &[hex_protocol::AttachmentToken],
+    retained_attachment_ids: &[String],
+    stashed_text: Option<&str>,
+) -> bool {
+    let stashed_len = stashed_text.map_or(0, str::len);
+    crate::approval::v7(session_id.as_str())
+        && valid_draft_text(text, hex_protocol::MAX_SESSION_DRAFT_TEXT_BYTES)
+        && stashed_text.is_none_or(|s| valid_draft_text(s, hex_protocol::MAX_SESSION_DRAFT_STASHED_BYTES))
+        && text.len().saturating_add(stashed_len) <= hex_protocol::MAX_SESSION_DRAFT_COMBINED_BYTES
+        && attachment_tokens.len().saturating_add(retained_attachment_ids.len())
+            <= hex_protocol::MAX_SESSION_DRAFT_ATTACHMENTS
+        && retained_attachment_ids.iter().all(|h| crate::pair::sha256_hex(h))
+        && attachment_tokens.iter().all(|tok| {
+            crate::v3::id(tok.as_str()) && tok.as_str().len() <= hex_protocol::MAX_SESSION_DRAFT_TOKEN_BYTES
+        })
+}
+
 fn wire_command(command: &CommandRequest) -> Result<()> {
     use CommandRequest as C;
     match command {
@@ -341,6 +370,17 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             && crate::pair::sha256_hex(expected_sha256.as_str()))
         .then_some(())
         .ok_or_else(invalid),
+        C::SaveSessionDraft {
+            session_id,
+            text,
+            attachment_tokens,
+            retained_attachment_ids,
+            stashed_text,
+        } => validate_save_session_draft(
+            session_id, text, attachment_tokens, retained_attachment_ids, stashed_text.as_deref(),
+        )
+        .then_some(())
+        .ok_or_else(invalid),
     }
 }
 
@@ -486,6 +526,12 @@ impl Lane {
                 }
                 Q::GetWorkspaceContextPolicy { session_id } => {
                     if !crate::v3::id(session_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetSessionDraft { session_id } => {
+                    if !validate_get_session_draft(session_id) {
                         return Err(invalid());
                     }
                     (Self::Query, request_id)

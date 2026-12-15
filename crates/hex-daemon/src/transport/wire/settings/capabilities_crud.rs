@@ -98,6 +98,8 @@ pub(super) fn command(db: &Connection, c: C, approved: bool) -> Result<A> {
                 max_rss_bytes: max_rss_bytes.unwrap_or(safe(256 * 1024 * 1024)?),
                 spawn_count: SafeU64::ZERO,
                 secret_refs,
+                lazy_search_active: false,
+                exposed_schema_bytes: None,
             };
             valid(server.max_rss_bytes > SafeU64::ZERO && server.idle_timeout_ms > SafeU64::ZERO)?;
             multiplexer::approved::insert(db, transport, server)

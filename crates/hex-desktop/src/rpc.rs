@@ -206,6 +206,25 @@ pub fn query(q: &Q, s: &S) -> bool {
         (Q::GetWorkspaceContextPolicy { session_id }, S::WorkspaceContextPolicy { policy }) => {
             session_id == &policy.session_id && policy.builtin_shield_active
         }
+        (Q::GetSessionDraft { session_id }, S::SessionDraft { draft }) => {
+            draft.as_ref().is_none_or(|d| {
+                let stashed_len = d.stashed_text.as_deref().map_or(0, str::len);
+                session_id == &d.session_id
+                    && d.text.len() <= MAX_SESSION_DRAFT_TEXT_BYTES
+                    && stashed_len <= MAX_SESSION_DRAFT_STASHED_BYTES
+                    && d.text.len().saturating_add(stashed_len) <= MAX_SESSION_DRAFT_COMBINED_BYTES
+                    && d.attachments.len() <= MAX_SESSION_DRAFT_ATTACHMENTS
+                    && d.attachments.iter().all(|att| {
+                        sha256_hex(&att.attachment_id)
+                            && crate::files::safe(&att.display_name)
+                            && att.preview_hash.as_ref().is_none_or(|h| sha256_hex(h.as_str()))
+                            && (!att.missing || att.resend_token.is_none())
+                            && att.resend_token.as_ref().is_none_or(|t| {
+                                id(t.as_str()) && t.as_str().len() <= MAX_SESSION_DRAFT_TOKEN_BYTES
+                            })
+                    })
+            })
+        }
         _ => false,
     }
 }
@@ -528,6 +547,22 @@ pub fn command(c: &C, a: &A) -> bool {
                 && rel_path == path
                 && hunk_index == idx
                 && sha256_hex(new_sha256.as_str())
+        }
+        (
+            C::SaveSessionDraft {
+                session_id, text, attachment_tokens, retained_attachment_ids, stashed_text,
+            },
+            A::SessionDraftSaved { session_id: sid, attachment_count, cleared, .. },
+        ) => {
+            let expected = attachment_tokens.len().saturating_add(retained_attachment_ids.len());
+            let cleared_ok = text.is_empty()
+                && stashed_text.as_deref().is_none_or(str::is_empty)
+                && expected == 0;
+            session_id == sid
+                && (*attachment_count as usize) <= MAX_SESSION_DRAFT_ATTACHMENTS
+                && (*attachment_count as usize) <= expected
+                && (!*cleared || *attachment_count == 0)
+                && (*cleared == cleared_ok)
         }
         _ => false,
     }

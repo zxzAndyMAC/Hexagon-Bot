@@ -100,6 +100,14 @@ export const MAX_DIFF_ANNOTATION_COMMENT_BYTES = 1_024 as const;
 /** Maximum UTF-8 byte length permitted for `DiffAnnotationRef.rel_path` (`512` B). */
 export const MAX_DIFF_ANNOTATION_PATH_BYTES = 512 as const;
 
+export const MAX_GUARDIAN_RISK_NOTE_BYTES = 512 as const;
+export const MAX_SESSION_DRAFT_TEXT_BYTES = 32_768 as const;
+export const MAX_SESSION_DRAFT_STASHED_BYTES = 32_768 as const;
+/** Combined `text + stashed_text` budget (`48 KiB`), keeping full draft frames `< 64 KiB`. */
+export const MAX_SESSION_DRAFT_COMBINED_BYTES = 49_152 as const;
+export const MAX_SESSION_DRAFT_ATTACHMENTS = 8 as const;
+export const MAX_SESSION_DRAFT_TOKEN_BYTES = 128 as const;
+
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
   "query",
@@ -443,6 +451,22 @@ function hasIllegalCommentControlChar(text: string): boolean {
   return false;
 }
 
+function hasIllegalDraftControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertValidSessionIdField(sessionId: string, label: string): void {
+  if (sessionId.trim().length === 0 || utf8ByteLength(sessionId) > 128 || hasAnyControlChar(sessionId)) {
+    throw new RangeError(`Invalid ${label}`);
+  }
+}
+
 /** Returns true iff `path` is a safe bounded workspace-relative path (no traversal, backslash, or control chars). */
 export function isSafeRelativeDiffPath(path: string): boolean {
   if (
@@ -539,6 +563,41 @@ export function createRevertTurnHunkFrame(
   });
 }
 
+/** Builds a read-only `get_session_draft` query frame. */
+export function createGetSessionDraftFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_session_draft",
+    session_id: sessionId,
+  });
+}
+
+/** Builds an idempotent `save_session_draft` command frame (no duplicate `command_id`). */
+export function createSaveSessionDraftFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  text: string,
+  options?: {
+    attachmentTokens?: AttachmentToken[];
+    retainedAttachmentIds?: string[];
+    stashedText?: string | null;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  const tokens = options?.attachmentTokens ?? [];
+  const retained = options?.retainedAttachmentIds ?? [];
+  const stashed = options?.stashedText ?? null;
+  return createCommandFrame(requestId, {
+    op: "save_session_draft",
+    session_id: sessionId,
+    text,
+    ...(tokens.length > 0 ? { attachment_tokens: tokens } : {}),
+    ...(retained.length > 0 ? { retained_attachment_ids: retained } : {}),
+    ...(stashed !== null ? { stashed_text: stashed } : {}),
+  });
+}
+
 /** Runtime envelope check for `ClientFrame`. */
 export function isClientFrame(value: unknown): value is ClientFrame {
   if (typeof value !== "object" || value === null) {
@@ -611,6 +670,8 @@ export function encodeClientFrame(frame: ClientFrame): string {
       if (frame.query.max_bytes !== undefined && frame.query.max_bytes !== null) {
         assertSafeU64(frame.query.max_bytes, "max_bytes");
       }
+    } else if (frame.query.op === "get_session_draft") {
+      assertValidSessionIdField(frame.query.session_id, "get_session_draft.session_id");
     }
   }
   if (frame.type === "command") {
@@ -678,6 +739,35 @@ export function encodeClientFrame(frame: ClientFrame): string {
       }
       if (!isValidSha256Hex(frame.command.expected_sha256)) {
         throw new RangeError("Invalid revert_turn_hunk.expected_sha256");
+      }
+    } else if (frame.command.op === "save_session_draft") {
+      assertValidSessionIdField(frame.command.session_id, "save_session_draft.session_id");
+      const textBytes = utf8ByteLength(frame.command.text);
+      if (textBytes > MAX_SESSION_DRAFT_TEXT_BYTES || hasIllegalDraftControlChar(frame.command.text)) {
+        throw new RangeError(`Invalid save_session_draft.text (max ${MAX_SESSION_DRAFT_TEXT_BYTES} B)`);
+      }
+      const stashed = frame.command.stashed_text ?? null;
+      const stashedBytes = stashed === null ? 0 : utf8ByteLength(stashed);
+      if (stashed !== null && (stashedBytes > MAX_SESSION_DRAFT_STASHED_BYTES || hasIllegalDraftControlChar(stashed))) {
+        throw new RangeError(`Invalid save_session_draft.stashed_text (max ${MAX_SESSION_DRAFT_STASHED_BYTES} B)`);
+      }
+      if (textBytes + stashedBytes > MAX_SESSION_DRAFT_COMBINED_BYTES) {
+        throw new RangeError(`save_session_draft combined text exceeds ${MAX_SESSION_DRAFT_COMBINED_BYTES} B`);
+      }
+      const tokens = frame.command.attachment_tokens ?? [];
+      const retained = frame.command.retained_attachment_ids ?? [];
+      if (tokens.length + retained.length > MAX_SESSION_DRAFT_ATTACHMENTS) {
+        throw new RangeError(`save_session_draft exceeds max ${MAX_SESSION_DRAFT_ATTACHMENTS} attachments`);
+      }
+      for (const tok of tokens) {
+        if (tok.trim().length === 0 || utf8ByteLength(tok) > MAX_SESSION_DRAFT_TOKEN_BYTES || hasAnyControlChar(tok)) {
+          throw new RangeError("Invalid save_session_draft.attachment_tokens entry");
+        }
+      }
+      for (const attId of retained) {
+        if (!isValidSha256Hex(attId)) {
+          throw new RangeError("Invalid save_session_draft.retained_attachment_ids entry");
+        }
       }
     } else if (
       frame.command.op === "upsert_bot" &&

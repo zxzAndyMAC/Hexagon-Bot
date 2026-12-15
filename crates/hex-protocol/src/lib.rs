@@ -72,6 +72,10 @@ pub fn protocol_types() -> specta::Types {
         .register::<SteerDisposition>()
         .register::<DiffAnnotationSide>()
         .register::<DiffAnnotationRef>()
+        .register::<GuardianVerdictKind>()
+        .register::<GuardianReviewSource>()
+        .register::<SessionDraftAttachment>()
+        .register::<SessionDraft>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }
