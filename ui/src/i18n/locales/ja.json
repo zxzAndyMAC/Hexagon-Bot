@@ -448,6 +448,7 @@
     "kpiPrimaryQuota": "主力エンジン残量",
     "kpiCacheHit": "キャッシュ命中率",
     "kpiAvgTtft": "平均 TTFT {{ms}}ms",
+    "kpiCacheTokens": "読込 {{read}} · 書込 {{write}}",
     "kpiResetIn": "リセット {{time}}",
     "kpiNoQuota": "残量テレメトリなし",
     "chartTitle": "トークン推移（入力 / 出力 / キャッシュ読取）",
@@ -951,7 +952,12 @@
     "hexignoreActive": ".hexignore 有効（{{count}} ルール）",
     "hexignoreAbsent": ".hexignore なし（標準保護は有効）",
     "hexignoreErrorTitle": ".hexignore フェイルクローズ警告",
-    "hexignoreErrorHint": ".hexignore が修復されるまでファイル読み取りと指示注入は遮断されます。"
+    "hexignoreErrorHint": ".hexignore が修復されるまでファイル読み取りと指示注入は遮断されます。",
+    "cacheTitle": "プロンプトキャッシュ",
+    "cacheHitRate": "命中率",
+    "cacheReadWrite": "読込 {{read}} · 書込 {{write}}",
+    "cacheReadOnly": "読込 {{read}}",
+    "cacheRegressionHint": "ルール未変更にもかかわらずプレフィックスキャッシュが未命中でした。最近の編集やプロバイダのキャッシュ TTL を確認してください。"
   },
   "ctx": {
     "openInIde": "右側の IDE で開く",

@@ -448,6 +448,7 @@
     "kpiPrimaryQuota": "Quota du moteur principal",
     "kpiCacheHit": "Taux de succès cache",
     "kpiAvgTtft": "TTFT moy. {{ms}}ms",
+    "kpiCacheTokens": "Lecture {{read}} · Écriture {{write}}",
     "kpiResetIn": "Réinitialisation {{time}}",
     "kpiNoQuota": "Aucune télémétrie de quota",
     "chartTitle": "Tendance des jetons (Entrée / Sortie / Lecture cache)",
@@ -951,7 +952,12 @@
     "hexignoreActive": ".hexignore actif ({{count}} règles)",
     "hexignoreAbsent": "Aucun .hexignore (bouclier intégré actif)",
     "hexignoreErrorTitle": "Erreur de sécurité .hexignore",
-    "hexignoreErrorHint": "La lecture des fichiers et l'injection d'instructions sont bloquées tant que .hexignore n'est pas corrigé."
+    "hexignoreErrorHint": "La lecture des fichiers et l'injection d'instructions sont bloquées tant que .hexignore n'est pas corrigé.",
+    "cacheTitle": "Cache de prompt",
+    "cacheHitRate": "Taux de succès",
+    "cacheReadWrite": "Lecture {{read}} · Écriture {{write}}",
+    "cacheReadOnly": "Lecture {{read}}",
+    "cacheRegressionHint": "Échec du cache de préfixe malgré des règles inchangées ; vérifiez les modifications récentes ou le TTL du fournisseur."
   },
   "ctx": {
     "openInIde": "Ouvrir dans l’IDE",

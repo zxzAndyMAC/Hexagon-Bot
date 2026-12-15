@@ -448,6 +448,7 @@
     "kpiPrimaryQuota": "Cuota del motor principal",
     "kpiCacheHit": "Tasa de acierto de caché",
     "kpiAvgTtft": "TTFT prom. {{ms}}ms",
+    "kpiCacheTokens": "Lectura {{read}} · Escritura {{write}}",
     "kpiResetIn": "Reinicia {{time}}",
     "kpiNoQuota": "Sin telemetría de cuota",
     "chartTitle": "Tendencia de tokens (Entrada / Salida / Lectura de caché)",
@@ -951,7 +952,12 @@
     "hexignoreActive": ".hexignore activo ({{count}} reglas)",
     "hexignoreAbsent": "Sin .hexignore (escudo integrado activo)",
     "hexignoreErrorTitle": "Error de cierre seguro en .hexignore",
-    "hexignoreErrorHint": "La lectura de archivos e inyección de instrucciones están bloqueadas hasta corregir .hexignore."
+    "hexignoreErrorHint": "La lectura de archivos e inyección de instrucciones están bloqueadas hasta corregir .hexignore.",
+    "cacheTitle": "Caché de prompts",
+    "cacheHitRate": "Tasa de acierto",
+    "cacheReadWrite": "Lectura {{read}} · Escritura {{write}}",
+    "cacheReadOnly": "Lectura {{read}}",
+    "cacheRegressionHint": "La caché de prefijo falló pese a reglas sin cambios; revisa ediciones recientes o el TTL del proveedor."
   },
   "ctx": {
     "openInIde": "Abrir en IDE derecho",
