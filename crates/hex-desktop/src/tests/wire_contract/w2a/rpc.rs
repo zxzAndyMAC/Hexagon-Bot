@@ -685,6 +685,8 @@ async fn harness_scopes_and_bot_bindings() -> Test {
         max_rss_bytes: SafeU64::MAX,
         spawn_count: 0.into(),
         secret_refs: vec![descriptor.clone()],
+        lazy_search_active: false,
+        exposed_schema_bytes: None,
     };
     query_pair(
         Q::ListMcpServers {

@@ -100,6 +100,8 @@ impl Registration {
             scale_to_zero_remaining_ms: None,
             observed_rss_bytes: SafeU64::ZERO,
             spawn_count: SafeU64::ZERO,
+            lazy_search_active: false,
+            exposed_schema_bytes: None,
             ..self.summary
         }
     }

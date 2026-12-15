@@ -7,8 +7,9 @@ use specta::Type;
 use crate::cua_browser::{CuaRunSnapshot, CuaRunState, ElementAnnotation};
 use crate::harness_mcp::AutonomyTier;
 use crate::primitives::{
-    BackendId, BotId, ErrorCode, ExecutionHostId, GroupId, ProcessCleanupStatus, ProposedPlanId,
-    ProtocolError, SafeU64, SessionId, Sha256Hex, ToolApprovalId, TurnId, WorkspaceScopeId,
+    AttachmentToken, BackendId, BotId, ErrorCode, ExecutionHostId, GroupId, ProcessCleanupStatus,
+    ProposedPlanId, ProtocolError, SafeU64, SessionId, Sha256Hex, ToolApprovalId, TurnId,
+    WorkspaceScopeId,
 };
 
 /// Algebraic target of a [`SessionSummary`] (eliminates empty or dual-target invalid states).
@@ -208,6 +209,78 @@ pub enum ToolApprovalResolution {
     Rejected,
 }
 
+/// Maximum UTF-8 byte length permitted for [`ToolReceiptPayload::Approval`] `guardian_risk_note`.
+pub const MAX_GUARDIAN_RISK_NOTE_BYTES: usize = 512;
+
+/// Outcome produced by deterministic rules or the bounded pre-warmed AI Guardian classifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardianVerdictKind {
+    AllowLowRisk,
+    EscalateNeedsYou,
+    DenyPolicy,
+}
+
+/// Provenance of a tool approval classification (NEVER fabricates human authorization).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardianReviewSource {
+    DeterministicRule,
+    PrewarmedGuardian,
+    FailClosedFallback,
+}
+
+/// Maximum UTF-8 byte length permitted for `SessionDraft.text` / `SaveSessionDraft.text` (`32 KiB`).
+pub const MAX_SESSION_DRAFT_TEXT_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 byte length permitted for `SessionDraft.stashed_text` / `SaveSessionDraft.stashed_text` (`32 KiB`).
+pub const MAX_SESSION_DRAFT_STASHED_BYTES: usize = 32 * 1024;
+/// Combined UTF-8 budget for `text + stashed_text` (`48 KiB`), leaving `>= 8 KiB` for up to 8 attachments & UDS framing.
+pub const MAX_SESSION_DRAFT_COMBINED_BYTES: usize = 48 * 1024;
+/// Maximum total attachments (`attachment_tokens + retained_attachment_ids`) persisted per session draft (`8`).
+pub const MAX_SESSION_DRAFT_ATTACHMENTS: usize = 8;
+/// Maximum UTF-8 byte length permitted for each `SaveSessionDraft.attachment_tokens` entry (`128` B).
+pub const MAX_SESSION_DRAFT_TOKEN_BYTES: usize = 128;
+
+/// Persisted content-addressed draft attachment with transparent disk-liveness state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SessionDraftAttachment {
+    /// Content-addressed SHA-256 hex digest under `<v2_root>/attachments/<attachment_id>`.
+    pub attachment_id: String,
+    pub asset_kind: AttachmentKind,
+    pub display_name: String,
+    pub mime_type: String,
+    pub byte_len: SafeU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_hash: Option<Sha256Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_file_count: Option<u32>,
+    #[serde(default)]
+    pub folder_truncated: bool,
+    /// `true` when daemon `O_NOFOLLOW` `fstatat` detects the backing blob is missing or size-mismatched.
+    #[serde(default)]
+    pub missing: bool,
+    /// Ephemeral session-bound token re-minted on `GetSessionDraft` when `!missing`, allowing
+    /// `SendMessage` to redeem via `attachment_tokens` without relaxing the inbound `StagedAsset` ban.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resend_token: Option<AttachmentToken>,
+}
+
+/// Durable per-session composer draft persisted in daemon SQLite (`session_drafts`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SessionDraft {
+    pub session_id: SessionId,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stashed_text: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<SessionDraftAttachment>,
+    pub updated_at_ms: SafeU64,
+}
+
 /// Structured harness tool execution payload rendered inline in View 1 timeline cards (D36-3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -259,6 +332,12 @@ pub enum ToolReceiptPayload {
         requires_host_approval_receipt: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolution: Option<ToolApprovalResolution>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guardian_verdict: Option<GuardianVerdictKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guardian_source: Option<GuardianReviewSource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guardian_risk_note: Option<String>,
     },
 }
 

@@ -93,6 +93,9 @@ impl ApprovalBroker {
                 tier: spec.tier,
                 requires_host_approval_receipt: spec.requires_host_approval_receipt,
                 resolution: None,
+                guardian_verdict: None,
+                guardian_source: None,
+                guardian_risk_note: None,
             }),
         };
         let (tx, rx) = mpsc::sync_channel(1);
@@ -257,6 +260,9 @@ impl ApprovalBroker {
                         tier,
                         requires_host_approval_receipt: db_req_host,
                         resolution: Some(res),
+                        guardian_verdict: None,
+                        guardian_source: None,
+                        guardian_risk_note: None,
                     }),
                 };
                 let _ = active.publish_tool(db, receipt, None);

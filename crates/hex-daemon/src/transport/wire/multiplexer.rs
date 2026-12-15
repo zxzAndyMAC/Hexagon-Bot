@@ -344,6 +344,8 @@ impl Registration {
             max_rss_bytes: spec.map_or(safe(self.server.rss_limit)?, |s| s.max_rss_bytes),
             spawn_count: safe(spawns)?,
             secret_refs: self.reference.clone().into_iter().collect(),
+            lazy_search_active: false,
+            exposed_schema_bytes: None,
         })
     }
 }

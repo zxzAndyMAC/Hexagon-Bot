@@ -41,7 +41,8 @@ pub fn probe(frame: &ClientFrame) -> bool {
 }
 
 // W33A §1.3: SteerTurn & RevertTurnHunk MUST NOT enter execution() (30s slow lane);
-// they stay on the 10s zero-blocking control bucket alongside CancelTurn & RevertTurnCheckpoint.
+// W33B §1.4: GetSessionDraft & SaveSessionDraft MUST NOT enter execution() (30s slow lane);
+// they stay on the 10s zero-blocking read/control bucket (`wire::LIMIT`).
 pub fn execution(frame: &ClientFrame) -> bool {
     use CommandRequest::*;
     probe(frame)
@@ -1082,5 +1083,452 @@ mod w33a_tests {
         assert!(pair::command(&revert_req, &revert_ok));
         assert!(!pair::command(&revert_req, &revert_bad_sha));
         assert!(!pair::command(&revert_req, &revert_wrong_hunk));
+    }
+}
+
+#[cfg(test)]
+mod w33b_tests {
+    use super::{Lane, execution, renderer_command, reply_budget};
+    use crate::{pair, wire};
+    use hex_protocol::{
+        AttachmentKind, AttachmentToken, ClientFrame, CommandRequest, CommandResponse, ErrorCode,
+        MAX_SESSION_DRAFT_ATTACHMENTS, MAX_SESSION_DRAFT_COMBINED_BYTES,
+        MAX_SESSION_DRAFT_STASHED_BYTES, MAX_SESSION_DRAFT_TEXT_BYTES,
+        MAX_SESSION_DRAFT_TOKEN_BYTES, QueryRequest, QueryResponse, RequestId, SafeU64,
+        SessionDraft, SessionDraftAttachment, SessionId, Sha256Hex,
+    };
+
+    fn v7_session() -> SessionId {
+        SessionId::new(uuid::Uuid::now_v7().to_string())
+    }
+
+    fn sha_hex(ch: char) -> String {
+        std::iter::repeat_n(ch, 64).collect()
+    }
+
+    fn query_frame(query: QueryRequest) -> ClientFrame {
+        ClientFrame::Query {
+            request_id: RequestId::new("req-w33b-q"),
+            query,
+        }
+    }
+
+    fn cmd_frame(command: CommandRequest) -> ClientFrame {
+        ClientFrame::Command {
+            request_id: RequestId::new("req-w33b-c"),
+            command,
+        }
+    }
+
+    #[test]
+    fn w33b_session_draft_rpcs_stay_in_10s_bucket() {
+        let sid = v7_session();
+        let get = query_frame(QueryRequest::GetSessionDraft {
+            session_id: sid.clone(),
+        });
+        let save = cmd_frame(CommandRequest::SaveSessionDraft {
+            session_id: sid,
+            text: "Draft content".into(),
+            attachment_tokens: Vec::new(),
+            retained_attachment_ids: Vec::new(),
+            stashed_text: None,
+        });
+
+        assert!(!execution(&get));
+        assert_eq!(reply_budget(&get), wire::LIMIT);
+        assert!(!execution(&save));
+        assert_eq!(reply_budget(&save), wire::LIMIT);
+    }
+
+    #[test]
+    fn w33b_get_session_draft_validation_enforces_uuidv7() {
+        let valid = query_frame(QueryRequest::GetSessionDraft {
+            session_id: v7_session(),
+        });
+        assert!(Lane::Query.validate(&valid).is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "not-a-uuidv7",
+            "550e8400-e29b-41d4-a716-446655440000", // UUIDv4
+            "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01\0",
+        ] {
+            let frame = query_frame(QueryRequest::GetSessionDraft {
+                session_id: SessionId::new(bad),
+            });
+            assert!(
+                matches!(
+                    Lane::Query.validate(&frame),
+                    Err(ref err) if err.code == ErrorCode::InvalidFrame
+                ),
+                "expected invalid session_id `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn w33b_save_session_draft_validation_accepts_valid_and_rejects_invalid() {
+        let sid = v7_session();
+        let sha_a = sha_hex('a');
+
+        // Valid cases: clear draft, multiline/CRLF/tab text, 48 KiB combined boundary, 8 attachments, 128 B token.
+        let valid_cases = [
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: String::new(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: None,
+            },
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "Line 1\r\n\tLine 2\nDone".into(),
+                attachment_tokens: vec![AttachmentToken::new("t".repeat(MAX_SESSION_DRAFT_TOKEN_BYTES))],
+                retained_attachment_ids: vec![sha_a.clone()],
+                stashed_text: Some("Stashed\tline\r\n2".into()),
+            },
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "x".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
+                attachment_tokens: (0..4)
+                    .map(|i| AttachmentToken::new(format!("tok_{i}")))
+                    .collect(),
+                retained_attachment_ids: (0..4).map(|i| format!("{i:064x}")).collect(),
+                stashed_text: Some(
+                    "y".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES),
+                ),
+            },
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: String::new(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: Some("z".repeat(MAX_SESSION_DRAFT_STASHED_BYTES)),
+            },
+        ];
+        for ok_cmd in &valid_cases {
+            assert!(renderer_command(ok_cmd).is_ok());
+            assert!(Lane::Command.validate(&cmd_frame(ok_cmd.clone())).is_ok());
+        }
+
+        // Invalid cases: non-UUIDv7, > 32 KiB text, > 32 KiB stashed, > 48 KiB combined,
+        // NUL/C0/DEL control chars, > 8 total attachments, bad SHA-256, bad tokens.
+        let invalid_cases = [
+            // Non-UUIDv7 session_id
+            CommandRequest::SaveSessionDraft {
+                session_id: SessionId::new("legacy-id"),
+                text: "ok".into(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: None,
+            },
+            // UUIDv4 session_id
+            CommandRequest::SaveSessionDraft {
+                session_id: SessionId::new("550e8400-e29b-41d4-a716-446655440000"),
+                text: "ok".into(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: None,
+            },
+            // text > 32 KiB
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "x".repeat(MAX_SESSION_DRAFT_TEXT_BYTES + 1),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: None,
+            },
+            // stashed_text > 32 KiB
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: String::new(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: Some("y".repeat(MAX_SESSION_DRAFT_STASHED_BYTES + 1)),
+            },
+            // Combined text (32 KiB) + stashed_text (16 KiB + 1) > 48 KiB
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "x".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: Some(
+                    "y".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES + 1),
+                ),
+            },
+            // NUL byte in text
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "hello\0world".into(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: None,
+            },
+            // Illegal C0 ESC in text
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "hello\x1bworld".into(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: None,
+            },
+            // DEL in stashed_text
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "ok".into(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: Some("stash\x7fbad".into()),
+            },
+            // NUL in stashed_text
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "ok".into(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: Vec::new(),
+                stashed_text: Some("stash\0bad".into()),
+            },
+            // Total attachments > 8 (5 tokens + 4 retained = 9)
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "ok".into(),
+                attachment_tokens: (0..5)
+                    .map(|i| AttachmentToken::new(format!("tok_{i}")))
+                    .collect(),
+                retained_attachment_ids: (0..4).map(|i| format!("{i:064x}")).collect(),
+                stashed_text: None,
+            },
+            // Retained attachment ID not 64-char lowercase hex (uppercase)
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "ok".into(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: vec![sha_hex('A')],
+                stashed_text: None,
+            },
+            // Retained attachment ID path traversal
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "ok".into(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: vec!["../etc/passwd".into()],
+                stashed_text: None,
+            },
+            // Retained attachment ID wrong length (63 chars)
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "ok".into(),
+                attachment_tokens: Vec::new(),
+                retained_attachment_ids: vec!["a".repeat(63)],
+                stashed_text: None,
+            },
+            // Blank attachment token
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "ok".into(),
+                attachment_tokens: vec![AttachmentToken::new("   ")],
+                retained_attachment_ids: Vec::new(),
+                stashed_text: None,
+            },
+            // Overlong attachment token (> 128 B)
+            CommandRequest::SaveSessionDraft {
+                session_id: sid.clone(),
+                text: "ok".into(),
+                attachment_tokens: vec![AttachmentToken::new(
+                    "t".repeat(MAX_SESSION_DRAFT_TOKEN_BYTES + 1),
+                )],
+                retained_attachment_ids: Vec::new(),
+                stashed_text: None,
+            },
+            // Control char in attachment token
+            CommandRequest::SaveSessionDraft {
+                session_id: sid,
+                text: "ok".into(),
+                attachment_tokens: vec![AttachmentToken::new("tok\nbad")],
+                retained_attachment_ids: Vec::new(),
+                stashed_text: None,
+            },
+        ];
+
+        for bad in &invalid_cases {
+            assert!(
+                matches!(
+                    renderer_command(bad),
+                    Err(ref err) if err.code == ErrorCode::InvalidFrame
+                ),
+                "expected SaveSessionDraft case {bad:?} to be rejected"
+            );
+            assert!(matches!(
+                Lane::Command.validate(&cmd_frame(bad.clone())),
+                Err(ref err) if err.code == ErrorCode::InvalidFrame
+            ));
+        }
+    }
+
+    #[test]
+    fn w33b_session_draft_rpc_pairing_enforces_invariants() {
+        let sid = v7_session();
+        let other_sid = v7_session();
+        let sha_a = sha_hex('a');
+        let sha_b = sha_hex('b');
+
+        let get_req = QueryRequest::GetSessionDraft {
+            session_id: sid.clone(),
+        };
+        assert!(pair::query(&get_req, &QueryResponse::SessionDraft { draft: None }));
+
+        let valid_att = SessionDraftAttachment {
+            attachment_id: sha_a.clone(),
+            asset_kind: AttachmentKind::Image,
+            display_name: "mockup.png".into(),
+            mime_type: "image/png".into(),
+            byte_len: SafeU64::from_u32(2_048),
+            width: Some(800),
+            height: Some(600),
+            preview_hash: Some(Sha256Hex::new(sha_b.clone())),
+            folder_file_count: None,
+            folder_truncated: false,
+            missing: false,
+            resend_token: Some(AttachmentToken::new("tok_resend_01")),
+        };
+        let missing_att = SessionDraftAttachment {
+            attachment_id: sha_b,
+            asset_kind: AttachmentKind::Document,
+            display_name: "notes.md".into(),
+            mime_type: "text/markdown".into(),
+            byte_len: SafeU64::from_u32(512),
+            width: None,
+            height: None,
+            preview_hash: None,
+            folder_file_count: None,
+            folder_truncated: false,
+            missing: true,
+            resend_token: None,
+        };
+        let valid_draft = SessionDraft {
+            session_id: sid.clone(),
+            text: "Draft text".into(),
+            stashed_text: Some("Stashed".into()),
+            attachments: vec![valid_att.clone(), missing_att],
+            updated_at_ms: SafeU64::from_u32(100),
+        };
+        assert!(pair::query(
+            &get_req,
+            &QueryResponse::SessionDraft {
+                draft: Some(valid_draft.clone()),
+            },
+        ));
+
+        // Wrong session_id rejected
+        let mut wrong_sid_draft = valid_draft.clone();
+        wrong_sid_draft.session_id = other_sid.clone();
+        assert!(!pair::query(
+            &get_req,
+            &QueryResponse::SessionDraft {
+                draft: Some(wrong_sid_draft),
+            },
+        ));
+
+        // Missing attachment with resend_token rejected (invariant violation)
+        let mut bad_missing_draft = valid_draft.clone();
+        bad_missing_draft.attachments[1].resend_token =
+            Some(AttachmentToken::new("forged_resend_tok"));
+        assert!(!pair::query(
+            &get_req,
+            &QueryResponse::SessionDraft {
+                draft: Some(bad_missing_draft),
+            },
+        ));
+
+        // Bad attachment SHA rejected
+        let mut bad_sha_draft = valid_draft.clone();
+        bad_sha_draft.attachments[0].attachment_id = "../escape".into();
+        assert!(!pair::query(
+            &get_req,
+            &QueryResponse::SessionDraft {
+                draft: Some(bad_sha_draft),
+            },
+        ));
+
+        // Combined > 48 KiB in response rejected
+        let mut oversized_draft = valid_draft;
+        oversized_draft.text = "a".repeat(MAX_SESSION_DRAFT_TEXT_BYTES);
+        oversized_draft.stashed_text = Some(
+            "b".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES + 1),
+        );
+        assert!(!pair::query(
+            &get_req,
+            &QueryResponse::SessionDraft {
+                draft: Some(oversized_draft),
+            },
+        ));
+
+        // SaveSessionDraft <-> SessionDraftSaved pairing
+        let save_req = CommandRequest::SaveSessionDraft {
+            session_id: sid.clone(),
+            text: "Keep me".into(),
+            attachment_tokens: vec![AttachmentToken::new("tok_1")],
+            retained_attachment_ids: vec![sha_a],
+            stashed_text: None,
+        };
+        let save_ok = CommandResponse::SessionDraftSaved {
+            session_id: sid.clone(),
+            updated_at_ms: SafeU64::from_u32(200),
+            attachment_count: 2,
+            cleared: false,
+        };
+        let save_deduped = CommandResponse::SessionDraftSaved {
+            session_id: sid.clone(),
+            updated_at_ms: SafeU64::from_u32(200),
+            attachment_count: 1,
+            cleared: false,
+        };
+        let save_wrong_sid = CommandResponse::SessionDraftSaved {
+            session_id: other_sid,
+            updated_at_ms: SafeU64::from_u32(200),
+            attachment_count: 2,
+            cleared: false,
+        };
+        let save_false_cleared = CommandResponse::SessionDraftSaved {
+            session_id: sid.clone(),
+            updated_at_ms: SafeU64::from_u32(200),
+            attachment_count: 0,
+            cleared: true,
+        };
+        let save_too_many = CommandResponse::SessionDraftSaved {
+            session_id: sid.clone(),
+            updated_at_ms: SafeU64::from_u32(200),
+            attachment_count: (MAX_SESSION_DRAFT_ATTACHMENTS as u32) + 1,
+            cleared: false,
+        };
+        assert!(pair::command(&save_req, &save_ok));
+        assert!(pair::command(&save_req, &save_deduped));
+        assert!(!pair::command(&save_req, &save_wrong_sid));
+        assert!(!pair::command(&save_req, &save_false_cleared));
+        assert!(!pair::command(&save_req, &save_too_many));
+
+        // Clear draft requires cleared == true and attachment_count == 0
+        let clear_req = CommandRequest::SaveSessionDraft {
+            session_id: sid.clone(),
+            text: String::new(),
+            attachment_tokens: Vec::new(),
+            retained_attachment_ids: Vec::new(),
+            stashed_text: Some(String::new()),
+        };
+        let clear_ok = CommandResponse::SessionDraftSaved {
+            session_id: sid.clone(),
+            updated_at_ms: SafeU64::from_u32(201),
+            attachment_count: 0,
+            cleared: true,
+        };
+        let clear_not_cleared = CommandResponse::SessionDraftSaved {
+            session_id: sid,
+            updated_at_ms: SafeU64::from_u32(201),
+            attachment_count: 0,
+            cleared: false,
+        };
+        assert!(pair::command(&clear_req, &clear_ok));
+        assert!(!pair::command(&clear_req, &clear_not_cleared));
     }
 }

@@ -110,6 +110,10 @@ pub struct McpServerSummary {
     pub max_rss_bytes: SafeU64,
     pub spawn_count: SafeU64,
     pub secret_refs: Vec<SecretRefDescriptor>,
+    #[serde(default)]
+    pub lazy_search_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposed_schema_bytes: Option<SafeU64>,
 }
 
 /// Host lifecycle control command for a centrally multiplexed MCP server slot.

@@ -526,6 +526,7 @@ impl Kernel {
             Q::SearchHistory { .. } => history_search::query(self, s, q),
             Q::ExportSessionMarkdown { .. } => session_ops::query(self, s, q),
             Q::GetWorkspaceContextPolicy { .. } => workspace_policy::query(self, s, q),
+            Q::GetSessionDraft { .. } => Err(Error::Rpc(ErrorCode::Unsupported)),
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
@@ -539,6 +540,7 @@ impl Kernel {
             | C::EditAndRegenerate { .. }
             | C::RetryLastTurn { .. }
             | C::DeleteSession { .. } => return session_ops::command(self, s, c),
+            C::SaveSessionDraft { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
             C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }
@@ -851,6 +853,7 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | C::DeleteSession { session_id }
                 | C::SteerTurn { session_id, .. }
                 | C::RevertTurnHunk { session_id, .. }
+                | C::SaveSessionDraft { session_id, .. }
                 | C::EmergencyStopCua {
                     session_id: Some(session_id),
                 },
@@ -865,6 +868,7 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | Q::GetTurnDiff { session_id, .. }
                 | Q::ExportSessionMarkdown { session_id, .. }
                 | Q::GetWorkspaceContextPolicy { session_id }
+                | Q::GetSessionDraft { session_id }
                 | Q::SearchHistory {
                     session_id: Some(session_id),
                     ..

@@ -52,9 +52,9 @@ use crate::scm_github::{
 use crate::search_policy::{HistorySearchHit, WorkspaceContextPolicySnapshot};
 use crate::session::{
     CanonicalSessionSnapshot, ContextUsage, DiffAnnotationRef, MessageAttachment,
-    MidTurnSwitchPolicy, ProposedPlanCard, ReplyReference, ReplyTarget, SessionPermissionMode,
-    SessionSummary, SessionTarget, SteerDisposition, StreamDeltaEvent, ToolApprovalResolution,
-    TurnDiffSnapshot, WorkspaceScope,
+    MidTurnSwitchPolicy, ProposedPlanCard, ReplyReference, ReplyTarget, SessionDraft,
+    SessionPermissionMode, SessionSummary, SessionTarget, SteerDisposition, StreamDeltaEvent,
+    ToolApprovalResolution, TurnDiffSnapshot, WorkspaceScope,
 };
 use crate::settings::{AppSettings, AppSettingsPatch, OptionalStringPatch};
 use crate::upgrade_recovery::{
@@ -308,6 +308,11 @@ pub enum QueryRequest {
     GetWorkspaceContextPolicy {
         session_id: SessionId,
     },
+
+    // Wave 3.3B (2D): Daemon SQLite per-session composer draft hydration
+    GetSessionDraft {
+        session_id: SessionId,
+    },
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -505,6 +510,11 @@ pub enum QueryResponse {
     },
     WorkspaceContextPolicy {
         policy: WorkspaceContextPolicySnapshot,
+    },
+
+    // Wave 3.3B Query Responses
+    SessionDraft {
+        draft: Option<SessionDraft>,
     },
 }
 
@@ -1233,6 +1243,21 @@ pub enum CommandRequest {
         hunk_index: u32,
         expected_sha256: Sha256Hex,
     },
+
+    // Wave 3.3B (2D): Idempotent upsert/clear of daemon SQLite per-session composer draft
+    SaveSessionDraft {
+        session_id: SessionId,
+        text: String,
+        /// Newly staged one-time tokens from host private media upload (`AssetStore`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachment_tokens: Vec<AttachmentToken>,
+        /// Previously persisted `attachment_id`s already owned by THIS session's draft that remain kept.
+        /// Daemon rejects any hash not already recorded on this session's draft (anti-oracle invariant).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retained_attachment_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stashed_text: Option<String>,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -1607,6 +1632,16 @@ pub enum CommandResponse {
         hunk_index: u32,
         new_sha256: Sha256Hex,
         reverted_at_ms: SafeU64,
+    },
+
+    // Wave 3.3B Command Responses
+    SessionDraftSaved {
+        session_id: SessionId,
+        updated_at_ms: SafeU64,
+        attachment_count: u32,
+        /// `true` when empty text + empty stashed_text + 0 attachments deleted the SQLite draft row.
+        #[serde(default)]
+        cleared: bool,
     },
 }
 
