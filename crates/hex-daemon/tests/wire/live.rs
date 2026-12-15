@@ -2168,6 +2168,15 @@ fn revision_quota_expires_during_continuous_ping() -> Test {
     d.stop()
 }
 
+#[track_caller]
+fn assert_speed(actual: f64, expected: f64) {
+    // JSON round-tripping can shift the calculated speed by one ULP.
+    assert!(
+        actual.is_finite() && expected.is_finite() && (actual - expected).abs() <= 1e-9,
+        "expected {expected} tok/s, got {actual} tok/s"
+    );
+}
+
 #[test]
 fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() -> Test {
     let h = tempfile::tempdir()?;
@@ -2204,13 +2213,13 @@ fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() 
     assert!(t > 0);
     assert_eq!(before.total_output_tokens.get(), 4);
     let speed = 4000. / t as f64;
-    assert_eq!(
+    assert_speed(
         before
             .live_tok_per_sec_sparkline
             .iter()
             .copied()
             .sum::<f64>(),
-        speed
+        speed,
     );
     let root = h.path().join(".hexagon/v2");
     let db = rusqlite::Connection::open(root.join("db/main.sqlite"))?;
@@ -2272,9 +2281,9 @@ fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() 
         (30, 16, 6, 2)
     );
     assert_eq!(k.live_tok_per_sec, 0.);
-    assert_eq!(
+    assert_speed(
         k.live_tok_per_sec_sparkline.iter().copied().sum::<f64>(),
-        speed
+        speed,
     );
     assert_eq!(k.total_active_generation_ms.get(), t);
     assert_eq!(
@@ -2334,7 +2343,10 @@ fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() 
         1
     );
     let mut c = d.client()?;
-    assert_eq!(totals(&mut c)?.live_tok_per_sec_sparkline, vec![30., speed]);
+    let sparkline = totals(&mut c)?.live_tok_per_sec_sparkline;
+    assert_eq!(sparkline.len(), 2);
+    assert_eq!(sparkline[0], 30.);
+    assert_speed(sparkline[1], speed);
     let ledger = hex_daemon::telemetry_store::Telemetry::open(&root.join("run"))?;
     let request = uuid::Uuid::parse_str(&request)?;
     for expected in [true, false] {
@@ -2357,7 +2369,9 @@ fn revision_retire_every_retry_and_restore_missing_copy_without_erasing_cache() 
         let revised = totals(&mut c)?;
         assert_eq!(revised.total_output_tokens.get(), 19);
         assert_eq!(revised.live_tok_per_sec, 0.);
-        assert_eq!(revised.live_tok_per_sec_sparkline, vec![30., speed]);
+        assert_eq!(revised.live_tok_per_sec_sparkline.len(), 2);
+        assert_eq!(revised.live_tok_per_sec_sparkline[0], 30.);
+        assert_speed(revised.live_tok_per_sec_sparkline[1], speed);
     }
     drop((accounting, ledger));
     d.stop()
