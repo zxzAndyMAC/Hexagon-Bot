@@ -1,4 +1,4 @@
-# Hexagon `zero-base/v2` Locked Decisions (D01–D22)
+# Hexagon `zero-base/v2` Locked Decisions (D01–D31)
 
 - **D01 Zero-Base Isolation**: All work lives on `zero-base/v2`; `main` (`00455b24`) & legacy branches stay untouched.
 - **D02 Codebase-as-Memory**: Strip `.scratch/`, `docs/` (except 6 tracked UI specs in `docs/design/spec/`), `notes/`; trim `AGENTS.md`/`README*.md` to UI pointers only. Lock architecture in Rust types, Cargo DAG (`scripts/check-workspace-dag.py`), `specta` TS codegen, and `[workspace.lints]`.
@@ -20,3 +20,11 @@
 - **D20 Runtime Debug Logging Toggle & Redacted Diagnostics (2026-12-14)**: Dynamic zero-restart ON/OFF toggle (`tracing_subscriber::reload::Handle` + `HEX_DEBUG=1`); structured JSONL partitioned under `~/.hexagon/v2/logs/{global,workspaces/<workspace_scope_id>}/` keyed by `(session_id, turn_id, attempt_epoch, bot_id, backend_id, seq)`; rolling cap `<=50 MB` / 7 files; mandatory fail-closed `SecretRedactor` + 1-click export redacted bundle / clear by workspace / clear all / open logs.
 - **D21 High-Frequency Zero-Loss Self-Updater & Session Auto-Recovery (2026-12-14)**: Signed incremental updates (Ed25519, Stable/Beta/Nightly); two-stage `Launcher -> Trial (health gate) -> Commit` with pre-migration SQLite+WAL+SHM SHA-256 snapshot (`~/.hexagon/v2/snapshots/` + `run/upgrade-state.json`) and instant rollback on startup failure; UI-only updates reconnect to live `hex-daemon` via UDS `since_seq` with zero interruption; full daemon restarts run Graceful Drain + atomic SQLite `ResumeCheckpoint` auto-resuming safe/idempotent tasks (`max_recovery_attempts=3`) while fail-closed highlighting `OutcomeUnknown` / `PendingHumanApproval` for 1-click resume.
 - **D22 GUI Debugging via Codex `computer_use` (2026-12-14)**: Real-machine macOS GUI/Demo debugging exclusively uses Codex built-in `computer_use` / `browser_use` (`Codex Computer Use.app`), strictly forbidding Orca `cua-driver`.
+- **D23 Desktop Build & Dev-Run Checkpoint**: macOS `arm64` binary `codesign --verify` + D08/`nice -n 15` isolated dev-server & managed-daemon clean-exit verification (`crates/hex-desktop/W1W-SCOPE-RECHECK.md`).
+- **D24 W1 UX Polish (6 P0 + 5 P1)**: Codex/Claude ergonomics, 7-locale i18n parity, and Radix Popover focus fix (`e2939b17`).
+- **D25 Gated One-Shot Live Probes**: `live::tests::d25::{llm,cli}` stay `#[ignore]` and require explicit `HEX_TEST_LIVE_LLM=1`/`HEX_TEST_LIVE_CLI=1`, constant greeting, and `SecretRedactor` metrics; forbidden in default gates (`crates/hex-agent/W15-LIVE.md`, `d25.rs`).
+- **D26–D27**: No standalone D26/D27 record in tracked repository files or git history.
+- **D28 Wave 3 Protocol & `ProjectEntry` Surface**: Explicitly approves `ProjectEntry` + CRUD (`List/Add/Update/RemoveProject`, typed ID/kind/responses) alongside 7 Wave 3 protocol families (`b5c76825`/`cf8942da`, `crates/hex-protocol/src/tests.rs`).
+- **D29 Workbench Refinement, `ReplyReference` & Safe IDE File RPCs**: 5-tab right workbench (`a95fed56`), D29-6 `ReplyReference` (`<=240` UTF-8 chars), and D29-8 session-scoped `List/Read/WriteWorkspaceFile` with `O_NOFOLLOW` + 48 KiB read cap (`978c7130`/`f43b1d17`, hardened in `ef2e23df`).
+- **D30 Wave 3 Web Prototype Polish**: Isolated web prototype polish items 1–7 on `w3/web-prototype` (`1a87cb94`).
+- **D31**: No standalone D31 record in tracked repository files or git history; Wave 3 Stage 3.0 gap/seam closure (`ef2e23df`, `4d14755b`) and authorized `hex-desktop` `ring = "0.17"` (`1036ac18`, `DepositCredential` AEAD) are anchored in `INT-W3-GAP-SEAM`.
