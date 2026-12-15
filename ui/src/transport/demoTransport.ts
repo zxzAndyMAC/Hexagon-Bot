@@ -3167,12 +3167,44 @@ export class DemoTransport implements HexClient {
           }
         }
         if (req.stage === 'begin_quiesce') {
+          if (wt.lifecycle.kind !== 'active') {
+            throw new ProtocolErrorException({
+              code: 'conflict',
+              message: `Worktree ${wt.worktree_id} must be active before begin_quiesce (current: ${wt.lifecycle.kind})`,
+              retryable: false,
+              recovery_action: { kind: 'none' },
+            })
+          }
           wt.lifecycle = { kind: 'quiescing' }
         } else if (req.stage === 'abort_quiesce') {
+          if (wt.lifecycle.kind !== 'quiescing') {
+            throw new ProtocolErrorException({
+              code: 'conflict',
+              message: `Worktree ${wt.worktree_id} must be quiescing before abort_quiesce (current: ${wt.lifecycle.kind})`,
+              retryable: false,
+              recovery_action: { kind: 'none' },
+            })
+          }
           wt.lifecycle = { kind: 'active' }
         } else if (req.stage === 'tombstone_to_trash') {
+          if (wt.lifecycle.kind !== 'quiescing') {
+            throw new ProtocolErrorException({
+              code: 'conflict',
+              message: `Worktree ${wt.worktree_id} must be quiescing before tombstone_to_trash (current: ${wt.lifecycle.kind})`,
+              retryable: false,
+              recovery_action: { kind: 'none' },
+            })
+          }
           wt.lifecycle = { kind: 'tombstoned_in_trash', tombstoned_at_ms: ts }
         } else {
+          if (wt.lifecycle.kind !== 'tombstoned_in_trash' && wt.lifecycle.kind !== 'reaped') {
+            throw new ProtocolErrorException({
+              code: 'conflict',
+              message: `Worktree ${wt.worktree_id} must be tombstoned_in_trash or reaped before complete_reap (current: ${wt.lifecycle.kind})`,
+              retryable: false,
+              recovery_action: { kind: 'none' },
+            })
+          }
           wt.lifecycle = { kind: 'reaped', reaped_at_ms: ts }
           this.worktrees = this.worktrees.filter((w) => w.worktree_id !== wt.worktree_id)
         }

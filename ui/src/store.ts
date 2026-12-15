@@ -277,6 +277,8 @@ export interface AppState extends ThemeSlice {
   browserDevToolsOpen: boolean
   browserUrl: string
   browserSessionId: SessionId | null
+  browserAttemptGen: number
+  browserClosingPending: boolean
   browserLifecycle: BrowserSessionLifecycleState
   browserFrame: BrowserFrameSummary | null
   browserFrameBlobUrl: string | null
@@ -289,6 +291,7 @@ export interface AppState extends ThemeSlice {
 
   // D16/D18 Git Worktree, GitHub PR & SCM Hooks state
   worktreesByScope: Record<WorkspaceScopeId, WorktreeSummary[]>
+  reclaimingWorktreeIds: Record<string, boolean>
   worktreeReclaimNotice: {
     workspaceScopeId: WorkspaceScopeId
     worktreeId: WorktreeId
@@ -404,7 +407,7 @@ export interface AppState extends ThemeSlice {
   setBrowserUrl: (url: string) => void
   setSidecarTab: (tab: 'browser' | 'git') => void
   openBrowserSession: (sessionId: SessionId, viewport?: BrowserViewport | null) => Promise<void>
-  closeBrowserSession: (sessionId?: SessionId | null) => Promise<void>
+  closeBrowserSession: (sessionId?: SessionId | null, expectedGen?: number | null) => Promise<void>
   navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<void>
   captureBrowserFrame: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
   fetchBrowserFrameBlob: (sessionId: SessionId, frame: BrowserFrameSummary) => Promise<string | null>
@@ -432,7 +435,7 @@ export interface AppState extends ThemeSlice {
   reclaimManagedWorktree: (
     worktreeId: WorktreeId,
     workspaceScopeId: WorkspaceScopeId,
-    stage: WorktreeReclaimStage,
+    stage?: WorktreeReclaimStage,
   ) => Promise<WorktreeReclaimOutcome | null>
   clearWorktreeReclaimNotice: () => void
   fetchGitHubSummary: (
@@ -578,8 +581,39 @@ let browserOpenGen = 0
 let browserOpGen = 0
 let browserFrameFetchToken = 0
 let activeBrowserFrameFetchKey: string | null = null
+let loadedBrowserFrameKey: string | null = null
 const MAX_BROWSER_FRAME_TOTAL_BYTES = 16 * 1024 * 1024
 const ERROR_TOAST_DURATION_MS = 4000
+
+type BrowserCloseOutcome =
+  | 'pending'
+  | 'confirmed'
+  | 'not_closed_preemptive'
+  | 'unknown'
+  | 'quarantined'
+
+interface BrowserAttempt {
+  gen: number
+  sessionId: SessionId
+  client: HexClient
+  openRpcDispatched: boolean
+  openSettled: boolean
+  openSucceeded: boolean
+  openErrorCode: string | null
+  closeRequested: boolean
+  closeOutcome: BrowserCloseOutcome
+  observedConfirmedCleanup: boolean
+  observedQuarantined: boolean
+  finalCloseState: BrowserSessionLifecycleState
+  openPromise: Promise<void> | null
+  closePromise: Promise<void> | null
+  teardownPromise: Promise<void> | null
+  sub: StreamSubscriptionHandle | null
+}
+
+let currentBrowserAttempt: BrowserAttempt | null = null
+let pendingBrowserTeardown: Promise<void> | null = null
+const unconfirmedBrowserCleanupBySession = new Map<SessionId, BrowserSessionLifecycleState>()
 
 function revokeBrowserBlobUrl(url: string | null | undefined): void {
   if (!url) return
@@ -674,6 +708,7 @@ export const useAppStore = create<AppState>((set, get) => {
   }) => {
     browserFrameFetchToken += 1
     activeBrowserFrameFetchKey = null
+    loadedBrowserFrameKey = null
     if (opts?.bumpOpenGen) {
       browserOpenGen += 1
       browserOpGen += 1
@@ -690,6 +725,247 @@ export const useAppStore = create<AppState>((set, get) => {
       browserLastOpenError: opts?.clearOpenError ? null : s.browserLastOpenError,
       browserFrameResetSeq: opts?.bumpResetSeq ? s.browserFrameResetSeq + 1 : s.browserFrameResetSeq,
     }))
+  }
+
+  const shouldFetchBrowserFrame = (openGen: number, frame: BrowserFrameSummary): boolean => {
+    if (frame.png_byte_len <= 0) return false
+    const key = browserFrameKey(openGen, frame)
+    return activeBrowserFrameFetchKey !== key && !(loadedBrowserFrameKey === key && Boolean(get().browserFrameBlobUrl))
+  }
+
+  const probeBrowserCleanupState = async (
+    attempt: BrowserAttempt,
+    client: HexClient,
+    preserveReadyAsUnknown: boolean,
+  ): Promise<void> => {
+    try {
+      const probe = await client.query({
+        op: 'get_browser_frame_summary',
+        session_id: attempt.sessionId,
+      })
+      if (probe.op === 'browser_frame_summary' && probe.state === 'closed') {
+        attempt.closeOutcome = 'confirmed'
+        attempt.finalCloseState = 'closed'
+        return
+      }
+      if (probe.op === 'browser_frame_summary') {
+        attempt.closeOutcome = preserveReadyAsUnknown && probe.state === 'ready' ? 'unknown' : 'quarantined'
+        attempt.finalCloseState = probe.state
+        return
+      }
+      attempt.closeOutcome = 'quarantined'
+      attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
+    } catch {
+      attempt.closeOutcome = 'quarantined'
+      attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
+    }
+  }
+
+  const runRawBrowserCloseRpc = async (
+    attempt: BrowserAttempt,
+    client: HexClient,
+  ): Promise<BrowserCloseOutcome> => {
+    try {
+      const res = await client.command({
+        op: 'close_browser_session',
+        session_id: attempt.sessionId,
+      })
+      if (res.op === 'browser_session_closed') {
+        if (res.state === 'closed' && res.cleanup === 'confirmed') {
+          attempt.observedConfirmedCleanup = true
+          attempt.closeOutcome = 'confirmed'
+          attempt.finalCloseState = 'closed'
+        } else {
+          // Fail-closed: unconfirmed cleanup or quarantine MUST NOT auto-replay Close or release queued Reopen.
+          attempt.observedQuarantined = true
+          attempt.closeOutcome = 'quarantined'
+          attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
+        }
+        return attempt.closeOutcome
+      }
+      attempt.closeOutcome = 'unknown'
+      return attempt.closeOutcome
+    } catch (err) {
+      const normalized = normalizeProtocolError(err)
+      if (normalized.code === 'browser_unavailable') {
+        // Preemptive close before daemon saw Opening/Active: explicitly NOT reclaimed yet.
+        attempt.closeOutcome = 'not_closed_preemptive'
+        attempt.finalCloseState = 'closed'
+        return attempt.closeOutcome
+      }
+      // `unknown_side_effect_in_flight` or any non-`browser_unavailable` error:
+      // NEVER blindly replay close_browser_session and NEVER probe before `openPromise` settles.
+      attempt.closeOutcome = 'unknown'
+      return attempt.closeOutcome
+    }
+  }
+
+  const teardownBrowserAttempt = (attempt: BrowserAttempt, clientOverride?: HexClient): Promise<void> => {
+    if (attempt.closeRequested) {
+      return attempt.teardownPromise ?? attempt.closePromise ?? pendingBrowserTeardown ?? Promise.resolve()
+    }
+    attempt.closeRequested = true
+    const isCurrent = currentBrowserAttempt === attempt
+
+    if (isCurrent) {
+      browserOpenGen += 1
+      browserOpGen += 1
+      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
+    }
+
+    const dropAttemptSubscription = async (): Promise<void> => {
+      const subToDrop =
+        attempt.sub ??
+        (subRegistry.browserSub && (!attempt.sessionId || subRegistry.browserSubSessionId === attempt.sessionId)
+          ? subRegistry.browserSub
+          : null)
+      attempt.sub = null
+      if (subToDrop) {
+        if (subRegistry.browserSub === subToDrop) {
+          subRegistry.browserSub = null
+          subRegistry.browserSubSessionId = null
+        }
+        await subToDrop.unsubscribe().catch(() => {})
+      }
+    }
+
+    // Case A — Close before `open_browser_session` was dispatched: 0 Close RPCs, unsubscribe immediately.
+    if (!attempt.openRpcDispatched) {
+      attempt.observedConfirmedCleanup = true
+      attempt.closeOutcome = 'confirmed'
+      attempt.finalCloseState = 'closed'
+      if (isCurrent) {
+        currentBrowserAttempt = null
+        set({
+          browserSessionId: null,
+          browserLifecycle: 'closed',
+          browserClosingPending: false,
+          browserFrame: null,
+          browserLastDraft: null,
+          browserDiagnostics: null,
+        })
+      }
+      const unsubPromise = dropAttemptSubscription()
+      attempt.teardownPromise = unsubPromise
+      return unsubPromise
+    }
+
+    // Case B — Close after `open_browser_session` was dispatched:
+    // Keep `browser_status` subscribed while draining so we observe authoritative
+    // `state: 'closed', cleanup: 'confirmed'` vs `quarantined_cleanup_unconfirmed` / `cleanup: 'unknown'`.
+    if (isCurrent) {
+      set({
+        browserLifecycle: 'closing',
+        browserClosingPending: true,
+        browserFrame: null,
+        browserLastDraft: null,
+        browserDiagnostics: null,
+      })
+    }
+
+    const targetClient = clientOverride ?? attempt.client
+    const closePromise = runRawBrowserCloseRpc(attempt, targetClient).then(() => {})
+    attempt.closePromise = closePromise
+
+    const prevTeardown = pendingBrowserTeardown
+    const teardown: Promise<void> = (async () => {
+      // Mandatory gate (Addendum v2): await BOTH `closePromise` AND `openPromise` (`openSettled === true`)
+      // before inspecting cleanup state or unblocking any queued Reopen.
+      await Promise.allSettled([
+        prevTeardown ?? Promise.resolve(),
+        closePromise,
+        attempt.openPromise ?? Promise.resolve(),
+      ])
+
+      const reconcileUnknownAfterBothSettled = async (): Promise<void> => {
+        if (attempt.observedQuarantined) {
+          attempt.closeOutcome = 'quarantined'
+          attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
+          return
+        }
+        if (attempt.observedConfirmedCleanup) {
+          attempt.closeOutcome = 'confirmed'
+          attempt.finalCloseState = 'closed'
+          return
+        }
+        if (attempt.openSucceeded) {
+          // Both Close and Open settled; ONLY `'closed'` proves post-Open teardown completed.
+          await probeBrowserCleanupState(attempt, targetClient, true)
+          return
+        }
+        if (attempt.openErrorCode === 'unknown_side_effect_in_flight') {
+          attempt.closeOutcome = 'quarantined'
+          attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
+          return
+        }
+        await probeBrowserCleanupState(attempt, targetClient, false)
+      }
+
+      if (attempt.observedQuarantined) {
+        attempt.closeOutcome = 'quarantined'
+        attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
+      } else if (attempt.observedConfirmedCleanup) {
+        attempt.closeOutcome = 'confirmed'
+        attempt.finalCloseState = 'closed'
+      } else if (attempt.closeOutcome === 'not_closed_preemptive') {
+        if (attempt.openSucceeded) {
+          // Strict 4-way compensating Close gate:
+          // Dispatch ONE fresh independent Close ONLY when:
+          //   1. late same-gen Open resolved `browser_session_opened` (`openSucceeded`),
+          //   2. attempt was cancelled/closed (`closeRequested`),
+          //   3. prior Close returned preemptive `browser_unavailable` (`not_closed_preemptive`), AND
+          //   4. NO newer generation has dispatched `open_browser_session` on daemon.
+          const newerGenAlreadyDispatchedOpen = Boolean(
+            currentBrowserAttempt &&
+              currentBrowserAttempt.gen !== attempt.gen &&
+              currentBrowserAttempt.openRpcDispatched,
+          )
+          if (get().client === targetClient && !newerGenAlreadyDispatchedOpen) {
+            const compOutcome = await runRawBrowserCloseRpc(attempt, targetClient)
+            if (compOutcome === 'unknown' || compOutcome === 'not_closed_preemptive') {
+              await reconcileUnknownAfterBothSettled()
+            }
+          } else {
+            attempt.closeOutcome = 'quarantined'
+            attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
+          }
+        } else if (attempt.openErrorCode === 'unknown_side_effect_in_flight') {
+          attempt.closeOutcome = 'quarantined'
+          attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
+        } else {
+          // Open definitively failed (not unknown) AND preemptive Close saw no live session -> closed.
+          attempt.closeOutcome = 'confirmed'
+          attempt.finalCloseState = 'closed'
+        }
+      } else if (attempt.closeOutcome === 'unknown') {
+        await reconcileUnknownAfterBothSettled()
+      }
+
+      await dropAttemptSubscription()
+
+      if (pendingBrowserTeardown === attempt.teardownPromise) {
+        pendingBrowserTeardown = null
+      }
+      if (attempt.closeOutcome === 'confirmed') {
+        unconfirmedBrowserCleanupBySession.delete(attempt.sessionId)
+      } else {
+        unconfirmedBrowserCleanupBySession.set(attempt.sessionId, attempt.finalCloseState)
+      }
+      if (!currentBrowserAttempt || currentBrowserAttempt.gen === attempt.gen) {
+        if (currentBrowserAttempt === attempt) {
+          currentBrowserAttempt = null
+        }
+        set({
+          browserSessionId: null,
+          browserLifecycle: attempt.finalCloseState,
+          browserClosingPending: false,
+        })
+      }
+    })()
+
+    attempt.teardownPromise = teardown
+    pendingBrowserTeardown = teardown
+    return teardown
   }
 
   const applyCuaGlobalSnapshot = (snapshot: CuaGlobalSnapshot) => {
@@ -881,6 +1157,8 @@ export const useAppStore = create<AppState>((set, get) => {
   browserDevToolsOpen: false,
   browserUrl: 'http://localhost:1420/demo-app',
   browserSessionId: null,
+  browserAttemptGen: 0,
+  browserClosingPending: false,
   browserLifecycle: 'closed',
   browserFrame: null,
   browserFrameBlobUrl: null,
@@ -892,6 +1170,7 @@ export const useAppStore = create<AppState>((set, get) => {
   browserLastDraft: null,
 
   worktreesByScope: {},
+  reclaimingWorktreeIds: {},
   worktreeReclaimNotice: null,
   githubSummaryByScope: {},
   githubLoading: false,
@@ -974,6 +1253,12 @@ export const useAppStore = create<AppState>((set, get) => {
     confirmReq: null,
 
     setClient: async (client) => {
+      if (currentBrowserAttempt) {
+        currentBrowserAttempt.closeRequested = true
+      }
+      currentBrowserAttempt = null
+      pendingBrowserTeardown = null
+      unconfirmedBrowserCleanupBySession.clear()
       invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
       await cleanupSubscriptions()
       const prevClient = get().client
@@ -1033,6 +1318,8 @@ export const useAppStore = create<AppState>((set, get) => {
         soulPolishPreview: null,
         sidecarTab: 'browser',
         browserSessionId: null,
+        browserAttemptGen: 0,
+        browserClosingPending: false,
         browserLifecycle: 'closed',
         browserFrame: null,
         browserFrameBlobUrl: null,
@@ -1042,6 +1329,7 @@ export const useAppStore = create<AppState>((set, get) => {
         browserDiagnostics: null,
         browserLastDraft: null,
         worktreesByScope: {},
+        reclaimingWorktreeIds: {},
         worktreeReclaimNotice: null,
         githubSummaryByScope: {},
         githubLoading: false,
@@ -1233,6 +1521,12 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     disposeTransport: async () => {
+      if (currentBrowserAttempt) {
+        currentBrowserAttempt.closeRequested = true
+      }
+      currentBrowserAttempt = null
+      pendingBrowserTeardown = null
+      unconfirmedBrowserCleanupBySession.clear()
       invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
       await cleanupSubscriptions()
       const client = get().client
@@ -1302,87 +1596,218 @@ export const useAppStore = create<AppState>((set, get) => {
   openBrowserSession: async (sessionId, viewport = null) => {
     if (!sessionId || !sessionId.trim()) return
     const { client, browserSessionId: prevSessionId } = get()
+    const prevAttempt = currentBrowserAttempt
+
     // Monotonic open generation fences out any delayed responses/errors from previous sessions or reopens.
     browserOpenGen += 1
     browserOpGen += 1
     const openGen = browserOpenGen
 
+    const attempt: BrowserAttempt = {
+      gen: openGen,
+      sessionId,
+      client,
+      openRpcDispatched: false,
+      openSettled: false,
+      openSucceeded: false,
+      openErrorCode: null,
+      closeRequested: false,
+      closeOutcome: 'pending',
+      observedConfirmedCleanup: false,
+      observedQuarantined: false,
+      finalCloseState: 'closed',
+      openPromise: null,
+      closePromise: null,
+      teardownPromise: null,
+      sub: null,
+    }
+    currentBrowserAttempt = attempt
+
     // Revoke any previous Blob URL & cancel in-flight chunk reads immediately before switching/reopening.
     invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
 
-    if (subRegistry.browserSub && subRegistry.browserSubSessionId !== sessionId) {
-      const prev = subRegistry.browserSub
-      subRegistry.browserSub = null
-      subRegistry.browserSubSessionId = null
-      await prev.unsubscribe().catch(() => {})
-    }
-    if (prevSessionId && prevSessionId !== sessionId) {
-      // Best-effort close of the previous session without perturbing our new openGen.
-      await client.command({ op: 'close_browser_session', session_id: prevSessionId }).catch(() => {})
-    }
-    if (openGen !== browserOpenGen || get().client !== client) return
-
     const clampedViewport = viewport ? clampBrowserViewport(viewport) : null
     set({
+      browserAttemptGen: openGen,
       browserSessionId: sessionId,
       browserLifecycle: 'opening',
+      browserClosingPending: false,
       browserLastOpenError: null,
       browserLastDraft: null,
       browserDiagnostics: prevSessionId && prevSessionId !== sessionId ? null : get().browserDiagnostics,
     })
 
-    try {
-      if (!subRegistry.browserSub) {
-        const sub = await client.subscribe(
-          { kind: 'browser_status', session_id: sessionId },
-          {
-            onEvent: (payload) => {
-              if (payload.channel !== 'browser_status') return
-              if (openGen !== browserOpenGen || get().browserSessionId !== sessionId) return
-              if (payload.event.session_id !== sessionId) return
-              const ev = payload.event
-              const prevFrame = get().browserFrame
-              const isInactive =
-                ev.state === 'closed' ||
-                ev.state === 'closing' ||
-                ev.state === 'quarantined_cleanup_unconfirmed'
-              if (isInactive) {
-                invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
-                set({ browserLifecycle: ev.state })
-                return
-              }
-              const nextFrame = ev.latest_frame ?? prevFrame
-              set({
-                browserLifecycle: ev.state,
-                browserFrame: nextFrame,
-              })
-              if (
-                ev.state === 'ready' &&
-                nextFrame &&
-                nextFrame.png_byte_len > 0 &&
-                (!isSameFrameId(prevFrame?.frame_id, nextFrame.frame_id) ||
-                  (!get().browserFrameBlobUrl && !get().browserFrameLoading))
-              ) {
-                void get().fetchBrowserFrameBlob(sessionId, nextFrame)
-              }
-            },
-          },
-          { sinceSeq: null },
-        )
-        if (openGen !== browserOpenGen || get().client !== client) {
-          await sub.unsubscribe().catch(() => {})
+    // Tear down any prior live attempt synchronously so its close settles before our Open dispatches.
+    if (prevAttempt && !prevAttempt.closeRequested) {
+      void teardownBrowserAttempt(prevAttempt)
+    }
+
+    // Serialize behind any pending teardown (previous Close + any post-cancel Open compensating Close).
+    const teardownToAwait = pendingBrowserTeardown
+    const waitedOnTeardown = Boolean(teardownToAwait)
+    if (teardownToAwait) {
+      await teardownToAwait.catch(() => {})
+    }
+    if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
+
+    // Fail-closed gate: NEVER open over an unconfirmed prior cleanup for this session.
+    const priorUnconfirmedOnSameSession =
+      prevAttempt &&
+      prevAttempt.sessionId === sessionId &&
+      prevAttempt.openRpcDispatched &&
+      prevAttempt.closeOutcome !== 'confirmed'
+    const unconfirmedState = unconfirmedBrowserCleanupBySession.get(sessionId)
+    if (priorUnconfirmedOnSameSession || (waitedOnTeardown && unconfirmedState)) {
+      const blockedState =
+        (priorUnconfirmedOnSameSession ? prevAttempt.finalCloseState : unconfirmedState) ??
+        'quarantined_cleanup_unconfirmed'
+      if (currentBrowserAttempt === attempt) {
+        currentBrowserAttempt = null
+      }
+      set({
+        browserSessionId: null,
+        browserLifecycle: blockedState,
+        browserClosingPending: false,
+      })
+      return
+    }
+    if (unconfirmedState) {
+      // Subsequent Reopen after an earlier unconfirmed close: read-only probe first; only proceed when confirmed closed.
+      try {
+        const probe = await client.query({ op: 'get_browser_frame_summary', session_id: sessionId })
+        if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
+        if (probe.op === 'browser_frame_summary' && probe.state === 'closed') {
+          unconfirmedBrowserCleanupBySession.delete(sessionId)
+        } else {
+          const blockedState =
+            probe.op === 'browser_frame_summary' ? probe.state : 'quarantined_cleanup_unconfirmed'
+          unconfirmedBrowserCleanupBySession.set(sessionId, blockedState)
+          if (currentBrowserAttempt === attempt) {
+            currentBrowserAttempt = null
+          }
+          set({
+            browserSessionId: null,
+            browserLifecycle: blockedState,
+            browserClosingPending: false,
+          })
           return
         }
-        subRegistry.browserSub = sub
-        subRegistry.browserSubSessionId = sessionId
+      } catch {
+        if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
+        unconfirmedBrowserCleanupBySession.set(sessionId, 'quarantined_cleanup_unconfirmed')
+        if (currentBrowserAttempt === attempt) {
+          currentBrowserAttempt = null
+        }
+        set({
+          browserSessionId: null,
+          browserLifecycle: 'quarantined_cleanup_unconfirmed',
+          browserClosingPending: false,
+        })
+        return
+      }
+    }
+
+    try {
+      // Always replace any prior subscription so the new onEvent closure binds to the current `openGen`.
+      if (subRegistry.browserSub) {
+        const prevSub = subRegistry.browserSub
+        subRegistry.browserSub = null
+        subRegistry.browserSubSessionId = null
+        await prevSub.unsubscribe().catch(() => {})
+      }
+      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
+
+      const sub = await client.subscribe(
+        { kind: 'browser_status', session_id: sessionId },
+        {
+          onEvent: (payload) => {
+            if (payload.channel !== 'browser_status') return
+            if (payload.event.session_id !== sessionId) return
+            const ev = payload.event
+
+            // Record authoritative teardown / quarantine evidence even while draining `closeRequested`.
+            // Initial pre-Open `state: 'closed', cleanup: null` MUST NOT set `observedConfirmedCleanup`.
+            if (ev.state === 'quarantined_cleanup_unconfirmed' || ev.cleanup === 'unknown') {
+              attempt.observedQuarantined = true
+            } else if (ev.state === 'closed' && ev.cleanup === 'confirmed') {
+              attempt.observedConfirmedCleanup = true
+              unconfirmedBrowserCleanupBySession.delete(sessionId)
+            }
+
+            if (attempt.closeRequested || openGen !== browserOpenGen || get().browserSessionId !== sessionId) return
+            const isInactive =
+              ev.state === 'closed' ||
+              ev.state === 'closing' ||
+              ev.state === 'quarantined_cleanup_unconfirmed'
+            if (isInactive) {
+              invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
+              set({ browserLifecycle: ev.state })
+              return
+            }
+            if (ev.state === 'ready') {
+              // W2-R2-FIX-UI (#8): when daemon publishes `latest_frame: null` (including `reason: 'capture_failed'`),
+              // keep `browserLifecycle: 'ready'` and clear stale frame immediately — NEVER fall back to `prevFrame`.
+              if (ev.latest_frame === null || ev.latest_frame === undefined) {
+                invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: false })
+                set({ browserLifecycle: 'ready', browserFrame: null })
+                return
+              }
+              set({
+                browserLifecycle: 'ready',
+                browserFrame: ev.latest_frame,
+              })
+              if (shouldFetchBrowserFrame(openGen, ev.latest_frame)) {
+                void get().fetchBrowserFrameBlob(sessionId, ev.latest_frame)
+              }
+              return
+            }
+            set({
+              browserLifecycle: ev.state,
+              browserFrame: ev.latest_frame ?? null,
+            })
+          },
+        },
+        { sinceSeq: null },
+      )
+      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) {
+        await sub.unsubscribe().catch(() => {})
+        return
+      }
+      attempt.sub = sub
+      subRegistry.browserSub = sub
+      subRegistry.browserSubSessionId = sessionId
+
+      let openRes!: Awaited<ReturnType<HexClient['command']>>
+      let openErr: unknown = null
+      let openThrew = false
+      attempt.openRpcDispatched = true
+      const openRpcPromise = (async () => {
+        try {
+          openRes = await client.command({
+            op: 'open_browser_session',
+            session_id: sessionId,
+            viewport: clampedViewport,
+          })
+          attempt.openSettled = true
+          attempt.openSucceeded = openRes.op === 'browser_session_opened'
+        } catch (err) {
+          attempt.openSettled = true
+          attempt.openSucceeded = false
+          attempt.openErrorCode = normalizeProtocolError(err).code
+          openThrew = true
+          openErr = err
+        }
+      })()
+      attempt.openPromise = openRpcPromise
+      await openRpcPromise
+
+      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) {
+        return
+      }
+      if (openThrew) {
+        throw openErr
       }
 
-      const openRes = await client.command({
-        op: 'open_browser_session',
-        session_id: sessionId,
-        viewport: clampedViewport,
-      })
-      if (openGen !== browserOpenGen || get().client !== client) return
       if (openRes.op === 'browser_session_opened') {
         set({ browserLifecycle: openRes.state, browserLastOpenError: null })
       }
@@ -1392,68 +1817,86 @@ export const useAppStore = create<AppState>((set, get) => {
         client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
         client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
       ])
-      if (openGen !== browserOpenGen || get().client !== client) return
+      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
 
       let nextFrame = frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? null) : null
       if (!nextFrame && get().browserLifecycle === 'ready') {
         const capRes = await client.command({ op: 'capture_browser_frame', session_id: sessionId }).catch(() => null)
-        if (openGen !== browserOpenGen || get().client !== client) return
+        if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
         if (capRes && capRes.op === 'browser_frame_captured') {
           nextFrame = capRes.frame
         }
       }
       const prevFrame = get().browserFrame
+      const targetFrame = nextFrame ?? prevFrame
       set({
-        browserFrame: nextFrame ?? prevFrame,
+        browserFrame: targetFrame,
         browserDiagnostics:
           diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : get().browserDiagnostics,
       })
-      const targetFrame = nextFrame ?? prevFrame
-      if (targetFrame && targetFrame.png_byte_len > 0 && get().browserLifecycle === 'ready') {
-        const key = browserFrameKey(openGen, targetFrame)
-        if (activeBrowserFrameFetchKey !== key && !(isSameFrameId(prevFrame?.frame_id, targetFrame.frame_id) && get().browserFrameBlobUrl)) {
-          void get().fetchBrowserFrameBlob(sessionId, targetFrame)
-        }
+      if (targetFrame && get().browserLifecycle === 'ready' && shouldFetchBrowserFrame(openGen, targetFrame)) {
+        void get().fetchBrowserFrameBlob(sessionId, targetFrame)
       }
     } catch (err) {
-      if (openGen !== browserOpenGen || get().client !== client) return
+      attempt.openSettled = true
+      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
+      if (currentBrowserAttempt === attempt) {
+        currentBrowserAttempt = null
+      }
+      if (attempt.sub) {
+        const prevSub = attempt.sub
+        attempt.sub = null
+        if (subRegistry.browserSub === prevSub) {
+          subRegistry.browserSub = null
+          subRegistry.browserSubSessionId = null
+        }
+        void prevSub.unsubscribe().catch(() => {})
+      }
       const error = normalizeProtocolError(err)
       invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
       set({
         browserLifecycle: 'closed',
+        browserClosingPending: false,
         browserLastOpenError: formatProtocolErrorMessage(error),
       })
       pushErrorToast(error)
     }
   },
 
-  closeBrowserSession: async (explicitSessionId = null) => {
-    const targetSessionId = explicitSessionId ?? get().browserSessionId
-    const matchesCurrent = !explicitSessionId || get().browserSessionId === explicitSessionId
-    if (matchesCurrent) {
-      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
+  closeBrowserSession: async (explicitSessionId = null, expectedGen = null) => {
+    if (expectedGen !== null) {
+      if (!currentBrowserAttempt || currentBrowserAttempt.gen !== expectedGen) return
     }
-    if (subRegistry.browserSub && (!targetSessionId || subRegistry.browserSubSessionId === targetSessionId)) {
-      const prev = subRegistry.browserSub
-      subRegistry.browserSub = null
-      subRegistry.browserSubSessionId = null
-      await prev.unsubscribe().catch(() => {})
+    if (explicitSessionId !== null && currentBrowserAttempt && currentBrowserAttempt.sessionId !== explicitSessionId) {
+      return
     }
-    if (!targetSessionId) return
-    if (get().browserSessionId === targetSessionId) {
-      set({
-        browserSessionId: null,
-        browserLifecycle: 'closed',
-        browserFrame: null,
-        browserLastDraft: null,
-        browserDiagnostics: null,
-      })
+    if (!currentBrowserAttempt) {
+      const targetSessionId = explicitSessionId ?? get().browserSessionId
+      if (subRegistry.browserSub && (!targetSessionId || subRegistry.browserSubSessionId === targetSessionId)) {
+        const prev = subRegistry.browserSub
+        subRegistry.browserSub = null
+        subRegistry.browserSubSessionId = null
+        await prev.unsubscribe().catch(() => {})
+      }
+      if (!explicitSessionId || get().browserSessionId === explicitSessionId) {
+        invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
+        set({
+          browserSessionId: null,
+          browserLifecycle: 'closed',
+          browserClosingPending: false,
+          browserFrame: null,
+          browserLastDraft: null,
+          browserDiagnostics: null,
+        })
+      }
+      return
     }
-    try {
-      await get().client.command({ op: 'close_browser_session', session_id: targetSessionId })
-    } catch {
-      // Teardown best-effort; avoid noisy toast on unmount/close if already closed.
+
+    const attempt = currentBrowserAttempt
+    if (attempt.closeRequested) {
+      return attempt.teardownPromise ?? attempt.closePromise ?? pendingBrowserTeardown ?? Promise.resolve()
     }
+    return teardownBrowserAttempt(attempt)
   },
 
   fetchBrowserFrameBlob: async (sessionId, frame) => {
@@ -1478,6 +1921,7 @@ export const useAppStore = create<AppState>((set, get) => {
     if (prevUrl) {
       revokeBrowserBlobUrl(prevUrl)
     }
+    loadedBrowserFrameKey = null
     set({
       browserFrameBlobUrl: null,
       browserFrameLoading: true,
@@ -1561,6 +2005,7 @@ export const useAppStore = create<AppState>((set, get) => {
           if (activeBrowserFrameFetchKey === fetchKey) {
             activeBrowserFrameFetchKey = null
           }
+          loadedBrowserFrameKey = fetchKey
           set({
             browserFrameBlobUrl: blobUrl,
             browserFrameLoading: false,
@@ -1596,6 +2041,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (curPrev) {
         revokeBrowserBlobUrl(curPrev)
       }
+      loadedBrowserFrameKey = null
       set({
         browserFrameBlobUrl: null,
         browserFrameLoading: false,
@@ -1614,8 +2060,9 @@ export const useAppStore = create<AppState>((set, get) => {
     browserOpGen += 1
     const opGen = browserOpGen
 
-    // Immediately invalidate old Blob URL & overlay pins at navigation start.
-    invalidateBrowserSurface({ clearFrame: false, bumpResetSeq: true })
+    // W2-R2-FIX-UI (#8): immediately clear BOTH stale browserFrame and Blob URL before dispatch
+    // so post-navigation reads can never fall back to an evicted pre-navigation sequence.
+    invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
 
     const safeAction: BrowserNavigationAction =
       action.kind === 'set_viewport'
@@ -1625,22 +2072,44 @@ export const useAppStore = create<AppState>((set, get) => {
     try {
       await client.command({ op: 'navigate_browser', session_id: sessionId, action: safeAction })
       if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
+      // Daemon owns post-navigation auto-capture; NEVER call capture_browser_frame here.
       const [frameRes, diagRes] = await Promise.all([
         client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
         client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
       ])
       if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
-      const nextFrame =
-        frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? get().browserFrame) : get().browserFrame
+
+      const summaryFrame =
+        frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? null) : null
+      // `browserFrame` was cleared prior to dispatch, so any value here arrived AFTER navigation started.
+      const streamFrame = get().browserFrame
+      let nextFrame: BrowserFrameSummary | null = null
+      if (summaryFrame && streamFrame) {
+        nextFrame =
+          streamFrame.frame_id.sequence > summaryFrame.frame_id.sequence
+            ? streamFrame
+            : summaryFrame
+      } else {
+        nextFrame = summaryFrame ?? streamFrame ?? null
+      }
+
+      if (nextFrame === null) {
+        invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: false })
+        set((s) => ({
+          browserFrame: null,
+          browserDiagnostics:
+            diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : s.browserDiagnostics,
+        }))
+        return
+      }
+
       set((s) => ({
         browserFrame: nextFrame,
-        browserDiagnostics: diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : s.browserDiagnostics,
+        browserDiagnostics:
+          diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : s.browserDiagnostics,
       }))
-      if (nextFrame && nextFrame.png_byte_len > 0 && get().browserLifecycle === 'ready') {
-        const key = browserFrameKey(openGen, nextFrame)
-        if (activeBrowserFrameFetchKey !== key && !get().browserFrameBlobUrl) {
-          void get().fetchBrowserFrameBlob(sessionId, nextFrame)
-        }
+      if (get().browserLifecycle === 'ready' && shouldFetchBrowserFrame(openGen, nextFrame)) {
+        void get().fetchBrowserFrameBlob(sessionId, nextFrame)
       }
     } catch (err) {
       if (openGen !== browserOpenGen || get().client !== client) return
@@ -1808,24 +2277,97 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   reclaimManagedWorktree: async (worktreeId, workspaceScopeId, stage) => {
-    try {
-      const res = await get().client.command({
-        op: 'reclaim_managed_worktree',
-        worktree_id: worktreeId,
-        stage,
-      })
-      if (res.op === 'worktree_reclaimed') {
-        set({ worktreeReclaimNotice: { workspaceScopeId, worktreeId, outcome: res.outcome } })
-        if (res.outcome.kind === 'transitioned') {
-          await get().refreshWorktrees(workspaceScopeId)
+    if (stage !== undefined) {
+      try {
+        const res = await get().client.command({
+          op: 'reclaim_managed_worktree',
+          worktree_id: worktreeId,
+          stage,
+        })
+        if (res.op === 'worktree_reclaimed') {
+          set({ worktreeReclaimNotice: { workspaceScopeId, worktreeId, outcome: res.outcome } })
+          if (res.outcome.kind === 'transitioned') {
+            await get().refreshWorktrees(workspaceScopeId)
+          }
+          return res.outcome
         }
-        return res.outcome
+        return null
+      } catch (err) {
+        const error = normalizeProtocolError(err)
+        pushErrorToast(error)
+        return null
       }
-      return null
-    } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
-      return null
+    }
+
+    // W2-R2-FIX-UI (#16 B2d): standard UI reclaim runs the three-stage serial state machine
+    // (`begin_quiesce -> tombstone_to_trash -> complete_reap`) from the worktree's current phase.
+    if (get().reclaimingWorktreeIds[worktreeId]) return null
+    set((s) => ({
+      reclaimingWorktreeIds: { ...s.reclaimingWorktreeIds, [worktreeId]: true },
+    }))
+    try {
+      const wt = (get().worktreesByScope[workspaceScopeId] ?? []).find(
+        (w) => w.worktree_id === worktreeId,
+      )
+      const lifecycleKind = wt?.lifecycle.kind ?? 'active'
+      if (lifecycleKind === 'reaped' && wt) {
+        await get().refreshWorktrees(workspaceScopeId)
+        return { kind: 'transitioned', lifecycle: wt.lifecycle }
+      }
+      const stages: WorktreeReclaimStage[] =
+        lifecycleKind === 'active'
+          ? ['begin_quiesce', 'tombstone_to_trash', 'complete_reap']
+          : lifecycleKind === 'quiescing'
+            ? ['tombstone_to_trash', 'complete_reap']
+            : lifecycleKind === 'tombstoned_in_trash'
+              ? ['complete_reap']
+              : []
+
+      let anyTransitioned = false
+      let lastOutcome: WorktreeReclaimOutcome | null = null
+      for (const nextStage of stages) {
+        try {
+          const res = await get().client.command({
+            op: 'reclaim_managed_worktree',
+            worktree_id: worktreeId,
+            stage: nextStage,
+          })
+          if (res.op === 'worktree_reclaimed') {
+            set({ worktreeReclaimNotice: { workspaceScopeId, worktreeId, outcome: res.outcome } })
+            if (res.outcome.kind !== 'transitioned') {
+              if (anyTransitioned) {
+                await get().refreshWorktrees(workspaceScopeId)
+              }
+              return res.outcome
+            }
+            anyTransitioned = true
+            lastOutcome = res.outcome
+            if (res.outcome.lifecycle.kind === 'reaped') {
+              break
+            }
+          } else {
+            if (anyTransitioned) {
+              await get().refreshWorktrees(workspaceScopeId)
+            }
+            return null
+          }
+        } catch (err) {
+          const error = normalizeProtocolError(err)
+          pushErrorToast(error)
+          if (anyTransitioned) {
+            await get().refreshWorktrees(workspaceScopeId)
+          }
+          return null
+        }
+      }
+      await get().refreshWorktrees(workspaceScopeId)
+      return lastOutcome
+    } finally {
+      set((s) => {
+        const next = { ...s.reclaimingWorktreeIds }
+        delete next[worktreeId]
+        return { reclaimingWorktreeIds: next }
+      })
     }
   },
 
@@ -2117,6 +2659,10 @@ export const useAppStore = create<AppState>((set, get) => {
   writePtyInput: async (data, lane = 'standard') => {
     const pty = get().ptySession
     if (!pty) return false
+    // W2-R2-FIX-UI (#4): immediately clear stale command completion badge when submitting a new command.
+    if (pty.state === 'running' && /\r|\n/.test(data)) {
+      set({ ptyOscEvents: [] })
+    }
     try {
       const res = await get().client.command({
         op: 'write_pty_input',

@@ -109,6 +109,7 @@ afterEach(async () => {
     ptyExited: null,
     pendingHookPlan: null,
     worktreeReclaimNotice: null,
+    workspacePopoverRequestSeq: 0,
     recoveryQueue: null,
   })
 })
@@ -1732,7 +1733,7 @@ describe('W1-DEMO-P1-UI (Real-Device QA 5 P1 Polish Behavioral Coverage)', () =>
       await i18n.changeLanguage('en')
     })
 
-    // Bound workspace capsule: bind a directory workspace (dir-<64hex>) and verify face shows display_name only, hash only in tooltip
+    // Bound workspace capsule: bind a directory workspace (dir-<64hex>) and verify face & tooltip show display_name only (W2-R2-FIX-UI #5)
     const dirScope = useAppStore.getState().boundWorkspaces.find((w) => w.kind === 'directory')!
     expect(dirScope.scope_id.startsWith('dir-')).toBe(true)
     await act(async () => {
@@ -1750,7 +1751,10 @@ describe('W1-DEMO-P1-UI (Real-Device QA 5 P1 Polish Behavioral Coverage)', () =>
       if (!node) throw new Error('workspace tooltip not mounted')
       return node
     })
-    expect(wsTooltip.textContent).toContain(dirScope.scope_id)
+    expect(wsTooltip.textContent).toContain('billing-service')
+    expect(wsTooltip.textContent).not.toContain(dirScope.scope_id)
+    expect(wsTooltip.textContent).not.toContain('dir-')
+    expect(wsTooltip.textContent).not.toContain('Scope ID')
 
     // Singular/plural: Soul word counter in BotsGroupsView renders "1 word" vs "2 words" (zero "1 words")
     await act(async () => {
@@ -3314,5 +3318,786 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
       el.querySelector('[data-slot="bot-skills-strip"] [data-skills-workspace-rebind-hint]'),
     ).toBeNull()
     assertNoErrorOrAutoRebind()
+  })
+
+  it('W2-R2 #16 (B2d): Worktree Reclaim runs serial begin_quiesce -> tombstone_to_trash -> complete_reap with 0 Conflict, stops on mid-stage rejection, and resumes from quiescing', async () => {
+    const el = await mountApp()
+    const origCmd = demo.command.bind(demo)
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const querySpy = vi.spyOn(demo, 'query')
+
+    const activeSid = useAppStore.getState().activeSessionId!
+    const gitScope = useAppStore.getState().boundWorkspaces.find((w) => w.kind === 'git_repo')!
+    expect(gitScope.kind).toBe('git_repo')
+    await act(async () => {
+      await useAppStore.getState().bindWorkspace(activeSid, gitScope)
+      useAppStore.getState().setSidecarOpen(true)
+      useAppStore.getState().setSidecarTab('git')
+    })
+    await flush()
+
+    const scopeId = gitScope.scope_id
+
+    // Create a fresh active managed worktree
+    const created = await useAppStore.getState().createManagedWorktree(scopeId, 'feat/reclaim-serial', 'main')
+    expect(created).not.toBeNull()
+    await flush()
+    const wtId = created!.worktree_id
+
+    // DemoTransport enforces daemon state-machine preconditions: skipping begin_quiesce rejects with conflict
+    await expect(
+      demo.command({ op: 'reclaim_managed_worktree', worktree_id: wtId, stage: 'tombstone_to_trash' }),
+    ).rejects.toMatchObject({ code: 'conflict' })
+
+    cmdSpy.mockClear()
+    querySpy.mockClear()
+    useAppStore.setState({ toasts: [] })
+
+    // 1. UI Reclaim click on active isolated managed worktree -> strict 3-stage serial pipeline + list_worktrees refresh
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>(`[data-worktree-reclaim-btn="${wtId}"]`)!.click()
+    })
+    await flush()
+
+    const reclaimStages = cmdSpy.mock.calls
+      .filter(([c]) => c.op === 'reclaim_managed_worktree' && c.worktree_id === wtId)
+      .map(([c]) => (c.op === 'reclaim_managed_worktree' ? c.stage : null))
+    expect(reclaimStages).toEqual(['begin_quiesce', 'tombstone_to_trash', 'complete_reap'])
+    expect(
+      querySpy.mock.calls.some(([q]) => q.op === 'list_worktrees' && q.workspace_scope_id === scopeId),
+    ).toBe(true)
+    expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+    expect(useAppStore.getState().reclaimingWorktreeIds[wtId]).toBeUndefined()
+    expect(
+      (useAppStore.getState().worktreesByScope[scopeId] ?? []).some((w) => w.worktree_id === wtId),
+    ).toBe(false)
+
+    // 2. Mid-stage rejection (rejected_gates_failed on tombstone_to_trash) stops immediately without complete_reap
+    const created2 = await useAppStore.getState().createManagedWorktree(scopeId, 'feat/reclaim-stop', 'main')
+    expect(created2).not.toBeNull()
+    await flush()
+    const wtId2 = created2!.worktree_id
+
+    cmdSpy.mockImplementation(async (req) => {
+      if (req.op === 'reclaim_managed_worktree' && req.worktree_id === wtId2 && req.stage === 'tombstone_to_trash') {
+        return {
+          op: 'worktree_reclaimed',
+          worktree_id: wtId2,
+          outcome: {
+            kind: 'rejected_gates_failed',
+            failures: [{ kind: 'pending_write_effects', count: 1 }],
+          },
+        }
+      }
+      return origCmd(req)
+    })
+    cmdSpy.mockClear()
+    querySpy.mockClear()
+
+    await act(async () => {
+      await useAppStore.getState().reclaimManagedWorktree(wtId2, scopeId)
+    })
+    await flush()
+
+    const midRejectStages = cmdSpy.mock.calls
+      .filter(([c]) => c.op === 'reclaim_managed_worktree' && c.worktree_id === wtId2)
+      .map(([c]) => (c.op === 'reclaim_managed_worktree' ? c.stage : null))
+    expect(midRejectStages).toEqual(['begin_quiesce', 'tombstone_to_trash'])
+    expect(
+      querySpy.mock.calls.some(([q]) => q.op === 'list_worktrees' && q.workspace_scope_id === scopeId),
+    ).toBe(true)
+    const wt2After = (useAppStore.getState().worktreesByScope[scopeId] ?? []).find((w) => w.worktree_id === wtId2)
+    expect(wt2After?.lifecycle.kind).toBe('quiescing')
+
+    // 3. Starting from quiescing resumes strictly at tombstone_to_trash -> complete_reap
+    cmdSpy.mockImplementation(origCmd)
+    cmdSpy.mockClear()
+    await act(async () => {
+      await useAppStore.getState().reclaimManagedWorktree(wtId2, scopeId)
+    })
+    await flush()
+    const resumeStages = cmdSpy.mock.calls
+      .filter(([c]) => c.op === 'reclaim_managed_worktree' && c.worktree_id === wtId2)
+      .map(([c]) => (c.op === 'reclaim_managed_worktree' ? c.stage : null))
+    expect(resumeStages).toEqual(['tombstone_to_trash', 'complete_reap'])
+  })
+
+  it('W2-R2 #8 (B1b): navigateBrowser clears stale frame before dispatch, consumes daemon-produced frame with 0 capture_browser_frame calls & single PNG fetch, and leaves canvas empty on summary.frame=null', async () => {
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+    let urlCounter = 0
+    const origCreate = URL.createObjectURL
+    const origRevoke = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn(() => {
+      urlCounter += 1
+      const u = `blob:hexagon-r2-nav-${urlCounter}`
+      createdUrls.push(u)
+      return u
+    })
+    URL.revokeObjectURL = vi.fn((u: string) => {
+      revokedUrls.push(u)
+    })
+
+    try {
+      await mountApp()
+      const origCmd = demo.command.bind(demo)
+      const origQuery = demo.query.bind(demo)
+      const cmdSpy = vi.spyOn(demo, 'command')
+      const querySpy = vi.spyOn(demo, 'query')
+
+      await act(async () => {
+        useAppStore.getState().setSidecarOpen(true)
+      })
+      await flush()
+
+      const sid = useAppStore.getState().activeSessionId!
+      const initialFrame = useAppStore.getState().browserFrame!
+      const initialSeq = initialFrame.frame_id.sequence
+      const initialBlobUrl = useAppStore.getState().browserFrameBlobUrl!
+      expect(initialBlobUrl).toBe(createdUrls[0])
+
+      // 1. Navigate where daemon auto-captures new frame -> pre-cleared before dispatch, 0 capture_browser_frame, single chunk fetch of new seq only
+      let frameAtNavDispatch: unknown = 'unset'
+      let blobAtNavDispatch: unknown = 'unset'
+      cmdSpy.mockImplementationOnce(async (req) => {
+        if (req.op === 'navigate_browser') {
+          frameAtNavDispatch = useAppStore.getState().browserFrame
+          blobAtNavDispatch = useAppStore.getState().browserFrameBlobUrl
+        }
+        return origCmd(req)
+      })
+
+      cmdSpy.mockClear()
+      querySpy.mockClear()
+      useAppStore.setState({ toasts: [] })
+
+      await act(async () => {
+        await useAppStore.getState().navigateBrowser(sid, { kind: 'navigate', url: 'https://example.test/after-nav' })
+      })
+      await flush()
+
+      expect(frameAtNavDispatch).toBeNull()
+      expect(blobAtNavDispatch).toBeNull()
+      expect(revokedUrls).toContain(initialBlobUrl)
+      expect(cmdSpy.mock.calls.some(([c]) => c.op === 'capture_browser_frame')).toBe(false)
+
+      const newFrame = useAppStore.getState().browserFrame!
+      expect(newFrame.frame_id.sequence).toBeGreaterThan(initialSeq)
+      const fetchedSeqs = querySpy.mock.calls
+        .filter(([q]) => q.op === 'read_browser_frame_chunk')
+        .map(([q]) => (q.op === 'read_browser_frame_chunk' ? q.sequence : -1))
+      expect(fetchedSeqs.length).toBeGreaterThan(0)
+      expect(fetchedSeqs.every((seq) => seq === newFrame.frame_id.sequence)).toBe(true)
+      // Verify single pass (offset 0 requested only once for the new frame)
+      const offset0Calls = querySpy.mock.calls.filter(
+        ([q]) => q.op === 'read_browser_frame_chunk' && q.sequence === newFrame.frame_id.sequence && q.offset === 0,
+      )
+      expect(offset0Calls).toHaveLength(1)
+
+      // 2. Post-navigation auto-capture failure (BrowserNavigated with no embedded frame +
+      // browser_status `{ state: 'ready', latest_frame: null, reason: 'capture_failed' }` + summary.frame === null)
+      cmdSpy.mockImplementationOnce(async (req) => {
+        if (req.op === 'navigate_browser') {
+          demo.emitTestEvent('browser_status', {
+            channel: 'browser_status',
+            event: {
+              session_id: req.session_id,
+              state: 'ready',
+              latest_frame: null,
+              cleanup: null,
+              reason: 'capture_failed',
+              updated_at_ms: Date.now(),
+            },
+          })
+          return {
+            op: 'browser_navigated',
+            session_id: req.session_id,
+            viewport: { ...DEFAULT_BROWSER_VIEWPORT },
+            outcome_unknown: false,
+          }
+        }
+        return origCmd(req)
+      })
+      querySpy.mockImplementation(async (req) => {
+        if (req.op === 'get_browser_frame_summary') {
+          return {
+            op: 'browser_frame_summary',
+            session_id: req.session_id,
+            state: 'ready',
+            frame: null,
+          }
+        }
+        return origQuery(req)
+      })
+
+      cmdSpy.mockClear()
+      querySpy.mockClear()
+      useAppStore.setState({ toasts: [] })
+
+      await act(async () => {
+        await useAppStore.getState().navigateBrowser(sid, { kind: 'reload' })
+      })
+      await flush()
+
+      expect(useAppStore.getState().browserLifecycle).toBe('ready')
+      expect(useAppStore.getState().browserFrame).toBeNull()
+      expect(useAppStore.getState().browserFrameBlobUrl).toBeNull()
+      expect(cmdSpy.mock.calls.some(([c]) => c.op === 'capture_browser_frame')).toBe(false)
+      expect(querySpy.mock.calls.some(([q]) => q.op === 'read_browser_frame_chunk')).toBe(false)
+      expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+      querySpy.mockImplementation(origQuery)
+    } finally {
+      URL.createObjectURL = origCreate
+      URL.revokeObjectURL = origRevoke
+    }
+  })
+
+  it('W2-R2 #13 (C6 + Addendum): same-gen Close dedup, preemptive browser_unavailable anti-resurrection, unknown_side_effect_in_flight probe & fail-closed Reopen', async () => {
+    const el = await mountApp()
+    const sid = useAppStore.getState().activeSessionId!
+    const origSub = demo.subscribe.bind(demo)
+    const origCmd = demo.command.bind(demo)
+    const origQuery = demo.query.bind(demo)
+
+    const subSpy = vi.spyOn(demo, 'subscribe')
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const querySpy = vi.spyOn(demo, 'query')
+
+    // Case 0 (UI integration): clicking Close button in BrowserCuaSidecar while Opening + unmount -> strictly 1 close_browser_session
+    let rejectUiOpen!: (e: unknown) => void
+    cmdSpy.mockImplementation(async (req) => {
+      if (req.op === 'open_browser_session') {
+        return new Promise((_, reject) => {
+          rejectUiOpen = reject
+        })
+      }
+      return origCmd(req)
+    })
+    cmdSpy.mockClear()
+    useAppStore.setState({ toasts: [] })
+
+    await act(async () => {
+      useAppStore.getState().setSidecarOpen(true)
+    })
+    await vi.waitFor(() => {
+      expect(cmdSpy.mock.calls.some(([c]) => c.op === 'open_browser_session')).toBe(true)
+    })
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-browser-close-btn]')!.click()
+    })
+    rejectUiOpen(
+      new ProtocolErrorException({
+        code: 'browser_unavailable',
+        message: 'Cancelled on close',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      }),
+    )
+    await flush()
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(1)
+    expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+    cmdSpy.mockImplementation(origCmd)
+
+    // Case 1: Close BEFORE open_browser_session RPC is dispatched (while subscribe is pending) -> 0 Open, 0 Close
+    let resolvePendingSub!: (h: Awaited<ReturnType<DemoTransport['subscribe']>>) => void
+    subSpy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePendingSub = resolve
+        }),
+    )
+
+    cmdSpy.mockClear()
+    const openBeforeClose = useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    const gen1 = useAppStore.getState().browserAttemptGen
+    await act(async () => {
+      await useAppStore.getState().closeBrowserSession(sid, gen1)
+      // Duplicate unmount/close with same gen is a no-op
+      await useAppStore.getState().closeBrowserSession(sid, gen1)
+    })
+    const fakeSub = await origSub({ kind: 'browser_status', session_id: sid }, { onEvent: () => {} }, { sinceSeq: null })
+    resolvePendingSub(fakeSub)
+    await openBeforeClose
+    await flush()
+
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'open_browser_session')).toHaveLength(0)
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(0)
+    expect(useAppStore.getState().browserLifecycle).toBe('closed')
+
+    // Case 2: Close during Opening + unmount -> strictly 1 close_browser_session, cancelled Open rejection silenced
+    let rejectOpen2!: (e: unknown) => void
+    cmdSpy.mockImplementation(async (req) => {
+      if (req.op === 'open_browser_session') {
+        return new Promise((_, reject) => {
+          rejectOpen2 = reject
+        })
+      }
+      return origCmd(req)
+    })
+    cmdSpy.mockClear()
+    useAppStore.setState({ toasts: [] })
+
+    const open2 = useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    await vi.waitFor(() => {
+      expect(cmdSpy.mock.calls.some(([c]) => c.op === 'open_browser_session')).toBe(true)
+    })
+    const gen2 = useAppStore.getState().browserAttemptGen
+    const close2a = useAppStore.getState().closeBrowserSession(sid)
+    const close2b = useAppStore.getState().closeBrowserSession(sid, gen2)
+    rejectOpen2(
+      new ProtocolErrorException({
+        code: 'browser_unavailable',
+        message: 'Cancelled while opening',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      }),
+    )
+    await Promise.all([open2, close2a, close2b])
+    await flush()
+
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(1)
+    expect(useAppStore.getState().browserLastOpenError).toBeNull()
+    expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+    // Case 3: Anti-resurrection race — preemptive Close rejects with `browser_unavailable`,
+    // late same-gen Open resolves `browser_session_opened` -> 1 fresh compensating Close runs,
+    // and queued Reopen waits until compensating Close finishes (0 Conflict, stale gen unmount does NOT close new gen)
+    let resolveOpen3!: (res: Awaited<ReturnType<DemoTransport['command']>>) => void
+    let resolveCompClose!: (res: Awaited<ReturnType<DemoTransport['command']>>) => void
+    const eventOrder: string[] = []
+    let closeCallNum = 0
+    let openCallNum = 0
+
+    cmdSpy.mockImplementation(async (req) => {
+      if (req.op === 'open_browser_session') {
+        openCallNum += 1
+        if (openCallNum === 1) {
+          eventOrder.push('open1_dispatched')
+          return new Promise((resolve) => {
+            resolveOpen3 = resolve
+          })
+        }
+        eventOrder.push('open2_dispatched')
+        return origCmd(req)
+      }
+      if (req.op === 'close_browser_session') {
+        closeCallNum += 1
+        if (closeCallNum === 1) {
+          eventOrder.push('close1_preemptive_unavailable')
+          throw new ProtocolErrorException({
+            code: 'browser_unavailable',
+            message: 'Browser session not registered yet',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        if (closeCallNum === 2) {
+          eventOrder.push('close2_compensating_dispatched')
+          return new Promise((resolve) => {
+            resolveCompClose = resolve
+          })
+        }
+      }
+      return origCmd(req)
+    })
+
+    cmdSpy.mockClear()
+    const open3 = useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    await vi.waitFor(() => {
+      expect(eventOrder).toContain('open1_dispatched')
+    })
+    const gen3 = useAppStore.getState().browserAttemptGen
+
+    // Close during Opening -> preemptive close rejects with `browser_unavailable`
+    const close3 = useAppStore.getState().closeBrowserSession(sid)
+    await vi.waitFor(() => {
+      expect(eventOrder).toContain('close1_preemptive_unavailable')
+    })
+    expect(useAppStore.getState().browserClosingPending).toBe(true)
+
+    // Queue a Reopen while teardown is still pending -> MUST wait behind compensating close
+    const reopen4 = useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    const gen4 = useAppStore.getState().browserAttemptGen
+    expect(gen4).toBeGreaterThan(gen3)
+    await flush()
+    expect(eventOrder).not.toContain('open2_dispatched')
+
+    // Late same-gen Open resolves -> triggers 1 fresh compensating Close
+    resolveOpen3({
+      op: 'browser_session_opened',
+      session_id: sid,
+      state: 'ready',
+      viewport: { ...DEFAULT_BROWSER_VIEWPORT },
+    })
+    await vi.waitFor(() => {
+      expect(eventOrder).toContain('close2_compensating_dispatched')
+    })
+    // Reopen MUST STILL wait until compensating Close settles
+    expect(eventOrder).not.toContain('open2_dispatched')
+
+    resolveCompClose({
+      op: 'browser_session_closed',
+      session_id: sid,
+      state: 'closed',
+      cleanup: 'confirmed',
+    })
+    await Promise.all([open3, close3, reopen4])
+    await flush()
+
+    expect(eventOrder).toEqual([
+      'open1_dispatched',
+      'close1_preemptive_unavailable',
+      'close2_compensating_dispatched',
+      'open2_dispatched',
+    ])
+    expect(useAppStore.getState().browserLifecycle).toBe('ready')
+    expect(useAppStore.getState().browserClosingPending).toBe(false)
+
+    // Stale gen3 unmount MUST NOT close gen4!
+    cmdSpy.mockClear()
+    await act(async () => {
+      await useAppStore.getState().closeBrowserSession(sid, gen3)
+    })
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(0)
+    expect(useAppStore.getState().browserLifecycle).toBe('ready')
+
+    // Case 4A: Close rejects with `unknown_side_effect_in_flight` -> read-only get_browser_frame_summary probe
+    // returning `quarantined_cleanup_unconfirmed` blocks queued & subsequent Reopen fail-closed with 0 blind Close replays
+    cmdSpy.mockImplementation(async (req) => {
+      if (req.op === 'close_browser_session') {
+        throw new ProtocolErrorException({
+          code: 'unknown_side_effect_in_flight',
+          message: 'Close transport timed out',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return origCmd(req)
+    })
+    let probeState: 'quarantined_cleanup_unconfirmed' | 'closed' = 'quarantined_cleanup_unconfirmed'
+    querySpy.mockImplementation(async (req) => {
+      if (req.op === 'get_browser_frame_summary') {
+        return {
+          op: 'browser_frame_summary',
+          session_id: req.session_id,
+          state: probeState,
+          frame: null,
+        }
+      }
+      return origQuery(req)
+    })
+
+    cmdSpy.mockClear()
+    querySpy.mockClear()
+
+    const unknownClosePromise = useAppStore.getState().closeBrowserSession(sid)
+    const blockedQueuedReopen = useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    await Promise.all([unknownClosePromise, blockedQueuedReopen])
+    await flush()
+
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(1)
+    expect(querySpy.mock.calls.some(([q]) => q.op === 'get_browser_frame_summary')).toBe(true)
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'open_browser_session')).toHaveLength(0)
+    expect(useAppStore.getState().browserLifecycle).toBe('quarantined_cleanup_unconfirmed')
+    expect(useAppStore.getState().browserClosingPending).toBe(false)
+
+    // Subsequent Reopen while daemon still reports quarantined -> probes read-only, stays blocked fail-closed (0 Open, 0 Close)
+    cmdSpy.mockClear()
+    querySpy.mockClear()
+    await act(async () => {
+      await useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    })
+    await flush()
+    expect(querySpy.mock.calls.filter(([q]) => q.op === 'get_browser_frame_summary')).toHaveLength(1)
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'open_browser_session')).toHaveLength(0)
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(0)
+    expect(useAppStore.getState().browserLifecycle).toBe('quarantined_cleanup_unconfirmed')
+
+    // Case 4B: Once read-only probe returns `closed`, recovery succeeds (both after unknown close and on subsequent Reopen)
+    probeState = 'closed'
+    cmdSpy.mockImplementation(origCmd)
+    await act(async () => {
+      await useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    })
+    await flush()
+    expect(useAppStore.getState().browserLifecycle).toBe('ready')
+
+    // Direct `unknown_side_effect_in_flight` -> probe returns `closed` -> recovers lifecycle to `closed`
+    cmdSpy.mockImplementationOnce(async (req) => {
+      if (req.op === 'close_browser_session') {
+        throw new ProtocolErrorException({
+          code: 'unknown_side_effect_in_flight',
+          message: 'Unknown close receipt',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return origCmd(req)
+    })
+    await act(async () => {
+      await useAppStore.getState().closeBrowserSession(sid)
+    })
+    await flush()
+    expect(useAppStore.getState().browserLifecycle).toBe('closed')
+    expect(useAppStore.getState().browserClosingPending).toBe(false)
+
+    // Case 5 (Addendum v2): unknown_side_effect_in_flight while open_browser_session is STILL pending
+    // and pre-Open initial summary/status reports `{ state: 'closed', cleanup: null }`:
+    // queued Reopen MUST wait until same-gen Open settles, MUST NOT trust initial pre-Open Closed,
+    // and stays fail-closed when late Open resolves without confirmed cleanup.
+    let resolvePendingOpen5!: (res: Awaited<ReturnType<DemoTransport['command']>>) => void
+    let summaryState5: 'closed' | 'ready' | 'quarantined_cleanup_unconfirmed' = 'closed'
+    cmdSpy.mockImplementation(async (req) => {
+      if (req.op === 'open_browser_session') {
+        return new Promise((resolve) => {
+          resolvePendingOpen5 = resolve
+        })
+      }
+      if (req.op === 'close_browser_session') {
+        throw new ProtocolErrorException({
+          code: 'unknown_side_effect_in_flight',
+          message: 'Unknown close while open pending',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return origCmd(req)
+    })
+    querySpy.mockImplementation(async (req) => {
+      if (req.op === 'get_browser_frame_summary') {
+        return {
+          op: 'browser_frame_summary',
+          session_id: req.session_id,
+          state: summaryState5,
+          frame: null,
+        }
+      }
+      return origQuery(req)
+    })
+
+    cmdSpy.mockClear()
+    querySpy.mockClear()
+
+    const open5 = useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    await vi.waitFor(() => {
+      expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'open_browser_session')).toHaveLength(1)
+    })
+    // Initial pre-Open `browser_status` carries `state: 'closed', cleanup: null` -> MUST NOT count as confirmed cleanup
+    demo.emitTestEvent('browser_status', {
+      channel: 'browser_status',
+      event: {
+        session_id: sid,
+        state: 'closed',
+        latest_frame: null,
+        cleanup: null,
+        reason: null,
+        updated_at_ms: Date.now(),
+      },
+    })
+
+    const close5 = useAppStore.getState().closeBrowserSession(sid)
+    const queuedReopen5 = useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    await flush()
+
+    // While same-gen open_browser_session is still pending:
+    // - MUST NOT prematurely probe get_browser_frame_summary -> 'closed'
+    // - MUST NOT release queued Reopen into a second open_browser_session
+    expect(querySpy.mock.calls.filter(([q]) => q.op === 'get_browser_frame_summary')).toHaveLength(0)
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'open_browser_session')).toHaveLength(1)
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(1)
+
+    // Now late same-gen Open settles `browser_session_opened` and daemon reports `quarantined_cleanup_unconfirmed`
+    summaryState5 = 'quarantined_cleanup_unconfirmed'
+    resolvePendingOpen5({
+      op: 'browser_session_opened',
+      session_id: sid,
+      state: 'ready',
+      viewport: { ...DEFAULT_BROWSER_VIEWPORT },
+    })
+    await Promise.all([open5, close5, queuedReopen5])
+    await flush()
+
+    // Post-settlement probe ran ONCE; 0 blind Close replays; queued Reopen stayed blocked fail-closed!
+    expect(querySpy.mock.calls.filter(([q]) => q.op === 'get_browser_frame_summary')).toHaveLength(1)
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(1)
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'open_browser_session')).toHaveLength(1)
+    expect(useAppStore.getState().browserLifecycle).toBe('quarantined_cleanup_unconfirmed')
+
+    // Draining observation: reset via probe 'closed' -> open -> close with unknown_side_effect_in_flight,
+    // and while draining receive `browser_status` `{ state: 'closed', cleanup: 'confirmed' }` -> recovers & releases Reopen
+    summaryState5 = 'closed'
+    cmdSpy.mockImplementation(origCmd)
+    await act(async () => {
+      await useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+    })
+    await flush()
+    expect(useAppStore.getState().browserLifecycle).toBe('ready')
+
+    cmdSpy.mockImplementationOnce(async (req) => {
+      if (req.op === 'close_browser_session') {
+        demo.emitTestEvent('browser_status', {
+          channel: 'browser_status',
+          event: {
+            session_id: sid,
+            state: 'closed',
+            latest_frame: null,
+            cleanup: 'confirmed',
+            reason: null,
+            updated_at_ms: Date.now(),
+          },
+        })
+        throw new ProtocolErrorException({
+          code: 'unknown_side_effect_in_flight',
+          message: 'Unknown receipt after confirmed stream event',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return origCmd(req)
+    })
+    querySpy.mockClear()
+    await act(async () => {
+      await useAppStore.getState().closeBrowserSession(sid)
+    })
+    await flush()
+    expect(useAppStore.getState().browserLifecycle).toBe('closed')
+    expect(querySpy.mock.calls.filter(([q]) => q.op === 'get_browser_frame_summary')).toHaveLength(0)
+
+    querySpy.mockImplementation(origQuery)
+    cmdSpy.mockImplementation(origCmd)
+  })
+
+  it('W2-R2 #5 (A2b): neither ChatView workspace tooltip nor GlobalSettingsDialog debug workspace rows expose Scope ID, dir-, or git- hashes', async () => {
+    const el = await mountApp()
+    const activeSid = useAppStore.getState().activeSessionId!
+    const gitScope = useAppStore.getState().boundWorkspaces.find((w) => w.kind === 'git_repo')!
+    expect(gitScope.scope_id.startsWith('git-')).toBe(true)
+    await act(async () => {
+      await useAppStore.getState().bindWorkspace(activeSid, gitScope)
+    })
+    await flush()
+
+    const wsCapsule = el.querySelector<HTMLButtonElement>('[data-workspace-capsule]')!
+    await act(async () => {
+      wsCapsule.focus()
+    })
+    const wsTooltip = await vi.waitFor(() => {
+      const node = document.querySelector('[data-workspace-scope-tooltip]')
+      if (!node) throw new Error('workspace tooltip not mounted')
+      return node
+    })
+    expect(wsTooltip.textContent).toContain('hexagon-app')
+    expect(wsTooltip.textContent).not.toContain('Scope ID')
+    expect(wsTooltip.textContent).not.toContain('git-')
+    expect(wsTooltip.textContent).not.toContain('dir-')
+
+    await act(async () => {
+      useAppStore.getState().setSettingsOpen(true)
+    })
+    await flush()
+
+    const wsNameNodes = [...document.querySelectorAll<HTMLElement>('[data-debug-workspace-name]')]
+    expect(wsNameNodes.length).toBeGreaterThan(0)
+    for (const node of wsNameNodes) {
+      const titleAttr = node.getAttribute('title') ?? ''
+      expect(titleAttr.length).toBeGreaterThan(0)
+      expect(titleAttr).not.toContain('Scope ID')
+      expect(titleAttr).not.toMatch(/^(dir|git)-/)
+      expect(node.textContent).not.toContain('Scope ID')
+      expect(node.textContent).not.toMatch(/\b(dir|git)-[0-9a-f]{16,}/)
+    }
+  })
+
+  it('W2-R2 #4 (PTY): submitting a new command clears stale exit-0 badge immediately, renders status_update badge while running, and shows new exit badge upon completion', async () => {
+    const el = await mountApp()
+    const origCmd = demo.command.bind(demo)
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    await act(async () => {
+      useAppStore.getState().setPtyDrawerOpen(true)
+      await useAppStore.getState().startPtySession({ cols: 100, rows: 24 })
+    })
+    await flush()
+
+    // First command completes with exit 0
+    await act(async () => {
+      await useAppStore.getState().writePtyInput('echo first\n', 'standard')
+    })
+    await flush()
+
+    const drawer = el.querySelector('[data-slot="pty-drawer"]')!
+    expect(drawer.querySelector('[data-pty-exit-badge="0"]')).not.toBeNull()
+
+    // Submit a second command whose write_pty_input stays pending -> stale exit-0 badge MUST vanish immediately
+    let resolveWrite!: (res: Awaited<ReturnType<DemoTransport['command']>>) => void
+    cmdSpy.mockImplementationOnce(async (req) => {
+      if (req.op === 'write_pty_input') {
+        return new Promise((resolve) => {
+          resolveWrite = resolve
+        })
+      }
+      return origCmd(req)
+    })
+
+    let writePromise!: Promise<boolean>
+    await act(async () => {
+      writePromise = useAppStore.getState().writePtyInput('sleep 10\n', 'standard')
+    })
+    expect(drawer.querySelector('[data-pty-exit-badge="0"]')).toBeNull()
+    expect(drawer.querySelector('[data-pty-exit-badge]')).toBeNull()
+
+    const ptyId = useAppStore.getState().ptySession!.pty_session_id
+    resolveWrite({
+      op: 'pty_input_accepted',
+      pty_session_id: ptyId,
+      accepted_bytes: 9,
+      lane: 'standard',
+    })
+    await act(async () => {
+      await writePromise
+    })
+
+    // Emit OSC 7501 status_update -> renders [data-pty-status-badge]
+    await act(async () => {
+      demo.emitPtyEvent(ptyId, {
+        kind: 'osc7501',
+        seq: 9001,
+        event: {
+          pty_session_id: ptyId,
+          phase: 'status_update',
+          status_text: 'Building project…',
+          truncated: false,
+          exit_code: null,
+          command_label: 'sleep 10',
+          duration_ms: null,
+          observed_at_ms: Date.now(),
+        },
+      })
+    })
+    const statusBadge = drawer.querySelector('[data-pty-status-badge]')!
+    expect(statusBadge).not.toBeNull()
+    expect(statusBadge.textContent).toContain('Building project…')
+    expect(drawer.querySelector('[data-pty-exit-badge]')).toBeNull()
+
+    // Emit OSC 7501 command_completed -> replaces status badge with new exit badge
+    await act(async () => {
+      demo.emitPtyEvent(ptyId, {
+        kind: 'osc7501',
+        seq: 9002,
+        event: {
+          pty_session_id: ptyId,
+          phase: 'command_completed',
+          status_text: 'Failed',
+          truncated: false,
+          exit_code: 2,
+          command_label: 'sleep 10',
+          duration_ms: 420,
+          observed_at_ms: Date.now(),
+        },
+      })
+    })
+    expect(drawer.querySelector('[data-pty-status-badge]')).toBeNull()
+    expect(drawer.querySelector('[data-pty-exit-badge="2"]')).not.toBeNull()
   })
 })

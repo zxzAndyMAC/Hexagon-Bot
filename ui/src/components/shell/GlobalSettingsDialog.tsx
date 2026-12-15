@@ -365,7 +365,7 @@ export function GlobalSettingsDialog() {
                           <div
                             className="truncate text-[12.5px] font-medium text-ink"
                             data-debug-workspace-name
-                            title={ws.workspace_scope_id}
+                            title={readableWorkspaceDisplayName(ws.display_name, t('chat.workspaceBoundLabel'))}
                           >
                             {readableWorkspaceDisplayName(ws.display_name, t('chat.workspaceBoundLabel'))}
                           </div>

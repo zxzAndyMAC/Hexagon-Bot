@@ -135,7 +135,7 @@
     "workspaceDirty": "{{count}} 处改动",
     "workspaceDirtyOne": "{{count}} 处改动",
     "workspaceBoundLabel": "已绑定目录",
-    "workspaceScopeTooltip": "{{name}} · 标识：{{scopeId}}",
+    "workspaceScopeTooltip": "当前工作目录：{{name}}",
     "workspaceTrustedHeading": "已绑定工作区",
     "workspaceTauriUnsupported": "桌面模式下禁止直接使用未经宿主验证的路径，请通过「选择本地目录」或拖入文件夹绑定。",
     "backendCapsule": "当前引擎",
