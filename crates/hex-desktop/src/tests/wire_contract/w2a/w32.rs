@@ -27,6 +27,7 @@ fn message(sid: &SessionId, token: &str) -> C {
         reply_to: None,
         attachment_tokens: vec![token.into()],
         reply_target: None,
+        diff_annotations: vec![],
     }
 }
 

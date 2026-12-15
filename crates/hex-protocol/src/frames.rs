@@ -51,9 +51,10 @@ use crate::scm_github::{
 };
 use crate::search_policy::{HistorySearchHit, WorkspaceContextPolicySnapshot};
 use crate::session::{
-    CanonicalSessionSnapshot, ContextUsage, MessageAttachment, MidTurnSwitchPolicy,
-    ProposedPlanCard, ReplyReference, ReplyTarget, SessionPermissionMode, SessionSummary,
-    SessionTarget, StreamDeltaEvent, ToolApprovalResolution, TurnDiffSnapshot, WorkspaceScope,
+    CanonicalSessionSnapshot, ContextUsage, DiffAnnotationRef, MessageAttachment,
+    MidTurnSwitchPolicy, ProposedPlanCard, ReplyReference, ReplyTarget, SessionPermissionMode,
+    SessionSummary, SessionTarget, SteerDisposition, StreamDeltaEvent, ToolApprovalResolution,
+    TurnDiffSnapshot, WorkspaceScope,
 };
 use crate::settings::{AppSettings, AppSettingsPatch, OptionalStringPatch};
 use crate::upgrade_recovery::{
@@ -573,6 +574,9 @@ pub enum CommandRequest {
         attachment_tokens: Vec<AttachmentToken>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_target: Option<ReplyTarget>,
+        /// Optional structured line/hunk review annotations from DiffWorkbenchPane (`<= 16`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        diff_annotations: Vec<DiffAnnotationRef>,
     },
     CancelTurn {
         session_id: SessionId,
@@ -1211,6 +1215,24 @@ pub enum CommandRequest {
     DeleteSession {
         session_id: SessionId,
     },
+
+    // Wave 3.3A: Live turn steering & single-hunk CAS revert (outer envelope carries request correlation)
+    /// Injects live steering text (and optional host-staged attachment tokens) into an active turn.
+    SteerTurn {
+        session_id: SessionId,
+        turn_id: TurnId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachment_tokens: Vec<AttachmentToken>,
+    },
+    /// Reverts a single diff hunk of a file modified by `turn_id` guarded by CAS `expected_sha256`.
+    RevertTurnHunk {
+        session_id: SessionId,
+        turn_id: TurnId,
+        rel_path: String,
+        hunk_index: u32,
+        expected_sha256: Sha256Hex,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -1566,6 +1588,25 @@ pub enum CommandResponse {
     },
     SessionDeleted {
         session_id: SessionId,
+    },
+
+    // Wave 3.3A Command Responses
+    TurnSteered {
+        session_id: SessionId,
+        turn_id: TurnId,
+        disposition: SteerDisposition,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steer_seq: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    TurnHunkReverted {
+        session_id: SessionId,
+        turn_id: TurnId,
+        rel_path: String,
+        hunk_index: u32,
+        new_sha256: Sha256Hex,
+        reverted_at_ms: SafeU64,
     },
 }
 

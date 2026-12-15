@@ -68,6 +68,10 @@ pub fn protocol_types() -> specta::Types {
         .register::<SendShortcutMode>()
         .register::<SpendGuardrails>()
         .register::<OptionalStringPatch>()
+        .register::<SteerCapability>()
+        .register::<SteerDisposition>()
+        .register::<DiffAnnotationSide>()
+        .register::<DiffAnnotationRef>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }

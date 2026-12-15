@@ -7,6 +7,7 @@ import type {
   CommandId,
   CommandRequest,
   ContextUsage,
+  DiffAnnotationRef,
   GroupId,
   GroupTaskId,
   QueryRequest,
@@ -15,10 +16,12 @@ import type {
   SafeU64,
   ServerFrame,
   SessionId,
+  Sha256Hex,
   StreamDeliveryMode,
   StreamTopic,
   SubscriptionId,
   TextHighlightRange,
+  TurnId,
   WorkspaceScopeId,
 } from "./bindings";
 
@@ -81,6 +84,21 @@ export const MAX_HEXIGNORE_RULES = 256 as const;
 
 /** Maximum basis points permitted for `ContextUsage.cache_hit_rate_bps` (`10_000` = `100.00%`). */
 export const MAX_CACHE_HIT_RATE_BPS = 10_000 as const;
+
+/** Maximum UTF-8 byte length permitted for `CommandRequest::SteerTurn.text` (`32 KiB`). */
+export const MAX_STEER_TEXT_BYTES = 32_768 as const;
+
+/** Maximum staged attachment tokens permitted per `CommandRequest::SteerTurn` (`8`). */
+export const MAX_STEER_ATTACHMENT_TOKENS = 8 as const;
+
+/** Maximum inline diff review annotations attached to a single `SendMessage` (`16`). */
+export const MAX_DIFF_ANNOTATIONS_PER_MESSAGE = 16 as const;
+
+/** Maximum UTF-8 byte length permitted for `DiffAnnotationRef.comment` (`1_024` B). */
+export const MAX_DIFF_ANNOTATION_COMMENT_BYTES = 1_024 as const;
+
+/** Maximum UTF-8 byte length permitted for `DiffAnnotationRef.rel_path` (`512` B). */
+export const MAX_DIFF_ANNOTATION_PATH_BYTES = 512 as const;
 
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
@@ -382,6 +400,145 @@ export function createDeleteGroupTaskFrame(
   });
 }
 
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function hasAnyControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasIllegalCommentControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Returns true iff `path` is a safe bounded workspace-relative path (no traversal, backslash, or control chars). */
+export function isSafeRelativeDiffPath(path: string): boolean {
+  if (
+    path.length === 0 ||
+    utf8ByteLength(path) > MAX_DIFF_ANNOTATION_PATH_BYTES ||
+    path.startsWith("/") ||
+    path.endsWith("/") ||
+    path.includes("\\") ||
+    path.includes(":") ||
+    hasAnyControlChar(path)
+  ) {
+    return false;
+  }
+  const segments = path.split("/");
+  return segments.every(
+    (seg) => seg.length > 0 && seg !== "." && seg !== ".." && utf8ByteLength(seg) <= 255,
+  );
+}
+
+/** Returns true iff `value` is a 64-character lowercase hexadecimal SHA-256 digest. */
+export function isValidSha256Hex(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
+}
+
+/** Fail-closed runtime validator for a single `DiffAnnotationRef`. */
+export function assertValidDiffAnnotation(annotation: DiffAnnotationRef, index = 0): void {
+  if (!isSafeRelativeDiffPath(annotation.rel_path)) {
+    throw new RangeError(`Invalid diff_annotations[${index}].rel_path`);
+  }
+  if (annotation.hunk_id !== undefined && annotation.hunk_id !== null) {
+    if (
+      annotation.hunk_id.trim().length === 0 ||
+      utf8ByteLength(annotation.hunk_id) > 128 ||
+      hasAnyControlChar(annotation.hunk_id)
+    ) {
+      throw new RangeError(`Invalid diff_annotations[${index}].hunk_id`);
+    }
+  }
+  if (annotation.side !== "old" && annotation.side !== "new") {
+    throw new RangeError(`Invalid diff_annotations[${index}].side`);
+  }
+  if (
+    !Number.isInteger(annotation.start_line) ||
+    !Number.isInteger(annotation.end_line) ||
+    annotation.start_line < 1 ||
+    annotation.end_line < annotation.start_line ||
+    annotation.end_line > 0xffff_ffff
+  ) {
+    throw new RangeError(`Invalid diff_annotations[${index}] line range`);
+  }
+  if (
+    annotation.comment.trim().length === 0 ||
+    utf8ByteLength(annotation.comment) > MAX_DIFF_ANNOTATION_COMMENT_BYTES ||
+    hasIllegalCommentControlChar(annotation.comment)
+  ) {
+    throw new RangeError(`Invalid diff_annotations[${index}].comment`);
+  }
+}
+
+/** Builds a `steer_turn` command frame (reuses outer envelope request correlation, zero duplicate `command_id`). */
+export function createSteerTurnFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  turnId: TurnId,
+  text: string,
+  attachmentTokens?: AttachmentToken[],
+): Extract<ClientFrame, { type: "command" }> {
+  const tokens = attachmentTokens ?? [];
+  return createCommandFrame(requestId, {
+    op: "steer_turn",
+    session_id: sessionId,
+    turn_id: turnId,
+    text,
+    ...(tokens.length > 0 ? { attachment_tokens: tokens } : {}),
+  });
+}
+
+/** Builds a `revert_turn_hunk` command frame guarded by CAS `expected_sha256`. */
+export function createRevertTurnHunkFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  turnId: TurnId,
+  relPath: string,
+  hunkIndex: number,
+  expectedSha256: Sha256Hex,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "revert_turn_hunk",
+    session_id: sessionId,
+    turn_id: turnId,
+    rel_path: relPath,
+    hunk_index: hunkIndex,
+    expected_sha256: expectedSha256,
+  });
+}
+
 /** Runtime envelope check for `ClientFrame`. */
 export function isClientFrame(value: unknown): value is ClientFrame {
   if (typeof value !== "object" || value === null) {
@@ -470,6 +627,57 @@ export function encodeClientFrame(frame: ClientFrame): string {
         if (att.kind === "file_ref") {
           assertSafeU64(att.byte_len, "attachments.byte_len");
         }
+      }
+      if (
+        frame.command.diff_annotations !== undefined &&
+        frame.command.diff_annotations !== null
+      ) {
+        if (frame.command.diff_annotations.length > MAX_DIFF_ANNOTATIONS_PER_MESSAGE) {
+          throw new RangeError(
+            `send_message.diff_annotations exceeds max count ${MAX_DIFF_ANNOTATIONS_PER_MESSAGE}`,
+          );
+        }
+        frame.command.diff_annotations.forEach((ann, idx) => {
+          assertValidDiffAnnotation(ann, idx);
+        });
+      }
+    } else if (frame.command.op === "steer_turn") {
+      if (
+        frame.command.text.trim().length === 0 ||
+        utf8ByteLength(frame.command.text) > MAX_STEER_TEXT_BYTES
+      ) {
+        throw new RangeError(
+          `Invalid steer_turn.text: must be non-blank and <= ${MAX_STEER_TEXT_BYTES} UTF-8 bytes`,
+        );
+      }
+      if (
+        frame.command.attachment_tokens !== undefined &&
+        frame.command.attachment_tokens !== null
+      ) {
+        if (frame.command.attachment_tokens.length > MAX_STEER_ATTACHMENT_TOKENS) {
+          throw new RangeError(
+            `steer_turn.attachment_tokens exceeds max count ${MAX_STEER_ATTACHMENT_TOKENS}`,
+          );
+        }
+        for (const tok of frame.command.attachment_tokens) {
+          if (tok.trim().length === 0 || hasAnyControlChar(tok)) {
+            throw new RangeError("Invalid steer_turn.attachment_tokens entry");
+          }
+        }
+      }
+    } else if (frame.command.op === "revert_turn_hunk") {
+      if (!isSafeRelativeDiffPath(frame.command.rel_path)) {
+        throw new RangeError("Invalid revert_turn_hunk.rel_path");
+      }
+      if (
+        !Number.isInteger(frame.command.hunk_index) ||
+        frame.command.hunk_index < 0 ||
+        frame.command.hunk_index > 0xffff_ffff
+      ) {
+        throw new RangeError("Invalid revert_turn_hunk.hunk_index");
+      }
+      if (!isValidSha256Hex(frame.command.expected_sha256)) {
+        throw new RangeError("Invalid revert_turn_hunk.expected_sha256");
       }
     } else if (
       frame.command.op === "upsert_bot" &&

@@ -40,6 +40,8 @@ pub fn probe(frame: &ClientFrame) -> bool {
     )
 }
 
+// W33A §1.3: SteerTurn & RevertTurnHunk MUST NOT enter execution() (30s slow lane);
+// they stay on the 10s zero-blocking control bucket alongside CancelTurn & RevertTurnCheckpoint.
 pub fn execution(frame: &ClientFrame) -> bool {
     use CommandRequest::*;
     probe(frame)
@@ -721,5 +723,364 @@ mod w32a_tests {
                 }))
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod w33a_tests {
+    use super::{Lane, execution, renderer_command, reply_budget};
+    use crate::{pair, wire};
+    use hex_protocol::{
+        AttachmentToken, ClientFrame, CommandRequest, CommandResponse, DiffAnnotationRef,
+        DiffAnnotationSide, ErrorCode, MAX_DIFF_ANNOTATION_COMMENT_BYTES,
+        MAX_DIFF_ANNOTATION_PATH_BYTES, MAX_DIFF_ANNOTATIONS_PER_MESSAGE,
+        MAX_STEER_ATTACHMENT_TOKENS, MAX_STEER_TEXT_BYTES, RequestId, SafeU64, SessionId,
+        Sha256Hex, SteerDisposition, TurnId,
+    };
+
+    fn v7_session() -> SessionId {
+        SessionId::new(uuid::Uuid::now_v7().to_string())
+    }
+
+    fn v7_turn() -> TurnId {
+        TurnId::new(uuid::Uuid::now_v7().to_string())
+    }
+
+    fn valid_sha() -> Sha256Hex {
+        Sha256Hex::new("a".repeat(64))
+    }
+
+    fn cmd_frame(command: CommandRequest) -> ClientFrame {
+        ClientFrame::Command {
+            request_id: RequestId::new("req-w33a"),
+            command,
+        }
+    }
+
+    fn valid_annotation() -> DiffAnnotationRef {
+        DiffAnnotationRef {
+            rel_path: "crates/hex-protocol/src/frames.rs".into(),
+            hunk_id: Some("hunk-0".into()),
+            side: DiffAnnotationSide::New,
+            start_line: 10,
+            end_line: 12,
+            comment: "Keep outer envelope as the sole request correlation carrier.\n\tNo duplicate command_id.".into(),
+        }
+    }
+
+    fn send_with_annotations(diff_annotations: Vec<DiffAnnotationRef>) -> CommandRequest {
+        CommandRequest::SendMessage {
+            session_id: v7_session(),
+            text: "Please apply review comments.".into(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: Vec::new(),
+            reply_target: None,
+            diff_annotations,
+        }
+    }
+
+    #[test]
+    fn w33a_steer_and_revert_hunk_stay_in_10s_control_bucket() {
+        let steer = cmd_frame(CommandRequest::SteerTurn {
+            session_id: v7_session(),
+            turn_id: v7_turn(),
+            text: "Focus on minimal additive diff.".into(),
+            attachment_tokens: Vec::new(),
+        });
+        let revert = cmd_frame(CommandRequest::RevertTurnHunk {
+            session_id: v7_session(),
+            turn_id: v7_turn(),
+            rel_path: "crates/hex-protocol/src/session.rs".into(),
+            hunk_index: 0,
+            expected_sha256: valid_sha(),
+        });
+
+        assert!(!execution(&steer));
+        assert_eq!(reply_budget(&steer), wire::LIMIT);
+        assert!(!execution(&revert));
+        assert_eq!(reply_budget(&revert), wire::LIMIT);
+    }
+
+    #[test]
+    fn w33a_steer_turn_validation_accepts_valid_and_rejects_invalid() {
+        let sid = v7_session();
+        let tid = v7_turn();
+        let ok_cmd = CommandRequest::SteerTurn {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            text: "x".repeat(MAX_STEER_TEXT_BYTES),
+            attachment_tokens: (0..MAX_STEER_ATTACHMENT_TOKENS)
+                .map(|i| AttachmentToken::new(format!("tok_{i}")))
+                .collect(),
+        };
+        assert!(renderer_command(&ok_cmd).is_ok());
+        assert!(Lane::Command.validate(&cmd_frame(ok_cmd)).is_ok());
+
+        let invalid_cases = [
+            // Non-UUIDv7 session_id
+            CommandRequest::SteerTurn {
+                session_id: SessionId::new("not-a-uuidv7"),
+                turn_id: tid.clone(),
+                text: "steer".into(),
+                attachment_tokens: Vec::new(),
+            },
+            // Non-UUIDv7 turn_id (UUIDv4 rejected)
+            CommandRequest::SteerTurn {
+                session_id: sid.clone(),
+                turn_id: TurnId::new("550e8400-e29b-41d4-a716-446655440000"),
+                text: "steer".into(),
+                attachment_tokens: Vec::new(),
+            },
+            // Blank text
+            CommandRequest::SteerTurn {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                text: "   \n\t ".into(),
+                attachment_tokens: Vec::new(),
+            },
+            // Oversized text (> 32 KiB)
+            CommandRequest::SteerTurn {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                text: "x".repeat(MAX_STEER_TEXT_BYTES + 1),
+                attachment_tokens: Vec::new(),
+            },
+            // Too many attachment tokens (> 8)
+            CommandRequest::SteerTurn {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                text: "steer".into(),
+                attachment_tokens: (0..=MAX_STEER_ATTACHMENT_TOKENS)
+                    .map(|i| AttachmentToken::new(format!("tok_{i}")))
+                    .collect(),
+            },
+            // Blank attachment token
+            CommandRequest::SteerTurn {
+                session_id: sid,
+                turn_id: tid,
+                text: "steer".into(),
+                attachment_tokens: vec![AttachmentToken::new("   ")],
+            },
+        ];
+        for bad in &invalid_cases {
+            assert!(matches!(
+                renderer_command(bad),
+                Err(ref err) if err.code == ErrorCode::InvalidFrame
+            ));
+        }
+    }
+
+    #[test]
+    fn w33a_revert_turn_hunk_validation_blocks_traversal_and_bad_sha() {
+        let sid = v7_session();
+        let tid = v7_turn();
+        let ok_cmd = CommandRequest::RevertTurnHunk {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            rel_path: "crates/hex-desktop/src/bridge/validation.rs".into(),
+            hunk_index: 2,
+            expected_sha256: valid_sha(),
+        };
+        assert!(renderer_command(&ok_cmd).is_ok());
+        assert!(Lane::Command.validate(&cmd_frame(ok_cmd)).is_ok());
+
+        let too_long_path = format!("a/{}.rs", "b".repeat(MAX_DIFF_ANNOTATION_PATH_BYTES));
+        let bad_paths = [
+            "",
+            "/etc/passwd",
+            "src/",
+            "../secret.rs",
+            "src/../secret.rs",
+            "./src/lib.rs",
+            "src//lib.rs",
+            "src\\lib.rs",
+            "src/\0lib.rs",
+            "src/\nlib.rs",
+            ".env",
+            "config/.env.local",
+            ".git/config",
+            "certs/server.pem",
+            too_long_path.as_str(),
+        ];
+        for path in bad_paths {
+            let bad = CommandRequest::RevertTurnHunk {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                rel_path: path.into(),
+                hunk_index: 0,
+                expected_sha256: valid_sha(),
+            };
+            assert!(
+                matches!(
+                    renderer_command(&bad),
+                    Err(ref err) if err.code == ErrorCode::InvalidFrame
+                ),
+                "expected invalid rel_path `{path:?}` to be rejected"
+            );
+        }
+
+        let bad_shas = [
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+        ];
+        for sha in bad_shas {
+            let bad = CommandRequest::RevertTurnHunk {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                rel_path: "src/lib.rs".into(),
+                hunk_index: 0,
+                expected_sha256: Sha256Hex::new(sha),
+            };
+            assert!(matches!(
+                renderer_command(&bad),
+                Err(ref err) if err.code == ErrorCode::InvalidFrame
+            ));
+        }
+
+        // Non-UUIDv7 IDs rejected
+        let bad_sid = CommandRequest::RevertTurnHunk {
+            session_id: SessionId::new("legacy-id"),
+            turn_id: tid,
+            rel_path: "src/lib.rs".into(),
+            hunk_index: 0,
+            expected_sha256: valid_sha(),
+        };
+        assert!(matches!(
+            renderer_command(&bad_sid),
+            Err(ref err) if err.code == ErrorCode::InvalidFrame
+        ));
+    }
+
+    #[test]
+    fn w33a_send_message_diff_annotations_validation_bounds() {
+        // Empty and up to 16 valid annotations pass.
+        assert!(renderer_command(&send_with_annotations(Vec::new())).is_ok());
+        let max_valid: Vec<DiffAnnotationRef> = (0..MAX_DIFF_ANNOTATIONS_PER_MESSAGE)
+            .map(|_| valid_annotation())
+            .collect();
+        assert!(renderer_command(&send_with_annotations(max_valid.clone())).is_ok());
+
+        // Exact 1_024 B comment passes.
+        let mut exact_comment = valid_annotation();
+        exact_comment.comment = "c".repeat(MAX_DIFF_ANNOTATION_COMMENT_BYTES);
+        assert!(renderer_command(&send_with_annotations(vec![exact_comment])).is_ok());
+
+        // 17 annotations (> 16) rejected.
+        let mut too_many = max_valid;
+        too_many.push(valid_annotation());
+        assert!(matches!(
+            renderer_command(&send_with_annotations(too_many)),
+            Err(ref err) if err.code == ErrorCode::InvalidFrame
+        ));
+
+        // Invalid annotation cases.
+        let mut bad_path = valid_annotation();
+        bad_path.rel_path = "../escape.rs".into();
+        let mut bad_start = valid_annotation();
+        bad_start.start_line = 0;
+        let mut bad_range = valid_annotation();
+        bad_range.start_line = 20;
+        bad_range.end_line = 19;
+        let mut blank_comment = valid_annotation();
+        blank_comment.comment = "   ".into();
+        let mut overlong_comment = valid_annotation();
+        overlong_comment.comment = "c".repeat(MAX_DIFF_ANNOTATION_COMMENT_BYTES + 1);
+        let mut nul_comment = valid_annotation();
+        nul_comment.comment = "bad\0comment".into();
+        let mut esc_comment = valid_annotation();
+        esc_comment.comment = "bad\x1bcomment".into();
+        let mut cr_comment = valid_annotation();
+        cr_comment.comment = "bad\rcomment".into();
+        let mut bad_hunk_id = valid_annotation();
+        bad_hunk_id.hunk_id = Some("hunk\0bad".into());
+
+        for ann in [
+            bad_path,
+            bad_start,
+            bad_range,
+            blank_comment,
+            overlong_comment,
+            nul_comment,
+            esc_comment,
+            cr_comment,
+            bad_hunk_id,
+        ] {
+            assert!(matches!(
+                renderer_command(&send_with_annotations(vec![ann])),
+                Err(ref err) if err.code == ErrorCode::InvalidFrame
+            ));
+        }
+    }
+
+    #[test]
+    fn w33a_rpc_response_pairing_correlates_ids_and_sha() {
+        let sid = v7_session();
+        let tid = v7_turn();
+        let other_tid = v7_turn();
+
+        let steer_req = CommandRequest::SteerTurn {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            text: "steer".into(),
+            attachment_tokens: Vec::new(),
+        };
+        let steer_ok = CommandResponse::TurnSteered {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            disposition: SteerDisposition::Injected,
+            steer_seq: Some(SafeU64::from_u32(1)),
+            reason: None,
+        };
+        let steer_wrong_turn = CommandResponse::TurnSteered {
+            session_id: sid.clone(),
+            turn_id: other_tid,
+            disposition: SteerDisposition::Injected,
+            steer_seq: None,
+            reason: None,
+        };
+        assert!(pair::command(&steer_req, &steer_ok));
+        assert!(!pair::command(&steer_req, &steer_wrong_turn));
+
+        let revert_req = CommandRequest::RevertTurnHunk {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            rel_path: "src/lib.rs".into(),
+            hunk_index: 1,
+            expected_sha256: valid_sha(),
+        };
+        let revert_ok = CommandResponse::TurnHunkReverted {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            rel_path: "src/lib.rs".into(),
+            hunk_index: 1,
+            new_sha256: Sha256Hex::new("b".repeat(64)),
+            reverted_at_ms: SafeU64::from_u32(100),
+        };
+        let revert_bad_sha = CommandResponse::TurnHunkReverted {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            rel_path: "src/lib.rs".into(),
+            hunk_index: 1,
+            new_sha256: Sha256Hex::new("not-sha256"),
+            reverted_at_ms: SafeU64::from_u32(100),
+        };
+        let revert_wrong_hunk = CommandResponse::TurnHunkReverted {
+            session_id: sid,
+            turn_id: tid,
+            rel_path: "src/lib.rs".into(),
+            hunk_index: 2,
+            new_sha256: Sha256Hex::new("b".repeat(64)),
+            reverted_at_ms: SafeU64::from_u32(100),
+        };
+        assert!(pair::command(&revert_req, &revert_ok));
+        assert!(!pair::command(&revert_req, &revert_bad_sha));
+        assert!(!pair::command(&revert_req, &revert_wrong_hunk));
     }
 }

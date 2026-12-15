@@ -275,6 +275,21 @@ pub struct ModelDescriptor {
     pub effort_spec: EffortSpec,
 }
 
+/// Honest live-steering capability advertised per backend (`#[serde(default)]` -> `Unsupported`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerCapability {
+    /// Host-mediated DirectLlm tool loop injects steering cleanly at tool boundaries.
+    ActiveToolBoundary,
+    /// Native ACP driver supports `_session/steering` / overlapping prompt injection.
+    OverlappingPrompt,
+    /// Transport has no in-flight steer channel; UI must explicitly offer cancel-and-requeue.
+    CancelAndRequeue,
+    /// Steering unsupported or capability not yet proven.
+    #[default]
+    Unsupported,
+}
+
 /// Complete View 3 snapshot for a single `AgentBackend`.
 ///
 /// Strictly non-authoritative: carries only an opaque [`CredentialHandleId`] (if enrolled),
@@ -300,6 +315,9 @@ pub struct AgentBackendStatus {
     /// Structured per-model metadata complementing legacy `available_models`.
     #[serde(default)]
     pub model_descriptors: Vec<ModelDescriptor>,
+    /// Honest live-steering capability advertised per backend (`#[serde(default)]` -> `Unsupported`).
+    #[serde(default)]
+    pub steer_capability: SteerCapability,
 }
 
 /// Single selectable backend/model option scoped to a specific Bot.

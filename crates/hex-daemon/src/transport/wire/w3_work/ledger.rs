@@ -583,6 +583,7 @@ impl Edit {
                 header,
                 lines,
             }],
+            current_sha256: None,
         })
     }
 }

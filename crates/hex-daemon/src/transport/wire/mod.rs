@@ -153,7 +153,9 @@ impl Kernel {
                     | C::WriteWorkspaceFile { .. }
                     | C::ResolveNeedsYou { .. }
                     | C::ResolveToolApproval { .. }
-                    | C::CancelTurn { .. },
+                    | C::CancelTurn { .. }
+                    | C::SteerTurn { .. }
+                    | C::RevertTurnHunk { .. },
                 ..
             } => Op::Run,
             ClientFrame::Command { .. } => Op::Write,
@@ -540,6 +542,10 @@ impl Kernel {
             C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }
+            // W33A-PROTO-DESKTOP compile stub: implemented in W33A-DAEMON-LIVE / W33A-DAEMON-SCM.
+            C::SteerTurn { .. } | C::RevertTurnHunk { .. } => {
+                return Err(Error::Rpc(ErrorCode::Unsupported));
+            }
             C::SwitchTurnBackend { .. } | C::SelectTurnModel { .. } => {
                 return self.turns.command(c);
             }
@@ -838,6 +844,8 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | C::EditAndRegenerate { session_id, .. }
                 | C::RetryLastTurn { session_id, .. }
                 | C::DeleteSession { session_id }
+                | C::SteerTurn { session_id, .. }
+                | C::RevertTurnHunk { session_id, .. }
                 | C::EmergencyStopCua {
                     session_id: Some(session_id),
                 },

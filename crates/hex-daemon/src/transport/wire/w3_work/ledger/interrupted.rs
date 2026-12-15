@@ -174,6 +174,7 @@ fn race(index: usize, undo: bool, both: bool) -> Test {
         reply_to: None,
         attachment_tokens: vec![],
         reply_target: None,
+        diff_annotations: vec![],
     }))?
     else {
         return Err("turn".into());
