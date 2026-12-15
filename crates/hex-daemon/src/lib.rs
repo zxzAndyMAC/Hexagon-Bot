@@ -2,6 +2,7 @@
 
 //! Hexagon daemon orchestration shell.
 
+pub mod assets;
 pub mod auth;
 pub mod scm;
 pub mod upgrade;
