@@ -19,6 +19,11 @@ use crate::hash::{ContentDigest, Sha256};
 use crate::id::BotId;
 use crate::time::{Entropy, LogicalTime};
 
+pub use crate::guardian_triage::{
+    GuardianPermissionMode, GuardianRiskClass, GuardianTriageDecision, GuardianVerdict,
+    MAX_GUARDIAN_SUMMARY_BYTES, triage_tool_action,
+};
+
 /// Git configuration argument that disables repository hooks unconditionally.
 pub const DISABLED_HOOKS_GIT_ARG: &str = "-c core.hooksPath=/dev/null";
 
