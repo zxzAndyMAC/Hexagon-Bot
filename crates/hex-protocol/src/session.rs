@@ -99,6 +99,8 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_seq: Option<SafeU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_hash: Option<Sha256Hex>,
 }
 

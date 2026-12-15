@@ -343,6 +343,14 @@ define_string_id!(
     /// Identifier for an inline harness tool approval prompt (`UuidV7`).
     ToolApprovalId
 );
+define_string_id!(
+    /// Identifier for a persistent collaborative group task (`UuidV7`).
+    GroupTaskId
+);
+define_string_id!(
+    /// Identifier for a comment attached to a collaborative group task (`UuidV7`).
+    GroupTaskCommentId
+);
 
 /// Bound single-use purpose for a host-minted [`AttachmentToken`].
 ///

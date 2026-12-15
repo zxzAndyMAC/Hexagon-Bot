@@ -407,6 +407,7 @@ fn folder_pairing_budget_and_safe_traversal() -> Test {
         let data = serde_json::to_vec(&FolderSnapshotInput {
             entries,
             folder_truncated: false,
+            hexignore_utf8: None,
         })?;
         if data.len() > 32768 {
             assert!(stage(&data).is_err());

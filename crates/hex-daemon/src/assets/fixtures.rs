@@ -324,6 +324,7 @@ fn snapshot_bounds_and_normal_names() -> super::Test {
     let bytes = serde_json::to_vec(&FolderSnapshotInput {
         entries,
         folder_truncated: false,
+        hexignore_utf8: None,
     })?;
     let snapshot = FolderContextManifest::from_snapshot(&bytes)?;
     assert_eq!(snapshot, FolderContextManifest::index(root.path())?);

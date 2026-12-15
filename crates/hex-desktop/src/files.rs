@@ -58,11 +58,13 @@ pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stat
 }
 
 pub fn safe(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
     let s = name.to_lowercase();
-    !matches!(
+    let blocked_exact = matches!(
         s.as_str(),
-        "" | "."
-            | ".."
+        "." | ".."
             | ".git"
             | ".hg"
             | ".svn"
@@ -71,17 +73,53 @@ pub fn safe(name: &str) -> bool {
             | ".gnupg"
             | ".aws"
             | ".kube"
+            | ".docker"
+            | ".azure"
+            | ".gcloud"
+            | ".1password"
+            | ".env"
             | ".npmrc"
             | ".netrc"
+            | ".pypirc"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+            | ".git-credentials"
+            | ".pgpass"
+            | ".my.cnf"
+            | "credentials.json"
+            | "service-account.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "secrets.json"
+            | "master.key"
+            | "credentials.yml.enc"
+            | "terraform.tfstate"
+            | "terraform.tfstate.backup"
             | ".ds_store"
+            | "thumbs.db"
             | "node_modules"
             | "target"
             | "__pycache__"
-    ) && !s.starts_with(".env")
-        && !s.starts_with(".hex-write-")
-        && !s.ends_with(".pem")
+    );
+    let blocked_prefix = [".env", ".hex-write-", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+        .iter()
+        .any(|p| s.starts_with(p));
+    let blocked_suffix = [
+        ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ovpn", ".ppk", ".age",
+        ".gpg", ".asc",
+    ]
+    .iter()
+    .any(|ext| s.ends_with(ext));
+    !blocked_exact
+        && !blocked_prefix
+        && !blocked_suffix
         && !s.contains([':', '\u{feff}'])
-        && !s.chars().any(|c| ('\u{200b}'..='\u{200f}').contains(&c))
+        && !s.chars().any(|c| {
+            matches!(
+                c,
+                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+        })
         && workspace::public_text(name)
 }
 
@@ -110,11 +148,16 @@ pub fn open(path: &Path, directory: bool) -> Result<File> {
     Ok(file)
 }
 
+const MAX_SNAPSHOT_BYTES: usize = 32_768;
+const MAX_SNAPSHOT_HEXIGNORE_BYTES: usize = 4 * 1024;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct FolderSnapshotInput {
     entries: Vec<Entry>,
     folder_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hexignore_utf8: Option<String>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -129,8 +172,62 @@ enum Kind {
     Directory,
 }
 
+fn read_root_hexignore(root: &Path) -> Result<Option<String>> {
+    use nix::libc::*;
+    use std::io::Read;
+    if !root.is_absolute() {
+        return Err(denied());
+    }
+    #[cfg(target_os = "macos")]
+    let guard = O_NOFOLLOW_ANY;
+    #[cfg(not(target_os = "macos"))]
+    let guard = O_NOFOLLOW;
+    let file = match File::options()
+        .read(true)
+        .custom_flags(guard | O_CLOEXEC | O_NONBLOCK)
+        .open(root.join(".hexignore"))
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(denied()),
+    };
+    let meta = file.metadata().map_err(|_| denied())?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_SNAPSHOT_HEXIGNORE_BYTES as u64 {
+        return Err(denied());
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_SNAPSHOT_HEXIGNORE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| denied())?;
+    if buf.len() > MAX_SNAPSHOT_HEXIGNORE_BYTES {
+        return Err(denied());
+    }
+    let text = String::from_utf8(buf).map_err(|_| denied())?;
+    if text.contains('\0') {
+        return Err(denied());
+    }
+    Ok(Some(text))
+}
+
+#[cfg(test)]
 fn encode(data: &[u8]) -> Result<Vec<u8>> {
-    let input: FolderSnapshotInput = serde_json::from_slice(data).map_err(|_| denied())?;
+    encode_with_hexignore(data, None)
+}
+
+fn encode_with_hexignore(data: &[u8], hexignore_utf8: Option<String>) -> Result<Vec<u8>> {
+    let mut input: FolderSnapshotInput = serde_json::from_slice(data).map_err(|_| denied())?;
+    if let Some(text) = hexignore_utf8 {
+        if text.len() > MAX_SNAPSHOT_HEXIGNORE_BYTES || text.contains('\0') {
+            return Err(denied());
+        }
+        input.hexignore_utf8 = Some(text);
+    } else if input
+        .hexignore_utf8
+        .as_deref()
+        .is_some_and(|text| text.len() > MAX_SNAPSHOT_HEXIGNORE_BYTES || text.contains('\0'))
+    {
+        return Err(denied());
+    }
     let mut names = std::collections::HashMap::new();
     let mut files = 0;
     for e in &input.entries {
@@ -150,20 +247,31 @@ fn encode(data: &[u8]) -> Result<Vec<u8>> {
             return Err(denied());
         }
     }
-    let data = serde_json::to_vec(&input).map_err(|_| denied())?;
-    (files <= 500 && names.len() <= 512 && data.len() <= 32768)
-        .then_some(data)
+    if files > 500 || names.len() > 512 {
+        return Err(denied());
+    }
+    let mut encoded = serde_json::to_vec(&input).map_err(|_| denied())?;
+    if encoded.len() > MAX_SNAPSHOT_BYTES && input.hexignore_utf8.is_some() {
+        input.folder_truncated = true;
+        while encoded.len() > MAX_SNAPSHOT_BYTES && !input.entries.is_empty() {
+            input.entries.pop();
+            encoded = serde_json::to_vec(&input).map_err(|_| denied())?;
+        }
+    }
+    (encoded.len() <= MAX_SNAPSHOT_BYTES)
+        .then_some(encoded)
         .ok_or_else(denied)
 }
 
 #[cfg(target_os = "macos")]
 pub fn snapshot(root: &Path) -> Result<Vec<u8>> {
-    let mut out = [0; 32768];
+    let hexignore_utf8 = read_root_hexignore(root)?;
+    let mut out = [0; MAX_SNAPSHOT_BYTES];
     let n = mac::HexagonFiles::snapshot(
         &native::buffer(root.to_str().ok_or_else(denied)?).ok_or_else(denied)?,
         &mut out,
     );
-    encode(out.get(..n as usize).ok_or_else(denied)?)
+    encode_with_hexignore(out.get(..n as usize).ok_or_else(denied)?, hexignore_utf8)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -489,6 +597,53 @@ mod tests {
         );
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700))?;
         assert!(check(&Local(root, false), &target, true).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn w32b1_builtin_blacklist_and_hexignore_passthrough() -> std::io::Result<()> {
+        for blocked in [
+            ".docker",
+            ".gcloud",
+            ".azure",
+            ".1password",
+            "id_rsa",
+            "id_ed25519.pub",
+            "server.key",
+            "cert.p12",
+            "bundle.pfx",
+            "vault.kdbx",
+            "credentials.json",
+            "terraform.tfstate",
+            "bad\u{202e}txt",
+        ] {
+            assert!(!safe(blocked), "expected `{blocked}` to be blocked");
+        }
+        assert!(safe(".hexignore"));
+
+        let t = tempfile::tempdir()?;
+        let root = t.path().canonicalize()?;
+        std::fs::write(root.join("readme.md"), "ok")?;
+        std::fs::write(root.join("priv.key"), "secret")?;
+        std::fs::create_dir(root.join(".docker"))?;
+        std::fs::write(root.join(".docker/config.json"), "{}")?;
+        std::fs::write(root.join(".hexignore"), "build/\n*.log\n")?;
+        let data = snapshot(&root).map_err(|_| std::io::ErrorKind::InvalidData)?;
+        let parsed: FolderSnapshotInput = serde_json::from_slice(&data)?;
+        assert_eq!(parsed.hexignore_utf8.as_deref(), Some("build/\n*.log\n"));
+        assert!(parsed.entries.iter().any(|e| e.path == "readme.md"));
+        assert!(!parsed.entries.iter().any(|e| e.path == "priv.key"));
+        assert!(!parsed.entries.iter().any(|e| e.path.starts_with(".docker")));
+
+        // Oversized (> 4 KiB) .hexignore fails closed.
+        std::fs::write(root.join(".hexignore"), "a".repeat(MAX_SNAPSHOT_HEXIGNORE_BYTES + 1))?;
+        assert!(snapshot(&root).is_err());
+
+        // Symlink .hexignore fails closed.
+        std::fs::remove_file(root.join(".hexignore"))?;
+        std::fs::write(root.join("rules.txt"), "*.tmp\n")?;
+        std::os::unix::fs::symlink(root.join("rules.txt"), root.join(".hexignore"))?;
+        assert!(snapshot(&root).is_err());
         Ok(())
     }
 }

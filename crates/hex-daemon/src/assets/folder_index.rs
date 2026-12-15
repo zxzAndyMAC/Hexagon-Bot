@@ -14,6 +14,7 @@ use std::{
 };
 
 pub(super) const FOLDER_BYTES: usize = 32 * 1024;
+const MAX_SNAPSHOT_HEXIGNORE_BYTES: usize = 4 * 1024;
 const ENTRIES: usize = 512;
 const FILES: u32 = 500;
 const DEPTH: usize = 6;
@@ -35,6 +36,8 @@ pub struct FolderEntry {
 pub struct FolderSnapshotInput {
     pub entries: Vec<FolderEntry>,
     pub folder_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hexignore_utf8: Option<String>,
 }
 
 #[derive(Default, Debug, Serialize, PartialEq, Eq)]
@@ -139,6 +142,13 @@ impl FolderContextManifest {
         }
         let input: FolderSnapshotInput =
             serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+        if !input
+            .hexignore_utf8
+            .as_deref()
+            .is_none_or(|s| s.len() <= MAX_SNAPSHOT_HEXIGNORE_BYTES && !s.contains('\0'))
+        {
+            return Err(Error::Invalid);
+        }
         let mut paths = BTreeMap::new();
         for FolderEntry { path, kind } in input.entries {
             if !path.split('/').all(safe)
@@ -251,5 +261,52 @@ impl AssetStore {
             bytes,
             ttl,
         )
+    }
+}
+
+#[cfg(test)]
+mod w32b1_tests {
+    use super::*;
+
+    #[test]
+    fn from_snapshot_accepts_bounded_hexignore_and_rejects_oversize_or_nul() -> Result<()> {
+        let with_rules = serde_json::to_vec(&FolderSnapshotInput {
+            entries: vec![FolderEntry {
+                path: "README.md".into(),
+                kind: EntryKind::File,
+            }],
+            folder_truncated: false,
+            hexignore_utf8: Some("build/\n*.log\n".into()),
+        })
+        .map_err(|_| Error::Invalid)?;
+        let manifest = FolderContextManifest::from_snapshot(&with_rules)?;
+        assert_eq!(manifest.file_count, 1);
+        assert_eq!(manifest.tree, vec!["README.md".to_owned()]);
+
+        let legacy = br#"{"entries":[{"path":"README.md","kind":"file"}],"folder_truncated":false}"#;
+        assert_eq!(FolderContextManifest::from_snapshot(legacy)?.file_count, 1);
+
+        let oversized = serde_json::to_vec(&FolderSnapshotInput {
+            entries: Vec::new(),
+            folder_truncated: false,
+            hexignore_utf8: Some("a".repeat(MAX_SNAPSHOT_HEXIGNORE_BYTES + 1)),
+        })
+        .map_err(|_| Error::Invalid)?;
+        assert!(matches!(
+            FolderContextManifest::from_snapshot(&oversized),
+            Err(Error::Invalid)
+        ));
+
+        let with_nul = serde_json::to_vec(&FolderSnapshotInput {
+            entries: Vec::new(),
+            folder_truncated: false,
+            hexignore_utf8: Some("ok\0bad".into()),
+        })
+        .map_err(|_| Error::Invalid)?;
+        assert!(matches!(
+            FolderContextManifest::from_snapshot(&with_nul),
+            Err(Error::Invalid)
+        ));
+        Ok(())
     }
 }

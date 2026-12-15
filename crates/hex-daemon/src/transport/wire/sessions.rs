@@ -51,6 +51,7 @@ fn create_session(
         has_needs_you: false,
         permission_mode: SessionPermissionMode::default(),
         parent_session_id: None,
+        forked_from_seq: None,
         avatar_hash: avatar.map(|a| a.hash),
     };
     workspace::attach(db, &session)?;

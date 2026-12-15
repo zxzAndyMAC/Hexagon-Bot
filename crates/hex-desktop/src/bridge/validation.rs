@@ -45,6 +45,30 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
     }
 }
 
+fn valid_group_task_paths(paths: &[String]) -> bool {
+    paths.len() <= hex_protocol::MAX_GROUP_TASK_LINKED_PATHS
+        && paths.iter().all(|path| {
+            !path.is_empty()
+                && path.len() <= hex_protocol::MAX_GROUP_TASK_LINKED_PATH_BYTES
+                && !path.starts_with('/')
+                && !path.ends_with('/')
+                && path.split('/').all(crate::files::safe)
+        })
+}
+
+fn valid_optional_id_patch(patch: &hex_protocol::OptionalStringPatch) -> bool {
+    match patch {
+        hex_protocol::OptionalStringPatch::Set { value } => crate::v3::id(value),
+        hex_protocol::OptionalStringPatch::Clear => true,
+    }
+}
+
+fn valid_task_title(title: &str) -> bool {
+    !title.trim().is_empty()
+        && title.len() <= hex_protocol::MAX_GROUP_TASK_TITLE_BYTES
+        && !title.chars().any(char::is_control)
+}
+
 fn wire_command(command: &CommandRequest) -> Result<()> {
     use CommandRequest as C;
     match command {
@@ -154,6 +178,107 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         | C::RemoveMcpServer { .. }
         | C::CreateSkill { .. }
         | C::DedupeMemories { .. } => Ok(()),
+        C::CreateGroupTask {
+            group_id,
+            session_id,
+            title,
+            done_means,
+            owner_bot_id,
+            linked_turn_id,
+            linked_rel_paths,
+            ..
+        } => (crate::v3::id(group_id.as_str())
+            && session_id
+                .as_ref()
+                .is_none_or(|s| crate::v3::id(s.as_str()))
+            && valid_task_title(title)
+            && done_means.len() <= hex_protocol::MAX_GROUP_TASK_DONE_MEANS_BYTES
+            && owner_bot_id
+                .as_ref()
+                .is_none_or(|b| crate::v3::id(b.as_str()))
+            && linked_turn_id
+                .as_ref()
+                .is_none_or(|t| crate::v3::id(t.as_str()))
+            && valid_group_task_paths(linked_rel_paths))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::UpdateGroupTask {
+            task_id,
+            expected_rev,
+            title,
+            done_means,
+            owner_bot_id,
+            linked_turn_id,
+            linked_rel_paths,
+            ..
+        } => (crate::v3::id(task_id.as_str())
+            && expected_rev.get() >= 1
+            && title.as_deref().is_none_or(valid_task_title)
+            && done_means
+                .as_deref()
+                .is_none_or(|d| d.len() <= hex_protocol::MAX_GROUP_TASK_DONE_MEANS_BYTES)
+            && owner_bot_id.as_ref().is_none_or(valid_optional_id_patch)
+            && linked_turn_id.as_ref().is_none_or(valid_optional_id_patch)
+            && linked_rel_paths
+                .as_deref()
+                .is_none_or(valid_group_task_paths))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::AddGroupTaskComment {
+            task_id,
+            body,
+            reply_to_comment_id,
+        } => (crate::v3::id(task_id.as_str())
+            && !body.trim().is_empty()
+            && body.len() <= hex_protocol::MAX_GROUP_TASK_COMMENT_BYTES
+            && reply_to_comment_id
+                .as_ref()
+                .is_none_or(|c| crate::v3::id(c.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::DeleteGroupTask {
+            task_id,
+            expected_rev,
+        } => (crate::v3::id(task_id.as_str()) && expected_rev.get() >= 1)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::ForkSession {
+            command_id,
+            source_session_id,
+            title,
+            ..
+        } => (crate::v3::id(command_id.as_str())
+            && crate::v3::id(source_session_id.as_str())
+            && title
+                .as_deref()
+                .is_none_or(|t| !t.trim().is_empty() && t.len() <= 256 && !t.chars().any(char::is_control)))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::EditAndRegenerate {
+            command_id,
+            session_id,
+            target_user_seq,
+            new_text,
+            mentions,
+            attachment_tokens,
+            ..
+        } => (crate::v3::id(command_id.as_str())
+            && crate::v3::id(session_id.as_str())
+            && target_user_seq.get() >= 1
+            && (!new_text.trim().is_empty() || !attachment_tokens.is_empty())
+            && mentions.iter().all(|b| crate::v3::id(b.as_str()))
+            && crate::media::valid_attachments(&[], attachment_tokens))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::RetryLastTurn {
+            command_id,
+            session_id,
+        } => (crate::v3::id(command_id.as_str()) && crate::v3::id(session_id.as_str()))
+            .then_some(())
+            .ok_or_else(invalid),
+        C::DeleteSession { session_id } => crate::v3::id(session_id.as_str())
+            .then_some(())
+            .ok_or_else(invalid),
     }
 }
 
@@ -226,6 +351,83 @@ impl Lane {
                 | Q::ReadAvatar { .. }
                 | Q::GetAppSettings
                 | Q::ReadWorkspaceFile { .. } => (Self::Query, request_id),
+                Q::ListGroupTasks {
+                    group_id,
+                    session_id,
+                    limit,
+                    ..
+                } => {
+                    if !group_id
+                        .as_ref()
+                        .is_none_or(|g| crate::v3::id(g.as_str()))
+                        || !session_id
+                            .as_ref()
+                            .is_none_or(|s| crate::v3::id(s.as_str()))
+                        || !limit
+                            .is_none_or(|n| (1..=hex_protocol::MAX_GROUP_TASK_PAGE_LIMIT).contains(&n))
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetGroupTask {
+                    task_id,
+                    comment_limit,
+                    ..
+                } => {
+                    if !crate::v3::id(task_id.as_str())
+                        || !comment_limit
+                            .is_none_or(|n| (1..=hex_protocol::MAX_GROUP_TASK_PAGE_LIMIT).contains(&n))
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::SearchHistory {
+                    query,
+                    session_id,
+                    workspace_scope_id,
+                    limit,
+                    offset,
+                    ..
+                } => {
+                    if query.chars().count() > hex_protocol::MAX_HISTORY_SEARCH_QUERY_CHARS
+                        || !session_id
+                            .as_ref()
+                            .is_none_or(|s| crate::v3::id(s.as_str()))
+                        || !workspace_scope_id
+                            .as_ref()
+                            .is_none_or(|w| crate::v3::id(w.as_str()))
+                        || !limit
+                            .is_none_or(|n| (1..=hex_protocol::MAX_HISTORY_SEARCH_LIMIT).contains(&n))
+                        || !offset.is_none_or(|n| n <= hex_protocol::MAX_HISTORY_SEARCH_OFFSET)
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ExportSessionMarkdown {
+                    session_id,
+                    offset,
+                    max_bytes,
+                    ..
+                } => {
+                    if !crate::v3::id(session_id.as_str())
+                        || !max_bytes.is_none_or(|m| {
+                            (1..=hex_protocol::MAX_MEDIA_CHUNK_BYTES).contains(&m.get())
+                        })
+                        || !offset.is_none_or(|o| o.checked_add(1).is_some())
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetWorkspaceContextPolicy { session_id } => {
+                    if !crate::v3::id(session_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
             },
             _ => return Err(invalid()),
         };

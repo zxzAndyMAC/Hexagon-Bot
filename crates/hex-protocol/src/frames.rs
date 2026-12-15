@@ -21,6 +21,9 @@ use crate::cua_browser::{
     BrowserNavigationAction, BrowserSessionLifecycleState, BrowserStatusEvent, BrowserViewport,
     CuaControlAction, CuaEmergencyStopAck, CuaGlobalSnapshot, CuaRunSnapshot, FrameId, ImagePoint,
 };
+use crate::group_tasks::{
+    GroupTask, GroupTaskChangedEvent, GroupTaskComment, GroupTaskPriority, GroupTaskStatus,
+};
 use crate::harness_mcp::{
     LifecycleHookSpecSummary, McpServerControlAction, McpServerSummary, McpServerTransportSpec,
     SecretRefDescriptor, SkillBindingSummary, SkillManifestSummary, SkillScope,
@@ -34,7 +37,8 @@ use crate::model_services::{
 use crate::primitives::{
     ActionId, ApprovalReceiptId, AttachmentToken, BackendId, BackendUpdatePlanId, BotId, CommandId,
     ConnectorId, CredentialHandleId, CredentialReceiptId, CuaRunId, DraftId, ExecutionHostId,
-    FallbackChainId, GroupId, HookPlanId, LookAroundSuggestionId, McpServerId, MemoryId,
+    FallbackChainId, GroupId, GroupTaskCommentId, GroupTaskId, HookPlanId, LookAroundSuggestionId,
+    McpServerId, MemoryId,
     NeedsYouEntryId, ProcessCleanupStatus, ProjectId, ProposedPlanId, ProtocolError,
     ProtocolVersionInfo, PtySessionId, RequestId, SafeU64, ServiceDraftId, ServiceId, SessionId,
     Sha256Hex, SubscriptionId, ToolApprovalId, TurnId, WorkspaceScopeId, WorktreeId,
@@ -45,12 +49,13 @@ use crate::scm_github::{
     HookFileIdentity, ScmAccountScope, ScmHookActionKind, ScmRequestPriority,
     WorktreeReclaimOutcome, WorktreeReclaimStage, WorktreeSummary,
 };
+use crate::search_policy::{HistorySearchHit, WorkspaceContextPolicySnapshot};
 use crate::session::{
     CanonicalSessionSnapshot, ContextUsage, MessageAttachment, MidTurnSwitchPolicy,
     ProposedPlanCard, ReplyReference, ReplyTarget, SessionPermissionMode, SessionSummary,
     SessionTarget, StreamDeltaEvent, ToolApprovalResolution, TurnDiffSnapshot, WorkspaceScope,
 };
-use crate::settings::{AppSettings, AppSettingsPatch};
+use crate::settings::{AppSettings, AppSettingsPatch, OptionalStringPatch};
 use crate::upgrade_recovery::{
     RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot, UpgradeStatusSnapshot,
 };
@@ -250,6 +255,58 @@ pub enum QueryRequest {
 
     // Wave 3.2A: Global application settings snapshot
     GetAppSettings,
+
+    // Wave 3.2B-1: Collaborative group task board, global FTS5 history search,
+    // chunked redacted Markdown export, and workspace instruction / `.hexignore` policy
+    /// Lists persisted collaborative tasks filtered optionally by group or session (`limit <= 50`).
+    ListGroupTasks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_id: Option<GroupId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        include_closed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
+    },
+    /// Loads a single collaborative task along with paginated comments (`comment_limit <= 50`).
+    GetGroupTask {
+        task_id: GroupTaskId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment_limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment_offset: Option<u32>,
+    },
+    /// Executes bounded cross-session FTS5 history search (`limit <= 50`, `offset <= 500`, `<= 45 KiB`).
+    SearchHistory {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        #[serde(default)]
+        include_archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
+    },
+    /// Exports a redacted Markdown transcript slice (`max_bytes <= MAX_MEDIA_CHUNK_BYTES`).
+    ExportSessionMarkdown {
+        session_id: SessionId,
+        #[serde(default)]
+        include_tool_summaries: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<SafeU64>,
+    },
+    /// Returns an on-demand read-only snapshot of workspace instructions and `.hexignore` shield state.
+    GetWorkspaceContextPolicy {
+        session_id: SessionId,
+    },
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -416,6 +473,37 @@ pub enum QueryResponse {
     },
     AppSettings {
         settings: AppSettings,
+    },
+
+    // Wave 3.2B-1 Query Responses
+    GroupTaskList {
+        tasks: Vec<GroupTask>,
+        total_count: SafeU64,
+        has_more: bool,
+    },
+    GroupTaskDetail {
+        task: GroupTask,
+        comments: Vec<GroupTaskComment>,
+        has_more_comments: bool,
+    },
+    HistorySearchResults {
+        hits: Vec<HistorySearchHit>,
+        total_hits: SafeU64,
+        has_more: bool,
+        elapsed_ms: SafeU64,
+    },
+    SessionMarkdownChunk {
+        session_id: SessionId,
+        suggested_filename: String,
+        content_sha256: Sha256Hex,
+        total_bytes: SafeU64,
+        offset: SafeU64,
+        markdown_chunk: String,
+        next_offset: Option<SafeU64>,
+        done: bool,
+    },
+    WorkspaceContextPolicy {
+        policy: WorkspaceContextPolicySnapshot,
     },
 }
 
@@ -1041,6 +1129,88 @@ pub enum CommandRequest {
         #[serde(default)]
         dry_run: bool,
     },
+
+    // Wave 3.2B-1: Collaborative group task board & deep session management
+    CreateGroupTask {
+        group_id: GroupId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        title: String,
+        #[serde(default)]
+        done_means: String,
+        #[serde(default)]
+        status: GroupTaskStatus,
+        #[serde(default)]
+        priority: GroupTaskPriority,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_bot_id: Option<BotId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_turn_id: Option<TurnId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        linked_rel_paths: Vec<String>,
+    },
+    UpdateGroupTask {
+        task_id: GroupTaskId,
+        expected_rev: SafeU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        done_means: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<GroupTaskStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<GroupTaskPriority>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_bot_id: Option<OptionalStringPatch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_turn_id: Option<OptionalStringPatch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_rel_paths: Option<Vec<String>>,
+    },
+    /// Appends a user comment to a collaborative task (server-side author is always `User`).
+    AddGroupTaskComment {
+        task_id: GroupTaskId,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_comment_id: Option<GroupTaskCommentId>,
+    },
+    DeleteGroupTask {
+        task_id: GroupTaskId,
+        expected_rev: SafeU64,
+    },
+    /// Losslessly forks a canonical session up to `up_to_seq` into a fresh child session.
+    ///
+    /// Security boundary: permission mode is capped at `min(source.permission_mode, ControlledApproval)`.
+    ForkSession {
+        command_id: CommandId,
+        source_session_id: SessionId,
+        up_to_seq: SafeU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Atomically branches before `target_user_seq` (preserving immutable history) and dispatches
+    /// a fresh turn with `new_text` through the standard guarded execution pipeline.
+    EditAndRegenerate {
+        command_id: CommandId,
+        session_id: SessionId,
+        target_user_seq: SafeU64,
+        new_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_target: Option<ReplyTarget>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<BotId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachment_tokens: Vec<AttachmentToken>,
+    },
+    /// Idempotently retries only failed or cancelled member turns for the latest user entry.
+    RetryLastTurn {
+        command_id: CommandId,
+        session_id: SessionId,
+    },
+    /// Permanently removes a non-running session while preserving immutable spend and canonical ledgers.
+    DeleteSession {
+        session_id: SessionId,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -1365,6 +1535,38 @@ pub enum CommandResponse {
         merged_count: u32,
         dry_run: bool,
     },
+
+    // Wave 3.2B-1 Command Responses
+    GroupTaskSaved {
+        task: GroupTask,
+    },
+    GroupTaskCommentAdded {
+        comment: GroupTaskComment,
+        task_rev: SafeU64,
+    },
+    GroupTaskDeleted {
+        task_id: GroupTaskId,
+    },
+    SessionForked {
+        session: SessionSummary,
+        source_session_id: SessionId,
+        forked_at_seq: SafeU64,
+    },
+    SessionEditedAndRegenerated {
+        branch_session: SessionSummary,
+        source_session_id: SessionId,
+        branched_before_seq: SafeU64,
+        user_entry_seq: SafeU64,
+        dispatched_turn_ids: Vec<TurnId>,
+    },
+    LastTurnRetried {
+        session_id: SessionId,
+        user_entry_seq: SafeU64,
+        dispatched_turn_ids: Vec<TurnId>,
+    },
+    SessionDeleted {
+        session_id: SessionId,
+    },
 }
 
 /// Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.
@@ -1399,6 +1601,10 @@ pub enum StreamTopic {
     QuotaWindows { backend_id: Option<BackendId> },
     KeepAwake,
     BackendUpdate { plan_id: BackendUpdatePlanId },
+    GroupTasks {
+        #[serde(default)]
+        group_id: Option<GroupId>,
+    },
 }
 
 impl StreamTopic {
@@ -1410,7 +1616,8 @@ impl StreamTopic {
             Self::SessionTimeline { .. }
             | Self::ComposeDraft { .. }
             | Self::PtyOutput { .. }
-            | Self::BackendUpdate { .. } => StreamDeliveryMode::AppendOnlyLog,
+            | Self::BackendUpdate { .. }
+            | Self::GroupTasks { .. } => StreamDeliveryMode::AppendOnlyLog,
             Self::BackendStatus
             | Self::UsageMicroCard
             | Self::CuaStatus { .. }
@@ -1469,6 +1676,9 @@ pub enum StreamPayload {
     },
     BackendUpdateProgress {
         event: BackendUpdateProgressEvent,
+    },
+    GroupTaskChanged {
+        event: GroupTaskChangedEvent,
     },
 }
 
