@@ -101,7 +101,16 @@ impl Peer {
             ClientFrame::Ping { .. } => links.status.try_lock().map_err(|_| busy())?,
             _ => free_slot(&links.writes)?,
         };
-        self.checkout(slot, reader).await
+        // A caller can disappear while the parked socket is changing hands or authenticating.
+        let isolated = crate::bridge::probe(frame)
+            || matches!(
+                frame,
+                ClientFrame::Command {
+                    command: C::ConfirmBackendUpdate { .. },
+                    ..
+                }
+            );
+        self.checkout(slot, reader, isolated).await
     }
 
     async fn onboarding_slot(&self) -> Result<MutexGuard<'_, Option<Idle>>> {
@@ -114,8 +123,12 @@ impl Peer {
     }
 
     pub(crate) async fn private_link(&self) -> Result<Lease<'_>> {
-        self.checkout(self.links.onboarding.try_lock().map_err(|_| busy())?, None)
-            .await
+        self.checkout(
+            self.links.onboarding.try_lock().map_err(|_| busy())?,
+            None,
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn guide_link(&self) -> Result<Lease<'_>> {
@@ -123,13 +136,14 @@ impl Peer {
         if slot.is_none() {
             return Err(unavailable());
         }
-        self.checkout(slot, None).await
+        self.checkout(slot, None, false).await
     }
 
     async fn checkout<'a>(
         &'a self,
         slot: MutexGuard<'a, Option<Idle>>,
         reader: Option<SemaphorePermit<'a>>,
+        isolated: bool,
     ) -> Result<Lease<'a>> {
         if !self.live() {
             return Err(unavailable());
@@ -138,14 +152,14 @@ impl Peer {
             slot,
             _reader: reader,
             peer: self,
-            isolated: false,
+            isolated,
         };
         let io = if let Some(take) = guard.slot.take() {
             let (tx, rx) = oneshot::channel();
             take.send(tx).map_err(|_| unavailable())?;
             rx.await.map_err(|_| unavailable())?
         } else {
-            self.transport(self.connect().await)?
+            self.transport(self.connect_bounded().await.map_err(|_| unavailable())?)?
         };
         self.live()
             .then_some(Lease { guard, io })
@@ -175,7 +189,7 @@ impl Lease<'_> {
                 _=io.read_u8()=>(),
                 take=rx=>match take {
                     Err(_)=>return,
-                    Ok(destination)=>if destination.send(io).is_ok(){return;},
+                    Ok(destination)=>{let _ = destination.send(io); return;},
                 }
             }
             wire::end_once(&ended, End::Lost);

@@ -128,12 +128,15 @@ impl Desktop {
         .map_err(|_| busy())
     }
 
+    #[cfg(test)]
     async fn request(&self, lane: Lane, frame: ClientFrame) -> Result<ServerFrame> {
-        self.request_on(self.page(), lane, frame).await
+        self.request_on(Instant::now(), self.page(), lane, frame)
+            .await
     }
 
     async fn request_on(
         &self,
+        started: Instant,
         page: u64,
         lane: Lane,
         mut frame: ClientFrame,
@@ -141,7 +144,6 @@ impl Desktop {
         if page != self.page() {
             return Err(denied());
         }
-        let started = Instant::now();
         if let ClientFrame::Command { command, .. } = &frame {
             bridge::renderer_command(command)?;
         }
@@ -155,12 +157,21 @@ impl Desktop {
         ) {
             return enrollment::local(self, self.host.current()?.as_ref(), page, frame).await;
         }
+        let deadline = bridge::probe_deadline(&frame, started);
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(unavailable());
+        }
         let _permit = self.permit(&frame)?;
         if bridge::urgent(&frame) {
             let peer = self.host.current()?;
             return shortcut::dispatch(&peer, &frame, started).await;
         }
-        let peer = self.host.bound().await?;
+        let peer = match deadline {
+            Some(end) => tokio::time::timeout_at(end.into(), self.host.bound())
+                .await
+                .map_err(|_| unavailable())??,
+            None => self.host.bound().await?,
+        };
         if let ClientFrame::Command {
             command:
                 CommandRequest::ResolveNeedsYou {
@@ -256,8 +267,17 @@ fn protocol_version() -> u32 {
     hex_protocol::PROTOCOL_VERSION
 }
 
-#[tauri::command]
-async fn hex_query(state: State<'_, Desktop>, frame: ClientFrame) -> Result<ServerFrame> {
+#[derive(serde::Deserialize)]
+struct QueryArgs {
+    frame: ClientFrame,
+}
+
+async fn hex_query(
+    state: &Desktop,
+    started: Instant,
+    page: u64,
+    frame: ClientFrame,
+) -> Result<ServerFrame> {
     let inbox = matches!(
         &frame,
         ClientFrame::Query {
@@ -268,7 +288,7 @@ async fn hex_query(state: State<'_, Desktop>, frame: ClientFrame) -> Result<Serv
             ..
         }
     );
-    let result = state.request(Lane::Query, frame).await?;
+    let result = state.request_on(started, page, Lane::Query, frame).await?;
     if inbox {
         state.notifications.observe(&result);
     }
@@ -422,7 +442,6 @@ fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
     tauri::generate_handler![
         protocol_version,
         workspace::pick_and_bind_workspace,
-        hex_query,
         hex_connection_status
     ]
 }
@@ -435,6 +454,7 @@ fn main() -> tauri::Result<()> {
                 .build(),
         )
         .invoke_handler(move |invoke| {
+            let started = Instant::now();
             let view = invoke.message.webview_ref();
             let Some(page) = view.try_state::<Desktop>().map(|state| state.page()) else {
                 invoke.resolver.reject(unavailable());
@@ -445,10 +465,15 @@ fn main() -> tauri::Result<()> {
                 return true;
             }
             match invoke.message.command() {
+                "hex_query" => invoke.resolver.respond_async(async move {
+                    let args: QueryArgs = invoke_args(invoke.message.payload())?;
+                    let state = invoke.message.webview_ref().state::<Desktop>();
+                    Ok(hex_query(&state, started, page, args.frame).await?)
+                }),
                 "hex_command" => invoke.resolver.respond_async(async move {
                     let frame=approval::native_frame(invoke.message.payload())?;
                     let state=invoke.message.webview_ref().state::<Desktop>();
-                    Ok(state.request_on(page,Lane::Command,frame).await?)
+                    Ok(state.request_on(started,page,Lane::Command,frame).await?)
                 }),
                 "hex_native_command" | "hex_confirm_backend_update" => {
                     let epoch=native::epoch();
@@ -526,6 +551,8 @@ fn main() -> tauri::Result<()> {
                 if !ready {
                     state.navigate();
                 }
+                #[cfg(target_os = "macos")]
+                native::bind_main(view.app_handle());
                 if ready {
                     reveal(view.app_handle(), false);
                 }

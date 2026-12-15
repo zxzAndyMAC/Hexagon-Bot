@@ -1,5 +1,6 @@
 //! AppKit sees only fixed-size buffers. The secure field writes directly
 //! into the caller's zeroizing allocation, never a WebView or a Rust String.
+pub(crate) mod text;
 use crate::{Desktop, Result, busy, denied, unavailable, workspace};
 use hex_protocol::{
     ErrorCode, ProtocolError, QueryResponse, ServerFrame, StreamDeltaEvent, StreamPayload,
@@ -30,14 +31,25 @@ mod mac {
             pub(super) fn cli(source: &Buffer, home: &Buffer, pin: &Buffer, install: i32) -> i32;
             #[unsafe(method(epoch))]
             pub(super) fn epoch() -> u64;
+            #[unsafe(method(bindMain:))]
+            pub(super) fn bind_main(identity: usize);
             #[unsafe(method(focus))]
             pub(super) fn focus() -> u64;
-            #[unsafe(method(prompt:epoch:output:))]
-            pub(super) fn prompt(body: &Buffer, epoch: u64, output: Option<&mut Buffer>) -> i32;
+            #[unsafe(method(language:))]
+            pub(super) fn language(tag: &mut Buffer);
+            #[unsafe(method(prompt:epoch:output:cancel:confirm:placeholder:))]
+            pub(super) fn prompt(
+                body: &Buffer,
+                epoch: u64,
+                output: Option<&mut Buffer>,
+                cancel: &Buffer,
+                confirm: &Buffer,
+                placeholder: &Buffer,
+            ) -> i32;
             #[unsafe(method(enable))]
             pub(super) fn enable() -> i32;
             #[unsafe(method(notify:))]
-            pub(super) fn notify(needs: i32);
+            pub(super) fn notify(body: &Buffer);
         );
     }
     pub(super) fn buffer(text: &str) -> Option<Buffer> {
@@ -52,6 +64,20 @@ mod mac {
 #[cfg(target_os = "macos")]
 use mac::{HexagonNative as Native, buffer};
 
+#[cfg(target_os = "macos")]
+pub fn bind_main(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = handle.state::<Desktop>();
+        let identity = handle
+            .get_webview_window("main")
+            .filter(|window| workspace::valid_document(window, &state, state.page()))
+            .and_then(|window| window.ns_window().ok())
+            .map_or(0, |ptr| ptr as usize);
+        Native::bind_main(identity);
+    });
+}
+
 pub fn epoch() -> u64 {
     #[cfg(target_os = "macos")]
     {
@@ -63,7 +89,7 @@ pub fn epoch() -> u64 {
     }
 }
 pub fn cancelled() -> ProtocolError {
-    ProtocolError::new(ErrorCode::UserCancelled, "Cancelled")
+    ProtocolError::new(ErrorCode::UserCancelled, text::current().cancelled())
 }
 
 pub async fn confirm(view: &WebviewWindow, page: u64, body: String) -> Result<()> {
@@ -101,7 +127,15 @@ pub async fn panel(
                 } else {
                     None
                 };
-                let answer = Native::prompt(&buffer(&body).ok_or_else(denied)?, epoch, output);
+                let lang = text::current();
+                let answer = Native::prompt(
+                    &buffer(&body).ok_or_else(denied)?,
+                    epoch,
+                    output,
+                    &buffer(lang.cancel()).ok_or_else(denied)?,
+                    &buffer(lang.confirm()).ok_or_else(denied)?,
+                    &buffer(lang.secret()).ok_or_else(denied)?,
+                );
                 if !workspace::valid_document(&window, &state, page) || answer < 0 {
                     return Err(denied());
                 }
@@ -203,7 +237,12 @@ pub async fn install(view: WebviewWindow, page: u64, write: bool) -> Result<Cli>
         return Ok(status);
     }
     let _prompt = state.selection.try_acquire().map_err(|_| busy())?;
-    confirm(&view,page,"Install the bundled hex CLI at ~/.local/bin/hex? Missing directories will be created. Existing files will be left unchanged. No administrator privileges are required.".into()).await?;
+    confirm(
+        &view,
+        page,
+        text::current().install((&"~/.local/bin/hex",))?,
+    )
+    .await?;
     if !workspace::valid_document(&view, &state, page) {
         return Err(denied());
     }
@@ -220,12 +259,7 @@ impl Notifications {
     pub async fn enable(&self, view: WebviewWindow, page: u64) -> Result<bool> {
         let state = view.state::<Desktop>();
         let _slot = state.selection.try_acquire().map_err(|_| busy())?;
-        confirm(
-            &view,
-            page,
-            "Allow task completion and Needs You notifications on this Mac?".into(),
-        )
-        .await?;
+        confirm(&view, page, text::current().notify().into()).await?;
         #[cfg(target_os = "macos")]
         let enabled = tauri::async_runtime::spawn_blocking(|| Native::enable() == 1)
             .await
@@ -260,7 +294,12 @@ impl Notifications {
     pub fn observe(&self, frame: &ServerFrame) {
         if let Some(needs) = self.classify(frame) {
             #[cfg(target_os = "macos")]
-            Native::notify(i32::from(needs));
+            {
+                let lang = text::current();
+                if let Some(body) = buffer(if needs { lang.needs() } else { lang.done() }) {
+                    Native::notify(&body);
+                }
+            }
             #[cfg(not(target_os = "macos"))]
             let _ = needs;
         }

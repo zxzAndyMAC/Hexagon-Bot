@@ -233,18 +233,18 @@ impl Peer {
         timeout(LIMIT, async {
             let mut remaining = data;
             while !remaining.is_empty() {
-                io.writable().await.map_err(|_| unavailable())?;
+                self.transport(io.writable().await.map_err(|_| unavailable()))?;
                 if !valid() {
                     return Err(denied());
                 }
                 match self.try_live_write(None, || io.try_write(remaining)) {
-                    Some(Ok(0)) | None => return Err(unavailable()),
+                    Some(Ok(0)) | None => return self.transport(Err(unavailable())),
                     Some(Ok(n)) => {
                         *started = true;
                         remaining = &remaining[n..];
                     }
                     Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Some(Err(_)) => return Err(unavailable()),
+                    Some(Err(_)) => return self.transport(Err(unavailable())),
                 }
             }
             Ok(())
@@ -270,6 +270,12 @@ impl Peer {
     }
 
     pub async fn connect(&self) -> Result<UnixStream> {
+        self.connect_bounded().await.map_err(|_| unavailable())?
+    }
+
+    pub(crate) async fn connect_bounded(
+        &self,
+    ) -> std::result::Result<Result<UnixStream>, tokio::time::error::Elapsed> {
         timeout(LIMIT, async {
             let id = endpoint(&self.run)?.ok_or_else(unavailable)?;
             let mut io = UnixStream::connect(self.run.join("daemon.sock"))
@@ -285,7 +291,6 @@ impl Peer {
             Ok(io)
         })
         .await
-        .map_err(|_| unavailable())?
     }
 
     async fn authenticate(&self, io: &mut UnixStream) -> Result<()> {
@@ -365,48 +370,45 @@ pub async fn send(io: &mut UnixStream, frame: &ClientFrame) -> Result<()> {
 }
 
 pub(crate) async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
-    read_with_limit(io, LIMIT).await
-}
-
-async fn read_with_limit(
-    io: &mut (impl tokio::io::AsyncRead + Unpin),
-    limit: Duration,
-) -> Result<Vec<u8>> {
     // An idle subscription may be silent. Bound time from the first byte onward.
     let first = io.read_u8().await.map_err(|_| unavailable())?;
-    timeout(limit, async {
-        let mut prefix = [first; 4];
-        io.read_exact(&mut prefix[1..])
-            .await
-            .map_err(|_| unavailable())?;
-        let len = u32::from_be_bytes(prefix) as usize;
-        if !(1..=MAX).contains(&len) {
-            return Err(invalid());
-        }
-        let mut bytes = vec![0; len];
-        io.read_exact(&mut bytes).await.map_err(|_| unavailable())?;
-        Ok(bytes)
-    })
-    .await
-    .map_err(|_| unavailable())?
+    timeout(LIMIT, read_body(io, first))
+        .await
+        .map_err(|_| unavailable())?
+}
+
+async fn read_body(io: &mut (impl tokio::io::AsyncRead + Unpin), first: u8) -> Result<Vec<u8>> {
+    let mut prefix = [first; 4];
+    io.read_exact(&mut prefix[1..])
+        .await
+        .map_err(|_| unavailable())?;
+    let len = u32::from_be_bytes(prefix) as usize;
+    if !(1..=MAX).contains(&len) {
+        return Err(invalid());
+    }
+    let mut bytes = vec![0; len];
+    io.read_exact(&mut bytes).await.map_err(|_| unavailable())?;
+    Ok(bytes)
 }
 
 pub async fn receive(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<ServerFrame> {
-    receive_with_limit(io, LIMIT).await
+    decode(&read(io).await?)
 }
 
-pub async fn receive_with_limit(
-    io: &mut (impl tokio::io::AsyncRead + Unpin),
-    limit: Duration,
-) -> Result<ServerFrame> {
-    let data = read_with_limit(io, limit).await?;
-    if let Ok(ControlReply::Rejected) = serde_json::from_slice(&data) {
+// RPC callers time the entire frame. A local timer is not an I/O failure.
+pub async fn receive_rpc(io: &mut UnixStream) -> Result<ServerFrame> {
+    let first = io.read_u8().await.map_err(|_| unavailable())?;
+    decode(&read_body(io, first).await?)
+}
+
+fn decode(data: &[u8]) -> Result<ServerFrame> {
+    if let Ok(ControlReply::Rejected) = serde_json::from_slice(data) {
         return Err(ProtocolError::new(
             ErrorCode::Unsupported,
             "Daemon rejected frame",
         ));
     }
-    let frame = serde_json::from_slice(&data).map_err(|_| invalid())?;
+    let frame = serde_json::from_slice(data).map_err(|_| invalid())?;
     // B1b: even a 32 KiB slice can exceed the smaller PNG envelope budget
     // with long escaped IDs. Count actual received bytes, including whitespace.
     if data.len() > 52 * 1024

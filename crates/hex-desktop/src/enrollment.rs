@@ -4,7 +4,7 @@ use crate::{
     Desktop, Result,
     approval::{self, Reply, Request, future},
     bridge::Lane,
-    busy, denied,
+    busy, denied, native,
     wire::Peer,
 };
 use hex_protocol::*;
@@ -215,14 +215,14 @@ pub async fn begin<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
         return Err(denied());
     };
     verify(prepared, *revision, c)?;
-    let body = format!(
-        "Store a model service credential in Keychain via Hexagon daemon?\nEndpoint {:?}\nProtocol {:?}\nService {} · revision {}\nDraft {}",
-        c.endpoint_preview,
-        c.protocol,
-        target.as_ref().map_or("New", |s| s.as_str()),
-        c.rev_binding,
-        c.draft_id
-    );
+    let lang = native::text::current();
+    let body = lang.service((
+        &format_args!("{:?}", c.endpoint_preview),
+        &serde_json::to_string(&c.protocol).map_err(|_| denied())?,
+        &target.as_ref().map_or(lang.new_service(), |s| s.as_str()),
+        &c.rev_binding,
+        &c.draft_id,
+    ))?;
     let valid = || valid() && future(c.expires_at_ms);
     if !valid() {
         return Err(denied());
@@ -375,10 +375,11 @@ pub async fn complete<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
         if !valid() || !approval::v7(challenge_id) {
             return Err(denied());
         }
-        let body = format!(
-            "Store a connector token in Keychain via Hexagon daemon?\nConnector {:?} · {}\nRequested scopes {:?}",
-            plan.kind, plan.connector_id, plan.requested_scopes
-        );
+        let body = native::text::current().connector((
+            &serde_json::to_string(&plan.kind).map_err(|_| denied())?,
+            &plan.connector_id,
+            &format_args!("{:?}", plan.requested_scopes),
+        ))?;
         let secret = prompt(body).await?;
         deposit(peer, challenge_id, approval::digest(plan)?, secret, &valid).await?;
         *credential_receipt_id = Some(challenge_id.clone().into());

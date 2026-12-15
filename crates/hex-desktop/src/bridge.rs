@@ -7,7 +7,7 @@ use hex_protocol::{
     QueryResponse, RequestId, ServerFrame, WorkspaceScope,
 };
 use std::time::{Duration, Instant};
-use tokio::time::{timeout, timeout_at};
+use tokio::time::timeout_at;
 pub const BUDGET: Duration = Duration::from_millis(200);
 
 pub fn urgent(frame: &ClientFrame) -> bool {
@@ -20,9 +20,13 @@ pub fn urgent(frame: &ClientFrame) -> bool {
     )
 }
 
-// W2 B1b (msg_4ab0f2d74c26): the old 3s timer lost even explicit
-// rejections during cold launch. Bound the whole reply including the first
-// byte and partial bodies. Authentication and dispatch keep their own limits.
+// One monotonic budget, including invoke scheduling and joining a cold launch.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(20);
+
+pub fn probe_deadline(frame: &ClientFrame, started: Instant) -> Option<Instant> {
+    probe(frame).then(|| started + PROBE_LIMIT)
+}
+
 pub fn probe(frame: &ClientFrame) -> bool {
     matches!(
         frame,
@@ -60,9 +64,6 @@ pub fn execution(frame: &ClientFrame) -> bool {
 }
 
 fn reply_budget(frame: &ClientFrame) -> Duration {
-    if probe(frame) {
-        return Duration::from_secs(20);
-    }
     match frame {
         ClientFrame::Command {
             command: CommandRequest::NavigateBrowser { .. },
@@ -328,11 +329,15 @@ impl Lane {
         cycle: Option<&Cycle>,
         valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<ServerFrame> {
+        let deadline = probe_deadline(frame, started);
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(unavailable());
+        }
         let mut written = false;
         let result = tokio::select! {
             biased;
             _ = peer.ended() => return Err(self.stale(written)),
-            _ = tokio::time::sleep_until((started + Duration::from_secs(20)).into()), if probe(frame) => return Err(self.stale(written)),
+            _ = tokio::time::sleep_until(deadline.unwrap_or(started).into()), if deadline.is_some() => return Err(self.stale(written)),
             // An old native shortcut cycle may never confirm a fresh stop.
             _ = async {
                 if let Some(cycle) = cycle { cycle.retired().await; }
@@ -413,9 +418,6 @@ impl Lane {
             &mut stop
         } else {
             let mut link = peer.lease(frame).await?;
-            if probe(frame) {
-                link.isolate();
-            }
             if matches!(
                 frame,
                 ClientFrame::Command {
@@ -439,11 +441,17 @@ impl Lane {
                     return Err(e);
                 }
             };
-            if let Err(e) = peer.send_tracked(&link.io, &data, written, valid).await {
-                if e.code == ErrorCode::BackendUnavailable {
-                    peer.end(wire::End::Lost);
-                } else if e.code == ErrorCode::Unauthorized {
+            let deadline = probe_deadline(frame, started);
+            let in_time = || deadline.is_none_or(|end| Instant::now() < end);
+            if let Err(e) = peer
+                .send_tracked(&link.io, &data, written, &|| in_time() && valid())
+                .await
+            {
+                if e.code == ErrorCode::Unauthorized {
                     link.isolate();
+                }
+                if !in_time() {
+                    return Err(self.stale(*written));
                 }
                 return Err(if *written && self == Self::Command {
                     unconfirmed()
@@ -454,8 +462,9 @@ impl Lane {
             lease = Some(link);
             &mut lease.as_mut().ok_or_else(unavailable)?.io
         };
-        let budget = reply_budget(frame);
-        let result = timeout(budget, wire::receive_with_limit(io, budget))
+        let deadline =
+            probe_deadline(frame, started).unwrap_or_else(|| Instant::now() + reply_budget(frame));
+        let result = timeout_at(deadline.into(), wire::receive_rpc(io))
             .await
             .map_err(|_| unavailable())
             .and_then(|r| peer.transport(r));

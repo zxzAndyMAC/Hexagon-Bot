@@ -26,7 +26,7 @@
 
 冻结 frames.rs 的 40 个 QueryRequest、78 个 CommandRequest、40 个 QueryResponse、72 个 CommandResponse 和 13 组主题及事件均核对桌面引用。请求通过穷尽匹配分派，私有命令只允许对应原生路径。该清点不意味着各业务均通过真实端到端验证。
 
-运行连接上界按每代普通读 5、写 5（执行最多 3）、取消/目录/引导/状态各 1、UI 订阅 12、监控 1、急停 2，合计 29。私有通道复用引导槽，停机另留余量。执行满载仍可读、取消、写 PTY 和急停。TestService 和 FetchServiceModels 从调度起 20 秒，更新确认等执行请求保留独立回执预算，进度走单独订阅。人工阅读不占业务写超时。
+运行连接上界按每代普通读 5、写 5（执行最多 3）、取消/目录/引导/状态各 1、UI 订阅 12、监控 1、急停 2，合计 29。私有通道复用引导槽，停机另留余量。执行满载仍可读、取消、写 PTY 和急停。TestService 和 FetchServiceModels 从同步 invoke 入口起共用各自的 20 秒截止时间，更新确认等执行请求保留独立回执预算，进度走单独订阅。人工阅读不占业务写超时。
 
 ## 受控与实物验证边界
 
@@ -37,7 +37,7 @@
 - #232 e2697 覆盖 #233 的默认工作区初稿。bot_default_workspace_none_preserves_only_on_update 在同一连接上连测更新缺省或 null 与回包有值或无值的四种组合。只有更新 None 保留，显式值须一致，创建 None 不得返回 Some。RemoveProject 仅移书签，UnbindWorkspace 的事务清理归 daemon。
 - 真实进程只在一次性 HOME 运行离线样本。managed_default_launch_uses_only_run_and_private_bootstrap 单独用本机受控进程核唯一 run 参数、环境隔离、stdin 引导。未捕获系统网络或钥匙串审计轨迹。实物启动、握手、Pings、空闲急停、回放重同步、composer、D20 等依据既有 8 项。
 - **生产未闭环**。指定基点 daemon 的 main.rs 36–84 行普通启动无附加参数，transport/mod.rs 483–502、634–643 取空 Providers。telemetry_store/subscription.rs 26–54 仅收调用方输入，使用 pool 与本机时间，调用仅见测试。platform/guide.rs 102–130 仅支持显式版本与摘要的离线预览。未见普通启动真实权威双窗采样、签名后端发行目录、安装绑定、后端版本及协议探针。桌面核对的 Ping 和 ProtocolInfo 面向 daemon。新服务路由恢复、私有证明登记、Keychain 真实存取及消费仍须新版 daemon 并包复验。
-- 原生桥已在 macOS 编译，测试只在临时目录放置合成 CLI 字节并核缺包、错 pin、链路与文件冲突。通知仅测选择与去重。未弹真实授权窗、未点击系统通知、未在签名包中手工录入、未操作真实钥匙串、未执行更新或 Hook、未安装用户 CLI、未请求外部模型。未构建 UI 或跑非 macOS 平台。
+- 原生桥已在 macOS 编译，测试只在临时目录放置合成 CLI 字节并核缺包、错 pin、链路与文件冲突。通知已测选择、去重及模拟主窗点击，见下方 #228 复验。未弹真实授权窗、未点击系统通知、未在签名包中手工录入、未操作真实钥匙串、未执行更新或 Hook、未安装用户 CLI、未请求外部模型。未构建 UI 或跑非 macOS 平台。
 
 ## 执行记录
 
@@ -61,3 +61,57 @@ D08 统一 nice -n 15，独占外盘 `/Volumes/HexagonBuildCache/targets/w3-desk
 3. 只把受管冷启动总预算独立为 10 秒（host.rs 的 COLD_START），不改变子进程引导、认证、Feed、普通 RPC 的 3 秒限制及急停的 200 ms 派发预算。受控启动夹具故意等 3.15 秒，核引导后才允许继续。修正后新副本首次 8/8，另一新副本首次单跑 real_sidecar 退出 0，10 次拉起中第 1 次就绪 1.042 s，随后全组 8/8。该调整增加了异常子进程迟迟不提供 socket 时的失败等待时间，未把实测作为稳定上限。
 4. 最后一轮 real_sidecar 十次就绪 99.26–196.12 ms，握手后 `ps -o rss=` 采样子进程 17696–17824 KiB，1000 次 Ping 的 p50/p95/p99 为 21.5/35.5/58.291 µs。仅供本机外盘 debug 版参考，未测 WebView/正式包内存。
 5. 内盘 `~/Library/Caches/Mozilla.sccache` 普通文件总字节数前后均为 3038830，增量 0 B。隔离目录和副本由测试结束钩子移除，无自有子进程残留，保留共享缓存与专用构建目录。没有推送。
+
+## #228 双轴修复与复验
+
+从 `5167ae9cde213d167cee931ef976b7e3f983d372` 追加，祖先仍为 `ab8342386042987157a49ca143457346574ba3c5`。按 typesafe-ai 复核适用性，授权、配对、语言选择和文案插值均由本地确定性代码完成。没有引入模型、依赖、配置开关或新跨端字段。
+
+### 修前复现
+
+保留原行为，仅开放入口时刻及测试夹具后，执行 `cargo test -p hex-desktop --locked recheck:: -- --test-threads=6` 退出 101，0 通过、6 失败，30.03 s。下表用例见 `src/tests/wire_contract/w2a/recheck.rs`。
+
+| 修前反例 | 修正及复验范围 |
+| --- | --- |
+| `probe_deadline_includes_another_callers_cold_launch` 等待另一启动者时超过剩余预算 | main.rs:137、457 在同步调用入口记录 Instant，查询与命令共享相同传递规则。bridge.rs:24、332、444、465 由同一开始时刻和 PROBE_LIMIT 推出绝对截止时间。涵盖调度、准入、bound、managed 锁、启动、租用、认证和整帧读写。独立冷启动 10 s、认证 3 s、急停 200 ms 不变。 |
+| `cancelled_checkout_preserves_authenticated_generation` 等待认证时取消导致 Peer 失效 | links.rs:104、142 在交接和认证前标记隔离，交接收方撤销仅回收该 socket。wire.rs:276、399 区分本地时限与实际传输失败。补测停放交接、持有中止、握手超时、错误证明、部分帧头。核对执行槽释放、未写不可用、已写命令未确认、同代订阅及读、取消、PTY、急停。 |
+| `delayed_update_ack_does_not_retire_the_progress_subscription` 在 30 s 等待 ACK 到期后整代失效 | 同代权威计划被领取，持续 6 帧进度未冒充 ACK，超时只关闭本次连接并返回未知。随后第 7 帧、读控、急停及退订成功，计划不能二次领取。另测错计划、错后端、Conflict、Unauthorized、不重发及真实 EOF 断代。 |
+| `missing_first_draft_delta_is_rejected` 接受了缺首帧的日志 | streams.rs:493 依协议 frames.rs:1112–1115 和 daemon 的 read_log，时间线和草稿从 since_seq 或 0 的下一号开始。已见序号去重，缺口终止，保留权威 ResyncRequired。覆盖首帧、续传、重复、间隙、SafeU64::MAX 和快照跳号。保留 PTY 无游标首帧语义。旧去重夹具从 0→12→13 调整为 0→1→2。 |
+| `reply_must_precede_the_accepted_message` 接受自身和未来引用 | pair.rs:441 核目标会话、引用内容以及 target_seq 严格早于 user_entry_seq，与历史消息规则一致。 |
+| `project_receipts_match_the_requested_bot` 接受显式默认 Bot 错配 | v3.rs:515–546 新增项目精确匹配含 None 的默认 Bot，更新的 Some 必须一致。更新缺省或 null 同为 None，允许服务端保留已有值或仍无值。基点协议仅携带可选值，未找到该版 daemon 的项目处理器，不能从该回包独立证明旧值。未改 #232 e2697 的 Bot 默认工作区、书签或解绑行为。 |
+
+### 原生窗口和语言
+
+- 修前 native.m 的主窗引用只在审批面板检查焦点时赋值。现由 main.rs 的主文档加载事件和 native.rs:68 在主线程按 main 标签、已加载状态和可信来源绑定。native.m:113、123 只接受应用前缀及规范 UUID 的默认通知点击，只匹配 AppKit 存活窗口的身份，忽略其他目标和面板。未就绪时合并待处理点击，可信重绑后恢复并聚焦，不接受 URL 或脚本。
+- `src/tests/notification.m` 编译进单独的临时可执行文件，用模拟 NSApp、主窗和旁窗调用同一点击处理函数。覆盖无面板的冷启动点击、非法动作与标识、未就绪、重绑、恢复与重复聚焦。未创建真窗、未投递系统通知或弹权限框。此夹具不证明签名包的操作系统唤起行为。
+- 对照 AGENTS.md 和 content.md 第 46 行，原生面板、按钮、凭据、审批决议、影响提示、CLI 及通知统一到 `src/native/text.rs` 的 native 键。按 macOS 首选语言选择 zh-CN、zh-TW、en、ja、es、pt、fr，未知回退 en。使用 i18next 命名占位符子集，单次插值，不读取页面文案或 localStorage。权威技术字段、路径、ID、指纹、命令及用户备注不翻译。显示缓冲不足时拒绝，不截短后批准。
+- `every_key_has_seven_translations_with_identical_parameters` 检查所有键七语非空、参数逐一出现且无残留占位符。`preferred_language_and_literal_parameters` 核区域回退、Unicode、完整 SHA-256 及参数中伪占位符不会二次展开。未在实际 AppKit 面板测排版，也未做人译审校。
+
+### 复验记录
+
+沿用 D08 外盘目录与已排除的 .cargo 配置，nice -n 15、5 个构建任务、6 个测试线程、Cargo 离线。构建和复验串行执行，发现其他编译进程时延后重构建。门禁采用仓库既有版本，DAG 使用本机 Python 3.13.14。
+
+- 修后定向 6/6 和扩展后 10/10 退出 0。首轮常规全量退出 101，147 通过、1 失败、8 忽略，新增并发冷启动夹具报 Elapsed。旧夹具有两个等待点，无法断言哪个到期。改为固定首个 Host::peer future 并在首次挂起时持锁，用同一运行时调度两条等待请求，消除对子进程文件信号的依赖。生产超时未放宽。首次重跑退出 0，148 通过、8 忽略，33.90 s。隔离 8 项退出 0，5.17 s。随后增强满槽准入与部分帧头反例，并统一显示技术字段。
+- 增强后的第一次全量退出 101，147 通过、1 失败、8 忽略。既有 `cancel_during_bootstrap_reaps_only_owned_child` 在等待子进程标记文件时超过 3 s，未改基线测试及超时，单项连续 3 次退出 0（0.50、0.64、0.43 s），同代码全量重跑退出 0（148 通过、8 忽略，34.14 s）。资源调度脚本在其他编译进程启动时以 75 延后该轮实物入口，未把这轮算作实物通过。不能排除高负载下标记等待再次超时。
+
+### #232 首发状态补核
+
+`src/tests/wire_contract/w2a/recheck.rs:500` 的 `first_turn_and_new_peer_preserve_unknown_without_implicit_probes` 用同一桌面状态依次绑定两个独立的本地受管连接替身和一个远程服务场景。ListServices 保留 LocalNoKey 或 Stored，ListBackends 保留 Unknown 和协议给出的非 Ready 标志。已可读目录、已接受发送都不会引发桌面授权升级。逐条核收到的请求及已打开连接的剩余字节，检查无探测、重发或额外连接。远端拒绝仍返回 Unauthorized。仅由模拟 daemon 发出 BackendUpdated 的 NotRequired 与撤回到 Unknown。
+
+对应 v3.rs:97、259–280，pair.rs:190–192，onboard.rs:134–159，streams.rs:572。宿主没有 Ready 前置条件，不判定本地服务豁免。精确推理绑定、成功终帧、失败撤回、远程授权均由 daemon 判定。受控换代不证明实物 daemon 重启后的状态持久性或真实推理成功。未改生产线路，未新增构建目标。
+
+### 最终门禁和清理
+
+| 命令 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `cargo check --workspace --all-targets --locked` | 0 | 5.90 s |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | 3.08 s |
+| `python3 scripts/check-workspace-dag.py` | 0 | workspace policy OK、resolved graph OK |
+| `cargo test -p hex-desktop --locked -- --test-threads=6` | 0 | 149 通过、0 失败、8 忽略，33.61 s |
+| `cargo test -p hex-desktop --locked -- --ignored --test-threads=6` | 0 | 8 通过、0 失败，7.77 s |
+| `cargo fmt -p hex-desktop -- --check`、`git diff --check` | 0、0 | 无格式或空白差异 |
+| `/usr/bin/clang -fobjc-arc -Wall -Werror -fsyntax-only native.m` | 0 | 在 src 目录执行 |
+| `/usr/bin/clang -fobjc-arc -Wall -Werror -framework AppKit -framework UserNotifications tests/notification.m -o "$dir/click"` 及 `"$dir/click"` | 0、0 | 受控原生通知点击夹具 |
+
+按测试全名和状态比对专用构建目录下 w3_tests.log、w3_real.log 与 fix_tests.log、fix_real.log。原 136 个常规用例及 8 个隔离实物入口均保留，新增 13 个常规用例，另有独立原生夹具。实物复用已核 SHA-256 的基点 daemon，摘要与上文相同。未重新构建 daemon，未使用真实外网、密钥、安装或高危操作。
+
+内盘 Mozilla.sccache 普通文件总字节前后均为 3038830，增量 0 B。自有临时副本、点击夹具二进制和一次性 HOME 已清理，未见本票子进程残留。保留外盘构建目录、日志与共享缓存。修改范围仅 crates/hex-desktop，无清单、锁文件或其他包的修改。未推送。时间预算基于单调时钟和异步取消，不能抢占阻塞中的系统调用。独立 Standards 与 Spec 复验由协调方安排。

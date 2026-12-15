@@ -160,46 +160,66 @@ fn review<'a>(
     if !e.requires_host_approval_receipt {
         return Err(denied());
     }
+    let lang = native::text::current();
     let scope = e
         .workspace_scope_id
         .as_ref()
-        .map_or("Unbound", |s| s.as_str());
-    let (kind, action) = match (&e.detail, decision) {
+        .map_or(lang.unbound(), |s| s.as_str());
+    let (kind, action, choice) = match (&e.detail, decision) {
         (
             NeedsYouDetail::HookApproval { summary: s },
             NeedsYouDecision::Approve | NeedsYouDecision::Deny,
-        ) if crate::pair::public_plan(s) && s.expires_at_ms.is_none_or(future) => (
-            Kind::NeedsYouHookApproval,
-            format!(
-                "Hook {:?}\nWorktree {}\nPlan {}\nSHA-256 {}\nEnabled {}\nApproval can execute local code and change the repository.",
-                s.action, s.worktree_id, s.plan_id, s.combined_digest, s.hooks_enabled_by_user
-            ),
-        ),
+        ) if crate::pair::public_plan(s) && s.expires_at_ms.is_none_or(future) => {
+            let operation = match &s.action {
+                ScmHookActionKind::Push { remote } => lang.push((&format_args!("{remote:?}"),))?,
+                ScmHookActionKind::WorktreeSetup { setup_label } => {
+                    lang.setup((&format_args!("{setup_label:?}"),))?
+                }
+            };
+            (
+                Kind::NeedsYouHookApproval,
+                lang.hook((
+                    &operation,
+                    &s.worktree_id,
+                    &s.plan_id,
+                    &s.combined_digest,
+                    &lang.flag(s.hooks_enabled_by_user),
+                ))?,
+                if matches!(decision, NeedsYouDecision::Approve) {
+                    lang.approve()
+                } else {
+                    lang.deny()
+                },
+            )
+        }
         (
             NeedsYouDetail::RecoveryCheckpoint { entry: r },
             NeedsYouDecision::ConfirmRecovery {
+                decision: choice,
                 new_command_id: None,
-                ..
             },
         ) if r.status == RecoveryCheckpointStatus::Review => (
             Kind::NeedsYouRecoveryConfirm,
-            format!(
-                "Recovery · {}\nSession {} · Turn {}\nCommand {} · Action {}\nAttempt {} · Unknown external write {}\nResume creates a new attempt. Abandon closes this checkpoint.",
-                r.summary,
-                r.session_id,
-                r.turn_id,
-                r.command_id,
-                r.action_id,
-                r.attempt_count,
-                r.has_unknown_external_write
-            ),
+            lang.recovery((
+                &format_args!("{:?}", r.summary),
+                &r.session_id,
+                &r.turn_id,
+                &r.command_id,
+                &r.action_id,
+                &r.attempt_count,
+                &lang.flag(r.has_unknown_external_write),
+            ))?,
+            match choice {
+                RecoveryHumanDecision::ConfirmResume => lang.resume(),
+                RecoveryHumanDecision::Abandon => lang.abandon(),
+            },
         ),
         _ => return Err(denied()),
     };
-    let body = format!(
-        "{action}\nWorkspace {scope}\nItem {} · revision {}\nDecision {decision:?}\nNote {note:?}",
-        e.item_id, e.rev
-    );
+    let note_text = note
+        .as_ref()
+        .map_or_else(|| "—".to_owned(), |n| format!("{n:?}"));
+    let body = lang.review((&action, &scope, &e.item_id, &e.rev, &choice, &note_text))?;
     Ok((
         Request::AttestHumanApproval {
             kind,
@@ -254,7 +274,6 @@ pub async fn control(
     valid: &(dyn Fn() -> bool + Sync),
 ) -> Result<Reply> {
     let mut link = peer.private_link().await?;
-    link.isolate();
     let data = wire::encode(proof)?;
     let mut started = false;
     peer.send_tracked(&link.io, &data, &mut started, valid)
@@ -343,18 +362,20 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
             let p = peer.plan(&u.plan_id).ok_or_else(denied)?;
             let proof = update(&p, &u.expected_pin)?;
             peer.claim(state.page(), &p)?;
-            let body = format!(
-                "Update backend {}\nVersion {:?} → {} · {} · {:?}\nPlan {}\nSHA-256 {}\nCommand (display only) {:?}\nThis changes the installed executable. Rollback: {:?}",
-                p.backend_id,
-                p.from_version,
-                p.target_version,
-                p.channel,
-                p.install_path_kind,
-                p.plan_id,
-                p.expected_pin,
-                p.display_command,
-                p.rollback_hint
-            );
+            let body = native::text::current().update((
+                &p.backend_id,
+                &format_args!(
+                    "{:?} → {:?}",
+                    p.from_version.as_deref().unwrap_or("—"),
+                    p.target_version
+                ),
+                &format_args!("{:?}", p.channel),
+                &serde_json::to_string(&p.install_path_kind).map_err(|_| invalid())?,
+                &p.plan_id,
+                &p.expected_pin,
+                &format_args!("{:?}", p.display_command),
+                &format_args!("{:?}", p.rollback_hint),
+            ))?;
             confirm(body).await?;
             if !live() || !future(p.expires_at_ms) {
                 return Err(denied());

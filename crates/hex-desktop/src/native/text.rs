@@ -1,0 +1,231 @@
+//! Trusted native.* keys. Match the shell's system-language fallback without
+//! consulting WebView storage. Substituted data is never parsed as another key.
+use crate::{Result, denied};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Hans,
+    Hant,
+    En,
+    Ja,
+    Es,
+    Pt,
+    Fr,
+}
+
+fn select(tag: &str) -> Language {
+    let tag = tag.to_ascii_lowercase();
+    let mut parts = tag.split(['-', '_']);
+    match parts.next() {
+        Some("zh") if parts.any(|p| matches!(p, "hant" | "tw" | "hk" | "mo")) => Language::Hant,
+        Some("zh") => Language::Hans,
+        Some("ja") => Language::Ja,
+        Some("es") => Language::Es,
+        Some("pt") => Language::Pt,
+        Some("fr") => Language::Fr,
+        _ => Language::En,
+    }
+}
+
+pub fn current() -> Language {
+    static LANGUAGE: std::sync::OnceLock<Language> = std::sync::OnceLock::new();
+    *LANGUAGE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let mut tag = [0; 4096];
+            super::Native::language(&mut tag);
+            if let Ok(value) = std::ffi::CStr::from_bytes_until_nul(&tag) {
+                return select(&value.to_string_lossy());
+            }
+        }
+        select("en")
+    })
+}
+
+impl Language {
+    pub fn flag(self, value: bool) -> &'static str {
+        if value { self.yes() } else { self.no() }
+    }
+}
+
+// Only the named interpolation subset of i18next is needed by native dialogs.
+fn render(mut template: &str, fields: &[(&str, &dyn std::fmt::Display)]) -> Result<String> {
+    use std::fmt::Write;
+    let mut output = String::new();
+    while let Some((prefix, tail)) = template.split_once("{{") {
+        let (key, rest) = tail.split_once("}}").ok_or_else(denied)?;
+        let (_, value) = fields
+            .iter()
+            .find(|(name, _)| *name == key)
+            .ok_or_else(denied)?;
+        write!(output, "{prefix}{value}").map_err(|_| denied())?;
+        template = rest;
+    }
+    output.push_str(template);
+    Ok(output)
+}
+
+macro_rules! messages {
+    ($( $key:ident $(( $($field:ident),+ ))? => $texts:expr; )*) => {
+        impl Language {
+            $(messages!(@method $key $(( $($field),+ ))? => $texts);)*
+        }
+        #[cfg(test)]
+        #[test]
+        fn every_key_has_seven_translations_with_identical_parameters() -> std::result::Result<(), &'static str> {
+            use Language::*;
+            for lang in [Hans,Hant,En,Ja,Es,Pt,Fr] {
+                $(
+                    let row: [&str; 7] = $texts;
+                    let template = row[lang as usize];
+                    assert!(!template.trim().is_empty(), "native.{} {lang:?}", stringify!($key));
+                    $(
+                        let body = lang.$key(($(&concat!("<<", stringify!($field), ">>"),)+))
+                            .map_err(|_|stringify!($key))?;
+                        $(assert_eq!(body.matches(concat!("<<", stringify!($field), ">>")).count(),1);)+
+                        assert!(!body.contains("{{") && !body.contains("}}"));
+                    )?
+                )*
+            }
+            Ok(())
+        }
+    };
+    (@value $field:ident) => { &dyn std::fmt::Display };
+    (@method $key:ident => $texts:expr) => {
+        pub fn $key(self) -> &'static str { $texts[self as usize] }
+    };
+    (@method $key:ident ( $($field:ident),+ ) => $texts:expr) => {
+        pub fn $key(self, ($($field,)+): ($(messages!(@value $field),)+)) -> Result<String> {
+            render($texts[self as usize], &[$((stringify!($field), $field)),+])
+        }
+    };
+}
+
+// zh-CN · zh-TW · en · ja · es · pt · fr
+messages! {
+    cancel => ["取消", "取消", "Cancel", "キャンセル", "Cancelar", "Cancelar", "Annuler"];
+    confirm => ["确认", "確認", "Confirm", "確認", "Confirmar", "Confirmar", "Confirmer"];
+    cancelled => ["已取消", "已取消", "Cancelled", "キャンセルしました", "Se canceló", "Cancelado", "Opération annulée"];
+    secret => ["API 密钥或令牌", "API 金鑰或權杖", "API key or token", "API キーまたはトークン", "Clave de API o token", "Chave de API ou token", "Clé d’API ou jeton"];
+    yes => ["是", "是", "Yes", "はい", "Sí", "Sim", "Oui"];
+    no => ["否", "否", "No", "いいえ", "No", "Não", "Non"];
+    unbound => ["未绑定", "未綁定", "Unbound", "未接続", "Sin vincular", "Sem vínculo", "Non lié"];
+    new_service => ["新服务", "新服務", "New service", "新規サービス", "Nuevo servicio", "Novo serviço", "Nouveau service"];
+    needs => ["有事项需要你处理", "有事項需要你處理", "Needs You", "対応が必要です", "Se requiere tu atención", "Sua atenção é necessária", "Votre intervention est requise"];
+    done => ["任务已完成", "任務已完成", "Task complete", "タスクが完了しました", "Tarea completada", "Tarefa concluída", "Tâche terminée"];
+    notify => [
+        "允许在这台 Mac 上发送任务完成和待处理事项通知吗？",
+        "允許在這台 Mac 上傳送任務完成和待處理事項通知嗎？",
+        "Allow notifications on this Mac when tasks finish or need your attention?",
+        "タスクの完了時や対応が必要なときに、この Mac で通知を許可しますか？",
+        "¿Permitir notificaciones en este Mac cuando una tarea termine o requiera tu atención?",
+        "Permitir notificações neste Mac quando uma tarefa terminar ou exigir sua atenção?",
+        "Autoriser les notifications sur ce Mac lorsqu’une tâche se termine ou requiert votre intervention ?"
+    ];
+    install(path) => [
+        "将随附的 hex CLI 安装到 {{path}} 吗？将创建缺少的目录，保留现有文件，无需管理员权限。",
+        "要將隨附的 hex CLI 安裝到 {{path}} 嗎？將建立缺少的目錄，保留現有檔案，無需管理員權限。",
+        "Install the bundled hex CLI at {{path}}? Missing directories will be created. Existing files will be left unchanged. No administrator privileges are required.",
+        "付属の hex CLI を {{path}} にインストールしますか？不足するディレクトリを作成し、既存のファイルは変更しません。管理者権限は不要です。",
+        "¿Instalar la CLI de hex incluida en {{path}}? Se crearán los directorios que falten sin modificar archivos existentes. No se requieren permisos de administrador.",
+        "Instalar a CLI hex incluída em {{path}}? Os diretórios ausentes serão criados sem alterar arquivos existentes. Não é preciso ter privilégios de administrador.",
+        "Installer la CLI hex fournie dans {{path}} ? Les dossiers manquants seront créés sans modifier les fichiers existants. Aucun droit d’administration n’est requis."
+    ];
+    approve => ["批准", "核准", "Approve", "承認", "Aprobar", "Aprovar", "Approuver"];
+    deny => ["拒绝", "拒絕", "Deny", "拒否", "Rechazar", "Recusar", "Refuser"];
+    resume => ["确认恢复", "確認恢復", "Confirm resume", "再開を確認", "Confirmar reanudación", "Confirmar retomada", "Confirmer la reprise"];
+    abandon => ["放弃恢复", "放棄恢復", "Abandon recovery", "復旧を中止", "Abandonar recuperación", "Abandonar recuperação", "Abandonner la reprise"];
+    push(remote) => ["推送至 {{remote}}","推送至 {{remote}}","Push to {{remote}}","{{remote}} にプッシュ","Enviar a {{remote}}","Enviar para {{remote}}","Pousser vers {{remote}}"];
+    setup(label) => ["设置工作树 {{label}}","設定工作樹 {{label}}","Set up worktree {{label}}","作業ツリー {{label}} を設定","Configurar árbol de trabajo {{label}}","Configurar árvore de trabalho {{label}}","Configurer l’arbre de travail {{label}}"];
+    hook(action, tree, plan, hash, enabled) => [
+        "钩子操作 {{action}}\n工作树 {{tree}}\n计划 {{plan}}\nSHA-256 {{hash}}\n已启用 {{enabled}}\n批准后可能运行本地代码并修改仓库。",
+        "掛鉤操作 {{action}}\n工作樹 {{tree}}\n計畫 {{plan}}\nSHA-256 {{hash}}\n已啟用 {{enabled}}\n核准後可能執行本機程式碼並修改儲存庫。",
+        "Hook action {{action}}\nWorktree {{tree}}\nPlan {{plan}}\nSHA-256 {{hash}}\nEnabled {{enabled}}\nApproval can run local code and change the repository.",
+        "フックの操作 {{action}}\n作業ツリー {{tree}}\n計画 {{plan}}\nSHA-256 {{hash}}\n有効 {{enabled}}\n承認するとローカルコードが実行され、リポジトリが変更される場合があります。",
+        "Acción del hook {{action}}\nÁrbol de trabajo {{tree}}\nPlan {{plan}}\nSHA-256 {{hash}}\nActivado {{enabled}}\nLa aprobación puede ejecutar código local y cambiar el repositorio.",
+        "Ação do hook {{action}}\nÁrvore de trabalho {{tree}}\nPlano {{plan}}\nSHA-256 {{hash}}\nAtivado {{enabled}}\nA aprovação pode executar código local e alterar o repositório.",
+        "Action du hook {{action}}\nArbre de travail {{tree}}\nPlan {{plan}}\nSHA-256 {{hash}}\nActivé {{enabled}}\nL’approbation peut exécuter du code local et modifier le dépôt."
+    ];
+    review(action, scope, item, rev, decision, note) => [
+        "{{action}}\n工作区 {{scope}}\n条目 {{item}} · 修订 {{rev}}\n决定 {{decision}}\n备注 {{note}}",
+        "{{action}}\n工作區 {{scope}}\n項目 {{item}} · 修訂 {{rev}}\n決定 {{decision}}\n備註 {{note}}",
+        "{{action}}\nWorkspace {{scope}}\nItem {{item}} · revision {{rev}}\nDecision {{decision}}\nNote {{note}}",
+        "{{action}}\nワークスペース {{scope}}\n項目 {{item}} · リビジョン {{rev}}\n決定 {{decision}}\nメモ {{note}}",
+        "{{action}}\nEspacio de trabajo {{scope}}\nElemento {{item}} · revisión {{rev}}\nDecisión {{decision}}\nNota {{note}}",
+        "{{action}}\nEspaço de trabalho {{scope}}\nItem {{item}} · revisão {{rev}}\nDecisão {{decision}}\nNota {{note}}",
+        "{{action}}\nEspace de travail {{scope}}\nÉlément {{item}} · révision {{rev}}\nDécision {{decision}}\nNote {{note}}"
+    ];
+    recovery(summary, session, turn, command, action, attempt, unknown) => [
+        "恢复 · {{summary}}\n会话 {{session}} · 轮次 {{turn}}\n命令 {{command}} · 操作 {{action}}\n尝试次数 {{attempt}} · 外部写入结果未知 {{unknown}}\n恢复会创建一次新尝试，放弃会关闭此检查点。",
+        "恢復 · {{summary}}\n工作階段 {{session}} · 回合 {{turn}}\n命令 {{command}} · 操作 {{action}}\n嘗試次數 {{attempt}} · 外部寫入結果未知 {{unknown}}\n恢復會建立一次新嘗試，放棄會關閉此檢查點。",
+        "Recovery · {{summary}}\nSession {{session}} · Turn {{turn}}\nCommand {{command}} · Action {{action}}\nAttempt {{attempt}} · Unknown external write {{unknown}}\nResume creates a new attempt. Abandon closes this checkpoint.",
+        "復旧 · {{summary}}\nセッション {{session}} · ターン {{turn}}\nコマンド {{command}} · 操作 {{action}}\n試行回数 {{attempt}} · 外部書き込みの結果が不明 {{unknown}}\n再開すると新たに試行し、中止するとこのチェックポイントを閉じます。",
+        "Recuperación · {{summary}}\nSesión {{session}} · Turno {{turn}}\nComando {{command}} · Acción {{action}}\nIntento {{attempt}} · Escritura externa sin confirmar {{unknown}}\nReanudar inicia otro intento. Abandonar cierra este punto de control.",
+        "Recuperação · {{summary}}\nSessão {{session}} · Turno {{turn}}\nComando {{command}} · Ação {{action}}\nTentativa {{attempt}} · Gravação externa sem confirmação {{unknown}}\nRetomar inicia outra tentativa. Abandonar fecha este ponto de verificação.",
+        "Reprise · {{summary}}\nSession {{session}} · Tour {{turn}}\nCommande {{command}} · Action {{action}}\nTentative {{attempt}} · Écriture externe non confirmée {{unknown}}\nLa reprise lance une nouvelle tentative. L’abandon ferme ce point de contrôle."
+    ];
+    update(backend, versions, channel, kind, plan, hash, command, rollback) => [
+        "更新后端 {{backend}}\n版本 {{versions}} · 渠道 {{channel}} · 安装类型 {{kind}}\n计划 {{plan}}\nSHA-256 {{hash}}\n命令（仅展示）{{command}}\n将更改已安装的可执行文件。回滚说明 {{rollback}}",
+        "更新後端 {{backend}}\n版本 {{versions}} · 管道 {{channel}} · 安裝類型 {{kind}}\n計畫 {{plan}}\nSHA-256 {{hash}}\n命令（僅顯示）{{command}}\n將變更已安裝的執行檔。復原說明 {{rollback}}",
+        "Update backend {{backend}}\nVersion {{versions}} · Channel {{channel}} · Installation {{kind}}\nPlan {{plan}}\nSHA-256 {{hash}}\nCommand (display only) {{command}}\nThis changes the installed executable. Rollback instructions {{rollback}}",
+        "バックエンドを更新 {{backend}}\nバージョン {{versions}} · チャンネル {{channel}} · インストール形式 {{kind}}\n計画 {{plan}}\nSHA-256 {{hash}}\nコマンド（表示のみ）{{command}}\nインストール済みの実行ファイルを変更します。復元手順 {{rollback}}",
+        "Actualizar motor {{backend}}\nVersión {{versions}} · Canal {{channel}} · Instalación {{kind}}\nPlan {{plan}}\nSHA-256 {{hash}}\nComando (solo informativo) {{command}}\nSe cambiará el ejecutable instalado. Instrucciones de reversión {{rollback}}",
+        "Atualizar mecanismo {{backend}}\nVersão {{versions}} · Canal {{channel}} · Instalação {{kind}}\nPlano {{plan}}\nSHA-256 {{hash}}\nComando (apenas para exibição) {{command}}\nO executável instalado será alterado. Instruções de reversão {{rollback}}",
+        "Mettre à jour le moteur {{backend}}\nVersion {{versions}} · Canal {{channel}} · Installation {{kind}}\nPlan {{plan}}\nSHA-256 {{hash}}\nCommande (affichage uniquement) {{command}}\nLe fichier exécutable installé sera modifié. Instructions de restauration {{rollback}}"
+    ];
+    service(endpoint, protocol, service, rev, draft) => [
+        "允许 Hexagon 后台服务将模型服务凭据存入钥匙串吗？\n端点 {{endpoint}}\n协议 {{protocol}}\n服务 {{service}} · 修订 {{rev}}\n草稿 {{draft}}",
+        "允許 Hexagon 背景服務將模型服務憑證儲存至鑰匙圈嗎？\n端點 {{endpoint}}\n通訊協定 {{protocol}}\n服務 {{service}} · 修訂 {{rev}}\n草稿 {{draft}}",
+        "Allow the Hexagon daemon to store a model service credential in Keychain?\nEndpoint {{endpoint}}\nProtocol {{protocol}}\nService {{service}} · revision {{rev}}\nDraft {{draft}}",
+        "Hexagon のバックグラウンドサービスがモデルサービスの認証情報をキーチェーンに保存することを許可しますか？\n接続先 {{endpoint}}\nプロトコル {{protocol}}\nサービス {{service}} · リビジョン {{rev}}\n下書き {{draft}}",
+        "¿Permitir que el servicio de Hexagon guarde una credencial del servicio de modelos en el llavero?\nDestino {{endpoint}}\nProtocolo {{protocol}}\nServicio {{service}} · revisión {{rev}}\nBorrador {{draft}}",
+        "Permitir que o serviço do Hexagon salve uma credencial do serviço de modelos nas Chaves?\nDestino {{endpoint}}\nProtocolo {{protocol}}\nServiço {{service}} · revisão {{rev}}\nRascunho {{draft}}",
+        "Autoriser le service Hexagon à enregistrer un identifiant du service de modèles dans le trousseau ?\nPoint d’accès {{endpoint}}\nProtocole {{protocol}}\nService {{service}} · révision {{rev}}\nBrouillon {{draft}}"
+    ];
+    connector(kind, id, scopes) => [
+        "允许 Hexagon 后台服务将连接器令牌存入钥匙串吗？\n连接器 {{kind}} · {{id}}\n请求权限 {{scopes}}",
+        "允許 Hexagon 背景服務將連接器權杖儲存至鑰匙圈嗎？\n連接器 {{kind}} · {{id}}\n要求的權限 {{scopes}}",
+        "Allow the Hexagon daemon to store a connector token in Keychain?\nConnector {{kind}} · {{id}}\nRequested scopes {{scopes}}",
+        "Hexagon のバックグラウンドサービスがコネクタのトークンをキーチェーンに保存することを許可しますか？\nコネクタ {{kind}} · {{id}}\n要求された権限 {{scopes}}",
+        "¿Permitir que el servicio de Hexagon guarde un token del conector en el llavero?\nConector {{kind}} · {{id}}\nPermisos solicitados {{scopes}}",
+        "Permitir que o serviço do Hexagon salve um token do conector nas Chaves?\nConector {{kind}} · {{id}}\nPermissões solicitadas {{scopes}}",
+        "Autoriser le service Hexagon à enregistrer un jeton du connecteur dans le trousseau ?\nConnecteur {{kind}} · {{id}}\nAutorisations demandées {{scopes}}"
+    ];
+}
+
+#[cfg(test)]
+#[test]
+fn preferred_language_and_literal_parameters() {
+    use Language::*;
+    for (tag, expected) in [
+        ("zh-Hans", Hans),
+        ("zh-Hant", Hant),
+        ("zh_HK", Hant),
+        ("zh-MO", Hant),
+        ("zh-TW", Hant),
+        ("en-US", En),
+        ("JA", Ja),
+        ("es-MX", Es),
+        ("pt-BR", Pt),
+        ("fr-CA", Fr),
+        ("fringe", En),
+        ("", En),
+        ("de", En),
+    ] {
+        assert_eq!(select(tag), expected);
+    }
+    let hash = "a".repeat(64);
+    for language in [Hans, Hant, En, Ja, Es, Pt, Fr] {
+        let body = language.hook((
+            &"{{hash}}",
+            &"tree-世界",
+            &"plan-001",
+            &hash,
+            &language.flag(true),
+        ));
+        assert!(body.is_ok_and(|s| s.contains("{{hash}}")
+            && s.contains("tree-世界")
+            && s.contains("plan-001")
+            && s.contains(&hash)));
+    }
+}

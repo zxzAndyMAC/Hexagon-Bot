@@ -424,8 +424,22 @@ pub fn command(c: &C, a: &A) -> bool {
                 ..
             },
         ) => session_id == s && workspace.is_unbound(),
-        (C::SendMessage { session_id, .. }, A::MessageAccepted { session_id: s, .. }) => {
+        (
+            C::SendMessage {
+                session_id,
+                reply_to,
+                ..
+            },
+            A::MessageAccepted {
+                session_id: s,
+                user_entry_seq,
+                ..
+            },
+        ) => {
             session_id == s
+                && reply_to.as_ref().is_none_or(|r| {
+                    crate::v3::reply(session_id, r) && r.target_seq < *user_entry_seq
+                })
         }
         (
             C::CancelTurn {

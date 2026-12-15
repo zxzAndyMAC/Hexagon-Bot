@@ -32,7 +32,7 @@ fn awake(mode: KeepAwakeMode) -> KeepAwakeState {
     }
 }
 
-fn plan(b: &str) -> BackendUpdatePlan {
+pub(super) fn plan(b: &str) -> BackendUpdatePlan {
     BackendUpdatePlan {
         plan_id: "plan".into(),
         backend_id: b.into(),
@@ -48,7 +48,7 @@ fn plan(b: &str) -> BackendUpdatePlan {
     }
 }
 
-fn progress(p: &str, b: &str, n: u32) -> StreamPayload {
+pub(super) fn progress(p: &str, b: &str, n: u32) -> StreamPayload {
     StreamPayload::BackendUpdateProgress {
         event: BackendUpdateProgressEvent {
             plan_id: p.into(),
@@ -126,7 +126,7 @@ async fn dual_windows_power_and_update_rpc() -> Test {
     Ok(())
 }
 
-async fn rejects(pipe: &mut Pipe, frame: ServerFrame) -> Test {
+pub(super) async fn rejects(pipe: &mut Pipe, frame: ServerFrame) -> Test {
     send(&mut pipe.io, &frame).await?;
     pipe.terminal(ServerFrame::Error {
         request_id: None,
@@ -444,11 +444,7 @@ fn native_allowlist_never_accepts_renderer_proofs_or_keys() -> Test {
     Ok(())
 }
 
-#[tokio::test]
-async fn slow_execution_saturation_reserves_read_stop_cancel_and_pty() -> Test {
-    let m = mock()?;
-    let d = Arc::new(desktop(&m));
-    let mut jobs = vec![];
+pub(super) async fn independent_lanes(m: &Mock, d: &Desktop) -> Test {
     let q = |query| ClientFrame::Query {
         query,
         request_id: "q".into(),
@@ -457,30 +453,6 @@ async fn slow_execution_saturation_reserves_read_stop_cancel_and_pty() -> Test {
         command,
         request_id: "c".into(),
     };
-    let catalog = q(Q::FetchServiceModels {
-        service_or_draft_id: "service".into(),
-        cursor: None,
-    });
-    for (lane, f) in [
-        (
-            Lane::Command,
-            c(C::TestService {
-                service_or_draft_id: "service".into(),
-                mode: ServiceTestMode::Catalog,
-                model_id: None,
-            }),
-        ),
-        (Lane::Query, catalog.clone()),
-        (Lane::Query, q(Q::CheckBackendUpdate { backend_id: None })),
-    ] {
-        let state = d.clone();
-        let copy = f.clone();
-        let task = tokio::spawn(async move { state.request(lane, copy).await });
-        let mut io = m.accept(true).await?;
-        assert_eq!(read(&mut io).await?, f);
-        jobs.push((io, task, if lane == Lane::Command { "c" } else { "q" }));
-    }
-    assert_eq!(d.request(Lane::Query, catalog).await, Err(busy()));
     for (lane, req, reply) in [
         (
             Lane::Query,
@@ -530,6 +502,47 @@ async fn slow_execution_saturation_reserves_read_stop_cancel_and_pty() -> Test {
         server?;
         assert_eq!(result, Ok(reply));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_execution_saturation_reserves_read_stop_cancel_and_pty() -> Test {
+    let m = mock()?;
+    let d = Arc::new(desktop(&m));
+    let mut jobs = vec![];
+    let q = |query| ClientFrame::Query {
+        query,
+        request_id: "q".into(),
+    };
+    let c = |command| ClientFrame::Command {
+        command,
+        request_id: "c".into(),
+    };
+    let catalog = q(Q::FetchServiceModels {
+        service_or_draft_id: "service".into(),
+        cursor: None,
+    });
+    for (lane, f) in [
+        (
+            Lane::Command,
+            c(C::TestService {
+                service_or_draft_id: "service".into(),
+                mode: ServiceTestMode::Catalog,
+                model_id: None,
+            }),
+        ),
+        (Lane::Query, catalog.clone()),
+        (Lane::Query, q(Q::CheckBackendUpdate { backend_id: None })),
+    ] {
+        let state = d.clone();
+        let copy = f.clone();
+        let task = tokio::spawn(async move { state.request(lane, copy).await });
+        let mut io = m.accept(true).await?;
+        assert_eq!(read(&mut io).await?, f);
+        jobs.push((io, task, if lane == Lane::Command { "c" } else { "q" }));
+    }
+    assert_eq!(d.request(Lane::Query, catalog).await, Err(busy()));
+    independent_lanes(&m, &d).await?;
     tokio::time::sleep(wire::LIMIT + Duration::from_millis(60)).await;
     for (mut io, task, id) in jobs {
         let error = ProtocolError::new(
@@ -667,6 +680,23 @@ test "$n" -eq 32 && echo ok >checked
     Ok(())
 }
 
+pub(super) fn service_view(service: &str) -> ServiceView {
+    ServiceView {
+        id: service.into(),
+        rev: 1.into(),
+        preset_id: None,
+        brand_key: None,
+        name: "Offline".into(),
+        protocol: ModelServiceProtocol::OpenAiChat,
+        endpoint_display: "https://example.invalid".into(),
+        enabled: true,
+        key_state: ServiceKeyState::Missing,
+        test_state: ServiceTestState::Untested,
+        model_count: 0,
+        is_background_utility: false,
+    }
+}
+
 #[tokio::test]
 async fn services_and_model_selection_check_nested_owners() -> Test {
     let changed = |service: &str| StreamPayload::ServiceChanged {
@@ -675,20 +705,7 @@ async fn services_and_model_selection_check_nested_owners() -> Test {
             service_id: "s".into(),
             rev: 1.into(),
             timestamp_ms: 1.into(),
-            service: Some(ServiceView {
-                id: service.into(),
-                rev: 1.into(),
-                preset_id: None,
-                brand_key: None,
-                name: "Offline".into(),
-                protocol: ModelServiceProtocol::OpenAiChat,
-                endpoint_display: "https://example.invalid".into(),
-                enabled: true,
-                key_state: ServiceKeyState::Missing,
-                test_state: ServiceTestState::Untested,
-                model_count: 0,
-                is_background_utility: false,
-            }),
+            service: Some(service_view(service)),
         },
     };
     let resolved = |session: &str| StreamPayload::ModelSelectionResolved {
@@ -800,23 +817,30 @@ async fn probe_deadline_counts_setup_and_only_sent_commands_are_unknown() -> Tes
         ),
     ] {
         let m = mock()?;
+        let d = desktop(&m);
+        let mut snapshot = Pipe::open(&m, &d, StreamTopic::UsageMicroCard, "sub", None).await?;
         let (actual, server) = tokio::join!(
             lane.call_at(
                 &m.peer,
                 &frame,
-                Instant::now() - Duration::from_millis(19500),
+                Instant::now() - bridge::PROBE_LIMIT + Duration::from_millis(500),
                 None
             ),
             async {
                 let mut io = m.accept(true).await?;
                 assert_eq!(read(&mut io).await?, frame);
-                m.held.lock().await.push(io);
+                if lane == Lane::Query {
+                    io.write_all(&[0, 0]).await?;
+                }
+                assert_eq!(timeout(wire::LIMIT, io.read(&mut [0])).await??, 0);
                 Test::Ok(())
             }
         );
         server?;
         assert_eq!(actual, Err(expected));
         assert!(m.peer.live());
+        snapshot.deliver(&tick(&"sub".into(), 9)).await?;
+        snapshot.cancel(&d).await?;
     }
     Ok(())
 }

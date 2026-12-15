@@ -97,7 +97,42 @@ static HexagonNative *delegate;
 static __weak NSWindow *mainWindow;
 static _Atomic(uint64_t) focusEpoch;
 static __weak NSWindow *reviewWindow;
+static BOOL pendingClick;
+static NSString *const notificationPrefix = @"dev.hexagon.";
+
+static void focusIfReady(void) {
+    NSWindow *target = mainWindow;
+    if (!pendingClick || !target || reviewWindow) return;
+    pendingClick = NO;
+    if (@available(macOS 14.0, *)) [NSApp activate];
+    else [NSApp activateIgnoringOtherApps:YES];
+    [target deminiaturize:nil];
+    [target makeKeyAndOrderFront:nil];
+}
+
+static void notificationClick(NSString *action, NSString *key) {
+    if (!NSThread.isMainThread || ![action isEqualToString:UNNotificationDefaultActionIdentifier]
+        || ![key hasPrefix:notificationPrefix]) return;
+    NSString *suffix = [key substringFromIndex:notificationPrefix.length];
+    if (![[[NSUUID alloc] initWithUUIDString:suffix].UUIDString isEqualToString:suffix]) return;
+    pendingClick = YES;
+    focusIfReady();
+}
+
 @implementation HexagonNative
++ (void)bindMain:(uintptr_t)identity {
+    if (!NSThread.isMainThread) return;
+    mainWindow = nil;
+    // Compare only against live AppKit objects, never dereference an incoming address.
+    for (NSWindow *window in NSApp.windows) {
+        if ((uintptr_t)(__bridge void *)window == identity && ![window isKindOfClass:NSPanel.class]) {
+            mainWindow = window;
+            break;
+        }
+    }
+    focusIfReady();
+}
+
 + (int)cli:(const Buffer *)source home:(const Buffer *)home pin:(const Buffer *)pin install:(int)install {
     @autoreleasepool {
         NSString *path = string(source), *root = string(home), *hash = string(pin);
@@ -113,16 +148,26 @@ static __weak NSWindow *reviewWindow;
 + (uint64_t)epoch { return focusEpoch; }
 + (uint64_t)focus {
     if (!NSThread.isMainThread || !NSApp.active || !NSApp.keyWindow ||
-        NSApp.keyWindow != NSApp.mainWindow || [NSApp.keyWindow isKindOfClass:NSPanel.class]) return 0;
-    mainWindow = NSApp.keyWindow;
+        NSApp.keyWindow != NSApp.mainWindow || NSApp.keyWindow != mainWindow) return 0;
     return focusEpoch;
 }
 
-+ (int)prompt:(const Buffer *)details epoch:(uint64_t)epoch output:(Buffer *)output {
++ (void)language:(Buffer *)tag {
+    @autoreleasepool {
+        NSString *preferred = NSLocale.preferredLanguages.firstObject;
+        if (![preferred getCString:(char *)tag maxLength:sizeof(Buffer) encoding:NSUTF8StringEncoding]) {
+            (*tag)[0] = 0;
+        }
+    }
+}
+
++ (int)prompt:(const Buffer *)details epoch:(uint64_t)epoch output:(Buffer *)output
+        cancel:(const Buffer *)cancel confirm:(const Buffer *)confirm placeholder:(const Buffer *)placeholder {
     @autoreleasepool {
     if (!epoch || epoch != [self focus]) return -1;
     NSString *body = string(details);
-    if (!body) return -1;
+    NSString *no = string(cancel), *yes = string(confirm), *hint = string(placeholder);
+    if (!body || !no || !yes || !hint) return -1;
     NSAlert *alert = [NSAlert new];
     alert.alertStyle = NSAlertStyleWarning;
     alert.messageText = @"Hexagon";
@@ -130,16 +175,17 @@ static __weak NSWindow *reviewWindow;
     NSSecureTextField *field = nil;
     if (output) {
         field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 400, 26)];
-        field.placeholderString = @"API key or token";
+        field.placeholderString = hint;
         field.accessibilityLabel = field.placeholderString;
         alert.accessoryView = field;
         alert.window.initialFirstResponder = field;
     }
-    [alert addButtonWithTitle:@"Cancel"];
-    [alert addButtonWithTitle:@"Confirm"];
+    [alert addButtonWithTitle:no];
+    [alert addButtonWithTitle:yes];
     reviewWindow = alert.window;
     NSModalResponse answer = [alert runModal];
     reviewWindow = nil;
+    focusIfReady();
     int result = 0;
     if (epoch != focusEpoch || !NSApp.active) result = -1;
     else if (answer == NSAlertSecondButtonReturn) {
@@ -171,28 +217,25 @@ static __weak NSWindow *reviewWindow;
     return !dispatch_semaphore_wait(wait,dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_SEC)) && enabled;
 }
 
-+ (void)notify:(int)needs {
++ (void)notify:(const Buffer *)message {
     @autoreleasepool {
-        if (!delegate) return;
+        NSString *body = string(message);
+        if (!delegate || !body) return;
         UNMutableNotificationContent *content = [UNMutableNotificationContent new];
         content.title = @"Hexagon";
-        content.body = needs ? @"Needs You" : @"Task complete";
-        NSString *key = [@"dev.hexagon." stringByAppendingString:NSUUID.UUID.UUIDString];
+        content.body = body;
+        NSString *key = [notificationPrefix stringByAppendingString:NSUUID.UUID.UUIDString];
         [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:
             [UNNotificationRequest requestWithIdentifier:key content:content trigger:nil] withCompletionHandler:nil];
     }
 }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completion {
-    if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]
-        && [response.notification.request.identifier hasPrefix:@"dev.hexagon."]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (@available(macOS 14.0, *)) [NSApp activate];
-            else [NSApp activateIgnoringOtherApps:YES];
-            [mainWindow deminiaturize:nil];
-            [mainWindow makeKeyAndOrderFront:nil];
-        });
-    }
+    NSString *action = response.actionIdentifier;
+    NSString *key = response.notification.request.identifier;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        notificationClick(action, key);
+    });
     completion();
 }
 @end

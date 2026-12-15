@@ -488,28 +488,26 @@ impl Subscription {
                     if self.cursor.is_some_and(|last| *seq <= last) {
                         continue;
                     }
+                    // PTY without a cursor starts at the available tail. Other logs
+                    // start at 1. Only the daemon can supply a resync head.
+                    if self.topic.delivery_mode() == hex_protocol::StreamDeliveryMode::AppendOnlyLog
+                        && (self.cursor.is_some()
+                            || !matches!(self.topic, StreamTopic::PtyOutput { .. }))
+                        && self.cursor.unwrap_or(SafeU64::ZERO).checked_add(1) != Some(*seq)
+                    {
+                        return Err(invalid());
+                    }
                     if let StreamPayload::BackendUpdateProgress { event } = payload {
                         if done
                             || backend.as_ref().is_some_and(|b| b != &event.backend_id)
                             || peer
                                 .plan(&event.plan_id)
                                 .is_some_and(|p| p.backend_id != event.backend_id)
-                            || self.cursor.unwrap_or(SafeU64::ZERO).checked_add(1) != Some(*seq)
                         {
                             return Err(invalid());
                         }
                         backend = Some(event.backend_id.clone());
                         done = event.done;
-                    }
-                    // W15-W2A: snapshots may skip revisions. A gap in a PTY
-                    // log would silently lose output. Only the daemon can
-                    // provide a ResyncRequired head, never infer one here.
-                    if matches!(payload, StreamPayload::PtyOutput { .. })
-                        && self
-                            .cursor
-                            .is_some_and(|last| last.checked_add(1) != Some(*seq))
-                    {
-                        return Err(invalid());
                     }
                     // One outstanding evaluation per paced stream. Await off
                     // AppKit, inside the cancellation and generation barriers.

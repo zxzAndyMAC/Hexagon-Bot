@@ -247,6 +247,7 @@ pub fn quotas(filter: &Option<BackendId>, windows: &[QuotaWindow]) -> bool {
 
 fn project(p: &ProjectEntry) -> bool {
     id(p.project_id.as_str())
+        && p.default_bot_id.as_ref().is_none_or(|bot| id(bot.as_str()))
         && pair::bound(&p.workspace)
         && matches!(
             (&p.workspace, p.kind),
@@ -512,15 +513,24 @@ pub fn command(c: &C, a: &A) -> bool {
         ) => plan_id == p && id(backend_id.as_str()),
         (
             C::AddProject {
-                workspace, pinned, ..
+                workspace,
+                pinned,
+                default_bot_id,
+                ..
             },
             A::ProjectAdded { project: p },
-        ) => project(p) && pair::same_scope(workspace, &p.workspace) && pinned == &p.pinned,
+        ) => {
+            project(p)
+                && pair::same_scope(workspace, &p.workspace)
+                && pinned == &p.pinned
+                && default_bot_id == &p.default_bot_id
+        }
         (
             C::UpdateProject {
                 project_id,
                 expected_rev,
                 pinned,
+                default_bot_id,
                 archived,
                 ..
             },
@@ -529,6 +539,9 @@ pub fn command(c: &C, a: &A) -> bool {
             project(p)
                 && project_id == &p.project_id
                 && *expected_rev < p.rev
+                && default_bot_id
+                    .as_ref()
+                    .is_none_or(|bot| p.default_bot_id.as_ref() == Some(bot))
                 && pinned.is_none_or(|v| v == p.pinned)
                 && archived.is_none_or(|v| v == p.archived)
         }
