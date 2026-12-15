@@ -284,12 +284,34 @@ fn d35_4_smart_routing_priority_and_deterministic_fallback() -> Result<(), Box<d
         }
     );
 
-    // 5. Departed LeadBot with stale AI fails closed with LeadBotNotMember (matches route_user_message).
+    // 5. Departed LeadBot: fallback (stale/absent AI) fails closed with LeadBotNotMember,
+    // whereas a valid current-member_version AI decision selecting an active member still dispatches.
     let _ = group.remove_member(bots[2])?;
     let wave_v2 = UserWave::start(&group, &mut id_gen);
     assert_eq!(
         wave_v2.route_with_reply_target(&group, ReplyTarget::Smart, &[], Some(&ai_good), 2),
         ReplyRouteDecision::Unrouted(ReplyUnroutedReason::LeadBotNotMember)
+    );
+    assert_eq!(
+        wave_v2.route_with_reply_target(&group, ReplyTarget::Smart, &[], None, 2),
+        ReplyRouteDecision::Unrouted(ReplyUnroutedReason::LeadBotNotMember)
+    );
+    let ai_v2_active = AiRouteDecisionInput {
+        member_version: group.member_version,
+        selected_bot_ids: vec![bots[1]],
+        rationale: "active specialist after lead departure".to_owned(),
+        handoff_order: vec![bots[1]],
+    };
+    assert_eq!(
+        wave_v2.route_with_reply_target(&group, ReplyTarget::Smart, &[], Some(&ai_v2_active), 2),
+        ReplyRouteDecision::Dispatch {
+            recipients: vec![bots[1]],
+            member_version: group.member_version,
+            source: ReplyRouteSource::AiSmartRoute,
+            rationale: Some("active specialist after lead departure".to_owned()),
+            handoff_order: vec![bots[1]],
+            ai_fallback_reason: None,
+        }
     );
 
     // 6. SmartRoute with stale AI gracefully falls back to primary active member (never dropped!).
@@ -865,7 +887,7 @@ fn d41_spend_policy_exact_boundaries_and_overflow_fail_closed()
         }
     );
 
-    // Unlimited-daily + monthly-only HardStopNeedsHuman (both cap breach and u64::MAX overflow).
+    // Unlimited-daily + monthly-only cap hit, plus independent SpendPolicy::unlimited() monthly u64::MAX overflow.
     let monthly_only_policy = SpendPolicy::unlimited().with_monthly(monthly);
     assert_eq!(
         monthly_only_policy.evaluate(SpendLedgerSnapshot {
@@ -880,7 +902,7 @@ fn d41_spend_policy_exact_boundaries_and_overflow_fail_closed()
         }
     );
     assert_eq!(
-        monthly_only_policy.evaluate(SpendLedgerSnapshot {
+        SpendPolicy::unlimited().evaluate(SpendLedgerSnapshot {
             daily_spent_micro_usd: 50,
             monthly_spent_micro_usd: u64::MAX,
             pending_estimated_micro_usd: 1,
@@ -1179,9 +1201,11 @@ fn spend_decision_rank(decision: &SpendGuardDecision) -> u8 {
 }
 
 fn spend_regime_strategy() -> impl Strategy<Value = (u64, u64, u64, u64, u64, u64, u64)> {
-    // Stratify across all 4 regimes: Allow, SoftWarn, HardStopNeedsHuman, and u64::MAX overflow.
+    // Stratify across all 4 base regimes PLUS explicit pending-cost threshold crossings:
+    // Allow, SoftWarn, HardStopNeedsHuman, u64::MAX overflow,
+    // Allow -> SoftWarn, Allow -> HardStopNeedsHuman, and SoftWarn -> HardStopNeedsHuman.
     prop_oneof![
-        // Regime 0: Allow (strictly below soft_warn in both scopes)
+        // Regime 0: Allow -> Allow (strictly below soft_warn before & after pending)
         (
             100u64..=5_000_000,
             100u64..=5_000_000,
@@ -1190,9 +1214,8 @@ fn spend_regime_strategy() -> impl Strategy<Value = (u64, u64, u64, u64, u64, u6
             0u64..=40,
             0u64..=40,
             0u64..=40,
-        )
-            .prop_map(|(ds, de, ms, me, d_sp, m_sp, pend)| (ds, de, ms, me, d_sp, m_sp, pend)),
-        // Regime 1: SoftWarn (at or above soft_warn, strictly below hard_stop)
+        ),
+        // Regime 1: SoftWarn -> SoftWarn (at/above soft_warn, strictly below hard_stop)
         (
             100u64..=5_000_000,
             100u64..=5_000_000,
@@ -1206,7 +1229,7 @@ fn spend_regime_strategy() -> impl Strategy<Value = (u64, u64, u64, u64, u64, u6
                 let capped_pend = pend.min(ds.saturating_add(de).saturating_sub(1).saturating_sub(daily_spent));
                 (ds, de, ms, me, daily_spent, ms / 2, capped_pend)
             }),
-        // Regime 2: HardStopNeedsHuman (at or above hard_stop without u64 overflow)
+        // Regime 2: HardStopNeedsHuman -> HardStopNeedsHuman (at/above hard_stop without overflow)
         (
             100u64..=5_000_000,
             1u64..=5_000_000,
@@ -1229,6 +1252,49 @@ fn spend_regime_strategy() -> impl Strategy<Value = (u64, u64, u64, u64, u64, u6
         )
             .prop_map(|(ds, de, ms, me, slack, pend)| {
                 (ds, de, ms, me, u64::MAX - slack, u64::MAX - slack / 2, pend.saturating_add(slack))
+            }),
+        // Regime 4: Allow -> SoftWarn cross-threshold via pending
+        (
+            200u64..=5_000_000,
+            200u64..=5_000_000,
+            200u64..=50_000_000,
+            200u64..=50_000_000,
+            1u64..=100,
+            0u64..=50,
+        )
+            .prop_map(|(ds, de, ms, me, below, extra)| {
+                let daily_spent = ds - below;
+                let pend = below + (extra % (de - 1));
+                (ds, de, ms, me, daily_spent, ms / 4, pend)
+            }),
+        // Regime 5: Allow -> HardStopNeedsHuman cross-threshold via pending
+        (
+            200u64..=5_000_000,
+            200u64..=5_000_000,
+            200u64..=50_000_000,
+            200u64..=50_000_000,
+            1u64..=100,
+            0u64..=500,
+        )
+            .prop_map(|(ds, de, ms, me, below, over)| {
+                let daily_spent = ds - below;
+                let pend = below.saturating_add(de).saturating_add(over);
+                (ds, de, ms, me, daily_spent, ms / 4, pend)
+            }),
+        // Regime 6: SoftWarn -> HardStopNeedsHuman cross-threshold via pending
+        (
+            200u64..=5_000_000,
+            200u64..=5_000_000,
+            200u64..=50_000_000,
+            200u64..=50_000_000,
+            0u64..=100,
+            0u64..=500,
+        )
+            .prop_map(|(ds, de, ms, me, into_band, over)| {
+                let daily_spent = ds + (into_band % (de - 1));
+                let remaining_to_hard = (ds + de) - daily_spent;
+                let pend = remaining_to_hard.saturating_add(over);
+                (ds, de, ms, me, daily_spent, ms / 4, pend)
             }),
     ]
 }
@@ -1283,7 +1349,7 @@ proptest! {
     }
 
     #[test]
-    fn prop_d41_group_loop_guard_matches_consecutive_alternating_oracle(
+    fn prop_d41_group_loop_guard_matches_forward_alternating_state_oracle(
         max_hops in 1u8..=8,
         max_cycles in 1u8..=3,
         edges in prop::collection::vec((0usize..5, 0usize..5), 1..=24),
@@ -1291,8 +1357,12 @@ proptest! {
         let (_, bots) = make_bots(202, 5);
         let mut guard = GroupLoopGuard::new(max_hops, max_cycles)
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        // Independent forward automaton oracle (no reverse-scan duplication): tracks the last
+        // accepted edge and the forward alternating edge streak length ending at that edge.
         let mut oracle_edges: Vec<(BotId, BotId)> = Vec::new();
         let mut oracle_hops: u8 = 0;
+        let mut last_accepted: Option<(BotId, BotId)> = None;
+        let mut alt_streak: usize = 0;
 
         for (from_idx, to_idx) in edges {
             let from_bot = bots[from_idx];
@@ -1315,20 +1385,13 @@ proptest! {
                     })
                 );
             } else {
-                let mut matched_tail = 0usize;
-                for (step, &(src, dst)) in oracle_edges.iter().rev().enumerate() {
-                    let expected = if step % 2 == 0 {
-                        (to_bot, from_bot)
-                    } else {
-                        (from_bot, to_bot)
-                    };
-                    if (src, dst) == expected {
-                        matched_tail += 1;
-                    } else {
-                        break;
+                let candidate_streak = match last_accepted {
+                    Some((prev_from, prev_to)) if from_bot == prev_to && to_bot == prev_from => {
+                        alt_streak + 1
                     }
-                }
-                let cycles = u8::try_from(matched_tail.div_ceil(2)).unwrap_or(u8::MAX);
+                    _ => 1,
+                };
+                let cycles = u8::try_from(candidate_streak / 2).unwrap_or(u8::MAX);
                 if cycles >= max_cycles {
                     prop_assert_eq!(
                         decision,
@@ -1341,6 +1404,8 @@ proptest! {
                 } else {
                     oracle_edges.push((from_bot, to_bot));
                     oracle_hops += 1;
+                    last_accepted = Some((from_bot, to_bot));
+                    alt_streak = candidate_streak;
                     prop_assert_eq!(
                         decision,
                         LoopGuardDecision::Allow {
