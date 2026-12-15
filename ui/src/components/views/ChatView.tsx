@@ -58,7 +58,7 @@ import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { CodeChip } from '@/components/ui/code-chip'
 import { Avatar } from '@/components/ui/avatar'
-import { getCustomAvatar } from '@/lib/customAvatars'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { HexagonLogo } from '@/components/ui/HexagonLogo'
@@ -511,6 +511,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const setSessionDraft = useAppStore((s) => s.setSessionDraft)
   const addPastedSnippet = useAppStore((s) => s.addPastedSnippet)
   const removePastedSnippet = useAppStore((s) => s.removePastedSnippet)
+  const clearPastedSnippets = useAppStore((s) => s.clearPastedSnippets)
   const addAttachment = useAppStore((s) => s.addAttachment)
   const removeAttachment = useAppStore((s) => s.removeAttachment)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
@@ -527,7 +528,11 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
   const setSidecarTab = useAppStore((s) => s.setSidecarTab)
   const workspacePopoverRequestSeq = useAppStore((s) => s.workspacePopoverRequestSeq)
-  const customAvatars = useAppStore((s) => s.customAvatars)
+  const avatarHashes = useMemo(
+    () => [...bots.map((b) => b.avatar?.hash), ...groups.map((g) => g.avatar?.hash)],
+    [bots, groups],
+  )
+  const resolveAvatar = useAvatarResolver(avatarHashes)
   const replyToBySession = useAppStore((s) => s.replyToBySession)
   const setReplyTo = useAppStore((s) => s.setReplyTo)
   const richAttachmentsBySession = useAppStore((s) => s.richAttachmentsBySession)
@@ -945,10 +950,19 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (!activeSessionId) return
     if (explicitText === undefined && !canSend) return
     const mentions = [...selectedMentions]
-    // D42-1: While a turn is actively streaming, pressing Send queues the draft cleanly instead of clobbering stream.
-    if (explicitText === undefined && liveTurn && draft.trim().length > 0 && attachments.length === 0 && richAttachments.length === 0) {
+    // D42-1 / B1: While a turn is actively streaming, pressing Send queues draft/pastedSnippets cleanly instead of clobbering stream.
+    if (
+      explicitText === undefined &&
+      liveTurn &&
+      (draft.trim().length > 0 || pastedSnippets.length > 0) &&
+      attachments.length === 0 &&
+      richAttachments.length === 0
+    ) {
       const composed = pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
-      enqueueComposerMessage(activeSessionId, composed, mentions)
+      const queued = enqueueComposerMessage(activeSessionId, composed, mentions)
+      if (queued) {
+        clearPastedSnippets(activeSessionId)
+      }
       setSelectedMentions([])
       setMentionQuery(null)
       setPathQuery(null)
@@ -971,9 +985,15 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     e.preventDefault()
     dragCounterRef.current = 0
     setDragOver(false)
+    // B3 / D04 trust boundary: in real Tauri desktop mode, OS drops run exclusively through native
+    // `hex://attachments` & `hex://workspace-bound` events. Short-circuit BEFORE DOM DataTransfer inspection
+    // so renderer never injects duplicate legacy `file_ref` items or derives local workspace hashes.
+    if (isTauriMode) {
+      return
+    }
     if (!activeSessionId) return
 
-    // D38: First inspect dropped files / folders via synchronous DataTransfer snapshot.
+    // D38 (Web/Demo fallback): inspect dropped files / folders via synchronous DataTransfer snapshot.
     const snap = snapshotDataTransfer(e.dataTransfer)
     if (snap.entries.length > 0 || snap.fallbackFiles.length > 0) {
       const candidates = await collectFromDataTransferSnapshot(snap)
@@ -983,12 +1003,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       }
     }
 
-    // Trust boundary (D04 / W1-02): in real Tauri desktop mode, OS folder drops are handled
-    // exclusively by the desktop host (`hex://workspace-bound`). Renderer DOM drop MUST NEVER
-    // derive local path hashes or dispatch bind_workspace / bind_workspace_path.
-    if (isTauriMode) {
-      return
-    }
     const droppedText =
       e.dataTransfer.getData('text/uri-list') ||
       e.dataTransfer.getData('text/plain') ||
@@ -1181,9 +1195,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                 id: m.bot_id,
                 name: m.display_name,
                 colorToken: m.color_token,
-                customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
+                customAvatar: resolveAvatar('bot', m.bot_id, m.avatar?.hash),
               }))}
-              customAvatar={getCustomAvatar(customAvatars, 'group', activeGroup.group_id)}
+              customAvatar={resolveAvatar('group', activeGroup.group_id, activeGroup.avatar?.hash)}
               variant="header"
               isStreaming={Boolean(liveTurn)}
             />
@@ -1390,7 +1404,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                       <BotAvatarWithPresence
                         id={k.bot_id}
                         name={botName(k.bot_id)}
-                        customAvatar={getCustomAvatar(customAvatars, 'bot', k.bot_id)}
+                        customAvatar={resolveAvatar('bot', k.bot_id, bots.find((b) => b.bot_id === k.bot_id)?.avatar?.hash)}
                         status="idle"
                         variant="message"
                       />
@@ -1476,7 +1490,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     <BotAvatarWithPresence
                       id={liveTurn.bot_id}
                       name={botName(liveTurn.bot_id)}
-                      customAvatar={getCustomAvatar(customAvatars, 'bot', liveTurn.bot_id)}
+                      customAvatar={resolveAvatar('bot', liveTurn.bot_id, bots.find((b) => b.bot_id === liveTurn.bot_id)?.avatar?.hash)}
                       status="working"
                       variant="message"
                     />

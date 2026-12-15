@@ -14,7 +14,27 @@ import {
   type ToolApprovalResolution,
 } from '@hexagon/protocol-ts'
 import { filterOutboundInlineAttachments } from '@/lib/attachments'
-import { ProtocolErrorException } from './client'
+import { ProtocolErrorException, type HexClient } from './client'
+
+/**
+ * Fail-closed native command dispatcher helper (B4).
+ * Returns `client.nativeCommand` bound to `client`, or throws an authoritative `ProtocolErrorException`
+ * (`code: 'unauthorized'`, `retryable: false`) so callers NEVER fall back to `client.command`.
+ */
+export function requireNativeCommand(
+  client: Pick<HexClient, 'nativeCommand'>,
+  opName: string,
+): NonNullable<HexClient['nativeCommand']> {
+  if (!client.nativeCommand) {
+    throw new ProtocolErrorException({
+      code: 'unauthorized',
+      message: `Native command channel unavailable for ${opName}`,
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+  }
+  return client.nativeCommand.bind(client)
+}
 
 /** Fail-closed prohibited direct command ops on BOTH `hex_command` AND `hex_native_command`. */
 export const PROHIBITED_DIRECT_OPS = new Set<CommandRequest['op']>([
@@ -123,6 +143,17 @@ export function shouldRouteAppSettingsNative(
 ): boolean {
   if (patch.launch_at_login !== undefined && patch.launch_at_login !== null) {
     return true
+  }
+
+  // B4 fail-closed: when authoritative current settings have not loaded yet (`current == null`),
+  // treat any >= L2 tier or spend_guardrails mutation as privileged so we never under-route.
+  if (current == null) {
+    if (patch.default_autonomy_tier != null && autonomyTierRank(patch.default_autonomy_tier) >= 2) {
+      return true
+    }
+    if (patch.spend_guardrails != null) {
+      return true
+    }
   }
 
   const curTier: AutonomyTier = current?.default_autonomy_tier ?? 'l1'

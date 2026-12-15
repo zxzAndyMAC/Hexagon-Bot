@@ -2195,7 +2195,14 @@ export class DemoTransport implements HexClient {
   }
 
   command(req: CommandRequest): Promise<CommandResponse> {
-    return this.executeCommand(req)
+    if (req.op !== 'resolve_recovery_checkpoint') {
+      try {
+        assertCommandChannelAllowed('hex_command', req)
+      } catch (err) {
+        return Promise.reject(err)
+      }
+    }
+    return this.executeCommand(normalizeCommandForWire(req))
   }
 
   private async executeCommand(req: CommandRequest): Promise<CommandResponse> {

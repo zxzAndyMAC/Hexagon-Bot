@@ -5,7 +5,7 @@ import { Check, Pencil, Plus, Search, UserMinus, UserPlus, X } from 'lucide-reac
 import type { Bot, BotId, Group } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
-import { getCustomAvatar } from '@/lib/customAvatars'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -25,7 +25,11 @@ export function GroupMembersEditorCard({
   onQuickCreateBot: () => void
 }) {
   const { t } = useTranslation()
-  const customAvatars = useAppStore((s) => s.customAvatars)
+  const avatarHashes = useMemo(
+    () => [group.avatar?.hash, ...bots.map((b) => b.avatar?.hash)],
+    [group.avatar?.hash, bots],
+  )
+  const resolveAvatar = useAvatarResolver(avatarHashes)
   const renameGroup = useAppStore((s) => s.renameGroup)
 
   const [renaming, setRenaming] = useState(false)
@@ -92,9 +96,9 @@ export function GroupMembersEditorCard({
             id: m.bot_id,
             name: m.display_name,
             colorToken: m.color_token,
-            customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
+            customAvatar: resolveAvatar('bot', m.bot_id, m.avatar?.hash),
           }))}
-          customAvatar={getCustomAvatar(customAvatars, 'group', group.group_id)}
+          customAvatar={resolveAvatar('group', group.group_id, group.avatar?.hash)}
           variant="detail"
           editable
           onEditAvatar={onEditAvatar}
@@ -164,7 +168,7 @@ export function GroupMembersEditorCard({
               id={m.bot_id}
               name={m.display_name}
               colorToken={m.color_token}
-              customAvatar={getCustomAvatar(customAvatars, 'bot', m.bot_id)}
+              customAvatar={resolveAvatar('bot', m.bot_id, m.avatar?.hash)}
               variant="chip"
             />
             <span>{m.display_name}</span>

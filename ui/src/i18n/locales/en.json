@@ -231,7 +231,8 @@
     "pasteRemove": "Remove pasted snippet",
     "compactedToast": "Context compacted ({{before}} → {{after}} tokens)",
     "quickReply": "Quick reply",
-    "replyingTo": "Replying to {{author}}"
+    "replyingTo": "Replying to {{author}}",
+    "queuedRelayFailed": "Queued message could not be sent and was returned to the front of the queue."
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",

@@ -211,6 +211,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                   value={mcpCommand}
                   onChange={(e) => setMcpCommand(e.target.value)}
                   placeholder={t('mcp.commandPlaceholder')}
+                  aria-label={t('mcp.commandPlaceholder')}
                   data-mcp-command-input
                   className="h-8 font-mono text-[12px]"
                 />
@@ -218,6 +219,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                   value={mcpArgs}
                   onChange={(e) => setMcpArgs(e.target.value)}
                   placeholder={t('mcp.argsPlaceholder')}
+                  aria-label={t('mcp.argsPlaceholder')}
                   data-mcp-args-input
                   className="h-8 font-mono text-[12px]"
                 />
@@ -225,6 +227,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                   value={mcpEnvKeys}
                   onChange={(e) => setMcpEnvKeys(e.target.value)}
                   placeholder={t('mcp.envKeysPlaceholder')}
+                  aria-label={t('mcp.envKeysPlaceholder')}
                   data-mcp-envkeys-input
                   className="h-8 font-mono text-[12px]"
                 />
@@ -234,6 +237,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                 value={mcpEndpoint}
                 onChange={(e) => setMcpEndpoint(e.target.value)}
                 placeholder={t('mcp.endpointPlaceholder')}
+                aria-label={t('mcp.endpointPlaceholder')}
                 data-mcp-endpoint-input
                 className="h-8 font-mono text-[12px]"
               />

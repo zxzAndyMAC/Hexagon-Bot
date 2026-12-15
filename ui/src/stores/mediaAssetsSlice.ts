@@ -166,38 +166,53 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
       const pending = inFlightAvatars.get(avatarHash)
       if (pending) return pending
 
+      const targetClient = get().client
+      let jobRef: Promise<string | null> | null = null
       const job = (async (): Promise<string | null> => {
         try {
-          const client = get().client
           const chunks: Uint8Array[] = []
           let offset = 0
           let mimeType = 'image/png'
           let guard = 0
+          let finished = false
           while (guard < 256) {
             guard += 1
-            const res = await client.query({
+            const res = await targetClient.query({
               op: 'read_avatar',
               avatar_hash: avatarHash,
               offset,
               max_bytes: MAX_MEDIA_CHUNK_BYTES,
             })
+            if (get().client !== targetClient) return null
             if (res.op !== 'avatar_chunk') return null
             mimeType = res.mime_type || mimeType
             chunks.push(base64ToBytes(res.data_base64))
-            if (res.done || res.next_offset == null) break
+            if (res.done) {
+              finished = true
+              break
+            }
+            if (res.next_offset == null || res.next_offset <= offset) return null
             offset = res.next_offset
           }
+          if (!finished || get().client !== targetClient) return null
           const blob = new Blob([concatChunks(chunks) as unknown as BlobPart], { type: mimeType })
           const url = createTrackedObjectUrl(blob)
+          if (get().client !== targetClient) {
+            revokeTrackedObjectUrl(url)
+            return null
+          }
           recordAvatarUrl(avatarHash, url)
           return url
         } catch {
           return null
         } finally {
-          inFlightAvatars.delete(avatarHash)
+          if (jobRef && inFlightAvatars.get(avatarHash) === jobRef) {
+            inFlightAvatars.delete(avatarHash)
+          }
         }
       })()
 
+      jobRef = job
       inFlightAvatars.set(avatarHash, job)
       return job
     },
@@ -208,38 +223,53 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
       const pending = inFlightPreviews.get(previewHash)
       if (pending) return pending
 
+      const targetClient = get().client
+      let jobRef: Promise<string | null> | null = null
       const job = (async (): Promise<string | null> => {
         try {
-          const client = get().client
           const chunks: Uint8Array[] = []
           let offset = 0
           let mimeType = 'image/png'
           let guard = 0
+          let finished = false
           while (guard < 256) {
             guard += 1
-            const res = await client.query({
+            const res = await targetClient.query({
               op: 'read_attachment_preview',
               preview_hash: previewHash,
               offset,
               max_bytes: MAX_MEDIA_CHUNK_BYTES,
             })
+            if (get().client !== targetClient) return null
             if (res.op !== 'attachment_preview_chunk') return null
             mimeType = res.mime_type || mimeType
             chunks.push(base64ToBytes(res.data_base64))
-            if (res.done || res.next_offset == null) break
+            if (res.done) {
+              finished = true
+              break
+            }
+            if (res.next_offset == null || res.next_offset <= offset) return null
             offset = res.next_offset
           }
+          if (!finished || get().client !== targetClient) return null
           const blob = new Blob([concatChunks(chunks) as unknown as BlobPart], { type: mimeType })
           const url = createTrackedObjectUrl(blob)
+          if (get().client !== targetClient) {
+            revokeTrackedObjectUrl(url)
+            return null
+          }
           recordPreviewUrl(previewHash, url)
           return url
         } catch {
           return null
         } finally {
-          inFlightPreviews.delete(previewHash)
+          if (jobRef && inFlightPreviews.get(previewHash) === jobRef) {
+            inFlightPreviews.delete(previewHash)
+          }
         }
       })()
 
+      jobRef = job
       inFlightPreviews.set(previewHash, job)
       return job
     },
@@ -259,6 +289,8 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
 
     revokeAllMediaUrls: () => {
       const state = get()
+      inFlightAvatars.clear()
+      inFlightPreviews.clear()
       for (const url of Object.values(state.avatarBlobUrlsByHash)) {
         revokeTrackedObjectUrl(url)
       }
@@ -296,9 +328,6 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
         })
         set({ avatarBusy: false } as Partial<T>)
         if (res.op === 'avatar_updated') {
-          if (prevHash && prevHash !== res.avatar.hash) {
-            get().revokeCachedAvatarUrl(prevHash)
-          }
           set((s) => ({
             bots:
               target.kind === 'bot'
@@ -309,6 +338,15 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
                 ? s.groups.map((g) => (g.group_id === target.group_id ? { ...g, avatar: res.avatar } : g))
                 : s.groups,
           }) as Partial<T>)
+          if (prevHash && prevHash !== res.avatar.hash) {
+            const after = get()
+            const stillReferenced =
+              after.bots.some((b) => b.avatar?.hash === prevHash) ||
+              after.groups.some((g) => g.avatar?.hash === prevHash)
+            if (!stillReferenced) {
+              get().revokeCachedAvatarUrl(prevHash)
+            }
+          }
           void get().loadAvatarUrl(res.avatar.hash)
           get().pushToast({ tone: 'ok', text: i18n.t('avatar.saved') })
           return res.avatar
@@ -331,7 +369,6 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
         const res = await get().client.command({ op: 'delete_avatar', target })
         set({ avatarBusy: false } as Partial<T>)
         if (res.op === 'avatar_deleted') {
-          if (prevHash) get().revokeCachedAvatarUrl(prevHash)
           set((s) => ({
             bots:
               target.kind === 'bot'
@@ -342,6 +379,15 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
                 ? s.groups.map((g) => (g.group_id === target.group_id ? { ...g, avatar: null } : g))
                 : s.groups,
           }) as Partial<T>)
+          if (prevHash) {
+            const after = get()
+            const stillReferenced =
+              after.bots.some((b) => b.avatar?.hash === prevHash) ||
+              after.groups.some((g) => g.avatar?.hash === prevHash)
+            if (!stillReferenced) {
+              get().revokeCachedAvatarUrl(prevHash)
+            }
+          }
           get().pushToast({ tone: 'ok', text: i18n.t('avatar.deletedToast') })
           return true
         }
@@ -368,9 +414,6 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
         })
         set({ avatarBusy: false } as Partial<T>)
         if (res.op === 'avatar_updated') {
-          if (prevHash && prevHash !== res.avatar.hash) {
-            get().revokeCachedAvatarUrl(prevHash)
-          }
           set((s) => ({
             bots:
               target.kind === 'bot'
@@ -381,6 +424,15 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
                 ? s.groups.map((g) => (g.group_id === target.group_id ? { ...g, avatar: res.avatar } : g))
                 : s.groups,
           }) as Partial<T>)
+          if (prevHash && prevHash !== res.avatar.hash) {
+            const after = get()
+            const stillReferenced =
+              after.bots.some((b) => b.avatar?.hash === prevHash) ||
+              after.groups.some((g) => g.avatar?.hash === prevHash)
+            if (!stillReferenced) {
+              get().revokeCachedAvatarUrl(prevHash)
+            }
+          }
           void get().loadAvatarUrl(res.avatar.hash)
           get().pushToast({ tone: 'ok', text: i18n.t('avatar.generatedToast') })
           return res.avatar

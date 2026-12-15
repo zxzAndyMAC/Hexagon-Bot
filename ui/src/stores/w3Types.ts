@@ -29,6 +29,7 @@ import type {
   McpServerId,
   McpServerSummary,
   McpServerTransportSpec,
+  MessageAttachment,
   MidTurnSwitchPolicy,
   ModelDescriptor,
   ModelRoute,
@@ -54,6 +55,7 @@ import type {
   SessionId,
   SessionPermissionMode,
   SessionSummary,
+  SessionTarget,
   Sha256Hex,
   SkillManifestSummary,
   SkillScope,
@@ -65,6 +67,9 @@ import type {
   WorkspaceFileEntry,
   WorkspaceScope,
   WorkspaceScopeId,
+  WorktreeId,
+  WorktreeReclaimOutcome,
+  WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import type {
   CliInstallStatus,
@@ -77,6 +82,8 @@ import type {
 } from '@/transport'
 import type { ToastTone } from '@/components/ui/sonner'
 import type { RichComposerAttachment } from '@/lib/attachments'
+import type { PastedSnippet } from '@/lib/markdownComposer'
+import type { BoundWorkspaceScope } from '@/lib/workspaceScope'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 
 export type SessionSortMode = 'recent' | 'category' | 'project' | 'status'
@@ -132,16 +139,33 @@ export interface W3SliceHost {
   groups: Group[]
   sessions: SessionSummary[]
   snapshots: Record<SessionId, CanonicalSessionSnapshot>
+  liveTurns: Record<SessionId, unknown>
+  boundWorkspaces: BoundWorkspaceScope[]
+  boundWorkspacesLoaded: boolean
+  worktreeReclaimNotice: {
+    workspaceScopeId: WorkspaceScopeId
+    worktreeId: WorktreeId
+    outcome: WorktreeReclaimOutcome
+  } | null
+  composerFocusSeq: number
   draftsBySession: Record<SessionId, string>
+  pastedSnippetsBySession: Record<SessionId, PastedSnippet[]>
+  attachmentsBySession: Record<SessionId, MessageAttachment[]>
   activeSessionId: SessionId | null
   sidecarOpen: boolean
+  setActiveView: (view: 'chat' | 'bots' | 'usage' | 'needs-you' | 'projects') => void
   setSidecarOpen: (open: boolean) => void
   setSettingsOpen: (open: boolean) => void
   setSessionDraft: (sessionId: SessionId, text: string) => void
   selectSession: (sessionId: SessionId) => Promise<void>
-  refreshSessionSnapshot: (sessionId: SessionId) => Promise<CanonicalSessionSnapshot | null>
-  sendMessage: (sessionId: SessionId, text?: string, mentions?: BotId[]) => Promise<void>
+  sendMessage: (
+    sessionId: SessionId,
+    text?: string,
+    mentions?: BotId[],
+    opts?: { isolateComposer?: boolean },
+  ) => Promise<boolean>
   cancelActiveTurn: (sessionId: SessionId) => Promise<void>
+  refreshWorktrees: (workspaceScopeId: WorkspaceScopeId) => Promise<WorktreeSummary[]>
   refreshMcpServers: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<void>
   refreshSkills: (workspaceScopeId?: WorkspaceScopeId | null, botId?: BotId | null) => Promise<void>
   refreshMemories: () => Promise<void>
@@ -379,6 +403,8 @@ export interface ComposerQueueSlice {
   promptHistoryCursorBySession: Record<SessionId, number>
   stashedDraftBySession: Record<SessionId, string | null>
 
+  isQueueDispatchInFlight: (sessionId: SessionId) => boolean
+  clearQueueDispatchGuards: () => void
   enqueueComposerMessage: (sessionId: SessionId, text: string, mentions?: BotId[]) => QueuedComposerMessage | null
   removeQueuedMessage: (sessionId: SessionId, id: string) => void
   editQueuedMessage: (sessionId: SessionId, id: string) => string | null
@@ -390,12 +416,36 @@ export interface ComposerQueueSlice {
   toggleStashDraft: (sessionId: SessionId) => 'stashed' | 'restored' | 'noop'
 }
 
+export interface SessionControlSlice {
+  includeArchivedSessions: boolean
+  clearInFlightSessionRefreshes: () => void
+  bindDesktopClientEvents: (client: HexClient) => void
+  unbindDesktopClientEvents: (client: HexClient) => void
+  setIncludeArchivedSessions: (include: boolean) => Promise<void>
+  refreshSessionSnapshot: (sessionId: SessionId) => Promise<CanonicalSessionSnapshot | null>
+  createNewSession: (
+    target?: SessionTarget,
+    workspace?: WorkspaceScope,
+    title?: string,
+    opts?: { isInstant?: boolean },
+  ) => Promise<SessionSummary | null>
+  updateSessionMeta: (
+    sessionId: SessionId,
+    patch: { title?: string | null; pinned?: boolean | null; archived?: boolean | null },
+  ) => Promise<SessionSummary | null>
+  setSessionPermissionMode: (sessionId: SessionId, mode: SessionPermissionMode) => Promise<boolean>
+  switchEmptySessionTarget: (sessionId: SessionId, target: SessionTarget, title?: string) => Promise<SessionSummary | null>
+  bindWorkspace: (sessionId: SessionId, workspace: WorkspaceScope) => Promise<void>
+  detachWorkspace: (sessionId: SessionId) => Promise<void>
+}
+
 export type W3Slice = ServicesSlice &
   ProjectsNeedsYouSlice &
   WorkbenchSlice &
   UiPrefsSlice &
   AppSettingsSlice &
   MediaAssetsSlice &
-  ComposerQueueSlice & {
+  ComposerQueueSlice &
+  SessionControlSlice & {
     refreshW3Core: () => Promise<void>
   }

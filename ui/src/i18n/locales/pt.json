@@ -231,7 +231,8 @@
     "pasteRemove": "Remover trecho colado",
     "compactedToast": "Contexto compactado ({{before}} → {{after}} tokens)",
     "quickReply": "Responder citando",
-    "replyingTo": "Respondendo a {{author}}"
+    "replyingTo": "Respondendo a {{author}}",
+    "queuedRelayFailed": "A mensagem na fila não pôde ser enviada e voltou para o início da fila."
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",

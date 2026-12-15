@@ -231,7 +231,8 @@
     "pasteRemove": "貼り付けを削除",
     "compactedToast": "コンテキストを圧縮しました（{{before}} → {{after}} トークン）",
     "quickReply": "引用返信",
-    "replyingTo": "{{author}} への返信"
+    "replyingTo": "{{author}} への返信",
+    "queuedRelayFailed": "キュー内のメッセージを送信できなかったため、先頭に戻しました。"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",

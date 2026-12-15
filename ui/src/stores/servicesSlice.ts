@@ -1,6 +1,6 @@
 // Services, Connectors, Quotas, Keep Awake, Backend Updates, CLI & Model Selection Slice (<= 360 lines).
 import i18n from '@/i18n'
-import { normalizeProtocolError, shouldRouteTestServiceNative } from '@/transport'
+import { normalizeProtocolError, requireNativeCommand, shouldRouteTestServiceNative } from '@/transport'
 import { nextW3CommandId } from './storage'
 import type { ServicesSlice, W3Slice, W3SliceHost } from './w3Types'
 
@@ -69,7 +69,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
       const client = get().client
       set({ serviceEnrollmentPending: true } as Partial<T>)
       try {
-        const invoke = client.nativeCommand ? client.nativeCommand.bind(client) : client.command.bind(client)
+        const invoke = requireNativeCommand(client, 'begin_credential_enrollment')
         const res = await invoke({ op: 'begin_credential_enrollment', draft_id: draftId })
         set({ serviceEnrollmentPending: false } as Partial<T>)
         return res.op === 'credential_enrollment_started' ? res.challenge : null
@@ -183,10 +183,8 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         // `catalog` stays strictly on `client.command`.
         let res
         if (shouldRouteTestServiceNative(mode)) {
-          if (!client.nativeCommand) {
-            throw new Error('Native command channel unavailable for MinimalGeneration verification')
-          }
-          res = await client.nativeCommand(req)
+          const invokeNative = requireNativeCommand(client, 'test_service')
+          res = await invokeNative(req)
         } else {
           res = await client.command(req)
         }
@@ -256,9 +254,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         }
         const compRes = plan.uses_local_delegate
           ? await client.command(completeReq)
-          : client.nativeCommand
-            ? await client.nativeCommand(completeReq)
-            : await client.command(completeReq)
+          : await requireNativeCommand(client, 'complete_connector_auth')(completeReq)
         set({ connectorAuthPendingId: null } as Partial<T>)
         if (compRes.op === 'connector_auth_completed') {
           set((s) => ({

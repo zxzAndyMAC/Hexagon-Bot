@@ -2,6 +2,7 @@
 // Edit / Delete / Interrupt & Steer, automatic localStorage unsent draft persistence,
 // ArrowUp/ArrowDown prompt history, and 1-click Stash / Restore Draft.
 import type { BotId, SessionId } from '@hexagon/protocol-ts'
+import i18n from '@/i18n'
 import { readW3Storage, writeW3Storage } from './storage'
 import type { ComposerQueueSlice, QueuedComposerMessage, W3Slice, W3SliceHost } from './w3Types'
 
@@ -29,6 +30,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
   get: () => T,
 ): ComposerQueueSlice {
   let qSeq = 0
+  const inFlightQueueDispatch = new Set<SessionId>()
   const nextQueueId = () => {
     qSeq += 1
     return `qmsg_${Date.now()}_${qSeq}`
@@ -39,6 +41,12 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     promptHistoryBySession: readW3Storage<Record<SessionId, string[]>>(PROMPT_HISTORY_KEY, {}),
     promptHistoryCursorBySession: {},
     stashedDraftBySession: readW3Storage<Record<SessionId, string | null>>(STASHED_DRAFTS_KEY, {}),
+
+    isQueueDispatchInFlight: (sessionId: SessionId) => inFlightQueueDispatch.has(sessionId),
+
+    clearQueueDispatchGuards: () => {
+      inFlightQueueDispatch.clear()
+    },
 
     enqueueComposerMessage: (sessionId: SessionId, text: string, mentions: BotId[] = []) => {
       const trimmed = text.trim()
@@ -84,23 +92,41 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     },
 
     relayNextQueuedMessage: async (sessionId: SessionId) => {
+      if (inFlightQueueDispatch.has(sessionId)) return false
       const list = get().queuedMessagesBySession[sessionId] ?? []
       if (list.length === 0) return false
       const [head, ...rest] = list
+      inFlightQueueDispatch.add(sessionId)
       set((s) => ({
         queuedMessagesBySession: {
           ...s.queuedMessagesBySession,
           [sessionId]: rest,
         },
       }) as Partial<T>)
-      await get().sendMessage(sessionId, head.text, head.mentions)
-      return true
+      try {
+        const ok = await get().sendMessage(sessionId, head.text, head.mentions, { isolateComposer: true })
+        if (!ok) {
+          set((s) => ({
+            queuedMessagesBySession: {
+              ...s.queuedMessagesBySession,
+              [sessionId]: [head, ...(s.queuedMessagesBySession[sessionId] ?? [])],
+            },
+          }) as Partial<T>)
+          get().pushToast({ tone: 'err', text: i18n.t('chat.queuedRelayFailed') })
+          return false
+        }
+        return true
+      } finally {
+        inFlightQueueDispatch.delete(sessionId)
+      }
     },
 
     interruptAndSteerQueued: async (sessionId: SessionId, id: string) => {
+      if (inFlightQueueDispatch.has(sessionId)) return false
       const list = get().queuedMessagesBySession[sessionId] ?? []
       const target = list.find((m) => m.id === id)
       if (!target) return false
+      inFlightQueueDispatch.add(sessionId)
       // Remove chosen item from queue first so turn completion won't double-send it.
       set((s) => ({
         queuedMessagesBySession: {
@@ -108,9 +134,23 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
           [sessionId]: (s.queuedMessagesBySession[sessionId] ?? []).filter((m) => m.id !== id),
         },
       }) as Partial<T>)
-      await get().cancelActiveTurn(sessionId)
-      await get().sendMessage(sessionId, target.text, target.mentions)
-      return true
+      try {
+        await get().cancelActiveTurn(sessionId)
+        const ok = await get().sendMessage(sessionId, target.text, target.mentions, { isolateComposer: true })
+        if (!ok) {
+          set((s) => ({
+            queuedMessagesBySession: {
+              ...s.queuedMessagesBySession,
+              [sessionId]: [target, ...(s.queuedMessagesBySession[sessionId] ?? [])],
+            },
+          }) as Partial<T>)
+          get().pushToast({ tone: 'err', text: i18n.t('chat.queuedRelayFailed') })
+          return false
+        }
+        return true
+      } finally {
+        inFlightQueueDispatch.delete(sessionId)
+      }
     },
 
     recordSentPrompt: (sessionId: SessionId, text: string) => {

@@ -33,13 +33,23 @@ export function ContextRingTrigger({
   const [handingOff, setHandingOff] = useState(false)
   const [focusHint, setFocusHint] = useState('')
   const [thresholdDraft, setThresholdDraft] = useState<number>(usage?.auto_compact_threshold_pct ?? 80)
+  const lastCommittedThresholdRef = useRef<number>(usage?.auto_compact_threshold_pct ?? 80)
   const wrapRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (usage?.auto_compact_threshold_pct != null) {
       setThresholdDraft(usage.auto_compact_threshold_pct)
+      lastCommittedThresholdRef.current = usage.auto_compact_threshold_pct
     }
   }, [usage?.auto_compact_threshold_pct])
+
+  const commitThreshold = (val: number) => {
+    if (!onSetPolicy) return
+    const clamped = Math.min(90, Math.max(50, val))
+    if (clamped === lastCommittedThresholdRef.current) return
+    lastCommittedThresholdRef.current = clamped
+    void onSetPolicy(clamped)
+  }
 
   useEffect(() => {
     if (!open) return
@@ -70,9 +80,11 @@ export function ContextRingTrigger({
   const handleCompact = async () => {
     setCompacting(true)
     try {
-      await onCompact(focusHint.trim() || null)
-      setFocusHint('')
-      setOpen(false)
+      const ok = await onCompact(focusHint.trim() || null)
+      if (ok) {
+        setFocusHint('')
+        setOpen(false)
+      }
     } finally {
       setCompacting(false)
     }
@@ -82,9 +94,11 @@ export function ContextRingTrigger({
     if (!onHandoff) return
     setHandingOff(true)
     try {
-      await onHandoff(focusHint.trim() || null)
-      setFocusHint('')
-      setOpen(false)
+      const result = await onHandoff(focusHint.trim() || null)
+      if (result) {
+        setFocusHint('')
+        setOpen(false)
+      }
     } finally {
       setHandingOff(false)
     }
@@ -230,8 +244,11 @@ export function ContextRingTrigger({
                 onChange={(e) => {
                   const val = Math.min(90, Math.max(50, Number(e.target.value)))
                   setThresholdDraft(val)
-                  void onSetPolicy(val)
                 }}
+                onPointerUp={() => commitThreshold(thresholdDraft)}
+                onTouchEnd={() => commitThreshold(thresholdDraft)}
+                onKeyUp={() => commitThreshold(thresholdDraft)}
+                onBlur={() => commitThreshold(thresholdDraft)}
                 className="w-full accent-[var(--accent-strong)]"
               />
             </div>

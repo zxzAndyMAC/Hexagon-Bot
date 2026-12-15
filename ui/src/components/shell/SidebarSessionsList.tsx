@@ -11,7 +11,7 @@ import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
-import { getCustomAvatar } from '@/lib/customAvatars'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence, type BotPresenceStatus } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { computeDownwardPopoverStyle } from './popoverPosition'
@@ -23,7 +23,11 @@ export function SidebarSessionsList() {
   const sessions = useAppStore((s) => s.sessions)
   const bots = useAppStore((s) => s.bots)
   const groups = useAppStore((s) => s.groups)
-  const customAvatars = useAppStore((s) => s.customAvatars)
+  const avatarHashes = useMemo(
+    () => [...bots.map((b) => b.avatar?.hash), ...groups.map((g) => g.avatar?.hash)],
+    [bots, groups],
+  )
+  const resolveAvatar = useAvatarResolver(avatarHashes)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const sessionSearch = useAppStore((s) => s.sessionSearch)
   const setSessionSearch = useAppStore((s) => s.setSessionSearch)
@@ -173,14 +177,14 @@ export function SidebarSessionsList() {
           id: b.bot_id,
           name: b.display_name,
           colorToken: b.color_token,
-          customAvatar: getCustomAvatar(customAvatars, 'bot', b.bot_id),
+          customAvatar: resolveAvatar('bot', b.bot_id, b.avatar?.hash),
           status: (sess.is_running ? 'working' : 'idle') as BotPresenceStatus,
         }))
       return (
         <GroupAvatar
           name={grp?.display_name ?? sess.title}
           members={members}
-          customAvatar={getCustomAvatar(customAvatars, 'group', grp?.group_id)}
+          customAvatar={resolveAvatar('group', grp?.group_id, grp?.avatar?.hash)}
           variant="list"
           cutoutBg="page"
           isStreaming={sess.is_running}
@@ -193,7 +197,7 @@ export function SidebarSessionsList() {
         id={bot?.bot_id ?? sess.session_id}
         name={bot?.display_name ?? sess.title}
         colorToken={bot?.color_token}
-        customAvatar={getCustomAvatar(customAvatars, 'bot', bot?.bot_id)}
+        customAvatar={resolveAvatar('bot', bot?.bot_id, bot?.avatar?.hash)}
         status={sess.is_running ? 'working' : 'idle'}
         variant="list"
         cutoutBg="page"

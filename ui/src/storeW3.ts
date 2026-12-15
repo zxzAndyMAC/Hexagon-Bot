@@ -4,6 +4,7 @@ import { createComposerQueueSlice } from './stores/composerQueueSlice'
 import { createMediaAssetsSlice } from './stores/mediaAssetsSlice'
 import { createProjectsNeedsYouSlice } from './stores/projectsNeedsYouSlice'
 import { createServicesSlice } from './stores/servicesSlice'
+import { createSessionControlSlice } from './stores/sessionControlSlice'
 import { createUiPrefsSlice } from './stores/uiPrefsSlice'
 import { createWorkbenchSlice } from './stores/workbenchSlice'
 import type { W3Slice, W3SliceHost } from './stores/w3Types'
@@ -20,6 +21,7 @@ export type {
   NotificationPrefs,
   PermissionMode,
   QueuedComposerMessage,
+  SessionControlSlice,
   SessionSortMode,
   SettingsTab,
   VoiceConfig,
@@ -41,6 +43,7 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
     ...createAppSettingsSlice(set, get),
     ...createMediaAssetsSlice(set, get),
     ...createComposerQueueSlice(set, get),
+    ...createSessionControlSlice(set, get),
 
     refreshW3Core: async () => {
       const client = get().client

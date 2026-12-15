@@ -231,7 +231,8 @@
     "pasteRemove": "Retirer l’extrait collé",
     "compactedToast": "Contexte compacté ({{before}} → {{after}} jetons)",
     "quickReply": "Répondre en citant",
-    "replyingTo": "Réponse à {{author}}"
+    "replyingTo": "Réponse à {{author}}",
+    "queuedRelayFailed": "Le message en file n'a pas pu être envoyé et a été replacé en tête de file."
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",

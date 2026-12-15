@@ -35,7 +35,8 @@ import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Avatar } from '@/components/ui/avatar'
-import { customAvatarKey, getCustomAvatar } from '@/lib/customAvatars'
+import { customAvatarKey } from '@/lib/customAvatars'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { AvatarSetupDialog } from '@/components/ui/AvatarSetupDialog'
@@ -290,8 +291,12 @@ export function BotsGroupsView() {
   const skillUpdatingKey = useAppStore((s) => s.skillUpdatingKey)
   const bindBotSkill = useAppStore((s) => s.bindBotSkill)
   const unbindBotSkill = useAppStore((s) => s.unbindBotSkill)
-  const customAvatars = useAppStore((s) => s.customAvatars)
   const setCustomAvatar = useAppStore((s) => s.setCustomAvatar)
+  const avatarHashes = useMemo(
+    () => [...bots.map((b) => b.avatar?.hash), ...groups.map((g) => g.avatar?.hash)],
+    [bots, groups],
+  )
+  const resolveAvatar = useAvatarResolver(avatarHashes)
 
   const [avatarDialogTarget, setAvatarDialogTarget] = useState<
     | { mode: 'bot'; entityId: string; entityName: string; colorToken?: string }
@@ -1030,9 +1035,9 @@ export function BotsGroupsView() {
                               id: m.bot_id,
                               name: m.display_name,
                               colorToken: m.color_token,
-                              customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
+                              customAvatar: resolveAvatar('bot', m.bot_id, m.avatar?.hash),
                             }))}
-                          customAvatar={getCustomAvatar(customAvatars, 'group', g.group_id)}
+                          customAvatar={resolveAvatar('group', g.group_id, g.avatar?.hash)}
                           variant="list"
                           cutoutBg="page"
                         />
@@ -1130,7 +1135,14 @@ export function BotsGroupsView() {
                           active ? 'font-medium text-ink' : '',
                         ].join(' ')}
                       >
-                        <Avatar agentId={b.bot_id} name={b.display_name} size={20} />
+                        <BotAvatarWithPresence
+                          id={b.bot_id}
+                          name={b.display_name}
+                          colorToken={b.color_token}
+                          customAvatar={resolveAvatar('bot', b.bot_id, b.avatar?.hash)}
+                          variant="menu"
+                          cutoutBg="page"
+                        />
                         <span className="min-w-0 flex-1 truncate">{b.display_name}</span>
                       </button>
                       <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/row:opacity-100 group-focus-within/row:opacity-100">
@@ -1187,7 +1199,7 @@ export function BotsGroupsView() {
                       id={selectedBot.bot_id}
                       name={selectedBot.display_name}
                       colorToken={selectedBot.color_token}
-                      customAvatar={getCustomAvatar(customAvatars, 'bot', selectedBot.bot_id)}
+                      customAvatar={resolveAvatar('bot', selectedBot.bot_id, selectedBot.avatar?.hash)}
                       variant="detail"
                       editable
                       onEditAvatar={() =>
@@ -1849,11 +1861,17 @@ export function BotsGroupsView() {
                     id: m.bot_id,
                     name: m.display_name,
                     colorToken: m.color_token,
-                    customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
+                    customAvatar: resolveAvatar('bot', m.bot_id, m.avatar?.hash),
                   }))
               : []
           }
-          currentAvatar={getCustomAvatar(customAvatars, avatarDialogTarget.mode, avatarDialogTarget.entityId)}
+          currentAvatar={resolveAvatar(
+            avatarDialogTarget.mode,
+            avatarDialogTarget.entityId,
+            avatarDialogTarget.mode === 'bot'
+              ? bots.find((b) => b.bot_id === avatarDialogTarget.entityId)?.avatar?.hash ?? null
+              : groups.find((g) => g.group_id === avatarDialogTarget.entityId)?.avatar?.hash ?? null,
+          )}
           avatarHash={
             avatarDialogTarget.mode === 'bot'
               ? bots.find((b) => b.bot_id === avatarDialogTarget.entityId)?.avatar?.hash ?? null

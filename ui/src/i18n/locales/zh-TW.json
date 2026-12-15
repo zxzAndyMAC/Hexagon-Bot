@@ -231,7 +231,8 @@
     "pasteRemove": "移除貼上片段",
     "compactedToast": "上下文已壓縮（{{before}} → {{after}} tokens）",
     "quickReply": "引用回覆",
-    "replyingTo": "回覆 {{author}}"
+    "replyingTo": "回覆 {{author}}",
+    "queuedRelayFailed": "排隊訊息傳送失敗，已放回佇列開頭。"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",

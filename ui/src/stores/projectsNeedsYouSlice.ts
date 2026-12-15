@@ -5,6 +5,7 @@ import {
   normalizeOptionalNote,
   normalizeProtocolError,
   ProtocolErrorException,
+  requireNativeCommand,
   shouldRouteToolApprovalNative,
   type HexClient,
 } from '@/transport'
@@ -119,6 +120,16 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
       const client = get().client
       set({ resolvingNeedsYouId: entry.item_id } as Partial<T>)
       try {
+        // B4 fail-closed: ToolApproval entries MUST go exclusively via ResolveToolApproval, NEVER ResolveNeedsYou.
+        const liveEntry = get().needsYouEntries.find((e) => e.item_id === entry.item_id) ?? entry
+        if (entry.detail.kind === 'tool_approval' || liveEntry.detail.kind === 'tool_approval') {
+          throw new ProtocolErrorException({
+            code: 'unauthorized',
+            message: 'ToolApproval entries must be resolved via ResolveToolApproval, not ResolveNeedsYou',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
         // 233 e2644: empty/whitespace note -> null; non-empty preserved verbatim;
         // ConfirmRecovery.new_command_id MUST be null; host_approval_receipt_id MUST be null.
         const normalizedNote = note !== null && note.trim().length > 0 ? note : null
@@ -131,10 +142,9 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
           note: normalizedNote,
           host_approval_receipt_id: null,
         }
-        const res = entry.requires_host_approval_receipt
-          ? client.nativeCommand
-            ? await client.nativeCommand(req)
-            : await client.command(req)
+        const needsNative = Boolean(entry.requires_host_approval_receipt || liveEntry.requires_host_approval_receipt)
+        const res = needsNative
+          ? await requireNativeCommand(client, 'resolve_needs_you')(req)
           : await client.command(req)
         set({ resolvingNeedsYouId: null } as Partial<T>)
         if (res.op === 'needs_you_resolved') {
@@ -181,20 +191,9 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
           ),
         )
         // Strict single-channel fail-closed dispatch: NEVER fall back to client.command when native routing is required.
-        let res
-        if (needsNative) {
-          if (!client.nativeCommand) {
-            throw new ProtocolErrorException({
-              code: 'unauthorized',
-              message: 'Native command channel unavailable',
-              retryable: false,
-              recovery_action: { kind: 'none' },
-            })
-          }
-          res = await client.nativeCommand(req)
-        } else {
-          res = await client.command(req)
-        }
+        const res = needsNative
+          ? await requireNativeCommand(client, 'resolve_tool_approval')(req)
+          : await client.command(req)
         set({ resolvingToolApprovalId: null } as Partial<T>)
         if (res.op === 'tool_approval_resolved') {
           set((s) => ({

@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Button } from './button'
 import { Input } from './input'
 import { SelectableOptionCard } from './SelectableOptionCard'
+import { isEphemeralBlobUrl } from '@/lib/customAvatars'
 import { BotAvatarWithPresence, type CustomAvatarMeta } from './BotAvatarWithPresence'
 import { GroupAvatar, type GroupAvatarMember } from './GroupAvatar'
 import { toastError, toastOk } from '@/toast'
@@ -59,6 +60,8 @@ export function AvatarSetupDialog({
   const [shape, setShape] = useState<'rounded' | 'circle'>(currentAvatar?.shape ?? 'rounded')
   const [zoom, setZoom] = useState<number>(currentAvatar?.zoom ?? 1)
   const [aiPrompt, setAiPrompt] = useState('')
+  const [pendingReset, setPendingReset] = useState(false)
+  const [hasDaemonBackedAvatar, setHasDaemonBackedAvatar] = useState(Boolean(avatarHash))
 
   const target: AvatarTarget =
     mode === 'group' ? { kind: 'group', group_id: entityId } : { kind: 'bot', bot_id: entityId }
@@ -70,21 +73,18 @@ export function AvatarSetupDialog({
     }
   }, [open, avatarHash, avatarBlobUrlsByHash, loadAvatarUrl])
 
-  useEffect(() => {
-    if (!dataUrl && cachedDaemonUrl) {
-      setDataUrl(cachedDaemonUrl)
-    }
-  }, [cachedDaemonUrl, dataUrl])
+  const effectivePreviewUrl = pendingReset ? undefined : dataUrl ?? cachedDaemonUrl
 
   const handleNativeUpload = async () => {
     const picked = await pickAvatarImage()
     if (!picked) return
     const spec = await uploadAvatar(target, picked.attachment_token, { x: 0, y: 0, size: 1 })
     if (spec) {
+      setPendingReset(false)
+      setHasDaemonBackedAvatar(true)
       const url = await loadAvatarUrl(spec.hash)
       if (url) {
         setDataUrl(url)
-        onSave({ dataUrl: url, shape, zoom })
       }
     }
   }
@@ -104,6 +104,7 @@ export function AvatarSetupDialog({
     const reader = new FileReader()
     reader.onload = () => {
       if (typeof reader.result === 'string') {
+        setPendingReset(false)
         setDataUrl(reader.result)
       }
     }
@@ -114,34 +115,51 @@ export function AvatarSetupDialog({
     if (!hasImageRoute) return
     const spec = await generateAvatar(target, aiPrompt.trim() || `${entityName} minimal geometric avatar`)
     if (spec) {
+      setPendingReset(false)
+      setHasDaemonBackedAvatar(true)
       const url = await loadAvatarUrl(spec.hash)
       if (url) {
         setDataUrl(url)
-        onSave({ dataUrl: url, shape, zoom })
       }
     }
   }
 
-  const handleApply = () => {
-    if (!dataUrl) {
+  const handleApply = async () => {
+    if (pendingReset) {
+      if (avatarHash || hasDaemonBackedAvatar) {
+        const deleted = await deleteAvatar(target)
+        if (!deleted) return
+      }
+      setHasDaemonBackedAvatar(false)
+      setPendingReset(false)
       onSave(null)
+      toastOk(t('avatar.saved'))
+      onOpenChange(false)
+      return
+    }
+    if (!effectivePreviewUrl) {
+      onSave(null)
+    } else if (isEphemeralBlobUrl(effectivePreviewUrl)) {
+      // B2: NEVER store ephemeral `blob:` URLs in localStorage; persist durable crop prefs only.
+      onSave({ shape, zoom })
     } else {
-      onSave({ dataUrl, shape, zoom })
+      onSave({ dataUrl: effectivePreviewUrl, shape, zoom })
     }
     toastOk(t('avatar.saved'))
     onOpenChange(false)
   }
 
-  const handleReset = async () => {
-    if (avatarHash) {
-      await deleteAvatar(target)
-    }
+  const handleReset = () => {
+    // B2: Stage reset locally so Cancel keeps both daemon avatar & localStorage intact; delete runs only on Save.
+    setPendingReset(true)
     setDataUrl(undefined)
     setZoom(1)
     setShape('rounded')
   }
 
-  const previewMeta: CustomAvatarMeta | undefined = dataUrl ? { dataUrl, shape, zoom } : undefined
+  const previewMeta: CustomAvatarMeta | undefined = effectivePreviewUrl
+    ? { dataUrl: effectivePreviewUrl, shape, zoom }
+    : undefined
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -200,8 +218,8 @@ export function AvatarSetupDialog({
               <Upload className="size-3.5" />
               {t('avatar.uploadBtn')}
             </Button>
-            {(dataUrl || avatarHash) && (
-              <Button size="sm" variant="ghost" data-avatar-reset-btn onClick={() => void handleReset()}>
+            {(effectivePreviewUrl || (!pendingReset && (avatarHash || hasDaemonBackedAvatar))) && (
+              <Button size="sm" variant="ghost" data-avatar-reset-btn onClick={handleReset}>
                 <RotateCcw className="size-3.5" />
                 {mode === 'group' ? t('avatar.resetMosaic') : t('avatar.resetDefault')}
               </Button>
@@ -254,7 +272,7 @@ export function AvatarSetupDialog({
             )}
           </div>
 
-          {dataUrl && (
+          {effectivePreviewUrl && (
             <div className="w-full space-y-3 rounded-[var(--r-card)] bg-inset p-3">
               <div className="flex items-center justify-between gap-3 text-[12px]">
                 <span className="text-ink-2">{t('avatar.zoomLabel')}</span>
@@ -291,10 +309,10 @@ export function AvatarSetupDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" size="sm" data-avatar-cancel-btn onClick={() => onOpenChange(false)}>
             {t('common.cancel')}
           </Button>
-          <Button variant="primary" size="sm" onClick={handleApply}>
+          <Button variant="primary" size="sm" data-avatar-save-btn onClick={() => void handleApply()}>
             {t('common.save')}
           </Button>
         </DialogFooter>
