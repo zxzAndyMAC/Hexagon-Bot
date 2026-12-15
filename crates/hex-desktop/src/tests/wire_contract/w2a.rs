@@ -3,10 +3,16 @@ mod browser;
 mod budget;
 mod chunks;
 mod enrollment;
+mod r6;
+mod r7;
+mod r8;
 mod recheck;
 mod review;
+mod revision;
 mod rpc;
+mod settings;
 mod stream;
+mod w32;
 mod wave3;
 
 use super::*;

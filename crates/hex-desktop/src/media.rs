@@ -1,0 +1,481 @@
+//! One immutable bounded source per upload. The authenticated Peer owns the token book.
+use crate::{Result, denied, files, invalid, wire::Peer, workspace};
+use hex_protocol::{AttachmentKind as Kind, AttachmentPurpose as Purpose, *};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    io::Read,
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+pub mod batch;
+pub mod cancel;
+pub mod picker;
+use batch::Reason;
+
+#[derive(Serialize)]
+pub struct Picked {
+    attachment_token: AttachmentToken,
+    asset_kind: Kind,
+    display_name: String,
+    mime_type: String,
+    byte_len: SafeU64,
+}
+
+pub struct Source {
+    name: String,
+    mime: &'static str,
+    kind: Kind,
+    data: Vec<u8>,
+}
+const IMAGE_BYTES: usize = 20 * 1024 * 1024;
+fn limit(purpose: Purpose, kind: Kind) -> u64 {
+    match (purpose, kind) {
+        (Purpose::AvatarUpload, Kind::Image) => MAX_AVATAR_TOTAL_BYTES,
+        (Purpose::AvatarUpload, _) => 0,
+        (_, Kind::Image) => IMAGE_BYTES as u64,
+        (_, Kind::Document) => 10 * 1024 * 1024,
+        (_, Kind::Folder) => MAX_MEDIA_CHUNK_BYTES,
+    }
+}
+fn image(data: &[u8]) -> Option<&'static str> {
+    match data {
+        [137, 80, 78, 71, 13, 10, 26, 10, ..] => Some("image/png"),
+        [255, 216, 255, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+impl Source {
+    pub fn clipboard(data: Vec<u8>) -> std::result::Result<Self, Reason> {
+        if data.len() > IMAGE_BYTES {
+            return Err(Reason::TooLarge);
+        }
+        let mime = image(&data).ok_or(Reason::Unsupported)?;
+        Ok(Self {
+            name: format!("Clipboard.{}", &mime[6..]),
+            mime,
+            kind: Kind::Image,
+            data,
+        })
+    }
+    pub fn file(path: &Path, purpose: Purpose) -> std::result::Result<Self, Reason> {
+        use Reason::*;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| files::safe(s) && workspace::display_name(s))
+            .ok_or(Unsupported)?
+            .to_owned();
+        #[cfg(target_os = "macos")]
+        if path.is_dir() && purpose == Purpose::ComposerAttachment {
+            return Ok(Self {
+                name,
+                mime: "application/json",
+                kind: Kind::Folder,
+                data: files::snapshot(path).map_err(|_| Unsupported)?,
+            });
+        }
+        let mut file = files::open(path, false).map_err(|_| Unsupported)?;
+        let len = file.metadata().map_err(|_| Unsupported)?.len();
+        if len == 0 {
+            return Err(Unsupported);
+        }
+        let mut head = [0; 12];
+        let n = len.min(12) as usize;
+        file.read_exact(&mut head[..n]).map_err(|_| Unsupported)?;
+        let (kind, mime) = if let Some(m) = image(&head[..n]) {
+            (Kind::Image, m)
+        } else {
+            if purpose == Purpose::AvatarUpload {
+                return Err(Unsupported);
+            }
+            let mime = match name
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_lowercase()
+                .as_str()
+            {
+                "png" | "jpg" | "jpeg" | "webp" | "gif" => return Err(Unsupported),
+                "pdf" if head.starts_with(b"%PDF-") => "application/pdf",
+                "md" | "markdown" => "text/markdown",
+                "json" => "application/json",
+                "csv" => "text/csv",
+                _ => "text/plain",
+            };
+            (Kind::Document, mime)
+        };
+        if len > limit(purpose, kind) {
+            return Err(TooLarge);
+        }
+        let mut data = Vec::with_capacity(len as usize);
+        data.extend_from_slice(&head[..n]);
+        file.take(len + 1 - n as u64)
+            .read_to_end(&mut data)
+            .map_err(|_| Unsupported)?;
+        if data.len() as u64 != len
+            || kind == Kind::Document
+                && mime != "application/pdf"
+                && (data.contains(&0) || std::str::from_utf8(&data).is_err())
+        {
+            return Err(Unsupported);
+        }
+        Ok(Self {
+            name,
+            mime,
+            kind,
+            data,
+        })
+    }
+}
+
+#[derive(Serialize)]
+enum Request<'a> {
+    #[serde(rename = "BeginMedia")]
+    Begin {
+        purpose: Purpose,
+        session_id: Option<&'a SessionId>,
+        asset_kind: Kind,
+        display_name: &'a str,
+        mime_type: &'a str,
+        byte_len: SafeU64,
+        sha256: &'a Sha256Hex,
+    },
+    #[serde(rename = "AppendMedia")]
+    Append {
+        upload_id: &'a str,
+        offset: SafeU64,
+        data_base64: String,
+    },
+    #[serde(rename = "FinishMedia")]
+    Finish { upload_id: &'a str },
+    #[serde(rename = "AbortMedia")]
+    Abort { upload_id: &'a str },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+enum Reply {
+    MediaStarted {
+        upload_id: String,
+    },
+    MediaProgress {
+        upload_id: String,
+        next_offset: SafeU64,
+    },
+    MediaStaged {
+        attachment_token: AttachmentToken,
+        purpose: Purpose,
+        asset_kind: Kind,
+        sha256: Sha256Hex,
+        byte_len: SafeU64,
+        ttl_secs: u32,
+    },
+    Ok,
+    Rejected,
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for part in bytes.chunks(3) {
+        let mut b = [0; 4];
+        b[1..=part.len()].copy_from_slice(part);
+        let v = u32::from_be_bytes(b);
+        for i in 0..4 {
+            out.push(if i > part.len() {
+                '='
+            } else {
+                DIGITS[((v >> (18 - i * 6)) & 63) as usize] as char
+            });
+        }
+    }
+    out
+}
+
+pub const MAX_ITEMS: usize = 20;
+pub const MAX_IMAGES: usize = 10;
+pub fn valid_attachments(legacy: &[MessageAttachment], keys: &[AttachmentToken]) -> bool {
+    legacy.len() + keys.len() <= MAX_ITEMS
+        && !legacy
+            .iter()
+            .any(|v| matches!(v, MessageAttachment::StagedAsset { .. }))
+}
+
+struct Grant {
+    page: u64,
+    sid: Option<SessionId>,
+    kind: Kind,
+    until: Instant,
+    used: bool,
+}
+#[derive(Default)]
+pub struct Tokens(Mutex<HashMap<AttachmentToken, Grant>>);
+impl Tokens {
+    fn insert(&self, token: &AttachmentToken, grant: Grant) -> Result<()> {
+        let mut book = self.0.lock().map_err(|_| denied())?;
+        book.retain(|_, g| g.until > Instant::now());
+        if book.len() >= 256
+            || book.contains_key(token)
+            || token.as_str().is_empty()
+            || token.as_str().len() > 256
+            || !token
+                .as_str()
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        {
+            return Err(denied());
+        }
+        book.insert(token.clone(), grant);
+        Ok(())
+    }
+    pub fn claim(&self, page: u64, c: &CommandRequest) -> Result<Option<Instant>> {
+        let (sid, keys) = match c {
+            CommandRequest::SendMessage {
+                session_id,
+                attachment_tokens,
+                attachments,
+                ..
+            } => {
+                if !valid_attachments(attachments, attachment_tokens) {
+                    return Err(denied());
+                }
+                (Some(session_id), attachment_tokens.as_slice())
+            }
+            CommandRequest::UploadAvatar {
+                attachment_token, ..
+            } => (None, std::slice::from_ref(attachment_token)),
+            _ => return Ok(None),
+        };
+        let mut book = self.0.lock().map_err(|_| denied())?;
+        let mut images = 0;
+        let mut deadline = None;
+        for (i, key) in keys.iter().enumerate() {
+            let g = book.get(key).ok_or_else(denied)?;
+            images += usize::from(g.kind == Kind::Image);
+            if keys[..i].contains(key)
+                || g.used
+                || images > MAX_IMAGES
+                || g.until <= Instant::now()
+                || g.page != page
+                || g.sid.as_ref() != sid
+            {
+                return Err(denied());
+            }
+            deadline = Some(g.until.min(deadline.unwrap_or(g.until)));
+        }
+        for key in keys {
+            book.get_mut(key).ok_or_else(denied)?.used = true;
+        }
+        Ok(deadline)
+    }
+}
+
+pub async fn stage(
+    peer: &Peer,
+    page: u64,
+    sid: Option<&SessionId>,
+    source: Source,
+    valid: &(dyn Fn() -> bool + Sync),
+) -> Result<Picked> {
+    let purpose = if sid.is_some() {
+        Purpose::ComposerAttachment
+    } else {
+        Purpose::AvatarUpload
+    };
+    let Source {
+        name,
+        mime,
+        kind,
+        data,
+    } = source;
+    let byte_len = SafeU64::new(data.len() as u64).map_err(|_| invalid())?;
+    if data.is_empty() || byte_len.get() > limit(purpose, kind) || !valid() {
+        return Err(denied());
+    }
+    let hash = Sha256Hex::new(crate::approval::hex(&Sha256::digest(&data)));
+    let mut link = peer.private_link().await?;
+    let Reply::MediaStarted { upload_id: id } = link
+        .private(
+            &Request::Begin {
+                purpose,
+                session_id: sid,
+                asset_kind: kind,
+                display_name: &name,
+                mime_type: mime,
+                byte_len,
+                sha256: &hash,
+            },
+            valid,
+        )
+        .await?
+    else {
+        return Err(denied());
+    };
+    if !uuid::Uuid::parse_str(&id).is_ok_and(|v| !v.is_nil() && v.to_string() == id) {
+        return Err(denied());
+    }
+    let transfer = async {
+        let mut offset = SafeU64::ZERO;
+        for chunk in data.chunks(MAX_MEDIA_CHUNK_BYTES as usize) {
+            if !valid() {
+                return Err(denied());
+            }
+            let request = Request::Append {
+                upload_id: &id,
+                offset,
+                data_base64: base64(chunk),
+            };
+            let Reply::MediaProgress {
+                upload_id,
+                next_offset,
+            } = link.private(&request, valid).await?
+            else {
+                return Err(denied());
+            };
+            if upload_id != id || next_offset.get() != offset.get() + chunk.len() as u64 {
+                return Err(denied());
+            }
+            offset = next_offset;
+        }
+        if !valid() {
+            return Err(denied());
+        }
+        let issued = Instant::now();
+        let Reply::MediaStaged {
+            attachment_token,
+            purpose: p,
+            asset_kind,
+            sha256,
+            byte_len: n,
+            ttl_secs,
+        } = link
+            .private(&Request::Finish { upload_id: &id }, valid)
+            .await?
+        else {
+            return Err(denied());
+        };
+        let until = issued + Duration::from_secs(ttl_secs.into());
+        if p != purpose
+            || kind != asset_kind
+            || hash != sha256
+            || byte_len != n
+            || !(1..=300).contains(&ttl_secs)
+            || until <= Instant::now()
+            || !valid()
+            || !peer.live()
+        {
+            return Err(denied());
+        }
+        peer.tokens.insert(
+            &attachment_token,
+            Grant {
+                page,
+                sid: sid.cloned(),
+                kind,
+                until,
+                used: false,
+            },
+        )?;
+        Ok(Picked {
+            attachment_token,
+            asset_kind,
+            byte_len,
+            display_name: name,
+            mime_type: mime.into(),
+        })
+    }
+    .await;
+    if transfer.is_err() {
+        let _: Result<Reply> = link
+            .private(&Request::Abort { upload_id: &id }, &|| peer.live())
+            .await;
+    } else {
+        link.park();
+    }
+    transfer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_document_limit_and_canonical_padding() -> std::io::Result<()> {
+        let t = tempfile::tempdir()?;
+        let path = t.path().canonicalize()?.join("file.txt");
+        std::fs::write(&path, vec![b'x'; 10 * 1024 * 1024])?;
+        assert!(Source::file(&path, Purpose::ComposerAttachment).is_ok());
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_len(10 * 1024 * 1024 + 1)?;
+        assert!(matches!(
+            Source::file(&path, Purpose::ComposerAttachment),
+            Err(Reason::TooLarge)
+        ));
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
+        assert_eq!(base64(&[0; 32768]).len(), 43692);
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_requires_an_image_within_the_exact_composer_limit() {
+        let mut data = vec![0; IMAGE_BYTES + 1];
+        data[..6].copy_from_slice(b"GIF89a");
+        assert!(matches!(Source::clipboard(data), Err(Reason::TooLarge)));
+        let mut data = vec![0; IMAGE_BYTES];
+        data[..6].copy_from_slice(b"GIF89a");
+        assert!(Source::clipboard(data).is_ok());
+        assert!(matches!(
+            Source::clipboard(b"file://".to_vec()),
+            Err(Reason::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn expired_and_duplicate_token_cannot_be_redeemed() {
+        let book = Tokens::default();
+        let key = AttachmentToken::new("avatar");
+        let cmd = CommandRequest::UploadAvatar {
+            target: AvatarTarget::Bot {
+                bot_id: "bot".into(),
+            },
+            attachment_token: key.clone(),
+            crop: None,
+        };
+        let grant = |until| Grant {
+            page: 1,
+            sid: None,
+            kind: Kind::Image,
+            until,
+            used: false,
+        };
+        assert!(book.insert(&key, grant(Instant::now())).is_ok());
+        assert!(book.claim(1, &cmd).is_err());
+        let until = Instant::now() + Duration::from_secs(1);
+        assert!(book.insert(&key, grant(until)).is_ok());
+        assert!(book.insert(&key, grant(until)).is_err());
+        assert!(book.claim(1, &cmd).is_ok());
+        assert!(book.claim(1, &cmd).is_err());
+    }
+}

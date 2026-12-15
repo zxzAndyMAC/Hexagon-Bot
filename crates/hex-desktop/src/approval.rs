@@ -1,5 +1,6 @@
 //! Public frames express intent only. Only the managed peer can register and
 //! consume a proof; the renderer never chooses the proof or the reviewed data.
+pub mod review;
 use crate::{
     Desktop, Result,
     bridge::Lane,
@@ -29,27 +30,7 @@ pub enum Intent {
     Command(Box<ClientFrame>),
 }
 
-fn fields(input: &serde_json::Value, typed: &serde_json::Value) -> bool {
-    match input {
-        serde_json::Value::Object(map) => map.iter().all(|(k, v)| {
-            typed.get(k).is_some_and(|t| fields(v, t))
-                || (v.is_null()
-                    && matches!(
-                        k.as_str(),
-                        "target_service_id"
-                            | "credential_receipt_id"
-                            | "reply_to"
-                            | "capability_overrides"
-                            | "look_around"
-                    ))
-        }),
-        serde_json::Value::Array(list) => list
-            .iter()
-            .enumerate()
-            .all(|(i, v)| typed.get(i).is_some_and(|t| fields(v, t))),
-        _ => input == typed,
-    }
-}
+mod fields;
 
 pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
     if name == "hex_confirm_backend_update" {
@@ -58,7 +39,27 @@ pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
     native_frame(body).and_then(|frame| match &frame {
         ClientFrame::Command {
             command:
-                C::BeginCredentialEnrollment { .. }
+                C::ResolveToolApproval {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::AddMcpServer {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::CreateSkill {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::UpdateAppSettings {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::SetSessionPermissionMode {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::BeginCredentialEnrollment { .. }
                 | C::CompleteConnectorAuth {
                     credential_receipt_id: None,
                     ..
@@ -83,7 +84,7 @@ pub fn native_frame(body: &InvokeBody) -> Result<ClientFrame> {
     let InvokeBody::Json(input) = body else {
         return Err(invalid());
     };
-    if !fields(input, &serde_json::to_value(&args).map_err(|_| invalid())?) {
+    if !fields::valid(input, &serde_json::to_value(&args).map_err(|_| invalid())?) {
         return Err(denied());
     }
     Lane::Command.validate(&args.frame)?;
@@ -92,6 +93,11 @@ pub fn native_frame(body: &InvokeBody) -> Result<ClientFrame> {
 
 #[derive(Serialize, PartialEq, Eq, Clone, Copy)]
 pub enum Kind {
+    SetSessionPermissionMode,
+    ResolveToolApproval,
+    UpdateAppSettings,
+    AddMcpServer,
+    CreateSkill,
     BackendUpdateConfirm,
     NeedsYouHookApproval,
     NeedsYouRecoveryConfirm,
@@ -122,6 +128,9 @@ pub fn digest(value: &impl Serialize) -> Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(value).map_err(|_| invalid())?).into())
 }
 
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 fn update<'a>(plan: &'a BackendUpdatePlan, pin: &Sha256Hex) -> Result<Request<'a>> {
     if !plan.runnable
         || &plan.expected_pin != pin
@@ -130,10 +139,7 @@ fn update<'a>(plan: &'a BackendUpdatePlan, pin: &Sha256Hex) -> Result<Request<'a
     {
         return Err(denied());
     }
-    let display: String = Sha256::digest(plan.display_command.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let display = hex(&Sha256::digest(plan.display_command.as_bytes()));
     Ok(Request::AttestHumanApproval {
         kind: Kind::BackendUpdateConfirm,
         target_id: plan.plan_id.as_str(),
@@ -239,17 +245,14 @@ pub fn future(time: SafeU64) -> bool {
 }
 
 pub async fn entry(peer: &Peer, id: &NeedsYouEntryId) -> Result<NeedsYouEntry> {
-    let q = ClientFrame::Query {
-        request_id: uuid::Uuid::now_v7().to_string().into(),
-        query: QueryRequest::ListNeedsYou {
+    let QueryResponse::NeedsYouList { entries } = crate::bridge::query(
+        peer,
+        QueryRequest::ListNeedsYou {
             workspace_scope_id: None,
             include_resolved: false,
         },
-    };
-    let ServerFrame::QueryResult {
-        result: QueryResponse::NeedsYouList { entries },
-        ..
-    } = Lane::Query.call(peer, &q).await?
+    )
+    .await?
     else {
         return Err(denied());
     };
@@ -298,7 +301,10 @@ async fn attest(
     valid: &(dyn Fn() -> bool + Sync),
 ) -> Result<ApprovalReceiptId> {
     match control(peer, proof, None, valid).await? {
-        Reply::ApprovalAttested(id) if v7(id.as_str()) && valid() => Ok(id),
+        Reply::ApprovalAttested(id) if v7(id.as_str()) => {
+            peer.claim_receipt(&id)?;
+            valid().then_some(id).ok_or_else(denied)
+        }
         _ => Err(denied()),
     }
 }
@@ -355,6 +361,7 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
         return Err(denied());
     }
     let issued;
+    let (mut settings, mut login) = (None, None);
     let mut expiry = None;
     let frame = match intent {
         Intent::Update(u) => {
@@ -393,6 +400,14 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
                     approval_receipt_id,
                 },
             }
+        }
+        Intent::Command(mut f) if matches!(f.as_ref(),ClientFrame::Command{command,..} if review::handles(command)) =>
+        {
+            let ClientFrame::Command { command, .. } = f.as_mut() else {
+                return Err(denied());
+            };
+            (issued, settings, login) = review::authorize(peer, command, &live, confirm).await?;
+            *f
         }
         Intent::Command(f) => {
             let ClientFrame::Command {
@@ -452,5 +467,7 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
     if !valid() {
         return Err(denied());
     }
-    Lane::Command.authorized(peer, &frame, &valid).await
+    let reply = Lane::Command.authorized(peer, &frame, &valid).await?;
+    review::applied(state, &reply, settings, login, valid()).await?;
+    Ok(reply)
 }

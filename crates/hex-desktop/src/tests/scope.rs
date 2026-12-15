@@ -97,6 +97,7 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
     for case in [
         "ok",
         "epoch",
+        "before-bind",
         "reloaded",
         "unbound",
         "digest",
@@ -124,8 +125,9 @@ async fn bind_requires_proof_correlated_grant_and_registry_without_path_disclosu
                 .load(Ordering::Acquire)),
             async {
                 let mut io = m.accept(true).await?;
+                current.store(case != "before-bind", Ordering::Release);
                 ping(&mut io, u32::from(case == "epoch")).await?;
-                if case == "epoch" {
+                if matches!(case, "epoch" | "before-bind") {
                     assert!(io.read_u8().await.is_err());
                     return Test::Ok(());
                 }

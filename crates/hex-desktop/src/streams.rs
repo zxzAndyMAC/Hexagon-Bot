@@ -34,7 +34,7 @@ type Emit = Arc<dyn Fn(&ServerFrame) -> Result<()> + Send + Sync>;
 pub type Receipt = tokio::sync::mpsc::Receiver<bool>;
 type Submit = Arc<dyn Fn(&ServerFrame) -> Result<Option<Receipt>> + Send + Sync>;
 
-const MAX_STREAMS: usize = 12;
+pub(crate) const MAX_STREAMS: usize = 12;
 
 pub struct Streams {
     registry: Arc<Mutex<Registry>>,

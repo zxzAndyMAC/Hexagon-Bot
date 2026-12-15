@@ -101,6 +101,11 @@ pub struct Peer {
     pub epoch: SafeU64,
     pub(crate) ended: tokio::sync::watch::Sender<Option<End>>,
     pub links: crate::links::Links,
+    pub tokens: crate::media::Tokens,
+    pub batches: crate::media::cancel::Batches,
+    approvals: std::sync::Mutex<
+        std::collections::HashMap<hex_protocol::ApprovalReceiptId, std::time::Instant>,
+    >,
     pub grants: crate::enrollment::Grants,
     plans: std::sync::Mutex<std::collections::VecDeque<PlannedUpdate>>,
 }
@@ -129,10 +134,23 @@ impl Peer {
             key,
             epoch: SafeU64::ZERO,
             links: Default::default(),
+            tokens: Default::default(),
+            batches: Default::default(),
+            approvals: Default::default(),
             grants: Default::default(),
             plans: Default::default(),
             ended: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    pub fn claim_receipt(&self, id: &hex_protocol::ApprovalReceiptId) -> Result<()> {
+        let mut seen = self.approvals.lock().map_err(|_| denied())?;
+        seen.retain(|_, issued| issued.elapsed() < Duration::from_secs(30));
+        if seen.len() >= 128 || seen.contains_key(id) {
+            return Err(denied());
+        }
+        seen.insert(id.clone(), std::time::Instant::now());
+        Ok(())
     }
 
     pub fn remember_plan(&self, page: u64, plan: &BackendUpdatePlan) -> Result<()> {

@@ -2,8 +2,11 @@
 identifier = "allow-desktop"
 description = "Main local WebView protocol operations"
 commands.allow = [
+  "pick_composer_attachments", "pick_avatar_image", "paste_composer_image",
+  "reveal_in_finder", "open_with",
+  "hex_cancel_media_batch", "hex_shell_path_status", "hex_events_ready", "hex_system_permissions_status", "hex_request_system_permission", "hex_open_system_permission_settings",
   "pick_and_bind_workspace", "protocol_version", "hex_connection_status", "hex_query", "hex_command",
   "hex_native_command", "hex_confirm_backend_update",
-  "hex_cli_status", "hex_install_cli", "hex_enable_notifications",
+  "hex_cli_status", "hex_install_cli", "hex_enable_notifications", "hex_notification_context",
   "hex_stream_subscribe", "hex_stream_unsubscribe"
 ]
