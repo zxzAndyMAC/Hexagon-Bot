@@ -95,6 +95,7 @@ export function StyledSelect({
   const triggerRef = React.useRef<HTMLButtonElement | null>(null)
   const menuRef = React.useRef<HTMLDivElement | null>(null)
   const optionRefs = React.useRef<Array<HTMLButtonElement | null>>([])
+  const pointerHandledRef = React.useRef(false)
   const listboxId = React.useId()
 
   const emitChange = React.useCallback(
@@ -176,6 +177,7 @@ export function StyledSelect({
 
   const openMenu = React.useCallback(() => {
     if (disabled || options.length === 0) return
+    pointerHandledRef.current = false
     const selectedIndex = options.findIndex((o) => o.value === value && !o.disabled)
     setActiveIdx(selectedIndex >= 0 ? selectedIndex : findEdgeEnabled(true))
     computeCoords()
@@ -205,7 +207,7 @@ export function StyledSelect({
 
   React.useEffect(() => {
     if (!open) return
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: Event) => {
       const target = e.target as Node
       if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return
       closeMenu(false)
@@ -214,6 +216,7 @@ export function StyledSelect({
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
+        e.stopImmediatePropagation()
         closeMenu(true)
       } else if (e.key === 'ArrowDown') {
         e.preventDefault()
@@ -240,11 +243,13 @@ export function StyledSelect({
       if (e.type === 'scroll' && menuRef.current?.contains(e.target as Node)) return
       computeCoords()
     }
+    document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('mousedown', onPointerDown)
     window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('resize', onScrollOrResize)
     window.addEventListener('scroll', onScrollOrResize, true)
     return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('mousedown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('resize', onScrollOrResize)
@@ -328,7 +333,7 @@ export function StyledSelect({
               maxHeight: coords.maxHeight,
             }}
             className={cn(
-              'hx-reveal z-[90] overflow-y-auto rounded-[var(--r-card)] bg-surface p-1 text-ink shadow-[var(--shadow-overlay)] ring-1 ring-line',
+              'hx-reveal pointer-events-auto z-[90] overflow-y-auto rounded-[var(--r-card)] bg-surface p-1 text-ink shadow-[var(--shadow-overlay)] ring-1 ring-line',
               menuClassName,
             )}
           >
@@ -348,8 +353,19 @@ export function StyledSelect({
                   onMouseEnter={() => {
                     if (!opt.disabled) setActiveIdx(idx)
                   }}
+                  onPointerDown={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    pointerHandledRef.current = true
+                    selectOption(opt)
+                  }}
                   onMouseDown={(e) => {
                     e.preventDefault()
+                    e.stopPropagation()
+                    if (pointerHandledRef.current) {
+                      pointerHandledRef.current = false
+                      return
+                    }
                     selectOption(opt)
                   }}
                   className={cn(

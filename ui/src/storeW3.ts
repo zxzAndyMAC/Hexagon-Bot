@@ -7,10 +7,10 @@ import { createServicesSlice } from './stores/servicesSlice'
 import { createSessionControlSlice } from './stores/sessionControlSlice'
 import { createUiPrefsSlice } from './stores/uiPrefsSlice'
 import { createWorkbenchSlice } from './stores/workbenchSlice'
-import { createSplitPaneSlice } from './store/splitPaneSlice'
+import { createSplitPaneSlice } from './stores/splitPaneSlice'
 import type { W3Slice, W3SliceHost } from './stores/w3Types'
 
-export type { SplitLayoutMode, SplitPaneSlice } from './store/splitPaneSlice'
+export type { SplitLayoutMode, SplitPaneSlice } from './stores/splitPaneSlice'
 export type {
   AppSettingsSlice,
   ComposerQueueSlice,

@@ -819,7 +819,8 @@
     "appSafeRestoreHint": "Los puntos de restauración protegen tus sesiones al actualizar.",
     "startedToast": "Actualización confirmada e iniciada",
     "viewDetails": "Ver detalles en Ajustes",
-    "applyAndRestart": "Reiniciar y aplicar"
+    "downloadingReadOnlyNote": "Gestionado en segundo plano por el servicio Hexagon (solo lectura).",
+    "stagedReadOnlyNote": "La versión {{version}} está verificada y lista. Reinicia Hexagon manualmente para aplicarla."
   },
   "errors": {
     "sharedCheckoutProtected": "Esta copia de trabajo principal está protegida y no puede reclamarse. Selecciona una rama de árbol gestionado.",

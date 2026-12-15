@@ -23,17 +23,20 @@ export function ThinkingBlock({
   const [open, setOpen] = useState(Boolean(live))
   const userToggledRef = useRef(false)
   const prevLiveRef = useRef(Boolean(live))
+  const durationMsRef = useRef(durationMs)
+  durationMsRef.current = durationMs
   const [liveElapsedMs, setLiveElapsedMs] = useState(durationMs)
 
-  // Live tabular-nums elapsed timer while streaming; reliably cleans up interval on completion/unmount.
+  // Live tabular-nums elapsed timer while streaming; depends ONLY on [live] so durationMs prop updates
+  // never tear down and recreate the interval mid-stream.
   useEffect(() => {
     if (!live) return
-    const startedAt = Date.now() - Math.max(0, durationMs)
+    const startedAt = Date.now() - Math.max(0, durationMsRef.current)
     const tick = () => setLiveElapsedMs(Math.max(0, Date.now() - startedAt))
     tick()
     const timer = window.setInterval(tick, 100)
     return () => window.clearInterval(timer)
-  }, [live, durationMs])
+  }, [live])
 
   // Auto-collapse smoothly upon completion if the user did not manually toggle open.
   useEffect(() => {
@@ -88,14 +91,13 @@ export function ThinkingBlock({
 
       <div className="hx-thinking-grid" data-open={open ? 'true' : 'false'}>
         <div>
-          {open && (
-            <div
-              data-reasoning-body
-              className="mt-1 ml-2.5 border-l-2 border-l-[var(--line-strong)] py-1 pl-3 text-[12.5px] leading-[1.6] text-ink-2 whitespace-pre-wrap"
-            >
-              {summary}
-            </div>
-          )}
+          <div
+            data-reasoning-body
+            aria-hidden={!open}
+            className="mt-1 ml-2.5 border-l-2 border-l-[var(--line-strong)] py-1 pl-3 text-[12.5px] leading-[1.6] text-ink-2 whitespace-pre-wrap"
+          >
+            {summary}
+          </div>
         </div>
       </div>
     </div>

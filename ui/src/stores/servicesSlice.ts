@@ -259,9 +259,17 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
           challenge_id: plan.challenge_id,
           credential_receipt_id: null,
         }
-        const compRes = plan.uses_local_delegate
-          ? await client.command(completeReq)
-          : await requireNativeCommand(client, 'complete_connector_auth')(completeReq)
+        let compRes
+        if (plan.uses_local_delegate) {
+          compRes = await client.command(completeReq)
+        } else {
+          get().beginNativePrompt()
+          try {
+            compRes = await requireNativeCommand(client, 'complete_connector_auth')(completeReq)
+          } finally {
+            get().endNativePrompt()
+          }
+        }
         set({ connectorAuthPendingId: null } as Partial<T>)
         if (compRes.op === 'connector_auth_completed') {
           set((s) => ({
@@ -405,10 +413,16 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
           cleanupSub()
         }
 
-        const res = await client.confirmBackendUpdate({
-          planId: plan.plan_id,
-          expectedPin: plan.expected_pin,
-        })
+        get().beginNativePrompt()
+        let res
+        try {
+          res = await client.confirmBackendUpdate({
+            planId: plan.plan_id,
+            expectedPin: plan.expected_pin,
+          })
+        } finally {
+          get().endNativePrompt()
+        }
         if (res.op === 'backend_update_confirmed') {
           get().pushToast({ tone: 'ok', text: i18n.t('updates.startedToast') })
           if (!sub || doneReceived) {

@@ -819,7 +819,8 @@
     "appSafeRestoreHint": "ロールバック保護によりアップグレード中もセッションを守ります。",
     "startedToast": "バックエンド更新を開始しました",
     "viewDetails": "設定で詳細を見る",
-    "applyAndRestart": "再起動して適用"
+    "downloadingReadOnlyNote": "Hexagon デーモンがバックグラウンドで取得中（読み取り専用）。",
+    "stagedReadOnlyNote": "バージョン {{version}} の検証が完了しました。Hexagon を手動で再起動して適用してください。"
   },
   "errors": {
     "sharedCheckoutProtected": "メインの作業チェックアウトは保護されているため回収できません。管理されたワークツリーブランチを選択してください。",

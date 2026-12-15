@@ -819,7 +819,8 @@
     "appSafeRestoreHint": "Safe rollback checkpoints protect your sessions during upgrades.",
     "startedToast": "Backend update confirmed & started",
     "viewDetails": "Open Updates in Settings",
-    "applyAndRestart": "Restart & apply"
+    "downloadingReadOnlyNote": "Managed in background by Hexagon daemon (read-only status).",
+    "stagedReadOnlyNote": "Version {{version}} is verified and staged. Quit and relaunch Hexagon manually to apply."
   },
   "errors": {
     "sharedCheckoutProtected": "This primary working checkout is protected and cannot be reclaimed. Select a managed worktree branch instead.",

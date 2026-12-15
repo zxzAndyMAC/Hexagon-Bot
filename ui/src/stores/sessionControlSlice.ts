@@ -230,6 +230,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
         mode,
         host_approval_receipt_id: null,
       }
+      if (needsNative) get().beginNativePrompt()
       try {
         // Strict single-channel fail-closed dispatch: NEVER fall back to client.command when native routing is required.
         const res = needsNative
@@ -256,6 +257,8 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         pushErr(err)
         return false
+      } finally {
+        if (needsNative) get().endNativePrompt()
       }
     },
 

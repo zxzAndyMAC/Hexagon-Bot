@@ -50,7 +50,6 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
   const confirmBackendUpdate = useAppStore((s) => s.confirmBackendUpdate)
 
   const [checkingUpdates, setCheckingUpdates] = useState(false)
-  const [downloadCancelled, setDownloadCancelled] = useState(false)
   const [confirmClearAll, setConfirmClearAll] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -135,16 +134,6 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
             </Badge>
           </div>
           <div className="flex items-center gap-2">
-            {phase?.kind === 'staged_verified' && (
-              <Button
-                size="xs"
-                variant="ink"
-                data-upgrade-apply-btn
-                onClick={() => void refreshUpgradeStatus()}
-              >
-                {t('updates.applyAndRestart')}
-              </Button>
-            )}
             <Button
               size="xs"
               variant="default"
@@ -152,7 +141,6 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
               data-check-updates-btn
               onClick={async () => {
                 setCheckingUpdates(true)
-                setDownloadCancelled(false)
                 try {
                   await Promise.all([
                     refreshUpgradeStatus(),
@@ -193,31 +181,34 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
           )}
         </div>
 
-        {/* Downloading single-line neutral progress + Cancel escape hatch */}
-        {phase?.kind === 'downloading' && !downloadCancelled && (
+        {/* Honest read-only downloading progress status (daemon-owned; no in-protocol cancel RPC) */}
+        {phase?.kind === 'downloading' && (
           <div
             data-slot="upgrade-download-progress"
             className="flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset px-3 py-2.5 shadow-[inset_0_0_0_1px_var(--line-soft)]"
           >
-            <div className="flex items-center justify-between gap-2 text-[11.5px]">
-              <span className="text-ink-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+              <span className="font-medium text-ink">
                 {t('updates.phaseDownloading', { version: phase.target_version })}
               </span>
-              <Button
-                size="xs"
-                variant="ghost"
-                data-upgrade-cancel-btn
-                onClick={() => {
-                  setDownloadCancelled(true)
-                  void refreshUpgradeStatus()
-                }}
-              >
-                {t('common.cancel')}
-              </Button>
+              <span className="text-ink-3">{t('updates.downloadingReadOnlyNote')}</span>
             </div>
             <div className="h-[3px] w-full overflow-hidden rounded-full bg-hover">
               <div className="h-full w-2/3 animate-pulse rounded-full bg-ink/80" />
             </div>
+          </div>
+        )}
+
+        {/* Honest read-only staged_verified notice (daemon-owned; no in-protocol apply/restart RPC) */}
+        {phase?.kind === 'staged_verified' && (
+          <div
+            role="status"
+            data-slot="upgrade-staged-notice"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+          >
+            <span>
+              {t('updates.stagedReadOnlyNote', { version: phase.target_version })}
+            </span>
           </div>
         )}
 

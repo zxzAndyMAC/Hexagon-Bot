@@ -819,7 +819,8 @@
     "appSafeRestoreHint": "Checkpoints seguros protegem suas sessões durante atualizações.",
     "startedToast": "Atualização confirmada e iniciada",
     "viewDetails": "Ver detalhes em Configurações",
-    "applyAndRestart": "Reiniciar e aplicar"
+    "downloadingReadOnlyNote": "Gerenciado em segundo plano pelo serviço Hexagon (somente leitura).",
+    "stagedReadOnlyNote": "A versão {{version}} foi verificada e preparada. Reinicie o Hexagon manualmente para aplicar."
   },
   "errors": {
     "sharedCheckoutProtected": "Este checkout principal está protegido e não pode ser recuperado. Selecione uma ramificação de worktree gerenciada.",

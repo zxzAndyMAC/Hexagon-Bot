@@ -30,6 +30,11 @@ const overlayClass = "fixed inset-0 z-[15] bg-scrim data-open:animate-in data-op
 const modalClass =
   "fixed top-1/2 left-1/2 z-30 flex w-[min(440px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 flex-col gap-3 rounded-[16px] border border-line-strong bg-surface p-5 text-ink opacity-100 shadow-[var(--shadow-overlay)] outline-none data-open:animate-hx-jumpin"
 
+function isInsideStyledSelectMenu(e: Event & { detail?: { originalEvent?: Event } }): boolean {
+  const raw = (e.detail?.originalEvent?.target ?? e.target) as Element | null
+  return Boolean(raw && typeof raw.closest === 'function' && raw.closest('[data-slot="styled-select-menu"]'))
+}
+
 function DialogContent({
   className,
   busy = false,
@@ -37,12 +42,16 @@ function DialogContent({
   children,
   onEscapeKeyDown,
   onPointerDownOutside,
+  onInteractOutside,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   busy?: boolean
   /** Portal 挂载点（默认 body）；标本页把模态钉在格子里做静态比对时用。 */
   container?: HTMLElement | null
 }) {
+  const guardedPointerDownOutside = guardBusy(busy, onPointerDownOutside)
+  const guardedInteractOutside = guardBusy(busy, onInteractOutside)
+
   return (
     <DialogPrimitive.Portal container={container}>
       <DialogPrimitive.Overlay data-slot="dialog-overlay" className={overlayClass} />
@@ -51,7 +60,20 @@ function DialogContent({
         aria-busy={busy || undefined}
         className={cn(modalClass, className)}
         onEscapeKeyDown={guardBusy(busy, onEscapeKeyDown)}
-        onPointerDownOutside={guardBusy(busy, onPointerDownOutside)}
+        onPointerDownOutside={(e) => {
+          if (isInsideStyledSelectMenu(e as Event & { detail?: { originalEvent?: Event } })) {
+            e.preventDefault()
+            return
+          }
+          guardedPointerDownOutside?.(e)
+        }}
+        onInteractOutside={(e) => {
+          if (isInsideStyledSelectMenu(e as Event & { detail?: { originalEvent?: Event } })) {
+            e.preventDefault()
+            return
+          }
+          guardedInteractOutside?.(e)
+        }}
         {...props}
       >
         <GuardedModalLayer>{children}</GuardedModalLayer>

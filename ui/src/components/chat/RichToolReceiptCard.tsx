@@ -399,7 +399,11 @@ function PayloadBody({
     }
   }
 
-  const waitingLabel = payload.requires_host_approval_receipt ? t('shell.waitingSystemConfirm') : null
+  const waitingLabel =
+    clickedResolution === 'approved_session' ||
+    (clickedResolution === 'approved_once' && payload.requires_host_approval_receipt)
+      ? t('shell.waitingSystemConfirm')
+      : null
 
   return (
     <div

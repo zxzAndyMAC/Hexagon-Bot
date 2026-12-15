@@ -450,7 +450,7 @@ export interface SessionControlSlice {
   detachWorkspace: (sessionId: SessionId) => Promise<void>
 }
 
-import type { SplitPaneSlice } from '@/store/splitPaneSlice'
+import type { SplitPaneSlice } from './splitPaneSlice'
 
 export type W3Slice = ServicesSlice &
   ProjectsNeedsYouSlice &

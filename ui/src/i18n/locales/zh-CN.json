@@ -819,7 +819,8 @@
     "appSafeRestoreHint": "安全回滚检查点会在升级期间保护你的全部会话。",
     "startedToast": "已确认并启动引擎更新",
     "viewDetails": "在设置中查看详情",
-    "applyAndRestart": "重启并应用更新"
+    "downloadingReadOnlyNote": "由 Hexagon 后台服务自动下载（只读状态）。",
+    "stagedReadOnlyNote": "版本 {{version}} 已校验就绪，请手动退出并重启 Hexagon 以应用更新。"
   },
   "errors": {
     "sharedCheckoutProtected": "当前主工作目录受保护，无法直接回收；请改选受管工作树分支。",

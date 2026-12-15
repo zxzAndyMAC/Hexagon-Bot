@@ -320,18 +320,29 @@ describe('W32B-UI-PARITY (P0-1..P0-8 + P1-1..P1-6)', () => {
     expect(dialog.querySelector('[data-permission-request-btn="microphone"]')).not.toBeNull()
     expect(Number(dialog.querySelector('[data-shell-path-dir-count]')!.textContent)).toBeGreaterThan(0)
 
-    // Standalone Diagnostics tab renders downloading progress bar + Cancel escape hatch
+    // Standalone Diagnostics tab renders honest read-only downloading progress bar (no fake cancel button)
     await act(async () => {
       dialog.querySelector<HTMLButtonElement>('[data-settings-tab="diagnostics"]')!.click()
     })
     await flush()
     expect(dialog.querySelector('[data-slot="upgrade-download-progress"]')).not.toBeNull()
-    const cancelBtn = dialog.querySelector<HTMLButtonElement>('[data-upgrade-cancel-btn]')!
-    expect(cancelBtn).not.toBeNull()
+    expect(dialog.querySelector('[data-upgrade-cancel-btn]')).toBeNull()
+
+    // In staged_verified phase: renders honest read-only notice and NO fake apply/restart button
     await act(async () => {
-      cancelBtn.click()
+      useAppStore.setState({
+        upgradeStatus: {
+          current_version: '0.2.0',
+          phase: { kind: 'staged_verified', target_version: '0.3.0', binary_digest: 'a'.repeat(64) },
+          trial_timeout_ms: 30_000,
+          snapshot_precheck: null,
+          updated_at_ms: now,
+        },
+      })
     })
-    expect(dialog.querySelector('[data-slot="upgrade-download-progress"]')).toBeNull()
+    await flush()
+    expect(dialog.querySelector('[data-slot="upgrade-staged-notice"]')).not.toBeNull()
+    expect(dialog.querySelector('[data-upgrade-apply-btn]')).toBeNull()
     expect(el).toBeDefined()
   })
 })
@@ -396,7 +407,8 @@ describe('W32B Supplement (§1 Micro-Motion & §3 Desktop Edge States)', () => {
     const css = fsMod.readFileSync('src/index.css', 'utf8')
     expect(css).toContain('@media (prefers-reduced-motion: reduce)')
     expect(css).toContain('.hx-thinking-shimmer')
-    expect(css).toContain('.hx-caret-breathe')
+    expect(css).toContain('.msg-body.live > :last-child::after')
+    expect(css).toContain('hx-caret-breathe')
     expect(css).toContain('.hx-enter-subtle')
     expect(css).toContain('.hx-avatar-working-ring')
   })

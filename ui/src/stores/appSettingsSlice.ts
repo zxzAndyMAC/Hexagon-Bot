@@ -261,6 +261,7 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
       secret_refs?: SecretRefDescriptor[]
     }) => {
       const client = get().client
+      get().beginNativePrompt()
       try {
         const req = {
           op: 'add_mcp_server' as const,
@@ -284,6 +285,8 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         notifyErr(err)
         return null
+      } finally {
+        get().endNativePrompt()
       }
     },
 
@@ -316,6 +319,7 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
         return null
       }
       const client = get().client
+      get().beginNativePrompt()
       try {
         const req = {
           op: 'create_skill' as const,
@@ -338,6 +342,8 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         notifyErr(err)
         return null
+      } finally {
+        get().endNativePrompt()
       }
     },
 

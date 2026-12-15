@@ -1392,6 +1392,11 @@ export const useAppStore = create<AppState>((set, get) => {
         upgradeStatus: null,
         recoveryQueue: null,
         resolvingCheckpointKey: null,
+        nativePromptPendingCount: 0,
+        rejectedAttachmentsBySession: {},
+        splitLayout: '1x1',
+        splitPaneSessionIds: [null],
+        focusedPaneIndex: 0,
       })
     },
 

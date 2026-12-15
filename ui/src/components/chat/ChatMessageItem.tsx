@@ -387,9 +387,8 @@ export function LiveTurnMessageItem({
             onResolveApproval={onResolveApproval}
           />
           {liveTurn.text ? (
-            <div className="msg-body live max-w-none border-0 bg-transparent p-0">
+            <div className="msg-body live max-w-none border-0 bg-transparent p-0" data-streaming-caret="true">
               <MarkdownBody>{liveTurn.text}</MarkdownBody>
-              <span className="hx-caret-breathe" data-streaming-caret aria-hidden="true" />
             </div>
           ) : (
             <div role="status" className="inline-flex items-center gap-2 text-[12.5px] text-ink-2">

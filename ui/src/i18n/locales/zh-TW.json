@@ -819,7 +819,8 @@
     "appSafeRestoreHint": "安全回滾檢查點會在升級期間保護您的全部工作階段。",
     "startedToast": "已確認並啟動引擎更新",
     "viewDetails": "在設定中檢視詳情",
-    "applyAndRestart": "重新啟動並套用更新"
+    "downloadingReadOnlyNote": "由 Hexagon 背景服務自動下載（唯讀狀態）。",
+    "stagedReadOnlyNote": "版本 {{version}} 已驗證就緒，請手動結束並重新啟動 Hexagon 以套用更新。"
   },
   "errors": {
     "sharedCheckoutProtected": "此主要工作目錄受保護，無法直接回收；請改選受管工作樹分支。",

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { BotId, MidTurnSwitchPolicy, ProtocolError, TimelineEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { paneCountForLayout } from '@/store/splitPaneSlice'
+import { paneCountForLayout } from '@/stores/splitPaneSlice'
 import { toastInfo } from '@/toast'
 import {
   collectFromDataTransferSnapshot,
