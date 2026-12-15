@@ -56,6 +56,7 @@ fn create_session(
     };
     workspace::attach(db, &session)?;
     session.save(db)?;
+    history_search::upsert_title(db, &session)?;
     Ok(session)
 }
 const ENTRY_LIMIT: usize = 32 * 1024;
@@ -201,6 +202,31 @@ pub(super) fn complete_approval(
     Ok(())
 }
 
+pub(super) fn copy_approval_fold(
+    db: &Connection,
+    from: &SessionId,
+    to: &SessionId,
+    seq: SafeU64,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT body FROM wire_records WHERE kind='ApprovalFold' AND id=?",
+            [format!("{from}/{}", seq.get())],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = raw {
+        let mut fold: ApprovalFold = decode(raw)?;
+        fold.session_id = to.clone();
+        db.execute(
+            "INSERT INTO wire_records(kind,id,body) VALUES('ApprovalFold',?,?)",
+            params![format!("{to}/{}", seq.get()), json(&fold)?],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn append(
     db: &Connection,
     s: &mut SessionSummary,
@@ -221,6 +247,7 @@ pub(super) fn append(
         params![s.session_id.as_str(), seq.get() as i64, body],
     )?;
     settings::avatars::index_previews(db, &entry)?;
+    history_search::index_entry(db, s, &entry)?;
     s.last_seq = seq;
     s.updated_at_ms = timestamp_ms;
     s.save(db)?;
@@ -248,6 +275,7 @@ fn change(
     }
     let previous = std::mem::replace(&mut s.workspace, workspace.clone());
     workspace::attach(db, &s)?;
+    history_search::update_workspace_scope(db, &s.session_id, s.workspace.scope_id())?;
     let seq = append(
         db,
         &mut s,
@@ -428,6 +456,7 @@ pub(super) fn rename_group(db: &Connection, id: &GroupId, title: &str) -> Result
         if matches!(&session.target,SessionTarget::GroupChat{group_id} if group_id==id) {
             session.title = title.to_owned();
             persist(db, &mut session)?;
+            history_search::upsert_title(db, &session)?;
         }
     }
     Ok(())

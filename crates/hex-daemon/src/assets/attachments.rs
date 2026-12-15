@@ -131,4 +131,47 @@ impl AssetStore {
         }
         Ok((asset, model.unwrap_or(bytes)))
     }
+
+    /// Reads an already-persisted attachment blob read-only by its verified content hash and
+    /// normalizes images into metadata-stripped fitted PNG bytes identical to initial delivery.
+    /// Returns `NotFound` fail-closed if the blob was cleaned up or is missing.
+    pub(crate) fn read_persisted_for_delivery(
+        &self,
+        attachment_id: &str,
+        asset_kind: AttachmentKind,
+        expected_len: u64,
+    ) -> Result<Vec<u8>> {
+        if !files::valid_hash(attachment_id) {
+            return Err(Error::Invalid);
+        }
+        let fd = nix::fcntl::openat(
+            self.attachments.as_ref(),
+            attachment_id,
+            nix::fcntl::OFlag::O_RDONLY
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+        .map_err(|e| match e {
+            nix::errno::Errno::ENOENT => Error::Rpc(hex_protocol::ErrorCode::NotFound),
+            _ => Error::Denied,
+        })?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata()?;
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_file()
+            || meta.uid() != nix::unistd::geteuid().as_raw()
+            || meta.mode() & 0o077 != 0
+            || meta.nlink() != 1
+        {
+            return Err(Error::Denied);
+        }
+        let bytes = files::verified(file, expected_len, attachment_id)?;
+        if asset_kind == AttachmentKind::Image {
+            let image = super::image::Decoded::open(&bytes, AttachmentPurpose::ComposerAttachment)?;
+            return image.fit(8000, SEND_CAP);
+        }
+        Ok(bytes)
+    }
 }

@@ -314,6 +314,7 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
             require(!SessionSummary::all(db)?.iter().any(
                 |s| matches!(&s.target,SessionTarget::GroupChat{group_id:id} if *id==group_id),
             ))?;
+            group_tasks::delete_group(db, &group_id)?;
             Group::remove(db, &group_id)?;
             A::GroupDeleted { group_id }
         }

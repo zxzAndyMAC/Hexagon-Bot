@@ -1,7 +1,11 @@
 use super::{AssetStore, BeginMedia, Owner, Staged, files};
 use crate::{Error, Result};
+use hex_core::{
+    MAX_HEXIGNORE_BYTES, PrivacyBlockReason, PrivacyDecision, PrivacyShield, is_index_noise_dir,
+};
 use hex_protocol::*;
 use nix::{
+    errno::Errno,
     fcntl::{AtFlags, OFlag, openat},
     sys::stat::{Mode, SFlag, fstatat},
 };
@@ -9,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    io::Read,
+    os::unix::fs::MetadataExt,
     path::Path,
     time::Duration,
 };
@@ -49,42 +55,42 @@ pub struct FolderContextManifest {
     pub folder_truncated: bool,
 }
 pub(super) fn safe(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    !matches!(
-        lower.as_str(),
-        "" | "."
-            | ".."
-            | ".git"
-            | ".hg"
-            | ".svn"
-            | ".hexagon"
-            | ".ssh"
-            | ".gnupg"
-            | ".aws"
-            | ".kube"
-            | ".npmrc"
-            | ".netrc"
-            | "node_modules"
-            | "target"
-            | "dist"
-            | "build"
-            | ".next"
-            | "__pycache__"
-            | ".ds_store"
-            | "thumbs.db"
-    ) && !lower.starts_with(".env")
-        && !lower.starts_with(".hex-write-")
-        && !lower.ends_with(".pem")
-        && name.len() <= 255
-        && !name.contains(['/', ':', '\\'])
-        && !name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
-        && hex_core::SecretRedactor::new().inspect(name).is_ok()
+    !is_index_noise_dir(name)
+        && !name.contains('/')
+        && PrivacyShield::absent().evaluate(name, false).is_allowed()
+}
+
+fn load_hexignore_at(root_fd: &File) -> Result<PrivacyShield> {
+    let fd = match openat(
+        root_fd,
+        ".hexignore",
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => return Ok(PrivacyShield::absent()),
+        Err(_) => return Err(Error::Denied),
+    };
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::Denied);
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(MAX_HEXIGNORE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    PrivacyShield::from_hexignore_bytes(&bytes).map_err(|_| Error::Denied)
 }
 
 impl FolderContextManifest {
-    fn walk(&mut self, dir: &File, prefix: &str, depth: usize) -> Result<()> {
+    fn walk(
+        &mut self,
+        dir: &File,
+        shield: &PrivacyShield,
+        prefix: &str,
+        depth: usize,
+    ) -> Result<()> {
         // Keep the lexically first names even when readdir order changes.
         let mut names = BTreeSet::new();
         let remaining = ENTRIES - self.tree.len();
@@ -93,16 +99,24 @@ impl FolderContextManifest {
             let Ok(name) = e.file_name().to_str() else {
                 continue;
             };
-            if !safe(name) {
+            if matches!(name, "." | "..") || is_index_noise_dir(name) {
                 continue;
             }
             let m = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Denied)?;
-            let kind = match SFlag::from_bits_truncate(m.st_mode) & SFlag::S_IFMT {
+            let is_dir = match SFlag::from_bits_truncate(m.st_mode) & SFlag::S_IFMT {
                 SFlag::S_IFREG if m.st_nlink == 1 => false,
                 SFlag::S_IFDIR => true,
                 _ => continue,
             };
-            names.insert((name.to_owned(), kind));
+            let rel = format!("{prefix}{name}");
+            match shield.evaluate(&rel, is_dir) {
+                PrivacyDecision::Allowed => {}
+                PrivacyDecision::Blocked(PrivacyBlockReason::HexignoreBroken) => {
+                    return Err(Error::Denied);
+                }
+                PrivacyDecision::Blocked(_) => continue,
+            }
+            names.insert((name.to_owned(), is_dir));
             if names.len() > remaining {
                 names.pop_last();
             }
@@ -123,7 +137,7 @@ impl FolderContextManifest {
                     )
                     .map_err(|_| Error::Denied)?,
                 );
-                self.walk(&sub, &format!("{path}/"), depth + 1)?;
+                self.walk(&sub, shield, &format!("{path}/"), depth + 1)?;
             }
         }
         Ok(())
@@ -132,8 +146,10 @@ impl FolderContextManifest {
 impl FolderContextManifest {
     /// Only for an already authorized native picker root. No RPC accepts a path.
     pub fn index(root: &Path) -> Result<Self> {
+        let root_fd = files::directory(root)?;
+        let shield = load_hexignore_at(&root_fd)?;
         let mut input = Self::default();
-        input.walk(&files::directory(root)?, "", 1)?;
+        input.walk(&root_fd, &shield, "", 1)?;
         Ok(input)
     }
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self> {
@@ -142,28 +158,38 @@ impl FolderContextManifest {
         }
         let input: FolderSnapshotInput =
             serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
-        if !input
-            .hexignore_utf8
-            .as_deref()
-            .is_none_or(|s| s.len() <= MAX_SNAPSHOT_HEXIGNORE_BYTES && !s.contains('\0'))
-        {
-            return Err(Error::Invalid);
-        }
-        let mut paths = BTreeMap::new();
+        let shield = match input.hexignore_utf8.as_deref() {
+            None => PrivacyShield::absent(),
+            Some(raw) => {
+                if raw.len() > MAX_SNAPSHOT_HEXIGNORE_BYTES || raw.contains('\0') {
+                    return Err(Error::Invalid);
+                }
+                PrivacyShield::from_hexignore(raw).map_err(|_| Error::Invalid)?
+            }
+        };
+        let builtin = PrivacyShield::absent();
+        let mut seen = BTreeMap::new();
+        let mut kept = Vec::new();
         for FolderEntry { path, kind } in input.entries {
-            if !path.split('/').all(safe)
+            let is_dir = kind == EntryKind::Directory;
+            if !builtin.evaluate(&path, is_dir).is_allowed()
+                || path.split('/').any(is_index_noise_dir)
                 || path
                     .rsplit_once('/')
-                    .is_some_and(|(parent, _)| paths.get(parent) != Some(&EntryKind::Directory))
-                || paths.insert(path, kind).is_some()
+                    .is_some_and(|(parent, _)| seen.get(parent) != Some(&EntryKind::Directory))
+                || seen.insert(path.clone(), kind).is_some()
             {
                 return Err(Error::Invalid);
             }
+            match shield.evaluate(&path, is_dir) {
+                PrivacyDecision::Allowed => kept.push((path, kind)),
+                PrivacyDecision::Blocked(PrivacyBlockReason::HexignoreRule) => {}
+                PrivacyDecision::Blocked(_) => return Err(Error::Denied),
+            }
         }
         let mut m = Self::default();
-        let mut paths: Vec<_> = paths.into_iter().collect();
-        paths.sort_by(|a, b| a.0.split('/').cmp(b.0.split('/')));
-        for (path, kind) in paths {
+        kept.sort_by(|a, b| a.0.split('/').cmp(b.0.split('/')));
+        for (path, kind) in kept {
             if m.folder_truncated {
                 break;
             }
@@ -283,7 +309,8 @@ mod w32b1_tests {
         assert_eq!(manifest.file_count, 1);
         assert_eq!(manifest.tree, vec!["README.md".to_owned()]);
 
-        let legacy = br#"{"entries":[{"path":"README.md","kind":"file"}],"folder_truncated":false}"#;
+        let legacy =
+            br#"{"entries":[{"path":"README.md","kind":"file"}],"folder_truncated":false}"#;
         assert_eq!(FolderContextManifest::from_snapshot(legacy)?.file_count, 1);
 
         let oversized = serde_json::to_vec(&FolderSnapshotInput {

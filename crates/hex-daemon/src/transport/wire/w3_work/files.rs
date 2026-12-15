@@ -18,35 +18,17 @@ pub(super) fn sha(text: &str) -> String {
     hex_core::sha256(text.as_bytes()).to_hex()
 }
 
-fn component(name: &str) -> Result<()> {
-    valid(
-        !name.is_empty()
-            && !matches!(name, "." | "..")
-            && !name.contains(['/', '\\', ':'])
-            && !name
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}')),
-    )?;
-    let lower = name.to_lowercase();
-    if matches!(
-        lower.as_str(),
-        ".git"
-            | ".hg"
-            | ".svn"
-            | ".hexagon"
-            | ".ssh"
-            | ".gnupg"
-            | ".aws"
-            | ".kube"
-            | ".npmrc"
-            | ".netrc"
-    ) || lower.starts_with(".env")
-        || lower.starts_with(".hex-write-")
-        || lower.ends_with(".pem")
-    {
-        return Err(Error::Denied);
+fn check_shield(shield: &hex_core::PrivacyShield, path: &str, is_dir: bool) -> Result<()> {
+    match shield.evaluate(path, is_dir) {
+        hex_core::PrivacyDecision::Allowed => Ok(()),
+        hex_core::PrivacyDecision::Blocked(hex_core::PrivacyBlockReason::InvalidPath) => {
+            Err(Error::Invalid)
+        }
+        hex_core::PrivacyDecision::Blocked(hex_core::PrivacyBlockReason::SecretInPath) => {
+            Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
+        }
+        hex_core::PrivacyDecision::Blocked(_) => Err(Error::Denied),
     }
-    inspect(name)
 }
 fn content(text: &str) -> Result<()> {
     valid(
@@ -58,11 +40,21 @@ fn content(text: &str) -> Result<()> {
     inspect(text)
 }
 pub(super) fn validate(path: &str, text: &str) -> Result<()> {
-    valid(path.len() <= 1024)?;
-    for part in path.split('/') {
-        component(part)?;
-    }
+    check_shield(&hex_core::PrivacyShield::absent(), path, false)?;
     content(text)
+}
+pub(super) fn check_write_path(
+    shield: &hex_core::PrivacyShield,
+    path: &str,
+    text: &str,
+) -> Result<()> {
+    validate(path, text)?;
+    if path == ".hexignore" {
+        hex_core::PrivacyShield::from_hexignore_bytes(text.as_bytes())
+            .map_err(|_| Error::Invalid)?;
+        return Ok(());
+    }
+    check_shield(shield, path, false)
 }
 
 fn open(parent: &File, name: &str, flags: OFlag) -> Result<File> {
@@ -158,10 +150,40 @@ impl Kernel {
         path: &str,
     ) -> Result<crate::transport::Reply> {
         let root = Root::load(self, s, session, scope)?;
+        let shield = root.shield()?;
+        if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
+            return Err(Error::Denied);
+        }
+        check_shield(&hex_core::PrivacyShield::absent(), path, false)?;
+        let mut ancestor = String::new();
+        if let Some((parent_rel, _)) = path.rsplit_once('/') {
+            for part in parent_rel.split('/') {
+                if !ancestor.is_empty() {
+                    ancestor.push('/');
+                }
+                ancestor.push_str(part);
+                check_shield(&shield, &ancestor, true)?;
+            }
+        }
         let (parent, name) = root.parent(path)?;
-        let file = open(&parent, name, OFlag::O_RDONLY)?;
+        let st = fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| match e {
+            Errno::ENOENT => Error::Rpc(ErrorCode::NotFound),
+            _ => Error::Denied,
+        })?;
+        let is_dir = match SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT {
+            SFlag::S_IFDIR => true,
+            SFlag::S_IFREG if st.st_nlink == 1 => false,
+            _ => return Err(Error::Denied),
+        };
+        check_shield(&shield, path, is_dir)?;
+        let flags = if is_dir {
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY
+        } else {
+            OFlag::O_RDONLY
+        };
+        let file = open(&parent, name, flags)?;
         let meta = file.metadata()?;
-        if !meta.is_dir() && (!meta.is_file() || meta.nlink() != 1) {
+        if meta.is_dir() != is_dir || (!meta.is_dir() && (!meta.is_file() || meta.nlink() != 1)) {
             return Err(Error::Denied);
         }
         // The host reopens this name and checks the pinned identity before dispatch.
@@ -258,12 +280,23 @@ impl Root {
             .map_or((None, path), |(dir, n)| (Some(dir), n));
         Ok((self.dir(dir)?, name))
     }
+    pub(super) fn shield(&self) -> Result<hex_core::PrivacyShield> {
+        let root_fd = self.dir(None)?;
+        Ok(workspace_policy::load_shield_at_dir(&root_fd))
+    }
     pub fn list(self, k: &Kernel, rel: Option<String>, max: Option<u32>) -> Result<R> {
         let max = max.unwrap_or(128).min(512) as usize;
         valid(max > 0)?;
         k.store.db.call(move |db| {
             self.check(db)?;
+            let shield = self.shield()?;
+            if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
+                return Err(Error::Denied);
+            }
             let path = rel.as_deref().filter(|v| !v.is_empty());
+            if let Some(p) = path {
+                check_shield(&shield, p, true)?;
+            }
             let dir = self.dir(path)?;
             let mut reader = Dir::openat(
                 &dir,
@@ -279,7 +312,7 @@ impl Root {
                 let Ok(name) = row.file_name().to_str() else {
                     continue;
                 };
-                if component(name).is_err() {
+                if matches!(name, "." | "..") {
                     continue;
                 }
                 let Ok(meta) = fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) else {
@@ -291,6 +324,9 @@ impl Root {
                     continue;
                 }
                 let rel_path = path.map_or_else(|| name.to_owned(), |p| format!("{p}/{name}"));
+                if !shield.evaluate(&rel_path, is_dir).is_allowed() {
+                    continue;
+                }
                 let entry = WorkspaceFileEntry {
                     rel_path,
                     name: name.into(),
@@ -325,6 +361,8 @@ impl Root {
     pub fn read(self, k: &Kernel, path: String, max: Option<u32>) -> Result<R> {
         k.store.db.call(move |db| {
             self.check(db)?;
+            let shield = self.shield()?;
+            check_shield(&shield, &path, false)?;
             let text = self.text(&path)?;
             valid(
                 max.is_none_or(|n| n > 0 && text.len() <= n as usize)
@@ -358,6 +396,13 @@ impl Root {
             self.check(db)?;
             context::writable(db, &self.session)?;
             validate(&path, &text)?;
+            if path == ".hexignore" {
+                hex_core::PrivacyShield::from_hexignore_bytes(text.as_bytes())
+                    .map_err(|_| Error::Invalid)?;
+            } else {
+                let shield = self.shield()?;
+                check_shield(&shield, &path, false)?;
+            }
             let mut lock = expected
                 .as_ref()
                 .map(|v| self.lock(&path, v.as_str()))

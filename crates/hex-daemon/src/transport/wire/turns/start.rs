@@ -66,6 +66,37 @@ pub(super) fn preflight(
     Ok(Some(id))
 }
 
+pub(super) fn preflight_bots(
+    db: &Connection,
+    s: &SessionSummary,
+    providers: &Providers,
+    bots: &[BotId],
+    reserve: bool,
+) -> Result<Option<String>> {
+    let mut needed = 0;
+    for id in bots {
+        let bot = Bot::get(db, id)?;
+        if providers.live_chain(&FallbackChain::get(db, &bot.fallback_chain_id)?) {
+            needed += 1;
+        }
+    }
+    let needed = needed as i64;
+    w3_bots::check_halt_capacity(db, s, needed)?;
+    if !reserve || needed == 0 {
+        return Ok(None);
+    }
+    let id = fresh();
+    db.execute(
+        "INSERT INTO temp.halt_admission VALUES(?,?,?)",
+        rusqlite::params![
+            id,
+            matches!(s.target, SessionTarget::GroupChat { .. }),
+            needed
+        ],
+    )?;
+    Ok(Some(id))
+}
+
 pub(super) fn release(db: &Connection, id: &str) -> Result<()> {
     require(db.execute("DELETE FROM temp.halt_admission WHERE id=?", [id])? == 1)
 }
@@ -76,8 +107,32 @@ impl Lane {
         s: &SessionSummary,
         bot: Bot,
         text: String,
-        (b, m): (Option<BackendId>, Option<String>),
+        override_slot: (Option<BackendId>, Option<String>),
         (resources, rationale): (std::sync::Arc<input::Resources>, Option<String>),
+        providers: &Providers,
+    ) -> Result<Self> {
+        Self::start_at(
+            db,
+            s,
+            bot,
+            text,
+            override_slot,
+            (resources, rationale, None),
+            providers,
+        )
+    }
+
+    pub(super) fn start_at(
+        db: &Connection,
+        s: &SessionSummary,
+        bot: Bot,
+        text: String,
+        (b, m): (Option<BackendId>, Option<String>),
+        (resources, rationale, user_seq): (
+            std::sync::Arc<input::Resources>,
+            Option<String>,
+            Option<SafeU64>,
+        ),
         providers: &Providers,
     ) -> Result<Self> {
         resources.host.as_ref().ok_or(Error::Denied)?.running()?;
@@ -140,7 +195,15 @@ impl Lane {
         }
         resources.check(providers, &primary.backend_id)?;
         let turn_id = TurnId::new(fresh());
-        let history = context::admit(db, s, &bot, &primary, &text, &turn_id, &resources.items)?;
+        let history = context::admit_at(
+            db,
+            s,
+            &bot,
+            &primary,
+            &text,
+            (&turn_id, user_seq.unwrap_or(s.last_seq)),
+            &resources.items,
+        )?;
         chain.slots.insert(0, primary.clone());
         let slots = chain
             .slots
@@ -268,6 +331,12 @@ impl Lane {
         instruction: &str,
     ) -> core::HandoffCapsule {
         let state = &self.state;
+        let mut constraints = vec![instruction.into()];
+        if let Some(ws_instr) = &self.resources.workspace_instructions
+            && !ws_instr.is_empty()
+        {
+            constraints.push(ws_instr.clone());
+        }
         core::HandoffCapsule::build(core::HandoffCapsuleInput {
             capsule_id: core::CapsuleId::from_uuid(live::uid()),
             session_id: state.session_id(),
@@ -278,7 +347,7 @@ impl Lane {
             high_watermark: core::Seq::new(through),
             policy_revision: core::Revision::initial(),
             goal: self.text.clone(),
-            constraints: vec![instruction.into()],
+            constraints,
             reply_slot: "assistant".into(),
             workspace_snapshot: core::WorkspaceSnapshot {
                 scope: core::WorkspaceScope::Unbound,
