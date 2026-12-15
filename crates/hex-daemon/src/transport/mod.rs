@@ -700,7 +700,7 @@ fn serve_configured(
                     key,
                     &main,
                     vault.clone(),
-                    std::mem::take(&mut host.efforts),
+                    std::mem::take(&mut host.evidence),
                 )?,
             )
         }
@@ -708,7 +708,7 @@ fn serve_configured(
         Some(LiveSource::Socket(s)) => (Some(s), Default::default()),
         None => (
             None,
-            wire::Providers::stored(key, &main, vault.clone(), vec![])?,
+            wire::Providers::stored(key, &main, vault.clone(), Default::default())?,
         ),
     };
     providers.install(&main)?;

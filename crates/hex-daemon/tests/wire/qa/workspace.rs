@@ -161,7 +161,18 @@ fn qa_picker_labels() -> Test {
             assert_eq!(label(&scope)?, name);
         } else {
             assert!(!encoded.contains(name));
-            assert_eq!(label(&scope)?.len(), 12);
+            let expected = ["Workspace", "Workspace 2", "Workspace 3", "Workspace 4"];
+            assert_eq!(label(&scope)?, expected[saved.len() - 3]);
+            for prior in &saved {
+                assert_ne!(label(prior)?, label(&scope)?);
+            }
+            let (_, digest) = scope
+                .scope_id()
+                .ok_or("scope")?
+                .as_str()
+                .split_once('-')
+                .ok_or("digest")?;
+            assert!(!label(&scope)?.contains(&digest[..8]));
         }
         let id = session(&d, scope.clone())?;
         assert_eq!(d.client()?.load(&id)?.summary.workspace, scope);

@@ -276,7 +276,22 @@ fn save_models(db: &Connection, v: &ServiceView, list: &[ModelDescriptor]) -> Re
         "DELETE FROM service_models WHERE service=?",
         [v.id.as_str()],
     )?;
+    let mut identity = ServicePool::find(db, &v.id)?.unwrap_or_else(|| ServicePool {
+        service: v.id.clone(),
+        models: Default::default(),
+    });
+    identity
+        .models
+        .retain(|name, _| list.iter().any(|m| m.id == *name));
     for m in list {
+        // A legacy service-level sample has an unambiguous owner only at single-model creation.
+        identity.models.entry(m.id.clone()).or_insert_with(|| {
+            if v.rev.get() == 1 && list.len() == 1 {
+                v.id.to_string()
+            } else {
+                fresh()
+            }
+        });
         db.execute(
             "INSERT INTO service_models VALUES(?,?,?)",
             params![v.id.as_str(), m.id, json(m)?],
@@ -286,6 +301,7 @@ fn save_models(db: &Connection, v: &ServiceView, list: &[ModelDescriptor]) -> Re
             params![v.id.as_str(), m.id, fresh()],
         )?;
     }
+    identity.save(db)?;
     let mut q=db.prepare("SELECT backend FROM route_bindings r WHERE service=? AND NOT EXISTS (SELECT 1 FROM service_models m WHERE r.service=m.service AND r.model=m.model)")?;
     let removed = q
         .query_map([v.id.as_str()], |r| r.get::<_, String>(0))?
@@ -311,7 +327,8 @@ fn save_models(db: &Connection, v: &ServiceView, list: &[ModelDescriptor]) -> Re
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ServicePool {
     service: ServiceId,
-    pool: String,
+    #[serde(default)]
+    models: std::collections::BTreeMap<String, String>,
 }
 record!(ServicePool, ServiceId, service);
 record!(ServiceChangedEvent, ServiceId, service_id);
@@ -653,6 +670,15 @@ fn save(
             .is_none_or(|c| c.credential_receipt_id != *receipt)
     {
         k.retire_enrollment(s, receipt.as_str());
+        // Connector receipts have no service draft. They cannot spend the target service challenge.
+        if !drafts.values().any(|d| {
+            d.app == app
+                && d.challenge
+                    .as_ref()
+                    .is_some_and(|c| c.credential_receipt_id == *receipt)
+        }) {
+            return Err(Error::Denied);
+        }
     }
     draft.ok_or(Error::Denied)?.check(app)?;
     let d = drafts.remove(id.as_str()).ok_or(Error::Denied)?;
@@ -698,7 +724,7 @@ fn save(
             {
                 ServicePool {
                     service: id.clone(),
-                    pool: fresh(),
+                    models: Default::default(),
                 }
                 .save(db)?;
             }
@@ -870,13 +896,22 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
         _ => Err(Error::Denied),
     }
 }
+#[derive(Default)]
+pub(in crate::transport) struct Evidence {
+    pub(super) efforts: Vec<(ServiceId, SafeU64, hex_agent::ConfirmedEffort)>,
+    pub(super) pools: std::collections::HashMap<(ServiceId, SafeU64, String), Uuid>,
+}
 pub(super) fn routes(
     db: &Connection,
-    evidence: &[(ServiceId, SafeU64, hex_agent::ConfirmedEffort)],
+    evidence: &Evidence,
 ) -> Result<Vec<std::sync::Arc<turns::providers::Route>>> {
     let mut q=db.prepare("SELECT r.backend,s.body,m.body,s.key_ref,b.backend IS NOT NULL FROM route_bindings r JOIN services s ON s.id=r.service JOIN service_models m USING(service,model) LEFT JOIN background_utility_route b ON b.backend=r.backend ORDER BY r.rowid")?;
     let mut rows = q.query([])?;
     let mut routes = vec![];
+    let mut pools = ServicePool::all(db)?
+        .into_iter()
+        .map(|p| (p.service, p.models))
+        .collect::<std::collections::HashMap<_, _>>();
     while let Some(row) = rows.next()? {
         let v: ServiceView = decode(row.get(1)?)?;
         if !v.enabled {
@@ -886,6 +921,7 @@ pub(super) fn routes(
         let mut m: ModelDescriptor = decode(row.get(2)?)?;
         let family = api(v.protocol)?;
         m.effort_spec = evidence
+            .efforts
             .iter()
             .find(|(id, rev, e)| *id == v.id && *rev == v.rev && e.api == family && e.model == m.id)
             .map_or(EffortSpec::Unknown, |(_, _, e)| turns::selection::spec(e));
@@ -893,10 +929,14 @@ pub(super) fn routes(
             .get::<_, Option<String>>(3)?
             .map(|s| s.parse().map_err(|_| Error::Denied))
             .transpose()?;
-        let pool = ServicePool::find(db, &v.id)?;
+        let pool = evidence
+            .pools
+            .get(&(v.id.clone(), v.rev, m.id.clone()))
+            .map(Uuid::to_string)
+            .or_else(|| pools.get_mut(&v.id).and_then(|models| models.remove(&m.id)));
         let mut route = turns::providers::Route::service(id, v, m, key, row.get(4)?)?;
         if let Some(pool) = pool {
-            route.pool = pool.pool;
+            route.pool = pool;
         }
         routes.push(std::sync::Arc::new(route));
     }

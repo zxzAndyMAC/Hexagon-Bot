@@ -82,9 +82,9 @@ pub struct LoopbackControls {
     pub clock: Arc<std::sync::atomic::AtomicU64>,
     pub hook: Arc<dyn Fn(LoopbackStage) -> Result<()> + Send + Sync>,
 }
-type Evidence = (ServiceId, SafeU64, hex_agent::ConfirmedEffort);
+use services::Evidence;
 struct Policy {
-    efforts: Arc<Vec<Evidence>>,
+    evidence: Arc<Evidence>,
     registry: admission::Registry,
     controls: Option<LoopbackControls>,
     gate: AuthGate,
@@ -148,7 +148,7 @@ impl Providers {
             session,
             routes: std::sync::RwLock::new(routes.into_iter().map(Arc::new).collect()),
             vault: None,
-            efforts: Default::default(),
+            evidence: Default::default(),
         }))))
     }
     pub(in crate::transport) fn all(&self) -> Vec<Arc<Route>> {
@@ -170,6 +170,17 @@ impl Providers {
     pub(in crate::transport) fn install(&self, store: &Store) -> Result<()> {
         let providers = self.clone();
         store.db.write(move |db| {
+            if providers.dynamic() {
+                for choice in Choice::all(db)? {
+                    if choice.effort.is_some()
+                        && providers
+                            .route(&choice.backend)
+                            .is_some_and(|r| r.effort(choice.effort.as_deref()).is_err())
+                    {
+                        selection::revoke(db, &choice.backend)?;
+                    }
+                }
+            }
             for r in providers.all() {
                 let name = format!("live/{}", r.id);
                 db.execute(
@@ -385,7 +396,7 @@ impl Providers {
             gate,
             session,
             vault: None,
-            efforts: Default::default(),
+            evidence: Default::default(),
             routes: std::sync::RwLock::new(vec![Arc::new(Route {
                 id: BackendId::new(profile.id.to_string()),
                 model,
@@ -586,17 +597,17 @@ impl Providers {
         key: [u8; 32],
         store: &Store,
         vault: Arc<crate::platform::Vault<crate::platform::LocalStore>>,
-        efforts: Vec<Evidence>,
+        evidence: Evidence,
     ) -> Result<Self> {
         let gate = AuthGate::new(key);
         let challenge = gate.challenge()?;
         let proof = crate::auth::AppKey::new(key).prove(challenge.bytes());
         let session = gate.accept(challenge, &proof)?;
-        let efforts = Arc::new(efforts);
-        let evidence = efforts.clone();
-        let routes = store.db.call(move |db| services::routes(db, &evidence))?;
+        let evidence = Arc::new(evidence);
+        let initial = evidence.clone();
+        let routes = store.db.call(move |db| services::routes(db, &initial))?;
         Ok(Self(Some(Arc::new(Policy {
-            efforts,
+            evidence,
             registry: Default::default(),
             controls: None,
             gate,
@@ -614,7 +625,7 @@ impl Providers {
             .as_ref()
             .filter(|p| p.vault.is_some())
             .ok_or(Error::Denied)?;
-        let mut next = services::routes(&tx, &policy.efforts)?;
+        let mut next = services::routes(&tx, &policy.evidence)?;
         let mut routes = policy.routes.write().map_err(|_| Error::Denied)?;
         for old in routes.iter() {
             if let Some(new) = next
@@ -630,6 +641,8 @@ impl Providers {
                     && old.composer == new.composer
                 {
                     *new = old.clone();
+                } else if old.spec() != new.spec() {
+                    selection::revoke(&tx, &old.id)?;
                 }
             } else {
                 selection::revoke(&tx, &old.id)?;
@@ -661,9 +674,9 @@ impl Route {
             return Err(Error::Denied);
         }
         Ok(Self {
+            pool: id.to_string(),
             id,
             model: m.id.clone(),
-            pool: v.id.to_string(),
             composer,
             api,
             binding: Binding::Service(Box::new(v), m, key, Default::default()),

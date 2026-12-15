@@ -596,6 +596,7 @@ impl Kernel {
                         )
                         .optional()?;
                     closing.commit(db, &workspace_scope_id)?;
+                    w3_work::prune(db)?;
                     w3_bots::unbind(db, &workspace_scope_id)?;
                     let turns = turns::revoke(db, &workspace_scope_id)?;
                     let ids = compose::revoke(db, &workspace_scope_id)?;

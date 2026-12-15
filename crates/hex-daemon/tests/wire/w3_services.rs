@@ -66,6 +66,37 @@ fn request(server: &TcpListener) -> Test<(TcpStream, String)> {
     assert!(!headers.contains("authorization") && !headers.contains("x-api-key"));
     Ok((io, headers))
 }
+fn local_body(server: &TcpListener) -> Test<(TcpStream, String)> {
+    let (mut io, headers) = request(server)?;
+    assert!(headers.starts_with("post /v1/chat/completions "));
+    let len = headers
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "))
+        .ok_or("length")?
+        .parse()?;
+    let mut body = vec![0; len];
+    io.read_exact(&mut body)?;
+    Ok((io, String::from_utf8(body)?))
+}
+fn refresh_catalog(p: &mut Peer, server: &TcpListener, id: &ServiceId, expand: bool) -> Test {
+    let listener = server.try_clone()?;
+    let task = std::thread::spawn(move || -> Result<(), String> {
+        let (mut io, headers) = request(&listener).map_err(|e| e.to_string())?;
+        assert!(headers.starts_with("get /v1/models "));
+        let body = if expand {
+            r#"{"data":[{"id":"lab-chat"},{"id":"beta"}]}"#
+        } else {
+            r#"{"data":[{"id":"lab-chat"}]}"#
+        };
+        write!(io,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).map_err(|e|e.to_string())
+    });
+    p.query(Q::FetchServiceModels {
+        service_or_draft_id: id.to_string(),
+        cursor: None,
+    })?;
+    task.join().map_err(|_| "models")??;
+    Ok(())
+}
 fn catalog(server: &TcpListener) -> Test<std::thread::JoinHandle<Result<(), String>>> {
     let server = server.try_clone()?;
     Ok(std::thread::spawn(move || {
@@ -683,6 +714,27 @@ fn exact_host_evidence_applies_to_one_request_only() -> Test {
             Some(StreamDeltaEvent::TurnCompleted { .. })
         ));
     }
+    p.cmd(select("high"))?;
+    refresh_catalog(&mut p, &server, &v.id, false)?;
+    let R::AgentOptions { options } = p.query(Q::ListAgentOptions {
+        session_id: Some(id.clone()),
+        bot_id: bot.clone(),
+    })?
+    else {
+        return Err("options".into());
+    };
+    assert!(options.active_selection.is_none());
+    assert_eq!(p.call(select("high"))?, Err(ErrorCode::ValidationFailed));
+    p.chat(&id, "after refresh")?;
+    let (mut io, body) = local_body(&server)?;
+    assert!(!body.contains("reasoning_effort"));
+    live::headers(&mut io)?;
+    live::delta(&mut io, serde_json::json!({"content":"ok"}))?;
+    live::done(&mut io)?;
+    assert!(matches!(
+        events.turn("audit", seq)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
     host.stop()
 }
 
@@ -956,15 +1008,7 @@ fn ordinary_live_routes_support_disable_reenable_and_leave_429_unmeasured() -> T
         backend_id: Some(backend),
     };
     assert!(matches!(p.query(read.clone())?,R::QuotaWindows{windows,..} if windows.is_empty()));
-    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/telemetry.sqlite"))?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS subscription_samples(pool BLOB PRIMARY KEY, observed INTEGER NOT NULL, remaining INTEGER NOT NULL, reset INTEGER, hard_skip INTEGER NOT NULL)")?;
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis() as i64;
-    db.execute(
-        "INSERT INTO subscription_samples VALUES(?,?,2700,NULL,0)",
-        rusqlite::params![Uuid::parse_str(v.id.as_str())?, at],
-    )?;
+    seed_legacy(&h, &v.id, 2700)?;
     let R::QuotaWindows { windows, .. } = p.query(read)? else {
         return Err("windows".into());
     };
@@ -1049,6 +1093,18 @@ fn catalog_page_size_does_not_limit_saved_models_or_background_route() -> Test {
         model_id: None,
     })?;
     d.stop()
+}
+fn seed_legacy(h: &TempDir, id: &ServiceId, remaining: u16) -> Test {
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/telemetry.sqlite"))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS subscription_samples(pool BLOB PRIMARY KEY, observed INTEGER NOT NULL, remaining INTEGER NOT NULL, reset INTEGER, hard_skip INTEGER NOT NULL)")?;
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    db.execute(
+        "INSERT INTO subscription_samples VALUES(?,?,?,NULL,?)",
+        rusqlite::params![Uuid::parse_str(id.as_str())?, at, remaining, remaining == 0],
+    )?;
+    Ok(())
 }
 #[path = "w3_services/review.rs"]
 mod review;

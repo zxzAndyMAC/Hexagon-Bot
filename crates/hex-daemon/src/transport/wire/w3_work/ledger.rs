@@ -191,7 +191,7 @@ fn dispatch(
         let tx = db.transaction_with_behavior(Immediate)?;
         let (ack, mut ledger) = prepare(&tx)?;
         if let Some(batch) = &mut ledger {
-            batch.preflight(undo)?;
+            batch.preflight(&tx, undo)?;
         }
         tx.commit()?;
         if let Some(mut ledger) = ledger {
@@ -205,6 +205,15 @@ fn dispatch(
         Ok(ack)
     })
 }
+
+// Bind the durable intent to the exact staged inode before publishing. Equal bytes are insufficient.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EditPublication {
+    action: Uuid,
+    before: files::Version,
+    after: files::Version,
+}
+record!(EditPublication, Uuid, action);
 
 struct Edit {
     action: Uuid,
@@ -331,6 +340,26 @@ impl TurnCheckpointLedger {
                     let digest = sha(&disk);
                     require(digest == e.pre || digest == e.post)?;
                     let applied = digest == e.post;
+                    let published = applied != receipt;
+                    let binding =
+                        EditPublication::find(db, &e.action)?.ok_or(Error::OutcomeUnknown)?;
+                    let current = root.current(&e.path).map_err(|_| Error::Stale)?;
+                    require(
+                        &current
+                            == if published {
+                                &binding.after
+                            } else {
+                                &binding.before
+                            },
+                    )?;
+                    if receipt && !published {
+                        EditPublication {
+                            action: e.action,
+                            before: binding.after,
+                            after: binding.before,
+                        }
+                        .save(db)?;
+                    }
                     e.record(db, &turn, receipt, applied)?;
                     if !applied {
                         continue;
@@ -347,12 +376,26 @@ impl TurnCheckpointLedger {
             locks: vec![],
         })
     }
-    fn preflight(&mut self, undo: bool) -> Result<()> {
+    fn preflight(&mut self, db: &Connection, undo: bool) -> Result<()> {
         require(!self.edits.is_empty())?;
         self.edits.sort_by(|a, b| a.path.cmp(&b.path));
         for e in &self.edits {
             let expected = if undo { &e.post } else { &e.pre };
-            self.locks.push(self.root.lock(&e.path, expected)?);
+            let mut lock = self.root.lock(&e.path, expected)?;
+            let before = lock.version();
+            if undo {
+                require(EditPublication::find(db, &e.action)?.is_some_and(|v| v.after == before))?;
+            }
+            let after =
+                self.root
+                    .prepare(&e.path, if undo { &e.before } else { &e.after }, &mut lock)?;
+            EditPublication {
+                action: e.action,
+                before,
+                after,
+            }
+            .save(db)?;
+            self.locks.push(lock);
         }
         Ok(())
     }
@@ -379,6 +422,7 @@ impl TurnCheckpointLedger {
             }
         }
         for e in &self.edits {
+            require(EditPublication::get(db, &e.action)?.after == self.root.current(&e.path)?)?;
             e.record(db, &self.turn, undo, !undo)?;
         }
         Ok(())
@@ -527,10 +571,15 @@ pub(super) fn diff(k: &Kernel, s: &Session, id: SessionId, turn: Option<TurnId>)
                 {
                     let ledger = TurnCheckpointLedger::load(db, root, turn_id, true)?;
                     let available = !ledger.edits.is_empty()
-                        && ledger
-                            .edits
-                            .iter()
-                            .all(|e| ledger.root.text(&e.path).is_ok_and(|v| sha(&v) == e.post));
+                        && ledger.edits.iter().all(|e| {
+                            ledger.root.text(&e.path).is_ok_and(|v| sha(&v) == e.post)
+                                && EditPublication::get(db, &e.action).is_ok_and(|v| {
+                                    ledger
+                                        .root
+                                        .current(&e.path)
+                                        .is_ok_and(|current| v.after == current)
+                                })
+                        });
                     return Ok(R::TurnDiff {
                         diff: ledger.snapshot(available)?,
                     });

@@ -256,17 +256,7 @@ fn changed_endpoint_has_no_inherited_quota_and_background_replay_has_no_effect()
     let get = Q::GetQuotaWindows {
         backend_id: Some(backends(&mut p)?.remove(0)),
     };
-    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/telemetry.sqlite"))?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS subscription_samples(pool BLOB PRIMARY KEY, observed INTEGER NOT NULL, remaining INTEGER NOT NULL, reset INTEGER, hard_skip INTEGER NOT NULL)")?;
-    db.execute(
-        "INSERT INTO subscription_samples VALUES(?,?,2700,NULL,0)",
-        rusqlite::params![
-            Uuid::parse_str(v.id.as_str())?,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis() as i64
-        ],
-    )?;
+    seed_legacy(&h, &v.id, 2700)?;
     assert!(matches!(p.query(get.clone())?,R::QuotaWindows{windows,..} if windows.len()==1));
     let draft = edit_service(&mut p, &v, local(&second)?)?;
     let http = catalog(&second)?;
@@ -600,4 +590,173 @@ fn local_readiness_requires_terminal_evidence_and_expires_on_failure_revision_or
     observed_state(&mut d.client()?, &mut d.client()?, AuthState::Unknown)?;
     assert!(server.accept().is_err());
     d.stop()
+}
+
+#[test]
+fn mismatched_enrollment_kind_is_spent_without_touching_other_grants() -> Test {
+    for (wrong_connector, unknown) in [(true, false), (false, false), (true, true), (false, true)] {
+        let h = home()?;
+        let d = VaultHost::start(h.path())?;
+        let mut p = d.client()?;
+        let untouched = challenge(&mut p)?;
+        let service = challenge(&mut p)?;
+        for c in [&untouched, &service] {
+            deposit(&mut p, c.credential_receipt_id.as_str(), c)?;
+        }
+        let A::ConnectorAuthPrepared { plan } = p.cmd(C::PrepareConnectorAuth {
+            connector_id: None,
+            kind: ConnectorKind::GitHub,
+            requested_scopes: vec!["repo:read".into()],
+            workspace_hint: None,
+        })?
+        else {
+            return Err("plan".into());
+        };
+        deposit(&mut p, &plan.challenge_id, &plan)?;
+        let connector = |receipt| C::CompleteConnectorAuth {
+            command_id: next_id().into(),
+            connector_id: plan.connector_id.clone(),
+            challenge_id: plan.challenge_id.clone(),
+            credential_receipt_id: Some(receipt),
+        };
+        if wrong_connector {
+            let mut wrong = connector(service.credential_receipt_id.clone());
+            if unknown && let C::CompleteConnectorAuth { connector_id, .. } = &mut wrong {
+                *connector_id = next_id().into();
+            }
+            assert_eq!(p.call(wrong)?, Err(ErrorCode::Unauthorized));
+            assert_eq!(d.key_count()?, 2);
+            assert_eq!(p.call(create(&service))?, Err(ErrorCode::Unauthorized));
+            p.cmd(connector(plan.challenge_id.clone().into()))?;
+        } else {
+            let mut wrong = create(&service);
+            if let C::CreateService {
+                credential_receipt_id,
+                ..
+            } = &mut wrong
+            {
+                *credential_receipt_id = Some(plan.challenge_id.clone().into());
+            }
+            if unknown && let C::CreateService { draft_id, .. } = &mut wrong {
+                *draft_id = next_id().into();
+            }
+            assert_eq!(p.call(wrong)?, Err(ErrorCode::Unauthorized));
+            assert_eq!(d.key_count()?, 2);
+            assert_eq!(
+                p.call(connector(plan.challenge_id.clone().into()))?,
+                Err(ErrorCode::Unauthorized)
+            );
+            p.cmd(create(&service))?;
+        }
+        p.cmd(create(&untouched))?;
+        assert_eq!(d.key_count()?, 2);
+        d.stop()?;
+    }
+    Ok(())
+}
+
+fn assert_model_windows(p: &mut Peer, shared: bool) -> Test<BackendId> {
+    let R::BackendList { backends } = p.query(Q::ListBackends {
+        kind_filter: Some(BackendKind::DirectLlm),
+    })?
+    else {
+        return Err("list".into());
+    };
+    let mut beta = None;
+    let mut seen = 0;
+    for b in backends.iter().filter(|b| b.display_name == "Lab") {
+        let other = b.model_descriptors[0].id == "beta";
+        let bound = !other || shared;
+        if other {
+            beta = Some(b.backend_id.clone());
+        }
+        let R::QuotaWindows { windows, .. } = p.query(Q::GetQuotaWindows {
+            backend_id: Some(b.backend_id.clone()),
+        })?
+        else {
+            return Err("quota".into());
+        };
+        assert_eq!(
+            windows.len(),
+            usize::from(bound),
+            "{}",
+            b.model_descriptors[0].id
+        );
+        assert_eq!(
+            b.quota.as_ref().is_some_and(
+                |q| q.authoritative && matches!(q.status, QuotaStatus::Exhausted { .. })
+            ),
+            bound
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+    beta.ok_or("beta".into())
+}
+#[test]
+fn catalog_growth_cannot_extend_the_billing_model_set() -> Test {
+    let h = home()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    server.set_nonblocking(true)?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut p = d.client()?;
+    let v = enroll(&mut p, &server)?;
+    seed_legacy(&h, &v.id, 0)?;
+    refresh_catalog(&mut p, &server, &v.id, true)?;
+    let first = assert_model_windows(&mut p, false)?;
+    refresh_catalog(&mut p, &server, &v.id, false)?;
+    refresh_catalog(&mut p, &server, &v.id, true)?;
+    assert_ne!(first, assert_model_windows(&mut p, false)?);
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut p = d.client()?;
+    let R::ServiceDetail { service } = p.query(Q::GetService {
+        service_id: v.id.clone(),
+    })?
+    else {
+        return Err("detail".into());
+    };
+    let beta = assert_model_windows(&mut p, false)?;
+    let id = live::configure(&mut p, &[serde_json::json!({"id":beta,"model":"beta"})])?;
+    let mut sub = d.client()?;
+    sub.sub("beta", timeline(&id), None)?;
+    p.chat(&id, "beta")?;
+    let (mut io, body) = local_body(&server)?;
+    assert!(body.contains("beta"));
+    live::headers(&mut io)?;
+    live::delta(&mut io, serde_json::json!({"content":"ok"}))?;
+    live::done(&mut io)?;
+    let events = sub.turn("beta", 1)?;
+    assert!(matches!(
+        events.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    d.stop()?;
+    for rev in [v.rev, service.rev] {
+        let host = hex_daemon::transport::HostServices::default().with_service_pool(
+            v.id.clone(),
+            rev,
+            "beta".into(),
+            Uuid::parse_str(v.id.as_str())?,
+        )?;
+        let mut d = wave::Host::start(&h.path().join(".hexagon/v2/run"), host)?;
+        assert_model_windows(&mut d.client()?, rev == service.rev)?;
+        if rev == service.rev {
+            let mut sub = d.client()?;
+            sub.sub(
+                "blocked",
+                timeline(&id),
+                Some(SafeU64::from_u32(events.len() as u32)),
+            )?;
+            let mut p = d.client()?;
+            p.chat(&id, "hard stop")?;
+            assert!(matches!(
+                sub.turn("blocked", events.len() as u64 + 1)?.last(),
+                Some(StreamDeltaEvent::TurnFailed { .. })
+            ));
+            assert!(server.accept().is_err());
+        }
+        d.stop()?;
+    }
+    Ok(())
 }

@@ -93,6 +93,41 @@ pub(super) struct Locked {
     file: File,
     meta: std::fs::Metadata,
     digest: String,
+    staged: Option<Staged>,
+}
+struct Staged {
+    dir: File,
+    temp: String,
+    file: File,
+}
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.temp.is_empty()
+            && let Ok(entry) = fstatat(&self.dir, self.temp.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+            && self
+                .file
+                .metadata()
+                .is_ok_and(|m| entry.st_ino == m.ino() && entry.st_dev as u64 == m.dev())
+        {
+            let _ = unlinkat(&self.dir, self.temp.as_str(), UnlinkatFlags::NoRemoveDir);
+        }
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(super) struct Version(u64, u64, i64, i64, Option<std::time::SystemTime>);
+fn version(meta: &std::fs::Metadata) -> Version {
+    Version(
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.created().ok(),
+    )
+}
+impl Locked {
+    pub fn version(&self) -> Version {
+        version(&self.meta)
+    }
 }
 
 impl Root {
@@ -302,73 +337,96 @@ impl Root {
             file,
             meta,
             digest: digest.to_owned(),
+            staged: None,
         })
     }
-    pub fn replace(&self, path: &str, text: &str, expected: Option<&mut Locked>) -> Result<()> {
+    fn stage(&self, path: &str, text: &str, expected: Option<&Locked>) -> Result<Staged> {
         validate(path, text)?;
-        let new_file = expected.is_none();
         let (dir, _) = self.parent(path)?;
         let temp = format!(".hex-write-{}", fresh());
-        let mut file = open(&dir, &temp, OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL)?;
-        let staged = (|| {
-            file.try_lock().map_err(|_| Error::Stale)?;
-            if let Some(old) = &expected {
-                file.set_permissions(std::fs::Permissions::from_mode(old.meta.mode() & 0o777))?;
-            }
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            let (parent, target) = self.parent(path)?;
-            if dir.metadata()?.ino() != parent.metadata()?.ino()
-                || dir.metadata()?.dev() != parent.metadata()?.dev()
-            {
-                return Err(Error::Denied);
-            }
-            let staged = file.metadata()?;
-            let entry = fstatat(&dir, temp.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
-                .map_err(|_| Error::Denied)?;
-            require(
-                staged.nlink() == 1
-                    && entry.st_ino == staged.ino()
-                    && entry.st_dev as u64 == staged.dev(),
-            )?;
-            if let Some(old) = expected {
-                let meta = &old.meta;
-                let replacement = file.try_clone()?;
-                #[cfg(test)]
-                races::after_digest(&self.path.join(path));
-                // flock is advisory. Re-read the pinned inode and check the live name last.
-                old.file.rewind()?;
-                require(contents(&old.file).is_ok_and(|v| sha(&v) == old.digest))?;
-                let checked = old.file.metadata()?;
-                let live = fstatat(&parent, target, AtFlags::AT_SYMLINK_NOFOLLOW)
-                    .map_err(|_| Error::Stale)?;
-                require(
-                    live.st_ino == meta.ino()
-                        && live.st_dev as u64 == meta.dev()
-                        && live.st_nlink == 1
-                        && checked.ctime() == meta.ctime()
-                        && checked.ctime_nsec() == meta.ctime_nsec()
-                        && checked.mtime() == meta.mtime()
-                        && checked.mtime_nsec() == meta.mtime_nsec(),
-                )?;
-                // shortcut: renameat has no digest condition. Replace when a safe conditional syscall is available.
-                renameat(&dir, temp.as_str(), &parent, target).map_err(|_| Error::Stale)?;
-                *old = Locked {
-                    meta: replacement.metadata().map_err(|_| Error::OutcomeUnknown)?,
-                    file: replacement,
-                    digest: sha(text),
-                };
-            } else {
-                linkat(&dir, temp.as_str(), &parent, target, AtFlags::empty())
-                    .map_err(|_| Error::Stale)?;
-            }
-            Ok(())
-        })();
-        if staged.is_err() || new_file {
-            unlinkat(&dir, temp.as_str(), UnlinkatFlags::NoRemoveDir)
-                .map_err(|_| Error::OutcomeUnknown)?;
+        let file = open(&dir, &temp, OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL)?;
+        let mut staged = Staged { file, dir, temp };
+        let file = &mut staged.file;
+        file.try_lock().map_err(|_| Error::Stale)?;
+        if let Some(old) = expected {
+            file.set_permissions(std::fs::Permissions::from_mode(old.meta.mode() & 0o777))?;
         }
-        staged?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(staged)
+    }
+    pub fn prepare(&self, path: &str, text: &str, lock: &mut Locked) -> Result<Version> {
+        let stage = self.stage(path, text, Some(lock))?;
+        let identity = version(&stage.file.metadata()?);
+        lock.staged = Some(stage);
+        Ok(identity)
+    }
+    pub fn current(&self, path: &str) -> Result<Version> {
+        let (dir, name) = self.parent(path)?;
+        let file = open(&dir, name, OFlag::O_RDONLY)?;
+        Ok(version(&file.metadata()?))
+    }
+    pub fn replace(&self, path: &str, text: &str, mut expected: Option<&mut Locked>) -> Result<()> {
+        let mut pending = match expected.as_mut().and_then(|old| old.staged.take()) {
+            Some(pending) => pending,
+            None => self.stage(path, text, expected.as_deref())?,
+        };
+        let Staged { dir, temp, file } = &mut pending;
+        let dir = &*dir;
+        #[cfg(test)]
+        races::after_digest(&self.path.join(path));
+        let (parent, target) = self.parent(path).map_err(|_| Error::Stale)?;
+        if dir.metadata()?.ino() != parent.metadata()?.ino()
+            || dir.metadata()?.dev() != parent.metadata()?.dev()
+        {
+            return Err(Error::Stale);
+        }
+        file.rewind()?;
+        require(contents(file)?.as_str() == text)?;
+        let staged = file.metadata()?;
+        let entry =
+            fstatat(dir, temp.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Denied)?;
+        require(
+            staged.nlink() == 1
+                && entry.st_ino == staged.ino()
+                && entry.st_dev as u64 == staged.dev(),
+        )?;
+        if let Some(old) = expected {
+            let meta = &old.meta;
+            let replacement = file.try_clone()?;
+            // flock is advisory. Re-read the pinned inode and check the live name last.
+            old.file.rewind()?;
+            require(contents(&old.file).is_ok_and(|v| sha(&v) == old.digest))?;
+            let checked = old.file.metadata()?;
+            let live =
+                fstatat(&parent, target, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Stale)?;
+            require(
+                live.st_ino == meta.ino()
+                    && live.st_dev as u64 == meta.dev()
+                    && live.st_nlink == 1
+                    && checked.ctime() == meta.ctime()
+                    && checked.ctime_nsec() == meta.ctime_nsec()
+                    && checked.mtime() == meta.mtime()
+                    && checked.mtime_nsec() == meta.mtime_nsec(),
+            )?;
+            // shortcut: renameat has no digest condition. Replace when a safe conditional syscall is available.
+            renameat(dir, temp.as_str(), &parent, target).map_err(|_| Error::Stale)?;
+            temp.clear();
+            *old = Locked {
+                staged: None,
+                meta: replacement.metadata().map_err(|_| Error::OutcomeUnknown)?,
+                file: replacement,
+                digest: sha(text),
+            };
+        } else {
+            linkat(dir, temp.as_str(), &parent, target, AtFlags::empty())
+                .map_err(|_| Error::Stale)?;
+        }
+        if !temp.is_empty() {
+            unlinkat(dir, temp.as_str(), UnlinkatFlags::NoRemoveDir)
+                .map_err(|_| Error::OutcomeUnknown)?;
+            temp.clear();
+        }
         if self.text(path).as_deref().ok() != Some(text) {
             return Err(Error::OutcomeUnknown);
         }
@@ -424,7 +482,9 @@ mod races {
         let socket = root.join("daemon.sock");
         let work = h.path().join("work");
         fs::create_dir(&work)?;
-        let path = work.canonicalize()?.join("note");
+        let folder = work.canonicalize()?.join("docs");
+        fs::create_dir(&folder)?;
+        let path = folder.join("note");
         fs::write(&path, "initial")?;
         let host = thread::spawn(move || serve_host(&root, [42; 32], HostServices::default()));
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -472,7 +532,7 @@ mod races {
         else {
             return Err("session".into());
         };
-        for change in 0..4 {
+        for change in 0..5 {
             fs::write(&path, "initial")?;
             let (ready, checked) = mpsc::channel();
             let (release, resume) = mpsc::channel();
@@ -494,6 +554,14 @@ mod races {
                     }
                     1 => fs::set_permissions(&writer, fs::Permissions::from_mode(0o600))?,
                     2 => File::open(&writer)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?,
+                    4 => {
+                        let folder = writer
+                            .parent()
+                            .ok_or_else(|| std::io::Error::other("docs"))?;
+                        fs::rename(folder, folder.with_file_name("moved"))?;
+                        fs::create_dir(folder)?;
+                        fs::write(&writer, "initial")?;
+                    }
                     _ => {
                         let swap = writer.with_file_name("swap");
                         fs::write(&swap, "initial")?;
@@ -506,7 +574,7 @@ mod races {
             let result = c.ping(command(C::WriteWorkspaceFile {
                 session_id: session.session_id.clone(),
                 scope_id: scope_id.clone(),
-                rel_path: "note".into(),
+                rel_path: "docs/note".into(),
                 content_utf8: "daemon!".into(),
                 expected_sha256: Some(sha("initial").into()),
             }))?;
@@ -520,6 +588,14 @@ mod races {
             assert!(
                 matches!(result,ServerFrame::Error{error,..} if error.code==ErrorCode::Conflict)
             );
+            if change == 4 {
+                let moved = work.join("moved");
+                assert_eq!(fs::read_to_string(moved.join("note"))?, "initial");
+                assert_eq!(fs::read_dir(&moved)?.count(), 1);
+                fs::remove_file(moved.join("note"))?;
+                fs::remove_dir(moved)?;
+            }
+            assert_eq!(fs::read_dir(&folder)?.count(), 1);
             assert_eq!(fs::read_dir(&work)?.count(), 1);
         }
         c.request(&Request::Shutdown)?;

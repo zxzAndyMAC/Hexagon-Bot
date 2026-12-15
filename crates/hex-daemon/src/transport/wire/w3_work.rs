@@ -5,6 +5,10 @@ use rusqlite::{OptionalExtension, params};
 mod files;
 mod ledger;
 pub(super) use ledger::TurnEditHost;
+pub(super) fn prune(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM wire_records WHERE kind='EditPublication' AND replace(id,'-','') NOT IN (SELECT lower(hex(action)) FROM w3_edits)",[])?;
+    Ok(())
+}
 pub use ledger::{TurnEdit, TurnEditRequest};
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -63,6 +67,7 @@ pub(super) fn observe(db: &Connection, s: &SessionSummary, entry: &TimelineEntry
         TimelineEntryKind::WorkspaceChanged { .. } => {
             db.execute("DELETE FROM w3_plans WHERE session=?", [id])?;
             db.execute("DELETE FROM w3_edits WHERE session=?", [id])?;
+            prune(db)?;
             db.execute("DELETE FROM w3_context WHERE session=?", [id])?;
         }
         TimelineEntryKind::UserMessage { text, .. } => inspect(text)?,

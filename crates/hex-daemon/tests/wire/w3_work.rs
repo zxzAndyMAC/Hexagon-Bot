@@ -927,6 +927,16 @@ fn group_reply_uses_the_real_member_at_that_sequence() -> Test {
 }
 
 fn interrupted_checkpoint(undo: bool, drift: bool) -> Test {
+    interrupted_case(undo, drift, false)
+}
+#[test]
+fn ide_save_after_unpublished_intent_is_never_attributed_to_agent() -> Test {
+    for undo in [false, true] {
+        interrupted_case(undo, false, true)?;
+    }
+    Ok(())
+}
+fn interrupted_case(undo: bool, drift: bool, interrupt_first: bool) -> Test {
     use hex_daemon::transport::HostServices;
     let h = home()?;
     let root = project(&h)?;
@@ -974,6 +984,40 @@ fn interrupted_checkpoint(undo: bool, drift: bool) -> Test {
         "CREATE TRIGGER fail_receipt BEFORE UPDATE OF state ON w3_edits
         WHEN new.state IN ('applied','reverted') BEGIN SELECT raise(ABORT,'receipt fault'); END;",
     )?;
+    if interrupt_first {
+        // Keep the intent and stop dispatch before the first publish by invalidating its batch count.
+        let trigger = if undo { "UPDATE OF state" } else { "INSERT" };
+        let state = if undo { "reverting" } else { "reserved" };
+        db.execute_batch(&format!("CREATE TRIGGER hold AFTER {trigger} ON w3_edits WHEN new.state='{state}' BEGIN UPDATE w3_edits SET state='hold' WHERE action=new.action; END;"))?;
+        assert!(c.call(op.clone())?.is_err());
+        d.stop()?;
+        let prior = if undo { "after" } else { "before" };
+        assert_eq!(fs::read_to_string(&path)?, prior);
+        db.execute_batch("DROP TRIGGER hold; DROP TRIGGER fail_receipt;")?;
+        assert_eq!(
+            db.execute("UPDATE w3_edits SET state=? WHERE state='hold'", [state])?,
+            1
+        );
+        drop(db);
+        let d = Daemon::launch(h.path(), false)?;
+        let mut c = d.client()?;
+        let (other, scope) = attach(&mut c, &root)?;
+        c.cmd(write(
+            &other,
+            &scope,
+            "note",
+            "after",
+            Some(hex_core::sha256(prior.as_bytes()).to_hex().into()),
+        ))?;
+        let q = Q::GetTurnDiff {
+            session_id: id,
+            turn_id: Some(turn),
+        };
+        assert!(!matches!(c.ask(q)?,Ok(R::TurnDiff{diff}) if diff.checkpoint_available));
+        assert!(c.call(revert)?.is_err());
+        assert_eq!(fs::read_to_string(&path)?, "after");
+        return d.stop();
+    }
     let result = c.call(op.clone())?;
     let actual = if undo { "before" } else { "after" };
     assert_eq!(fs::read_to_string(&path)?, actual);

@@ -211,7 +211,7 @@ fn complete(
     let epoch = k.epoch;
     let claimed = receipt.to_string();
     // Resolve the receipt only against connector plans, never against service enrollments.
-    let (plan, rev) = k.store.db.call(move |db| {
+    let plan = k.store.db.call(move |db| {
         Connector::all(db)?
             .into_iter()
             .find_map(|c| {
@@ -220,8 +220,11 @@ fn complete(
                     .map(|p| (p, c.view.rev))
             })
             .ok_or(Error::Denied)
-    })?;
-    let key = k.take_connector(s, &plan, &receipt)?;
+    });
+    let (plan, rev) = plan.inspect_err(|_| k.retire_enrollment(s, receipt.as_str()))?;
+    let key = k
+        .take_connector(s, &plan, &receipt)
+        .inspect_err(|_| k.retire_enrollment(s, receipt.as_str()))?;
     let result = k.store.db.write(move |db| {
         if connector_id != plan.connector_id
             || challenge != plan.challenge_id
