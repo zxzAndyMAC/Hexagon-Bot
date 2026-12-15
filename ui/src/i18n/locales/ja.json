@@ -135,7 +135,7 @@
     "workspaceDirty": "{{count}} 件の変更",
     "workspaceDirtyOne": "{{count}} 件の変更",
     "workspaceBoundLabel": "バインド済みディレクトリ",
-    "workspaceScopeTooltip": "{{name}} · スコープ ID：{{scopeId}}",
+    "workspaceScopeTooltip": "作業フォルダ：{{name}}",
     "workspaceTrustedHeading": "紐付け済みワークスペース",
     "workspaceTauriUnsupported": "デスクトップモードでは未検証パスの直接指定は拒否されます。「ローカルフォルダを選択」またはドラッグ＆ドロップを使用してください。",
     "backendCapsule": "エンジン",

@@ -94,6 +94,12 @@ export function PtyDrawer() {
             )
           )}
 
+          {!isTerminated && latestOsc && latestOsc.phase === 'status_update' && (
+            <Badge variant="info" data-pty-status-badge>
+              {t('pty.oscRunning', { status: latestOsc.status_text })}
+            </Badge>
+          )}
+
           {/* Visible localized warning badge when backpressure / output truncation is reported */}
           {ptyBackpressure && (ptyBackpressure.truncated || ptyBackpressure.dropped_bytes > 0) && (
             <Badge variant="warn" data-pty-backpressure-badge>

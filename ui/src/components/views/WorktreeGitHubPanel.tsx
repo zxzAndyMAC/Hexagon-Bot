@@ -173,6 +173,7 @@ export function WorktreeGitHubPanel({
 }) {
   const { t } = useTranslation()
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
+  const reclaimingWorktreeIds = useAppStore((s) => s.reclaimingWorktreeIds)
   const worktreeReclaimNotice = useAppStore((s) => s.worktreeReclaimNotice)
   const githubSummaryByScope = useAppStore((s) => s.githubSummaryByScope)
   const githubLoading = useAppStore((s) => s.githubLoading)
@@ -341,7 +342,9 @@ export function WorktreeGitHubPanel({
                         variant="ghost"
                         className="text-red-ink"
                         data-worktree-reclaim-btn={wt.worktree_id}
-                        onClick={() => void reclaimManagedWorktree(wt.worktree_id, scopeId, 'tombstone_to_trash')}
+                        loading={Boolean(reclaimingWorktreeIds[wt.worktree_id])}
+                        disabled={Boolean(reclaimingWorktreeIds[wt.worktree_id])}
+                        onClick={() => void reclaimManagedWorktree(wt.worktree_id, scopeId)}
                       >
                         {t('git.reclaimAction')}
                       </Button>

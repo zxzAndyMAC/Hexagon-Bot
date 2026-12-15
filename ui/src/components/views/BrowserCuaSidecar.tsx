@@ -121,6 +121,7 @@ export function BrowserCuaSidecar() {
   const toggleFullWidth = useAppStore((s) => s.toggleSidecarFullWidth)
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
   const browserLifecycle = useAppStore((s) => s.browserLifecycle)
+  const browserClosingPending = useAppStore((s) => s.browserClosingPending)
   const browserFrame = useAppStore((s) => s.browserFrame)
   const browserFrameBlobUrl = useAppStore((s) => s.browserFrameBlobUrl)
   const browserFrameLoading = useAppStore((s) => s.browserFrameLoading)
@@ -155,6 +156,7 @@ export function BrowserCuaSidecar() {
   const isGitRepo = workspace.kind === 'git_repo'
   const effectiveTab: 'browser' | 'git' = isGitRepo ? sidecarTab : 'browser'
   const isReady = Boolean(activeSessionId) && browserLifecycle === 'ready'
+  const isReopenBusy = browserLifecycle === 'opening' || browserLifecycle === 'closing' || browserClosingPending
   const isDemoMode = clientMode === 'demo'
 
   const [history, setHistory] = useState<string[]>([browserUrl])
@@ -181,8 +183,9 @@ export function BrowserCuaSidecar() {
       return
     }
     void openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)
+    const mountedGen = useAppStore.getState().browserAttemptGen
     return () => {
-      void closeBrowserSession(activeSessionId)
+      void closeBrowserSession(activeSessionId, mountedGen)
     }
   }, [activeSessionId, openBrowserSession, closeBrowserSession])
 
@@ -730,7 +733,7 @@ export function BrowserCuaSidecar() {
                     size="xs"
                     variant="default"
                     data-browser-reopen-btn
-                    disabled={browserLifecycle === 'opening' || browserLifecycle === 'closing'}
+                    disabled={isReopenBusy}
                     onClick={() => void openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)}
                   >
                     <Icon name="refresh" size={11} />
@@ -765,6 +768,11 @@ export function BrowserCuaSidecar() {
                       <Spinner size={18} />
                       <div className="text-[13px] font-medium text-ink">{t('browser.stateOpening')}</div>
                     </>
+                  ) : browserLifecycle === 'closing' || browserClosingPending ? (
+                    <>
+                      <Spinner size={18} />
+                      <div className="text-[13px] font-medium text-ink">{t('browser.stateClosing')}</div>
+                    </>
                   ) : (
                     <>
                       <Icon name="web" size={20} className="text-ink-3" />
@@ -775,6 +783,7 @@ export function BrowserCuaSidecar() {
                         size="xs"
                         variant="primary"
                         data-browser-reopen-btn
+                        disabled={isReopenBusy}
                         onClick={() => void openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)}
                       >
                         <Icon name="refresh" size={12} />

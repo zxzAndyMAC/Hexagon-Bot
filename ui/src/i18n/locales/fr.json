@@ -135,7 +135,7 @@
     "workspaceDirty": "{{count}} modifiés",
     "workspaceDirtyOne": "{{count}} modifié",
     "workspaceBoundLabel": "Dossier lié",
-    "workspaceScopeTooltip": "{{name}} · ID de portée : {{scopeId}}",
+    "workspaceScopeTooltip": "Dossier de travail : {{name}}",
     "workspaceTrustedHeading": "Espaces liés",
     "workspaceTauriUnsupported": "En mode bureau, les chemins non vérifiés sont bloqués. Utilisez « Choisir un dossier local » ou déposez un dossier dans la fenêtre.",
     "backendCapsule": "Moteur",

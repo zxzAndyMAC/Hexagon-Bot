@@ -135,7 +135,7 @@
     "workspaceDirty": "{{count}} changed",
     "workspaceDirtyOne": "{{count}} changed",
     "workspaceBoundLabel": "Bound directory",
-    "workspaceScopeTooltip": "{{name}} · Scope ID: {{scopeId}}",
+    "workspaceScopeTooltip": "Working folder: {{name}}",
     "workspaceTrustedHeading": "Bound workspaces",
     "workspaceTauriUnsupported": "Unverified frontend paths are blocked in desktop mode. Use Choose local folder or drop a folder into the window.",
     "backendCapsule": "Engine",

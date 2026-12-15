@@ -135,7 +135,7 @@
     "workspaceDirty": "{{count}} cambios",
     "workspaceDirtyOne": "{{count}} cambio",
     "workspaceBoundLabel": "Directorio vinculado",
-    "workspaceScopeTooltip": "{{name}} · ID de ámbito: {{scopeId}}",
+    "workspaceScopeTooltip": "Carpeta de trabajo: {{name}}",
     "workspaceTrustedHeading": "Espacios vinculados",
     "workspaceTauriUnsupported": "En modo escritorio se bloquean las rutas no verificadas. Usa «Elegir carpeta local» o suelta una carpeta en la ventana.",
     "backendCapsule": "Motor",

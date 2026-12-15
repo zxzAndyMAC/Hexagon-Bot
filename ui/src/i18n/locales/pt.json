@@ -135,7 +135,7 @@
     "workspaceDirty": "{{count}} alterações",
     "workspaceDirtyOne": "{{count}} alteração",
     "workspaceBoundLabel": "Diretório vinculado",
-    "workspaceScopeTooltip": "{{name}} · ID de escopo: {{scopeId}}",
+    "workspaceScopeTooltip": "Pasta de trabalho: {{name}}",
     "workspaceTrustedHeading": "Espaços vinculados",
     "workspaceTauriUnsupported": "No modo desktop, caminhos não verificados são bloqueados. Use «Escolher pasta local» ou solte uma pasta na janela.",
     "backendCapsule": "Motor",

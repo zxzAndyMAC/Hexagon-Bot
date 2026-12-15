@@ -1472,7 +1472,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               </PopoverContent>
             </Popover>
 
-            {/* WorkspaceScope Capsule (P1-2: readable display_name on face, technical scope_id tucked in Tooltip) */}
+            {/* WorkspaceScope Capsule (W2-R2-FIX-UI #5: readable display_name only; never expose internal scope_id hashes) */}
             <Popover
               open={openComposerPopover === 'workspace'}
               onOpenChange={(open) =>
@@ -1516,7 +1516,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   <TooltipContent data-workspace-scope-tooltip>
                     {t('chat.workspaceScopeTooltip', {
                       name: readableWorkspaceName(workspace, t('chat.workspaceBoundLabel')),
-                      scopeId: workspace.scope_id,
                     })}
                   </TooltipContent>
                 </Tooltip>
