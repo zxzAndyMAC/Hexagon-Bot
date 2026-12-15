@@ -1,8 +1,8 @@
 // 弹层下拉 Select（components A9「Select 触发」+ A16 菜单形，补设计 gap B12 2026-10-15）：
-// 触发器与 NativeSelect 同一套 fieldShell（34 高、--field 底、内环、聚焦环、禁用），右侧 chevron-down --ink-3；
+// 触发器与 StyledSelect 同一套 fieldShell（34 高、--field 底、内环、聚焦环、禁用），右侧 chevron-down --ink-3；
 // 弹层与 DropdownMenu 共用 popSurface（圆角 12、--surface、--shadow-overlay、padding 5、最小宽 220），
 // 行 32 高、圆角 7、13px，选中项右侧 ✓；分组标题 11.5 ink-3；分隔 1px --line。
-// 什么时候用它而不是 NativeSelect：选项要带头像 / 图标（原生 <option> 只能放纯文本）。
+// 什么时候用它而不是 StyledSelect：选项要带分组标题或 Radix Select 语义。
 // 键盘与读屏走 Radix Select：触发器 role=combobox，↑↓ 移动、↵/空格选中、Esc 关闭、首字母跳转。
 import * as React from "react"
 import { Select as SelectPrimitive } from "radix-ui"

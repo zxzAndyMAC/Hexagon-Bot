@@ -211,8 +211,11 @@ describe('View 2: AI Compose, Fallback Alt+↑/↓ + aria-live & 5s Memory Toast
       useAppStore.getState().setActiveView('bots')
     })
 
-    // Strictly 3 flat cards in Bot detail
-    expect(el.querySelectorAll('[data-bot-card]').length).toBe(3)
+    // P0-4: Bot detail uses 5 horizontal Segmented tabs (soul | chain | capabilities | lookaround | memory)
+    expect(el.querySelectorAll('[data-bot-tab]').length).toBe(5)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-bot-tab="chain"]')!.click()
+    })
 
     // Keyboard Alt+ArrowDown reorder on slot 0 -> moves claude-code to position 2 & announces via aria-live="polite"
     const slot0 = el.querySelector<HTMLElement>('[data-fallback-slot="0"]')!
@@ -228,7 +231,10 @@ describe('View 2: AI Compose, Fallback Alt+↑/↓ + aria-live & 5s Memory Toast
     expect(liveRegion.getAttribute('aria-live')).toBe('polite')
     expect(liveRegion.textContent).toContain('2')
 
-    // Delete a memory entry -> disappears + 5s Toast Undo restores it
+    // Switch to Memory tab & delete a memory entry -> disappears + 5s Toast Undo restores it
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-bot-tab="memory"]')!.click()
+    })
     const memBefore = useAppStore.getState().memories.find((m) => m.memory_id === 'mem-ws-1')
     expect(memBefore).toBeDefined()
     const delBtn = el.querySelector<HTMLButtonElement>('[data-delete-memory="mem-ws-1"]')!
@@ -269,9 +275,10 @@ describe('View 3: D09 Orthogonal Probe, ~ Estimates, Session Jump & CSV/JSON Exp
       useAppStore.getState().setActiveView('usage')
     })
 
-    // 4 primary states visible on card front; fine-grained diagnostic sub-badges live inside
-    // collapsible Diagnostics disclosure (behavior change from W1-UX-POLISH P0-2: hide raw
-    // 3-axis English enums and sub-badge clutter from card front).
+    // P0-3: Switch to Engines tab to inspect 4 primary states + collapsible Diagnostics
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-engines-subtab="engines"]')!.click()
+    })
     expect(el.querySelector('[data-primary-state="ready"]')).not.toBeNull()
     expect(el.querySelector('[data-primary-state="unauthenticated"]')).not.toBeNull()
     expect(el.querySelector('[data-primary-state="not_installed"]')).not.toBeNull()
@@ -285,6 +292,11 @@ describe('View 3: D09 Orthogonal Probe, ~ Estimates, Session Jump & CSV/JSON Exp
     expect(el.querySelector('[data-sub-badge="blocked_signature"]')).not.toBeNull()
     expect(el.querySelector('[data-sub-badge="auth_unknown"]')).not.toBeNull()
     expect(el.querySelector('[data-protocol-unknown]')).not.toBeNull()
+
+    // Switch back to Usage Analytics tab for KPIs & attribution
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-engines-subtab="usage"]')!.click()
+    })
 
     // Estimated cost KPI & estimated attribution row must display `~`
     expect(el.querySelector('[data-kpi-cost]')!.textContent).toContain('~')
@@ -509,14 +521,19 @@ describe('D20 Global Settings Debug Logging UI, WorkspaceScope Format & /demo 42
     // Initially debug logging is off -> bottom-left indicator MUST NOT exist
     expect(el.querySelector('[data-slot="debug-log-indicator"]')).toBeNull()
 
-    // Collapse sidebar to 56px rail -> Settings button still accessible!
+    // Collapse sidebar to 56px rail -> Settings accessible via ··· quick menu (P0-5)
     await act(async () => {
       useAppStore.getState().setSidebarCollapsed(true)
     })
-    const settingsBtn = el.querySelector<HTMLButtonElement>('[data-open-settings-btn]')!
+    const quickMenuBtn = el.querySelector<HTMLButtonElement>('[data-quick-menu-btn]')!
+    expect(quickMenuBtn).not.toBeNull()
+    await act(async () => {
+      quickMenuBtn.click()
+    })
+    const settingsBtn = document.querySelector<HTMLButtonElement>('[data-open-settings-btn]')!
     expect(settingsBtn).not.toBeNull()
 
-    // Open Global Settings dialog
+    // Open Global Settings dialog & switch to standalone Diagnostics tab (P0-7)
     await act(async () => {
       settingsBtn.click()
     })
@@ -524,6 +541,10 @@ describe('D20 Global Settings Debug Logging UI, WorkspaceScope Format & /demo 42
 
     const dialog = document.querySelector('[data-slot="global-settings-dialog"]')!
     expect(dialog).not.toBeNull()
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-settings-tab="diagnostics"]')!.click()
+    })
+    await flush()
     expect(dialog.querySelector('[data-debug-total-usage]')!.textContent).toContain('50 MB')
 
     // Verbatim workspace names must be displayed without translation
@@ -811,7 +832,10 @@ describe('W1W-SCOPE & W1W-RECHECK Regressions: CancelComposerDraft, Zero-Slot Ra
       useAppStore.getState().setActiveView('usage')
     })
 
-    // Open guide dialog for codex-acp
+    // Open guide dialog for codex-acp (switch to Engines tab under P0-3)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-engines-subtab="engines"]')!.click()
+    })
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-open-guide-btn="codex-acp"]')!.click()
     })
@@ -1387,6 +1411,10 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
       useAppStore.getState().setActiveView('usage')
     })
 
+    // Switch to Engines tab under P0-3
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-engines-subtab="engines"]')!.click()
+    })
     // Front of engine cards MUST NOT leak raw 3-axis English enum tokens
     const gridText = el.querySelector('[data-slot="backend-grid"]')!.textContent ?? ''
     expect(gridText).not.toContain('signed_out')
@@ -1436,7 +1464,10 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
     const reviewerItem = el.querySelector('[data-bot-item="bot-reviewer"]')!
     expect(reviewerItem.textContent).not.toContain('r1')
 
-    // P1-3: Fallback chain displays human engine display_name, drag handle, and engine+model selector
+    // P1-3: Fallback chain displays human engine display_name, drag handle, and engine+model selector (under chain tab)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-bot-tab="chain"]')!.click()
+    })
     const slot0 = el.querySelector('[data-fallback-slot="0"]')!
     expect(slot0.querySelector('[data-slot-engine-name]')!.textContent).toBe('Claude Code CLI')
     expect(slot0.querySelector('[data-drag-handle]')).not.toBeNull()
@@ -1778,6 +1809,9 @@ describe('W1-DEMO-P1-UI (Real-Device QA 5 P1 Polish Behavioral Coverage)', () =>
     await act(async () => {
       useAppStore.getState().setActiveView('bots')
     })
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-bot-tab="chain"]')!.click()
+    })
 
     const slots = el.querySelectorAll<HTMLLIElement>('[data-fallback-slot]')
     expect(slots.length).toBeGreaterThanOrEqual(2)
@@ -1889,12 +1923,19 @@ describe('W1-DEMO-P1-UI (Real-Device QA 5 P1 Polish Behavioral Coverage)', () =>
     expect(probeToast!.text).toContain('1 ready')
     expect(probeToast!.text).toContain('1 need sign-in')
 
-    // 2. Open Settings with bytes > 0 -> export renders green banner + copy button
+    // 2. Open Settings via quick menu -> standalone Diagnostics tab -> export renders banner + copy button
     await act(async () => {
-      el.querySelector<HTMLButtonElement>('[data-open-settings-btn]')!.click()
+      el.querySelector<HTMLButtonElement>('[data-quick-menu-btn]')!.click()
+    })
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-open-settings-btn]')!.click()
     })
     await flush()
     const dialog = document.querySelector('[data-slot="global-settings-dialog"]')!
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-settings-tab="diagnostics"]')!.click()
+    })
+    await flush()
     await act(async () => {
       dialog.querySelector<HTMLButtonElement>('[data-debug-export-all]')!.click()
     })
@@ -2259,13 +2300,17 @@ describe('W15-W2A-UI (Wave 1.5 + Wave 2A · 5 Super-Subsystems Behavioral Covera
     expect(skillsSection.querySelector('[data-skill-manifest="code-review"]')).not.toBeNull()
     expect(skillsSection.querySelector('[data-skill-manifest="tdd-guard"]')).not.toBeNull()
 
-    // Close Settings and verify View 2: Bot detail keeps strictly 3 flat cards + lightweight toggleable Bot Skills strip
+    // Close Settings and verify View 2: Bot detail uses 5 horizontal tabs + toggleable Bot Skills strip under Capabilities
     await act(async () => {
       useAppStore.setState({ settingsOpen: false })
       useAppStore.getState().setActiveView('bots')
     })
     await flush()
-    expect(el.querySelectorAll('[data-bot-card]').length).toBe(3)
+    expect(el.querySelectorAll('[data-bot-tab]').length).toBe(5)
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-bot-tab="capabilities"]')!.click()
+    })
+    await flush()
 
     // Architect starts with code-review bound, tdd-guard unbound -> bind tdd-guard & unbind code-review
     const tddBtn = el.querySelector<HTMLButtonElement>('[data-bot-skill="tdd-guard"]')!
@@ -3093,6 +3138,13 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
     expect(el.querySelector('[data-workspace-display-name]')!.textContent).toBe('Bound directory')
 
     // A2c: `count` read chips render grammatical singular/plural while assistant prose stays untouched
+    // Under P1-2, >=2 consecutive read chips collapse into ReadExplorationGroup -> expand to verify chip pluralization
+    const readGroupToggle = el.querySelector<HTMLButtonElement>('[data-read-group-toggle]')
+    if (readGroupToggle) {
+      await act(async () => {
+        readGroupToggle.click()
+      })
+    }
     const chipsText = [...el.querySelectorAll('[data-tier="read_chip"] [data-slot="code-chip"]')].map(
       (n) => n.textContent ?? '',
     )
@@ -3266,6 +3318,10 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
       useAppStore.getState().setActiveView('bots')
     })
     await flush()
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-bot-tab="capabilities"]')!.click()
+    })
+    await flush()
     assertNeutralHint(
       el.querySelector('[data-slot="bot-skills-strip"] [data-skills-workspace-rebind-hint]'),
     )
@@ -3290,6 +3346,10 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
     await act(async () => {
       useAppStore.setState({ settingsOpen: false })
       useAppStore.getState().setActiveView('bots')
+    })
+    await flush()
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-bot-tab="capabilities"]')!.click()
     })
     await flush()
     expect(
@@ -3319,6 +3379,10 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
     await act(async () => {
       useAppStore.setState({ settingsOpen: false })
       useAppStore.getState().setActiveView('bots')
+    })
+    await flush()
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-bot-tab="capabilities"]')!.click()
     })
     await flush()
     expect(

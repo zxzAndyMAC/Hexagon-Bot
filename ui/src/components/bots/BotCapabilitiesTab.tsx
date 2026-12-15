@@ -1,0 +1,188 @@
+// Bot Detail Tab 3: Independent Capabilities Mounting (Skills + Default Workspace #232 e2697 safe
+// + Mounted Connectors / MCP neutral summary).
+import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { FolderGit2, Plug, Puzzle } from 'lucide-react'
+import type { Bot, WorkspaceScope, WorkspaceScopeId } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { Icon } from '@/components/Icon'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { StyledSelect } from '@/components/ui/native-select'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Dot } from '@/components/ui/dot'
+
+export function BotCapabilitiesTab({
+  bot,
+  activeWorkspaceScope,
+}: {
+  bot: Bot
+  activeWorkspaceScope: WorkspaceScope | null
+}) {
+  const { t } = useTranslation()
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const updateBotSettings = useAppStore((s) => s.updateBotSettings)
+  const skillManifests = useAppStore((s) => s.skillManifests)
+  const skillBindings = useAppStore((s) => s.skillBindings)
+  const skillUpdatingKey = useAppStore((s) => s.skillUpdatingKey)
+  const bindBotSkill = useAppStore((s) => s.bindBotSkill)
+  const unbindBotSkill = useAppStore((s) => s.unbindBotSkill)
+  const connectors = useAppStore((s) => s.connectors)
+  const mcpServers = useAppStore((s) => s.mcpServers)
+  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
+
+  const [savingWs, setSavingWs] = useState(false)
+  const hasWorkspaceSkills = skillManifests.some((sk) => sk.scope.kind === 'workspace')
+
+  const handleDefaultWorkspaceChange = async (nextScopeId: string) => {
+    setSavingWs(true)
+    try {
+      await updateBotSettings(bot, {
+        default_workspace_id_changed: true,
+        default_workspace_id: nextScopeId ? (nextScopeId as WorkspaceScopeId) : null,
+      })
+    } finally {
+      setSavingWs(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-4" data-slot="bot-w3-capabilities-panel">
+      {/* Skills Binding Strip */}
+      <Card data-slot="bot-skills-strip">
+        <CardHeader className="pb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-[13.5px]">
+              <Puzzle className="size-3.5 text-ink-2" />
+              <span>{t('skills.botStripTitle')}</span>
+            </CardTitle>
+            <Button size="xs" variant="ghost" onClick={() => openSettingsOnTab('skills')}>
+              {t('settings.tabSkills')}
+            </Button>
+          </div>
+          <p className="text-[11.5px] text-ink-3">{t('skills.botStripHint')}</p>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-2 pt-0">
+          {skillManifests.length === 0 ? (
+            <span className="text-[12px] text-ink-3">{t('skills.empty')}</span>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {skillManifests.map((sk) => {
+                const isBound = skillBindings.some(
+                  (b) =>
+                    b.target.kind === 'bot' &&
+                    b.target.bot_id === bot.bot_id &&
+                    b.skill_name === sk.name &&
+                    b.enabled,
+                )
+                const busy = skillUpdatingKey === `${bot.bot_id}:${sk.name}`
+                const wsScopeId =
+                  activeWorkspaceScope && activeWorkspaceScope.kind !== 'unbound'
+                    ? activeWorkspaceScope.scope_id
+                    : null
+                return (
+                  <Button
+                    key={sk.name}
+                    type="button"
+                    size="xs"
+                    variant={isBound ? 'primary' : 'default'}
+                    loading={busy}
+                    aria-pressed={isBound}
+                    data-bot-skill={sk.name}
+                    data-skill-bound={isBound ? 'true' : 'false'}
+                    onClick={() => {
+                      if (isBound) {
+                        void unbindBotSkill(bot.bot_id, sk.name, wsScopeId)
+                      } else {
+                        void bindBotSkill(bot.bot_id, sk.name, sk.content_digest, wsScopeId)
+                      }
+                    }}
+                  >
+                    {isBound && <Icon name="check" size={11} />}
+                    <span className="font-mono">{sk.name}</span>
+                  </Button>
+                )
+              })}
+            </div>
+          )}
+          {(skillManifests.length === 0 || !hasWorkspaceSkills) && (
+            <p data-skills-workspace-rebind-hint className="text-[11.5px] text-ink-3">
+              {t('skills.workspaceReselectHint')}
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Default Workspace Binding (#232 e2697 explicit-change contract) */}
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-[13.5px]">
+            <FolderGit2 className="size-3.5 text-ink-2" />
+            <span>{t('bots.defaultWorkspaceTitle')}</span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-2 pt-0">
+          <p className="text-[11.5px] text-ink-2">{t('bots.defaultWorkspaceDesc')}</p>
+          <div className="w-56">
+            <StyledSelect
+              aria-label={t('bots.defaultWorkspaceTitle')}
+              data-bot-default-workspace-select
+              size="sm"
+              disabled={savingWs}
+              value={bot.default_workspace_id ?? ''}
+              onValueChange={(v) => void handleDefaultWorkspaceChange(v)}
+              options={[
+                { value: '', label: t('bots.defaultWorkspaceNone') },
+                ...boundWorkspaces.map((ws) => ({
+                  value: ws.scope_id,
+                  label: readableWorkspaceName(ws, t('chat.workspaceBoundLabel')),
+                })),
+              ]}
+            />
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Mounted Connectors & MCP Servers Summary (factual read-only view + direct Settings jump) */}
+      <Card>
+        <CardHeader className="pb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-[13.5px]">
+              <Plug className="size-3.5 text-ink-2" />
+              <span>{t('bots.tabCapabilities')}</span>
+            </CardTitle>
+            <div className="flex items-center gap-1.5">
+              <Button size="xs" variant="ghost" onClick={() => openSettingsOnTab('connectors')}>
+                {t('settings.tabConnectors')}
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => openSettingsOnTab('mcp')}>
+                {t('settings.tabMcp')}
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="flex flex-wrap gap-1.5 pt-0">
+          {connectors.length === 0 && mcpServers.length === 0 ? (
+            <span className="text-[12px] text-ink-3">{t('connectors.empty')}</span>
+          ) : (
+            <>
+              {connectors.map((c) => (
+                <Badge key={c.id} variant="neutral">
+                  <Dot tone={c.status === 'connected' ? 'on' : 'off'} />
+                  <span>{c.display_name}</span>
+                </Badge>
+              ))}
+              {mcpServers.map((m) => (
+                <Badge key={m.server_id} variant="neutral">
+                  <Dot tone={m.enabled ? 'on' : 'off'} />
+                  <span className="font-mono">{m.name}</span>
+                </Badge>
+              ))}
+            </>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

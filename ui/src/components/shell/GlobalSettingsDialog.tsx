@@ -1,7 +1,5 @@
-// Wave 3 Multi-Tab Global Settings Dialog (D36, D37, D39, D40 modular architecture).
-// Thin navigation shell (~150 lines) delegating cleanly to modular tabs under `components/settings/`.
-// Default tab `'general'` renders GeneralSettingsTab + DiagnosticsUpdatesTab so all W2 debug-log
-// and upgrade-status assertions remain immediately accessible without hidden-DOM hacks.
+// Wave 3 Multi-Tab Global Settings Dialog (P0-7 prototype tab order & standalone Diagnostics).
+// Tab order matches prototype 1:1: providers -> voice -> connectors -> mcp -> skills -> permissions -> general -> diagnostics.
 import { useTranslation } from 'react-i18next'
 import { Activity, Cpu, Link2, Mic, Plug, Settings, Shield, Sparkles } from 'lucide-react'
 import { useAppStore, type SettingsTab } from '@/store'
@@ -25,13 +23,13 @@ import { DiagnosticsUpdatesTab } from '@/components/settings/DiagnosticsUpdatesT
 import { SystemPermissionsTab } from '@/components/settings/SystemPermissionsTab'
 
 const NAV_ITEMS: { id: SettingsTab; labelKey: string; icon: typeof Settings }[] = [
-  { id: 'general', labelKey: 'settings.tabGeneral', icon: Settings },
-  { id: 'permissions', labelKey: 'settings.tabPermissions', icon: Shield },
   { id: 'providers', labelKey: 'settings.tabProviders', icon: Cpu },
   { id: 'voice', labelKey: 'settings.tabVoice', icon: Mic },
   { id: 'connectors', labelKey: 'settings.tabConnectors', icon: Link2 },
   { id: 'mcp', labelKey: 'settings.tabMcp', icon: Plug },
   { id: 'skills', labelKey: 'settings.tabSkills', icon: Sparkles },
+  { id: 'permissions', labelKey: 'settings.tabPermissions', icon: Shield },
+  { id: 'general', labelKey: 'settings.tabGeneral', icon: Settings },
   { id: 'diagnostics', labelKey: 'settings.tabDiagnostics', icon: Activity },
 ]
 
@@ -103,18 +101,13 @@ export function GlobalSettingsDialog() {
             </nav>
 
             <div className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-5 py-4">
-              {activeTab === 'general' && (
-                <div className="flex min-w-0 flex-col gap-4">
-                  <GeneralSettingsTab />
-                  <DiagnosticsUpdatesTab onCloseDialog={() => handleOpenChange(false)} />
-                </div>
-              )}
-              {activeTab === 'permissions' && <SystemPermissionsTab />}
               {activeTab === 'providers' && <ModelProvidersTab />}
               {activeTab === 'voice' && <VoiceInputTab />}
               {(activeTab === 'connectors' || activeTab === 'mcp' || activeTab === 'skills') && (
                 <ConnectorsMcpSkillsTab mode={activeTab} />
               )}
+              {activeTab === 'permissions' && <SystemPermissionsTab />}
+              {activeTab === 'general' && <GeneralSettingsTab />}
               {activeTab === 'diagnostics' && (
                 <DiagnosticsUpdatesTab onCloseDialog={() => handleOpenChange(false)} />
               )}

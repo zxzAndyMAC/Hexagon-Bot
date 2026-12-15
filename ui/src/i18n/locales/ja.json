@@ -232,7 +232,17 @@
     "compactedToast": "コンテキストを圧縮しました（{{before}} → {{after}} トークン）",
     "quickReply": "引用返信",
     "replyingTo": "{{author}} への返信",
-    "queuedRelayFailed": "キュー内のメッセージを送信できなかったため、先頭に戻しました。"
+    "queuedRelayFailed": "キュー内のメッセージを送信できなかったため、先頭に戻しました。",
+    "configureEnginesCta": "エンジンを設定 →",
+    "exploredFilesCount": "{{count}} 件のファイルを参照",
+    "exploredFilesCountOne": "1 件のファイルを参照",
+    "exploringFilesRunning": "{{count}} 件のファイルを参照中…",
+    "exploringFilesRunningOne": "1 件のファイルを参照中…",
+    "noEngineReadyHint": "利用可能なエンジンが未設定です。",
+    "renameSession": "セッション名を変更",
+    "splitFocusPrimary": "メインに切替",
+    "splitLayout": "分割レイアウト",
+    "splitSelectSession": "セッションを選択"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -354,7 +364,12 @@
     "removeMemberAria": "{{name}} を外す",
     "searchAddMemberPlaceholder": "追加する Bot を検索…",
     "memoryDedupeButton": "重複を削除",
-    "memoryDedupedToast": "{{count}} 件の重複メモリを削除しました"
+    "memoryDedupedToast": "{{count}} 件の重複メモリを削除しました",
+    "tabSoul": "基本情報と Soul",
+    "tabChain": "エンジンチェーン",
+    "tabCapabilities": "能力マウント",
+    "tabPatrol": "巡回と自動化",
+    "tabMemory": "メモリ管理"
   },
   "engines": {
     "sectionBackends": "エンジン検出とオンボーディング",
@@ -803,7 +818,8 @@
     "readOnlyNoSource": "このビルドには自動ダウンロード元が未設定です。",
     "appSafeRestoreHint": "ロールバック保護によりアップグレード中もセッションを守ります。",
     "startedToast": "バックエンド更新を開始しました",
-    "viewDetails": "設定で詳細を見る"
+    "viewDetails": "設定で詳細を見る",
+    "applyAndRestart": "再起動して適用"
   },
   "errors": {
     "sharedCheckoutProtected": "メインの作業チェックアウトは保護されているため回収できません。管理されたワークツリーブランチを選択してください。",
@@ -892,7 +908,8 @@
     "disconnect": "切断",
     "notConnected": "未接続",
     "connectedToast": "{{name}} を接続しました",
-    "disconnectedToast": "コネクタを切断しました"
+    "disconnectedToast": "コネクタを切断しました",
+    "empty": "コネクタまたは MCP サーバーはまだありません。"
   },
   "contextWindow": {
     "title": "コンテキストウィンドウ",
@@ -976,7 +993,8 @@
     "modeAlways": "常時オン",
     "descOff": "OS の通常のスリープを許可します。",
     "descAuto": "アクティブなターン実行中のみスリープを防ぎます。",
-    "descAlways": "手動でオフにするまでスリープを防ぎます。"
+    "descAlways": "手動でオフにするまでスリープを防ぎます。",
+    "tooltipNote": "Hexagon 実行中の自動スリープを防ぎます。"
   },
   "needsYou": {
     "title": "要対応",
@@ -1038,7 +1056,10 @@
     "namePlaceholder": "プロジェクト名",
     "rulesPlaceholder": "プロジェクトルール（Markdown）…",
     "addedToast": "プロジェクト {{name}} を追加しました",
-    "removedToast": "プロジェクトを一覧から削除しました"
+    "removedToast": "プロジェクトを一覧から削除しました",
+    "searchPlaceholder": "プロジェクトを検索…",
+    "sessionsCount": "{{count}} セッション",
+    "worktreesCount": "{{count}} Worktree"
   },
   "providers": {
     "configuredTitle": "設定済みサービス（{{count}}）",
@@ -1084,7 +1105,8 @@
       "authoritative": "実測",
       "local_ledger": "ローカル記録",
       "estimated": "推定"
-    }
+    },
+    "adjustGuardrail": "上限を調整 →"
   },
   "reasoning": {
     "openaiTitle": "推論エフォート",
@@ -1229,5 +1251,12 @@
     "mcpOutput": "出力",
     "rejectBtn": "拒否",
     "rejected": "拒否済み"
+  },
+  "shell": {
+    "nativePromptWaiting": "システム確認を待機中…",
+    "reconnectingDaemon": "Hexagon デーモンへ再接続中…",
+    "restoredSessionsNotice": "再接続しました · {{count}} セッションを復元",
+    "retryNow": "今すぐ再試行",
+    "waitingSystemConfirm": "確認を待機中…"
   }
 }

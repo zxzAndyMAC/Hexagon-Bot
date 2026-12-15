@@ -95,15 +95,15 @@ export function PtyDrawer() {
           )}
 
           {!isTerminated && latestOsc && latestOsc.phase === 'status_update' && (
-            <Badge variant="info" data-pty-status-badge>
+            <Badge variant="neutral" data-pty-status-badge>
               {t('pty.oscRunning', { status: latestOsc.status_text })}
             </Badge>
           )}
 
           {/* Visible localized warning badge when backpressure / output truncation is reported */}
           {ptyBackpressure && (ptyBackpressure.truncated || ptyBackpressure.dropped_bytes > 0) && (
-            <Badge variant="warn" data-pty-backpressure-badge>
-              <Icon name="warn" size={11} />
+            <Badge variant="neutral" data-pty-backpressure-badge>
+              <Icon name="warn" size={11} className="text-orange-ink" />
               {t('pty.backpressureWarn', { bytes: formatBytes(ptyBackpressure.dropped_bytes) })}
             </Badge>
           )}

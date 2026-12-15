@@ -1,0 +1,158 @@
+// Shared helpers & D37 monochrome status mappings for Engines & Usage Center.
+import type {
+  AgentBackendStatus,
+  AuthState,
+  BackendUiPrimaryState,
+  BackendUiSubBadge,
+  InstallationState,
+  ProtocolState,
+  QuotaWindow,
+} from '@hexagon/protocol-ts'
+import type { IconName } from '@/components/Icon'
+
+export function fmtCompact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(Math.round(n))
+}
+
+export function fmtTime(ms: number): string {
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
+export function triggerFileDownload(filename: string, mimeType: string, content: string): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return
+  }
+  const blob = new Blob([content], { type: mimeType })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+/** D37 neutral status pill metadata: always neutral surface + 6px dot tone (zero colored pill washes). */
+export function primaryBadgeMeta(
+  state: BackendUiPrimaryState,
+  t: (k: string) => string,
+): { icon: IconName; label: string; dot: 'on' | 'warn' | 'err' | 'off' } {
+  switch (state) {
+    case 'ready':
+      return { icon: 'circle-check', label: t('engines.stateReady'), dot: 'on' }
+    case 'unauthenticated':
+      return { icon: 'key', label: t('engines.stateUnauthenticated'), dot: 'warn' }
+    case 'not_installed':
+      return { icon: 'install', label: t('engines.stateNotInstalled'), dot: 'off' }
+    case 'quota_exhausted':
+      return { icon: 'warn', label: t('engines.stateQuotaExhausted'), dot: 'err' }
+  }
+}
+
+export function subBadgeMeta(
+  badge: BackendUiSubBadge,
+  t: (k: string) => string,
+): { dot: 'warn' | 'err' | 'off' | 'on'; label: string } {
+  switch (badge) {
+    case 'ambiguous_binary':
+      return { dot: 'warn', label: t('engines.badgeAmbiguous') }
+    case 'blocked_signature':
+      return { dot: 'err', label: t('engines.badgeBlocked') }
+    case 'protocol_incompatible':
+      return { dot: 'err', label: t('engines.badgeIncompatible') }
+    case 'auth_unknown':
+      return { dot: 'off', label: t('engines.badgeAuthUnknown') }
+    case 'auth_expired':
+      return { dot: 'warn', label: t('engines.badgeAuthExpired') }
+    case 'degraded':
+      return { dot: 'warn', label: t('engines.badgeDegraded') }
+    case 'installing':
+      return { dot: 'off', label: t('engines.badgeInstalling') }
+    case 'authenticating':
+      return { dot: 'off', label: t('engines.badgeAuthenticating') }
+  }
+}
+
+export function installStateLabel(state: InstallationState, t: (k: string) => string): string {
+  switch (state.kind) {
+    case 'available':
+      return t('engines.diagInstallAvailable')
+    case 'missing':
+      return t('engines.diagInstallMissing')
+    case 'ambiguous':
+      return t('engines.badgeAmbiguous')
+    case 'blocked':
+      return t('engines.badgeBlocked')
+  }
+}
+
+export function authStateLabel(state: AuthState, t: (k: string) => string): string {
+  switch (state) {
+    case 'authenticated':
+      return t('engines.diagAuthAuthenticated')
+    case 'configured':
+      return t('engines.diagAuthConfigured')
+    case 'signed_out':
+      return t('engines.stateUnauthenticated')
+    case 'expired':
+      return t('engines.badgeAuthExpired')
+    case 'not_required':
+      return t('engines.diagAuthNotRequired')
+    case 'unknown':
+      return t('common.unknown')
+  }
+}
+
+export function protocolStateLabel(state: ProtocolState, t: (k: string) => string): string {
+  switch (state.kind) {
+    case 'cli':
+      return t('engines.filterCli')
+    case 'acp':
+      return t('engines.filterAcp')
+    case 'incompatible':
+      return t('engines.badgeIncompatible')
+    case 'unknown':
+      return t('common.unknown')
+  }
+}
+
+export function guideSummaryCopy(backend: AgentBackendStatus, t: (k: string) => string): string {
+  if (backend.ui_status.primary === 'not_installed') {
+    if (backend.orthogonal.installation.kind === 'ambiguous') {
+      return t('engines.guideDescAmbiguous')
+    }
+    return t('engines.guideDescNotInstalled')
+  }
+  if (backend.ui_status.primary === 'quota_exhausted') {
+    return t('engines.guideDescQuota')
+  }
+  if (backend.ui_status.primary === 'ready') {
+    return t('engines.guideDescReady')
+  }
+  if (backend.kind === 'direct_llm') {
+    return t('engines.guideDescApiKey')
+  }
+  return t('engines.guideDescCliAuth')
+}
+
+export function quotaBarToneClass(remainingPct: number): string {
+  if (remainingPct <= 10) return 'bg-red'
+  if (remainingPct <= 20) return 'bg-orange'
+  return 'bg-ink/70'
+}
+
+export function formatWindowDuration(w: QuotaWindow): string {
+  if (w.duration_s != null) {
+    const hours = Math.round(w.duration_s / 3600)
+    if (hours >= 24 && hours % 24 === 0) return `${hours / 24}d`
+    if (hours >= 1) return `${hours}h`
+  }
+  if (w.window_id.includes('5h')) return '5h'
+  if (w.window_id.includes('7d')) return '7d'
+  return w.window_id
+}

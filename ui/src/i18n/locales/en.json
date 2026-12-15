@@ -232,7 +232,17 @@
     "compactedToast": "Context compacted ({{before}} → {{after}} tokens)",
     "quickReply": "Quick reply",
     "replyingTo": "Replying to {{author}}",
-    "queuedRelayFailed": "Queued message could not be sent and was returned to the front of the queue."
+    "queuedRelayFailed": "Queued message could not be sent and was returned to the front of the queue.",
+    "configureEnginesCta": "Configure engines →",
+    "exploredFilesCount": "Explored {{count}} files",
+    "exploredFilesCountOne": "Explored 1 file",
+    "exploringFilesRunning": "Exploring {{count}} files…",
+    "exploringFilesRunningOne": "Exploring 1 file…",
+    "noEngineReadyHint": "No ready engine configured yet.",
+    "renameSession": "Rename session",
+    "splitFocusPrimary": "Focus as main",
+    "splitLayout": "Split layout",
+    "splitSelectSession": "Select session"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -354,7 +364,12 @@
     "removeMemberAria": "Remove {{name}}",
     "searchAddMemberPlaceholder": "Search Bots to add…",
     "memoryDedupeButton": "Deduplicate",
-    "memoryDedupedToast": "Removed {{count}} duplicate memory entries"
+    "memoryDedupedToast": "Removed {{count}} duplicate memory entries",
+    "tabSoul": "Identity & Soul",
+    "tabChain": "Engine Chain",
+    "tabCapabilities": "Capabilities",
+    "tabPatrol": "Patrol & Auto",
+    "tabMemory": "Memory"
   },
   "engines": {
     "sectionBackends": "Engine Probe & Onboarding",
@@ -803,7 +818,8 @@
     "readOnlyNoSource": "Automatic app download is not configured in this build.",
     "appSafeRestoreHint": "Safe rollback checkpoints protect your sessions during upgrades.",
     "startedToast": "Backend update confirmed & started",
-    "viewDetails": "Open Updates in Settings"
+    "viewDetails": "Open Updates in Settings",
+    "applyAndRestart": "Restart & apply"
   },
   "errors": {
     "sharedCheckoutProtected": "This primary working checkout is protected and cannot be reclaimed. Select a managed worktree branch instead.",
@@ -892,7 +908,8 @@
     "disconnect": "Disconnect",
     "notConnected": "Not connected",
     "connectedToast": "Connected {{name}}",
-    "disconnectedToast": "Connector disconnected"
+    "disconnectedToast": "Connector disconnected",
+    "empty": "No connectors or MCP servers mounted yet."
   },
   "contextWindow": {
     "title": "Context Window",
@@ -976,7 +993,8 @@
     "modeAlways": "Always On",
     "descOff": "Allow OS sleep normally.",
     "descAuto": "Prevent sleep only while turns are active.",
-    "descAlways": "Keep host awake until turned off."
+    "descAlways": "Keep host awake until turned off.",
+    "tooltipNote": "Prevents idle sleep while Hexagon is running."
   },
   "needsYou": {
     "title": "Needs You",
@@ -1038,7 +1056,10 @@
     "namePlaceholder": "Project name",
     "rulesPlaceholder": "Project rules / conventions (Markdown)…",
     "addedToast": "Added project {{name}}",
-    "removedToast": "Project removed from list"
+    "removedToast": "Project removed from list",
+    "searchPlaceholder": "Search projects…",
+    "sessionsCount": "{{count}} sessions",
+    "worktreesCount": "{{count}} worktrees"
   },
   "providers": {
     "configuredTitle": "Configured Services ({{count}})",
@@ -1084,7 +1105,8 @@
       "authoritative": "Live",
       "local_ledger": "Local Ledger",
       "estimated": "Estimated"
-    }
+    },
+    "adjustGuardrail": "Adjust limit →"
   },
   "reasoning": {
     "openaiTitle": "Reasoning Effort",
@@ -1229,5 +1251,12 @@
     "mcpOutput": "Output",
     "rejectBtn": "Reject",
     "rejected": "Rejected"
+  },
+  "shell": {
+    "nativePromptWaiting": "Waiting for macOS confirmation…",
+    "reconnectingDaemon": "Reconnecting to Hexagon daemon…",
+    "restoredSessionsNotice": "Reconnected · Restored {{count}} sessions",
+    "retryNow": "Retry now",
+    "waitingSystemConfirm": "Waiting for confirmation…"
   }
 }

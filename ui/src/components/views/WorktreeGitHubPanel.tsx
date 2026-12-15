@@ -282,7 +282,7 @@ export function WorktreeGitHubPanel({
           <div
             role="status"
             data-slot="worktree-reclaim-notice"
-            className="flex items-start justify-between gap-2 rounded-[var(--r-sm)] bg-orange-tint px-2.5 py-2 text-[11.5px] text-orange-ink"
+            className="flex items-start justify-between gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--orange)] bg-inset px-2.5 py-2 text-[11.5px] text-ink shadow-[inset_0_0_0_1px_var(--line-soft)]"
           >
             <span className="flex items-start gap-1.5">
               <Icon name="info" size={13} className="mt-0.5 shrink-0" />
@@ -404,7 +404,7 @@ export function WorktreeGitHubPanel({
           <div className="flex flex-col gap-2 rounded-[var(--r-sm)] bg-inset p-2.5 text-[11.5px] shadow-[inset_0_0_0_1px_var(--line-soft)]">
             <div className="flex flex-wrap items-center gap-1.5">
               {(githubSummary.not_modified_304 || githubSummary.etag_cache_hit) && (
-                <Badge variant="ok" data-github-etag-304>
+                <Badge variant="neutral" data-github-etag-304>
                   {t('git.githubCache304')}
                 </Badge>
               )}

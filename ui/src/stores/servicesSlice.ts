@@ -68,6 +68,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     beginCredentialEnrollment: async (draftId) => {
       const client = get().client
       set({ serviceEnrollmentPending: true } as Partial<T>)
+      get().beginNativePrompt()
       try {
         const invoke = requireNativeCommand(client, 'begin_credential_enrollment')
         const res = await invoke({ op: 'begin_credential_enrollment', draft_id: draftId })
@@ -77,6 +78,8 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         set({ serviceEnrollmentPending: false } as Partial<T>)
         notifyErr(err)
         return null
+      } finally {
+        get().endNativePrompt()
       }
     },
 
@@ -177,12 +180,14 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         mode,
         model_id: modelId,
       }
+      const isNative = shouldRouteTestServiceNative(mode)
+      if (isNative) get().beginNativePrompt()
       try {
         // §七 + backend alignment: `minimal_generation` MUST route strictly via `client.nativeCommand`
         // (NEVER silently fall back/downgrade to `client.command` or `catalog` on error/cancellation).
         // `catalog` stays strictly on `client.command`.
         let res
-        if (shouldRouteTestServiceNative(mode)) {
+        if (isNative) {
           const invokeNative = requireNativeCommand(client, 'test_service')
           res = await invokeNative(req)
         } else {
@@ -196,6 +201,8 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         notifyErr(err)
         return null
+      } finally {
+        if (isNative) get().endNativePrompt()
       }
     },
 

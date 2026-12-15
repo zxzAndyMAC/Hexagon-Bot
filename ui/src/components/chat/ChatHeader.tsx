@@ -1,0 +1,317 @@
+// P0-1 Unified 44px (h-11) ChatHeader across ALL chat contexts (Single-Bot, Instant, Group, Cold-Start).
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
+import { useTranslation } from 'react-i18next'
+import {
+  Check,
+  Columns2,
+  Columns3,
+  LayoutGrid,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  RectangleHorizontal,
+} from 'lucide-react'
+import type { Bot, BotId, Group, SessionId, WorkspaceScope } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
+import type { SplitLayoutMode } from '@/store/splitPaneSlice'
+import { paneCountForLayout } from '@/store/splitPaneSlice'
+import { bindingFor, formatBinding } from '@/keymap'
+import type { BoundWorkspaceScope } from '@/lib/workspaceScope'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
+import { computeDownwardPopoverStyle } from '@/components/shell/popoverPosition'
+import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
+import { GroupAvatar } from '@/components/ui/GroupAvatar'
+import { Input } from '@/components/ui/input'
+import { GroupChatHeaderControls } from './GroupChatOverlays'
+import { ChatTargetPopover, ChatWorkspacePopover } from './ChatHeaderPopovers'
+
+const SPLIT_OPTIONS: { id: SplitLayoutMode; labelKey: string; icon: typeof Columns2 }[] = [
+  { id: '1x1', labelKey: 'chat.split1x1', icon: RectangleHorizontal },
+  { id: '1x2', labelKey: 'chat.split1x2', icon: Columns2 },
+  { id: '1x3', labelKey: 'chat.split1x3', icon: Columns3 },
+  { id: '2x2', labelKey: 'chat.split2x2', icon: LayoutGrid },
+]
+
+export interface ChatHeaderProps {
+  sessionId: SessionId | null
+  sessionTitle: string
+  isColdStart: boolean
+  isStreaming: boolean
+  target: { kind: 'direct_bot'; bot_id: BotId } | { kind: 'group_chat'; group_id: string } | undefined
+  targetName: string
+  activeBot: Bot | null
+  activeGroup: Group | null
+  activeGroupMembers: Bot[]
+  workspace: WorkspaceScope
+  trustedWorkspaces: BoundWorkspaceScope[]
+  isTauriMode: boolean
+  openPopover: 'target' | 'workspace' | 'backend' | null
+  onOpenPopoverChange: (next: 'target' | 'workspace' | 'backend' | null) => void
+  onPopoverCloseAutoFocus: (e: Event) => void
+  onPickTarget: (
+    nextTarget: { kind: 'direct_bot'; bot_id: BotId } | { kind: 'group_chat'; group_id: string },
+    title: string,
+  ) => void
+}
+
+export function ChatHeader({
+  sessionId,
+  sessionTitle,
+  isColdStart,
+  isStreaming,
+  target,
+  targetName,
+  activeBot,
+  activeGroup,
+  activeGroupMembers,
+  workspace,
+  trustedWorkspaces,
+  isTauriMode,
+  openPopover,
+  onOpenPopoverChange,
+  onPopoverCloseAutoFocus,
+  onPickTarget,
+}: ChatHeaderProps) {
+  const { t } = useTranslation()
+  const updateSessionMeta = useAppStore((s) => s.updateSessionMeta)
+  const sidecarOpen = useAppStore((s) => s.sidecarOpen)
+  const toggleBrowserSidecar = useAppStore((s) => s.toggleBrowserSidecar)
+  const splitLayout = useAppStore((s) => s.splitLayout)
+  const setSplitLayout = useAppStore((s) => s.setSplitLayout)
+
+  const avatarHashes = [
+    ...(activeBot?.avatar?.hash ? [activeBot.avatar.hash] : []),
+    ...(activeGroup?.avatar?.hash ? [activeGroup.avatar.hash] : []),
+    ...activeGroupMembers.map((m) => m.avatar?.hash),
+  ]
+  const resolveAvatar = useAvatarResolver(avatarHashes)
+
+  const [renaming, setRenaming] = useState(false)
+  const [titleDraft, setTitleDraft] = useState(sessionTitle)
+  const [splitMenuOpen, setSplitMenuOpen] = useState(false)
+  const [splitMenuPos, setSplitMenuPos] = useState<CSSProperties | null>(null)
+  const splitTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const splitPopRef = useRef<HTMLDivElement | null>(null)
+
+  useLayoutEffect(() => {
+    if (!splitMenuOpen) return
+    const update = () => setSplitMenuPos(computeDownwardPopoverStyle(splitTriggerRef.current, 200, true))
+    update()
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [splitMenuOpen])
+
+  useEffect(() => {
+    if (!splitMenuOpen) return
+    const onDown = (e: MouseEvent) => {
+      const node = e.target as Node
+      if (splitTriggerRef.current?.contains(node) || splitPopRef.current?.contains(node)) return
+      setSplitMenuOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSplitMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [splitMenuOpen])
+
+  const commitRename = async () => {
+    const trimmed = titleDraft.trim()
+    setRenaming(false)
+    if (sessionId && trimmed && trimmed !== sessionTitle) {
+      await updateSessionMeta(sessionId, { title: trimmed })
+    }
+  }
+
+  const paneCount = paneCountForLayout(splitLayout)
+  const isSplitActive = paneCount > 1
+  const SplitIcon = splitLayout === '1x3' ? Columns3 : splitLayout === '2x2' ? LayoutGrid : Columns2
+
+  return (
+    <header
+      data-slot="chat-header"
+      className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page px-4 select-none"
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        {activeGroup ? (
+          <GroupAvatar
+            name={activeGroup.display_name}
+            members={activeGroupMembers.map((m) => ({
+              id: m.bot_id,
+              name: m.display_name,
+              colorToken: m.color_token,
+              customAvatar: resolveAvatar('bot', m.bot_id, m.avatar?.hash),
+            }))}
+            customAvatar={resolveAvatar('group', activeGroup.group_id, activeGroup.avatar?.hash)}
+            variant="list"
+            cutoutBg="page"
+            isStreaming={isStreaming}
+          />
+        ) : activeBot ? (
+          <BotAvatarWithPresence
+            id={activeBot.bot_id}
+            name={activeBot.display_name}
+            colorToken={activeBot.color_token}
+            customAvatar={resolveAvatar('bot', activeBot.bot_id, activeBot.avatar?.hash)}
+            status={isStreaming ? 'working' : 'idle'}
+            variant="list"
+            cutoutBg="page"
+          />
+        ) : null}
+
+        {sessionId &&
+          (renaming ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void commitRename()
+              }}
+              className="flex items-center"
+            >
+              <Input
+                autoFocus
+                data-chat-title-input
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={() => void commitRename()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setRenaming(false)
+                }}
+                aria-label={t('chat.renameSession')}
+                className="h-6 w-44 text-[12.5px]"
+              />
+            </form>
+          ) : (
+            <button
+              type="button"
+              data-chat-title-btn
+              title={t('chat.renameSession')}
+              onClick={() => {
+                setTitleDraft(sessionTitle)
+                setRenaming(true)
+              }}
+              className="group/title hx-focus inline-flex max-w-[200px] cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover"
+            >
+              <span className="truncate">{sessionTitle}</span>
+              <Pencil className="size-3 shrink-0 text-ink-3 opacity-0 transition-opacity group-hover/title:opacity-100" />
+            </button>
+          ))}
+
+        <ChatTargetPopover
+          open={openPopover === 'target'}
+          isColdStart={isColdStart}
+          target={target}
+          targetName={targetName}
+          onOpenChange={(open) => onOpenPopoverChange(open ? 'target' : openPopover === 'target' ? null : openPopover)}
+          onCloseAutoFocus={onPopoverCloseAutoFocus}
+          onPickTarget={onPickTarget}
+        />
+
+        <ChatWorkspacePopover
+          open={openPopover === 'workspace'}
+          sessionId={sessionId}
+          workspace={workspace}
+          trustedWorkspaces={trustedWorkspaces}
+          isTauriMode={isTauriMode}
+          onOpenChange={(open) =>
+            onOpenPopoverChange(open ? 'workspace' : openPopover === 'workspace' ? null : openPopover)
+          }
+          onCloseAutoFocus={onPopoverCloseAutoFocus}
+        />
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5">
+        {activeGroup && sessionId && <GroupChatHeaderControls group={activeGroup} sessionId={sessionId} />}
+
+        <button
+          ref={splitTriggerRef}
+          type="button"
+          data-split-pane-btn
+          aria-haspopup="menu"
+          aria-expanded={splitMenuOpen}
+          aria-label={t('chat.splitLayout')}
+          title={`${t('chat.splitLayout')}${isSplitActive ? ` (${paneCount})` : ''}`}
+          onClick={() => setSplitMenuOpen((v) => !v)}
+          className={[
+            'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
+            isSplitActive || splitMenuOpen
+              ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
+              : 'text-ink-2 hover:bg-hover hover:text-ink',
+          ].join(' ')}
+        >
+          <SplitIcon className="size-3.5" />
+        </button>
+
+        <button
+          type="button"
+          data-workbench-toggle-btn
+          aria-label={t('workbench.toggleRight')}
+          title={`${t('workbench.toggleRight')} · ${formatBinding(bindingFor('toggleBrowserSidecar'))}`}
+          onClick={toggleBrowserSidecar}
+          className={[
+            'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
+            sidecarOpen
+              ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
+              : 'text-ink-2 hover:bg-hover hover:text-ink',
+          ].join(' ')}
+        >
+          {sidecarOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
+        </button>
+      </div>
+
+      {splitMenuOpen &&
+        splitMenuPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={splitPopRef}
+            style={splitMenuPos}
+            role="menu"
+            data-slot="split-layout-menu"
+            aria-label={t('chat.splitLayout')}
+            className="hx-reveal z-[80] rounded-[var(--r-card)] bg-surface p-1.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
+          >
+            <div className="mb-1 flex items-center justify-between px-2 py-0.5 text-[10.5px] font-semibold text-ink-3">
+              <span>{t('chat.splitLayout')}</span>
+              <span className="font-mono tabular-nums">{paneCount}</span>
+            </div>
+            <div className="flex flex-col gap-0.5">
+              {SPLIT_OPTIONS.map((opt) => {
+                const OptIcon = opt.icon
+                const selected = splitLayout === opt.id
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    data-split-option={opt.id}
+                    onClick={() => {
+                      setSplitLayout(opt.id)
+                      setSplitMenuOpen(false)
+                    }}
+                    className={[
+                      'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] transition-colors',
+                      selected ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                    ].join(' ')}
+                  >
+                    <span className="flex items-center gap-2">
+                      <OptIcon className="size-3.5 shrink-0 text-ink-3" />
+                      <span>{t(opt.labelKey)}</span>
+                    </span>
+                    {selected && <Check className="size-3.5 text-ink" />}
+                  </button>
+                )
+              })}
+            </div>
+          </div>,
+          document.body,
+        )}
+    </header>
+  )
+}

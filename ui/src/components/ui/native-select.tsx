@@ -23,7 +23,7 @@ export interface StyledSelectProps
   value?: string
   options?: StyledSelectOption[]
   onValueChange?: (value: string) => void
-  /** Legacy-compatible change callback for NativeSelect callers. */
+  /** Optional change event callback compatible with controlled inputs. */
   onChange?: (event: { target: { value: string }; currentTarget: { value: string } }) => void
   placeholder?: string
   size?: 'xs' | 'sm' | 'md'
@@ -389,9 +389,4 @@ export function StyledSelect({
         )}
     </>
   )
-}
-
-/** Drop-in zero-native-select replacement for legacy NativeSelect imports. */
-export function NativeSelect(props: StyledSelectProps) {
-  return <StyledSelect {...props} />
 }

@@ -281,7 +281,7 @@ export default function IdeEditorPane() {
         <div
           role="alert"
           data-ide-conflict-banner
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-orange-tint px-3 py-2 text-[12px] text-orange-ink"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-line border-l-2 border-l-[var(--orange)] bg-inset px-3 py-2 text-[12px] text-ink"
         >
           <span>{conflictMsg}</span>
           <div className="flex items-center gap-1.5">
@@ -326,7 +326,7 @@ export default function IdeEditorPane() {
                 <span className="truncate">{ideActivePath}</span>
                 <div className="flex items-center gap-2">
                   {ideLoadingPath === ideActivePath && <Badge variant="neutral">{t('ide.loading')}</Badge>}
-                  {isTruncated && <Badge variant="warn">{t('ide.truncatedReadonly')}</Badge>}
+                  {isTruncated && <Badge variant="neutral">{t('ide.truncatedReadonly')}</Badge>}
                   {isVirtual && <Badge variant="neutral">{t('ide.previewOnly')}</Badge>}
                 </div>
               </div>

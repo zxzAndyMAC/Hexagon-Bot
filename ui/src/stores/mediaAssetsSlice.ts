@@ -139,9 +139,19 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
     previewBlobUrlsByHash: {},
     activeMediaBatchId: null,
     avatarBusy: false,
+    rejectedAttachmentsBySession: {},
 
     setActiveMediaBatchId: (batchId) => {
       set({ activeMediaBatchId: batchId } as Partial<T>)
+    },
+
+    dismissRejectedAttachment: (sessionId, id) => {
+      set((s) => ({
+        rejectedAttachmentsBySession: {
+          ...s.rejectedAttachmentsBySession,
+          [sessionId]: (s.rejectedAttachmentsBySession[sessionId] ?? []).filter((r) => r.id !== id),
+        },
+      }) as Partial<T>)
     },
 
     cancelActiveMediaBatch: async () => {
@@ -449,6 +459,20 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
       set({ activeMediaBatchId: null } as Partial<T>)
       if (batch.rejected.length > 0) {
         const first = batch.rejected[0]
+        const targetSid = batch.session_id ?? get().activeSessionId
+        if (targetSid) {
+          const notices = batch.rejected.map((r, idx) => ({
+            id: `rej-${Date.now()}-${idx}-${r.index}`,
+            code: r.code,
+            message: r.message || i18n.t('attachments.rejectedSingle', { code: r.code }),
+          }))
+          set((s) => ({
+            rejectedAttachmentsBySession: {
+              ...s.rejectedAttachmentsBySession,
+              [targetSid]: [...(s.rejectedAttachmentsBySession[targetSid] ?? []), ...notices].slice(-6),
+            },
+          }) as Partial<T>)
+        }
         get().pushToast({
           tone: 'info',
           text:

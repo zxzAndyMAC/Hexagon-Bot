@@ -143,9 +143,15 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
           host_approval_receipt_id: null,
         }
         const needsNative = Boolean(entry.requires_host_approval_receipt || liveEntry.requires_host_approval_receipt)
-        const res = needsNative
-          ? await requireNativeCommand(client, 'resolve_needs_you')(req)
-          : await client.command(req)
+        if (needsNative) get().beginNativePrompt()
+        let res
+        try {
+          res = needsNative
+            ? await requireNativeCommand(client, 'resolve_needs_you')(req)
+            : await client.command(req)
+        } finally {
+          if (needsNative) get().endNativePrompt()
+        }
         set({ resolvingNeedsYouId: null } as Partial<T>)
         if (res.op === 'needs_you_resolved') {
           set((s) => ({ needsYouEntries: s.needsYouEntries.filter((e) => e.item_id !== entry.item_id) }) as Partial<T>)
@@ -191,9 +197,15 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
           ),
         )
         // Strict single-channel fail-closed dispatch: NEVER fall back to client.command when native routing is required.
-        const res = needsNative
-          ? await requireNativeCommand(client, 'resolve_tool_approval')(req)
-          : await client.command(req)
+        if (needsNative) get().beginNativePrompt()
+        let res
+        try {
+          res = needsNative
+            ? await requireNativeCommand(client, 'resolve_tool_approval')(req)
+            : await client.command(req)
+        } finally {
+          if (needsNative) get().endNativePrompt()
+        }
         set({ resolvingToolApprovalId: null } as Partial<T>)
         if (res.op === 'tool_approval_resolved') {
           set((s) => ({

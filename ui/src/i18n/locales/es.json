@@ -232,7 +232,17 @@
     "compactedToast": "Contexto compactado ({{before}} → {{after}} tokens)",
     "quickReply": "Responder citando",
     "replyingTo": "Respondiendo a {{author}}",
-    "queuedRelayFailed": "No se pudo enviar el mensaje en cola y volvió al inicio de la cola."
+    "queuedRelayFailed": "No se pudo enviar el mensaje en cola y volvió al inicio de la cola.",
+    "configureEnginesCta": "Configurar motores →",
+    "exploredFilesCount": "{{count}} archivos explorados",
+    "exploredFilesCountOne": "1 archivo explorado",
+    "exploringFilesRunning": "Explorando {{count}} archivos…",
+    "exploringFilesRunningOne": "Explorando 1 archivo…",
+    "noEngineReadyHint": "Aún no hay ningún motor listo configurado.",
+    "renameSession": "Renombrar sesión",
+    "splitFocusPrimary": "Fijar como principal",
+    "splitLayout": "Vista dividida",
+    "splitSelectSession": "Seleccionar sesión"
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",
@@ -354,7 +364,12 @@
     "removeMemberAria": "Quitar a {{name}}",
     "searchAddMemberPlaceholder": "Buscar Bots para añadir…",
     "memoryDedupeButton": "Deduplicar",
-    "memoryDedupedToast": "Se eliminaron {{count}} entradas de memoria duplicadas"
+    "memoryDedupedToast": "Se eliminaron {{count}} entradas de memoria duplicadas",
+    "tabSoul": "Identidad y Soul",
+    "tabChain": "Cadena de motores",
+    "tabCapabilities": "Capacidades",
+    "tabPatrol": "Patrulla y auto",
+    "tabMemory": "Memoria"
   },
   "engines": {
     "sectionBackends": "Detección y configuración de motores",
@@ -803,7 +818,8 @@
     "readOnlyNoSource": "La descarga automática no está configurada en esta versión.",
     "appSafeRestoreHint": "Los puntos de restauración protegen tus sesiones al actualizar.",
     "startedToast": "Actualización confirmada e iniciada",
-    "viewDetails": "Ver detalles en Ajustes"
+    "viewDetails": "Ver detalles en Ajustes",
+    "applyAndRestart": "Reiniciar y aplicar"
   },
   "errors": {
     "sharedCheckoutProtected": "Esta copia de trabajo principal está protegida y no puede reclamarse. Selecciona una rama de árbol gestionado.",
@@ -892,7 +908,8 @@
     "disconnect": "Desconectar",
     "notConnected": "No conectado",
     "connectedToast": "{{name}} conectado",
-    "disconnectedToast": "Conector desconectado"
+    "disconnectedToast": "Conector desconectado",
+    "empty": "No hay conectores ni servidores MCP montados."
   },
   "contextWindow": {
     "title": "Ventana de contexto",
@@ -976,7 +993,8 @@
     "modeAlways": "Siempre activo",
     "descOff": "Permite la suspensión normal del sistema.",
     "descAuto": "Evita la suspensión solo mientras hay turnos activos.",
-    "descAlways": "Mantiene el equipo despierto hasta apagarlo."
+    "descAlways": "Mantiene el equipo despierto hasta apagarlo.",
+    "tooltipNote": "Evita el reposo automático mientras Hexagon está activo."
   },
   "needsYou": {
     "title": "Requiere tu atención",
@@ -1038,7 +1056,10 @@
     "namePlaceholder": "Nombre del proyecto",
     "rulesPlaceholder": "Reglas del proyecto (Markdown)…",
     "addedToast": "Proyecto {{name}} añadido",
-    "removedToast": "Proyecto eliminado de la lista"
+    "removedToast": "Proyecto eliminado de la lista",
+    "searchPlaceholder": "Buscar proyectos…",
+    "sessionsCount": "{{count}} sesiones",
+    "worktreesCount": "{{count}} worktrees"
   },
   "providers": {
     "configuredTitle": "Servicios configurados ({{count}})",
@@ -1084,7 +1105,8 @@
       "authoritative": "Real",
       "local_ledger": "Registro local",
       "estimated": "Estimado"
-    }
+    },
+    "adjustGuardrail": "Ajustar límite →"
   },
   "reasoning": {
     "openaiTitle": "Esfuerzo de razonamiento",
@@ -1229,5 +1251,12 @@
     "mcpOutput": "Salida",
     "rejectBtn": "Rechazar",
     "rejected": "Rechazado"
+  },
+  "shell": {
+    "nativePromptWaiting": "Esperando confirmación del sistema…",
+    "reconnectingDaemon": "Reconectando al servicio Hexagon…",
+    "restoredSessionsNotice": "Reconectado · {{count}} sesiones restauradas",
+    "retryNow": "Reintentar ahora",
+    "waitingSystemConfirm": "Esperando confirmación…"
   }
 }

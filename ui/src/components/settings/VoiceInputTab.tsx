@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { Cloud, Cpu, Mic } from 'lucide-react'
 import { useAppStore, type VoiceConfig } from '@/store'
 import { SelectableOptionCard } from '@/components/ui/SelectableOptionCard'
-import { NativeSelect } from '@/components/ui/native-select'
+import { StyledSelect } from '@/components/ui/native-select'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Badge } from '@/components/ui/badge'
@@ -93,27 +93,28 @@ export function VoiceInputTab() {
       </section>
 
       {/* Recognition Language, Hotwords & AI Polish */}
-      <section className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]">
+      <section className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="text-[12.5px] font-medium text-ink">{t('voice.languageLabel')}</div>
             <div className="text-[11.5px] text-ink-3">{t('voice.languageDesc')}</div>
           </div>
           <div className="w-[170px]">
-            <NativeSelect
+            <StyledSelect
               aria-label={t('voice.languageLabel')}
+              size="sm"
               value={voiceConfig.languageHint}
-              onChange={(e) =>
-                updateVoiceConfig({ languageHint: e.target.value as VoiceConfig['languageHint'] })
+              onValueChange={(v) =>
+                updateVoiceConfig({ languageHint: v as VoiceConfig['languageHint'] })
               }
-              className="h-8 px-2.5 text-[12px]"
-            >
-              <option value="auto">{t('voice.langAuto')}</option>
-              <option value="zh-en">{t('voice.langZhEn')}</option>
-              <option value="zh-CN">{t('voice.langZh')}</option>
-              <option value="en">{t('voice.langEn')}</option>
-              <option value="ja">{t('voice.langJa')}</option>
-            </NativeSelect>
+              options={[
+                { value: 'auto', label: t('voice.langAuto') },
+                { value: 'zh-en', label: t('voice.langZhEn') },
+                { value: 'zh-CN', label: t('voice.langZh') },
+                { value: 'en', label: t('voice.langEn') },
+                { value: 'ja', label: t('voice.langJa') },
+              ]}
+            />
           </div>
         </div>
 

@@ -1,7 +1,10 @@
 // Wave 3 Thin Three-Pane AppShell Assembler (D28-D39 + D40 <= 320 lines).
+// P0-1: Removed floating absolute-positioned workbench toggle; ChatHeader owns the 44px top bar in Chat view,
+// and non-chat views render a clean non-floating 44px view bar so nothing ever collides with content or CUA pill.
+// P1-5: NeedsYou nav item shows a 6px bg-orange micro-dot when unresolved items exist.
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { BellDot, FolderGit2 } from 'lucide-react'
+import { BellDot, FolderGit2, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import { useAppStore, type MainView } from '@/store'
 import { bindingFor, formatBinding } from '@/keymap'
 import {
@@ -15,14 +18,15 @@ import { Icon, type IconName } from '@/components/Icon'
 import { HexagonLogo } from '@/components/ui/HexagonLogo'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
-import { Badge } from '@/components/ui/badge'
 import { ResizeHandle } from '@/components/ui/resize-handle'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { CuaStatusCapsule } from '@/components/views/CuaStatusCapsule'
 import { ScmHookApprovalDialog } from '@/components/views/WorktreeGitHubPanel'
 import { CommandPalette } from './CommandPalette'
+import { ConnectionStatusBanner } from './ConnectionStatusBanner'
 import { GlobalSettingsDialog } from './GlobalSettingsDialog'
+import { NativePromptBanner } from './NativePromptBanner'
 import { PtyDrawer } from './PtyDrawer'
 import { RightWorkbench } from './RightWorkbench'
 import { UpdateCenterPopover } from './UpdateCenterPopover'
@@ -67,6 +71,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const effectiveSidebarW = sidebarCollapsed ? SIDEBAR_COLLAPSED_WIDTH : sidebarWidth
   const sidecarMax =
     typeof window !== 'undefined' ? Math.max(SIDECAR_MIN_WIDTH + 80, Math.round(window.innerWidth * 0.62)) : 780
+  const activeNavMeta = PRIMARY_NAV.find((n) => n.id === activeView)
 
   return (
     <div
@@ -86,7 +91,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         <div
           data-slot="sidebar-brand-row"
-          className={sidebarCollapsed ? 'flex shrink-0 flex-col items-center gap-1.5 px-2 pb-1.5' : 'flex h-10 shrink-0 items-center gap-1.5 px-2.5'}
+          className={sidebarCollapsed ? 'flex shrink-0 flex-col items-center gap-1.5 px-2 pb-1.5' : 'flex h-11 shrink-0 items-center gap-1.5 px-2.5'}
         >
           <span className="grid size-7 shrink-0 place-items-center rounded-[var(--r-sm)] bg-ink text-page" aria-hidden>
             <HexagonLogo size={15} />
@@ -110,7 +115,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           ) : (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button size="sm" className="w-full justify-between" data-new-chat-btn onClick={() => void createNewSession()}>
+                <Button size="sm" variant="ink" className="w-full justify-between" data-new-chat-btn onClick={() => void createNewSession()}>
                   <span className="inline-flex items-center gap-1.5">
                     <Icon name="plus" size={14} />
                     {t('sidebar.newChat')}
@@ -129,11 +134,21 @@ export function AppShell({ children }: { children: ReactNode }) {
           {PRIMARY_NAV.map((item) => {
             const active = activeView === item.id
             const count = item.id === 'needs-you' ? needsYouCount : item.id === 'projects' ? projectsCount : 0
+            const showNeedsYouDot = item.id === 'needs-you' && needsYouCount > 0
             if (sidebarCollapsed) {
               return (
-                <IconButton key={item.id} label={t(item.labelKey)} action={item.action} on={active} data-nav-view={item.id} onClick={() => setActiveView(item.id)} className="mx-auto flex">
-                  {item.id === 'needs-you' ? <BellDot className="size-4" /> : item.id === 'projects' ? <FolderGit2 className="size-4" /> : <Icon name={item.icon} size={16} />}
-                </IconButton>
+                <div key={item.id} className="relative mx-auto">
+                  <IconButton label={t(item.labelKey)} action={item.action} on={active} data-nav-view={item.id} onClick={() => setActiveView(item.id)} className="flex">
+                    {item.id === 'needs-you' ? <BellDot className="size-4" /> : item.id === 'projects' ? <FolderGit2 className="size-4" /> : <Icon name={item.icon} size={16} />}
+                  </IconButton>
+                  {showNeedsYouDot && (
+                    <span
+                      data-needs-you-nav-dot
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-orange"
+                    />
+                  )}
+                </div>
               )
             }
             return (
@@ -151,6 +166,13 @@ export function AppShell({ children }: { children: ReactNode }) {
               >
                 {item.id === 'needs-you' ? <BellDot className="size-[15px] shrink-0" /> : item.id === 'projects' ? <FolderGit2 className="size-[15px] shrink-0" /> : <Icon name={item.icon} size={15} />}
                 <span className="min-w-0 flex-1 truncate text-left">{t(item.labelKey)}</span>
+                {showNeedsYouDot && (
+                  <span
+                    data-needs-you-nav-dot
+                    aria-hidden="true"
+                    className="size-1.5 shrink-0 rounded-full bg-orange"
+                  />
+                )}
                 {count > 0 && (
                   <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-inset px-1 font-mono text-[10px] font-medium tabular-nums text-ink-2 ring-1 ring-line">
                     {count}
@@ -208,20 +230,50 @@ export function AppShell({ children }: { children: ReactNode }) {
           className="relative flex h-full min-w-[480px] flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
           style={{ ['--col-w' as string]: sidecarOpen ? '560px' : '720px' }}
         >
-          {/* Far-Right Icon-Only Right Workbench Toggle (D30-2 & D30-3) */}
-          <div data-slot="workspace-top-right-controls" className="pointer-events-auto absolute top-2 right-3 z-[18] flex items-center gap-1">
-            <IconButton label={t('workbench.toggleRight')} action="toggleBrowserSidecar" size="sm" on={sidecarOpen} data-workbench-toggle-btn onClick={toggleBrowserSidecar}>
-              <Icon name={sidecarOpen ? 'panel-right-open' : 'panel-right'} size={15} />
-            </IconButton>
-          </div>
+          {/* Non-floating 44px bar for non-chat views (Chat view owns its unified 44px ChatHeader) */}
+          {activeView !== 'chat' && (
+            <div
+              data-slot="view-header-bar"
+              className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page px-4"
+            >
+              <span className="truncate text-[13px] font-medium text-ink-2">
+                {activeNavMeta ? t(activeNavMeta.labelKey) : t('app.name')}
+              </span>
+              <button
+                type="button"
+                data-workbench-toggle-btn
+                aria-label={t('workbench.toggleRight')}
+                title={`${t('workbench.toggleRight')} · ${formatBinding(bindingFor('toggleBrowserSidecar'))}`}
+                onClick={toggleBrowserSidecar}
+                className={[
+                  'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
+                  sidecarOpen
+                    ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
+                    : 'text-ink-2 hover:bg-hover hover:text-ink',
+                ].join(' ')}
+              >
+                {sidecarOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
+              </button>
+            </div>
+          )}
+
+          <ConnectionStatusBanner />
+          <NativePromptBanner />
 
           {unresolvedCheckpoints.length > 0 && (
-            <div role="region" aria-label={t('recovery.bannerTitle')} data-slot="recovery-banner" className="shrink-0 border-b border-line bg-orange-tint px-4 py-2.5 text-[12px] text-ink">
+            <div
+              role="region"
+              aria-label={t('recovery.bannerTitle')}
+              data-slot="recovery-banner"
+              className="shrink-0 border-b border-line border-l-2 border-l-[var(--orange)] bg-inset px-4 py-2.5 text-[12px] text-ink"
+            >
               <div className="mx-auto flex w-full max-w-[960px] flex-col gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Icon name="warn" size={14} className="shrink-0 text-orange" />
-                  <span className="font-medium text-orange-ink">{t('recovery.bannerTitle')}</span>
-                  <Badge variant="warn">{t('recovery.bannerCount', { count: unresolvedCheckpoints.length })}</Badge>
+                  <span className="size-1.5 shrink-0 rounded-full bg-orange" aria-hidden="true" />
+                  <span className="font-medium text-ink">{t('recovery.bannerTitle')}</span>
+                  <span className="inline-flex items-center rounded-full bg-surface px-2 py-0.5 font-mono text-[11px] font-medium text-ink-2 ring-1 ring-line">
+                    {t('recovery.bannerCount', { count: unresolvedCheckpoints.length })}
+                  </span>
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {unresolvedCheckpoints.map((entry) => {
@@ -234,7 +286,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                           ? t('recovery.bannerHalted')
                           : t('recovery.bannerUnknownWrite')
                     return (
-                      <div key={key} data-recovery-checkpoint={entry.command_id} className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-surface px-3 py-2 shadow-[var(--shadow-xs)]">
+                      <div key={key} data-recovery-checkpoint={entry.command_id} className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-surface px-3 py-2 shadow-[var(--shadow-card)]">
                         <div className="min-w-0 flex-1">
                           <div className="font-medium text-ink">{entry.summary}</div>
                           <div className="text-[11.5px] text-ink-2">{reasonText}</div>
@@ -256,7 +308,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           )}
 
           {!sidecarOpen && (
-            <div className="pointer-events-none absolute top-11 right-4 z-[19] max-w-[min(520px,calc(100%-32px))]">
+            <div className="pointer-events-none absolute top-12 right-4 z-[19] max-w-[min(520px,calc(100%-32px))]">
               <CuaStatusCapsule />
             </div>
           )}

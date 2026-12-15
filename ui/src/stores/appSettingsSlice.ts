@@ -100,6 +100,7 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
       // B4 fail-closed: pass null until authoritative settings have loaded so >= L2 / spend_guardrails route native.
       const needsNative = shouldRouteAppSettingsNative(state.appSettingsLoaded ? state.appSettings : null, patch)
       set({ appSettingsSaving: true } as Partial<T>)
+      if (needsNative) get().beginNativePrompt()
       try {
         const req = {
           op: 'update_app_settings' as const,
@@ -130,6 +131,8 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
           void get().refreshAppSettings()
         }
         return null
+      } finally {
+        if (needsNative) get().endNativePrompt()
       }
     },
 
@@ -173,6 +176,7 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
     requestSystemPermission: async (kind: SystemPermissionKind) => {
       const client = get().client
       if (!client.requestSystemPermission) return null
+      get().beginNativePrompt()
       try {
         const updated = await client.requestSystemPermission(kind)
         set((s) => ({
@@ -184,6 +188,8 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         notifyErr(err)
         return null
+      } finally {
+        get().endNativePrompt()
       }
     },
 

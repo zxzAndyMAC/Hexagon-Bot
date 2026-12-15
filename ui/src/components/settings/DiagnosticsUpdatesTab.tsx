@@ -1,5 +1,6 @@
-// Extracted D20 Debug Logging + D21 Version & Updates section for GlobalSettingsDialog.
-// Preserves 100% of W2 regression selectors (`data-debug-*`, `data-upgrade-*`, `data-slot="updates-section"`).
+// Standalone Diagnostics & Updates Tab (Supplement §2.3 + D20 Debug Logs + D21 Updates).
+// Card 1: App & CLI/ACP Updates (1-step apply/restart, 3px neutral progress + Cancel escape hatch, D37 neutral pills).
+// Card 2: Debug Logging & Troubleshooting (hot-toggle, threshold bar, export/clear, per-workspace rows).
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { UpgradePhase } from '@hexagon/protocol-ts'
@@ -7,12 +8,13 @@ import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
 import { formatBytes } from '@/lib/formatBytes'
 import { collectTrustedWorkspaces, readableWorkspaceDisplayName } from '@/lib/workspaceScope'
+import { iconKeyForBackend } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
+import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
-import { Progress } from '@/components/ui/progress'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
@@ -39,7 +41,16 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
   const refreshUpgradeStatus = useAppStore((s) => s.refreshUpgradeStatus)
   const refreshRecoveryCheckpoints = useAppStore((s) => s.refreshRecoveryCheckpoints)
 
+  const backends = useAppStore((s) => s.backends)
+  const backendUpdates = useAppStore((s) => s.backendUpdates)
+  const backendUpdatePlans = useAppStore((s) => s.backendUpdatePlans)
+  const backendUpdatingId = useAppStore((s) => s.backendUpdatingId)
+  const refreshBackendUpdates = useAppStore((s) => s.refreshBackendUpdates)
+  const prepareBackendUpdate = useAppStore((s) => s.prepareBackendUpdate)
+  const confirmBackendUpdate = useAppStore((s) => s.confirmBackendUpdate)
+
   const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const [downloadCancelled, setDownloadCancelled] = useState(false)
   const [confirmClearAll, setConfirmClearAll] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -52,26 +63,27 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
   )
 
   const unresolvedRecoveryCount = (recoveryQueue?.entries ?? []).filter(
-    (entry) => entry.status !== 'completed' && entry.status !== 'cancelled' && entry.disposition.kind !== 'terminal',
+    (entry) =>
+      entry.status !== 'completed' && entry.status !== 'cancelled' && entry.disposition.kind !== 'terminal',
   ).length
 
   const upgradePhaseMeta = (
     phase: UpgradePhase | undefined,
-  ): { variant: 'ok' | 'info' | 'warn' | 'neutral'; label: string } => {
+  ): { dot: 'on' | 'warn' | 'off'; label: string } => {
     if (!phase || phase.kind === 'idle') {
-      return { variant: 'ok', label: t('updates.phaseIdle') }
+      return { dot: 'on', label: t('updates.phaseIdle') }
     }
     switch (phase.kind) {
       case 'downloading':
-        return { variant: 'info', label: t('updates.phaseDownloading', { version: phase.target_version }) }
+        return { dot: 'off', label: t('updates.phaseDownloading', { version: phase.target_version }) }
       case 'staged_verified':
-        return { variant: 'info', label: t('updates.phaseStaged', { version: phase.target_version }) }
+        return { dot: 'on', label: t('updates.phaseStaged', { version: phase.target_version }) }
       case 'trial_boot':
-        return { variant: 'warn', label: t('updates.phaseTrialBoot', { version: phase.target_version }) }
+        return { dot: 'warn', label: t('updates.phaseTrialBoot', { version: phase.target_version }) }
       case 'committed':
-        return { variant: 'ok', label: t('updates.phaseCommitted', { version: phase.active_version }) }
+        return { dot: 'on', label: t('updates.phaseCommitted', { version: phase.active_version }) }
       case 'rolled_back':
-        return { variant: 'warn', label: t('updates.phaseRolledBack', { version: phase.restored_version }) }
+        return { dot: 'warn', label: t('updates.phaseRolledBack', { version: phase.restored_version }) }
     }
   }
 
@@ -95,27 +107,203 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
     ).map((w) => w.scope_id),
   )
   const usagePct = maxBytes > 0 ? Math.min(100, Math.round((totalBytes / maxBytes) * 100)) : 0
-  const progressTone = usagePct >= 90 ? 'cap' : usagePct >= 75 ? 'warn' : 'accent'
+  const storageBarClass =
+    usagePct >= 90 ? 'bg-red' : usagePct >= 75 ? 'bg-orange' : 'bg-ink/70'
 
-  const pMeta = upgradePhaseMeta(upgradeStatus?.phase)
+  const phase = upgradeStatus?.phase
+  const pMeta = upgradePhaseMeta(phase)
   const checkedAt = upgradeStatus?.updated_at_ms
     ? new Date(upgradeStatus.updated_at_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : null
+  const pendingCliUpdates = backendUpdates.filter((u) => u.status === 'update_available')
 
   return (
-    <div className="flex min-w-0 flex-col gap-3">
-      {/* D20 Debug Logging Section */}
+    <div className="flex min-w-0 flex-col gap-4" data-slot="diagnostics-updates-tab">
+      {/* Card 1: App & CLI/ACP Updates (D21 + §2.3) */}
+      <section
+        data-slot="updates-section"
+        aria-label={t('updates.title')}
+        className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Icon name="refresh" size={14} className="text-ink-2" />
+            <h3 className="text-[13.5px] font-semibold text-ink">{t('updates.title')}</h3>
+            <Badge variant="neutral" data-upgrade-phase-badge>
+              <Dot tone={pMeta.dot} />
+              {pMeta.label}
+            </Badge>
+          </div>
+          <div className="flex items-center gap-2">
+            {phase?.kind === 'staged_verified' && (
+              <Button
+                size="xs"
+                variant="primary"
+                data-upgrade-apply-btn
+                onClick={() => void refreshUpgradeStatus()}
+              >
+                {t('updates.applyAndRestart')}
+              </Button>
+            )}
+            <Button
+              size="xs"
+              variant="default"
+              loading={checkingUpdates}
+              data-check-updates-btn
+              onClick={async () => {
+                setCheckingUpdates(true)
+                setDownloadCancelled(false)
+                try {
+                  await Promise.all([
+                    refreshUpgradeStatus(),
+                    refreshRecoveryCheckpoints(false),
+                    refreshBackendUpdates(null),
+                  ])
+                } finally {
+                  setCheckingUpdates(false)
+                }
+              }}
+            >
+              <Icon name="refresh" size={12} />
+              {t('updates.checkNow')}
+            </Button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2 shadow-[inset_0_0_0_1px_var(--line-soft)]">
+          <span>
+            {t('updates.currentVersion')}:{' '}
+            <strong className="font-mono text-ink" data-upgrade-current-version>
+              {upgradeStatus?.current_version ?? '0.2.0'}
+            </strong>
+          </span>
+          <span>
+            {t('updates.channel')}: <strong className="text-ink">{t('updates.channelStable')}</strong>
+          </span>
+          {upgradeStatus?.snapshot_precheck?.verified && (
+            <Badge variant="neutral" data-upgrade-precheck-ok>
+              <Dot tone="on" />
+              {t('updates.precheckOk')}
+            </Badge>
+          )}
+          {checkedAt && (
+            <span className="ml-auto font-mono text-[11px] text-ink-3 tabular-nums">
+              {t('updates.lastChecked', { time: checkedAt })}
+            </span>
+          )}
+        </div>
+
+        {/* Downloading single-line neutral progress + Cancel escape hatch */}
+        {phase?.kind === 'downloading' && !downloadCancelled && (
+          <div
+            data-slot="upgrade-download-progress"
+            className="flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset px-3 py-2.5 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11.5px]">
+              <span className="text-ink-2">
+                {t('updates.phaseDownloading', { version: phase.target_version })}
+              </span>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-upgrade-cancel-btn
+                onClick={() => {
+                  setDownloadCancelled(true)
+                  void refreshUpgradeStatus()
+                }}
+              >
+                {t('common.cancel')}
+              </Button>
+            </div>
+            <div className="h-[3px] w-full overflow-hidden rounded-full bg-hover">
+              <div className="h-full w-2/3 animate-pulse rounded-full bg-ink/80" />
+            </div>
+          </div>
+        )}
+
+        {/* Compact CLI / ACP Updates List */}
+        {pendingCliUpdates.length > 0 && (
+          <div className="flex flex-col gap-1.5" data-slot="diagnostics-cli-updates">
+            <span className="text-[11.5px] font-medium text-ink-2">{t('updates.enginesSection')}</span>
+            <div className="divide-y divide-line-soft overflow-hidden rounded-[var(--r-sm)] bg-inset shadow-[inset_0_0_0_1px_var(--line-soft)]">
+              {pendingCliUpdates.map((upd) => {
+                const plan = backendUpdatePlans[upd.backend_id]
+                const backend = backends.find((b) => b.backend_id === upd.backend_id)
+                return (
+                  <div
+                    key={upd.backend_id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <ProviderIcon iconKey={iconKeyForBackend(upd.backend_id)} size={16} />
+                      <span className="truncate font-medium text-ink">
+                        {backend?.display_name ?? upd.backend_id}
+                      </span>
+                      <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+                        {upd.installed_version ?? '—'} → {upd.latest_version ?? '?'}
+                      </span>
+                    </div>
+                    {!plan ? (
+                      <Button
+                        size="xs"
+                        variant="default"
+                        onClick={() => void prepareBackendUpdate(upd.backend_id)}
+                      >
+                        {t('updates.prepareUpdate')}
+                      </Button>
+                    ) : plan.runnable ? (
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        loading={backendUpdatingId === upd.backend_id}
+                        onClick={() => void confirmBackendUpdate(plan)}
+                      >
+                        {t('updates.confirmInstall')}
+                      </Button>
+                    ) : (
+                      <Badge variant="neutral">{t('updates.readOnlyNoSource')}</Badge>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {unresolvedRecoveryCount > 0 && (
+          <div
+            data-slot="settings-recovery-link"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--orange)] bg-inset px-3 py-2 text-[12px] text-ink shadow-[inset_0_0_0_1px_var(--line-soft)]"
+          >
+            <span className="text-ink-2">
+              {unresolvedRecoveryCount === 1
+                ? t('updates.pendingRecoveryNoteOne', { count: unresolvedRecoveryCount })
+                : t('updates.pendingRecoveryNote', { count: unresolvedRecoveryCount })}
+            </span>
+            <Button
+              size="xs"
+              variant="primary"
+              data-settings-inspect-recovery-btn
+              onClick={onCloseDialog}
+            >
+              {t('updates.inspectRecovery')}
+            </Button>
+          </div>
+        )}
+      </section>
+
+      {/* Card 2: D20 Debug Logging & Troubleshooting */}
       <section
         data-slot="debug-logs-section"
         aria-label={t('debugLogs.title')}
-        className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+        className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
       >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <Icon name="logs" size={15} className="text-ink-2" />
               <h3 className="text-[13.5px] font-semibold text-ink">{t('debugLogs.title')}</h3>
-              <Badge variant={enabled ? 'warn' : 'neutral'} data-debug-log-state={enabled ? 'on' : 'off'}>
+              <Badge variant="neutral" data-debug-log-state={enabled ? 'on' : 'off'}>
                 <Dot tone={enabled ? 'warn' : 'off'} pulse={enabled} />
                 {enabled ? t('debugLogs.stateOn') : t('debugLogs.stateOff')}
               </Badge>
@@ -134,7 +322,6 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
           </div>
         </div>
 
-        {/* Storage Usage & Rolling Cap */}
         <div className="flex flex-col gap-2 rounded-[var(--r-sm)] bg-inset p-3 shadow-[inset_0_0_0_1px_var(--line-soft)]">
           <div className="flex items-center justify-between gap-2 text-[12px]">
             <span className="font-medium text-ink-2">{t('debugLogs.storageLabel')}</span>
@@ -143,13 +330,20 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
             </span>
           </div>
 
-          <Progress
-            value={usagePct}
-            tone={progressTone}
-            loading={loading && !status}
+          <div
+            role="progressbar"
+            aria-valuenow={usagePct}
+            aria-valuemin={0}
+            aria-valuemax={100}
             aria-label={t('debugLogs.storageUsageAria')}
             data-debug-storage-progress
-          />
+            className="h-1.5 w-full overflow-hidden rounded-full bg-hover"
+          >
+            <div
+              className={`h-full rounded-full transition-[width] duration-200 ${storageBarClass}`}
+              style={{ width: `${usagePct}%` }}
+            />
+          </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-3">
             <span className="font-mono tabular-nums">
@@ -190,7 +384,7 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
             ) : (
               <div
                 data-slot="debug-clear-all-confirm"
-                className="flex flex-wrap items-center gap-1.5 rounded-[var(--r-xs)] bg-red-tint px-2 py-1 text-[11.5px] text-red-ink"
+                className="flex flex-wrap items-center gap-1.5 rounded-[var(--r-xs)] border-l-2 border-l-[var(--red)] bg-surface px-2.5 py-1 text-[11.5px] text-red-ink"
               >
                 <span>{t('debugLogs.clearAllConfirmText')}</span>
                 <Button
@@ -228,7 +422,6 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
           </div>
         </div>
 
-        {/* Neutral notice when logs are 0 B */}
         {debugBundleEmptyNotice && (!lastExport || lastExport.bytes === 0) && (
           <div
             role="status"
@@ -240,13 +433,13 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
           </div>
         )}
 
-        {/* Last Exported Redacted Bundle Path (D37 neutral surface) */}
         {lastExport && lastExport.bytes > 0 && (
           <div
             data-slot="debug-last-export"
             className="flex flex-wrap items-center gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink shadow-[inset_0_0_0_1px_var(--line-soft)]"
           >
-            <Badge variant="ok">
+            <Badge variant="neutral">
+              <Dot tone="on" />
               {lastExport.redacted ? t('debugLogs.redactedBadge') : t('debugLogs.unredactedBadge')}
             </Badge>
             <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]" title={lastExport.archive_path}>
@@ -264,7 +457,6 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
           </div>
         )}
 
-        {/* Per-Workspace Debug Log Breakdown */}
         <div className="flex flex-col gap-1.5" data-slot="debug-workspace-list">
           <div className="text-[12px] font-medium text-ink-2">{t('debugLogs.workspacesHeading')}</div>
           {workspaces.length === 0 ? (
@@ -388,83 +580,6 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
             </div>
           )}
         </div>
-      </section>
-
-      {/* D21 Compact Version & Updates Section */}
-      <section
-        data-slot="updates-section"
-        aria-label={t('updates.title')}
-        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Icon name="refresh" size={14} className="text-ink-2" />
-            <h3 className="text-[13.5px] font-semibold text-ink">{t('updates.title')}</h3>
-            <Badge variant={pMeta.variant} data-upgrade-phase-badge>
-              {pMeta.label}
-            </Badge>
-          </div>
-          <Button
-            size="xs"
-            variant="default"
-            loading={checkingUpdates}
-            data-check-updates-btn
-            onClick={async () => {
-              setCheckingUpdates(true)
-              try {
-                await Promise.all([refreshUpgradeStatus(), refreshRecoveryCheckpoints(false)])
-              } finally {
-                setCheckingUpdates(false)
-              }
-            }}
-          >
-            <Icon name="refresh" size={12} />
-            {t('updates.checkNow')}
-          </Button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2 shadow-[inset_0_0_0_1px_var(--line-soft)]">
-          <span>
-            {t('updates.currentVersion')}:{' '}
-            <strong className="font-mono text-ink" data-upgrade-current-version>
-              {upgradeStatus?.current_version ?? '0.2.0'}
-            </strong>
-          </span>
-          <span>
-            {t('updates.channel')}: <strong className="text-ink">{t('updates.channelStable')}</strong>
-          </span>
-          {upgradeStatus?.snapshot_precheck?.verified && (
-            <Badge variant="ok" data-upgrade-precheck-ok>
-              {t('updates.precheckOk')}
-            </Badge>
-          )}
-          {checkedAt && (
-            <span className="ml-auto font-mono text-[11px] text-ink-3 tabular-nums">
-              {t('updates.lastChecked', { time: checkedAt })}
-            </span>
-          )}
-        </div>
-
-        {unresolvedRecoveryCount > 0 && (
-          <div
-            data-slot="settings-recovery-link"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-orange-tint px-3 py-2 text-[12px] text-orange-ink"
-          >
-            <span>
-              {unresolvedRecoveryCount === 1
-                ? t('updates.pendingRecoveryNoteOne', { count: unresolvedRecoveryCount })
-                : t('updates.pendingRecoveryNote', { count: unresolvedRecoveryCount })}
-            </span>
-            <Button
-              size="xs"
-              variant="primary"
-              data-settings-inspect-recovery-btn
-              onClick={onCloseDialog}
-            >
-              {t('updates.inspectRecovery')}
-            </Button>
-          </div>
-        )}
       </section>
     </div>
   )

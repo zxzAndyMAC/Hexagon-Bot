@@ -7,8 +7,10 @@ import { createServicesSlice } from './stores/servicesSlice'
 import { createSessionControlSlice } from './stores/sessionControlSlice'
 import { createUiPrefsSlice } from './stores/uiPrefsSlice'
 import { createWorkbenchSlice } from './stores/workbenchSlice'
+import { createSplitPaneSlice } from './store/splitPaneSlice'
 import type { W3Slice, W3SliceHost } from './stores/w3Types'
 
+export type { SplitLayoutMode, SplitPaneSlice } from './store/splitPaneSlice'
 export type {
   AppSettingsSlice,
   ComposerQueueSlice,
@@ -21,6 +23,7 @@ export type {
   NotificationPrefs,
   PermissionMode,
   QueuedComposerMessage,
+  RejectedAttachmentNotice,
   SessionControlSlice,
   SessionSortMode,
   SettingsTab,
@@ -44,6 +47,7 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
     ...createMediaAssetsSlice(set, get),
     ...createComposerQueueSlice(set, get),
     ...createSessionControlSlice(set, get),
+    ...createSplitPaneSlice(set, get),
 
     refreshW3Core: async () => {
       const client = get().client

@@ -232,7 +232,17 @@
     "compactedToast": "上下文已压缩（{{before}} → {{after}} tokens）",
     "quickReply": "引用回复",
     "replyingTo": "回复 {{author}}",
-    "queuedRelayFailed": "排队消息发送失败，已放回队列头部。"
+    "queuedRelayFailed": "排队消息发送失败，已放回队列头部。",
+    "configureEnginesCta": "配置引擎 →",
+    "exploredFilesCount": "已查阅 {{count}} 个文件",
+    "exploredFilesCountOne": "已查阅 1 个文件",
+    "exploringFilesRunning": "正在查阅 {{count}} 个文件…",
+    "exploringFilesRunningOne": "正在查阅 1 个文件…",
+    "noEngineReadyHint": "尚未配置可用的引擎。",
+    "renameSession": "重命名会话",
+    "splitFocusPrimary": "切换为主视图",
+    "splitLayout": "分屏布局",
+    "splitSelectSession": "选择会话"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -354,7 +364,12 @@
     "removeMemberAria": "移除 {{name}}",
     "searchAddMemberPlaceholder": "搜索已有 Bot 加入…",
     "memoryDedupeButton": "去重记忆",
-    "memoryDedupedToast": "已清理 {{count}} 条重复记忆"
+    "memoryDedupedToast": "已清理 {{count}} 条重复记忆",
+    "tabSoul": "身份与 Soul",
+    "tabChain": "引擎链",
+    "tabCapabilities": "独立能力挂载",
+    "tabPatrol": "巡视与自动化",
+    "tabMemory": "记忆维护"
   },
   "engines": {
     "sectionBackends": "统一引擎探活与引导",
@@ -803,7 +818,8 @@
     "readOnlyNoSource": "当前构建未配置自动下载源，请通过官方发布页更新。",
     "appSafeRestoreHint": "安全回滚检查点会在升级期间保护你的全部会话。",
     "startedToast": "已确认并启动引擎更新",
-    "viewDetails": "在设置中查看详情"
+    "viewDetails": "在设置中查看详情",
+    "applyAndRestart": "重启并应用更新"
   },
   "errors": {
     "sharedCheckoutProtected": "当前主工作目录受保护，无法直接回收；请改选受管工作树分支。",
@@ -892,7 +908,8 @@
     "disconnect": "断开",
     "notConnected": "未连接",
     "connectedToast": "已连接 {{name}}",
-    "disconnectedToast": "连接器已断开"
+    "disconnectedToast": "连接器已断开",
+    "empty": "暂未挂载连接器或 MCP 服务。"
   },
   "contextWindow": {
     "title": "上下文窗口",
@@ -976,7 +993,8 @@
     "modeAlways": "常开",
     "descOff": "允许系统正常休眠。",
     "descAuto": "仅在 Agent 运行任务期间阻止休眠。",
-    "descAlways": "持续保持唤醒，直到手动关闭。"
+    "descAlways": "持续保持唤醒，直到手动关闭。",
+    "tooltipNote": "阻止系统在 Hexagon 运行时自动休眠。"
   },
   "needsYou": {
     "title": "待你确认",
@@ -1038,7 +1056,10 @@
     "namePlaceholder": "项目名称",
     "rulesPlaceholder": "项目协作规范（Markdown）…",
     "addedToast": "已添加项目 {{name}}",
-    "removedToast": "已从项目列表移除"
+    "removedToast": "已从项目列表移除",
+    "searchPlaceholder": "搜索项目…",
+    "sessionsCount": "{{count}} 个会话",
+    "worktreesCount": "{{count}} 个 Worktree"
   },
   "providers": {
     "configuredTitle": "已配置模型服务（{{count}}）",
@@ -1084,7 +1105,8 @@
       "authoritative": "实时",
       "local_ledger": "本地账本",
       "estimated": "估算"
-    }
+    },
+    "adjustGuardrail": "调整限额 →"
   },
   "reasoning": {
     "openaiTitle": "推理力度",
@@ -1229,5 +1251,12 @@
     "mcpOutput": "输出",
     "rejectBtn": "拒绝",
     "rejected": "已拒绝"
+  },
+  "shell": {
+    "nativePromptWaiting": "正在等待系统确认…",
+    "reconnectingDaemon": "正在重新连接 Hexagon 后台服务…",
+    "restoredSessionsNotice": "已重新连接 · 恢复 {{count}} 个会话",
+    "retryNow": "立即重试",
+    "waitingSystemConfirm": "等待系统确认…"
   }
 }
