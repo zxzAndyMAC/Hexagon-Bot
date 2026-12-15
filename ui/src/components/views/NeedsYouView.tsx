@@ -9,6 +9,7 @@ import { useAppStore } from '@/store'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Dot } from '@/components/ui/dot'
 import { Card } from '@/components/ui/card'
 import { Textarea } from '@/components/ui/input'
 import { Empty } from '@/components/ui/empty'
@@ -26,6 +27,7 @@ export function NeedsYouView() {
 
   const [notesById, setNotesById] = useState<Record<string, string>>({})
   const [selectedOptionsById, setSelectedOptionsById] = useState<Record<string, string[]>>({})
+  const [activeActionById, setActiveActionById] = useState<Record<string, string>>({})
 
   const toggleOption = (itemId: string, optionId: string, allowMultiple: boolean) => {
     setSelectedOptionsById((prev) => {
@@ -38,32 +40,55 @@ export function NeedsYouView() {
     })
   }
 
-  const handleResolve = async (entry: NeedsYouEntry, decision: NeedsYouDecision) => {
-    const rawNote = notesById[entry.item_id] ?? ''
-    const result = await resolveNeedsYou(entry, decision, rawNote)
-    if (result === 'resolved') {
-      setNotesById((prev) => {
+  const handleResolve = async (entry: NeedsYouEntry, decision: NeedsYouDecision, actionKey: string) => {
+    if (activeActionById[entry.item_id]) return
+    setActiveActionById((prev) => ({ ...prev, [entry.item_id]: actionKey }))
+    try {
+      const rawNote = notesById[entry.item_id] ?? ''
+      const result = await resolveNeedsYou(entry, decision, rawNote)
+      if (result === 'resolved') {
+        setNotesById((prev) => {
+          const next = { ...prev }
+          delete next[entry.item_id]
+          return next
+        })
+      }
+      // On 'cancelled' (`user_cancelled`), draft note and selection remain intact with zero red error banner.
+    } finally {
+      setActiveActionById((prev) => {
         const next = { ...prev }
         delete next[entry.item_id]
         return next
       })
     }
-    // On 'cancelled' (`user_cancelled`), draft note and selection remain intact with zero red error banner.
   }
 
-  const handleResolveToolApproval = async (entry: NeedsYouEntry, resolution: ToolApprovalResolution) => {
-    if (entry.detail.kind !== 'tool_approval') return
-    const rawNote = notesById[entry.item_id] ?? ''
-    const result = await resolveToolApproval({
-      sessionId: entry.detail.session_id,
-      approvalId: entry.detail.approval_id,
-      resolution,
-      requiresHostReceipt: entry.detail.requires_host_approval_receipt,
-      entryRequiresHostReceipt: entry.requires_host_approval_receipt,
-      note: rawNote,
-    })
-    if (result === 'resolved') {
-      setNotesById((prev) => {
+  const handleResolveToolApproval = async (
+    entry: NeedsYouEntry,
+    resolution: ToolApprovalResolution,
+    actionKey: string,
+  ) => {
+    if (entry.detail.kind !== 'tool_approval' || activeActionById[entry.item_id]) return
+    setActiveActionById((prev) => ({ ...prev, [entry.item_id]: actionKey }))
+    try {
+      const rawNote = notesById[entry.item_id] ?? ''
+      const result = await resolveToolApproval({
+        sessionId: entry.detail.session_id,
+        approvalId: entry.detail.approval_id,
+        resolution,
+        requiresHostReceipt: entry.detail.requires_host_approval_receipt,
+        entryRequiresHostReceipt: entry.requires_host_approval_receipt,
+        note: rawNote,
+      })
+      if (result === 'resolved') {
+        setNotesById((prev) => {
+          const next = { ...prev }
+          delete next[entry.item_id]
+          return next
+        })
+      }
+    } finally {
+      setActiveActionById((prev) => {
         const next = { ...prev }
         delete next[entry.item_id]
         return next
@@ -98,7 +123,9 @@ export function NeedsYouView() {
         ) : (
           <div className="flex flex-col gap-3">
             {entries.map((entry) => {
+              const activeAction = activeActionById[entry.item_id] ?? null
               const busy =
+                activeAction !== null ||
                 resolvingId === entry.item_id ||
                 (entry.detail.kind === 'tool_approval' && resolvingToolApprovalId === entry.detail.approval_id)
               const botName = entry.bot_id
@@ -124,7 +151,12 @@ export function NeedsYouView() {
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <h2 className="text-[14px] font-semibold text-ink">{entry.title}</h2>
-                        <Badge variant={entry.severity === 'high' ? 'err' : entry.severity === 'medium' ? 'warn' : 'neutral'}>
+                        <Badge variant="neutral">
+                          <Dot
+                            tone={
+                              entry.severity === 'high' ? 'err' : entry.severity === 'medium' ? 'warn' : 'off'
+                            }
+                          />
                           {t(`needsYou.severity.${entry.severity}`)}
                         </Badge>
                         {entry.requires_host_approval_receipt && (
@@ -240,18 +272,21 @@ export function NeedsYouView() {
                         <Button
                           size="xs"
                           variant="ghost"
+                          autoFocus={entry.severity === 'high'}
+                          loading={activeAction === 'deny'}
                           disabled={busy}
                           data-needs-you-deny={entry.item_id}
-                          onClick={() => void handleResolve(entry, { kind: 'deny' })}
+                          onClick={() => void handleResolve(entry, { kind: 'deny' }, 'deny')}
                         >
                           {t('needsYou.deny')}
                         </Button>
                         <Button
                           size="xs"
                           variant="primary"
-                          loading={busy}
+                          loading={activeAction === 'approve'}
+                          disabled={busy}
                           data-needs-you-approve={entry.item_id}
-                          onClick={() => void handleResolve(entry, { kind: 'approve' })}
+                          onClick={() => void handleResolve(entry, { kind: 'approve' }, 'approve')}
                         >
                           <Icon name="shield" size={12} />
                           {t('needsYou.approve')}
@@ -264,13 +299,18 @@ export function NeedsYouView() {
                         <Button
                           size="xs"
                           variant="ghost"
+                          loading={activeAction === 'abandon'}
                           disabled={busy}
                           onClick={() =>
-                            void handleResolve(entry, {
-                              kind: 'confirm_recovery',
-                              decision: 'abandon',
-                              new_command_id: null,
-                            })
+                            void handleResolve(
+                              entry,
+                              {
+                                kind: 'confirm_recovery',
+                                decision: 'abandon',
+                                new_command_id: null,
+                              },
+                              'abandon',
+                            )
                           }
                         >
                           {t('recovery.abandon')}
@@ -278,13 +318,18 @@ export function NeedsYouView() {
                         <Button
                           size="xs"
                           variant="primary"
-                          loading={busy}
+                          loading={activeAction === 'confirm_resume'}
+                          disabled={busy}
                           onClick={() =>
-                            void handleResolve(entry, {
-                              kind: 'confirm_recovery',
-                              decision: 'confirm_resume',
-                              new_command_id: null,
-                            })
+                            void handleResolve(
+                              entry,
+                              {
+                                kind: 'confirm_recovery',
+                                decision: 'confirm_resume',
+                                new_command_id: null,
+                              },
+                              'confirm_resume',
+                            )
                           }
                         >
                           {t('recovery.confirmResume')}
@@ -297,16 +342,18 @@ export function NeedsYouView() {
                         <Button
                           size="xs"
                           variant="ghost"
+                          loading={activeAction === 'dismiss'}
                           disabled={busy}
-                          onClick={() => void handleResolve(entry, { kind: 'dismiss' })}
+                          onClick={() => void handleResolve(entry, { kind: 'dismiss' }, 'dismiss')}
                         >
                           {t('needsYou.dismiss')}
                         </Button>
                         <Button
                           size="xs"
                           variant="primary"
-                          loading={busy}
-                          onClick={() => void handleResolve(entry, { kind: 'approve' })}
+                          loading={activeAction === 'approve'}
+                          disabled={busy}
+                          onClick={() => void handleResolve(entry, { kind: 'approve' }, 'approve')}
                         >
                           {t('needsYou.acceptDispatch')}
                         </Button>
@@ -318,18 +365,23 @@ export function NeedsYouView() {
                         <Button
                           size="xs"
                           variant="ghost"
+                          loading={activeAction === 'dismiss'}
                           disabled={busy}
-                          onClick={() => void handleResolve(entry, { kind: 'dismiss' })}
+                          onClick={() => void handleResolve(entry, { kind: 'dismiss' }, 'dismiss')}
                         >
                           {t('needsYou.dismiss')}
                         </Button>
                         <Button
                           size="xs"
                           variant="primary"
-                          loading={busy}
-                          disabled={selectedOpts.length === 0}
+                          loading={activeAction === 'select_options'}
+                          disabled={busy || selectedOpts.length === 0}
                           onClick={() =>
-                            void handleResolve(entry, { kind: 'select_options', option_ids: selectedOpts })
+                            void handleResolve(
+                              entry,
+                              { kind: 'select_options', option_ids: selectedOpts },
+                              'select_options',
+                            )
                           }
                         >
                           {t('needsYou.submitChoice')}
@@ -345,27 +397,35 @@ export function NeedsYouView() {
                         <Button
                           size="xs"
                           variant="ghost"
+                          autoFocus={entry.severity === 'high'}
+                          loading={activeAction === 'rejected'}
                           disabled={busy}
                           data-needs-you-tool-reject={entry.detail.approval_id}
-                          onClick={() => void handleResolveToolApproval(entry, 'rejected')}
+                          onClick={() => void handleResolveToolApproval(entry, 'rejected', 'rejected')}
                         >
                           {t('toolCard.rejectBtn')}
                         </Button>
                         <Button
                           size="xs"
                           variant="default"
-                          loading={busy}
+                          loading={activeAction === 'approved_once'}
+                          disabled={busy}
                           data-needs-you-tool-approve-once={entry.detail.approval_id}
-                          onClick={() => void handleResolveToolApproval(entry, 'approved_once')}
+                          onClick={() =>
+                            void handleResolveToolApproval(entry, 'approved_once', 'approved_once')
+                          }
                         >
                           {t('toolCard.approveOnceBtn')}
                         </Button>
                         <Button
                           size="xs"
                           variant="primary"
-                          loading={busy}
+                          loading={activeAction === 'approved_session'}
+                          disabled={busy}
                           data-needs-you-tool-approve-session={entry.detail.approval_id}
-                          onClick={() => void handleResolveToolApproval(entry, 'approved_session')}
+                          onClick={() =>
+                            void handleResolveToolApproval(entry, 'approved_session', 'approved_session')
+                          }
                         >
                           <Icon name="shield" size={12} />
                           {t('toolCard.approveSessionBtn')}

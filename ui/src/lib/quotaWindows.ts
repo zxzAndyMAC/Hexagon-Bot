@@ -8,7 +8,7 @@ export const GLOBAL_LOCAL_SPEND_METRIC = 'daily_spend_guardrail'
 
 export function isGlobalLocalSpendWarnWindow(w: QuotaWindow): boolean {
   return (
-    w.backend_id === null &&
+    w.backend_id == null &&
     w.trust_tier === 'local_ledger' &&
     w.enforcement === 'soft_warn' &&
     w.pool_ref === GLOBAL_LOCAL_SPEND_POOL_REF &&

@@ -1,7 +1,9 @@
-// D36-3 Rich Harness Tool Receipt Cards (Explore, FileEdit diff -> IDE line jump, Bash with honest null exit,
-// MCP call summary, and inline Approval buttons routed via nativeCommandRouting with ZERO context menus).
-import { useState } from 'react'
+// D36-3 + §1.2 + §1.3 Rich Harness Tool Receipt Cards (D37 neutral cards, neutral 12px running spinner,
+// collapsible Explore/FileEdit/Bash/MCP, outcome_unknown 6px orange dot + 2px left stripe,
+// and inline Approval anti-double-click lock + safe Reject-first focus for dangerous actions).
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { Check, XCircle } from 'lucide-react'
 import type { SessionId, ToolApprovalResolution, ToolReceiptPayload, ToolReceiptSummary } from '@hexagon/protocol-ts'
 import { Icon } from '@/components/Icon'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
@@ -47,21 +49,16 @@ export function RichToolReceiptCard({
   const isPendingApproval = payload?.kind === 'approval' && payload.resolution == null
   const [expanded, setExpanded] = useState(Boolean(forcedExpanded || isPendingApproval))
   const isOpen = forcedExpanded || isPendingApproval || expanded
+  const isRunning = receipt.status === 'running'
+  const isFailed = receipt.status === 'failed'
+  const isUnknown = receipt.status === 'outcome_unknown'
 
-  const statusVariant =
-    receipt.status === 'committed'
-      ? 'ok'
-      : receipt.status === 'failed'
-        ? 'err'
-        : receipt.status === 'outcome_unknown'
-          ? 'warn'
-          : 'neutral'
   const statusText =
     receipt.status === 'committed'
       ? t('chat.toolStatusCommitted')
-      : receipt.status === 'failed'
+      : isFailed
         ? t('chat.toolStatusFailed')
-        : receipt.status === 'outcome_unknown'
+        : isUnknown
           ? t('chat.toolStatusUnknown')
           : t('chat.toolStatusRunning')
 
@@ -86,35 +83,61 @@ export function RichToolReceiptCard({
       data-tool-expanded={isOpen ? 'true' : 'false'}
       data-tool-highlighted={highlighted ? 'true' : undefined}
       className={[
-        'rounded-[var(--r-card)] bg-surface shadow-[var(--shadow-card)] transition-shadow duration-150',
-        highlighted ? 'ring-2 ring-orange shadow-[var(--focus-ring)]' : '',
+        'hx-enter-subtle rounded-[var(--r-card)] bg-inset ring-1 ring-line-soft transition-shadow duration-150',
+        highlighted ? 'ring-2 ring-[var(--orange)] shadow-[var(--focus-ring)]' : '',
       ].join(' ')}
     >
       <button
         type="button"
         aria-expanded={isOpen}
         onClick={() => setExpanded((v) => !v)}
-        className="hx-focus flex w-full cursor-pointer items-center gap-2 rounded-[var(--r-card)] px-3 py-2 text-left text-[12.5px]"
+        className="hx-focus flex w-full cursor-pointer items-center gap-2 rounded-[var(--r-card)] px-3 py-2 text-left text-[12.5px] transition-colors hover:bg-hover/70"
       >
-        <Icon name={headerIcon} size={13} className="shrink-0 text-ink-2" />
+        {/* §1.2 Neutral status indicator: running 12px ink spinner / done neutral Check / failed red / unknown 6px orange dot */}
+        {isRunning ? (
+          <span
+            aria-hidden="true"
+            data-tool-running-spinner
+            className="size-3 shrink-0 animate-[hx-spin_0.8s_linear_infinite] rounded-full border-[1.5px] border-line-strong border-t-ink"
+          />
+        ) : isUnknown ? (
+          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-orange" />
+        ) : isFailed ? (
+          <XCircle className="size-3.5 shrink-0 text-red-ink" aria-hidden="true" />
+        ) : (
+          <Check className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
+        )}
+        <Icon name={headerIcon} size={13} className="shrink-0 text-ink-3" />
         <span className="font-mono text-[12px] font-medium text-ink">{receipt.tool_name}</span>
-        <span className="min-w-0 flex-1 truncate text-ink-2">{receipt.summary}</span>
+        <span
+          className={[
+            'min-w-0 flex-1 truncate',
+            isRunning ? 'hx-thinking-shimmer' : isFailed ? 'text-red-ink' : 'text-ink-2',
+          ].join(' ')}
+        >
+          {receipt.summary}
+        </span>
         {payload?.kind === 'file_edit' && (
           <span className="shrink-0 font-mono text-[11px] tabular-nums">
             <span className="text-green-ink">+{payload.added}</span>{' '}
             <span className="text-red-ink">-{payload.removed}</span>
           </span>
         )}
-        <Badge variant={statusVariant} loading={receipt.status === 'running'}>
+        <span
+          className={[
+            'inline-flex shrink-0 items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium ring-1 ring-line-soft',
+            isFailed ? 'text-red-ink' : 'text-ink-2',
+          ].join(' ')}
+        >
           {statusText}
-        </Badge>
+        </span>
         <Icon name={isOpen ? 'chevron-up' : 'chevron-down'} size={13} className="shrink-0 text-ink-3" />
       </button>
 
       {isOpen && (
         <div
           data-tool-details={receipt.call_id}
-          className="border-t border-line-soft bg-inset px-3 py-2 text-[12px] text-ink-2"
+          className="border-t border-line-soft bg-surface/60 px-3 py-2 text-[12px] text-ink-2"
         >
           {payload ? (
             <PayloadBody
@@ -146,12 +169,12 @@ export function RichToolReceiptCard({
             </>
           )}
 
-          {receipt.status === 'outcome_unknown' && (
+          {isUnknown && (
             <div
               role="alert"
-              className="mt-2 flex items-start gap-2 rounded-[var(--r-sm)] bg-orange-tint px-2.5 py-2 text-[12px] text-orange-ink"
+              className="mt-2 flex items-start gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--orange)] bg-inset px-2.5 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
             >
-              <Icon name="warn" size={14} className="mt-0.5 shrink-0 text-orange" />
+              <Icon name="warn" size={14} className="mt-0.5 shrink-0 text-orange-ink" />
               <span>{t('chat.toolOutcomeUnknownHint')}</span>
             </div>
           )}
@@ -175,6 +198,24 @@ function PayloadBody({
   onResolveApproval?: RichToolReceiptCardProps['onResolveApproval']
 }) {
   const { t } = useTranslation()
+  const [clickedResolution, setClickedResolution] = useState<ToolApprovalResolution | null>(null)
+  const rejectBtnRef = useRef<HTMLButtonElement | null>(null)
+
+  const isApproval = payload.kind === 'approval'
+  const isDangerousPending =
+    isApproval &&
+    payload.resolution == null &&
+    (payload.requires_host_approval_receipt || payload.tier === 'l3' || payload.tier === 'l2')
+
+  // §1.3 Safe default focus: dangerous approval cards place initial focus on Reject/Cancel.
+  useEffect(() => {
+    if (!isDangerousPending) return
+    if (typeof document === 'undefined') return
+    // Do not steal focus from the active composer textarea while the user is typing.
+    const active = document.activeElement
+    if (active && active.tagName === 'TEXTAREA') return
+    rejectBtnRef.current?.focus({ preventScroll: true })
+  }, [isDangerousPending])
 
   if (payload.kind === 'explore') {
     return (
@@ -274,10 +315,10 @@ function PayloadBody({
   if (payload.kind === 'bash') {
     // Strictly never coerce null/undefined exit_code to 0!
     const hasExit = payload.exit_code !== null && payload.exit_code !== undefined
+    const isNonZero = hasExit && payload.exit_code !== 0
     const exitLabel = hasExit
       ? t('toolCard.exitCode', { code: payload.exit_code })
       : t('toolCard.exitUnknown')
-    const exitVariant = !hasExit ? 'warn' : payload.exit_code === 0 ? 'ok' : 'err'
 
     return (
       <div className="flex flex-col gap-1.5" data-tool-payload="bash">
@@ -286,9 +327,16 @@ function PayloadBody({
             $ {payload.command}
           </code>
           <div className="flex shrink-0 items-center gap-1.5">
-            <Badge variant={exitVariant} data-bash-exit-badge={hasExit ? String(payload.exit_code) : 'unknown'}>
+            <span
+              data-bash-exit-badge={hasExit ? String(payload.exit_code) : 'unknown'}
+              className={[
+                'inline-flex h-[22px] items-center gap-1.5 rounded-full bg-surface px-2 font-mono text-[11px] font-medium ring-1 ring-line-soft',
+                isNonZero ? 'text-red-ink' : 'text-ink-2',
+              ].join(' ')}
+            >
+              {!hasExit && <span className="size-1.5 rounded-full bg-orange" aria-hidden="true" />}
               {exitLabel}
-            </Badge>
+            </span>
             {payload.duration_ms != null && (
               <span className="font-mono text-[10.5px] text-ink-3 tabular-nums">{payload.duration_ms}ms</span>
             )}
@@ -333,18 +381,29 @@ function PayloadBody({
   }
 
   // Inline Harness Tool Approval Card (STRICTLY ZERO context menus on approval buttons!)
-  const busy = resolvingApprovalId === payload.approval_id
+  const busy = resolvingApprovalId === payload.approval_id || clickedResolution !== null
   const settled = payload.resolution != null
 
-  const triggerApproval = (resolution: ToolApprovalResolution) => {
+  const triggerApproval = async (resolution: ToolApprovalResolution) => {
     if (!sessionId || !onResolveApproval || settled || busy) return
-    void onResolveApproval({
-      sessionId,
-      approvalId: payload.approval_id,
-      resolution,
-      requiresHostReceipt: payload.requires_host_approval_receipt,
-    })
+    setClickedResolution(resolution)
+    try {
+      await onResolveApproval({
+        sessionId,
+        approvalId: payload.approval_id,
+        resolution,
+        requiresHostReceipt: payload.requires_host_approval_receipt,
+      })
+    } finally {
+      setClickedResolution(null)
+    }
   }
+
+  const waitingLabel =
+    clickedResolution === 'approved_session' ||
+    (clickedResolution === 'approved_once' && payload.requires_host_approval_receipt)
+      ? t('shell.waitingSystemConfirm')
+      : null
 
   return (
     <div
@@ -366,13 +425,20 @@ function PayloadBody({
       </div>
 
       {settled ? (
-        <Badge variant={payload.resolution === 'rejected' ? 'err' : 'ok'} data-approval-resolution={payload.resolution}>
+        <span
+          data-approval-resolution={payload.resolution}
+          className="inline-flex h-[22px] w-fit items-center gap-1.5 rounded-full bg-surface px-2 text-[11.5px] font-medium text-ink-2 ring-1 ring-line-soft"
+        >
+          <span
+            className={`size-1.5 rounded-full ${payload.resolution === 'rejected' ? 'bg-red' : 'bg-green'}`}
+            aria-hidden="true"
+          />
           {payload.resolution === 'approved_once'
             ? t('toolCard.approvedOnce')
             : payload.resolution === 'approved_session'
               ? t('toolCard.approvedSession')
               : t('toolCard.rejected')}
-        </Badge>
+        </span>
       ) : (
         <div
           className="flex flex-wrap items-center justify-end gap-1.5"
@@ -380,34 +446,36 @@ function PayloadBody({
           onContextMenu={(e) => e.preventDefault()}
         >
           <Button
+            ref={rejectBtnRef}
             size="xs"
             variant="ghost"
+            loading={clickedResolution === 'rejected'}
             disabled={busy || !sessionId}
             data-tool-approve-reject={payload.approval_id}
-            onClick={() => triggerApproval('rejected')}
+            onClick={() => void triggerApproval('rejected')}
           >
             {t('toolCard.rejectBtn')}
           </Button>
           <Button
             size="xs"
             variant="default"
-            loading={busy}
+            loading={clickedResolution === 'approved_once' || (resolvingApprovalId === payload.approval_id && !clickedResolution)}
             disabled={busy || !sessionId}
             data-tool-approve-once={payload.approval_id}
-            onClick={() => triggerApproval('approved_once')}
+            onClick={() => void triggerApproval('approved_once')}
           >
-            {t('toolCard.approveOnceBtn')}
+            {clickedResolution === 'approved_once' && waitingLabel ? waitingLabel : t('toolCard.approveOnceBtn')}
           </Button>
           <Button
             size="xs"
             variant="primary"
-            loading={busy}
+            loading={clickedResolution === 'approved_session'}
             disabled={busy || !sessionId}
             data-tool-approve-session={payload.approval_id}
-            onClick={() => triggerApproval('approved_session')}
+            onClick={() => void triggerApproval('approved_session')}
           >
             <Icon name="shield" size={11} />
-            {t('toolCard.approveSessionBtn')}
+            {clickedResolution === 'approved_session' && waitingLabel ? waitingLabel : t('toolCard.approveSessionBtn')}
           </Button>
         </div>
       )}

@@ -1,10 +1,12 @@
 // D32 + D35 + D37 Compact SVG Context Ring Gauge + Interactive 5-Segment Breakdown Popover,
 // Auto-Compact Threshold Slider (50-90% via SetContextPolicy), Focus-Hint Compact, and 1-Click HandoffSession.
 // Reads authoritative 5-segment ContextBreakdown strictly from LoadSession.context_usage.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { ArrowRightCircle, Minimize2, X } from 'lucide-react'
 import type { ContextUsage } from '@hexagon/protocol-ts'
+import { computeUpwardPopoverStyle } from '@/components/shell/popoverPosition'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 
@@ -29,12 +31,61 @@ export function ContextRingTrigger({
 }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
+  const [pinned, setPinned] = useState(false)
+  const [pos, setPos] = useState<CSSProperties | null>(null)
   const [compacting, setCompacting] = useState(false)
   const [handingOff, setHandingOff] = useState(false)
   const [focusHint, setFocusHint] = useState('')
   const [thresholdDraft, setThresholdDraft] = useState<number>(usage?.auto_compact_threshold_pct ?? 80)
   const lastCommittedThresholdRef = useRef<number>(usage?.auto_compact_threshold_pct ?? 80)
-  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const popRef = useRef<HTMLDivElement | null>(null)
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearHoverTimer = () => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current)
+      hoverTimerRef.current = null
+    }
+  }
+
+  useEffect(() => () => clearHoverTimer(), [])
+
+  const openOnHover = () => {
+    clearHoverTimer()
+    if (open) return
+    hoverTimerRef.current = setTimeout(() => {
+      hoverTimerRef.current = null
+      setOpen(true)
+    }, 180)
+  }
+
+  const closeOnLeave = () => {
+    clearHoverTimer()
+    if (pinned) return
+    hoverTimerRef.current = setTimeout(() => {
+      hoverTimerRef.current = null
+      setOpen(false)
+    }, 160)
+  }
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const update = () => {
+      const base = computeUpwardPopoverStyle(triggerRef.current, 330)
+      if (!base || !triggerRef.current || typeof window === 'undefined') {
+        setPos(base)
+        return
+      }
+      const rect = triggerRef.current.getBoundingClientRect()
+      const w = Number(base.width ?? 330)
+      const left = Math.max(10, Math.min(rect.right - w, window.innerWidth - w - 10))
+      setPos({ ...base, left })
+    }
+    update()
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [open])
 
   useEffect(() => {
     if (usage?.auto_compact_threshold_pct != null) {
@@ -54,10 +105,16 @@ export function ContextRingTrigger({
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key === 'Escape') {
+        setOpen(false)
+        setPinned(false)
+      }
     }
     const onDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false)
+      const node = e.target as Node
+      if (triggerRef.current?.contains(node) || popRef.current?.contains(node)) return
+      setOpen(false)
+      setPinned(false)
     }
     window.addEventListener('keydown', onKey)
     document.addEventListener('mousedown', onDown)
@@ -107,16 +164,33 @@ export function ContextRingTrigger({
   const breakdown = usage?.breakdown ?? null
 
   return (
-    <div ref={wrapRef} className="relative inline-flex items-center gap-0.5">
+    <div className="relative inline-flex items-center gap-0.5">
       <button
+        ref={triggerRef}
         type="button"
         data-context-ring-trigger
+        aria-expanded={open}
+        aria-haspopup="dialog"
         aria-label={t('contextWindow.title')}
         title={hasSample ? `${t('contextWindow.title')} (${pct}%)` : t('contextWindow.awaitingSample')}
-        onClick={() => setOpen((v) => !v)}
-        className="hx-focus inline-flex size-[26px] cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+        onMouseEnter={openOnHover}
+        onMouseLeave={closeOnLeave}
+        onClick={() => {
+          clearHoverTimer()
+          if (open && pinned) {
+            setOpen(false)
+            setPinned(false)
+          } else {
+            setOpen(true)
+            setPinned(true)
+          }
+        }}
+        className={[
+          'hx-focus inline-flex size-[26px] cursor-pointer items-center justify-center rounded-full text-ink-2 transition-colors',
+          open ? 'bg-hover-2 text-ink ring-1 ring-line-strong' : 'hover:bg-hover hover:text-ink',
+        ].join(' ')}
       >
-        <svg width="20" height="20" viewBox="0 0 22 22" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 22 22" aria-hidden="true">
           <circle cx="11" cy="11" r={radius} fill="none" stroke="var(--line-strong)" strokeWidth="2.2" />
           {hasSample && (
             <circle
@@ -147,24 +221,34 @@ export function ContextRingTrigger({
         <Minimize2 className="size-3.5" />
       </button>
 
-      {open && (
-        <div
-          role="dialog"
-          aria-label={t('contextWindow.title')}
-          data-slot="context-window-popover"
-          className="hx-reveal absolute right-0 bottom-[calc(100%+10px)] z-50 w-[330px] max-w-[calc(100vw-24px)] rounded-[var(--r-panel)] bg-surface p-3.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
-        >
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-[12.5px] font-semibold text-ink">{t('contextWindow.title')}</span>
-            <button
-              type="button"
-              aria-label={t('common.close')}
-              onClick={() => setOpen(false)}
-              className="cursor-pointer rounded p-0.5 text-ink-3 hover:bg-hover hover:text-ink"
-            >
-              <X className="size-3.5" />
-            </button>
-          </div>
+      {open &&
+        pos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popRef}
+            style={pos}
+            role="dialog"
+            aria-label={t('contextWindow.title')}
+            data-slot="context-window-popover"
+            onMouseEnter={openOnHover}
+            onMouseLeave={closeOnLeave}
+            className="hx-reveal z-[80] max-h-[calc(100vh-24px)] overflow-y-auto rounded-[var(--r-panel)] bg-surface p-3.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[12.5px] font-semibold text-ink">{t('contextWindow.title')}</span>
+              <button
+                type="button"
+                aria-label={t('common.close')}
+                onClick={() => {
+                  setOpen(false)
+                  setPinned(false)
+                }}
+                className="cursor-pointer rounded p-0.5 text-ink-3 hover:bg-hover hover:text-ink"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
 
           {hasSample ? (
             <>
@@ -289,9 +373,10 @@ export function ContextRingTrigger({
                 {t('contextWindow.compactAction')}
               </Button>
             </div>
-          </div>
-        </div>
-      )}
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   )
 }

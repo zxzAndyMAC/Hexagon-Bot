@@ -18,13 +18,16 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
 ): UiPrefsSlice {
+  const storedEnginesTab = readW3Storage<string>('enginesActiveTab', 'usage')
+  const initialEnginesTab: EnginesSubTab = storedEnginesTab === 'engines' ? 'engines' : 'usage'
+
   return {
     sessionSortMode: readW3Storage<SessionSortMode>('sessionSortMode', 'recent'),
     pinnedSessionIds: readW3Storage<string[]>('pinnedSessionIds', []),
-    enginesActiveTab: readW3Storage<EnginesSubTab>('enginesActiveTab', 'all'),
+    enginesActiveTab: initialEnginesTab,
     enginesFilter: 'all',
     enginesViewMode: readW3Storage<EnginesViewMode>('enginesViewMode', 'grid'),
-    settingsActiveTab: 'general',
+    settingsActiveTab: 'providers',
     customAvatars: sanitizeCustomAvatarMap(readW3Storage<Record<string, CustomAvatarMeta>>('customAvatars', {})),
     autonomyLevel: readW3Storage<AutonomyTier>('autonomyLevel', 'l1'),
     permissionModeBySession: {},
@@ -38,6 +41,7 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
     }),
     localGroupTasks: readW3Storage<LocalGroupTask[]>('localGroupTasks', []),
     recentMentionIds: readW3Storage<string[]>('recentMentionIds', []),
+    nativePromptPendingCount: 0,
 
     setSessionSortMode: (mode) => {
       writeW3Storage('sessionSortMode', mode)
@@ -153,6 +157,14 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
         writeW3Storage('recentMentionIds', next)
         return { recentMentionIds: next } as Partial<T>
       })
+    },
+
+    beginNativePrompt: () => {
+      set((s) => ({ nativePromptPendingCount: s.nativePromptPendingCount + 1 }) as Partial<T>)
+    },
+
+    endNativePrompt: () => {
+      set((s) => ({ nativePromptPendingCount: Math.max(0, s.nativePromptPendingCount - 1) }) as Partial<T>)
     },
   }
 }

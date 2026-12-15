@@ -1,0 +1,404 @@
+// Extracted viewport-clamped createPortal popovers for SidebarFooterDock (P0-5 / D37 / D40).
+import type { CSSProperties, RefObject } from 'react'
+import { createPortal } from 'react-dom'
+import { useTranslation } from 'react-i18next'
+import { Check, Globe, Languages, Pin, PinOff, Settings, ShieldAlert, Terminal } from 'lucide-react'
+import type { AgentBackendStatus, KeepAwakeMode, QuotaWindow } from '@hexagon/protocol-ts'
+import { bindingFor } from '@/keymap'
+import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
+import { iconKeyForBackend } from '@/providerIcons'
+import { Icon } from '@/components/Icon'
+import { ProviderIcon } from '@/components/ProviderIcon'
+import { ShortcutKbd } from '@/components/ui/kbd'
+import {
+  classifyLocalSpendStage,
+  formatQuotaResetUtc,
+  localSpendStageLabelKey,
+} from '@/lib/quotaWindows'
+
+export function QuotaHoverCardPortal({
+  visible,
+  pos,
+  popRef,
+  tokPerSec,
+  quotaPinned,
+  clientMode,
+  backends,
+  vendorWindows,
+  globalSpendWarn,
+  onEnter,
+  onLeave,
+  onTogglePin,
+  onOpenUsage,
+  onOpenGeneralSettings,
+}: {
+  visible: boolean
+  pos: CSSProperties | null
+  popRef: RefObject<HTMLDivElement | null>
+  tokPerSec: string
+  quotaPinned: boolean
+  clientMode: string
+  backends: AgentBackendStatus[]
+  vendorWindows: QuotaWindow[]
+  globalSpendWarn: QuotaWindow | null
+  onEnter: () => void
+  onLeave: () => void
+  onTogglePin: () => void
+  onOpenUsage: () => void
+  onOpenGeneralSettings: () => void
+}) {
+  const { t } = useTranslation()
+  if (!visible || !pos || typeof document === 'undefined') return null
+
+  const quotaBarTone = (pct: number) => (pct <= 10 ? 'bg-red' : pct <= 20 ? 'bg-orange' : 'bg-ink/70')
+  const globalSpendStage = globalSpendWarn ? classifyLocalSpendStage(globalSpendWarn.window_id) : null
+  const globalSpendReset =
+    globalSpendWarn?.reset_at_ms != null ? formatQuotaResetUtc(globalSpendWarn.reset_at_ms) : ''
+
+  return createPortal(
+    <div
+      ref={popRef}
+      style={pos}
+      data-slot="quota-hover-card"
+      onMouseEnter={onEnter}
+      onMouseLeave={onLeave}
+      className="hx-reveal z-[75] max-h-[calc(100vh-24px)] overflow-y-auto rounded-[var(--r-panel)] bg-surface p-3.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
+    >
+      <div className="mb-2.5 flex items-center justify-between gap-2">
+        <span className="font-mono text-[13px] font-semibold tabular-nums text-ink">{tokPerSec}</span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            data-quota-pin-btn
+            aria-pressed={quotaPinned}
+            aria-label={quotaPinned ? t('projects.unpin') : t('projects.pin')}
+            title={quotaPinned ? t('projects.unpin') : t('projects.pin')}
+            onClick={onTogglePin}
+            className={[
+              'hx-focus inline-flex size-6 cursor-pointer items-center justify-center rounded-[6px] transition-colors',
+              quotaPinned ? 'bg-hover-2 text-ink' : 'text-ink-3 hover:bg-hover hover:text-ink',
+            ].join(' ')}
+          >
+            {quotaPinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
+          </button>
+          <button
+            type="button"
+            onClick={onOpenUsage}
+            className="cursor-pointer text-[11px] font-medium text-accent-ink hover:underline"
+          >
+            {t('quota.viewDashboard')} →
+          </button>
+        </div>
+      </div>
+
+      {vendorWindows.length === 0 ? (
+        <div
+          data-quota-empty-honest
+          className="rounded-[var(--r-sm)] bg-inset px-3 py-3 text-[11.5px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
+        >
+          {clientMode === 'tauri' ? t('quota.noAuthoritativeSamples') : t('quota.noSamplesYet')}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {vendorWindows.map((w) => {
+            const pct = w.remaining_bps != null ? Math.round(w.remaining_bps / 100) : null
+            const backend = backends.find((b) => b.backend_id === w.backend_id)
+            return (
+              <div key={`${w.backend_id ?? 'global'}:${w.window_id}`} className="rounded-[var(--r-sm)] bg-inset p-2.5">
+                <div className="mb-1 flex items-center justify-between gap-2 text-[11.5px]">
+                  <span className="flex min-w-0 items-center gap-1.5 font-medium text-ink">
+                    <ProviderIcon
+                      iconKey={iconKeyForBackend(w.backend_id ?? undefined, backend?.product_icon_key, backend?.brand_key)}
+                      size={16}
+                    />
+                    <span className="truncate">{backend?.display_name ?? w.pool_ref}</span>
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] text-ink-3">{w.window_id}</span>
+                </div>
+                {pct != null && (
+                  <>
+                    <div className="mb-1 flex items-center justify-between text-[10.5px] text-ink-2">
+                      <span>{t(`quota.trust.${w.trust_tier}`)}</span>
+                      <span className="font-mono tabular-nums text-ink">{pct}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-hover-2">
+                      <div className={`h-full rounded-full ${quotaBarTone(pct)}`} style={{ width: `${pct}%` }} />
+                    </div>
+                  </>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {globalSpendWarn && globalSpendStage && (
+        <div
+          data-slot="global-spend-soft-warn"
+          data-spend-stage={globalSpendStage}
+          className="mt-2.5 rounded-[var(--r-sm)] border-l-2 border-l-[var(--orange)] bg-inset px-3 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-semibold text-ink">
+              <ShieldAlert className="size-3.5 shrink-0 text-orange-ink" aria-hidden="true" />
+              <span className="truncate">{t('quota.localSpendWarnTitle')}</span>
+            </span>
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-surface px-1.5 py-0.5 text-[10px] font-medium text-ink-2 ring-1 ring-line-soft">
+              <span className="size-1.5 rounded-full bg-orange" aria-hidden="true" />
+              {t(localSpendStageLabelKey(globalSpendStage))}
+            </span>
+          </div>
+          <p className="mt-1 text-[11px] leading-snug text-ink-2">{t('quota.localSpendWarnDesc')}</p>
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-ink-3">
+            <span>{t('quota.trust.local_ledger')}</span>
+            {globalSpendReset && (
+              <span className="font-mono tabular-nums">
+                {t('quota.localSpendResetAt', { time: globalSpendReset })}
+              </span>
+            )}
+            <button
+              type="button"
+              data-adjust-spend-guardrail
+              onClick={onOpenGeneralSettings}
+              className="ml-auto cursor-pointer font-medium text-accent-ink hover:underline"
+            >
+              {t('quota.adjustGuardrail')} →
+            </button>
+          </div>
+        </div>
+      )}
+    </div>,
+    document.body,
+  )
+}
+
+export function KeepAwakeMenuPortal({
+  open,
+  pos,
+  popRef,
+  awakeMode,
+  onSelect,
+}: {
+  open: boolean
+  pos: CSSProperties | null
+  popRef: RefObject<HTMLDivElement | null>
+  awakeMode: KeepAwakeMode
+  onSelect: (mode: KeepAwakeMode) => void
+}) {
+  const { t } = useTranslation()
+  if (!open || !pos || typeof document === 'undefined') return null
+
+  return createPortal(
+    <div
+      ref={popRef}
+      style={pos}
+      role="menu"
+      data-slot="keep-awake-popover"
+      className="hx-reveal z-[75] rounded-[var(--r-card)] bg-surface p-1.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
+    >
+      <div className="px-2 py-1 text-[10.5px] font-semibold text-ink-3">{t('keepAwake.title')}</div>
+      {(
+        [
+          { mode: 'auto_while_active', labelKey: 'keepAwake.modeAuto', descKey: 'keepAwake.descAuto' },
+          { mode: 'always_on', labelKey: 'keepAwake.modeAlways', descKey: 'keepAwake.descAlways' },
+          { mode: 'off', labelKey: 'keepAwake.modeOff', descKey: 'keepAwake.descOff' },
+        ] as { mode: KeepAwakeMode; labelKey: string; descKey: string }[]
+      ).map((opt) => (
+        <button
+          key={opt.mode}
+          type="button"
+          role="menuitemradio"
+          aria-checked={awakeMode === opt.mode}
+          data-keep-awake-option={opt.mode}
+          onClick={() => onSelect(opt.mode)}
+          className={[
+            'flex w-full cursor-pointer items-start justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left transition-colors',
+            awakeMode === opt.mode ? 'bg-hover-2 text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+          ].join(' ')}
+        >
+          <div className="min-w-0">
+            <div className="text-[12px] font-medium">{t(opt.labelKey)}</div>
+            <div className="text-[10.5px] text-ink-3">{t(opt.descKey)}</div>
+          </div>
+          {awakeMode === opt.mode && <Check className="mt-0.5 size-3.5 shrink-0 text-ink" />}
+        </button>
+      ))}
+    </div>,
+    document.body,
+  )
+}
+
+export function QuickMenuPortal({
+  open,
+  pos,
+  popRef,
+  sidecarOpen,
+  ptyDrawerOpen,
+  themePref,
+  langSubOpen,
+  appVersion,
+  onToggleLangSub,
+  onToggleWorkbench,
+  onTogglePty,
+  onOpenPalette,
+  onCycleTheme,
+  onOpenSettings,
+  onOpenDiagnostics,
+  onClose,
+}: {
+  open: boolean
+  pos: CSSProperties | null
+  popRef: RefObject<HTMLDivElement | null>
+  sidecarOpen: boolean
+  ptyDrawerOpen: boolean
+  themePref: string
+  langSubOpen: boolean
+  appVersion: string
+  onToggleLangSub: () => void
+  onToggleWorkbench: () => void
+  onTogglePty: () => void
+  onOpenPalette: () => void
+  onCycleTheme: () => void
+  onOpenSettings: () => void
+  onOpenDiagnostics: () => void
+  onClose: () => void
+}) {
+  const { t, i18n } = useTranslation()
+  if (!open || !pos || typeof document === 'undefined') return null
+
+  return createPortal(
+    <div
+      ref={popRef}
+      style={pos}
+      role="menu"
+      data-slot="sidebar-quick-menu"
+      className="hx-reveal z-[75] rounded-[var(--r-card)] bg-surface p-1.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
+    >
+      <button
+        type="button"
+        role="menuitem"
+        onClick={onToggleWorkbench}
+        className={[
+          'flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px]',
+          sidecarOpen ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+        ].join(' ')}
+      >
+        <span className="flex items-center gap-2">
+          <Globe className="size-3.5 text-ink-3" />
+          {t('workbench.toggleRight')}
+        </span>
+        <ShortcutKbd binding={bindingFor('toggleBrowserSidecar')} />
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        data-toggle-pty-btn
+        onClick={onTogglePty}
+        className={[
+          'flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px]',
+          ptyDrawerOpen ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+        ].join(' ')}
+      >
+        <span className="flex items-center gap-2">
+          <Terminal className="size-3.5 text-ink-3" />
+          {t('pty.openButton')}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        onClick={onOpenPalette}
+        className="flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+      >
+        <span className="flex items-center gap-2">
+          <Icon name="search" size={13} />
+          {t('sidebar.commandPalette')}
+        </span>
+        <ShortcutKbd binding={bindingFor('commandPalette')} />
+      </button>
+
+      <div className="my-1 border-t border-line-soft" />
+
+      <button
+        type="button"
+        role="menuitem"
+        onClick={onCycleTheme}
+        className="flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+      >
+        <span className="flex items-center gap-2">
+          <Icon
+            name={themePref === 'light' ? 'sun' : themePref === 'dark' || themePref === 'night' ? 'moon' : 'computer'}
+            size={13}
+          />
+          {t('theme.label')}
+        </span>
+        <span className="text-[11px] text-ink-3">{t(`theme.${themePref === 'night' ? 'dark' : themePref}`)}</span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        data-quick-lang-toggle
+        onClick={onToggleLangSub}
+        className="flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+      >
+        <span className="flex items-center gap-2">
+          <Languages className="size-3.5 text-ink-3" />
+          {t('lang.label')}
+        </span>
+        <span className="text-[11px] text-ink-3">
+          {LOCALE_LABELS[(i18n.language as Locale) || 'en'] ?? i18n.language}
+        </span>
+      </button>
+      {langSubOpen && (
+        <div className="mt-1 flex flex-col gap-0.5 rounded-[7px] bg-inset p-1" data-quick-lang-list>
+          {SUPPORTED.map((loc) => {
+            const active = i18n.language === loc
+            return (
+              <button
+                key={loc}
+                type="button"
+                data-lang-option={loc}
+                onClick={() => {
+                  void setLang(loc)
+                  onClose()
+                }}
+                className={[
+                  'flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2 py-1 text-[11.5px]',
+                  active ? 'bg-surface font-medium text-ink shadow-[var(--shadow-xs)]' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                ].join(' ')}
+              >
+                <span>{LOCALE_LABELS[loc]}</span>
+                {active && <Check className="size-3 text-ink" />}
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      <button
+        type="button"
+        role="menuitem"
+        data-open-settings-btn
+        onClick={onOpenSettings}
+        className="flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+      >
+        <span className="flex items-center gap-2">
+          <Settings className="size-3.5 text-ink-3" />
+          {t('settings.open')}
+        </span>
+        <ShortcutKbd binding={bindingFor('openSettings')} />
+      </button>
+
+      <div className="mt-1.5 flex items-center justify-between border-t border-line-soft px-2 pt-1.5 pb-0.5 text-[10.5px] text-ink-3">
+        <span className="font-mono">Hexagon v{appVersion}</span>
+        <button type="button" onClick={onOpenDiagnostics} className="cursor-pointer text-accent-ink hover:underline">
+          {t('updates.title')}
+        </button>
+      </div>
+    </div>,
+    document.body,
+  )
+}

@@ -42,21 +42,21 @@ export function CuaStatusCapsule() {
     switch (cua.state) {
       case 'running_background':
         return (
-          <Badge variant="info" data-cua-state="running_background">
+          <Badge variant="neutral" data-cua-state="running_background">
             <Dot tone="info" pulse />
             {t('cua.stateRunning')}
           </Badge>
         )
       case 'paused_for_decision':
         return (
-          <Badge variant="warn" data-cua-state="paused_for_decision">
+          <Badge variant="neutral" data-cua-state="paused_for_decision">
             <Dot tone="warn" />
             {t('cua.statePaused')}
           </Badge>
         )
       case 'human_takeover':
         return (
-          <Badge variant="flag" data-cua-state="human_takeover">
+          <Badge variant="neutral" data-cua-state="human_takeover">
             <Dot tone="info" pulse />
             {t('cua.stateTakeover')}
           </Badge>
@@ -69,7 +69,8 @@ export function CuaStatusCapsule() {
         )
       case 'completed':
         return (
-          <Badge variant="ok" data-cua-state="completed">
+          <Badge variant="neutral" data-cua-state="completed">
+            <Dot tone="on" />
             {t('cua.stateCompleted')}
           </Badge>
         )

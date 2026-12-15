@@ -1,7 +1,9 @@
-// D41-P0 General Settings Tab (backed by authoritative AppSettings + GetAppSettings / UpdateAppSettings).
-// Includes: Appearance, 7-Language Picker, D2 Autonomy Tier (>= L2 native-routed), Send Shortcut Mode,
-// Spend & Loop Guardrails (lossless integer micro-USD, 1..=200 max tool steps, group_loop_breaker),
-// Desktop Behavior & Whitelisted External Editor/Terminal, Keyboard Shortcut Cheat Sheet, CLI & Notifications.
+// D41-P0 / Supplement §2.2 General Settings Tab (backed by authoritative AppSettings).
+// - Appearance, 7-Language StyledSelect, D2 Autonomy Tier (>= L2 native-routed)
+// - Send Shortcut Mode SelectableOptionCard
+// - Spend & Loop Guardrails with monospace `USD` input suffix (NEVER expose `micro_usd`)
+// - Desktop Behavior & Whitelisted External Editor/Terminal (StyledSelect dropdowns only)
+// - Keyboard Shortcut Cheat Sheet, D37 neutral CLI & Notifications status pills.
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Bell, Keyboard, Monitor, Moon, Shield, Sun, Terminal } from 'lucide-react'
@@ -11,9 +13,10 @@ import { ACTIONS, bindingFor, formatBinding } from '@/keymap'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
 import { formatMicroUsdToUsdInput, parseMaxToolSteps, parseUsdToMicroUsd } from '@/transport'
 import { SelectableOptionCard } from '@/components/ui/SelectableOptionCard'
-import { NativeSelect } from '@/components/ui/native-select'
+import { StyledSelect } from '@/components/ui/native-select'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Kbd } from '@/components/ui/kbd'
@@ -110,24 +113,19 @@ export function GeneralSettingsTab() {
   return (
     <div className="flex min-w-0 flex-col gap-4" data-slot="general-settings-tab">
       {/* Appearance & Language */}
-      <section className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]">
+      <section className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-[13px] font-semibold text-ink">{t('theme.label')}</h3>
+          <h3 className="text-[13.5px] font-semibold text-ink">{t('theme.label')}</h3>
           <div className="flex items-center gap-2">
             <span className="text-[12px] text-ink-2">{t('lang.label')}</span>
-            <div className="w-[132px]">
-              <NativeSelect
+            <div className="w-[144px]">
+              <StyledSelect
                 aria-label={t('lang.label')}
+                size="xs"
                 value={(i18n.language as Locale) || 'en'}
-                onChange={(e) => void setLang(e.target.value as Locale)}
-                className="h-7 px-2 text-[12px]"
-              >
-                {SUPPORTED.map((loc) => (
-                  <option key={loc} value={loc}>
-                    {LOCALE_LABELS[loc]}
-                  </option>
-                ))}
-              </NativeSelect>
+                onValueChange={(v) => void setLang(v as Locale)}
+                options={SUPPORTED.map((loc) => ({ value: loc, label: LOCALE_LABELS[loc] }))}
+              />
             </div>
           </div>
         </div>
@@ -159,10 +157,10 @@ export function GeneralSettingsTab() {
       {/* D2 Default Autonomy Tier (l0..l3 -> UpdateAppSettings; >= L2 via hex_native_command) */}
       <section
         data-slot="autonomy-tier-section"
-        className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
       >
         <div>
-          <h3 className="text-[13px] font-semibold text-ink">{t('autonomy.title')}</h3>
+          <h3 className="text-[13.5px] font-semibold text-ink">{t('autonomy.title')}</h3>
           <p className="mt-0.5 text-[11.5px] text-ink-2">{t('autonomy.subtitle')}</p>
         </div>
         <div className="grid grid-cols-2 gap-2">
@@ -182,9 +180,9 @@ export function GeneralSettingsTab() {
       {/* Composer Send Shortcut Mode (Enter vs Mod+Enter) */}
       <section
         data-slot="send-shortcut-section"
-        className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
       >
-        <h3 className="text-[13px] font-semibold text-ink">{t('settings.sendKeyTitle')}</h3>
+        <h3 className="text-[13.5px] font-semibold text-ink">{t('settings.sendKeyTitle')}</h3>
         <div className="grid grid-cols-2 gap-2">
           <SelectableOptionCard
             compact
@@ -205,20 +203,20 @@ export function GeneralSettingsTab() {
         </div>
       </section>
 
-      {/* Spend & Execution Loop Guardrails (Exact integer micro-USD, 1..=200 steps, safety toggles) */}
+      {/* Spend & Execution Loop Guardrails (USD suffix inside inputs; NEVER expose micro_usd) */}
       <section
         data-slot="spend-guardrails-section"
-        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+        className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
       >
         <div className="flex items-center gap-2">
           <Shield className="size-4 text-ink-2" />
           <div>
-            <h3 className="text-[13px] font-semibold text-ink">{t('settings.guardrailsTitle')}</h3>
+            <h3 className="text-[13.5px] font-semibold text-ink">{t('settings.guardrailsTitle')}</h3>
             <p className="text-[11.5px] text-ink-2">{t('settings.guardrailsDesc')}</p>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <label className="flex flex-col gap-1 text-[11.5px] text-ink-2">
             <span>{t('settings.dailyWarnUsd')}</span>
             <Input
@@ -227,7 +225,8 @@ export function GeneralSettingsTab() {
               placeholder={t('settings.unlimitedPlaceholder')}
               aria-label={t('settings.dailyWarnUsd')}
               data-guardrail-daily-warn
-              className="h-8 font-mono text-[12px]"
+              trailing={<span className="font-mono text-[11px] text-ink-3">USD</span>}
+              className="h-8 font-mono text-[12px] tabular-nums"
             />
           </label>
           <label className="flex flex-col gap-1 text-[11.5px] text-ink-2">
@@ -238,7 +237,8 @@ export function GeneralSettingsTab() {
               placeholder={t('settings.unlimitedPlaceholder')}
               aria-label={t('settings.dailyHardCapUsd')}
               data-guardrail-daily-cap
-              className="h-8 font-mono text-[12px]"
+              trailing={<span className="font-mono text-[11px] text-ink-3">USD</span>}
+              className="h-8 font-mono text-[12px] tabular-nums"
             />
           </label>
           <label className="flex flex-col gap-1 text-[11.5px] text-ink-2">
@@ -249,7 +249,8 @@ export function GeneralSettingsTab() {
               placeholder={t('settings.unlimitedPlaceholder')}
               aria-label={t('settings.monthlyHardCapUsd')}
               data-guardrail-monthly-cap
-              className="h-8 font-mono text-[12px]"
+              trailing={<span className="font-mono text-[11px] text-ink-3">USD</span>}
+              className="h-8 font-mono text-[12px] tabular-nums"
             />
           </label>
           <label className="flex flex-col gap-1 text-[11.5px] text-ink-2">
@@ -259,13 +260,14 @@ export function GeneralSettingsTab() {
               onChange={(e) => setMaxStepsStr(e.target.value)}
               aria-label={t('settings.maxToolSteps')}
               data-guardrail-max-steps
-              className="h-8 font-mono text-[12px]"
+              trailing={<span className="font-mono text-[11px] text-ink-3">1–200</span>}
+              className="h-8 font-mono text-[12px] tabular-nums"
             />
           </label>
         </div>
 
-        <div className="flex flex-col gap-1.5">
-          <label className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink">
+        <div className="divide-y divide-line-soft overflow-hidden rounded-[var(--r-sm)] bg-inset shadow-[inset_0_0_0_1px_var(--line-soft)]">
+          <label className="flex min-h-[42px] items-center justify-between gap-2 px-3 py-2 text-[12px] text-ink">
             <span>{t('settings.groupLoopBreaker')}</span>
             <Switch
               checked={loopBreaker}
@@ -274,7 +276,7 @@ export function GeneralSettingsTab() {
               onCheckedChange={setLoopBreaker}
             />
           </label>
-          <label className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink">
+          <label className="flex min-h-[42px] items-center justify-between gap-2 px-3 py-2 text-[12px] text-ink">
             <span>{t('settings.hookSha256Verify')}</span>
             <Switch
               checked={appSettings.require_hook_sha256_verification ?? true}
@@ -283,7 +285,7 @@ export function GeneralSettingsTab() {
               onCheckedChange={(v) => void updateAppSettings({ require_hook_sha256_verification: v })}
             />
           </label>
-          <label className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink">
+          <label className="flex min-h-[42px] items-center justify-between gap-2 px-3 py-2 text-[12px] text-ink">
             <span>{t('settings.antiPoisoningGuard')}</span>
             <Switch
               checked={appSettings.anti_poisoning_guard_enabled ?? true}
@@ -307,13 +309,13 @@ export function GeneralSettingsTab() {
         </div>
       </section>
 
-      {/* Desktop Behavior & External Tools (NativeSelect dropdowns only) */}
+      {/* Desktop Behavior & External Tools (StyledSelect dropdowns only) */}
       <section
         data-slot="desktop-behavior-section"
-        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+        className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
       >
-        <h3 className="text-[13px] font-semibold text-ink">{t('settings.desktopBehaviorTitle')}</h3>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <h3 className="text-[13.5px] font-semibold text-ink">{t('settings.desktopBehaviorTitle')}</h3>
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <label className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink">
             <span>{t('settings.closeToTray')}</span>
             <Switch
@@ -334,45 +336,39 @@ export function GeneralSettingsTab() {
           </label>
           <div className="flex flex-col gap-1">
             <span className="text-[11.5px] text-ink-2">{t('settings.preferredEditor')}</span>
-            <NativeSelect
+            <StyledSelect
               aria-label={t('settings.preferredEditor')}
               data-setting-preferred-editor
+              size="sm"
               value={appSettings.preferred_editor ?? ''}
-              onChange={(e) => {
-                const v = e.target.value
+              onValueChange={(v) => {
                 void updateAppSettings({
                   preferred_editor: v ? { op: 'set', value: v } : { op: 'clear' },
                 })
               }}
-              className="h-8 text-[12px]"
-            >
-              {EXTERNAL_EDITORS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {'labelKey' in opt ? t(opt.labelKey) : opt.label}
-                </option>
-              ))}
-            </NativeSelect>
+              options={EXTERNAL_EDITORS.map((opt) => ({
+                value: opt.value,
+                label: 'labelKey' in opt ? t(opt.labelKey) : opt.label,
+              }))}
+            />
           </div>
           <div className="flex flex-col gap-1">
             <span className="text-[11.5px] text-ink-2">{t('settings.preferredTerminal')}</span>
-            <NativeSelect
+            <StyledSelect
               aria-label={t('settings.preferredTerminal')}
               data-setting-preferred-terminal
+              size="sm"
               value={appSettings.preferred_terminal ?? ''}
-              onChange={(e) => {
-                const v = e.target.value
+              onValueChange={(v) => {
                 void updateAppSettings({
                   preferred_terminal: v ? { op: 'set', value: v } : { op: 'clear' },
                 })
               }}
-              className="h-8 text-[12px]"
-            >
-              {EXTERNAL_TERMINALS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {'labelKey' in opt ? t(opt.labelKey) : opt.label}
-                </option>
-              ))}
-            </NativeSelect>
+              options={EXTERNAL_TERMINALS.map((opt) => ({
+                value: opt.value,
+                label: 'labelKey' in opt ? t(opt.labelKey) : opt.label,
+              }))}
+            />
           </div>
         </div>
       </section>
@@ -380,11 +376,11 @@ export function GeneralSettingsTab() {
       {/* Keyboard Shortcut Cheat Sheet */}
       <section
         data-slot="shortcuts-cheatsheet-section"
-        className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
       >
         <div className="flex items-center gap-2">
           <Keyboard className="size-4 text-ink-2" />
-          <h3 className="text-[13px] font-semibold text-ink">{t('settings.shortcutsTitle')}</h3>
+          <h3 className="text-[13.5px] font-semibold text-ink">{t('settings.shortcutsTitle')}</h3>
         </div>
         <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
           {ACTIONS.map((a) => (
@@ -399,18 +395,20 @@ export function GeneralSettingsTab() {
         </div>
       </section>
 
-      {/* Desktop CLI & System Notifications */}
+      {/* Desktop CLI & System Notifications (D37 neutral dot pills) */}
       <section data-slot="desktop-integrations-section" className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        <div className="flex flex-col justify-between gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]">
+        <div className="flex flex-col justify-between gap-2.5 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2">
               <Terminal className="size-4 text-ink-2" />
               <span className="text-[13px] font-semibold text-ink">{t('settings.cliTitle')}</span>
             </div>
-            <Badge
-              variant={cliStatus === 'installed' ? 'ok' : cliStatus === 'blocked' ? 'warn' : 'neutral'}
-              data-cli-status={cliStatus}
-            >
+            <Badge variant="neutral" data-cli-status={cliStatus}>
+              <Dot
+                tone={
+                  cliStatus === 'installed' ? 'on' : cliStatus === 'blocked' ? 'warn' : 'off'
+                }
+              />
               {cliStatus === 'installed'
                 ? t('settings.cliInstalled')
                 : cliStatus === 'available'
@@ -450,16 +448,17 @@ export function GeneralSettingsTab() {
           </div>
         </div>
 
-        <div className="flex flex-col justify-between gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]">
+        <div className="flex flex-col justify-between gap-2.5 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2">
               <Bell className="size-4 text-ink-2" />
               <span className="text-[13px] font-semibold text-ink">{t('settings.notificationsTitle')}</span>
             </div>
             <Badge
-              variant={notificationsEnabled ? 'ok' : 'neutral'}
+              variant="neutral"
               data-notifications-status={notificationsEnabled ? 'enabled' : 'disabled'}
             >
+              <Dot tone={notificationsEnabled ? 'on' : 'off'} />
               {notificationsEnabled ? t('settings.notificationsOn') : t('settings.notificationsOff')}
             </Badge>
           </div>
@@ -480,7 +479,9 @@ export function GeneralSettingsTab() {
                 }
               }}
             >
-              {notificationsEnabled ? t('settings.notificationsEnabledBtn') : t('settings.notificationsEnableBtn')}
+              {notificationsEnabled
+                ? t('settings.notificationsEnabledBtn')
+                : t('settings.notificationsEnableBtn')}
             </Button>
           </div>
         </div>

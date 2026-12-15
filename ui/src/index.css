@@ -668,16 +668,17 @@ input, textarea { font: inherit; color: var(--ink); }
    粒度=块级：Md 每次整文重渲拿不到词级；:last-child 只标最新挂载块，
    段落边界跨过时新块播一次 stream-in，旧块动画已完不重放（票面接受的妥协）。*/
 .msg-body.live > :last-child { animation: stream-in 220ms ease-out both; }
-/* 光标取 --text-2：语义是「在写」不是「在等你」，不给琥珀槽 */
+/* §1.3 Restrained rounded breathing streaming caret (single caret via ::after, zero sibling line-break) */
 .msg-body.live > :last-child::after {
   content: '';
   display: inline-block;
   width: 2px;
-  height: 1em;
-  margin-left: 2px;
-  vertical-align: -0.15em;
-  background: var(--ink-2);
-  animation: caret-blink 1.05s step-end infinite;
+  height: 14px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: var(--r-pill);
+  background: color-mix(in oklch, var(--ink) 70%, transparent);
+  animation: hx-caret-breathe 1s ease-in-out infinite;
 }
 
 .icon-btn {
@@ -859,10 +860,68 @@ input, textarea { font: inherit; color: var(--ink); }
 .hx-reveal { animation: hx-reveal 160ms var(--ease) both; }
 
 @keyframes hx-ring-breathe {
-  0%, 100% { box-shadow: 0 0 0 2px var(--accent); opacity: 0.92; }
-  50% { box-shadow: 0 0 0 2px color-mix(in oklch, var(--accent) 45%, transparent); opacity: 0.55; }
+  0%, 100% { box-shadow: 0 0 0 1.5px var(--accent); opacity: 0.65; }
+  50% { box-shadow: 0 0 0 1.5px var(--accent); opacity: 0.25; }
 }
-.hx-avatar-working-ring { animation: hx-ring-breathe 1.6s ease-in-out infinite; }
+.hx-avatar-working-ring { animation: hx-ring-breathe 2.2s ease-in-out infinite; }
+
+/* §1.1–1.3 W32B-UI-SUPPLEMENT restrained micro-motion (100% existing OKLCH tokens) */
+@keyframes hx-thinking-shimmer {
+  0% { background-position: 120% 0; }
+  100% { background-position: -120% 0; }
+}
+.hx-thinking-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--ink-3) 0%,
+    var(--ink-3) 38%,
+    var(--ink) 50%,
+    var(--ink-3) 62%,
+    var(--ink-3) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: hx-thinking-shimmer 1.8s linear infinite;
+}
+
+.hx-thinking-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 180ms var(--ease);
+}
+.hx-thinking-grid[data-open='true'] {
+  grid-template-rows: 1fr;
+}
+.hx-thinking-grid > div {
+  overflow: hidden;
+  min-height: 0;
+}
+
+@keyframes hx-caret-breathe {
+  0%, 100% { opacity: 0.85; }
+  50% { opacity: 0.15; }
+}
+
+@keyframes hx-enter-subtle {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.hx-enter-subtle {
+  animation: hx-enter-subtle 160ms var(--ease) both;
+}
+
+.hx-msg-body-text {
+  color: color-mix(in oklch, var(--ink) 88%, var(--surface));
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.65;
+}
+[data-theme='dark'] .hx-msg-body-text,
+[data-theme='night'] .hx-msg-body-text {
+  color: color-mix(in oklch, var(--ink) 86%, var(--canvas));
+}
 
 .hx-msg-rail-line {
   width: 2px;
@@ -872,7 +931,8 @@ input, textarea { font: inherit; color: var(--ink); }
   background: var(--line-strong);
   transition: background-color 150ms var(--ease);
 }
-.group:hover .hx-msg-rail-line { background: var(--ink-3); }
+.group:hover .hx-msg-rail-line,
+.group\/msg:hover .hx-msg-rail-line { background: var(--ink-3); }
 
 .hx-role-pill {
   display: inline-flex;
@@ -924,7 +984,22 @@ input, textarea { font: inherit; color: var(--ink); }
 @media (prefers-reduced-motion: reduce) {
   .hx-reveal,
   .hx-avatar-working-ring,
-  .hx-voice-bar {
+  .hx-voice-bar,
+  .hx-enter-subtle {
     animation: none !important;
+  }
+  .msg-body.live > :last-child::after {
+    animation: none !important;
+    opacity: 0.7;
+  }
+  .hx-thinking-shimmer {
+    animation: none !important;
+    background: none !important;
+    -webkit-background-clip: initial;
+    background-clip: initial;
+    color: var(--ink-2) !important;
+  }
+  .hx-thinking-grid {
+    transition: none !important;
   }
 }

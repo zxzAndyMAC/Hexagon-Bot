@@ -232,7 +232,17 @@
     "compactedToast": "Contexte compacté ({{before}} → {{after}} jetons)",
     "quickReply": "Répondre en citant",
     "replyingTo": "Réponse à {{author}}",
-    "queuedRelayFailed": "Le message en file n'a pas pu être envoyé et a été replacé en tête de file."
+    "queuedRelayFailed": "Le message en file n'a pas pu être envoyé et a été replacé en tête de file.",
+    "configureEnginesCta": "Configurer les moteurs →",
+    "exploredFilesCount": "{{count}} fichiers explorés",
+    "exploredFilesCountOne": "1 fichier exploré",
+    "exploringFilesRunning": "Exploration de {{count}} fichiers…",
+    "exploringFilesRunningOne": "Exploration de 1 fichier…",
+    "noEngineReadyHint": "Aucun moteur prêt n’est encore configuré.",
+    "renameSession": "Renommer la session",
+    "splitFocusPrimary": "Passer en principal",
+    "splitLayout": "Disposition scindée",
+    "splitSelectSession": "Sélectionner une session"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -354,7 +364,12 @@
     "removeMemberAria": "Retirer {{name}}",
     "searchAddMemberPlaceholder": "Chercher un Bot à ajouter…",
     "memoryDedupeButton": "Dédupliquer",
-    "memoryDedupedToast": "{{count}} entrées mémoire dupliquées supprimées"
+    "memoryDedupedToast": "{{count}} entrées mémoire dupliquées supprimées",
+    "tabSoul": "Identité et Soul",
+    "tabChain": "Chaîne de moteurs",
+    "tabCapabilities": "Capacités",
+    "tabPatrol": "Veille et auto",
+    "tabMemory": "Mémoire"
   },
   "engines": {
     "sectionBackends": "Détection et configuration des moteurs",
@@ -803,7 +818,9 @@
     "readOnlyNoSource": "Le téléchargement automatique n’est pas configuré ici.",
     "appSafeRestoreHint": "Des points de restauration protègent vos sessions lors des mises à jour.",
     "startedToast": "Mise à jour confirmée et lancée",
-    "viewDetails": "Voir détails dans Réglages"
+    "viewDetails": "Voir détails dans Réglages",
+    "downloadingReadOnlyNote": "Géré en arrière-plan par le service Hexagon (état en lecture seule).",
+    "stagedReadOnlyNote": "La version {{version}} est vérifiée et prête. Relancez Hexagon manuellement pour l’appliquer."
   },
   "errors": {
     "sharedCheckoutProtected": "Cette copie de travail principale est protégée et ne peut pas être récupérée. Choisissez plutôt un arbre géré.",
@@ -892,7 +909,8 @@
     "disconnect": "Déconnecter",
     "notConnected": "Non connecté",
     "connectedToast": "{{name}} connecté",
-    "disconnectedToast": "Connecteur déconnecté"
+    "disconnectedToast": "Connecteur déconnecté",
+    "empty": "Aucun connecteur ou serveur MCP monté."
   },
   "contextWindow": {
     "title": "Fenêtre de contexte",
@@ -976,7 +994,8 @@
     "modeAlways": "Toujours actif",
     "descOff": "Autorise la mise en veille normale.",
     "descAuto": "Empêche la veille uniquement pendant les tours actifs.",
-    "descAlways": "Maintient l’appareil éveillé jusqu’à désactivation."
+    "descAlways": "Maintient l’appareil éveillé jusqu’à désactivation.",
+    "tooltipNote": "Empêche la mise en veille pendant l’exécution d’Hexagon."
   },
   "needsYou": {
     "title": "Action requise",
@@ -1038,7 +1057,10 @@
     "namePlaceholder": "Nom du projet",
     "rulesPlaceholder": "Règles du projet (Markdown)…",
     "addedToast": "Projet {{name}} ajouté",
-    "removedToast": "Projet retiré de la liste"
+    "removedToast": "Projet retiré de la liste",
+    "searchPlaceholder": "Rechercher des projets…",
+    "sessionsCount": "{{count}} sessions",
+    "worktreesCount": "{{count}} worktrees"
   },
   "providers": {
     "configuredTitle": "Services configurés ({{count}})",
@@ -1084,7 +1106,8 @@
       "authoritative": "Réel",
       "local_ledger": "Journal local",
       "estimated": "Estimé"
-    }
+    },
+    "adjustGuardrail": "Ajuster la limite →"
   },
   "reasoning": {
     "openaiTitle": "Effort de raisonnement",
@@ -1229,5 +1252,12 @@
     "mcpOutput": "Sortie",
     "rejectBtn": "Rejeter",
     "rejected": "Rejeté"
+  },
+  "shell": {
+    "nativePromptWaiting": "En attente de confirmation système…",
+    "reconnectingDaemon": "Reconnexion au service Hexagon…",
+    "restoredSessionsNotice": "Reconnecté · {{count}} sessions restaurées",
+    "retryNow": "Réessayer",
+    "waitingSystemConfirm": "En attente de confirmation…"
   }
 }

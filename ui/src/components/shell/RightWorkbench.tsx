@@ -1,9 +1,8 @@
-// D29-9 True Dynamic Multi-Tab Right Workbench.
+// D29-9 + P1-3 Dynamic Multi-Tab Right Workbench (`h-11` 44px header aligned with ChatHeader & sidebar).
 // - When 0 tabs are open or active tab is 'launcher', shows a centered launcher of openable views
-//   (IDE Editor / Code Diff / Built-in Browser / Git & Worktree / Terminal PTY).
-// - Each tab is closable with `×`; `+` adds a new launcher tab.
-// - Lazy-loads IdeEditorPane via React.lazy to preserve the ~35MB idle footprint!
-// - Renders BrowserCuaSidecar directly when 'browser' tab is active so all W2A browser invariants stay intact.
+//   (IDE Editor / Code Diff / Built-in Browser / Git & Worktree / Terminal PTY) with `--shadow-card`.
+// - Each tab is closable with `×`; `+` adds a new launcher tab; far-right `×` closes workbench.
+// - Lazy-loads IdeEditorPane via React.lazy to preserve the ~35MB idle footprint.
 import { Suspense, lazy } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Code2, GitBranch, GitCompare, Globe, Plus, Terminal, X } from 'lucide-react'
@@ -31,6 +30,7 @@ export function RightWorkbench() {
   const activateWorkbenchTab = useAppStore((s) => s.activateWorkbenchTab)
   const closeWorkbenchTab = useAppStore((s) => s.closeWorkbenchTab)
   const addLauncherWorkbenchTab = useAppStore((s) => s.addLauncherWorkbenchTab)
+  const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
   const setPtyDrawerOpen = useAppStore((s) => s.setPtyDrawerOpen)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const snapshots = useAppStore((s) => s.snapshots)
@@ -48,51 +48,71 @@ export function RightWorkbench() {
   }
 
   return (
-    <div data-slot="right-workbench" className="flex h-full min-h-0 flex-col bg-page text-ink">
-      {/* Dynamic Closable Tab Bar */}
-      <div className="flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-surface px-2">
-        {workbenchTabs.map((tab) => {
-          const isActive = activeTab?.id === tab.id
-          const meta = tab.kind !== 'launcher' ? TAB_META[tab.kind] : null
-          const TabIcon = meta?.icon ?? Plus
-          return (
-            <div
-              key={tab.id}
-              data-workbench-tab={tab.kind}
-              className={[
-                'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-[11.5px] transition-colors',
-                isActive ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
-              ].join(' ')}
-            >
-              <button
-                type="button"
-                onClick={() => activateWorkbenchTab(tab.id)}
-                className="flex cursor-pointer items-center gap-1.5"
+    <div data-slot="right-workbench" className="flex h-full min-h-0 flex-col bg-surface text-ink">
+      {/* Dynamic Closable Tab Bar (44px / h-11 aligned with ChatHeader & macOS safe-zone baseline) */}
+      <div
+        data-slot="right-workbench-header"
+        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page px-2.5"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          {workbenchTabs.map((tab) => {
+            const isActive = activeTab?.id === tab.id
+            const meta = tab.kind !== 'launcher' ? TAB_META[tab.kind] : null
+            const TabIcon = meta?.icon ?? Plus
+            return (
+              <div
+                key={tab.id}
+                role="tab"
+                aria-selected={isActive}
+                data-workbench-tab={tab.kind}
+                className={[
+                  'inline-flex h-[30px] max-w-[180px] shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-[11.5px] transition-colors',
+                  isActive
+                    ? 'bg-surface font-medium text-ink shadow-[var(--shadow-xs)]'
+                    : 'text-ink-2 hover:bg-hover hover:text-ink',
+                ].join(' ')}
               >
-                <TabIcon className="size-3.5 text-ink-3" />
-                <span>{tab.title ?? (meta ? t(meta.labelKey) : t('workbench.newTab'))}</span>
-              </button>
-              <button
-                type="button"
-                aria-label={t('common.close')}
-                onClick={() => closeWorkbenchTab(tab.id)}
-                className="cursor-pointer rounded p-0.5 text-ink-3 hover:bg-hover hover:text-ink"
-              >
-                <X className="size-3" />
-              </button>
-            </div>
-          )
-        })}
+                <button
+                  type="button"
+                  onClick={() => activateWorkbenchTab(tab.id)}
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                >
+                  <TabIcon className="size-3.5 shrink-0 text-ink-3" />
+                  <span className="truncate">{tab.title ?? (meta ? t(meta.labelKey) : t('workbench.newTab'))}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={t('common.close')}
+                  onClick={() => closeWorkbenchTab(tab.id)}
+                  className="cursor-pointer rounded p-0.5 text-ink-3 opacity-70 hover:bg-hover-2 hover:text-ink hover:opacity-100"
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            )
+          })}
+
+          <button
+            type="button"
+            data-workbench-add-tab
+            aria-label={t('workbench.newTab')}
+            title={t('workbench.newTab')}
+            onClick={addLauncherWorkbenchTab}
+            className="hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+          >
+            <Plus className="size-3.5" />
+          </button>
+        </div>
 
         <button
           type="button"
-          data-workbench-add-tab
-          aria-label={t('workbench.newTab')}
-          title={t('workbench.newTab')}
-          onClick={addLauncherWorkbenchTab}
-          className="inline-flex size-6.5 shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-ink-3 hover:bg-hover hover:text-ink"
+          data-workbench-close-btn
+          aria-label={t('workbench.toggleRight')}
+          title={t('workbench.toggleRight')}
+          onClick={() => setSidecarOpen(false)}
+          className="hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-3 transition-colors hover:bg-hover hover:text-ink"
         >
-          <Plus className="size-3.5" />
+          <X className="size-3.5" />
         </button>
       </div>
 
@@ -101,11 +121,13 @@ export function RightWorkbench() {
         {!activeTab || activeTab.kind === 'launcher' ? (
           <div
             data-slot="workbench-launcher"
-            className="flex h-full flex-col items-center justify-center p-6"
+            className="flex h-full flex-col items-center justify-center overflow-y-auto p-6"
           >
             <div className="w-full max-w-[440px]">
               <div className="mb-4 text-center">
-                <h2 className="text-[14px] font-semibold text-ink">{t('workbench.launcherTitle')}</h2>
+                <h2 className="text-[14.5px] font-semibold tracking-[-0.015em] text-ink">
+                  {t('workbench.launcherTitle')}
+                </h2>
                 <p className="mt-1 text-[12px] text-ink-3">{t('workbench.launcherSubtitle')}</p>
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -118,9 +140,9 @@ export function RightWorkbench() {
                       type="button"
                       data-workbench-launch={kind}
                       onClick={() => handleLaunch(kind)}
-                      className="hx-focus flex cursor-pointer items-start gap-2.5 rounded-[var(--r-card)] bg-surface p-3 text-left ring-1 ring-line transition-colors hover:bg-hover"
+                      className="hx-focus flex cursor-pointer items-start gap-2.5 rounded-[var(--r-card)] bg-surface p-3 text-left shadow-[var(--shadow-card)] transition-colors hover:bg-hover"
                     >
-                      <span className="grid size-7 shrink-0 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2">
+                      <span className="grid size-7 shrink-0 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2 shadow-[var(--shadow-xs)]">
                         <LauncherIcon className="size-3.5" />
                       </span>
                       <div className="min-w-0">

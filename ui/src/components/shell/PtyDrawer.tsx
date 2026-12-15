@@ -56,10 +56,7 @@ export function PtyDrawer() {
           <Icon name="terminal" size={14} className="shrink-0 text-ink-2" />
           <span className="text-[12.5px] font-semibold text-ink">{t('pty.title')}</span>
           {ptySession && (
-            <Badge
-              variant={isRunning ? 'ok' : ptySession.state === 'terminated' ? 'neutral' : 'warn'}
-              data-pty-state={ptySession.state}
-            >
+            <Badge variant="neutral" data-pty-state={ptySession.state}>
               <Dot tone={isRunning ? 'on' : 'off'} pulse={isRunning} />
               {isRunning
                 ? t('pty.running')
@@ -80,9 +77,10 @@ export function PtyDrawer() {
           {!isTerminated && latestOsc && latestOsc.phase === 'command_completed' && (
             latestOsc.exit_code != null ? (
               <Badge
-                variant={latestOsc.exit_code === 0 ? 'ok' : 'err'}
+                variant={latestOsc.exit_code === 0 ? 'neutral' : 'err'}
                 data-pty-exit-badge={latestOsc.exit_code}
               >
+                {latestOsc.exit_code === 0 && <Dot tone="on" />}
                 {latestOsc.exit_code === 0
                   ? t('pty.oscExitOk', { code: latestOsc.exit_code })
                   : t('pty.oscExitErr', { code: latestOsc.exit_code })}
@@ -95,15 +93,15 @@ export function PtyDrawer() {
           )}
 
           {!isTerminated && latestOsc && latestOsc.phase === 'status_update' && (
-            <Badge variant="info" data-pty-status-badge>
+            <Badge variant="neutral" data-pty-status-badge>
               {t('pty.oscRunning', { status: latestOsc.status_text })}
             </Badge>
           )}
 
           {/* Visible localized warning badge when backpressure / output truncation is reported */}
           {ptyBackpressure && (ptyBackpressure.truncated || ptyBackpressure.dropped_bytes > 0) && (
-            <Badge variant="warn" data-pty-backpressure-badge>
-              <Icon name="warn" size={11} />
+            <Badge variant="neutral" data-pty-backpressure-badge>
+              <Icon name="warn" size={11} className="text-orange-ink" />
               {t('pty.backpressureWarn', { bytes: formatBytes(ptyBackpressure.dropped_bytes) })}
             </Badge>
           )}

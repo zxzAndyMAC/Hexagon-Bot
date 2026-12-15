@@ -87,13 +87,19 @@ import type { BoundWorkspaceScope } from '@/lib/workspaceScope'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 
 export type SessionSortMode = 'recent' | 'category' | 'project' | 'status'
-export type EnginesSubTab = 'all' | 'usage' | 'engines'
+export type EnginesSubTab = 'usage' | 'engines'
 export type EnginesFilterKey = 'all' | 'ready' | 'action_needed' | 'acp' | 'cli' | 'direct'
 export type EnginesViewMode = 'grid' | 'list'
 export type WorkbenchTabKind = 'launcher' | 'ide' | 'diff' | 'browser' | 'worktree' | 'terminal'
 export type SettingsTab = 'providers' | 'voice' | 'connectors' | 'mcp' | 'skills' | 'permissions' | 'general' | 'diagnostics'
 export type PermissionMode = SessionPermissionMode
 export type GroupReplyTarget = { mode: 'smart' } | { mode: 'all' } | { mode: 'bot'; botId: BotId }
+
+export interface RejectedAttachmentNotice {
+  id: string
+  code: string
+  message: string
+}
 
 export interface WorkbenchTab {
   id: string
@@ -312,6 +318,7 @@ export interface UiPrefsSlice {
   voiceConfig: VoiceConfig
   localGroupTasks: LocalGroupTask[]
   recentMentionIds: string[]
+  nativePromptPendingCount: number
 
   setSessionSortMode: (mode: SessionSortMode) => void
   togglePinSession: (sessionId: string) => void
@@ -330,6 +337,8 @@ export interface UiPrefsSlice {
   updateLocalGroupTaskStatus: (taskId: string, status: LocalGroupTask['status']) => void
   addLocalGroupTaskComment: (taskId: string, author: string, text: string) => void
   recordMentionUse: (id: string) => void
+  beginNativePrompt: () => void
+  endNativePrompt: () => void
 }
 
 export interface AppSettingsSlice {
@@ -381,9 +390,11 @@ export interface MediaAssetsSlice {
   previewBlobUrlsByHash: Record<Sha256Hex, string>
   activeMediaBatchId: string | null
   avatarBusy: boolean
+  rejectedAttachmentsBySession: Record<string, RejectedAttachmentNotice[]>
 
   setActiveMediaBatchId: (batchId: string | null) => void
   cancelActiveMediaBatch: () => Promise<void>
+  dismissRejectedAttachment: (sessionId: SessionId, id: string) => void
   loadAvatarUrl: (avatarHash: Sha256Hex) => Promise<string | null>
   loadAttachmentPreviewUrl: (previewHash: Sha256Hex) => Promise<string | null>
   revokeCachedAvatarUrl: (avatarHash: Sha256Hex) => void
@@ -439,6 +450,8 @@ export interface SessionControlSlice {
   detachWorkspace: (sessionId: SessionId) => Promise<void>
 }
 
+import type { SplitPaneSlice } from './splitPaneSlice'
+
 export type W3Slice = ServicesSlice &
   ProjectsNeedsYouSlice &
   WorkbenchSlice &
@@ -446,6 +459,7 @@ export type W3Slice = ServicesSlice &
   AppSettingsSlice &
   MediaAssetsSlice &
   ComposerQueueSlice &
-  SessionControlSlice & {
+  SessionControlSlice &
+  SplitPaneSlice & {
     refreshW3Core: () => Promise<void>
   }

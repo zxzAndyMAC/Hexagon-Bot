@@ -9,13 +9,14 @@ import { useAppStore } from '@/store'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 
 function honestServiceStatus(
   svc: ServiceView,
   t: (k: string, opts?: Record<string, unknown>) => string,
-): { code: string; label: string; variant: 'ok' | 'err' | 'warn' | 'neutral' } {
+): { code: string; label: string; dot: 'on' | 'err' | 'off' } {
   if (svc.test_state.kind === 'verified') {
     const until = new Date(svc.test_state.verified_until_ms).toLocaleTimeString([], {
       hour: '2-digit',
@@ -27,7 +28,7 @@ function honestServiceStatus(
         ms: svc.test_state.latency_ms,
         until,
       }),
-      variant: 'ok',
+      dot: 'on',
     }
   }
   if (svc.test_state.kind === 'reachable') {
@@ -37,14 +38,14 @@ function honestServiceStatus(
         ms: svc.test_state.latency_ms,
         count: svc.test_state.model_count,
       }),
-      variant: 'ok',
+      dot: 'on',
     }
   }
   if (svc.test_state.kind === 'failed') {
     return {
       code: 'failed',
       label: svc.test_state.summary || t('providers.statusFailed'),
-      variant: 'err',
+      dot: 'err',
     }
   }
   // #233 Strict honest projection for untested services:
@@ -52,20 +53,20 @@ function honestServiceStatus(
     return {
       code: 'local_pending_first_send',
       label: t('providers.statusLocalPending'),
-      variant: 'neutral',
+      dot: 'off',
     }
   }
   if (svc.key_state.kind === 'stored') {
     return {
       code: 'configured_unverified',
       label: t('providers.statusConfiguredUnverified'),
-      variant: 'neutral',
+      dot: 'off',
     }
   }
   return {
     code: 'key_missing',
     label: t('providers.statusKeyMissing'),
-    variant: 'warn',
+    dot: 'off',
   }
 }
 
@@ -188,7 +189,8 @@ export function ModelProvidersTab() {
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="truncate text-[13px] font-medium text-ink">{svc.name}</span>
-                          <Badge variant={st.variant} data-service-status-badge>
+                          <Badge variant="neutral" data-service-status-badge>
+                            <Dot tone={st.dot} />
                             {st.label}
                           </Badge>
                         </div>

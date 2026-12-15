@@ -13,7 +13,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Input, Textarea } from '@/components/ui/input'
-import { NativeSelect } from '@/components/ui/native-select'
+import { StyledSelect } from '@/components/ui/native-select'
 
 const AVAILABLE_CONNECTOR_KINDS: { kind: ConnectorKind; label: string; brandKey: string; defaultScopes: string[] }[] = [
   { kind: 'github', label: 'GitHub', brandKey: 'github', defaultScopes: ['repo', 'read:user'] },
@@ -25,28 +25,28 @@ const AVAILABLE_CONNECTOR_KINDS: { kind: ConnectorKind; label: string; brandKey:
   { kind: 'composio', label: 'Composio', brandKey: 'composio', defaultScopes: ['tools:execute'] },
 ]
 
-function connectorBadgeVariant(status: ConnectorStatus): 'ok' | 'warn' | 'err' | 'neutral' {
-  if (status === 'connected') return 'ok'
+function connectorDotTone(status: ConnectorStatus): 'on' | 'warn' | 'err' | 'off' {
+  if (status === 'connected') return 'on'
   if (status === 'pending_auth' || status === 'expired') return 'warn'
   if (status === 'error') return 'err'
-  return 'neutral'
+  return 'off'
 }
 
 function mcpStateMeta(
   state: McpServerState,
   t: (k: string) => string,
-): { variant: 'neutral' | 'info' | 'ok' | 'warn' | 'err'; dot: 'off' | 'info' | 'on' | 'warn' | 'err'; label: string } {
+): { dot: 'off' | 'info' | 'on' | 'warn' | 'err'; label: string } {
   switch (state.kind) {
     case 'dormant':
-      return { variant: 'neutral', dot: 'off', label: t('mcp.stateDormant') }
+      return { dot: 'off', label: t('mcp.stateDormant') }
     case 'starting':
-      return { variant: 'info', dot: 'info', label: t('mcp.stateStarting') }
+      return { dot: 'info', label: t('mcp.stateStarting') }
     case 'warm':
-      return { variant: 'ok', dot: 'on', label: t('mcp.stateWarm') }
+      return { dot: 'on', label: t('mcp.stateWarm') }
     case 'draining':
-      return { variant: 'warn', dot: 'warn', label: t('mcp.stateDraining') }
+      return { dot: 'warn', label: t('mcp.stateDraining') }
     case 'tripped':
-      return { variant: 'err', dot: 'err', label: t('mcp.stateTripped') }
+      return { dot: 'err', label: t('mcp.stateTripped') }
   }
 }
 
@@ -195,15 +195,16 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                 data-mcp-name-input
                 className="h-8 text-[12px]"
               />
-              <NativeSelect
+              <StyledSelect
                 aria-label={t('mcp.transportLabel')}
+                size="sm"
                 value={mcpTransportKind}
-                onChange={(e) => setMcpTransportKind(e.target.value as 'stdio' | 'streamable_http')}
-                className="h-8 text-[12px]"
-              >
-                <option value="stdio">stdio</option>
-                <option value="streamable_http">streamable_http</option>
-              </NativeSelect>
+                onValueChange={(v) => setMcpTransportKind(v as 'stdio' | 'streamable_http')}
+                options={[
+                  { value: 'stdio', label: 'stdio' },
+                  { value: 'streamable_http', label: 'streamable_http' },
+                ]}
+              />
             </div>
             {mcpTransportKind === 'stdio' ? (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -288,7 +289,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                       <ProviderIcon iconKey="mcp" size={20} />
                       <span className="truncate text-[13px] font-medium text-ink">{srv.name}</span>
                     </div>
-                    <Badge variant={st.variant} data-mcp-status-badge={srv.state.kind}>
+                    <Badge variant="neutral" data-mcp-status-badge={srv.state.kind}>
                       <Dot tone={st.dot} pulse={srv.state.kind === 'starting' || srv.state.kind === 'draining'} />
                       {st.label}
                     </Badge>
@@ -457,7 +458,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate font-mono text-[12.5px] font-medium text-ink">{sk.name}</span>
                     <div className="flex items-center gap-1">
-                      {sk.slash_command && <Badge variant="info">{sk.slash_command.command}</Badge>}
+                      {sk.slash_command && <Badge variant="neutral">{sk.slash_command.command}</Badge>}
                       <Badge variant="line">{skillScopeLabel(sk.scope, t)}</Badge>
                     </div>
                   </div>
@@ -511,7 +512,12 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                     <span className="truncate text-[12.5px] font-medium text-ink">
                       {existing?.display_name ?? item.label}
                     </span>
-                    {existing && <Badge variant={connectorBadgeVariant(existing.status)}>{existing.status}</Badge>}
+                    {existing && (
+                      <Badge variant="neutral">
+                        <Dot tone={connectorDotTone(existing.status)} />
+                        {existing.status}
+                      </Badge>
+                    )}
                   </div>
                   <div className="truncate text-[11px] text-ink-3">
                     {existing?.account_display ?? t('connectors.notConnected')}

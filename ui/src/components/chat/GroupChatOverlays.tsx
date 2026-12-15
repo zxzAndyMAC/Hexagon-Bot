@@ -1,6 +1,6 @@
 // D31 + D39-3 Non-Persistent Multi-Bot Group Chat Overlays:
 // 1. GroupMembersPopover: compact member roster with 6-state avatars + inline Group Name edit.
-// 2. GroupTasksDrawer: Orca-style task board combining authoritative daemon NeedsYou + active sessions
+// 2. GroupTasksDrawer: Multi-column task board combining authoritative daemon NeedsYou + active sessions
 //    with clearly source-labeled local lightweight tasks & comments.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -111,7 +111,7 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
         </button>
       )}
 
-      {/* Group Members Trigger */}
+      {/* Group Members Trigger with Stacked Member Avatars */}
       <button
         type="button"
         data-group-members-trigger
@@ -120,11 +120,27 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
           setMembersOpen((v) => !v)
         }}
         className={[
-          'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-[11.5px] ring-1 ring-line transition-colors',
+          'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11.5px] ring-1 ring-line transition-colors',
           membersOpen ? 'bg-hover-2 text-ink' : 'bg-inset text-ink-2 hover:bg-hover hover:text-ink',
         ].join(' ')}
       >
-        <Users className="size-3.5" />
+        {memberBots.length > 0 ? (
+          <span className="flex items-center -space-x-1.5" aria-hidden="true">
+            {memberBots.slice(0, 3).map((m) => (
+              <BotAvatarWithPresence
+                key={m.bot_id}
+                id={m.bot_id}
+                name={m.display_name}
+                colorToken={m.color_token}
+                customAvatar={resolveAvatar('bot', m.bot_id, m.avatar?.hash)}
+                variant="chip"
+                cutoutBg="page"
+              />
+            ))}
+          </span>
+        ) : (
+          <Users className="size-3.5" />
+        )}
         <span className="font-mono tabular-nums">{memberBots.length}</span>
       </button>
 
@@ -186,7 +202,7 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
         </div>
       )}
 
-      {/* Non-Persistent Orca-Style Group Task Board Drawer */}
+      {/* Non-Persistent Multi-Column Group Task Board Drawer */}
       {tasksOpen && (
         <div
           role="dialog"

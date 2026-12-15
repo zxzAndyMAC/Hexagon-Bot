@@ -232,7 +232,17 @@
     "compactedToast": "上下文已壓縮（{{before}} → {{after}} tokens）",
     "quickReply": "引用回覆",
     "replyingTo": "回覆 {{author}}",
-    "queuedRelayFailed": "排隊訊息傳送失敗，已放回佇列開頭。"
+    "queuedRelayFailed": "排隊訊息傳送失敗，已放回佇列開頭。",
+    "configureEnginesCta": "設定引擎 →",
+    "exploredFilesCount": "已查閱 {{count}} 個檔案",
+    "exploredFilesCountOne": "已查閱 1 個檔案",
+    "exploringFilesRunning": "正在查閱 {{count}} 個檔案…",
+    "exploringFilesRunningOne": "正在查閱 1 個檔案…",
+    "noEngineReadyHint": "尚未設定可用的引擎。",
+    "renameSession": "重新命名工作階段",
+    "splitFocusPrimary": "設為主檢視",
+    "splitLayout": "分割版面",
+    "splitSelectSession": "選擇工作階段"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -354,7 +364,12 @@
     "removeMemberAria": "移除 {{name}}",
     "searchAddMemberPlaceholder": "搜尋現有 Bot 加入…",
     "memoryDedupeButton": "去除重複記憶",
-    "memoryDedupedToast": "已清理 {{count}} 筆重複記憶"
+    "memoryDedupedToast": "已清理 {{count}} 筆重複記憶",
+    "tabSoul": "身分與 Soul",
+    "tabChain": "引擎鏈",
+    "tabCapabilities": "獨立能力掛載",
+    "tabPatrol": "巡視與自動化",
+    "tabMemory": "記憶維護"
   },
   "engines": {
     "sectionBackends": "統一引擎探活與引導",
@@ -803,7 +818,9 @@
     "readOnlyNoSource": "目前建置未設定自動下載來源，請透過官方發佈頁更新。",
     "appSafeRestoreHint": "安全回滾檢查點會在升級期間保護您的全部工作階段。",
     "startedToast": "已確認並啟動引擎更新",
-    "viewDetails": "在設定中檢視詳情"
+    "viewDetails": "在設定中檢視詳情",
+    "downloadingReadOnlyNote": "由 Hexagon 背景服務自動下載（唯讀狀態）。",
+    "stagedReadOnlyNote": "版本 {{version}} 已驗證就緒，請手動結束並重新啟動 Hexagon 以套用更新。"
   },
   "errors": {
     "sharedCheckoutProtected": "此主要工作目錄受保護，無法直接回收；請改選受管工作樹分支。",
@@ -892,7 +909,8 @@
     "disconnect": "中斷",
     "notConnected": "未連接",
     "connectedToast": "已連接 {{name}}",
-    "disconnectedToast": "連接器已中斷"
+    "disconnectedToast": "連接器已中斷",
+    "empty": "尚未掛載連接器或 MCP 服務。"
   },
   "contextWindow": {
     "title": "上下文視窗",
@@ -976,7 +994,8 @@
     "modeAlways": "常開",
     "descOff": "允許系統正常休眠。",
     "descAuto": "僅在 Agent 執行任務期間阻止休眠。",
-    "descAlways": "持續保持喚醒，直到手動關閉。"
+    "descAlways": "持續保持喚醒，直到手動關閉。",
+    "tooltipNote": "防止系統在 Hexagon 執行時自動休眠。"
   },
   "needsYou": {
     "title": "待您確認",
@@ -1038,7 +1057,10 @@
     "namePlaceholder": "專案名稱",
     "rulesPlaceholder": "專案協作規範（Markdown）…",
     "addedToast": "已新增專案 {{name}}",
-    "removedToast": "已從專案列表移除"
+    "removedToast": "已從專案列表移除",
+    "searchPlaceholder": "搜尋專案…",
+    "sessionsCount": "{{count}} 個工作階段",
+    "worktreesCount": "{{count}} 個 Worktree"
   },
   "providers": {
     "configuredTitle": "已設定模型服務（{{count}}）",
@@ -1084,7 +1106,8 @@
       "authoritative": "即時",
       "local_ledger": "本機帳本",
       "estimated": "估算"
-    }
+    },
+    "adjustGuardrail": "調整限額 →"
   },
   "reasoning": {
     "openaiTitle": "推理力度",
@@ -1229,5 +1252,12 @@
     "mcpOutput": "輸出",
     "rejectBtn": "拒絕",
     "rejected": "已拒絕"
+  },
+  "shell": {
+    "nativePromptWaiting": "正在等待系統確認…",
+    "reconnectingDaemon": "正在重新連線 Hexagon 背景服務…",
+    "restoredSessionsNotice": "已重新連線 · 還原 {{count}} 個工作階段",
+    "retryNow": "立即重試",
+    "waitingSystemConfirm": "等待系統確認…"
   }
 }

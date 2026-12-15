@@ -55,21 +55,30 @@ export function UnifiedModelPickerPopover({
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>
-        <Button size="xs" variant="quiet" className="ml-auto" data-backend-capsule>
-          <ProviderIcon iconKey={iconKeyForBackend(activeBackend?.backend_id)} size={16} />
-          <span className="max-w-[190px] truncate font-mono text-[11.5px]">
+        <button
+          type="button"
+          data-backend-capsule
+          className={[
+            'hx-focus inline-flex h-[26px] max-w-[244px] cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11.5px] transition-colors',
+            open
+              ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
+              : 'bg-canvas/75 text-ink-2 hover:bg-hover-2 hover:text-ink',
+          ].join(' ')}
+        >
+          <ProviderIcon iconKey={iconKeyForBackend(activeBackend?.backend_id)} size={14} />
+          <span className="truncate font-medium text-ink">
             {activeBackend?.display_name ?? t('chat.backendCapsule')} · {activeModel}
           </span>
           {activeOpt && (
-            <span className="rounded-[var(--r-xs)] bg-inset px-1 py-0.5 text-[10px] font-medium text-ink-2">
-              {activeOpt.shortLabel}
+            <span className="shrink-0 text-[11px] text-ink-3">
+              · {activeOpt.shortLabel}
             </span>
           )}
-          <Icon name="chevron-down" size={11} className="text-ink-3" />
-        </Button>
+          <Icon name="chevron-down" size={11} className="shrink-0 text-ink-3" />
+        </button>
       </PopoverTrigger>
       <PopoverContent
-        align="end"
+        align="start"
         className="w-[min(560px,calc(100vw-32px))] p-0"
         data-slot="backend-popover"
         onCloseAutoFocus={onCloseAutoFocus}

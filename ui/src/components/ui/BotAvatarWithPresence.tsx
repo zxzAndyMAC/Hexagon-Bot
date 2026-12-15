@@ -25,7 +25,7 @@ const VARIANT_SPEC: Record<
 > = {
   chip: { px: 16, radiusClass: 'rounded-full', badgePx: 6, fontClass: 'text-[8.5px]', allowOuterRing: false, hideIdle: true },
   menu: { px: 20, radiusClass: 'rounded-[6px]', badgePx: 7, fontClass: 'text-[10px]', allowOuterRing: false, hideIdle: true },
-  list: { px: 24, radiusClass: 'rounded-[7px]', badgePx: 7, fontClass: 'text-[11px]', allowOuterRing: false, hideIdle: true },
+  list: { px: 24, radiusClass: 'rounded-[7px]', badgePx: 7, fontClass: 'text-[11px]', allowOuterRing: true, hideIdle: true },
   cluster: { px: 22, radiusClass: 'rounded-full', badgePx: 7, fontClass: 'text-[10px]', allowOuterRing: false, hideIdle: false },
   message: { px: 32, radiusClass: 'rounded-[9px]', badgePx: 9, fontClass: 'text-[12.5px]', allowOuterRing: true, hideIdle: false },
   draft: { px: 40, radiusClass: 'rounded-[11px]', badgePx: 11, fontClass: 'text-[15px]', allowOuterRing: false, hideIdle: true },
@@ -68,8 +68,9 @@ export function BotAvatarWithPresence({
         ? 'rounded-full'
         : spec.radiusClass
 
-  const showWorkingRing = spec.allowOuterRing && status === 'working'
+  const showWorkingRing = spec.allowOuterRing && spec.px >= 24 && status === 'working'
   const showBadge = !(spec.hideIdle && status === 'idle')
+  const isOffline = status === 'offline'
 
   const avatarBoxStyle: CSSProperties = {
     width: spec.px,
@@ -159,7 +160,7 @@ export function BotAvatarWithPresence({
       )}
       <div
         style={avatarBoxStyle}
-        className={`relative grid size-full place-items-center overflow-hidden font-semibold text-white select-none ${radiusClass}`}
+        className={`relative grid size-full place-items-center overflow-hidden font-semibold text-white select-none ${radiusClass} ${isOffline ? 'opacity-[0.72]' : ''}`}
       >
         {customAvatar?.dataUrl ? (
           <img

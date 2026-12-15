@@ -1,9 +1,9 @@
 // D28-2 Projects Manager View (view/add/edit/pin/remove projects without forcing Instant Chat ceremony).
 // Strictly binds projects via host-native `pickAndBindWorkspace()` and removes bookmarks via `RemoveProject`
 // without ever auto-unbinding workspaces (#232).
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Pin, PinOff } from 'lucide-react'
+import { Pin, PinOff, Search } from 'lucide-react'
 import type { ProjectEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
@@ -20,6 +20,8 @@ export function ProjectsView() {
   const { t } = useTranslation()
   const projects = useAppStore((s) => s.projects)
   const bots = useAppStore((s) => s.bots)
+  const sessions = useAppStore((s) => s.sessions)
+  const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
   const addProject = useAppStore((s) => s.addProject)
   const updateProject = useAppStore((s) => s.updateProject)
@@ -27,11 +29,24 @@ export function ProjectsView() {
   const createNewSession = useAppStore((s) => s.createNewSession)
   const setActiveView = useAppStore((s) => s.setActiveView)
 
+  const [searchQuery, setSearchQuery] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [nameDraft, setNameDraft] = useState('')
   const [rulesDraft, setRulesDraft] = useState('')
   const [botDraft, setBotDraft] = useState('')
   const [adding, setAdding] = useState(false)
+
+  const filteredProjects = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    const sorted = [...projects].sort((a, b) => Number(b.pinned) - Number(a.pinned))
+    if (!q) return sorted
+    return sorted.filter(
+      (p) =>
+        p.display_name.toLowerCase().includes(q) ||
+        p.rules_markdown.toLowerCase().includes(q) ||
+        (p.workspace.kind === 'git_repo' && (p.workspace.branch ?? '').toLowerCase().includes(q)),
+    )
+  }, [projects, searchQuery])
 
   const handleAddProject = async () => {
     setAdding(true)
@@ -83,19 +98,34 @@ export function ProjectsView() {
             <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-ink">{t('projects.title')}</h1>
             <p className="mt-0.5 text-[12.5px] text-ink-2">{t('projects.subtitle')}</p>
           </div>
-          <Button
-            size="sm"
-            variant="primary"
-            loading={adding}
-            data-projects-add-btn
-            onClick={() => void handleAddProject()}
-          >
-            <Icon name="plus" size={13} />
-            {t('projects.addBtn')}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {projects.length > 0 && (
+              <div className="relative w-52">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
+                <Input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={t('projects.searchPlaceholder')}
+                  aria-label={t('projects.searchPlaceholder')}
+                  data-projects-search-input
+                  className="h-8 pl-7 text-[12px]"
+                />
+              </div>
+            )}
+            <Button
+              size="sm"
+              variant="primary"
+              loading={adding}
+              data-projects-add-btn
+              onClick={() => void handleAddProject()}
+            >
+              <Icon name="plus" size={13} />
+              {t('projects.addBtn')}
+            </Button>
+          </div>
         </header>
 
-        {projects.length === 0 ? (
+        {filteredProjects.length === 0 ? (
           <Empty
             icon="folder"
             title={t('projects.emptyTitle')}
@@ -109,14 +139,23 @@ export function ProjectsView() {
           />
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {projects.map((proj) => {
+            {filteredProjects.map((proj) => {
               const isEditing = editingId === proj.project_id
               const botName = proj.default_bot_id
                 ? bots.find((b) => b.bot_id === proj.default_bot_id)?.display_name
                 : null
+              const scopeId = proj.workspace.kind !== 'unbound' ? proj.workspace.scope_id : null
+              const linkedSessionCount = scopeId
+                ? sessions.filter((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId).length
+                : 0
+              const worktreeCount = scopeId ? (worktreesByScope[scopeId]?.length ?? 0) : 0
 
               return (
-                <Card key={proj.project_id} data-project-card={proj.project_id} className="flex flex-col gap-3 p-4">
+                <Card
+                  key={proj.project_id}
+                  data-project-card={proj.project_id}
+                  className="group/proj flex flex-col gap-3 p-4 shadow-[var(--shadow-card)] transition-colors hover:bg-surface/95"
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <span className="grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2 ring-1 ring-line-soft">
@@ -209,10 +248,20 @@ export function ProjectsView() {
                           {proj.rules_markdown}
                         </p>
                       )}
-                      <div className="mt-auto flex items-center justify-between pt-1">
-                        <span className="text-[11.5px] text-ink-3">
-                          {botName ? t('projects.defaultBotLabel', { name: botName }) : t('projects.defaultBotNone')}
-                        </span>
+                      <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-3">
+                          <span>
+                            {botName ? t('projects.defaultBotLabel', { name: botName }) : t('projects.defaultBotNone')}
+                          </span>
+                          <span className="font-mono tabular-nums" data-project-session-count={linkedSessionCount}>
+                            · {t('projects.sessionsCount', { count: linkedSessionCount })}
+                          </span>
+                          {worktreeCount > 0 && (
+                            <span className="font-mono tabular-nums" data-project-worktree-count={worktreeCount}>
+                              · {t('projects.worktreesCount', { count: worktreeCount })}
+                            </span>
+                          )}
+                        </div>
                         <Button
                           size="xs"
                           variant="default"
