@@ -412,3 +412,27 @@ fn seeded_deposit_bit_flips_never_reach_vault()->Test{
     }
     d.stop()
 }
+
+#[test]
+fn ordinary_start_has_read_only_update_guidance_and_no_invented_windows()->Test{
+    let h=home()?;
+    let d=Daemon::launch(h.path(),false)?;
+    let mut p=d.client()?;
+    let session=p.direct()?;
+    let mut sub=d.client()?;
+    sub.sub("usage",timeline(&session),None)?;
+    let mut seq=1;
+    for prompt in ["/demo estimate","/demo 429"]{
+        p.chat(&session,prompt)?;
+        seq+=sub.turn("usage",seq)?.len() as u64;
+        assert!(matches!(p.query(Q::GetQuotaWindows{backend_id:None})?,R::QuotaWindows{windows,observed_at_ms,..} if windows.is_empty() && observed_at_ms==SafeU64::ZERO));
+    }
+    let R::BackendUpdateList{updates}=p.query(Q::CheckBackendUpdate{backend_id:None})? else{return Err("updates".into())};
+    assert!(!updates.is_empty());
+    for item in updates{
+        assert!(item.latest_version.is_none());
+        assert_eq!(p.call(C::PrepareBackendUpdate{backend_id:item.backend_id})?,Err(ErrorCode::Unauthorized));
+        assert!(item.reason.is_some_and(|s|!s.trim().is_empty()&&!s.contains('/')));
+    }
+    d.stop()
+}
