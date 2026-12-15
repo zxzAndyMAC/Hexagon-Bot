@@ -8,6 +8,7 @@ use tokio::{
 };
 mod blocking;
 mod d25;
+mod effort;
 const GREETING: &str = "Reply only Hi. Do not use tools, read files, or make changes.";
 fn uid(n: u16) -> UuidV7 {
     UuidV7::from_parts(1, n, [1; 8])

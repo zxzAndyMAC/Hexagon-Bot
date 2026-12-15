@@ -11,7 +11,9 @@ use std::{
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 mod composer;
+mod discovery;
 pub use composer::*;
+pub use discovery::*;
 #[cfg(unix)]
 mod native;
 #[cfg(unix)]
@@ -79,32 +81,53 @@ pub struct HttpBinding {
     url: reqwest::Url,
     api: Api,
     key: Zeroizing<String>,
+    requested: Option<Effort>,
+    confirmed: Option<ConfirmedEffort>,
 }
 impl HttpBinding {
     pub fn https(api: Api, endpoint: &str, credential: String) -> Result<Self> {
         let key = Zeroizing::new(credential);
-        let url = reqwest::Url::parse(endpoint).map_err(|_| Denied)?;
+        let (url, local) = provider_loopback::parse(endpoint)?;
+        // The pre-existing stalled TLS fixture must never authorize a real loopback key.
+        let tls_fixture =
+            cfg!(test) && local && key.as_str() == "fixture-only-canary" && url.path() == "/";
         if url.scheme() != "https"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.query().is_some()
+            || (local && !tls_fixture)
+            || (!tls_fixture && provider_url::preview(api, endpoint)?.inference != endpoint)
             || key.is_empty()
             || !key.bytes().all(|c| c.is_ascii_graphic())
         {
             return Err(Denied);
         }
-        Ok(Self { url, api, key })
+        Ok(Self {
+            url,
+            api,
+            key,
+            requested: None,
+            confirmed: None,
+        })
+    }
+    /// Attach the choice and host-verified capability to this single authorized request.
+    pub fn with_effort(
+        mut self,
+        requested: Option<Effort>,
+        confirmed: Option<ConfirmedEffort>,
+    ) -> Self {
+        self.requested = requested;
+        self.confirmed = confirmed;
+        self
     }
     /// Cleartext accepts a numeric loopback address and a fixed synthetic credential only.
     pub fn loopback(api: Api, addr: std::net::SocketAddr) -> Result<Self> {
-        if !addr.ip().is_loopback() {
+        if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(Denied);
         }
         Ok(Self {
             url: reqwest::Url::parse(&format!("http://{addr}/")).map_err(|_| Denied)?,
             api,
             key: Zeroizing::new("fixture-only-canary".into()),
+            requested: None,
+            confirmed: None,
         })
     }
 }
@@ -125,6 +148,7 @@ pub trait LiveHost: RuntimeHost {
 pub struct Observation {
     /// HTTP submission attempted (delivery can be uncertain until status).
     pub submitted: bool,
+    pub effort: Option<EffortAudit>,
     pub status: Option<u16>,
     /// Native prompt bytes accepted by the pipe.
     pub prompted: bool,
@@ -169,6 +193,25 @@ impl<H: LiveHost> Drop for LiveTurn<'_, H> {
         }
     }
 }
+fn on_worker<T, E>(
+    future: impl Future<Output = std::result::Result<T, E>>,
+    nested: E,
+    unavailable: E,
+) -> std::result::Result<T, E> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(nested);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| unavailable)?;
+    let result = runtime.block_on(future);
+    // A system DNS lookup already running in Tokio's blocking pool cannot
+    // be interrupted. Never let runtime destruction wait indefinitely.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    result
+}
+
 impl<H: LiveHost> LiveTurn<'_, H> {
     fn check(&mut self) -> Result<()> {
         if self.cancel.is_cancelled() || !self.lane.port(self.host).current(self.session.dispatch())
@@ -199,18 +242,7 @@ impl<H: LiveHost> LiveTurn<'_, H> {
     /// and lane stay on this thread. Inside Tokio use [Self::run] instead.
     pub fn run_blocking(self, observed: &mut Observation) -> Result<Stop> {
         *observed = Observation::default();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            return Err(AgentError::Incompatible);
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| Unavailable)?;
-        let result = runtime.block_on(self.run(observed));
-        // A system DNS lookup already running in Tokio's blocking pool cannot
-        // be interrupted. Never let runtime destruction wait indefinitely.
-        runtime.shutdown_timeout(Duration::from_millis(100));
-        result
+        on_worker(self.run(observed), AgentError::Incompatible, Unavailable)
     }
 
     pub async fn run(mut self, observed: &mut Observation) -> Result<Stop> {
@@ -281,49 +313,30 @@ impl<H: LiveHost> LiveTurn<'_, H> {
     async fn http(
         &mut self,
         b: HttpBinding,
-        req: HttpRequest,
+        mut req: HttpRequest,
         observed: &mut Observation,
     ) -> Result<()> {
-        use reqwest::header::{AUTHORIZATION, HeaderValue, RETRY_AFTER};
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .pool_max_idle_per_host(0)
-            .build()
-            .map_err(|_| Unavailable)?;
+        use reqwest::header::RETRY_AFTER;
+        let audit = req.finalize(b.api, b.requested, b.confirmed.as_ref())?;
+        let client = http_client()?;
         let mut request = client.post(b.url);
         for (name, value) in req.headers {
             request = request.header(name, value);
         }
-        let (name, mut auth) = if b.api == Api::AnthropicMessages {
-            (
-                reqwest::header::HeaderName::from_static("x-api-key"),
-                HeaderValue::from_str(&b.key).map_err(|_| Denied)?,
-            )
-        } else {
-            let bearer = Zeroizing::new(format!("Bearer {}", b.key.as_str()));
-            (
-                AUTHORIZATION,
-                HeaderValue::from_str(&bearer).map_err(|_| Denied)?,
-            )
-        };
-        auth.set_sensitive(true);
+        request = authenticate(request, b.api, &b.key, false)?;
         // Keep the echo guard inside the request lifetime. Never register this
         // credential with a cloneable/debuggable host redactor.
         if let Protocol::Api(stream) = &mut self.session.protocol {
             stream.echo_guard = Some(b.key);
         }
         let body = serde_json::to_vec(&req.body).map_err(|_| Denied)?;
+        if body.len() > FRAME {
+            return Err(AgentError::TooLarge);
+        }
         self.check()?;
+        observed.effort = Some(audit);
         observed.submitted = true;
-        let mut response = request
-            .header(name, auth)
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| Unavailable)?;
+        let mut response = request.body(body).send().await.map_err(|_| Unavailable)?;
         let status = response.status().as_u16();
         observed.status = Some(status);
         let retry = response
@@ -351,4 +364,44 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         }
         self.eof()
     }
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(provider_loopback::RemoteDns))
+        .no_proxy()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|_| Unavailable)
+}
+
+fn authenticate(
+    request: reqwest::RequestBuilder,
+    api: Api,
+    key: &str,
+    google: bool,
+) -> Result<reqwest::RequestBuilder> {
+    use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
+    let (name, mut auth) = if google {
+        (
+            HeaderName::from_static("x-goog-api-key"),
+            HeaderValue::from_str(key).map_err(|_| Denied)?,
+        )
+    } else if api == Api::AnthropicMessages {
+        (
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_str(key).map_err(|_| Denied)?,
+        )
+    } else {
+        let bearer = Zeroizing::new(format!("Bearer {key}"));
+        (
+            AUTHORIZATION,
+            HeaderValue::from_str(&bearer).map_err(|_| Denied)?,
+        )
+    };
+    auth.set_sensitive(true);
+    Ok(request.header(name, auth))
 }

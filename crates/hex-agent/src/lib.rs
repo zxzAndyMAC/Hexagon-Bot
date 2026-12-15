@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
 //! One event-driven session per host-reserved attempt. See live for bounded I/O.
+pub mod cli_selection;
 mod draft;
 mod fake;
 mod fault;
 pub mod live;
+mod provider_catalog;
+pub mod provider_loopback;
+pub mod provider_presets;
+pub mod provider_url;
 mod runtime;
 pub use runtime::*;
 mod schema;

@@ -606,3 +606,103 @@ wait"#
     }
     Ok(())
 }
+
+fn catalog(listener: &Listener) -> std::result::Result<CatalogBinding, Box<dyn std::error::Error>> {
+    let root = format!("http://{}/v1", listener.local_addr()?);
+    Ok(CatalogBinding::loopback(
+        Api::OpenAiChat,
+        &format!("{root}/chat/completions"),
+        &format!("{root}/models"),
+    )?)
+}
+
+fn catalog_peer(listener: &Listener) -> std::io::Result<TcpStream> {
+    let mut socket = connect(listener)?;
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut buf = [0; 1024];
+        let n = socket.read(&mut buf)?;
+        assert!(n > 0 && request.len() < 4096);
+        request.extend_from_slice(&buf[..n]);
+    }
+    assert!(request.starts_with(b"GET /v1/models HTTP/1.1\r\n"));
+    Ok(socket)
+}
+
+#[test]
+fn catalog_on_std_workers_preserves_results_and_guard() -> Check {
+    let listener = Listener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let mut guard = SecretRedactor::new();
+    guard.register_canary("blocked-model");
+    for (test, model) in [(true, "demo"), (false, "demo"), (false, "blocked-model")] {
+        let binding = catalog(&listener)?;
+        let cancel = TurnCancel::default();
+        thread::scope(|scope| -> Check {
+            let worker = scope.spawn(|| {
+                if test {
+                    let result = binding.test_service_blocking(Some("demo"), &cancel, &guard)?;
+                    assert_eq!(result.model_count, 1);
+                    assert_eq!(result.model_listed, Some(true));
+                } else {
+                    let rows = binding.fetch_models_blocking(&cancel, &guard);
+                    if model == "demo" {
+                        assert_eq!(rows?[0].id, model);
+                    } else {
+                        assert_eq!(rows, Err(DiscoveryError::UnsafeMetadata));
+                    }
+                }
+                Ok::<_, DiscoveryError>(())
+            });
+            let mut socket = catalog_peer(&listener)?;
+            let body = json!({"data":[{"id":model}]}).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )?;
+            worker.join().map_err(|_| Unavailable)??;
+            disconnected(socket)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_std_worker_cancels_before_headers_and_closes_socket() -> Check {
+    let listener = Listener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let binding = catalog(&listener)?;
+    let control = TurnCancel::default();
+    let token = control.clone();
+    thread::scope(|scope| -> Check {
+        let worker = scope.spawn(|| binding.fetch_models_blocking(&token, &SecretRedactor::new()));
+        let socket = catalog_peer(&listener)?;
+        control.cancel();
+        disconnected(socket)?;
+        assert_eq!(
+            worker.join().map_err(|_| Unavailable)?,
+            Err(DiscoveryError::Cancelled)
+        );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn catalog_rejects_nested_runtime_before_using_token() -> Check {
+    let listener = Listener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let token = TurnCancel::default();
+    let guard = SecretRedactor::new();
+    assert_eq!(
+        catalog(&listener)?.test_service_blocking(None, &token, &guard),
+        Err(DiscoveryError::Denied)
+    );
+    assert_eq!(
+        catalog(&listener)?.fetch_models_blocking(&token, &guard),
+        Err(DiscoveryError::Denied)
+    );
+    assert!(!token.0.started.load(Ordering::Acquire));
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==ErrorKind::WouldBlock));
+    Ok(())
+}
