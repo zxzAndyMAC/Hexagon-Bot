@@ -542,8 +542,8 @@ impl Kernel {
             C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }
-            // W33A-PROTO-DESKTOP compile stub: implemented in W33A-DAEMON-LIVE / W33A-DAEMON-SCM.
-            C::SteerTurn { .. } | C::RevertTurnHunk { .. } => {
+            // W33A-PROTO-DESKTOP compile stub: implemented in W33A-DAEMON-LIVE.
+            C::SteerTurn { .. } => {
                 return Err(Error::Rpc(ErrorCode::Unsupported));
             }
             C::SwitchTurnBackend { .. } | C::SelectTurnModel { .. } => {
@@ -575,6 +575,7 @@ impl Kernel {
             | C::ConfirmBackendUpdate { .. } => return w3_runtime::command(self, s, c),
             C::ReviewProposedPlan { .. }
             | C::RevertTurnCheckpoint { .. }
+            | C::RevertTurnHunk { .. }
             | C::CompactSessionContext { .. }
             | C::WriteWorkspaceFile { .. } => return w3_work::command(self, s, c),
             C::AddProject { .. }

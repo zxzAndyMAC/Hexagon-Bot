@@ -756,3 +756,13 @@ mod hooks;
 pub use hooks::{Action, HookPlan, Invocation};
 mod github;
 pub use github::*;
+pub mod shadow_checkpoint;
+pub(crate) mod shadow_diff;
+mod shadow_git;
+mod shadow_io;
+mod shadow_rollback;
+pub use shadow_checkpoint::{
+    GC_THRESHOLD_BYTES, MAX_SHADOW_FILE_BYTES, MAX_TURN_REFS, ShadowCheckpointStore,
+    ShadowPostTurnCapture, ShadowPreTurnCapture,
+};
+pub use shadow_diff::ParsedFileDiff;
