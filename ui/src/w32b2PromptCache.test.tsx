@@ -1,4 +1,4 @@
-// Wave 3.2B-2 Prompt Cache UI & UsageAnalytics KPI Regression Suite (<= 220 lines).
+// Wave 3.2B-2 Prompt Cache UI & UsageAnalytics KPI Regression Suite.
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -22,6 +22,12 @@ const flush = (ms = 20) =>
   act(async () => {
     await new Promise<void>((r) => setTimeout(r, ms))
   })
+
+function setRangeValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+  setter?.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+}
 
 async function renderNode(node: React.ReactNode): Promise<HTMLDivElement> {
   container = document.createElement('div')
@@ -74,7 +80,7 @@ describe('W32B2-UI: PromptCacheSection & UsageAnalytics Cache Details', () => {
 
     const rate = section?.querySelector('[data-prompt-cache-hit-rate]')
     expect(rate?.textContent).toBe('84.2%')
-    expect(rate?.getAttribute('aria-label')).toBe('Hit rate')
+    expect(rate?.getAttribute('aria-label')).toBe('Hit rate: 84.2%')
     expect(rate?.getAttribute('title')).toBe('Hit rate')
 
     const tokens = section?.querySelector('[data-prompt-cache-tokens]')
@@ -95,6 +101,20 @@ describe('W32B2-UI: PromptCacheSection & UsageAnalytics Cache Details', () => {
     expect(section?.querySelector('[data-prompt-cache-hit-rate]')).toBeNull()
     expect(section?.querySelector('[data-prompt-cache-tokens]')?.textContent).toBe('Read 4.2k')
     expect(section?.querySelector('[data-slot="prompt-cache-regression"]')).toBeNull()
+  })
+
+  it('renders em-dash placeholder for missing cache_read_tokens when only cache_creation_tokens exists', async () => {
+    const usage: ContextUsage = {
+      used_tokens: 32_000,
+      window_tokens: 200_000,
+      cache_read_tokens: null,
+      cache_creation_tokens: 1_200,
+    }
+    const host = await renderNode(<PromptCacheSection usage={usage} />)
+
+    const section = host.querySelector('[data-slot="prompt-cache-section"]')
+    expect(section).not.toBeNull()
+    expect(section?.querySelector('[data-prompt-cache-tokens]')?.textContent).toBe('Read — · Write 1.2k')
   })
 
   it('hides section completely when unsampled and never fabricates 0%', async () => {
@@ -190,5 +210,129 @@ describe('W32B2-UI: PromptCacheSection & UsageAnalytics Cache Details', () => {
     expect(section?.querySelector('[data-prompt-cache-hit-rate]')?.textContent).toBe('84.2%')
     expect(section?.querySelector('[data-prompt-cache-tokens]')?.textContent).toBe('Read 10.4k · Write 600')
     expect(section?.querySelector('[data-slot="prompt-cache-regression"]')).toBeNull()
+  })
+
+  it('isolates thresholdOverride across session switch and avoids spurious commit on blur', async () => {
+    const onSetPolicy = vi.fn(async () => true)
+    const makeUsage = (pct: number): ContextUsage => ({
+      used_tokens: 40_000,
+      window_tokens: 200_000,
+      auto_compact_threshold_pct: pct,
+    })
+
+    const host = await renderNode(
+      <ContextRingTrigger
+        sessionId="sess-a"
+        usage={makeUsage(80)}
+        onCompact={async () => true}
+        onSetPolicy={onSetPolicy}
+      />,
+    )
+
+    const trigger = host.querySelector<HTMLButtonElement>('[data-context-ring-trigger]')!
+    await act(async () => {
+      trigger.click()
+    })
+    await flush(30)
+
+    const slider = document.querySelector<HTMLInputElement>('[data-context-threshold-slider]')!
+    await act(async () => {
+      setRangeValue(slider, '65')
+    })
+    await act(async () => {
+      slider.dispatchEvent(new Event('pointerup', { bubbles: true }))
+    })
+    await flush(20)
+    expect(onSetPolicy).toHaveBeenCalledTimes(1)
+    expect(onSetPolicy).toHaveBeenLastCalledWith(65)
+
+    // Server confirms sess-a = 65, then switch to sess-b with default 80
+    await act(async () => {
+      root!.render(
+        <TooltipProvider>
+          <ContextRingTrigger
+            sessionId="sess-a"
+            usage={makeUsage(65)}
+            onCompact={async () => true}
+            onSetPolicy={onSetPolicy}
+          />
+        </TooltipProvider>,
+      )
+    })
+    await act(async () => {
+      root!.render(
+        <TooltipProvider>
+          <ContextRingTrigger
+            sessionId="sess-b"
+            usage={makeUsage(80)}
+            onCompact={async () => true}
+            onSetPolicy={onSetPolicy}
+          />
+        </TooltipProvider>,
+      )
+    })
+    await flush(30)
+
+    const valEl = document.querySelector('[data-context-threshold-value]')!
+    const nextSlider = document.querySelector<HTMLInputElement>('[data-context-threshold-slider]')!
+    expect(valEl.textContent).toBe('80%')
+    expect(nextSlider.value).toBe('80')
+
+    await act(async () => {
+      nextSlider.focus()
+      nextSlider.blur()
+      nextSlider.dispatchEvent(new FocusEvent('blur', { bubbles: true }))
+    })
+    await flush(20)
+    expect(onSetPolicy).toHaveBeenCalledTimes(1)
+  })
+
+  it('rolls back threshold draft and allows same-value retry when onSetPolicy returns false', async () => {
+    const onSetPolicy = vi.fn(async () => false)
+    const usage: ContextUsage = {
+      used_tokens: 40_000,
+      window_tokens: 200_000,
+      auto_compact_threshold_pct: 80,
+    }
+
+    const host = await renderNode(
+      <ContextRingTrigger
+        sessionId="sess-retry"
+        usage={usage}
+        onCompact={async () => true}
+        onSetPolicy={onSetPolicy}
+      />,
+    )
+
+    const trigger = host.querySelector<HTMLButtonElement>('[data-context-ring-trigger]')!
+    await act(async () => {
+      trigger.click()
+    })
+    await flush(30)
+
+    const slider = document.querySelector<HTMLInputElement>('[data-context-threshold-slider]')!
+    await act(async () => {
+      setRangeValue(slider, '65')
+    })
+    await act(async () => {
+      slider.dispatchEvent(new Event('pointerup', { bubbles: true }))
+    })
+    await flush(20)
+
+    expect(onSetPolicy).toHaveBeenCalledTimes(1)
+    expect(onSetPolicy).toHaveBeenLastCalledWith(65)
+    expect(document.querySelector('[data-context-threshold-value]')?.textContent).toBe('80%')
+    expect(slider.value).toBe('80')
+
+    await act(async () => {
+      setRangeValue(slider, '65')
+    })
+    await act(async () => {
+      slider.dispatchEvent(new Event('pointerup', { bubbles: true }))
+    })
+    await flush(20)
+
+    expect(onSetPolicy).toHaveBeenCalledTimes(2)
+    expect(onSetPolicy).toHaveBeenLastCalledWith(65)
   })
 })

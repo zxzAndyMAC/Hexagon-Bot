@@ -52,10 +52,14 @@ export function ContextRingTrigger({
   const [handingOff, setHandingOff] = useState(false)
   const [focusHint, setFocusHint] = useState('')
   const serverThreshold = usage?.auto_compact_threshold_pct ?? 80
-  const [thresholdOverride, setThresholdOverride] = useState<{ base: number; value: number } | null>(null)
+  const currentSessionKey = sessionId ?? null
+  const [thresholdOverride, setThresholdOverride] = useState<{ sessionId: SessionId | null; base: number; value: number } | null>(null)
   const thresholdDraft =
-    thresholdOverride && thresholdOverride.base === serverThreshold ? thresholdOverride.value : serverThreshold
+    thresholdOverride && thresholdOverride.sessionId === currentSessionKey && thresholdOverride.base === serverThreshold
+      ? thresholdOverride.value : serverThreshold
   const lastCommittedThresholdRef = useRef<number>(serverThreshold)
+  const activeSessionRef = useRef<SessionId | null>(currentSessionKey)
+  const commitSeqRef = useRef(0)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const popRef = useRef<HTMLDivElement | null>(null)
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -111,15 +115,23 @@ export function ContextRingTrigger({
   }, [open, sessionId, workspaceKey, fetchWorkspaceContextPolicy])
 
   useEffect(() => {
+    activeSessionRef.current = sessionId ?? null
     lastCommittedThresholdRef.current = serverThreshold
-  }, [serverThreshold])
+    commitSeqRef.current += 1
+  }, [sessionId, serverThreshold])
 
   const commitThreshold = (val: number) => {
     if (!onSetPolicy) return
     const clamped = Math.min(90, Math.max(50, val))
     if (clamped === lastCommittedThresholdRef.current) return
+    const prevCommitted = lastCommittedThresholdRef.current
+    const reqSessionId = sessionId ?? null
+    const seq = ++commitSeqRef.current
     lastCommittedThresholdRef.current = clamped
-    void onSetPolicy(clamped)
+    void Promise.resolve(onSetPolicy(clamped)).catch(() => false).then((ok) => {
+      setThresholdOverride((cur) => (cur && cur.sessionId === reqSessionId && cur.value === clamped ? null : cur))
+      if (!ok && activeSessionRef.current === reqSessionId && commitSeqRef.current === seq) lastCommittedThresholdRef.current = prevCommitted
+    })
   }
 
   useEffect(() => {
@@ -349,7 +361,7 @@ export function ContextRingTrigger({
                 data-context-threshold-slider
                 onChange={(e) => {
                   const val = Math.min(90, Math.max(50, Number(e.target.value)))
-                  setThresholdOverride({ base: serverThreshold, value: val })
+                  setThresholdOverride({ sessionId: sessionId ?? null, base: serverThreshold, value: val })
                 }}
                 onPointerUp={() => commitThreshold(thresholdDraft)}
                 onTouchEnd={() => commitThreshold(thresholdDraft)}

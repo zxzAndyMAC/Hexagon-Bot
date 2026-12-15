@@ -34,7 +34,7 @@ export function PromptCacheSection({ usage }: { usage?: ContextUsage | null }) {
         ? t('contextWindow.cacheReadOnly', { read: fmtCompact(usage.cache_read_tokens!) })
         : hasWrite
           ? t('contextWindow.cacheReadWrite', {
-              read: fmtCompact(0),
+              read: '—',
               write: fmtCompact(usage.cache_creation_tokens!),
             })
           : null
@@ -49,7 +49,7 @@ export function PromptCacheSection({ usage }: { usage?: ContextUsage | null }) {
         {hitRateText != null && (
           <span
             data-prompt-cache-hit-rate
-            aria-label={t('contextWindow.cacheHitRate')}
+            aria-label={`${t('contextWindow.cacheHitRate')}: ${hitRateText}`}
             title={t('contextWindow.cacheHitRate')}
             className="font-mono text-[12px] text-ink tabular-nums"
           >
