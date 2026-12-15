@@ -2,10 +2,10 @@
 > Cold-start entry: read this file + `.progress/tasks/<id>.md` + its `./contracts/` pointer. Remove (`git rm -r .progress`) before merging into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (`MERGE_2` `b9746afc` `W32A-DESKTOP` atop `db1eeff0` `W32A-AGENT-NATIVE-SPAWN` / `ffe27ece` `W32A-AGENT` / `dd07fe66` `W3-UI-V3` / `dd764690` `W32A-DAEMON-MEDIA` / `9eadc2dc` `W32A-CORE` / `30e42ef4` `W32A-PROTO-D41` / `4cc669bd` `W32A-PROTO` / `4109254c` `W3-DAEMON-V3` / `27a515b9` `W3-DESKTOP-V3` / `093d5a49` W2; `main @ 00455b24` untouched)
-- status: W1-W2 + S3.0-S3.1 + **Wave 3.2A-P1 100% integrated** (`W32A-PROTO` + `W32A-PROTO-D41` + `W32A-CORE` + `W32A-DAEMON-MEDIA` + `W3-UI-V3` + `W32A-AGENT` + **`INT-W32A-AGENT-DESKTOP` MERGED**; unlocks `W32A-RELEASE-PLIST` & `W32A-DESKTOP-PROBE`).
-  - **Latest (`INT-W32A-AGENT-DESKTOP`)**: dual zero-overlap serial merge: (1) **`W32A-AGENT-NATIVE-SPAWN` @ `db1eeff0`** (`w32a/agent-native-spawn @ 4d9bf435`, `11` `crates/hex-agent/src/**` files, `+1028/-80`; `hex-agent` `216/216` = `102` lib + `101` vectors + `13` doc-tests, `2` ign, `+13` over `203`); (2) **`W32A-DESKTOP` @ `b9746afc`** (`w32a/desktop @ e68128bf`, `55` `crates/hex-desktop/**` files, `+9343/-823`; `hex-desktop` `214/214` unit, `+54` over `160`, + `8/8` real-process `HEX_TEST_DAEMON`). Wave 3.2A-P1 100% integrated; unlocks `W32A-RELEASE-PLIST` & `W32A-DESKTOP-PROBE`.
-  - **Ledger**: W2 (`994`) + S3.0-W3-UI (`+266`) + `W32A-AGENT` (`+71`, `132->203`) + `W32A-AGENT-NATIVE-SPAWN` (`+13`, `203->216`) + `W32A-DESKTOP` (`+54`, `160->214`) = **`1,398` cumulative** (`1,160 Rust + 8 real-process + 230 Vitest`).
+- branch: `zero-base/v2` (`1492dbb5` `W32A-UI-WIRE` atop `b9746afc` `W32A-DESKTOP` / `db1eeff0` `W32A-AGENT-NATIVE-SPAWN` / `ffe27ece` `W32A-AGENT` / `dd07fe66` `W3-UI-V3` / `dd764690` `W32A-DAEMON-MEDIA` / `9eadc2dc` `W32A-CORE` / `30e42ef4` `W32A-PROTO-D41` / `4cc669bd` `W32A-PROTO` / `4109254c` `W3-DAEMON-V3` / `27a515b9` `W3-DESKTOP-V3` / `093d5a49` W2; `main @ 00455b24` untouched)
+- status: W1-W2 + S3.0-S3.1 + **Wave 3.2A-P1 + `W32A-UI-WIRE` integrated** (`W32A-PROTO` + `W32A-PROTO-D41` + `W32A-CORE` + `W32A-DAEMON-MEDIA` + `W3-UI-V3` + `W32A-AGENT` + `INT-W32A-AGENT-DESKTOP` + **`INT-W32A-UI-WIRE` MERGED**).
+  - **Latest (`INT-W32A-UI-WIRE`)**: pure-frontend serial merge **`W32A-UI-WIRE` @ `1492dbb5`** (`w32a/ui-wire @ d7420bc7`, strictly `58` `ui/src/**` files, `+11039/-2151`; `142/142` tokens, `7x1,127` i18n, `oxlint` `0` errors, `tsc -b` `0` errors, `WASM_COUNT=0`, `17/17` Vitest files `255/255` passed, `+25` over `230`). Prior: `INT-W32A-AGENT-DESKTOP` (`W32A-AGENT-NATIVE-SPAWN @ db1eeff0` + `W32A-DESKTOP @ b9746afc`).
+  - **Ledger**: W2 (`994`) + S3.0-W3-UI (`+266`) + `W32A-AGENT` (`+71`) + `W32A-AGENT-NATIVE-SPAWN` (`+13`) + `W32A-DESKTOP` (`+54`) + `W32A-UI-WIRE` (`+25`, `230->255`) = **`1,423` cumulative** (`1,160 Rust + 8 real-process + 255 Vitest`).
   - **Releases**: Demo `v2.2`/`v2.1`/`v2` untouched under `/Volumes/HexagonBuildCache/releases/`.
   - **Open**: D25 live `deepseek-flash` 200 & `agy` ACP 0 ok, Codex grace-exit pending; macOS `appRef -25204` + 7 exclusive checks open (`W2B-CUA` default-deny).
 - env: `.cargo/config.toml` (`target-dir=/Volumes/HexagonBuildCache/targets/zero-base-v2`, `jobs=5`, `SCCACHE_SERVER_UDS=/Volumes/HexagonBuildCache/tmp/hex-sccache.sock`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`
@@ -32,6 +32,7 @@
 | W32A-AGENT | `ffe27ece` | `860cb355` | `crates/hex-agent/**` | 30 files (`+5265/-169`), `hex-agent 203`+2 ign (`+71`; `1,331`) |
 | W32A-AGENT-NATIVE-SPAWN | `db1eeff0` | `4d9bf435` | `crates/hex-agent/src/**` | 11 files (`+1028/-80`), `hex-agent 216`+2 ign (`+13`; `1,344`) |
 | W32A-DESKTOP | `b9746afc` | `e68128bf` | `crates/hex-desktop/**` | 55 files (`+9343/-823`), `hex-desktop 214`+`8/8` real-proc (`+54`; `1,398`) |
+| W32A-UI-WIRE | `1492dbb5` | `d7420bc7` | `ui/src/**` | 58 files (`+11039/-2151`), `142` tok, `7x1,127` i18n, `0` wasm, `255/255` Vitest (`+25`; `1,423`) |
 
 ## ARCHIVED WAVES (W1 / W1.5 / W2)
 - W1 `a3af217f`..`b28a4e29` (`./tasks/w1*.md`), W1-WIRE/SCOPE/Polish `0d396084`..`ffc00fe5`; W1.5 `36ca40d4`..`b6a65780` (`309` daemon); W2 `093d5a49` (Demo v2.2 `994/994`, `211` Vitest, `339` daemon).
