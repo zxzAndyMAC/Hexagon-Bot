@@ -11,13 +11,25 @@ typedef unsigned char Snapshot[32768];
 @end
 
 static BOOL safeName(NSString *name) {
+    if (!name.length || [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 255) return NO;
     NSString *s = name.lowercaseString;
-    return s.length && ![@[@".", @"..", @".git", @".hg", @".svn", @".hexagon", @".ssh",
-        @".gnupg", @".aws", @".kube", @".npmrc", @".netrc", @".ds_store",
-        @"node_modules", @"target", @"__pycache__"] containsObject:s] &&
-        ![s hasPrefix:@".env"] && ![s hasPrefix:@".hex-write-"] && ![s hasSuffix:@".pem"] &&
-        [s rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound &&
-        [s rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\u200b\u200c\u200d\u200e\u200f\ufeff"]].location == NSNotFound;
+    if ([@[@".", @"..", @".git", @".hg", @".svn", @".hexagon", @".ssh", @".gnupg",
+        @".aws", @".kube", @".docker", @".azure", @".gcloud", @".1password",
+        @".env", @".npmrc", @".netrc", @".pypirc", @".yarnrc", @".yarnrc.yml",
+        @".git-credentials", @".pgpass", @".my.cnf", @"credentials.json",
+        @"service-account.json", @"secrets.yaml", @"secrets.yml", @"secrets.json",
+        @"master.key", @"credentials.yml.enc", @"terraform.tfstate",
+        @"terraform.tfstate.backup", @".ds_store", @"thumbs.db",
+        @"node_modules", @"target", @"__pycache__"] containsObject:s]) return NO;
+    for (NSString *prefix in @[@".env", @".hex-write-", @"id_rsa", @"id_ed25519", @"id_ecdsa", @"id_dsa"]) {
+        if ([s hasPrefix:prefix]) return NO;
+    }
+    for (NSString *suffix in @[@".pem", @".key", @".p12", @".pfx", @".jks", @".keystore",
+        @".kdbx", @".ovpn", @".ppk", @".age", @".gpg", @".asc"]) {
+        if ([s hasSuffix:suffix]) return NO;
+    }
+    return [s rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound &&
+        [s rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff"]].location == NSNotFound;
 }
 
 // fdopendir takes ownership. Open descendants relative to the held directory.

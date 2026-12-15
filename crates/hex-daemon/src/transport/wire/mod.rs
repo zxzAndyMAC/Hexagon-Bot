@@ -141,6 +141,8 @@ impl Kernel {
                     | C::ControlMcpServer { .. }
                     | C::ExecuteApprovedScmHook { .. }
                     | C::SendMessage { .. }
+                    | C::EditAndRegenerate { .. }
+                    | C::RetryLastTurn { .. }
                     | C::SwitchTurnBackend { .. }
                     | C::SelectTurnModel { .. }
                     | C::RevertTurnCheckpoint { .. }
@@ -509,11 +511,24 @@ impl Kernel {
             Q::ReadAttachmentPreview { .. } | Q::ReadAvatar { .. } | Q::GetAppSettings => {
                 settings::query(self, s, q)
             }
+            Q::ListGroupTasks { .. }
+            | Q::GetGroupTask { .. }
+            | Q::SearchHistory { .. }
+            | Q::ExportSessionMarkdown { .. }
+            | Q::GetWorkspaceContextPolicy { .. } => Err(Error::Rpc(ErrorCode::Unsupported)),
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
     fn command(&self, s: &Session, c: C) -> Result<A> {
         match c {
+            C::CreateGroupTask { .. }
+            | C::UpdateGroupTask { .. }
+            | C::AddGroupTaskComment { .. }
+            | C::DeleteGroupTask { .. }
+            | C::ForkSession { .. }
+            | C::EditAndRegenerate { .. }
+            | C::RetryLastTurn { .. }
+            | C::DeleteSession { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
             C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }
@@ -801,6 +816,13 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | C::BindWorkspace { session_id, .. }
                 | C::SwitchWorkspace { session_id, .. }
                 | C::DetachWorkspace { session_id }
+                | C::ForkSession {
+                    source_session_id: session_id,
+                    ..
+                }
+                | C::EditAndRegenerate { session_id, .. }
+                | C::RetryLastTurn { session_id, .. }
+                | C::DeleteSession { session_id }
                 | C::EmergencyStopCua {
                     session_id: Some(session_id),
                 },
@@ -813,6 +835,16 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | Q::ReadWorkspaceFile { session_id, .. }
                 | Q::GetCuaRun { session_id }
                 | Q::GetTurnDiff { session_id, .. }
+                | Q::ExportSessionMarkdown { session_id, .. }
+                | Q::GetWorkspaceContextPolicy { session_id }
+                | Q::SearchHistory {
+                    session_id: Some(session_id),
+                    ..
+                }
+                | Q::ListGroupTasks {
+                    session_id: Some(session_id),
+                    ..
+                }
                 | Q::ListAgentOptions {
                     session_id: Some(session_id),
                     ..

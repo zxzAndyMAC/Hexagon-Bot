@@ -1436,6 +1436,7 @@ fn summary(workspace: WorkspaceScope) -> SessionSummary {
         has_needs_you: false,
         permission_mode: hex_protocol::SessionPermissionMode::default(),
         parent_session_id: None,
+        forked_from_seq: None,
         avatar_hash: None,
     }
 }

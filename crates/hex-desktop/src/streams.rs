@@ -188,6 +188,9 @@ impl Streams {
                 StreamTopic::QuotaWindows { backend_id } => backend_id
                     .as_ref()
                     .is_none_or(|b| crate::v3::id(b.as_str())),
+                StreamTopic::GroupTasks { group_id } => group_id
+                    .as_ref()
+                    .is_none_or(|g| crate::v3::id(g.as_str())),
                 StreamTopic::UsageMicroCard
                 | StreamTopic::BackendStatus
                 | StreamTopic::CuaGlobalStatus
@@ -588,6 +591,14 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
                 && crate::v3::id(event.backend_id.as_str())
                 && seq == event.seq
                 && event.done == matches!(event.stage, Completed | RolledBack | Failed)
+        }
+        (
+            StreamTopic::GroupTasks { group_id },
+            StreamPayload::GroupTaskChanged { event },
+        ) => {
+            crate::v3::id(event.task_id.as_str())
+                && crate::v3::id(event.group_id.as_str())
+                && group_id.as_ref().is_none_or(|id| id == &event.group_id)
         }
         (StreamTopic::UsageMicroCard, StreamPayload::UsageMicroCard { .. })
         | (StreamTopic::BackendStatus, StreamPayload::BackendUpdated { .. }) => true,

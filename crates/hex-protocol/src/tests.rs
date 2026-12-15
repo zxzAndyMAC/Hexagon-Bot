@@ -1041,6 +1041,8 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "pty_terminal.rs",
         "settings.rs",
         "upgrade_recovery.rs",
+        "group_tasks.rs",
+        "search_policy.rs",
         "frames.rs",
     ] {
         let content = fs::read_to_string(src_dir.join(file_name))?;
@@ -4233,6 +4235,7 @@ fn w32a_legacy_json_backward_compatibility() -> TestResult {
     assert!(!summary.has_needs_you);
     assert_eq!(summary.permission_mode, SessionPermissionMode::ControlledApproval);
     assert_eq!(summary.parent_session_id, None);
+    assert_eq!(summary.forked_from_seq, None);
     assert_eq!(summary.avatar_hash, None);
 
     // 1b. Legacy CreateSession omitting `is_instant` and ListSessions omitting `include_archived`
@@ -4620,6 +4623,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         has_needs_you: true,
         permission_mode: SessionPermissionMode::WorkspaceAuto,
         parent_session_id: Some(parent_session_id),
+        forked_from_seq: None,
         avatar_hash: Some(avatar_hash.clone()),
     };
     let _ = roundtrip(&ClientFrame::Command {
@@ -5334,6 +5338,607 @@ fn w32a_d41_app_settings_backward_compat_and_roundtrip() -> TestResult {
         overflow_guardrails.is_err(),
         "SpendGuardrails micro-USD fields must fail closed above MAX_SAFE_JS_INTEGER"
     );
+
+    Ok(())
+}
+
+#[test]
+fn w32b1_legacy_json_backward_compatibility() -> TestResult {
+    // 1. SessionSummary without `forked_from_seq` deserializes cleanly to None.
+    let legacy_summary_json = r#"{
+        "session_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e01",
+        "host_id":{"kind":"local_host"},
+        "title":"Pre-W32B1 Session",
+        "target":{"kind":"direct_bot","bot_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e02"},
+        "workspace":{"kind":"unbound"},
+        "last_seq":4,
+        "is_running":false,
+        "active_cua_state":null,
+        "created_at_ms":1765900000000,
+        "updated_at_ms":1765900001000,
+        "parent_session_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e00"
+    }"#;
+    let summary: SessionSummary = from_str(legacy_summary_json)?;
+    assert_eq!(summary.forked_from_seq, None);
+    assert_eq!(
+        summary.parent_session_id,
+        Some(SessionId::new("01960c1a-7b2e-7a11-8f30-6a2b3c4d5e00"))
+    );
+
+    // 2. Minimal GroupTask omitting all optional / defaulted fields.
+    let minimal_task_json = r#"{
+        "task_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e10",
+        "group_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e11",
+        "title":"Review protocol",
+        "status":"planned",
+        "rev":1,
+        "created_at_ms":1765900000000,
+        "updated_at_ms":1765900000000
+    }"#;
+    let task: GroupTask = from_str(minimal_task_json)?;
+    assert_eq!(task.done_means, "");
+    assert_eq!(task.priority, GroupTaskPriority::Medium);
+    assert_eq!(task.session_id, None);
+    assert_eq!(task.owner_bot_id, None);
+    assert_eq!(task.linked_turn_id, None);
+    assert_eq!(task.linked_needs_you_id, None);
+    assert!(task.linked_rel_paths.is_empty());
+    assert_eq!(task.comment_count, 0);
+    assert_eq!(task.active_tool_summary, None);
+    assert_eq!(task.started_at_ms, None);
+
+    // 3. Minimal requests omitting all `#[serde(default)]` fields.
+    let list_tasks: QueryRequest = from_str(r#"{"op":"list_group_tasks"}"#)?;
+    assert_eq!(
+        list_tasks,
+        QueryRequest::ListGroupTasks {
+            group_id: None,
+            session_id: None,
+            include_closed: false,
+            limit: None,
+            offset: None,
+        }
+    );
+
+    let search: QueryRequest = from_str(r#"{"op":"search_history","query":"权限"}"#)?;
+    assert_eq!(
+        search,
+        QueryRequest::SearchHistory {
+            query: "权限".to_owned(),
+            session_id: None,
+            workspace_scope_id: None,
+            include_archived: false,
+            limit: None,
+            offset: None,
+        }
+    );
+
+    let export_md: QueryRequest = from_str(
+        r#"{"op":"export_session_markdown","session_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e01"}"#,
+    )?;
+    assert_eq!(
+        export_md,
+        QueryRequest::ExportSessionMarkdown {
+            session_id: SessionId::new("01960c1a-7b2e-7a11-8f30-6a2b3c4d5e01"),
+            include_tool_summaries: false,
+            offset: None,
+            max_bytes: None,
+        }
+    );
+
+    let create_task: CommandRequest = from_str(
+        r#"{"op":"create_group_task","group_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e11","title":"Ship W32B1"}"#,
+    )?;
+    assert_eq!(
+        create_task,
+        CommandRequest::CreateGroupTask {
+            group_id: GroupId::new("01960c1a-7b2e-7a11-8f30-6a2b3c4d5e11"),
+            session_id: None,
+            title: "Ship W32B1".to_owned(),
+            done_means: String::new(),
+            status: GroupTaskStatus::Planned,
+            priority: GroupTaskPriority::Medium,
+            owner_bot_id: None,
+            linked_turn_id: None,
+            linked_rel_paths: Vec::new(),
+        }
+    );
+
+    let edit_regen: CommandRequest = from_str(
+        r#"{"op":"edit_and_regenerate","command_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e20","session_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e01","target_user_seq":3,"new_text":"Updated prompt"}"#,
+    )?;
+    assert_eq!(
+        edit_regen,
+        CommandRequest::EditAndRegenerate {
+            command_id: CommandId::new("01960c1a-7b2e-7a11-8f30-6a2b3c4d5e20"),
+            session_id: SessionId::new("01960c1a-7b2e-7a11-8f30-6a2b3c4d5e01"),
+            target_user_seq: SafeU64::from_u32(3),
+            new_text: "Updated prompt".to_owned(),
+            reply_target: None,
+            mentions: Vec::new(),
+            attachment_tokens: Vec::new(),
+        }
+    );
+
+    // 4. Minimal WorkspaceContextPolicySnapshot defaults builtin_shield_active = true.
+    let policy: WorkspaceContextPolicySnapshot = from_str(
+        r#"{
+            "session_id":"01960c1a-7b2e-7a11-8f30-6a2b3c4d5e01",
+            "total_instruction_tokens":0,
+            "hexignore_status":{"kind":"absent"},
+            "shielded_entry_count":0
+        }"#,
+    )?;
+    assert!(policy.builtin_shield_active);
+    assert!(policy.instruction_files.is_empty());
+    assert!(!policy.scan_truncated);
+    assert_eq!(policy.workspace_scope_id, None);
+
+    // 5. StreamTopic::GroupTasks omitting group_id deserializes to None.
+    let topic: StreamTopic = from_str(r#"{"kind":"group_tasks"}"#)?;
+    assert_eq!(topic, StreamTopic::GroupTasks { group_id: None });
+
+    Ok(())
+}
+
+#[test]
+fn w32b1_group_tasks_rpc_and_stream_roundtrip() -> TestResult {
+    assert_eq!(GroupTaskStatus::default(), GroupTaskStatus::Planned);
+    assert_eq!(GroupTaskPriority::default(), GroupTaskPriority::Medium);
+    assert!(GroupTaskStatus::Done.is_closed());
+    assert!(GroupTaskStatus::Cancelled.is_closed());
+    assert!(!GroupTaskStatus::Planned.is_closed());
+    assert!(!GroupTaskStatus::InProgress.is_closed());
+    assert!(!GroupTaskStatus::NeedsYou.is_closed());
+
+    let group_id = GroupId::new("01960c1a-7b2e-7a11-8f30-7a2b3c4d5e01");
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-7a2b3c4d5e02");
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-7a2b3c4d5e03");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-7a2b3c4d5e04");
+    let needs_you_id = NeedsYouEntryId::new("01960c1a-7b2e-7a11-8f30-7a2b3c4d5e05");
+    let task_id = GroupTaskId::new("01960c1a-7b2e-7a11-8f30-7a2b3c4d5e06");
+    let comment_id = GroupTaskCommentId::new("01960c1a-7b2e-7a11-8f30-7a2b3c4d5e07");
+    let ts = SafeU64::new(1_765_900_100_000)?;
+
+    let task = GroupTask {
+        task_id: task_id.clone(),
+        group_id: group_id.clone(),
+        session_id: Some(session_id.clone()),
+        title: "Verify FTS5 privacy shield".to_owned(),
+        done_means: "Zero secrets indexed and CJK 1-2 char queries hit".to_owned(),
+        status: GroupTaskStatus::InProgress,
+        priority: GroupTaskPriority::High,
+        owner_bot_id: Some(bot_id.clone()),
+        linked_turn_id: Some(turn_id.clone()),
+        linked_needs_you_id: Some(needs_you_id),
+        linked_rel_paths: vec!["crates/hex-protocol/src/group_tasks.rs".to_owned()],
+        rev: SafeU64::from_u32(2),
+        comment_count: 1,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+        active_tool_summary: Some("Reading workspace files".to_owned()),
+        started_at_ms: Some(ts),
+    };
+
+    let comment = GroupTaskComment {
+        comment_id: comment_id.clone(),
+        task_id: task_id.clone(),
+        author_kind: GroupTaskCommentAuthorKind::User,
+        author_bot_id: None,
+        author_display: "User".to_owned(),
+        body: "Please keep single frames under 45 KiB.".to_owned(),
+        reply_to_comment_id: None,
+        created_at_ms: ts,
+    };
+
+    // Queries + responses
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-list-gt"),
+        query: QueryRequest::ListGroupTasks {
+            group_id: Some(group_id.clone()),
+            session_id: Some(session_id.clone()),
+            include_closed: false,
+            limit: Some(MAX_GROUP_TASK_PAGE_LIMIT),
+            offset: Some(0),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-list-gt"),
+        result: QueryResponse::GroupTaskList {
+            tasks: vec![task.clone()],
+            total_count: SafeU64::from_u32(1),
+            has_more: false,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-get-gt"),
+        query: QueryRequest::GetGroupTask {
+            task_id: task_id.clone(),
+            comment_limit: Some(20),
+            comment_offset: Some(0),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-get-gt"),
+        result: QueryResponse::GroupTaskDetail {
+            task: task.clone(),
+            comments: vec![comment.clone()],
+            has_more_comments: false,
+        },
+    })?;
+
+    // Commands + responses
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-create-gt"),
+        command: CommandRequest::CreateGroupTask {
+            group_id: group_id.clone(),
+            session_id: Some(session_id.clone()),
+            title: task.title.clone(),
+            done_means: task.done_means.clone(),
+            status: GroupTaskStatus::Planned,
+            priority: GroupTaskPriority::High,
+            owner_bot_id: Some(bot_id.clone()),
+            linked_turn_id: Some(turn_id),
+            linked_rel_paths: task.linked_rel_paths.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-create-gt"),
+        result: CommandResponse::GroupTaskSaved { task: task.clone() },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-update-gt"),
+        command: CommandRequest::UpdateGroupTask {
+            task_id: task_id.clone(),
+            expected_rev: SafeU64::from_u32(1),
+            title: Some("Updated task title".to_owned()),
+            done_means: None,
+            status: Some(GroupTaskStatus::NeedsYou),
+            priority: Some(GroupTaskPriority::Low),
+            owner_bot_id: Some(OptionalStringPatch::Set {
+                value: bot_id.as_str().to_owned(),
+            }),
+            linked_turn_id: Some(OptionalStringPatch::Clear),
+            linked_rel_paths: Some(vec!["README.md".to_owned()]),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-comment-gt"),
+        command: CommandRequest::AddGroupTaskComment {
+            task_id: task_id.clone(),
+            body: comment.body.clone(),
+            reply_to_comment_id: Some(comment_id),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-comment-gt"),
+        result: CommandResponse::GroupTaskCommentAdded {
+            comment: comment.clone(),
+            task_rev: SafeU64::from_u32(3),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-delete-gt"),
+        command: CommandRequest::DeleteGroupTask {
+            task_id: task_id.clone(),
+            expected_rev: SafeU64::from_u32(3),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-delete-gt"),
+        result: CommandResponse::GroupTaskDeleted {
+            task_id: task_id.clone(),
+        },
+    })?;
+
+    // Append-only stream topic + event budget (< 8 KiB)
+    let topic = StreamTopic::GroupTasks {
+        group_id: Some(group_id.clone()),
+    };
+    assert_eq!(topic.delivery_mode(), StreamDeliveryMode::AppendOnlyLog);
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-gt-1"),
+        topic,
+        since_seq: Some(SafeU64::ZERO),
+    })?;
+    let event_json = roundtrip(&ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-gt-1"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
+        seq: SafeU64::from_u32(1),
+        payload: StreamPayload::GroupTaskChanged {
+            event: GroupTaskChangedEvent {
+                kind: GroupTaskChangeKind::CommentAdded,
+                task_id,
+                group_id,
+                session_id: Some(session_id),
+                task: Some(task),
+                comment: Some(comment),
+                updated_at_ms: ts,
+            },
+        },
+    })?;
+    assert!(
+        event_json.len() < 8 * 1024,
+        "GroupTaskChanged stream event must stay well under 8 KiB, got {} B",
+        event_json.len()
+    );
+
+    // SafeU64 overflow fails closed on expected_rev.
+    let overflow_update: Result<CommandRequest, _> = from_str(
+        r#"{"op":"update_group_task","task_id":"t1","expected_rev":9007199254740992}"#,
+    );
+    assert!(overflow_update.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn w32b1_search_session_ops_and_workspace_policy_roundtrip() -> TestResult {
+    // 1. TextHighlightRange UTF-16 boundary validation (ASCII, CJK, emoji surrogate pairs).
+    let ascii = "Hello world";
+    assert!(TextHighlightRange { start_utf16: 0, end_utf16: 5 }.is_valid_for_text(ascii));
+    assert!(!TextHighlightRange { start_utf16: 5, end_utf16: 5 }.is_valid_for_text(ascii));
+    assert!(!TextHighlightRange { start_utf16: 6, end_utf16: 5 }.is_valid_for_text(ascii));
+    assert!(!TextHighlightRange { start_utf16: 0, end_utf16: 12 }.is_valid_for_text(ascii));
+
+    let emoji_cjk = "🚀权限测试";
+    // "🚀" is 2 UTF-16 code units (indices 0..2); "权" is 2..3; "限" is 3..4; total = 6.
+    assert!(TextHighlightRange { start_utf16: 0, end_utf16: 2 }.is_valid_for_text(emoji_cjk));
+    assert!(TextHighlightRange { start_utf16: 2, end_utf16: 4 }.is_valid_for_text(emoji_cjk));
+    assert!(TextHighlightRange { start_utf16: 0, end_utf16: 6 }.is_valid_for_text(emoji_cjk));
+    assert!(
+        !TextHighlightRange { start_utf16: 1, end_utf16: 4 }.is_valid_for_text(emoji_cjk),
+        "must reject start_utf16 splitting a surrogate pair"
+    );
+    assert!(
+        !TextHighlightRange { start_utf16: 0, end_utf16: 1 }.is_valid_for_text(emoji_cjk),
+        "must reject end_utf16 splitting a surrogate pair"
+    );
+
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-8a2b3c4d5e01");
+    let child_id = SessionId::new("01960c1a-7b2e-7a11-8f30-8a2b3c4d5e02");
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-8a2b3c4d5e03");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-8a2b3c4d5e04");
+    let scope_id = WorkspaceScopeId::new(format!("dir-{}", "a".repeat(64)));
+    let digest = Sha256Hex::new("b".repeat(64));
+    let ts = SafeU64::new(1_765_900_200_000)?;
+
+    // 2. SearchHistory query + response
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-search"),
+        query: QueryRequest::SearchHistory {
+            query: "权限".to_owned(),
+            session_id: Some(session_id.clone()),
+            workspace_scope_id: Some(scope_id.clone()),
+            include_archived: true,
+            limit: Some(DEFAULT_HISTORY_SEARCH_LIMIT),
+            offset: Some(0),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-search"),
+        result: QueryResponse::HistorySearchResults {
+            hits: vec![HistorySearchHit {
+                session_id: session_id.clone(),
+                session_title: "Security Review".to_owned(),
+                target: SessionTarget::DirectBot {
+                    bot_id: bot_id.clone(),
+                },
+                workspace_scope_id: Some(scope_id.clone()),
+                doc_kind: HistorySearchDocKind::AssistantMessage,
+                seq: SafeU64::from_u32(7),
+                bot_id: Some(bot_id.clone()),
+                snippet: emoji_cjk.to_owned(),
+                highlight_ranges: vec![TextHighlightRange {
+                    start_utf16: 2,
+                    end_utf16: 4,
+                }],
+                timestamp_ms: ts,
+            }],
+            total_hits: SafeU64::from_u32(1),
+            has_more: false,
+            elapsed_ms: SafeU64::from_u32(3),
+        },
+    })?;
+
+    // 3. Session deep management RPCs (Fork, EditAndRegenerate, RetryLastTurn, DeleteSession, ExportMarkdown)
+    let forked_summary = SessionSummary {
+        session_id: child_id.clone(),
+        host_id: ExecutionHostId::local(),
+        title: "Security Review (Fork)".to_owned(),
+        target: SessionTarget::DirectBot {
+            bot_id: bot_id.clone(),
+        },
+        workspace: WorkspaceScope::Unbound,
+        last_seq: SafeU64::from_u32(5),
+        is_running: false,
+        active_cua_state: None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+        pinned: false,
+        archived: false,
+        is_instant: false,
+        has_needs_you: false,
+        permission_mode: SessionPermissionMode::ControlledApproval,
+        parent_session_id: Some(session_id.clone()),
+        forked_from_seq: Some(SafeU64::from_u32(5)),
+        avatar_hash: None,
+    };
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-fork"),
+        command: CommandRequest::ForkSession {
+            command_id: CommandId::new("01960c1a-7b2e-7a11-8f30-8a2b3c4d5e10"),
+            source_session_id: session_id.clone(),
+            up_to_seq: SafeU64::from_u32(5),
+            title: Some("Security Review (Fork)".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-fork"),
+        result: CommandResponse::SessionForked {
+            session: forked_summary.clone(),
+            source_session_id: session_id.clone(),
+            forked_at_seq: SafeU64::from_u32(5),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-edit-regen"),
+        command: CommandRequest::EditAndRegenerate {
+            command_id: CommandId::new("01960c1a-7b2e-7a11-8f30-8a2b3c4d5e11"),
+            session_id: session_id.clone(),
+            target_user_seq: SafeU64::from_u32(6),
+            new_text: "Re-evaluate with strict shield".to_owned(),
+            reply_target: Some(ReplyTarget::SingleBot {
+                bot_id: bot_id.clone(),
+            }),
+            mentions: vec![bot_id],
+            attachment_tokens: vec![AttachmentToken::new("tok-01")],
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-edit-regen"),
+        result: CommandResponse::SessionEditedAndRegenerated {
+            branch_session: forked_summary,
+            source_session_id: session_id.clone(),
+            branched_before_seq: SafeU64::from_u32(5),
+            user_entry_seq: SafeU64::from_u32(6),
+            dispatched_turn_ids: vec![turn_id.clone()],
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-retry"),
+        command: CommandRequest::RetryLastTurn {
+            command_id: CommandId::new("01960c1a-7b2e-7a11-8f30-8a2b3c4d5e12"),
+            session_id: session_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-retry"),
+        result: CommandResponse::LastTurnRetried {
+            session_id: session_id.clone(),
+            user_entry_seq: SafeU64::from_u32(6),
+            dispatched_turn_ids: vec![turn_id],
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-delete-session"),
+        command: CommandRequest::DeleteSession {
+            session_id: child_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-delete-session"),
+        result: CommandResponse::SessionDeleted {
+            session_id: child_id,
+        },
+    })?;
+
+    // 4. ExportSessionMarkdown 32 KiB chunk stays strictly under 48 KiB (< 65,536 B UDS cap).
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-export-md"),
+        query: QueryRequest::ExportSessionMarkdown {
+            session_id: session_id.clone(),
+            include_tool_summaries: true,
+            offset: Some(SafeU64::ZERO),
+            max_bytes: Some(SafeU64::new(MAX_MEDIA_CHUNK_BYTES)?),
+        },
+    })?;
+    let md_chunk_json = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-export-md"),
+        result: QueryResponse::SessionMarkdownChunk {
+            session_id: session_id.clone(),
+            suggested_filename: "security-review.md".to_owned(),
+            content_sha256: digest.clone(),
+            total_bytes: SafeU64::new(65_536)?,
+            offset: SafeU64::ZERO,
+            markdown_chunk: "m".repeat(MAX_MEDIA_CHUNK_BYTES as usize),
+            next_offset: Some(SafeU64::new(MAX_MEDIA_CHUNK_BYTES)?),
+            done: false,
+        },
+    })?;
+    assert!(
+        md_chunk_json.len() <= 48 * 1024,
+        "32 KiB SessionMarkdownChunk frame must stay <= 48 KiB, got {} B",
+        md_chunk_json.len()
+    );
+
+    // 5. GetWorkspaceContextPolicy + all HexignoreStatus / InstructionFileStatus variants
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-policy"),
+        query: QueryRequest::GetWorkspaceContextPolicy {
+            session_id: session_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&HexignoreStatus::Absent)?;
+    let _ = roundtrip(&HexignoreStatus::Error {
+        reason: "symlink rejected".to_owned(),
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-policy"),
+        result: QueryResponse::WorkspaceContextPolicy {
+            policy: WorkspaceContextPolicySnapshot {
+                session_id,
+                workspace_scope_id: Some(scope_id),
+                instruction_files: vec![
+                    DiscoveredInstructionFile {
+                        rel_path: "AGENTS.md".to_owned(),
+                        status: InstructionFileStatus::Loaded,
+                        byte_len: SafeU64::from_u32(1024),
+                        included_bytes: SafeU64::from_u32(1024),
+                        estimated_tokens: SafeU64::from_u32(256),
+                        sha256: Some(digest),
+                    },
+                    DiscoveredInstructionFile {
+                        rel_path: "CLAUDE.md".to_owned(),
+                        status: InstructionFileStatus::Deduplicated,
+                        byte_len: SafeU64::from_u32(1024),
+                        included_bytes: SafeU64::ZERO,
+                        estimated_tokens: SafeU64::ZERO,
+                        sha256: None,
+                    },
+                    DiscoveredInstructionFile {
+                        rel_path: ".cursorrules".to_owned(),
+                        status: InstructionFileStatus::IgnoredByHexignore,
+                        byte_len: SafeU64::from_u32(256),
+                        included_bytes: SafeU64::ZERO,
+                        estimated_tokens: SafeU64::ZERO,
+                        sha256: None,
+                    },
+                ],
+                total_instruction_tokens: SafeU64::from_u32(256),
+                hexignore_status: HexignoreStatus::Active { rule_count: 4 },
+                builtin_shield_active: true,
+                shielded_entry_count: SafeU64::from_u32(12),
+                scan_truncated: false,
+            },
+        },
+    })?;
+
+    // 6. Exported TypeScript bindings include all Wave 3.2B-1 symbols.
+    let ts = export_typescript()?;
+    for symbol in [
+        "export type GroupTaskId = string;",
+        "export type GroupTaskCommentId = string;",
+        "export type GroupTaskStatus =",
+        "export type GroupTaskPriority =",
+        "export type GroupTaskCommentAuthorKind =",
+        "export type GroupTask =",
+        "export type GroupTaskComment =",
+        "export type GroupTaskChangeKind =",
+        "export type GroupTaskChangedEvent =",
+        "export type HistorySearchDocKind =",
+        "export type TextHighlightRange =",
+        "export type HistorySearchHit =",
+        "export type HexignoreStatus =",
+        "export type InstructionFileStatus =",
+        "export type DiscoveredInstructionFile =",
+        "export type WorkspaceContextPolicySnapshot =",
+    ] {
+        assert!(
+            ts.contains(symbol),
+            "generated TypeScript bindings missing expected symbol `{symbol}`"
+        );
+    }
 
     Ok(())
 }

@@ -1,15 +1,24 @@
 export type * from "./bindings";
 
 import type {
+  AttachmentToken,
+  BotId,
   ClientFrame,
+  CommandId,
   CommandRequest,
+  GroupId,
+  GroupTaskId,
   QueryRequest,
+  ReplyTarget,
   RequestId,
   SafeU64,
   ServerFrame,
+  SessionId,
   StreamDeliveryMode,
   StreamTopic,
   SubscriptionId,
+  TextHighlightRange,
+  WorkspaceScopeId,
 } from "./bindings";
 
 /** Current wire protocol version (must match `hex_protocol::PROTOCOL_VERSION`). */
@@ -45,6 +54,30 @@ export const DEFAULT_MAX_TOOL_STEPS_PER_TURN = 32 as const;
 /** Maximum permitted `SpendGuardrails.max_tool_steps_per_turn` bound (`200`). */
 export const MAX_TOOL_STEPS_PER_TURN = 200 as const;
 
+/** Maximum page size (`limit` / `comment_limit`) for group task queries (`50`). */
+export const MAX_GROUP_TASK_PAGE_LIMIT = 50 as const;
+
+/** Maximum UTF-8 character length accepted for `SearchHistory.query` (`256`). */
+export const MAX_HISTORY_SEARCH_QUERY_CHARS = 256 as const;
+
+/** Maximum UTF-8 character length emitted for `HistorySearchHit.snippet` (`240`). */
+export const MAX_HISTORY_SEARCH_SNIPPET_CHARS = 240 as const;
+
+/** Default page limit for `SearchHistory` (`20`). */
+export const DEFAULT_HISTORY_SEARCH_LIMIT = 20 as const;
+
+/** Maximum page limit for `SearchHistory` (`50`). */
+export const MAX_HISTORY_SEARCH_LIMIT = 50 as const;
+
+/** Maximum pagination offset for `SearchHistory` (`500`). */
+export const MAX_HISTORY_SEARCH_OFFSET = 500 as const;
+
+/** Maximum byte size permitted for a workspace `.hexignore` file (`32 KiB`). */
+export const MAX_HEXIGNORE_BYTES = 32_768 as const;
+
+/** Maximum effective rule count permitted in a workspace `.hexignore` file (`256`). */
+export const MAX_HEXIGNORE_RULES = 256 as const;
+
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
   "query",
@@ -69,6 +102,7 @@ export function getStreamDeliveryMode(topic: StreamTopic): StreamDeliveryMode {
     case "compose_draft":
     case "pty_output":
     case "backend_update":
+    case "group_tasks":
       return "append_only_log";
     case "backend_status":
     case "usage_micro_card":
@@ -163,6 +197,187 @@ export function createUnsubscribeFrame(
   };
 }
 
+function isUtf16CharBoundary(text: string, index: number): boolean {
+  if (index <= 0 || index >= text.length) {
+    return index === 0 || index === text.length;
+  }
+  const prev = text.charCodeAt(index - 1);
+  const curr = text.charCodeAt(index);
+  const splitsSurrogate =
+    prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff;
+  return !splitsSurrogate;
+}
+
+/** Validates a half-open UTF-16 highlight range `[start_utf16, end_utf16)` against `text`. */
+export function isValidTextHighlightRange(
+  text: string,
+  range: TextHighlightRange,
+): boolean {
+  const { start_utf16: start, end_utf16: end } = range;
+  return (
+    Number.isInteger(start) &&
+    Number.isInteger(end) &&
+    start >= 0 &&
+    start < end &&
+    end <= text.length &&
+    isUtf16CharBoundary(text, start) &&
+    isUtf16CharBoundary(text, end)
+  );
+}
+
+/** Builds an append-only `group_tasks` stream subscription frame. */
+export function createGroupTasksSubscribeFrame(
+  subscriptionId: SubscriptionId,
+  groupId?: GroupId | null,
+  sinceSeq?: SafeU64 | null,
+): Extract<ClientFrame, { type: "subscribe" }> {
+  return createSubscribeFrame(
+    subscriptionId,
+    { kind: "group_tasks", group_id: groupId ?? null },
+    sinceSeq,
+  );
+}
+
+/** Builds a bounded `search_history` query frame. */
+export function createSearchHistoryFrame(
+  requestId: RequestId,
+  query: string,
+  options?: {
+    sessionId?: SessionId | null;
+    workspaceScopeId?: WorkspaceScopeId | null;
+    includeArchived?: boolean;
+    limit?: number | null;
+    offset?: number | null;
+  },
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "search_history",
+    query,
+    session_id: options?.sessionId ?? null,
+    workspace_scope_id: options?.workspaceScopeId ?? null,
+    include_archived: options?.includeArchived ?? false,
+    limit: options?.limit ?? null,
+    offset: options?.offset ?? null,
+  });
+}
+
+/** Builds a chunked `export_session_markdown` query frame with `SafeU64` guards. */
+export function createExportSessionMarkdownFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  options?: {
+    includeToolSummaries?: boolean;
+    offset?: SafeU64 | null;
+    maxBytes?: SafeU64 | null;
+  },
+): Extract<ClientFrame, { type: "query" }> {
+  const offset =
+    options?.offset === undefined || options.offset === null
+      ? null
+      : assertSafeU64(options.offset, "offset");
+  const maxBytes =
+    options?.maxBytes === undefined || options.maxBytes === null
+      ? null
+      : assertSafeU64(options.maxBytes, "max_bytes");
+  return createQueryFrame(requestId, {
+    op: "export_session_markdown",
+    session_id: sessionId,
+    include_tool_summaries: options?.includeToolSummaries ?? false,
+    offset,
+    max_bytes: maxBytes,
+  });
+}
+
+/** Builds a read-only `get_workspace_context_policy` query frame. */
+export function createWorkspaceContextPolicyFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_workspace_context_policy",
+    session_id: sessionId,
+  });
+}
+
+/** Builds a `fork_session` command frame with `SafeU64` validation on `up_to_seq`. */
+export function createForkSessionFrame(
+  requestId: RequestId,
+  commandId: CommandId,
+  sourceSessionId: SessionId,
+  upToSeq: SafeU64,
+  title?: string | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "fork_session",
+    command_id: commandId,
+    source_session_id: sourceSessionId,
+    up_to_seq: assertSafeU64(upToSeq, "up_to_seq"),
+    title: title ?? null,
+  });
+}
+
+/** Builds an `edit_and_regenerate` command frame with `SafeU64` validation on `target_user_seq`. */
+export function createEditAndRegenerateFrame(
+  requestId: RequestId,
+  commandId: CommandId,
+  sessionId: SessionId,
+  targetUserSeq: SafeU64,
+  newText: string,
+  options?: {
+    replyTarget?: ReplyTarget | null;
+    mentions?: BotId[];
+    attachmentTokens?: AttachmentToken[];
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "edit_and_regenerate",
+    command_id: commandId,
+    session_id: sessionId,
+    target_user_seq: assertSafeU64(targetUserSeq, "target_user_seq"),
+    new_text: newText,
+    reply_target: options?.replyTarget ?? null,
+    mentions: options?.mentions ?? [],
+    attachment_tokens: options?.attachmentTokens ?? [],
+  });
+}
+
+/** Builds a `retry_last_turn` command frame. */
+export function createRetryLastTurnFrame(
+  requestId: RequestId,
+  commandId: CommandId,
+  sessionId: SessionId,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "retry_last_turn",
+    command_id: commandId,
+    session_id: sessionId,
+  });
+}
+
+/** Builds a `delete_session` command frame. */
+export function createDeleteSessionFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "delete_session",
+    session_id: sessionId,
+  });
+}
+
+/** Builds a `delete_group_task` command frame with `SafeU64` validation on `expected_rev`. */
+export function createDeleteGroupTaskFrame(
+  requestId: RequestId,
+  taskId: GroupTaskId,
+  expectedRev: SafeU64,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "delete_group_task",
+    task_id: taskId,
+    expected_rev: assertSafeU64(expectedRev, "expected_rev"),
+  });
+}
+
 /** Runtime envelope check for `ClientFrame`. */
 export function isClientFrame(value: unknown): value is ClientFrame {
   if (typeof value !== "object" || value === null) {
@@ -228,6 +443,13 @@ export function encodeClientFrame(frame: ClientFrame): string {
     ) {
       assertSafeU64(frame.query.offset, "offset");
       assertSafeU64(frame.query.max_bytes, "max_bytes");
+    } else if (frame.query.op === "export_session_markdown") {
+      if (frame.query.offset !== undefined && frame.query.offset !== null) {
+        assertSafeU64(frame.query.offset, "offset");
+      }
+      if (frame.query.max_bytes !== undefined && frame.query.max_bytes !== null) {
+        assertSafeU64(frame.query.max_bytes, "max_bytes");
+      }
     }
   }
   if (frame.type === "command") {
@@ -281,9 +503,15 @@ export function encodeClientFrame(frame: ClientFrame): string {
       frame.command.op === "select_turn_model" ||
       frame.command.op === "update_project" ||
       frame.command.op === "remove_project" ||
-      frame.command.op === "disconnect_connector"
+      frame.command.op === "disconnect_connector" ||
+      frame.command.op === "update_group_task" ||
+      frame.command.op === "delete_group_task"
     ) {
       assertSafeU64(frame.command.expected_rev, "expected_rev");
+    } else if (frame.command.op === "fork_session") {
+      assertSafeU64(frame.command.up_to_seq, "up_to_seq");
+    } else if (frame.command.op === "edit_and_regenerate") {
+      assertSafeU64(frame.command.target_user_seq, "target_user_seq");
     } else if (
       frame.command.op === "set_keep_awake_mode" &&
       frame.command.ttl_ms !== undefined &&

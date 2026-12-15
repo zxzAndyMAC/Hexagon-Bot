@@ -134,6 +134,78 @@ pub fn query(q: &Q, s: &S) -> bool {
                         }
                 })
         }
+        (
+            Q::ListGroupTasks {
+                group_id,
+                session_id,
+                ..
+            },
+            S::GroupTaskList { tasks, .. },
+        ) => tasks.iter().all(|t| {
+            group_id.as_ref().is_none_or(|g| g == &t.group_id)
+                && session_id
+                    .as_ref()
+                    .is_none_or(|sid| t.session_id.as_ref() == Some(sid))
+        }),
+        (
+            Q::GetGroupTask { task_id, .. },
+            S::GroupTaskDetail { task, comments, .. },
+        ) => task_id == &task.task_id && comments.iter().all(|c| task_id == &c.task_id),
+        (
+            Q::SearchHistory {
+                session_id,
+                workspace_scope_id,
+                ..
+            },
+            S::HistorySearchResults { hits, .. },
+        ) => hits.iter().all(|h| {
+            session_id.as_ref().is_none_or(|sid| sid == &h.session_id)
+                && workspace_scope_id
+                    .as_ref()
+                    .is_none_or(|w| h.workspace_scope_id.as_ref() == Some(w))
+                && h.highlight_ranges
+                    .iter()
+                    .all(|r| r.is_valid_for_text(&h.snippet))
+        }),
+        (
+            Q::ExportSessionMarkdown {
+                session_id,
+                offset,
+                max_bytes,
+                ..
+            },
+            S::SessionMarkdownChunk {
+                session_id: sid,
+                content_sha256,
+                total_bytes,
+                offset: actual_offset,
+                markdown_chunk,
+                next_offset,
+                done,
+                ..
+            },
+        ) => {
+            let requested_offset = offset.unwrap_or(SafeU64::ZERO);
+            let limit = max_bytes.map_or(MAX_MEDIA_CHUNK_BYTES, SafeU64::get);
+            session_id == sid
+                && sha256_hex(content_sha256.as_str())
+                && requested_offset == *actual_offset
+                && (markdown_chunk.len() as u64) <= limit
+                && requested_offset
+                    .checked_add(markdown_chunk.len() as u64)
+                    .is_some_and(|end| {
+                        if *done {
+                            end == *total_bytes && next_offset.is_none()
+                        } else {
+                            !markdown_chunk.is_empty()
+                                && end < *total_bytes
+                                && *next_offset == Some(end)
+                        }
+                    })
+        }
+        (Q::GetWorkspaceContextPolicy { session_id }, S::WorkspaceContextPolicy { policy }) => {
+            session_id == &policy.session_id && policy.builtin_shield_active
+        }
         _ => false,
     }
 }
@@ -356,6 +428,72 @@ pub fn command(c: &C, a: &A) -> bool {
                 && sha256_hex(s.content_digest.as_str())
         }
         (C::DedupeMemories { dry_run, .. }, A::MemoriesDeduped { dry_run: b, .. }) => dry_run == b,
+        (
+            C::CreateGroupTask {
+                group_id,
+                session_id,
+                ..
+            },
+            A::GroupTaskSaved { task },
+        ) => id(task.task_id.as_str()) && group_id == &task.group_id && session_id == &task.session_id,
+        (
+            C::UpdateGroupTask {
+                task_id,
+                expected_rev,
+                ..
+            },
+            A::GroupTaskSaved { task },
+        ) => task_id == &task.task_id && task.rev > *expected_rev,
+        (
+            C::AddGroupTaskComment { task_id, .. },
+            A::GroupTaskCommentAdded { comment, .. },
+        ) => task_id == &comment.task_id && id(comment.comment_id.as_str()),
+        (C::DeleteGroupTask { task_id, .. }, A::GroupTaskDeleted { task_id: tid }) => {
+            task_id == tid
+        }
+        (
+            C::ForkSession {
+                source_session_id,
+                up_to_seq,
+                ..
+            },
+            A::SessionForked {
+                session,
+                source_session_id: src,
+                forked_at_seq,
+            },
+        ) => {
+            source_session_id == src
+                && up_to_seq == forked_at_seq
+                && &session.session_id != source_session_id
+                && session.parent_session_id.as_ref() == Some(source_session_id)
+                && session.forked_from_seq == Some(*up_to_seq)
+                && summary(session, &session.session_id)
+        }
+        (
+            C::EditAndRegenerate {
+                session_id,
+                target_user_seq,
+                ..
+            },
+            A::SessionEditedAndRegenerated {
+                branch_session,
+                source_session_id,
+                branched_before_seq,
+                ..
+            },
+        ) => {
+            session_id == source_session_id
+                && &branch_session.session_id != session_id
+                && branch_session.parent_session_id.as_ref() == Some(session_id)
+                && target_user_seq.get() >= 1
+                && branched_before_seq.get() == target_user_seq.get() - 1
+                && summary(branch_session, &branch_session.session_id)
+        }
+        (C::RetryLastTurn { session_id, .. }, A::LastTurnRetried { session_id: sid, .. })
+        | (C::DeleteSession { session_id }, A::SessionDeleted { session_id: sid }) => {
+            session_id == sid
+        }
         _ => false,
     }
 }

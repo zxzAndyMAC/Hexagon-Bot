@@ -54,6 +54,9 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | TriggerLookAround { .. }
                     | DispatchLookAroundSuggestion { .. }
                     | SendMessage { .. }
+                    | ForkSession { .. }
+                    | EditAndRegenerate { .. }
+                    | RetryLastTurn { .. }
                     | HandoffSession { .. }
                     | GenerateAvatar { .. }
                     | UploadAvatar { .. }
@@ -545,5 +548,178 @@ mod w32a_tests {
                 Err(ref err) if err.code == ErrorCode::Unauthorized
             ));
         }
+    }
+
+    #[test]
+    fn w32b1_execution_lane_and_validation_boundaries() {
+        use super::{Lane, execution};
+        use hex_protocol::{
+            ClientFrame, CommandId, GroupId, GroupTaskId, GroupTaskPriority, GroupTaskStatus,
+            MAX_GROUP_TASK_PAGE_LIMIT, MAX_HISTORY_SEARCH_LIMIT, MAX_HISTORY_SEARCH_OFFSET,
+            MAX_MEDIA_CHUNK_BYTES, QueryRequest, RequestId, SafeU64,
+        };
+
+        let cmd_frame = |command| ClientFrame::Command {
+            request_id: RequestId::new("req-w32b1"),
+            command,
+        };
+        let query_frame = |query| ClientFrame::Query {
+            request_id: RequestId::new("req-w32b1-q"),
+            query,
+        };
+
+        let edit_cmd = CommandRequest::EditAndRegenerate {
+            command_id: CommandId::new("c-1"),
+            session_id: SessionId::new("s-1"),
+            target_user_seq: SafeU64::from_u32(2),
+            new_text: "Updated prompt".into(),
+            reply_target: None,
+            mentions: Vec::new(),
+            attachment_tokens: Vec::new(),
+        };
+        let retry_cmd = CommandRequest::RetryLastTurn {
+            command_id: CommandId::new("c-2"),
+            session_id: SessionId::new("s-1"),
+        };
+        let fork_cmd = CommandRequest::ForkSession {
+            command_id: CommandId::new("c-3"),
+            source_session_id: SessionId::new("s-1"),
+            up_to_seq: SafeU64::from_u32(2),
+            title: Some("Fork".into()),
+        };
+        let create_task = CommandRequest::CreateGroupTask {
+            group_id: GroupId::new("g-1"),
+            session_id: None,
+            title: "Ship contract".into(),
+            done_means: String::new(),
+            status: GroupTaskStatus::Planned,
+            priority: GroupTaskPriority::Medium,
+            owner_bot_id: None,
+            linked_turn_id: None,
+            linked_rel_paths: vec!["src/main.rs".into()],
+        };
+
+        assert!(execution(&cmd_frame(edit_cmd.clone())));
+        assert!(execution(&cmd_frame(retry_cmd.clone())));
+        assert!(execution(&cmd_frame(fork_cmd.clone())));
+        assert!(!execution(&cmd_frame(create_task.clone())));
+
+        assert!(renderer_command(&edit_cmd).is_ok());
+        assert!(renderer_command(&retry_cmd).is_ok());
+        assert!(renderer_command(&fork_cmd).is_ok());
+        assert!(renderer_command(&create_task).is_ok());
+
+        // Reject invalid parameters fail-closed.
+        let bad_task_path = CommandRequest::CreateGroupTask {
+            group_id: GroupId::new("g-1"),
+            session_id: None,
+            title: "Ship contract".into(),
+            done_means: String::new(),
+            status: GroupTaskStatus::Planned,
+            priority: GroupTaskPriority::Medium,
+            owner_bot_id: None,
+            linked_turn_id: None,
+            linked_rel_paths: vec![".env".into()],
+        };
+        assert!(matches!(
+            renderer_command(&bad_task_path),
+            Err(ref err) if err.code == ErrorCode::InvalidFrame
+        ));
+        let bad_edit_seq = CommandRequest::EditAndRegenerate {
+            command_id: CommandId::new("c-1"),
+            session_id: SessionId::new("s-1"),
+            target_user_seq: SafeU64::ZERO,
+            new_text: "Updated prompt".into(),
+            reply_target: None,
+            mentions: Vec::new(),
+            attachment_tokens: Vec::new(),
+        };
+        assert!(matches!(
+            renderer_command(&bad_edit_seq),
+            Err(ref err) if err.code == ErrorCode::InvalidFrame
+        ));
+        let bad_delete_rev = CommandRequest::DeleteGroupTask {
+            task_id: GroupTaskId::new("t-1"),
+            expected_rev: SafeU64::ZERO,
+        };
+        assert!(matches!(
+            renderer_command(&bad_delete_rev),
+            Err(ref err) if err.code == ErrorCode::InvalidFrame
+        ));
+
+        // Query bounds validation.
+        assert!(
+            Lane::Query
+                .validate(&query_frame(QueryRequest::ListGroupTasks {
+                    group_id: Some(GroupId::new("g-1")),
+                    session_id: None,
+                    include_closed: false,
+                    limit: Some(MAX_GROUP_TASK_PAGE_LIMIT),
+                    offset: Some(0),
+                }))
+                .is_ok()
+        );
+        assert!(
+            Lane::Query
+                .validate(&query_frame(QueryRequest::ListGroupTasks {
+                    group_id: None,
+                    session_id: None,
+                    include_closed: false,
+                    limit: Some(MAX_GROUP_TASK_PAGE_LIMIT + 1),
+                    offset: None,
+                }))
+                .is_err()
+        );
+        assert!(
+            Lane::Query
+                .validate(&query_frame(QueryRequest::SearchHistory {
+                    query: "权限".into(),
+                    session_id: None,
+                    workspace_scope_id: None,
+                    include_archived: false,
+                    limit: Some(MAX_HISTORY_SEARCH_LIMIT),
+                    offset: Some(MAX_HISTORY_SEARCH_OFFSET),
+                }))
+                .is_ok()
+        );
+        assert!(
+            Lane::Query
+                .validate(&query_frame(QueryRequest::SearchHistory {
+                    query: "a".repeat(257),
+                    session_id: None,
+                    workspace_scope_id: None,
+                    include_archived: false,
+                    limit: None,
+                    offset: None,
+                }))
+                .is_err()
+        );
+        assert!(
+            Lane::Query
+                .validate(&query_frame(QueryRequest::ExportSessionMarkdown {
+                    session_id: SessionId::new("s-1"),
+                    include_tool_summaries: false,
+                    offset: Some(SafeU64::ZERO),
+                    max_bytes: Some(SafeU64::from_u32(MAX_MEDIA_CHUNK_BYTES as u32)),
+                }))
+                .is_ok()
+        );
+        assert!(
+            Lane::Query
+                .validate(&query_frame(QueryRequest::ExportSessionMarkdown {
+                    session_id: SessionId::new("s-1"),
+                    include_tool_summaries: false,
+                    offset: None,
+                    max_bytes: Some(SafeU64::from_u32(MAX_MEDIA_CHUNK_BYTES as u32 + 1)),
+                }))
+                .is_err()
+        );
+        assert!(
+            Lane::Query
+                .validate(&query_frame(QueryRequest::GetWorkspaceContextPolicy {
+                    session_id: SessionId::new("s-1"),
+                }))
+                .is_ok()
+        );
     }
 }
