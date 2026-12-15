@@ -8,22 +8,34 @@ pub(crate) fn string(v: &Value) -> Result<String> {
 pub(crate) fn usage(v: &Value, basis: hex_core::CounterBasis) -> Payload {
     let cache_read = v["input_tokens_details"]["cached_tokens"]
         .as_u64()
-        .or(v["cached_input_tokens"].as_u64())
-        .or(v["prompt_tokens_details"]["cached_tokens"].as_u64())
-        .or(v["prompt_cache_hit_tokens"].as_u64());
+        .or_else(|| v["cached_input_tokens"].as_u64())
+        .or_else(|| v["prompt_tokens_details"]["cached_tokens"].as_u64())
+        .or_else(|| v["prompt_cache_hit_tokens"].as_u64())
+        .or_else(|| v["cachedContentTokenCount"].as_u64())
+        .or_else(|| v["cached_content_token_count"].as_u64());
+    let input = v["input_tokens"]
+        .as_u64()
+        .or_else(|| v["prompt_tokens"].as_u64())
+        .or_else(|| v["promptTokenCount"].as_u64())
+        .or_else(|| {
+            let hit = v["prompt_cache_hit_tokens"].as_u64()?;
+            let miss = v["prompt_cache_miss_tokens"].as_u64()?;
+            Some(hit.saturating_add(miss))
+        });
     Payload::Usage {
         counts: hex_core::TokenCounts {
-            input: v["input_tokens"].as_u64().or(v["prompt_tokens"].as_u64()),
+            input,
             output: v["output_tokens"]
                 .as_u64()
-                .or(v["completion_tokens"].as_u64()),
-            cache_read: cache_read.or(v["cache_read_input_tokens"].as_u64()),
+                .or_else(|| v["completion_tokens"].as_u64())
+                .or_else(|| v["candidatesTokenCount"].as_u64()),
+            cache_read: cache_read.or_else(|| v["cache_read_input_tokens"].as_u64()),
             cache_read_included_in_input: cache_read.is_some(),
             cache_write: v["cache_creation_input_tokens"].as_u64(),
             reasoning: v["output_tokens_details"]["reasoning_tokens"]
                 .as_u64()
-                .or(v["reasoning_output_tokens"].as_u64())
-                .or(v["completion_tokens_details"]["reasoning_tokens"].as_u64()),
+                .or_else(|| v["reasoning_output_tokens"].as_u64())
+                .or_else(|| v["completion_tokens_details"]["reasoning_tokens"].as_u64()),
             reasoning_included_in_output: true,
         },
         basis,
@@ -306,7 +318,7 @@ pub struct EffortAudit {
 }
 
 impl Api {
-    fn headers(self) -> Vec<(&'static str, &'static str)> {
+    pub(crate) fn headers(self) -> Vec<(&'static str, &'static str)> {
         let mut headers = vec![
             ("content-type", "application/json"),
             ("accept", "text/event-stream"),
@@ -410,24 +422,8 @@ impl DirectLlmBackend {
                 json!({"model":self.model,"stream":true,"messages":[{"role":"user","content":prompt}],"max_tokens":self.max_tokens}),
             ),
         };
-        if !self.tools.is_empty() {
-            let mut names = std::collections::HashSet::new();
-            let mut tools = vec![];
-            for t in &self.tools {
-                if t.schema["type"] != "object" || t.name.is_empty() || !names.insert(&t.name) {
-                    return Err(InvalidFrame);
-                }
-                tools.push(match self.api {
-                    Api::OpenAiResponses => {
-                        json!({"type":"function","name":t.name,"parameters":t.schema})
-                    }
-                    Api::OpenAiChat => {
-                        json!({"type":"function","function":{"name":t.name,"parameters":t.schema}})
-                    }
-                    Api::AnthropicMessages => json!({"name":t.name,"input_schema":t.schema}),
-                })
-            }
-            body["tools"] = Value::Array(tools)
+        if let Some(tools) = crate::prompt::encode_tools(self.api, &self.tools, false)? {
+            body["tools"] = tools;
         }
         if body.to_string().len() > FRAME {
             return Err(AgentError::TooLarge);
@@ -451,7 +447,8 @@ impl AgentDriver for DirectLlmBackend {
         if spec.credential_ref.is_none() {
             return Err(AgentError::Denied);
         }
-        let req = self.request(&render(&spec.prompt, host.redactor())?)?;
+        let prompt = StructuredPrompt::from_capsule(&spec.prompt, host.redactor())?;
+        let req = self.request_structured(&prompt)?;
         Session::start(
             spec,
             host,

@@ -9,6 +9,8 @@ mod fault;
 mod harness;
 pub use harness::*;
 pub mod live;
+mod prompt;
+pub use prompt::*;
 mod provider_catalog;
 pub use provider_catalog::prior::*;
 pub mod provider_loopback;
