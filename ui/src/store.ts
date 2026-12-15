@@ -749,8 +749,11 @@ export const useAppStore = create<AppState>((set, get) => {
         return
       }
       if (probe.op === 'browser_frame_summary') {
+        // Never pair `browserSessionId: null` with `'ready'`, `'opening'`, or `'closing'`;
+        // any non-`'closed'` teardown probe settles fail-closed to `'quarantined_cleanup_unconfirmed'`
+        // so Reopen stays clickable to re-probe once daemon finishes draining.
         attempt.closeOutcome = preserveReadyAsUnknown && probe.state === 'ready' ? 'unknown' : 'quarantined'
-        attempt.finalCloseState = probe.state
+        attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
         return
       }
       attempt.closeOutcome = 'quarantined'
@@ -1679,8 +1682,8 @@ export const useAppStore = create<AppState>((set, get) => {
         if (probe.op === 'browser_frame_summary' && probe.state === 'closed') {
           unconfirmedBrowserCleanupBySession.delete(sessionId)
         } else {
-          const blockedState =
-            probe.op === 'browser_frame_summary' ? probe.state : 'quarantined_cleanup_unconfirmed'
+          // Fail-closed: never surface zombie `'ready'` or deadlocked `'opening'`/`'closing'` with `browserSessionId: null`.
+          const blockedState: BrowserSessionLifecycleState = 'quarantined_cleanup_unconfirmed'
           unconfirmedBrowserCleanupBySession.set(sessionId, blockedState)
           if (currentBrowserAttempt === attempt) {
             currentBrowserAttempt = null

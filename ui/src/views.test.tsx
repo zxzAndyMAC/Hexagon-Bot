@@ -3964,6 +3964,86 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
     expect(useAppStore.getState().browserLifecycle).toBe('closed')
     expect(querySpy.mock.calls.filter(([q]) => q.op === 'get_browser_frame_summary')).toHaveLength(0)
 
+    // Case 6 (Review follow-up): unknown_side_effect_in_flight where read-only get_browser_frame_summary
+    // returns `'ready'` or `'closing'` MUST settle fail-closed to `'quarantined_cleanup_unconfirmed'`
+    // (NEVER zombie `'ready'` or deadlocked `'closing'` with `browserSessionId: null`), 0 blind Close replays,
+    // Reopen blocked fail-closed while non-`'closed'`, and cleanly recovers once probe returns `'closed'`.
+    for (const nonClosedProbe of ['ready', 'closing'] as const) {
+      cmdSpy.mockImplementation(origCmd)
+      querySpy.mockImplementation(origQuery)
+      await act(async () => {
+        await useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+      })
+      await flush()
+      expect(useAppStore.getState().browserLifecycle).toBe('ready')
+
+      let probe6State: 'ready' | 'closing' | 'closed' = nonClosedProbe
+      cmdSpy.mockImplementation(async (req) => {
+        if (req.op === 'close_browser_session') {
+          throw new ProtocolErrorException({
+            code: 'unknown_side_effect_in_flight',
+            message: `Unknown close receipt while daemon still ${nonClosedProbe}`,
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        return origCmd(req)
+      })
+      querySpy.mockImplementation(async (req) => {
+        if (req.op === 'get_browser_frame_summary') {
+          return {
+            op: 'browser_frame_summary',
+            session_id: req.session_id,
+            state: probe6State,
+            frame: null,
+          }
+        }
+        return origQuery(req)
+      })
+
+      cmdSpy.mockClear()
+      querySpy.mockClear()
+      await act(async () => {
+        await useAppStore.getState().closeBrowserSession(sid)
+      })
+      await flush()
+
+      expect(useAppStore.getState().browserLifecycle).toBe('quarantined_cleanup_unconfirmed')
+      expect(useAppStore.getState().browserSessionId).toBeNull()
+      expect(useAppStore.getState().browserClosingPending).toBe(false)
+      expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(1)
+
+      // Follow-up Reopen while probe still returns non-`'closed'` stays fail-closed (0 Open, 0 Close, no zombie/deadlock)
+      cmdSpy.mockClear()
+      querySpy.mockClear()
+      await act(async () => {
+        await useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+      })
+      await flush()
+
+      expect(querySpy.mock.calls.filter(([q]) => q.op === 'get_browser_frame_summary')).toHaveLength(1)
+      expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'open_browser_session')).toHaveLength(0)
+      expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'close_browser_session')).toHaveLength(0)
+      expect(useAppStore.getState().browserLifecycle).toBe('quarantined_cleanup_unconfirmed')
+      expect(useAppStore.getState().browserSessionId).toBeNull()
+      expect(useAppStore.getState().browserClosingPending).toBe(false)
+
+      // Once probe reports `'closed'`, Reopen cleanly recovers
+      probe6State = 'closed'
+      cmdSpy.mockImplementation(origCmd)
+      await act(async () => {
+        await useAppStore.getState().openBrowserSession(sid, DEFAULT_BROWSER_VIEWPORT)
+      })
+      await flush()
+      expect(useAppStore.getState().browserLifecycle).toBe('ready')
+      expect(useAppStore.getState().browserSessionId).toBe(sid)
+
+      await act(async () => {
+        await useAppStore.getState().closeBrowserSession(sid)
+      })
+      await flush()
+    }
+
     querySpy.mockImplementation(origQuery)
     cmdSpy.mockImplementation(origCmd)
   })
