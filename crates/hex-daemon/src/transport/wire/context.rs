@@ -335,6 +335,10 @@ fn meter(
             conversation: safe(segments.conversation)?,
             output_reserve: safe(segments.output_reserve)?,
         }),
+        cache_hit_rate_bps: None,
+        cache_read_tokens: None,
+        cache_creation_tokens: None,
+        cache_regression_warning: false,
     };
     // The stateless host has a byte limit independent of the model token window.
     let pressure = match report.compaction_status() {

@@ -6,6 +6,7 @@ import type {
   ClientFrame,
   CommandId,
   CommandRequest,
+  ContextUsage,
   GroupId,
   GroupTaskId,
   QueryRequest,
@@ -77,6 +78,9 @@ export const MAX_HEXIGNORE_BYTES = 32_768 as const;
 
 /** Maximum effective rule count permitted in a workspace `.hexignore` file (`256`). */
 export const MAX_HEXIGNORE_RULES = 256 as const;
+
+/** Maximum basis points permitted for `ContextUsage.cache_hit_rate_bps` (`10_000` = `100.00%`). */
+export const MAX_CACHE_HIT_RATE_BPS = 10_000 as const;
 
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
@@ -587,11 +591,47 @@ export function encodeClientFrame(frame: ClientFrame): string {
   return JSON.stringify(frame);
 }
 
+function normalizeContextUsageInPlace(value: unknown): void {
+  if (typeof value !== "object" || value === null) {
+    return;
+  }
+  const usage = value as Record<string, unknown>;
+  if (usage.cache_regression_warning === undefined) {
+    usage.cache_regression_warning = false;
+  }
+}
+
+/** Normalizes optional W32B2 fields on a decoded `ContextUsage` (omitted `cache_regression_warning` -> `false`). */
+export function normalizeContextUsage(usage: ContextUsage): ContextUsage {
+  return {
+    ...usage,
+    cache_regression_warning: usage.cache_regression_warning ?? false,
+  };
+}
+
 /** Parses and envelope-validates a `ServerFrame` from JSON wire text. */
 export function decodeServerFrame(raw: string): ServerFrame {
   const parsed: unknown = JSON.parse(raw);
   if (!isServerFrame(parsed)) {
     throw new Error("Invalid ServerFrame wire payload");
+  }
+  if (
+    parsed.type === "query_result" &&
+    parsed.result !== null &&
+    typeof parsed.result === "object" &&
+    parsed.result.op === "session_loaded" &&
+    parsed.result.snapshot !== null &&
+    typeof parsed.result.snapshot === "object"
+  ) {
+    normalizeContextUsageInPlace(parsed.result.snapshot.context_usage);
+  } else if (
+    parsed.type === "command_ack" &&
+    parsed.result !== null &&
+    typeof parsed.result === "object" &&
+    parsed.result.op === "session_context_compacted"
+  ) {
+    normalizeContextUsageInPlace(parsed.result.before);
+    normalizeContextUsageInPlace(parsed.result.after);
   }
   return parsed;
 }

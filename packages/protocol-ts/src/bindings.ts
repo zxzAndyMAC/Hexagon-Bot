@@ -709,6 +709,21 @@ export type ContextUsage = {
 	/**  Auto-compaction trigger threshold percentage (contract range: `50..=90`). */
 	auto_compact_threshold_pct?: number | null,
 	working_budget_tokens?: SafeU64 | null,
+	/**
+	 *  Prefix cache hit rate of the latest finalized authoritative turn in basis points
+	 *  (`0..=10_000`, e.g. `8520` = `85.2%`). Must be `None` when no eligible cacheable
+	 *  input sample exists (never fabricate `0%`).
+	 */
+	cache_hit_rate_bps?: number | null,
+	/**  Authoritative provider-reported cache read tokens for the latest finalized turn. */
+	cache_read_tokens?: SafeU64 | null,
+	/**  Authoritative provider-reported cache creation/write tokens for the latest finalized turn. */
+	cache_creation_tokens?: SafeU64 | null,
+	/**
+	 *  Unexpected cache regression warning when L0+L1 digests are unchanged and estimated
+	 *  prefix is `>= 1,024` tokens, yet the finalized turn reports `cache_read == 0`.
+	 */
+	cache_regression_warning?: boolean,
 };
 
 /**
