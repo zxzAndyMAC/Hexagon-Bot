@@ -96,14 +96,7 @@ fn page(d: &Daemon, id: &SessionId) -> Test {
     Ok(())
 }
 
-#[test]
-fn qa_browser_open() -> Test {
-    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
-        return Ok(());
-    };
-    // Keep a real, independent, pre-installed bundle on the same
-    // volume as the approved download. No link or service injection.
-    let h = tempfile::tempdir()?;
+fn install_bundle(h: &TempDir, app: &std::ffi::OsStr) -> Test<PathBuf> {
     let data = h.path().join(".hexagon/v2");
     fs::create_dir_all(&data)?;
     assert!(
@@ -114,6 +107,18 @@ fn qa_browser_open() -> Test {
             .status()?
             .success()
     );
+    Ok(data)
+}
+
+#[test]
+fn qa_browser_open() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    // Keep a real, independent, pre-installed bundle on the same
+    // volume as the approved download. No link or service injection.
+    let h = tempfile::tempdir()?;
+    let data = install_bundle(&h, &app)?;
     let start = Instant::now();
     let d = desktop(h.path())?;
     d.client()?.epoch()?;

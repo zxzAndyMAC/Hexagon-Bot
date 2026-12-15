@@ -4,7 +4,9 @@ use ProcessCleanupStatus as Cleanup;
 use hex_browser::{self as br, BrowserBackend, BrowserError as B};
 use resources::Owner;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+const CLOSE_BUDGET: Duration = Duration::from_secs(2);
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS browser_dispatch(
@@ -98,11 +100,88 @@ struct LaunchState {
     opening: Option<Opening>,
 }
 
+// OpenCancel::cancel serializes with OS spawn and can itself block.
+// Arm one delivery thread before publishing Opening. Close only signals
+// it once; the opener retains its join through cleanup, even on timeout.
+struct Delivery {
+    signal: Option<mpsc::Sender<()>>,
+    task: Option<std::thread::JoinHandle<()>>,
+}
+impl Delivery {
+    fn arm(cancel: impl FnOnce() + Send + 'static) -> Result<Self> {
+        let (signal, rx) = mpsc::channel();
+        let task = std::thread::Builder::new()
+            .name("browser-open-cancel".into())
+            .spawn(move || {
+                if rx.recv().is_ok() {
+                    cancel();
+                }
+            })?;
+        Ok(Self {
+            signal: Some(signal),
+            task: Some(task),
+        })
+    }
+    fn signal(&mut self) {
+        if let Some(tx) = self.signal.take() {
+            let _ = tx.send(());
+        }
+    }
+    fn finish(&mut self) -> Result<()> {
+        self.signal = None;
+        if let Some(task) = self.task.take() {
+            task.join().map_err(|_| Error::OutcomeUnknown)?;
+        }
+        Ok(())
+    }
+}
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
 struct Opening {
     generation: Uuid,
     owner: Owner,
-    cancel: br::OpenCancel,
-    waiters: Vec<mpsc::Sender<Cleanup>>,
+    delivery: Option<Delivery>,
+    closing: bool,
+    completion: Arc<Completion>,
+}
+// One proof per generation. Timed-out callers retain neither a sender
+// nor a pending task, and cannot be satisfied by a later generation.
+#[derive(Default)]
+struct Completion {
+    cleanup: Mutex<Option<Cleanup>>,
+    changed: Condvar,
+}
+impl Completion {
+    fn wait(&self, deadline: Instant) -> Result<Cleanup> {
+        let guard = self.cleanup.lock().map_err(|_| Error::OutcomeUnknown)?;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(Error::OutcomeUnknown)?;
+        let (value, _) = self
+            .changed
+            .wait_timeout_while(guard, left, |v| v.is_none())
+            .map_err(|_| Error::OutcomeUnknown)?;
+        if Instant::now() >= deadline {
+            return Err(Error::OutcomeUnknown);
+        }
+        value.ok_or(Error::OutcomeUnknown)
+    }
+    fn finish(&self, cleanup: Cleanup) -> Result<()> {
+        *self.cleanup.lock().map_err(|_| Error::OutcomeUnknown)? = Some(cleanup);
+        self.changed.notify_all();
+        Ok(())
+    }
+}
+impl Opening {
+    fn signal(&mut self) {
+        if let Some(delivery) = &mut self.delivery {
+            delivery.signal();
+        }
+    }
 }
 impl LaunchState {
     fn current(&self, generation: Uuid) -> Result<&Opening> {
@@ -111,8 +190,14 @@ impl LaunchState {
             .filter(|o| o.generation == generation)
             .ok_or(Error::Stale)
     }
+    // Taking the reservation under the cancellation lock is the resize
+    // dispatch point. Never hold this lock across the actual CDP call.
+    fn claim_resize(&self, generation: Uuid, key: &mut Option<String>) -> Result<Option<String>> {
+        self.check(generation)?;
+        Ok(key.take())
+    }
     fn check(&self, generation: Uuid) -> Result<()> {
-        if self.current(generation)?.waiters.is_empty() && !self.stopping {
+        if !self.current(generation)?.closing && !self.stopping {
             Ok(())
         } else {
             Err(Error::Rpc(ErrorCode::UserCancelled))
@@ -280,39 +365,61 @@ impl Browser {
     }
     // Only the opener knows that driver.open has actually returned. An
     // early wait_for_cleanup could observe Idle before the worker claims it.
-    fn cancel_opening(&self, mut state: std::sync::MutexGuard<'_, LaunchState>) -> Result<Cleanup> {
+    fn cancel_opening(
+        &self,
+        mut state: std::sync::MutexGuard<'_, LaunchState>,
+        deadline: Instant,
+    ) -> Result<Cleanup> {
         let opening = state.opening.as_mut().ok_or(Error::Stale)?;
-        if opening.waiters.is_empty() {
+        if !opening.closing {
+            opening.closing = true;
             // Registration and publication share the commit lock. Even a
             // waiter that times out leaves cancellation latched.
             let _ = self.publish(&opening.owner, State::Closing, None, None, None);
         }
-        let cancel = opening.cancel.clone();
-        let (tx, rx) = mpsc::channel();
-        opening.waiters.push(tx);
+        let completion = opening.completion.clone();
+        opening.signal();
         self.launch.changed.notify_all();
         drop(state);
-        cancel.cancel();
-        rx.recv_timeout(std::time::Duration::from_secs(2))
-            .map_err(|_| Error::OutcomeUnknown)
+        completion.wait(deadline)
+    }
+    fn retire_opening(&self, generation: Uuid, mut slot: Slot) -> Result<Cleanup> {
+        let cleanup = slot.drain();
+        let mut state = self.launch.state.lock().map_err(|_| Error::Stopped)?;
+        state.current(generation)?;
+        *self.slot.lock().map_err(|_| Error::Stopped)? = slot;
+        let opening = state.opening.take().ok_or(Error::Stopped)?;
+        self.publish_cleanup(&opening.owner, cleanup)?;
+        opening.completion.finish(cleanup)?;
+        Ok(cleanup)
+    }
+    fn finish_delivery(&self, generation: Uuid) -> Result<()> {
+        let mut state = self.launch.state.lock().map_err(|_| Error::Stopped)?;
+        state.current(generation)?;
+        let mut delivery = state
+            .opening
+            .as_mut()
+            .and_then(|o| o.delivery.take())
+            .ok_or(Error::Stale)?;
+        drop(state);
+        delivery.finish()
     }
     pub(in crate::transport) fn stop_opening(&self) {
         if let Ok(mut state) = self.launch.state.lock() {
             state.stopping = true;
-            let cancel = state.opening.as_ref().map(|o| o.cancel.clone());
-            self.launch.changed.notify_all();
-            drop(state);
-            if let Some(cancel) = cancel {
-                cancel.cancel();
+            if let Some(opening) = state.opening.as_mut() {
+                opening.signal();
             }
+            self.launch.changed.notify_all();
         }
     }
     pub(super) fn revoke(&self, id: &WorkspaceScopeId, generation: &str) -> Result<()> {
+        let deadline = Instant::now() + CLOSE_BUDGET;
         let state = self.launch.state.lock().map_err(|_| Error::Stopped)?;
         if let Some(o) = &state.opening {
             if o.owner.scope.as_ref() == Some(id)
                 && o.owner.generation.as_deref() == Some(generation)
-                && self.cancel_opening(state)? != Cleanup::Confirmed
+                && self.cancel_opening(state, deadline)? != Cleanup::Confirmed
             {
                 return Err(Error::OutcomeUnknown);
             }
@@ -451,12 +558,15 @@ impl Kernel {
         } else {
             Some(self.claim_browser_request(&id, request, "dispatching")?)
         };
+        let token = cancel.clone();
+        let delivery = Delivery::arm(move || token.cancel())?;
         browser.publish(&owner, State::Opening, None, None, None)?;
         state.opening = Some(Opening {
             generation,
             owner: owner.clone(),
-            cancel: cancel.clone(),
-            waiters: vec![],
+            delivery: Some(delivery),
+            closing: false,
+            completion: Arc::default(),
         });
         // This generation alone owns the driver through commit or checked
         // drain. No other open can take its place, even if Close times out.
@@ -477,6 +587,13 @@ impl Kernel {
                 .driver
                 .as_ref()
                 .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
+            // Verification and authorization can race a Close. Claim the
+            // launch only after both, even if token delivery is blocked.
+            launch
+                .state
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .check(generation)?;
             let engine = driver
                 .open(core(&id)?, hex_core::SecretRedactor::new(), &cancel)
                 .map_err(map)?;
@@ -497,7 +614,12 @@ impl Kernel {
             let engine = &mut slot.active.as_mut().ok_or(Error::Stopped)?.engine;
             engine.check_ready(&core(&id)?).map_err(map)?;
             require(self.browser_owner(s, &id)? == owner)?;
-            if let Some(key) = resize.take() {
+            let claimed = launch
+                .state
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .claim_resize(generation, &mut resize)?;
+            if let Some(key) = claimed {
                 let result = engine.set_viewport(viewport(requested)).map_err(map);
                 self.record_browser_write(key, &result)?;
                 result?;
@@ -505,15 +627,17 @@ impl Kernel {
             require(self.browser_owner(s, &id)? == owner)?;
             Ok(())
         })();
+        let delivery = browser.finish_delivery(generation);
         let mut state = launch.state.lock().map_err(|_| Error::Stopped)?;
         let opening = state.current(generation)?;
         let mut shared = browser.slot.lock().map_err(|_| Error::Stopped)?;
         let result = opened
+            .and(delivery)
             .and_then(|()| state.check(generation))
             .and_then(|()| browser.publish(&owner, State::Ready, None, None, None));
         if let Err(error) = result {
             drop(shared);
-            if slot.active.is_some() && opening.waiters.is_empty() {
+            if slot.active.is_some() && !opening.closing {
                 let _ = browser.publish(&owner, State::Closing, None, None, None);
             }
             drop(state);
@@ -522,15 +646,7 @@ impl Kernel {
             if let Some(key) = resize {
                 let _ = self.record_browser_write::<()>(key, &Err(Error::Invalid));
             }
-            let cleanup = slot.drain();
-            let mut state = launch.state.lock().map_err(|_| Error::Stopped)?;
-            state.current(generation)?;
-            *browser.slot.lock().map_err(|_| Error::Stopped)? = slot;
-            let opening = state.opening.take().ok_or(Error::Stopped)?;
-            browser.publish_cleanup(&owner, cleanup)?;
-            for waiter in opening.waiters {
-                let _ = waiter.send(cleanup);
-            }
+            let cleanup = browser.retire_opening(generation, slot)?;
             self.changes.notify();
             return Err(if cleanup == Cleanup::Confirmed {
                 error
@@ -550,6 +666,7 @@ impl Kernel {
     }
 
     pub(super) fn browser(&self, s: &Session, request: &RequestId, c: C) -> Result<A> {
+        let deadline = Instant::now() + CLOSE_BUDGET;
         let id = target(&c).ok_or(Error::Invalid)?.clone();
         let browser = &self.resources.browser;
         let owner = self.browser_owner(s, &id)?;
@@ -566,7 +683,7 @@ impl Kernel {
                 // the same owner's next generation. This marker proves
                 // admission only, never successful cleanup.
                 self.claim_browser_request(&id, request, "close_requested")?;
-                browser.cancel_opening(state)?
+                browser.cancel_opening(state, deadline)?
             } else {
                 let mut slot = browser.command_slot()?;
                 drop(state);
@@ -1013,4 +1130,121 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn blocked_delivery_is_inside_both_close_deadlines() -> Result<()> {
+        let browser = Arc::new(Browser::default());
+        let generation = Uuid::now_v7();
+        let owner = Owner {
+            app: Uuid::now_v7(),
+            session: Some(Uuid::now_v7().to_string().into()),
+            scope: None,
+            generation: None,
+        };
+        let (entered, entry) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let delivery = Delivery::arm(move || {
+            let _ = entered.send(());
+            let _ = held.recv();
+        })?;
+        let completion = Arc::<Completion>::default();
+        let opening = Opening {
+            owner: owner.clone(),
+            generation,
+            delivery: Some(delivery),
+            closing: false,
+            completion: completion.clone(),
+        };
+        browser
+            .launch
+            .state
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .opening = Some(opening);
+        let (answer, results) = mpsc::channel();
+        let close = || {
+            let b = browser.clone();
+            let reply = answer.clone();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let outcome = b
+                    .launch
+                    .state
+                    .lock()
+                    .map_err(|_| Error::Stopped)
+                    .and_then(|state| b.cancel_opening(state, started + CLOSE_BUDGET));
+                let _ = reply.send((outcome, started.elapsed()));
+            })
+        };
+        let first = close();
+        entry
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|_| Error::Timeout)?;
+        let second = close();
+        // Keep the simulated OS spawn lock until both Close budgets expire.
+        // Neither caller may need this release to report uncertainty.
+        let until = Instant::now() + Duration::from_secs(3);
+        let responses =
+            [0, 1].map(|_| results.recv_timeout(until.saturating_duration_since(Instant::now())));
+        // Even a third observer cannot treat an empty shared slot as
+        // proof of cleanup. A claimed resize may finish; a later claim may not.
+        let mut resize = Some("unsent".to_owned());
+        {
+            let state = browser.launch.state.lock().map_err(|_| Error::Stopped)?;
+            assert!(state.current(generation)?.closing);
+            assert!(state.claim_resize(generation, &mut resize).is_err());
+            assert!(resize.is_some());
+            assert!(
+                completion
+                    .cleanup
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .is_none()
+            );
+        }
+        drop(release);
+        first.join().map_err(|_| Error::Stopped)?;
+        second.join().map_err(|_| Error::Stopped)?;
+        writeln!(std::io::stderr(), "blocked delivery replies={responses:?}")?;
+        for response in responses {
+            let (outcome, elapsed) = response.map_err(|_| Error::Timeout)?;
+            assert!(matches!(outcome, Err(Error::OutcomeUnknown)));
+            assert!(elapsed >= CLOSE_BUDGET && elapsed < Duration::from_secs(3));
+        }
+        browser.finish_delivery(generation)?;
+        assert!(entry.try_recv().is_err());
+        assert_eq!(
+            browser.retire_opening(generation, Slot::default())?,
+            Cleanup::Confirmed
+        );
+        assert_eq!(
+            completion.wait(Instant::now() + CLOSE_BUDGET)?,
+            Cleanup::Confirmed
+        );
+        let mut state = browser.launch.state.lock().map_err(|_| Error::Stopped)?;
+        assert!(state.opening.is_none());
+        let next = Uuid::now_v7();
+        state.opening = Some(Opening {
+            owner,
+            generation: next,
+            delivery: None,
+            closing: false,
+            completion: Arc::default(),
+        });
+        assert!(state.claim_resize(generation, &mut resize).is_err());
+        assert_eq!(
+            state.claim_resize(next, &mut resize)?.as_deref(),
+            Some("unsent")
+        );
+        assert!(resize.is_none());
+        state.opening.as_mut().ok_or(Error::Stopped)?.closing = true;
+        assert!(state.check(next).is_err());
+        Ok(())
+    }
 }

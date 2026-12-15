@@ -12,16 +12,7 @@ const VIEW: BrowserViewport = BrowserViewport {
 };
 
 fn installed(h: &TempDir, app: &std::ffi::OsStr) -> Test<Daemon> {
-    let data = h.path().join(".hexagon/v2");
-    fs::create_dir_all(&data)?;
-    assert!(
-        Command::new("/bin/cp")
-            .arg("-cR")
-            .arg(app)
-            .arg(&data)
-            .status()?
-            .success()
-    );
+    install_bundle(h, app)?;
     desktop(h.path())
 }
 
@@ -296,6 +287,58 @@ fn r2_cancel_opening() -> Test {
     ));
     assert!(bundle_processes(&data)?.is_empty());
     gone(&live.iter().map(|p| p.0).collect::<Vec<_>>(), &run)?;
+    // Separate from the process inventory assertions: after Confirmed,
+    // send one Open on an already authenticated socket with no other I/O.
+    let mut old = d.client()?;
+    let mut fresh = d.client()?;
+    let opening = |key: &str| ClientFrame::Command {
+        request_id: key.into(),
+        command: C::OpenBrowserSession {
+            session_id: id.clone(),
+            viewport: Some(VIEW),
+        },
+    };
+    old.send(&opening("pending"))?;
+    let stopped = freeze(&d, &data)?;
+    let next = opening("immediate");
+    let start = Instant::now();
+    assert!(matches!(
+        closer.cmd(C::CloseBrowserSession {
+            session_id: id.clone()
+        })?,
+        A::BrowserSessionClosed {
+            state: State::Closed,
+            cleanup: ProcessCleanupStatus::Confirmed,
+            ..
+        }
+    ));
+    fresh.send(&next)?;
+    let sent = start.elapsed();
+    assert!(
+        matches!(fresh.read()?,ServerFrame::CommandAck{request_id,result:A::BrowserSessionOpened{session_id,state:State::Ready,viewport:VIEW}} if request_id.as_str()=="immediate" && session_id==id)
+    );
+    assert!(
+        matches!(old.read()?,ServerFrame::Error{request_id:Some(key),error,..} if key.as_str()=="pending" && error.code==ErrorCode::UserCancelled)
+    );
+    let latest = capture(&d, &id)?;
+    assert_ne!(
+        latest.frame_id.target_generation,
+        frame.frame_id.target_generation
+    );
+    assert!(
+        matches!(fresh.query(chunk(&id,latest.frame_id.sequence,0,32768)?)?,R::BrowserFrameChunk{data_base64,..} if data_base64.starts_with("iVBOR"))
+    );
+    writeln!(
+        std::io::stderr(),
+        "Close to immediate Open sent={sent:?} new_seq={}",
+        latest.frame_id.sequence.get()
+    )?;
+    assert_eq!(fresh.epoch()?, epoch);
+    fresh.cmd(C::CloseBrowserSession {
+        session_id: id.clone(),
+    })?;
+    gone(&stopped.pids, &run)?;
+    drop(stopped);
     let w = pick(&d, &project(&h)?)?;
     let bound = session(&d, w.clone())?;
     let stopped = start_frozen(&d, &data, &bound)?;
