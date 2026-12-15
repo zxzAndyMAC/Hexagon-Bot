@@ -723,6 +723,7 @@ mod tests {
             test_state: ServiceTestState::Untested,
             model_count: 1,
             is_background_utility: false,
+            is_image_generation: false,
         };
         let key = Uuid::now_v7();
         let route = |view| {

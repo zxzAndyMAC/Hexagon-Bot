@@ -480,6 +480,8 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
             override_backend_id,
             override_model_id,
             reply_to,
+            attachment_tokens: _,
+            reply_target: _,
         } => {
             valid(!text.trim().is_empty() && text.len() <= 16384)?;
             let mut s = SessionSummary::get(db, &session_id)?;
@@ -878,6 +880,7 @@ impl Lane {
             model_id: t.model_id.clone(),
             seq,
             timestamp_ms: t.started_at_ms,
+            routing_rationale: None,
         })
     }
 }

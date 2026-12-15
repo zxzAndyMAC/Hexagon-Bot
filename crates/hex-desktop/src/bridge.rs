@@ -108,6 +108,10 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
         | ResolveNeedsYou {
             host_approval_receipt_id: Some(_),
             ..
+        }
+        | ResolveToolApproval {
+            host_approval_receipt_id: Some(_),
+            ..
         } => Err(crate::denied()),
         _ => wire_command(command),
     }
@@ -208,6 +212,20 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         | C::RevertTurnCheckpoint { .. }
         | C::CompactSessionContext { .. }
         | C::WriteWorkspaceFile { .. } => Ok(()),
+        C::UpdateSessionMeta { .. }
+        | C::SetSessionPermissionMode { .. }
+        | C::HandoffSession { .. }
+        | C::ResolveToolApproval { .. }
+        | C::SetContextPolicy { .. }
+        | C::UploadAvatar { .. }
+        | C::DeleteAvatar { .. }
+        | C::SetImageGenerationRoute { .. }
+        | C::GenerateAvatar { .. }
+        | C::UpdateAppSettings { .. }
+        | C::AddMcpServer { .. }
+        | C::RemoveMcpServer { .. }
+        | C::CreateSkill { .. }
+        | C::DedupeMemories { .. } => Err(crate::onboard::unsupported()),
     }
 }
 
@@ -277,6 +295,9 @@ impl Lane {
                 | Q::GetTurnDiff { .. }
                 | Q::ListWorkspaceFiles { .. }
                 | Q::ReadWorkspaceFile { .. } => (Self::Query, request_id),
+                Q::ReadAttachmentPreview { .. } | Q::ReadAvatar { .. } | Q::GetAppSettings => {
+                    return Err(crate::onboard::unsupported());
+                }
             },
             _ => return Err(invalid()),
         };

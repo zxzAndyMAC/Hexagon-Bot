@@ -126,6 +126,8 @@ impl Sample {
                 override_backend_id: None,
                 override_model_id: None,
                 reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
             })
             .await?
         else {

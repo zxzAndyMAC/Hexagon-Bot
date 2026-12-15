@@ -171,6 +171,8 @@ fn race(index: usize, undo: bool, both: bool) -> Test {
         override_backend_id: None,
         override_model_id: None,
         reply_to: None,
+        attachment_tokens: vec![],
+        reply_target: None,
     }))?
     else {
         return Err("turn".into());

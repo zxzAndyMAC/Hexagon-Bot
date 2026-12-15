@@ -52,6 +52,7 @@ pub fn protocol_types() -> specta::Types {
         .register::<UuidV7>()
         .register::<Sha256Hex>()
         .register::<UsageRecordId>()
+        .register::<AttachmentPurpose>()
         .register::<OnboardingActivity>()
         .register::<ExecutionHostId>()
         .register::<ErrorCode>()

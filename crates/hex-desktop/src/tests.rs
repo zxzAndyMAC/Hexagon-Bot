@@ -1430,6 +1430,12 @@ fn summary(workspace: WorkspaceScope) -> SessionSummary {
         active_cua_state: None,
         created_at_ms: SafeU64::ZERO,
         updated_at_ms: SafeU64::ZERO,
+        pinned: false,
+        is_instant: false,
+        has_needs_you: false,
+        permission_mode: hex_protocol::SessionPermissionMode::default(),
+        parent_session_id: None,
+        avatar_hash: None,
     }
 }
 

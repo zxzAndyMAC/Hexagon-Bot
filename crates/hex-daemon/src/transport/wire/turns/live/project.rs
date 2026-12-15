@@ -389,6 +389,7 @@ fn finish(
             text,
             reasoning_summary: None,
             tool_receipts: lane.receipt.clone().into_iter().collect(),
+            routing_rationale: None,
         },
     )?;
     // Switched attempts already have an import receipt. For a fresh stateless

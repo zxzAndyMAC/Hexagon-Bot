@@ -30,6 +30,12 @@ pub(super) fn create(
         active_cua_state: None,
         created_at_ms: ts,
         updated_at_ms: ts,
+        pinned: false,
+        is_instant: false,
+        has_needs_you: false,
+        permission_mode: SessionPermissionMode::default(),
+        parent_session_id: None,
+        avatar_hash: None,
     };
     workspace::attach(db, &session)?;
     session.save(db)?;

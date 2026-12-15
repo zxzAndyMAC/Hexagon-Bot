@@ -158,6 +158,7 @@ fn compaction_reduces_context_without_losing_replay() -> Test {
     let first = c.load(&id)?;
     let A::SessionContextCompacted { before, after, .. } = c.cmd(C::CompactSessionContext {
         session_id: id.clone(),
+        focus_hint: None,
     })?
     else {
         return Err("compact".into());
@@ -530,6 +531,7 @@ fn compacted_history_is_used_on_the_next_live_request() -> Test {
         if i == 0 {
             c.cmd(C::CompactSessionContext {
                 session_id: id.clone(),
+                focus_hint: None,
             })?;
         }
     }

@@ -10,9 +10,10 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::harness_mcp::AutonomyTier;
 use crate::primitives::{
     ApprovalReceiptId, BotId, CommandId, ConnectorId, LookAroundSuggestionId, NeedsYouEntryId,
-    ProjectId, SafeU64, SessionId, Sha256Hex, TurnId, WorkspaceScopeId,
+    ProjectId, SafeU64, SessionId, Sha256Hex, ToolApprovalId, TurnId, WorkspaceScopeId,
 };
 use crate::scm_github::HookApprovalRequestSummary;
 use crate::session::WorkspaceScope;
@@ -154,6 +155,22 @@ pub enum NeedsYouDetail {
         question: String,
         options: Vec<NeedsYouOption>,
         allow_multiple: bool,
+    },
+    /// Read-only projection of a pending inline harness tool approval into the Needs You inbox.
+    ///
+    /// Security contract: `CommandRequest::ResolveToolApproval` is the SOLE settlement command
+    /// for interactive tool approvals. `CommandRequest::ResolveNeedsYou` MUST reject entries
+    /// carrying `NeedsYouDetail::ToolApproval`. Any `ApprovedSession` resolution and any
+    /// `ApprovedOnce` with `requires_host_approval_receipt == true` MUST supply a host-minted
+    /// `host_approval_receipt_id`.
+    ToolApproval {
+        session_id: SessionId,
+        turn_id: Option<TurnId>,
+        approval_id: ToolApprovalId,
+        tool_name: String,
+        target: String,
+        tier: AutonomyTier,
+        requires_host_approval_receipt: bool,
     },
 }
 

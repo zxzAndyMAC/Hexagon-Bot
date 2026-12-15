@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::cua_browser::{CuaRunSnapshot, CuaRunState, ElementAnnotation};
+use crate::harness_mcp::AutonomyTier;
 use crate::primitives::{
     BackendId, BotId, ErrorCode, ExecutionHostId, GroupId, ProcessCleanupStatus, ProposedPlanId,
-    ProtocolError, SafeU64, SessionId, Sha256Hex, TurnId, WorkspaceScopeId,
+    ProtocolError, SafeU64, SessionId, Sha256Hex, ToolApprovalId, TurnId, WorkspaceScopeId,
 };
 
 /// Algebraic target of a [`SessionSummary`] (eliminates empty or dual-target invalid states).
@@ -52,6 +53,26 @@ impl WorkspaceScope {
     }
 }
 
+/// Four-tier session authorization mode aligned with `hex-core` D2 `L0..L3` progressive autonomy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPermissionMode {
+    ReadOnlyPlan,
+    #[default]
+    ControlledApproval,
+    WorkspaceAuto,
+    FullAutonomy,
+}
+
+/// Explicit reply target selector for multi-bot group chat messages (D35-4).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplyTarget {
+    Smart,
+    All,
+    SingleBot { bot_id: BotId },
+}
+
 /// Compact session metadata shown in the flat sidebar history list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct SessionSummary {
@@ -65,6 +86,18 @@ pub struct SessionSummary {
     pub active_cua_state: Option<CuaRunState>,
     pub created_at_ms: SafeU64,
     pub updated_at_ms: SafeU64,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub is_instant: bool,
+    #[serde(default)]
+    pub has_needs_you: bool,
+    #[serde(default)]
+    pub permission_mode: SessionPermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_hash: Option<Sha256Hex>,
 }
 
 /// Maximum UTF-8 character length permitted for [`ReplyReference::excerpt`].
@@ -90,7 +123,16 @@ pub struct ReplyReference {
     pub excerpt: String,
 }
 
-/// Reference-only user message attachment (never carries plaintext credentials).
+/// Media kind classification for content-addressed staged composer attachments (D38).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Document,
+    Folder,
+}
+
+/// Reference-only user message attachment (never carries plaintext credentials or inline binary blobs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageAttachment {
@@ -101,6 +143,25 @@ pub enum MessageAttachment {
     },
     ElementAnnotation {
         annotation: ElementAnnotation,
+    },
+    /// Lightweight content-addressed reference (`< 1 KiB`) to a host-staged image, document, or folder.
+    /// Binary bytes remain on disk and are fetched on demand via `QueryRequest::ReadAttachmentPreview`.
+    StagedAsset {
+        attachment_id: String,
+        asset_kind: AttachmentKind,
+        display_name: String,
+        mime_type: String,
+        byte_len: SafeU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_hash: Option<Sha256Hex>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder_file_count: Option<u32>,
+        #[serde(default)]
+        folder_truncated: bool,
     },
 }
 
@@ -122,6 +183,73 @@ pub enum ToolExecutionStatus {
     OutcomeUnknown,
 }
 
+/// Human decision for an interactive harness tool approval prompt (D36-3).
+///
+/// Security contract: `CommandRequest::ResolveToolApproval` is the sole settlement command.
+/// Any `ApprovedSession` and any `ApprovedOnce` with `requires_host_approval_receipt == true`
+/// MUST supply a host-minted `host_approval_receipt_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolApprovalResolution {
+    ApprovedOnce,
+    ApprovedSession,
+    Rejected,
+}
+
+/// Structured harness tool execution payload rendered inline in View 1 timeline cards (D36-3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolReceiptPayload {
+    Explore {
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pattern: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        match_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        excerpt: Option<String>,
+    },
+    FileEdit {
+        path: String,
+        added: u32,
+        removed: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_excerpt: Option<String>,
+    },
+    Bash {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_tail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_tail: Option<String>,
+    },
+    Mcp {
+        server: String,
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_summary: Option<String>,
+    },
+    Approval {
+        approval_id: ToolApprovalId,
+        tool_name: String,
+        target: String,
+        tier: AutonomyTier,
+        requires_host_approval_receipt: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution: Option<ToolApprovalResolution>,
+    },
+}
+
 /// Read-only tool execution receipt rendered in timeline cards and carried in handoff summaries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct ToolReceiptSummary {
@@ -132,6 +260,8 @@ pub struct ToolReceiptSummary {
     pub summary: String,
     pub digest: Option<Sha256Hex>,
     pub affected_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<ToolReceiptPayload>,
 }
 
 /// Collapsed thinking/reasoning block metadata (with elapsed duration and throughput).
@@ -308,11 +438,28 @@ pub struct TurnDiffSnapshot {
     pub generated_at_ms: SafeU64,
 }
 
-/// Session context window occupancy telemetry (`used_tokens / window_tokens`).
+/// Five-segment token occupancy breakdown for the D32 context window meter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub struct ContextBreakdown {
+    pub system_rules: SafeU64,
+    pub mcp_schemas: SafeU64,
+    pub memory: SafeU64,
+    pub conversation: SafeU64,
+    pub output_reserve: SafeU64,
+}
+
+/// Session context window occupancy telemetry (`used_tokens / window_tokens`) and D32 budget policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 pub struct ContextUsage {
     pub used_tokens: SafeU64,
     pub window_tokens: SafeU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<ContextBreakdown>,
+    /// Auto-compaction trigger threshold percentage (contract range: `50..=90`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_threshold_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_budget_tokens: Option<SafeU64>,
 }
 
 /// Committed timeline entry variants within a `CanonicalSession`.
@@ -335,6 +482,8 @@ pub enum TimelineEntryKind {
         text: String,
         reasoning_summary: Option<ReasoningFold>,
         tool_receipts: Vec<ToolReceiptSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routing_rationale: Option<String>,
     },
     SwitchoverNotice {
         trace: SwitchoverTraceEvent,
@@ -399,6 +548,8 @@ pub enum StreamDeltaEvent {
         model_id: String,
         seq: SafeU64,
         timestamp_ms: SafeU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routing_rationale: Option<String>,
     },
     TextDelta {
         session_id: SessionId,

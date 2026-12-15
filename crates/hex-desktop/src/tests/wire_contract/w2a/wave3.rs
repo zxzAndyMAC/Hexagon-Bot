@@ -694,6 +694,7 @@ pub(super) fn service_view(service: &str) -> ServiceView {
         test_state: ServiceTestState::Untested,
         model_count: 0,
         is_background_utility: false,
+        is_image_generation: false,
     }
 }
 
@@ -1112,6 +1113,7 @@ async fn bot_default_workspace_none_preserves_only_on_update() -> Test {
             capability_overrides: vec![],
             estimated_mcp_context_tokens: 0,
             look_around: Default::default(),
+            avatar: None,
             created_at_ms: 1.into(),
             updated_at_ms: 1.into(),
         },

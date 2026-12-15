@@ -76,6 +76,13 @@ pub enum ServiceTestState {
     },
 }
 
+/// Explicit `(service_id, model_id)` binding for a dedicated model slot (e.g. AI image generation).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub struct ModelRoute {
+    pub service_id: ServiceId,
+    pub model_id: String,
+}
+
 /// Non-authoritative read model for a configured direct model service instance.
 ///
 /// Strictly forbids plaintext API keys or raw secret fields.
@@ -93,6 +100,8 @@ pub struct ServiceView {
     pub test_state: ServiceTestState,
     pub model_count: u32,
     pub is_background_utility: bool,
+    #[serde(default)]
+    pub is_image_generation: bool,
 }
 
 /// Non-secret draft parameters submitted to `PrepareService` for endpoint normalization and preview.

@@ -766,6 +766,7 @@ fn save(
             test_state: d.test,
             model_count: d.models.len() as u32,
             is_background_utility: background,
+            is_image_generation: false,
         };
         db.execute("INSERT INTO services VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET key_ref=excluded.key_ref",params![v.id.as_str(),json(&v)?,key_ref.map(|k|k.to_string())])?;
         save_models(db, &v, &d.models)?;

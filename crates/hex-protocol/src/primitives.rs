@@ -17,6 +17,16 @@ pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 1;
 /// in [`SafeU64`] and MUST NOT exceed this bound.
 pub const MAX_SAFE_JS_INTEGER: u64 = (1_u64 << 53) - 1;
 
+/// Maximum raw media payload bytes transferred in a single chunked media query response
+/// (`ReadBrowserFrameChunk`, `ReadAttachmentPreview`, `ReadAvatar`: `32 KiB`).
+///
+/// Base64-encoded (`43,692` ASCII bytes) plus the JSON wire envelope stays strictly `<= 52 KiB`,
+/// safely beneath the `65,536 B` UDS frame hard limit.
+pub const MAX_MEDIA_CHUNK_BYTES: u64 = 32_768;
+
+/// Maximum raw avatar image payload size accepted by host staging and `UploadAvatar` (`2 MiB`).
+pub const MAX_AVATAR_TOTAL_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Version handshake metadata returned by `QueryRequest::ProtocolInfo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 pub struct ProtocolVersionInfo {
@@ -322,6 +332,29 @@ define_string_id!(
     /// Identifier for a structured `ProposedPlanCard` (`UuidV7`).
     ProposedPlanId
 );
+define_string_id!(
+    /// Single-use opaque handle minted by the trusted host / daemon for staged media uploads.
+    ///
+    /// Security contract: bound server-side to `owner_app`, `daemon_epoch`, [`AttachmentPurpose`],
+    /// `sha256`, `byte_len`, and TTL `<= 300s`. Cross-endpoint replay is strictly forbidden.
+    AttachmentToken
+);
+define_string_id!(
+    /// Identifier for an inline harness tool approval prompt (`UuidV7`).
+    ToolApprovalId
+);
+
+/// Bound single-use purpose for a host-minted [`AttachmentToken`].
+///
+/// Security contract: minted exclusively by the trusted host / daemon with `owner_app`,
+/// `daemon_epoch`, `purpose`, `sha256`, `byte_len`, and TTL `<= 300s`; tokens MUST NOT
+/// be replayed across endpoints with a mismatched purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentPurpose {
+    ComposerAttachment,
+    AvatarUpload,
+}
 
 /// Logical execution host identity (Phase 2 seam; always `LocalHost` in Phase 1).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]

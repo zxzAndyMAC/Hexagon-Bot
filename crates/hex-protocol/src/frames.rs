@@ -11,10 +11,10 @@ use crate::backend_telemetry::{
     UsageReport, UsageWindow,
 };
 use crate::bot_group::{
-    Bot, CapabilityOverride, ComposeDraftRequest, ComposeDraftStreamEvent, ConfirmDraftRequest,
-    DeleteMemoryResult, FallbackChain, FallbackSlot, Group, GroupPolicy, LookAroundConfig,
-    MemoryEntry, MemoryKind, MemoryScope, Soul, SoulPolishMode, SoulPolishResult,
-    ToolPermissionProfile,
+    AvatarCrop, AvatarSpec, AvatarTarget, Bot, CapabilityOverride, ComposeDraftRequest,
+    ComposeDraftStreamEvent, ConfirmDraftRequest, DeleteMemoryResult, FallbackChain, FallbackSlot,
+    Group, GroupPolicy, LookAroundConfig, MemoryEntry, MemoryKind, MemoryScope, Soul,
+    SoulPolishMode, SoulPolishResult, ToolPermissionProfile,
 };
 use crate::cua_browser::{
     BrowserAnnotationDraft, BrowserDiagnosticsSnapshot, BrowserFrameSummary, BrowserInputAction,
@@ -22,20 +22,22 @@ use crate::cua_browser::{
     CuaControlAction, CuaEmergencyStopAck, CuaGlobalSnapshot, CuaRunSnapshot, FrameId, ImagePoint,
 };
 use crate::harness_mcp::{
-    McpServerControlAction, McpServerSummary, SecretRefDescriptor, SkillBindingSummary,
-    SkillManifestSummary,
+    AppSettings, AppSettingsPatch, LifecycleHookSpecSummary, McpServerControlAction,
+    McpServerSummary, McpServerTransportSpec, SecretRefDescriptor, SkillBindingSummary,
+    SkillManifestSummary, SkillScope, SlashCommandSummary,
 };
 use crate::model_services::{
-    CredentialEnrollmentChallenge, PreparedServiceDraft, ProviderPresetView, ServiceChangedEvent,
-    ServiceDraftInput, ServiceModelPage, ServiceProbeResult, ServiceTestMode, ServiceView,
+    CredentialEnrollmentChallenge, ModelRoute, PreparedServiceDraft, ProviderPresetView,
+    ServiceChangedEvent, ServiceDraftInput, ServiceModelPage, ServiceProbeResult, ServiceTestMode,
+    ServiceView,
 };
 use crate::primitives::{
-    ActionId, ApprovalReceiptId, BackendId, BackendUpdatePlanId, BotId, CommandId, ConnectorId,
-    CredentialHandleId, CredentialReceiptId, CuaRunId, DraftId, ExecutionHostId, FallbackChainId,
-    GroupId, HookPlanId, LookAroundSuggestionId, McpServerId, MemoryId, NeedsYouEntryId,
-    ProcessCleanupStatus, ProjectId, ProposedPlanId, ProtocolError, ProtocolVersionInfo,
-    PtySessionId, RequestId, SafeU64, ServiceDraftId, ServiceId, SessionId, Sha256Hex,
-    SubscriptionId, TurnId, WorkspaceScopeId, WorktreeId,
+    ActionId, ApprovalReceiptId, AttachmentToken, BackendId, BackendUpdatePlanId, BotId, CommandId,
+    ConnectorId, CredentialHandleId, CredentialReceiptId, CuaRunId, DraftId, ExecutionHostId,
+    FallbackChainId, GroupId, HookPlanId, LookAroundSuggestionId, McpServerId, MemoryId,
+    NeedsYouEntryId, ProcessCleanupStatus, ProjectId, ProposedPlanId, ProtocolError,
+    ProtocolVersionInfo, PtySessionId, RequestId, SafeU64, ServiceDraftId, ServiceId, SessionId,
+    Sha256Hex, SubscriptionId, ToolApprovalId, TurnId, WorkspaceScopeId, WorktreeId,
 };
 use crate::pty_terminal::{PtyDimensions, PtyInputLane, PtySessionSummary, PtyStreamEvent};
 use crate::scm_github::{
@@ -45,8 +47,8 @@ use crate::scm_github::{
 };
 use crate::session::{
     CanonicalSessionSnapshot, ContextUsage, MessageAttachment, MidTurnSwitchPolicy,
-    ProposedPlanCard, ReplyReference, SessionSummary, SessionTarget, StreamDeltaEvent,
-    TurnDiffSnapshot, WorkspaceScope,
+    ProposedPlanCard, ReplyReference, ReplyTarget, SessionPermissionMode, SessionSummary,
+    SessionTarget, StreamDeltaEvent, ToolApprovalResolution, TurnDiffSnapshot, WorkspaceScope,
 };
 use crate::upgrade_recovery::{
     RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot, UpgradeStatusSnapshot,
@@ -226,6 +228,25 @@ pub enum QueryRequest {
         rel_path: String,
         max_bytes: Option<u32>,
     },
+
+    // Wave 3.2A: Chunked attachment preview & avatar reads (`<= MAX_MEDIA_CHUNK_BYTES = 32 KiB`)
+    /// Reads a bounded raw-byte slice (`max_bytes <= MAX_MEDIA_CHUNK_BYTES`) of a content-addressed
+    /// staged attachment preview thumbnail.
+    ReadAttachmentPreview {
+        preview_hash: Sha256Hex,
+        offset: SafeU64,
+        max_bytes: SafeU64,
+    },
+    /// Reads a bounded raw-byte slice (`max_bytes <= MAX_MEDIA_CHUNK_BYTES`) of a content-addressed
+    /// persisted Bot or Group avatar image.
+    ReadAvatar {
+        avatar_hash: Sha256Hex,
+        offset: SafeU64,
+        max_bytes: SafeU64,
+    },
+
+    // Wave 3.2A: Global application settings snapshot
+    GetAppSettings,
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -370,6 +391,29 @@ pub enum QueryResponse {
     WorkspaceFileContent {
         file: WorkspaceFileContent,
     },
+
+    // Wave 3.2A Query Responses
+    AttachmentPreviewChunk {
+        preview_hash: Sha256Hex,
+        mime_type: String,
+        total_bytes: SafeU64,
+        offset: SafeU64,
+        data_base64: String,
+        next_offset: Option<SafeU64>,
+        done: bool,
+    },
+    AvatarChunk {
+        avatar_hash: Sha256Hex,
+        mime_type: String,
+        total_bytes: SafeU64,
+        offset: SafeU64,
+        data_base64: String,
+        next_offset: Option<SafeU64>,
+        done: bool,
+    },
+    AppSettings {
+        settings: AppSettings,
+    },
 }
 
 /// State-mutating `Command` channel requests across Views 1-4.
@@ -418,6 +462,10 @@ pub enum CommandRequest {
         override_model_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<ReplyReference>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachment_tokens: Vec<AttachmentToken>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_target: Option<ReplyTarget>,
     },
     CancelTurn {
         session_id: SessionId,
@@ -787,6 +835,10 @@ pub enum CommandRequest {
         suggestion_id: LookAroundSuggestionId,
         target_session_id: Option<SessionId>,
     },
+    /// Resolves a unified Needs You inbox entry.
+    ///
+    /// Security boundary: MUST reject entries carrying `NeedsYouDetail::ToolApproval`; interactive
+    /// harness tool approvals are settled exclusively via `CommandRequest::ResolveToolApproval`.
     ResolveNeedsYou {
         item_id: NeedsYouEntryId,
         decision: NeedsYouDecision,
@@ -810,6 +862,8 @@ pub enum CommandRequest {
     },
     CompactSessionContext {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_hint: Option<String>,
     },
 
     // Wave 3 D29-8: Built-in workspace IDE safe file write RPC
@@ -829,6 +883,116 @@ pub enum CommandRequest {
         rel_path: String,
         content_utf8: String,
         expected_sha256: Option<Sha256Hex>,
+    },
+
+    // Wave 3.2A: Session metadata, 4-tier permission mode, handoff, inline tool approval,
+    // context policy, avatars & image-gen slot, global settings, and MCP/Skill/Memory CRUD
+    UpdateSessionMeta {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
+    },
+    SetSessionPermissionMode {
+        session_id: SessionId,
+        mode: SessionPermissionMode,
+    },
+    HandoffSession {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_hint: Option<String>,
+    },
+    /// Sole settlement command for interactive harness tool approvals (D36-3).
+    ///
+    /// Security contract:
+    /// - `ResolveNeedsYou` MUST reject `NeedsYouDetail::ToolApproval`; all tool approval
+    ///   resolutions flow exclusively through `ResolveToolApproval`.
+    /// - Any `ToolApprovalResolution::ApprovedSession` and any `ToolApprovalResolution::ApprovedOnce`
+    ///   where `requires_host_approval_receipt == true` MUST supply a host-minted
+    ///   `host_approval_receipt_id`.
+    ResolveToolApproval {
+        session_id: SessionId,
+        approval_id: ToolApprovalId,
+        resolution: ToolApprovalResolution,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    /// Updates session-level D32 context compaction threshold (`50..=90`) and working token budget.
+    SetContextPolicy {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_compact_threshold_pct: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_budget_tokens: Option<SafeU64>,
+    },
+    /// Uploads a Bot or Group avatar exclusively via a host-minted `AttachmentToken`
+    /// (`AttachmentPurpose::AvatarUpload`, `<= MAX_AVATAR_TOTAL_BYTES`). Inline base64 upload
+    /// bypasses are strictly forbidden.
+    UploadAvatar {
+        target: AvatarTarget,
+        attachment_token: AttachmentToken,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<AvatarCrop>,
+    },
+    DeleteAvatar {
+        target: AvatarTarget,
+    },
+    /// Configures or clears the dedicated AI image generation slot.
+    ///
+    /// Security & correctness boundary: image generation MUST NOT fall back to general chat
+    /// models; when unset (`None`), `GenerateAvatar` MUST fail closed.
+    SetImageGenerationRoute {
+        route: Option<ModelRoute>,
+    },
+    /// Generates a new avatar via the dedicated `image_generation_route` (fail-closed if unset).
+    GenerateAvatar {
+        target: AvatarTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+    UpdateAppSettings {
+        patch: AppSettingsPatch,
+    },
+    /// Registers a centrally multiplexed MCP server slot (zero plaintext secrets; bind via `secret_refs`).
+    AddMcpServer {
+        name: String,
+        transport: McpServerTransportSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        #[serde(default)]
+        shared_across_sessions: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_timeout_ms: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rss_bytes: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        secret_refs: Vec<SecretRefDescriptor>,
+    },
+    RemoveMcpServer {
+        server_id: McpServerId,
+    },
+    CreateSkill {
+        name: String,
+        trigger_description: String,
+        scope: SkillScope,
+        body_markdown: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slash_command: Option<SlashCommandSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lifecycle_hook: Option<LifecycleHookSpecSummary>,
+    },
+    DedupeMemories {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+        #[serde(default)]
+        dry_run: bool,
     },
 }
 
@@ -1102,6 +1266,57 @@ pub enum CommandResponse {
     },
     WorkspaceFileWritten {
         result: WorkspaceFileWriteResult,
+    },
+
+    // Wave 3.2A Command Responses
+    SessionMetaUpdated {
+        summary: SessionSummary,
+    },
+    SessionPermissionModeUpdated {
+        session_id: SessionId,
+        mode: SessionPermissionMode,
+    },
+    SessionHandedOff {
+        summary: SessionSummary,
+        capsule: Box<HandoffCapsule>,
+    },
+    ToolApprovalResolved {
+        session_id: SessionId,
+        approval_id: ToolApprovalId,
+        resolution: ToolApprovalResolution,
+        resolved_at_ms: SafeU64,
+    },
+    ContextPolicyUpdated {
+        session_id: SessionId,
+        auto_compact_threshold_pct: Option<u8>,
+        working_budget_tokens: Option<SafeU64>,
+    },
+    AvatarUpdated {
+        target: AvatarTarget,
+        avatar: AvatarSpec,
+    },
+    AvatarDeleted {
+        target: AvatarTarget,
+    },
+    ImageGenerationRouteUpdated {
+        route: Option<ModelRoute>,
+    },
+    AppSettingsUpdated {
+        settings: AppSettings,
+    },
+    McpServerAdded {
+        server: McpServerSummary,
+    },
+    McpServerRemoved {
+        server_id: McpServerId,
+    },
+    SkillCreated {
+        skill: SkillManifestSummary,
+    },
+    MemoriesDeduped {
+        removed_count: u32,
+        merged_count: u32,
+        dry_run: bool,
     },
 }
 
