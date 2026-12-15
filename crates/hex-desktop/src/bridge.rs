@@ -97,6 +97,10 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
     use CommandRequest::*;
     match command {
         BeginCredentialEnrollment { .. }
+        | CompleteConnectorAuth {
+            credential_receipt_id: Some(_),
+            ..
+        }
         | ConfirmBackendUpdate { .. }
         | ExecuteApprovedScmHook { .. }
         | ResolveRecoveryCheckpoint { .. }
@@ -432,8 +436,10 @@ impl Lane {
                     return Err(e);
                 }
             };
-            if let Err(e) = peer.transport(peer.send_tracked(&link.io, &data, written, valid).await)
-            {
+            if let Err(e) = peer.send_tracked(&link.io, &data, written, valid).await {
+                if e.code == ErrorCode::BackendUnavailable {
+                    peer.end(wire::End::Lost);
+                }
                 return Err(if *written && self == Self::Command {
                     unconfirmed()
                 } else {
@@ -476,21 +482,16 @@ impl Lane {
                     ClientFrame::Command { command, .. },
                 ) if request_id == id && crate::pair::command(command, result) => {
                     park();
-                    match result {
-                        CommandResponse::BackendUpdatePrepared { plan } => {
-                            peer.remember_plan(plan)?
-                        }
-                        CommandResponse::BackendUpdateConfirmed {
-                            plan_id,
-                            backend_id,
-                            ..
-                        } if !peer
+                    if let CommandResponse::BackendUpdateConfirmed {
+                        plan_id,
+                        backend_id,
+                        ..
+                    } = result
+                        && !peer
                             .plan(plan_id)
-                            .is_some_and(|p| p.backend_id == *backend_id) =>
-                        {
-                            return Err(unconfirmed());
-                        }
-                        _ => {}
+                            .is_some_and(|p| p.backend_id == *backend_id)
+                    {
+                        return Err(unconfirmed());
                     }
                     crate::workspace::redact_details(result);
                     Ok(reply)

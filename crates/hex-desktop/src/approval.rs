@@ -31,9 +31,18 @@ pub enum Intent {
 
 fn fields(input: &serde_json::Value, typed: &serde_json::Value) -> bool {
     match input {
-        serde_json::Value::Object(map) => map
-            .iter()
-            .all(|(k, v)| typed.get(k).is_some_and(|t| fields(v, t))),
+        serde_json::Value::Object(map) => map.iter().all(|(k, v)| {
+            typed.get(k).is_some_and(|t| fields(v, t))
+                || (v.is_null()
+                    && matches!(
+                        k.as_str(),
+                        "target_service_id"
+                            | "credential_receipt_id"
+                            | "reply_to"
+                            | "capability_overrides"
+                            | "look_around"
+                    ))
+        }),
         serde_json::Value::Array(list) => list
             .iter()
             .enumerate()
@@ -46,6 +55,25 @@ pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
     if name == "hex_confirm_backend_update" {
         return invoke_args(body).map(Intent::Update);
     }
+    native_frame(body).and_then(|frame| match &frame {
+        ClientFrame::Command {
+            command:
+                C::BeginCredentialEnrollment { .. }
+                | C::CompleteConnectorAuth {
+                    credential_receipt_id: None,
+                    ..
+                }
+                | C::ResolveNeedsYou {
+                    host_approval_receipt_id: None,
+                    ..
+                },
+            ..
+        } => Ok(Intent::Command(Box::new(frame))),
+        _ => Err(denied()),
+    })
+}
+
+pub fn native_frame(body: &InvokeBody) -> Result<ClientFrame> {
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Args {
@@ -59,28 +87,21 @@ pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
         return Err(denied());
     }
     Lane::Command.validate(&args.frame)?;
-    match &args.frame {
-        ClientFrame::Command {
-            command:
-                C::BeginCredentialEnrollment { .. }
-                | C::ResolveNeedsYou {
-                    host_approval_receipt_id: None,
-                    ..
-                },
-            ..
-        } => Ok(Intent::Command(Box::new(args.frame))),
-        _ => Err(denied()),
-    }
+    Ok(args.frame)
 }
 
 #[derive(Serialize, PartialEq, Eq, Clone, Copy)]
-enum Kind {
+pub enum Kind {
     BackendUpdateConfirm,
     NeedsYouHookApproval,
     NeedsYouRecoveryConfirm,
 }
 #[derive(Serialize)]
-enum Request<'a> {
+pub enum Request<'a> {
+    DepositCredential {
+        receipt_id: &'a str,
+        binding_digest: [u8; 32],
+    },
     AttestHumanApproval {
         kind: Kind,
         target_id: &'a str,
@@ -91,7 +112,8 @@ enum Request<'a> {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-enum Reply {
+pub enum Reply {
+    CredentialDeposited { fingerprint_redacted: String },
     ApprovalAttested(ApprovalReceiptId),
     Rejected,
 }
@@ -190,7 +212,7 @@ fn review<'a>(
     ))
 }
 
-fn future(time: SafeU64) -> bool {
+pub fn future(time: SafeU64) -> bool {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .is_ok_and(|now| now.as_millis() < u128::from(time.get()))
@@ -219,10 +241,33 @@ pub async fn entry(peer: &Peer, id: &NeedsYouEntryId) -> Result<NeedsYouEntry> {
     Ok(item)
 }
 
-fn v7(id: &str) -> bool {
+pub fn v7(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|u| {
         u.get_version_num() == 7 && u.get_variant() == uuid::Variant::RFC4122 && u.to_string() == id
     })
+}
+
+pub async fn control(
+    peer: &Peer,
+    proof: &Request<'_>,
+    binary: Option<&[u8]>,
+    valid: &(dyn Fn() -> bool + Sync),
+) -> Result<Reply> {
+    let mut link = peer.private_link().await?;
+    let data = wire::encode(proof)?;
+    let mut started = false;
+    peer.send_tracked(&link.io, &data, &mut started, valid)
+        .await?;
+    if let Some(bytes) = binary {
+        peer.send_tracked(&link.io, bytes, &mut started, valid)
+            .await?;
+    }
+    let answer = tokio::time::timeout(wire::LIMIT, wire::read(&mut link.io))
+        .await
+        .map_err(|_| unavailable())??;
+    let reply: Reply = serde_json::from_slice(&answer).map_err(|_| invalid())?;
+    link.park();
+    Ok(reply)
 }
 
 async fn attest(
@@ -230,17 +275,7 @@ async fn attest(
     proof: &Request<'_>,
     valid: &(dyn Fn() -> bool + Sync),
 ) -> Result<ApprovalReceiptId> {
-    let mut link = peer.private_link().await?;
-    let data = wire::encode(proof)?;
-    let mut started = false;
-    peer.send_tracked(&link.io, &data, &mut started, valid)
-        .await?;
-    let answer = tokio::time::timeout(wire::LIMIT, wire::read(&mut link.io))
-        .await
-        .map_err(|_| unavailable())??;
-    let reply: Reply = serde_json::from_slice(&answer).map_err(|_| invalid())?;
-    link.park();
-    match reply {
+    match control(peer, proof, None, valid).await? {
         Reply::ApprovalAttested(id) if v7(id.as_str()) && valid() => Ok(id),
         _ => Err(denied()),
     }
@@ -257,6 +292,28 @@ pub async fn run(
     let live = || state.page() == page && native::epoch() == epoch && peer.live();
     if !live() || !workspace::valid_document(&view, &state, page) {
         return Err(denied());
+    }
+    let prompt = |body| native::panel(&view, page, body, true);
+    if let Intent::Command(f) = &intent
+        && let ClientFrame::Command { command, .. } = f.as_ref()
+    {
+        match command {
+            C::BeginCredentialEnrollment { .. } => {
+                return crate::enrollment::begin(&state, &peer, page, f, live, prompt).await;
+            }
+            C::CompleteConnectorAuth { .. } => {
+                return crate::enrollment::complete(
+                    &state,
+                    &peer,
+                    page,
+                    *f.clone(),
+                    live,
+                    Some(prompt),
+                )
+                .await;
+            }
+            _ => {}
+        }
     }
     dispatch(&state, &peer, intent, live, |body| {
         native::confirm(&view, page, body)
@@ -276,6 +333,7 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
         return Err(denied());
     }
     let issued;
+    let mut expiry = None;
     let frame = match intent {
         Intent::Update(u) => {
             if !crate::v3::id(u.request_id.as_str()) {
@@ -283,6 +341,7 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
             }
             let p = peer.plan(&u.plan_id).ok_or_else(denied)?;
             let proof = update(&p, &u.expected_pin)?;
+            peer.claim(state.page(), &p)?;
             let body = format!(
                 "Update backend {}\nVersion {:?} → {} · {} · {:?}\nPlan {}\nSHA-256 {}\nCommand (display only) {:?}\nThis changes the installed executable. Rollback: {:?}",
                 p.backend_id,
@@ -328,6 +387,9 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
             normalize(&mut decision, &mut note);
             let item = entry(peer, &item_id).await?;
             let (proof, body) = review(&item, &decision, &note)?;
+            if let NeedsYouDetail::HookApproval { summary } = &item.detail {
+                expiry = summary.expires_at_ms;
+            }
             if !live() {
                 return Err(denied());
             }
@@ -336,35 +398,24 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
                 return Err(denied());
             }
             review(&item, &decision, &note)?;
-            let mut frame = ClientFrame::Command {
+            issued = Instant::now();
+            let receipt = attest(peer, &proof, &|| live() && expiry.is_none_or(future)).await?;
+            ClientFrame::Command {
                 request_id,
                 command: C::ResolveNeedsYou {
                     item_id,
                     decision,
                     note,
-                    host_approval_receipt_id: None,
+                    host_approval_receipt_id: Some(receipt),
                 },
-            };
-            issued = Instant::now();
-            let receipt = attest(peer, &proof, &live).await?;
-            if let ClientFrame::Command {
-                command:
-                    C::ResolveNeedsYou {
-                        host_approval_receipt_id,
-                        ..
-                    },
-                ..
-            } = &mut frame
-            {
-                *host_approval_receipt_id = Some(receipt);
             }
-            frame
         }
     };
 
     let _permit = state.permit(&frame)?;
     let valid = || {
         live()
+            && expiry.is_none_or(future)
             && issued.elapsed() < Duration::from_secs(30)
             && match &frame {
                 ClientFrame::Command {

@@ -16,10 +16,12 @@ fn relative(path: &str) -> bool {
         && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
 }
 
-pub fn reply(r: &ReplyReference) -> bool {
-    id(&r.message_id)
+pub fn reply(session: &SessionId, r: &ReplyReference) -> bool {
+    session == &r.target_session_id
+        && id(session.as_str())
+        && id(&r.author_display)
         && r.excerpt.chars().count() <= MAX_REPLY_EXCERPT_CHARS
-        && [&r.message_id, &r.author_display, &r.excerpt]
+        && [&r.author_display, &r.excerpt]
             .iter()
             .all(|s| crate::workspace::non_secret(s))
 }
@@ -48,16 +50,23 @@ fn endpoint(url: &str, local: bool) -> bool {
 pub fn valid_query(q: &Q) -> bool {
     match q {
         Q::ListWorkspaceFiles {
-            scope_id, rel_dir, ..
+            session_id,
+            scope_id,
+            rel_dir,
+            ..
         } => {
-            id(scope_id.as_str())
+            id(session_id.as_str())
+                && id(scope_id.as_str())
                 && rel_dir
                     .as_deref()
                     .is_none_or(|s| s.is_empty() || relative(s))
         }
         Q::ReadWorkspaceFile {
-            scope_id, rel_path, ..
-        } => id(scope_id.as_str()) && relative(rel_path),
+            session_id,
+            scope_id,
+            rel_path,
+            ..
+        } => id(session_id.as_str()) && id(scope_id.as_str()) && relative(rel_path),
         Q::GetService { service_id } => id(service_id.as_str()),
         Q::FetchServiceModels {
             service_or_draft_id,
@@ -85,23 +94,36 @@ pub fn valid_query(q: &Q) -> bool {
 
 pub fn valid_command(c: &C) -> bool {
     match c {
-        C::SendMessage { reply_to, .. } => reply_to.as_ref().is_none_or(reply),
+        C::SendMessage {
+            session_id,
+            reply_to,
+            ..
+        } => id(session_id.as_str()) && reply_to.as_ref().is_none_or(|r| reply(session_id, r)),
         C::WriteWorkspaceFile {
+            session_id,
             scope_id,
             rel_path,
             content_utf8,
             expected_sha256,
             ..
         } => {
-            id(scope_id.as_str())
+            id(session_id.as_str())
+                && id(scope_id.as_str())
                 && relative(rel_path)
                 && content_utf8.len() <= 48 * 1024
                 && expected_sha256
                     .as_ref()
                     .is_none_or(|v| pair::sha256_hex(v.as_str()))
         }
-        C::PrepareService { draft, .. } => {
-            endpoint(&draft.base_url, draft.local_no_key) && public_text(&draft.name)
+        C::PrepareService {
+            draft,
+            target_service_id,
+            expected_rev,
+        } => {
+            target_service_id.is_some() == expected_rev.is_some()
+                && target_service_id.as_ref().is_none_or(|s| id(s.as_str()))
+                && endpoint(&draft.base_url, draft.local_no_key)
+                && public_text(&draft.name)
         }
         C::BeginCredentialEnrollment { draft_id } => id(draft_id.as_str()),
         C::CreateService {
@@ -165,6 +187,12 @@ pub fn valid_command(c: &C) -> bool {
         C::PrepareConnectorAuth { connector_id, .. } => {
             connector_id.as_ref().is_none_or(|s| id(s.as_str()))
         }
+        C::CompleteConnectorAuth {
+            challenge_id,
+            command_id,
+            connector_id,
+            ..
+        } => id(challenge_id) && id(command_id.as_str()) && id(connector_id.as_str()),
         C::DisconnectConnector { connector_id, .. } => id(connector_id.as_str()),
         C::UpdateLookAroundConfig { bot_id, .. } => id(bot_id.as_str()),
         C::TriggerLookAround {
@@ -193,7 +221,10 @@ pub fn valid_command(c: &C) -> bool {
 }
 
 pub fn selection(s: &ResolvedModelSelection, handoff: Option<&HandoffCapsule>) -> bool {
-    id(s.bot_id.as_str())
+    id(s.session_id.as_str())
+        && id(s.saved_backend_id.as_str())
+        && id(&s.saved_model_id)
+        && id(s.bot_id.as_str())
         && id(s.next_turn_backend_id.as_str())
         && id(&s.next_turn_model_id)
         && s.active_backend_id.is_some() == s.active_model_id.is_some()
@@ -226,7 +257,9 @@ fn project(p: &ProjectEntry) -> bool {
 
 pub fn service(s: &ServiceView) -> bool {
     id(s.id.as_str())
+        && public_text(&s.name)
         && crate::workspace::non_secret(&s.endpoint_display)
+        && !matches!(&s.test_state,ServiceTestState::Failed{summary,..} if !crate::workspace::non_secret(summary))
         && match &s.key_state {
             ServiceKeyState::Stored {
                 fingerprint_redacted,
@@ -328,6 +361,7 @@ pub fn query(q: &Q, s: &S) -> bool {
                 scope_id,
                 rel_dir,
                 max_entries,
+                ..
             },
             S::WorkspaceFiles {
                 scope_id: s,
@@ -369,12 +403,18 @@ fn digest(text: &str, hash: &Sha256Hex) -> bool {
     crate::trust::matches_hash(hash.as_str(), &Sha256::digest(text.as_bytes()))
 }
 
+pub fn look_around(request: &LookAroundConfig, actual: &LookAroundConfig) -> bool {
+    let mut expected = request.clone();
+    expected.last_run_at_ms = actual.last_run_at_ms;
+    &expected == actual
+}
+
 pub fn command(c: &C, a: &A) -> bool {
     match (c, a) {
         (C::PrepareService { draft, .. }, A::ServicePrepared { prepared: p }) => {
             id(p.draft_id.as_str())
                 && draft.protocol == p.protocol
-                && draft.local_no_key != p.requires_credential_enrollment
+                && !(draft.local_no_key && p.requires_credential_enrollment)
                 && endpoint(&p.endpoint_preview, draft.local_no_key)
         }
         (
@@ -504,7 +544,8 @@ pub fn command(c: &C, a: &A) -> bool {
             },
             A::ConnectorAuthPrepared { plan },
         ) => {
-            id(plan.connector_id.as_str())
+            id(&plan.challenge_id)
+                && id(plan.connector_id.as_str())
                 && connector_id
                     .as_ref()
                     .is_none_or(|c| c == &plan.connector_id)
@@ -512,6 +553,17 @@ pub fn command(c: &C, a: &A) -> bool {
                 && requested_scopes == &plan.requested_scopes
                 && plan
                     .auth_url_hint
+                    .as_deref()
+                    .is_none_or(crate::workspace::non_secret)
+        }
+        (
+            C::CompleteConnectorAuth { connector_id, .. },
+            A::ConnectorAuthCompleted { connector },
+        ) => {
+            connector_id == &connector.id
+                && connector.status == ConnectorStatus::Connected
+                && connector
+                    .account_display
                     .as_deref()
                     .is_none_or(crate::workspace::non_secret)
         }
@@ -525,7 +577,7 @@ pub fn command(c: &C, a: &A) -> bool {
                 bot_id: b,
                 config: a,
             },
-        ) => bot_id == b && config == a,
+        ) => bot_id == b && look_around(config, a),
         (
             C::TriggerLookAround { bot_id, .. },
             A::LookAroundTriggered {

@@ -2,6 +2,7 @@
 mod browser;
 mod budget;
 mod chunks;
+mod enrollment;
 mod review;
 mod rpc;
 mod stream;

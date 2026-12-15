@@ -181,10 +181,11 @@ async fn update_owner_first_frame_epoch_gap_and_resync() -> Test {
         (2, progress("plan", "b", 2)),
     ] {
         let m = mock()?;
-        assert!(m.peer.plan(&"plan".into()).is_none());
-        assert_eq!(m.peer.remember_plan(&plan("b")), Ok(()));
-        assert!(m.peer.remember_plan(&plan("other")).is_err());
         let d = desktop(&m);
+        assert!(m.peer.plan(&"plan".into()).is_none());
+        assert_eq!(m.peer.remember_plan(d.page(), &plan("b")), Ok(()));
+        assert!(m.peer.remember_plan(d.page(), &plan("other")).is_err());
+        assert_eq!(m.peer.claim(d.page() + 1, &plan("b")), Err(denied()));
         let mut p = Pipe::open(&m, &d, topic.clone(), "sub", Some(0.into())).await?;
         rejects(&mut p, event("sub", outer, bad)).await?;
     }
@@ -561,7 +562,7 @@ async fn backend_confirmation_checks_pin_and_does_not_time_out_live_progress() -
     let m = mock()?;
     let d = desktop(&m);
     let p = plan("b");
-    m.peer.remember_plan(&p).map_err(|_| "plan")?;
+    m.peer.remember_plan(d.page(), &p).map_err(|_| "plan")?;
     let intent = |pin: &str| {
         approval::intent(
             "hex_confirm_backend_update",
@@ -640,6 +641,7 @@ async fn backend_confirmation_checks_pin_and_does_not_time_out_live_progress() -
         Test::Ok(ack)
     });
     assert_eq!(actual, Ok(server?));
+    assert_eq!(m.peer.claim(d.page(), &p), Err(denied()));
     stream.cancel(&d).await
 }
 
@@ -662,4 +664,268 @@ test "$n" -eq 32 && echo ok >checked
     assert!(h.peer().await.is_err());
     assert_eq!(fs::read_to_string(home.join("checked"))?, "ok\n");
     Ok(())
+}
+
+#[tokio::test]
+async fn services_and_model_selection_check_nested_owners() -> Test {
+    let changed = |service: &str| StreamPayload::ServiceChanged {
+        event: ServiceChangedEvent {
+            kind: ServiceChangeKind::Updated,
+            service_id: "s".into(),
+            rev: 1.into(),
+            timestamp_ms: 1.into(),
+            service: Some(ServiceView {
+                id: service.into(),
+                rev: 1.into(),
+                preset_id: None,
+                brand_key: None,
+                name: "Offline".into(),
+                protocol: ModelServiceProtocol::OpenAiChat,
+                endpoint_display: "https://example.invalid".into(),
+                enabled: true,
+                key_state: ServiceKeyState::Missing,
+                test_state: ServiceTestState::Untested,
+                model_count: 0,
+                is_background_utility: false,
+            }),
+        },
+    };
+    let resolved = |session: &str| StreamPayload::ModelSelectionResolved {
+        selection: Box::new(ResolvedModelSelection {
+            session_id: session.into(),
+            bot_id: "bot".into(),
+            rev: 1.into(),
+            saved_backend_id: "b".into(),
+            saved_model_id: "m".into(),
+            saved_effort: None,
+            next_turn_backend_id: "b".into(),
+            next_turn_model_id: "m".into(),
+            next_turn_effort: None,
+            active_backend_id: None,
+            active_model_id: None,
+            active_effort: None,
+            applied_policy: MidTurnSwitchPolicy::NextTurnOnly,
+            resolved_at_ms: 1.into(),
+        }),
+        handoff: None,
+    };
+    for (topic, good, bad) in [
+        (StreamTopic::ServiceEvents, changed("s"), changed("other")),
+        (
+            StreamTopic::ModelSelection {
+                session_id: "session".into(),
+            },
+            resolved("session"),
+            resolved("other"),
+        ),
+    ] {
+        let m = mock()?;
+        let d = desktop(&m);
+        let mut pipe = Pipe::open(&m, &d, topic, "sub", None).await?;
+        pipe.deliver(&event("sub", 1, good)).await?;
+        rejects(&mut pipe, event("sub", 2, bad)).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn notifications_require_consent_and_deduplicate_by_turn_and_revision() -> Test {
+    let notifications = native::Notifications::default();
+    let done = event(
+        "sub",
+        1,
+        StreamPayload::SessionDelta {
+            delta: StreamDeltaEvent::TurnCompleted {
+                session_id: "s".into(),
+                turn_id: "t".into(),
+                bot_id: "b".into(),
+                attempt_epoch: 1.into(),
+                seq: 1.into(),
+                committed_seq: 1.into(),
+                active_generation_ms: 1.into(),
+                output_tokens: 1.into(),
+                live_tok_per_sec: 1.0,
+            },
+        },
+    );
+    let inbox = |rev: u32| -> Test<_> {
+        let mut item = reviewed(false)?;
+        item.rev = rev.into();
+        Ok(ServerFrame::QueryResult {
+            request_id: "inbox".into(),
+            result: S::NeedsYouList {
+                entries: vec![item],
+            },
+        })
+    };
+    assert_eq!(notifications.classify(&done), None);
+    assert_eq!(notifications.classify(&inbox(1)?), None);
+    notifications.set_enabled(true);
+    assert_eq!(notifications.classify(&done), Some(false));
+    assert_eq!(notifications.classify(&done), None);
+    assert_eq!(notifications.classify(&inbox(1)?), Some(true));
+    assert_eq!(notifications.classify(&inbox(1)?), None);
+    assert_eq!(notifications.classify(&inbox(2)?), Some(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_deadline_counts_setup_and_only_sent_commands_are_unknown() -> Test {
+    let c = |command| ClientFrame::Command {
+        request_id: "c".into(),
+        command,
+    };
+    let q = |query| ClientFrame::Query {
+        request_id: "q".into(),
+        query,
+    };
+    for (lane, frame, expected) in [
+        (
+            Lane::Command,
+            c(C::TestService {
+                service_or_draft_id: "s".into(),
+                mode: ServiceTestMode::Catalog,
+                model_id: None,
+            }),
+            bridge::unconfirmed(),
+        ),
+        (
+            Lane::Query,
+            q(Q::FetchServiceModels {
+                service_or_draft_id: "s".into(),
+                cursor: None,
+            }),
+            unavailable(),
+        ),
+    ] {
+        let m = mock()?;
+        let (actual, server) = tokio::join!(
+            lane.call_at(
+                &m.peer,
+                &frame,
+                Instant::now() - Duration::from_millis(19500),
+                None
+            ),
+            async {
+                let mut io = m.accept(true).await?;
+                assert_eq!(read(&mut io).await?, frame);
+                m.held.lock().await.push(io);
+                Test::Ok(())
+            }
+        );
+        server?;
+        assert_eq!(actual, Err(expected));
+        assert!(m.peer.live());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_file_rpc_checks_session_scope_relative_path_and_bytes() -> Test {
+    let scope = WorkspaceScopeId::new("a".repeat(64));
+    let list = Q::ListWorkspaceFiles {
+        session_id: "s".into(),
+        scope_id: scope.clone(),
+        rel_dir: Some("src".into()),
+        max_entries: Some(1),
+    };
+    let files = |scope_id, rel: &str| S::WorkspaceFiles {
+        scope_id,
+        entries: vec![WorkspaceFileEntry {
+            rel_path: rel.into(),
+            name: "f".into(),
+            is_dir: false,
+            size_bytes: Some(3.into()),
+            git_status: None,
+        }],
+    };
+    rpc::query_pair(
+        list,
+        files(scope.clone(), "src/f"),
+        [
+            files("other".into(), "src/f"),
+            files(scope.clone(), "other/f"),
+        ],
+    )
+    .await?;
+    let hash = Sha256Hex::new("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let read = Q::ReadWorkspaceFile {
+        session_id: "s".into(),
+        scope_id: scope.clone(),
+        rel_path: "src/f".into(),
+        max_bytes: Some(3),
+    };
+    let file = |rel: &str, text: &str| S::WorkspaceFileContent {
+        file: WorkspaceFileContent {
+            rel_path: rel.into(),
+            content_utf8: text.into(),
+            sha256: hash.clone(),
+            size_bytes: 3.into(),
+            truncated: false,
+        },
+    };
+    rpc::query_pair(
+        read,
+        file("src/f", "abc"),
+        [
+            file("other", "abc"),
+            file("src/f", "abd"),
+            file("src/f", "ab"),
+        ],
+    )
+    .await?;
+    let write = |session: &str, rel: &str, text: String| C::WriteWorkspaceFile {
+        session_id: session.into(),
+        scope_id: scope.clone(),
+        rel_path: rel.into(),
+        content_utf8: text,
+        expected_sha256: Some(hash.clone()),
+    };
+    let saved = |rel: &str, n: u32| A::WorkspaceFileWritten {
+        result: WorkspaceFileWriteResult {
+            rel_path: rel.into(),
+            bytes_written: n.into(),
+            sha256: hash.clone(),
+        },
+    };
+    rpc::command_pair(
+        write("s", "src/f", "abc".into()),
+        saved("src/f", 3),
+        [saved("src/f", 2), saved("other", 3)],
+    )
+    .await?;
+    for path in ["/root", "src/../x", "src//x", "x\\y"] {
+        assert!(!v3::valid_command(&write("s", path, String::new())));
+    }
+    assert!(!v3::valid_command(&write("", "f", String::new())));
+    assert!(v3::valid_command(&write("s", "f", "界".repeat(16384))));
+    assert!(!v3::valid_command(&write("s", "f", "界".repeat(16385))));
+    let oversized = ClientFrame::Command {
+        request_id: "r".into(),
+        command: write("s", "f", "\"".repeat(48 * 1024)),
+    };
+    assert!(wire::encode(&oversized).is_err());
+    let mut missing = serde_json::to_value(write("s", "f", String::new()))?;
+    missing
+        .as_object_mut()
+        .ok_or("object")?
+        .remove("session_id");
+    assert!(serde_json::from_value::<C>(missing).is_err());
+    Ok(())
+}
+
+#[test]
+fn reply_is_anchored_to_session_and_unicode_excerpt_limit() {
+    let mut r = ReplyReference {
+        target_session_id: "s".into(),
+        target_seq: 1.into(),
+        author_display: "Member".into(),
+        excerpt: "界".repeat(240),
+    };
+    assert!(v3::reply(&"s".into(), &r));
+    assert!(!v3::reply(&"other".into(), &r));
+    r.excerpt.push('x');
+    assert!(!v3::reply(&"s".into(), &r));
+    r.excerpt = "api_key=synthetic".into();
+    assert!(!v3::reply(&"s".into(), &r));
 }

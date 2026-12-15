@@ -3,6 +3,7 @@
 mod approval;
 mod bridge;
 mod composer;
+mod enrollment;
 mod events;
 mod host;
 mod links;
@@ -127,12 +128,33 @@ impl Desktop {
         .map_err(|_| busy())
     }
 
-    async fn request(&self, lane: Lane, mut frame: ClientFrame) -> Result<ServerFrame> {
+    async fn request(&self, lane: Lane, frame: ClientFrame) -> Result<ServerFrame> {
+        self.request_on(self.page(), lane, frame).await
+    }
+
+    async fn request_on(
+        &self,
+        page: u64,
+        lane: Lane,
+        mut frame: ClientFrame,
+    ) -> Result<ServerFrame> {
+        if page != self.page() {
+            return Err(denied());
+        }
         let started = Instant::now();
         if let ClientFrame::Command { command, .. } = &frame {
             bridge::renderer_command(command)?;
         }
         lane.validate(&frame)?;
+        if matches!(
+            &frame,
+            ClientFrame::Command {
+                command: CommandRequest::CompleteConnectorAuth { .. },
+                ..
+            }
+        ) {
+            return enrollment::local(self, self.host.current()?.as_ref(), page, frame).await;
+        }
         let _permit = self.permit(&frame)?;
         if bridge::urgent(&frame) {
             let peer = self.host.current()?;
@@ -176,6 +198,51 @@ impl Desktop {
         {
             *workspace = bridge::verify_grant(&peer, workspace).await?;
         }
+        if let ClientFrame::Command { command, .. } = &frame {
+            use CommandRequest::*;
+            use enrollment::Binding;
+            use hex_protocol::CommandResponse as A;
+            if let CreateService { draft_id, .. } | UpdateService { draft_id, .. } = command {
+                let grant = peer.grants.take(page, draft_id.as_str())?;
+                if !grant.matches(command) {
+                    return Err(denied());
+                }
+                return lane
+                    .authorized(&peer, &frame, &|| grant.valid(self.page()))
+                    .await;
+            }
+            let reply = lane.call_at(&peer, &frame, started, None).await?;
+            if let ServerFrame::CommandAck { result, .. } = &reply {
+                match (command, result) {
+                    (PrepareBackendUpdate { .. }, A::BackendUpdatePrepared { plan }) => {
+                        peer.remember_plan(page, plan)?
+                    }
+                    (
+                        PrepareService {
+                            expected_rev,
+                            target_service_id,
+                            ..
+                        },
+                        A::ServicePrepared { prepared },
+                    ) => {
+                        peer.grants.remember(
+                            page,
+                            Binding::Draft {
+                                prepared: prepared.clone(),
+                                target: target_service_id.clone(),
+                                revision: *expected_rev,
+                                stored: None,
+                            },
+                        )?;
+                    }
+                    (PrepareConnectorAuth { .. }, A::ConnectorAuthPrepared { plan }) => peer
+                        .grants
+                        .remember(page, Binding::Connector(plan.clone()))?,
+                    _ => {}
+                }
+            }
+            return Ok(reply);
+        }
         lane.call_at(&peer, &frame, started, None).await
     }
 }
@@ -202,11 +269,6 @@ async fn hex_query(state: State<'_, Desktop>, frame: ClientFrame) -> Result<Serv
         state.notifications.observe(&result);
     }
     Ok(result)
-}
-
-#[tauri::command]
-async fn hex_command(state: State<'_, Desktop>, frame: ClientFrame) -> Result<ServerFrame> {
-    state.request(Lane::Command, frame).await
 }
 
 fn emit(app: &AppHandle, frame: &ServerFrame) -> Result<()> {
@@ -357,7 +419,6 @@ fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
         protocol_version,
         workspace::pick_and_bind_workspace,
         hex_query,
-        hex_command,
         hex_connection_status
     ]
 }
@@ -380,6 +441,11 @@ fn main() -> tauri::Result<()> {
                 return true;
             }
             match invoke.message.command() {
+                "hex_command" => invoke.resolver.respond_async(async move {
+                    let frame=approval::native_frame(invoke.message.payload())?;
+                    let state=invoke.message.webview_ref().state::<Desktop>();
+                    Ok(state.request_on(page,Lane::Command,frame).await?)
+                }),
                 "hex_native_command" | "hex_confirm_backend_update" => {
                     let epoch=native::epoch();
                     let peer=view.state::<Desktop>().host.current();

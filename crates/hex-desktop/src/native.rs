@@ -235,8 +235,12 @@ impl Notifications {
         if !workspace::valid_document(&view, &state, page) {
             return Err(denied());
         }
-        self.enabled.store(enabled, Ordering::Release);
+        self.set_enabled(enabled);
         Ok(enabled)
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
     }
 
     fn fresh(&self, key: String) -> bool {
@@ -254,8 +258,17 @@ impl Notifications {
     }
 
     pub fn observe(&self, frame: &ServerFrame) {
+        if let Some(needs) = self.classify(frame) {
+            #[cfg(target_os = "macos")]
+            Native::notify(i32::from(needs));
+            #[cfg(not(target_os = "macos"))]
+            let _ = needs;
+        }
+    }
+
+    pub(crate) fn classify(&self, frame: &ServerFrame) -> Option<bool> {
         if !self.enabled.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         let needs = match frame {
             ServerFrame::StreamEvent {
@@ -279,16 +292,13 @@ impl Notifications {
                     any |= self.fresh(format!("item:{}:{}", e.item_id, e.rev));
                 }
                 if !any {
-                    return;
+                    return None;
                 }
                 true
             }
-            _ => return,
+            _ => return None,
         };
-        #[cfg(target_os = "macos")]
-        Native::notify(i32::from(needs));
-        #[cfg(not(target_os = "macos"))]
-        let _ = needs;
+        Some(needs)
     }
 }
 

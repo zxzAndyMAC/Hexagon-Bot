@@ -89,6 +89,11 @@ impl Cycle {
     }
 }
 
+struct PlannedUpdate {
+    plan: BackendUpdatePlan,
+    pending_page: Option<u64>,
+}
+
 pub struct Peer {
     pub run: std::path::PathBuf,
     pub pid: u32,
@@ -96,7 +101,8 @@ pub struct Peer {
     pub epoch: SafeU64,
     pub(crate) ended: tokio::sync::watch::Sender<Option<End>>,
     pub links: crate::links::Links,
-    plans: std::sync::Mutex<std::collections::VecDeque<BackendUpdatePlan>>,
+    pub grants: crate::enrollment::Grants,
+    plans: std::sync::Mutex<std::collections::VecDeque<PlannedUpdate>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,22 +129,26 @@ impl Peer {
             key,
             epoch: SafeU64::ZERO,
             links: Default::default(),
+            grants: Default::default(),
             plans: Default::default(),
             ended: tokio::sync::watch::channel(None).0,
         }
     }
 
-    pub fn remember_plan(&self, plan: &BackendUpdatePlan) -> Result<()> {
+    pub fn remember_plan(&self, page: u64, plan: &BackendUpdatePlan) -> Result<()> {
         let mut plans = self.plans.lock().map_err(|_| unavailable())?;
-        if let Some(prior) = plans.iter().find(|p| p.plan_id == plan.plan_id) {
-            return (prior == plan)
+        if let Some(prior) = plans.iter().find(|p| p.plan.plan_id == plan.plan_id) {
+            return (&prior.plan == plan && prior.pending_page == Some(page))
                 .then_some(())
                 .ok_or_else(crate::bridge::unconfirmed);
         }
         if plans.len() == 16 {
             plans.pop_front();
         }
-        plans.push_back(plan.clone());
+        plans.push_back(PlannedUpdate {
+            plan: plan.clone(),
+            pending_page: Some(page),
+        });
         Ok(())
     }
 
@@ -147,8 +157,18 @@ impl Peer {
             .lock()
             .ok()?
             .iter()
-            .find(|p| &p.plan_id == id)
-            .cloned()
+            .find(|p| &p.plan.plan_id == id)
+            .map(|p| p.plan.clone())
+    }
+
+    pub fn claim(&self, page: u64, plan: &BackendUpdatePlan) -> Result<()> {
+        let mut plans = self.plans.lock().map_err(|_| unavailable())?;
+        let pending = plans
+            .iter_mut()
+            .find(|p| &p.plan == plan && p.pending_page == Some(page))
+            .ok_or_else(denied)?;
+        pending.pending_page = None;
+        Ok(())
     }
 
     // Each authenticated generation owns a one-way cancellation signal. A late

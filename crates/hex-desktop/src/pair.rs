@@ -53,7 +53,9 @@ pub fn query(q: &Q, s: &S) -> bool {
                     session_id == &entry.session_id
                         && match &entry.kind {
                             TimelineEntryKind::UserMessage { reply_to, .. } => {
-                                reply_to.as_ref().is_none_or(crate::v3::reply)
+                                reply_to.as_ref().is_none_or(|r| {
+                                    crate::v3::reply(session_id, r) && r.target_seq < entry.seq
+                                })
                             }
                             TimelineEntryKind::SwitchoverNotice { trace } => {
                                 session_id == &trace.session_id
@@ -450,12 +452,22 @@ pub fn command(c: &C, a: &A) -> bool {
             C::UpsertBot {
                 bot_id,
                 fallback_chain_id,
+                default_workspace_id,
+                capability_overrides,
+                look_around,
                 ..
             },
             A::BotSaved { bot },
         ) => {
             bot_id.as_ref().is_none_or(|id| id == &bot.bot_id)
                 && fallback_chain_id == &bot.fallback_chain_id
+                && default_workspace_id == &bot.default_workspace_id
+                && capability_overrides
+                    .as_ref()
+                    .is_none_or(|v| v == &bot.capability_overrides)
+                && look_around
+                    .as_ref()
+                    .is_none_or(|v| crate::v3::look_around(v, &bot.look_around))
         }
         (C::DeleteBot { bot_id }, A::BotDeleted { bot_id: id })
         | (C::UpdateBotSoul { bot_id, .. }, A::BotSoulUpdated { bot_id: id, .. }) => bot_id == id,

@@ -45,6 +45,7 @@ pub(crate) fn diagnostic(
                 | C::TestService { .. }
                 | C::SetBackgroundUtilityRoute { .. }
                 | C::PrepareConnectorAuth { .. }
+                | C::CompleteConnectorAuth { .. }
                 | C::DisconnectConnector { .. }
                 | C::AddProject { .. }
                 | C::UpdateProject { .. }

@@ -598,26 +598,60 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
                 DraftDelta {
                     draft_id,
                     partial: draft,
-                    ..
+                    seq: inner,
                 }
                 | DraftReady {
-                    draft_id, draft, ..
-                } => id == draft_id && id == &draft.draft_id,
-                DraftFailed { draft_id, .. } => id == draft_id,
+                    draft_id,
+                    draft,
+                    seq: inner,
+                } => *inner == seq && id == draft_id && id == &draft.draft_id,
+                DraftFailed {
+                    draft_id,
+                    seq: inner,
+                    ..
+                } => *inner == seq && id == draft_id,
             }
         }
         (
             StreamTopic::SessionTimeline { session_id: id },
             StreamPayload::SessionDelta { delta },
         ) => match delta {
-            TurnStarted { session_id, .. }
-            | TextDelta { session_id, .. }
-            | ReasoningDelta { session_id, .. }
-            | ToolEvent { session_id, .. }
-            | TurnCompleted { session_id, .. }
-            | TurnFailed { session_id, .. }
-            | TurnCancelled { session_id, .. } => id == session_id,
-            Switchover { trace, .. } => id == &trace.session_id,
+            TurnStarted {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | TextDelta {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | ReasoningDelta {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | ToolEvent {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | TurnCompleted {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | TurnFailed {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | TurnCancelled {
+                session_id,
+                seq: inner,
+                ..
+            } => *inner == seq && id == session_id,
+            Switchover { trace, seq: inner } => *inner == seq && id == &trace.session_id,
         },
         _ => false,
     }

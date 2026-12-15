@@ -26,17 +26,22 @@ fn frozen_host_proof_bytes() -> Test {
         (&p.plan_id, &p.backend_id, &p.expected_pin),
         (&decision.0, &decision.1, &decision.2)
     );
+    let resource = approval::digest(&(
+        &p.plan_id,
+        &p.backend_id,
+        &p.expected_pin,
+        &p.display_command,
+    ))
+    .map_err(|_| "resource")?;
+    assert!(trust::matches_hash(
+        "7a49c6c0d1b6d6bf001a0313b0f402506474a7a2d8998b290f32c885a7c77c36",
+        &resource
+    ));
     check::<NeedsYouEntry>(lines[4])?;
     check::<(NeedsYouDecision, Option<String>)>(lines[5])?;
-    #[derive(Serialize)]
-    enum Request {
-        DepositCredential {
-            receipt_id: CredentialReceiptId,
-            binding_digest: [u8; 32],
-        },
-    }
+    use approval::Request;
     let frame = wire::encode(&Request::DepositCredential {
-        receipt_id: c.credential_receipt_id,
+        receipt_id: c.credential_receipt_id.as_str(),
         binding_digest: std::array::from_fn(|n| n as u8),
     })
     .map_err(|_| "encode")?;
