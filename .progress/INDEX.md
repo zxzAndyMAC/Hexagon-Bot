@@ -2,10 +2,10 @@
 > Cold-start entry: read this file + `.progress/tasks/<id>.md` + its `./contracts/` pointer. Remove (`git rm -r .progress`) before merging into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (`MERGE_SHA` `dd07fe66` `INT-W3-UI-V3` atop `dd764690` `W32A-DAEMON-MEDIA` / `9eadc2dc` `W32A-CORE` / `30e42ef4` `W32A-PROTO-D41` / `4cc669bd` `W32A-PROTO` / `4109254c` `W3-DAEMON-V3` / `27a515b9` `W3-DESKTOP-V3` / `1036ac18` `W3-GAP-SEAM` / `f43b1d17` S3.0 / `093d5a49` W2; `main @ 00455b24` untouched)
-- status: W1-W2 + S3.0 + `W3-GAP-SEAM` + S3.1 + `W3-FIX-F64-ULP` (`9959dbce`) + `W32A-PROTO` + `W32A-PROTO-D41` + `W32A-CORE` + `W32A-DAEMON-MEDIA` + **`INT-W3-UI-V3` MERGED** (remaining W3.2A-P1 tracks in-flight).
-  - **Latest (`INT-W3-UI-V3`)**: **`W3-UI-V3` MERGED @ `dd07fe66`** (`w3/ui-v3 @ 40e80043`, `91` `ui/src/**` files, `+15985/-1223`; `142` tokens, `7x992` i18n, `oxlint` `0` err/`24` warn, `tsc -b` `0` err, `vite build` `0` `.wasm`, `Vitest` `12/12` `230/230` passed, `+19` over `211`).
-  - **Ledger**: W2 `093d5a49` (`994`) + S3.0 (`+67`) + `W3-GAP-SEAM` (`+5`) + `W3-DESKTOP` (`+46`) + `W3-DAEMON` (`+91`) + `W32A-PROTO` (`+4`) + `W32A-PROTO-D41` (`+1`) + `W32A-CORE` (`+16`) + `W32A-DAEMON-MEDIA` (`+17`) + `W3-UI-V3` (`+19`, Vitest `211->230`) = **`1,260` cumulative** (`1,022 Rust + 8 real-process + 230 Vitest`).
+- branch: `zero-base/v2` (`MERGE_SHA` `ffe27ece` `INT-W32A-AGENT` atop `dd07fe66` `W3-UI-V3` / `dd764690` `W32A-DAEMON-MEDIA` / `9eadc2dc` `W32A-CORE` / `30e42ef4` `W32A-PROTO-D41` / `4cc669bd` `W32A-PROTO` / `4109254c` `W3-DAEMON-V3` / `27a515b9` `W3-DESKTOP-V3` / `1036ac18` `W3-GAP-SEAM` / `f43b1d17` S3.0 / `093d5a49` W2; `main @ 00455b24` untouched)
+- status: W1-W2 + S3.0 + `W3-GAP-SEAM` + S3.1 + `W3-FIX-F64-ULP` (`9959dbce`) + `W32A-PROTO` + `W32A-PROTO-D41` + `W32A-CORE` + `W32A-DAEMON-MEDIA` + `W3-UI-V3` + **`INT-W32A-AGENT` MERGED** (unblocks `W32A-DAEMON-SVC / TURN`).
+  - **Latest (`INT-W32A-AGENT`)**: **`W32A-AGENT` MERGED @ `ffe27ece`** (`w32a/agent @ 860cb355`, `30` `crates/hex-agent/**` files, `+5265/-169`; `hex-agent` `203 passed / 0 failed / 2 ignored` = `89` lib + `101` vectors + `13` doc-tests, `+71` empirical delta over `132`; unblocks `W32A-DAEMON-SVC / TURN`).
+  - **Ledger**: W2 `093d5a49` (`994`) + S3.0 (`+67`) + `W3-GAP-SEAM` (`+5`) + `W3-DESKTOP` (`+46`) + `W3-DAEMON` (`+91`) + `W32A-PROTO` (`+4`) + `W32A-PROTO-D41` (`+1`) + `W32A-CORE` (`+16`) + `W32A-DAEMON-MEDIA` (`+17`) + `W3-UI-V3` (`+19`) + `W32A-AGENT` (`+71`, `hex-agent` `132->203`) = **`1,331` cumulative** (`1,093 Rust + 8 real-process + 230 Vitest`).
   - **Releases**: Demo `v2.2`/`v2.1`/`v2` untouched under `/Volumes/HexagonBuildCache/releases/`.
   - **Open**: D25 live `deepseek-flash` 200 & `agy` ACP 0 ok, Codex grace-exit pending; macOS `appRef -25204` + 7 exclusive checks open (`W2B-CUA` default-deny).
 - env: `.cargo/config.toml` (`target-dir=/Volumes/HexagonBuildCache/targets/zero-base-v2`, `jobs=5`, `SCCACHE_SERVER_UDS=/Volumes/HexagonBuildCache/tmp/hex-sccache.sock`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`
@@ -29,6 +29,7 @@
 | W32A-CORE | `9eadc2dc` | `9e664c04` | `crates/hex-core/**` | 6 files (`166`, `25` `compile_fail`) |
 | W32A-DAEMON-MEDIA | `dd764690` | `3c954689` | `hex-daemon/src/assets/**`, `lib.rs`, `tests/assets.rs` | 14 files (`assets 13`, `lib 28`, daemon `447`) |
 | W3-UI-V3 | `dd07fe66` | `40e80043` | `ui/src/**` | 91 files, `142` tok, `7x992` i18n, `0` wasm, `230/230` Vitest (`1,260`) |
+| W32A-AGENT | `ffe27ece` | `860cb355` | `crates/hex-agent/**` | 30 files (`+5265/-169`), `hex-agent 203`+2 ign (`+71`; `1,331`) |
 
 ## ARCHIVED WAVES (W1 / W1.5 / W2)
 - W1 `a3af217f`..`b28a4e29` (`./tasks/w1*.md`), W1-WIRE/SCOPE/Polish `0d396084`..`ffc00fe5`; W1.5 `36ca40d4`..`b6a65780` (`309` daemon); W2 `093d5a49` (Demo v2.2 `994/994`, `211` Vitest, `339` daemon).
