@@ -216,6 +216,9 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
             soul_markdown,
             fallback_chain_id,
             tool_permissions,
+            default_workspace_id: _,
+            capability_overrides: _,
+            look_around: _,
         } => A::BotSaved {
             bot: save_bot(
                 db,

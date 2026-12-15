@@ -11,9 +11,10 @@ use crate::backend_telemetry::{
     UsageReport, UsageWindow,
 };
 use crate::bot_group::{
-    Bot, ComposeDraftRequest, ComposeDraftStreamEvent, ConfirmDraftRequest, DeleteMemoryResult,
-    FallbackChain, FallbackSlot, Group, GroupPolicy, LookAroundConfig, MemoryEntry, MemoryKind,
-    MemoryScope, Soul, SoulPolishMode, SoulPolishResult, ToolPermissionProfile,
+    Bot, CapabilityOverride, ComposeDraftRequest, ComposeDraftStreamEvent, ConfirmDraftRequest,
+    DeleteMemoryResult, FallbackChain, FallbackSlot, Group, GroupPolicy, LookAroundConfig,
+    MemoryEntry, MemoryKind, MemoryScope, Soul, SoulPolishMode, SoulPolishResult,
+    ToolPermissionProfile,
 };
 use crate::cua_browser::{
     BrowserAnnotationDraft, BrowserDiagnosticsSnapshot, BrowserFrameSummary, BrowserInputAction,
@@ -196,22 +197,31 @@ pub enum QueryRequest {
     },
 
     // Wave 3 D29-8: Built-in workspace IDE safe file read/list RPCs
-    /// Lists entries inside a bound workspace root.
+    /// Lists entries inside a bound workspace root scoped to an active session.
     ///
-    /// Security & containment contract: `rel_dir` MUST NOT be an absolute path, MUST NOT
-    /// contain `..` traversal segments, and MUST NOT escape the bound workspace root;
-    /// `hex-daemon` enforces `scope_id` validation and live symlink isolation.
+    /// Security & containment contract:
+    /// - `session_id` is mandatory (non-optional); missing `session_id` is rejected during
+    ///   deserialization.
+    /// - `rel_dir` MUST NOT be an absolute path, MUST NOT contain `..` traversal segments,
+    ///   and MUST NOT escape the bound workspace root; `hex-daemon` enforces `session_id` +
+    ///   `scope_id` validation and `O_NOFOLLOW` live symlink isolation.
     ListWorkspaceFiles {
+        session_id: SessionId,
         scope_id: WorkspaceScopeId,
         rel_dir: Option<String>,
         max_entries: Option<u32>,
     },
-    /// Reads a bounded UTF-8 file inside a bound workspace root.
+    /// Reads a bounded UTF-8 file (max 48 KiB body) inside a bound workspace root scoped to an
+    /// active session.
     ///
-    /// Security & containment contract: `rel_path` MUST NOT be an absolute path, MUST NOT
-    /// contain `..` traversal segments, and MUST NOT escape the bound workspace root;
-    /// `hex-daemon` enforces `scope_id` validation and live symlink isolation.
+    /// Security & containment contract:
+    /// - `session_id` is mandatory (non-optional); missing `session_id` is rejected during
+    ///   deserialization.
+    /// - `rel_path` MUST NOT be an absolute path, MUST NOT contain `..` traversal segments,
+    ///   and MUST NOT escape the bound workspace root; `hex-daemon` enforces `session_id` +
+    ///   `scope_id` validation, 48 KiB UTF-8 body cap, and `O_NOFOLLOW` live symlink isolation.
     ReadWorkspaceFile {
+        session_id: SessionId,
         scope_id: WorkspaceScopeId,
         rel_path: String,
         max_bytes: Option<u32>,
@@ -430,6 +440,12 @@ pub enum CommandRequest {
         soul_markdown: String,
         fallback_chain_id: FallbackChainId,
         tool_permissions: ToolPermissionProfile,
+        #[serde(default)]
+        default_workspace_id: Option<WorkspaceScopeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability_overrides: Option<Vec<CapabilityOverride>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        look_around: Option<LookAroundConfig>,
     },
     DeleteBot {
         bot_id: BotId,
@@ -644,6 +660,8 @@ pub enum CommandRequest {
     PrepareService {
         draft: ServiceDraftInput,
         expected_rev: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_service_id: Option<ServiceId>,
     },
     /// Initiates host-side Keychain credential enrollment for a prepared draft.
     ///
@@ -742,6 +760,17 @@ pub enum CommandRequest {
         requested_scopes: Vec<String>,
         workspace_hint: Option<String>,
     },
+    /// Completes host-side connector authorization for a prepared challenge.
+    ///
+    /// Security boundary: NEVER accepts plaintext OAuth tokens or API secrets; binds only a
+    /// host-minted single-use [`CredentialReceiptId`] when credential enrollment is required.
+    CompleteConnectorAuth {
+        command_id: CommandId,
+        connector_id: ConnectorId,
+        challenge_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_receipt_id: Option<CredentialReceiptId>,
+    },
     DisconnectConnector {
         connector_id: ConnectorId,
         expected_rev: SafeU64,
@@ -784,12 +813,18 @@ pub enum CommandRequest {
     },
 
     // Wave 3 D29-8: Built-in workspace IDE safe file write RPC
-    /// Writes UTF-8 content to a file inside a bound workspace root with optional SHA-256 CAS guard.
+    /// Writes bounded UTF-8 content (max 48 KiB body) to a file inside a bound workspace root
+    /// with optional SHA-256 CAS guard, scoped to an active session.
     ///
-    /// Security & containment contract: `rel_path` MUST NOT be an absolute path, MUST NOT
-    /// contain `..` traversal segments, and MUST NOT escape the bound workspace root;
-    /// `hex-daemon` enforces `scope_id` validation and live symlink isolation.
+    /// Security & containment contract:
+    /// - `session_id` is mandatory (non-optional); missing `session_id` is rejected during
+    ///   deserialization.
+    /// - `rel_path` MUST NOT be an absolute path, MUST NOT contain `..` traversal segments,
+    ///   and MUST NOT escape the bound workspace root; `hex-daemon` enforces `session_id` +
+    ///   `scope_id` validation, 48 KiB UTF-8 body cap, and `O_NOFOLLOW` live symlink isolation.
+    /// - Hard-isolated from `TurnCheckpoint`: NEVER carries checkpoint or turn attribution fields.
     WriteWorkspaceFile {
+        session_id: SessionId,
         scope_id: WorkspaceScopeId,
         rel_path: String,
         content_utf8: String,
@@ -1026,6 +1061,9 @@ pub enum CommandResponse {
     },
     ConnectorAuthPrepared {
         plan: ConnectorAuthPlan,
+    },
+    ConnectorAuthCompleted {
+        connector: ConnectorView,
     },
     ConnectorDisconnected {
         connector_id: ConnectorId,
