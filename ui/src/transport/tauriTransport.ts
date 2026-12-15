@@ -36,62 +36,32 @@ import { isWorkspaceScope } from '@/lib/workspaceScope'
 import {
   normalizeProtocolError,
   ProtocolErrorException,
-  type CliInstallStatus,
   type CliStatusResult,
   type ConfirmBackendUpdateArgs,
+  type DesktopAttachmentBatch,
+  type DesktopAttachmentsHandler,
+  type DesktopFileActionArgs,
+  type DesktopMediaBatchStartedHandler,
+  type DesktopNavigateHandler,
+  type DesktopNotificationContext,
+  type DesktopPickedAttachment,
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
   type PickWorkspaceResult,
   type ResyncNotice,
   type ResyncSnapshotHandler,
+  type ShellPathStatus,
   type StreamHandlers,
   type StreamSubscriptionHandle,
   type SubscribeOptions,
+  type SystemPermissionKind,
+  type SystemPermissionRow,
   type WorkspaceBoundEventPayload,
   type WorkspaceBoundHandler,
 } from './client'
-
-/** Fail-closed prohibited direct command ops on BOTH `hex_command` AND `hex_native_command` (w3-ipc-contract). */
-const PROHIBITED_DIRECT_OPS = new Set<CommandRequest['op']>([
-  'bind_workspace_path',
-  'execute_approved_scm_hook',
-  'resolve_recovery_checkpoint',
-  'confirm_backend_update',
-])
-
-const VALID_CLI_STATUSES = new Set<CliInstallStatus>(['installed', 'available', 'blocked', 'unavailable'])
-
-function normalizeResolveNeedsYou(
-  req: Extract<CommandRequest, { op: 'resolve_needs_you' }>,
-): Extract<CommandRequest, { op: 'resolve_needs_you' }> {
-  // 233 e2644: empty or whitespace-only note -> null; non-empty note MUST be preserved verbatim without trimming.
-  const rawNote = req.note ?? null
-  const normalizedNote = rawNote !== null && rawNote.trim().length > 0 ? rawNote : null
-  const normalizedDecision =
-    req.decision.kind === 'confirm_recovery'
-      ? { ...req.decision, new_command_id: null }
-      : req.decision
-  return {
-    op: 'resolve_needs_you',
-    item_id: req.item_id,
-    decision: normalizedDecision,
-    note: normalizedNote,
-    host_approval_receipt_id: null,
-  }
-}
-
-function normalizeCompleteConnectorAuth(
-  req: Extract<CommandRequest, { op: 'complete_connector_auth' }>,
-): Extract<CommandRequest, { op: 'complete_connector_auth' }> {
-  return {
-    op: 'complete_connector_auth',
-    command_id: req.command_id,
-    connector_id: req.connector_id,
-    challenge_id: req.challenge_id,
-    credential_receipt_id: null,
-  }
-}
+import { assertCommandChannelAllowed, normalizeCommandForWire } from './nativeCommandRouting'
+import { TauriDesktopBridge } from './tauriDesktopBridge'
 
 export type TauriInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
 export type TauriUnlistenFn = () => void
@@ -163,11 +133,13 @@ export class TauriTransport implements HexClient {
   private recoveryReason = ''
   private readonly recoveryPollDelayMs: number
   private readonly maxRecoveryAttempts: number
+  private readonly desktop: TauriDesktopBridge
 
   constructor(bridge?: TauriBridge, options: TauriTransportOptions = {}) {
     this.injectedBridge = bridge
     this.recoveryPollDelayMs = options.recoveryPollDelayMs ?? 150
     this.maxRecoveryAttempts = options.maxRecoveryAttempts ?? 20
+    this.desktop = new TauriDesktopBridge(() => this.getBridge())
   }
 
   setResyncHandler(handler: ResyncSnapshotHandler | null): void {
@@ -186,11 +158,27 @@ export class TauriTransport implements HexClient {
     this.workspaceBoundHandler = handler
   }
 
-  /** Ensures hex://server-frame and hex://workspace-bound listeners are attached early (e.g. during bootstrap) so host-pushed alerts, hotkey ACKs, and native folder drops are never missed. */
+  setNavigateHandler(handler: DesktopNavigateHandler | null): void {
+    this.desktop.setNavigateHandler(handler)
+  }
+
+  setAttachmentsHandler(handler: DesktopAttachmentsHandler | null): void {
+    this.desktop.setAttachmentsHandler(handler)
+  }
+
+  setMediaBatchStartedHandler(handler: DesktopMediaBatchStartedHandler | null): void {
+    this.desktop.setMediaBatchStartedHandler(handler)
+  }
+
+  /**
+   * Ensures core server/workspace listeners AND Wave 3.2A desktop listeners (`hex://navigate`,
+   * `hex://attachments`, `hex://media-batch-started`) are registered FIRST, then invokes `hex_events_ready({})`.
+   */
   async ensureListenerReady(): Promise<void> {
     await Promise.all([
       this.ensureServerFrameListener(),
       this.ensureWorkspaceBoundListener(),
+      this.desktop.ensureDesktopListenersAndReady(),
     ])
   }
 
@@ -688,35 +676,9 @@ export class TauriTransport implements HexClient {
   }
 
   async command(req: CommandRequest): Promise<CommandResponse> {
-    // Fail-closed security boundary: deprecated/host-only commands MUST NEVER be dispatched over hex_command.
-    if (PROHIBITED_DIRECT_OPS.has(req.op)) {
-      throw new ProtocolErrorException({
-        code: 'unauthorized',
-        message: `Prohibited command "${req.op}" cannot be dispatched over hex_command`,
-        retryable: false,
-        recovery_action: { kind: 'none' },
-      })
-    }
-    // Privileged native-attested commands & forged receipts MUST fail-closed on hex_command.
-    if (
-      req.op === 'begin_credential_enrollment' ||
-      (req.op === 'complete_connector_auth' && req.credential_receipt_id != null) ||
-      (req.op === 'resolve_needs_you' && req.host_approval_receipt_id != null)
-    ) {
-      throw new ProtocolErrorException({
-        code: 'unauthorized',
-        message: `Command "${req.op}" requires hex_native_command or null host receipt`,
-        retryable: false,
-        recovery_action: { kind: 'none' },
-      })
-    }
-
-    const sanitizedReq: CommandRequest =
-      req.op === 'resolve_needs_you'
-        ? normalizeResolveNeedsYou(req)
-        : req.op === 'complete_connector_auth'
-          ? normalizeCompleteConnectorAuth(req)
-          : req
+    // Fail-closed security boundary: validate prohibited ops, native-only ops, and zero forged host receipts.
+    assertCommandChannelAllowed('hex_command', req)
+    const sanitizedReq = normalizeCommandForWire(req)
 
     const bridge = await this.getBridge()
     const requestId = this.nextRequestId('c')
@@ -732,45 +694,8 @@ export class TauriTransport implements HexClient {
   }
 
   async nativeCommand(req: CommandRequest): Promise<CommandResponse> {
-    if (PROHIBITED_DIRECT_OPS.has(req.op)) {
-      throw new ProtocolErrorException({
-        code: 'unauthorized',
-        message: `Prohibited command "${req.op}" cannot be dispatched over hex_native_command`,
-        retryable: false,
-        recovery_action: { kind: 'none' },
-      })
-    }
-    // Only the three host-attested commands are allowed on hex_native_command (approval.rs::intent).
-    if (
-      req.op !== 'begin_credential_enrollment' &&
-      req.op !== 'complete_connector_auth' &&
-      req.op !== 'resolve_needs_you'
-    ) {
-      throw new ProtocolErrorException({
-        code: 'unauthorized',
-        message: `Command "${req.op}" is not permitted on hex_native_command`,
-        retryable: false,
-        recovery_action: { kind: 'none' },
-      })
-    }
-    if (
-      (req.op === 'complete_connector_auth' && req.credential_receipt_id != null) ||
-      (req.op === 'resolve_needs_you' && req.host_approval_receipt_id != null)
-    ) {
-      throw new ProtocolErrorException({
-        code: 'unauthorized',
-        message: `Renderer MUST NOT supply forged receipt IDs on hex_native_command`,
-        retryable: false,
-        recovery_action: { kind: 'none' },
-      })
-    }
-
-    const sanitizedReq: CommandRequest =
-      req.op === 'resolve_needs_you'
-        ? normalizeResolveNeedsYou(req)
-        : req.op === 'complete_connector_auth'
-          ? normalizeCompleteConnectorAuth(req)
-          : req
+    assertCommandChannelAllowed('hex_native_command', req)
+    const sanitizedReq = normalizeCommandForWire(req)
 
     const bridge = await this.getBridge()
     const requestId = this.nextRequestId('c')
@@ -801,41 +726,60 @@ export class TauriTransport implements HexClient {
     }
   }
 
-  async cliStatus(): Promise<CliStatusResult> {
-    const bridge = await this.getBridge()
-    try {
-      // Zero-arg strict empty object contract with crates/hex-desktop/src/main.rs.
-      const res = await bridge.invoke<{ status?: unknown }>('hex_cli_status', {})
-      if (res && typeof res === 'object' && typeof res.status === 'string' && VALID_CLI_STATUSES.has(res.status as CliInstallStatus)) {
-        return { status: res.status as CliInstallStatus }
-      }
-      return { status: 'unavailable' }
-    } catch (err) {
-      throw new ProtocolErrorException(normalizeProtocolError(err))
-    }
+  cliStatus(): Promise<CliStatusResult> {
+    return this.desktop.cliStatus()
   }
 
-  async installCli(): Promise<CliStatusResult> {
-    const bridge = await this.getBridge()
-    try {
-      const res = await bridge.invoke<{ status?: unknown }>('hex_install_cli', {})
-      if (res && typeof res === 'object' && typeof res.status === 'string' && VALID_CLI_STATUSES.has(res.status as CliInstallStatus)) {
-        return { status: res.status as CliInstallStatus }
-      }
-      return { status: 'unavailable' }
-    } catch (err) {
-      throw new ProtocolErrorException(normalizeProtocolError(err))
-    }
+  installCli(): Promise<CliStatusResult> {
+    return this.desktop.installCli()
   }
 
-  async enableNotifications(): Promise<boolean> {
-    const bridge = await this.getBridge()
-    try {
-      const res = await bridge.invoke<unknown>('hex_enable_notifications', {})
-      return Boolean(res)
-    } catch (err) {
-      throw new ProtocolErrorException(normalizeProtocolError(err))
-    }
+  enableNotifications(): Promise<boolean> {
+    return this.desktop.enableNotifications()
+  }
+
+  pickComposerAttachments(sessionId: string): Promise<DesktopAttachmentBatch> {
+    return this.desktop.pickComposerAttachments(sessionId)
+  }
+
+  pasteComposerImage(sessionId: string): Promise<DesktopAttachmentBatch> {
+    return this.desktop.pasteComposerImage(sessionId)
+  }
+
+  pickAvatarImage(): Promise<DesktopPickedAttachment> {
+    return this.desktop.pickAvatarImage()
+  }
+
+  cancelMediaBatch(batchId: string): Promise<void> {
+    return this.desktop.cancelMediaBatch(batchId)
+  }
+
+  revealInFinder(args: DesktopFileActionArgs): Promise<void> {
+    return this.desktop.revealInFinder(args)
+  }
+
+  openWith(args: DesktopFileActionArgs): Promise<void> {
+    return this.desktop.openWith(args)
+  }
+
+  setNotificationContext(ctx: DesktopNotificationContext): Promise<void> {
+    return this.desktop.setNotificationContext(ctx)
+  }
+
+  getSystemPermissionsStatus(): Promise<SystemPermissionRow[]> {
+    return this.desktop.getSystemPermissionsStatus()
+  }
+
+  requestSystemPermission(kind: SystemPermissionKind): Promise<SystemPermissionRow> {
+    return this.desktop.requestSystemPermission(kind)
+  }
+
+  openSystemPermissionSettings(kind: SystemPermissionKind): Promise<void> {
+    return this.desktop.openSystemPermissionSettings(kind)
+  }
+
+  getShellPathStatus(): Promise<ShellPathStatus> {
+    return this.desktop.getShellPathStatus()
   }
 
   async subscribe(
@@ -981,5 +925,6 @@ export class TauriTransport implements HexClient {
       this.workspaceBoundUnlistenFn = null
     }
     this.workspaceBoundListenerPromise = null
+    this.desktop.dispose()
   }
 }

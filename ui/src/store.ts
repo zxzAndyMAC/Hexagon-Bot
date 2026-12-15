@@ -61,10 +61,12 @@ import {
   type PtySessionSummary,
   type RecoveryHumanDecision,
   type RecoveryQueueSnapshot,
+  type ReplyTarget,
   type SafeU64,
   type ScmHookActionKind,
   type ScmRequestPriority,
   type SessionId,
+  type SessionPermissionMode,
   type SessionSummary,
   type SessionTarget,
   type Sha256Hex,
@@ -104,13 +106,16 @@ import {
 } from './lib/workspaceScope'
 import { themeSlice, type ThemeSlice } from './storeTheme'
 import { createW3Slice, type W3Slice } from './storeW3'
+import { readPersistedDrafts, writePersistedDraft } from './stores/composerQueueSlice'
 export type {
   EnginesFilterKey,
   EnginesSubTab,
   EnginesViewMode,
   GroupReplyTarget,
   LocalGroupTask,
+  NotificationPrefs,
   PermissionMode,
+  QueuedComposerMessage,
   SessionSortMode,
   SettingsTab,
   VoiceConfig,
@@ -122,6 +127,7 @@ import type { ToastTone } from './components/ui/sonner'
 import {
   createHexClient,
   normalizeProtocolError,
+  shouldRoutePermissionModeNative,
   type CuaStopTriggerSource,
   type HexClient,
   type PickWorkspaceResult,
@@ -502,8 +508,21 @@ export interface AppState extends ThemeSlice, W3Slice {
   ) => Promise<boolean>
 
   setSessionSearch: (q: string) => void
+  includeArchivedSessions: boolean
+  setIncludeArchivedSessions: (include: boolean) => Promise<void>
   selectSession: (sessionId: SessionId) => Promise<void>
-  createNewSession: (target?: SessionTarget, workspace?: WorkspaceScope, title?: string) => Promise<SessionSummary | null>
+  refreshSessionSnapshot: (sessionId: SessionId) => Promise<CanonicalSessionSnapshot | null>
+  createNewSession: (
+    target?: SessionTarget,
+    workspace?: WorkspaceScope,
+    title?: string,
+    opts?: { isInstant?: boolean },
+  ) => Promise<SessionSummary | null>
+  updateSessionMeta: (
+    sessionId: SessionId,
+    patch: { title?: string | null; pinned?: boolean | null; archived?: boolean | null },
+  ) => Promise<SessionSummary | null>
+  setSessionPermissionMode: (sessionId: SessionId, mode: SessionPermissionMode) => Promise<boolean>
   switchEmptySessionTarget: (sessionId: SessionId, target: SessionTarget, title?: string) => Promise<SessionSummary | null>
   setSessionDraft: (sessionId: SessionId, text: string) => void
   addPastedSnippet: (sessionId: SessionId, snippet: PastedSnippet) => void
@@ -1141,7 +1160,41 @@ export const useAppStore = create<AppState>((set, get) => {
       if (get().client !== client) return
       await get().applyHostBoundWorkspace(scope)
     })
+
+    let lastNavigateKey = ''
+    let lastNavigateAt = 0
+    client.setNavigateHandler?.(async (ev) => {
+      if (get().client !== client) return
+      // Focus-only navigation; safely ignore rapid duplicate or stale targets and NEVER auto-approve.
+      const navKey = `${ev.target_kind}:${ev.target_id}`
+      const now = Date.now()
+      if (navKey === lastNavigateKey && now - lastNavigateAt < 250) return
+      lastNavigateKey = navKey
+      lastNavigateAt = now
+      if (ev.target_kind === 'session') {
+        const exists = get().sessions.some((s) => s.session_id === ev.target_id)
+        if (!exists) return
+        get().setActiveView('chat')
+        await get().selectSession(ev.target_id)
+      } else if (ev.target_kind === 'needs_you') {
+        get().setActiveView('needs-you')
+        await get().refreshNeedsYou(null)
+      }
+    })
+
+    // Frozen R5 no-duplication contract: hex://attachments is strictly for native drag-in drops.
+    client.setAttachmentsHandler?.((batch) => {
+      if (get().client !== client) return
+      get().stageDesktopAttachmentBatch(batch)
+    })
+
+    client.setMediaBatchStartedHandler?.((ev) => {
+      if (get().client !== client) return
+      get().setActiveMediaBatchId(ev.batch_id)
+    })
   }
+
+  const inFlightSnapshotRefreshes = new Map<SessionId, Promise<CanonicalSessionSnapshot | null>>()
 
   const initialClient = createHexClient()
   bindClientHandlers(initialClient)
@@ -1224,10 +1277,11 @@ export const useAppStore = create<AppState>((set, get) => {
   sessions: [],
   activeSessionId: null,
   sessionSearch: '',
+  includeArchivedSessions: false,
   snapshots: {},
   liveTurns: {},
   sessionErrors: {},
-  draftsBySession: {},
+  draftsBySession: readPersistedDrafts(),
   pastedSnippetsBySession: {},
   attachmentsBySession: {},
   overrideBackendBySession: {},
@@ -1288,6 +1342,11 @@ export const useAppStore = create<AppState>((set, get) => {
       prevClient.setHostErrorHandler(null)
       prevClient.setHostCommandAckHandler(null)
       prevClient.setWorkspaceBoundHandler(null)
+      prevClient.setNavigateHandler?.(null)
+      prevClient.setAttachmentsHandler?.(null)
+      prevClient.setMediaBatchStartedHandler?.(null)
+      inFlightSnapshotRefreshes.clear()
+      get().revokeAllMediaUrls()
       await prevClient.dispose().catch(() => {})
       bindClientHandlers(client)
       sessionLoadToken += 1
@@ -1604,16 +1663,24 @@ export const useAppStore = create<AppState>((set, get) => {
       client.setHostErrorHandler(null)
       client.setHostCommandAckHandler(null)
       client.setWorkspaceBoundHandler(null)
+      client.setNavigateHandler?.(null)
+      client.setAttachmentsHandler?.(null)
+      client.setMediaBatchStartedHandler?.(null)
+      inFlightSnapshotRefreshes.clear()
+      get().revokeAllMediaUrls()
       await client.dispose().catch(() => {})
     },
 
     clearHostAlert: () => set({ hostAlert: null }),
 
-  setActiveView: (activeView) =>
+  setActiveView: (activeView) => {
     set((s) => ({
       activeView,
       toasts: s.toasts.filter((x) => x.tone !== 'err'),
-    })),
+    }))
+    // Frozen R5 contract: clear notification sessionId to null when leaving session view; restore when returning.
+    void get().syncNotificationContext(activeView === 'chat' ? get().activeSessionId : null)
+  },
   setSidebarWidth: (sidebarWidth) => set({ sidebarWidth }),
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
@@ -2918,9 +2985,62 @@ export const useAppStore = create<AppState>((set, get) => {
 
   setSessionSearch: (sessionSearch) => set({ sessionSearch }),
 
+  setIncludeArchivedSessions: async (include) => {
+    set({ includeArchivedSessions: include })
+    try {
+      const res = await get().client.query({
+        op: 'list_sessions',
+        search: null,
+        limit: 100,
+        include_archived: include,
+      })
+      if (res.op === 'session_list') {
+        set({ sessions: res.sessions })
+      }
+    } catch (err) {
+      pushErrorToast(normalizeProtocolError(err))
+    }
+  },
+
+  refreshSessionSnapshot: async (sessionId) => {
+    const existing = inFlightSnapshotRefreshes.get(sessionId)
+    if (existing) return existing
+    const client = get().client
+    let jobRef: Promise<CanonicalSessionSnapshot | null> | null = null
+    const job = (async (): Promise<CanonicalSessionSnapshot | null> => {
+      try {
+        const res = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
+        if (get().client !== client) return null
+        if (res.op === 'session_loaded') {
+          set((s) => ({
+            snapshots: { ...s.snapshots, [sessionId]: res.snapshot },
+            sessions: s.sessions.map((x) => (x.session_id === sessionId ? res.snapshot.summary : x)),
+            permissionModeBySession: res.snapshot.summary.permission_mode
+              ? { ...s.permissionModeBySession, [sessionId]: res.snapshot.summary.permission_mode }
+              : s.permissionModeBySession,
+          }))
+          return res.snapshot
+        }
+        return null
+      } catch {
+        return null
+      } finally {
+        if (jobRef && inFlightSnapshotRefreshes.get(sessionId) === jobRef) {
+          inFlightSnapshotRefreshes.delete(sessionId)
+        }
+      }
+    })()
+    jobRef = job
+    inFlightSnapshotRefreshes.set(sessionId, job)
+    return job
+  },
+
   selectSession: async (sessionId) => {
     const token = ++sessionLoadToken
     set({ activeSessionId: sessionId })
+    if (get().activeView === 'chat') {
+      void get().syncNotificationContext(sessionId)
+    }
     const { client } = get()
 
     // Unsubscribe previous session timeline before binding new one.
@@ -2946,6 +3066,9 @@ export const useAppStore = create<AppState>((set, get) => {
           return {
             snapshots: { ...s.snapshots, [sessionId]: snap },
             cuaSnapshot: snap.active_cua ?? fromGlobal,
+            permissionModeBySession: snap.summary.permission_mode
+              ? { ...s.permissionModeBySession, [sessionId]: snap.summary.permission_mode }
+              : s.permissionModeBySession,
           }
         })
 
@@ -2984,7 +3107,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   },
 
-  createNewSession: async (target, workspace = { kind: 'unbound' }, title) => {
+  createNewSession: async (target, workspace = { kind: 'unbound' }, title, opts) => {
     const { client, bots, sessions, snapshots, boundWorkspaces, boundWorkspacesLoaded } = get()
     // Fail-closed trust boundary (W1W-DESKTOP msg_4207bc333f54 / W1W-SCOPE):
     // In real Tauri mode, never dispatch a frontend-derived WorkspaceScope not previously returned by daemon.
@@ -3005,6 +3128,7 @@ export const useAppStore = create<AppState>((set, get) => {
         target: resolvedTarget,
         workspace,
         title: title ?? null,
+        ...(opts?.isInstant ? { is_instant: true } : {}),
       })
       if (res.op === 'session_created') {
         const session = res.session
@@ -3021,6 +3145,93 @@ export const useAppStore = create<AppState>((set, get) => {
       const error = normalizeProtocolError(err)
       pushErrorToast(error)
       return null
+    }
+  },
+
+  updateSessionMeta: async (sessionId, patch) => {
+    try {
+      const res = await get().client.command({
+        op: 'update_session_meta',
+        session_id: sessionId,
+        title: patch.title ?? null,
+        pinned: patch.pinned ?? null,
+        archived: patch.archived ?? null,
+      })
+      if (res.op === 'session_meta_updated') {
+        const updated = res.summary
+        set((s) => {
+          const nextSessions =
+            updated.archived && !s.includeArchivedSessions
+              ? s.sessions.filter((x) => x.session_id !== sessionId)
+              : s.sessions.map((x) => (x.session_id === sessionId ? updated : x))
+          const prevSnap = s.snapshots[sessionId]
+          return {
+            sessions: nextSessions,
+            snapshots: prevSnap
+              ? { ...s.snapshots, [sessionId]: { ...prevSnap, summary: updated } }
+              : s.snapshots,
+            pinnedSessionIds: updated.pinned
+              ? s.pinnedSessionIds.includes(sessionId)
+                ? s.pinnedSessionIds
+                : [sessionId, ...s.pinnedSessionIds]
+              : s.pinnedSessionIds.filter((id) => id !== sessionId),
+          }
+        })
+        return updated
+      }
+      return null
+    } catch (err) {
+      pushErrorToast(normalizeProtocolError(err))
+      return null
+    }
+  },
+
+  setSessionPermissionMode: async (sessionId, mode) => {
+    const state = get()
+    const client = state.client
+    const currentMode: SessionPermissionMode =
+      state.snapshots[sessionId]?.summary.permission_mode ??
+      state.sessions.find((x) => x.session_id === sessionId)?.permission_mode ??
+      state.permissionModeBySession[sessionId] ??
+      'controlled_approval'
+    const needsNative = shouldRoutePermissionModeNative(currentMode, mode)
+    const req = {
+      op: 'set_session_permission_mode' as const,
+      session_id: sessionId,
+      mode,
+      host_approval_receipt_id: null,
+    }
+    try {
+      // Strict single-channel dispatch: NEVER switch channels on error; update state ONLY from authoritative ack.
+      const res = needsNative
+        ? client.nativeCommand
+          ? await client.nativeCommand(req)
+          : await client.command(req)
+        : await client.command(req)
+      if (res.op === 'session_permission_mode_updated') {
+        const applied = res.mode
+        set((s) => {
+          const prevSnap = s.snapshots[sessionId]
+          return {
+            permissionModeBySession: { ...s.permissionModeBySession, [sessionId]: applied },
+            sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, permission_mode: applied } : x)),
+            snapshots: prevSnap
+              ? {
+                  ...s.snapshots,
+                  [sessionId]: { ...prevSnap, summary: { ...prevSnap.summary, permission_mode: applied } },
+                }
+              : s.snapshots,
+          }
+        })
+        return true
+      }
+      return false
+    } catch (err) {
+      const pe = normalizeProtocolError(err)
+      if (pe.code !== 'user_cancelled') {
+        pushErrorToast(pe)
+      }
+      return false
     }
   },
 
@@ -3107,10 +3318,12 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   },
 
-  setSessionDraft: (sessionId, text) =>
+  setSessionDraft: (sessionId, text) => {
+    writePersistedDraft(sessionId, text)
     set((s) => ({
       draftsBySession: { ...s.draftsBySession, [sessionId]: text },
-    })),
+    }))
+  },
 
   addPastedSnippet: (sessionId, snippet) =>
     set((s) => ({
@@ -3416,17 +3629,35 @@ export const useAppStore = create<AppState>((set, get) => {
     const attachments = state.attachmentsBySession[sessionId] ?? []
     const richAttachments = state.richAttachmentsBySession[sessionId] ?? []
     const replyTo = state.replyToBySession[sessionId] ?? null
-    const convertedRichAttachments: MessageAttachment[] = richAttachments.map((att) => ({
-      kind: 'file_ref',
-      display_path: att.virtualPath ?? att.fileName ?? att.label,
-      mime_type: att.mimeType ?? null,
-      byte_len: att.sizeBytes ?? 0,
-    }))
+    const attachmentTokens = richAttachments
+      .map((att) => att.attachmentToken)
+      .filter((tok): tok is string => Boolean(tok))
+    // Desktop-staged attachments travel strictly via `attachment_tokens` (never duplicated in inline `attachments`).
+    const convertedRichAttachments: MessageAttachment[] = richAttachments
+      .filter((att) => !att.attachmentToken)
+      .map((att) => ({
+        kind: 'file_ref',
+        display_path: att.virtualPath ?? att.fileName ?? att.label,
+        mime_type: att.mimeType ?? null,
+        byte_len: att.sizeBytes ?? 0,
+      }))
     const allAttachments = filterOutboundInlineAttachments([...attachments, ...convertedRichAttachments])
-    if (!text.trim() && allAttachments.length === 0) return
+    if (!text.trim() && allAttachments.length === 0 && attachmentTokens.length === 0) return
+
+    const snap = state.snapshots[sessionId]
+    const isGroupSession = snap?.summary.target.kind === 'group_chat'
+    const uiReplyTarget = state.groupReplyTargetBySession[sessionId]
+    const wireReplyTarget: ReplyTarget | null = isGroupSession
+      ? uiReplyTarget?.mode === 'all'
+        ? { kind: 'all' }
+        : uiReplyTarget?.mode === 'bot'
+          ? { kind: 'single_bot', bot_id: uiReplyTarget.botId }
+          : { kind: 'smart' }
+      : null
 
     const override = state.overrideBackendBySession[sessionId]
     // Clear draft, pasted snippets, reply reference & attachments optimistically for this session only.
+    writePersistedDraft(sessionId, '')
     set((s) => ({
       draftsBySession: { ...s.draftsBySession, [sessionId]: '' },
       pastedSnippetsBySession: useComposerState
@@ -3448,8 +3679,13 @@ export const useAppStore = create<AppState>((set, get) => {
         override_backend_id: override?.backend_id ?? null,
         override_model_id: override?.model_id ?? null,
         ...(replyTo ? { reply_to: replyTo } : {}),
+        ...(attachmentTokens.length > 0 ? { attachment_tokens: attachmentTokens } : {}),
+        ...(wireReplyTarget ? { reply_target: wireReplyTarget } : {}),
       })
       if (res.op === 'message_accepted') {
+        if (text.trim()) {
+          get().recordSentPrompt(sessionId, text)
+        }
         // B4b: revoke composer ObjectURLs ONLY after daemon accepts the message so failed sends preserve previews on rollback.
         revokeAttachmentObjectUrls(richAttachments)
         // W1W-RECHECK Defect 2: immediately clear consumed one-shot engine override so it
@@ -3698,16 +3934,13 @@ export const useAppStore = create<AppState>((set, get) => {
           }
         })
         void get()
-          .client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
-          .then((res) => {
-            if (res.op === 'session_loaded' && get().activeSessionId === sessionId) {
-              set((s) => ({
-                snapshots: { ...s.snapshots, [sessionId]: res.snapshot },
-                sessions: s.sessions.map((x) => (x.session_id === sessionId ? res.snapshot.summary : x)),
-              }))
+          .refreshSessionSnapshot(sessionId)
+          .finally(() => {
+            // D42-1: Auto-relay next queued message once active turn completes and snapshot refreshes.
+            if ((get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0 && !get().liveTurns[sessionId]) {
+              void get().relayNextQueuedMessage(sessionId)
             }
           })
-          .catch(() => {})
         break
       }
 

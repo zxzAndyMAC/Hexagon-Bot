@@ -351,7 +351,9 @@
     "newBotAndAdd": "Nouveau Bot et ajouter",
     "newBotDefaultName": "Agent {{index}}",
     "removeMemberAria": "Retirer {{name}}",
-    "searchAddMemberPlaceholder": "Chercher un Bot à ajouter…"
+    "searchAddMemberPlaceholder": "Chercher un Bot à ajouter…",
+    "memoryDedupeButton": "Dédupliquer",
+    "memoryDedupedToast": "{{count}} entrées mémoire dupliquées supprimées"
   },
   "engines": {
     "sectionBackends": "Détection et configuration des moteurs",
@@ -577,7 +579,34 @@
     "mcpTitle": "Serveurs MCP ({{count}})",
     "mcpEmpty": "Aucun serveur MCP enregistré.",
     "skillsTitle": "Catalogue de Skills ({{count}})",
-    "skillsEmpty": "Aucune Skill détectée."
+    "skillsEmpty": "Aucune Skill détectée.",
+    "antiPoisoningGuard": "Garde anti-empoisonnement",
+    "closeToTray": "Réduire dans la barre des menus à la fermeture",
+    "dailyHardCapUsd": "Plafond quotidien strict (USD)",
+    "dailyWarnUsd": "Alerte quotidienne douce (USD)",
+    "desktopBehaviorTitle": "Comportement bureau et outils externes",
+    "externalAuto": "Par défaut du système",
+    "groupLoopBreaker": "Coupe-circuit de boucle de groupe",
+    "guardrailsDesc": "Plafonds exacts en micro-USD et étapes par tour. Assouplir requiert une confirmation hôte.",
+    "guardrailsInvalidSteps": "Le max d'étapes par tour doit être un entier entre 1 et 200",
+    "guardrailsInvalidUsd": "Saisissez un montant USD non négatif valide (6 décimales max) ou laissez vide",
+    "guardrailsTitle": "Garde-fous de budget et boucles",
+    "hookSha256Verify": "Exiger la vérification SHA-256 des hooks Git",
+    "launchAtLogin": "Lancer à l'ouverture de session",
+    "maxToolSteps": "Étapes d'outil max / tour (1–200)",
+    "monthlyHardCapUsd": "Plafond mensuel strict (USD)",
+    "preferredEditor": "Éditeur externe",
+    "preferredTerminal": "Terminal externe",
+    "saveGuardrailsBtn": "Enregistrer les garde-fous",
+    "savedToast": "Paramètres enregistrés",
+    "sendKeyCmdEnter": "⌘Entrée / Ctrl+Entrée pour envoyer",
+    "sendKeyCmdEnterDesc": "Entrée insère un saut de ligne ; Mod+Entrée envoie",
+    "sendKeyEnter": "Entrée pour envoyer",
+    "sendKeyEnterDesc": "Entrée envoie ; Maj+Entrée insère un saut de ligne",
+    "sendKeyTitle": "Raccourci d'envoi",
+    "shortcutsTitle": "Raccourcis clavier",
+    "tabPermissions": "Permissions et confidentialité",
+    "unlimitedPlaceholder": "Illimité"
   },
   "debugLogs": {
     "title": "Journaux de débogage",
@@ -682,7 +711,16 @@
     "actionReclaim": "Libérer",
     "actionDoneToast": "Serveur MCP mis à jour : {{name}}",
     "empty": "Aucun serveur MCP configuré",
-    "cachedToolsOne": "{{count}} outil en cache"
+    "cachedToolsOne": "{{count}} outil en cache",
+    "addServerBtn": "Ajouter un serveur MCP",
+    "addedToast": "Serveur MCP {{name}} ajouté",
+    "argsPlaceholder": "Arguments (séparés par espaces)",
+    "commandPlaceholder": "Commande (ex. npx)",
+    "endpointPlaceholder": "https://mcp.example.com/sse",
+    "envKeysPlaceholder": "Noms de clés env (virgules)",
+    "namePlaceholder": "Nom du serveur",
+    "removedToast": "Serveur MCP supprimé",
+    "transportLabel": "Transport"
   },
   "skills": {
     "sectionTitle": "Skills enregistrées",
@@ -695,7 +733,13 @@
     "boundToast": "Skill associée : {{name}}",
     "unboundToast": "Skill dissociée : {{name}}",
     "empty": "Aucune Skill découverte pour le moment",
-    "workspaceReselectHint": "Si les compétences de l'espace de travail sont absentes, resélectionnez le dossier de travail puis actualisez"
+    "workspaceReselectHint": "Si les compétences de l'espace de travail sont absentes, resélectionnez le dossier de travail puis actualisez",
+    "bodyPlaceholder": "Instructions du skill en Markdown…",
+    "createBtn": "Créer un Skill",
+    "createInvalid": "Le nom ne doit pas contenir ':' et le contenu ne peut pas être vide",
+    "createdToast": "Skill {{name}} créé",
+    "namePlaceholder": "nom-skill (sans ':')",
+    "triggerPlaceholder": "Quand ce skill doit-il se déclencher ?"
   },
   "pty": {
     "title": "Terminal géré",
@@ -799,7 +843,11 @@
     "skippedNotice": "{{count}} élément(s) ignoré(s) (doublon, vide ou taille dépassée)",
     "truncatedLabel": "tronqué à 500",
     "uploadFiles": "Importer des fichiers…",
-    "uploadFolder": "Importer un dossier…"
+    "uploadFolder": "Importer un dossier…",
+    "directPickTooltip": "Joindre des fichiers (≤10 Mio docs, ≤20 Mio images ; Maj+clic pour dossier)",
+    "rejectedSingle": "Pièce jointe ignorée ({{code}})",
+    "sessionRequired": "Sélectionnez ou créez une session avant de joindre des fichiers",
+    "stagingInProgress": "Préparation des pièces jointes…"
   },
   "autonomy": {
     "title": "Niveau d’autonomie",
@@ -827,7 +875,14 @@
     "zoomLabel": "Zoom",
     "resetDefault": "Restaurer par défaut",
     "resetMosaic": "Restaurer mosaïque 2×2",
-    "saved": "Avatar mis à jour"
+    "saved": "Avatar mis à jour",
+    "aiGenerateBtn": "Générer",
+    "aiGenerateTitle": "Génération d'avatar par IA",
+    "aiPromptPlaceholder": "Décrivez le style d'avatar…",
+    "aiRouteUnconfiguredHint": "Aucune route dédiée de génération d'images n'est configurée.",
+    "configureImageRouteBtn": "Configurer dans Fournisseurs",
+    "deletedToast": "Avatar supprimé",
+    "generatedToast": "Avatar IA généré"
   },
   "connectors": {
     "title": "Connecteurs",
@@ -842,7 +897,16 @@
     "title": "Fenêtre de contexte",
     "awaitingSample": "L’occupation apparaîtra dès que le moteur renverra un relevé.",
     "compactAction": "Compacter le contexte (/compact)",
-    "compactTooltip": "Compacter le contexte"
+    "compactTooltip": "Compacter le contexte",
+    "autoCompactThreshold": "Seuil de compactage auto",
+    "focusHintPlaceholder": "Optionnel : indication de focus pour compactage / relais…",
+    "handoffAction": "Relayer vers une nouvelle session",
+    "handoffToast": "Relayé vers {{title}}",
+    "segConversation": "Conversation",
+    "segMcpSchemas": "Schémas MCP",
+    "segMemory": "Mémoire",
+    "segOutputReserve": "Réserve de sortie",
+    "segSystemRules": "Système et règles"
   },
   "ctx": {
     "openInIde": "Ouvrir dans l’IDE",
@@ -897,7 +961,12 @@
     "selectFileHint": "Sélectionnez un fichier ou cliquez sur une puce de fichier.",
     "unboundHint": "Liez un dossier d’espace de travail pour éditer des fichiers ici.",
     "hideTree": "Masquer l’arborescence",
-    "showTree": "Afficher l’arborescence"
+    "showTree": "Afficher l’arborescence",
+    "desktopOnlyAction": "Disponible dans l'application bureau",
+    "openWith": "Ouvrir avec",
+    "openWithDemoToast": "Mode démo : ouvrirait {{path}} dans l'éditeur externe configuré",
+    "revealDemoToast": "Mode démo : afficherait {{path}} dans le Finder",
+    "revealInFinder": "Afficher dans le Finder"
   },
   "keepAwake": {
     "title": "Empêcher la veille",
@@ -993,7 +1062,12 @@
     "cat_china": "Chine",
     "cat_aggregator": "Passerelles",
     "cat_cloud": "Cloud",
-    "cat_local": "Local"
+    "cat_local": "Local",
+    "imageRouteActive": "Route image active",
+    "imageRouteUpdated": "Route de génération d'images mise à jour",
+    "setImageRouteBtn": "Définir pour images",
+    "statusVerified": "Vérifié · {{ms}}ms (jusqu'à {{until}})",
+    "verifyMinimalBtn": "Vérifier l'inférence (1-token)"
   },
   "quota": {
     "noAuthoritativeSamples": "Aucune fenêtre de quota reçue.",
@@ -1030,7 +1104,14 @@
     "statusIdle": "Inactif",
     "unboundProject": "Sans espace",
     "pin": "Épingler",
-    "unpin": "Désépingler"
+    "unpin": "Désépingler",
+    "archive": "Archiver la session",
+    "includeArchived": "Inclure archivées",
+    "instantBadge": "Instantanée",
+    "instantTitle": "Session instantanée",
+    "newInstant": "Nouvelle session instantanée",
+    "rename": "Renommer la session",
+    "unarchive": "Restaurer la session"
   },
   "voice": {
     "honestStatusTitle": "Préférences vocales",
@@ -1082,5 +1163,64 @@
     "descTerminal": "Ouvrez le tiroir terminal PTY interactif.",
     "gitRequiresRepo": "Liez un dépôt Git pour inspecter branches et worktrees.",
     "terminalDockHint": "Les sessions PTY s’ouvrent dans le tiroir inférieur pleine largeur."
+  },
+  "composerQueue": {
+    "editItem": "Modifier le message en attente",
+    "heading": "File d'attente ({{count}})",
+    "interruptSteer": "Interrompre et rediriger",
+    "restoreDraft": "Restaurer le brouillon",
+    "stashDraft": "Mettre de côté",
+    "swapStashDraft": "Échanger le brouillon"
+  },
+  "permissions": {
+    "kind": {
+      "accessibility": "Accessibilité",
+      "automation": "Automatisation",
+      "camera": "Caméra",
+      "microphone": "Microphone",
+      "notifications": "Notifications",
+      "screen_recording": "Enregistrement d'écran"
+    },
+    "notifMuteActiveSession": "Couper les notifications pour « {{title}} »",
+    "notifNeedsYou": "Notifier pour les validations",
+    "notifPrefsSubtitle": "Gérez les alertes bureau par type ou coupez la session active.",
+    "notifPrefsTitle": "Notifications de bureau",
+    "notifTurnCompleted": "Notifier en fin de tour",
+    "openSettingsBtn": "Ouvrir Réglages",
+    "requestBtn": "Demander",
+    "shellDirCountLabel": "Répertoires PATH détectés",
+    "shellPathDesc": "Résumé des répertoires résolus du shell de connexion (aucune variable brute exposée).",
+    "shellPathTitle": "PATH du Shell de connexion",
+    "shellStatus": {
+      "busy": "Sonde occupée",
+      "invalid_output": "Sortie invalide",
+      "loaded": "Chargé",
+      "pending": "En attente",
+      "probe_failed": "Échec de sonde",
+      "timeout": "Délai dépassé",
+      "unsupported_shell": "Shell non pris en charge"
+    },
+    "status": {
+      "denied": "Refusé",
+      "granted": "Accordé",
+      "needs_restart": "Redémarrage requis",
+      "not_determined": "Non demandé",
+      "unavailable": "Indisponible"
+    },
+    "subtitle": "Vérifiez les autorisations macOS et demandez l'accès à la demande.",
+    "title": "Permissions système et confidentialité"
+  },
+  "toolCard": {
+    "approveOnceBtn": "Approuver une fois",
+    "approveSessionBtn": "Approuver pour la session",
+    "approvedOnce": "Approuvé une fois",
+    "approvedSession": "Approuvé pour la session",
+    "exitCode": "code {{code}}",
+    "exitUnknown": "code inconnu",
+    "matchesCount": "{{count}} correspondances",
+    "mcpInput": "Entrée",
+    "mcpOutput": "Sortie",
+    "rejectBtn": "Rejeter",
+    "rejected": "Rejeté"
   }
 }

@@ -70,6 +70,7 @@ function MemoryListPanel({
   const toggleMemoryPinned = useAppStore((s) => s.toggleMemoryPinned)
   const deleteMemory = useAppStore((s) => s.deleteMemory)
   const undoDeleteMemory = useAppStore((s) => s.undoDeleteMemory)
+  const dedupeMemories = useAppStore((s) => s.dedupeMemories)
 
   const [newContent, setNewContent] = useState('')
   const [newKind, setNewKind] = useState<MemoryKind>('convention')
@@ -141,6 +142,21 @@ function MemoryListPanel({
         <Button size="sm" variant="primary" disabled={!newContent.trim()} onClick={() => void handleAdd()}>
           <Icon name="plus" size={13} />
           {t('bots.memoryAddButton')}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={entries.length < 2}
+          data-memory-dedupe-btn
+          onClick={() =>
+            void dedupeMemories({
+              workspace_scope_id: scope.kind === 'workspace' ? scope.scope_id : null,
+              bot_id: scope.kind === 'bot_experience' ? scope.bot_id : null,
+              dry_run: false,
+            })
+          }
+        >
+          {t('bots.memoryDedupeButton')}
         </Button>
       </div>
 
@@ -1838,6 +1854,11 @@ export function BotsGroupsView() {
               : []
           }
           currentAvatar={getCustomAvatar(customAvatars, avatarDialogTarget.mode, avatarDialogTarget.entityId)}
+          avatarHash={
+            avatarDialogTarget.mode === 'bot'
+              ? bots.find((b) => b.bot_id === avatarDialogTarget.entityId)?.avatar?.hash ?? null
+              : groups.find((g) => g.group_id === avatarDialogTarget.entityId)?.avatar?.hash ?? null
+          }
           onSave={(meta) => {
             setCustomAvatar(customAvatarKey(avatarDialogTarget.mode, avatarDialogTarget.entityId), meta)
             setAvatarDialogTarget(null)

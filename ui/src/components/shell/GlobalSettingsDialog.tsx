@@ -3,7 +3,7 @@
 // Default tab `'general'` renders GeneralSettingsTab + DiagnosticsUpdatesTab so all W2 debug-log
 // and upgrade-status assertions remain immediately accessible without hidden-DOM hacks.
 import { useTranslation } from 'react-i18next'
-import { Activity, Cpu, Link2, Mic, Plug, Settings, Sparkles } from 'lucide-react'
+import { Activity, Cpu, Link2, Mic, Plug, Settings, Shield, Sparkles } from 'lucide-react'
 import { useAppStore, type SettingsTab } from '@/store'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -22,9 +22,11 @@ import { ModelProvidersTab } from '@/components/settings/ModelProvidersTab'
 import { VoiceInputTab } from '@/components/settings/VoiceInputTab'
 import { ConnectorsMcpSkillsTab } from '@/components/settings/ConnectorsMcpSkillsTab'
 import { DiagnosticsUpdatesTab } from '@/components/settings/DiagnosticsUpdatesTab'
+import { SystemPermissionsTab } from '@/components/settings/SystemPermissionsTab'
 
 const NAV_ITEMS: { id: SettingsTab; labelKey: string; icon: typeof Settings }[] = [
   { id: 'general', labelKey: 'settings.tabGeneral', icon: Settings },
+  { id: 'permissions', labelKey: 'settings.tabPermissions', icon: Shield },
   { id: 'providers', labelKey: 'settings.tabProviders', icon: Cpu },
   { id: 'voice', labelKey: 'settings.tabVoice', icon: Mic },
   { id: 'connectors', labelKey: 'settings.tabConnectors', icon: Link2 },
@@ -107,6 +109,7 @@ export function GlobalSettingsDialog() {
                   <DiagnosticsUpdatesTab onCloseDialog={() => handleOpenChange(false)} />
                 </div>
               )}
+              {activeTab === 'permissions' && <SystemPermissionsTab />}
               {activeTab === 'providers' && <ModelProvidersTab />}
               {activeTab === 'voice' && <VoiceInputTab />}
               {(activeTab === 'connectors' || activeTab === 'mcp' || activeTab === 'skills') && (

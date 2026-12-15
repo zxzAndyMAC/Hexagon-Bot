@@ -104,17 +104,31 @@ import {
   ProtocolErrorException,
   type CliStatusResult,
   type ConfirmBackendUpdateArgs,
+  type DesktopAttachmentBatch,
+  type DesktopAttachmentsHandler,
+  type DesktopFileActionArgs,
+  type DesktopMediaBatchStartedEvent,
+  type DesktopMediaBatchStartedHandler,
+  type DesktopNavigateEvent,
+  type DesktopNavigateHandler,
+  type DesktopNotificationContext,
+  type DesktopPickedAttachment,
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
   type PickWorkspaceResult,
   type ResyncNotice,
   type ResyncSnapshotHandler,
+  type ShellPathStatus,
   type StreamHandlers,
   type StreamSubscriptionHandle,
   type SubscribeOptions,
+  type SystemPermissionKind,
+  type SystemPermissionRow,
   type WorkspaceBoundHandler,
 } from './client'
+import { DemoW3Controller } from './demoW3Handlers'
+import { assertCommandChannelAllowed, normalizeCommandForWire } from './nativeCommandRouting'
 
 interface DemoSubHandleState {
   currentId: SubscriptionId
@@ -383,6 +397,10 @@ export class DemoTransport implements HexClient {
   private modelSelections = new Map<string, ResolvedModelSelection>()
   public demoCliStatus: CliStatusResult = { status: 'unavailable' }
   public demoNotificationsEnabled = false
+  public readonly w3: DemoW3Controller
+  private navigateHandler: DesktopNavigateHandler | null = null
+  private attachmentsHandler: DesktopAttachmentsHandler | null = null
+  private mediaBatchHandler: DesktopMediaBatchStartedHandler | null = null
 
   constructor(options: DemoTransportOptions = {}) {
     this.streamDelayMs = options.streamDelayMs ?? 12
@@ -842,6 +860,18 @@ export class DemoTransport implements HexClient {
       entries: [],
       active_turns: [],
       active_cua: null,
+      context_usage: {
+        used_tokens: 24_000,
+        window_tokens: 200_000,
+        auto_compact_threshold_pct: 80,
+        breakdown: {
+          system_rules: 6_000,
+          mcp_schemas: 4_000,
+          memory: 2_000,
+          conversation: 4_000,
+          output_reserve: 8_000,
+        },
+      },
     }
 
     const repoEntries: TimelineEntry[] = [
@@ -959,6 +989,18 @@ export class DemoTransport implements HexClient {
       entries: repoEntries,
       active_turns: [],
       active_cua: this.cuaRun,
+      context_usage: {
+        used_tokens: 92_000,
+        window_tokens: 200_000,
+        auto_compact_threshold_pct: 80,
+        breakdown: {
+          system_rules: 8_000,
+          mcp_schemas: 12_000,
+          memory: 6_000,
+          conversation: 58_000,
+          output_reserve: 8_000,
+        },
+      },
     }
 
     this.sessions.set(welcomeSession.summary.session_id, welcomeSession)
@@ -1224,10 +1266,30 @@ export class DemoTransport implements HexClient {
     this.lookAroundSuggestions = makeDemoLookAroundSuggestions(DEMO_REPO_SCOPE_ID, baseTs)
     this.needsYouEntries = makeDemoNeedsYou(DEMO_REPO_SCOPE_ID, baseTs)
     this.workspaceFiles = makeDemoWorkspaceFiles()
+    this.w3 = new DemoW3Controller({
+      sessions: this.sessions,
+      bots: this.bots,
+      groups: this.groups,
+      services: this.services,
+      mcpServers: this.mcpServers,
+      skillManifests: this.skillManifests,
+      memories: this.memories,
+      needsYouEntries: this.needsYouEntries,
+      nextId: (prefix) => this.nextId(prefix),
+      nowMs,
+      requireSession: (id) => this.requireSession(id),
+      bytesToBase64,
+      demoPngBytes: DEMO_FRAME_PNG_BYTES,
+    })
   }
 
-  async nativeCommand(req: CommandRequest): Promise<CommandResponse> {
-    return this.command(req)
+  nativeCommand(req: CommandRequest): Promise<CommandResponse> {
+    try {
+      assertCommandChannelAllowed('hex_native_command', req)
+    } catch (err) {
+      return Promise.reject(err)
+    }
+    return this.executeCommand(normalizeCommandForWire(req))
   }
 
   async confirmBackendUpdate(args: ConfirmBackendUpdateArgs): Promise<CommandResponse> {
@@ -1293,6 +1355,82 @@ export class DemoTransport implements HexClient {
   async enableNotifications(): Promise<boolean> {
     this.demoNotificationsEnabled = true
     return true
+  }
+
+  async pickComposerAttachments(sessionId: SessionId): Promise<DesktopAttachmentBatch> {
+    return this.w3.pickComposerAttachments(sessionId)
+  }
+
+  async pasteComposerImage(sessionId: SessionId): Promise<DesktopAttachmentBatch> {
+    return this.w3.pasteComposerImage(sessionId)
+  }
+
+  async pickAvatarImage(): Promise<DesktopPickedAttachment> {
+    return this.w3.pickAvatarImage()
+  }
+
+  async cancelMediaBatch(batchId: string): Promise<void> {
+    this.w3.cancelMediaBatch(batchId)
+  }
+
+  async revealInFinder(args: DesktopFileActionArgs): Promise<void> {
+    this.w3.revealInFinder(args)
+  }
+
+  async openWith(args: DesktopFileActionArgs): Promise<void> {
+    this.w3.openWith(args)
+  }
+
+  async setNotificationContext(ctx: DesktopNotificationContext): Promise<void> {
+    this.w3.setNotificationContext(ctx)
+  }
+
+  async getSystemPermissionsStatus(): Promise<SystemPermissionRow[]> {
+    return this.w3.getSystemPermissionsStatus()
+  }
+
+  async requestSystemPermission(kind: SystemPermissionKind): Promise<SystemPermissionRow> {
+    return this.w3.requestSystemPermission(kind)
+  }
+
+  async openSystemPermissionSettings(_kind: SystemPermissionKind): Promise<void> {
+    // Demo mode no-op
+  }
+
+  async getShellPathStatus(): Promise<ShellPathStatus> {
+    return this.w3.getShellPathStatus()
+  }
+
+  setNavigateHandler(handler: DesktopNavigateHandler | null): void {
+    this.navigateHandler = handler
+  }
+
+  setAttachmentsHandler(handler: DesktopAttachmentsHandler | null): void {
+    this.attachmentsHandler = handler
+  }
+
+  setMediaBatchStartedHandler(handler: DesktopMediaBatchStartedHandler | null): void {
+    this.mediaBatchHandler = handler
+  }
+
+  /** Helper for tests to simulate native `hex://navigate` desktop push. */
+  public async emitNavigateEvent(ev: DesktopNavigateEvent): Promise<void> {
+    await this.navigateHandler?.(ev)
+  }
+
+  /** Helper for tests to simulate native `hex://attachments` drag-in batch. */
+  public async emitAttachmentsEvent(batch: DesktopAttachmentBatch): Promise<void> {
+    await this.attachmentsHandler?.(batch)
+  }
+
+  /** Helper for tests to simulate native `hex://media-batch-started` event. */
+  public emitMediaBatchStarted(ev: DesktopMediaBatchStartedEvent): void {
+    this.mediaBatchHandler?.(ev)
+  }
+
+  /** Helper for tests to seed an authoritative NeedsYou entry into demo state. */
+  public addTestNeedsYouEntry(entry: NeedsYouEntry): void {
+    this.needsYouEntries.unshift(entry)
   }
 
   setResyncHandler(handler: ResyncSnapshotHandler | null): void {
@@ -1665,6 +1803,9 @@ export class DemoTransport implements HexClient {
       case 'list_sessions': {
         const q = (req.search ?? '').trim().toLowerCase()
         let list = [...this.sessions.values()].map((s) => ({ ...s.summary }))
+        if (!req.include_archived) {
+          list = list.filter((s) => !s.archived)
+        }
         if (q) {
           list = list.filter((s) => {
             const ws = s.workspace.kind !== 'unbound' ? s.workspace.display_name.toLowerCase() : ''
@@ -2188,6 +2329,8 @@ export class DemoTransport implements HexClient {
       }
 
       default: {
+        const w3Res = this.w3.handleQuery(req)
+        if (w3Res) return w3Res
         // Fail-closed: reject unsupported/unknown query ops rather than falling off the switch.
         // Uses a narrow cast so TypeScript compiles cleanly both when all QueryRequest variants
         // are handled above (`never`) and when newer protocol unions add additional query ops.
@@ -2202,7 +2345,11 @@ export class DemoTransport implements HexClient {
     }
   }
 
-  async command(req: CommandRequest): Promise<CommandResponse> {
+  command(req: CommandRequest): Promise<CommandResponse> {
+    return this.executeCommand(req)
+  }
+
+  private async executeCommand(req: CommandRequest): Promise<CommandResponse> {
     const ts = nowMs()
     switch (req.op) {
       case 'unbind_workspace': {
@@ -2243,6 +2390,10 @@ export class DemoTransport implements HexClient {
           active_cua_state: null,
           created_at_ms: ts,
           updated_at_ms: ts,
+          pinned: false,
+          archived: false,
+          is_instant: Boolean(req.is_instant),
+          permission_mode: 'controlled_approval',
         }
         this.sessions.set(id, {
           summary,
@@ -2297,6 +2448,20 @@ export class DemoTransport implements HexClient {
 
       case 'send_message': {
         const snap = this.requireSession(req.session_id)
+        if (req.attachments.some((att) => att.kind === 'staged_asset')) {
+          throw new ProtocolErrorException({
+            code: 'validation_failed',
+            message: 'Inbound send_message.attachments must not contain staged_asset; pass attachment_tokens instead',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const consumedStaged =
+          req.attachment_tokens && req.attachment_tokens.length > 0
+            ? this.w3.consumeComposerTokens(req.session_id, req.attachment_tokens)
+            : []
+        const committedAttachments = [...req.attachments, ...consumedStaged]
+
         const userSeq = snap.head_seq + 1
         snap.head_seq = userSeq
         snap.summary.last_seq = userSeq
@@ -2311,24 +2476,34 @@ export class DemoTransport implements HexClient {
           kind: {
             kind: 'user_message',
             text: req.text,
-            attachments: req.attachments,
+            attachments: committedAttachments,
             mentions: req.mentions,
             reply_to: req.reply_to ?? null,
           },
         })
 
+        const replyTargetBot = req.reply_target?.kind === 'single_bot' ? req.reply_target.bot_id : null
         const botId =
+          replyTargetBot ??
           req.mentions[0] ??
           (snap.summary.target.kind === 'direct_bot'
             ? snap.summary.target.bot_id
             : this.groups.find((g) => g.group_id === (snap.summary.target.kind === 'group_chat' ? snap.summary.target.group_id : ''))
                 ?.member_bot_ids[0] ?? 'bot-architect')
+        const routingRationale =
+          snap.summary.target.kind === 'group_chat'
+            ? req.reply_target?.kind === 'single_bot'
+              ? `Direct target: @${this.bots.find((b) => b.bot_id === botId)?.display_name ?? botId}`
+              : req.reply_target?.kind === 'all'
+                ? 'Broadcast to all group members'
+                : 'Smart routed by domain expertise'
+            : null
         const turnId = this.nextId('turn')
         const backendId = req.override_backend_id ?? 'claude-code'
         const modelId = req.override_model_id ?? 'claude-sonnet-4-5'
         snap.summary.is_running = true
 
-        this.streamDemoReply(snap, botId, turnId, backendId, modelId, req.text)
+        this.streamDemoReply(snap, botId, turnId, backendId, modelId, req.text, routingRationale)
 
         return {
           op: 'message_accepted',
@@ -3949,8 +4124,26 @@ export class DemoTransport implements HexClient {
 
       case 'test_service': {
         const svc = this.services.find((s) => s.id === req.service_or_draft_id)
+        const isMinimal = req.mode === 'minimal_generation'
+        if (isMinimal && !req.model_id?.trim()) {
+          throw new ProtocolErrorException({
+            code: 'validation_failed',
+            message: 'MinimalGeneration test requires a non-empty model_id',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const verifiedUntil = isMinimal ? ts + 3_600_000 : null
         if (svc) {
-          svc.test_state = { kind: 'reachable', checked_at_ms: ts, latency_ms: 118, model_count: svc.model_count }
+          svc.test_state = isMinimal
+            ? {
+                kind: 'verified',
+                checked_at_ms: ts,
+                latency_ms: 142,
+                model_id: req.model_id!.trim(),
+                verified_until_ms: verifiedUntil!,
+              }
+            : { kind: 'reachable', checked_at_ms: ts, latency_ms: 118, model_count: svc.model_count }
         }
         return {
           op: 'service_tested',
@@ -3960,8 +4153,9 @@ export class DemoTransport implements HexClient {
             auth_ok: true,
             model_listed: true,
             http_status: 200,
-            elapsed_ms: 118,
+            elapsed_ms: isMinimal ? 142 : 118,
             reason: null,
+            verified_until_ms: verifiedUntil,
           },
         }
       }
@@ -4187,6 +4381,14 @@ export class DemoTransport implements HexClient {
             recovery_action: { kind: 'none' },
           })
         }
+        if (this.needsYouEntries[idx].detail.kind === 'tool_approval') {
+          throw new ProtocolErrorException({
+            code: 'validation_failed',
+            message: 'ToolApproval entries must be resolved via ResolveToolApproval, not ResolveNeedsYou',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
         const [removed] = this.needsYouEntries.splice(idx, 1)
         if (removed.detail.kind === 'look_around_suggestion') {
           const targetSuggId = removed.detail.suggestion.suggestion_id
@@ -4237,8 +4439,29 @@ export class DemoTransport implements HexClient {
 
       case 'compact_session_context': {
         const snap = this.requireSession(req.session_id)
-        const before = snap.context_usage ?? { used_tokens: 92_000, window_tokens: 200_000 }
-        const after = { used_tokens: Math.max(8_000, Math.round(before.used_tokens * 0.35)), window_tokens: before.window_tokens }
+        const before = snap.context_usage ?? {
+          used_tokens: 92_000,
+          window_tokens: 200_000,
+          auto_compact_threshold_pct: 80,
+          breakdown: {
+            system_rules: 8_000,
+            mcp_schemas: 12_000,
+            memory: 6_000,
+            conversation: 58_000,
+            output_reserve: 8_000,
+          },
+        }
+        const nextUsed = Math.max(8_000, Math.round(before.used_tokens * 0.35))
+        const after = {
+          ...before,
+          used_tokens: nextUsed,
+          breakdown: before.breakdown
+            ? {
+                ...before.breakdown,
+                conversation: Math.max(2_000, Math.round(before.breakdown.conversation * 0.25)),
+              }
+            : null,
+        }
         snap.context_usage = after
         return {
           op: 'session_context_compacted',
@@ -4282,7 +4505,9 @@ export class DemoTransport implements HexClient {
         }
       }
 
-      default:
+      default: {
+        const w3Res = this.w3.handleCommand(req)
+        if (w3Res) return w3Res
         // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.
         throw new ProtocolErrorException({
           code: 'unauthorized',
@@ -4290,6 +4515,7 @@ export class DemoTransport implements HexClient {
           retryable: false,
           recovery_action: { kind: 'none' },
         })
+      }
     }
   }
 
@@ -4443,6 +4669,7 @@ export class DemoTransport implements HexClient {
     backendId: BackendId,
     modelId: string,
     userText: string,
+    routingRationale: string | null = null,
   ): void {
     const sessionId = snap.summary.session_id
     const emitDelta = (delta: Extract<StreamPayload, { channel: 'session_delta' }>['delta']) => {
@@ -4467,6 +4694,7 @@ export class DemoTransport implements HexClient {
         model_id: modelId,
         seq: this.streamSeq + 1,
         timestamp_ms: nowMs(),
+        routing_rationale: routingRationale,
       })
 
       this.schedule(() => {
@@ -4621,6 +4849,7 @@ export class DemoTransport implements HexClient {
                   tok_per_sec: 74.8,
                 },
                 tool_receipts: [readReceipt, writeReceipt],
+                routing_rationale: routingRationale,
               },
             })
             emitDelta({

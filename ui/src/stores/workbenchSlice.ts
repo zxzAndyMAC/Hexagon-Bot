@@ -2,7 +2,7 @@
 import i18n from '@/i18n'
 import { normalizeProtocolError } from '@/transport'
 import { revokeAttachmentObjectUrls, revokeTrackedObjectUrl } from '@/lib/attachments'
-import { readW3Storage, writeW3Storage } from './storage'
+import { nextW3CommandId, readW3Storage, writeW3Storage } from './storage'
 import type { W3Slice, W3SliceHost, WorkbenchSlice, WorkbenchTab } from './w3Types'
 
 export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
@@ -199,6 +199,42 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       })
     },
 
+    revealWorkspaceFile: async (sessionId, scopeId, relPath) => {
+      const client = get().client
+      if (!client.revealInFinder) {
+        get().pushToast({ tone: 'info', text: i18n.t('ide.desktopOnlyAction') })
+        return false
+      }
+      try {
+        await client.revealInFinder({ sessionId, scopeId, relPath })
+        if (client.mode === 'demo') {
+          get().pushToast({ tone: 'info', text: i18n.t('ide.revealDemoToast', { path: relPath }) })
+        }
+        return true
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    openWorkspaceFileWith: async (sessionId, scopeId, relPath) => {
+      const client = get().client
+      if (!client.openWith) {
+        get().pushToast({ tone: 'info', text: i18n.t('ide.desktopOnlyAction') })
+        return false
+      }
+      try {
+        await client.openWith({ sessionId, scopeId, relPath })
+        if (client.mode === 'demo') {
+          get().pushToast({ tone: 'info', text: i18n.t('ide.openWithDemoToast', { path: relPath }) })
+        }
+        return true
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
     setIdeActivePath: (relPath) => set({ ideActivePath: relPath } as Partial<T>),
 
     loadTurnDiff: async (sessionId, turnId = null) => {
@@ -229,10 +265,27 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       }
     },
 
-    compactSessionContext: async (sessionId) => {
+    compactSessionContext: async (sessionId, focusHint = null) => {
       try {
-        const res = await get().client.command({ op: 'compact_session_context', session_id: sessionId })
+        const trimmedHint = focusHint?.trim() ? focusHint.trim() : null
+        const res = await get().client.command({
+          op: 'compact_session_context',
+          session_id: sessionId,
+          ...(trimmedHint ? { focus_hint: trimmedHint } : {}),
+        })
         if (res.op === 'session_context_compacted') {
+          // Immediately reflect authoritative compacted usage, then trigger guarded LoadSession refresh.
+          set((s) => {
+            const snap = s.snapshots[sessionId]
+            if (!snap) return s as Partial<T>
+            return {
+              snapshots: {
+                ...s.snapshots,
+                [sessionId]: { ...snap, context_usage: res.after },
+              },
+            } as Partial<T>
+          })
+          void get().refreshSessionSnapshot(sessionId)
           get().pushToast({
             tone: 'ok',
             text: i18n.t('chat.compactedToast', {
@@ -246,6 +299,66 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         notifyErr(err)
         return false
+      }
+    },
+
+    setContextPolicy: async (sessionId, autoCompactThresholdPct = null, workingBudgetTokens = null) => {
+      try {
+        const res = await get().client.command({
+          op: 'set_context_policy',
+          session_id: sessionId,
+          auto_compact_threshold_pct: autoCompactThresholdPct,
+          working_budget_tokens: workingBudgetTokens,
+        })
+        if (res.op === 'context_policy_updated') {
+          set((s) => {
+            const snap = s.snapshots[sessionId]
+            if (!snap) return s as Partial<T>
+            const prevUsage = snap.context_usage ?? { used_tokens: 0, window_tokens: 0 }
+            return {
+              snapshots: {
+                ...s.snapshots,
+                [sessionId]: {
+                  ...snap,
+                  context_usage: {
+                    ...prevUsage,
+                    auto_compact_threshold_pct: res.auto_compact_threshold_pct ?? null,
+                    working_budget_tokens: res.working_budget_tokens ?? null,
+                  },
+                },
+              },
+            } as Partial<T>
+          })
+          return true
+        }
+        return false
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    handoffSession: async (sessionId, focusHint = null) => {
+      try {
+        const trimmedHint = focusHint?.trim() ? focusHint.trim() : null
+        const res = await get().client.command({
+          op: 'handoff_session',
+          command_id: nextW3CommandId('handoff'),
+          session_id: sessionId,
+          focus_hint: trimmedHint,
+        })
+        if (res.op === 'session_handed_off') {
+          set((s) => ({
+            sessions: [res.summary, ...s.sessions.filter((x) => x.session_id !== res.summary.session_id)],
+          }) as Partial<T>)
+          await get().selectSession(res.summary.session_id)
+          get().pushToast({ tone: 'ok', text: i18n.t('contextWindow.handoffToast', { title: res.summary.title }) })
+          return res.summary
+        }
+        return null
+      } catch (err) {
+        notifyErr(err)
+        return null
       }
     },
 

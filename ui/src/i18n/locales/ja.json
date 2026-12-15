@@ -351,7 +351,9 @@
     "newBotAndAdd": "新規 Bot を追加",
     "newBotDefaultName": "エージェント {{index}}",
     "removeMemberAria": "{{name}} を外す",
-    "searchAddMemberPlaceholder": "追加する Bot を検索…"
+    "searchAddMemberPlaceholder": "追加する Bot を検索…",
+    "memoryDedupeButton": "重複を削除",
+    "memoryDedupedToast": "{{count}} 件の重複メモリを削除しました"
   },
   "engines": {
     "sectionBackends": "エンジン検出とオンボーディング",
@@ -577,7 +579,34 @@
     "mcpTitle": "MCP サーバー（{{count}}）",
     "mcpEmpty": "登録された MCP サーバーはありません。",
     "skillsTitle": "スキル一覧（{{count}}）",
-    "skillsEmpty": "スキルはまだ見つかりません。"
+    "skillsEmpty": "スキルはまだ見つかりません。",
+    "antiPoisoningGuard": "ワークスペース汚染防止ガード",
+    "closeToTray": "閉じてもメニューバーに常駐",
+    "dailyHardCapUsd": "1日の上限（USD）",
+    "dailyWarnUsd": "1日の警告しきい値（USD）",
+    "desktopBehaviorTitle": "デスクトップ動作と外部ツール",
+    "externalAuto": "システム既定",
+    "groupLoopBreaker": "グループチャット循環ブレーカー",
+    "guardrailsDesc": "正確なマイクロ USD 整数上限とターンごとのステップ制限。緩和にはホスト確認が必要です。",
+    "guardrailsInvalidSteps": "最大ツールステップ数は 1〜200 の整数で入力してください",
+    "guardrailsInvalidUsd": "有効な非負の USD 金額（小数点以下 6 桁まで）を入力するか空欄にしてください",
+    "guardrailsTitle": "コストとループのガードレール",
+    "hookSha256Verify": "Git フックの SHA-256 検証を必須にする",
+    "launchAtLogin": "ログイン時に起動",
+    "maxToolSteps": "最大ツールステップ / ターン（1–200）",
+    "monthlyHardCapUsd": "月間上限（USD）",
+    "preferredEditor": "外部エディタ",
+    "preferredTerminal": "外部ターミナル",
+    "saveGuardrailsBtn": "ガードレールを保存",
+    "savedToast": "設定を保存しました",
+    "sendKeyCmdEnter": "⌘Enter / Ctrl+Enter で送信",
+    "sendKeyCmdEnterDesc": "Enter で改行、Mod+Enter で送信",
+    "sendKeyEnter": "Enter で送信",
+    "sendKeyEnterDesc": "Enter で送信、Shift+Enter で改行",
+    "sendKeyTitle": "送信ショートカット",
+    "shortcutsTitle": "キーボードショートカット",
+    "tabPermissions": "権限とプライバシー",
+    "unlimitedPlaceholder": "無制限"
   },
   "debugLogs": {
     "title": "デバッグログ（Debug Mode）",
@@ -682,7 +711,16 @@
     "actionReclaim": "回収",
     "actionDoneToast": "MCP サーバー {{name}} を更新しました",
     "empty": "MCP サーバーは未設定です",
-    "cachedToolsOne": "キャッシュ済みツール {{count}} 件"
+    "cachedToolsOne": "キャッシュ済みツール {{count}} 件",
+    "addServerBtn": "MCP サーバーを追加",
+    "addedToast": "MCP サーバー {{name}} を追加しました",
+    "argsPlaceholder": "引数（スペース区切り）",
+    "commandPlaceholder": "コマンド（例: npx）",
+    "endpointPlaceholder": "https://mcp.example.com/sse",
+    "envKeysPlaceholder": "環境変数キー名（カンマ区切り）",
+    "namePlaceholder": "サーバー名",
+    "removedToast": "MCP サーバーを削除しました",
+    "transportLabel": "トランスポート"
   },
   "skills": {
     "sectionTitle": "登録済み Skills",
@@ -695,7 +733,13 @@
     "boundToast": "Skill をアタッチしました：{{name}}",
     "unboundToast": "Skill を解除しました：{{name}}",
     "empty": "検出された Skills はありません",
-    "workspaceReselectHint": "ワークスペースのスキルが見つからない場合は、作業フォルダを選び直して更新してください"
+    "workspaceReselectHint": "ワークスペースのスキルが見つからない場合は、作業フォルダを選び直して更新してください",
+    "bodyPlaceholder": "Markdown でスキル指示を記述…",
+    "createBtn": "スキルを作成",
+    "createInvalid": "スキル名に ':' は使えず、本文は空にできません",
+    "createdToast": "スキル {{name}} を作成しました",
+    "namePlaceholder": "skill-name（':' 不可）",
+    "triggerPlaceholder": "トリガー条件の説明"
   },
   "pty": {
     "title": "管理ターミナル",
@@ -799,7 +843,11 @@
     "skippedNotice": "{{count}} 件をスキップしました（重複・空・サイズ超過）",
     "truncatedLabel": "500件で省略",
     "uploadFiles": "ファイルをアップロード…",
-    "uploadFolder": "フォルダをアップロード…"
+    "uploadFolder": "フォルダをアップロード…",
+    "directPickTooltip": "ファイルを添付（文書 ≤10 MiB、画像 ≤20 MiB；Shift+クリックでフォルダ）",
+    "rejectedSingle": "添付ファイルをスキップしました（{{code}}）",
+    "sessionRequired": "ファイルを添付する前にセッションを選択または作成してください",
+    "stagingInProgress": "添付ファイルをステージング中…"
   },
   "autonomy": {
     "title": "自律レベル",
@@ -827,7 +875,14 @@
     "zoomLabel": "ズーム",
     "resetDefault": "デフォルトに戻す",
     "resetMosaic": "2×2 モザイクに戻す",
-    "saved": "アバターを更新しました"
+    "saved": "アバターを更新しました",
+    "aiGenerateBtn": "生成",
+    "aiGenerateTitle": "AI アバター生成",
+    "aiPromptPlaceholder": "アバターのスタイルを入力…",
+    "aiRouteUnconfiguredHint": "専用の画像生成ルートが未設定です。",
+    "configureImageRouteBtn": "プロバイダーで設定",
+    "deletedToast": "アバターを削除しました",
+    "generatedToast": "AI アバターを生成しました"
   },
   "connectors": {
     "title": "コネクタ",
@@ -842,7 +897,16 @@
     "title": "コンテキストウィンドウ",
     "awaitingSample": "エンジンからサンプルが届くとコンテキスト使用量が表示されます。",
     "compactAction": "コンテキストを圧縮 (/compact)",
-    "compactTooltip": "会話コンテキストを圧縮"
+    "compactTooltip": "会話コンテキストを圧縮",
+    "autoCompactThreshold": "自動圧縮のしきい値",
+    "focusHintPlaceholder": "任意：圧縮・引き継ぎで優先保持する内容…",
+    "handoffAction": "新しいセッションへ引き継ぎ",
+    "handoffToast": "{{title}} へ引き継ぎました",
+    "segConversation": "会話履歴",
+    "segMcpSchemas": "MCP スキーマ",
+    "segMemory": "メモリ",
+    "segOutputReserve": "出力予約",
+    "segSystemRules": "システム・ルール"
   },
   "ctx": {
     "openInIde": "右側の IDE で開く",
@@ -897,7 +961,12 @@
     "selectFileHint": "ツリーからファイルを選ぶか、チャット内のファイルチップをクリックしてください。",
     "unboundHint": "ワークスペースをバインドするとプロジェクトファイルを閲覧・編集できます。",
     "hideTree": "ファイルツリーを隠す",
-    "showTree": "ファイルツリーを表示"
+    "showTree": "ファイルツリーを表示",
+    "desktopOnlyAction": "デスクトップアプリで利用可能",
+    "openWith": "外部エディタで開く",
+    "openWithDemoToast": "デモモード：設定済み外部エディタで {{path}} を開きます",
+    "revealDemoToast": "デモモード：Finder で {{path}} を表示します",
+    "revealInFinder": "Finder で表示"
   },
   "keepAwake": {
     "title": "スリープ防止",
@@ -993,7 +1062,12 @@
     "cat_china": "中国",
     "cat_aggregator": "ゲートウェイ",
     "cat_cloud": "クラウド",
-    "cat_local": "ローカル"
+    "cat_local": "ローカル",
+    "imageRouteActive": "画像生成ルート有効",
+    "imageRouteUpdated": "画像生成ルートを更新しました",
+    "setImageRouteBtn": "画像ルートに設定",
+    "statusVerified": "推論検証済み · {{ms}}ms（{{until}} まで）",
+    "verifyMinimalBtn": "推論を検証（1-token）"
   },
   "quota": {
     "noAuthoritativeSamples": "クォータ窓のサンプルはまだありません。",
@@ -1030,7 +1104,14 @@
     "statusIdle": "待機中",
     "unboundProject": "ワークスペース未設定",
     "pin": "ピン留め",
-    "unpin": "ピン留め解除"
+    "unpin": "ピン留め解除",
+    "archive": "アーカイブ",
+    "includeArchived": "アーカイブ済みを含める",
+    "instantBadge": "一時",
+    "instantTitle": "一時セッション",
+    "newInstant": "一時セッションを作成",
+    "rename": "名前を変更",
+    "unarchive": "アーカイブ解除"
   },
   "voice": {
     "honestStatusTitle": "音声入力設定",
@@ -1082,5 +1163,64 @@
     "descTerminal": "対話型 PTY ターミナルドロワーを開きます。",
     "gitRequiresRepo": "Git リポジトリをバインドするとブランチと Worktree を表示できます。",
     "terminalDockHint": "PTY セッションは下部のワイドドロワーで実行されます。"
+  },
+  "composerQueue": {
+    "editItem": "キュー内のメッセージを編集",
+    "heading": "送信待ち（{{count}}）",
+    "interruptSteer": "中断して送信",
+    "restoreDraft": "退避した下書きを復元",
+    "stashDraft": "下書きを退避",
+    "swapStashDraft": "退避した下書きと切替"
+  },
+  "permissions": {
+    "kind": {
+      "accessibility": "アクセシビリティ",
+      "automation": "オートメーション",
+      "camera": "カメラ",
+      "microphone": "マイク",
+      "notifications": "通知",
+      "screen_recording": "画面収録"
+    },
+    "notifMuteActiveSession": "「{{title}}」の通知をミュート",
+    "notifNeedsYou": "承認リクエスト時に通知",
+    "notifPrefsSubtitle": "イベント種別ごとの通知設定や現在のセッションのミュートを管理します。",
+    "notifPrefsTitle": "デスクトップ通知設定",
+    "notifTurnCompleted": "ターン完了時に通知",
+    "openSettingsBtn": "システム設定を開く",
+    "requestBtn": "許可を要求",
+    "shellDirCountLabel": "検出された PATH ディレクトリ数",
+    "shellPathDesc": "ログインシェルの PATH 解決サマリーのみ表示します（環境変数の生値は露出しません）。",
+    "shellPathTitle": "ログインシェル PATH",
+    "shellStatus": {
+      "busy": "プローブ処理中",
+      "invalid_output": "出力が無効",
+      "loaded": "読み込み済み",
+      "pending": "確認中",
+      "probe_failed": "プローブ失敗",
+      "timeout": "タイムアウト",
+      "unsupported_shell": "未対応シェル"
+    },
+    "status": {
+      "denied": "拒否済み",
+      "granted": "許可済み",
+      "needs_restart": "再起動が必要",
+      "not_determined": "未要求",
+      "unavailable": "利用不可"
+    },
+    "subtitle": "macOS のプライバシー権限を確認し、必要に応じて許可を要求します。",
+    "title": "システム権限とプライバシー"
+  },
+  "toolCard": {
+    "approveOnceBtn": "今回のみ承認",
+    "approveSessionBtn": "このセッションで承認",
+    "approvedOnce": "今回のみ承認済み",
+    "approvedSession": "セッション承認済み",
+    "exitCode": "終了コード {{code}}",
+    "exitUnknown": "終了状態不明",
+    "matchesCount": "{{count}} 件一致",
+    "mcpInput": "入力",
+    "mcpOutput": "出力",
+    "rejectBtn": "拒否",
+    "rejected": "拒否済み"
   }
 }

@@ -1,7 +1,12 @@
 // Projects, Authoritative NeedsYou, Look-Around & Bot Settings Slice (<= 240 lines).
 import type { NeedsYouDecision } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { normalizeProtocolError, type HexClient } from '@/transport'
+import {
+  normalizeOptionalNote,
+  normalizeProtocolError,
+  shouldRouteToolApprovalNative,
+  type HexClient,
+} from '@/transport'
 import type { ProjectsNeedsYouSlice, W3Slice, W3SliceHost } from './w3Types'
 
 export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
@@ -20,6 +25,7 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
     needsYouEntries: [],
     lookAroundSuggestions: [],
     resolvingNeedsYouId: null,
+    resolvingToolApprovalId: null,
 
     refreshProjects: async () => {
       try {
@@ -138,6 +144,55 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
         return 'failed'
       } catch (err) {
         set({ resolvingNeedsYouId: null } as Partial<T>)
+        const pe = notifyErr(err)
+        return pe.code === 'user_cancelled' ? 'cancelled' : 'failed'
+      }
+    },
+
+    resolveToolApproval: async ({
+      sessionId,
+      approvalId,
+      resolution,
+      requiresHostReceipt,
+      entryRequiresHostReceipt = false,
+      note = null,
+    }) => {
+      const client = get().client
+      set({ resolvingToolApprovalId: approvalId } as Partial<T>)
+      try {
+        const req = {
+          op: 'resolve_tool_approval' as const,
+          session_id: sessionId,
+          approval_id: approvalId,
+          resolution,
+          note: normalizeOptionalNote(note),
+          host_approval_receipt_id: null,
+        }
+        const needsNative = shouldRouteToolApprovalNative(
+          resolution,
+          entryRequiresHostReceipt,
+          requiresHostReceipt,
+        )
+        // Strict single-channel dispatch: NEVER switch channels on error.
+        const res = needsNative
+          ? client.nativeCommand
+            ? await client.nativeCommand(req)
+            : await client.command(req)
+          : await client.command(req)
+        set({ resolvingToolApprovalId: null } as Partial<T>)
+        if (res.op === 'tool_approval_resolved') {
+          set((s) => ({
+            needsYouEntries: s.needsYouEntries.filter(
+              (e) => !(e.detail.kind === 'tool_approval' && e.detail.approval_id === approvalId),
+            ),
+          }) as Partial<T>)
+          void get().refreshSessionSnapshot(sessionId)
+          get().pushToast({ tone: 'ok', text: i18n.t('needsYou.resolvedToast') })
+          return 'resolved'
+        }
+        return 'failed'
+      } catch (err) {
+        set({ resolvingToolApprovalId: null } as Partial<T>)
         const pe = notifyErr(err)
         return pe.code === 'user_cancelled' ? 'cancelled' : 'failed'
       }

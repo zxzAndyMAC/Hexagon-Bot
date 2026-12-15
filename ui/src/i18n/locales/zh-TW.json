@@ -351,7 +351,9 @@
     "newBotAndAdd": "建立 Bot 並加入",
     "newBotDefaultName": "成員 {{index}}",
     "removeMemberAria": "移除 {{name}}",
-    "searchAddMemberPlaceholder": "搜尋現有 Bot 加入…"
+    "searchAddMemberPlaceholder": "搜尋現有 Bot 加入…",
+    "memoryDedupeButton": "去除重複記憶",
+    "memoryDedupedToast": "已清理 {{count}} 筆重複記憶"
   },
   "engines": {
     "sectionBackends": "統一引擎探活與引導",
@@ -577,7 +579,34 @@
     "mcpTitle": "MCP 伺服器（{{count}}）",
     "mcpEmpty": "暫未註冊 MCP 伺服器。",
     "skillsTitle": "技能目錄（{{count}}）",
-    "skillsEmpty": "暫未發現已安裝的 Skill 清單。"
+    "skillsEmpty": "暫未發現已安裝的 Skill 清單。",
+    "antiPoisoningGuard": "工作區防投毒護欄",
+    "closeToTray": "關閉視窗時縮至選單列",
+    "dailyHardCapUsd": "每日硬上限（USD）",
+    "dailyWarnUsd": "每日提醒門檻（USD）",
+    "desktopBehaviorTitle": "桌面行為與外部工具",
+    "externalAuto": "系統預設",
+    "groupLoopBreaker": "群組防無窮迴圈熔斷",
+    "guardrailsDesc": "採用精確微美元整數上限與單輪步數限制；放寬上限需原生宿主確認。",
+    "guardrailsInvalidSteps": "單輪最大工具步數必須為 1 到 200 的整數",
+    "guardrailsInvalidUsd": "請輸入有效的非負美元金額（最多 6 位小數），留空表示不限制",
+    "guardrailsTitle": "花費與迴圈護欄",
+    "hookSha256Verify": "強制驗證 Git Hook SHA-256 指紋",
+    "launchAtLogin": "登入時自動啟動",
+    "maxToolSteps": "單輪最大工具步數（1–200）",
+    "monthlyHardCapUsd": "每月硬上限（USD）",
+    "preferredEditor": "外部程式碼編輯器",
+    "preferredTerminal": "外部終端機",
+    "saveGuardrailsBtn": "儲存護欄設定",
+    "savedToast": "設定已儲存",
+    "sendKeyCmdEnter": "⌘Enter / Ctrl+Enter 送出",
+    "sendKeyCmdEnterDesc": "Enter 換行，Mod+Enter 送出",
+    "sendKeyEnter": "Enter 送出",
+    "sendKeyEnterDesc": "Enter 送出，Shift+Enter 換行",
+    "sendKeyTitle": "輸入框送出快速鍵",
+    "shortcutsTitle": "快速鍵一覽",
+    "tabPermissions": "系統權限與隱私",
+    "unlimitedPlaceholder": "不限制"
   },
   "debugLogs": {
     "title": "除錯日誌（Debug Mode）",
@@ -682,7 +711,16 @@
     "actionReclaim": "回收",
     "actionDoneToast": "已更新 MCP 服務 {{name}}",
     "empty": "尚未設定任何 MCP 服務",
-    "cachedToolsOne": "{{count}} 個已快取工具"
+    "cachedToolsOne": "{{count}} 個已快取工具",
+    "addServerBtn": "新增 MCP 服務",
+    "addedToast": "已新增 MCP 服務 {{name}}",
+    "argsPlaceholder": "參數（空白分隔）",
+    "commandPlaceholder": "啟動指令（如 npx）",
+    "endpointPlaceholder": "https://mcp.example.com/sse",
+    "envKeysPlaceholder": "環境變數鍵名（逗號分隔）",
+    "namePlaceholder": "服務名稱",
+    "removedToast": "已移除 MCP 服務",
+    "transportLabel": "傳輸方式"
   },
   "skills": {
     "sectionTitle": "已註冊 Skills 能力索引",
@@ -695,7 +733,13 @@
     "boundToast": "已為 Bot 掛載 Skill：{{name}}",
     "unboundToast": "已解綁 Skill：{{name}}",
     "empty": "尚未發現可用的 Skills",
-    "workspaceReselectHint": "找不到工作區技能時，請重新選擇工作目錄後重新整理"
+    "workspaceReselectHint": "找不到工作區技能時，請重新選擇工作目錄後重新整理",
+    "bodyPlaceholder": "以 Markdown 撰寫技能說明…",
+    "createBtn": "建立技能",
+    "createInvalid": "技能名稱不可包含 ':'，且內容不可為空",
+    "createdToast": "已建立技能 {{name}}",
+    "namePlaceholder": "技能名稱（不可含 ':'）",
+    "triggerPlaceholder": "觸發條件說明"
   },
   "pty": {
     "title": "受管終端",
@@ -799,7 +843,11 @@
     "skippedNotice": "已略過 {{count}} 項（重複、空檔案或超過大小限制）",
     "truncatedLabel": "已截斷至 500 項",
     "uploadFiles": "上傳檔案…",
-    "uploadFolder": "上傳資料夾…"
+    "uploadFolder": "上傳資料夾…",
+    "directPickTooltip": "加入附件（文件 ≤10 MiB，圖片 ≤20 MiB；Shift+點擊選取資料夾）",
+    "rejectedSingle": "已略過附件（{{code}}）",
+    "sessionRequired": "請先選取或建立工作階段後再加入附件",
+    "stagingInProgress": "正在暫存附件…"
   },
   "autonomy": {
     "title": "自治等級",
@@ -827,7 +875,14 @@
     "zoomLabel": "縮放",
     "resetDefault": "恢復預設",
     "resetMosaic": "恢復 2×2 拼貼",
-    "saved": "頭像已更新"
+    "saved": "頭像已更新",
+    "aiGenerateBtn": "產生",
+    "aiGenerateTitle": "AI 頭像產生",
+    "aiPromptPlaceholder": "描述想要的頭像風格…",
+    "aiRouteUnconfiguredHint": "尚未設定專用的圖像產生路由。",
+    "configureImageRouteBtn": "前往模型服務設定",
+    "deletedToast": "已移除頭像",
+    "generatedToast": "AI 頭像已產生"
   },
   "connectors": {
     "title": "外部連接器",
@@ -842,7 +897,16 @@
     "title": "上下文視窗",
     "awaitingSample": "引擎回報即時取樣後將顯示上下文佔用。",
     "compactAction": "壓縮上下文 (/compact)",
-    "compactTooltip": "一鍵壓縮目前工作階段上下文"
+    "compactTooltip": "一鍵壓縮目前工作階段上下文",
+    "autoCompactThreshold": "自動壓縮門檻",
+    "focusHintPlaceholder": "選填：壓縮或交接時重點保留的內容…",
+    "handoffAction": "一鍵交接到新工作階段",
+    "handoffToast": "已交接到新工作階段：{{title}}",
+    "segConversation": "對話歷程",
+    "segMcpSchemas": "MCP Schema",
+    "segMemory": "記憶注入",
+    "segOutputReserve": "輸出預留",
+    "segSystemRules": "系統與規則"
   },
   "ctx": {
     "openInIde": "在右側 IDE 開啟",
@@ -897,7 +961,12 @@
     "selectFileHint": "從左側檔案樹選擇檔案，或點擊對話中的檔案標籤開啟。",
     "unboundHint": "綁定工作區目錄後即可在此瀏覽與編輯專案檔案。",
     "hideTree": "隱藏檔案樹",
-    "showTree": "顯示檔案樹"
+    "showTree": "顯示檔案樹",
+    "desktopOnlyAction": "僅桌面端可用",
+    "openWith": "以外部編輯器開啟",
+    "openWithDemoToast": "展示模式：將以設定的外部編輯器開啟 {{path}}",
+    "revealDemoToast": "展示模式：將在 Finder 中顯示 {{path}}",
+    "revealInFinder": "在 Finder 中顯示"
   },
   "keepAwake": {
     "title": "防休眠守護",
@@ -993,7 +1062,12 @@
     "cat_china": "國內模型",
     "cat_aggregator": "聚合閘道",
     "cat_cloud": "雲端平台",
-    "cat_local": "本機推理"
+    "cat_local": "本機推理",
+    "imageRouteActive": "已設為圖像路由",
+    "imageRouteUpdated": "圖像產生路由已更新",
+    "setImageRouteBtn": "設為圖像路由",
+    "statusVerified": "已驗證推論 · {{ms}}ms（有效至 {{until}}）",
+    "verifyMinimalBtn": "驗證推論（1-token）"
   },
   "quota": {
     "noAuthoritativeSamples": "尚無即時配額視窗回報。",
@@ -1030,7 +1104,14 @@
     "statusIdle": "已就緒",
     "unboundProject": "未綁定工作區",
     "pin": "置頂工作階段",
-    "unpin": "取消置頂"
+    "unpin": "取消置頂",
+    "archive": "封存工作階段",
+    "includeArchived": "顯示已封存",
+    "instantBadge": "瞬時",
+    "instantTitle": "瞬時工作階段",
+    "newInstant": "新增瞬時工作階段",
+    "rename": "重新命名工作階段",
+    "unarchive": "取消封存"
   },
   "voice": {
     "honestStatusTitle": "語音轉文字偏好設定",
@@ -1082,5 +1163,64 @@
     "descTerminal": "開啟底部互動式 PTY 終端機抽屜。",
     "gitRequiresRepo": "請先綁定一個 Git 倉庫工作區以檢視分支與 Worktree。",
     "terminalDockHint": "互動式 PTY 終端機位於底部寬螢幕抽屜中，點擊下方按鈕立即展開。"
+  },
+  "composerQueue": {
+    "editItem": "編輯排隊訊息",
+    "heading": "排隊訊息（{{count}}）",
+    "interruptSteer": "中斷並轉向",
+    "restoreDraft": "還原暫存草稿",
+    "stashDraft": "暫存草稿",
+    "swapStashDraft": "切換暫存草稿"
+  },
+  "permissions": {
+    "kind": {
+      "accessibility": "輔助使用",
+      "automation": "自動化",
+      "camera": "相機",
+      "microphone": "麥克風",
+      "notifications": "通知",
+      "screen_recording": "螢幕錄製"
+    },
+    "notifMuteActiveSession": "靜音目前工作階段「{{title}}」通知",
+    "notifNeedsYou": "需要我核准時發送通知",
+    "notifPrefsSubtitle": "依事件類型管理桌面通知，或暫時靜音目前工作階段。",
+    "notifPrefsTitle": "桌面通知偏好",
+    "notifTurnCompleted": "輪次完成時發送通知",
+    "openSettingsBtn": "開啟系統設定",
+    "requestBtn": "要求權限",
+    "shellDirCountLabel": "已偵測的 PATH 目錄數",
+    "shellPathDesc": "僅顯示登入 Shell 解析的目錄數量摘要，絕不外洩原始環境變數值。",
+    "shellPathTitle": "登入 Shell PATH 診斷",
+    "shellStatus": {
+      "busy": "偵測忙碌中",
+      "invalid_output": "輸出異常",
+      "loaded": "已載入",
+      "pending": "偵測中",
+      "probe_failed": "偵測失敗",
+      "timeout": "偵測逾時",
+      "unsupported_shell": "不支援的 Shell"
+    },
+    "status": {
+      "denied": "已拒絕",
+      "granted": "已授權",
+      "needs_restart": "需重新啟動",
+      "not_determined": "尚未要求",
+      "unavailable": "無法使用"
+    },
+    "subtitle": "檢視 macOS 系統隱私權限並按需發起授權。",
+    "title": "系統權限與隱私"
+  },
+  "toolCard": {
+    "approveOnceBtn": "僅核准本次",
+    "approveSessionBtn": "本工作階段皆核准",
+    "approvedOnce": "已單次核准",
+    "approvedSession": "已工作階段核准",
+    "exitCode": "結束碼 {{code}}",
+    "exitUnknown": "結束狀態未知",
+    "matchesCount": "{{count}} 筆符合",
+    "mcpInput": "輸入",
+    "mcpOutput": "輸出",
+    "rejectBtn": "拒絕",
+    "rejected": "已拒絕"
   }
 }

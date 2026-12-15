@@ -1,17 +1,20 @@
-// D31 + D39-3 Avatar Setup Dialog for both Single Bots and Collaborative Groups.
-// Enforces <= 2 MB local image upload validation, crop zoom & shape controls, and 1-click reset to default
-// (Morandi initial for Bot / 2x2 Member Collage for Group). Stored in client-side local persistence.
-import { useRef, useState } from 'react'
-import { Upload, RotateCcw } from 'lucide-react'
+// D31 + D39-3 + Wave 3.2A Avatar Setup Dialog for Single Bots & Collaborative Groups.
+// Wires native `pick_avatar_image({})` -> `UploadAvatar`, `DeleteAvatar`, chunked `ReadAvatar` Blob URL cache,
+// and AI Avatar Generation (`GenerateAvatar` with honest explicit guidance when `image_generation_route` is unset).
+import { useEffect, useRef, useState } from 'react'
+import { RotateCcw, Sparkles, Upload } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+import type { AvatarTarget, Sha256Hex } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './dialog'
 import { Button } from './button'
+import { Input } from './input'
 import { SelectableOptionCard } from './SelectableOptionCard'
 import { BotAvatarWithPresence, type CustomAvatarMeta } from './BotAvatarWithPresence'
 import { GroupAvatar, type GroupAvatarMember } from './GroupAvatar'
 import { toastError, toastOk } from '@/toast'
 
-const MAX_AVATAR_BYTES = 2 * 1024 * 1024 // 2 MB
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024 // 2 MiB
 
 export interface AvatarSetupDialogProps {
   open: boolean
@@ -22,6 +25,7 @@ export interface AvatarSetupDialogProps {
   colorToken?: string
   groupMembers?: GroupAvatarMember[]
   currentAvatar?: CustomAvatarMeta
+  avatarHash?: Sha256Hex | null
   onSave: (next: CustomAvatarMeta | null) => void
 }
 
@@ -34,13 +38,56 @@ export function AvatarSetupDialog({
   colorToken,
   groupMembers = [],
   currentAvatar,
+  avatarHash = null,
   onSave,
 }: AvatarSetupDialogProps) {
   const { t } = useTranslation()
   const fileRef = useRef<HTMLInputElement | null>(null)
-  const [dataUrl, setDataUrl] = useState<string | undefined>(currentAvatar?.dataUrl)
+  const clientMode = useAppStore((s) => s.client.mode)
+  const appSettings = useAppStore((s) => s.appSettings)
+  const avatarBusy = useAppStore((s) => s.avatarBusy)
+  const avatarBlobUrlsByHash = useAppStore((s) => s.avatarBlobUrlsByHash)
+  const loadAvatarUrl = useAppStore((s) => s.loadAvatarUrl)
+  const pickAvatarImage = useAppStore((s) => s.pickAvatarImage)
+  const uploadAvatar = useAppStore((s) => s.uploadAvatar)
+  const deleteAvatar = useAppStore((s) => s.deleteAvatar)
+  const generateAvatar = useAppStore((s) => s.generateAvatar)
+  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
+
+  const cachedDaemonUrl = avatarHash ? avatarBlobUrlsByHash[avatarHash] : undefined
+  const [dataUrl, setDataUrl] = useState<string | undefined>(currentAvatar?.dataUrl ?? cachedDaemonUrl)
   const [shape, setShape] = useState<'rounded' | 'circle'>(currentAvatar?.shape ?? 'rounded')
   const [zoom, setZoom] = useState<number>(currentAvatar?.zoom ?? 1)
+  const [aiPrompt, setAiPrompt] = useState('')
+
+  const target: AvatarTarget =
+    mode === 'group' ? { kind: 'group', group_id: entityId } : { kind: 'bot', bot_id: entityId }
+  const hasImageRoute = Boolean(appSettings.image_generation_route)
+
+  useEffect(() => {
+    if (open && avatarHash && !avatarBlobUrlsByHash[avatarHash]) {
+      void loadAvatarUrl(avatarHash)
+    }
+  }, [open, avatarHash, avatarBlobUrlsByHash, loadAvatarUrl])
+
+  useEffect(() => {
+    if (!dataUrl && cachedDaemonUrl) {
+      setDataUrl(cachedDaemonUrl)
+    }
+  }, [cachedDaemonUrl, dataUrl])
+
+  const handleNativeUpload = async () => {
+    const picked = await pickAvatarImage()
+    if (!picked) return
+    const spec = await uploadAvatar(target, picked.attachment_token, { x: 0, y: 0, size: 1 })
+    if (spec) {
+      const url = await loadAvatarUrl(spec.hash)
+      if (url) {
+        setDataUrl(url)
+        onSave({ dataUrl: url, shape, zoom })
+      }
+    }
+  }
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -63,6 +110,18 @@ export function AvatarSetupDialog({
     reader.readAsDataURL(file)
   }
 
+  const handleGenerateAi = async () => {
+    if (!hasImageRoute) return
+    const spec = await generateAvatar(target, aiPrompt.trim() || `${entityName} minimal geometric avatar`)
+    if (spec) {
+      const url = await loadAvatarUrl(spec.hash)
+      if (url) {
+        setDataUrl(url)
+        onSave({ dataUrl: url, shape, zoom })
+      }
+    }
+  }
+
   const handleApply = () => {
     if (!dataUrl) {
       onSave(null)
@@ -73,7 +132,10 @@ export function AvatarSetupDialog({
     onOpenChange(false)
   }
 
-  const handleReset = () => {
+  const handleReset = async () => {
+    if (avatarHash) {
+      await deleteAvatar(target)
+    }
     setDataUrl(undefined)
     setZoom(1)
     setShape('rounded')
@@ -83,7 +145,7 @@ export function AvatarSetupDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent data-slot="avatar-setup-dialog" className="w-[min(460px,calc(100vw-32px))]">
+      <DialogContent data-slot="avatar-setup-dialog" className="w-[min(480px,calc(100vw-32px))]">
         <DialogHeader>
           <div className="min-w-0 flex-1">
             <DialogTitle>{mode === 'group' ? t('avatar.groupTitle') : t('avatar.botTitle')}</DialogTitle>
@@ -122,15 +184,73 @@ export function AvatarSetupDialog({
           />
 
           <div className="flex flex-wrap items-center justify-center gap-2">
-            <Button size="sm" variant="default" onClick={() => fileRef.current?.click()}>
+            <Button
+              size="sm"
+              variant="default"
+              loading={avatarBusy}
+              data-avatar-upload-btn
+              onClick={() => {
+                if (clientMode === 'tauri') {
+                  void handleNativeUpload()
+                } else {
+                  fileRef.current?.click()
+                }
+              }}
+            >
               <Upload className="size-3.5" />
               {t('avatar.uploadBtn')}
             </Button>
-            {dataUrl && (
-              <Button size="sm" variant="ghost" onClick={handleReset}>
+            {(dataUrl || avatarHash) && (
+              <Button size="sm" variant="ghost" data-avatar-reset-btn onClick={() => void handleReset()}>
                 <RotateCcw className="size-3.5" />
                 {mode === 'group' ? t('avatar.resetMosaic') : t('avatar.resetDefault')}
               </Button>
+            )}
+          </div>
+
+          {/* Dedicated AI Avatar Generation (Fail-Closed when image_generation_route is unset) */}
+          <div
+            data-slot="avatar-ai-gen-section"
+            className="w-full rounded-[var(--r-card)] bg-inset p-3 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+          >
+            <div className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium text-ink">
+              <Sparkles className="size-3.5 text-ink-2" />
+              <span>{t('avatar.aiGenerateTitle')}</span>
+            </div>
+            {hasImageRoute ? (
+              <div className="flex items-center gap-2">
+                <Input
+                  value={aiPrompt}
+                  onChange={(e) => setAiPrompt(e.target.value)}
+                  placeholder={t('avatar.aiPromptPlaceholder')}
+                  aria-label={t('avatar.aiPromptPlaceholder')}
+                  data-avatar-ai-prompt
+                  className="h-7 flex-1 text-[12px]"
+                />
+                <Button
+                  size="xs"
+                  variant="default"
+                  loading={avatarBusy}
+                  data-avatar-ai-generate-btn
+                  onClick={() => void handleGenerateAi()}
+                >
+                  {t('avatar.aiGenerateBtn')}
+                </Button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-3" data-avatar-ai-unconfigured>
+                <span>{t('avatar.aiRouteUnconfiguredHint')}</span>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    onOpenChange(false)
+                    openSettingsOnTab('providers')
+                  }}
+                >
+                  {t('avatar.configureImageRouteBtn')}
+                </Button>
+              </div>
             )}
           </div>
 

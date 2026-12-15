@@ -1,14 +1,19 @@
-// Connectors, MCP Servers & Skills Settings Tab.
-// Strictly routes `CompleteConnectorAuth` through `servicesSlice.connectConnector` (`uses_local_delegate`
-// -> hex_command vs native -> hex_native_command with `credential_receipt_id: null`).
-import { useEffect } from 'react'
+// Connectors, Centralized MCP Multiplexer & Declarative Skills Settings Tab.
+// - CompleteConnectorAuth routed strictly by `plan.uses_local_delegate`
+// - AddMcpServer & CreateSkill ALWAYS route via `hex_native_command` (zero plaintext secrets)
+// - Full MCP lifecycle controls (Start/Stop/Reclaim/Remove) & Skills Catalog relocated from EnginesUsageView.
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Link2, Plug, RefreshCw, Sparkles, Unlink } from 'lucide-react'
-import type { ConnectorKind, ConnectorStatus } from '@hexagon/protocol-ts'
+import { Link2, Plug, Plus, RefreshCw, Sparkles, Trash2, Unlink } from 'lucide-react'
+import type { ConnectorKind, ConnectorStatus, McpServerState, SkillScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatBytes } from '@/lib/formatBytes'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Dot } from '@/components/ui/dot'
+import { Input, Textarea } from '@/components/ui/input'
+import { NativeSelect } from '@/components/ui/native-select'
 
 const AVAILABLE_CONNECTOR_KINDS: { kind: ConnectorKind; label: string; brandKey: string; defaultScopes: string[] }[] = [
   { kind: 'github', label: 'GitHub', brandKey: 'github', defaultScopes: ['repo', 'read:user'] },
@@ -27,6 +32,35 @@ function connectorBadgeVariant(status: ConnectorStatus): 'ok' | 'warn' | 'err' |
   return 'neutral'
 }
 
+function mcpStateMeta(
+  state: McpServerState,
+  t: (k: string) => string,
+): { variant: 'neutral' | 'info' | 'ok' | 'warn' | 'err'; dot: 'off' | 'info' | 'on' | 'warn' | 'err'; label: string } {
+  switch (state.kind) {
+    case 'dormant':
+      return { variant: 'neutral', dot: 'off', label: t('mcp.stateDormant') }
+    case 'starting':
+      return { variant: 'info', dot: 'info', label: t('mcp.stateStarting') }
+    case 'warm':
+      return { variant: 'ok', dot: 'on', label: t('mcp.stateWarm') }
+    case 'draining':
+      return { variant: 'warn', dot: 'warn', label: t('mcp.stateDraining') }
+    case 'tripped':
+      return { variant: 'err', dot: 'err', label: t('mcp.stateTripped') }
+  }
+}
+
+function skillScopeLabel(scope: SkillScope, t: (k: string) => string): string {
+  switch (scope.kind) {
+    case 'global':
+      return t('skills.scopeGlobal')
+    case 'workspace':
+      return t('skills.scopeWorkspace')
+    case 'bot':
+      return t('skills.scopeBot')
+  }
+}
+
 export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 'skills' }) {
   const { t } = useTranslation()
   const connectors = useAppStore((s) => s.connectors)
@@ -35,53 +69,289 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   const connectConnector = useAppStore((s) => s.connectConnector)
   const disconnectConnector = useAppStore((s) => s.disconnectConnector)
   const mcpServers = useAppStore((s) => s.mcpServers)
+  const mcpControllingId = useAppStore((s) => s.mcpControllingId)
+  const controlMcpServer = useAppStore((s) => s.controlMcpServer)
+  const addMcpServer = useAppStore((s) => s.addMcpServer)
+  const removeMcpServer = useAppStore((s) => s.removeMcpServer)
   const skillManifests = useAppStore((s) => s.skillManifests)
+  const createSkill = useAppStore((s) => s.createSkill)
   const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
   const refreshSkills = useAppStore((s) => s.refreshSkills)
 
+  // Add MCP form state (key-name-only env_keys + secret_refs; zero plaintext secrets)
+  const [showAddMcp, setShowAddMcp] = useState(false)
+  const [mcpName, setMcpName] = useState('')
+  const [mcpTransportKind, setMcpTransportKind] = useState<'stdio' | 'streamable_http'>('stdio')
+  const [mcpCommand, setMcpCommand] = useState('')
+  const [mcpArgs, setMcpArgs] = useState('')
+  const [mcpEnvKeys, setMcpEnvKeys] = useState('')
+  const [mcpEndpoint, setMcpEndpoint] = useState('')
+  const [mcpAdding, setMcpAdding] = useState(false)
+
+  // Create Skill form state (forbids ':' in name & blank body)
+  const [showCreateSkill, setShowCreateSkill] = useState(false)
+  const [skillName, setSkillName] = useState('')
+  const [skillTrigger, setSkillTrigger] = useState('')
+  const [skillBody, setSkillBody] = useState('')
+  const [skillCreating, setSkillCreating] = useState(false)
+
   useEffect(() => {
-    void refreshConnectors()
-  }, [refreshConnectors])
+    if (mode === 'connectors') void refreshConnectors()
+    if (mode === 'mcp') void refreshMcpServers(null)
+    if (mode === 'skills') void refreshSkills(null, null)
+  }, [mode, refreshConnectors, refreshMcpServers, refreshSkills])
+
+  const handleAddMcp = async () => {
+    if (!mcpName.trim()) return
+    const transport =
+      mcpTransportKind === 'stdio'
+        ? {
+            kind: 'stdio' as const,
+            command: mcpCommand.trim(),
+            args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/) : [],
+            env_keys: mcpEnvKeys
+              .split(',')
+              .map((k) => k.trim())
+              .filter(Boolean),
+          }
+        : {
+            kind: 'streamable_http' as const,
+            endpoint_url: mcpEndpoint.trim(),
+          }
+    setMcpAdding(true)
+    try {
+      const added = await addMcpServer({ name: mcpName.trim(), transport })
+      if (added) {
+        setShowAddMcp(false)
+        setMcpName('')
+        setMcpCommand('')
+        setMcpArgs('')
+        setMcpEnvKeys('')
+        setMcpEndpoint('')
+      }
+    } finally {
+      setMcpAdding(false)
+    }
+  }
+
+  const handleCreateSkill = async () => {
+    setSkillCreating(true)
+    try {
+      const created = await createSkill({
+        name: skillName,
+        trigger_description: skillTrigger,
+        scope: { kind: 'global' },
+        body_markdown: skillBody,
+      })
+      if (created) {
+        setShowCreateSkill(false)
+        setSkillName('')
+        setSkillTrigger('')
+        setSkillBody('')
+      }
+    } finally {
+      setSkillCreating(false)
+    }
+  }
 
   if (mode === 'mcp') {
     return (
       <div className="flex min-w-0 flex-col gap-3" data-slot="settings-mcp-tab">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Plug className="size-4 text-ink-2" />
             <h3 className="text-[13px] font-semibold text-ink">
               {t('settings.mcpTitle', { count: mcpServers.length })}
             </h3>
           </div>
-          <Button size="xs" variant="ghost" onClick={() => void refreshMcpServers(null)}>
-            <RefreshCw className="size-3" />
-            {t('common.refresh')}
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="default"
+              data-mcp-open-add-btn
+              onClick={() => setShowAddMcp((v) => !v)}
+            >
+              <Plus className="size-3" />
+              {t('mcp.addServerBtn')}
+            </Button>
+            <Button size="xs" variant="ghost" data-mcp-refresh-btn onClick={() => void refreshMcpServers(null)}>
+              <RefreshCw className="size-3" />
+              {t('common.refresh')}
+            </Button>
+          </div>
         </div>
+
+        {showAddMcp && (
+          <div
+            data-slot="mcp-add-form"
+            className="flex flex-col gap-2 rounded-[var(--r-card)] bg-inset p-3 ring-1 ring-line"
+          >
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <Input
+                value={mcpName}
+                onChange={(e) => setMcpName(e.target.value)}
+                placeholder={t('mcp.namePlaceholder')}
+                aria-label={t('mcp.namePlaceholder')}
+                data-mcp-name-input
+                className="h-8 text-[12px]"
+              />
+              <NativeSelect
+                aria-label={t('mcp.transportLabel')}
+                value={mcpTransportKind}
+                onChange={(e) => setMcpTransportKind(e.target.value as 'stdio' | 'streamable_http')}
+                className="h-8 text-[12px]"
+              >
+                <option value="stdio">stdio</option>
+                <option value="streamable_http">streamable_http</option>
+              </NativeSelect>
+            </div>
+            {mcpTransportKind === 'stdio' ? (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <Input
+                  value={mcpCommand}
+                  onChange={(e) => setMcpCommand(e.target.value)}
+                  placeholder={t('mcp.commandPlaceholder')}
+                  data-mcp-command-input
+                  className="h-8 font-mono text-[12px]"
+                />
+                <Input
+                  value={mcpArgs}
+                  onChange={(e) => setMcpArgs(e.target.value)}
+                  placeholder={t('mcp.argsPlaceholder')}
+                  data-mcp-args-input
+                  className="h-8 font-mono text-[12px]"
+                />
+                <Input
+                  value={mcpEnvKeys}
+                  onChange={(e) => setMcpEnvKeys(e.target.value)}
+                  placeholder={t('mcp.envKeysPlaceholder')}
+                  data-mcp-envkeys-input
+                  className="h-8 font-mono text-[12px]"
+                />
+              </div>
+            ) : (
+              <Input
+                value={mcpEndpoint}
+                onChange={(e) => setMcpEndpoint(e.target.value)}
+                placeholder={t('mcp.endpointPlaceholder')}
+                data-mcp-endpoint-input
+                className="h-8 font-mono text-[12px]"
+              />
+            )}
+            <div className="flex justify-end gap-1.5">
+              <Button size="xs" variant="ghost" onClick={() => setShowAddMcp(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                size="xs"
+                variant="primary"
+                loading={mcpAdding}
+                disabled={
+                  !mcpName.trim() ||
+                  (mcpTransportKind === 'stdio' ? !mcpCommand.trim() : !mcpEndpoint.trim())
+                }
+                data-mcp-submit-add-btn
+                onClick={() => void handleAddMcp()}
+              >
+                {t('mcp.addServerBtn')}
+              </Button>
+            </div>
+          </div>
+        )}
 
         {mcpServers.length === 0 ? (
           <div className="rounded-[var(--r-card)] bg-inset px-3 py-5 text-center text-[12px] text-ink-3">
             {t('settings.mcpEmpty')}
           </div>
         ) : (
-          <div className="flex flex-col gap-2">
-            {mcpServers.map((srv) => (
-              <div
-                key={srv.server_id}
-                className="flex items-center justify-between gap-3 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-card)]"
-              >
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <ProviderIcon iconKey="mcp" size={20} />
-                  <div className="min-w-0">
-                    <div className="truncate text-[13px] font-medium text-ink">{srv.name}</div>
-                    <div className="truncate font-mono text-[11px] text-ink-3">{srv.server_id}</div>
+          <div className="flex flex-col gap-2" data-slot="mcp-server-grid">
+            {mcpServers.map((srv) => {
+              const st = mcpStateMeta(srv.state, t)
+              const busy = mcpControllingId === srv.server_id
+              const idleSecs =
+                srv.scale_to_zero_remaining_ms != null
+                  ? Math.max(0, Math.ceil(srv.scale_to_zero_remaining_ms / 1000))
+                  : null
+              return (
+                <div
+                  key={srv.server_id}
+                  data-mcp-server-card={srv.server_id}
+                  data-mcp-state={srv.state.kind}
+                  className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-card)]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <ProviderIcon iconKey="mcp" size={20} />
+                      <span className="truncate text-[13px] font-medium text-ink">{srv.name}</span>
+                    </div>
+                    <Badge variant={st.variant} data-mcp-status-badge={srv.state.kind}>
+                      <Dot tone={st.dot} pulse={srv.state.kind === 'starting' || srv.state.kind === 'draining'} />
+                      {st.label}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-2">
+                    <Badge variant="line" data-mcp-tool-count>
+                      {srv.cached_tool_count === 1
+                        ? t('mcp.cachedToolsOne', { count: srv.cached_tool_count })
+                        : t('mcp.cachedTools', { count: srv.cached_tool_count })}
+                    </Badge>
+                    <span className="font-mono tabular-nums" data-mcp-rss>
+                      {t('mcp.rssMemory', {
+                        used: formatBytes(srv.observed_rss_bytes),
+                        max: formatBytes(srv.max_rss_bytes),
+                      })}
+                    </span>
+                    {idleSecs != null && (
+                      <span className="font-mono text-ink-3 tabular-nums" data-mcp-idle-countdown>
+                        {t('mcp.idleCountdown', { seconds: idleSecs })}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant={srv.state.kind === 'dormant' || srv.state.kind === 'tripped' ? 'primary' : 'default'}
+                      loading={busy}
+                      disabled={busy || srv.state.kind === 'warm' || srv.state.kind === 'starting'}
+                      data-mcp-start-btn={srv.server_id}
+                      onClick={() => void controlMcpServer(srv.server_id, { kind: 'wake' })}
+                    >
+                      {t('mcp.actionStart')}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="default"
+                      loading={busy}
+                      disabled={busy || (!srv.enabled && srv.state.kind === 'dormant')}
+                      data-mcp-stop-btn={srv.server_id}
+                      onClick={() => void controlMcpServer(srv.server_id, { kind: 'disable' })}
+                    >
+                      {t('mcp.actionStop')}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      loading={busy}
+                      disabled={busy || srv.state.kind === 'dormant'}
+                      data-mcp-reclaim-btn={srv.server_id}
+                      onClick={() => void controlMcpServer(srv.server_id, { kind: 'reclaim' })}
+                    >
+                      {t('mcp.actionReclaim')}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="ml-auto text-red-ink"
+                      data-mcp-remove-btn={srv.server_id}
+                      onClick={() => void removeMcpServer(srv.server_id)}
+                    >
+                      <Trash2 className="size-3" />
+                      {t('common.delete')}
+                    </Button>
                   </div>
                 </div>
-                <Badge variant={srv.state.kind === 'warm' ? 'ok' : srv.state.kind === 'tripped' ? 'err' : 'neutral'}>
-                  {srv.state.kind}
-                </Badge>
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </div>
@@ -90,41 +360,114 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
 
   if (mode === 'skills') {
     const manifests = skillManifests
+    const hasWorkspaceSkills = manifests.some((sk) => sk.scope.kind === 'workspace')
     return (
       <div className="flex min-w-0 flex-col gap-3" data-slot="settings-skills-tab">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Sparkles className="size-4 text-ink-2" />
             <h3 className="text-[13px] font-semibold text-ink">
               {t('settings.skillsTitle', { count: manifests.length })}
             </h3>
           </div>
-          <Button size="xs" variant="ghost" onClick={() => void refreshSkills()}>
-            <RefreshCw className="size-3" />
-            {t('common.refresh')}
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="default"
+              data-skills-open-create-btn
+              onClick={() => setShowCreateSkill((v) => !v)}
+            >
+              <Plus className="size-3" />
+              {t('skills.createBtn')}
+            </Button>
+            <Button size="xs" variant="ghost" onClick={() => void refreshSkills(null, null)}>
+              <RefreshCw className="size-3" />
+              {t('common.refresh')}
+            </Button>
+          </div>
         </div>
 
-        {manifests.length === 0 ? (
-          <div className="rounded-[var(--r-card)] bg-inset px-3 py-5 text-center text-[12px] text-ink-3">
-            {t('settings.skillsEmpty')}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            {manifests.map((sk) => (
-              <div
-                key={`${sk.scope.kind}:${sk.name}`}
-                className="flex flex-col gap-1 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-card)]"
+        {showCreateSkill && (
+          <div
+            data-slot="skill-create-form"
+            className="flex flex-col gap-2 rounded-[var(--r-card)] bg-inset p-3 ring-1 ring-line"
+          >
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <Input
+                value={skillName}
+                onChange={(e) => setSkillName(e.target.value)}
+                placeholder={t('skills.namePlaceholder')}
+                aria-label={t('skills.namePlaceholder')}
+                data-skill-name-input
+                className="h-8 font-mono text-[12px]"
+              />
+              <Input
+                value={skillTrigger}
+                onChange={(e) => setSkillTrigger(e.target.value)}
+                placeholder={t('skills.triggerPlaceholder')}
+                aria-label={t('skills.triggerPlaceholder')}
+                data-skill-trigger-input
+                className="h-8 text-[12px]"
+              />
+            </div>
+            <Textarea
+              rows={3}
+              value={skillBody}
+              onChange={(e) => setSkillBody(e.target.value)}
+              placeholder={t('skills.bodyPlaceholder')}
+              aria-label={t('skills.bodyPlaceholder')}
+              data-skill-body-input
+              className="font-mono text-[12px]"
+            />
+            <div className="flex justify-end gap-1.5">
+              <Button size="xs" variant="ghost" onClick={() => setShowCreateSkill(false)}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                size="xs"
+                variant="primary"
+                loading={skillCreating}
+                disabled={!skillName.trim() || skillName.includes(':') || !skillBody.trim()}
+                data-skill-submit-create-btn
+                onClick={() => void handleCreateSkill()}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-[12.5px] font-medium text-ink">{sk.name}</span>
-                  <Badge variant="neutral">{sk.scope.kind}</Badge>
-                </div>
-                <p className="line-clamp-2 text-[11.5px] text-ink-2">{sk.trigger_description}</p>
-              </div>
-            ))}
+                {t('skills.createBtn')}
+              </Button>
+            </div>
           </div>
         )}
+
+        <div data-slot="skills-catalog-card" className="flex flex-col gap-2">
+          {manifests.length === 0 ? (
+            <div className="rounded-[var(--r-card)] bg-inset px-3 py-5 text-center text-[12px] text-ink-3">
+              {t('settings.skillsEmpty')}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" data-slot="skills-catalog-list">
+              {manifests.map((sk) => (
+                <div
+                  key={`${sk.scope.kind}:${sk.name}:${sk.content_digest}`}
+                  data-skill-manifest={sk.name}
+                  className="flex flex-col gap-1 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-card)]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-[12.5px] font-medium text-ink">{sk.name}</span>
+                    <div className="flex items-center gap-1">
+                      {sk.slash_command && <Badge variant="info">{sk.slash_command.command}</Badge>}
+                      <Badge variant="line">{skillScopeLabel(sk.scope, t)}</Badge>
+                    </div>
+                  </div>
+                  <p className="line-clamp-2 text-[11.5px] text-ink-2">{sk.trigger_description}</p>
+                </div>
+              ))}
+            </div>
+          )}
+          {(manifests.length === 0 || !hasWorkspaceSkills) && (
+            <p data-skills-workspace-rebind-hint className="text-[11.5px] text-ink-3">
+              {t('skills.workspaceReselectHint')}
+            </p>
+          )}
+        </div>
       </div>
     )
   }
@@ -164,9 +507,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                     <span className="truncate text-[12.5px] font-medium text-ink">
                       {existing?.display_name ?? item.label}
                     </span>
-                    {existing && (
-                      <Badge variant={connectorBadgeVariant(existing.status)}>{existing.status}</Badge>
-                    )}
+                    {existing && <Badge variant={connectorBadgeVariant(existing.status)}>{existing.status}</Badge>}
                   </div>
                   <div className="truncate text-[11px] text-ink-3">
                     {existing?.account_display ?? t('connectors.notConnected')}

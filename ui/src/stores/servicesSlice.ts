@@ -1,6 +1,6 @@
 // Services, Connectors, Quotas, Keep Awake, Backend Updates, CLI & Model Selection Slice (<= 360 lines).
 import i18n from '@/i18n'
-import { normalizeProtocolError } from '@/transport'
+import { normalizeProtocolError, shouldRouteTestServiceNative } from '@/transport'
 import { nextW3CommandId } from './storage'
 import type { ServicesSlice, W3Slice, W3SliceHost } from './w3Types'
 
@@ -170,13 +170,26 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     },
 
     testService: async (serviceOrDraftId, mode = 'catalog', modelId = null) => {
+      const client = get().client
+      const req = {
+        op: 'test_service' as const,
+        service_or_draft_id: serviceOrDraftId,
+        mode,
+        model_id: modelId,
+      }
       try {
-        const res = await get().client.command({
-          op: 'test_service',
-          service_or_draft_id: serviceOrDraftId,
-          mode,
-          model_id: modelId,
-        })
+        // §七 + backend alignment: `minimal_generation` MUST route strictly via `client.nativeCommand`
+        // (NEVER silently fall back/downgrade to `client.command` or `catalog` on error/cancellation).
+        // `catalog` stays strictly on `client.command`.
+        let res
+        if (shouldRouteTestServiceNative(mode)) {
+          if (!client.nativeCommand) {
+            throw new Error('Native command channel unavailable for MinimalGeneration verification')
+          }
+          res = await client.nativeCommand(req)
+        } else {
+          res = await client.command(req)
+        }
         if (res.op === 'service_tested') {
           await get().refreshServices()
           return res.result

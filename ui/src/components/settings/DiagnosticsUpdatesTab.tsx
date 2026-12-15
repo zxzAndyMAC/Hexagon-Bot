@@ -240,11 +240,11 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
           </div>
         )}
 
-        {/* Last Exported Redacted Bundle Path */}
+        {/* Last Exported Redacted Bundle Path (D37 neutral surface) */}
         {lastExport && lastExport.bytes > 0 && (
           <div
             data-slot="debug-last-export"
-            className="flex flex-wrap items-center gap-2 rounded-[var(--r-sm)] bg-green-tint px-3 py-2 text-[12px] text-green-ink"
+            className="flex flex-wrap items-center gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink shadow-[inset_0_0_0_1px_var(--line-soft)]"
           >
             <Badge variant="ok">
               {lastExport.redacted ? t('debugLogs.redactedBadge') : t('debugLogs.unredactedBadge')}

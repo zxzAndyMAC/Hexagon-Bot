@@ -95,6 +95,7 @@ afterEach(async () => {
     browserAnnotateMode: false,
     commandPaletteOpen: false,
     settingsOpen: false,
+    settingsActiveTab: 'diagnostics',
     sidebarCollapsed: false,
     hostAlert: null,
     lastCuaStopAck: null,
@@ -1200,17 +1201,15 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
       model_id: 'claude-opus-4-1',
     })
 
-    // Attach menu -> Bind working directory must hand off directly to workspace-popover without flash-closing after FocusScope's setTimeout(0)
+    // W32A direct + picker (no intermediate attach-popover); workspace capsule opens workspace-popover directly
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-composer-attach-btn]')!.click()
     })
-    const attachPop = document.querySelector('[data-slot="attach-popover"]')!
-    expect(attachPop).not.toBeNull()
+    expect(document.querySelector('[data-slot="attach-popover"]')).toBeNull()
     await act(async () => {
-      attachPop.querySelector<HTMLButtonElement>('[data-attach-bind-dir]')!.click()
+      el.querySelector<HTMLButtonElement>('[data-workspace-capsule]')!.click()
     })
     await flush()
-    expect(document.querySelector('[data-slot="attach-popover"]')).toBeNull()
     expect(document.querySelector('[data-slot="workspace-popover"]')).not.toBeNull()
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-workspace-capsule]')!.click()
@@ -2205,14 +2204,15 @@ describe('W15-W2A-UI (Wave 1.5 + Wave 2A · 5 Super-Subsystems Behavioral Covera
     const el = await mountApp()
     const cmdSpy = vi.spyOn(demo, 'command')
 
-    // View 3: MCP Multiplexer secondary section
+    // Settings -> MCP tab (relocated from EnginesUsageView in W32A)
     await act(async () => {
-      useAppStore.getState().setActiveView('usage')
+      useAppStore.getState().openSettingsOnTab('mcp')
     })
     await flush()
 
-    const mcpSection = el.querySelector('[data-slot="mcp-skills-section"]')!
+    const mcpSection = document.querySelector('[data-slot="settings-mcp-tab"]')!
     expect(mcpSection).not.toBeNull()
+    expect(el.querySelector('[data-slot="mcp-skills-section"]')).toBeNull()
 
     // All 5 states rendered with localized human labels (ZERO raw Dormant/Starting/Warm/Draining/Tripped enum strings)
     expect(mcpSection.querySelector('[data-mcp-status-badge="dormant"]')!.textContent).toContain('Standby (0 RAM)')
@@ -2250,12 +2250,18 @@ describe('W15-W2A-UI (Wave 1.5 + Wave 2A · 5 Super-Subsystems Behavioral Covera
     await flush()
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'control_mcp_server' && c.server_id === 'mcp-github' && c.action.kind === 'disable')).toBe(true)
 
-    // Global Skills catalog rendered in View 3
-    expect(mcpSection.querySelector('[data-skill-manifest="code-review"]')).not.toBeNull()
-    expect(mcpSection.querySelector('[data-skill-manifest="tdd-guard"]')).not.toBeNull()
-
-    // View 2: Bot detail keeps strictly 3 flat cards + lightweight toggleable Bot Skills strip
+    // Global Skills catalog rendered in Settings -> Skills tab
     await act(async () => {
+      useAppStore.getState().openSettingsOnTab('skills')
+    })
+    await flush()
+    const skillsSection = document.querySelector('[data-slot="settings-skills-tab"]')!
+    expect(skillsSection.querySelector('[data-skill-manifest="code-review"]')).not.toBeNull()
+    expect(skillsSection.querySelector('[data-skill-manifest="tdd-guard"]')).not.toBeNull()
+
+    // Close Settings and verify View 2: Bot detail keeps strictly 3 flat cards + lightweight toggleable Bot Skills strip
+    await act(async () => {
+      useAppStore.setState({ settingsOpen: false })
       useAppStore.getState().setActiveView('bots')
     })
     await flush()
@@ -2577,18 +2583,10 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
 
   it('Defect 2 (37-hook.png): workspace-popover and overlays use 100% opaque solid surface without fade translucency and lift Radix popper z-index', async () => {
     const el = await mountApp()
-    await act(async () => {
-      el.querySelector<HTMLButtonElement>('[data-composer-attach-btn]')!.click()
-    })
-    await flush()
-    const attachPopover = document.querySelector<HTMLElement>('[data-slot="attach-popover"]')!
-    expect(attachPopover).not.toBeNull()
-    expect(attachPopover.className).toContain('bg-surface')
-    expect(attachPopover.className).toContain('opacity-100')
-    expect(attachPopover.className).not.toContain('fade-in-0')
+    expect(document.querySelector('[data-slot="attach-popover"]')).toBeNull()
 
     await act(async () => {
-      attachPopover.querySelector<HTMLButtonElement>('[data-attach-bind-dir]')!.click()
+      el.querySelector<HTMLButtonElement>('[data-workspace-capsule]')!.click()
     })
     await flush()
 
@@ -3250,17 +3248,21 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
       expect(hintEl!.className).not.toMatch(/\b(text-err|text-warn|bg-err|bg-warn|text-red)\b/)
     }
 
-    // 1. Empty skillManifests ([]) -> both views show neutral muted hint
+    // 1. Empty skillManifests ([]) -> Settings -> Skills tab AND BotsGroupsView show neutral muted hint
+    await act(async () => {
+      useAppStore.getState().openSettingsOnTab('skills')
+    })
+    await flush()
     await act(async () => {
       useAppStore.setState({ skillManifests: [], toasts: [] })
-      useAppStore.getState().setActiveView('usage')
     })
     await flush()
     assertNeutralHint(
-      el.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
+      document.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
     )
 
     await act(async () => {
+      useAppStore.setState({ settingsOpen: false })
       useAppStore.getState().setActiveView('bots')
     })
     await flush()
@@ -3271,18 +3273,22 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
 
     // 2. Global-only skillManifests -> both views render global skill AND neutral muted hint
     await act(async () => {
+      useAppStore.getState().openSettingsOnTab('skills')
+    })
+    await flush()
+    await act(async () => {
       useAppStore.setState({ skillManifests: [globalSkill], toasts: [] })
-      useAppStore.getState().setActiveView('usage')
     })
     await flush()
     expect(
-      el.querySelector('[data-slot="skills-catalog-card"] [data-skill-manifest="global-lint"]'),
+      document.querySelector('[data-slot="skills-catalog-card"] [data-skill-manifest="global-lint"]'),
     ).not.toBeNull()
     assertNeutralHint(
-      el.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
+      document.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
     )
 
     await act(async () => {
+      useAppStore.setState({ settingsOpen: false })
       useAppStore.getState().setActiveView('bots')
     })
     await flush()
@@ -3296,18 +3302,22 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
 
     // 3. Workspace-scoped skill present -> both views hide the hint
     await act(async () => {
+      useAppStore.getState().openSettingsOnTab('skills')
+    })
+    await flush()
+    await act(async () => {
       useAppStore.setState({ skillManifests: [globalSkill, workspaceSkill], toasts: [] })
-      useAppStore.getState().setActiveView('usage')
     })
     await flush()
     expect(
-      el.querySelector('[data-slot="skills-catalog-card"] [data-skill-manifest="workspace-deploy"]'),
+      document.querySelector('[data-slot="skills-catalog-card"] [data-skill-manifest="workspace-deploy"]'),
     ).not.toBeNull()
     expect(
-      el.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
+      document.querySelector('[data-slot="skills-catalog-card"] [data-skills-workspace-rebind-hint]'),
     ).toBeNull()
 
     await act(async () => {
+      useAppStore.setState({ settingsOpen: false })
       useAppStore.getState().setActiveView('bots')
     })
     await flush()

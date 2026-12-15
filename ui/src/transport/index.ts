@@ -1,4 +1,5 @@
 export * from './client'
+export * from './nativeCommandRouting'
 export * from './tauriTransport'
 export * from './demoTransport'
 

@@ -1,4 +1,7 @@
-// Thin Wave 3 store slice composer combining high-cohesion domain slices (D40).
+// Thin Wave 3 / 3.2A / D41 / D42 store slice composer combining high-cohesion domain slices (D40).
+import { createAppSettingsSlice } from './stores/appSettingsSlice'
+import { createComposerQueueSlice } from './stores/composerQueueSlice'
+import { createMediaAssetsSlice } from './stores/mediaAssetsSlice'
 import { createProjectsNeedsYouSlice } from './stores/projectsNeedsYouSlice'
 import { createServicesSlice } from './stores/servicesSlice'
 import { createUiPrefsSlice } from './stores/uiPrefsSlice'
@@ -6,12 +9,17 @@ import { createWorkbenchSlice } from './stores/workbenchSlice'
 import type { W3Slice, W3SliceHost } from './stores/w3Types'
 
 export type {
+  AppSettingsSlice,
+  ComposerQueueSlice,
   EnginesFilterKey,
   EnginesSubTab,
   EnginesViewMode,
   GroupReplyTarget,
   LocalGroupTask,
+  MediaAssetsSlice,
+  NotificationPrefs,
   PermissionMode,
+  QueuedComposerMessage,
   SessionSortMode,
   SettingsTab,
   VoiceConfig,
@@ -30,22 +38,37 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
     ...createProjectsNeedsYouSlice(set, get),
     ...createWorkbenchSlice(set, get),
     ...createUiPrefsSlice(set, get),
+    ...createAppSettingsSlice(set, get),
+    ...createMediaAssetsSlice(set, get),
+    ...createComposerQueueSlice(set, get),
 
     refreshW3Core: async () => {
       const client = get().client
-      const [projRes, presetRes, svcRes, connRes, nyRes, quotaRes, awakeRes, updRes, suggRes, cliRes] =
-        await Promise.all([
-          client.query({ op: 'list_projects', include_archived: false }).catch(() => null),
-          client.query({ op: 'list_provider_presets' }).catch(() => null),
-          client.query({ op: 'list_services' }).catch(() => null),
-          client.query({ op: 'list_connectors' }).catch(() => null),
-          client.query({ op: 'list_needs_you', workspace_scope_id: null, include_resolved: false }).catch(() => null),
-          client.query({ op: 'get_quota_windows', backend_id: null }).catch(() => null),
-          client.query({ op: 'get_keep_awake' }).catch(() => null),
-          client.query({ op: 'check_backend_update', backend_id: null }).catch(() => null),
-          client.query({ op: 'list_look_around_suggestions', bot_id: null, include_resolved: false }).catch(() => null),
-          client.cliStatus ? client.cliStatus().catch(() => null) : Promise.resolve(null),
-        ])
+      const [
+        projRes,
+        presetRes,
+        svcRes,
+        connRes,
+        nyRes,
+        quotaRes,
+        awakeRes,
+        updRes,
+        suggRes,
+        cliRes,
+        appSettingsRes,
+      ] = await Promise.all([
+        client.query({ op: 'list_projects', include_archived: false }).catch(() => null),
+        client.query({ op: 'list_provider_presets' }).catch(() => null),
+        client.query({ op: 'list_services' }).catch(() => null),
+        client.query({ op: 'list_connectors' }).catch(() => null),
+        client.query({ op: 'list_needs_you', workspace_scope_id: null, include_resolved: false }).catch(() => null),
+        client.query({ op: 'get_quota_windows', backend_id: null }).catch(() => null),
+        client.query({ op: 'get_keep_awake' }).catch(() => null),
+        client.query({ op: 'check_backend_update', backend_id: null }).catch(() => null),
+        client.query({ op: 'list_look_around_suggestions', bot_id: null, include_resolved: false }).catch(() => null),
+        client.cliStatus ? client.cliStatus().catch(() => null) : Promise.resolve(null),
+        client.query({ op: 'get_app_settings' }).catch(() => null),
+      ])
       if (get().client !== client) return
       set({
         projects: projRes && projRes.op === 'project_list' ? projRes.projects : get().projects,
@@ -60,6 +83,14 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         lookAroundSuggestions:
           suggRes && suggRes.op === 'look_around_suggestion_list' ? suggRes.suggestions : get().lookAroundSuggestions,
         cliStatus: cliRes ? cliRes.status : get().cliStatus,
+        appSettings:
+          appSettingsRes && appSettingsRes.op === 'app_settings' ? appSettingsRes.settings : get().appSettings,
+        appSettingsLoaded:
+          appSettingsRes && appSettingsRes.op === 'app_settings' ? true : get().appSettingsLoaded,
+        autonomyLevel:
+          appSettingsRes && appSettingsRes.op === 'app_settings' && appSettingsRes.settings.default_autonomy_tier
+            ? appSettingsRes.settings.default_autonomy_tier
+            : get().autonomyLevel,
       } as Partial<T>)
     },
   }

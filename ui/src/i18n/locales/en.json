@@ -351,7 +351,9 @@
     "newBotAndAdd": "New Bot & Add",
     "newBotDefaultName": "Agent {{index}}",
     "removeMemberAria": "Remove {{name}}",
-    "searchAddMemberPlaceholder": "Search Bots to add…"
+    "searchAddMemberPlaceholder": "Search Bots to add…",
+    "memoryDedupeButton": "Deduplicate",
+    "memoryDedupedToast": "Removed {{count}} duplicate memory entries"
   },
   "engines": {
     "sectionBackends": "Engine Probe & Onboarding",
@@ -577,7 +579,34 @@
     "mcpTitle": "MCP Servers ({{count}})",
     "mcpEmpty": "No MCP servers registered yet.",
     "skillsTitle": "Skills Catalog ({{count}})",
-    "skillsEmpty": "No declarative Skills discovered yet."
+    "skillsEmpty": "No declarative Skills discovered yet.",
+    "antiPoisoningGuard": "Anti-poisoning workspace guard",
+    "closeToTray": "Keep running in menu bar on close",
+    "dailyHardCapUsd": "Daily hard cap (USD)",
+    "dailyWarnUsd": "Daily soft warning (USD)",
+    "desktopBehaviorTitle": "Desktop Behavior & External Tools",
+    "externalAuto": "System default",
+    "groupLoopBreaker": "Group chat loop breaker",
+    "guardrailsDesc": "Exact micro-USD spend caps and per-turn step limits. Loosening caps requires host confirmation.",
+    "guardrailsInvalidSteps": "Max tool steps per turn must be an integer between 1 and 200",
+    "guardrailsInvalidUsd": "Enter a valid non-negative USD amount (up to 6 decimals) or leave blank for unlimited",
+    "guardrailsTitle": "Spend & Loop Guardrails",
+    "hookSha256Verify": "Require SHA-256 verification for Git hooks",
+    "launchAtLogin": "Launch at login",
+    "maxToolSteps": "Max tool steps / turn (1–200)",
+    "monthlyHardCapUsd": "Monthly hard cap (USD)",
+    "preferredEditor": "External editor",
+    "preferredTerminal": "External terminal",
+    "saveGuardrailsBtn": "Save Guardrails",
+    "savedToast": "Settings saved",
+    "sendKeyCmdEnter": "⌘Enter / Ctrl+Enter to send",
+    "sendKeyCmdEnterDesc": "Enter inserts a newline; Mod+Enter sends",
+    "sendKeyEnter": "Enter to send",
+    "sendKeyEnterDesc": "Enter sends; Shift+Enter inserts a newline",
+    "sendKeyTitle": "Composer Send Shortcut",
+    "shortcutsTitle": "Keyboard Shortcuts",
+    "tabPermissions": "Permissions & Privacy",
+    "unlimitedPlaceholder": "Unlimited"
   },
   "debugLogs": {
     "title": "Debug Logging",
@@ -682,7 +711,16 @@
     "actionReclaim": "Reclaim",
     "actionDoneToast": "Updated MCP server {{name}}",
     "empty": "No MCP servers configured",
-    "cachedToolsOne": "{{count}} cached tool"
+    "cachedToolsOne": "{{count}} cached tool",
+    "addServerBtn": "Add MCP Server",
+    "addedToast": "Added MCP server {{name}}",
+    "argsPlaceholder": "Args (space-separated)",
+    "commandPlaceholder": "Command (e.g. npx)",
+    "endpointPlaceholder": "https://mcp.example.com/sse",
+    "envKeysPlaceholder": "Env key names (comma-separated)",
+    "namePlaceholder": "Server name",
+    "removedToast": "MCP server removed",
+    "transportLabel": "Transport"
   },
   "skills": {
     "sectionTitle": "Registered Skills",
@@ -695,7 +733,13 @@
     "boundToast": "Attached skill {{name}}",
     "unboundToast": "Detached skill {{name}}",
     "empty": "No skills discovered yet",
-    "workspaceReselectHint": "If workspace skills are missing, re-select the working folder and refresh"
+    "workspaceReselectHint": "If workspace skills are missing, re-select the working folder and refresh",
+    "bodyPlaceholder": "Skill instructions in Markdown…",
+    "createBtn": "Create Skill",
+    "createInvalid": "Skill name cannot contain ':' and instructions cannot be blank",
+    "createdToast": "Created skill {{name}}",
+    "namePlaceholder": "skill-name (no ':')",
+    "triggerPlaceholder": "When should this skill trigger?"
   },
   "pty": {
     "title": "Managed Terminal",
@@ -799,7 +843,11 @@
     "skippedNotice": "Skipped {{count}} item(s) (duplicate, empty, or over size limit)",
     "truncatedLabel": "truncated at 500",
     "uploadFiles": "Upload files…",
-    "uploadFolder": "Upload folder…"
+    "uploadFolder": "Upload folder…",
+    "directPickTooltip": "Attach files (≤10 MiB docs, ≤20 MiB images; Shift+click for folder)",
+    "rejectedSingle": "Attachment skipped ({{code}})",
+    "sessionRequired": "Select or create a session before attaching files",
+    "stagingInProgress": "Staging attachments…"
   },
   "autonomy": {
     "title": "Autonomy Level",
@@ -827,7 +875,14 @@
     "zoomLabel": "Zoom",
     "resetDefault": "Restore default",
     "resetMosaic": "Restore 2×2 Mosaic",
-    "saved": "Avatar updated"
+    "saved": "Avatar updated",
+    "aiGenerateBtn": "Generate",
+    "aiGenerateTitle": "AI Avatar Generation",
+    "aiPromptPlaceholder": "Describe the avatar style…",
+    "aiRouteUnconfiguredHint": "No dedicated image generation route is configured yet.",
+    "configureImageRouteBtn": "Configure in Providers",
+    "deletedToast": "Avatar removed",
+    "generatedToast": "AI avatar generated"
   },
   "connectors": {
     "title": "Connectors",
@@ -842,7 +897,16 @@
     "title": "Context Window",
     "awaitingSample": "Token occupancy will appear once the engine reports a live sample.",
     "compactAction": "Compact context (/compact)",
-    "compactTooltip": "Compact conversation context"
+    "compactTooltip": "Compact conversation context",
+    "autoCompactThreshold": "Auto-compact threshold",
+    "focusHintPlaceholder": "Optional focus hint for compact / handoff…",
+    "handoffAction": "Handoff to new session",
+    "handoffToast": "Handed off to {{title}}",
+    "segConversation": "Conversation",
+    "segMcpSchemas": "MCP schemas",
+    "segMemory": "Memory",
+    "segOutputReserve": "Output reserve",
+    "segSystemRules": "System & rules"
   },
   "ctx": {
     "openInIde": "Open in Right IDE",
@@ -897,7 +961,12 @@
     "selectFileHint": "Select a file from the tree or click any file chip in chat.",
     "unboundHint": "Bind a workspace folder to browse and edit project files here.",
     "hideTree": "Hide file tree",
-    "showTree": "Show file tree"
+    "showTree": "Show file tree",
+    "desktopOnlyAction": "Available in the desktop app",
+    "openWith": "Open With",
+    "openWithDemoToast": "Demo mode: would open {{path}} in configured external editor",
+    "revealDemoToast": "Demo mode: would reveal {{path}} in Finder",
+    "revealInFinder": "Reveal in Finder"
   },
   "keepAwake": {
     "title": "Keep Awake",
@@ -993,7 +1062,12 @@
     "cat_china": "China",
     "cat_aggregator": "Gateways",
     "cat_cloud": "Cloud",
-    "cat_local": "Local"
+    "cat_local": "Local",
+    "imageRouteActive": "Image Gen Active",
+    "imageRouteUpdated": "Image generation route updated",
+    "setImageRouteBtn": "Set as Image Route",
+    "statusVerified": "Verified · {{ms}}ms (until {{until}})",
+    "verifyMinimalBtn": "Verify inference (1-token)"
   },
   "quota": {
     "noAuthoritativeSamples": "No live quota windows reported yet.",
@@ -1030,7 +1104,14 @@
     "statusIdle": "Idle",
     "unboundProject": "No Workspace",
     "pin": "Pin session",
-    "unpin": "Unpin session"
+    "unpin": "Unpin session",
+    "archive": "Archive session",
+    "includeArchived": "Include archived",
+    "instantBadge": "Instant",
+    "instantTitle": "Instant Session",
+    "newInstant": "New instant session",
+    "rename": "Rename session",
+    "unarchive": "Restore session"
   },
   "voice": {
     "honestStatusTitle": "Speech-to-Text Preferences",
@@ -1082,5 +1163,64 @@
     "descTerminal": "Jump to the interactive PTY terminal drawer.",
     "gitRequiresRepo": "Bind a Git repository workspace to inspect branches and worktrees.",
     "terminalDockHint": "PTY sessions run in the bottom terminal drawer for full width."
+  },
+  "composerQueue": {
+    "editItem": "Edit queued message",
+    "heading": "Queued ({{count}})",
+    "interruptSteer": "Interrupt & Steer",
+    "restoreDraft": "Restore stashed draft",
+    "stashDraft": "Stash draft",
+    "swapStashDraft": "Swap stashed draft"
+  },
+  "permissions": {
+    "kind": {
+      "accessibility": "Accessibility",
+      "automation": "Automation",
+      "camera": "Camera",
+      "microphone": "Microphone",
+      "notifications": "Notifications",
+      "screen_recording": "Screen Recording"
+    },
+    "notifMuteActiveSession": "Mute notifications for \"{{title}}\"",
+    "notifNeedsYou": "Notify on Needs You approvals",
+    "notifPrefsSubtitle": "Control desktop alerts by event type or mute the current session.",
+    "notifPrefsTitle": "Desktop Notifications",
+    "notifTurnCompleted": "Notify when a turn completes",
+    "openSettingsBtn": "Open Settings",
+    "requestBtn": "Request",
+    "shellDirCountLabel": "Discovered PATH directories",
+    "shellPathDesc": "Summary of directories resolved from your login shell (raw environment values are never exposed).",
+    "shellPathTitle": "Login Shell PATH",
+    "shellStatus": {
+      "busy": "Probe busy",
+      "invalid_output": "Invalid output",
+      "loaded": "Loaded",
+      "pending": "Pending",
+      "probe_failed": "Probe failed",
+      "timeout": "Timed out",
+      "unsupported_shell": "Unsupported shell"
+    },
+    "status": {
+      "denied": "Denied",
+      "granted": "Granted",
+      "needs_restart": "Restart required",
+      "not_determined": "Not requested",
+      "unavailable": "Unavailable"
+    },
+    "subtitle": "Inspect macOS privacy permissions and request access on demand.",
+    "title": "System Permissions & Privacy"
+  },
+  "toolCard": {
+    "approveOnceBtn": "Approve once",
+    "approveSessionBtn": "Approve for session",
+    "approvedOnce": "Approved once",
+    "approvedSession": "Approved for session",
+    "exitCode": "exit {{code}}",
+    "exitUnknown": "exit unknown",
+    "matchesCount": "{{count}} matches",
+    "mcpInput": "Input",
+    "mcpOutput": "Output",
+    "rejectBtn": "Reject",
+    "rejected": "Rejected"
   }
 }
