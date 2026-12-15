@@ -2,11 +2,11 @@
 > Cold-start entry: read this file + `.progress/tasks/<id>.md` + its `./contracts/` pointer. Remove (`git rm -r .progress`) before merging into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (`c2cdfbe8` `W32B1-PROTO` atop `0362818e` `W32B-NATIVE-WIRE` / `4720474d` Demo v3.0 / `b045942b` `W32A-DAEMON-P2` / `093d5a49` W2; `main @ 00455b24` untouched)
-- status: W1-W2 + S3.0-S3.1 + W3.2A 12/12 + **Demo v3.0 (`4720474d`)** + **`INT-W32B1-P0` (W3.2B native wire & W3.2B-1 P0 contract lock)**.
-  - **Latest (`INT-W32B1-P0`)**: serial zero-overlap merges **`W32B-NATIVE-WIRE` @ `0362818e`** (`4a3046e0`, 11 `hex-daemon` files, `+1618/-183`, `+9`) + **`W32B1-PROTO` @ `c2cdfbe8`** (`eed6a563`, 22 files across `hex-protocol` 7/`protocol-ts` 2/`hex-desktop` 7/`hex-daemon` 6, `+2359/-29`, `+3` proto / `+2` desktop / `+1` daemon). Verified: `hex-protocol 32`, `hex-desktop 226`+`8/8` real-proc, `hex-daemon 594`, `ui typecheck` 0 errors, `PROTOCOL_VERSION=1`.
+- branch: `zero-base/v2` (`0e53a89a` `W32B1-CORE` atop `1089ecc1`/`c2cdfbe8` `W32B1-PROTO` / `0362818e` `W32B-NATIVE-WIRE` / `4720474d` Demo v3.0 / `b045942b` `W32A-DAEMON-P2`; `main @ 00455b24` untouched)
+- status: W1-W2 + S3.0-S3.1 + W3.2A 12/12 + **Demo v3.0 (`4720474d`)** + `INT-W32B1-P0` + **`INT-W32B1-CORE` (W3.2B-1 core models & invariants)**.
+  - **Latest (`INT-W32B1-CORE`)**: fast-lane pure-core merge **`W32B1-CORE` @ `0e53a89a`** (`e6d9489d`, 6 `hex-core` files, `+2984/-0`, `+15`). Verified: `hex-core 181/181` (58 unit + 89 integration + 34 doc-tests incl. 25 `compile_fail`), 8-crate DAG (`hex-core` 0 workspace deps), `PROTOCOL_VERSION=1`. Prior: `INT-W32B1-P0` (`0362818e` + `c2cdfbe8`, `1,585`).
   - **Demo v3.0 (`4720474d`)**: 7-stage release milestone (`/Volumes/HexagonBuildCache/releases/demo-v3.0`, `Hexagon.app` 41.61 MiB, `.dmg` 13.76 MiB, 4/4 TCC, 7/7 `failures=0`, 1,570 same-commit closure, idle daemon RSS 12.92 MiB).
-  - **Ledger**: W2 (`994`) + S3.0-W3.2A (`+576` -> `1,570`) + `W32B-NATIVE-WIRE` (`+9`) + `W32B1-PROTO` (`+6`: `+3` proto, `+2` desktop, `+1` daemon) = **`1,585` cumulative** (`1,322 Rust + 8 real-process + 255 Vitest`).
+  - **Ledger**: W2 (`994`) + S3.0-W3.2A (`+576` -> `1,570`) + `W32B-NATIVE-WIRE` (`+9`) + `W32B1-PROTO` (`+6`) + `W32B1-CORE` (`+15` `hex-core`) = **`1,600` cumulative** (`1,337 Rust + 8 real-process + 255 Vitest`).
   - **Releases**: Demo `v3.0`/`v2.2`/`v2.1`/`v2` untouched under `/Volumes/HexagonBuildCache/releases/`.
   - **Open**: D25 live `deepseek-flash` 200 & `agy` ACP 0 ok, Codex grace-exit pending; macOS `appRef -25204` + 7 exclusive checks open (`W2B-CUA` default-deny).
 - env: `.cargo/config.toml` (`target-dir=/Volumes/HexagonBuildCache/targets/zero-base-v2`, `jobs=5`, `SCCACHE_SERVER_UDS=/Volumes/HexagonBuildCache/tmp/hex-sccache.sock`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`
@@ -39,6 +39,7 @@
 | W32A-DAEMON-P2 | `b045942b` | `5eb5ec67` | `crates/hex-daemon/**` | 104 files (`+18693/-1376`), `hex-daemon 584` (`+137`; `1,570`, W3.2A 12/12) |
 | W32B-NATIVE-WIRE | `0362818e` | `4a3046e0` | `crates/hex-daemon/**` | 11 files (`+1618/-183`), Claude/Gemini native wire (`hex-daemon +9`, `593`) |
 | W32B1-PROTO | `c2cdfbe8` | `eed6a563` | `hex-protocol`, `protocol-ts`, `hex-desktop`, `hex-daemon` | 22 files (`+2359/-29`), P0 contract lock (`proto 32`, `desktop 226`, `daemon 594`; `1,585`) |
+| W32B1-CORE | `0e53a89a` | `e6d9489d` | `crates/hex-core/**` | 6 files (`+2984/-0`), W3.2B-1 core invariants (`hex-core 181`, `+15`; `1,600`) |
 
 ## ARCHIVED WAVES (W1 / W1.5 / W2)
 - W1 `a3af217f`..`b28a4e29` (`./tasks/w1*.md`), W1-WIRE/SCOPE/Polish `0d396084`..`ffc00fe5`; W1.5 `36ca40d4`..`b6a65780` (`309` daemon); W2 `093d5a49` (Demo v2.2 `994/994`, `211` Vitest, `339` daemon).
