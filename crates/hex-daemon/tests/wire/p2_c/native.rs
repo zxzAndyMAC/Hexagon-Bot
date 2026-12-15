@@ -38,7 +38,7 @@ fn claude_and_gemini_cannot_fall_back_to_another_launcher() -> Test {
         };
         assert!(matches!(
             serve_native(home.path(), [42; 32], &gate, &s, permit, profile),
-            Err(hex_daemon::Error::Rpc(ErrorCode::Unsupported))
+            Err(hex_daemon::Error::Denied)
         ));
     }
     Ok(())

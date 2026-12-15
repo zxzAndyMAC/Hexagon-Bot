@@ -2,6 +2,8 @@
 //! only after the single writer commits their approved endpoint and key reference.
 use super::*;
 mod evidence;
+mod native;
+use crate::platform::Agent;
 use crate::{
     auth::{AuthGate, Session},
     platform::{Protected, SecretStore},
@@ -10,6 +12,8 @@ use hex_agent::{
     Api,
     live::{HttpBinding, Transport},
 };
+use native::NativeModel;
+pub use native::{NativeEvidence, NativeProfile};
 use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
@@ -227,20 +231,18 @@ impl Providers {
                 HttpBinding::local_no_key(r.api, &v.endpoint_display)
             }
             Binding::Native(p, model) => {
-                let mut install = p.verify()?;
-                if let Some(model) = model {
-                    let requested = match r.effort(effort)? {
+                let requested = if model.is_some() {
+                    match r.effort(effort)? {
                         Some(hex_agent::Effort::Level(l)) => Some(l),
                         None => None,
                         _ => return Err(Error::Invalid),
-                    };
-                    let proof = model.evidence(p, &r.model);
-                    install = install
-                        .with_selection(proof.target, requested, Some(&proof))
-                        .map_err(|_| Error::Denied)?;
+                    }
                 } else if effort.is_some() {
                     return Err(Error::Denied);
-                }
+                } else {
+                    None
+                };
+                let install = p.bind(model.as_deref(), &r.model, requested)?;
                 gate.consume(session, scope, Op::Run, run)?;
                 return Ok(Transport::Native(install));
             }
@@ -269,147 +271,6 @@ impl Providers {
     }
 }
 
-use crate::platform::{Agent, Pin};
-/// Fresh result from the authorized L2 provider-specific session probe.
-/// A successful launch or ACP initialize is not session evidence.
-pub struct NativeEvidence {
-    pub pin: Pin,
-    pub version: String,
-    pub observed: Instant,
-    pub auth: hex_agent::Auth,
-    pub session_ready: hex_agent::Ready,
-    pub protocol: core::ProtocolAxis,
-}
-use hex_agent::cli_selection::{Evidence as CliEvidence, Product, Target};
-struct NativeModel {
-    binary: core::ContentDigest,
-    levels: Vec<hex_agent::EffortLevel>,
-    spec: EffortSpec,
-}
-impl NativeModel {
-    fn evidence<'a>(&'a self, profile: &'a NativeProfile, model: &'a str) -> CliEvidence<'a> {
-        CliEvidence {
-            target: Target {
-                product: Product::Codex,
-                version: &profile.approved_version,
-                binary: self.binary,
-                model,
-            },
-            levels: &self.levels,
-        }
-    }
-}
-pub struct NativeProfile {
-    pub approved_version: String,
-    pub probe: Arc<dyn Fn() -> Result<NativeEvidence> + Send + Sync>,
-    pub id: Uuid,
-    pub agent: Agent,
-    pub pin: Pin,
-}
-impl NativeProfile {
-    fn evidence(&self) -> Result<NativeEvidence> {
-        let e = (self.probe)()?;
-        let expected = match self.agent {
-            Agent::Agy => core::ProtocolAxis::Acp,
-            Agent::Codex => core::ProtocolAxis::Cli,
-            _ => return Err(Error::Denied),
-        };
-        require(
-            e.version == self.approved_version
-                && e.pin == self.pin
-                && e.protocol == expected
-                && e.auth == hex_agent::Auth::Authenticated
-                && e.session_ready == hex_agent::Ready::Ready
-                && Instant::now()
-                    .checked_duration_since(e.observed)
-                    .is_some_and(|d| d < Duration::from_secs(30)),
-        )?;
-        Ok(e)
-    }
-    fn verify(&self) -> Result<hex_agent::live::Installation> {
-        let home = std::env::home_dir().ok_or(Error::Denied)?;
-        let frozen = match self.agent {
-            Agent::Codex => hex_agent::live::Installation::codex(),
-            Agent::Agy => hex_agent::live::Installation::agy(),
-            Agent::Claude | Agent::Gemini => return Err(Error::Rpc(ErrorCode::Unsupported)),
-            _ => return Err(Error::Denied),
-        }
-        .map_err(|_| Error::Denied)?;
-        let inspected = crate::platform::inspect(
-            self.agent,
-            &home,
-            std::ffi::OsStr::new(""),
-            self.id.try_into()?,
-            1,
-            Some(self.pin),
-        )?
-        .selected()?;
-        require(
-            home.join(".local/bin")
-                .join(self.agent.binary())
-                .canonicalize()?
-                == inspected.path(),
-        )?;
-        Ok(frozen)
-    }
-}
-impl Providers {
-    pub(in crate::transport) fn native(
-        key: [u8; 32],
-        profile: NativeProfile,
-        proof: Option<&CliEvidence<'_>>,
-        evidence: Evidence,
-    ) -> Result<Self> {
-        let install = profile.verify()?;
-        let (model, selection) = if let Some(proof) = proof {
-            require(
-                profile.agent == Agent::Codex
-                    && proof.target.version == profile.approved_version
-                    && proof.target.product == Product::Codex,
-            )?;
-            install
-                .with_selection(proof.target, None, Some(proof))
-                .map_err(|_| Error::Denied)?;
-            let spec = selection::levels(proof.levels);
-            (
-                proof.target.model.to_owned(),
-                Some(Box::new(NativeModel {
-                    levels: proof.levels.to_vec(),
-                    binary: proof.target.binary,
-                    spec,
-                })),
-            )
-        } else {
-            ("native".to_owned(), None)
-        };
-        let v = &profile.approved_version;
-        require(
-            v.len() <= 64
-                && v.split('.').count() == 3
-                && v.split('.').all(|x| x.parse::<u32>().is_ok()),
-        )?;
-        let gate = AuthGate::new(key);
-        let challenge = gate.challenge()?;
-        let proof = crate::auth::AppKey::new(key).prove(challenge.bytes());
-        let session = gate.accept(challenge, &proof)?;
-        Ok(Self(Some(Arc::new(Policy {
-            registry: Default::default(),
-            controls: None,
-            gate,
-            session,
-            vault: None,
-            evidence: Arc::new(evidence),
-            routes: std::sync::RwLock::new(vec![Arc::new(Route {
-                id: BackendId::new(profile.id.to_string()),
-                model,
-                pool: profile.id.to_string(),
-                composer: false,
-                api: Api::OpenAiChat,
-                binding: Binding::Native(profile, selection),
-            })]),
-        }))))
-    }
-}
 impl Route {
     fn verified_at(&self, at: SafeU64) -> bool {
         matches!(&self.binding,Binding::Service(v,_,Some(_),_) if v.enabled && matches!(&v.test_state,
@@ -592,7 +453,13 @@ impl Providers {
             }
             Binding::Https(url, key, until) => json(&("https", url, key, until))?,
             Binding::Loopback(addr, until, rate) => json(&("fixture", addr, until, rate))?,
-            Binding::Native(p, _) => json(&("native", p.pin, &p.approved_version))?,
+            Binding::Native(p, model) => json(&(
+                "native",
+                p.agent,
+                p.pin,
+                &p.approved_version,
+                model.as_deref().map(NativeModel::binary_hex),
+            ))?,
         };
         let data = json(&(descriptor, &r.model, &r.pool, r.composer, r.api as u8))?;
         Ok(core::sha256(data.as_bytes()).to_hex())

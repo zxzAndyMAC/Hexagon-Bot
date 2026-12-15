@@ -307,6 +307,18 @@ impl Resources {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(super) fn with_test_image() -> Self {
+        Self {
+            items: vec![Attachment::Image {
+                mime: "image/png".into(),
+                bytes: vec![0x89, b'P', b'N', b'G'],
+            }],
+            images: 1,
+            ..Default::default()
+        }
+    }
 }
 
 pub(super) fn dispatch(

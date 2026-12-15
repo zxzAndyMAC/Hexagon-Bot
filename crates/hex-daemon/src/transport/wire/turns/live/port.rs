@@ -131,10 +131,12 @@ impl AgentHostPort for Host {
         if self.run != r.run_id() || self.token.is_cancelled() {
             return Err(Denied);
         }
-        match self.cwd.as_ref().ok_or(Denied)? {
-            NativeDirectory::Private(p) => p.path().to_str().map(String::from).ok_or(Denied),
-            NativeDirectory::Bound(root) => root.path().map(String::from).map_err(|_| Denied),
-        }
+        self.cwd
+            .as_ref()
+            .ok_or(Denied)?
+            .path()
+            .map(String::from)
+            .map_err(|_| Denied)
     }
     fn current(&self, f: &agent::TurnDispatch) -> bool {
         let backend = &self.lane.active.summary.backend_id;
@@ -253,7 +255,10 @@ impl LiveHost for Host {
                 &mut self.secret,
                 self.lane.effort(s.fence.slot),
             )
-            .map_err(|_| Denied)
+            .map_err(|err| match err {
+                Error::Rpc(ErrorCode::BackendUnavailable) => agent::AgentError::Unavailable,
+                _ => Denied,
+            })
     }
     fn take(
         &mut self,
@@ -286,8 +291,8 @@ impl LiveHost for Host {
             let pool = route.pool.parse().map_err(|_| Denied)?;
             // Reject drift before charging and on each ACP follow-up. The agent
             // checks workspace once more immediately before spawning.
-            if let Some(NativeDirectory::Bound(root)) = &self.cwd {
-                root.path().map_err(|_| Denied)?;
+            if let Some(cwd) = &self.cwd {
+                cwd.recheck().map_err(|_| Denied)?;
             }
             let providers = self.rt.providers.clone();
             // This is the last host call before submission. No network work
