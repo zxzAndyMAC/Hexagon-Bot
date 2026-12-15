@@ -460,6 +460,13 @@ pub struct ContextBreakdown {
     pub output_reserve: SafeU64,
 }
 
+/// Maximum basis points permitted for [`ContextUsage::cache_hit_rate_bps`] (`10_000` = `100.00%`).
+pub const MAX_CACHE_HIT_RATE_BPS: u16 = 10_000;
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Session context window occupancy telemetry (`used_tokens / window_tokens`) and D32 budget policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 pub struct ContextUsage {
@@ -472,6 +479,21 @@ pub struct ContextUsage {
     pub auto_compact_threshold_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_budget_tokens: Option<SafeU64>,
+    /// Prefix cache hit rate of the latest finalized authoritative turn in basis points
+    /// (`0..=10_000`, e.g. `8520` = `85.2%`). Must be `None` when no eligible cacheable
+    /// input sample exists (never fabricate `0%`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_rate_bps: Option<u16>,
+    /// Authoritative provider-reported cache read tokens for the latest finalized turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<SafeU64>,
+    /// Authoritative provider-reported cache creation/write tokens for the latest finalized turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_tokens: Option<SafeU64>,
+    /// Unexpected cache regression warning when L0+L1 digests are unchanged and estimated
+    /// prefix is `>= 1,024` tokens, yet the finalized turn reports `cache_read == 0`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cache_regression_warning: bool,
 }
 
 /// Committed timeline entry variants within a `CanonicalSession`.

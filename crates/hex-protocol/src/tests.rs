@@ -3731,6 +3731,10 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
                 breakdown: None,
                 auto_compact_threshold_pct: None,
                 working_budget_tokens: None,
+                cache_hit_rate_bps: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                cache_regression_warning: false,
             },
             after: ContextUsage {
                 used_tokens: SafeU64::from_u32(42_000),
@@ -3738,6 +3742,10 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
                 breakdown: None,
                 auto_compact_threshold_pct: None,
                 working_budget_tokens: None,
+                cache_hit_rate_bps: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                cache_regression_warning: false,
             },
             compacted_at_ms: ts,
         },
@@ -3771,6 +3779,10 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
         breakdown: None,
         auto_compact_threshold_pct: None,
         working_budget_tokens: None,
+        cache_hit_rate_bps: None,
+        cache_read_tokens: None,
+        cache_creation_tokens: None,
+        cache_regression_warning: false,
     });
     decoded_snap.proposed_plans.push(ProposedPlanCard {
         plan_id: ProposedPlanId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e63"),
@@ -4277,12 +4289,16 @@ fn w32a_legacy_json_backward_compatibility() -> TestResult {
     let receipt: ToolReceiptSummary = from_str(legacy_receipt_json)?;
     assert_eq!(receipt.payload, None);
 
-    // 3. Legacy ContextUsage omitting `breakdown`, `auto_compact_threshold_pct`, `working_budget_tokens`
+    // 3. Legacy ContextUsage omitting `breakdown`, `auto_compact_threshold_pct`, `working_budget_tokens`, and W32B2 cache fields
     let legacy_ctx_json = r#"{"used_tokens":12000,"window_tokens":128000}"#;
     let ctx: ContextUsage = from_str(legacy_ctx_json)?;
     assert_eq!(ctx.breakdown, None);
     assert_eq!(ctx.auto_compact_threshold_pct, None);
     assert_eq!(ctx.working_budget_tokens, None);
+    assert_eq!(ctx.cache_hit_rate_bps, None);
+    assert_eq!(ctx.cache_read_tokens, None);
+    assert_eq!(ctx.cache_creation_tokens, None);
+    assert!(!ctx.cache_regression_warning);
 
     // 4. Legacy Bot omitting `avatar`
     let legacy_bot_json = r##"{
@@ -4767,6 +4783,10 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         }),
         auto_compact_threshold_pct: Some(75),
         working_budget_tokens: Some(SafeU64::from_u32(150_000)),
+        cache_hit_rate_bps: None,
+        cache_read_tokens: None,
+        cache_creation_tokens: None,
+        cache_regression_warning: false,
     };
     let _ = roundtrip(&rich_ctx)?;
     let _ = roundtrip(&ClientFrame::Command {
@@ -5937,6 +5957,121 @@ fn w32b1_search_session_ops_and_workspace_policy_roundtrip() -> TestResult {
         assert!(
             ts.contains(symbol),
             "generated TypeScript bindings missing expected symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn w32b2_context_usage_prompt_cache_fields_compat_and_roundtrip() -> TestResult {
+    fn assert_copy_eq_hash<T: Copy + Eq + core::hash::Hash>() {}
+    assert_copy_eq_hash::<ContextUsage>();
+
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_CACHE_HIT_RATE_BPS, 10_000);
+
+    // 1. Minimal legacy JSON (only `used_tokens` & `window_tokens`) deserializes cleanly.
+    let minimal_legacy = r#"{"used_tokens":12000,"window_tokens":128000}"#;
+    let decoded_minimal: ContextUsage = from_str(minimal_legacy)?;
+    assert_eq!(decoded_minimal.used_tokens, SafeU64::from_u32(12_000));
+    assert_eq!(decoded_minimal.window_tokens, SafeU64::from_u32(128_000));
+    assert_eq!(decoded_minimal.breakdown, None);
+    assert_eq!(decoded_minimal.auto_compact_threshold_pct, None);
+    assert_eq!(decoded_minimal.working_budget_tokens, None);
+    assert_eq!(decoded_minimal.cache_hit_rate_bps, None);
+    assert_eq!(decoded_minimal.cache_read_tokens, None);
+    assert_eq!(decoded_minimal.cache_creation_tokens, None);
+    assert!(!decoded_minimal.cache_regression_warning);
+
+    // 2. Pre-W32B2 JSON with `breakdown` & policy omits all 4 cache fields and deserializes to defaults.
+    let breakdown_legacy = r#"{
+        "used_tokens":84000,
+        "window_tokens":200000,
+        "breakdown":{
+            "system_rules":6000,
+            "mcp_schemas":12000,
+            "memory":8000,
+            "conversation":50000,
+            "output_reserve":8000
+        },
+        "auto_compact_threshold_pct":75,
+        "working_budget_tokens":150000
+    }"#;
+    let decoded_breakdown: ContextUsage = from_str(breakdown_legacy)?;
+    assert!(decoded_breakdown.breakdown.is_some());
+    assert_eq!(decoded_breakdown.auto_compact_threshold_pct, Some(75));
+    assert_eq!(
+        decoded_breakdown.working_budget_tokens,
+        Some(SafeU64::from_u32(150_000))
+    );
+    assert_eq!(decoded_breakdown.cache_hit_rate_bps, None);
+    assert_eq!(decoded_breakdown.cache_read_tokens, None);
+    assert_eq!(decoded_breakdown.cache_creation_tokens, None);
+    assert!(!decoded_breakdown.cache_regression_warning);
+
+    // 3. Default cache fields are omitted on the wire (zero extra bytes when absent / false).
+    let minimal_wire = roundtrip(&decoded_minimal)?;
+    assert!(!minimal_wire.contains("cache_hit_rate_bps"));
+    assert!(!minimal_wire.contains("cache_read_tokens"));
+    assert!(!minimal_wire.contains("cache_creation_tokens"));
+    assert!(!minimal_wire.contains("cache_regression_warning"));
+
+    // 4. Populated cache fields roundtrip with exact values (including bps bounds and warning=true).
+    let populated = ContextUsage {
+        used_tokens: SafeU64::from_u32(48_000),
+        window_tokens: SafeU64::from_u32(200_000),
+        breakdown: decoded_breakdown.breakdown,
+        auto_compact_threshold_pct: Some(80),
+        working_budget_tokens: Some(SafeU64::from_u32(160_000)),
+        cache_hit_rate_bps: Some(8_520),
+        cache_read_tokens: Some(SafeU64::from_u32(12_400)),
+        cache_creation_tokens: Some(SafeU64::from_u32(1_200)),
+        cache_regression_warning: true,
+    };
+    let populated_wire = roundtrip(&populated)?;
+    assert!(populated_wire.contains(r#""cache_hit_rate_bps":8520"#));
+    assert!(populated_wire.contains(r#""cache_read_tokens":12400"#));
+    assert!(populated_wire.contains(r#""cache_creation_tokens":1200"#));
+    assert!(populated_wire.contains(r#""cache_regression_warning":true"#));
+
+    let boundary_bps = ContextUsage {
+        cache_hit_rate_bps: Some(MAX_CACHE_HIT_RATE_BPS),
+        cache_regression_warning: false,
+        ..populated
+    };
+    let boundary_wire = roundtrip(&boundary_bps)?;
+    assert!(boundary_wire.contains(r#""cache_hit_rate_bps":10000"#));
+    assert!(!boundary_wire.contains("cache_regression_warning"));
+
+    let zero_bps = ContextUsage {
+        cache_hit_rate_bps: Some(0),
+        cache_read_tokens: Some(SafeU64::ZERO),
+        cache_creation_tokens: Some(SafeU64::from_u32(2_048)),
+        cache_regression_warning: true,
+        ..decoded_minimal
+    };
+    let _ = roundtrip(&zero_bps)?;
+
+    // 5. D15 SafeU64 overflow in cache token fields fails closed.
+    let overflow_read = r#"{"used_tokens":1,"window_tokens":10,"cache_read_tokens":9007199254740992}"#;
+    assert!(from_str::<ContextUsage>(overflow_read).is_err());
+    let overflow_create =
+        r#"{"used_tokens":1,"window_tokens":10,"cache_creation_tokens":9007199254740992}"#;
+    assert!(from_str::<ContextUsage>(overflow_create).is_err());
+
+    // 6. Exported TypeScript bindings include all 4 optional fields on `ContextUsage`.
+    let ts = export_typescript()?;
+    for snippet in [
+        "cache_hit_rate_bps?: number | null,",
+        "cache_read_tokens?: SafeU64 | null,",
+        "cache_creation_tokens?: SafeU64 | null,",
+        "cache_regression_warning?: boolean,",
+    ] {
+        assert!(
+            ts.contains(snippet),
+            "generated TypeScript bindings missing ContextUsage field `{snippet}`"
         );
     }
 
