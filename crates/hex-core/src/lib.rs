@@ -110,7 +110,11 @@ pub mod switchover;
 pub mod telemetry;
 pub mod time;
 pub mod autonomy_hooks;
+pub mod capability_resolver;
+pub mod effort_policy;
 pub mod harness_primitives;
+pub mod keep_awake;
+pub mod look_around;
 pub mod prompt_trigger;
 pub mod scm_worktree;
 pub mod upgrade_recovery;
@@ -156,7 +160,8 @@ pub use session::{
     ActiveTurn, BackendBinding, CAPSULE_SCHEMA_VERSION, CanonicalSession, CapsuleBudgetError,
     CapsuleIdentityHeader, CapsuleManifest, CapsulePendingEffect, CapsuleToolReceipt,
     CapsuleVerifyError, EntryAuthor, EntryRole, FinalizedTurn, HandoffCapsule, HandoffCapsuleInput,
-    RebuildReason, ResumeDecision, SessionError, SessionSnapshot, SessionTarget, SupersededPartial,
+    HandoffSanitizeError, RebuildReason, ResumeDecision, SessionError, SessionSnapshot,
+    SessionTarget, StructuredHandoffRequest, StructuredHandoffSummary, SupersededPartial,
     SupersededPartialPolicy, TimelineEntry, TurnTerminalOutcome, WorkspaceSnapshot, verify_capsule,
 };
 pub use switchover::{
@@ -214,4 +219,28 @@ pub use upgrade_recovery::{
     RecoveryReducer, ResumeCheckpoint, SnapshotObservedFiles, SnapshotPrecheck,
     SnapshotPrecheckError, SnapshotPrecheckProof, SqliteSnapshotManifest, UpgradeError,
     UpgradeEvent, UpgradeFsm, UpgradePhase, UpgradeRollbackReason,
+};
+pub use capability_resolver::{
+    CachedMcpToolSchema, CapabilityOverride, CapabilityResolver, CapabilityTarget,
+    GlobalCapabilityEntry, LazyLoadRecommendation, MCP_LAZY_LOAD_THRESHOLD_TOKENS,
+    MCP_TOOL_ENVELOPE_BASE_TOKENS, MCP_TOOL_NESTING_OVERHEAD_TOKENS,
+    MCP_TOOL_PARAM_OVERHEAD_TOKENS, McpTokenBudgetReport, ResolutionOrigin, ResolvedCapability,
+    ServerTokenContribution, ToolTokenContribution, estimate_mcp_token_budget,
+    estimate_tool_tokens,
+};
+pub use effort_policy::{
+    CapabilityProvenance, CapabilityProvenanceSource, EffortCapability, EffortCapabilityError,
+    EffortLevel, EffortPolicy, EffortSelection, EffortValidationError, ModelCapabilitySpec,
+    ModelDescriptor, ModelSwitchEffortDecision, ReasoningEffort, ResolvedEffort, TurnEffortView,
+};
+pub use keep_awake::{
+    DEFAULT_KEEP_AWAKE_MAX_LEASES, DEFAULT_KEEP_AWAKE_MAX_TTL_MS, KeepAwakeConfig,
+    KeepAwakeEffect, KeepAwakeError, KeepAwakeLeaseId, KeepAwakeLeaseRecord, KeepAwakeLeaseScope,
+    KeepAwakeMode, KeepAwakeTracker,
+};
+pub use look_around::{
+    LOOK_AROUND_REFUSAL_MESSAGE, LookAroundAction, LookAroundBudget, LookAroundCommandRequest,
+    LookAroundConfigError, LookAroundDecision, LookAroundDenyReason, LookAroundPolicy,
+    LookAroundRunDecision, LookAroundRunRequest, LookAroundScheduleGuard, LookAroundSkipReason,
+    LookAroundToolKind, MINUTES_PER_DAY, QuietHours,
 };
