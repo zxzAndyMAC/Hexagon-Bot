@@ -1,0 +1,481 @@
+// Services, Connectors, Quotas, Keep Awake, Backend Updates, CLI & Model Selection Slice (<= 360 lines).
+import i18n from '@/i18n'
+import { normalizeProtocolError } from '@/transport'
+import { nextW3CommandId } from './storage'
+import type { ServicesSlice, W3Slice, W3SliceHost } from './w3Types'
+
+export function createServicesSlice<T extends W3Slice & W3SliceHost>(
+  set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
+  get: () => T,
+): ServicesSlice {
+  const notifyErr = (err: unknown) => {
+    const pe = normalizeProtocolError(err)
+    if (pe.code === 'user_cancelled') return pe
+    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    return pe
+  }
+
+  return {
+    providerPresets: [],
+    services: [],
+    serviceModelsById: {},
+    connectors: [],
+    quotaWindows: [],
+    quotaObservedAtMs: null,
+    keepAwakeState: null,
+    backendUpdates: [],
+    backendUpdatePlans: {},
+    backendUpdateLogs: {},
+    backendUpdatingId: null,
+    cliStatus: 'unavailable',
+    notificationsEnabled: false,
+    agentOptionsByBot: {},
+    activeModelSelectionBySession: {},
+    serviceEnrollmentPending: false,
+    connectorAuthPendingId: null,
+
+    refreshServices: async () => {
+      try {
+        const [presetsRes, svcRes] = await Promise.all([
+          get().client.query({ op: 'list_provider_presets' }).catch(() => null),
+          get().client.query({ op: 'list_services' }),
+        ])
+        set((s) => ({
+          providerPresets:
+            presetsRes && presetsRes.op === 'provider_preset_list' ? presetsRes.presets : s.providerPresets,
+          services: svcRes.op === 'service_list' ? svcRes.services : s.services,
+        }) as Partial<T>)
+      } catch (err) {
+        notifyErr(err)
+      }
+    },
+
+    prepareService: async (draft, targetServiceId = null, expectedRev = null) => {
+      try {
+        const res = await get().client.command({
+          op: 'prepare_service',
+          draft,
+          target_service_id: targetServiceId,
+          expected_rev: expectedRev,
+        })
+        return res.op === 'service_prepared' ? res.prepared : null
+      } catch (err) {
+        notifyErr(err)
+        return null
+      }
+    },
+
+    beginCredentialEnrollment: async (draftId) => {
+      const client = get().client
+      set({ serviceEnrollmentPending: true } as Partial<T>)
+      try {
+        const invoke = client.nativeCommand ? client.nativeCommand.bind(client) : client.command.bind(client)
+        const res = await invoke({ op: 'begin_credential_enrollment', draft_id: draftId })
+        set({ serviceEnrollmentPending: false } as Partial<T>)
+        return res.op === 'credential_enrollment_started' ? res.challenge : null
+      } catch (err) {
+        set({ serviceEnrollmentPending: false } as Partial<T>)
+        notifyErr(err)
+        return null
+      }
+    },
+
+    createService: async (draftId, credentialReceiptId = null, enabled = true) => {
+      try {
+        const res = await get().client.command({
+          op: 'create_service',
+          command_id: nextW3CommandId('svc-create'),
+          draft_id: draftId,
+          credential_receipt_id: credentialReceiptId,
+          enabled,
+        })
+        if (res.op === 'service_saved') {
+          set((s) => ({
+            services: [res.service, ...s.services.filter((x) => x.id !== res.service.id)],
+          }) as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('providers.savedToast', { name: res.service.name }) })
+          return res.service
+        }
+        return null
+      } catch (err) {
+        notifyErr(err)
+        return null
+      }
+    },
+
+    updateService: async (serviceId, expectedRev, draftId, credentialReceiptId = null) => {
+      try {
+        const res = await get().client.command({
+          op: 'update_service',
+          command_id: nextW3CommandId('svc-update'),
+          service_id: serviceId,
+          expected_rev: expectedRev,
+          draft_id: draftId,
+          credential_receipt_id: credentialReceiptId,
+        })
+        if (res.op === 'service_saved') {
+          set((s) => ({
+            services: s.services.map((x) => (x.id === res.service.id ? res.service : x)),
+          }) as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('providers.savedToast', { name: res.service.name }) })
+          return res.service
+        }
+        return null
+      } catch (err) {
+        notifyErr(err)
+        return null
+      }
+    },
+
+    setServiceEnabled: async (serviceId, expectedRev, enabled) => {
+      try {
+        const res = await get().client.command({
+          op: 'set_service_enabled',
+          command_id: nextW3CommandId('svc-toggle'),
+          service_id: serviceId,
+          expected_rev: expectedRev,
+          enabled,
+        })
+        if (res.op === 'service_saved') {
+          set((s) => ({
+            services: s.services.map((x) => (x.id === res.service.id ? res.service : x)),
+          }) as Partial<T>)
+          return true
+        }
+        return false
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    deleteService: async (serviceId, expectedRev) => {
+      try {
+        const res = await get().client.command({
+          op: 'delete_service',
+          command_id: nextW3CommandId('svc-del'),
+          service_id: serviceId,
+          expected_rev: expectedRev,
+        })
+        if (res.op === 'service_deleted') {
+          set((s) => ({ services: s.services.filter((x) => x.id !== serviceId) }) as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('providers.deletedToast') })
+          return true
+        }
+        return false
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    testService: async (serviceOrDraftId, mode = 'catalog', modelId = null) => {
+      try {
+        const res = await get().client.command({
+          op: 'test_service',
+          service_or_draft_id: serviceOrDraftId,
+          mode,
+          model_id: modelId,
+        })
+        if (res.op === 'service_tested') {
+          await get().refreshServices()
+          return res.result
+        }
+        return null
+      } catch (err) {
+        notifyErr(err)
+        return null
+      }
+    },
+
+    fetchServiceModels: async (serviceOrDraftId) => {
+      try {
+        const res = await get().client.query({
+          op: 'fetch_service_models',
+          service_or_draft_id: serviceOrDraftId,
+          cursor: null,
+        })
+        if (res.op === 'service_model_page') {
+          set((s) => ({
+            serviceModelsById: { ...s.serviceModelsById, [serviceOrDraftId]: res.page.models },
+          }) as Partial<T>)
+          return res.page.models
+        }
+        return []
+      } catch (err) {
+        notifyErr(err)
+        return []
+      }
+    },
+
+    refreshConnectors: async () => {
+      try {
+        const res = await get().client.query({ op: 'list_connectors' })
+        if (res.op === 'connector_list') set({ connectors: res.connectors } as Partial<T>)
+      } catch (err) {
+        notifyErr(err)
+      }
+    },
+
+    connectConnector: async (kind, scopes, connectorId = null) => {
+      const client = get().client
+      set({ connectorAuthPendingId: connectorId ?? kind } as Partial<T>)
+      try {
+        const prepRes = await client.command({
+          op: 'prepare_connector_auth',
+          connector_id: connectorId,
+          kind,
+          requested_scopes: scopes,
+          workspace_hint: null,
+        })
+        if (prepRes.op !== 'connector_auth_prepared') {
+          set({ connectorAuthPendingId: null } as Partial<T>)
+          return null
+        }
+        const plan = prepRes.plan
+        // Route strictly by authoritative `plan.uses_local_delegate`; `credential_receipt_id` is ALWAYS null.
+        const completeReq = {
+          op: 'complete_connector_auth' as const,
+          command_id: nextW3CommandId('conn-auth'),
+          connector_id: plan.connector_id,
+          challenge_id: plan.challenge_id,
+          credential_receipt_id: null,
+        }
+        const compRes = plan.uses_local_delegate
+          ? await client.command(completeReq)
+          : client.nativeCommand
+            ? await client.nativeCommand(completeReq)
+            : await client.command(completeReq)
+        set({ connectorAuthPendingId: null } as Partial<T>)
+        if (compRes.op === 'connector_auth_completed') {
+          set((s) => ({
+            connectors: [...s.connectors.filter((c) => c.id !== compRes.connector.id), compRes.connector],
+          }) as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('connectors.connectedToast', { name: compRes.connector.display_name }) })
+          return compRes.connector
+        }
+        return null
+      } catch (err) {
+        set({ connectorAuthPendingId: null } as Partial<T>)
+        notifyErr(err)
+        return null
+      }
+    },
+
+    disconnectConnector: async (connectorId, expectedRev) => {
+      try {
+        const res = await get().client.command({
+          op: 'disconnect_connector',
+          connector_id: connectorId,
+          expected_rev: expectedRev,
+        })
+        if (res.op === 'connector_disconnected') {
+          await get().refreshConnectors()
+          get().pushToast({ tone: 'ok', text: i18n.t('connectors.disconnectedToast') })
+          return true
+        }
+        return false
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    refreshQuotaWindows: async (backendId = null) => {
+      try {
+        const res = await get().client.query({ op: 'get_quota_windows', backend_id: backendId })
+        if (res.op === 'quota_windows') {
+          set({ quotaWindows: res.windows, quotaObservedAtMs: res.observed_at_ms } as Partial<T>)
+        }
+      } catch {
+        // honest empty state when quota telemetry unavailable
+      }
+    },
+
+    refreshKeepAwake: async () => {
+      try {
+        const res = await get().client.query({ op: 'get_keep_awake' })
+        if (res.op === 'keep_awake') set({ keepAwakeState: res.state } as Partial<T>)
+      } catch {
+        // ignore
+      }
+    },
+
+    setKeepAwakeMode: async (mode, ttlMs = null, reason = null) => {
+      try {
+        const res = await get().client.command({ op: 'set_keep_awake_mode', mode, ttl_ms: ttlMs, reason })
+        if (res.op === 'keep_awake_updated') {
+          set({ keepAwakeState: res.state } as Partial<T>)
+          return true
+        }
+        return false
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    refreshBackendUpdates: async (backendId = null) => {
+      try {
+        const res = await get().client.query({ op: 'check_backend_update', backend_id: backendId })
+        if (res.op === 'backend_update_list') set({ backendUpdates: res.updates } as Partial<T>)
+      } catch (err) {
+        notifyErr(err)
+      }
+    },
+
+    prepareBackendUpdate: async (backendId) => {
+      try {
+        const res = await get().client.command({ op: 'prepare_backend_update', backend_id: backendId })
+        if (res.op === 'backend_update_prepared') {
+          set((s) => ({
+            backendUpdatePlans: { ...s.backendUpdatePlans, [backendId]: res.plan },
+          }) as Partial<T>)
+          return res.plan
+        }
+        return null
+      } catch (err) {
+        notifyErr(err)
+        return null
+      }
+    },
+
+    confirmBackendUpdate: async (plan) => {
+      if (!plan.runnable) return false
+      const client = get().client
+      set({ backendUpdatingId: plan.backend_id } as Partial<T>)
+      try {
+        const sub = await client
+          .subscribe(
+            { kind: 'backend_update', plan_id: plan.plan_id },
+            {
+              onEvent: (payload) => {
+                if (payload.channel === 'backend_update_progress') {
+                  const ev = payload.event
+                  set((s) => ({
+                    backendUpdateLogs: {
+                      ...s.backendUpdateLogs,
+                      [ev.backend_id]: [...(s.backendUpdateLogs[ev.backend_id] ?? []), ...ev.log_lines],
+                    },
+                    backendUpdatingId: ev.done ? null : s.backendUpdatingId,
+                  }) as Partial<T>)
+                  if (ev.done) void get().refreshBackendUpdates()
+                }
+              },
+            },
+            { sinceSeq: null },
+          )
+          .catch(() => null)
+
+        const res = client.confirmBackendUpdate
+          ? await client.confirmBackendUpdate({ planId: plan.plan_id, expectedPin: plan.expected_pin })
+          : await client.command({
+              op: 'confirm_backend_update',
+              plan_id: plan.plan_id,
+              expected_pin: plan.expected_pin,
+              approval_receipt_id: nextW3CommandId('demo-receipt'),
+            })
+        if (res.op === 'backend_update_confirmed') {
+          get().pushToast({ tone: 'ok', text: i18n.t('updates.startedToast') })
+          if (!sub) {
+            set({ backendUpdatingId: null } as Partial<T>)
+            await get().refreshBackendUpdates()
+          }
+          return true
+        }
+        set({ backendUpdatingId: null } as Partial<T>)
+        return false
+      } catch (err) {
+        set({ backendUpdatingId: null } as Partial<T>)
+        notifyErr(err)
+        return false
+      }
+    },
+
+    refreshCliStatus: async () => {
+      const client = get().client
+      if (!client.cliStatus) return 'unavailable'
+      try {
+        const res = await client.cliStatus()
+        set({ cliStatus: res.status } as Partial<T>)
+        return res.status
+      } catch {
+        set({ cliStatus: 'unavailable' } as Partial<T>)
+        return 'unavailable'
+      }
+    },
+
+    installCli: async () => {
+      const client = get().client
+      if (!client.installCli) return 'unavailable'
+      try {
+        const res = await client.installCli()
+        set({ cliStatus: res.status } as Partial<T>)
+        if (res.status === 'installed') get().pushToast({ tone: 'ok', text: i18n.t('settings.cliInstalledToast') })
+        return res.status
+      } catch (err) {
+        notifyErr(err)
+        return get().cliStatus
+      }
+    },
+
+    enableNotifications: async () => {
+      const client = get().client
+      if (!client.enableNotifications) return false
+      try {
+        const enabled = await client.enableNotifications()
+        set({ notificationsEnabled: enabled } as Partial<T>)
+        if (enabled) get().pushToast({ tone: 'ok', text: i18n.t('settings.notificationsEnabledToast') })
+        return enabled
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    loadAgentOptions: async (botId, sessionId = null) => {
+      try {
+        const res = await get().client.query({ op: 'list_agent_options', bot_id: botId, session_id: sessionId })
+        if (res.op === 'agent_options') {
+          set((s) => ({
+            agentOptionsByBot: { ...s.agentOptionsByBot, [botId]: res.options },
+            activeModelSelectionBySession:
+              sessionId && res.options.active_selection
+                ? { ...s.activeModelSelectionBySession, [sessionId]: res.options.active_selection }
+                : s.activeModelSelectionBySession,
+          }) as Partial<T>)
+          return res.options
+        }
+        return null
+      } catch {
+        return null
+      }
+    },
+
+    selectTurnModel: async (sessionId, botId, backendId, modelId, effort, policy) => {
+      try {
+        const prev = get().activeModelSelectionBySession[sessionId]
+        const res = await get().client.command({
+          op: 'select_turn_model',
+          session_id: sessionId,
+          bot_id: botId,
+          backend_id: backendId,
+          model_id: modelId,
+          effort,
+          expected_rev: prev?.rev ?? 0,
+          policy,
+        })
+        if (res.op === 'turn_model_selected') {
+          set((s) => ({
+            activeModelSelectionBySession: { ...s.activeModelSelectionBySession, [sessionId]: res.resolution },
+          }) as Partial<T>)
+          return res.resolution
+        }
+        return null
+      } catch (err) {
+        notifyErr(err)
+        return null
+      }
+    },
+  }
+}

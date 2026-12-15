@@ -1,0 +1,243 @@
+// Projects, Authoritative NeedsYou, Look-Around & Bot Settings Slice (<= 240 lines).
+import type { NeedsYouDecision } from '@hexagon/protocol-ts'
+import i18n from '@/i18n'
+import { normalizeProtocolError, type HexClient } from '@/transport'
+import type { ProjectsNeedsYouSlice, W3Slice, W3SliceHost } from './w3Types'
+
+export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
+  set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
+  get: () => T,
+): ProjectsNeedsYouSlice {
+  const notifyErr = (err: unknown) => {
+    const pe = normalizeProtocolError(err)
+    if (pe.code === 'user_cancelled') return pe
+    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    return pe
+  }
+
+  return {
+    projects: [],
+    needsYouEntries: [],
+    lookAroundSuggestions: [],
+    resolvingNeedsYouId: null,
+
+    refreshProjects: async () => {
+      try {
+        const res = await get().client.query({ op: 'list_projects', include_archived: false })
+        if (res.op === 'project_list') set({ projects: res.projects } as Partial<T>)
+      } catch (err) {
+        notifyErr(err)
+      }
+    },
+
+    addProject: async (workspace, opts = {}) => {
+      try {
+        const res = await get().client.command({
+          op: 'add_project',
+          workspace,
+          display_name: opts.display_name ?? null,
+          default_bot_id: opts.default_bot_id ?? null,
+          rules_markdown: opts.rules_markdown ?? null,
+          pinned: Boolean(opts.pinned),
+        })
+        if (res.op === 'project_added') {
+          set((s) => ({
+            projects: [res.project, ...s.projects.filter((p) => p.project_id !== res.project.project_id)],
+          }) as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('projects.addedToast', { name: res.project.display_name }) })
+          return res.project
+        }
+        return null
+      } catch (err) {
+        notifyErr(err)
+        return null
+      }
+    },
+
+    updateProject: async (projectId, expectedRev, patch) => {
+      try {
+        const res = await get().client.command({
+          op: 'update_project',
+          project_id: projectId,
+          expected_rev: expectedRev,
+          display_name: patch.display_name ?? null,
+          default_bot_id: patch.default_bot_id ?? null,
+          rules_markdown: patch.rules_markdown ?? null,
+          pinned: patch.pinned ?? null,
+          archived: patch.archived ?? null,
+        })
+        if (res.op === 'project_updated') {
+          set((s) => ({
+            projects: s.projects.map((p) => (p.project_id === res.project.project_id ? res.project : p)),
+          }) as Partial<T>)
+          return res.project
+        }
+        return null
+      } catch (err) {
+        notifyErr(err)
+        return null
+      }
+    },
+
+    removeProject: async (projectId, expectedRev) => {
+      try {
+        // #232: RemoveProject removes only the bookmark and NEVER auto-triggers UnbindWorkspace.
+        const res = await get().client.command({ op: 'remove_project', project_id: projectId, expected_rev: expectedRev })
+        if (res.op === 'project_removed') {
+          set((s) => ({ projects: s.projects.filter((p) => p.project_id !== projectId) }) as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('projects.removedToast') })
+          return true
+        }
+        return false
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    refreshNeedsYou: async (workspaceScopeId = null) => {
+      try {
+        const res = await get().client.query({
+          op: 'list_needs_you',
+          workspace_scope_id: workspaceScopeId,
+          include_resolved: false,
+        })
+        if (res.op === 'needs_you_list') set({ needsYouEntries: res.entries } as Partial<T>)
+      } catch (err) {
+        notifyErr(err)
+      }
+    },
+
+    resolveNeedsYou: async (entry, decision, note = null) => {
+      const client = get().client
+      set({ resolvingNeedsYouId: entry.item_id } as Partial<T>)
+      try {
+        // 233 e2644: empty/whitespace note -> null; non-empty preserved verbatim;
+        // ConfirmRecovery.new_command_id MUST be null; host_approval_receipt_id MUST be null.
+        const normalizedNote = note !== null && note.trim().length > 0 ? note : null
+        const normalizedDecision: NeedsYouDecision =
+          decision.kind === 'confirm_recovery' ? { ...decision, new_command_id: null } : decision
+        const req = {
+          op: 'resolve_needs_you' as const,
+          item_id: entry.item_id,
+          decision: normalizedDecision,
+          note: normalizedNote,
+          host_approval_receipt_id: null,
+        }
+        const res = entry.requires_host_approval_receipt
+          ? client.nativeCommand
+            ? await client.nativeCommand(req)
+            : await client.command(req)
+          : await client.command(req)
+        set({ resolvingNeedsYouId: null } as Partial<T>)
+        if (res.op === 'needs_you_resolved') {
+          set((s) => ({ needsYouEntries: s.needsYouEntries.filter((e) => e.item_id !== entry.item_id) }) as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('needsYou.resolvedToast') })
+          return 'resolved'
+        }
+        return 'failed'
+      } catch (err) {
+        set({ resolvingNeedsYouId: null } as Partial<T>)
+        const pe = notifyErr(err)
+        return pe.code === 'user_cancelled' ? 'cancelled' : 'failed'
+      }
+    },
+
+    refreshLookAroundSuggestions: async (botId = null) => {
+      try {
+        const res = await get().client.query({
+          op: 'list_look_around_suggestions',
+          bot_id: botId,
+          include_resolved: false,
+        })
+        if (res.op === 'look_around_suggestion_list') set({ lookAroundSuggestions: res.suggestions } as Partial<T>)
+      } catch (err) {
+        notifyErr(err)
+      }
+    },
+
+    updateLookAroundConfig: async (botId, config) => {
+      try {
+        const res = await get().client.command({ op: 'update_look_around_config', bot_id: botId, config })
+        if (res.op === 'look_around_config_updated') {
+          set((s) => ({
+            bots: s.bots.map((b) => (b.bot_id === botId ? { ...b, look_around: res.config } : b)),
+          }) as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('bots.lookAroundSaved') })
+          return true
+        }
+        return false
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    triggerLookAround: async (botId, workspaceScopeId = null) => {
+      try {
+        const res = await get().client.command({
+          op: 'trigger_look_around',
+          bot_id: botId,
+          workspace_scope_id: workspaceScopeId,
+        })
+        if (res.op === 'look_around_triggered') {
+          get().pushToast({ tone: 'ok', text: i18n.t('bots.lookAroundTriggered') })
+          await get().refreshLookAroundSuggestions(botId)
+          return true
+        }
+        return false
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    dispatchLookAroundSuggestion: async (suggestionId, targetSessionId = null) => {
+      try {
+        const res = await get().client.command({
+          op: 'dispatch_look_around_suggestion',
+          suggestion_id: suggestionId,
+          target_session_id: targetSessionId,
+        })
+        if (res.op === 'look_around_suggestion_dispatched') {
+          set((s) => ({
+            lookAroundSuggestions: s.lookAroundSuggestions.filter((x) => x.suggestion_id !== suggestionId),
+          }) as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('needsYou.dispatchedToast') })
+          return true
+        }
+        return false
+      } catch (err) {
+        notifyErr(err)
+        return false
+      }
+    },
+
+    updateBotSettings: async (bot, patch) => {
+      try {
+        // #232 e2697: ONLY include `default_workspace_id` if explicitly changed; omit when untouched.
+        const req: Parameters<HexClient['command']>[0] = {
+          op: 'upsert_bot',
+          bot_id: bot.bot_id,
+          display_name: patch.display_name ?? bot.display_name,
+          color_token: bot.color_token,
+          soul_markdown: patch.soul_markdown ?? bot.soul.markdown,
+          fallback_chain_id: bot.fallback_chain_id,
+          tool_permissions: bot.tool_permissions,
+          ...(patch.default_workspace_id_changed ? { default_workspace_id: patch.default_workspace_id ?? null } : {}),
+          ...(patch.capability_overrides !== undefined ? { capability_overrides: patch.capability_overrides } : {}),
+          ...(patch.look_around !== undefined ? { look_around: patch.look_around } : {}),
+        }
+        const res = await get().client.command(req)
+        if (res.op === 'bot_saved') {
+          set((s) => ({ bots: s.bots.map((b) => (b.bot_id === res.bot.bot_id ? res.bot : b)) }) as Partial<T>)
+          return res.bot
+        }
+        return null
+      } catch (err) {
+        notifyErr(err)
+        return null
+      }
+    },
+  }
+}

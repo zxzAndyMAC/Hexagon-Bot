@@ -1,0 +1,323 @@
+// D29-8 + D30-4 Lazy-loaded Built-in Project IDE Editor Pane.
+// Strictly wires `ListWorkspaceFiles`, `ReadWorkspaceFile`, and `WriteWorkspaceFile` with mandatory
+// `session_id`, `scope_id`, and `expected_sha256` CAS guard. On `Conflict`, preserves user's edited
+// buffer intact and shows an explicit Reload / Keep Editing prompt.
+// Real selectable textarea (`user-select: text`, `var(--accent)` 34% selection) + Quote Selection to Chat.
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { Folder, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw, Save, X } from 'lucide-react'
+import { useAppStore } from '@/store'
+import { FileTypeIcon } from '@/components/FileTypeIcon'
+import { Button } from '@/components/ui/button'
+import { IconButton } from '@/components/ui/icon-button'
+import { Input } from '@/components/ui/input'
+import { Badge } from '@/components/ui/badge'
+
+export default function IdeEditorPane() {
+  const { t } = useTranslation()
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const snapshots = useAppStore((s) => s.snapshots)
+  const workspaceFilesByKey = useAppStore((s) => s.workspaceFilesByKey)
+  const ideOpenTabs = useAppStore((s) => s.ideOpenTabs)
+  const ideActivePath = useAppStore((s) => s.ideActivePath)
+  const ideContentByPath = useAppStore((s) => s.ideContentByPath)
+  const ideDraftsByPath = useAppStore((s) => s.ideDraftsByPath)
+  const ideConflictByPath = useAppStore((s) => s.ideConflictByPath)
+  const ideTruncatedByPath = useAppStore((s) => s.ideTruncatedByPath)
+  const ideLoadingPath = useAppStore((s) => s.ideLoadingPath)
+  const ideSavingPath = useAppStore((s) => s.ideSavingPath)
+  const ideJumpTarget = useAppStore((s) => s.ideJumpTarget)
+
+  const loadWorkspaceFiles = useAppStore((s) => s.loadWorkspaceFiles)
+  const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
+  const updateIdeDraft = useAppStore((s) => s.updateIdeDraft)
+  const saveWorkspaceFile = useAppStore((s) => s.saveWorkspaceFile)
+  const closeIdeTab = useAppStore((s) => s.closeIdeTab)
+  const setIdeActivePath = useAppStore((s) => s.setIdeActivePath)
+  const insertComposerText = useAppStore((s) => s.insertComposerText)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+
+  const [treeCollapsed, setTreeCollapsed] = useState(false)
+  const [filterText, setFilterText] = useState('')
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
+  const [selectedSnippet, setSelectedSnippet] = useState<{ startLine: number; endLine: number; text: string } | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+
+  const workspace = activeSessionId
+    ? snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const }
+    : { kind: 'unbound' as const }
+  const scopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
+
+  useEffect(() => {
+    if (activeSessionId && scopeId) {
+      void loadWorkspaceFiles(activeSessionId, scopeId, null)
+    }
+  }, [activeSessionId, scopeId, loadWorkspaceFiles])
+
+  const rootKey = scopeId ? `${scopeId}:` : ''
+  const rootEntries = useMemo(() => workspaceFilesByKey[rootKey] ?? [], [workspaceFilesByKey, rootKey])
+  const filteredRootEntries = useMemo(() => {
+    const q = filterText.trim().toLowerCase()
+    if (!q) return rootEntries
+    return rootEntries.filter((e) => e.name.toLowerCase().includes(q) || e.rel_path.toLowerCase().includes(q))
+  }, [rootEntries, filterText])
+
+  const activeContent = ideActivePath
+    ? (ideDraftsByPath[ideActivePath] ?? ideContentByPath[ideActivePath] ?? '')
+    : ''
+  const isDirty = Boolean(
+    ideActivePath &&
+      ideDraftsByPath[ideActivePath] !== undefined &&
+      ideDraftsByPath[ideActivePath] !== ideContentByPath[ideActivePath],
+  )
+  const isVirtual = Boolean(ideActivePath?.startsWith('attached/'))
+  const conflictMsg = ideActivePath ? ideConflictByPath[ideActivePath] : null
+  const isTruncated = Boolean(ideActivePath && ideTruncatedByPath[ideActivePath])
+
+  useEffect(() => {
+    if (!ideJumpTarget || ideJumpTarget.path !== ideActivePath || !textareaRef.current) return
+    const lines = activeContent.split('\n')
+    const lineIdx = Math.max(0, Math.min(lines.length - 1, ideJumpTarget.line - 1))
+    let offset = 0
+    for (let i = 0; i < lineIdx; i += 1) offset += lines[i].length + 1
+    const ta = textareaRef.current
+    ta.focus()
+    ta.setSelectionRange(offset, offset + (lines[lineIdx]?.length ?? 0))
+  }, [ideJumpTarget, ideActivePath, activeContent])
+
+  const toggleDir = async (relDir: string) => {
+    const nextOpen = !expandedDirs[relDir]
+    setExpandedDirs((prev) => ({ ...prev, [relDir]: nextOpen }))
+    if (nextOpen && activeSessionId && scopeId && !workspaceFilesByKey[`${scopeId}:${relDir}`]) {
+      await loadWorkspaceFiles(activeSessionId, scopeId, relDir)
+    }
+  }
+
+  const handleSelectChange = () => {
+    const ta = textareaRef.current
+    if (!ta) return
+    const start = ta.selectionStart
+    const end = ta.selectionEnd
+    if (end <= start) {
+      setSelectedSnippet(null)
+      return
+    }
+    const text = ta.value.slice(start, end)
+    const startLine = ta.value.slice(0, start).split('\n').length
+    const endLine = ta.value.slice(0, end).split('\n').length
+    setSelectedSnippet({ startLine, endLine, text })
+  }
+
+  const handleQuoteSelection = () => {
+    if (!ideActivePath || !selectedSnippet) return
+    const refLine =
+      selectedSnippet.startLine === selectedSnippet.endLine
+        ? `${ideActivePath}:${selectedSnippet.startLine}`
+        : `${ideActivePath}:${selectedSnippet.startLine}-${selectedSnippet.endLine}`
+    insertComposerText(`\n\`${refLine}\`\n\`\`\`\n${selectedSnippet.text}\n\`\`\`\n`)
+    setActiveView('chat')
+    setSelectedSnippet(null)
+  }
+
+  const handleSave = async () => {
+    if (!activeSessionId || !scopeId || !ideActivePath || isVirtual) return
+    await saveWorkspaceFile(activeSessionId, scopeId, ideActivePath)
+  }
+
+  const handleReloadFromDisk = async () => {
+    if (!activeSessionId || !scopeId || !ideActivePath || isVirtual) return
+    const ok = await openWorkspaceFile(activeSessionId, scopeId, ideActivePath)
+    if (ok) {
+      updateIdeDraft(ideActivePath, useAppStore.getState().ideContentByPath[ideActivePath] ?? '')
+    }
+  }
+
+  const renderDirChildren = (relDir: string, depth: number) => {
+    if (!scopeId || !expandedDirs[relDir]) return null
+    const items = workspaceFilesByKey[`${scopeId}:${relDir}`] ?? []
+    return items.map((entry) => renderEntryRow(entry, depth))
+  }
+
+  const renderEntryRow = (entry: { rel_path: string; name: string; is_dir: boolean; git_status?: string | null }, depth: number) => {
+    const active = ideActivePath === entry.rel_path
+    return (
+      <div key={entry.rel_path}>
+        <button
+          type="button"
+          data-ide-tree-item={entry.rel_path}
+          style={{ paddingLeft: 8 + depth * 12 }}
+          onClick={() => {
+            if (entry.is_dir) {
+              void toggleDir(entry.rel_path)
+            } else if (activeSessionId && scopeId) {
+              void openWorkspaceFile(activeSessionId, scopeId, entry.rel_path)
+            }
+          }}
+          className={[
+            'flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-[6px] pr-2 text-left text-[12px] transition-colors',
+            active ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+          ].join(' ')}
+        >
+          {entry.is_dir ? (
+            <Folder className="size-3.5 shrink-0 text-ink-3" />
+          ) : (
+            <FileTypeIcon name={entry.name} kind="file" size={14} />
+          )}
+          <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+          {entry.git_status && (
+            <span className="font-mono text-[10px] font-semibold text-ink-3">{entry.git_status}</span>
+          )}
+        </button>
+        {entry.is_dir && renderDirChildren(entry.rel_path, depth + 1)}
+      </div>
+    )
+  }
+
+  return (
+    <div data-slot="ide-editor-pane" className="flex h-full min-h-0 w-full flex-col bg-page text-ink">
+      {/* Top IDE Bar */}
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line-soft bg-surface px-2">
+        <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+          <IconButton
+            label={treeCollapsed ? t('ide.showTree') : t('ide.hideTree')}
+            size="sm"
+            onClick={() => setTreeCollapsed((v) => !v)}
+          >
+            {treeCollapsed ? <PanelLeftOpen className="size-3.5" /> : <PanelLeftClose className="size-3.5" />}
+          </IconButton>
+
+          {ideOpenTabs.map((path) => {
+            const active = ideActivePath === path
+            const dirty = ideDraftsByPath[path] !== undefined && ideDraftsByPath[path] !== ideContentByPath[path]
+            const base = path.split('/').pop() ?? path
+            return (
+              <div
+                key={path}
+                data-ide-tab={path}
+                className={[
+                  'inline-flex h-7 max-w-[180px] shrink-0 items-center gap-1.5 rounded-[6px] px-2 text-[11.5px]',
+                  active ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover',
+                ].join(' ')}
+              >
+                <button
+                  type="button"
+                  onClick={() => setIdeActivePath(path)}
+                  className="flex min-w-0 items-center gap-1.5 truncate cursor-pointer"
+                >
+                  <FileTypeIcon name={base} kind="file" size={13} />
+                  <span className="truncate">{base}</span>
+                  {dirty && <span className="size-1.5 shrink-0 rounded-full bg-accent-strong" />}
+                </button>
+                <button
+                  type="button"
+                  aria-label={t('common.close')}
+                  onClick={() => closeIdeTab(path)}
+                  className="cursor-pointer rounded p-0.5 text-ink-3 hover:bg-hover hover:text-ink"
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            )
+          })}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {selectedSnippet && (
+            <Button size="xs" variant="default" data-ide-quote-btn onClick={handleQuoteSelection}>
+              <MessageSquareQuote className="size-3" />
+              {t('ide.quoteSelection')}
+            </Button>
+          )}
+          {ideActivePath && !isVirtual && (
+            <Button
+              size="xs"
+              variant={isDirty ? 'primary' : 'default'}
+              disabled={!isDirty || !scopeId || !activeSessionId || isTruncated}
+              loading={ideSavingPath === ideActivePath}
+              data-ide-save-btn
+              onClick={() => void handleSave()}
+            >
+              <Save className="size-3" />
+              {t('common.save')}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Conflict Banner — NEVER overwrites user's edited buffer */}
+      {conflictMsg && (
+        <div
+          role="alert"
+          data-ide-conflict-banner
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-orange-tint px-3 py-2 text-[12px] text-orange-ink"
+        >
+          <span>{conflictMsg}</span>
+          <div className="flex items-center gap-1.5">
+            <Button size="xs" variant="default" data-ide-conflict-reload onClick={() => void handleReloadFromDisk()}>
+              <RefreshCw className="size-3" />
+              {t('ide.reloadDisk')}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Split FileTree + Editor */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {!treeCollapsed && (
+          <aside className="flex w-[200px] shrink-0 flex-col border-r border-line-soft bg-page p-2">
+            <Input
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              placeholder={t('ide.filterFiles')}
+              className="mb-2 h-7 text-[11.5px]"
+            />
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {!scopeId ? (
+                <p className="px-2 py-4 text-center text-[11.5px] text-ink-3">{t('ide.unboundHint')}</p>
+              ) : filteredRootEntries.length === 0 ? (
+                <p className="px-2 py-4 text-center text-[11.5px] text-ink-3">{t('ide.emptyDir')}</p>
+              ) : (
+                filteredRootEntries.map((entry) => renderEntryRow(entry, 0))
+              )}
+            </div>
+          </aside>
+        )}
+
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
+          {!ideActivePath ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-[12.5px] text-ink-3">
+              <span>{t('ide.selectFileHint')}</span>
+            </div>
+          ) : (
+            <>
+              <div className="flex h-7 shrink-0 items-center justify-between border-b border-line-soft bg-inset px-3 font-mono text-[11px] text-ink-3">
+                <span className="truncate">{ideActivePath}</span>
+                <div className="flex items-center gap-2">
+                  {ideLoadingPath === ideActivePath && <Badge variant="neutral">{t('ide.loading')}</Badge>}
+                  {isTruncated && <Badge variant="warn">{t('ide.truncatedReadonly')}</Badge>}
+                  {isVirtual && <Badge variant="neutral">{t('ide.previewOnly')}</Badge>}
+                </div>
+              </div>
+              <textarea
+                ref={textareaRef}
+                data-ide-editor-textarea
+                value={activeContent}
+                readOnly={isVirtual || isTruncated}
+                spellCheck={false}
+                onChange={(e) => updateIdeDraft(ideActivePath, e.target.value)}
+                onSelect={handleSelectChange}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                    e.preventDefault()
+                    void handleSave()
+                  }
+                }}
+                className="hx-ide-textarea min-h-0 flex-1 resize-none border-0 bg-surface p-3 font-mono text-[12.5px] leading-[1.6] text-ink outline-none"
+              />
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

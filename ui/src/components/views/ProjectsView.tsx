@@ -1,0 +1,236 @@
+// D28-2 Projects Manager View (view/add/edit/pin/remove projects without forcing Instant Chat ceremony).
+// Strictly binds projects via host-native `pickAndBindWorkspace()` and removes bookmarks via `RemoveProject`
+// without ever auto-unbinding workspaces (#232).
+import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { Pin, PinOff } from 'lucide-react'
+import type { ProjectEntry } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { Icon } from '@/components/Icon'
+import { Button } from '@/components/ui/button'
+import { IconButton } from '@/components/ui/icon-button'
+import { Badge } from '@/components/ui/badge'
+import { Card } from '@/components/ui/card'
+import { Input, Textarea } from '@/components/ui/input'
+import { StyledSelect } from '@/components/ui/native-select'
+import { Empty } from '@/components/ui/empty'
+
+export function ProjectsView() {
+  const { t } = useTranslation()
+  const projects = useAppStore((s) => s.projects)
+  const bots = useAppStore((s) => s.bots)
+  const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
+  const addProject = useAppStore((s) => s.addProject)
+  const updateProject = useAppStore((s) => s.updateProject)
+  const removeProject = useAppStore((s) => s.removeProject)
+  const createNewSession = useAppStore((s) => s.createNewSession)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [nameDraft, setNameDraft] = useState('')
+  const [rulesDraft, setRulesDraft] = useState('')
+  const [botDraft, setBotDraft] = useState('')
+  const [adding, setAdding] = useState(false)
+
+  const handleAddProject = async () => {
+    setAdding(true)
+    try {
+      const picked = await pickAndBindWorkspace()
+      if (picked && picked.status === 'bound' && picked.scope.kind !== 'unbound') {
+        await addProject(picked.scope, {
+          display_name: readableWorkspaceName(picked.scope, t('chat.workspaceBoundLabel')),
+          default_bot_id: bots[0]?.bot_id ?? null,
+          pinned: false,
+        })
+      }
+    } finally {
+      setAdding(false)
+    }
+  }
+
+  const startEdit = (proj: ProjectEntry) => {
+    setEditingId(proj.project_id)
+    setNameDraft(proj.display_name)
+    setRulesDraft(proj.rules_markdown)
+    setBotDraft(proj.default_bot_id ?? '')
+  }
+
+  const saveEdit = async (proj: ProjectEntry) => {
+    await updateProject(proj.project_id, proj.rev, {
+      display_name: nameDraft.trim() || proj.display_name,
+      default_bot_id: botDraft || null,
+      rules_markdown: rulesDraft,
+    })
+    setEditingId(null)
+  }
+
+  const openChatForProject = async (proj: ProjectEntry) => {
+    const botId = proj.default_bot_id ?? bots[0]?.bot_id ?? 'bot-architect'
+    await createNewSession({ kind: 'direct_bot', bot_id: botId }, proj.workspace)
+    setActiveView('chat')
+  }
+
+  return (
+    <section
+      data-slot="projects-view"
+      aria-label={t('projects.title')}
+      className="flex h-full min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--app-main)] px-8 py-6"
+    >
+      <div className="mx-auto flex w-full max-w-[1000px] flex-col gap-5">
+        <header className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-ink">{t('projects.title')}</h1>
+            <p className="mt-0.5 text-[12.5px] text-ink-2">{t('projects.subtitle')}</p>
+          </div>
+          <Button
+            size="sm"
+            variant="primary"
+            loading={adding}
+            data-projects-add-btn
+            onClick={() => void handleAddProject()}
+          >
+            <Icon name="plus" size={13} />
+            {t('projects.addBtn')}
+          </Button>
+        </header>
+
+        {projects.length === 0 ? (
+          <Empty
+            icon="folder"
+            title={t('projects.emptyTitle')}
+            desc={t('projects.emptyDesc')}
+            action={
+              <Button size="sm" variant="primary" loading={adding} onClick={() => void handleAddProject()}>
+                <Icon name="plus" size={13} />
+                {t('projects.addBtn')}
+              </Button>
+            }
+          />
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {projects.map((proj) => {
+              const isEditing = editingId === proj.project_id
+              const botName = proj.default_bot_id
+                ? bots.find((b) => b.bot_id === proj.default_bot_id)?.display_name
+                : null
+
+              return (
+                <Card key={proj.project_id} data-project-card={proj.project_id} className="flex flex-col gap-3 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span className="grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2 ring-1 ring-line-soft">
+                        <Icon name={proj.kind === 'git_repo' ? 'branch' : 'folder'} size={15} />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[13.5px] font-semibold text-ink">
+                            {proj.display_name}
+                          </span>
+                          <Badge variant="neutral">
+                            {proj.kind === 'git_repo' ? t('projects.kindGit') : t('projects.kindFolder')}
+                          </Badge>
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-ink-3">
+                          {proj.workspace.kind === 'git_repo' && proj.workspace.branch
+                            ? `${readableWorkspaceName(proj.workspace, t('chat.workspaceBoundLabel'))} · ${proj.workspace.branch}`
+                            : proj.workspace.kind !== 'unbound'
+                              ? readableWorkspaceName(proj.workspace, t('chat.workspaceBoundLabel'))
+                              : t('chat.workspaceBoundLabel')}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <IconButton
+                        label={proj.pinned ? t('projects.unpin') : t('projects.pin')}
+                        size="sm"
+                        on={proj.pinned}
+                        onClick={() => void updateProject(proj.project_id, proj.rev, { pinned: !proj.pinned })}
+                      >
+                        {proj.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+                      </IconButton>
+                      <IconButton
+                        label={t('projects.editBtn')}
+                        size="sm"
+                        onClick={() => (isEditing ? setEditingId(null) : startEdit(proj))}
+                      >
+                        <Icon name="edit" size={13} />
+                      </IconButton>
+                      <IconButton
+                        label={t('projects.removeBtn')}
+                        size="sm"
+                        data-project-remove-btn={proj.project_id}
+                        onClick={() => void removeProject(proj.project_id, proj.rev)}
+                      >
+                        <Icon name="trash" size={13} />
+                      </IconButton>
+                    </div>
+                  </div>
+
+                  {isEditing ? (
+                    <div className="flex flex-col gap-2.5 rounded-[var(--r-sm)] bg-inset p-3">
+                      <Input
+                        value={nameDraft}
+                        onChange={(e) => setNameDraft(e.target.value)}
+                        placeholder={t('projects.namePlaceholder')}
+                        className="h-8 text-[12.5px]"
+                      />
+                      <StyledSelect
+                        size="sm"
+                        value={botDraft}
+                        onValueChange={setBotDraft}
+                        placeholder={t('projects.defaultBotNone')}
+                        options={[
+                          { value: '', label: t('projects.defaultBotNone') },
+                          ...bots.map((b) => ({ value: b.bot_id, label: b.display_name })),
+                        ]}
+                      />
+                      <Textarea
+                        rows={3}
+                        value={rulesDraft}
+                        onChange={(e) => setRulesDraft(e.target.value)}
+                        placeholder={t('projects.rulesPlaceholder')}
+                        className="font-mono text-[11.5px]"
+                      />
+                      <div className="flex justify-end gap-1.5">
+                        <Button size="xs" variant="ghost" onClick={() => setEditingId(null)}>
+                          {t('common.cancel')}
+                        </Button>
+                        <Button size="xs" variant="primary" onClick={() => void saveEdit(proj)}>
+                          {t('common.save')}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {proj.rules_markdown.trim() && (
+                        <p className="line-clamp-2 rounded-[var(--r-sm)] bg-inset px-2.5 py-2 font-mono text-[11px] text-ink-2">
+                          {proj.rules_markdown}
+                        </p>
+                      )}
+                      <div className="mt-auto flex items-center justify-between pt-1">
+                        <span className="text-[11.5px] text-ink-3">
+                          {botName ? t('projects.defaultBotLabel', { name: botName }) : t('projects.defaultBotNone')}
+                        </span>
+                        <Button
+                          size="xs"
+                          variant="default"
+                          data-project-open-chat={proj.project_id}
+                          onClick={() => void openChatForProject(proj)}
+                        >
+                          <Icon name="message" size={12} />
+                          {t('projects.openChat')}
+                        </Button>
+                      </div>
+                    </>
+                  )}
+                </Card>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}

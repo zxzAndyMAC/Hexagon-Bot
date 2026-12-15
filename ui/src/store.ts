@@ -102,6 +102,21 @@ import {
   type BoundWorkspaceScope,
 } from './lib/workspaceScope'
 import { themeSlice, type ThemeSlice } from './storeTheme'
+import { createW3Slice, type W3Slice } from './storeW3'
+export type {
+  EnginesFilterKey,
+  EnginesSubTab,
+  EnginesViewMode,
+  GroupReplyTarget,
+  LocalGroupTask,
+  PermissionMode,
+  SessionSortMode,
+  SettingsTab,
+  SplitLayoutMode,
+  VoiceConfig,
+  WorkbenchTab,
+  WorkbenchTabKind,
+} from './storeW3'
 import type { ActionId } from './keymap'
 import type { ToastTone } from './components/ui/sonner'
 import {
@@ -115,7 +130,7 @@ import {
 } from './transport'
 import { SIDEBAR_DEFAULT_WIDTH, SIDECAR_DEFAULT_WIDTH } from './layout'
 
-export type MainView = 'chat' | 'bots' | 'usage'
+export type MainView = 'chat' | 'needs-you' | 'projects' | 'bots' | 'usage'
 
 export interface Toast {
   id: number
@@ -250,7 +265,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice {
+export interface AppState extends ThemeSlice, W3Slice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -1136,6 +1151,10 @@ export const useAppStore = create<AppState>((set, get) => {
       (partial) => set(partial),
       () => get().themePref,
     ),
+    ...createW3Slice(
+      (partial) => set(partial),
+      () => get(),
+    ),
 
     client: initialClient,
     connected: false,
@@ -1421,6 +1440,52 @@ export const useAppStore = create<AppState>((set, get) => {
         ])
         subRegistry.global = [usageSub, backendSub, cuaSub]
 
+        // Subscribe optional Wave 3 real-time streams (quota_windows, keep_awake, service_events) non-fatally.
+        const w3Subs = await Promise.all([
+          client
+            .subscribe(
+              { kind: 'quota_windows', backend_id: null },
+              {
+                onEvent: (payload) => {
+                  if (payload.channel === 'quota_windows_changed') {
+                    set({ quotaWindows: payload.windows, quotaObservedAtMs: payload.observed_at_ms })
+                  }
+                },
+              },
+              { sinceSeq: null },
+            )
+            .catch(() => null),
+          client
+            .subscribe(
+              { kind: 'keep_awake' },
+              {
+                onEvent: (payload) => {
+                  if (payload.channel === 'keep_awake_changed') {
+                    set({ keepAwakeState: payload.state })
+                  }
+                },
+              },
+              { sinceSeq: null },
+            )
+            .catch(() => null),
+          client
+            .subscribe(
+              { kind: 'service_events' },
+              {
+                onEvent: (payload) => {
+                  if (payload.channel === 'service_changed') {
+                    void get().refreshServices()
+                  }
+                },
+              },
+              { sinceSeq: null },
+            )
+            .catch(() => null),
+        ])
+        for (const sub of w3Subs) {
+          if (sub) subRegistry.global.push(sub)
+        }
+
         const [
           boundWsRes,
           sessRes,
@@ -1504,6 +1569,8 @@ export const useAppStore = create<AppState>((set, get) => {
           selectedBotId: bots[0]?.bot_id ?? null,
           selectedGroupId: null,
         })
+
+        void get().refreshW3Core()
 
         const initialSessionId = sessions[0]?.session_id
         if (initialSessionId) {
@@ -2430,7 +2497,30 @@ export const useAppStore = create<AppState>((set, get) => {
 
   executeApprovedScmHook: async (plan) => {
     try {
-      const res = await get().client.command({
+      const state = get()
+      // Wave 3 Tauri boundary: NEVER dispatch deprecated execute_approved_scm_hook in Tauri mode;
+      // route strictly through daemon-issued authoritative NeedsYouEntry -> hex_native_command.
+      if (state.client.mode === 'tauri') {
+        const entry = state.needsYouEntries.find(
+          (e) => e.detail.kind === 'hook_approval' && e.detail.summary.plan_id === plan.plan_id,
+        )
+        if (!entry) {
+          get().pushToast({ tone: 'err', text: i18n.t('needsYou.missingAuthoritativeEntry') })
+          return null
+        }
+        const status = await state.resolveNeedsYou(entry, { kind: 'approve' }, null)
+        if (status === 'resolved') {
+          const outcome: HookExecutionOutcome = {
+            kind: 'executed_approved',
+            plan_id: plan.plan_id,
+            combined_digest: plan.combined_digest,
+          }
+          set({ pendingHookPlan: null, lastHookOutcome: outcome })
+          return outcome
+        }
+        return null
+      }
+      const res = await state.client.command({
         op: 'execute_approved_scm_hook',
         plan_id: plan.plan_id,
         worktree_id: plan.worktree_id,
@@ -2770,7 +2860,34 @@ export const useAppStore = create<AppState>((set, get) => {
     const key = `${commandId}:${actionId}`
     set({ resolvingCheckpointKey: key })
     try {
-      const res = await get().client.command({
+      const state = get()
+      // Wave 3 Tauri boundary: NEVER dispatch deprecated resolve_recovery_checkpoint in Tauri mode;
+      // route strictly through daemon-issued authoritative NeedsYouEntry -> hex_native_command.
+      if (state.client.mode === 'tauri') {
+        const entry = state.needsYouEntries.find(
+          (e) =>
+            e.detail.kind === 'recovery_checkpoint' &&
+            e.detail.entry.command_id === commandId &&
+            e.detail.entry.action_id === actionId,
+        )
+        if (!entry) {
+          set({ resolvingCheckpointKey: null })
+          get().pushToast({ tone: 'err', text: i18n.t('needsYou.missingAuthoritativeEntry') })
+          return false
+        }
+        const status = await state.resolveNeedsYou(
+          entry,
+          { kind: 'confirm_recovery', decision, new_command_id: null },
+          null,
+        )
+        set({ resolvingCheckpointKey: null })
+        if (status === 'resolved') {
+          await get().refreshRecoveryCheckpoints(false)
+          return true
+        }
+        return false
+      }
+      const res = await state.client.command({
         op: 'resolve_recovery_checkpoint',
         command_id: commandId,
         action_id: actionId,
@@ -3297,16 +3414,27 @@ export const useAppStore = create<AppState>((set, get) => {
         : rawDraft.trim()
       : explicitText.trim()
     const attachments = state.attachmentsBySession[sessionId] ?? []
-    if (!text.trim() && attachments.length === 0) return
+    const richAttachments = state.richAttachmentsBySession[sessionId] ?? []
+    const replyTo = state.replyToBySession[sessionId] ?? null
+    const convertedRichAttachments: MessageAttachment[] = richAttachments.map((att) => ({
+      kind: 'file_ref',
+      display_path: att.virtualPath ?? att.fileName ?? att.label,
+      mime_type: att.mimeType ?? null,
+      byte_len: att.sizeBytes ?? 0,
+    }))
+    const allAttachments = [...attachments, ...convertedRichAttachments]
+    if (!text.trim() && allAttachments.length === 0) return
 
     const override = state.overrideBackendBySession[sessionId]
-    // Clear draft, pasted snippets & attachments optimistically for this session only.
+    // Clear draft, pasted snippets, reply reference & attachments optimistically for this session only.
     set((s) => ({
       draftsBySession: { ...s.draftsBySession, [sessionId]: '' },
       pastedSnippetsBySession: useComposerState
         ? { ...s.pastedSnippetsBySession, [sessionId]: [] }
         : s.pastedSnippetsBySession,
       attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: [] },
+      richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: [] },
+      replyToBySession: { ...s.replyToBySession, [sessionId]: null },
       sessionErrors: { ...s.sessionErrors, [sessionId]: null },
     }))
 
@@ -3315,10 +3443,11 @@ export const useAppStore = create<AppState>((set, get) => {
         op: 'send_message',
         session_id: sessionId,
         text,
-        attachments,
+        attachments: allAttachments,
         mentions,
         override_backend_id: override?.backend_id ?? null,
         override_model_id: override?.model_id ?? null,
+        ...(replyTo ? { reply_to: replyTo } : {}),
       })
       if (res.op === 'message_accepted') {
         // W1W-RECHECK Defect 2: immediately clear consumed one-shot engine override so it
@@ -3356,6 +3485,8 @@ export const useAppStore = create<AppState>((set, get) => {
           ? { ...s.pastedSnippetsBySession, [sessionId]: snippets }
           : s.pastedSnippetsBySession,
         attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: attachments },
+        richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: richAttachments },
+        replyToBySession: { ...s.replyToBySession, [sessionId]: replyTo },
         sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
       }))
     }
