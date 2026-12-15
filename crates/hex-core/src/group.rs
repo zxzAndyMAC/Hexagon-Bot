@@ -165,6 +165,213 @@ impl Group {
         }
         Ok(())
     }
+
+    /// Validates an untrusted AI routing proposal against active membership and `member_version` (D35-4).
+    ///
+    /// Fail-closed cost model:
+    /// - False negative (rejecting a stale or invalid AI suggestion and falling back to deterministic
+    ///   primary routing): costs one user retry or manual `@mention`.
+    /// - False positive (dispatching to a departed/unknown bot or letting `handoff_order` smuggle
+    ///   an unselected bot): breaks membership isolation (`P06`) and triggers unrequested bot runs.
+    pub fn validate_ai_route_decision(
+        &self,
+        decision: &AiRouteDecisionInput,
+        max_active_bots: usize,
+    ) -> Result<ValidatedAiRouteDecision, AiRouteValidationError> {
+        if decision.member_version != self.member_version {
+            return Err(AiRouteValidationError::MemberVersionMismatch {
+                expected: self.member_version,
+                claimed: decision.member_version,
+            });
+        }
+        if max_active_bots == 0 {
+            return Err(AiRouteValidationError::ZeroMaxActiveBots);
+        }
+
+        let mut seen_valid = BTreeSet::new();
+        let mut valid_candidates = Vec::new();
+        let mut seen_rejected = BTreeSet::new();
+        let mut rejected_unknown_ids = Vec::new();
+
+        for &id in &decision.selected_bot_ids {
+            if self.is_member(id) {
+                if seen_valid.insert(id) {
+                    valid_candidates.push(id);
+                }
+            } else if seen_rejected.insert(id) {
+                rejected_unknown_ids.push(id);
+            }
+        }
+
+        if valid_candidates.is_empty() {
+            return Err(AiRouteValidationError::NoValidCandidates);
+        }
+
+        let truncated_count = valid_candidates.len().saturating_sub(max_active_bots);
+        valid_candidates.truncate(max_active_bots);
+
+        let selected_set: BTreeSet<BotId> = valid_candidates.iter().copied().collect();
+        let mut seen_handoff = BTreeSet::new();
+        let mut handoff_order = Vec::new();
+        for &id in &decision.handoff_order {
+            if selected_set.contains(&id) {
+                if seen_handoff.insert(id) {
+                    handoff_order.push(id);
+                }
+            } else if !self.is_member(id) && seen_rejected.insert(id) {
+                rejected_unknown_ids.push(id);
+            }
+        }
+
+        Ok(ValidatedAiRouteDecision {
+            member_version: self.member_version,
+            selected_bot_ids: valid_candidates,
+            rationale: decision.rationale.trim().to_owned(),
+            handoff_order,
+            truncated_count,
+            rejected_unknown_ids,
+        })
+    }
+}
+
+/// Explicit reply target selector for multi-bot group messages (D35-4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReplyTarget {
+    #[default]
+    Smart,
+    All,
+    SingleBot(BotId),
+}
+
+/// Untrusted AI smart-routing proposal parsed from background utility model output (D35-4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiRouteDecisionInput {
+    pub member_version: MemberVersion,
+    pub selected_bot_ids: Vec<BotId>,
+    pub rationale: String,
+    pub handoff_order: Vec<BotId>,
+}
+
+/// Fail-closed validation errors returned by [`Group::validate_ai_route_decision`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiRouteValidationError {
+    MemberVersionMismatch {
+        expected: MemberVersion,
+        claimed: MemberVersion,
+    },
+    ZeroMaxActiveBots,
+    NoValidCandidates,
+}
+
+impl fmt::Display for AiRouteValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MemberVersionMismatch { expected, claimed } => write!(
+                f,
+                "AI route member version mismatch: expected {}, claimed {}",
+                expected.get(),
+                claimed.get()
+            ),
+            Self::ZeroMaxActiveBots => f.write_str("max_active_bots must be at least 1"),
+            Self::NoValidCandidates => {
+                f.write_str("AI route contained no active group member candidates")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AiRouteValidationError {}
+
+/// Validated, active-member-whitelisted AI route decision (D35-4).
+///
+/// Fields are private so callers can only obtain instances via [`Group::validate_ai_route_decision`]
+/// or [`validate_ai_route_decision`], guaranteeing:
+/// - `1 <= selected_bot_ids.len() <= max_active_bots`, deduplicated and active at `member_version`;
+/// - `handoff_order` is strictly a deduplicated subset of `selected_bot_ids`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedAiRouteDecision {
+    member_version: MemberVersion,
+    selected_bot_ids: Vec<BotId>,
+    rationale: String,
+    handoff_order: Vec<BotId>,
+    truncated_count: usize,
+    rejected_unknown_ids: Vec<BotId>,
+}
+
+impl ValidatedAiRouteDecision {
+    #[must_use]
+    pub const fn member_version(&self) -> MemberVersion {
+        self.member_version
+    }
+
+    #[must_use]
+    pub fn selected_bot_ids(&self) -> &[BotId] {
+        &self.selected_bot_ids
+    }
+
+    #[must_use]
+    pub fn rationale(&self) -> &str {
+        &self.rationale
+    }
+
+    #[must_use]
+    pub fn handoff_order(&self) -> &[BotId] {
+        &self.handoff_order
+    }
+
+    #[must_use]
+    pub const fn truncated_count(&self) -> usize {
+        self.truncated_count
+    }
+
+    #[must_use]
+    pub fn rejected_unknown_ids(&self) -> &[BotId] {
+        &self.rejected_unknown_ids
+    }
+}
+
+/// Standalone alias for [`Group::validate_ai_route_decision`].
+pub fn validate_ai_route_decision(
+    group: &Group,
+    decision: &AiRouteDecisionInput,
+    max_active_bots: usize,
+) -> Result<ValidatedAiRouteDecision, AiRouteValidationError> {
+    group.validate_ai_route_decision(decision, max_active_bots)
+}
+
+/// Explicit reason a [`ReplyTarget`] routing call did not dispatch (D35-4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyUnroutedReason {
+    GroupMismatch,
+    EmptyGroup,
+    TargetBotNotMember(BotId),
+    NoMention,
+    MentionedBotsNotMembers,
+    LeadBotNotMember,
+}
+
+/// Provenance of recipients chosen by [`UserWave::route_with_reply_target`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyRouteSource {
+    BroadcastAll,
+    SingleTarget,
+    ExplicitMention,
+    AiSmartRoute,
+    DeterministicFallback,
+}
+
+/// Output of [`UserWave::route_with_reply_target`] (additive alongside [`RouteDecision`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplyRouteDecision {
+    Dispatch {
+        recipients: Vec<BotId>,
+        member_version: MemberVersion,
+        source: ReplyRouteSource,
+        rationale: Option<String>,
+        handoff_order: Vec<BotId>,
+        ai_fallback_reason: Option<AiRouteValidationError>,
+    },
+    Unrouted(ReplyUnroutedReason),
 }
 
 /// Explicit reason why a user message did not dispatch to any Bot (never silently dropped; `P06`).
@@ -324,6 +531,139 @@ impl UserWave {
                     }
                 } else {
                     RouteDecision::Unrouted(UnroutedReason::EmptyGroup)
+                }
+            }
+        }
+    }
+
+    /// Pure [`ReplyTarget`]-aware router (D35-4; additive alongside [`Self::route_user_message`]).
+    ///
+    /// Override vs policy semantics:
+    /// - [`ReplyTarget::All`] and [`ReplyTarget::SingleBot`] are explicit user overrides that
+    ///   verify `group.id == self.group_id` and active membership in `group`'s current snapshot,
+    ///   stamping `group.member_version` into the returned decision.
+    /// - [`ReplyTarget::Smart`] honors `group.policy.routing_mode`:
+    ///   - Explicit `@BotId` mentions take priority (all-invalid mentions fail closed per `P06`).
+    ///   - With no explicit mentions, [`RoutingMode::MentionOnly`] ALWAYS returns
+    ///     `Unrouted(ReplyUnroutedReason::NoMention)` (even when an AI decision is supplied).
+    ///   - [`RoutingMode::LeadBot`] uses a valid current-`member_version` AI decision selecting
+    ///     active member(s) when supplied (taking precedence even if the configured lead bot has
+    ///     departed); on fallback (absent, stale, or invalid AI), it dispatches to the active
+    ///     lead bot or fails closed with `ReplyUnroutedReason::LeadBotNotMember`.
+    ///   - [`RoutingMode::SmartRoute`] uses a validated AI decision when supplied, else falls back
+    ///     deterministically to the primary active member.
+    #[must_use]
+    pub fn route_with_reply_target(
+        &self,
+        group: &Group,
+        reply_target: ReplyTarget,
+        explicit_mentions: &[BotId],
+        ai_decision: Option<&AiRouteDecisionInput>,
+        max_active_bots: usize,
+    ) -> ReplyRouteDecision {
+        if group.id != self.group_id {
+            return ReplyRouteDecision::Unrouted(ReplyUnroutedReason::GroupMismatch);
+        }
+        if group.members().is_empty() {
+            return ReplyRouteDecision::Unrouted(ReplyUnroutedReason::EmptyGroup);
+        }
+
+        match reply_target {
+            ReplyTarget::All => ReplyRouteDecision::Dispatch {
+                recipients: group.members().to_vec(),
+                member_version: group.member_version,
+                source: ReplyRouteSource::BroadcastAll,
+                rationale: None,
+                handoff_order: Vec::new(),
+                ai_fallback_reason: None,
+            },
+            ReplyTarget::SingleBot(target_id) => {
+                if !group.is_member(target_id) {
+                    return ReplyRouteDecision::Unrouted(ReplyUnroutedReason::TargetBotNotMember(
+                        target_id,
+                    ));
+                }
+                ReplyRouteDecision::Dispatch {
+                    recipients: vec![target_id],
+                    member_version: group.member_version,
+                    source: ReplyRouteSource::SingleTarget,
+                    rationale: None,
+                    handoff_order: Vec::new(),
+                    ai_fallback_reason: None,
+                }
+            }
+            ReplyTarget::Smart => {
+                if !explicit_mentions.is_empty() {
+                    let valid_mentions = dedupe_active_members(group, explicit_mentions);
+                    if valid_mentions.is_empty() {
+                        return ReplyRouteDecision::Unrouted(
+                            ReplyUnroutedReason::MentionedBotsNotMembers,
+                        );
+                    }
+                    return ReplyRouteDecision::Dispatch {
+                        recipients: valid_mentions,
+                        member_version: group.member_version,
+                        source: ReplyRouteSource::ExplicitMention,
+                        rationale: None,
+                        handoff_order: Vec::new(),
+                        ai_fallback_reason: None,
+                    };
+                }
+
+                let fallback_target = match group.policy.routing_mode {
+                    RoutingMode::MentionOnly => {
+                        return ReplyRouteDecision::Unrouted(ReplyUnroutedReason::NoMention);
+                    }
+                    RoutingMode::LeadBot(lead_id) => {
+                        if group.is_member(lead_id) {
+                            Ok(lead_id)
+                        } else {
+                            Err(ReplyUnroutedReason::LeadBotNotMember)
+                        }
+                    }
+                    RoutingMode::SmartRoute => group
+                        .default_primary_bot
+                        .filter(|&id| group.is_member(id))
+                        .or_else(|| group.members().first().copied())
+                        .ok_or(ReplyUnroutedReason::EmptyGroup),
+                };
+
+                let mut ai_fallback_reason = None;
+                if let Some(ai) = ai_decision {
+                    match group.validate_ai_route_decision(ai, max_active_bots) {
+                        Ok(ValidatedAiRouteDecision {
+                            member_version,
+                            selected_bot_ids,
+                            rationale,
+                            handoff_order,
+                            ..
+                        }) => {
+                            let rationale = (!rationale.is_empty()).then_some(rationale);
+                            return ReplyRouteDecision::Dispatch {
+                                recipients: selected_bot_ids,
+                                member_version,
+                                source: ReplyRouteSource::AiSmartRoute,
+                                rationale,
+                                handoff_order,
+                                ai_fallback_reason: None,
+                            };
+                        }
+                        Err(err) => {
+                            ai_fallback_reason = Some(err);
+                        }
+                    }
+                }
+
+                match fallback_target {
+                    Ok(bot_id) => ReplyRouteDecision::Dispatch {
+                        recipients: vec![bot_id],
+                        member_version: group.member_version,
+                        source: ReplyRouteSource::DeterministicFallback,
+                        rationale: None,
+                        handoff_order: Vec::new(),
+                        ai_fallback_reason,
+                    },
+                    Err(reason) => ReplyRouteDecision::Unrouted(reason),
                 }
             }
         }
