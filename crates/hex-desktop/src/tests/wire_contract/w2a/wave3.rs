@@ -205,3 +205,461 @@ async fn update_owner_first_frame_epoch_gap_and_resync() -> Test {
     send(&mut p.io, &resync).await?;
     p.terminal(resync).await
 }
+
+use crate::approval::{self, Intent};
+use serde_json::json;
+use tauri::ipc::InvokeBody;
+
+fn reviewed(recovery: bool) -> Test<NeedsYouEntry> {
+    let (json, _) = include_str!("../../attestation-vectors.txt")
+        .lines()
+        .nth(4)
+        .and_then(|s| s.rsplit_once(' '))
+        .ok_or("item")?;
+    let mut item: NeedsYouEntry = serde_json::from_str(json)?;
+    if recovery {
+        item.detail = NeedsYouDetail::RecoveryCheckpoint {
+            entry: RecoveryCheckpointSummary {
+                command_id: "original".into(),
+                action_id: "action".into(),
+                session_id: "session".into(),
+                turn_id: "turn".into(),
+                attempt_count: 1,
+                max_recovery_attempts: 3,
+                status: RecoveryCheckpointStatus::Review,
+                disposition: RecoveryDispositionKind::OutcomeUnknownReview {
+                    reasons: vec![RecoveryHumanReviewReason::UnknownExternalWrite],
+                },
+                has_unknown_external_write: true,
+                has_pending_human_approval: false,
+                idempotent_safe: false,
+                summary: "Offline review".into(),
+            },
+        };
+    } else if let NeedsYouDetail::HookApproval { summary } = &mut item.detail {
+        summary.expires_at_ms = Some(SafeU64::MAX);
+    }
+    Ok(item)
+}
+
+async fn list(io: &mut UnixStream, item: &NeedsYouEntry) -> Test {
+    let ClientFrame::Query {
+        request_id,
+        query: Q::ListNeedsYou {
+            include_resolved: false,
+            ..
+        },
+    } = read(io).await?
+    else {
+        return Err("authority required".into());
+    };
+    send(
+        io,
+        &ServerFrame::QueryResult {
+            request_id,
+            result: S::NeedsYouList {
+                entries: vec![item.clone()],
+            },
+        },
+    )
+    .await
+}
+
+fn resolve(item: &NeedsYouEntry, decision: NeedsYouDecision, note: Option<String>) -> ClientFrame {
+    ClientFrame::Command {
+        request_id: "rpc".into(),
+        command: C::ResolveNeedsYou {
+            item_id: item.item_id.clone(),
+            decision,
+            note,
+            host_approval_receipt_id: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn approval_binds_normalized_decision_and_note_through_consumption() -> Test {
+    for recovery in [
+        None,
+        Some(RecoveryHumanDecision::ConfirmResume),
+        Some(RecoveryHumanDecision::Abandon),
+    ] {
+        for note in ["  keep this exact note  ", "  \t"] {
+            let m = mock()?;
+            let d = desktop(&m);
+            let item = reviewed(recovery.is_some())?;
+            let choose = |new_command_id| {
+                recovery.map_or(NeedsYouDecision::Approve, |decision| {
+                    NeedsYouDecision::ConfirmRecovery {
+                        decision,
+                        new_command_id,
+                    }
+                })
+            };
+            let input = resolve(&item, choose(Some("renderer".into())), Some(note.into()));
+            let call = approval::dispatch(
+                &d,
+                &m.peer,
+                Intent::Command(Box::new(input)),
+                || true,
+                |body| async move {
+                    assert!(body.contains(if recovery.is_some() {
+                        "original"
+                    } else {
+                        "SHA-256"
+                    }));
+                    assert!(!body.contains("renderer"));
+                    Ok(())
+                },
+            );
+            let (actual, server) = tokio::join!(call, async {
+                let mut q = m.accept(true).await?;
+                list(&mut q, &item).await?;
+                list(&mut q, &item).await?;
+                let mut private = m.accept(true).await?;
+                let bytes = wire::read(&mut private).await.map_err(|_| "proof")?;
+                let proof: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let decision = choose(None);
+                let normalized = (!note.trim().is_empty()).then(|| note.to_string());
+                let kind = if recovery.is_some() {
+                    "NeedsYouRecoveryConfirm"
+                } else {
+                    "NeedsYouHookApproval"
+                };
+                assert_eq!(
+                    proof,
+                    json!({"AttestHumanApproval":{"kind":kind,"target_id":item.item_id,"resource_digest":approval::digest(&item).map_err(|_|"item")?,"expected_rev_or_pin":"1","decision_digest":approval::digest(&(&decision,&normalized)).map_err(|_|"decision")?}})
+                );
+                let receipt = ApprovalReceiptId::new(uuid::Uuid::now_v7().to_string());
+                send(&mut private, &json!({"ApprovalAttested":receipt})).await?;
+                let mut c = m.accept(true).await?;
+                let frame = read(&mut c).await?;
+                let ClientFrame::Command {
+                    command:
+                        C::ResolveNeedsYou {
+                            decision: sent,
+                            note: n,
+                            host_approval_receipt_id: Some(id),
+                            ..
+                        },
+                    ..
+                } = &frame
+                else {
+                    return Err("missing receipt".into());
+                };
+                assert_eq!((sent, n, id), (&decision, &normalized, &receipt));
+                assert_eq!(d.request(Lane::Command, frame).await, Err(denied()));
+                let result = ServerFrame::CommandAck {
+                    request_id: "rpc".into(),
+                    result: A::NeedsYouResolved {
+                        receipt: NeedsYouResolutionReceipt {
+                            item_id: item.item_id.clone(),
+                            host_approval_receipt_id: Some(receipt),
+                            resolved_at_ms: 1.into(),
+                        },
+                    },
+                };
+                send(&mut c, &result).await?;
+                m.held.lock().await.extend([q, private, c]);
+                Test::Ok(result)
+            });
+            assert_eq!(actual, Ok(server?));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_rejects_wrong_kind_cancel_reload_and_changed_revision() -> Test {
+    for mode in 0..4 {
+        let m = mock()?;
+        let d = desktop(&m);
+        let page = d.page();
+        let mut item = reviewed(mode == 0)?;
+        let f = resolve(&item, NeedsYouDecision::Approve, None);
+        let (result, server) = tokio::join!(
+            approval::dispatch(
+                &d,
+                &m.peer,
+                Intent::Command(Box::new(f)),
+                || d.page() == page,
+                |_| async {
+                    assert_ne!(mode, 0);
+                    if mode == 1 {
+                        return Err(native::cancelled());
+                    }
+                    if mode == 2 {
+                        d.navigate();
+                    }
+                    Ok(())
+                }
+            ),
+            async {
+                let mut q = m.accept(true).await?;
+                list(&mut q, &item).await?;
+                if mode == 3 {
+                    item.rev = 2.into();
+                    list(&mut q, &item).await?;
+                }
+                Test::Ok(q)
+            }
+        );
+        let _q = server?;
+        assert_eq!(
+            result,
+            Err(if mode == 1 {
+                native::cancelled()
+            } else {
+                denied()
+            })
+        );
+        assert!(
+            timeout(Duration::from_millis(20), m.listener.accept())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_allowlist_never_accepts_renderer_proofs_or_keys() -> Test {
+    let item = reviewed(false)?;
+    let mut args = json!({"frame":resolve(&item,NeedsYouDecision::Approve,None)});
+    let parse = |v| approval::intent("hex_native_command", &InvokeBody::Json(v));
+    assert!(parse(args.clone()).is_ok());
+    args["frame"]["command"]["host_approval_receipt_id"] = json!(uuid::Uuid::now_v7().to_string());
+    assert!(parse(args).is_err());
+    let f = ClientFrame::Command {
+        request_id: "rpc".into(),
+        command: C::BeginCredentialEnrollment {
+            draft_id: "draft".into(),
+        },
+    };
+    let mut args = json!({"frame":f});
+    assert!(parse(args.clone()).is_ok());
+    args["frame"]["command"]["api_key"] = json!("synthetic");
+    assert!(parse(args).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_execution_saturation_reserves_read_stop_cancel_and_pty() -> Test {
+    let m = mock()?;
+    let d = Arc::new(desktop(&m));
+    let mut jobs = vec![];
+    let q = |query| ClientFrame::Query {
+        query,
+        request_id: "q".into(),
+    };
+    let c = |command| ClientFrame::Command {
+        command,
+        request_id: "c".into(),
+    };
+    let catalog = q(Q::FetchServiceModels {
+        service_or_draft_id: "service".into(),
+        cursor: None,
+    });
+    for (lane, f) in [
+        (
+            Lane::Command,
+            c(C::TestService {
+                service_or_draft_id: "service".into(),
+                mode: ServiceTestMode::Catalog,
+                model_id: None,
+            }),
+        ),
+        (Lane::Query, catalog.clone()),
+        (Lane::Query, q(Q::CheckBackendUpdate { backend_id: None })),
+    ] {
+        let state = d.clone();
+        let copy = f.clone();
+        let task = tokio::spawn(async move { state.request(lane, copy).await });
+        let mut io = m.accept(true).await?;
+        assert_eq!(read(&mut io).await?, f);
+        jobs.push((io, task, if lane == Lane::Command { "c" } else { "q" }));
+    }
+    assert_eq!(d.request(Lane::Query, catalog).await, Err(busy()));
+    for (lane, req, reply) in [
+        (
+            Lane::Query,
+            q(Q::ListServices),
+            ServerFrame::QueryResult {
+                request_id: "q".into(),
+                result: S::ServiceList { services: vec![] },
+            },
+        ),
+        (
+            Lane::Command,
+            c(C::CancelComposerDraft {
+                draft_id: "d".into(),
+            }),
+            ServerFrame::CommandAck {
+                request_id: "c".into(),
+                result: A::ComposerDraftCancelled {
+                    draft_id: "d".into(),
+                },
+            },
+        ),
+        (
+            Lane::Command,
+            c(input("x".into())),
+            ServerFrame::CommandAck {
+                request_id: "c".into(),
+                result: A::PtyInputAccepted {
+                    pty_session_id: "p".into(),
+                    lane: PtyInputLane::Express,
+                    accepted_bytes: 1.into(),
+                },
+            },
+        ),
+        (
+            Lane::Command,
+            c(C::EmergencyStopCua { session_id: None }),
+            stop_ack("c".into(), CuaRunState::Idle),
+        ),
+    ] {
+        let (result, server) = tokio::join!(d.request(lane, req.clone()), async {
+            let mut io = m.accept(true).await?;
+            assert_eq!(read(&mut io).await?, req);
+            send(&mut io, &reply).await?;
+            m.held.lock().await.push(io);
+            Test::Ok(())
+        });
+        server?;
+        assert_eq!(result, Ok(reply));
+    }
+    tokio::time::sleep(wire::LIMIT + Duration::from_millis(60)).await;
+    for (mut io, task, id) in jobs {
+        let error = ProtocolError::new(
+            if id == "c" {
+                ErrorCode::Unauthorized
+            } else {
+                ErrorCode::Conflict
+            },
+            "Known rejection",
+        )
+        .with_details("safe");
+        send(
+            &mut io,
+            &ServerFrame::Error {
+                request_id: Some(id.into()),
+                subscription_id: None,
+                error: error.clone(),
+            },
+        )
+        .await?;
+        assert_eq!(task.await?, Err(error));
+        m.held.lock().await.push(io);
+    }
+    assert!(m.peer.live());
+    Ok(())
+}
+
+#[tokio::test]
+async fn backend_confirmation_checks_pin_and_does_not_time_out_live_progress() -> Test {
+    let m = mock()?;
+    let d = desktop(&m);
+    let p = plan("b");
+    m.peer.remember_plan(&p).map_err(|_| "plan")?;
+    let intent = |pin: &str| {
+        approval::intent(
+            "hex_confirm_backend_update",
+            &InvokeBody::Json(json!({"requestId":"update","planId":p.plan_id,"expectedPin":pin})),
+        )
+        .map_err(|_| "intent")
+    };
+    let bad = intent(&"b".repeat(64))?;
+    let rejected = approval::dispatch(
+        &d,
+        &m.peer,
+        bad,
+        || true,
+        |_| async { Err(native::cancelled()) },
+    )
+    .await;
+    assert_eq!(rejected, Err(denied()));
+    let mut stream = Pipe::open(
+        &m,
+        &d,
+        StreamTopic::BackendUpdate {
+            plan_id: p.plan_id.clone(),
+        },
+        "live",
+        None,
+    )
+    .await?;
+    let call = approval::dispatch(
+        &d,
+        &m.peer,
+        intent(p.expected_pin.as_str())?,
+        || true,
+        |body| async move {
+            assert!(body.contains("display only") && body.contains("SHA-256"));
+            Ok(())
+        },
+    );
+    let (actual, server) = tokio::join!(call, async {
+        let mut a = m.accept(true).await?;
+        let data = wire::read(&mut a).await.map_err(|_| "proof")?;
+        let proof: serde_json::Value = serde_json::from_slice(&data)?;
+        assert_eq!(proof["AttestHumanApproval"]["kind"], "BackendUpdateConfirm");
+        let id = uuid::Uuid::now_v7().to_string();
+        send(&mut a, &json!({"ApprovalAttested":id})).await?;
+        let mut c = m.accept(true).await?;
+        let req = read(&mut c).await?;
+        assert_eq!(
+            req,
+            ClientFrame::Command {
+                request_id: "update".into(),
+                command: C::ConfirmBackendUpdate {
+                    plan_id: p.plan_id.clone(),
+                    expected_pin: p.expected_pin.clone(),
+                    approval_receipt_id: id.into()
+                }
+            }
+        );
+        assert_eq!(d.request(Lane::Command, req).await, Err(denied()));
+        stream
+            .deliver(&event("live", 1, progress("plan", "b", 1)))
+            .await?;
+        tokio::time::sleep(wire::LIMIT + Duration::from_millis(70)).await;
+        stream
+            .deliver(&event("live", 2, progress("plan", "b", 2)))
+            .await?;
+        let ack = ServerFrame::CommandAck {
+            request_id: "update".into(),
+            result: A::BackendUpdateConfirmed {
+                plan_id: p.plan_id.clone(),
+                backend_id: p.backend_id.clone(),
+                started_at_ms: 1.into(),
+            },
+        };
+        send(&mut c, &ack).await?;
+        m.held.lock().await.extend([a, c]);
+        Test::Ok(ack)
+    });
+    assert_eq!(actual, Ok(server?));
+    stream.cancel(&d).await
+}
+
+#[tokio::test]
+async fn managed_default_launch_uses_only_run_and_private_bootstrap() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let path = home.join("hex-daemon");
+    fs::write(
+        &path,
+        br#"#!/bin/sh
+test "$#" -eq 1 && test "$1" = "$HOME/.hexagon/v2/run" || exit 2
+test -z "$CARGO_TARGET_DIR$TMPDIR$RUST_TEST_THREADS" || exit 3
+n=$(/usr/bin/wc -c)
+test "$n" -eq 32 && echo ok >checked
+"#,
+    )?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    let h = Host::new(home.clone(), path);
+    assert!(h.peer().await.is_err());
+    assert_eq!(fs::read_to_string(home.join("checked"))?, "ok\n");
+    Ok(())
+}

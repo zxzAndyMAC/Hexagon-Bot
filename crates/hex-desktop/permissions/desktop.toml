@@ -3,5 +3,7 @@ identifier = "allow-desktop"
 description = "Main local WebView protocol operations"
 commands.allow = [
   "pick_and_bind_workspace", "protocol_version", "hex_connection_status", "hex_query", "hex_command",
+  "hex_native_command", "hex_confirm_backend_update",
+  "hex_cli_status", "hex_install_cli", "hex_enable_notifications",
   "hex_stream_subscribe", "hex_stream_unsubscribe"
 ]

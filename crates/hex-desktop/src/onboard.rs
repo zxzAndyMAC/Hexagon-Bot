@@ -307,7 +307,7 @@ impl Guide<'_> {
             if let Some(input) = bytes {
                 let header = wire::encode(&Request::WriteGuide)?;
                 self.peer
-                    .send_tracked(&link.io, &header, &mut self.write_pending)
+                    .send_tracked(&link.io, &header, &mut self.write_pending, &|| true)
                     .await?;
                 let mut data = Zeroizing::new((input.len() as u32).to_be_bytes().to_vec());
                 data.extend_from_slice(input);

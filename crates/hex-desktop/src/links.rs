@@ -112,6 +112,11 @@ impl Peer {
         }
     }
 
+    pub(crate) async fn private_link(&self) -> Result<Lease<'_>> {
+        self.checkout(self.links.onboarding.try_lock().map_err(|_| busy())?, None)
+            .await
+    }
+
     pub(crate) async fn guide_link(&self) -> Result<Lease<'_>> {
         let slot = self.onboarding_slot().await?;
         if slot.is_none() {

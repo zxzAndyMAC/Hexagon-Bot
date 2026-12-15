@@ -1,3 +1,4 @@
+mod attestation;
 mod offline_sample;
 mod scope;
 mod wire_contract;

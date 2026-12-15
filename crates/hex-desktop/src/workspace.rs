@@ -268,7 +268,7 @@ pub(crate) fn redact_details(response: &mut hex_protocol::CommandResponse) {
     }
 }
 
-fn valid_document(view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
+pub(crate) fn valid_document(view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
     state.loaded.load(Ordering::Acquire) && state.page() == page && trust::trusted(view.as_ref())
 }
 

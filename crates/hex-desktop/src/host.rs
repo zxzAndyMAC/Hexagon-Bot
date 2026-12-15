@@ -227,6 +227,8 @@ impl Host {
             command.arg("--local-composer-v1").stdin(stdin);
             Some((socket, provider.clone()))
         } else {
+            // The managed run entry restores only daemon-authorized routes.
+            // --live-v1 would opt into the older, separate Keychain policy.
             command.stdin(Stdio::piped());
             None
         };

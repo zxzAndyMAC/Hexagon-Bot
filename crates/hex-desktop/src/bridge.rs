@@ -63,24 +63,16 @@ fn reply_budget(frame: &ClientFrame) -> Duration {
     if probe(frame) {
         return Duration::from_secs(20);
     }
-    let ClientFrame::Command { command, .. } = frame else {
-        return if execution(frame) {
-            Duration::from_secs(30)
-        } else {
-            wire::LIMIT
-        };
-    };
-    match command {
-        _ if execution(frame)
-            && !matches!(
-                command,
-                CommandRequest::NavigateBrowser { .. } | CommandRequest::CaptureBrowserFrame { .. }
-            ) =>
-        {
-            Duration::from_secs(30)
-        }
-        CommandRequest::NavigateBrowser { .. } => Duration::from_secs(10),
-        CommandRequest::CaptureBrowserFrame { .. } => Duration::from_secs(15),
+    match frame {
+        ClientFrame::Command {
+            command: CommandRequest::NavigateBrowser { .. },
+            ..
+        } => Duration::from_secs(10),
+        ClientFrame::Command {
+            command: CommandRequest::CaptureBrowserFrame { .. },
+            ..
+        } => Duration::from_secs(15),
+        _ if execution(frame) => Duration::from_secs(30),
         _ => wire::LIMIT,
     }
 }
@@ -101,7 +93,22 @@ pub enum Lane {
 // W15-W2A: checking the reply alone used to allow an unreviewed write
 // onto the socket and only then return "unconfirmed". Exhaust the request
 // enums here: a missing route costs a review, a false positive a side effect.
-fn renderer_command(command: &CommandRequest) -> Result<()> {
+pub fn renderer_command(command: &CommandRequest) -> Result<()> {
+    use CommandRequest::*;
+    match command {
+        BeginCredentialEnrollment { .. }
+        | ConfirmBackendUpdate { .. }
+        | ExecuteApprovedScmHook { .. }
+        | ResolveRecoveryCheckpoint { .. }
+        | ResolveNeedsYou {
+            host_approval_receipt_id: Some(_),
+            ..
+        } => Err(crate::denied()),
+        _ => wire_command(command),
+    }
+}
+
+fn wire_command(command: &CommandRequest) -> Result<()> {
     use CommandRequest as C;
     match command {
         C::AckCuaShortcutReady { .. } | C::BindWorkspacePath { .. } => Err(crate::denied()),
@@ -207,7 +214,7 @@ impl Lane {
                 command,
                 request_id,
             } => {
-                renderer_command(command)?;
+                wire_command(command)?;
                 (Self::Command, request_id)
             }
             ClientFrame::Query { query, request_id } => match query {
@@ -291,7 +298,19 @@ impl Lane {
         cycle: Option<&Cycle>,
     ) -> Result<ServerFrame> {
         let id = self.validate(frame)?;
-        self.dispatch(peer, frame, id, started, cycle).await
+        self.dispatch(peer, frame, id, started, cycle, &|| true)
+            .await
+    }
+
+    pub async fn authorized(
+        self,
+        peer: &Peer,
+        frame: &ClientFrame,
+        valid: &(dyn Fn() -> bool + Sync),
+    ) -> Result<ServerFrame> {
+        let id = self.validate(frame)?;
+        self.dispatch(peer, frame, id, Instant::now(), None, valid)
+            .await
     }
 
     // The owner of the cancellation race must also own the write marker.
@@ -303,6 +322,7 @@ impl Lane {
         id: &RequestId,
         started: Instant,
         cycle: Option<&Cycle>,
+        valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<ServerFrame> {
         let mut written = false;
         let result = tokio::select! {
@@ -314,7 +334,7 @@ impl Lane {
                 if let Some(cycle) = cycle { cycle.retired().await; }
                 else { std::future::pending::<()>().await; }
             } => return Err(unconfirmed()),
-            result = self.exchange(peer, frame, id, started, cycle, &mut written) => result,
+            result = self.exchange(peer, frame, id, (started, cycle), &mut written,valid) => result,
         };
         if (!peer.live() || cycle.is_some_and(|c| !c.active())) && result.is_ok() {
             return Err(self.stale(written));
@@ -335,9 +355,9 @@ impl Lane {
         peer: &Peer,
         frame: &ClientFrame,
         id: &RequestId,
-        started: Instant,
-        cycle: Option<&Cycle>,
+        (started, cycle): (Instant, Option<&Cycle>),
         written: &mut bool,
+        valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<ServerFrame> {
         let mut lease;
         let mut stop;
@@ -412,7 +432,8 @@ impl Lane {
                     return Err(e);
                 }
             };
-            if let Err(e) = peer.transport(peer.send_tracked(&link.io, &data, written).await) {
+            if let Err(e) = peer.transport(peer.send_tracked(&link.io, &data, written, valid).await)
+            {
                 return Err(if *written && self == Self::Command {
                     unconfirmed()
                 } else {
@@ -509,7 +530,7 @@ pub(crate) async fn open_guide(peer: &Peer, backend_id: hex_protocol::BackendId)
         },
     };
     Lane::Command
-        .dispatch(peer, &frame, &id, Instant::now(), None)
+        .dispatch(peer, &frame, &id, Instant::now(), None, &|| true)
         .await?;
     Ok(())
 }
@@ -527,7 +548,7 @@ pub async fn bind(peer: &Peer, raw: &str) -> Result<WorkspaceScope> {
         },
     };
     let reply = Lane::Command
-        .dispatch(peer, &frame, &id, Instant::now(), None)
+        .dispatch(peer, &frame, &id, Instant::now(), None, &|| true)
         .await?;
     let ServerFrame::CommandAck {
         result: CommandResponse::WorkspaceBound { scope },

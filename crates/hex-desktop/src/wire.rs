@@ -198,7 +198,7 @@ impl Peer {
     }
     pub(crate) async fn send_bytes(&self, io: &UnixStream, data: &[u8]) -> Result<()> {
         let mut started = false;
-        self.send_tracked(io, data, &mut started).await
+        self.send_tracked(io, data, &mut started, &|| true).await
     }
 
     // Record progress in the owner's state before yielding. Dropping the
@@ -208,11 +208,15 @@ impl Peer {
         io: &UnixStream,
         data: &[u8],
         started: &mut bool,
+        valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
         timeout(LIMIT, async {
             let mut remaining = data;
             while !remaining.is_empty() {
                 io.writable().await.map_err(|_| unavailable())?;
+                if !valid() {
+                    return Err(denied());
+                }
                 match self.try_live_write(None, || io.try_write(remaining)) {
                     Some(Ok(0)) | None => return Err(unavailable()),
                     Some(Ok(n)) => {

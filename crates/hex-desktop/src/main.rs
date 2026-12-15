@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod approval;
 mod bridge;
 mod composer;
 mod events;
 mod host;
 mod links;
 mod monitor;
+mod native;
 pub mod onboard;
 mod pair;
 mod shortcut;
@@ -65,6 +67,8 @@ struct Desktop {
     listeners: events::Listeners,
     pending_listeners: Semaphore,
     selection: Semaphore,
+    cli: Semaphore,
+    notifications: native::Notifications,
     cancellations: Semaphore,
     execution: Semaphore,
     queries: Semaphore,
@@ -85,6 +89,8 @@ impl Desktop {
             listeners: Default::default(),
             pending_listeners: Semaphore::new(events::MAX_LISTENERS),
             selection: Semaphore::new(1),
+            cli: Semaphore::new(1),
+            notifications: Default::default(),
             cancellations: Semaphore::new(1),
             streams: Default::default(),
             // W1A accepts 32 connections. Leave space for 12 streams,
@@ -123,6 +129,9 @@ impl Desktop {
 
     async fn request(&self, lane: Lane, mut frame: ClientFrame) -> Result<ServerFrame> {
         let started = Instant::now();
+        if let ClientFrame::Command { command, .. } = &frame {
+            bridge::renderer_command(command)?;
+        }
         lane.validate(&frame)?;
         let _permit = self.permit(&frame)?;
         if bridge::urgent(&frame) {
@@ -130,6 +139,29 @@ impl Desktop {
             return shortcut::dispatch(&peer, &frame, started).await;
         }
         let peer = self.host.bound().await?;
+        if let ClientFrame::Command {
+            command:
+                CommandRequest::ResolveNeedsYou {
+                    item_id, decision, ..
+                },
+            ..
+        } = &frame
+        {
+            let item = approval::entry(&peer, item_id).await?;
+            if item.requires_host_approval_receipt
+                || matches!(
+                    item.detail,
+                    hex_protocol::NeedsYouDetail::HookApproval { .. }
+                        | hex_protocol::NeedsYouDetail::RecoveryCheckpoint { .. }
+                )
+                || matches!(
+                    decision,
+                    hex_protocol::NeedsYouDecision::ConfirmRecovery { .. }
+                )
+            {
+                return Err(denied());
+            }
+        }
         // A renderer-supplied session scope is only a reference to a
         // previously issued grant. The daemon rechecks at commit as well.
         if let ClientFrame::Command {
@@ -155,7 +187,21 @@ fn protocol_version() -> u32 {
 
 #[tauri::command]
 async fn hex_query(state: State<'_, Desktop>, frame: ClientFrame) -> Result<ServerFrame> {
-    state.request(Lane::Query, frame).await
+    let inbox = matches!(
+        &frame,
+        ClientFrame::Query {
+            query: hex_protocol::QueryRequest::ListNeedsYou {
+                include_resolved: false,
+                ..
+            },
+            ..
+        }
+    );
+    let result = state.request(Lane::Query, frame).await?;
+    if inbox {
+        state.notifications.observe(&result);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -191,10 +237,11 @@ fn submit(
             .submit(&window, page, &audience, frame)
             .map(Some)
     } else {
-        state
-            .listeners
-            .emit(&window, page, &audience, frame)
-            .map(|()| None)
+        state.listeners.emit(&window, page, &audience, frame)?;
+        if stream_page == Some(page) {
+            state.notifications.observe(frame);
+        }
+        Ok(None)
     }
 }
 
@@ -333,6 +380,31 @@ fn main() -> tauri::Result<()> {
                 return true;
             }
             match invoke.message.command() {
+                "hex_native_command" | "hex_confirm_backend_update" => {
+                    let epoch=native::epoch();
+                    let peer=view.state::<Desktop>().host.current();
+                    invoke.resolver.respond_async(async move {
+                        let view=invoke.message.webview_ref().get_webview_window("main").ok_or_else(denied)?;
+                        let intent=approval::intent(invoke.message.command(),invoke.message.payload())?;
+                        Ok(approval::run(view,page,epoch,peer?,intent).await?)
+                    })
+                }
+                "hex_cli_status" | "hex_install_cli" | "hex_enable_notifications" => {
+                    if !matches!(invoke.message.payload(),tauri::ipc::InvokeBody::Json(v) if v.as_object().is_some_and(|a|a.is_empty())) {
+                        invoke.resolver.reject(denied());
+                        return true;
+                    }
+                    let Some(window)=view.get_webview_window("main") else {invoke.resolver.reject(denied());return true;};
+                    if invoke.message.command()=="hex_enable_notifications" {
+                        invoke.resolver.respond_async(async move {
+                            let state=window.state::<Desktop>();
+                            Ok(state.notifications.enable(window.clone(),page).await?)
+                        })
+                    } else {
+                        let write=invoke.message.command()=="hex_install_cli";
+                        invoke.resolver.respond_async(async move {Ok(native::install(window,page,write).await?)})
+                    }
+                }
                 "hex_stream_subscribe" => invoke.resolver.respond_async(async move {
                     let args = invoke_args(invoke.message.payload())?;
                     let app = invoke.message.webview_ref().app_handle().clone();
