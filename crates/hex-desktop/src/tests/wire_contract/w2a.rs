@@ -3,6 +3,7 @@ mod browser;
 mod budget;
 mod chunks;
 mod enrollment;
+mod probe;
 mod r6;
 mod r7;
 mod r8;

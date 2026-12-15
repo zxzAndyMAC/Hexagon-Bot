@@ -6,6 +6,10 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
     use CommandRequest::*;
     match command {
         BeginCredentialEnrollment { .. }
+        | TestService {
+            mode: hex_protocol::ServiceTestMode::MinimalGeneration,
+            ..
+        }
         | CompleteConnectorAuth {
             credential_receipt_id: Some(_),
             ..

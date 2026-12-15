@@ -80,6 +80,9 @@ impl Desktop {
         lane: Lane,
         frame: &ClientFrame,
     ) -> Result<Hold> {
+        if let ClientFrame::Command { command, .. } = frame {
+            bridge::renderer_command(command)?;
+        }
         lane.validate(frame)?;
         if bridge::probe_deadline(frame, started).is_some_and(|end| Instant::now() >= end) {
             return Err(unavailable());
@@ -262,7 +265,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                 respond(invoke.resolver, interactive.enter(), |_| async move {
                     let intent =
                         approval::intent(invoke.message.command(), invoke.message.payload())?;
-                    approval::run(window, page, epoch, peer?, intent).await
+                    approval::run(window, page, epoch, peer?, intent, started).await
                 })
             }
             "hex_cli_status"

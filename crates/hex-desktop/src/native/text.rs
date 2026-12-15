@@ -142,6 +142,33 @@ messages! {
     no => ["否", "否", "No", "いいえ", "No", "Não", "Non"];
     unbound => ["未绑定", "未綁定", "Unbound", "未接続", "Sin vincular", "Sem vínculo", "Non lié"];
     new_service => ["新服务", "新服務", "New service", "新規サービス", "Nuevo servicio", "Novo serviço", "Nouveau service"];
+    probe_service(name,id) => [
+        "服务 {{name}}（{{id}}）",
+        "服務 {{name}}（{{id}}）",
+        "Service {{name}} ({{id}})",
+        "サービス {{name}}（{{id}}）",
+        "Servicio {{name}} ({{id}})",
+        "Serviço {{name}} ({{id}})",
+        "Service {{name}} ({{id}})"
+    ];
+    probe_draft(id,service) => [
+        "草稿 {{id}} · 服务 {{service}}",
+        "草稿 {{id}} · 服務 {{service}}",
+        "Draft {{id}} · Service {{service}}",
+        "下書き {{id}} · サービス {{service}}",
+        "Borrador {{id}} · Servicio {{service}}",
+        "Rascunho {{id}} · Serviço {{service}}",
+        "Brouillon {{id}} · Service {{service}}"
+    ];
+    probe(target,rev,endpoint,protocol,model) => [
+        "允许发送一次真实生成请求吗？这可能产生少量 API 费用。\n{{target}} · 修订 {{rev}}\n端点 {{endpoint}}\n协议 {{protocol}}\n模型 {{model}}",
+        "允許傳送一次實際生成請求嗎？這可能產生少量 API 費用。\n{{target}} · 修訂 {{rev}}\n端點 {{endpoint}}\n通訊協定 {{protocol}}\n模型 {{model}}",
+        "Send one real generation request? This may incur a small API charge.\n{{target}} · revision {{rev}}\nEndpoint {{endpoint}}\nProtocol {{protocol}}\nModel {{model}}",
+        "実際の生成リクエストを 1 回送信しますか？少額の API 利用料が発生する場合があります。\n{{target}} · リビジョン {{rev}}\n接続先 {{endpoint}}\nプロトコル {{protocol}}\nモデル {{model}}",
+        "¿Enviar una única solicitud real de generación? La API podría cobrar una pequeña tarifa.\n{{target}} · revisión {{rev}}\nDestino {{endpoint}}\nProtocolo {{protocol}}\nModelo {{model}}",
+        "Enviar uma única solicitação real de geração? O uso da API pode gerar uma pequena cobrança.\n{{target}} · revisão {{rev}}\nDestino {{endpoint}}\nProtocolo {{protocol}}\nModelo {{model}}",
+        "Envoyer une seule requête de génération réelle ? L’API peut facturer un faible montant.\n{{target}} · révision {{rev}}\nPoint d’accès {{endpoint}}\nProtocole {{protocol}}\nModèle {{model}}"
+    ];
     needs => ["有事项需要你处理", "有事項需要你處理", "Needs You", "対応が必要です", "Se requiere tu atención", "Sua atenção é necessária", "Votre intervention est requise"];
     done => ["任务已完成", "任務已完成", "Task complete", "タスクが完了しました", "Tarea completada", "Tarefa concluída", "Tâche terminée"];
     notify => [
@@ -259,4 +286,32 @@ fn preferred_language_and_literal_parameters() {
             && s.contains("plan-001")
             && s.contains(&hash)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn probe_names_the_charge_and_never_interprets_model_placeholders() -> Result<()> {
+    use Language::*;
+    for (lang, cost) in [
+        (Hans, "少量 API 费用"),
+        (Hant, "少量 API 費用"),
+        (En, "small API charge"),
+        (Ja, "少額の API 利用料"),
+        (Es, "pequeña tarifa"),
+        (Pt, "pequena cobrança"),
+        (Fr, "faible montant"),
+    ] {
+        let saved = lang.probe_service((&"example", &"saved-id"))?;
+        let draft = lang.probe_draft((&"draft-id", &"saved-id"))?;
+        for target in [saved, draft] {
+            let body = lang.probe((&target, &7, &"real-url", &"open_ai_chat", &"{{endpoint}}"))?;
+            assert!(body.contains(cost) && body.contains(&target));
+            assert_eq!(body.matches("real-url").count(), 1);
+            assert_eq!(body.matches("{{endpoint}}").count(), 1);
+        }
+    }
+    for invalid in ["{{model", "{{unknown}}", "{{model}} {{fee}}"] {
+        assert_eq!(render(invalid, &[("model", &"m")]), Err(denied()));
+    }
+    Ok(())
 }
