@@ -124,6 +124,7 @@ pub mod fts_query;
 pub mod group_tasks;
 pub mod markdown_export;
 pub mod privacy_shield;
+pub mod condenser;
 
 pub use auth::{
     AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
@@ -292,4 +293,11 @@ pub use privacy_shield::{
     MAX_HEXIGNORE_LINE_BYTES, MAX_HEXIGNORE_RULES, MAX_PATH_SEGMENT_BYTES, MAX_REL_PATH_BYTES,
     PrivacyBlockReason, PrivacyDecision, PrivacyShield, is_builtin_high_risk_segment,
     is_index_noise_dir,
+};
+pub use condenser::{
+    KEEP_RECENT_TOOL_OUTPUTS, MASK_MIN_BYTES, MIN_CACHEABLE_PREFIX_TOKENS, MaskCandidate,
+    MaskReport, MaskedEntry, ObservationMasker, SPOOL_HALF_MAX_BYTES, SPOOL_HEAD_LINES,
+    SPOOL_SUMMARY_MAX_BYTES, SPOOL_TAIL_LINES, SPOOL_THRESHOLD_BYTES, STAGE1_MASK_THRESHOLD_PCT,
+    SpoolDecision, SpoolSummary, compute_cache_hit_rate_bps, evaluate_cache_regression, mask_batch,
+    summarize_for_spool,
 };
