@@ -9,12 +9,16 @@ use tokio::{
 mod blocking;
 mod d25;
 mod effort;
+mod media;
+mod probe;
+pub(super) mod requests;
 const GREETING: &str = "Reply only Hi. Do not use tools, read files, or make changes.";
 fn uid(n: u16) -> UuidV7 {
     UuidV7::from_parts(1, n, [1; 8])
 }
 struct Host {
     transport: Option<Transport>,
+    assets: Option<Result<AuthorizedAttachments>>,
     queue: VecDeque<Outbound>,
     verifier: PlatformHandleVerifier,
     redactor: SecretRedactor,
@@ -30,6 +34,12 @@ struct Host {
     live: bool,
 }
 impl ResourcePort for Host {
+    fn attachments(&mut self, f: &TurnDispatch, _: &str) -> Result<AuthorizedAttachments> {
+        if self.claimed.as_ref() != Some(f) {
+            return Err(Denied);
+        }
+        self.assets.take().unwrap_or_else(|| Ok(Default::default()))
+    }
     fn read(&mut self, _: &TurnDispatch, _: ScopedRead) -> Result<String> {
         Err(Denied)
     }
@@ -99,6 +109,9 @@ impl AgentHostPort for Host {
     }
 }
 impl RuntimeHost for Host {
+    fn accepts_rich_tools(&self) -> bool {
+        true
+    }
     fn timestamp(&self) -> c::TimestampMs {
         c::TimestampMs::new(self.now().as_u64())
     }
@@ -130,7 +143,8 @@ impl RuntimeHost for Host {
                     Payload::Delta(_, s) | Payload::Snapshot(_, s) | Payload::ThinkingDelta(s) => {
                         self.redactor.inspect(s).map_err(|_| Denied)?
                     }
-                    Payload::ToolObserved(_)
+                    Payload::ToolRichEvent(_)
+                    | Payload::ToolObserved(_)
                     | Payload::Intent { .. }
                     | Payload::ToolArgumentsDelta { .. } => return Err(Denied),
                     _ => {}
@@ -192,6 +206,7 @@ fn setup(
         start: Instant::now(),
         claimed: None,
         events: vec![],
+        assets: None,
         committed: None,
         ledger: Default::default(),
         billable: (0, 0),

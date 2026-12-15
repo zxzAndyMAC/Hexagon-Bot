@@ -6,7 +6,6 @@ use reqwest::Url;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::atomic::Ordering,
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -47,6 +46,7 @@ pub enum CatalogSource {
 #[derive(Debug, PartialEq, Eq)]
 pub struct CatalogModel {
     pub id: String,
+    pub prior: crate::ModelPrior,
     pub context_window: Option<u32>,
     pub max_output: Option<u32>,
     pub supported_parameters: Option<Vec<String>>,
@@ -75,6 +75,7 @@ pub struct ServiceTest {
 /// ```
 pub struct CatalogBinding {
     url: Url,
+    inference: String,
     api: Api,
     key: Option<Zeroizing<String>>,
     source: CatalogSource,
@@ -123,6 +124,7 @@ impl CatalogBinding {
         };
         Ok(Self {
             url,
+            inference: urls.inference,
             api,
             key,
             source,
@@ -178,7 +180,7 @@ impl CatalogBinding {
         guard: &SecretRedactor,
         timeout: Duration,
     ) -> Result<Vec<CatalogModel>> {
-        if cancel.0.started.swap(true, Ordering::AcqRel) {
+        if !cancel.claim() {
             return Err(Denied);
         }
         tokio::select! {
@@ -223,7 +225,7 @@ impl CatalogBinding {
         cancel: &TurnCancel,
         guard: &SecretRedactor,
     ) -> Result<Vec<CatalogModel>> {
-        let client = http_client().map_err(|_| Transport)?;
+        let client = http_client(&self.url).await.map_err(|_| Transport)?;
         let mut rows = BTreeMap::new();
         let mut seen = HashSet::new();
         let mut cursor = None;
@@ -384,6 +386,7 @@ impl CatalogBinding {
         };
         Ok(CatalogModel {
             id: id.into(),
+            prior: crate::model_prior(self.api, &self.inference, id),
             source: self.source,
             supported_parameters,
             context_window: limit(&[

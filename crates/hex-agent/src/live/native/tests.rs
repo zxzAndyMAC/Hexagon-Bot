@@ -155,3 +155,41 @@ fn selection_requires_the_installed_codex_and_independent_evidence() -> Check {
     );
     Ok(())
 }
+
+#[test]
+fn codex_accepts_only_matching_model_and_staged_image_argv() -> Check {
+    let home = mock_home()?;
+    let base = home.path().canonicalize()?;
+    let proof = Evidence {
+        target: target(),
+        levels: &[],
+    };
+    let mut codex =
+        Installation::pin_in(Engine::Codex, &base)?.with_selection(target(), None, Some(&proof))?;
+    let digest = hex_core::sha256(b"fixture");
+    let root = base.join("read only");
+    let path = crate::attachments::staged(root.clone(), digest, "image/png")?;
+    assert!(codex.attach_images("wrong", vec![path.clone()]).is_err());
+    codex.attach_images("demo-1", vec![path.clone()])?;
+    let command = codex.command(&base, &base, false)?;
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(args[args.len() - 3], "--image");
+    assert_eq!(
+        args[args.len() - 2],
+        root.join(format!("{}.png", digest.to_hex()))
+    );
+    assert_eq!(args[args.len() - 1], "-");
+    let mut agy = Installation::pin_in(Engine::Agy, &base)?;
+    assert!(agy.attach_images("demo-1", vec![path]).is_err());
+    for name in [
+        "--config",
+        "file:///tmp/1",
+        "/a/../b",
+        "/a/$(pwd)",
+        "/bad\npath",
+        "/tmp/x,y",
+    ] {
+        assert!(crate::attachments::staged(name.into(), digest, "image/jpeg").is_err());
+    }
+    Ok(())
+}

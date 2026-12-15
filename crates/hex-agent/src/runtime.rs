@@ -7,7 +7,7 @@ use hex_core::{
     ProviderErrorCode, RunState, SampleId, SpeedMeter, SwitchoverFsm, SwitchoverState, TimestampMs,
     UsageDelta, UsageRecordId, WorkspaceScopeId,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Host-assigned once per request. Account keys must be opaque and pool scoped.
 pub struct Attribution {
@@ -34,6 +34,11 @@ struct Request {
 /// binding again. Only RecordUsage and matched receipts may cross an old fence.
 pub trait RuntimeHost: AgentHostPort {
     fn timestamp(&self) -> TimestampMs;
+    /// Opt in only when commit maps rich native observations to the same
+    /// unknown-write reconciliation barrier as ToolObserved.
+    fn accepts_rich_tools(&self) -> bool {
+        false
+    }
     fn commit(
         &mut self,
         state: &SwitchoverState,
@@ -74,6 +79,7 @@ pub struct TurnRuntime {
     state: SwitchoverState,
     active: Option<RequestId>,
     requests: HashMap<RequestId, Request>,
+    observed: HashSet<(AttemptId, String)>,
     dispatched: HashMap<ActionKey, (TurnDispatch, ActionId)>,
 }
 impl TurnRuntime {
@@ -84,6 +90,7 @@ impl TurnRuntime {
             state,
             active: None,
             requests: HashMap::new(),
+            observed: HashSet::new(),
             dispatched: HashMap::new(),
         }
     }
@@ -248,6 +255,8 @@ impl TurnRuntime {
             let _ = session.cancel(&mut self.port(h));
             return Err(e);
         }
+        // Transport retries keep the attempt, so retain their observations too.
+        self.observed.retain(|(attempt, _)| *attempt == attempt_id);
         self.requests.insert(id, request);
         self.active = Some(id);
         Ok(session)
@@ -257,7 +266,7 @@ impl TurnRuntime {
         LanePort { lane: self, host }
     }
 
-    fn receive(&mut self, h: &mut dyn RuntimeHost, event: Event) -> Result<()> {
+    fn receive(&mut self, h: &mut dyn RuntimeHost, mut event: Event) -> Result<()> {
         let f = &event.fence;
         let epoch = f.token.epoch;
         let live = self.current(f) && h.current(f) && event.origin == Origin::Live;
@@ -271,6 +280,13 @@ impl TurnRuntime {
         }
         r.last_seq = event.seq;
         let now = h.now();
+        let legacy = matches!(
+            event.payload,
+            Payload::ToolObserved(_) | Payload::ToolRichEvent(_)
+        ) && !h.accepts_rich_tools();
+        if legacy && let Payload::ToolRichEvent(tool) = &event.payload {
+            event.payload = Payload::ToolObserved(tool.original_call.clone());
+        }
         let input = match &event.payload {
             Payload::Usage {
                 counts,
@@ -351,11 +367,27 @@ impl TurnRuntime {
             }
             _ if !live => return Ok(()),
             Payload::ToolArgumentsDelta { .. }
+            | Payload::ToolRichEvent(_)
             | Payload::ToolObserved(_)
             | Payload::Intent { .. }
                 if self.draft.is_some() =>
             {
                 return Err(AgentError::Denied);
+            }
+            Payload::ToolObserved(id) if legacy => {
+                if id.len() > 128 {
+                    return Err(AgentError::TooLarge);
+                }
+                let key = (f.attempt, id.clone());
+                if self.observed.contains(&key) {
+                    return Ok(());
+                }
+                if self.observed.len() >= 64 {
+                    return Err(AgentError::TooLarge);
+                }
+                h.commit(&self.state, &[], Some(&event))?;
+                self.observed.insert(key);
+                return Ok(());
             }
             Payload::ThinkingDelta(_) | Payload::Citation(_) if self.draft.is_some() => {
                 return Ok(());
@@ -430,6 +462,7 @@ impl TurnRuntime {
             | Payload::ToolArgumentsDelta { .. }
             | Payload::Citation(_)
             | Payload::ContextUsed(_)
+            | Payload::ToolRichEvent(_)
             | Payload::ToolObserved(_)
             | Payload::Intent { .. } => return h.commit(&self.state, &[], Some(&event)),
         };

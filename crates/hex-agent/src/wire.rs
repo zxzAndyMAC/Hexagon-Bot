@@ -84,7 +84,13 @@ pub(crate) struct Acp {
     pub session: Option<String>,
 }
 impl Acp {
-    pub fn receive(&mut self, v: &Value, prompt: &str) -> Result<(Vec<Payload>, Option<Outbound>)> {
+    pub fn receive(
+        &mut self,
+        v: &Value,
+        prompt: &str,
+        harness: &mut harness::Harness,
+        guard: &SecretRedactor,
+    ) -> Result<(Vec<Payload>, Option<Outbound>)> {
         if v["jsonrpc"] != "2.0" {
             return Err(AgentError::Incompatible);
         }
@@ -111,12 +117,15 @@ impl Acp {
                     Some("agent_message_chunk") if u["content"]["type"] == "text" => out.push(
                         Payload::Delta("assistant".into(), string(&u["content"]["text"])?),
                     ),
-                    Some("agent_thought_chunk") if u["content"]["type"] == "text" => {
-                        out.push(Payload::ThinkingDelta(string(&u["content"]["text"])?))
-                    }
-                    Some("tool_call" | "tool_call_update") => {
-                        out.push(Payload::ToolObserved(string(&u["toolCallId"])?))
-                    }
+                    Some("agent_thought_chunk") if u["content"]["type"] == "text" => harness
+                        .thought(
+                            "acp".into(),
+                            u["content"]["text"].as_str().ok_or(InvalidFrame)?,
+                            false,
+                            guard,
+                            &mut out,
+                        )?,
+                    Some("tool_call" | "tool_call_update") => harness.acp(u, guard, &mut out)?,
                     Some("usage_update") => out.push(Payload::ContextUsed(
                         u["used"].as_u64().ok_or(InvalidFrame)?,
                     )),
@@ -212,105 +221,6 @@ impl CliVersion {
             Self::CodexExecV1 => &["exec", "--json", "-"],
             Self::GeminiStreamV1 => &["--output-format", "stream-json"],
         }
-    }
-    fn provider(self) -> Provider {
-        match self {
-            Self::ClaudeStreamV1 => Provider::Claude,
-            Self::CodexExecV1 => Provider::OpenAi,
-            Self::GeminiStreamV1 => Provider::Gemini,
-        }
-    }
-    pub(crate) fn receive(self, v: &Value) -> Result<Vec<Payload>> {
-        use Payload::*;
-        let mut out = vec![];
-        let event = v["type"].as_str().ok_or(InvalidFrame)?;
-        let fail = || {
-            Terminal(Stop::Failed(structured(
-                self.provider(),
-                v["status"]
-                    .as_u64()
-                    .and_then(|n| n.try_into().ok())
-                    .unwrap_or_default(),
-                &v["error"],
-                None,
-            )))
-        };
-        match (self, event) {
-            (Self::ClaudeStreamV1, "stream_event") => {
-                let e = &v["event"];
-                if e["delta"]["type"] == "text_delta" {
-                    out.push(Delta("assistant".into(), string(&e["delta"]["text"])?))
-                }
-            }
-            (Self::ClaudeStreamV1, "assistant") => {
-                let mut text = String::new();
-                for b in v["message"]["content"].as_array().ok_or(InvalidFrame)? {
-                    match b["type"].as_str() {
-                        Some("text") => text += &string(&b["text"])?,
-                        Some("tool_use") => out.push(ToolObserved(string(&b["id"])?)),
-                        _ => {}
-                    }
-                }
-                if !text.is_empty() {
-                    out.push(Snapshot("assistant".into(), text))
-                }
-            }
-            (Self::ClaudeStreamV1, "result") => {
-                if v["usage"].is_object() {
-                    out.push(usage(&v["usage"], hex_core::CounterBasis::Final))
-                }
-                if v["is_error"] == false && v["subtype"] == "success" {
-                    if let Some(s) = v["result"].as_str() {
-                        out.push(Snapshot("assistant".into(), s.into()))
-                    }
-                    out.push(Terminal(Stop::Completed))
-                } else {
-                    out.push(fail())
-                }
-            }
-            (Self::CodexExecV1, "item.started" | "item.updated" | "item.completed") => {
-                let item = &v["item"];
-                let id = string(&item["id"])?;
-                match item["type"].as_str() {
-                    Some("agent_message") => out.push(Snapshot(id, string(&item["text"])?)),
-                    Some("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => {
-                        out.push(ToolObserved(id))
-                    }
-                    _ => {}
-                }
-            }
-            (Self::CodexExecV1, "turn.completed") => {
-                if v["usage"].is_object() {
-                    out.push(usage(&v["usage"], hex_core::CounterBasis::Final))
-                }
-                out.push(Terminal(Stop::Completed))
-            }
-            (Self::CodexExecV1, "turn.failed") => out.push(fail()),
-            (Self::GeminiStreamV1, "message") if v["role"] == "assistant" => {
-                let s = string(&v["content"])?;
-                out.push(if v["delta"] == true {
-                    Delta("assistant".into(), s)
-                } else {
-                    Snapshot("assistant".into(), s)
-                })
-            }
-            (Self::GeminiStreamV1, "tool_use" | "tool_result") => {
-                out.push(ToolObserved(string(&v["tool_id"])?))
-            }
-            (Self::GeminiStreamV1, "result") => {
-                if v["stats"].is_object() {
-                    out.push(usage(&v["stats"], hex_core::CounterBasis::Final))
-                }
-                out.push(if v["status"] == "success" {
-                    Terminal(Stop::Completed)
-                } else {
-                    fail()
-                })
-            }
-            (_, "error") if v["severity"] != "warning" => out.push(fail()),
-            _ => {}
-        }
-        Ok(out)
     }
 }
 pub struct CliBackend(pub CliVersion);

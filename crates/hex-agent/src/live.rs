@@ -12,8 +12,15 @@ use tokio::sync::Notify;
 use zeroize::Zeroizing;
 mod composer;
 mod discovery;
+mod image_gen;
+mod network;
+pub use image_gen::ImageGenBinding;
+mod probe;
+use crate::attachments::Media;
 pub use composer::*;
 pub use discovery::*;
+use network::http_client;
+pub use probe::*;
 #[cfg(unix)]
 mod native;
 #[cfg(unix)]
@@ -43,6 +50,34 @@ impl TurnCancel {
     pub fn group_exit(&self) -> Option<GroupExit> {
         self.0.exit.get().copied()
     }
+    fn claim(&self) -> bool {
+        !self.0.started.swap(true, Ordering::AcqRel)
+    }
+
+    fn run_once<T>(
+        &self,
+        timeout: Duration,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let run = async {
+            if !self.claim() {
+                return Err(Denied);
+            }
+            tokio::select! {
+                biased;
+                ()=self.cancelled()=>Err(Stale),
+                ()=tokio::time::sleep(timeout)=>Err(AgentError::Timeout),
+                result=request=>result,
+            }
+        };
+        let value = on_worker(run, AgentError::Incompatible, Unavailable)?;
+        if self.is_cancelled() {
+            Err(Stale)
+        } else {
+            Ok(value)
+        }
+    }
+
     async fn cancelled(&self) {
         if !self.is_cancelled() {
             self.0.wake.notified().await;
@@ -176,6 +211,9 @@ pub struct LiveTurn<'a, H: LiveHost> {
     settled: bool,
 }
 impl TurnRuntime {
+    fn current_slot(&self, dispatch: &TurnDispatch) -> Result<&hex_core::FallbackSlot> {
+        self.state().chain().slot(dispatch.slot).ok_or(Denied)
+    }
     pub fn open_live<'a, H: LiveHost>(
         &'a mut self,
         host: &'a mut H,
@@ -184,7 +222,7 @@ impl TurnRuntime {
         attribution: Attribution,
         cancel: TurnCancel,
     ) -> Result<LiveTurn<'a, H>> {
-        if cancel.is_cancelled() || cancel.0.started.swap(true, Ordering::AcqRel) {
+        if cancel.is_cancelled() || !cancel.claim() {
             return Err(Stale);
         }
         let mut session = self.open(host, driver, spec, attribution)?;
@@ -309,19 +347,27 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         if let Some(draft) = &mut self.lane.draft {
             draft.bind(&binding);
         }
+        let slot = self.lane.current_slot(self.session.dispatch())?;
+        let media = Media::resolve(
+            self.host,
+            &self.session.spec,
+            slot,
+            &self.session.protocol,
+            self.lane.draft.is_some(),
+        )?;
         let first = self.take()?.ok_or(Denied)?;
         match (binding, first, &self.session.protocol) {
             (Transport::Http(binding), Outbound::Http(req), Protocol::Api(api))
                 if api.api == binding.api =>
             {
-                self.http(binding, req, observed).await
+                self.http(binding, req, media, observed).await
             }
             #[cfg(unix)]
             (
                 Transport::Native(profile),
                 first,
                 Protocol::Acp(_) | Protocol::Cli(CliVersion::CodexExecV1),
-            ) => self.native(profile, first, observed).await,
+            ) => self.native(profile, first, media, observed).await,
             _ => Err(Denied),
         }
     }
@@ -329,31 +375,26 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         &mut self,
         b: HttpBinding,
         mut req: HttpRequest,
+        media: Media,
         observed: &mut Observation,
     ) -> Result<()> {
         use reqwest::header::RETRY_AFTER;
+        let slot = self.lane.current_slot(self.session.dispatch())?;
+        if req.body["model"] != slot.model_id {
+            return Err(Denied);
+        }
         let audit = req.finalize(b.api, b.requested, b.confirmed.as_ref())?;
-        let client = http_client()?;
-        let mut request = client.post(b.url);
-        for (name, value) in req.headers {
-            request = request.header(name, value);
-        }
-        if !b.key.is_empty() {
-            request = authenticate(request, b.api, &b.key, false)?;
-            // Keep the echo guard inside the request lifetime. Never register this
-            // credential with a cloneable/debuggable host redactor.
-            if let Protocol::Api(stream) = &mut self.session.protocol {
-                stream.echo_guard = Some(b.key);
-            }
-        }
-        let body = serde_json::to_vec(&req.body).map_err(|_| Denied)?;
-        if body.len() > FRAME {
-            return Err(AgentError::TooLarge);
+        let limit = media.encode(b.api, &mut req)?;
+        let request = post(&b, req, limit).await?;
+        if !b.key.is_empty()
+            && let Protocol::Api(stream) = &mut self.session.protocol
+        {
+            stream.echo_guard = Some(b.key);
         }
         self.check()?;
         observed.effort = Some(audit);
         observed.submitted = true;
-        let mut response = request.body(body).send().await.map_err(|_| Unavailable)?;
+        let mut response = request.send().await.map_err(|_| Unavailable)?;
         let status = response.status().as_u16();
         observed.status = Some(status);
         let retry = response
@@ -383,20 +424,6 @@ impl<H: LiveHost> LiveTurn<'_, H> {
     }
 }
 
-fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .dns_resolver(Arc::new(provider_loopback::RemoteDns))
-        // Preserve the approved Host and port without consulting system DNS.
-        .resolve("localhost", (std::net::Ipv4Addr::LOCALHOST, 0).into())
-        .no_proxy()
-        .http1_only()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .pool_max_idle_per_host(0)
-        .build()
-        .map_err(|_| Unavailable)
-}
-
 fn authenticate(
     request: reqwest::RequestBuilder,
     api: Api,
@@ -423,4 +450,20 @@ fn authenticate(
     };
     auth.set_sensitive(true);
     Ok(request.header(name, auth))
+}
+
+async fn post(b: &HttpBinding, req: HttpRequest, limit: usize) -> Result<reqwest::RequestBuilder> {
+    let body = serde_json::to_vec(&req.body).map_err(|_| Denied)?;
+    drop(req.body);
+    if body.len() > limit {
+        return Err(AgentError::TooLarge);
+    }
+    let mut request = http_client(&b.url).await?.post(b.url.clone());
+    for (name, value) in req.headers {
+        request = request.header(name, value);
+    }
+    if !b.key.is_empty() {
+        request = authenticate(request, b.api, &b.key, false)?;
+    }
+    Ok(request.body(body))
 }

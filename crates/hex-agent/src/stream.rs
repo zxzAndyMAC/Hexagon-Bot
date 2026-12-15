@@ -116,6 +116,22 @@ impl ApiStream {
             args,
         })
     }
+    pub(crate) fn sse_data(&mut self, line: &str) -> Result<Option<String>> {
+        if !line.is_empty() {
+            if let Some(field) = line.strip_prefix("data:") {
+                self.data += field.strip_prefix(' ').unwrap_or(field);
+                self.data.push('\n');
+                if self.data.len() > FRAME {
+                    return Err(TooLarge);
+                }
+            }
+            return Ok(None);
+        }
+        if self.data.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(std::mem::take(&mut self.data)))
+    }
     fn line(&mut self, line: &str) -> Result<Vec<Payload>> {
         let status = self.status.ok_or(InvalidFrame)?;
         if !(200..300).contains(&status) {
@@ -125,20 +141,9 @@ impl ApiStream {
             }
             return Ok(vec![]);
         }
-        if !line.is_empty() {
-            if let Some(field) = line.strip_prefix("data:") {
-                self.data += field.strip_prefix(' ').unwrap_or(field);
-                self.data.push('\n');
-                if self.data.len() > FRAME {
-                    return Err(TooLarge);
-                }
-            }
+        let Some(data) = self.sse_data(line)? else {
             return Ok(vec![]);
-        }
-        if self.data.is_empty() {
-            return Ok(vec![]);
-        }
-        let data = std::mem::take(&mut self.data);
+        };
         if self.api == Api::OpenAiChat && data.trim() == "[DONE]" {
             return self.finish_chat();
         }
@@ -203,11 +208,16 @@ impl ApiStream {
             }
         }
         if v["usage"].is_object() {
-            out.push(usage(&v["usage"], hex_core::CounterBasis::Final));
+            let basis = if self.chat_end.is_some() {
+                hex_core::CounterBasis::Final
+            } else {
+                hex_core::CounterBasis::Cumulative
+            };
+            out.push(usage(&v["usage"], basis));
         }
         Ok(out)
     }
-    fn finish_chat(&mut self) -> Result<Vec<Payload>> {
+    pub(crate) fn finish_chat(&mut self) -> Result<Vec<Payload>> {
         let mut out = vec![];
         let stop = match self.chat_end.as_deref() {
             Some("stop") if self.tools.is_empty() => Stop::Completed,
@@ -234,7 +244,7 @@ impl ApiStream {
         fault.retry_after_ms = fault.retry_after_ms.max(self.retry_ms);
         Payload::Terminal(Stop::Failed(fault))
     }
-    fn receive(&mut self, v: &Value) -> Result<Vec<Payload>> {
+    pub(crate) fn receive(&mut self, v: &Value) -> Result<Vec<Payload>> {
         use Payload::*;
         let mut out = vec![];
         let response = &v["response"];
@@ -332,7 +342,7 @@ impl ApiStream {
                 if b["type"] == "tool_use" {
                     self.start_tool(index()?, b)?
                 } else if b["type"] == "text" && b["text"] != "" {
-                    out.push(Delta(index()?, string(&b["text"])?))
+                    out.push(Snapshot(index()?, string(&b["text"])?))
                 }
             }
             (Api::AnthropicMessages, "content_block_delta") => {
@@ -387,6 +397,7 @@ pub struct Session {
     pub(crate) spec: OpenSpec,
     pub(crate) cancel: Option<live::TurnCancel>,
     pub(crate) protocol: Protocol,
+    harness: harness::Harness,
     prompt: String,
     ready: bool,
     line: Vec<u8>,
@@ -443,6 +454,7 @@ impl Session {
             cancel: None,
             spec,
             protocol,
+            harness: Default::default(),
             prompt,
             line: vec![],
             seq: 0,
@@ -592,6 +604,8 @@ impl Session {
                 let (frames, next) = a.receive(
                     &serde_json::from_str(line).map_err(|_| InvalidFrame)?,
                     &self.prompt,
+                    &mut self.harness,
+                    h.redactor(),
                 )?;
                 if initializing && a.phase != Phase::Initialize {
                     self.spec.backend.record_acp_initialize_ok();
@@ -614,9 +628,11 @@ impl Session {
                 }
                 frames
             }
-            Protocol::Cli(c) => {
-                c.receive(&serde_json::from_str(line).map_err(|_| InvalidFrame)?)?
-            }
+            Protocol::Cli(c) => c.receive(
+                &serde_json::from_str(line).map_err(|_| InvalidFrame)?,
+                &mut self.harness,
+                h.redactor(),
+            )?,
             _ => return Err(InvalidFrame),
         };
         for p in frames {

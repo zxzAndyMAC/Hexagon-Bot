@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 //! One event-driven session per host-reserved attempt. See live for bounded I/O.
+mod attachments;
 pub mod cli_selection;
+pub use attachments::{Attachment, AuthorizedAttachments};
 mod draft;
 mod fake;
 mod fault;
+mod harness;
+pub use harness::*;
 pub mod live;
 mod provider_catalog;
+pub use provider_catalog::prior::*;
 pub mod provider_loopback;
 pub mod provider_presets;
 pub mod provider_url;
@@ -107,6 +112,7 @@ pub enum AgentError {
     InvalidFrame,
     TooLarge,
     Incompatible,
+    UnsupportedAttachment,
     Timeout,
     Denied,
     UnknownWrite,
@@ -120,6 +126,11 @@ pub struct ScopedRead {
     pub max_bytes: u32,
 }
 pub trait ResourcePort {
+    /// Resolve the complete authorized set for this exact reservation and destination.
+    /// Deny stale, unauthorized, missing or partial sets. Default hosts have no attachments.
+    fn attachments(&mut self, _: &TurnDispatch, _model: &str) -> Result<AuthorizedAttachments> {
+        Ok(AuthorizedAttachments::default())
+    }
     /// Validate resolved workspace, revision and byte limit before returning redacted content.
     fn read(&mut self, fence: &TurnDispatch, read: ScopedRead) -> Result<String>;
 }
@@ -147,6 +158,7 @@ pub enum Payload {
     },
     Citation(String),
     ToolObserved(String),
+    ToolRichEvent(Box<ToolRichEvent>),
     WriteUnknown(ActionKey),
     ReceiptConfirmed(ActionKey, EffectReceipt),
     Intent {
