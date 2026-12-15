@@ -102,6 +102,9 @@ impl PricingCatalog {
 
     /// Prices normalized token counts using exact integer `u128` micro-USD arithmetic.
     ///
+    /// Uses deterministic floor division (`total_scaled / 1_000_000`) to truncate sub-micro-USD
+    /// fractions cleanly without float drift.
+    ///
     /// Returns [`PricedUsageOutcome::UnknownPricing`] whenever no catalog entry is effective
     /// at `observed_at` or either `uncached_input` or `output_total` is missing (`None`).
     #[must_use]
@@ -147,6 +150,10 @@ impl PricingCatalog {
     }
 
     /// Prices a [`UsageRecord`], preserving subscription separation and explicit metered amounts.
+    ///
+    /// Fail-closed: if `BillingMode::ApiMetered` supplies a negative `micro_usd` (refund/adjustment)
+    /// or an invalid currency code, returns [`PricedUsageOutcome::UnknownPricing`] instead of
+    /// falling back to positive catalog pricing.
     #[must_use]
     pub fn price_record(&self, provider_id: &str, record: &UsageRecord) -> PricedUsageOutcome {
         match &record.billing_mode {
@@ -167,7 +174,9 @@ impl PricingCatalog {
                         micro_usd: amount,
                     }
                 } else {
-                    self.price_tokens(provider_id, &record.model_id, record.observed_at, record.counts)
+                    PricedUsageOutcome::UnknownPricing {
+                        reason: UnknownPricingReason::InvalidMeteredAmount,
+                    }
                 }
             }
             BillingMode::ApiMetered { micro_usd: None, .. } | BillingMode::UnknownPricing => {
@@ -183,6 +192,7 @@ pub enum UnknownPricingReason {
     MissingCatalogEntry,
     MissingTokenCounts,
     UnpricedCustomModel,
+    InvalidMeteredAmount,
 }
 
 /// Outcome of pricing one model invocation.

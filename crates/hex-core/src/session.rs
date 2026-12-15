@@ -872,7 +872,9 @@ impl HandoffCapsule {
             return Err(HandoffSanitizeError::SecretDetected(finding));
         }
 
-        // Encode structured summary items deterministically into capsule decisions.
+        // Encode structured summary items deterministically into capsule decisions and re-scan
+        // formatted strings so a canary spanning the `"change: "` / `"open_question: "` prefix
+        // can NEVER slip past build and fail `verify_capsule`.
         let mut decisions = Vec::with_capacity(
             req.summary
                 .change_summary
@@ -884,6 +886,14 @@ impl HandoffCapsule {
         }
         for question in &req.summary.open_questions {
             decisions.push(format!("open_question: {question}"));
+        }
+        for formatted in &decisions {
+            if contains_unverified_reasoning_marker(formatted) {
+                return Err(HandoffSanitizeError::UnverifiedReasoningRejected);
+            }
+            if let Err(finding) = redactor.inspect(formatted) {
+                return Err(HandoffSanitizeError::SecretDetected(finding));
+            }
         }
 
         if let Some(available) = req.max_budget_tokens {
@@ -922,6 +932,13 @@ impl HandoffCapsule {
             identity_header: req.identity_header,
             payload_bytes: req.payload_bytes,
         });
+
+        // Defense-in-depth post-build verification guaranteeing `verify_capsule` succeeds.
+        if capsule.check_no_secrets(redactor).is_err() {
+            return Err(HandoffSanitizeError::SecretDetected(
+                SecretFinding::CanaryMarker,
+            ));
+        }
 
         Ok(capsule)
     }
@@ -993,16 +1010,58 @@ impl std::error::Error for HandoffSanitizeError {}
 
 fn contains_unverified_reasoning_marker(text: &str) -> bool {
     const MARKERS: &[&str] = &[
-        "<thinking>",
-        "</thinking>",
-        "<thought>",
-        "</thought>",
         "thinking_signature",
+        "thinking-signature",
+        "thinkingsignature",
         "encrypted_reasoning",
+        "encrypted-reasoning",
+        "encryptedreasoning",
         "reasoning_signature",
+        "reasoning-signature",
+        "reasoningsignature",
+        "redacted_thinking",
+        "redacted-thinking",
+        "redactedthinking",
     ];
     let lower = text.to_ascii_lowercase();
-    MARKERS.iter().any(|marker| lower.contains(marker))
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+
+    // Parse XML-like `<` or `</` + optional ASCII whitespace + (`thinking` | `thought`)
+    // followed by a tag delimiter (`>`, `/`, or ASCII whitespace).
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            let tail = &lower[j..];
+            let matched_len = if tail.starts_with("thinking") {
+                Some("thinking".len())
+            } else if tail.starts_with("thought") {
+                Some("thought".len())
+            } else {
+                None
+            };
+            if let Some(tag_len) = matched_len
+                && let Some(&delim) = bytes.get(j + tag_len)
+                && (delim == b'>' || delim == b'/' || delim.is_ascii_whitespace())
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Verifies an optional [`HandoffCapsule`], cleanly distinguishing `Missing`,

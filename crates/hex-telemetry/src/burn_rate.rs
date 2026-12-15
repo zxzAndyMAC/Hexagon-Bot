@@ -183,9 +183,24 @@ impl BurnRateForecaster {
 
         let dt_ms = last.at.saturating_sub(first.at);
         let consumed_bps = first.remaining_bps.saturating_sub(last.remaining_bps);
-        if dt_ms == 0 || consumed_bps == 0 {
+        if dt_ms == 0 {
             return BurnForecast {
                 eta_exhaustion_secs: None,
+                burn_bps_per_minute_x100: None,
+                sample_count,
+                window_span_ms: 0,
+                trust_tier,
+                advisory_only: true,
+            };
+        }
+        if consumed_bps == 0 {
+            let eta_exhaustion_secs = if last.remaining_bps == 0 {
+                Some(0)
+            } else {
+                None
+            };
+            return BurnForecast {
+                eta_exhaustion_secs,
                 burn_bps_per_minute_x100: None,
                 sample_count,
                 window_span_ms: dt_ms,

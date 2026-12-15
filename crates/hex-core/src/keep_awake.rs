@@ -146,6 +146,7 @@ pub enum KeepAwakeError {
     InvalidConfigMaxTtl,
     InvalidConfigMaxLeases,
     InvalidTtl,
+    ExpiryOverflow,
     TtlExceedsLimit { requested_ms: u64, max_ms: u64 },
     DuplicateLeaseId(KeepAwakeLeaseId),
     MaxLeasesReached { limit: usize },
@@ -160,6 +161,9 @@ impl fmt::Display for KeepAwakeError {
                 f.write_str("max_active_leases must be greater than zero")
             }
             Self::InvalidTtl => f.write_str("lease ttl_ms must be greater than zero"),
+            Self::ExpiryOverflow => {
+                f.write_str("lease expiry overflows monotonic LogicalTime")
+            }
             Self::TtlExceedsLimit {
                 requested_ms,
                 max_ms,
@@ -277,6 +281,9 @@ impl KeepAwakeTracker {
         if reason_str.trim().is_empty() {
             return Err(KeepAwakeError::EmptyReason);
         }
+        let expires_at = now
+            .checked_add(ttl_ms)
+            .ok_or(KeepAwakeError::ExpiryOverflow)?;
         if self
             .leases
             .get(&lease_id)
@@ -296,7 +303,6 @@ impl KeepAwakeTracker {
         }
 
         self.prune_expired(now);
-        let expires_at = now.saturating_add(ttl_ms);
         self.leases.insert(
             lease_id,
             KeepAwakeLeaseRecord {

@@ -404,6 +404,9 @@ pub struct McpTokenBudgetReport {
 }
 
 /// Computes the deterministic MCP context token budget over ONLY effectively enabled tools.
+///
+/// Defense-in-depth: verifies BOTH the tool target AND its parent `McpServer` target are
+/// effectively enabled in `resolved`, even if `resolved` was constructed manually.
 #[must_use]
 pub fn estimate_mcp_token_budget(
     resolved: &BTreeMap<CapabilityTarget, ResolvedCapability>,
@@ -411,6 +414,15 @@ pub fn estimate_mcp_token_budget(
 ) -> McpTokenBudgetReport {
     let mut unique_tools: BTreeMap<(String, String), u64> = BTreeMap::new();
     for schema in schemas {
+        let server_key = CapabilityTarget::McpServer {
+            server_name: schema.server_name.clone(),
+        };
+        let parent_enabled = resolved
+            .get(&server_key)
+            .is_some_and(|cap| cap.effective_enabled);
+        if !parent_enabled {
+            continue;
+        }
         let key = CapabilityTarget::McpTool {
             server_name: schema.server_name.clone(),
             tool_name: schema.tool_name.clone(),

@@ -145,24 +145,44 @@ impl LookAroundPolicy {
     /// shell metacharacter ban, and write/mutation/exfiltration argument denylist.
     #[must_use]
     pub fn check_command(&self, cmd: &LookAroundCommandRequest) -> LookAroundDecision {
-        let exe_trimmed = cmd.executable.trim();
-        if exe_trimmed.is_empty() {
+        let raw_exe = cmd.executable.as_str();
+        if raw_exe.is_empty() {
             return LookAroundDecision::deny(LookAroundDenyReason::EmptyExecutable);
         }
-        if contains_shell_metachar(exe_trimmed) || exe_trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        if raw_exe != raw_exe.trim()
+            || raw_exe
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            || contains_shell_metachar(raw_exe)
+        {
             return LookAroundDecision::deny(LookAroundDenyReason::ShellMetacharacterDetected);
         }
-        if exe_trimmed.contains('\\') || exe_trimmed.ends_with('/') {
+        if raw_exe.contains('\\') {
             return LookAroundDecision::deny(LookAroundDenyReason::ExecutablePathTraversal);
         }
-        for segment in exe_trimmed.split('/') {
-            if segment == ".." {
+
+        const TRUSTED_BIN_PREFIXES: &[&str] = &[
+            "/usr/bin/",
+            "/bin/",
+            "/usr/local/bin/",
+            "/opt/homebrew/bin/",
+        ];
+        let basename = if raw_exe.contains('/') {
+            let Some(rest) = TRUSTED_BIN_PREFIXES
+                .iter()
+                .find_map(|prefix| raw_exe.strip_prefix(prefix))
+            else {
+                return LookAroundDecision::deny(LookAroundDenyReason::ExecutablePathTraversal);
+            };
+            if rest.is_empty() || rest.contains('/') || rest == "." || rest == ".." {
                 return LookAroundDecision::deny(LookAroundDenyReason::ExecutablePathTraversal);
             }
-        }
-
-        let Some(basename) = exe_trimmed.rsplit('/').next().filter(|s| !s.is_empty()) else {
-            return LookAroundDecision::deny(LookAroundDenyReason::EmptyExecutable);
+            rest
+        } else {
+            if raw_exe == "." || raw_exe == ".." {
+                return LookAroundDecision::deny(LookAroundDenyReason::ExecutablePathTraversal);
+            }
+            raw_exe
         };
         let normalized_exe = basename.to_ascii_lowercase();
 
@@ -193,11 +213,16 @@ impl LookAroundPolicy {
 }
 
 fn contains_shell_metachar(text: &str) -> bool {
-    if text.contains("&&") || text.contains("||") || text.contains(">>") || text.contains("$(") {
+    if text.contains("&&")
+        || text.contains("||")
+        || text.contains(">>")
+        || text.contains("$(")
+        || text.contains("${")
+    {
         return true;
     }
     text.bytes()
-        .any(|b| matches!(b, b'>' | b'<' | b'|' | b';' | b'`' | b'\n' | b'\r' | b'\0'))
+        .any(|b| matches!(b, b'>' | b'<' | b'|' | b'&' | b';' | b'`' | b'\n' | b'\r' | b'\0'))
 }
 
 fn is_globally_denied_arg(arg: &str) -> bool {
@@ -238,6 +263,8 @@ fn is_globally_denied_arg(arg: &str) -> bool {
         "--exec-batch",
         "--upload-pack",
         "--receive-pack",
+        "--web",
+        "--watch",
     ];
     for &flag in LONG_DENYLIST {
         if lower == flag || lower.starts_with(&format!("{flag}=")) {
@@ -252,6 +279,14 @@ fn is_globally_denied_arg(arg: &str) -> bool {
         return true;
     }
     false
+}
+
+fn short_flag_cluster(arg: &str) -> Option<&str> {
+    if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+        Some(&arg[1..])
+    } else {
+        None
+    }
 }
 
 fn check_git_args(args: &[String]) -> LookAroundDecision {
@@ -352,6 +387,23 @@ fn check_git_branch_read_only(rest: &[String]) -> LookAroundDecision {
 }
 
 fn check_gh_args(args: &[String]) -> LookAroundDecision {
+    // Reject `--web`, `--watch`, and any short-flag cluster containing `w`/`W` across all `gh` commands.
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if lower == "--web"
+            || lower.starts_with("--web=")
+            || lower == "--watch"
+            || lower.starts_with("--watch=")
+        {
+            return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(arg.clone()));
+        }
+        if let Some(cluster) = short_flag_cluster(arg)
+            && cluster.bytes().any(|b| b == b'w' || b == b'W')
+        {
+            return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(arg.clone()));
+        }
+    }
+
     let Some(group) = args.first() else {
         return LookAroundDecision::deny(LookAroundDenyReason::MissingSubcommand("gh".to_owned()));
     };
@@ -398,28 +450,46 @@ fn check_gh_args(args: &[String]) -> LookAroundDecision {
     }
 }
 
+fn is_safe_gh_api_header(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some((name, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let name_lower = name.trim().to_ascii_lowercase();
+    if name_lower.is_empty() {
+        return false;
+    }
+    !matches!(
+        name_lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "x-api-key" | "x-auth-token"
+    ) && !name_lower.starts_with("x-auth")
+}
+
 fn check_gh_api_args(rest: &[String]) -> LookAroundDecision {
+    // Strict read-only flag allowlist for `gh api`: reject any bundled short-flag cluster
+    // (such as `-sXPOST`, `-sf`, `-sF`) and any unrecognized flag fail-closed.
     let mut idx = 0usize;
     while idx < rest.len() {
         let arg = rest[idx].as_str();
+        if !arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
         let lower = arg.to_ascii_lowercase();
-        // Reject body/field parameters that implicitly switch `gh api` to POST.
-        if arg == "-f"
-            || arg == "-F"
-            || arg.starts_with("-f")
-            || arg.starts_with("-F")
-            || lower == "--field"
-            || lower.starts_with("--field=")
-            || lower == "--raw-field"
-            || lower.starts_with("--raw-field=")
-            || lower == "--input"
-            || lower.starts_with("--input=")
+
+        // Reject standalone or bundled mutation/body short flags explicitly first.
+        if let Some(cluster) = short_flag_cluster(arg)
+            && cluster.len() > 1
         {
             return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(
                 arg.to_owned(),
             ));
         }
-        // Check explicit HTTP method flags (`-X`, `--method`).
+
+        // Explicit HTTP method flags (`-X GET`, `--method GET`, `--method=GET` ONLY).
         if arg == "-X" || lower == "--method" {
             let Some(method) = rest.get(idx + 1) else {
                 return LookAroundDecision::deny(LookAroundDenyReason::NonReadOnlyHttpMethod(
@@ -440,15 +510,64 @@ fn check_gh_api_args(rest: &[String]) -> LookAroundDecision {
                     method.to_owned(),
                 ));
             }
-        } else if let Some(method) = arg.strip_prefix("-X")
-            && !method.is_empty()
-            && !method.eq_ignore_ascii_case("GET")
-        {
-            return LookAroundDecision::deny(LookAroundDenyReason::NonReadOnlyHttpMethod(
-                method.to_owned(),
-            ));
+            idx += 1;
+            continue;
         }
-        idx += 1;
+
+        // Allowed standalone boolean flags.
+        if matches!(lower.as_str(), "--paginate" | "--slurp" | "--silent") || arg == "-s" {
+            idx += 1;
+            continue;
+        }
+
+        // Allowed value-taking read-only flags.
+        if matches!(lower.as_str(), "--jq" | "--cache" | "--hostname") || arg == "-q" {
+            if rest.get(idx + 1).is_none_or(|val| val.is_empty()) {
+                return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(
+                    arg.to_owned(),
+                ));
+            }
+            idx += 2;
+            continue;
+        }
+        if lower.starts_with("--jq=")
+            || lower.starts_with("--cache=")
+            || lower.starts_with("--hostname=")
+        {
+            idx += 1;
+            continue;
+        }
+
+        // Allowed `--header` / `-H` ONLY without auth/cookie mutation.
+        if lower == "--header" || arg == "-H" {
+            let Some(val) = rest.get(idx + 1) else {
+                return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(
+                    arg.to_owned(),
+                ));
+            };
+            if !is_safe_gh_api_header(val) {
+                return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(
+                    val.clone(),
+                ));
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--header=")
+            .or_else(|| arg.strip_prefix("--HEADER="))
+        {
+            if !is_safe_gh_api_header(val) {
+                return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(
+                    arg.to_owned(),
+                ));
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Default deny every other flag (including `-f`, `-F`, `--field`, `--raw-field`, `--input`, etc.).
+        return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(arg.to_owned()));
     }
     LookAroundDecision::Allowed
 }
@@ -495,7 +614,17 @@ fn check_rg_args(args: &[String]) -> LookAroundDecision {
 
 fn check_fd_args(args: &[String]) -> LookAroundDecision {
     for arg in args {
-        if arg == "-x" || arg == "-X" {
+        let lower = arg.to_ascii_lowercase();
+        if lower == "--exec"
+            || lower.starts_with("--exec=")
+            || lower == "--exec-batch"
+            || lower.starts_with("--exec-batch=")
+        {
+            return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(arg.clone()));
+        }
+        if let Some(cluster) = short_flag_cluster(arg)
+            && cluster.bytes().any(|b| b == b'x' || b == b'X')
+        {
             return LookAroundDecision::deny(LookAroundDenyReason::DangerousArgument(arg.clone()));
         }
     }
@@ -586,14 +715,14 @@ impl QuietHours {
     }
 }
 
-/// Rate, token, and deduplication bounds for periodic Look-Around execution.
+/// Validated rate, token, and deduplication bounds for periodic Look-Around execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LookAroundBudget {
-    pub max_runs_per_window: u32,
-    pub window_ms: u64,
-    pub min_interval_ms: u64,
-    pub max_tokens_per_run: u64,
-    pub dedupe_ttl_ms: u64,
+    max_runs_per_window: u32,
+    window_ms: u64,
+    min_interval_ms: u64,
+    max_tokens_per_run: u64,
+    dedupe_ttl_ms: u64,
 }
 
 impl LookAroundBudget {
@@ -620,6 +749,31 @@ impl LookAroundBudget {
             max_tokens_per_run,
             dedupe_ttl_ms,
         })
+    }
+
+    #[must_use]
+    pub const fn max_runs_per_window(self) -> u32 {
+        self.max_runs_per_window
+    }
+
+    #[must_use]
+    pub const fn window_ms(self) -> u64 {
+        self.window_ms
+    }
+
+    #[must_use]
+    pub const fn min_interval_ms(self) -> u64 {
+        self.min_interval_ms
+    }
+
+    #[must_use]
+    pub const fn max_tokens_per_run(self) -> u64 {
+        self.max_tokens_per_run
+    }
+
+    #[must_use]
+    pub const fn dedupe_ttl_ms(self) -> u64 {
+        self.dedupe_ttl_ms
     }
 }
 
@@ -719,25 +873,14 @@ impl LookAroundScheduleGuard {
 
     /// Evaluates whether a candidate Look-Around run may execute at monotonic time `now`.
     ///
-    /// Records the run timestamp and dedupe key ONLY when returning [`LookAroundRunDecision::Allowed`].
+    /// Transactional: validates every gate (including monotonic `now >= last_run_at`) BEFORE
+    /// pruning or mutating rate-limit / dedupe state, and NEVER prunes entries with timestamp `> now`.
     #[must_use]
     pub fn evaluate_run(
         &mut self,
         req: LookAroundRunRequest,
         now: LogicalTime,
     ) -> LookAroundRunDecision {
-        // Prune expired rolling-window timestamps and dedupe keys.
-        let window_ms = self.budget.window_ms;
-        self.recent_runs
-            .retain(|&t| now >= t && now.saturating_sub(t) < window_ms);
-        let dedupe_ttl_ms = self.budget.dedupe_ttl_ms;
-        if dedupe_ttl_ms == 0 {
-            self.seen_dedupe_keys.clear();
-        } else {
-            self.seen_dedupe_keys
-                .retain(|_, seen_at| now >= *seen_at && now.saturating_sub(*seen_at) < dedupe_ttl_ms);
-        }
-
         if !self.enabled {
             return LookAroundRunDecision::Rejected(LookAroundSkipReason::Disabled);
         }
@@ -765,7 +908,14 @@ impl LookAroundScheduleGuard {
                 });
             }
         }
-        let runs_in_window = u32::try_from(self.recent_runs.len()).unwrap_or(u32::MAX);
+
+        let window_ms = self.budget.window_ms;
+        let active_runs_count = self
+            .recent_runs
+            .iter()
+            .filter(|&&t| t > now || now.saturating_sub(t) < window_ms)
+            .count();
+        let runs_in_window = u32::try_from(active_runs_count).unwrap_or(u32::MAX);
         if runs_in_window >= self.budget.max_runs_per_window {
             return LookAroundRunDecision::Rejected(LookAroundSkipReason::WindowBudgetExhausted {
                 runs_in_window,
@@ -778,11 +928,26 @@ impl LookAroundScheduleGuard {
                 max_tokens_per_run: self.budget.max_tokens_per_run,
             });
         }
-        if dedupe_ttl_ms > 0 && self.seen_dedupe_keys.contains_key(&req.dedupe_key) {
+
+        let dedupe_ttl_ms = self.budget.dedupe_ttl_ms;
+        if dedupe_ttl_ms > 0
+            && self
+                .seen_dedupe_keys
+                .get(&req.dedupe_key)
+                .is_some_and(|&seen_at| seen_at > now || now.saturating_sub(seen_at) < dedupe_ttl_ms)
+        {
             return LookAroundRunDecision::Rejected(LookAroundSkipReason::DuplicateDedupeKey);
         }
 
-        // Allowed: record run and dedupe key.
+        // Allowed: prune strictly expired entries (`<= now`) and record this run.
+        self.recent_runs
+            .retain(|&t| t > now || now.saturating_sub(t) < window_ms);
+        if dedupe_ttl_ms == 0 {
+            self.seen_dedupe_keys.clear();
+        } else {
+            self.seen_dedupe_keys
+                .retain(|_, seen_at| *seen_at > now || now.saturating_sub(*seen_at) < dedupe_ttl_ms);
+        }
         self.last_run_at = Some(now);
         self.recent_runs.push(now);
         if dedupe_ttl_ms > 0 {

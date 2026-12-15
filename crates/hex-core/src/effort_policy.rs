@@ -64,6 +64,7 @@ impl fmt::Display for EffortLevel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffortCapabilityError {
     EmptyAllowedLevels,
+    DuplicateAllowedLevel(EffortLevel),
     DefaultLevelNotAllowed(EffortLevel),
     InvalidBudgetRange {
         min_tokens: u32,
@@ -86,6 +87,9 @@ impl fmt::Display for EffortCapabilityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyAllowedLevels => f.write_str("effort levels list must not be empty"),
+            Self::DuplicateAllowedLevel(lvl) => {
+                write!(f, "duplicate effort level `{lvl}` in allowed levels")
+            }
             Self::DefaultLevelNotAllowed(lvl) => {
                 write!(f, "default effort level `{lvl}` is not in allowed levels")
             }
@@ -185,6 +189,11 @@ impl EffortCapability {
             Self::Levels { allowed, default } => {
                 if allowed.is_empty() {
                     return Err(EffortCapabilityError::EmptyAllowedLevels);
+                }
+                for (idx, level) in allowed.iter().enumerate() {
+                    if allowed[..idx].contains(level) {
+                        return Err(EffortCapabilityError::DuplicateAllowedLevel(*level));
+                    }
                 }
                 if let Some(def) = default
                     && !allowed.contains(def)

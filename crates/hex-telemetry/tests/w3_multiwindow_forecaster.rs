@@ -10,9 +10,10 @@
 //!   and NEVER reporting `$0.00` for unpriced calls.
 
 use hex_core::{
-    BasisPoints, BillingMode, BillingScope, ExecutionHostId, LogicalTime, MeasurementSource,
-    PoolId, QuotaSnapshot, RateLimitEnforcement, RateLimitWindow, Revision, TimestampMs,
-    TokenCounts,
+    AttemptId, BackendId, BasisPoints, BillingMode, BillingScope, BotId, DeterministicIdGen,
+    ExecutionEpoch, ExecutionHostId, IdentityConfidence, LogicalTime, MeasurementSource, PoolId,
+    QuotaSnapshot, RateLimitEnforcement, RateLimitWindow, RequestId, Revision, SessionId,
+    TimestampMs, TokenCounts, TurnId, UsageRecord, UsageRecordId,
 };
 use hex_telemetry::{
     BurnRateForecaster, BurnRateSample, CostAggregator, CurrencyCode, DEFAULT_BURN_WINDOW_MS,
@@ -483,6 +484,36 @@ fn burn_rate_forecaster_slope_idle_reset_out_of_order_and_advisory_only() {
     assert_eq!(after_reset.eta_exhaustion_secs, None);
     assert_eq!(after_reset.sample_count, 1);
     assert!(after_reset.advisory_only);
+
+    // P1-4: Depleted quota MUST stay Some(0) even after pre-depletion sample ages out!
+    let mut depleted = BurnRateForecaster::new();
+    assert!(depleted.record(BurnRateSample {
+        at: LogicalTime::new(0),
+        remaining_bps: 1_000,
+        trust_tier: QuotaTrustTier::Authoritative,
+    }));
+    assert!(depleted.record(BurnRateSample {
+        at: LogicalTime::new(60_000),
+        remaining_bps: 0,
+        trust_tier: QuotaTrustTier::Authoritative,
+    }));
+    assert_eq!(
+        depleted
+            .forecast(LogicalTime::new(60_000))
+            .eta_exhaustion_secs,
+        Some(0)
+    );
+    // At t=960_000 (> 900_000ms after t=0), (0, 1000) ages out leaving [(60_000, 0), (960_000, 0)]
+    assert!(depleted.record(BurnRateSample {
+        at: LogicalTime::new(960_000),
+        remaining_bps: 0,
+        trust_tier: QuotaTrustTier::Authoritative,
+    }));
+    let still_depleted = depleted.forecast(LogicalTime::new(960_000));
+    assert_eq!(still_depleted.eta_exhaustion_secs, Some(0));
+    assert_eq!(still_depleted.burn_bps_per_minute_x100, None);
+    assert_eq!(still_depleted.sample_count, 2);
+    assert!(still_depleted.advisory_only);
 }
 
 #[test]
@@ -625,13 +656,101 @@ fn honest_pricing_catalog_and_cost_aggregator_never_report_unknown_as_zero_usd()
     assert!(summary.has_unknown_pricing());
     assert!(!summary.is_complete());
 
-    // Sanity check BillingMode::SubscriptionIncluded pricing isolation
-    assert_eq!(
-        BillingMode::SubscriptionIncluded {
-            estimated_micro_usd: Some(42)
+    // 4. P1-3: PricingCatalog::price_record fails closed on negative ApiMetered & invalid currency
+    let mut ids = DeterministicIdGen::new(1_700_000_000_000, 55);
+    let base_record = UsageRecord {
+        record_id: UsageRecordId::generate(&mut ids),
+        session_id: SessionId::generate(&mut ids),
+        turn_id: TurnId::generate(&mut ids),
+        attempt_id: AttemptId::generate(&mut ids),
+        attempt_epoch: ExecutionEpoch::initial(),
+        request_id: RequestId::generate(&mut ids),
+        bot_id: BotId::generate(&mut ids),
+        backend_id: BackendId::generate(&mut ids),
+        model_id: "gpt-5".to_owned(),
+        accounting_domain: "direct".to_owned(),
+        attributed_account: Some("acct".to_owned()),
+        workspace_scope_id: None,
+        host_id: ExecutionHostId::local_host(),
+        measurement_source: MeasurementSource::Exact,
+        billing_mode: BillingMode::UnknownPricing,
+        counts: TokenCounts {
+            input: Some(1_000_000),
+            output: Some(1_000_000),
+            ..Default::default()
         },
-        BillingMode::SubscriptionIncluded {
-            estimated_micro_usd: Some(42)
+        incomplete: false,
+        identity_confidence: IdentityConfidence::Stable,
+        last_adjustment_output: 0,
+        observed_at: TimestampMs::new(20_000),
+    };
+
+    // Positive ApiMetered uses explicit amount directly.
+    let positive_rec = UsageRecord {
+        billing_mode: BillingMode::ApiMetered {
+            currency: "usd".to_owned(),
+            micro_usd: Some(4_200),
+        },
+        ..base_record.clone()
+    };
+    assert_eq!(
+        catalog.price_record("openai", &positive_rec),
+        PricedUsageOutcome::Priced {
+            currency: usd.clone(),
+            micro_usd: 4_200,
+        }
+    );
+
+    // Negative ApiMetered (refund/adjustment) MUST fail closed to UnknownPricing (NEVER re-price positive!).
+    let refund_rec = UsageRecord {
+        billing_mode: BillingMode::ApiMetered {
+            currency: "USD".to_owned(),
+            micro_usd: Some(-500),
+        },
+        ..base_record.clone()
+    };
+    assert_eq!(
+        catalog.price_record("openai", &refund_rec),
+        PricedUsageOutcome::UnknownPricing {
+            reason: UnknownPricingReason::InvalidMeteredAmount,
+        }
+    );
+
+    // Invalid currency MUST fail closed to UnknownPricing (NEVER re-price!).
+    let bad_currency_rec = UsageRecord {
+        billing_mode: BillingMode::ApiMetered {
+            currency: "???".to_owned(),
+            micro_usd: Some(500),
+        },
+        ..base_record.clone()
+    };
+    assert_eq!(
+        catalog.price_record("openai", &bad_currency_rec),
+        PricedUsageOutcome::UnknownPricing {
+            reason: UnknownPricingReason::InvalidMeteredAmount,
+        }
+    );
+
+    // SubscriptionIncluded stays SubscriptionIncluded (never mixes into API-metered USD).
+    let sub_rec = UsageRecord {
+        billing_mode: BillingMode::SubscriptionIncluded {
+            estimated_micro_usd: Some(999),
+        },
+        ..base_record.clone()
+    };
+    assert_eq!(
+        catalog.price_record("openai", &sub_rec),
+        PricedUsageOutcome::SubscriptionIncluded {
+            estimated_micro_usd: Some(999),
+        }
+    );
+
+    // UnknownPricing / ApiMetered { micro_usd: None } falls back cleanly to catalog pricing.
+    assert_eq!(
+        catalog.price_record("openai", &base_record),
+        PricedUsageOutcome::Priced {
+            currency: usd,
+            micro_usd: 12_500_000,
         }
     );
 }
