@@ -1067,7 +1067,6 @@
   },
   "workbench": {
     "toggleRight": "右ワークベンチを切替",
-    "splitLayout": "画面分割",
     "newTab": "新しいタブ",
     "launcherTitle": "右ワークベンチ",
     "launcherSubtitle": "IDE、差分、ブラウザ CUA、Git Worktree、ターミナルを開けます。",

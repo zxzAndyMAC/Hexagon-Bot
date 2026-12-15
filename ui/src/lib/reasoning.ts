@@ -31,7 +31,7 @@ export function resolveVendorReasoningSpec(
   if (!model) {
     return { kind: 'fixed', labelKey: 'reasoning.fixedTitle', options: [], defaultValue: null }
   }
-  const spec: EffortSpec = model.effort_spec
+  const spec: EffortSpec = model.effort_spec ?? { kind: 'unknown' }
   const idLower = model.id.toLowerCase()
   const hintLower = (backendHint ?? '').toLowerCase()
 

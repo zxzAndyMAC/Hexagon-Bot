@@ -1067,7 +1067,6 @@
   },
   "workbench": {
     "toggleRight": "切換右側工作台",
-    "splitLayout": "分割版面",
     "newTab": "新增工作台分頁",
     "launcherTitle": "右側工作台",
     "launcherSubtitle": "按需開啟 IDE 檔案、輪次 Diff、瀏覽器 CUA、Git Worktree 或終端機。",

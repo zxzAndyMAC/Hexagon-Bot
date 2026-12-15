@@ -1067,7 +1067,6 @@
   },
   "workbench": {
     "toggleRight": "Alternar panel derecho",
-    "splitLayout": "Diseño dividido",
     "newTab": "Nueva pestaña",
     "launcherTitle": "Banco de trabajo",
     "launcherSubtitle": "Abre un archivo IDE, Diff, Navegador CUA, Worktree o Terminal.",

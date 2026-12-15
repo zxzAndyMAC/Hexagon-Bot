@@ -8,6 +8,7 @@ import { useAppStore, type SessionSortMode } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
 import { Input } from '@/components/ui/input'
+import { getCustomAvatar } from '@/lib/customAvatars'
 import { BotAvatarWithPresence, type BotPresenceStatus } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { computeDownwardPopoverStyle } from './popoverPosition'
@@ -149,14 +150,14 @@ export function SidebarSessionsList() {
           id: b.bot_id,
           name: b.display_name,
           colorToken: b.color_token,
-          customAvatar: customAvatars[b.bot_id],
+          customAvatar: getCustomAvatar(customAvatars, 'bot', b.bot_id),
           status: (sess.is_running ? 'working' : 'idle') as BotPresenceStatus,
         }))
       return (
         <GroupAvatar
           name={grp?.display_name ?? sess.title}
           members={members}
-          customAvatar={grp ? customAvatars[grp.group_id] : undefined}
+          customAvatar={getCustomAvatar(customAvatars, 'group', grp?.group_id)}
           variant="list"
           cutoutBg="page"
           isStreaming={sess.is_running}
@@ -169,7 +170,7 @@ export function SidebarSessionsList() {
         id={bot?.bot_id ?? sess.session_id}
         name={bot?.display_name ?? sess.title}
         colorToken={bot?.color_token}
-        customAvatar={bot ? customAvatars[bot.bot_id] : undefined}
+        customAvatar={getCustomAvatar(customAvatars, 'bot', bot?.bot_id)}
         status={sess.is_running ? 'working' : 'idle'}
         variant="list"
         cutoutBg="page"

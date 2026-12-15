@@ -1067,7 +1067,6 @@
   },
   "workbench": {
     "toggleRight": "Afficher/masquer le panneau droit",
-    "splitLayout": "Disposition scindée",
     "newTab": "Nouvel onglet",
     "launcherTitle": "Atelier latéral",
     "launcherSubtitle": "Ouvrez un fichier IDE, Diff, Navigateur CUA, Worktree ou Terminal.",

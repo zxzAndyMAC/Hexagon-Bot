@@ -53,7 +53,6 @@ export type SessionSortMode = 'recent' | 'category' | 'project' | 'status'
 export type EnginesSubTab = 'all' | 'usage' | 'engines'
 export type EnginesFilterKey = 'all' | 'ready' | 'action_needed' | 'acp' | 'cli' | 'direct'
 export type EnginesViewMode = 'grid' | 'list'
-export type SplitLayoutMode = '1x1' | '1x2' | '1x3' | '2x2'
 export type WorkbenchTabKind = 'launcher' | 'ide' | 'diff' | 'browser' | 'worktree' | 'terminal'
 export type SettingsTab = 'providers' | 'voice' | 'connectors' | 'mcp' | 'skills' | 'general' | 'diagnostics'
 export type PermissionMode = 'read_only_plan' | 'controlled_approval' | 'workspace_auto' | 'full_autonomy'
@@ -211,8 +210,6 @@ export interface UiPrefsSlice {
   enginesActiveTab: EnginesSubTab
   enginesFilter: EnginesFilterKey
   enginesViewMode: EnginesViewMode
-  splitLayout: SplitLayoutMode
-  splitPaneSessionIds: string[]
   settingsActiveTab: SettingsTab
   customAvatars: Record<string, CustomAvatarMeta>
   autonomyLevel: AutonomyTier
@@ -228,8 +225,6 @@ export interface UiPrefsSlice {
   setEnginesActiveTab: (tab: EnginesSubTab) => void
   setEnginesFilter: (filter: EnginesFilterKey) => void
   setEnginesViewMode: (mode: EnginesViewMode) => void
-  setSplitLayout: (layout: SplitLayoutMode) => void
-  setSplitPaneSession: (paneIdx: number, sessionId: string) => void
   setSettingsActiveTab: (tab: SettingsTab) => void
   openSettingsOnTab: (tab: SettingsTab) => void
   setCustomAvatar: (entityId: string, meta: CustomAvatarMeta | null) => void

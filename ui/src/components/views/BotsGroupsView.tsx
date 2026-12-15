@@ -35,6 +35,7 @@ import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Avatar } from '@/components/ui/avatar'
+import { customAvatarKey, getCustomAvatar } from '@/lib/customAvatars'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { AvatarSetupDialog } from '@/components/ui/AvatarSetupDialog'
@@ -1013,9 +1014,9 @@ export function BotsGroupsView() {
                               id: m.bot_id,
                               name: m.display_name,
                               colorToken: m.color_token,
-                              customAvatar: customAvatars[`bot:${m.bot_id}`],
+                              customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
                             }))}
-                          customAvatar={customAvatars[`group:${g.group_id}`]}
+                          customAvatar={getCustomAvatar(customAvatars, 'group', g.group_id)}
                           variant="list"
                           cutoutBg="page"
                         />
@@ -1170,7 +1171,7 @@ export function BotsGroupsView() {
                       id={selectedBot.bot_id}
                       name={selectedBot.display_name}
                       colorToken={selectedBot.color_token}
-                      customAvatar={customAvatars[`bot:${selectedBot.bot_id}`]}
+                      customAvatar={getCustomAvatar(customAvatars, 'bot', selectedBot.bot_id)}
                       variant="detail"
                       editable
                       onEditAvatar={() =>
@@ -1832,13 +1833,13 @@ export function BotsGroupsView() {
                     id: m.bot_id,
                     name: m.display_name,
                     colorToken: m.color_token,
-                    customAvatar: customAvatars[`bot:${m.bot_id}`],
+                    customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
                   }))
               : []
           }
-          currentAvatar={customAvatars[`${avatarDialogTarget.mode}:${avatarDialogTarget.entityId}`]}
+          currentAvatar={getCustomAvatar(customAvatars, avatarDialogTarget.mode, avatarDialogTarget.entityId)}
           onSave={(meta) => {
-            setCustomAvatar(`${avatarDialogTarget.mode}:${avatarDialogTarget.entityId}`, meta)
+            setCustomAvatar(customAvatarKey(avatarDialogTarget.mode, avatarDialogTarget.entityId), meta)
             setAvatarDialogTarget(null)
           }}
         />

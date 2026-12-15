@@ -343,9 +343,23 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     confirmBackendUpdate: async (plan) => {
       if (!plan.runnable) return false
       const client = get().client
+      if (!client.confirmBackendUpdate) {
+        return false
+      }
       set({ backendUpdatingId: plan.backend_id } as Partial<T>)
+      let sub: Awaited<ReturnType<typeof client.subscribe>> | null = null
+      let cleanedUp = false
+      let doneReceived = false
+      const cleanupSub = () => {
+        if (cleanedUp || !sub) return
+        cleanedUp = true
+        const handle = sub
+        sub = null
+        void handle.unsubscribe().catch(() => {})
+      }
+
       try {
-        const sub = await client
+        sub = await client
           .subscribe(
             { kind: 'backend_update', plan_id: plan.plan_id },
             {
@@ -359,7 +373,11 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
                     },
                     backendUpdatingId: ev.done ? null : s.backendUpdatingId,
                   }) as Partial<T>)
-                  if (ev.done) void get().refreshBackendUpdates()
+                  if (ev.done) {
+                    doneReceived = true
+                    cleanupSub()
+                    void get().refreshBackendUpdates()
+                  }
                 }
               },
             },
@@ -367,25 +385,28 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
           )
           .catch(() => null)
 
-        const res = client.confirmBackendUpdate
-          ? await client.confirmBackendUpdate({ planId: plan.plan_id, expectedPin: plan.expected_pin })
-          : await client.command({
-              op: 'confirm_backend_update',
-              plan_id: plan.plan_id,
-              expected_pin: plan.expected_pin,
-              approval_receipt_id: nextW3CommandId('demo-receipt'),
-            })
+        if (doneReceived) {
+          cleanupSub()
+        }
+
+        const res = await client.confirmBackendUpdate({
+          planId: plan.plan_id,
+          expectedPin: plan.expected_pin,
+        })
         if (res.op === 'backend_update_confirmed') {
           get().pushToast({ tone: 'ok', text: i18n.t('updates.startedToast') })
-          if (!sub) {
+          if (!sub || doneReceived) {
+            cleanupSub()
             set({ backendUpdatingId: null } as Partial<T>)
-            await get().refreshBackendUpdates()
+            if (!doneReceived) await get().refreshBackendUpdates()
           }
           return true
         }
+        cleanupSub()
         set({ backendUpdatingId: null } as Partial<T>)
         return false
       } catch (err) {
+        cleanupSub()
         set({ backendUpdatingId: null } as Partial<T>)
         notifyErr(err)
         return false

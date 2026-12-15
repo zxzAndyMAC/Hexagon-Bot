@@ -105,7 +105,9 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
             ideShaByPath: { ...s.ideShaByPath, [file.rel_path]: file.sha256 },
             ideTruncatedByPath: { ...s.ideTruncatedByPath, [file.rel_path]: file.truncated },
             ideConflictByPath: { ...s.ideConflictByPath, [file.rel_path]: null },
-            ideJumpTarget: line ? { path: file.rel_path, line, nonce: Date.now() } : s.ideJumpTarget,
+            ideJumpTarget: line
+              ? { path: file.rel_path, line, nonce: Math.max(Date.now(), (s.ideJumpTarget?.nonce ?? 0) + 1) }
+              : s.ideJumpTarget,
           }) as Partial<T>)
           get().openWorkbenchTab('ide')
           return true
@@ -135,8 +137,17 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
 
     saveWorkspaceFile: async (sessionId, scopeId, relPath) => {
       const state = get()
-      const content = state.ideDraftsByPath[relPath] ?? state.ideContentByPath[relPath] ?? ''
+      const isTruncated = Boolean(state.ideTruncatedByPath[relPath])
       const expectedSha = state.ideShaByPath[relPath] ?? null
+      // Fail-closed guard (B1): never overwrite full files from truncated 48 KiB buffers or missing CAS SHA-256.
+      if (isTruncated || !expectedSha) {
+        get().pushToast({
+          tone: 'err',
+          text: i18n.t(isTruncated ? 'ide.truncatedReadonly' : 'ide.conflictNotice'),
+        })
+        return 'failed'
+      }
+      const content = state.ideDraftsByPath[relPath] ?? state.ideContentByPath[relPath] ?? ''
       set({ ideSavingPath: relPath } as Partial<T>)
       try {
         const res = await state.client.command({

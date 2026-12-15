@@ -19,6 +19,7 @@ import type {
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastInfo, toastOk } from '@/toast'
+import { formatBytes } from '@/lib/formatBytes'
 import {
   collectFromDataTransferSnapshot,
   collectFromFileList,
@@ -57,6 +58,7 @@ import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { CodeChip } from '@/components/ui/code-chip'
 import { Avatar } from '@/components/ui/avatar'
+import { getCustomAvatar } from '@/lib/customAvatars'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { HexagonLogo } from '@/components/ui/HexagonLogo'
@@ -332,7 +334,7 @@ function SwitchoverBanner({
   )
 }
 
-function AttachmentCard({
+export function AttachmentCard({
   attachment,
   onRemove,
   onOpenFile,
@@ -357,6 +359,52 @@ function AttachmentCard({
         ) : (
           <span className="font-mono text-[11.5px]">{attachment.display_path}</span>
         )}
+        {onRemove && (
+          <button
+            type="button"
+            aria-label={t('chat.removeAttachment')}
+            onClick={onRemove}
+            className="hx-focus cursor-pointer rounded-[var(--r-xs)] text-ink-3 hover:text-ink"
+          >
+            <Icon name="close" size={12} />
+          </button>
+        )}
+      </span>
+    )
+  }
+  if (attachment.kind === 'staged_asset') {
+    const detailParts: string[] = []
+    if (attachment.asset_kind === 'folder' && attachment.folder_file_count != null) {
+      detailParts.push(
+        `${attachment.folder_file_count}${attachment.folder_truncated ? '+' : ''} ${t('attachments.filesUnit')}`,
+      )
+    } else if (attachment.asset_kind === 'image' && attachment.width != null && attachment.height != null) {
+      detailParts.push(`${attachment.width}×${attachment.height}`)
+    }
+    detailParts.push(formatBytes(attachment.byte_len))
+    if (attachment.asset_kind === 'folder' && attachment.folder_truncated) {
+      detailParts.push(t('attachments.truncatedLabel'))
+    }
+    return (
+      <span
+        data-slot="staged-asset-card"
+        data-asset-kind={attachment.asset_kind}
+        data-attachment-id={attachment.attachment_id}
+        className="inline-flex items-center gap-1.5 rounded-[var(--r-sm)] bg-inset px-2 py-1 text-[12px] text-ink shadow-[inset_0_0_0_1px_var(--line)]"
+      >
+        {attachment.asset_kind === 'folder' ? (
+          <Icon name="folder" size={13} className="shrink-0 text-ink-3" />
+        ) : attachment.asset_kind === 'image' ? (
+          <Icon name="image" size={13} className="shrink-0 text-ink-3" />
+        ) : (
+          <FileTypeIcon name={attachment.display_name} kind="file" size={13} />
+        )}
+        <span className="max-w-[220px] truncate font-mono text-[11.5px]">
+          {attachment.asset_kind === 'folder' ? `${attachment.display_name}/` : attachment.display_name}
+        </span>
+        <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
+          {detailParts.join(' · ')}
+        </span>
         {onRemove && (
           <button
             type="button"
@@ -1173,9 +1221,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                 id: m.bot_id,
                 name: m.display_name,
                 colorToken: m.color_token,
-                customAvatar: customAvatars[`bot:${m.bot_id}`],
+                customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
               }))}
-              customAvatar={customAvatars[`group:${activeGroup.group_id}`]}
+              customAvatar={getCustomAvatar(customAvatars, 'group', activeGroup.group_id)}
               variant="header"
               isStreaming={Boolean(liveTurn)}
             />
@@ -1382,7 +1430,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                       <BotAvatarWithPresence
                         id={k.bot_id}
                         name={botName(k.bot_id)}
-                        customAvatar={customAvatars[`bot:${k.bot_id}`]}
+                        customAvatar={getCustomAvatar(customAvatars, 'bot', k.bot_id)}
                         status="idle"
                         variant="message"
                       />
@@ -1460,7 +1508,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     <BotAvatarWithPresence
                       id={liveTurn.bot_id}
                       name={botName(liveTurn.bot_id)}
-                      customAvatar={customAvatars[`bot:${liveTurn.bot_id}`]}
+                      customAvatar={getCustomAvatar(customAvatars, 'bot', liveTurn.bot_id)}
                       status="working"
                       variant="message"
                     />
@@ -2333,6 +2381,13 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   label={t('chat.attachMenu')}
                   size="sm"
                   data-composer-attach-btn
+                  onClick={(e) => {
+                    if (e.shiftKey) {
+                      e.preventDefault()
+                      setComposerPopover(null)
+                      folderInputRef.current?.click()
+                    }
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault()
                     folderInputRef.current?.click()

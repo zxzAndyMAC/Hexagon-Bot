@@ -1,9 +1,8 @@
 // Wave 3 Thin Three-Pane AppShell Assembler (D28-D39 + D40 <= 320 lines).
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { createPortal } from 'react-dom'
+import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { BellDot, Check, Columns2, Columns3, FolderGit2, Grid2x2, Square } from 'lucide-react'
-import { useAppStore, type MainView, type SplitLayoutMode } from '@/store'
+import { BellDot, FolderGit2 } from 'lucide-react'
+import { useAppStore, type MainView } from '@/store'
 import { bindingFor, formatBinding } from '@/keymap'
 import {
   SIDEBAR_COLLAPSED_WIDTH,
@@ -29,7 +28,6 @@ import { RightWorkbench } from './RightWorkbench'
 import { UpdateCenterPopover } from './UpdateCenterPopover'
 import { SidebarSessionsList } from './SidebarSessionsList'
 import { SidebarFooterDock } from './SidebarFooterDock'
-import { computeDownwardPopoverStyle } from './popoverPosition'
 
 const PRIMARY_NAV: { id: MainView; icon: IconName; labelKey: string; action?: 'viewChat' | 'viewBots' | 'viewUsage' }[] = [
   { id: 'chat', icon: 'message', labelKey: 'sidebar.navChat', action: 'viewChat' },
@@ -59,42 +57,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   const createNewSession = useAppStore((s) => s.createNewSession)
   const needsYouCount = useAppStore((s) => s.needsYouEntries.length)
   const projectsCount = useAppStore((s) => s.projects.length)
-  const splitLayout = useAppStore((s) => s.splitLayout)
-  const setSplitLayout = useAppStore((s) => s.setSplitLayout)
   const recoveryQueue = useAppStore((s) => s.recoveryQueue)
   const resolvingCheckpointKey = useAppStore((s) => s.resolvingCheckpointKey)
   const resolveRecoveryCheckpoint = useAppStore((s) => s.resolveRecoveryCheckpoint)
-
-  const [splitMenuOpen, setSplitMenuOpen] = useState(false)
-  const [splitPos, setSplitPos] = useState<CSSProperties | null>(null)
-  const splitAnchorRef = useRef<HTMLButtonElement | null>(null)
-  const splitPopRef = useRef<HTMLDivElement | null>(null)
-
-  useLayoutEffect(() => {
-    if (!splitMenuOpen) return
-    const update = () => setSplitPos(computeDownwardPopoverStyle(splitAnchorRef.current, 176, true))
-    update()
-    window.addEventListener('resize', update)
-    return () => window.removeEventListener('resize', update)
-  }, [splitMenuOpen])
-
-  useEffect(() => {
-    if (!splitMenuOpen) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSplitMenuOpen(false)
-    }
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node
-      if (splitAnchorRef.current?.contains(target) || splitPopRef.current?.contains(target)) return
-      setSplitMenuOpen(false)
-    }
-    window.addEventListener('keydown', onKey)
-    document.addEventListener('mousedown', onDown)
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      document.removeEventListener('mousedown', onDown)
-    }
-  }, [splitMenuOpen])
 
   const unresolvedCheckpoints = (recoveryQueue?.entries ?? []).filter(
     (entry) => entry.status !== 'completed' && entry.status !== 'cancelled' && entry.disposition.kind !== 'terminal',
@@ -243,22 +208,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           className="relative flex h-full min-w-[480px] flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
           style={{ ['--col-w' as string]: sidecarOpen ? '560px' : '720px' }}
         >
-          {/* Far-Right Icon-Only Split Layout + Right Workbench Toggle (D30-2 & D30-3) */}
+          {/* Far-Right Icon-Only Right Workbench Toggle (D30-2 & D30-3) */}
           <div data-slot="workspace-top-right-controls" className="pointer-events-auto absolute top-2 right-3 z-[18] flex items-center gap-1">
-            <button
-              ref={splitAnchorRef}
-              type="button"
-              data-split-layout-btn
-              aria-label={t('workbench.splitLayout')}
-              title={t('workbench.splitLayout')}
-              onClick={() => setSplitMenuOpen((v) => !v)}
-              className={[
-                'hx-focus inline-flex size-7 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors',
-                splitLayout !== '1x1' || splitMenuOpen ? 'bg-hover-2 text-ink' : 'hover:bg-hover hover:text-ink',
-              ].join(' ')}
-            >
-              {splitLayout === '1x1' ? <Square className="size-3.5" /> : splitLayout === '1x2' ? <Columns2 className="size-3.5" /> : splitLayout === '1x3' ? <Columns3 className="size-3.5" /> : <Grid2x2 className="size-3.5" />}
-            </button>
             <IconButton label={t('workbench.toggleRight')} action="toggleBrowserSidecar" size="sm" on={sidecarOpen} data-workbench-toggle-btn onClick={toggleBrowserSidecar}>
               <Icon name={sidecarOpen ? 'panel-right-open' : 'panel-right'} size={15} />
             </IconButton>
@@ -342,45 +293,6 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
         </>
       )}
-
-      {splitMenuOpen &&
-        splitPos &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div ref={splitPopRef} style={splitPos} role="menu" data-slot="split-layout-menu" className="hx-reveal z-[75] rounded-[var(--r-card)] bg-surface p-1.5 shadow-[var(--shadow-overlay)] ring-1 ring-line">
-            {(
-              [
-                { id: '1x1', label: '1×1', icon: Square },
-                { id: '1x2', label: '1×2', icon: Columns2 },
-                { id: '1x3', label: '1×3', icon: Columns3 },
-                { id: '2x2', label: '2×2', icon: Grid2x2 },
-              ] as { id: SplitLayoutMode; label: string; icon: typeof Square }[]
-            ).map((item) => {
-              const LayoutIcon = item.icon
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={splitLayout === item.id}
-                  data-split-option={item.id}
-                  onClick={() => {
-                    setSplitLayout(item.id)
-                    setSplitMenuOpen(false)
-                  }}
-                  className={['flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px]', splitLayout === item.id ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink'].join(' ')}
-                >
-                  <span className="flex items-center gap-2">
-                    <LayoutIcon className="size-3.5" />
-                    <span className="font-mono">{item.label}</span>
-                  </span>
-                  {splitLayout === item.id && <Check className="size-3.5 text-accent-ink" />}
-                </button>
-              )
-            })}
-          </div>,
-          document.body,
-        )}
 
       <CommandPalette />
       <GlobalSettingsDialog />

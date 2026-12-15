@@ -90,6 +90,7 @@ import {
   type WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import i18n from './i18n'
+import { filterOutboundInlineAttachments, revokeAttachmentObjectUrls } from './lib/attachments'
 import { clampBrowserViewport } from './lib/browserViewport'
 import { formatBytes } from './lib/formatBytes'
 import { formatProtocolErrorMessage } from './lib/formatProtocolError'
@@ -112,7 +113,6 @@ export type {
   PermissionMode,
   SessionSortMode,
   SettingsTab,
-  SplitLayoutMode,
   VoiceConfig,
   WorkbenchTab,
   WorkbenchTabKind,
@@ -3422,7 +3422,7 @@ export const useAppStore = create<AppState>((set, get) => {
       mime_type: att.mimeType ?? null,
       byte_len: att.sizeBytes ?? 0,
     }))
-    const allAttachments = [...attachments, ...convertedRichAttachments]
+    const allAttachments = filterOutboundInlineAttachments([...attachments, ...convertedRichAttachments])
     if (!text.trim() && allAttachments.length === 0) return
 
     const override = state.overrideBackendBySession[sessionId]
@@ -3450,6 +3450,8 @@ export const useAppStore = create<AppState>((set, get) => {
         ...(replyTo ? { reply_to: replyTo } : {}),
       })
       if (res.op === 'message_accepted') {
+        // B4b: revoke composer ObjectURLs ONLY after daemon accepts the message so failed sends preserve previews on rollback.
+        revokeAttachmentObjectUrls(richAttachments)
         // W1W-RECHECK Defect 2: immediately clear consumed one-shot engine override so it
         // NEVER leaks into the next turn's routing.
         if (override) {

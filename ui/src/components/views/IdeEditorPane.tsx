@@ -22,6 +22,7 @@ export default function IdeEditorPane() {
   const ideActivePath = useAppStore((s) => s.ideActivePath)
   const ideContentByPath = useAppStore((s) => s.ideContentByPath)
   const ideDraftsByPath = useAppStore((s) => s.ideDraftsByPath)
+  const ideShaByPath = useAppStore((s) => s.ideShaByPath)
   const ideConflictByPath = useAppStore((s) => s.ideConflictByPath)
   const ideTruncatedByPath = useAppStore((s) => s.ideTruncatedByPath)
   const ideLoadingPath = useAppStore((s) => s.ideLoadingPath)
@@ -42,6 +43,7 @@ export default function IdeEditorPane() {
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
   const [selectedSnippet, setSelectedSnippet] = useState<{ startLine: number; endLine: number; text: string } | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const lastConsumedJumpNonceRef = useRef<number | null>(null)
 
   const workspace = activeSessionId
     ? snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const }
@@ -73,9 +75,15 @@ export default function IdeEditorPane() {
   const isVirtual = Boolean(ideActivePath?.startsWith('attached/'))
   const conflictMsg = ideActivePath ? ideConflictByPath[ideActivePath] : null
   const isTruncated = Boolean(ideActivePath && ideTruncatedByPath[ideActivePath])
+  const expectedSha = ideActivePath ? (ideShaByPath[ideActivePath] ?? null) : null
+  const canSave = Boolean(
+    activeSessionId && scopeId && ideActivePath && !isVirtual && isDirty && !isTruncated && expectedSha !== null,
+  )
 
   useEffect(() => {
     if (!ideJumpTarget || ideJumpTarget.path !== ideActivePath || !textareaRef.current) return
+    if (lastConsumedJumpNonceRef.current === ideJumpTarget.nonce) return
+    lastConsumedJumpNonceRef.current = ideJumpTarget.nonce
     const lines = activeContent.split('\n')
     const lineIdx = Math.max(0, Math.min(lines.length - 1, ideJumpTarget.line - 1))
     let offset = 0
@@ -120,7 +128,7 @@ export default function IdeEditorPane() {
   }
 
   const handleSave = async () => {
-    if (!activeSessionId || !scopeId || !ideActivePath || isVirtual) return
+    if (!canSave || !activeSessionId || !scopeId || !ideActivePath) return
     await saveWorkspaceFile(activeSessionId, scopeId, ideActivePath)
   }
 
@@ -231,8 +239,8 @@ export default function IdeEditorPane() {
           {ideActivePath && !isVirtual && (
             <Button
               size="xs"
-              variant={isDirty ? 'primary' : 'default'}
-              disabled={!isDirty || !scopeId || !activeSessionId || isTruncated}
+              variant={canSave ? 'primary' : 'default'}
+              disabled={!canSave}
               loading={ideSavingPath === ideActivePath}
               data-ide-save-btn
               onClick={() => void handleSave()}
@@ -302,14 +310,14 @@ export default function IdeEditorPane() {
                 ref={textareaRef}
                 data-ide-editor-textarea
                 value={activeContent}
-                readOnly={isVirtual || isTruncated}
+                readOnly={isVirtual || isTruncated || expectedSha === null}
                 spellCheck={false}
                 onChange={(e) => updateIdeDraft(ideActivePath, e.target.value)}
                 onSelect={handleSelectChange}
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
                     e.preventDefault()
-                    void handleSave()
+                    if (canSave) void handleSave()
                   }
                 }}
                 className="hx-ide-textarea min-h-0 flex-1 resize-none border-0 bg-surface p-3 font-mono text-[12.5px] leading-[1.6] text-ink outline-none"

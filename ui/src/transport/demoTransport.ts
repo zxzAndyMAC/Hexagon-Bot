@@ -1231,12 +1231,52 @@ export class DemoTransport implements HexClient {
   }
 
   async confirmBackendUpdate(args: ConfirmBackendUpdateArgs): Promise<CommandResponse> {
-    return this.command({
-      op: 'confirm_backend_update',
-      plan_id: args.planId,
-      expected_pin: args.expectedPin,
-      approval_receipt_id: this.nextId('receipt'),
+    return this.executeConfirmBackendUpdate(args.planId, args.expectedPin)
+  }
+
+  private executeConfirmBackendUpdate(planId: string, expectedPin: string): CommandResponse {
+    const plan = this.backendUpdatePlans.get(planId)
+    if (!plan) {
+      throw new ProtocolErrorException({
+        code: 'not_found',
+        message: `Backend update plan ${planId} not found`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    if (plan.expected_pin !== expectedPin) {
+      throw new ProtocolErrorException({
+        code: 'conflict',
+        message: `Backend update plan ${planId} pin mismatch`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    const ts = nowMs()
+    const info = this.backendUpdates.find((u) => u.backend_id === plan.backend_id)
+    if (info) {
+      info.installed_version = plan.target_version
+      info.status = 'up_to_date'
+    }
+    this.emit((t) => t.kind === 'backend_update' && t.plan_id === plan.plan_id, {
+      channel: 'backend_update_progress',
+      event: {
+        plan_id: plan.plan_id,
+        backend_id: plan.backend_id,
+        seq: 1,
+        stage: 'completed',
+        log_lines: [`Updated ${plan.backend_id} to ${plan.target_version}`],
+        done: true,
+        error: null,
+        timestamp_ms: ts,
+      },
     })
+    return {
+      op: 'backend_update_confirmed',
+      plan_id: plan.plan_id,
+      backend_id: plan.backend_id,
+      started_at_ms: ts,
+    }
   }
 
   async cliStatus(): Promise<CliStatusResult> {
@@ -3996,39 +4036,7 @@ export class DemoTransport implements HexClient {
       }
 
       case 'confirm_backend_update': {
-        const plan = this.backendUpdatePlans.get(req.plan_id)
-        if (!plan) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Backend update plan ${req.plan_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const info = this.backendUpdates.find((u) => u.backend_id === plan.backend_id)
-        if (info) {
-          info.installed_version = plan.target_version
-          info.status = 'up_to_date'
-        }
-        this.emit((t) => t.kind === 'backend_update' && t.plan_id === plan.plan_id, {
-          channel: 'backend_update_progress',
-          event: {
-            plan_id: plan.plan_id,
-            backend_id: plan.backend_id,
-            seq: 1,
-            stage: 'completed',
-            log_lines: [`Updated ${plan.backend_id} to ${plan.target_version}`],
-            done: true,
-            error: null,
-            timestamp_ms: ts,
-          },
-        })
-        return {
-          op: 'backend_update_confirmed',
-          plan_id: plan.plan_id,
-          backend_id: plan.backend_id,
-          started_at_ms: ts,
-        }
+        return this.executeConfirmBackendUpdate(req.plan_id, req.expected_pin)
       }
 
       case 'add_project': {

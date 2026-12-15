@@ -2,11 +2,12 @@
 // 1. GroupMembersPopover: compact member roster with 6-state avatars + inline Group Name edit.
 // 2. GroupTasksDrawer: Orca-style task board combining authoritative daemon NeedsYou + active sessions
 //    with clearly source-labeled local lightweight tasks & comments.
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, CheckSquare, Pencil, Plus, Users, X } from 'lucide-react'
 import type { Group, SessionId } from '@hexagon/protocol-ts'
 import { useAppStore, type LocalGroupTask } from '@/store'
+import { getCustomAvatar } from '@/lib/customAvatars'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -31,6 +32,29 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
   const [newTaskTitle, setNewTaskTitle] = useState('')
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const [commentDraft, setCommentDraft] = useState('')
+  const containerRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!membersOpen && !tasksOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMembersOpen(false)
+        setTasksOpen(false)
+      }
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null
+      if (target && containerRef.current?.contains(target)) return
+      setMembersOpen(false)
+      setTasksOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('pointerdown', onPointerDown)
+    }
+  }, [membersOpen, tasksOpen])
 
   const memberBots = group.member_bot_ids
     .map((id) => bots.find((b) => b.bot_id === id))
@@ -49,7 +73,7 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
   }
 
   return (
-    <div className="relative flex items-center gap-1.5">
+    <div ref={containerRef} className="relative flex items-center gap-1.5">
       {/* Inline Group Name Edit Trigger (D39-3) */}
       {renaming ? (
         <form
@@ -150,7 +174,7 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
                   id={bot.bot_id}
                   name={bot.display_name}
                   colorToken={bot.color_token}
-                  customAvatar={customAvatars[bot.bot_id]}
+                  customAvatar={getCustomAvatar(customAvatars, 'bot', bot.bot_id)}
                   variant="list"
                   cutoutBg="inset"
                 />
@@ -299,7 +323,7 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
                           onSubmit={(e) => {
                             e.preventDefault()
                             if (!commentDraft.trim()) return
-                            addLocalGroupTaskComment(tk.id, 'You', commentDraft)
+                            addLocalGroupTaskComment(tk.id, t('common.you'), commentDraft)
                             setCommentDraft('')
                           }}
                         >

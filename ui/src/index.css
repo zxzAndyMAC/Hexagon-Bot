@@ -909,7 +909,7 @@ input, textarea { font: inherit; color: var(--ink); }
 }
 .hx-ide-textarea::selection {
   background: color-mix(in oklch, var(--accent) 34%, transparent);
-  color: transparent;
+  color: var(--ink);
 }
 
 @keyframes hx-voice-bar {

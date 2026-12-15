@@ -1,6 +1,7 @@
 // D38 Direct Native/Browser Multi-File & Folder Attachment Utilities + Safe ObjectURL Lifecycle.
 // Supports images (<=20MB, max 10), documents/code (<=50MB, 200KB text preview), folders (recursive
 // readEntries() with noise directory exclusion & 500-file truncation), max 20 total, dedup & non-silent skips.
+import type { MessageAttachment } from '@hexagon/protocol-ts'
 import { formatBytes } from './formatBytes'
 import {
   createTrackedObjectUrl,
@@ -73,6 +74,18 @@ const TEXT_FILENAMES_NO_EXT = new Set([
   'makefile', 'dockerfile', 'readme', 'license', 'changelog',
   'procfile', 'gemfile', 'rakefile', 'justfile', 'brewfile',
 ])
+
+export type OutboundInlineAttachment = Exclude<MessageAttachment, { kind: 'staged_asset' }>
+
+/**
+ * Security & D40 contract: outbound `SendMessage.attachments` MUST NEVER carry
+ * `MessageAttachment::StagedAsset` (daemon rejects inbound `staged_asset` fail-closed).
+ */
+export function filterOutboundInlineAttachments(
+  attachments: readonly MessageAttachment[],
+): OutboundInlineAttachment[] {
+  return attachments.filter((att): att is OutboundInlineAttachment => att.kind !== 'staged_asset')
+}
 
 export function revokeAttachmentObjectUrls(attachments?: RichComposerAttachment[]): void {
   if (!attachments || attachments.length === 0) return

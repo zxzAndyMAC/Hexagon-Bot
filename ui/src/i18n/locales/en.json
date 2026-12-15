@@ -1067,7 +1067,6 @@
   },
   "workbench": {
     "toggleRight": "Toggle right workbench",
-    "splitLayout": "Split panes",
     "newTab": "New workbench tab",
     "launcherTitle": "Right Workbench",
     "launcherSubtitle": "Open an IDE file, Turn Diff, Browser CUA, Git Worktree, or Terminal.",

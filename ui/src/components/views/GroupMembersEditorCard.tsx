@@ -5,6 +5,7 @@ import { Check, Pencil, Plus, Search, UserMinus, UserPlus, X } from 'lucide-reac
 import type { Bot, BotId, Group } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
+import { getCustomAvatar } from '@/lib/customAvatars'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -91,9 +92,9 @@ export function GroupMembersEditorCard({
             id: m.bot_id,
             name: m.display_name,
             colorToken: m.color_token,
-            customAvatar: customAvatars[`bot:${m.bot_id}`],
+            customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
           }))}
-          customAvatar={customAvatars[`group:${group.group_id}`]}
+          customAvatar={getCustomAvatar(customAvatars, 'group', group.group_id)}
           variant="detail"
           editable
           onEditAvatar={onEditAvatar}
@@ -163,7 +164,7 @@ export function GroupMembersEditorCard({
               id={m.bot_id}
               name={m.display_name}
               colorToken={m.color_token}
-              customAvatar={customAvatars[`bot:${m.bot_id}`]}
+              customAvatar={getCustomAvatar(customAvatars, 'bot', m.bot_id)}
               variant="chip"
             />
             <span>{m.display_name}</span>

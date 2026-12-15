@@ -1067,7 +1067,6 @@
   },
   "workbench": {
     "toggleRight": "切换右侧工作台",
-    "splitLayout": "分屏布局",
     "newTab": "新建工作台标签页",
     "launcherTitle": "右侧工作台",
     "launcherSubtitle": "按需打开 IDE 文件、轮次 Diff、浏览器 CUA、Git Worktree 或终端。",

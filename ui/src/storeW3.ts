@@ -14,7 +14,6 @@ export type {
   PermissionMode,
   SessionSortMode,
   SettingsTab,
-  SplitLayoutMode,
   VoiceConfig,
   W3Slice,
   W3SliceHost,

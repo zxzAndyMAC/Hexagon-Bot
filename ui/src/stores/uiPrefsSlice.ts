@@ -7,7 +7,6 @@ import type {
   EnginesViewMode,
   LocalGroupTask,
   SessionSortMode,
-  SplitLayoutMode,
   UiPrefsSlice,
   VoiceConfig,
   W3Slice,
@@ -24,8 +23,6 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
     enginesActiveTab: readW3Storage<EnginesSubTab>('enginesActiveTab', 'all'),
     enginesFilter: 'all',
     enginesViewMode: readW3Storage<EnginesViewMode>('enginesViewMode', 'grid'),
-    splitLayout: readW3Storage<SplitLayoutMode>('splitLayout', '1x1'),
-    splitPaneSessionIds: [],
     settingsActiveTab: 'general',
     customAvatars: readW3Storage<Record<string, CustomAvatarMeta>>('customAvatars', {}),
     autonomyLevel: readW3Storage<AutonomyTier>('autonomyLevel', 'l1'),
@@ -65,19 +62,6 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
     setEnginesViewMode: (mode) => {
       writeW3Storage('enginesViewMode', mode)
       set({ enginesViewMode: mode } as Partial<T>)
-    },
-
-    setSplitLayout: (layout) => {
-      writeW3Storage('splitLayout', layout)
-      set({ splitLayout: layout } as Partial<T>)
-    },
-
-    setSplitPaneSession: (paneIdx, sessionId) => {
-      set((s) => {
-        const next = [...s.splitPaneSessionIds]
-        next[paneIdx] = sessionId
-        return { splitPaneSessionIds: next } as Partial<T>
-      })
     },
 
     setSettingsActiveTab: (tab) => set({ settingsActiveTab: tab } as Partial<T>),

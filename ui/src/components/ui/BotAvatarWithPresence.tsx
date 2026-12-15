@@ -9,11 +9,8 @@ export type BotPresenceStatus = 'idle' | 'working' | 'queued' | 'needs_you' | 'e
 export type AvatarVariant = 'chip' | 'menu' | 'list' | 'cluster' | 'message' | 'draft' | 'detail'
 export type CutoutBg = 'page' | 'surface' | 'inset' | 'canvas'
 
-export interface CustomAvatarMeta {
-  dataUrl?: string
-  shape?: 'rounded' | 'circle'
-  zoom?: number
-}
+import type { CustomAvatarEntityKind, CustomAvatarMeta } from '@/lib/customAvatars'
+export type { CustomAvatarEntityKind, CustomAvatarMeta }
 
 const CUTOUT_VAR: Record<CutoutBg, string> = {
   page: 'var(--page)',

@@ -139,7 +139,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
             className="hx-focus flex h-7 min-w-0 flex-1 cursor-pointer items-center justify-between gap-1.5 rounded-[var(--r-sm)] bg-inset px-2 text-left text-[11px] ring-1 ring-line-soft transition-colors hover:bg-hover"
           >
             <span className="truncate font-mono font-medium text-ink tabular-nums">{tokPerSec}</span>
-            <span className="size-1.5 shrink-0 rounded-full bg-green" />
+            <span className="size-1.5 shrink-0 rounded-full bg-ink-3" />
           </button>
         )}
 
