@@ -80,6 +80,7 @@ pub struct GroupExit {
 pub struct HttpBinding {
     url: reqwest::Url,
     api: Api,
+    // Only local_no_key may bind an empty key.
     key: Zeroizing<String>,
     requested: Option<Effort>,
     confirmed: Option<ConfirmedEffort>,
@@ -117,7 +118,21 @@ impl HttpBinding {
         self.confirmed = confirmed;
         self
     }
-    /// Cleartext accepts a numeric loopback address and a fixed synthetic credential only.
+    /// Bind the host-approved, complete local inference URL without a credential.
+    pub fn local_no_key(api: Api, endpoint: &str) -> Result<Self> {
+        let (url, local) = provider_loopback::parse(endpoint)?;
+        if !local || provider_url::preview(api, endpoint)?.inference != endpoint {
+            return Err(Denied);
+        }
+        Ok(Self {
+            url,
+            api,
+            key: Zeroizing::default(),
+            requested: None,
+            confirmed: None,
+        })
+    }
+    /// Test fixture only. Sends a fixed synthetic credential to the root path.
     pub fn loopback(api: Api, addr: std::net::SocketAddr) -> Result<Self> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(Denied);
@@ -323,11 +338,13 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         for (name, value) in req.headers {
             request = request.header(name, value);
         }
-        request = authenticate(request, b.api, &b.key, false)?;
-        // Keep the echo guard inside the request lifetime. Never register this
-        // credential with a cloneable/debuggable host redactor.
-        if let Protocol::Api(stream) = &mut self.session.protocol {
-            stream.echo_guard = Some(b.key);
+        if !b.key.is_empty() {
+            request = authenticate(request, b.api, &b.key, false)?;
+            // Keep the echo guard inside the request lifetime. Never register this
+            // credential with a cloneable/debuggable host redactor.
+            if let Protocol::Api(stream) = &mut self.session.protocol {
+                stream.echo_guard = Some(b.key);
+            }
         }
         let body = serde_json::to_vec(&req.body).map_err(|_| Denied)?;
         if body.len() > FRAME {
@@ -369,6 +386,8 @@ impl<H: LiveHost> LiveTurn<'_, H> {
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .dns_resolver(Arc::new(provider_loopback::RemoteDns))
+        // Preserve the approved Host and port without consulting system DNS.
+        .resolve("localhost", (std::net::Ipv4Addr::LOCALHOST, 0).into())
         .no_proxy()
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
