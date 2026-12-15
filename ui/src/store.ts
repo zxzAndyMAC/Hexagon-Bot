@@ -105,7 +105,7 @@ import {
 } from './lib/workspaceScope'
 import { themeSlice, type ThemeSlice } from './storeTheme'
 import { createW3Slice, type W3Slice } from './storeW3'
-import { readPersistedDrafts, writePersistedDraft } from './stores/composerQueueSlice'
+import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
   bindDesktopClientEventHandlers,
   unbindDesktopClientEventHandlers,
@@ -1237,7 +1237,7 @@ export const useAppStore = create<AppState>((set, get) => {
   snapshots: {},
   liveTurns: {},
   sessionErrors: {},
-  draftsBySession: readPersistedDrafts(),
+  draftsBySession: initialClient.mode === 'demo' ? readPersistedDrafts() : {},
   pastedSnippetsBySession: {},
   attachmentsBySession: {},
   overrideBackendBySession: {},
@@ -1333,7 +1333,8 @@ export const useAppStore = create<AppState>((set, get) => {
         snapshots: {},
         liveTurns: {},
         sessionErrors: {},
-        draftsBySession: {},
+        draftsBySession: client.mode === 'demo' ? readPersistedDrafts() : {},
+        stashedDraftBySession: client.mode === 'demo' ? readPersistedStashedDrafts() : {},
         pastedSnippetsBySession: {},
         attachmentsBySession: {},
         overrideBackendBySession: {},
@@ -2959,6 +2960,8 @@ export const useAppStore = create<AppState>((set, get) => {
   setSessionSearch: (sessionSearch) => set({ sessionSearch }),
 
   selectSession: async (sessionId) => {
+    const prevSessionId = get().activeSessionId
+    if (prevSessionId && prevSessionId !== sessionId) void get().flushPendingDraftSave(prevSessionId)
     const token = ++sessionLoadToken
     set({ activeSessionId: sessionId })
     if (get().activeView === 'chat') {
@@ -2974,7 +2977,10 @@ export const useAppStore = create<AppState>((set, get) => {
     }
 
     try {
-      const res = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
+      const [res] = await Promise.all([
+        client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null }),
+        get().hydrateSessionDraft(sessionId),
+      ])
       // Race isolation: drop stale load_session result if user already switched away.
       if (token !== sessionLoadToken || get().activeSessionId !== sessionId) return
 
@@ -3031,10 +3037,10 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   setSessionDraft: (sessionId, text) => {
-    writePersistedDraft(sessionId, text)
     set((s) => ({
       draftsBySession: { ...s.draftsBySession, [sessionId]: text },
     }))
+    get().onSessionDraftMutated(sessionId, 'text')
   },
 
   addPastedSnippet: (sessionId, snippet) =>
@@ -3061,11 +3067,8 @@ export const useAppStore = create<AppState>((set, get) => {
   insertComposerText: (snippet) => {
     const sid = get().activeSessionId
     if (!sid) return
-    set((s) => {
-      const prev = s.draftsBySession[sid] ?? ''
-      const joined = prev.trim().length > 0 ? `${prev.trimEnd()}\n${snippet}` : snippet
-      return { draftsBySession: { ...s.draftsBySession, [sid]: joined } }
-    })
+    const prev = get().draftsBySession[sid] ?? ''
+    get().setSessionDraft(sid, prev.trim().length > 0 ? `${prev.trimEnd()}\n${snippet}` : snippet)
   },
 
   attachElementAnnotation: (annotation) => {
@@ -3266,8 +3269,9 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   sendMessage: async (sessionId, explicitText, mentions = [], opts) => {
-    const state = get()
     const isolateComposer = Boolean(opts?.isolateComposer)
+    if (!isolateComposer) await get().prepareSessionDraftForSend(sessionId)
+    const state = get()
     const useComposerState = explicitText === undefined && !isolateComposer
     const rawDraft = isolateComposer ? '' : (state.draftsBySession[sessionId] ?? '')
     const snippets = useComposerState ? (state.pastedSnippetsBySession[sessionId] ?? []) : []
@@ -3282,11 +3286,11 @@ export const useAppStore = create<AppState>((set, get) => {
     const replyTo = isolateComposer ? null : (state.replyToBySession[sessionId] ?? null)
     const pendingDiffAnnotations = isolateComposer ? [] : (state.pendingDiffAnnotationsBySession[sessionId] ?? [])
     const attachmentTokens = richAttachments
-      .map((att) => att.attachmentToken)
-      .filter((tok): tok is string => Boolean(tok))
-    // Desktop-staged attachments travel strictly via `attachment_tokens` (never duplicated in inline `attachments`).
+      .filter((att) => !att.missingOnDisk && Boolean(att.attachmentToken))
+      .map((att) => att.attachmentToken!)
+    // Desktop-staged and persisted draft attachments travel strictly via `attachment_tokens` (never spoofed as inline `file_ref`).
     const convertedRichAttachments: MessageAttachment[] = richAttachments
-      .filter((att) => !att.attachmentToken)
+      .filter((att) => !att.attachmentToken && !att.missingOnDisk && !att.persistedAttachmentId)
       .map((att) => ({
         kind: 'file_ref',
         display_path: att.virtualPath ?? att.fileName ?? att.label,
@@ -3310,7 +3314,7 @@ export const useAppStore = create<AppState>((set, get) => {
     const override = state.overrideBackendBySession[sessionId]
     if (!isolateComposer) {
       // Clear draft, pasted snippets, reply reference & attachments optimistically for user-driven sends.
-      writePersistedDraft(sessionId, '')
+      get().onSessionDraftSendOptimisticClear(sessionId)
       set((s) => ({
         draftsBySession: { ...s.draftsBySession, [sessionId]: '' },
         pastedSnippetsBySession: useComposerState
@@ -3346,6 +3350,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         // B4b / B1: revoke composer ObjectURLs ONLY for non-isolated sends after daemon accepts.
         if (!isolateComposer) {
+          get().onSessionDraftSendAccepted(sessionId)
           revokeAttachmentObjectUrls(richAttachments)
         }
         if (override) {
@@ -3377,9 +3382,8 @@ export const useAppStore = create<AppState>((set, get) => {
     } catch (err) {
       const error = normalizeProtocolError(err)
       if (!isolateComposer) {
-        // Restore draft & pasted snippets on send failure (and re-persist to localStorage) so user never loses text.
+        // Restore draft & pasted snippets on send failure (and re-persist via Live/Demo path) so user never loses text.
         const restoredDraft = useComposerState ? rawDraft : text
-        writePersistedDraft(sessionId, restoredDraft)
         set((s) => ({
           draftsBySession: { ...s.draftsBySession, [sessionId]: restoredDraft },
           pastedSnippetsBySession: useComposerState
@@ -3399,6 +3403,7 @@ export const useAppStore = create<AppState>((set, get) => {
           },
           sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
         }))
+        get().onSessionDraftSendFailed(sessionId, restoredDraft)
       } else {
         set((s) => ({
           sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },

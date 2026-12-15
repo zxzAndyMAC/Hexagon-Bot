@@ -14,32 +14,24 @@ import {
   type TurnId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { normalizeProtocolError } from '@/transport'
+import { isTauriRuntime, normalizeProtocolError } from '@/transport'
+import {
+  createDraftPersistenceHandlers,
+  readPersistedDrafts,
+  readPersistedStashedDrafts,
+  writePersistedDraft,
+} from './draftPersistence'
 import { readW3Storage, writeW3Storage } from './storage'
 import type { ComposerQueueSlice, QueuedComposerMessage, SteerOutcomeRecord, W3Slice, W3SliceHost } from './w3Types'
 
+export { readPersistedDrafts, writePersistedDraft }
+
 const MAX_PROMPT_HISTORY_PER_SESSION = 50
-const PERSISTED_DRAFTS_KEY = 'persistedSessionDrafts'
 const PROMPT_HISTORY_KEY = 'promptHistoryBySession'
-const STASHED_DRAFTS_KEY = 'stashedDraftBySession'
 
 const utf8Encoder = new TextEncoder()
 function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).length
-}
-
-export function readPersistedDrafts(): Record<SessionId, string> {
-  return readW3Storage<Record<SessionId, string>>(PERSISTED_DRAFTS_KEY, {})
-}
-
-export function writePersistedDraft(sessionId: SessionId, text: string): void {
-  const all = readPersistedDrafts()
-  if (text.length > 0) {
-    all[sessionId] = text
-  } else {
-    delete all[sessionId]
-  }
-  writeW3Storage(PERSISTED_DRAFTS_KEY, all)
 }
 
 export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
@@ -53,14 +45,17 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     qSeq += 1
     return `qmsg_${Date.now()}_${qSeq}`
   }
+  const draftHandlers = createDraftPersistenceHandlers(set, get)
 
   return {
     queuedMessagesBySession: {},
     promptHistoryBySession: readW3Storage<Record<SessionId, string[]>>(PROMPT_HISTORY_KEY, {}),
     promptHistoryCursorBySession: {},
-    stashedDraftBySession: readW3Storage<Record<SessionId, string | null>>(STASHED_DRAFTS_KEY, {}),
+    stashedDraftBySession: isTauriRuntime() ? {} : readPersistedStashedDrafts(),
+    draftSaveWarningBySession: {},
     lastSteerOutcomeBySession: {},
     steeringInFlightBySession: {},
+    ...draftHandlers,
 
     isQueueDispatchInFlight: (sessionId: SessionId) =>
       inFlightQueueDispatch.has(sessionId) || Boolean(get().steeringInFlightBySession[sessionId]),
@@ -89,6 +84,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     resetComposerQueueTransient: () => {
       inFlightQueueDispatch.clear()
       completedTurnWhileSteeringBySession.clear()
+      draftHandlers.resetDraftPersistenceTransient()
       set({
         lastSteerOutcomeBySession: {},
         steeringInFlightBySession: {},
@@ -414,18 +410,20 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       const stashed = state.stashedDraftBySession[sessionId] ?? null
 
       if (currentDraft.trim().length > 0) {
-        const nextStashed = { ...state.stashedDraftBySession, [sessionId]: currentDraft }
-        writeW3Storage(STASHED_DRAFTS_KEY, nextStashed)
-        set({ stashedDraftBySession: nextStashed } as Partial<T>)
-        state.setSessionDraft(sessionId, stashed ?? '')
+        set((s) => ({
+          stashedDraftBySession: { ...s.stashedDraftBySession, [sessionId]: currentDraft },
+          draftsBySession: { ...s.draftsBySession, [sessionId]: stashed ?? '' },
+        }) as Partial<T>)
+        draftHandlers.onSessionDraftMutated(sessionId, 'stash')
         return 'stashed'
       }
 
       if (stashed && stashed.trim().length > 0) {
-        const nextStashed = { ...state.stashedDraftBySession, [sessionId]: null }
-        writeW3Storage(STASHED_DRAFTS_KEY, nextStashed)
-        set({ stashedDraftBySession: nextStashed } as Partial<T>)
-        state.setSessionDraft(sessionId, stashed)
+        set((s) => ({
+          stashedDraftBySession: { ...s.stashedDraftBySession, [sessionId]: null },
+          draftsBySession: { ...s.draftsBySession, [sessionId]: stashed },
+        }) as Partial<T>)
+        draftHandlers.onSessionDraftMutated(sessionId, 'stash')
         return 'restored'
       }
 

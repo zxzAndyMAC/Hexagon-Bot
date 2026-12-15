@@ -746,7 +746,9 @@
     "envKeysPlaceholder": "Nombres de variables env (comas)",
     "namePlaceholder": "Nombre del servidor",
     "removedToast": "Servidor MCP eliminado",
-    "transportLabel": "Transporte"
+    "transportLabel": "Transporte",
+    "lazySearchBadge": "Búsqueda diferida de herramientas",
+    "lazySearchTooltip": "Los esquemas se pliegan y se cargan bajo demanda mediante tool_search para mantener compacto el contexto"
   },
   "skills": {
     "sectionTitle": "Skills registradas",
@@ -1364,7 +1366,10 @@
     "mcpInput": "Entrada",
     "mcpOutput": "Salida",
     "rejectBtn": "Rechazar",
-    "rejected": "Rechazado"
+    "rejected": "Rechazado",
+    "guardianSourceDeterministic": "Regla determinista",
+    "guardianSourcePrewarmed": "Guardian precalentado",
+    "guardianSourceFallback": "Respaldo seguro con aprobación manual"
   },
   "shell": {
     "nativePromptWaiting": "Esperando confirmación del sistema…",
@@ -1389,5 +1394,14 @@
     "docKindTitle": "Título",
     "docKindUser": "Usuario",
     "docKindAssistant": "Asistente"
+  },
+  "composerDraft": {
+    "missingOnDiskHint": "El archivo falta en el disco; elimínalo o vuelve a adjuntarlo",
+    "reattachBtn": "Volver a adjuntar",
+    "textTooLargeWarning": "El borrador supera el límite de guardado de {{maxSize}}. Reduce el texto para reanudar el guardado automático.",
+    "stashedTooLargeWarning": "El borrador apartado supera el límite de guardado de {{maxSize}}. Acórtalo para reanudar el guardado automático.",
+    "combinedTooLargeWarning": "El borrador y el texto apartado superan juntos el límite de {{maxSize}}. Reduce el texto para reanudar el guardado automático.",
+    "tooManyAttachmentsWarning": "El borrador supera el límite de {{maxCount}} adjuntos. Elimina los sobrantes para reanudar el guardado automático.",
+    "invalidControlCharsWarning": "El borrador contiene caracteres de control no admitidos. Elimínalos para reanudar el guardado automático."
   }
 }

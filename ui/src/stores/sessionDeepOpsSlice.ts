@@ -13,7 +13,6 @@ import {
 import i18n from '@/i18n'
 import { revokeAttachmentObjectUrls } from '@/lib/attachments'
 import { normalizeProtocolError } from '@/transport'
-import { writePersistedDraft } from './composerQueueSlice'
 import { writeW3Storage } from './storage'
 import type { W3Slice, W3SliceHost } from './w3Types'
 
@@ -204,7 +203,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
         if (res.op === 'session_deleted') {
           let nextActiveId: SessionId | null = null
           let wasActive = false
-          writePersistedDraft(sessionId, '')
+          get().clearSessionDraftPersistence(sessionId)
           get().clearCompletedWhileSteering(sessionId)
           set((s) => {
             const remaining = s.sessions.filter((x) => x.session_id !== sessionId)
@@ -245,6 +244,8 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
             delete turnDiffBySession[sessionId]
             const stashedDraftBySession = { ...s.stashedDraftBySession }
             delete stashedDraftBySession[sessionId]
+            const draftSaveWarningBySession = { ...s.draftSaveWarningBySession }
+            delete draftSaveWarningBySession[sessionId]
             const workspacePolicyBySession = { ...s.workspacePolicyBySession }
             delete workspacePolicyBySession[sessionId]
             const workspacePolicyLoadingBySession = { ...s.workspacePolicyLoadingBySession }
@@ -277,6 +278,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
               revertingHunkBySession,
               turnDiffBySession,
               stashedDraftBySession,
+              draftSaveWarningBySession,
               workspacePolicyBySession,
               workspacePolicyLoadingBySession,
               workspacePolicyErrorBySession,

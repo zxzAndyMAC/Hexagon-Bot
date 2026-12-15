@@ -12,6 +12,7 @@ import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
+import { McpLazySearchBadge } from './McpLazySearchBadge'
 import { Input, Textarea } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
 
@@ -300,6 +301,11 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                         ? t('mcp.cachedToolsOne', { count: srv.cached_tool_count })
                         : t('mcp.cachedTools', { count: srv.cached_tool_count })}
                     </Badge>
+                    <McpLazySearchBadge
+                      serverId={srv.server_id}
+                      lazySearchActive={srv.lazy_search_active}
+                      exposedSchemaBytes={srv.exposed_schema_bytes}
+                    />
                     <span className="font-mono tabular-nums" data-mcp-rss>
                       {t('mcp.rssMemory', {
                         used: formatBytes(srv.observed_rss_bytes),

@@ -124,6 +124,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           [sessionId]: [...(s.richAttachmentsBySession[sessionId] ?? []), ...items],
         },
       }) as Partial<T>)
+      get().onSessionDraftMutated(sessionId, 'attachments')
     },
 
     removeRichAttachment: (sessionId, id) => {
@@ -135,11 +136,13 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           [sessionId]: (s.richAttachmentsBySession[sessionId] ?? []).filter((a) => a.id !== id),
         },
       }) as Partial<T>)
+      get().onSessionDraftMutated(sessionId, 'attachments')
     },
 
     clearRichAttachments: (sessionId, revoke = false) => {
       if (revoke) revokeAttachmentObjectUrls(get().richAttachmentsBySession[sessionId])
       set((s) => ({ richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: [] } }) as Partial<T>)
+      get().onSessionDraftMutated(sessionId, 'attachments')
     },
 
     loadWorkspaceFiles: async (sessionId, scopeId, relDir = null) => {

@@ -9,6 +9,7 @@ import { Icon } from '@/components/Icon'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { GuardianReviewMeta } from './GuardianReviewMeta'
 
 function extractFirstDiffLine(diffExcerpt?: string | null): number | undefined {
   if (!diffExcerpt) return undefined
@@ -423,6 +424,12 @@ function PayloadBody({
           </Badge>
         )}
       </div>
+
+      <GuardianReviewMeta
+        source={payload.guardian_source}
+        verdict={payload.guardian_verdict}
+        riskNote={payload.guardian_risk_note}
+      />
 
       {settled ? (
         <span
