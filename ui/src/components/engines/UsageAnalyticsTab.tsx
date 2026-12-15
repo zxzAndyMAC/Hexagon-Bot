@@ -246,6 +246,12 @@ export function UsageAnalyticsTab() {
             <span className="font-mono text-[12px] text-ink-3 tabular-nums">
               {t('engines.kpiAvgTtft', { ms: kpi.avg_ttft_ms })}
             </span>
+            <span className="font-mono text-[11px] text-ink-3 tabular-nums" data-kpi-cache-tokens>
+              {t('engines.kpiCacheTokens', {
+                read: fmtCompact(kpi.total_cache_read_tokens ?? 0),
+                write: fmtCompact(kpi.total_cache_write_tokens ?? 0),
+              })}
+            </span>
           </Card>
         </div>
       )}

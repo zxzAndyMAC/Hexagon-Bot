@@ -448,6 +448,7 @@
     "kpiPrimaryQuota": "主力引擎剩余额度",
     "kpiCacheHit": "缓存命中率",
     "kpiAvgTtft": "平均首字 {{ms}}ms",
+    "kpiCacheTokens": "读 {{read}} · 写 {{write}}",
     "kpiResetIn": "重置于 {{time}}",
     "kpiNoQuota": "暂无额度遥测",
     "chartTitle": "Token 消耗趋势（输入 / 输出 / 缓存读取）",
@@ -951,7 +952,12 @@
     "hexignoreActive": ".hexignore 已生效（{{count}} 条规则）",
     "hexignoreAbsent": "未配置 .hexignore（内置隐私盾已开启）",
     "hexignoreErrorTitle": ".hexignore 失败关闭告警",
-    "hexignoreErrorHint": "在修复 .hexignore 前，工作区文件读取与项目指令注入已自动阻断。"
+    "hexignoreErrorHint": "在修复 .hexignore 前，工作区文件读取与项目指令注入已自动阻断。",
+    "cacheTitle": "提示词缓存",
+    "cacheHitRate": "命中率",
+    "cacheReadWrite": "读 {{read}} · 写 {{write}}",
+    "cacheReadOnly": "读取 {{read}}",
+    "cacheRegressionHint": "规则未变但前缀缓存未命中，可能受服务端缓存过期或上游变动影响。"
   },
   "ctx": {
     "openInIde": "在右侧 IDE 打开",

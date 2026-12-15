@@ -24,7 +24,7 @@ import {
   type Sha256Hex,
   type SkillManifestSummary,
 } from '@hexagon/protocol-ts'
-import { demoSha256Hex } from './demoW3Seed'
+import { applyDemoPromptCacheDefaults, demoSha256Hex } from './demoW3Seed'
 import {
   demoConsumeComposerTokens,
   demoPasteComposerImage,
@@ -78,6 +78,7 @@ export class DemoW3Controller {
 
   constructor(host: DemoW3HostContext) {
     this.host = host
+    applyDemoPromptCacheDefaults(host.sessions)
     const seedPreviewHash = demoSha256Hex('demo-preview-png')
     this.previewBlobs.set(seedPreviewHash, { mimeType: 'image/png', bytes: host.demoPngBytes })
   }

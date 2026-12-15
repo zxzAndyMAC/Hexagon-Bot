@@ -11,6 +11,7 @@ import { computeUpwardPopoverStyle } from '@/components/shell/popoverPosition'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { WorkspacePolicySection } from './WorkspacePolicySection'
+import { PromptCacheSection } from './PromptCacheSection'
 
 const SEGMENTS = [
   { key: 'system_rules', labelKey: 'contextWindow.segSystemRules', color: 'var(--ink-2)' },
@@ -50,8 +51,11 @@ export function ContextRingTrigger({
   const [compacting, setCompacting] = useState(false)
   const [handingOff, setHandingOff] = useState(false)
   const [focusHint, setFocusHint] = useState('')
-  const [thresholdDraft, setThresholdDraft] = useState<number>(usage?.auto_compact_threshold_pct ?? 80)
-  const lastCommittedThresholdRef = useRef<number>(usage?.auto_compact_threshold_pct ?? 80)
+  const serverThreshold = usage?.auto_compact_threshold_pct ?? 80
+  const [thresholdOverride, setThresholdOverride] = useState<{ base: number; value: number } | null>(null)
+  const thresholdDraft =
+    thresholdOverride && thresholdOverride.base === serverThreshold ? thresholdOverride.value : serverThreshold
+  const lastCommittedThresholdRef = useRef<number>(serverThreshold)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const popRef = useRef<HTMLDivElement | null>(null)
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -107,11 +111,8 @@ export function ContextRingTrigger({
   }, [open, sessionId, workspaceKey, fetchWorkspaceContextPolicy])
 
   useEffect(() => {
-    if (usage?.auto_compact_threshold_pct != null) {
-      setThresholdDraft(usage.auto_compact_threshold_pct)
-      lastCommittedThresholdRef.current = usage.auto_compact_threshold_pct
-    }
-  }, [usage?.auto_compact_threshold_pct])
+    lastCommittedThresholdRef.current = serverThreshold
+  }, [serverThreshold])
 
   const commitThreshold = (val: number) => {
     if (!onSetPolicy) return
@@ -327,6 +328,8 @@ export function ContextRingTrigger({
             </p>
           )}
 
+          <PromptCacheSection usage={usage} />
+
           {/* Auto-compact threshold slider (50..=90%) */}
           {onSetPolicy && (
             <div className="mt-3 flex flex-col gap-1 border-t border-line-soft pt-2.5">
@@ -346,7 +349,7 @@ export function ContextRingTrigger({
                 data-context-threshold-slider
                 onChange={(e) => {
                   const val = Math.min(90, Math.max(50, Number(e.target.value)))
-                  setThresholdDraft(val)
+                  setThresholdOverride({ base: serverThreshold, value: val })
                 }}
                 onPointerUp={() => commitThreshold(thresholdDraft)}
                 onTouchEnd={() => commitThreshold(thresholdDraft)}

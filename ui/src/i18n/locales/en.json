@@ -448,6 +448,7 @@
     "kpiPrimaryQuota": "Primary Engine Quota",
     "kpiCacheHit": "Cache Hit Ratio",
     "kpiAvgTtft": "Avg TTFT {{ms}}ms",
+    "kpiCacheTokens": "Read {{read}} · Write {{write}}",
     "kpiResetIn": "Resets {{time}}",
     "kpiNoQuota": "No quota telemetry",
     "chartTitle": "Token Trend (Input / Output / Cache Read)",
@@ -951,7 +952,12 @@
     "hexignoreActive": ".hexignore active ({{count}} rules)",
     "hexignoreAbsent": "No .hexignore file (built-in shield active)",
     "hexignoreErrorTitle": ".hexignore fail-closed error",
-    "hexignoreErrorHint": "Workspace file reads and instruction injection are blocked until .hexignore is fixed."
+    "hexignoreErrorHint": "Workspace file reads and instruction injection are blocked until .hexignore is fixed.",
+    "cacheTitle": "Prompt Cache",
+    "cacheHitRate": "Hit rate",
+    "cacheReadWrite": "Read {{read}} · Write {{write}}",
+    "cacheReadOnly": "Read {{read}}",
+    "cacheRegressionHint": "Prefix cache missed despite unchanged rules; check recent edits or provider cache TTL."
   },
   "ctx": {
     "openInIde": "Open in Right IDE",

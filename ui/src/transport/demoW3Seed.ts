@@ -4,6 +4,7 @@
 // authoritative NeedsYou entries, workspace files with deterministic SHA-256 hex, and turn diffs.
 import type {
   BackendUpdateInfo,
+  CanonicalSessionSnapshot,
   ConnectorView,
   KeepAwakeState,
   LookAroundSuggestion,
@@ -13,6 +14,7 @@ import type {
   ProviderPresetView,
   QuotaWindow,
   ServiceView,
+  SessionId,
   TurnDiffSnapshot,
   WorkspaceScope,
 } from '@hexagon/protocol-ts'
@@ -495,5 +497,22 @@ export function makeDemoTurnDiff(sessionId: string, now: number): TurnDiffSnapsh
         ],
       },
     ],
+  }
+}
+
+export const DEMO_PROMPT_CACHE_SAMPLE = {
+  cache_hit_rate_bps: 8420,
+  cache_read_tokens: 10_400,
+  cache_creation_tokens: 600,
+  cache_regression_warning: false,
+} as const
+
+export function applyDemoPromptCacheDefaults(
+  sessions: Map<SessionId, CanonicalSessionSnapshot>,
+): void {
+  for (const snap of sessions.values()) {
+    if (snap.context_usage && snap.context_usage.cache_hit_rate_bps === undefined) {
+      snap.context_usage = { ...snap.context_usage, ...DEMO_PROMPT_CACHE_SAMPLE }
+    }
   }
 }

@@ -448,6 +448,7 @@
     "kpiPrimaryQuota": "主力引擎剩餘額度",
     "kpiCacheHit": "快取命中率",
     "kpiAvgTtft": "平均首字 {{ms}}ms",
+    "kpiCacheTokens": "讀 {{read}} · 寫 {{write}}",
     "kpiResetIn": "重設於 {{time}}",
     "kpiNoQuota": "尚無額度遙測",
     "chartTitle": "Token 消耗趨勢（輸入 / 輸出 / 快取讀取）",
@@ -951,7 +952,12 @@
     "hexignoreActive": ".hexignore 已生效（{{count}} 條規則）",
     "hexignoreAbsent": "未設定 .hexignore（內建隱私盾已開啟）",
     "hexignoreErrorTitle": ".hexignore 失敗關閉告警",
-    "hexignoreErrorHint": "在修復 .hexignore 前，工作區檔案讀取與專案指令注入已自動阻斷。"
+    "hexignoreErrorHint": "在修復 .hexignore 前，工作區檔案讀取與專案指令注入已自動阻斷。",
+    "cacheTitle": "提示詞快取",
+    "cacheHitRate": "命中率",
+    "cacheReadWrite": "讀 {{read}} · 寫 {{write}}",
+    "cacheReadOnly": "讀取 {{read}}",
+    "cacheRegressionHint": "規則未變但前綴快取未命中，可能受服務端快取過期或上游變動影響。"
   },
   "ctx": {
     "openInIde": "在右側 IDE 開啟",
