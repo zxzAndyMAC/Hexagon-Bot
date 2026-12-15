@@ -15,6 +15,7 @@ export type ActionId =
   | 'toggleDevTools'
   | 'pauseCua'
   | 'commandPalette'
+  | 'searchHistory'
   | 'openSettings'
   | 'focusToasts'
 
@@ -32,6 +33,7 @@ export const DEFAULTS: Record<ActionId, string> = {
   toggleDevTools: 'alt+mod+I',
   pauseCua: 'shift+mod+.',
   commandPalette: 'mod+K',
+  searchHistory: 'shift+mod+F',
   openSettings: 'mod+,',
   focusToasts: 'F6',
 }
@@ -63,6 +65,7 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'toggleDevTools', labelKey: 'keys.toggleDevTools' },
   { id: 'pauseCua', labelKey: 'keys.pauseCua' },
   { id: 'commandPalette', labelKey: 'keys.commandPalette' },
+  { id: 'searchHistory', labelKey: 'keys.searchHistory' },
   { id: 'openSettings', labelKey: 'keys.openSettings' },
   { id: 'focusToasts', labelKey: 'keys.focusToasts' },
 ]

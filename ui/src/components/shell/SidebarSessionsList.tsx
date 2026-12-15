@@ -4,16 +4,39 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import { Archive, ArchiveRestore, ArrowUpDown, Check, ChevronDown, ChevronRight, Pencil, Pin, PinOff, Zap } from 'lucide-react'
+import {
+  Archive,
+  ArchiveRestore,
+  ArrowUpDown,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Pencil,
+  Pin,
+  PinOff,
+  Search,
+  Trash2,
+  Zap,
+} from 'lucide-react'
 import type { SessionSummary } from '@hexagon/protocol-ts'
 import { useAppStore, type SessionSortMode } from '@/store'
+import { bindingFor, formatBinding } from '@/keymap'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence, type BotPresenceStatus } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
+import { DeleteSessionDialog } from './DeleteSessionDialog'
 import { computeDownwardPopoverStyle } from './popoverPosition'
 
 export function SidebarSessionsList() {
@@ -39,12 +62,16 @@ export function SidebarSessionsList() {
   const sessionSortMode = useAppStore((s) => s.sessionSortMode)
   const setSessionSortMode = useAppStore((s) => s.setSessionSortMode)
   const pinnedSessionIds = useAppStore((s) => s.pinnedSessionIds)
+  const setSearchModalOpen = useAppStore((s) => s.setSearchModalOpen)
+  const downloadSessionMarkdown = useAppStore((s) => s.downloadSessionMarkdown)
+  const deleteSession = useAppStore((s) => s.deleteSession)
 
   const [sortOpen, setSortOpen] = useState(false)
   const [sortPos, setSortPos] = useState<CSSProperties | null>(null)
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({})
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
+  const [deleteTarget, setDeleteTarget] = useState<SessionSummary | null>(null)
   const sortAnchorRef = useRef<HTMLButtonElement | null>(null)
   const sortPopRef = useRef<HTMLDivElement | null>(null)
 
@@ -220,6 +247,16 @@ export function SidebarSessionsList() {
         </div>
         <button
           type="button"
+          data-global-search-trigger
+          aria-label={t('search.title')}
+          title={`${t('search.title')} · ${formatBinding(bindingFor('searchHistory'))}`}
+          onClick={() => setSearchModalOpen(true)}
+          className="hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+        >
+          <Search className="size-3.5" />
+        </button>
+        <button
+          type="button"
           data-create-instant-session-btn
           aria-label={t('sessions.newInstant')}
           title={t('sessions.newInstant')}
@@ -281,123 +318,183 @@ export function SidebarSessionsList() {
                         const isArchived = Boolean(sess.archived)
                         const isRenaming = renamingId === sess.session_id
                         return (
-                          <div
-                            key={sess.session_id}
-                            data-session-archived={isArchived ? 'true' : undefined}
-                            data-session-instant={sess.is_instant ? 'true' : undefined}
-                            className={[
-                              'group/row relative flex items-center gap-1.5 rounded-[var(--r-sm)] px-2 py-1.5 transition-colors',
-                              selected ? 'bg-hover-2 text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
-                              isArchived ? 'opacity-65' : '',
-                            ].join(' ')}
-                          >
-                            {isRenaming ? (
-                              <div className="flex min-w-0 flex-1 items-center gap-1">
-                                <Input
-                                  autoFocus
-                                  value={renameText}
-                                  onChange={(e) => setRenameText(e.target.value)}
-                                  data-rename-session-input={sess.session_id}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault()
-                                      void commitRename(sess.session_id)
-                                    } else if (e.key === 'Escape') {
-                                      setRenamingId(null)
-                                    }
-                                  }}
-                                  onBlur={() => void commitRename(sess.session_id)}
-                                  className="h-6 text-[12px]"
-                                />
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                role="option"
-                                aria-selected={selected}
-                                data-session-item={sess.session_id}
-                                onClick={() => {
-                                  setActiveView('chat')
-                                  void selectSession(sess.session_id)
-                                }}
-                                className="hx-focus flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                          <ContextMenu key={sess.session_id}>
+                            <ContextMenuTrigger asChild>
+                              <div
+                                data-session-archived={isArchived ? 'true' : undefined}
+                                data-session-instant={sess.is_instant ? 'true' : undefined}
+                                className={[
+                                  'group/row relative flex items-center gap-1.5 rounded-[var(--r-sm)] px-2 py-1.5 transition-colors',
+                                  selected ? 'bg-hover-2 text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                                  isArchived ? 'opacity-65' : '',
+                                ].join(' ')}
                               >
-                                {renderSessionAvatar(sess)}
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1">
-                                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">
-                                      {sess.title}
-                                    </span>
-                                    {sess.is_instant && (
-                                      <Badge variant="neutral" data-session-instant-badge={sess.session_id}>
-                                        {t('sessions.instantBadge')}
-                                      </Badge>
-                                    )}
-                                    {sess.active_cua_state === 'running_background' && (
-                                      <span title={t('sidebar.cuaActive')} className="text-accent-ink">
-                                        <Icon name="computer" size={11} />
-                                      </span>
-                                    )}
+                                {isRenaming ? (
+                                  <div className="flex min-w-0 flex-1 items-center gap-1">
+                                    <Input
+                                      autoFocus
+                                      value={renameText}
+                                      onChange={(e) => setRenameText(e.target.value)}
+                                      data-rename-session-input={sess.session_id}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault()
+                                          void commitRename(sess.session_id)
+                                        } else if (e.key === 'Escape') {
+                                          setRenamingId(null)
+                                        }
+                                      }}
+                                      onBlur={() => void commitRename(sess.session_id)}
+                                      className="h-6 text-[12px]"
+                                    />
                                   </div>
-                                  {sess.workspace.kind !== 'unbound' && (
-                                    <div className="flex items-center gap-1 text-[10.5px] text-ink-3">
-                                      <Icon name="folder" size={10} />
-                                      <span className="truncate font-mono" data-sidebar-workspace-name>
-                                        {readableWorkspaceName(sess.workspace, t('chat.workspaceBoundLabel'))}
-                                      </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    role="option"
+                                    aria-selected={selected}
+                                    data-session-item={sess.session_id}
+                                    onClick={() => {
+                                      setActiveView('chat')
+                                      void selectSession(sess.session_id)
+                                    }}
+                                    className="hx-focus flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                                  >
+                                    {renderSessionAvatar(sess)}
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-1">
+                                        <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">
+                                          {sess.title}
+                                        </span>
+                                        {sess.is_instant && (
+                                          <Badge variant="neutral" data-session-instant-badge={sess.session_id}>
+                                            {t('sessions.instantBadge')}
+                                          </Badge>
+                                        )}
+                                        {sess.active_cua_state === 'running_background' && (
+                                          <span title={t('sidebar.cuaActive')} className="text-accent-ink">
+                                            <Icon name="computer" size={11} />
+                                          </span>
+                                        )}
+                                      </div>
+                                      {sess.workspace.kind !== 'unbound' && (
+                                        <div className="flex items-center gap-1 text-[10.5px] text-ink-3">
+                                          <Icon name="folder" size={10} />
+                                          <span className="truncate font-mono" data-sidebar-workspace-name>
+                                            {readableWorkspaceName(sess.workspace, t('chat.workspaceBoundLabel'))}
+                                          </span>
+                                        </div>
+                                      )}
                                     </div>
-                                  )}
-                                </div>
-                              </button>
-                            )}
-                            {!isRenaming && (
-                              <div className="flex shrink-0 items-center gap-0.5">
-                                <button
-                                  type="button"
-                                  data-rename-session-btn={sess.session_id}
-                                  aria-label={t('sessions.rename')}
-                                  title={t('sessions.rename')}
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    setRenamingId(sess.session_id)
-                                    setRenameText(sess.title)
-                                  }}
-                                  className="cursor-pointer rounded p-1 text-ink-3 opacity-0 transition-opacity hover:bg-hover-2 hover:text-ink group-hover/row:opacity-100"
-                                >
-                                  <Pencil className="size-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  data-archive-session-btn={sess.session_id}
-                                  aria-label={isArchived ? t('sessions.unarchive') : t('sessions.archive')}
-                                  title={isArchived ? t('sessions.unarchive') : t('sessions.archive')}
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    void updateSessionMeta(sess.session_id, { archived: !isArchived })
-                                  }}
-                                  className="cursor-pointer rounded p-1 text-ink-3 opacity-0 transition-opacity hover:bg-hover-2 hover:text-ink group-hover/row:opacity-100"
-                                >
-                                  {isArchived ? <ArchiveRestore className="size-3" /> : <Archive className="size-3" />}
-                                </button>
-                                <button
-                                  type="button"
-                                  data-pin-session-btn={sess.session_id}
-                                  aria-label={isPinned ? t('sessions.unpin') : t('sessions.pin')}
-                                  title={isPinned ? t('sessions.unpin') : t('sessions.pin')}
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    void updateSessionMeta(sess.session_id, { pinned: !isPinned })
-                                  }}
-                                  className={[
-                                    'shrink-0 cursor-pointer rounded p-1 text-ink-3 transition-opacity hover:bg-hover-2 hover:text-ink',
-                                    isPinned ? 'opacity-100 text-ink-2' : 'opacity-0 group-hover/row:opacity-100',
-                                  ].join(' ')}
-                                >
-                                  {isPinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
-                                </button>
+                                  </button>
+                                )}
+                                {!isRenaming && (
+                                  <div className="flex shrink-0 items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      data-rename-session-btn={sess.session_id}
+                                      aria-label={t('sessions.rename')}
+                                      title={t('sessions.rename')}
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        setRenamingId(sess.session_id)
+                                        setRenameText(sess.title)
+                                      }}
+                                      className="cursor-pointer rounded p-1 text-ink-3 opacity-0 transition-opacity hover:bg-hover-2 hover:text-ink group-hover/row:opacity-100"
+                                    >
+                                      <Pencil className="size-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-archive-session-btn={sess.session_id}
+                                      aria-label={isArchived ? t('sessions.unarchive') : t('sessions.archive')}
+                                      title={isArchived ? t('sessions.unarchive') : t('sessions.archive')}
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        void updateSessionMeta(sess.session_id, { archived: !isArchived })
+                                      }}
+                                      className="cursor-pointer rounded p-1 text-ink-3 opacity-0 transition-opacity hover:bg-hover-2 hover:text-ink group-hover/row:opacity-100"
+                                    >
+                                      {isArchived ? <ArchiveRestore className="size-3" /> : <Archive className="size-3" />}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-pin-session-btn={sess.session_id}
+                                      aria-label={isPinned ? t('sessions.unpin') : t('sessions.pin')}
+                                      title={isPinned ? t('sessions.unpin') : t('sessions.pin')}
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        void updateSessionMeta(sess.session_id, { pinned: !isPinned })
+                                      }}
+                                      className={[
+                                        'shrink-0 cursor-pointer rounded p-1 text-ink-3 transition-opacity hover:bg-hover-2 hover:text-ink',
+                                        isPinned ? 'opacity-100 text-ink-2' : 'opacity-0 group-hover/row:opacity-100',
+                                      ].join(' ')}
+                                    >
+                                      {isPinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-delete-session-btn={sess.session_id}
+                                      disabled={sess.is_running}
+                                      aria-label={t('sessions.deletePermanently')}
+                                      title={t('sessions.deletePermanently')}
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        setDeleteTarget(sess)
+                                      }}
+                                      className="cursor-pointer rounded p-1 text-red-ink opacity-0 transition-opacity hover:bg-hover-2 group-hover/row:opacity-100 disabled:cursor-default disabled:opacity-30"
+                                    >
+                                      <Trash2 className="size-3" />
+                                    </button>
+                                  </div>
+                                )}
                               </div>
-                            )}
-                          </div>
+                            </ContextMenuTrigger>
+                            <ContextMenuContent data-session-context-menu={sess.session_id} className="z-[90] bg-surface">
+                              <ContextMenuItem
+                                data-session-ctx-rename={sess.session_id}
+                                icon={<Pencil className="size-3.5 text-ink-3" />}
+                                onSelect={() => {
+                                  setRenamingId(sess.session_id)
+                                  setRenameText(sess.title)
+                                }}
+                              >
+                                {t('sessions.rename')}
+                              </ContextMenuItem>
+                              <ContextMenuItem
+                                data-session-ctx-pin={sess.session_id}
+                                icon={isPinned ? <PinOff className="size-3.5 text-ink-3" /> : <Pin className="size-3.5 text-ink-3" />}
+                                onSelect={() => void updateSessionMeta(sess.session_id, { pinned: !isPinned })}
+                              >
+                                {isPinned ? t('sessions.unpin') : t('sessions.pin')}
+                              </ContextMenuItem>
+                              <ContextMenuItem
+                                data-session-ctx-archive={sess.session_id}
+                                icon={isArchived ? <ArchiveRestore className="size-3.5 text-ink-3" /> : <Archive className="size-3.5 text-ink-3" />}
+                                onSelect={() => void updateSessionMeta(sess.session_id, { archived: !isArchived })}
+                              >
+                                {isArchived ? t('sessions.unarchive') : t('sessions.archive')}
+                              </ContextMenuItem>
+                              <ContextMenuItem
+                                data-session-ctx-export={sess.session_id}
+                                icon={<Download className="size-3.5 text-ink-3" />}
+                                onSelect={() => void downloadSessionMarkdown(sess.session_id)}
+                              >
+                                {t('sessions.exportMarkdown')}
+                              </ContextMenuItem>
+                              <ContextMenuSeparator />
+                              <ContextMenuItem
+                                data-session-ctx-delete={sess.session_id}
+                                disabled={sess.is_running}
+                                icon={<Trash2 className="size-3.5 text-red-ink" />}
+                                className="text-red-ink"
+                                onSelect={() => setDeleteTarget(sess)}
+                              >
+                                {t('sessions.deletePermanently')}
+                              </ContextMenuItem>
+                            </ContextMenuContent>
+                          </ContextMenu>
                         )
                       })}
                     </div>
@@ -468,6 +565,11 @@ export function SidebarSessionsList() {
           </div>,
           document.body,
         )}
+      <DeleteSessionDialog
+        session={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onConfirmDelete={(sid) => deleteSession(sid)}
+      />
     </div>
   )
 }

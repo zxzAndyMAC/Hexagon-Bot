@@ -49,7 +49,8 @@
     "pauseCua": "CUA 緊急停止",
     "commandPalette": "コマンドパレット",
     "openSettings": "グローバル設定",
-    "focusToasts": "通知領域へフォーカス"
+    "focusToasts": "通知領域へフォーカス",
+    "searchHistory": "会話履歴を検索"
   },
   "layout": {
     "sidebarWidth": "サイドバーの幅",
@@ -118,7 +119,9 @@
     "cmdManageMcpSkills": "MCP サーバーと Skills を管理",
     "cmdOpenPty": "管理ターミナル PTY を開く",
     "cmdCheckUpdatesRecovery": "アップデートと再起動復旧を確認",
-    "gitRequiredHint": "Worktree や GitHub チェックを使うには、まず Git リポジトリをバインドしてください。"
+    "gitRequiredHint": "Worktree や GitHub チェックを使うには、まず Git リポジトリをバインドしてください。",
+    "cmdSearchHistory": "全セッションを横断検索",
+    "cmdExportMarkdown": "現在のセッションを Markdown 出力"
   },
   "chat": {
     "greetingTitle": "準備完了です。何から始めましょうか？",
@@ -242,7 +245,13 @@
     "renameSession": "セッション名を変更",
     "splitFocusPrimary": "メインに切替",
     "splitLayout": "分割レイアウト",
-    "splitSelectSession": "セッションを選択"
+    "splitSelectSession": "セッションを選択",
+    "editAndRegenerate": "編集して再生成",
+    "editAndRegenerateSubmit": "分岐して再生成",
+    "editBranchHint": "新しい分岐セッションを作成し、元の履歴は保持されます。",
+    "forkFromHere": "ここから分岐",
+    "retryLastTurn": "最後のターンを再試行",
+    "retryLastTurnHint": "直前のターンが完了していません。最後のメッセージから再試行しますか？"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -925,7 +934,24 @@
     "segMcpSchemas": "MCP スキーマ",
     "segMemory": "メモリ",
     "segOutputReserve": "出力予約",
-    "segSystemRules": "システム・ルール"
+    "segSystemRules": "システム・ルール",
+    "policyLoading": "ワークスペースポリシーを読み込み中…",
+    "instructionsTitle": "プロジェクト指示ファイル",
+    "instructionsEmpty": "AGENTS.md / CLAUDE.md / .cursorrules は見つかりませんでした。",
+    "instrStatusLoaded": "読込済",
+    "instrStatusTruncated": "切り詰め",
+    "instrStatusDeduplicated": "重複除外",
+    "instrStatusIgnored": "除外済",
+    "instrStatusBlockedSecret": "機密検出により遮断",
+    "instrStatusBlockedUnsafe": "安全検証により遮断",
+    "instrStatusBudgetSkipped": "上限超過スキップ",
+    "privacyShieldTitle": ".hexignore プライバシー保護",
+    "shieldedCount": "{{count}} 件保護",
+    "builtinShieldBadge": "標準保護",
+    "hexignoreActive": ".hexignore 有効（{{count}} ルール）",
+    "hexignoreAbsent": ".hexignore なし（標準保護は有効）",
+    "hexignoreErrorTitle": ".hexignore フェイルクローズ警告",
+    "hexignoreErrorHint": ".hexignore が修復されるまでファイル読み取りと指示注入は遮断されます。"
   },
   "ctx": {
     "openInIde": "右側の IDE で開く",
@@ -962,10 +988,50 @@
       "in_progress": "進行中",
       "waiting": "待機中",
       "planned": "予定",
-      "closed": "完了"
+      "closed": "完了",
+      "needs_you": "要確認",
+      "done": "完了",
+      "cancelled": "キャンセル"
     },
     "targetSmart": "スマートルート",
-    "targetAll": "全員"
+    "targetAll": "全員",
+    "taskNewButton": "新規タスク",
+    "taskIncludeClosed": "完了済みを表示",
+    "taskTitlePlaceholder": "タスクのタイトル…",
+    "taskDoneMeansPlaceholder": "完了条件（任意）…",
+    "taskStatusLabel": "ステータス",
+    "taskPriorityLabel": "優先度",
+    "taskOwnerLabel": "担当",
+    "taskUnassigned": "未割り当て",
+    "taskCreateSubmit": "タスク作成",
+    "tasksEmpty": "グループタスクはまだありません。",
+    "taskBackToList": "タスク一覧へ",
+    "taskEditTitle": "タイトルを編集",
+    "taskDoneMeans": "完了条件",
+    "taskDoneMeansEmpty": "完了条件はまだ設定されていません。",
+    "taskLinkedFiles": "関連ファイル",
+    "taskCommentsTitle": "コメント",
+    "taskCommentsEmpty": "コメントはまだありません。",
+    "taskLoadMore": "タスクをさらに読み込む",
+    "taskLoadMoreComments": "コメントをさらに読み込む",
+    "taskDeleteAction": "タスクを削除",
+    "taskDeleteConfirm": "このタスクを完全に削除しますか？",
+    "taskReplyingTo": "{{author}} に返信中",
+    "taskConflictRefreshed": "タスクが他で更新されたため最新状態を再取得しました。",
+    "commentAuthorUser": "ユーザー",
+    "commentAuthorBot": "Bot",
+    "commentAuthorSystem": "システム",
+    "taskBucket": {
+      "in_progress": "進行中",
+      "needs_you": "要確認",
+      "planned": "予定",
+      "closed": "完了"
+    },
+    "taskPriority": {
+      "high": "高",
+      "medium": "中",
+      "low": "低"
+    }
   },
   "ide": {
     "conflictNotice": "ファイルがディスク上で変更されました。編集内容は保持されています。再読み込みするか再保存してください。",
@@ -1141,7 +1207,21 @@
     "instantTitle": "一時セッション",
     "newInstant": "一時セッションを作成",
     "rename": "名前を変更",
-    "unarchive": "アーカイブ解除"
+    "unarchive": "アーカイブ解除",
+    "branchFromSeq": "#{{seq}} から分岐",
+    "branchParentLabel": "分岐セッション",
+    "branchJumpParent": "親セッションへ移動: {{title}}",
+    "exportMarkdown": "Markdown 出力",
+    "exportSuccess": "{{filename}} を出力しました",
+    "exportIntegrityError": "Markdown 出力の整合性検証に失敗しました（ハッシュ不一致）。",
+    "exportStalledError": "Markdown 出力が完了前に停止しました。",
+    "exportTooLargeError": "Markdown 出力が最大チャンク上限を超えました。",
+    "forkSuccess": "{{title}} として分岐しました",
+    "deletePermanently": "完全に削除",
+    "deleteDialogTitle": "セッションを完全に削除しますか？",
+    "deleteDialogDesc": "「{{title}}」を完全に削除しますか？この操作は元に戻せません。会話履歴と検索インデックスは直ちに削除されます。",
+    "deleteDialogLedgerNote": "コスト・使用量台帳は上限管理のため引き続き保持されます。",
+    "deleteSuccess": "セッションを完全に削除しました"
   },
   "voice": {
     "honestStatusTitle": "音声入力設定",
@@ -1259,5 +1339,22 @@
     "restoredSessionsNotice": "再接続しました · {{count}} セッションを復元",
     "retryNow": "今すぐ再試行",
     "waitingSystemConfirm": "確認を待機中…"
+  },
+  "search": {
+    "title": "会話履歴を検索",
+    "placeholder": "メッセージやセッション名を検索…",
+    "scopeLabel": "検索範囲",
+    "scopeAll": "全ワークスペース",
+    "scopeCurrentWorkspace": "現在のワークスペース",
+    "includeArchived": "アーカイブを含む",
+    "searching": "検索中…",
+    "hitCount": "{{count}} 件",
+    "resultsLabel": "検索結果",
+    "emptyPrompt": "キーワードや日本語・識別子を入力してセッションを横断検索します。",
+    "noResults": "一致するメッセージが見つかりませんでした。",
+    "loadMore": "さらに読み込む",
+    "docKindTitle": "タイトル",
+    "docKindUser": "ユーザー",
+    "docKindAssistant": "アシスタント"
   }
 }

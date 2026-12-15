@@ -42,6 +42,8 @@ export function CommandPalette() {
   const startPtySession = useAppStore((s) => s.startPtySession)
   const refreshUpgradeStatus = useAppStore((s) => s.refreshUpgradeStatus)
   const refreshRecoveryCheckpoints = useAppStore((s) => s.refreshRecoveryCheckpoints)
+  const setSearchModalOpen = useAppStore((s) => s.setSearchModalOpen)
+  const downloadSessionMarkdown = useAppStore((s) => s.downloadSessionMarkdown)
   const pushToast = useAppStore((s) => s.pushToast)
 
   const activeWorkspace = activeSessionId
@@ -88,6 +90,25 @@ export function CommandPalette() {
                 <span className="flex-1">{t('keys.newChat')}</span>
                 <ShortcutKbd binding={bindingFor('newChat')} />
               </CommandItem>
+              <CommandItem
+                data-cmd-search-history
+                keywords={['search', 'history', 'find', 'fts', 'messages', 'sessions']}
+                onSelect={() => run(() => setSearchModalOpen(true))}
+              >
+                <Icon name="search" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdSearchHistory')}</span>
+                <ShortcutKbd binding={bindingFor('searchHistory')} />
+              </CommandItem>
+              {activeSessionId && (
+                <CommandItem
+                  data-cmd-export-markdown
+                  keywords={['export', 'markdown', 'download', 'session', 'transcript']}
+                  onSelect={() => run(() => { void downloadSessionMarkdown(activeSessionId) })}
+                >
+                  <Icon name="export" size={14} className="text-ink-2" />
+                  <span className="flex-1">{t('palette.cmdExportMarkdown')}</span>
+                </CommandItem>
+              )}
               <CommandItem
                 data-cmd-ai-compose
                 keywords={['ai', 'bot', 'group', 'compose', 'create']}

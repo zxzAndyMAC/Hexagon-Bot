@@ -114,7 +114,6 @@ export type {
   EnginesSubTab,
   EnginesViewMode,
   GroupReplyTarget,
-  LocalGroupTask,
   NotificationPrefs,
   PermissionMode,
   QueuedComposerMessage,
@@ -1302,6 +1301,11 @@ export const useAppStore = create<AppState>((set, get) => {
       get().clearInFlightSessionRefreshes()
       get().clearQueueDispatchGuards()
       get().revokeAllMediaUrls()
+      await get().unsubscribeGroupTasks()
+      get().resetGroupTasksTransient()
+      get().resetHistorySearchTransient()
+      get().resetSessionDeepOpsTransient()
+      get().resetWorkspacePolicyTransient()
       await prevClient.dispose().catch(() => {})
       bindClientHandlers(client)
       sessionLoadToken += 1
@@ -1395,7 +1399,7 @@ export const useAppStore = create<AppState>((set, get) => {
         nativePromptPendingCount: 0,
         rejectedAttachmentsBySession: {},
         splitLayout: '1x1',
-        splitPaneSessionIds: [null],
+        splitPaneSessionIds: [],
         focusedPaneIndex: 0,
       })
     },

@@ -49,7 +49,8 @@
     "pauseCua": "Arrêt d'urgence CUA",
     "commandPalette": "Palette de commandes",
     "openSettings": "Paramètres globaux",
-    "focusToasts": "Aller aux notifications"
+    "focusToasts": "Aller aux notifications",
+    "searchHistory": "Rechercher dans l'historique"
   },
   "layout": {
     "sidebarWidth": "Largeur de la barre latérale",
@@ -118,7 +119,9 @@
     "cmdManageMcpSkills": "Gérer les serveurs MCP et Skills",
     "cmdOpenPty": "Ouvrir le terminal géré PTY",
     "cmdCheckUpdatesRecovery": "Vérifier les mises à jour et la reprise",
-    "gitRequiredHint": "Liez d'abord un dépôt Git pour gérer les worktrees et les vérifications GitHub."
+    "gitRequiredHint": "Liez d'abord un dépôt Git pour gérer les worktrees et les vérifications GitHub.",
+    "cmdSearchHistory": "Rechercher dans toutes les sessions",
+    "cmdExportMarkdown": "Exporter la session active en Markdown"
   },
   "chat": {
     "greetingTitle": "Prêt à travailler. Par quoi commençons-nous ?",
@@ -242,7 +245,13 @@
     "renameSession": "Renommer la session",
     "splitFocusPrimary": "Passer en principal",
     "splitLayout": "Disposition scindée",
-    "splitSelectSession": "Sélectionner une session"
+    "splitSelectSession": "Sélectionner une session",
+    "editAndRegenerate": "Modifier et régénérer",
+    "editAndRegenerateSubmit": "Créer une branche et régénérer",
+    "editBranchHint": "Crée une nouvelle branche ; l'historique d'origine reste intact.",
+    "forkFromHere": "Bifurquer à partir d'ici",
+    "retryLastTurn": "Réessayer le dernier tour",
+    "retryLastTurnHint": "Le dernier tour ne s'est pas terminé. Réessayer depuis votre dernier message ?"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -925,7 +934,24 @@
     "segMcpSchemas": "Schémas MCP",
     "segMemory": "Mémoire",
     "segOutputReserve": "Réserve de sortie",
-    "segSystemRules": "Système et règles"
+    "segSystemRules": "Système et règles",
+    "policyLoading": "Chargement de la politique…",
+    "instructionsTitle": "Instructions du projet",
+    "instructionsEmpty": "Aucun fichier AGENTS.md, CLAUDE.md ou .cursorrules détecté.",
+    "instrStatusLoaded": "Chargé",
+    "instrStatusTruncated": "Tronqué",
+    "instrStatusDeduplicated": "Dédupliqué",
+    "instrStatusIgnored": "Ignoré",
+    "instrStatusBlockedSecret": "Bloqué (secret)",
+    "instrStatusBlockedUnsafe": "Bloqué (non sûr)",
+    "instrStatusBudgetSkipped": "Ignoré (budget)",
+    "privacyShieldTitle": "Bouclier .hexignore",
+    "shieldedCount": "{{count}} protégés",
+    "builtinShieldBadge": "Bouclier intégré",
+    "hexignoreActive": ".hexignore actif ({{count}} règles)",
+    "hexignoreAbsent": "Aucun .hexignore (bouclier intégré actif)",
+    "hexignoreErrorTitle": "Erreur de sécurité .hexignore",
+    "hexignoreErrorHint": "La lecture des fichiers et l'injection d'instructions sont bloquées tant que .hexignore n'est pas corrigé."
   },
   "ctx": {
     "openInIde": "Ouvrir dans l’IDE",
@@ -962,10 +988,50 @@
       "in_progress": "En cours",
       "waiting": "En attente",
       "planned": "Planifié",
-      "closed": "Terminé"
+      "closed": "Terminé",
+      "needs_you": "Action requise",
+      "done": "Terminée",
+      "cancelled": "Annulée"
     },
     "targetSmart": "Routage intelligent",
-    "targetAll": "Tous les membres"
+    "targetAll": "Tous les membres",
+    "taskNewButton": "Nouvelle tâche",
+    "taskIncludeClosed": "Afficher fermées",
+    "taskTitlePlaceholder": "Titre de la tâche…",
+    "taskDoneMeansPlaceholder": "Critère de fin (optionnel)…",
+    "taskStatusLabel": "Statut",
+    "taskPriorityLabel": "Priorité",
+    "taskOwnerLabel": "Responsable",
+    "taskUnassigned": "Non assignée",
+    "taskCreateSubmit": "Créer la tâche",
+    "tasksEmpty": "Aucune tâche de groupe.",
+    "taskBackToList": "Retour aux tâches",
+    "taskEditTitle": "Modifier le titre",
+    "taskDoneMeans": "Critère de fin",
+    "taskDoneMeansEmpty": "Aucun critère défini pour le moment.",
+    "taskLinkedFiles": "Fichiers liés",
+    "taskCommentsTitle": "Commentaires",
+    "taskCommentsEmpty": "Aucun commentaire.",
+    "taskLoadMore": "Charger plus de tâches",
+    "taskLoadMoreComments": "Charger plus de commentaires",
+    "taskDeleteAction": "Supprimer la tâche",
+    "taskDeleteConfirm": "Supprimer cette tâche définitivement ?",
+    "taskReplyingTo": "En réponse à {{author}}",
+    "taskConflictRefreshed": "Tâche modifiée ailleurs ; état actualisé.",
+    "commentAuthorUser": "Utilisateur",
+    "commentAuthorBot": "Bot",
+    "commentAuthorSystem": "Système",
+    "taskBucket": {
+      "in_progress": "En cours",
+      "needs_you": "Action requise",
+      "planned": "Planifiées",
+      "closed": "Fermées"
+    },
+    "taskPriority": {
+      "high": "Haute",
+      "medium": "Moyenne",
+      "low": "Basse"
+    }
   },
   "ide": {
     "conflictNotice": "Le fichier a changé sur le disque. Vos modifications locales sont conservées — rechargez ou réenregistrez.",
@@ -1141,7 +1207,21 @@
     "instantTitle": "Session instantanée",
     "newInstant": "Nouvelle session instantanée",
     "rename": "Renommer la session",
-    "unarchive": "Restaurer la session"
+    "unarchive": "Restaurer la session",
+    "branchFromSeq": "Bifurquée au #{{seq}}",
+    "branchParentLabel": "Session bifurquée",
+    "branchJumpParent": "Aller à la session parente : {{title}}",
+    "exportMarkdown": "Exporter en Markdown",
+    "exportSuccess": "{{filename}} exporté",
+    "exportIntegrityError": "Échec de vérification d'intégrité de l'export Markdown.",
+    "exportStalledError": "L'export Markdown s'est interrompu avant la fin.",
+    "exportTooLargeError": "L'export Markdown a dépassé la limite de segments.",
+    "forkSuccess": "Bifurquée vers {{title}}",
+    "deletePermanently": "Supprimer définitivement",
+    "deleteDialogTitle": "Supprimer définitivement la session ?",
+    "deleteDialogDesc": "Supprimer définitivement « {{title}} » ? Cette action est irréversible. L'historique et l'index de recherche seront effacés immédiatement.",
+    "deleteDialogLedgerNote": "Les journaux de dépenses et d'utilisation restent conservés pour les plafonds.",
+    "deleteSuccess": "Session supprimée définitivement"
   },
   "voice": {
     "honestStatusTitle": "Préférences vocales",
@@ -1259,5 +1339,22 @@
     "restoredSessionsNotice": "Reconnecté · {{count}} sessions restaurées",
     "retryNow": "Réessayer",
     "waitingSystemConfirm": "En attente de confirmation…"
+  },
+  "search": {
+    "title": "Rechercher dans l'historique",
+    "placeholder": "Rechercher des messages et titres de session…",
+    "scopeLabel": "Portée de recherche",
+    "scopeAll": "Tous les espaces",
+    "scopeCurrentWorkspace": "Espace actuel",
+    "includeArchived": "Inclure archivées",
+    "searching": "Recherche…",
+    "hitCount": "{{count}} résultats",
+    "resultsLabel": "Résultats de recherche",
+    "emptyPrompt": "Saisissez des mots-clés ou identifiants pour rechercher dans vos sessions.",
+    "noResults": "Aucun message correspondant trouvé.",
+    "loadMore": "Charger plus de résultats",
+    "docKindTitle": "Titre",
+    "docKindUser": "Utilisateur",
+    "docKindAssistant": "Assistant"
   }
 }

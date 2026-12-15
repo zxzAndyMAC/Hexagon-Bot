@@ -25,6 +25,7 @@ import { CuaStatusCapsule } from '@/components/views/CuaStatusCapsule'
 import { ScmHookApprovalDialog } from '@/components/views/WorktreeGitHubPanel'
 import { CommandPalette } from './CommandPalette'
 import { ConnectionStatusBanner } from './ConnectionStatusBanner'
+import { GlobalSearchModal } from './GlobalSearchModal'
 import { GlobalSettingsDialog } from './GlobalSettingsDialog'
 import { NativePromptBanner } from './NativePromptBanner'
 import { PtyDrawer } from './PtyDrawer'
@@ -347,6 +348,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       )}
 
       <CommandPalette />
+      <GlobalSearchModal />
       <GlobalSettingsDialog />
       <ScmHookApprovalDialog />
     </div>

@@ -49,7 +49,8 @@
     "pauseCua": "急停 CUA 后台操控",
     "commandPalette": "全局命令面板",
     "openSettings": "全局设置",
-    "focusToasts": "聚焦通知区"
+    "focusToasts": "聚焦通知区",
+    "searchHistory": "搜索全局会话历史"
   },
   "layout": {
     "sidebarWidth": "左侧栏宽度",
@@ -118,7 +119,9 @@
     "cmdManageMcpSkills": "管理 MCP 服务与 Skills",
     "cmdOpenPty": "打开受管终端 PTY",
     "cmdCheckUpdatesRecovery": "检查更新与重启恢复任务",
-    "gitRequiredHint": "请先绑定 Git 仓库，再管理工作树和 GitHub 检查。"
+    "gitRequiredHint": "请先绑定 Git 仓库，再管理工作树和 GitHub 检查。",
+    "cmdSearchHistory": "全局跨会话搜索",
+    "cmdExportMarkdown": "导出当前会话为 Markdown"
   },
   "chat": {
     "greetingTitle": "随时开始，今天想推进什么？",
@@ -242,7 +245,13 @@
     "renameSession": "重命名会话",
     "splitFocusPrimary": "切换为主视图",
     "splitLayout": "分屏布局",
-    "splitSelectSession": "选择会话"
+    "splitSelectSession": "选择会话",
+    "editAndRegenerate": "编辑并重新生成",
+    "editAndRegenerateSubmit": "分叉并重新生成",
+    "editBranchHint": "将创建新分支会话，原会话历史与账本完好保留。",
+    "forkFromHere": "从此处分叉",
+    "retryLastTurn": "重试上一回合",
+    "retryLastTurnHint": "上一回合未完成，是否从最后一条消息重新执行？"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -925,7 +934,24 @@
     "segMcpSchemas": "MCP Schema",
     "segMemory": "记忆注入",
     "segOutputReserve": "输出预留",
-    "segSystemRules": "系统与规则"
+    "segSystemRules": "系统与规则",
+    "policyLoading": "正在读取工作区策略…",
+    "instructionsTitle": "项目指令文件",
+    "instructionsEmpty": "未发现 AGENTS.md、CLAUDE.md 或 .cursorrules。",
+    "instrStatusLoaded": "已加载",
+    "instrStatusTruncated": "已截断",
+    "instrStatusDeduplicated": "已去重",
+    "instrStatusIgnored": "已屏蔽",
+    "instrStatusBlockedSecret": "密钥拦截",
+    "instrStatusBlockedUnsafe": "安全拦截",
+    "instrStatusBudgetSkipped": "超额跳过",
+    "privacyShieldTitle": ".hexignore 隐私盾",
+    "shieldedCount": "已屏蔽 {{count}} 项",
+    "builtinShieldBadge": "内置黑名单",
+    "hexignoreActive": ".hexignore 已生效（{{count}} 条规则）",
+    "hexignoreAbsent": "未配置 .hexignore（内置隐私盾已开启）",
+    "hexignoreErrorTitle": ".hexignore 失败关闭告警",
+    "hexignoreErrorHint": "在修复 .hexignore 前，工作区文件读取与项目指令注入已自动阻断。"
   },
   "ctx": {
     "openInIde": "在右侧 IDE 打开",
@@ -962,10 +988,50 @@
       "in_progress": "进行中",
       "waiting": "等待中",
       "planned": "计划中",
-      "closed": "已完成"
+      "closed": "已完成",
+      "needs_you": "待决策",
+      "done": "已完成",
+      "cancelled": "已取消"
     },
     "targetSmart": "智能路由",
-    "targetAll": "全体成员"
+    "targetAll": "全体成员",
+    "taskNewButton": "新建任务",
+    "taskIncludeClosed": "显示已关闭",
+    "taskTitlePlaceholder": "任务标题…",
+    "taskDoneMeansPlaceholder": "完成标准（可选）…",
+    "taskStatusLabel": "状态",
+    "taskPriorityLabel": "优先级",
+    "taskOwnerLabel": "负责人",
+    "taskUnassigned": "未指派",
+    "taskCreateSubmit": "创建任务",
+    "tasksEmpty": "暂无群任务。",
+    "taskBackToList": "返回任务列表",
+    "taskEditTitle": "编辑任务标题",
+    "taskDoneMeans": "完成标准",
+    "taskDoneMeansEmpty": "暂未填写完成标准。",
+    "taskLinkedFiles": "关联文件",
+    "taskCommentsTitle": "评论",
+    "taskCommentsEmpty": "暂无评论。",
+    "taskLoadMore": "加载更多任务",
+    "taskLoadMoreComments": "加载更多评论",
+    "taskDeleteAction": "删除任务",
+    "taskDeleteConfirm": "确认永久删除该任务？",
+    "taskReplyingTo": "回复 {{author}}",
+    "taskConflictRefreshed": "任务已被更新，已自动刷新最新状态。",
+    "commentAuthorUser": "用户",
+    "commentAuthorBot": "Bot",
+    "commentAuthorSystem": "系统",
+    "taskBucket": {
+      "in_progress": "进行中",
+      "needs_you": "待决策",
+      "planned": "已计划",
+      "closed": "已关闭"
+    },
+    "taskPriority": {
+      "high": "高",
+      "medium": "中",
+      "low": "低"
+    }
   },
   "ide": {
     "conflictNotice": "文件在磁盘上已被外部修改。你的本地草稿已完整保留 — 可重新加载或再次保存覆盖。",
@@ -1141,7 +1207,21 @@
     "instantTitle": "瞬时会话",
     "newInstant": "新建瞬时会话",
     "rename": "重命名会话",
-    "unarchive": "取消归档"
+    "unarchive": "取消归档",
+    "branchFromSeq": "分叉自 #{{seq}}",
+    "branchParentLabel": "分支会话",
+    "branchJumpParent": "返回父会话：{{title}}",
+    "exportMarkdown": "导出 Markdown",
+    "exportSuccess": "已导出 {{filename}}",
+    "exportIntegrityError": "Markdown 导出完整性校验失败（哈希不一致）。",
+    "exportStalledError": "Markdown 导出在完成前停滞，已安全中止。",
+    "exportTooLargeError": "Markdown 导出超出最大分块上限。",
+    "forkSuccess": "已分叉为 {{title}}",
+    "deletePermanently": "永久删除",
+    "deleteDialogTitle": "确认永久删除该会话？",
+    "deleteDialogDesc": "永久删除「{{title}}」？此操作不可撤销，会话历史与全局搜索索引将立即删除。",
+    "deleteDialogLedgerNote": "费用与用量账本记录将继续保留，用于限额核验。",
+    "deleteSuccess": "会话已永久删除"
   },
   "voice": {
     "honestStatusTitle": "语音转文字偏好设置",
@@ -1259,5 +1339,22 @@
     "restoredSessionsNotice": "已重新连接 · 恢复 {{count}} 个会话",
     "retryNow": "立即重试",
     "waitingSystemConfirm": "等待系统确认…"
+  },
+  "search": {
+    "title": "全局历史搜索",
+    "placeholder": "搜索消息正文与会话标题…",
+    "scopeLabel": "搜索范围",
+    "scopeAll": "全部工作区",
+    "scopeCurrentWorkspace": "当前工作区",
+    "includeArchived": "包含已归档",
+    "searching": "搜索中…",
+    "hitCount": "{{count}} 条命中",
+    "resultsLabel": "搜索结果",
+    "emptyPrompt": "输入关键词、中文词组或代码标识符跨会话检索。",
+    "noResults": "未找到匹配的消息。",
+    "loadMore": "加载更多结果",
+    "docKindTitle": "标题",
+    "docKindUser": "用户",
+    "docKindAssistant": "助手"
   }
 }

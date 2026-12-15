@@ -379,6 +379,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
           if (workspace.kind === 'git_repo') {
             await get().refreshWorktrees(workspace.scope_id)
           }
+          get().invalidateWorkspacePolicy(sessionId)
         }
       } catch (err) {
         pushErr(err)
@@ -397,6 +398,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
               sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
             }) as Partial<T>)
           }
+          get().invalidateWorkspacePolicy(sessionId)
         }
       } catch (err) {
         pushErr(err)

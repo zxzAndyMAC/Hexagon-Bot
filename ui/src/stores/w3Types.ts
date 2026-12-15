@@ -128,17 +128,6 @@ export interface QueuedComposerMessage {
   createdAtMs: number
 }
 
-export interface LocalGroupTask {
-  id: string
-  sessionId: string
-  title: string
-  status: 'in_progress' | 'waiting' | 'planned' | 'closed'
-  assigneeBotId?: BotId
-  summary: string
-  createdAtMs: number
-  comments: { id: string; author: string; text: string; createdAtMs: number }[]
-}
-
 export interface W3SliceHost {
   client: HexClient
   bots: Bot[]
@@ -316,7 +305,6 @@ export interface UiPrefsSlice {
   reasoningEffortBySession: Record<string, string>
   groupReplyTargetBySession: Record<string, GroupReplyTarget>
   voiceConfig: VoiceConfig
-  localGroupTasks: LocalGroupTask[]
   recentMentionIds: string[]
   nativePromptPendingCount: number
 
@@ -333,9 +321,6 @@ export interface UiPrefsSlice {
   setReasoningEffort: (sessionId: string, effort: string) => void
   setGroupReplyTarget: (sessionId: string, target: GroupReplyTarget) => void
   updateVoiceConfig: (patch: Partial<VoiceConfig>) => void
-  addLocalGroupTask: (sessionId: string, title: string, summary: string, assigneeBotId?: BotId) => void
-  updateLocalGroupTaskStatus: (taskId: string, status: LocalGroupTask['status']) => void
-  addLocalGroupTaskComment: (taskId: string, author: string, text: string) => void
   recordMentionUse: (id: string) => void
   beginNativePrompt: () => void
   endNativePrompt: () => void
@@ -451,6 +436,10 @@ export interface SessionControlSlice {
 }
 
 import type { SplitPaneSlice } from './splitPaneSlice'
+import type { GroupTasksSlice } from './groupTasksSlice'
+import type { HistorySearchSlice } from './historySearchSlice'
+import type { SessionDeepOpsSlice } from './sessionDeepOpsSlice'
+import type { WorkspacePolicySlice } from './workspacePolicySlice'
 
 export type W3Slice = ServicesSlice &
   ProjectsNeedsYouSlice &
@@ -460,6 +449,10 @@ export type W3Slice = ServicesSlice &
   MediaAssetsSlice &
   ComposerQueueSlice &
   SessionControlSlice &
-  SplitPaneSlice & {
+  SplitPaneSlice &
+  GroupTasksSlice &
+  HistorySearchSlice &
+  SessionDeepOpsSlice &
+  WorkspacePolicySlice & {
     refreshW3Core: () => Promise<void>
   }

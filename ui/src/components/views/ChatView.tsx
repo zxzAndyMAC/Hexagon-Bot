@@ -70,6 +70,11 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const pickNativeComposerAttachments = useAppStore((s) => s.pickNativeComposerAttachments)
   const enqueueComposerMessage = useAppStore((s) => s.enqueueComposerMessage)
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
+  const highlightedMessageSeq = useAppStore((s) => s.highlightedMessageSeq)
+  const editAndRegenerate = useAppStore((s) => s.editAndRegenerate)
+  const forkSession = useAppStore((s) => s.forkSession)
+  const retryLastTurn = useAppStore((s) => s.retryLastTurn)
+  const sessionDeepOpPending = useAppStore((s) => s.sessionDeepOpPending)
 
   const splitLayout = useAppStore((s) => s.splitLayout)
   const splitPaneSessionIds = useAppStore((s) => s.splitPaneSessionIds)
@@ -149,6 +154,28 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   )
   const isTauriMode = clientMode === 'tauri'
   const isColdStart = entries.length === 0 && !liveTurn
+  const activeSummary = activeSessionId
+    ? (snapshots[activeSessionId]?.summary ?? sessions.find((s) => s.session_id === activeSessionId))
+    : undefined
+  const isSessionArchived = Boolean(activeSummary?.archived)
+  const hasUnansweredLastUser = useMemo(() => {
+    let lastUserIdx = -1
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (entries[i].kind.kind === 'user_message') {
+        lastUserIdx = i
+        break
+      }
+    }
+    if (lastUserIdx < 0) return false
+    return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
+  }, [entries])
+  const isTurnFailureError = Boolean(inlineError && (Boolean(inlineError.turn_id) || hasUnansweredLastUser))
+  const canRetryLastTurn =
+    Boolean(activeSessionId) && !liveTurn && !isSessionArchived && hasUnansweredLastUser
+  const highlightedSeq =
+    highlightedMessageSeq && highlightedMessageSeq.sessionId === activeSessionId
+      ? highlightedMessageSeq.seq
+      : null
 
   const { scrollRef, showScrollButton, hasNewContent, onScroll, scrollToBottom, pinToBottom, cancelPin } =
     useStickToBottom([
@@ -407,6 +434,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   backendDisplayName={backendDisplayName}
                   forcedExpandedCalls={forcedExpandedCalls}
                   highlightedCallId={highlightedCallId}
+                  highlightedSeq={highlightedSeq}
                   resolvingToolApprovalId={resolvingToolApprovalId}
                   onReply={(seq, author, selectedText, fallbackText) => {
                     if (!activeSessionId) return
@@ -414,6 +442,12 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     textareaRef.current?.focus()
                   }}
                   onRetry={(prompt) => void handleSend(prompt)}
+                  onEditAndRegenerate={
+                    activeSessionId
+                      ? (seq, newText) => editAndRegenerate({ sessionId: activeSessionId, targetUserSeq: seq, newText })
+                      : undefined
+                  }
+                  onForkFromHere={activeSessionId ? (seq) => forkSession(activeSessionId, seq) : undefined}
                   onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
                   onResolveApproval={resolveToolApproval}
                 />
@@ -426,10 +460,57 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     title={inlineError.error.message}
                     code={inlineError.error.code}
                     details={inlineError.error.details}
-                    actions={renderRecoveryActions(inlineError.error)}
-                    onRetry={inlineError.error.retryable ? () => void handleSend() : undefined}
-                    retryLabel={inlineError.error.retryable ? t('common.retry') : undefined}
+                    actions={
+                      <>
+                        {renderRecoveryActions(inlineError.error)}
+                        {isTurnFailureError &&
+                          activeSessionId &&
+                          !liveTurn &&
+                          !isSessionArchived &&
+                          inlineError.error.code !== 'unknown_side_effect_in_flight' && (
+                            <Button
+                              size="xs"
+                              variant="default"
+                              loading={sessionDeepOpPending === `retry:${activeSessionId}`}
+                              data-retry-last-turn-btn
+                              onClick={() => void retryLastTurn(activeSessionId)}
+                            >
+                              <Icon name="refresh" size={12} />
+                              {t('chat.retryLastTurn')}
+                            </Button>
+                          )}
+                      </>
+                    }
+                    onRetry={
+                      !isTurnFailureError && inlineError.error.retryable && !liveTurn && !isSessionArchived
+                        ? () => void handleSend()
+                        : undefined
+                    }
+                    retryLabel={
+                      !isTurnFailureError && inlineError.error.retryable && !liveTurn && !isSessionArchived
+                        ? t('common.retry')
+                        : undefined
+                    }
                   />
+                </div>
+              )}
+
+              {canRetryLastTurn && !inlineError && activeSessionId && (
+                <div
+                  data-slot="retry-last-turn-bar"
+                  className="mt-4 flex items-center justify-between gap-2 rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
+                >
+                  <span>{t('chat.retryLastTurnHint')}</span>
+                  <Button
+                    size="xs"
+                    variant="default"
+                    loading={sessionDeepOpPending === `retry:${activeSessionId}`}
+                    data-retry-last-turn-btn
+                    onClick={() => void retryLastTurn(activeSessionId)}
+                  >
+                    <Icon name="refresh" size={12} />
+                    {t('chat.retryLastTurn')}
+                  </Button>
                 </div>
               )}
             </div>

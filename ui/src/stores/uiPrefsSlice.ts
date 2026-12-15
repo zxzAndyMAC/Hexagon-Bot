@@ -1,4 +1,4 @@
-// Client-side UI preferences, avatars, voice config, D2 autonomy & local group tasks Slice (<= 150 lines).
+// Client-side UI preferences, avatars, voice config & D2 autonomy Slice (<= 130 lines).
 import type { AutonomyTier } from '@hexagon/protocol-ts'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import { sanitizeCustomAvatarMap, sanitizeCustomAvatarMeta } from '@/lib/customAvatars'
@@ -6,7 +6,6 @@ import { readW3Storage, writeW3Storage } from './storage'
 import type {
   EnginesSubTab,
   EnginesViewMode,
-  LocalGroupTask,
   SessionSortMode,
   UiPrefsSlice,
   VoiceConfig,
@@ -39,7 +38,6 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
       hotwords: '',
       aiPolishEnabled: false,
     }),
-    localGroupTasks: readW3Storage<LocalGroupTask[]>('localGroupTasks', []),
     recentMentionIds: readW3Storage<string[]>('recentMentionIds', []),
     nativePromptPendingCount: 0,
 
@@ -109,45 +107,6 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
         const next = { ...s.voiceConfig, ...patch }
         writeW3Storage('voiceConfig', next)
         return { voiceConfig: next } as Partial<T>
-      })
-    },
-
-    addLocalGroupTask: (sessionId, title, summary, assigneeBotId) => {
-      const task: LocalGroupTask = {
-        id: `local-task-${Date.now()}`,
-        sessionId,
-        title: title.trim(),
-        status: 'planned',
-        assigneeBotId,
-        summary: summary.trim(),
-        createdAtMs: Date.now(),
-        comments: [],
-      }
-      set((s) => {
-        const next = [task, ...s.localGroupTasks]
-        writeW3Storage('localGroupTasks', next)
-        return { localGroupTasks: next } as Partial<T>
-      })
-    },
-
-    updateLocalGroupTaskStatus: (taskId, status) => {
-      set((s) => {
-        const next = s.localGroupTasks.map((tk) => (tk.id === taskId ? { ...tk, status } : tk))
-        writeW3Storage('localGroupTasks', next)
-        return { localGroupTasks: next } as Partial<T>
-      })
-    },
-
-    addLocalGroupTaskComment: (taskId, author, text) => {
-      if (!text.trim()) return
-      set((s) => {
-        const next = s.localGroupTasks.map((tk) =>
-          tk.id === taskId
-            ? { ...tk, comments: [...tk.comments, { id: `cmt-${Date.now()}`, author, text: text.trim(), createdAtMs: Date.now() }] }
-            : tk,
-        )
-        writeW3Storage('localGroupTasks', next)
-        return { localGroupTasks: next } as Partial<T>
       })
     },
 

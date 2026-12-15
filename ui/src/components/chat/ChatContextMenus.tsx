@@ -3,7 +3,7 @@
 // NEVER attaches to approval buttons.
 import { useRef, useState, type HTMLAttributes, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Copy, FileCode2, MessageSquarePlus, MessageSquareQuote, Reply } from 'lucide-react'
+import { Copy, FileCode2, GitBranch, MessageSquarePlus, MessageSquareQuote, Pencil, Reply } from 'lucide-react'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -115,10 +115,24 @@ export interface MessageContextMenuProps extends HTMLAttributes<HTMLDivElement> 
   messageKey: string
   body: string
   onQuickReply: (selectedText?: string | null) => void
+  onEditAndRegenerate?: () => void
+  editDisabled?: boolean
+  onForkFromHere?: () => void
+  forkDisabled?: boolean
   children: ReactNode
 }
 
-export function MessageContextMenu({ messageKey, body, onQuickReply, children, ...rest }: MessageContextMenuProps) {
+export function MessageContextMenu({
+  messageKey,
+  body,
+  onQuickReply,
+  onEditAndRegenerate,
+  editDisabled,
+  onForkFromHere,
+  forkDisabled,
+  children,
+  ...rest
+}: MessageContextMenuProps) {
   const { t } = useTranslation()
   const insertComposerText = useAppStore((s) => s.insertComposerText)
   const snapshot = useRef<{ text: string | null; at: number } | null>(null)
@@ -200,6 +214,33 @@ export function MessageContextMenu({ messageKey, body, onQuickReply, children, .
             >
               {t(hasSelection ? 'ctx.quoteSelection' : 'ctx.quoteToComposer')}
             </ContextMenuItem>
+            {(onEditAndRegenerate || onForkFromHere) && <ContextMenuSeparator />}
+            {onEditAndRegenerate && (
+              <ContextMenuItem
+                data-ctx-item="editAndRegenerate"
+                disabled={editDisabled}
+                icon={<Pencil className="size-3.5 text-ink-3" />}
+                onSelect={() => {
+                  skipRestore.current = true
+                  onEditAndRegenerate()
+                }}
+              >
+                {t('chat.editAndRegenerate')}
+              </ContextMenuItem>
+            )}
+            {onForkFromHere && (
+              <ContextMenuItem
+                data-ctx-item="forkFromHere"
+                disabled={forkDisabled}
+                icon={<GitBranch className="size-3.5 text-ink-3" />}
+                onSelect={() => {
+                  skipRestore.current = true
+                  onForkFromHere()
+                }}
+              >
+                {t('chat.forkFromHere')}
+              </ContextMenuItem>
+            )}
           </>
         )}
       </ContextMenuContent>

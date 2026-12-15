@@ -536,6 +536,8 @@ export function ChatComposer(props: ChatComposerProps) {
           <div className="flex shrink-0 items-center gap-1">
             {sessionId && (
               <ContextRingTrigger
+                sessionId={sessionId}
+                workspaceKey={workspace.kind !== 'unbound' ? workspace.scope_id : 'unbound'}
                 usage={contextUsage}
                 onCompact={(hint) => compactSessionContext(sessionId, hint)}
                 onSetPolicy={(thresholdPct) => setContextPolicy(sessionId, thresholdPct)}

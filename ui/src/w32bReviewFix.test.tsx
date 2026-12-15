@@ -265,7 +265,7 @@ describe('W32B Round-1 Review Fixes (B1-B5 + N1-N3)', () => {
     expect(useAppStore.getState().nativePromptPendingCount).toBe(0)
     expect(useAppStore.getState().rejectedAttachmentsBySession).toEqual({})
     expect(useAppStore.getState().splitLayout).toBe('1x1')
-    expect(useAppStore.getState().splitPaneSessionIds).toEqual([null])
+    expect(useAppStore.getState().splitPaneSessionIds).toEqual([])
     expect(useAppStore.getState().focusedPaneIndex).toBe(0)
 
     // N3: approved_session displays waitingSystemConfirm even when requires_host_approval_receipt === false
