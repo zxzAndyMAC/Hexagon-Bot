@@ -196,11 +196,14 @@ fn dispatch(
         tx.commit()?;
         if let Some(mut ledger) = ledger {
             let tx = db.transaction_with_behavior(Immediate)?;
-            ledger.apply(&tx, undo).map_err(|err| match err {
+            let rejection = ledger.apply(&tx, undo).map_err(|err| match err {
                 Error::Database(_) => Error::OutcomeUnknown,
                 other => other,
             })?;
             tx.commit().map_err(|_| Error::OutcomeUnknown)?;
+            if let Some(error) = rejection {
+                return Err(error);
+            }
         }
         Ok(ack)
     })
@@ -399,7 +402,7 @@ impl TurnCheckpointLedger {
         }
         Ok(())
     }
-    fn apply(&mut self, db: &Connection, undo: bool) -> Result<()> {
+    fn apply(&mut self, db: &Connection, undo: bool) -> Result<Option<Error>> {
         self.root.check(db)?;
         idle(db, &self.root.session)?;
 
@@ -409,23 +412,58 @@ impl TurnCheckpointLedger {
             |r| r.get(0),
         )?;
         require(count as usize == self.edits.len())?;
+        #[cfg(test)]
+        interrupted::at(&self.root, 0)?;
+        for (e, lock) in self.edits.iter().zip(&mut self.locks) {
+            if let Err(error) = self.root.recheck(&e.path, lock) {
+                return self.reject(db, undo, 0, error);
+            }
+        }
         for (i, e) in self.edits.iter().enumerate() {
             let next = if undo { &e.before } else { &e.after };
             if let Err(error) = self.root.replace(&e.path, next, Some(&mut self.locks[i])) {
-                for (done, lock) in self.edits[..i].iter().zip(&mut self.locks).rev() {
-                    let prior = if undo { &done.after } else { &done.before };
-                    self.root
-                        .replace(&done.path, prior, Some(lock))
-                        .map_err(|_| Error::OutcomeUnknown)?;
-                }
-                return Err(error);
+                return self.reject(db, undo, i, error);
             }
+            #[cfg(test)]
+            interrupted::at(&self.root, i + 1)?;
         }
         for e in &self.edits {
             require(EditPublication::get(db, &e.action)?.after == self.root.current(&e.path)?)?;
             e.record(db, &self.turn, undo, !undo)?;
         }
-        Ok(())
+        Ok(None)
+    }
+    // Commit the verified compensation before returning the original conflict to the caller.
+    fn reject(
+        &mut self,
+        db: &Connection,
+        undo: bool,
+        published: usize,
+        error: Error,
+    ) -> Result<Option<Error>> {
+        if matches!(error, Error::OutcomeUnknown) {
+            return Err(error);
+        }
+        for (done, lock) in self.edits[..published].iter().zip(&mut self.locks).rev() {
+            let prior = if undo { &done.after } else { &done.before };
+            self.root
+                .replace(&done.path, prior, Some(lock))
+                .and_then(|()| self.root.recheck(&done.path, lock))
+                .map_err(|_| Error::OutcomeUnknown)?;
+        }
+        for (e, lock) in self.edits.iter().zip(&self.locks) {
+            if undo {
+                // Only a pinned original or our own compensation can restore a rollback receipt.
+                EditPublication {
+                    action: e.action,
+                    before: EditPublication::get(db, &e.action)?.after,
+                    after: lock.version(),
+                }
+                .save(db)?;
+            }
+            e.record(db, &self.turn, undo, undo)?;
+        }
+        Ok(Some(error))
     }
     fn snapshot(&self, available: bool) -> Result<TurnDiffSnapshot> {
         let files = self
@@ -618,3 +656,6 @@ pub(super) fn revert(k: &Kernel, s: &Session, id: SessionId, turn: TurnId) -> Re
         Ok((ack, Some(ledger)))
     })
 }
+
+#[cfg(test)]
+mod interrupted;

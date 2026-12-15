@@ -192,6 +192,24 @@ pub(super) fn refresh(db: &Connection, a: &Active) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn revalidate_efforts(
+    db: &Connection,
+    routes: &[std::sync::Arc<providers::Route>],
+) -> Result<()> {
+    for c in Choice::all(db)? {
+        if c.effort.is_some()
+            && routes
+                .iter()
+                .any(|r| r.id == c.backend && r.effort(c.effort.as_deref()).is_err())
+        {
+            Choice::remove(db, &c.id)?;
+            if ModelChoiceSnapshot::find(db, &c.id)?.is_some() {
+                ModelChoiceSnapshot::remove(db, &c.id)?;
+            }
+        }
+    }
+    Ok(())
+}
 pub(super) fn revoke(db: &Connection, backend: &BackendId) -> Result<()> {
     for c in Choice::all(db)? {
         if c.backend == *backend {

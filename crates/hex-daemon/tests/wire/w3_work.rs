@@ -989,7 +989,7 @@ fn interrupted_case(undo: bool, drift: bool, interrupt_first: bool) -> Test {
         let trigger = if undo { "UPDATE OF state" } else { "INSERT" };
         let state = if undo { "reverting" } else { "reserved" };
         db.execute_batch(&format!("CREATE TRIGGER hold AFTER {trigger} ON w3_edits WHEN new.state='{state}' BEGIN UPDATE w3_edits SET state='hold' WHERE action=new.action; END;"))?;
-        assert!(c.call(op.clone())?.is_err());
+        assert_eq!(c.call(op.clone())?, Err(ErrorCode::Conflict));
         d.stop()?;
         let prior = if undo { "after" } else { "before" };
         assert_eq!(fs::read_to_string(&path)?, prior);
@@ -1013,8 +1013,15 @@ fn interrupted_case(undo: bool, drift: bool, interrupt_first: bool) -> Test {
             session_id: id,
             turn_id: Some(turn),
         };
-        assert!(!matches!(c.ask(q)?,Ok(R::TurnDiff{diff}) if diff.checkpoint_available));
-        assert!(c.call(revert)?.is_err());
+        assert_eq!(c.ask(q)?, Err(ErrorCode::Conflict));
+        assert_eq!(c.call(revert)?, Err(ErrorCode::UnknownSideEffectInFlight));
+        let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+        let n:u32=db.query_row("SELECT count(*) FROM effects e JOIN w3_edits w ON e.id=w.action WHERE e.status='Committed'",[],|r|r.get(0))?;
+        assert_eq!(n, u32::from(undo));
+        assert_eq!(
+            db.query_row("SELECT state FROM w3_edits", [], |r| r.get::<_, String>(0))?,
+            state
+        );
         assert_eq!(fs::read_to_string(&path)?, "after");
         return d.stop();
     }

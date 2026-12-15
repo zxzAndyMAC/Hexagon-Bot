@@ -115,7 +115,7 @@ impl Drop for Staged {
 }
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct Version(u64, u64, i64, i64, Option<std::time::SystemTime>);
-fn version(meta: &std::fs::Metadata) -> Version {
+pub(super) fn version(meta: &std::fs::Metadata) -> Version {
     Version(
         meta.dev(),
         meta.ino(),
@@ -125,6 +125,25 @@ fn version(meta: &std::fs::Metadata) -> Version {
     )
 }
 impl Locked {
+    fn check(&mut self, parent: &File, target: &str) -> Result<()> {
+        let meta = &self.meta;
+        // flock is advisory. Re-read the pinned inode and check the live name last.
+        self.file.rewind()?;
+        require(contents(&self.file).is_ok_and(|v| sha(&v) == self.digest))?;
+        let checked = self.file.metadata()?;
+        let live =
+            fstatat(parent, target, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Stale)?;
+        require(
+            live.st_ino == meta.ino()
+                && live.st_dev as u64 == meta.dev()
+                && live.st_nlink == 1
+                && checked.ctime() == meta.ctime()
+                && checked.ctime_nsec() == meta.ctime_nsec()
+                && checked.mtime() == meta.mtime()
+                && checked.mtime_nsec() == meta.mtime_nsec(),
+        )
+    }
+
     pub fn version(&self) -> Version {
         version(&self.meta)
     }
@@ -366,6 +385,15 @@ impl Root {
         let file = open(&dir, name, OFlag::O_RDONLY)?;
         Ok(version(&file.metadata()?))
     }
+    pub fn recheck(&self, path: &str, lock: &mut Locked) -> Result<()> {
+        let (parent, target) = self.parent(path).map_err(|_| Error::Stale)?;
+        if let Some(stage) = &lock.staged {
+            let staged = stage.dir.metadata()?;
+            let current = parent.metadata()?;
+            require(staged.dev() == current.dev() && staged.ino() == current.ino())?;
+        }
+        lock.check(&parent, target)
+    }
     pub fn replace(&self, path: &str, text: &str, mut expected: Option<&mut Locked>) -> Result<()> {
         let mut pending = match expected.as_mut().and_then(|old| old.staged.take()) {
             Some(pending) => pending,
@@ -392,23 +420,8 @@ impl Root {
                 && entry.st_dev as u64 == staged.dev(),
         )?;
         if let Some(old) = expected {
-            let meta = &old.meta;
             let replacement = file.try_clone()?;
-            // flock is advisory. Re-read the pinned inode and check the live name last.
-            old.file.rewind()?;
-            require(contents(&old.file).is_ok_and(|v| sha(&v) == old.digest))?;
-            let checked = old.file.metadata()?;
-            let live =
-                fstatat(&parent, target, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Stale)?;
-            require(
-                live.st_ino == meta.ino()
-                    && live.st_dev as u64 == meta.dev()
-                    && live.st_nlink == 1
-                    && checked.ctime() == meta.ctime()
-                    && checked.ctime_nsec() == meta.ctime_nsec()
-                    && checked.mtime() == meta.mtime()
-                    && checked.mtime_nsec() == meta.mtime_nsec(),
-            )?;
+            old.check(&parent, target)?;
             // shortcut: renameat has no digest condition. Replace when a safe conditional syscall is available.
             renameat(dir, temp.as_str(), &parent, target).map_err(|_| Error::Stale)?;
             temp.clear();

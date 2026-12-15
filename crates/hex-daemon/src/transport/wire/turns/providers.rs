@@ -171,15 +171,7 @@ impl Providers {
         let providers = self.clone();
         store.db.write(move |db| {
             if providers.dynamic() {
-                for choice in Choice::all(db)? {
-                    if choice.effort.is_some()
-                        && providers
-                            .route(&choice.backend)
-                            .is_some_and(|r| r.effort(choice.effort.as_deref()).is_err())
-                    {
-                        selection::revoke(db, &choice.backend)?;
-                    }
-                }
+                selection::revalidate_efforts(db, &providers.all())?;
             }
             for r in providers.all() {
                 let name = format!("live/{}", r.id);
@@ -642,7 +634,7 @@ impl Providers {
                 {
                     *new = old.clone();
                 } else if old.spec() != new.spec() {
-                    selection::revoke(&tx, &old.id)?;
+                    selection::revalidate_efforts(&tx, std::slice::from_ref(new))?;
                 }
             } else {
                 selection::revoke(&tx, &old.id)?;

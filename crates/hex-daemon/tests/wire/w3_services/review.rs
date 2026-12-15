@@ -760,3 +760,110 @@ fn catalog_growth_cannot_extend_the_billing_model_set() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn lost_effort_proof_only_invalidates_its_own_session() -> Test {
+    use hex_agent::{Api, ConfirmedEffort, EffortLevel, EffortSupport};
+    for restart in [false, true] {
+        let h = home()?;
+        let d = Daemon::launch(h.path(), false)?;
+        let mut p = d.client()?;
+        let first = TcpListener::bind("127.0.0.1:0")?;
+        let second = TcpListener::bind("127.0.0.1:0")?;
+        first.set_nonblocking(true)?;
+        second.set_nonblocking(true)?;
+        enroll(&mut p, &first)?;
+        let v = enroll(&mut p, &second)?;
+        let ids = backends(&mut p)?;
+        let a = live::configure(
+            &mut p,
+            &ids.iter()
+                .map(|id| serde_json::json!({"id":id,"model":"lab-chat"}))
+                .collect::<Vec<_>>(),
+        )?;
+        let b = p.direct()?;
+        let bot = p.bots()?.remove(0).bot_id;
+        let rev = p.chains()?.remove(0).updated_at_ms;
+        d.stop()?;
+        let run = h.path().join(".hexagon/v2/run");
+        let mut host = wave::Host::start(
+            &run,
+            hex_daemon::transport::HostServices::default().with_service_effort(
+                v.id.clone(),
+                v.rev,
+                ConfirmedEffort {
+                    api: Api::OpenAiChat,
+                    model: "lab-chat".into(),
+                    support: EffortSupport::Levels(vec![EffortLevel::High]),
+                },
+            ),
+        )?;
+        let mut p = host.client()?;
+        for (s, effort) in [(&a, Some("high".into())), (&b, None)] {
+            p.cmd(C::SelectTurnModel {
+                session_id: s.clone(),
+                bot_id: bot.clone(),
+                backend_id: ids[1].clone(),
+                model_id: "lab-chat".into(),
+                effort,
+                policy: MidTurnSwitchPolicy::NextTurnOnly,
+                expected_rev: rev,
+            })?;
+        }
+        let selection = |p: &mut Peer, s: &SessionId| -> Test<Option<ResolvedModelSelection>> {
+            let R::AgentOptions { options } = p.query(Q::ListAgentOptions {
+                session_id: Some(s.clone()),
+                bot_id: bot.clone(),
+            })?
+            else {
+                return Err("options".into());
+            };
+            Ok(options.active_selection)
+        };
+        let saved = selection(&mut p, &b)?.ok_or("default")?;
+        assert_eq!(saved.next_turn_backend_id, ids[1]);
+        assert_eq!(
+            selection(&mut p, &a)?
+                .ok_or("high")?
+                .next_turn_effort
+                .as_deref(),
+            Some("high")
+        );
+        if restart {
+            host.stop()?;
+            host = wave::Host::start(&run, Default::default())?;
+            p = host.client()?;
+        } else {
+            refresh_catalog(&mut p, &second, &v.id, false)?;
+        }
+        assert_eq!(selection(&mut p, &a)?, None);
+        assert_eq!(selection(&mut p, &b)?.as_ref(), Some(&saved));
+        let mut snap = host.client()?;
+        snap.sub(
+            "kept",
+            StreamTopic::ModelSelection {
+                session_id: b.clone(),
+            },
+            None,
+        )?;
+        assert!(
+            matches!(snap.event("kept",1)?,StreamPayload::ModelSelectionResolved{selection,..} if *selection==saved)
+        );
+        for (s, listener) in [(&b, &second), (&a, &first)] {
+            let mut sub = host.client()?;
+            sub.sub("msg", timeline(s), None)?;
+            p.chat(s, "send")?;
+            let (mut io, body) = local_body(listener)?;
+            assert!(!body.contains("reasoning_effort"));
+            live::headers(&mut io)?;
+            live::delta(&mut io, serde_json::json!({"content":"ok"}))?;
+            live::done(&mut io)?;
+            assert!(matches!(
+                sub.turn("msg", 1)?.last(),
+                Some(StreamDeltaEvent::TurnCompleted { .. })
+            ));
+        }
+        host.stop()?;
+    }
+    Ok(())
+}
