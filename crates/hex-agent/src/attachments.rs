@@ -151,50 +151,116 @@ impl Media {
         if self.text.is_empty() && self.images.is_empty() {
             return Ok(FRAME);
         }
-        let responses = api == Api::OpenAiResponses;
-        let field = if responses {
-            &mut req.body["input"]
-        } else {
-            &mut req.body["messages"][0]["content"]
-        };
-        let Value::String(mut prompt) = field.take() else {
-            return Err(AgentError::InvalidFrame);
-        };
-        self.append_text(&mut prompt)?;
-        let kind = if responses { "input_text" } else { "text" };
-        let mut text = json!({"type":kind});
-        text["text"] = Value::String(prompt);
-        let mut content = vec![text];
-        for (mime, bytes) in self.images {
-            let mut block = match api {
-                Api::OpenAiChat => json!({"type":"image_url","image_url":{}}),
-                Api::OpenAiResponses => json!({"type":"input_image"}),
-                Api::AnthropicMessages => {
-                    json!({"type":"image","source":{"type":"base64","media_type":mime}})
+        // W32B2 §3.2: Attach media to the trailing L3 `role == "user"` entry rather than
+        // hardcoding index 0 so system prompts and cached L2 history remain byte-identical.
+        if api == Api::OpenAiResponses {
+            let input = req.body.get_mut("input").ok_or(AgentError::InvalidFrame)?;
+            match input {
+                Value::String(existing) => {
+                    let mut prompt = std::mem::take(existing);
+                    self.append_text(&mut prompt)?;
+                    let mut text = json!({"type": "input_text"});
+                    text["text"] = Value::String(prompt);
+                    let mut content = vec![text];
+                    content.extend(build_image_blocks(api, self.images));
+                    *input = json!([{"role": "user", "content": content}]);
                 }
-            };
-            let data = match api {
-                Api::OpenAiChat => &mut block["image_url"]["url"],
-                Api::OpenAiResponses => &mut block["image_url"],
-                Api::AnthropicMessages => &mut block["source"]["data"],
-            };
-            let prefix = if api == Api::AnthropicMessages {
-                String::new()
-            } else {
-                format!("data:{mime};base64,")
-            };
-            *data = Value::String(base64(prefix, &bytes));
-            content.push(block);
+                Value::Array(items) => {
+                    let user_msg = items
+                        .iter_mut()
+                        .rev()
+                        .find(|m| m["role"] == "user")
+                        .ok_or(AgentError::InvalidFrame)?;
+                    let content_field = user_msg
+                        .get_mut("content")
+                        .ok_or(AgentError::InvalidFrame)?;
+                    self.encode_user_content(api, content_field)?;
+                }
+                _ => return Err(AgentError::InvalidFrame),
+            }
+            return Ok(MEDIA_BODY);
         }
-        let target = if responses {
-            *field = json!([{"role":"user"}]);
-            &mut field[0]["content"]
-        } else {
-            field
-        };
-        *target = Value::Array(content);
+        let messages = req
+            .body
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .ok_or(AgentError::InvalidFrame)?;
+        let user_msg = messages
+            .iter_mut()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .ok_or(AgentError::InvalidFrame)?;
+        let content_field = user_msg
+            .get_mut("content")
+            .ok_or(AgentError::InvalidFrame)?;
+        self.encode_user_content(api, content_field)?;
         Ok(MEDIA_BODY)
     }
+
+    fn encode_user_content(self, api: Api, content_field: &mut Value) -> Result<()> {
+        let kind = if api == Api::OpenAiResponses {
+            "input_text"
+        } else {
+            "text"
+        };
+        match content_field {
+            Value::String(existing) => {
+                let mut prompt = std::mem::take(existing);
+                self.append_text(&mut prompt)?;
+                let mut text = json!({"type": kind});
+                text["text"] = Value::String(prompt);
+                let mut content = vec![text];
+                content.extend(build_image_blocks(api, self.images));
+                *content_field = Value::Array(content);
+                Ok(())
+            }
+            Value::Array(blocks) => {
+                if !self.text.is_empty() {
+                    let existing_text_bytes: usize = blocks
+                        .iter()
+                        .filter_map(|b| b["text"].as_str().map(str::len))
+                        .sum();
+                    let mut attachment_text = String::new();
+                    self.append_text(&mut attachment_text)?;
+                    if existing_text_bytes.saturating_add(attachment_text.len()) > FRAME {
+                        return Err(TooLarge);
+                    }
+                    let mut text_block = json!({"type": kind});
+                    text_block["text"] = Value::String(attachment_text);
+                    blocks.push(text_block);
+                }
+                blocks.extend(build_image_blocks(api, self.images));
+                Ok(())
+            }
+            _ => Err(AgentError::InvalidFrame),
+        }
+    }
+}
+
+fn build_image_blocks(api: Api, images: Vec<(String, Vec<u8>)>) -> Vec<Value> {
+    let mut blocks = Vec::with_capacity(images.len());
+    for (mime, bytes) in images {
+        let mut block = match api {
+            Api::OpenAiChat => json!({"type": "image_url", "image_url": {}}),
+            Api::OpenAiResponses => json!({"type": "input_image"}),
+            Api::AnthropicMessages => {
+                json!({"type": "image", "source": {"type": "base64", "media_type": mime}})
+            }
+        };
+        let data = match api {
+            Api::OpenAiChat => &mut block["image_url"]["url"],
+            Api::OpenAiResponses => &mut block["image_url"],
+            Api::AnthropicMessages => &mut block["source"]["data"],
+        };
+        let prefix = if api == Api::AnthropicMessages {
+            String::new()
+        } else {
+            format!("data:{mime};base64,")
+        };
+        *data = Value::String(base64(prefix, &bytes));
+        blocks.push(block);
+    }
+    blocks
 }
 
 fn check_text(s: &str, guard: &SecretRedactor) -> Result<()> {
@@ -309,3 +375,7 @@ fn folder(entries: Vec<String>, truncated: bool, guard: &SecretRedactor) -> Resu
     }
     Ok(json!({"type":"folder_manifest","entries":entries,"truncated":truncated}))
 }
+
+#[cfg(test)]
+#[path = "attachments_tests.rs"]
+mod tests;

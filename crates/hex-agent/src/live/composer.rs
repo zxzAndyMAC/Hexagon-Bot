@@ -138,8 +138,9 @@ impl DraftBuffer {
         }
         let proposal: DraftProposal =
             serde_json::from_str(&self.text).map_err(|_| AgentError::InvalidFrame)?;
-        let field = |s: &str| safe(s) && crate::draft::clean(s);
-        let name = |s: &str| s.len() <= 128 && field(s);
+        let field = |s: &str| safe(s) && crate::draft::clean_conversation_text(s, redactor);
+        let name =
+            |s: &str| s.len() <= 128 && safe(s) && crate::draft::clean_metadata_field(s, redactor);
         let valid = match kind {
             DraftKind::Bot => proposal.members.len() == 1 && proposal.title.is_none(),
             DraftKind::Group => {

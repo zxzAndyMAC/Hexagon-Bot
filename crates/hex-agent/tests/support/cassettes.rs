@@ -322,20 +322,42 @@ fn structured_outputs_reject_excess_authority_and_noise() -> Check {
             task: 1,
             id: 3,
             role: EvidenceRole::Success,
-            fact: "secret_marker".into(),
+            // W32B2 §3.1: Tier-1 delegates secret detection to SecretRedactor; bare identifier
+            // `secret_marker` is benign code text, whereas a credential assignment is blocked.
+            fact: "api_key=secret_marker".into(),
         },
     ];
     assert!(MemoryDistiller::extract(&mut inference, "p", &ev, 100)?.is_empty());
+    // W32B2 §3.1: Conversation text (Tier-1 `decisions`) blocks real secrets, URL credentials,
+    // and terminal escape sequences while allowing plain URLs and env assignments; structured
+    // metadata slots (Tier-2 `reply_slot`) still block URLs, env dumps, and home paths.
     for secret in [
         "API_KEY=fixture",
         "\x1b[2J",
-        "https://example.invalid",
-        "Bearer fake",
-        "PATH=/bin",
+        "https://admin:hunter2@example.invalid/prod",
+        "Bearer synthetic_token_1234",
+        "sk-ant-api03-xxxxxxxxxxxxxxxx",
     ] {
         let mut data = capsule(spec("A", 0).fence.token);
         data.goal = "x".into();
         data.decisions = vec![secret.into()];
+        assert_eq!(
+            render(
+                &HandoffCapsule::build(data),
+                &hex_core::SecretRedactor::new()
+            ),
+            Err(AgentError::Denied)
+        );
+    }
+    for metadata_noise in [
+        "https://example.invalid",
+        "PATH=/bin",
+        "/Users/alice",
+        "data:text/plain,hi",
+    ] {
+        let mut data = capsule(spec("A", 0).fence.token);
+        data.goal = "x".into();
+        data.reply_slot = metadata_noise.into();
         assert_eq!(
             render(
                 &HandoffCapsule::build(data),

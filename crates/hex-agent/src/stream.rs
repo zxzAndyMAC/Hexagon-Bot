@@ -26,6 +26,7 @@ pub(crate) struct ApiStream {
     stop: Stop,
     response: Option<String>,
     sequence: Option<u64>,
+    anthropic_start_usage_seen: bool,
 }
 impl ApiStream {
     pub fn new(api: Api, tools: &[ToolDefinition]) -> Self {
@@ -46,6 +47,7 @@ impl ApiStream {
             stop: Stop::Completed,
             response: None,
             sequence: None,
+            anthropic_start_usage_seen: false,
         }
     }
     fn provider(&self) -> Provider {
@@ -333,10 +335,19 @@ impl ApiStream {
                 };
                 out.push(Terminal(stop))
             }
-            (Api::AnthropicMessages, "message_start") => out.push(usage(
-                &v["message"]["usage"],
-                hex_core::CounterBasis::Cumulative,
-            )),
+            (Api::AnthropicMessages, "message_start") => {
+                // W32B2 §3.2: Emit `Cumulative` usage from `message_start` at most once per
+                // stream. Duplicate/mutated `message_start` frames carrying `cache_*` buckets
+                // would trip `UsageProjector::UnsupportedCorrection`; subsequent bucket updates
+                // must arrive on `message_delta` (`CounterBasis::Final`).
+                if !self.anthropic_start_usage_seen && v["message"]["usage"].is_object() {
+                    self.anthropic_start_usage_seen = true;
+                    out.push(usage(
+                        &v["message"]["usage"],
+                        hex_core::CounterBasis::Cumulative,
+                    ));
+                }
+            }
             (Api::AnthropicMessages, "content_block_start") => {
                 let b = &v["content_block"];
                 if b["type"] == "tool_use" {

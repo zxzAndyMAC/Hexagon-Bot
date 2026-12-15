@@ -97,7 +97,7 @@ impl CliVersion {
             }
             (Self::GeminiStreamV1, "result") => {
                 if v["stats"].is_object() {
-                    out.push(usage(&v["stats"], hex_core::CounterBasis::Final))
+                    out.push(gemini_cli_usage(&v["stats"], hex_core::CounterBasis::Final))
                 }
                 out.push(if v["status"] == "success" {
                     Terminal(Stop::Completed)
@@ -110,6 +110,22 @@ impl CliVersion {
         }
         Ok(out)
     }
+}
+
+fn gemini_cli_usage(stats: &Value, basis: hex_core::CounterBasis) -> Payload {
+    let mut payload = usage(stats, basis);
+    if let Payload::Usage { counts, .. } = &mut payload
+        && counts.cache_read.is_none()
+        && let Some(cached) = stats["cached"]
+            .as_u64()
+            .or_else(|| stats["cached_tokens"].as_u64())
+            .or_else(|| stats["cachedContentTokenCount"].as_u64())
+            .or_else(|| stats["cached_content_token_count"].as_u64())
+    {
+        counts.cache_read = Some(cached);
+        counts.cache_read_included_in_input = true;
+    }
+    payload
 }
 
 impl Harness {

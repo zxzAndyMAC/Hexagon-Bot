@@ -6,66 +6,92 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 
-pub(crate) fn clean(s: &str) -> bool {
-    if SecretRedactor::new().inspect(s).is_err() {
+/// Maximum byte length of a single structured metadata field (slot/name/role/scope/cost_hint).
+/// Prevents prompt-injection payloads or raw blobs from being stuffed into metadata slots.
+const METADATA_FIELD_MAX_BYTES: usize = 256;
+
+/// Tier-1 conversation text hygiene check (W32B2 §3.1 / Unhobbling U4).
+///
+/// Used for all conversation and prompt bodies (`render()`, `StructuredPrompt` L0/L1/L2/L3).
+/// Fail-closed asymmetry: false negatives leak secrets or terminal escape sequences; false
+/// positives hobble normal coding discussions (URLs, env vars, `password_hash`, paths).
+/// Delegates secret detection to `SecretRedactor` (patterns + high-entropy + canaries) while
+/// rejecting empty/blank text and illegal control characters (`\0`, `\x1b`, non-TAB/CR/LF controls).
+pub fn clean_conversation_text(text: &str, redactor: &SecretRedactor) -> bool {
+    if text.trim().is_empty() {
         return false;
     }
-    let lower = s.to_ascii_lowercase();
-    !s.split_whitespace().any(|w| {
-        w.split_once('=').is_some_and(|(key, _)| {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return false;
+    }
+    redactor.inspect(text).is_ok()
+}
+
+/// Tier-2 structured metadata field hygiene check (W32B2 §3.1).
+///
+/// Used strictly for structured metadata slots (`HandoffCapsule.reply_slot`,
+/// `BotComposeWithAi` name/role/slots/cost_hint, `MemoryDistiller` scope).
+/// Enforces Tier-1 plus rejects URLs, data URIs, single-line `UPPER_SNAKE=` env dumps,
+/// host user home paths, newlines, and oversized metadata values.
+pub fn clean_metadata_field(text: &str, redactor: &SecretRedactor) -> bool {
+    if text.len() > METADATA_FIELD_MAX_BYTES || !clean_conversation_text(text, redactor) {
+        return false;
+    }
+    if text.contains(['\n', '\r']) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if ["://", "data:text/", "/users/", "/home/", "c:\\users\\"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+    !text.split_whitespace().any(|word| {
+        word.split_once('=').is_some_and(|(key, _)| {
             !key.is_empty()
                 && key
                     .bytes()
-                    .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit())
+                    .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
+                && key.bytes().any(|b| b.is_ascii_uppercase())
         })
-    }) && !s.trim().is_empty()
-        && !s.contains(['\0', '\x1b'])
-        && ![
-            "://",
-            "data:text/",
-            "token:",
-            "access_token",
-            "api_key",
-            "apikey",
-            "credential",
-            "bearer ",
-            "sk-",
-            "api-key",
-            "password",
-            "token=",
-            "secret",
-            "private key",
-            "authorization:",
-            "path=",
-            "/users/",
-            "/home/",
-        ]
-        .iter()
-        .any(|m| lower.contains(m))
+    })
 }
-/// Render an allowlist only. Native payload bytes, process state and raw paths
-/// are never projected into a prompt. Verify even fields we do not render.
-pub fn render(c: &HandoffCapsule, redactor: &SecretRedactor) -> Result<String> {
+
+/// Shared fail-closed verification for `HandoffCapsule` (used by `render` and `from_capsule`).
+pub(crate) fn validate_capsule(c: &HandoffCapsule, redactor: &SecretRedactor) -> Result<()> {
     if !c.pending_effects.is_empty() {
         return Err(AgentError::UnknownWrite);
     }
     hex_core::verify_capsule(Some(c), redactor).map_err(|_| Denied)?;
     let identity = &c.identity_header;
-    if !clean(&c.goal)
+    if !clean_conversation_text(&c.goal, redactor)
+        || (!c.reply_slot.is_empty() && !clean_metadata_field(&c.reply_slot, redactor))
         || c.constraints
             .iter()
             .chain(&c.decisions)
             .chain(&identity.memory_snippets)
-            .chain([&identity.soul_markdown, &c.reply_slot, &c.timeline_digest])
+            .chain([&identity.soul_markdown, &c.timeline_digest])
             .chain(
                 c.completed_tool_receipts
                     .iter()
                     .flat_map(|r| [&r.action_slot, &r.tool_name, &r.summary]),
             )
-            .any(|s| !s.is_empty() && !clean(s))
+            .any(|s| !s.is_empty() && !clean_conversation_text(s, redactor))
     {
         return Err(Denied);
     }
+    Ok(())
+}
+
+/// Render an allowlist only. Native payload bytes, process state and raw paths
+/// are never projected into a prompt. Verify even fields we do not render.
+pub fn render(c: &HandoffCapsule, redactor: &SecretRedactor) -> Result<String> {
+    validate_capsule(c, redactor)?;
+    let identity = &c.identity_header;
     let receipts:Vec<_>=c.completed_tool_receipts.iter().map(|r|json!({
         "slot":r.action_slot,"tool":r.tool_name,"summary":r.summary,"digest":r.result_digest.to_string()
     })).collect();
@@ -159,22 +185,27 @@ impl BotComposeWithAi {
         ready: &[String],
         deadline_ms: u64,
     ) -> Result<DraftResponse> {
-        if !clean(goal) || ready.is_empty() || ready.iter().any(|s| !clean(s)) {
+        let redactor = SecretRedactor::new();
+        if !clean_conversation_text(goal, &redactor)
+            || ready.is_empty()
+            || ready.iter().any(|s| !clean_metadata_field(s, &redactor))
+        {
             return Err(Denied);
         }
         let response=host.infer(json!({"goal":goal,"ready_slots":ready,"format":{"version":1,"name":"string","color":"#RRGGBB","members":[{"name":"string","role":"string","soul":"string","slots":["ready slot"],"after":["earlier member"]}],"completion":"string","first":"member","visibility":"group","cost_hint":"string"}}),LIMIT,deadline_ms)?;
         Self::parse(&response, ready)
     }
     pub fn parse(raw: &str, ready: &[String]) -> Result<DraftResponse> {
-        if raw.len() > LIMIT || !clean(raw) {
+        let redactor = SecretRedactor::new();
+        if raw.len() > LIMIT || !clean_conversation_text(raw, &redactor) {
             return Err(Denied);
         }
         let d: DraftResponse = serde_json::from_str(raw).map_err(|_| InvalidFrame)?;
         if d.version != 1
             || !matches!(d.visibility.as_str(), "private" | "group")
-            || !clean(&d.name)
-            || !clean(&d.completion)
-            || !clean(&d.cost_hint)
+            || !clean_metadata_field(&d.name, &redactor)
+            || !clean_conversation_text(&d.completion, &redactor)
+            || !clean_metadata_field(&d.cost_hint, &redactor)
             || d.color.len() != 7
             || !d
                 .color
@@ -185,9 +216,9 @@ impl BotComposeWithAi {
         }
         let mut names = HashSet::new();
         for m in &d.members {
-            if !clean(&m.name)
-                || !clean(&m.role)
-                || !clean(&m.soul)
+            if !clean_metadata_field(&m.name, &redactor)
+                || !clean_metadata_field(&m.role, &redactor)
+                || !clean_conversation_text(&m.soul, &redactor)
                 || m.slots.is_empty()
                 || m.slots.iter().any(|s| !ready.contains(s))
                 || m.slots.iter().collect::<HashSet<_>>().len() != m.slots.len()
@@ -243,13 +274,14 @@ impl MemoryDistiller {
         evidence: &[Evidence],
         deadline_ms: u64,
     ) -> Result<Vec<MemoryCandidate>> {
-        if !clean(scope) {
+        let redactor = SecretRedactor::new();
+        if !clean_metadata_field(scope, &redactor) {
             return Err(Denied);
         }
         let safe: BTreeMap<_, _> = evidence
             .iter()
             .filter(|e| {
-                clean(&e.fact)
+                clean_conversation_text(&e.fact, &redactor)
                     && !matches!(e.role, EvidenceRole::ThirdParty | EvidenceRole::Unsupported)
             })
             .map(|e| (e.id, e))
@@ -266,8 +298,8 @@ impl MemoryDistiller {
         let mut seen = HashSet::new();
         items.retain(|m| {
             if m.scope != scope
-                || !clean(&m.claim)
-                || !clean(&m.conditions)
+                || !clean_conversation_text(&m.claim, &redactor)
+                || !clean_conversation_text(&m.conditions, &redactor)
                 || m.evidence_refs.iter().any(|id| !safe.contains_key(id))
             {
                 return false;
@@ -305,6 +337,7 @@ impl MemoryCandidate {
         confidence_bps: hex_core::BasisPoints,
     ) -> Result<hex_core::MemoryEntry> {
         use hex_core::{MemoryKind, MemoryScope, ProvenanceTrust};
+        let redactor = SecretRedactor::new();
         if self.scope != scope_ref
             || !provenance.verified
             || self.evidence_refs.is_empty()
@@ -314,8 +347,8 @@ impl MemoryCandidate {
                     .iter()
                     .map(u64::to_string)
                     .collect::<Vec<_>>()
-            || !clean(&self.claim)
-            || !clean(&self.conditions)
+            || !clean_conversation_text(&self.claim, &redactor)
+            || !clean_conversation_text(&self.conditions, &redactor)
         {
             return Err(Denied);
         }

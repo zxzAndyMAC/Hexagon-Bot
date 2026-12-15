@@ -705,11 +705,18 @@ pub(super) fn memory(g: &Value, events: &[&str]) -> Check<Value> {
                     "verified_fix" => EvidenceRole::VerifiedFix,
                     _ => EvidenceRole::ExplicitUser,
                 };
+                // W32B2 §3.1: Bare code identifiers (`secret_salt`, `secret_marker`) are allowed
+                // in Tier-1 text while real credential assignments remain blocked by SecretRedactor.
+                let fact = if *kind == "secret_marker" {
+                    "api_key=secret_marker".into()
+                } else {
+                    (*kind).into()
+                };
                 evidence.push(Evidence {
                     role,
                     task: 1,
                     id: evidence.len() as u64 + 1,
-                    fact: (*kind).into(),
+                    fact,
                 });
             }
             ["extract"] | ["replay"] => {
