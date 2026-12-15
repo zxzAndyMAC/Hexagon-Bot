@@ -190,10 +190,10 @@ fn prepare(
     });
     match result {
         Err(e) => {
-            k.drop_enrollment(s, &plan.challenge_id)?;
+            k.retire_enrollment(s, &plan.challenge_id);
             return Err(e);
         }
-        Ok(Some(old)) => k.drop_enrollment(s, &old.challenge_id)?,
+        Ok(Some(old)) => k.retire_enrollment(s, &old.challenge_id),
         Ok(None) => {}
     }
     Ok(A::ConnectorAuthPrepared { plan })
@@ -257,11 +257,14 @@ fn complete(
         Ok(A::ConnectorAuthCompleted { connector: c.view })
     });
     if result.is_err() {
-        k.erase_key(s, key)?;
+        k.discard_uncommitted(s, key);
     }
     result
 }
 
+pub(super) fn uses_key(db: &Connection, key: uuid::Uuid) -> Result<bool> {
+    Ok(Connector::all(db)?.iter().any(|c| c.vault_key == Some(key)))
+}
 fn disconnect(
     k: &Kernel,
     s: &Session,
@@ -282,10 +285,10 @@ fn disconnect(
         Ok((old, key))
     })?;
     if let Some(key) = key {
-        k.erase_key(s, key)?;
+        k.retire_key(s, key);
     }
     if let Some(plan) = old {
-        k.drop_enrollment(s, &plan.challenge_id)?;
+        k.retire_enrollment(s, &plan.challenge_id);
     }
     Ok(A::ConnectorDisconnected { connector_id })
 }

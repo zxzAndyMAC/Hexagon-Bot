@@ -316,9 +316,16 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[derive(Clone, Default)]
-struct TestStore(Arc<Mutex<Vec<Uuid>>>);
+struct TestStore(
+    Arc<Mutex<Vec<Uuid>>>,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
+);
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 impl hex_daemon::platform::SecretStore for TestStore {
     fn put(&self, key: Uuid, data: &[u8]) -> hex_daemon::Result<()> {
+        self.1.fetch_add(1, SeqCst);
         if data != b"synthetic" {
             return Err(hex_daemon::Error::Denied);
         }
@@ -329,9 +336,13 @@ impl hex_daemon::platform::SecretStore for TestStore {
         Ok(())
     }
     fn read(&self, _: Uuid) -> hex_daemon::Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.3.fetch_add(1, SeqCst);
         Err(hex_daemon::Error::Denied)
     }
     fn remove(&self, key: Uuid) -> hex_daemon::Result<()> {
+        if self.2.load(SeqCst) {
+            return Err(hex_daemon::Error::Denied);
+        }
         self.0
             .lock()
             .map_err(|_| hex_daemon::Error::Denied)?
@@ -348,11 +359,22 @@ impl VaultHost {
     pub(super) fn key_count(&self) -> Test<usize> {
         Ok(self.store.0.lock().map_err(|_| "poison")?.len())
     }
+    fn retry_cleanup(&self, count: usize) -> Test {
+        self.store.2.store(false, SeqCst);
+        let start = std::time::Instant::now();
+        while self.key_count()? != count && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(self.key_count()?, count);
+        Ok(())
+    }
     pub(super) fn start(home: &Path) -> Test<Self> {
+        Self::restart(home, TestStore::default())
+    }
+    fn restart(home: &Path, store: TestStore) -> Test<Self> {
         let root = home.join(".hexagon/v2/run");
         std::fs::create_dir_all(root.parent().ok_or("parent")?)?;
         let path = root.join("daemon.sock");
-        let store = TestStore::default();
         let backend = store.clone();
         let server = std::thread::spawn(move || {
             hex_daemon::transport::serve_with_store(&root, [42; 32], None, backend)
@@ -482,6 +504,7 @@ fn damaged_envelopes_burn_only_the_matching_challenge() -> Test {
     let d = VaultHost::start(h.path())?;
     let mut p = d.client()?;
     let epoch = p.epoch()?.get();
+    let other = challenge(&mut p)?;
     for n in 0..7 {
         let c = challenge(&mut p)?;
         let id = c.credential_receipt_id.as_str().parse()?;
@@ -500,6 +523,9 @@ fn damaged_envelopes_burn_only_the_matching_challenge() -> Test {
         assert!(deposit(&mut p, c.credential_receipt_id.as_str(), &c).is_err());
     }
     assert!(d.store.0.lock().map_err(|_| "vault")?.is_empty());
+    assert_eq!(d.store.1.load(SeqCst), 0);
+    deposit(&mut p, other.credential_receipt_id.as_str(), &other)?;
+    assert_eq!(d.store.1.load(SeqCst), 1);
     d.stop()
 }
 
@@ -711,6 +737,7 @@ fn seeded_deposit_bit_flips_never_reach_vault() -> Test {
         assert!(matches!(raw(&mut p, id, hash, &data)?, Reply::Rejected));
         assert!(deposit(&mut p, c.credential_receipt_id.as_str(), &c).is_err());
         assert_eq!(d.key_count()?, 0);
+        assert_eq!(d.store.1.load(SeqCst), 0);
     }
     d.stop()
 }
@@ -1023,3 +1050,5 @@ fn catalog_page_size_does_not_limit_saved_models_or_background_route() -> Test {
     })?;
     d.stop()
 }
+#[path = "w3_services/review.rs"]
+mod review;

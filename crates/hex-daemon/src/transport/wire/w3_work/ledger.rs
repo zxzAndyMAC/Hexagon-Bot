@@ -155,7 +155,7 @@ pub(super) fn review(
         .try_read()
         .map_err(|_| Error::Denied)?;
     require(k.gate.local_generation(s)? == generation)?;
-    let (card, ledger) = k.store.db.write(move |db| {
+    dispatch(k, false, move |db| {
         require(pending(db, &card.session_id, &card.plan_id)? == card)?;
         let ledger = if let Some((root, attempt, edits)) = batch {
             let turn = card.turn_id.clone().ok_or(Error::Invalid)?;
@@ -176,12 +176,34 @@ pub(super) fn review(
             "UPDATE w3_plans SET body=? WHERE plan=?",
             params![json(&card)?, card.plan_id.as_str()],
         )?;
-        Ok((card, ledger))
-    })?;
-    if let Some(ledger) = ledger {
-        k.store.db.write(move |db| ledger.apply(db, false))?;
-    }
-    Ok(A::ProposedPlanReviewed { plan: card })
+        Ok((A::ProposedPlanReviewed { plan: card }, ledger))
+    })
+}
+
+// Two durable commits in one writer job. A reader must never reconcile an in-flight intent.
+fn dispatch(
+    k: &Kernel,
+    undo: bool,
+    prepare: impl FnOnce(&Connection) -> Result<(A, Option<TurnCheckpointLedger>)> + Send + 'static,
+) -> Result<A> {
+    use rusqlite::TransactionBehavior::Immediate;
+    k.store.db.call(move |db| {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        let (ack, mut ledger) = prepare(&tx)?;
+        if let Some(batch) = &mut ledger {
+            batch.preflight(undo)?;
+        }
+        tx.commit()?;
+        if let Some(mut ledger) = ledger {
+            let tx = db.transaction_with_behavior(Immediate)?;
+            ledger.apply(&tx, undo).map_err(|err| match err {
+                Error::Database(_) => Error::OutcomeUnknown,
+                other => other,
+            })?;
+            tx.commit().map_err(|_| Error::OutcomeUnknown)?;
+        }
+        Ok(ack)
+    })
 }
 
 struct Edit {
@@ -196,6 +218,7 @@ struct TurnCheckpointLedger {
     root: Root,
     turn: TurnId,
     edits: Vec<Edit>,
+    locks: Vec<files::Locked>,
 }
 impl TurnCheckpointLedger {
     // Persist the one-use claim before I/O. A crash leaves an unconfirmed claim, never a receipt.
@@ -211,6 +234,7 @@ impl TurnCheckpointLedger {
             root,
             turn,
             edits: vec![],
+            locks: vec![],
         };
         let mut names = std::collections::HashSet::new();
         for e in edits {
@@ -248,99 +272,114 @@ impl TurnCheckpointLedger {
         valid(json(&batch.snapshot(true)?)?.len() < MAX_FRAME - 1024)?;
         Ok(batch)
     }
-    fn load(db: &Connection, root: Root, turn: TurnId) -> Result<Self> {
+    fn load(db: &Connection, root: Root, turn: TurnId, reconcile: bool) -> Result<Self> {
         root.check(db)?;
+        idle(db, &root.session)?;
         let mut stmt = db.prepare(
-            "SELECT w.action,w.path,w.before_text,w.after_text,w.pre_sha,w.post_sha FROM w3_edits w
-             JOIN effects e ON e.id=w.action AND e.action_key=w.action AND e.turn_id=? AND e.attempt_id=w.attempt AND lower(hex(e.digest))=w.post_sha AND e.status='Committed'
-             WHERE w.session=? AND w.turn=? AND w.generation=? AND w.directory=? AND w.state='applied' ORDER BY w.path")?;
-        let edits = stmt
+            "SELECT w.action,w.path,w.before_text,w.after_text,w.pre_sha,w.post_sha,w.state,
+             EXISTS(SELECT 1 FROM effects e WHERE e.id=w.action AND e.action_key=w.action
+               AND e.turn_id=t.id AND e.attempt_id=w.attempt AND lower(hex(e.digest))=w.post_sha AND e.status='Committed')
+             FROM w3_edits w JOIN attempts a ON a.id=w.attempt JOIN turns t ON a.turn_id=t.id
+             JOIN w3_plans p ON p.turn=w.turn AND p.session=w.session AND p.generation=w.generation
+             WHERE t.id=? AND t.session_id=? AND t.status='closed' AND a.status='closed'
+             AND a.attempt_epoch=t.attempt_epoch AND p.epoch=a.attempt_epoch
+             AND w.session=? AND w.turn=? AND w.generation=? AND w.directory=?
+             AND w.state NOT IN ('reverted','unapplied') ORDER BY w.path")?;
+        let rows = stmt
             .query_map(
                 params![
                     uid(turn.as_str())?,
+                    uid(root.session.as_str())?,
                     root.session.as_str(),
                     turn.as_str(),
                     root.generation,
                     root.directory
                 ],
                 |r| {
-                    Ok(Edit {
-                        action: r.get(0)?,
-                        path: r.get(1)?,
-                        before: r.get(2)?,
-                        after: r.get(3)?,
-                        pre: r.get(4)?,
-                        post: r.get(5)?,
-                    })
+                    Ok((
+                        Edit {
+                            action: r.get(0)?,
+                            path: r.get(1)?,
+                            before: r.get(2)?,
+                            after: r.get(3)?,
+                            pre: r.get(4)?,
+                            post: r.get(5)?,
+                        },
+                        r.get::<_, String>(6)?,
+                        r.get::<_, bool>(7)?,
+                    ))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let claimed: u32 = db.query_row(
-            "SELECT count(*) FROM w3_edits WHERE turn=? AND session=? AND state!='reverted'",
-            params![turn.as_str(), root.session.as_str()],
-            |r| r.get(0),
+            "SELECT count(*) FROM w3_edits WHERE turn=? AND session=? AND state NOT IN ('reverted','unapplied')",
+            params![turn.as_str(), root.session.as_str()], |r| r.get(0),
         )?;
-        if claimed as usize != edits.len() {
+        if claimed as usize != rows.len() {
             return Err(Error::OutcomeUnknown);
         }
-        for e in &edits {
+        let mut edits = Vec::new();
+        for (e, state, receipt) in rows {
             files::validate(&e.path, &e.before)?;
             files::validate(&e.path, &e.after)?;
-            require(sha(&e.before) == e.pre && sha(&e.after) == e.post)?;
+            require(sha(&e.before) == e.pre && sha(&e.after) == e.post && e.pre != e.post)?;
+            match (state.as_str(), receipt) {
+                ("applied", true) => (),
+                ("reserved", false) | ("reverting", true) if reconcile => {
+                    // Native re-selection is required after restart. Reconciliation never writes a file.
+                    let disk = root.text(&e.path).map_err(|_| Error::Stale)?;
+                    let digest = sha(&disk);
+                    require(digest == e.pre || digest == e.post)?;
+                    let applied = digest == e.post;
+                    e.record(db, &turn, receipt, applied)?;
+                    if !applied {
+                        continue;
+                    }
+                }
+                _ => return Err(Error::OutcomeUnknown),
+            }
+            edits.push(e);
         }
-        Ok(Self { root, turn, edits })
+        Ok(Self {
+            root,
+            turn,
+            edits,
+            locks: vec![],
+        })
     }
-    fn apply(&self, db: &Connection, undo: bool) -> Result<()> {
+    fn preflight(&mut self, undo: bool) -> Result<()> {
+        require(!self.edits.is_empty())?;
+        self.edits.sort_by(|a, b| a.path.cmp(&b.path));
+        for e in &self.edits {
+            let expected = if undo { &e.post } else { &e.pre };
+            self.locks.push(self.root.lock(&e.path, expected)?);
+        }
+        Ok(())
+    }
+    fn apply(&mut self, db: &Connection, undo: bool) -> Result<()> {
         self.root.check(db)?;
         idle(db, &self.root.session)?;
-        require(!self.edits.is_empty())?;
+
         let count: u32=db.query_row(
             "SELECT count(*) FROM w3_edits WHERE session=? AND turn=? AND generation=? AND directory=? AND state=?",
-            params![self.root.session.as_str(),self.turn.as_str(),self.root.generation,self.root.directory,if undo{"applied"}else{"reserved"}],
+            params![self.root.session.as_str(),self.turn.as_str(),self.root.generation,self.root.directory,if undo{"reverting"}else{"reserved"}],
             |r| r.get(0),
         )?;
         require(count as usize == self.edits.len())?;
-        for e in &self.edits {
-            let expected = if undo { &e.post } else { &e.pre };
-            require(self.root.text(&e.path).is_ok_and(|v| sha(&v) == *expected))?;
-        }
         for (i, e) in self.edits.iter().enumerate() {
-            let (next, expected) = if undo {
-                (&e.before, &e.post)
-            } else {
-                (&e.after, &e.pre)
-            };
-            if let Err(error) = self.root.replace(&e.path, next, Some(expected)) {
-                for done in self.edits[..i].iter().rev() {
-                    let (prior, digest) = if undo {
-                        (&done.after, &done.pre)
-                    } else {
-                        (&done.before, &done.post)
-                    };
+            let next = if undo { &e.before } else { &e.after };
+            if let Err(error) = self.root.replace(&e.path, next, Some(&mut self.locks[i])) {
+                for (done, lock) in self.edits[..i].iter().zip(&mut self.locks).rev() {
+                    let prior = if undo { &done.after } else { &done.before };
                     self.root
-                        .replace(&done.path, prior, Some(digest))
+                        .replace(&done.path, prior, Some(lock))
                         .map_err(|_| Error::OutcomeUnknown)?;
                 }
                 return Err(error);
             }
         }
         for e in &self.edits {
-            if !undo {
-                let digest = hex_core::sha256(e.after.as_bytes());
-                require(
-                    db.execute(
-                        "INSERT INTO effects SELECT action,?,attempt,action,'Committed',?
-                     FROM w3_edits WHERE action=? AND state='reserved'",
-                        params![uid(self.turn.as_str())?, digest.as_bytes(), e.action],
-                    )? == 1,
-                )?;
-            }
-            require(
-                db.execute(
-                    "UPDATE w3_edits SET state=? WHERE action=?",
-                    params![if undo { "reverted" } else { "applied" }, e.action],
-                )? == 1,
-            )?;
+            e.record(db, &self.turn, undo, !undo)?;
         }
         Ok(())
     }
@@ -362,6 +401,38 @@ impl TurnCheckpointLedger {
     }
 }
 impl Edit {
+    fn record(&self, db: &Connection, turn: &TurnId, undo: bool, applied: bool) -> Result<()> {
+        if !undo && applied {
+            let digest = hex_core::sha256(self.after.as_bytes());
+            if db.execute(
+                "INSERT INTO effects SELECT action,?,attempt,action,'Committed',?
+                 FROM w3_edits WHERE action=? AND state='reserved'",
+                params![uid(turn.as_str())?, digest.as_bytes(), self.action],
+            )? != 1
+            {
+                return Err(Error::OutcomeUnknown);
+            }
+        }
+        // A verified reversal is receipted by this action's immutable pre_sha and reverted state.
+        let state = match (undo, applied) {
+            (_, true) => "applied",
+            (true, false) => "reverted",
+            (false, false) => "unapplied",
+        };
+        if db.execute(
+            "UPDATE w3_edits SET state=? WHERE action=? AND state=?",
+            params![
+                state,
+                self.action,
+                if undo { "reverting" } else { "reserved" }
+            ],
+        )? != 1
+        {
+            return Err(Error::OutcomeUnknown);
+        }
+        Ok(())
+    }
+
     fn diff(&self) -> Result<DiffFileEntry> {
         let old: Vec<_> = self.before.split_inclusive('\n').collect();
         let new: Vec<_> = self.after.split_inclusive('\n').collect();
@@ -444,7 +515,7 @@ fn root(k: &Kernel, s: &Session, id: SessionId) -> Result<Root> {
 
 pub(super) fn diff(k: &Kernel, s: &Session, id: SessionId, turn: Option<TurnId>) -> Result<R> {
     let root = root(k, s, id.clone())?;
-    k.store.db.call(move |db| {
+    k.store.db.write(move |db| {
         let mut stmt =
             db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC")?;
         for row in stmt.query_map([id.as_str()], |r| r.get(0))? {
@@ -454,7 +525,7 @@ pub(super) fn diff(k: &Kernel, s: &Session, id: SessionId, turn: Option<TurnId>)
                 TimelineEntryKind::AssistantMessage { turn_id, .. }
                     if turn.as_ref().is_none_or(|t| *t == turn_id) =>
                 {
-                    let ledger = TurnCheckpointLedger::load(db, root, turn_id)?;
+                    let ledger = TurnCheckpointLedger::load(db, root, turn_id, true)?;
                     let available = !ledger.edits.is_empty()
                         && ledger
                             .edits
@@ -479,14 +550,22 @@ pub(super) fn revert(k: &Kernel, s: &Session, id: SessionId, turn: TurnId) -> Re
         .try_read()
         .map_err(|_| Error::Denied)?;
     let root = root(k, s, id.clone())?;
-    k.store.db.write(move |db| {
-        let ledger = TurnCheckpointLedger::load(db, root, turn.clone())?;
-        ledger.apply(db, true)?;
-        Ok(A::TurnCheckpointReverted {
+    dispatch(k, true, move |db| {
+        let ledger = TurnCheckpointLedger::load(db, root, turn.clone(), false)?;
+        for e in &ledger.edits {
+            require(
+                db.execute(
+                    "UPDATE w3_edits SET state='reverting' WHERE action=? AND state='applied'",
+                    [e.action],
+                )? == 1,
+            )?;
+        }
+        let ack = A::TurnCheckpointReverted {
             session_id: id,
             turn_id: turn,
-            reverted_files: ledger.edits.into_iter().map(|e| e.path).collect(),
+            reverted_files: ledger.edits.iter().map(|e| e.path.clone()).collect(),
             reverted_at_ms: now()?,
-        })
+        };
+        Ok((ack, Some(ledger)))
     })
 }

@@ -73,8 +73,39 @@ impl Telemetry {
         observation: &serde_json::Value,
     ) -> Result<bool> {
         gate.consume(session, pool, Op::Write, permit)?;
+        self.record_subscription(pool, provenance, None, observation)
+    }
+
+    /// L2 supplies the original acquisition time outside the provider payload.
+    /// Forwarding a cached observation must preserve that time.
+    pub fn observe_collected_subscription(
+        &self,
+        gate: &AuthGate,
+        session: &Session,
+        permit: Permit,
+        pool: Uuid,
+        provenance: (Source, Tier, TimestampMs),
+        observation: &serde_json::Value,
+    ) -> Result<bool> {
+        gate.consume(session, pool, Op::Write, permit)?;
+        let (format, tier, observed) = provenance;
+        self.record_subscription(pool, (format, tier), Some(observed), observation)
+    }
+
+    fn record_subscription(
+        &self,
+        pool: Uuid,
+        provenance: (Source, Tier),
+        collected: Option<TimestampMs>,
+        observation: &serde_json::Value,
+    ) -> Result<bool> {
         let (format, tier) = provenance;
-        let at = clock()?;
+        let received = clock()?;
+        let at = collected.map_or(received, |t| t.as_u64());
+        if at > received || received - at >= TTL {
+            return Err(Error::Invalid);
+        }
+
         let now = LogicalTime::new(at);
         let scope = quota::BillingScope {
             host_id: ExecutionHostId::local_host(),
@@ -104,7 +135,7 @@ impl Telemetry {
         }
         let mut book = QuotaBook::default();
         book.ingest_tiered(Metric::Subscription, tier, sample);
-        let view = book.multi_window_view(&scope, now);
+        let view = book.multi_window_view(&scope, LogicalTime::new(received));
         self.0.write(move |db| {
             // Keep the sample time in the history key so forecasts survive a restart.
             db.execute_batch(
@@ -135,10 +166,10 @@ impl Telemetry {
                 let duration = w.duration_secs.map(|s| s as i64);
                 let reset = reset.map(|s| s as i64);
                 changed |= db.execute(
-                    "INSERT OR REPLACE INTO subscription_windows
+                    "INSERT INTO subscription_windows
                      SELECT ?1,?2,?3,?4,'usage_pct',?5,?6,?7,?8,?9,?10,?11
                      WHERE NOT coalesce((
-                        SELECT observed>?8 OR (observed+60000>?8 AND remaining=?9
+                        SELECT observed>=?8 OR (?12 AND remaining=?9
                             AND duration IS ?10 AND reset IS ?11)
                         FROM subscription_windows WHERE host_id=?1 AND provider=?2
                             AND account_key=?3 AND pool_id=?4 AND metric='usage_pct'
@@ -156,12 +187,19 @@ impl Telemetry {
                         remaining,
                         duration,
                         reset,
+                        collected.is_none(),
                     ],
                 )? == 1;
             }
+            // Keep the latest sample per source as a replay fence after its forecast ages out.
             db.execute(
-                "DELETE FROM subscription_windows WHERE host_id=? AND provider=?
-                   AND account_key=? AND pool_id=? AND observed<?",
+                "DELETE FROM subscription_windows AS old WHERE host_id=? AND provider=?
+                   AND account_key=? AND pool_id=? AND observed<? AND EXISTS (
+                     SELECT 1 FROM subscription_windows AS newer WHERE
+                     (newer.host_id,newer.provider,newer.account_key,newer.pool_id,newer.metric,
+                      newer.window_id,newer.trust_tier,newer.source) =
+                     (old.host_id,old.provider,old.account_key,old.pool_id,old.metric,
+                      old.window_id,old.trust_tier,old.source) AND newer.observed>old.observed)",
                 params![
                     scope.host_id.as_str(),
                     scope.provider,
@@ -302,6 +340,11 @@ fn read_windows(db: &Connection, pool: Uuid, at: u64) -> Result<Vec<QuotaWindow>
             last.burn_rate_eta_s = forecast(&burn)?;
         }
     }
+    windows.retain(|w| {
+        w.observed_at_ms.get() <= at
+            && w.valid_until_ms.is_some_and(|v| v.get() > at)
+            && w.reset_at_ms.is_none_or(|v| v.get() > at)
+    });
     // Legacy rows cannot prove which window supplied the minimum.
     if !windows
         .iter()
@@ -347,10 +390,5 @@ fn read_windows(db: &Connection, pool: Uuid, at: u64) -> Result<Vec<QuotaWindow>
             burn_rate_eta_s: None,
         });
     }
-    windows.retain(|w| {
-        w.observed_at_ms.get() <= at
-            && w.valid_until_ms.is_some_and(|v| v.get() > at)
-            && w.reset_at_ms.is_none_or(|v| v.get() > at)
-    });
     Ok(windows)
 }

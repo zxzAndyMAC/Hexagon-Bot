@@ -192,6 +192,20 @@ pub(super) fn refresh(db: &Connection, a: &Active) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn revoke(db: &Connection, backend: &BackendId) -> Result<()> {
+    for c in Choice::all(db)? {
+        if c.backend == *backend {
+            Choice::remove(db, &c.id)?;
+        }
+    }
+    for row in ModelChoiceSnapshot::all(db)? {
+        let v = row.selection;
+        if v.next_turn_backend_id == *backend || v.active_backend_id.as_ref() == Some(backend) {
+            ModelChoiceSnapshot::remove(db, &row.id)?;
+        }
+    }
+    Ok(())
+}
 pub(super) fn prune(db: &Connection) -> Result<()> {
     for row in ModelChoiceSnapshot::all(db)? {
         let v = row.selection;

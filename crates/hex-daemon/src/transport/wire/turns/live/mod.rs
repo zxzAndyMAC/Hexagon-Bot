@@ -376,7 +376,25 @@ impl Host {
             driver.mode(),
             128000,
         );
-        let (auth, ready, protocol) = route.readiness()?;
+        let (auth, mut ready, protocol) = route.readiness()?;
+        if route.local_service() {
+            // This stateless transport is authorized for this reservation only.
+            let lane = self.lane.clone();
+            let grant = self.grant()?;
+            self.rt
+                .store
+                .db
+                .write(move |db| grant.advance(db, &lane, "reserved", "reserved"))?;
+            if self
+                .rt
+                .ledger
+                .fresh_subscription(route.pool.parse().map_err(|_| Error::Invalid)?)?
+                .is_some_and(|sample| sample.hard_skip)
+            {
+                return Err(Error::Denied);
+            }
+            ready = agent::Ready::Ready;
+        }
         backend.installation = core::InstallationAxis::Available;
         backend.auth = auth;
         backend.session_ready = ready;
@@ -421,12 +439,21 @@ impl Host {
             native,
         } = self.prepare(runtime, prompt)?;
         let token = self.token.clone();
+        let route = self
+            .rt
+            .providers
+            .route(&self.lane.active.summary.backend_id)
+            .ok_or(Error::Denied)?;
         let mut observed = Observation::default();
         let result = runtime
             .open_live(self, driver.as_ref(), spec, attr, token)
             .map_err(|_| Error::Denied)?
             .run_blocking(&mut observed);
         self.lease.take();
+        if route.local_service() && !matches!(&result, Ok(agent::Stop::Completed)) {
+            route.observed(false);
+            self.rt.changes.notify();
+        }
         if let Some(audit) = observed.effort {
             require(audit.requested == audit.encoded)?;
         }
@@ -565,26 +592,30 @@ pub(in crate::transport::wire) fn generate(
         backend,
         attribution: attr,
     };
-    match compose_blocking(
+    let result = compose_blocking(
         runtime,
         &mut host,
         request,
         token,
         &mut Observation::default(),
-    )
-    .map_err(|_| Error::Denied)?
-    {
-        DraftOutcome::Ready(generated) => {
-            require(
-                generated.source == expected
-                    && generated.kind == kind
-                    && generated.request_id == fence.request
-                    && generated.backend_id == fence.backend_id
-                    && generated.requested_model.as_ref()
-                        == Some(&host.lane.active.summary.model_id),
-            )?;
+    );
+    let result = match result {
+        Ok(DraftOutcome::Ready(generated))
+            if generated.source == expected
+                && generated.kind == kind
+                && generated.request_id == fence.request
+                && generated.backend_id == fence.backend_id
+                && generated.requested_model.as_ref()
+                    == Some(&host.lane.active.summary.model_id) =>
+        {
             Ok(generated)
         }
-        DraftOutcome::Stopped(_) => Err(Error::Stopped),
+        Ok(DraftOutcome::Stopped(_)) => Err(Error::Stopped),
+        _ => Err(Error::Denied),
+    };
+    if r.local_service() {
+        r.observed(result.is_ok());
+        host.rt.changes.notify();
     }
+    result
 }

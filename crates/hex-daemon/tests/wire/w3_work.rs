@@ -341,6 +341,13 @@ fn authorized_turn_reverts_its_own_batch_only_after_full_preflight() -> Test {
             turn_id: turn.clone(),
         };
         if drift {
+            use std::os::unix::fs::MetadataExt;
+            let held = fs::File::open(root.join("b"))?;
+            held.try_lock()?;
+            let original = fs::metadata(root.join("a"))?.ino();
+            assert_eq!(c.call(undo.clone())?, Err(ErrorCode::Conflict));
+            assert_eq!(fs::metadata(root.join("a"))?.ino(), original);
+            drop(held);
             fs::write(root.join("b"), "later")?;
             assert_eq!(c.call(undo.clone())?, Err(ErrorCode::Conflict));
             assert_eq!(fs::read_to_string(root.join("a"))?, new);
@@ -662,6 +669,26 @@ fn two_peers_cannot_both_commit_against_one_digest() -> Test {
         _ => return Err("expected one CAS winner".into()),
     };
     assert_eq!(fs::read_to_string(root.join("shared"))?, winner);
+    let barrier = std::sync::Barrier::new(2);
+    let (first, second) = (
+        write(&id, &scope, "new", "left", None),
+        write(&id, &scope, "new", "right", None),
+    );
+    let (x, y) = std::thread::scope(|threads| {
+        let left = threads.spawn(|| {
+            barrier.wait();
+            a.call(first).ok()
+        });
+        barrier.wait();
+        let right = b.call(second).ok();
+        (left.join().ok().flatten(), right)
+    });
+    let created = match (x, y) {
+        (Some(Ok(A::WorkspaceFileWritten { .. })), Some(Err(ErrorCode::Conflict))) => "left",
+        (Some(Err(ErrorCode::Conflict)), Some(Ok(A::WorkspaceFileWritten { .. }))) => "right",
+        _ => return Err("expected one atomic create".into()),
+    };
+    assert_eq!(fs::read_to_string(root.join("new"))?, created);
     d.stop()
 }
 
@@ -896,5 +923,296 @@ fn group_reply_uses_the_real_member_at_that_sequence() -> Test {
     assert!(
         matches!(&c.load(&id)?.entries[2].kind,TimelineEntryKind::UserMessage{reply_to:Some(r),..} if r==&reference)
     );
+    d.stop()
+}
+
+fn interrupted_checkpoint(undo: bool, drift: bool) -> Test {
+    use hex_daemon::transport::HostServices;
+    let h = home()?;
+    let root = project(&h)?;
+    let path = root.join("note");
+    fs::write(&path, "before")?;
+    let (id, scope, plan) = proposal(&h, &root)?;
+    let turn = plan.turn_id.clone().ok_or("turn")?;
+    let expected = plan.clone();
+    let mut d = wave::Host::start(
+        &h.path().join(".hexagon/v2/run"),
+        HostServices::default().with_turn_edit(move |req| {
+            if req.plan != expected || req.scope_id != scope {
+                return Err(hex_daemon::Error::Denied);
+            }
+            Ok(vec![req.approve(
+                "note".into(),
+                hex_core::sha256(b"before").to_hex(),
+                "after".into(),
+                hex_core::sha256(b"after").to_hex(),
+            )])
+        }),
+    )?;
+    let mut c = d.client()?;
+    c.bind(&root)?;
+    let revert = C::RevertTurnCheckpoint {
+        session_id: id.clone(),
+        turn_id: turn.clone(),
+    };
+    let op = if undo {
+        c.cmd(review(&plan, true))?;
+        revert.clone()
+    } else {
+        review(&plan, true)
+    };
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    db.execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON w3_edits BEGIN SELECT raise(ABORT,'intent fault'); END;
+        CREATE TRIGGER fail_undo BEFORE UPDATE OF state ON w3_edits WHEN new.state='reverting' BEGIN SELECT raise(ABORT,'undo fault'); END;")?;
+    assert!(c.call(op.clone())?.is_err());
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        if undo { "after" } else { "before" }
+    );
+    db.execute_batch("DROP TRIGGER fail_write; DROP TRIGGER fail_undo;")?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE OF state ON w3_edits
+        WHEN new.state IN ('applied','reverted') BEGIN SELECT raise(ABORT,'receipt fault'); END;",
+    )?;
+    let result = c.call(op.clone())?;
+    let actual = if undo { "before" } else { "after" };
+    assert_eq!(fs::read_to_string(&path)?, actual);
+    db.execute_batch("DROP TRIGGER fail_receipt")?;
+    drop(db);
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let q = Q::GetTurnDiff {
+        session_id: id,
+        turn_id: Some(turn),
+    };
+    assert!(c.ask(q.clone())?.is_err());
+    c.bind(&root)?;
+    assert_eq!(result, Err(ErrorCode::UnknownSideEffectInFlight));
+    if drift {
+        use proptest::{prelude::*, test_runner::*};
+        let mut runner = TestRunner::new(Config {
+            cases: 8,
+            rng_seed: RngSeed::Fixed(0x22907),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let peer = std::cell::RefCell::new(c);
+        runner.run(&"manual-[a-z0-9]{1,24}", |text| {
+            fs::write(&path, &text)?;
+            let mut c = peer.borrow_mut();
+            prop_assert!(matches!(
+                c.ask(q.clone()).map_err(|_| TestCaseError::fail("diff"))?,
+                Err(ErrorCode::Conflict)
+            ));
+            prop_assert!(
+                c.call(revert.clone())
+                    .map_err(|_| TestCaseError::fail("undo"))?
+                    .is_err()
+            );
+            prop_assert_eq!(fs::read_to_string(&path)?, text);
+            Ok(())
+        })?;
+        return d.stop();
+    }
+    let recovered = c.ask(q)?;
+    assert!(
+        matches!(&recovered, Ok(R::TurnDiff{diff}) if diff.checkpoint_available != undo && diff.files.len() == usize::from(!undo)),
+        "unreconciled checkpoint: {recovered:?}"
+    );
+    assert!(c.call(op)?.is_err());
+    assert_eq!(fs::read_to_string(&path)?, actual);
+    if !undo {
+        c.cmd(revert)?;
+    }
+    assert_eq!(fs::read_to_string(&path)?, "before");
+    d.stop()
+}
+
+#[test]
+fn interrupted_checkpoint_write_reconciles_after_restart() -> Test {
+    interrupted_checkpoint(false, false)
+}
+
+#[test]
+fn interrupted_checkpoint_revert_reconciles_after_restart() -> Test {
+    interrupted_checkpoint(true, false)
+}
+
+#[test]
+fn interrupted_checkpoint_never_replays_over_drift() -> Test {
+    for undo in [false, true] {
+        interrupted_checkpoint(undo, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_duplicate_labels_and_session_hashes_are_safe_after_reopen() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), true)?;
+    let mut c = d.client()?;
+    let bot_id = c.bots()?.remove(0).bot_id;
+    let mut cases = vec![];
+    for (dir, label) in [
+        ("work", "work"),
+        ("other/work", "work 2"),
+        ("hidden", "Workspace"),
+        ("gone", "Workspace"),
+    ] {
+        let path = h.path().join(dir);
+        fs::create_dir_all(&path)?;
+        let workspace = c.bind(&path)?;
+        let A::SessionCreated { session } = c.cmd(C::CreateSession {
+            target: SessionTarget::DirectBot {
+                bot_id: bot_id.clone(),
+            },
+            workspace: workspace.clone(),
+            title: Some("Keep my title".into()),
+        })?
+        else {
+            return Err("create".into());
+        };
+        if dir == "gone" {
+            c.unbind(&workspace)?;
+            c.bind(&path)?;
+        }
+        cases.push((
+            session.session_id,
+            workspace.scope_id().ok_or("scope")?.clone(),
+            dir,
+            label,
+        ));
+    }
+    d.stop()?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    for (id, scope, dir, _) in &cases {
+        let legacy = &scope.as_str()[..12];
+        let title = if *dir == "hidden" {
+            legacy
+        } else {
+            "Keep my title"
+        };
+        assert_eq!(db.execute("UPDATE wire_records SET body=json_set(body,'$.workspace.display_name',?,'$.title',?) WHERE kind='SessionSummary' AND id=?",
+             rusqlite::params![legacy,title,id.as_str()])?,1);
+        let leaf = match *dir {
+            "hidden" => None,
+            "gone" => Some("gone"),
+            _ => Some("work"),
+        };
+        assert_eq!(db.execute("UPDATE wire_records SET body=json_quote(?) WHERE kind='PickedLeaf' AND id=(SELECT generation FROM workspace_bindings WHERE scope=?)",
+            rusqlite::params![leaf,scope.as_str()])?,1);
+    }
+    drop(db);
+    for _ in 0..2 {
+        let d = Daemon::launch(h.path(), true)?;
+        let mut c = d.client()?;
+        let R::SessionList { sessions } = c.query(Q::ListSessions {
+            search: None,
+            limit: None,
+        })?
+        else {
+            return Err("list".into());
+        };
+        let R::BoundWorkspaces { workspaces } = c.query(Q::ListBoundWorkspaces)? else {
+            return Err("workspaces".into());
+        };
+        let logs = c.logs()?;
+        for (id, scope, dir, label) in &cases {
+            if *dir != "gone" {
+                assert!(workspaces.iter().any(|w|matches!(w,WorkspaceScope::Directory{scope_id,display_name,..} if scope_id==scope && display_name==label)));
+                assert!(
+                    logs.workspaces
+                        .iter()
+                        .any(|w| w.workspace_scope_id == *scope && w.display_name == *label)
+                );
+            }
+            let listed = sessions
+                .iter()
+                .find(|s| s.session_id == *id)
+                .ok_or("listed")?;
+            let loaded = c.load(id)?.summary;
+            for summary in [listed, &loaded] {
+                let WorkspaceScope::Directory { display_name, .. } = &summary.workspace else {
+                    return Err("directory".into());
+                };
+                assert_eq!(display_name, label);
+                assert_eq!(
+                    summary.title,
+                    if *dir == "hidden" {
+                        *label
+                    } else {
+                        "Keep my title"
+                    }
+                );
+            }
+        }
+        d.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unsafe_workspace_names_never_escape_full_or_incremental_replay() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let (id, _) = attach(&mut c, &project(&h)?)?;
+    let next = h.path().join("next");
+    fs::create_dir(&next)?;
+    let workspace = c.bind(&next)?;
+    c.cmd(C::SwitchWorkspace {
+        session_id: id.clone(),
+        workspace,
+    })?;
+    d.stop()?;
+    let marker = "../../legacy-private-path";
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    assert_eq!(
+        db.execute(
+            "UPDATE wire_records SET body=json_set(body,'$.workspace.display_name',?1)
+        WHERE id=?2 AND kind='SessionSummary'",
+            [marker, id.as_str()]
+        )?,
+        1
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE wire_timeline SET body=json_set(body,
+        '$.kind.previous.display_name',?1,'$.kind.current.display_name',?1)
+        WHERE session=?2 AND seq=2 AND json_extract(body,'$.kind.kind')='workspace_changed'",
+            [marker, id.as_str()]
+        )?,
+        1
+    );
+    drop(db);
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    for q in [
+        Q::ListSessions {
+            search: None,
+            limit: None,
+        },
+        Q::LoadSession {
+            session_id: id.clone(),
+            since_seq: None,
+            limit: None,
+        },
+        Q::LoadSession {
+            session_id: id,
+            since_seq: Some(1.into()),
+            limit: Some(1),
+        },
+    ] {
+        let result = c.query(q)?;
+        assert!(!serde_json::to_string(&result)?.contains(marker));
+        if let R::SessionLoaded { snapshot } = result {
+            assert!(
+                matches!(snapshot.entries.last().map(|e|&e.kind),Some(TimelineEntryKind::WorkspaceChanged{
+                previous:WorkspaceScope::Directory{display_name:old,..},
+                current:WorkspaceScope::Directory{display_name:new,..}}) if old=="Workspace" && new=="next")
+            );
+        }
+    }
     d.stop()
 }

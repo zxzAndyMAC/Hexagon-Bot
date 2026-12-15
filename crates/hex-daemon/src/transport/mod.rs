@@ -771,6 +771,7 @@ fn serve_configured(
         if nix::unistd::getppid() != launcher {
             break;
         }
+        kernel.native.reap();
         kernel.runtime_state.tick(&kernel.changes);
         kernel.expire_deposits(false)?;
         match poll(&mut fds, 250_u16) {

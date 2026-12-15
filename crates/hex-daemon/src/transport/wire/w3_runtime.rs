@@ -62,6 +62,7 @@ impl Drop for Lease {
 }
 impl State {
     pub(in crate::transport) fn load(store: &Store) -> Result<Self> {
+        update::recover(store)?;
         let state = Self::default();
         let saved: Option<String> = store.db.call(|db| {
             Ok(db

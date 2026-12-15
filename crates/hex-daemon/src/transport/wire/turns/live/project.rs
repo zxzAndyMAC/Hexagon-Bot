@@ -151,6 +151,16 @@ impl Host {
             None => SwitchoverReason::ManualSwitch,
             _ => SwitchoverReason::BackendUnavailable,
         };
+        let terminal = matches!(event.map(|e| &e.payload), Some(agent::Payload::Terminal(_)))
+            && !late
+            && self.lane.draft.is_none();
+        let observed = terminal
+            .then(|| {
+                self.rt
+                    .providers
+                    .route(&self.lane.active.summary.backend_id)
+            })
+            .flatten();
         let notify = sample.is_some();
         let run = self.run.to_string();
         let grant = self.grant()?;
@@ -323,6 +333,9 @@ impl Host {
             self.imported = imported;
         }
         self.completed |= completed;
+        if let Some(route) = observed {
+            route.observed(completed);
+        }
         if self.lane.active.summary.state == TurnState::PausedUnknownSideEffect {
             self.token.cancel()
         }

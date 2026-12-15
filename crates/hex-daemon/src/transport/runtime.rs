@@ -30,6 +30,31 @@ pub(super) struct NativeRuns {
     consumers: Mutex<Vec<Consumer>>,
 }
 impl NativeRuns {
+    pub(super) fn reap(&self) {
+        use nix::{
+            errno::Errno,
+            unistd::{Pid, getpgid},
+        };
+        // Darwin hides an exited leader from getpgid. Keep exclusive wait
+        // ownership until stop has finished signalling the verified group.
+        let mut refs = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
+        refs.retain(|(_, weak)| {
+            let Some(run) = weak.upgrade() else {
+                return false;
+            };
+            let Ok(mut run) = run.try_lock() else {
+                return true;
+            };
+            if run.stopped() {
+                return false;
+            }
+            if getpgid(Some(Pid::from_raw(run.owned_group()))) == Err(Errno::ESRCH) {
+                run.stop();
+                return false;
+            }
+            true
+        });
+    }
     fn track(&self, scope: String, run: ActiveRun) -> Result<SharedRun> {
         let run = Arc::new(Mutex::new(run));
         let mut refs = self.consumers.lock().map_err(|_| Error::Stopped)?;
@@ -299,7 +324,11 @@ impl<'a> Runtime<'a> {
         Ok(Reply::Capabilities(caps))
     }
     pub fn running(&self, f: Fence) -> Result<Reply> {
-        if self.active.get(&f.turn).is_some_and(|(live, _)| *live == f) {
+        if self
+            .active
+            .get(&f.turn)
+            .is_some_and(|(live, run)| *live == f && run.lock().is_ok_and(|r| !r.stopped()))
+        {
             Ok(Reply::Ok)
         } else {
             Err(Error::Stale)

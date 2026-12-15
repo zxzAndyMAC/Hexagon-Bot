@@ -376,6 +376,19 @@ fn pending_hook_is_scoped_and_deny_retires_the_native_plan() -> Test {
         p.call(resolve(NeedsYouDecision::Deny, None))?,
         Err(ErrorCode::Unauthorized)
     );
+    let hook = attest(&mut d.client()?, &entry, &NeedsYouDecision::Deny, None)?;
+    let recovery = NeedsYouDecision::ConfirmRecovery {
+        decision: RecoveryHumanDecision::ConfirmResume,
+        new_command_id: Some(next_id().into()),
+    };
+    assert_eq!(
+        p.call(resolve(recovery, Some(hook.clone())))?,
+        Err(ErrorCode::Unauthorized)
+    );
+    assert_eq!(
+        p.call(resolve(NeedsYouDecision::Deny, Some(hook)))?,
+        Err(ErrorCode::Unauthorized)
+    );
     let receipt = attest(&mut d.client()?, &entry, &NeedsYouDecision::Deny, None)?;
     let deny = resolve(NeedsYouDecision::Deny, Some(receipt));
     p.cmd(deny.clone())?;
@@ -672,6 +685,32 @@ fn confirm_resume_uses_host_id_and_reissues_separate_operation_review() -> Test 
         assert_eq!(p.call(cmd.clone())?, Err(ErrorCode::ValidationFailed));
         assert_eq!(p.call(cmd)?, Err(ErrorCode::Unauthorized));
     }
+    for decision in [
+        RecoveryHumanDecision::ConfirmResume,
+        RecoveryHumanDecision::Abandon,
+    ] {
+        for note in [None, Some("Local review")] {
+            let original = submit(
+                NeedsYouDecision::ConfirmRecovery {
+                    decision,
+                    new_command_id: None,
+                },
+                note,
+            )?;
+            let mut changed = original.clone();
+            let C::ResolveNeedsYou {
+                decision: NeedsYouDecision::ConfirmRecovery { new_command_id, .. },
+                ..
+            } = &mut changed
+            else {
+                return Err("recovery".into());
+            };
+            *new_command_id = Some(next_id().into());
+            assert_eq!(p.call(changed)?, Err(ErrorCode::ValidationFailed));
+            assert_eq!(p.call(original)?, Err(ErrorCode::Unauthorized));
+        }
+    }
+    assert_eq!(inbox(&mut p)?, before);
     let mut seed = 0x51a719abu32;
     for _ in 0..16 {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

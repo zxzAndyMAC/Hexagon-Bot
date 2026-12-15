@@ -171,7 +171,109 @@ fn classify(path: &Path) -> Kind {
     }
 }
 
+// The journal contains identities and a local UUID, never a path supplied by a client.
+// A single installation can have at most one unresolved write across daemon epochs.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct BackendUpdateIntent {
+    backend_id: BackendId,
+    plan: Uuid,
+    pin: Sha256Hex,
+    agent: Agent,
+    directory: (u64, u64),
+    backup: (u64, u64),
+    original: Identity,
+    candidate: Identity,
+}
+record!(BackendUpdateIntent, BackendId, backend_id);
+
+fn private_directory(path: &Path) -> Result<(u64, u64)> {
+    let m = path.symlink_metadata()?;
+    require(
+        path.canonicalize()? == path
+            && m.is_dir()
+            && m.uid() == nix::unistd::geteuid().as_raw()
+            && m.mode() & 0o022 == 0,
+    )?;
+    Ok((m.dev(), m.ino()))
+}
+
+impl BackendUpdateIntent {
+    fn backup_name(&self) -> String {
+        format!(".hexagon-update-{}", self.plan)
+    }
+    fn verify_backup(&self, dir: &Path) -> Result<()> {
+        let backup = dir.join(self.backup_name());
+        require(
+            private_directory(dir)? == self.directory
+                && private_directory(&backup)? == self.backup
+                && identity(&backup.join("previous"))? == self.original,
+        )
+    }
+    fn reason(&self, home: &Path) -> String {
+        let dir = home.join(".local/bin");
+        let dst = dir.join(self.agent.binary());
+        if self.verify_backup(&dir).is_ok() {
+            let state = if identity(&dst).is_ok_and(|id| id == self.candidate) {
+                Some("unverified activation")
+            } else if matches!(dst.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+            {
+                Some("missing installation")
+            } else {
+                None
+            };
+            if let Some(state) = state {
+                return format!(
+                    "Update outcome unknown ({state}). Review verified backup {}/previous.",
+                    self.backup_name()
+                );
+            }
+        }
+        "Update outcome unknown (identity mismatch). Manual review required.".into()
+    }
+    fn receipt(&self, result: &str) -> Result<String> {
+        Ok(core::sha256(json(&(self, result))?.as_bytes()).to_hex())
+    }
+}
+
+// Reopening does not authorize moving any file or retrying an interrupted install.
+// Clear a fence only when the exact original is back and no backup is in flight.
+pub(super) fn recover(store: &Store) -> Result<()> {
+    let pending = store.db.call(|db| BackendUpdateIntent::all(db))?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let root = store.root.canonicalize()?;
+    if !root.ends_with(".hexagon/v2/run") {
+        return Ok(());
+    }
+    let dir = root
+        .ancestors()
+        .nth(3)
+        .ok_or(Error::Denied)?
+        .join(".local/bin");
+    for intent in pending {
+        if private_directory(&dir).ok() != Some(intent.directory)
+            || identity(&dir.join(intent.agent.binary())).ok() != Some(intent.original)
+            || !matches!(dir.join(intent.backup_name()).join("previous").symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        store.db.write(move |db| {
+            db.execute(
+                "INSERT INTO wire_records VALUES('BackendUpdateRecovery',?,?)",
+                [
+                    intent.plan.to_string(),
+                    json(&("OriginalVerified", intent.receipt("OriginalVerified")?))?,
+                ],
+            )?;
+            BackendUpdateIntent::remove(db, &intent.backend_id)
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn check(k: &Kernel, filter: Option<BackendId>) -> Result<Vec<BackendUpdateInfo>> {
+    let pending = k.store.db.call(|db| BackendUpdateIntent::all(db))?;
     let mut updates = vec![];
     for b in k.backends(false)? {
         if b.kind == BackendKind::DirectLlm
@@ -228,6 +330,16 @@ pub(super) fn check(k: &Kernel, filter: Option<BackendId>) -> Result<Vec<Backend
                 status = Status::CheckFailed;
             }
         }
+        let mut recovery = None;
+        if let Some(intent) = pending.iter().find(|i| {
+            i.agent.binary() == b.display_name && k.providers.route(&b.backend_id).is_none()
+        }) {
+            kind = Kind::Managed;
+            status = Status::CheckFailed;
+            installed_version = None;
+            latest_version = None;
+            recovery = Some(intent.reason(&k.home()?));
+        }
         let channel = match kind {
             Kind::Homebrew => "homebrew",
             Kind::Npm => "npm",
@@ -244,15 +356,19 @@ pub(super) fn check(k: &Kernel, filter: Option<BackendId>) -> Result<Vec<Backend
             status,
             release_summary_lines: Vec::new(),
             checked_at_ms: now()?,
-            reason: latest_version.is_none().then(|| {
-                match kind {
-                    Kind::Homebrew => "Manage updates in Homebrew.",
-                    Kind::Npm => "Manage updates in npm.",
-                    Kind::AppBundleReadOnly => "Use the application's signed updater.",
-                    Kind::NixOrMiseReadOnly => "Manage updates in the original environment.",
-                    _ => "No verified release available. Check the original installation source.",
-                }
-                .to_owned()
+            reason: recovery.or_else(|| {
+                latest_version.is_none().then(|| {
+                    match kind {
+                        Kind::Homebrew => "Manage updates in Homebrew.",
+                        Kind::Npm => "Manage updates in npm.",
+                        Kind::AppBundleReadOnly => "Use the application's signed updater.",
+                        Kind::NixOrMiseReadOnly => "Manage updates in the original environment.",
+                        _ => {
+                            "No verified release available. Check the original installation source."
+                        }
+                    }
+                    .to_owned()
+                })
             }),
             latest_version,
         });
@@ -309,6 +425,12 @@ pub(in crate::transport::wire) fn approval_plan(
     let backend = plan.backend_id.to_string();
     let name = release.agent.binary();
     require(k.store.db.call(move |db| {
+        if BackendUpdateIntent::all(db)?
+            .iter()
+            .any(|i| i.agent.binary() == name)
+        {
+            return Ok(false);
+        }
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM wire_drivers WHERE name=? AND id=?)",
             [name, &backend],
@@ -357,6 +479,16 @@ pub(super) fn prepare(k: &Kernel, s: &Session, backend_id: BackendId) -> Result<
 }
 
 fn progress(k: &Kernel, plan: &BackendUpdatePlan, stage: Stage) -> Result<()> {
+    publish(k, plan, stage, None, false)
+}
+
+fn publish(
+    k: &Kernel,
+    plan: &BackendUpdatePlan,
+    stage: Stage,
+    intent: Option<BackendUpdateIntent>,
+    unknown: bool,
+) -> Result<()> {
     let plan_id = plan.plan_id.clone();
     let backend_id = plan.backend_id.clone();
     k.store.db.write(move |db| {
@@ -365,14 +497,41 @@ fn progress(k: &Kernel, plan: &BackendUpdatePlan, stage: Stage) -> Result<()> {
         };
         let timestamp_ms = now()?;
         let done = matches!(stage, Stage::Completed | Stage::Failed | Stage::RolledBack);
-        let error = matches!(stage, Stage::Failed | Stage::RolledBack)
-            .then(|| ProtocolError::new(ErrorCode::BackendUnavailable, "Backend update failed"));
+        if let Some(intent) = intent {
+            require(
+                !BackendUpdateIntent::all(db)?
+                    .iter()
+                    .any(|i| i.agent == intent.agent),
+            )?;
+            intent.save(db)?;
+        }
+        let receipt = if matches!(stage, Stage::Completed | Stage::RolledBack) {
+            let intent = BackendUpdateIntent::get(db, &backend_id)?;
+            require(intent.plan.to_string() == plan_id.as_str())?;
+            BackendUpdateIntent::remove(db, &backend_id)?;
+            Some(intent.receipt(if stage == Stage::Completed {
+                "Completed"
+            } else {
+                "RolledBack"
+            })?)
+        } else {
+            None
+        };
+        let error = if unknown {
+            Some(ProtocolError::new(
+                ErrorCode::UnknownSideEffectInFlight,
+                "Update outcome unknown. Manual review required.",
+            ))
+        } else {
+            matches!(stage, Stage::Failed | Stage::RolledBack)
+                .then(|| ProtocolError::new(ErrorCode::BackendUnavailable, "Backend update failed"))
+        };
         db.execute(
             "INSERT INTO wire_records VALUES('BackendUpdate',?,?)
              ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body",
             [
                 plan_id.as_str(),
-                &json(&(&backend_id, stage, timestamp_ms))?,
+                &json(&(&backend_id, stage, timestamp_ms, receipt, unknown))?,
             ],
         )?;
         streams::emit(db, &topic, |seq| StreamPayload::BackendUpdateProgress {
@@ -420,6 +579,7 @@ pub(super) fn confirm(
         p.consumed = true;
     }
     let started_at_ms = now()?;
+    let mut pending = None;
     let mut rolled_back = false;
     let result = (|| {
         progress(k, &plan, Stage::Preflight)?;
@@ -434,7 +594,16 @@ pub(super) fn confirm(
                 .is_empty(),
         )?;
         let dir = r.destination.parent().ok_or(Error::Denied)?;
-        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        let plan_uuid = Uuid::try_parse(plan.plan_id.as_str()).map_err(|_| Error::Invalid)?;
+        let backup = tempfile::Builder::new()
+            .prefix(&format!(".hexagon-update-{plan_uuid}"))
+            .rand_bytes(0)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir)?;
+        let mut staged = tempfile::Builder::new()
+            .prefix("candidate")
+            .rand_bytes(0)
+            .tempfile_in(backup.path())?;
         std::io::copy(&mut File::open(&r.staged)?, &mut staged)?;
         staged
             .as_file()
@@ -443,20 +612,44 @@ pub(super) fn confirm(
         progress(k, &plan, Stage::Verifying)?;
         let candidate = identity(staged.path())?;
         require(candidate.2 == r.candidate.2)?;
-        let backup = tempfile::tempdir_in(dir)?;
         let old = backup.path().join("previous");
-        progress(k, &plan, Stage::Installing)?;
+        let intent = BackendUpdateIntent {
+            backend_id: plan.backend_id.clone(),
+            plan: plan_uuid,
+            pin: plan.expected_pin.clone(),
+            agent: r.agent,
+            directory: r.directory,
+            backup: private_directory(backup.path())?,
+            original: r.original,
+            candidate,
+        };
+        let bin_dir = File::open(dir)?;
+        let backup_dir = File::open(backup.path())?;
+        let sync_dirs = || -> Result<()> {
+            backup_dir.sync_all()?;
+            bin_dir.sync_all()?;
+            Ok(())
+        };
+        sync_dirs()?;
+        publish(k, &plan, Stage::Installing, Some(intent.clone()), false)?;
+        pending = Some(Stage::Installing);
         r.verify(k)?;
+        require(
+            private_directory(backup.path())? == intent.backup
+                && matches!(old.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        )?;
         k.gate.application(s)?;
+        // Disable recursive cleanup before the first change to the installed file.
+        let backup = backup.keep();
         fs::rename(&r.destination, &old)?;
-        // Keep the original on any unwind or collision until recovery is verified.
-        let mut backup = backup;
-        backup.disable_cleanup(true);
         let activated = (|| {
-            require(identity(&old)? == r.original)?;
+            sync_dirs()?;
+            intent.verify_backup(dir)?;
             staged
                 .persist_noclobber(&r.destination)
                 .map_err(|e| e.error)?;
+            sync_dirs()?;
+            pending = Some(Stage::Reprobing);
             progress(k, &plan, Stage::Reprobing)?;
             require(identity(&r.destination)? == candidate)?;
             let (version, protocol) =
@@ -474,26 +667,39 @@ pub(super) fn confirm(
                     && identity(&r.destination)? == candidate,
             )?;
             *k.backends.lock().map_err(|_| Error::Stopped)? = Default::default();
+            intent.verify_backup(dir)?;
             progress(k, &plan, Stage::Completed)
         })();
         if let Err(e) = activated {
+            intent.verify_backup(dir)?;
             match r.destination.symlink_metadata() {
                 Ok(m) if (m.dev(), m.ino()) == (candidate.0, candidate.1) => {
+                    require(identity(&r.destination)? == candidate)?;
                     fs::remove_file(&r.destination)?
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 _ => return Err(Error::OutcomeUnknown),
             }
             fs::hard_link(&old, &r.destination).map_err(|_| Error::OutcomeUnknown)?;
+            bin_dir.sync_all()?;
             fs::remove_file(&old)?;
-            backup.disable_cleanup(false);
-            rolled_back = identity(&r.destination)? == r.original;
+            sync_dirs()?;
+            require(identity(&r.destination)? == r.original)?;
+            rolled_back = true;
+            let _ = fs::remove_dir(&backup);
             return Err(e);
         }
-        backup.disable_cleanup(false);
+        if intent.verify_backup(dir).is_ok() && fs::remove_file(old).is_ok() {
+            let _ = fs::remove_dir(backup);
+        }
         Ok(())
     })();
     if let Err(error) = result {
+        if !rolled_back && let Some(stage) = pending {
+            // The durable intent remains authoritative even if appending the warning fails.
+            let _ = publish(k, &plan, stage, None, true);
+            return Err(Error::OutcomeUnknown);
+        }
         progress(
             k,
             &plan,

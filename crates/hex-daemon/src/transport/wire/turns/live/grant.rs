@@ -65,6 +65,10 @@ impl Grant {
         require(
             route.backend_id.to_string() == t.backend_id.as_str() && route.model_id == t.model_id,
         )?;
+        self.providers
+            .route(&t.backend_id)
+            .ok_or(Error::Denied)?
+            .verify_service(db, &t.model_id, lane.draft.is_some())?;
         let fingerprint = json(&(
             &self.request,
             &self.run,

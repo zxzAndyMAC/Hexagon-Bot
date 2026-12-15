@@ -114,7 +114,7 @@ impl AuthGate {
 
 // Only persist a bounded, non-sensitive canonical basename. A failed
 // account lookup must not disclose the account name as a project label.
-fn safe_leaf(name: &str) -> bool {
+pub(crate) fn safe_leaf(name: &str) -> bool {
     static USER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let user = USER.get_or_init(|| {
         nix::unistd::User::from_uid(nix::unistd::geteuid())
@@ -208,19 +208,10 @@ impl Selection {
         )?;
         // One stable label per generation: picking a linked checkout
         // cannot invalidate the canonical DTO used by another session.
-        let base = self.leaf.as_deref().unwrap_or("Workspace");
-        let mut label = base.to_owned();
-        let mut suffix = 1;
-        while db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM wire_records WHERE kind='PickedLeaf' AND body=json_quote(?))",
-            [&label], |r| r.get::<_,bool>(0),
-        )? {
-            suffix += 1;
-            label = format!("{base} {suffix}");
-            if !safe_leaf(&label) {
-                label = format!("Workspace {suffix}");
-            }
-        }
+        let mut labels = labels(db)?;
+        labels.remove(id.as_str());
+        let used = labels.into_values().collect();
+        let label = unique_label(self.leaf, &used);
         db.execute(
             "INSERT INTO wire_records SELECT 'PickedLeaf',generation,json_quote(?)
              FROM workspace_bindings WHERE scope=? ON CONFLICT(kind,id) DO NOTHING",
@@ -229,16 +220,48 @@ impl Selection {
         current(db, id)
     }
 }
-const LABELS: &str =
-    "SELECT scope,json_extract(body,'$') FROM workspace_bindings LEFT JOIN wire_records
-    ON kind='PickedLeaf' AND id=generation";
+use std::collections::{BTreeMap, HashSet};
+
+fn unique_label(leaf: Option<String>, used: &HashSet<String>) -> String {
+    let base = leaf
+        .filter(|s| safe_leaf(s))
+        .unwrap_or_else(|| "Workspace".into());
+    let mut label = base.clone();
+    let mut suffix = 1;
+    while used.contains(&label) {
+        suffix += 1;
+        label = format!("{base} {suffix}");
+        if !safe_leaf(&label) {
+            label = format!("Workspace {suffix}");
+        }
+    }
+    label
+}
+
+// Old generations may have identical or absent leaves. Resolve in binding order,
+// keeping the public list sorted by scope without rewriting historical records.
+pub(crate) fn labels(db: &Connection) -> Result<BTreeMap<String, String>> {
+    let mut stmt = db.prepare(
+        "SELECT scope,CASE WHEN json_valid(body) THEN
+        CASE WHEN json_type(body)='text' THEN json_extract(body,'$') END END
+        FROM workspace_bindings LEFT JOIN wire_records ON kind='PickedLeaf' AND id=generation
+        ORDER BY workspace_bindings.rowid",
+    )?;
+    let mut labels = BTreeMap::new();
+    let mut used = HashSet::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
+        let (id, leaf) = row?;
+        let label = unique_label(leaf, &used);
+        used.insert(label.clone());
+        labels.insert(id, label);
+    }
+    Ok(labels)
+}
+
 pub(crate) fn list(db: &Connection) -> Result<Vec<WorkspaceScope>> {
-    let mut stmt = db.prepare(&format!("{LABELS} ORDER BY scope"))?;
-    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?
-        .map(|r| {
-            let (id, leaf) = r?;
-            named(&id, leaf)
-        })
+    labels(db)?
+        .into_iter()
+        .map(|(id, leaf)| named(&id, Some(leaf)))
         .collect()
 }
 
@@ -271,15 +294,8 @@ pub(crate) fn selected(
     )?)
 }
 pub(crate) fn current(db: &Connection, id: &WorkspaceScopeId) -> Result<WorkspaceScope> {
-    use rusqlite::OptionalExtension;
-    describe(id.as_str())?;
-    let leaf = db
-        .query_row(&format!("{LABELS} WHERE scope=?"), [id.as_str()], |r| {
-            r.get(1)
-        })
-        .optional()?
-        .ok_or(Error::Denied)?;
-    named(id.as_str(), leaf)
+    let leaf = labels(db)?.remove(id.as_str()).ok_or(Error::Denied)?;
+    named(id.as_str(), Some(leaf))
 }
 pub(crate) fn attach(db: &Connection, session: &hex_protocol::SessionSummary) -> Result<()> {
     let key = session.session_id.as_str();

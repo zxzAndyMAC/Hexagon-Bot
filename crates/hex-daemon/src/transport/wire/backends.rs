@@ -63,6 +63,15 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn brand(name: &str) -> &str {
+    match name {
+        "codex" => "openai",
+        "claude" => "anthropic",
+        "gemini" | "agy" => "google",
+        "offline" | "backup" | "Direct LLM" => "neutral",
+        other => other,
+    }
+}
 fn status(
     id: BackendId,
     name: &str,
@@ -121,16 +130,7 @@ fn status(
         },
         quota: None,
         credential_handle_id: None,
-        brand_key: Some(
-            match name {
-                "codex" => "openai",
-                "claude" => "anthropic",
-                "gemini" | "agy" => "google",
-                "offline" | "backup" | "Direct LLM" => "neutral",
-                other => other,
-            }
-            .into(),
-        ),
+        brand_key: Some(brand(name).into()),
         product_icon_key: Some(
             if demo || name == "Direct LLM" {
                 "neutral"
@@ -377,17 +377,6 @@ impl Kernel {
                     .cloned()
                     .map(turns::selection::descriptor)
                     .collect();
-            }
-            if let Some(agent) = self.providers.route(&b.backend_id).and_then(|r| r.native()) {
-                b.brand_key = Some(
-                    if agent == Agent::Codex {
-                        "openai"
-                    } else {
-                        "google"
-                    }
-                    .into(),
-                );
-                b.product_icon_key = Some(agent.binary().into());
             }
         }
         cache.candidates = candidates;

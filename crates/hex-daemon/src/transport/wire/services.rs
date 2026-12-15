@@ -111,7 +111,7 @@ pub(super) fn api(p: Protocol) -> Result<Api> {
         Protocol::OpenAiChat => Ok(Api::OpenAiChat),
         Protocol::OpenAiResponses => Ok(Api::OpenAiResponses),
         Protocol::AnthropicMessages => Ok(Api::AnthropicMessages),
-        Protocol::GeminiNative => Err(Error::Rpc(ErrorCode::BackendUnavailable)),
+        Protocol::GeminiNative => Err(Error::Rpc(ErrorCode::Unsupported)),
     }
 }
 fn prepare(
@@ -244,6 +244,27 @@ fn key(db: &Connection, id: &ServiceId) -> Result<Option<Uuid>> {
     .map(|s| s.parse().map_err(|_| Error::Denied))
     .transpose()
 }
+pub(super) fn verify_local(
+    db: &Connection,
+    view: &ServiceView,
+    id: &BackendId,
+    model: &str,
+    background: bool,
+) -> Result<()> {
+    require(
+        view.enabled
+            && view.key_state == ServiceKeyState::LocalNoKey
+            && get(db, &view.id)? == *view
+            && key(db, &view.id)?.is_none(),
+    )?;
+    require(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM route_bindings r JOIN service_models m USING(service,model)
+        WHERE r.service=? AND r.model=? AND r.backend=? AND json_extract(m.body,'$.id')=r.model
+        AND (NOT ? OR EXISTS(SELECT 1 FROM background_utility_route b WHERE b.backend=r.backend)))",
+        params![view.id.as_str(), model, id.as_str(), background],
+        |row| row.get(0),
+    )?)
+}
 fn models(db: &Connection, id: &ServiceId) -> Result<Vec<ModelDescriptor>> {
     let mut q = db.prepare("SELECT body FROM service_models WHERE service=? ORDER BY rowid")?;
     q.query_map([id.as_str()], |r| r.get(0))?
@@ -287,6 +308,12 @@ fn save_models(db: &Connection, v: &ServiceView, list: &[ModelDescriptor]) -> Re
     db.execute("INSERT OR IGNORE INTO wire_drivers SELECT 'live/'||backend,backend FROM route_bindings WHERE service=?",[v.id.as_str()])?;
     Ok(())
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ServicePool {
+    service: ServiceId,
+    pool: String,
+}
+record!(ServicePool, ServiceId, service);
 record!(ServiceChangedEvent, ServiceId, service_id);
 fn publish(db: &Connection, v: &ServiceView, kind: ServiceChangeKind) -> Result<()> {
     let deleted = kind == ServiceChangeKind::Deleted;
@@ -410,13 +437,24 @@ impl Target {
         k: &Kernel,
         s: &Session,
     ) -> Result<(CatalogBinding, hex_core::SecretRedactor)> {
+        self.catalog(&k.providers, |key| {
+            k.vault
+                .read_at(&crate::platform::Host::new(&k.gate, s), key)
+        })
+    }
+    fn catalog(
+        &self,
+        providers: &Providers,
+        read: impl FnOnce(Uuid) -> Result<zeroize::Zeroizing<Vec<u8>>>,
+    ) -> Result<(CatalogBinding, hex_core::SecretRedactor)> {
+        if !providers.dynamic() {
+            return Err(Error::Denied);
+        }
         let api = api(self.protocol)?;
         let urls = provider_url::preview(api, &self.endpoint).map_err(|_| Error::Invalid)?;
         let mut guard = hex_core::SecretRedactor::new();
         let binding = if let Some(key) = self.key {
-            let raw = k
-                .vault
-                .read_at(&crate::platform::Host::new(&k.gate, s), key)?;
+            let raw = read(key)?;
             let secret = std::str::from_utf8(&raw).map_err(|_| Error::Denied)?;
             guard.register_canary(secret);
             CatalogBinding::https(api, &self.endpoint, &urls.models, secret.to_owned())
@@ -544,7 +582,7 @@ fn probe(k: &Kernel, s: &Session, id: String, model: Option<String>) -> Result<A
     let state = match outcome {
         Ok(ok) => {
             result.reachable = true;
-            result.auth_ok = true;
+            result.auth_ok = t.key.is_none();
             result.model_listed = ok.model_listed;
             ServiceTestState::Reachable {
                 checked_at_ms,
@@ -573,18 +611,28 @@ fn probe(k: &Kernel, s: &Session, id: String, model: Option<String>) -> Result<A
     t.checkpoint(k, s, &id, None, Some(state))?;
     Ok(A::ServiceTested { result })
 }
+fn publish_routes<T>(
+    cache: &Mutex<DiscoveryCache>,
+    commit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut cache = cache.lock().map_err(|_| Error::Stopped)?;
+    let value = commit()?;
+    cache.invalidate();
+    Ok(value)
+}
 fn write<T: Send + 'static>(
     k: &Kernel,
     f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let providers = k.providers.clone();
-    let value = k.store.db.call(move |db| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let result = f(&tx)?;
-        providers.commit(tx)?;
-        Ok(result)
+    let value = publish_routes(&k.backends, || {
+        k.store.db.call(move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let result = f(&tx)?;
+            providers.commit(tx)?;
+            Ok(result)
+        })
     })?;
-    k.backends.lock().map_err(|_| Error::Stopped)?.invalidate();
     k.changes.notify();
     Ok(value)
 }
@@ -598,9 +646,17 @@ fn save(
 ) -> Result<A> {
     let app = k.gate.application(s)?;
     let mut drafts = k.drafts.lock().map_err(|_| Error::Stopped)?;
+    let draft = drafts.get(id.as_str());
+    if let Some(receipt) = &receipt
+        && draft
+            .and_then(|d| d.challenge.as_ref())
+            .is_none_or(|c| c.credential_receipt_id != *receipt)
+    {
+        k.retire_enrollment(s, receipt.as_str());
+    }
+    draft.ok_or(Error::Denied)?.check(app)?;
     let d = drafts.remove(id.as_str()).ok_or(Error::Denied)?;
     drop(drafts);
-    d.check(app)?;
     if d.rev != update.as_ref().map(|(_, rev)| *rev)
         || d.target.as_ref() != update.as_ref().map(|(id, _)| id)
     {
@@ -636,6 +692,16 @@ fn save(
         let (id, rev, kind, enabled, old_key, background) = if let Some((id, expected)) = update {
             let old = revision(db, &id, expected)?;
             let original = key(db, &id)?;
+            if original != key_ref
+                || old.endpoint_display != d.prepared.endpoint_preview
+                || old.protocol != d.input.protocol
+            {
+                ServicePool {
+                    service: id.clone(),
+                    pool: fresh(),
+                }
+                .save(db)?;
+            }
             if keep {
                 require(
                     original == key_ref
@@ -683,13 +749,13 @@ fn save(
     match result {
         Ok((ack, old)) => {
             if !keep && let Some(key) = old {
-                k.erase_key(s, key)?;
+                k.retire_key(s, key);
             }
             Ok(ack)
         }
         Err(e) => {
             if !keep && let Some(key) = key_ref {
-                k.erase_key(s, key)?;
+                k.discard_uncommitted(s, key);
             }
             Err(e)
         }
@@ -697,6 +763,9 @@ fn save(
 }
 pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     k.gate.application(s)?;
+    if !k.providers.dynamic() {
+        return Err(Error::Denied);
+    }
     match c {
         C::PrepareService {
             draft,
@@ -745,15 +814,23 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 let service = revision(db, &service_id, expected_rev)?;
                 let old = key(db, &service_id)?;
                 save_models(db, &service, &[])?;
+                db.execute(
+                    "DELETE FROM wire_records WHERE kind='ServicePool' AND id=?",
+                    [service_id.as_str()],
+                )?;
                 db.execute("DELETE FROM services WHERE id=?", [service_id.as_str()])?;
                 publish(db, &service, ServiceChangeKind::Deleted)?;
                 Ok((A::ServiceDeleted { service_id }, old))
             })?;
             if let Some(key) = old {
-                k.erase_key(s, key)?;
+                k.retire_key(s, key);
             }
             Ok(ack)
         }
+        C::TestService {
+            mode: ServiceTestMode::MinimalGeneration,
+            ..
+        } => Err(Error::Rpc(ErrorCode::Unsupported)),
         C::TestService {
             service_or_draft_id,
             mode: ServiceTestMode::Catalog,
@@ -762,9 +839,12 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
         C::SetBackgroundUtilityRoute {
             service_id,
             model_id,
-            ..
+            command_id,
         } => write(k, move |db| {
             valid(service_id.is_some() == model_id.is_some())?;
+            let id = Uuid::parse_str(command_id.as_str()).map_err(|_| Error::Invalid)?;
+            valid(id.get_version_num() == 7)?;
+            require(db.execute("INSERT INTO wire_records(kind,id,body) VALUES('BackgroundRouteCommand',?,'{}') ON CONFLICT(kind,id) DO NOTHING",[id.to_string()])?==1)?;
             db.execute("DELETE FROM background_utility_route", [])?;
             if let (Some(id), Some(model)) = (&service_id, &model_id) {
                 require(get(db, id)?.enabled)?;
@@ -813,13 +893,55 @@ pub(super) fn routes(
             .get::<_, Option<String>>(3)?
             .map(|s| s.parse().map_err(|_| Error::Denied))
             .transpose()?;
-        routes.push(std::sync::Arc::new(turns::providers::Route::service(
-            id,
-            v,
-            m,
-            key,
-            row.get(4)?,
-        )?));
+        let pool = ServicePool::find(db, &v.id)?;
+        let mut route = turns::providers::Route::service(id, v, m, key, row.get(4)?)?;
+        if let Some(pool) = pool {
+            route.pool = pool.pool;
+        }
+        routes.push(std::sync::Arc::new(route));
     }
     Ok(routes)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn poisoned_cache_blocks_publication_before_sql_commit() {
+        let cache = Mutex::new(DiscoveryCache::default());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = cache.lock();
+            std::panic::resume_unwind(Box::new(()));
+        });
+        let mut committed = false;
+        assert!(
+            publish_routes(&cache, || {
+                committed = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!committed);
+    }
+    #[test]
+    fn loopback_catalog_refuses_persisted_https_before_vault_access() -> Result<()> {
+        let providers = Providers::load([42; 32], Some(b"[]"))?;
+        let t = Target {
+            endpoint: "https://example.invalid/v1/chat/completions".into(),
+            protocol: Protocol::OpenAiChat,
+            key: Some(Uuid::now_v7()),
+            rev: safe(1)?,
+            draft: None,
+            saved: true,
+        };
+        let mut reads = 0;
+        assert!(
+            t.catalog(&providers, |_| {
+                reads += 1;
+                Err(Error::Denied)
+            })
+            .is_err()
+        );
+        assert_eq!(reads, 0);
+        Ok(())
+    }
 }

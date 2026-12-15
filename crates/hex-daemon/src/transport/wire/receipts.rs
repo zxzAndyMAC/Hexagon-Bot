@@ -44,7 +44,14 @@ struct Enrollment {
 pub(in crate::transport) struct Book {
     approvals: Mutex<HashMap<Uuid, Approval>>,
     enrollments: Mutex<HashMap<Uuid, Enrollment>>,
-    pending_erase: Mutex<Vec<Uuid>>,
+    pending_erase: Mutex<std::collections::VecDeque<Uuid>>,
+}
+fn cleanup_warning(reason: &'static str) {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "hex-daemon credential cleanup: {reason}"
+    );
 }
 impl Kernel {
     fn receipt_scope(&self, s: &Session, workspace: Option<WorkspaceScopeId>) -> Result<Scope> {
@@ -176,7 +183,6 @@ impl Kernel {
         if a.target != entry.item_id.as_str()
             || a.resource != digest(entry)?
             || a.expected != entry.rev.get().to_string()
-            || a.decision != digest(&(decision, note))?
         {
             return Err(Error::Denied);
         }
@@ -202,6 +208,9 @@ impl Kernel {
             }
             _ => return Err(Error::Denied),
         };
+        if a.decision != digest(&(decision, note))? {
+            return Err(Error::Denied);
+        }
         a.decision = w3_bots::needs_decision(&actual)?;
         Ok(NeedsGrant(a))
     }
@@ -221,6 +230,14 @@ impl Kernel {
             .enrollments
             .lock()
             .map_err(|_| Error::Denied)?;
+        valid(
+            self.receipts
+                .pending_erase
+                .lock()
+                .map_err(|_| Error::Denied)?
+                .len()
+                < 128,
+        )?;
         let ttl = expires.get().saturating_sub(now()?.get());
         valid(map.len() < 128 && (1..=300000).contains(&ttl))?;
         let receipt = id(receipt)?;
@@ -237,21 +254,42 @@ impl Kernel {
         );
         Ok(())
     }
-    pub(super) fn erase_key(&self, s: &Session, key: Uuid) -> Result<()> {
+    fn erase_key(&self, s: &Session, key: Uuid) -> Result<()> {
         let p = self
             .gate
             .issue(s, key, Op::Keychain, Duration::from_secs(3))?;
-        let result = self
-            .vault
-            .erase_revoked(&Host::new(&self.gate, s), key, key.try_into()?, p);
-        if result.is_err() {
+        self.vault
+            .erase_revoked(&Host::new(&self.gate, s), key, key.try_into()?, p)
+    }
+    // A retired key is no longer routable. A Vault outage cannot undo a committed write.
+    pub(super) fn retire_key(&self, s: &Session, key: Uuid) {
+        if self
+            .principal(s)
+            .and_then(|host| self.erase_key(host, key))
+            .is_err()
+        {
             self.receipts
                 .pending_erase
                 .lock()
-                .map_err(|_| Error::Denied)?
-                .push(key);
+                .unwrap_or_else(|p| p.into_inner())
+                .push_back(key);
+            cleanup_warning("retired reference queued for retry");
         }
-        result
+    }
+    pub(super) fn discard_uncommitted(&self, s: &Session, key: Uuid) {
+        // Losing an actor reply is not proof that SQLite rolled back.
+        let unused = self.store.db.call(move |db| {
+            Ok(!db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM services WHERE key_ref=?)",
+                [key.to_string()],
+                |r| r.get::<_, bool>(0),
+            )? && !w3_bots::uses_key(db, key)?)
+        });
+        if matches!(unused, Ok(true)) {
+            self.retire_key(s, key);
+        } else {
+            cleanup_warning("commit state uncertain, reference retained");
+        }
     }
     fn key_for(
         &self,
@@ -337,26 +375,30 @@ impl Kernel {
         }
     }
     pub(super) fn drop_enrollment(&self, s: &Session, receipt: &str) -> Result<()> {
-        self.gate.application(s)?;
-        let removed = self
+        let scope = self.receipt_scope(s, None)?;
+        let id = id(receipt)?;
+        let mut map = self
             .receipts
             .enrollments
             .lock()
-            .map_err(|_| Error::Denied)?
-            .remove(&id(receipt)?);
-        if let Some(key) = removed.and_then(|e| e.key) {
-            self.erase_key(s, key)?;
+            .map_err(|_| Error::Denied)?;
+        if map.get(&id).is_some_and(|e| e.scope != scope) {
+            return Err(Error::Denied);
+        }
+        let key = map.remove(&id).and_then(|e| e.key);
+        drop(map);
+        if let Some(key) = key {
+            self.retire_key(s, key);
         }
         Ok(())
     }
+    pub(super) fn retire_enrollment(&self, s: &Session, receipt: &str) {
+        if self.drop_enrollment(s, receipt).is_err() {
+            cleanup_warning("draft retained until expiration");
+        }
+    }
     pub(in crate::transport) fn expire_deposits(&self, all: bool) -> Result<()> {
-        let mut keys = std::mem::take(
-            &mut *self
-                .receipts
-                .pending_erase
-                .lock()
-                .map_err(|_| Error::Denied)?,
-        );
+        let mut keys = Vec::new();
         self.receipts
             .approvals
             .lock()
@@ -374,11 +416,20 @@ impl Kernel {
                 false
             });
         if let Some(host) = self.resources.principal.get() {
-            let mut failed = false;
             for key in keys {
-                failed |= self.erase_key(host, key).is_err();
+                self.retire_key(host, key);
             }
-            if all && failed {
+            let pending = &self.receipts.pending_erase;
+            let count = pending.lock().map_err(|_| Error::Denied)?.len();
+            for _ in 0..if all { count } else { count.min(8) } {
+                let Some(key) = pending.lock().map_err(|_| Error::Denied)?.pop_front() else {
+                    break;
+                };
+                if self.erase_key(host, key).is_err() {
+                    pending.lock().map_err(|_| Error::Denied)?.push_back(key);
+                }
+            }
+            if all && !pending.lock().map_err(|_| Error::Denied)?.is_empty() {
                 return Err(Error::Denied);
             }
         }
@@ -400,7 +451,7 @@ impl Kernel {
             .map_err(|_| Error::Denied)?;
         let mut e = map.remove(&receipt).ok_or(Error::Denied)?;
         if let Some(key) = e.key {
-            self.erase_key(host, key)?;
+            self.retire_key(host, key);
             return Err(Error::Denied);
         }
         if e.scope != scope || Instant::now() >= e.until || e.digest != hash {
@@ -417,7 +468,7 @@ impl Kernel {
             .vault
             .save_at(&Host::new(&self.gate, host), key, key, permit, bytes)?;
         if e.until <= Instant::now() {
-            self.erase_key(host, key)?;
+            self.retire_key(host, key);
             return Err(Error::Denied);
         }
         let reference = handle.reference(host.subject(), key)?;

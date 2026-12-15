@@ -51,7 +51,12 @@ struct Grant {
     composer: bool,
 }
 enum Binding {
-    Service(Box<ServiceView>, ModelDescriptor, Option<Uuid>),
+    Service(
+        Box<ServiceView>,
+        ModelDescriptor,
+        Option<Uuid>,
+        std::sync::atomic::AtomicBool,
+    ),
     Native(NativeProfile, Option<Box<NativeModel>>),
     Loopback(SocketAddr, Option<u64>),
     Https(String, Uuid, u64),
@@ -196,8 +201,9 @@ impl Providers {
         let permit = |op| gate.issue(session, scope, op, Duration::from_secs(15));
         let run = permit(Op::Run)?;
         let r = self.route(id).ok_or(Error::Denied)?;
+        r.service_access()?;
         let binding = match &r.binding {
-            Binding::Service(v, _, Some(key)) => {
+            Binding::Service(v, _, Some(key), _) => {
                 *guard = policy
                     .vault
                     .as_ref()
@@ -206,7 +212,9 @@ impl Providers {
                 let value = std::str::from_utf8(guard).map_err(|_| Error::Denied)?;
                 HttpBinding::https(r.api, &v.endpoint_display, value.into())
             }
-            Binding::Service(v, _, None) => HttpBinding::local_no_key(r.api, &v.endpoint_display),
+            Binding::Service(v, _, None, _) => {
+                HttpBinding::local_no_key(r.api, &v.endpoint_display)
+            }
             Binding::Native(p, model) => {
                 let mut install = p.verify()?;
                 if let Some(model) = model {
@@ -390,6 +398,38 @@ impl Providers {
     }
 }
 impl Route {
+    pub(super) fn local_service(&self) -> bool {
+        matches!(self.binding, Binding::Service(_, _, None, _))
+    }
+    pub(super) fn service_access(&self) -> Result<()> {
+        match &self.binding {
+            Binding::Service(v, _, None, _) => {
+                HttpBinding::local_no_key(self.api, &v.endpoint_display)
+                    .map_err(|_| Error::Denied)?;
+                Ok(())
+            }
+            Binding::Service(_, _, Some(_), _) => Err(Error::Denied),
+            _ => Ok(()),
+        }
+    }
+    pub(super) fn verify_service(
+        &self,
+        db: &Connection,
+        model: &str,
+        background: bool,
+    ) -> Result<()> {
+        if let Binding::Service(v, _, _, _) = &self.binding {
+            self.service_access()?;
+            require(self.model == model && (!background || self.composer))?;
+            services::verify_local(db, v, &self.id, model, background)?;
+        }
+        Ok(())
+    }
+    pub(super) fn observed(&self, completed: bool) {
+        if let Binding::Service(_, _, None, ok) = &self.binding {
+            ok.store(completed, std::sync::atomic::Ordering::Release);
+        }
+    }
     pub(super) fn readiness(
         &self,
     ) -> Result<(hex_agent::Auth, hex_agent::Ready, core::ProtocolAxis)> {
@@ -404,12 +444,27 @@ impl Route {
                 Ready::Ready,
                 core::ProtocolAxis::Unknown,
             )),
-            Binding::Service(_, _, Some(_)) => Ok((
-                Auth::Authenticated,
-                Ready::Ready,
+            Binding::Service(v, _, Some(_), _) => {
+                let auth = match v.test_state {
+                    // A public catalog is not evidence of inference access.
+                    ServiceTestState::Failed {
+                        code: ErrorCode::Unauthorized,
+                        ..
+                    } => Auth::SignedOut,
+                    _ => Auth::Configured,
+                };
+                Ok((
+                    auth,
+                    hex_agent::readiness(auth, false),
+                    core::ProtocolAxis::Unknown,
+                ))
+            }
+            Binding::Service(_, _, None, _) => Ok((
+                Auth::NotRequired,
+                Ready::Unknown,
                 core::ProtocolAxis::Unknown,
             )),
-            Binding::Service(_, _, None) | Binding::Loopback(..) => {
+            Binding::Loopback(..) => {
                 Ok((Auth::NotRequired, Ready::Ready, core::ProtocolAxis::Unknown))
             }
             _ => Err(Error::Denied),
@@ -421,8 +476,23 @@ impl Route {
                 Ok(e) => (AuthState::Authenticated, Some(e.version)),
                 Err(_) => (AuthState::Unknown, None),
             },
-            Binding::Service(_, _, Some(_)) => (AuthState::Configured, None),
-            Binding::Service(_, _, None) | Binding::Loopback(..) => (AuthState::NotRequired, None),
+            Binding::Service(_, _, Some(_), _) => (
+                match self.readiness().map(|v| v.0) {
+                    Ok(hex_agent::Auth::Authenticated) => AuthState::Authenticated,
+                    Ok(hex_agent::Auth::SignedOut) => AuthState::SignedOut,
+                    _ => AuthState::Unknown,
+                },
+                None,
+            ),
+            Binding::Service(_, _, None, ok) => (
+                if ok.load(std::sync::atomic::Ordering::Acquire) {
+                    AuthState::NotRequired
+                } else {
+                    AuthState::Unknown
+                },
+                None,
+            ),
+            Binding::Loopback(..) => (AuthState::NotRequired, None),
             Binding::Https(..) if self.readiness().is_ok() => (AuthState::Authenticated, None),
             _ => (AuthState::Unknown, None),
         }
@@ -430,8 +500,8 @@ impl Route {
     pub(super) fn draft_source(&self) -> Result<hex_agent::live::DraftSource> {
         use hex_agent::live::DraftSource;
         match self.binding {
-            Binding::Service(_, _, None) | Binding::Loopback(..) => Ok(DraftSource::Fixture),
-            Binding::Service(_, _, Some(_)) | Binding::Https(..) => {
+            Binding::Service(_, _, None, _) | Binding::Loopback(..) => Ok(DraftSource::Fixture),
+            Binding::Service(_, _, Some(_), _) | Binding::Https(..) => {
                 Ok(DraftSource::Https(self.api))
             }
             Binding::Native(..) => Err(Error::Denied),
@@ -484,7 +554,7 @@ impl Providers {
     pub(super) fn binding_stamp(&self, id: &BackendId) -> Result<String> {
         let r = self.route(id).ok_or(Error::Denied)?;
         let descriptor = match &r.binding {
-            Binding::Service(v, _, key) => {
+            Binding::Service(v, _, key, _) => {
                 json(&("service", &v.id, v.rev, &v.endpoint_display, key))?
             }
             Binding::Https(url, key, until) => json(&("https", url, key, until))?,
@@ -497,6 +567,7 @@ impl Providers {
     pub(in crate::transport::wire) fn valid_now(&self, id: &BackendId) -> Result<()> {
         let r = self.route(id).ok_or(Error::Denied)?;
         match &r.binding {
+            Binding::Service(..) => r.service_access(),
             Binding::Https(_, _, until) => require(now()?.get() < *until),
             Binding::Loopback(_, Some(until)) => {
                 let current = match self.0.as_ref().and_then(|p| p.controls.as_ref()) {
@@ -543,8 +614,27 @@ impl Providers {
             .as_ref()
             .filter(|p| p.vault.is_some())
             .ok_or(Error::Denied)?;
-        let next = services::routes(&tx, &policy.efforts)?;
+        let mut next = services::routes(&tx, &policy.efforts)?;
         let mut routes = policy.routes.write().map_err(|_| Error::Denied)?;
+        for old in routes.iter() {
+            if let Some(new) = next
+                .iter_mut()
+                .find(|new| new.id == old.id && new.pool == old.pool && new.model == old.model)
+            {
+                // Unrelated service writes must not discard a concurrent terminal observation.
+                if let (Binding::Service(a, m, k, _), Binding::Service(b, n, j, _)) =
+                    (&old.binding, &new.binding)
+                    && a == b
+                    && m == n
+                    && k == j
+                    && old.composer == new.composer
+                {
+                    *new = old.clone();
+                }
+            } else {
+                selection::revoke(&tx, &old.id)?;
+            }
+        }
         // No dispatcher can acquire the new binding until SQLite has committed it.
         tx.commit()?;
         *routes = next;
@@ -576,12 +666,12 @@ impl Route {
             pool: v.id.to_string(),
             composer,
             api,
-            binding: Binding::Service(Box::new(v), m, key),
+            binding: Binding::Service(Box::new(v), m, key, Default::default()),
         })
     }
     fn spec(&self) -> &EffortSpec {
         match &self.binding {
-            Binding::Service(_, m, _) => &m.effort_spec,
+            Binding::Service(_, m, _, _) => &m.effort_spec,
             Binding::Native(_, Some(m)) => &m.spec,
             _ => &EffortSpec::Unknown,
         }
@@ -597,21 +687,67 @@ impl Route {
         descriptor.effort_spec = self.spec().clone();
         b.model_descriptors = vec![descriptor];
         if let Binding::Native(profile, _) = &self.binding {
-            b.brand_key = Some(
-                if profile.agent == Agent::Codex {
-                    "openai"
-                } else {
-                    "google"
-                }
-                .into(),
-            );
+            b.brand_key = Some(backends::brand(profile.agent.binary()).into());
             b.product_icon_key = Some(profile.agent.binary().into());
         }
-        if let Binding::Service(v, m, _) = &self.binding {
+        if let Binding::Service(v, m, _, _) = &self.binding {
             b.display_name = v.name.clone();
             b.brand_key = v.brand_key.clone();
             b.product_icon_key = v.brand_key.clone();
             b.model_descriptors = vec![m.clone()];
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn untested_service_key_is_only_configured() -> Result<()> {
+        let mut v = ServiceView {
+            id: fresh().into(),
+            rev: safe(1)?,
+            preset_id: None,
+            brand_key: None,
+            name: "Synthetic".into(),
+            protocol: ModelServiceProtocol::OpenAiChat,
+            endpoint_display: "https://example.invalid/v1/chat/completions".into(),
+            enabled: true,
+            key_state: ServiceKeyState::Stored {
+                fingerprint_redacted: "ref-synthetic".into(),
+            },
+            test_state: ServiceTestState::Untested,
+            model_count: 1,
+            is_background_utility: false,
+        };
+        let key = Uuid::now_v7();
+        let route = |view| {
+            Route::service(
+                fresh().into(),
+                view,
+                selection::descriptor("sample".into()),
+                Some(key),
+                false,
+            )
+        };
+        let r = route(v.clone())?;
+        assert_eq!(
+            r.readiness()?,
+            (
+                hex_agent::Auth::Configured,
+                hex_agent::Ready::Unknown,
+                core::ProtocolAxis::Unknown
+            )
+        );
+        v.test_state = ServiceTestState::Reachable {
+            checked_at_ms: now()?,
+            latency_ms: safe(1)?,
+            model_count: 1,
+        };
+        let r = route(v)?;
+        // A public models endpoint does not verify inference credentials.
+        assert_eq!(r.status().0, AuthState::Unknown);
+        assert!(r.service_access().is_err());
+        assert_eq!(r.readiness()?.1, hex_agent::Ready::Unknown);
+        Ok(())
     }
 }

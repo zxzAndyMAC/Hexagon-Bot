@@ -8,7 +8,7 @@ use nix::{
 };
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
 };
@@ -87,6 +87,12 @@ pub(super) struct Root {
     pub generation: String,
     pub directory: String,
     path: PathBuf,
+}
+
+pub(super) struct Locked {
+    file: File,
+    meta: std::fs::Metadata,
+    digest: String,
 }
 
 impl Root {
@@ -269,7 +275,12 @@ impl Root {
             .map_err(|_| Error::Denied)?;
         k.store.db.write(move |db| {
             self.check(db)?;
-            self.replace(&path, &text, expected.as_ref().map(|v| v.as_str()))?;
+            validate(&path, &text)?;
+            let mut lock = expected
+                .as_ref()
+                .map(|v| self.lock(&path, v.as_str()))
+                .transpose()?;
+            self.replace(&path, &text, lock.as_mut())?;
             Ok(A::WorkspaceFileWritten {
                 result: WorkspaceFileWriteResult {
                     rel_path: path,
@@ -279,16 +290,31 @@ impl Root {
             })
         })
     }
-    pub fn replace(&self, path: &str, text: &str, expected: Option<&str>) -> Result<()> {
+    pub fn lock(&self, path: &str, digest: &str) -> Result<Locked> {
+        let (dir, target) = self.parent(path)?;
+        let file = open(&dir, target, OFlag::O_RDONLY).map_err(|_| Error::Stale)?;
+        file.try_lock().map_err(|_| Error::Stale)?;
+        let meta = file.metadata()?;
+        require(
+            meta.mode() & 0o222 != 0 && contents(&file).is_ok_and(|text| sha(&text) == digest),
+        )?;
+        Ok(Locked {
+            file,
+            meta,
+            digest: digest.to_owned(),
+        })
+    }
+    pub fn replace(&self, path: &str, text: &str, expected: Option<&mut Locked>) -> Result<()> {
         validate(path, text)?;
+        let new_file = expected.is_none();
         let (dir, _) = self.parent(path)?;
         let temp = format!(".hex-write-{}", fresh());
-        let mut file = open(
-            &dir,
-            &temp,
-            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
-        )?;
+        let mut file = open(&dir, &temp, OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL)?;
         let staged = (|| {
+            file.try_lock().map_err(|_| Error::Stale)?;
+            if let Some(old) = &expected {
+                file.set_permissions(std::fs::Permissions::from_mode(old.meta.mode() & 0o777))?;
+            }
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             let (parent, target) = self.parent(path)?;
@@ -305,23 +331,40 @@ impl Root {
                     && entry.st_ino == staged.ino()
                     && entry.st_dev as u64 == staged.dev(),
             )?;
-            if let Some(digest) = expected {
-                let old = open(&parent, target, OFlag::O_RDONLY).map_err(|_| Error::Stale)?;
-                old.try_lock().map_err(|_| Error::Stale)?;
-                let meta = old.metadata()?;
-                require(meta.mode() & 0o222 != 0 && sha(&contents(&old)?) == digest)?;
-                file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
+            if let Some(old) = expected {
+                let meta = &old.meta;
+                let replacement = file.try_clone()?;
+                #[cfg(test)]
+                races::after_digest(&self.path.join(path));
+                // flock is advisory. Re-read the pinned inode and check the live name last.
+                old.file.rewind()?;
+                require(contents(&old.file).is_ok_and(|v| sha(&v) == old.digest))?;
+                let checked = old.file.metadata()?;
                 let live = fstatat(&parent, target, AtFlags::AT_SYMLINK_NOFOLLOW)
                     .map_err(|_| Error::Stale)?;
-                require(live.st_ino == meta.ino() && live.st_dev as u64 == meta.dev())?;
+                require(
+                    live.st_ino == meta.ino()
+                        && live.st_dev as u64 == meta.dev()
+                        && live.st_nlink == 1
+                        && checked.ctime() == meta.ctime()
+                        && checked.ctime_nsec() == meta.ctime_nsec()
+                        && checked.mtime() == meta.mtime()
+                        && checked.mtime_nsec() == meta.mtime_nsec(),
+                )?;
+                // shortcut: renameat has no digest condition. Replace when a safe conditional syscall is available.
                 renameat(&dir, temp.as_str(), &parent, target).map_err(|_| Error::Stale)?;
+                *old = Locked {
+                    meta: replacement.metadata().map_err(|_| Error::OutcomeUnknown)?,
+                    file: replacement,
+                    digest: sha(text),
+                };
             } else {
                 linkat(&dir, temp.as_str(), &parent, target, AtFlags::empty())
                     .map_err(|_| Error::Stale)?;
             }
             Ok(())
         })();
-        if staged.is_err() || expected.is_none() {
+        if staged.is_err() || new_file {
             unlinkat(&dir, temp.as_str(), UnlinkatFlags::NoRemoveDir)
                 .map_err(|_| Error::OutcomeUnknown)?;
         }
@@ -340,4 +383,147 @@ fn contents(mut file: &File) -> Result<String> {
     let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
     content(&text)?;
     Ok(text)
+}
+
+#[cfg(test)]
+mod races {
+    use super::*;
+    use crate::{
+        auth::AppKey,
+        transport::{Client, Request, serve_host},
+    };
+    use std::{
+        fs,
+        sync::{Mutex, mpsc},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    struct Pause {
+        path: PathBuf,
+        ready: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+
+    pub(super) fn after_digest(path: &std::path::Path) {
+        let mut slot = PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|p| p.path == path)
+            && let Some(p) = slot.take()
+        {
+            let _ = p.ready.send(());
+            let _ = p.resume.recv_timeout(Duration::from_secs(4));
+        }
+    }
+
+    #[test]
+    fn concurrent_same_inode_edit_survives_publish()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let h = tempfile::tempdir_in("/tmp")?;
+        let root = h.path().join("run");
+        let socket = root.join("daemon.sock");
+        let work = h.path().join("work");
+        fs::create_dir(&work)?;
+        let path = work.canonicalize()?.join("note");
+        fs::write(&path, "initial")?;
+        let host = thread::spawn(move || serve_host(&root, [42; 32], HostServices::default()));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut c = loop {
+            match Client::connect(&socket, &AppKey::new([42; 32])) {
+                Ok(c) => break c,
+                Err(_) if Instant::now() < deadline => thread::yield_now(),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let command = |command| ClientFrame::Command {
+            request_id: fresh().into(),
+            command,
+        };
+        let ServerFrame::QueryResult {
+            result: R::BotList { mut bots },
+            ..
+        } = c.ping(ClientFrame::Query {
+            request_id: fresh().into(),
+            query: Q::ListBots,
+        })?
+        else {
+            return Err("bots".into());
+        };
+        let ServerFrame::CommandAck {
+            result: A::WorkspaceBound { scope },
+            ..
+        } = c.ping(command(C::BindWorkspacePath {
+            raw_path: work.to_str().ok_or("work")?.into(),
+        }))?
+        else {
+            return Err("bind".into());
+        };
+        let scope_id = scope.scope_id().ok_or("scope")?.clone();
+        let ServerFrame::CommandAck {
+            result: A::SessionCreated { session },
+            ..
+        } = c.ping(command(C::CreateSession {
+            target: SessionTarget::DirectBot {
+                bot_id: bots.remove(0).bot_id,
+            },
+            workspace: scope,
+            title: None,
+        }))?
+        else {
+            return Err("session".into());
+        };
+        for change in 0..4 {
+            fs::write(&path, "initial")?;
+            let (ready, checked) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            *PAUSE.lock().map_err(|_| "pause")? = Some(Pause {
+                path: path.clone(),
+                ready,
+                resume,
+            });
+            let inode = path.metadata()?.ino();
+            let writer = path.clone();
+            let edit = thread::spawn(move || -> std::io::Result<()> {
+                checked
+                    .recv_timeout(Duration::from_secs(4))
+                    .map_err(std::io::Error::other)?;
+                match change {
+                    0 => {
+                        fs::write(&writer, "outside")?;
+                        assert_eq!(writer.metadata()?.ino(), inode);
+                    }
+                    1 => fs::set_permissions(&writer, fs::Permissions::from_mode(0o600))?,
+                    2 => File::open(&writer)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?,
+                    _ => {
+                        let swap = writer.with_file_name("swap");
+                        fs::write(&swap, "initial")?;
+                        fs::rename(swap, &writer)?;
+                        assert_ne!(writer.metadata()?.ino(), inode);
+                    }
+                }
+                release.send(()).map_err(std::io::Error::other)
+            });
+            let result = c.ping(command(C::WriteWorkspaceFile {
+                session_id: session.session_id.clone(),
+                scope_id: scope_id.clone(),
+                rel_path: "note".into(),
+                content_utf8: "daemon!".into(),
+                expected_sha256: Some(sha("initial").into()),
+            }))?;
+            edit.join().map_err(|_| "editor")??;
+            if change == 0 {
+                assert_eq!(fs::read_to_string(&path)?, "outside");
+                assert_eq!(path.metadata()?.ino(), inode);
+            } else {
+                assert_eq!(fs::read_to_string(&path)?, "initial");
+            }
+            assert!(
+                matches!(result,ServerFrame::Error{error,..} if error.code==ErrorCode::Conflict)
+            );
+            assert_eq!(fs::read_dir(&work)?.count(), 1);
+        }
+        c.request(&Request::Shutdown)?;
+        host.join().map_err(|_| "host")??;
+        Ok(())
+    }
 }

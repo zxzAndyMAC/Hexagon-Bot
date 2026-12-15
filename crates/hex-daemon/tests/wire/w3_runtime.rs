@@ -587,11 +587,14 @@ fn w3_runtime_legacy_migration_and_independent_forecasts() -> Test {
     let h = home()?;
     let l = TcpListener::bind("127.0.0.1:0")?;
     let list = vec![live::direct(&l)?, live::direct(&l)?];
-    let d = live::boot(h.path(), json!(list))?;
-    let mut p = d.client()?;
-    live::configure(&mut p, &list)?;
+    let root = h.path().join(".hexagon/v2/run");
+    std::fs::create_dir_all(&root)?;
+    std::fs::set_permissions(
+        &root,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )?;
+    drop(Telemetry::open(&root)?);
     let pool = uuid::Uuid::parse_str(list[0]["id"].as_str().ok_or("pool")?)?;
-    let ledger = Telemetry::open(&h.path().join(".hexagon/v2/run"))?;
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as i64;
@@ -602,6 +605,10 @@ fn w3_runtime_legacy_migration_and_independent_forecasts() -> Test {
         rusqlite::params![pool, at],
     )?;
     drop(db);
+    let d = live::boot(h.path(), json!(list))?;
+    let mut p = d.client()?;
+    live::configure(&mut p, &list)?;
+    let ledger = Telemetry::open(&root)?;
     let read = |p: &mut Peer, id: BackendId| -> Test<Vec<QuotaWindow>> {
         let R::QuotaWindows { windows, .. } = p.query(Q::GetQuotaWindows {
             backend_id: Some(id),
@@ -688,5 +695,218 @@ proptest! {
         let view=ledger.subscription(&gate,&session,permit(pool,Op::Read)?,pool)?.ok_or_else(||TestCaseError::fail("missing"))?;
         prop_assert!(!view.hard_skip);
         prop_assert_eq!(view.remaining_bps,(100-u16::from(used))*100);
+    }
+}
+
+#[test]
+fn w3_runtime_native_exit_releases_only_its_own_lease_on_open_connection() -> Test {
+    use hex_daemon::{
+        ids::BackendId as NativeId,
+        platform::{Agent, Mode},
+        transport::{Client, Reply, Request},
+    };
+    let h = home()?;
+    repo(h.path())?;
+    let main = h.path().join("repo");
+    let bin = h.path().join(".local/bin");
+    std::fs::create_dir_all(&bin)?;
+    let mut compiler = Command::new("rustc")
+        .args(["--edition=2024", "-Cstrip=symbols", "-Copt-level=s", "-o"])
+        .arg(bin.join("opencode"))
+        .arg("-")
+        .stdin(Stdio::piped())
+        .spawn()?;
+    compiler.stdin.take().ok_or("rustc stdin")?.write_all(
+        br##"
+        fn main() {
+            let mut s=String::new();
+            std::io::stdin().read_line(&mut s).unwrap();
+            println!("{{\"id\":1,\"result\":{{\"protocolVersion\":1}}}}");
+            if std::env::current_exe().unwrap().ends_with("agy") {
+                std::io::stdin().read_line(&mut s).unwrap();
+                return;
+            }
+            for _ in 0..600 {
+                if std::path::Path::new("finish").exists() { return; }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    "##,
+    )?;
+    assert!(compiler.wait()?.success());
+    std::fs::copy(bin.join("opencode"), bin.join("agy"))?;
+    let d = Daemon::in_directory(h.path(), &main, false, false, None)?;
+    let mut host = d.client()?;
+    host.bind(&main)?;
+    let mut c = Client::connect(&d.1, &AppKey::new([42; 32]))?;
+    let mut start = |agent| -> Test<_> {
+        let backend = NativeId::fresh();
+        let Reply::Started(f) = c.request(&Request::Workspace {
+            backends: vec![backend],
+        })?
+        else {
+            return Err("workspace".into());
+        };
+        let Reply::Candidates(_, pins) = c.request(&Request::Inspect(agent, backend, false))?
+        else {
+            return Err("inspect".into());
+        };
+        assert!(matches!(
+            c.request(&Request::Bind(backend, pins[0]))?,
+            Reply::Ok
+        ));
+        assert!(
+            matches!(c.request(&Request::Start(f, Mode::LocalUser))?, Reply::Ok),
+            "{} start failed",
+            agent.binary()
+        );
+        Ok(f)
+    };
+    let other = start(Agent::Agy)?;
+    let short = start(Agent::OpenCode)?;
+    assert_eq!(power(&mut host)?.active_task_count, 2);
+    std::fs::write(main.join("finish"), b"")?;
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let state = power(&mut host)?;
+        if state.active_task_count == 1 {
+            assert!(state.active_assertion);
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "native lease count {}",
+            state.active_task_count
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(
+        c.request(&Request::Running(short))?,
+        Reply::Rejected
+    ));
+    assert!(matches!(c.request(&Request::Running(other))?, Reply::Ok));
+    assert!(matches!(
+        c.request(&Request::Cancel(other))?,
+        Reply::Stopped(_)
+    ));
+    assert_eq!(power(&mut host)?.active_task_count, 0);
+    d.stop()
+}
+
+#[test]
+fn w3_runtime_same_quota_needs_a_new_collection_to_renew() -> Test {
+    use hex_telemetry::quota::QuotaTrustTier as Tier;
+    let h = home()?;
+    let root = h.path().join(".hexagon/v2/run");
+    std::fs::create_dir_all(&root)?;
+    std::fs::set_permissions(
+        &root,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![live::direct(&listener)?];
+    let pool = uuid::Uuid::parse_str(list[0]["id"].as_str().ok_or("pool")?)?;
+    let gate = AuthGate::new([9; 32]);
+    let ch = gate.challenge()?;
+    let proof = AppKey::new([9; 32]).prove(ch.bytes());
+    let session = gate.accept(ch, &proof)?;
+    let token = || gate.issue(&session, pool, Op::Write, Duration::from_secs(2));
+    let raw = json!({"primary":{"usedPercent":20,"windowDurationMins":300}});
+    let src = (Source::AppServer, Tier::Authoritative);
+    let submit = |ledger: &Telemetry| {
+        ledger.observe_tiered_subscription(&gate, &session, token()?, pool, src, &raw)
+    };
+    assert!(submit(&Telemetry::open(&root)?)?);
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/telemetry.sqlite"))?;
+    db.execute(
+        "UPDATE subscription_windows SET observed=observed-61000",
+        [],
+    )?;
+    drop(db);
+    let d = live::boot(h.path(), json!(list))?;
+    let mut p = d.client()?;
+    live::configure(&mut p, &list)?;
+    let read = |p: &mut Peer| -> Test<Vec<QuotaWindow>> {
+        let R::QuotaWindows { windows, .. } = p.query(Q::GetQuotaWindows {
+            backend_id: Some(BackendId::new(pool.to_string())),
+        })?
+        else {
+            return Err("quota".into());
+        };
+        Ok(windows)
+    };
+    let ledger = Telemetry::open(&root)?;
+    assert!(read(&mut p)?.is_empty());
+    assert!(
+        !submit(&ledger)?,
+        "untimed replay extended an expired sample"
+    );
+    assert!(read(&mut p)?.is_empty());
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as u64;
+    let collect = |time| {
+        ledger.observe_collected_subscription(
+            &gate,
+            &session,
+            token()?,
+            pool,
+            (src.0, src.1, hex_core::TimestampMs::new(time)),
+            &raw,
+        )
+    };
+    assert!(collect(at - 60000).is_err());
+    assert!(collect(at + 60000).is_err());
+    assert!(collect(at - 55000)?);
+    let old = read(&mut p)?;
+    assert_eq!(old[0].valid_until_ms.map(SafeU64::get), Some(at + 5000));
+    assert!(
+        collect(at)?,
+        "new collection with unchanged usage must renew"
+    );
+    assert!(!collect(at)?);
+    assert!(!collect(at - 1000)?);
+    assert!(!submit(&ledger)?);
+    let fresh = read(&mut p)?;
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].source, "codex_app_server");
+    assert_eq!(fresh[0].remaining_bps, Some(8000));
+    assert_eq!(fresh[0].observed_at_ms.get(), at);
+    assert_eq!(fresh[0].valid_until_ms.map(SafeU64::get), Some(at + 60000));
+    assert!(fresh[0].burn_rate_eta_s.is_none());
+    d.stop()
+}
+
+#[path = "w3_runtime/recovery.rs"]
+mod recovery;
+
+proptest! {
+    #![proptest_config(ProptestConfig{cases:24,rng_seed:proptest::test_runner::RngSeed::Fixed(0x2290_3103),..Default::default()})]
+    #[test]
+    fn w3_runtime_collection_time_is_monotonic_per_source(
+        ages in prop::collection::vec(0u64..=40_000,2..9), used in 0u8..=100
+    ){
+        use hex_telemetry::quota::QuotaTrustTier as Tier;
+        let h=tempfile::tempdir()?;
+        let ledger=Telemetry::open(h.path())?;
+        let gate=AuthGate::new([8;32]);
+        let ch=gate.challenge()?;
+        let proof=AppKey::new([8;32]).prove(ch.bytes());
+        let session=gate.accept(ch,&proof)?;
+        let pool=uuid::Uuid::now_v7();
+        let token=|op|gate.issue(&session,pool,op,Duration::from_secs(2));
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+        let mut newest=0;
+        for age in ages {
+            let time=now-age;
+            let accepted=ledger.observe_collected_subscription(&gate,&session,token(Op::Write)?,pool,
+               (Source::AppServer,Tier::Authoritative,hex_core::TimestampMs::new(time)),
+               &json!({"primary":{"usedPercent":used,"windowDurationMins":300}}))?;
+            prop_assert_eq!(accepted,time>newest);
+            newest=newest.max(time);
+        }
+        let view=ledger.subscription(&gate,&session,token(Op::Read)?,pool)?.ok_or_else(||TestCaseError::fail("missing"))?;
+        prop_assert_eq!(view.observed_ms,newest);
+        prop_assert!(!view.hard_skip);
     }
 }
