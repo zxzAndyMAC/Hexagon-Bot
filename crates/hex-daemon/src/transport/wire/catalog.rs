@@ -107,8 +107,16 @@ pub(super) fn save_bot(
         soul: soul(markdown, old.as_ref().map(|b| &b.soul))?,
         fallback_chain_id,
         tool_permissions,
-        created_at_ms: old.map_or(ts, |b| b.created_at_ms),
+        created_at_ms: old.as_ref().map_or(ts, |b| b.created_at_ms),
         updated_at_ms: ts,
+        default_workspace_id: old.as_ref().and_then(|b| b.default_workspace_id.clone()),
+        capability_overrides: old
+            .as_ref()
+            .map_or_else(Vec::new, |b| b.capability_overrides.clone()),
+        estimated_mcp_context_tokens: old.as_ref().map_or(0, |b| b.estimated_mcp_context_tokens),
+        look_around: old
+            .as_ref()
+            .map_or_else(LookAroundConfig::default, |b| b.look_around.clone()),
     };
     bot.save(db)?;
     Ok(bot)

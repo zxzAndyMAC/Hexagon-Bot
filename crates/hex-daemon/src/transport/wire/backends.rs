@@ -121,6 +121,9 @@ fn status(
         },
         quota: None,
         credential_handle_id: None,
+        brand_key: None,
+        product_icon_key: None,
+        model_descriptors: Vec::new(),
     }
 }
 impl Kernel {

@@ -1556,6 +1556,8 @@ async fn load_session_checks_every_entry_and_nested_trace() -> Test {
             entries,
             active_turns: vec![],
             active_cua: None,
+            context_usage: None,
+            proposed_plans: vec![],
         });
         let response = ServerFrame::QueryResult {
             request_id: "load".into(),

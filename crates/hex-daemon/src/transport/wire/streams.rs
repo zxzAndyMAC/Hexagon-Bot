@@ -191,6 +191,7 @@ fn read_log(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<Page
                 SessionSummary::get(db, &session_id)?;
             }
             StreamTopic::ComposeDraft { draft_id } => compose::exists(db, &draft_id)?,
+            StreamTopic::BackendUpdate { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
             _ => return Err(Error::Rpc(ErrorCode::NotFound)),
         }
     }

@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::primitives::{
-    BackendId, CredentialHandleId, ExecutionHostId, SafeU64, SessionId, Sha256Hex,
-    WorkspaceScopeId,
+    BackendId, BackendUpdatePlanId, BotId, CredentialHandleId, ExecutionHostId, ProtocolError,
+    SafeU64, SessionId, Sha256Hex, WorkspaceScopeId,
 };
+use crate::session::MidTurnSwitchPolicy;
 
 /// Unified agent backend transport family (no brand-specific branching above L1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
@@ -238,6 +239,36 @@ pub fn derive_backend_ui_status(
     }
 }
 
+/// Model reasoning effort capability specification for cascading UI controls.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EffortSpec {
+    #[default]
+    Unknown,
+    Unsupported,
+    Levels {
+        values: Vec<String>,
+        default_value: Option<String>,
+    },
+    Budget {
+        min: u32,
+        max: u32,
+        step: u32,
+    },
+}
+
+/// Structured model descriptor supporting Bot -> Agent -> Model -> Effort cascading selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ModelDescriptor {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub supports_tools: bool,
+    pub supports_vision: bool,
+    pub effort_spec: EffortSpec,
+}
+
 /// Complete View 3 snapshot for a single `AgentBackend`.
 ///
 /// Strictly non-authoritative: carries only an opaque [`CredentialHandleId`] (if enrolled),
@@ -254,6 +285,74 @@ pub struct AgentBackendStatus {
     pub available_models: Vec<String>,
     pub quota: Option<QuotaSnapshot>,
     pub credential_handle_id: Option<CredentialHandleId>,
+    /// Explicit brand icon key emitted by the backend catalog (never guessed from UUIDs).
+    #[serde(default)]
+    pub brand_key: Option<String>,
+    /// Optional product-level icon key distinguishing CLI products from generic provider brands.
+    #[serde(default)]
+    pub product_icon_key: Option<String>,
+    /// Structured per-model metadata complementing legacy `available_models`.
+    #[serde(default)]
+    pub model_descriptors: Vec<ModelDescriptor>,
+}
+
+/// Single selectable backend/model option scoped to a specific Bot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct AgentOptionEntry {
+    pub backend_id: BackendId,
+    pub display_name: String,
+    pub brand_key: Option<String>,
+    pub product_icon_key: Option<String>,
+    pub kind: BackendKind,
+    pub selectable: bool,
+    pub unavailable_reason: Option<String>,
+    pub models: Vec<ModelDescriptor>,
+    pub capability_rev: SafeU64,
+}
+
+/// Structured cross-engine handoff capsule produced on `AbortAndHandoff` model switchover.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct HandoffCapsule {
+    pub from_backend_id: BackendId,
+    pub from_model_id: String,
+    pub to_backend_id: BackendId,
+    pub to_model_id: String,
+    pub to_effort: Option<String>,
+    pub goal_summary: String,
+    pub modified_files: Vec<String>,
+    pub verified_checks: Vec<String>,
+    pub open_constraints: Vec<String>,
+    pub synced_through_seq: SafeU64,
+    pub created_at_ms: SafeU64,
+}
+
+/// Resolved saved / next-turn / active-turn model selection for a Bot within a Session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ResolvedModelSelection {
+    pub session_id: SessionId,
+    pub bot_id: BotId,
+    pub rev: SafeU64,
+    pub saved_backend_id: BackendId,
+    pub saved_model_id: String,
+    pub saved_effort: Option<String>,
+    pub next_turn_backend_id: BackendId,
+    pub next_turn_model_id: String,
+    pub next_turn_effort: Option<String>,
+    pub active_backend_id: Option<BackendId>,
+    pub active_model_id: Option<String>,
+    pub active_effort: Option<String>,
+    pub applied_policy: MidTurnSwitchPolicy,
+    pub resolved_at_ms: SafeU64,
+}
+
+/// Response snapshot for `ListAgentOptions`, isolated to a single Bot and optional Session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct BotAgentOptionsSnapshot {
+    pub bot_id: BotId,
+    pub session_id: Option<SessionId>,
+    pub chain_rev: SafeU64,
+    pub options: Vec<AgentOptionEntry>,
+    pub active_selection: Option<ResolvedModelSelection>,
 }
 
 /// User-triggered guided onboarding action (no plaintext credentials over the wire).
@@ -477,4 +576,145 @@ pub struct DebugLogStatus {
     pub max_bytes: SafeU64,
     pub global_bytes: SafeU64,
     pub workspaces: Vec<WorkspaceDebugLogUsage>,
+}
+
+/// Three-tier data provenance trust badge for subscription quota windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaTrustTier {
+    Authoritative,
+    LocalLedger,
+    Estimated,
+}
+
+/// Enforcement level of a subscription quota window (only authoritative `HardStop` may block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaEnforcement {
+    Informational,
+    SoftWarn,
+    HardStop,
+}
+
+/// Multi-window subscription quota sample (e.g. 5-hour rolling window + 7-day weekly cap).
+///
+/// Complements legacy [`QuotaSnapshot`] without altering existing single-value fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct QuotaWindow {
+    #[serde(default)]
+    pub backend_id: Option<BackendId>,
+    pub pool_ref: String,
+    pub metric: String,
+    pub window_id: String,
+    pub duration_s: Option<SafeU64>,
+    pub remaining_bps: Option<u16>,
+    pub reset_at_ms: Option<SafeU64>,
+    pub observed_at_ms: SafeU64,
+    pub valid_until_ms: Option<SafeU64>,
+    pub source: String,
+    pub trust_tier: QuotaTrustTier,
+    pub enforcement: QuotaEnforcement,
+    pub burn_rate_eta_s: Option<SafeU64>,
+}
+
+/// Tri-state host power sleep-assertion policy (Keep Awake).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepAwakeMode {
+    Off,
+    AutoWhileActive,
+    AlwaysOn,
+}
+
+/// Current host power assertion status for Keep Awake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct KeepAwakeState {
+    pub mode: KeepAwakeMode,
+    pub active_assertion: bool,
+    pub active_task_count: u32,
+    pub expires_at_ms: Option<SafeU64>,
+    pub last_error: Option<String>,
+}
+
+/// Detected installation ownership channel of a local CLI/ACP binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendInstallPathKind {
+    Homebrew,
+    Npm,
+    AppBundleReadOnly,
+    NixOrMiseReadOnly,
+    Managed,
+    Unknown,
+}
+
+/// Version comparison outcome returned by `CheckBackendUpdate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendUpdateStatus {
+    UpToDate,
+    UpdateAvailable,
+    ManualOnly,
+    ExternalManaged,
+    NotInstalled,
+    Unknown,
+    CheckFailed,
+}
+
+/// CLI / ACP backend update detection metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct BackendUpdateInfo {
+    pub backend_id: BackendId,
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub channel: String,
+    pub install_path_kind: BackendInstallPathKind,
+    pub status: BackendUpdateStatus,
+    pub release_summary_lines: Vec<String>,
+    pub checked_at_ms: SafeU64,
+    pub reason: Option<String>,
+}
+
+/// Staged safe-channel update plan returned by `PrepareBackendUpdate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct BackendUpdatePlan {
+    pub plan_id: BackendUpdatePlanId,
+    pub backend_id: BackendId,
+    pub from_version: Option<String>,
+    pub target_version: String,
+    pub channel: String,
+    pub install_path_kind: BackendInstallPathKind,
+    pub expected_pin: Sha256Hex,
+    pub display_command: String,
+    pub rollback_hint: String,
+    pub runnable: bool,
+    pub expires_at_ms: SafeU64,
+}
+
+/// Streaming execution stage of a confirmed CLI/ACP backend update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendUpdateStage {
+    Preflight,
+    Draining,
+    Downloading,
+    Verifying,
+    Installing,
+    Reprobing,
+    Completed,
+    RolledBack,
+    Failed,
+}
+
+/// Streaming log lines and stage progress emitted while a confirmed backend update runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct BackendUpdateProgressEvent {
+    pub plan_id: BackendUpdatePlanId,
+    pub backend_id: BackendId,
+    pub seq: SafeU64,
+    pub stage: BackendUpdateStage,
+    pub log_lines: Vec<String>,
+    pub done: bool,
+    pub error: Option<ProtocolError>,
+    pub timestamp_ms: SafeU64,
 }

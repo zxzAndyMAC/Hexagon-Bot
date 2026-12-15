@@ -3495,6 +3495,37 @@ export class DemoTransport implements HexClient {
         }
       }
 
+      case 'prepare_service':
+      case 'begin_credential_enrollment':
+      case 'create_service':
+      case 'update_service':
+      case 'set_service_enabled':
+      case 'delete_service':
+      case 'test_service':
+      case 'set_background_utility_route':
+      case 'select_turn_model':
+      case 'set_keep_awake_mode':
+      case 'prepare_backend_update':
+      case 'confirm_backend_update':
+      case 'add_project':
+      case 'update_project':
+      case 'remove_project':
+      case 'prepare_connector_auth':
+      case 'disconnect_connector':
+      case 'update_look_around_config':
+      case 'trigger_look_around':
+      case 'dispatch_look_around_suggestion':
+      case 'resolve_needs_you':
+      case 'review_proposed_plan':
+      case 'revert_turn_checkpoint':
+      case 'compact_session_context':
+        throw new ProtocolErrorException({
+          code: 'unsupported',
+          message: `Unsupported Wave 3 command op in DemoTransport: ${req.op}`,
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+
       default:
         // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.
         throw new ProtocolErrorException({
