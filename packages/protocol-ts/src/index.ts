@@ -208,7 +208,21 @@ export function encodeClientFrame(frame: ClientFrame): string {
     assertSafeU64(frame.query.max_bytes, "max_bytes");
   }
   if (frame.type === "command") {
-    if (frame.command.op === "ack_cua_shortcut_ready") {
+    if (
+      frame.command.op === "send_message" &&
+      frame.command.reply_to !== undefined &&
+      frame.command.reply_to !== null
+    ) {
+      assertSafeU64(frame.command.reply_to.target_seq, "reply_to.target_seq");
+    } else if (
+      frame.command.op === "upsert_bot" &&
+      frame.command.look_around !== undefined &&
+      frame.command.look_around !== null &&
+      frame.command.look_around.last_run_at_ms !== undefined &&
+      frame.command.look_around.last_run_at_ms !== null
+    ) {
+      assertSafeU64(frame.command.look_around.last_run_at_ms, "look_around.last_run_at_ms");
+    } else if (frame.command.op === "ack_cua_shortcut_ready") {
       assertSafeU64(frame.command.instance_epoch, "instance_epoch");
     } else if (frame.command.op === "annotate_browser_element") {
       assertSafeU64(frame.command.frame_id.target_generation, "frame_id.target_generation");
