@@ -1,7 +1,11 @@
 #import <AppKit/AppKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <CommonCrypto/CommonDigest.h>
+#import "permission_wait.h"
+#include <os/lock.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -98,6 +102,14 @@ static __weak NSWindow *mainWindow;
 static _Atomic(uint64_t) focusEpoch;
 static __weak NSWindow *reviewWindow;
 static BOOL pendingClick;
+static NSData *pendingTarget;
+static BOOL validTarget(NSDictionary *target) {
+    if (![target isKindOfClass:NSDictionary.class] || target.count != 2 ||
+        ![@[@"session",@"needs_you"] containsObject:target[@"target_kind"]]) return NO;
+    NSString *key = target[@"target_id"];
+    return [key isKindOfClass:NSString.class] &&
+        [[[[NSUUID alloc] initWithUUIDString:key] UUIDString].lowercaseString isEqual:key];
+}
 static NSString *const notificationPrefix = @"dev.hexagon.";
 
 static void focusIfReady(void) {
@@ -110,16 +122,69 @@ static void focusIfReady(void) {
     [target makeKeyAndOrderFront:nil];
 }
 
-static void notificationClick(NSString *action, NSString *key) {
-    if (!NSThread.isMainThread || ![action isEqualToString:UNNotificationDefaultActionIdentifier]
-        || ![key hasPrefix:notificationPrefix]) return;
-    NSString *suffix = [key substringFromIndex:notificationPrefix.length];
-    if (![[[NSUUID alloc] initWithUUIDString:suffix].UUIDString isEqualToString:suffix]) return;
+// The delegate may run concurrently. Only fixed bytes cross to the main queue.
+typedef struct {
+    char uid[37]; // Empty for older focus-only notifications.
+    BOOL needs;
+} Click;
+static os_unfair_lock clickLock = OS_UNFAIR_LOCK_INIT;
+static Click queuedClick;
+static BOOL wakePending;
+
+static void drainClick(void) {
+    os_unfair_lock_lock(&clickLock);
+    Click click = queuedClick;
+    queuedClick = (Click){0};
+    wakePending = NO;
+    os_unfair_lock_unlock(&clickLock);
+
+    if (click.uid[0]) {
+        NSDictionary *target = @{@"target_kind":click.needs ? @"needs_you" : @"session",
+                                 @"target_id":[NSString stringWithUTF8String:click.uid]};
+        pendingTarget = [NSJSONSerialization dataWithJSONObject:target options:0 error:NULL];
+    }
     pendingClick = YES;
     focusIfReady();
 }
 
+static void notificationClick(NSString *action, NSString *key, NSDictionary *target) {
+    if (![action isKindOfClass:NSString.class] || ![action isEqualToString:UNNotificationDefaultActionIdentifier] ||
+        ![key isKindOfClass:NSString.class] || key.length != notificationPrefix.length + 36 ||
+        ![key hasPrefix:notificationPrefix]) return;
+    NSString *suffix = [key substringFromIndex:notificationPrefix.length];
+    if (![[[NSUUID alloc] initWithUUIDString:suffix].UUIDString isEqualToString:suffix]) return;
+    if (target && ![target isKindOfClass:NSDictionary.class]) return;
+    Click click = {0};
+    if (target.count) {
+        NSString *uid = target[@"target_id"];
+        NSString *kind = target[@"target_kind"];
+        if (![uid isKindOfClass:NSString.class] || uid.length != 36 ||
+            ![kind isKindOfClass:NSString.class] || kind.length > 9 || !validTarget(target) ||
+            ![uid getCString:click.uid maxLength:sizeof(click.uid) encoding:NSASCIIStringEncoding] ||
+            click.uid[14] != '7' || !strchr("89ab",click.uid[19])) return;
+        click.needs = [kind isEqualToString:@"needs_you"];
+    }
+    os_unfair_lock_lock(&clickLock);
+    if (click.uid[0] || !wakePending) queuedClick = click;
+    BOOL schedule = !wakePending;
+    wakePending = YES;
+    os_unfair_lock_unlock(&clickLock);
+    if (schedule) dispatch_async(dispatch_get_main_queue(), ^{ drainClick(); });
+}
+
 @implementation HexagonNative
+// Owned child only. WNOWAIT keeps its PID reserved until Rust has retired the group.
++ (int)shellExited:(int)pid {
+    siginfo_t status = {0};
+    return pid > 1 && !waitid(P_PID, pid, &status, WEXITED | WNOHANG | WNOWAIT) && status.si_pid == pid;
+}
++ (void)retireShellGroup:(int)pid {
+    siginfo_t status = {0};
+    if (pid <= 1) return;
+    int rc;
+    do { rc = waitid(P_PID,pid,&status,WEXITED | WNOHANG | WNOWAIT); } while (rc && errno == EINTR);
+    if (!rc) killpg(pid,SIGKILL);
+}
 + (void)bindMain:(uintptr_t)identity {
     if (!NSThread.isMainThread) return;
     mainWindow = nil;
@@ -145,6 +210,13 @@ static void notificationClick(NSString *action, NSString *key) {
     }
 }
 
++ (NSInteger)choose:(NSOpenPanel *)panel {
+    reviewWindow = panel;
+    NSInteger result = [panel runModal];
+    reviewWindow = nil;
+    focusIfReady();
+    return result;
+}
 + (uint64_t)epoch { return focusEpoch; }
 + (uint64_t)focus {
     if (!NSThread.isMainThread || !NSApp.active || !NSApp.keyWindow ||
@@ -187,7 +259,7 @@ static void notificationClick(NSString *action, NSString *key) {
     reviewWindow = nil;
     focusIfReady();
     int result = 0;
-    if (epoch != focusEpoch || !NSApp.active) result = -1;
+    if (epoch != [self focus]) result = -1;
     else if (answer == NSAlertSecondButtonReturn) {
         result = 1;
         if (field) {
@@ -205,38 +277,90 @@ static void notificationClick(NSString *action, NSString *key) {
     }
 }
 
-+ (int)enable {
-    if (!delegate || NSThread.isMainThread) return 0;
-    dispatch_semaphore_t wait = dispatch_semaphore_create(0);
-    __block BOOL enabled = NO;
-    [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:UNAuthorizationOptionAlert
-        completionHandler:^(BOOL granted, NSError *error) {
-            enabled = granted && !error;
-            dispatch_semaphore_signal(wait);
-        }];
-    return !dispatch_semaphore_wait(wait,dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_SEC)) && enabled;
+static int requestNotifications(UNUserNotificationCenter *center, int64_t nanos) {
+    static atomic_bool requesting;
+    return waitForPermission(&requesting, nanos, ^BOOL(PermissionReply done) {
+        if (!center) return NO;
+        [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert|UNAuthorizationOptionSound|UNAuthorizationOptionBadge
+            completionHandler:^(BOOL granted, NSError *error) {
+                done(error ? -1 : (int)granted);
+            }];
+        return YES;
+    });
 }
 
-+ (void)notify:(const Buffer *)message {
++ (int)enable {
+    if (!delegate || NSThread.isMainThread) return -1;
     @autoreleasepool {
-        NSString *body = string(message);
-        if (!delegate || !body) return;
-        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-        content.title = @"Hexagon";
-        content.body = body;
-        NSString *key = [notificationPrefix stringByAppendingString:NSUUID.UUID.UUIDString];
-        [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:
-            [UNNotificationRequest requestWithIdentifier:key content:content trigger:nil] withCompletionHandler:nil];
+        return requestNotifications(UNUserNotificationCenter.currentNotificationCenter, 60*NSEC_PER_SEC);
     }
 }
 
++ (void)retireTargets {
+    if (!NSThread.isMainThread) return;
+    pendingTarget = nil;
+    os_unfair_lock_lock(&clickLock);
+    queuedClick = (Click){0}; // Preserve any scheduled wake as focus only.
+    os_unfair_lock_unlock(&clickLock);
+}
++ (int)hasClick {
+    if (!NSThread.isMainThread || !mainWindow || reviewWindow || !pendingTarget || pendingClick) return 0;
+    os_unfair_lock_lock(&clickLock);
+    BOOL superseded = queuedClick.uid[0] != 0;
+    os_unfair_lock_unlock(&clickLock);
+    return !superseded;
+}
++ (void)takeClick:(Buffer *)out {
+    if (![self hasClick] || pendingTarget.length >= sizeof(Buffer)) return;
+    [pendingTarget getBytes:out length:pendingTarget.length];
+    pendingTarget = nil;
+}
++ (void)badge:(NSUInteger)count {
+    if (NSThread.isMainThread) NSApp.dockTile.badgeLabel = count ? @(count).stringValue : nil;
+}
+// Keep one system request per class until its completion, including error paths.
+static void submitNotification(UNUserNotificationCenter *center, NSString *body,
+                               NSDictionary *target, BOOL same, BOOL sound) {
+    static atomic_bool busy[2];
+    if (!NSThread.isMainThread || !center || !body || !validTarget(target) || (same && [HexagonNative focus])) return;
+    unsigned lane = [target[@"target_kind"] isEqual:@"needs_you"];
+    if (atomic_exchange(&busy[lane], true)) return;
+    @try {
+        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+        content.title = @"Hexagon";
+        content.body = body;
+        content.userInfo = target;
+        if (sound) content.sound = UNNotificationSound.defaultSound;
+        NSString *key = [notificationPrefix stringByAppendingString:NSUUID.UUID.UUIDString];
+        [center addNotificationRequest:[UNNotificationRequest requestWithIdentifier:key content:content trigger:nil]
+            withCompletionHandler:^(NSError *error) { atomic_store(&busy[lane], false); }];
+    } @catch (NSException *exception) {
+        atomic_store(&busy[lane], false);
+    }
+}
+
++ (void)notify:(const Buffer *)message target:(const Buffer *)json same:(int)same sound:(int)sound {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || !delegate) return;
+        NSData *data = [string(json) dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) return;
+        NSDictionary *target = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        submitNotification(UNUserNotificationCenter.currentNotificationCenter, string(message), target, same, sound);
+    }
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification
+        withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completion {
+    if (@available(macOS 11.0,*)) completion(UNNotificationPresentationOptionBanner|UNNotificationPresentationOptionSound);
+    else completion(UNNotificationPresentationOptionSound);
+}
+
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completion {
-    NSString *action = response.actionIdentifier;
-    NSString *key = response.notification.request.identifier;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        notificationClick(action, key);
-    });
-    completion();
+    @try {
+        UNNotificationRequest *request = response.notification.request;
+        if (request.content) notificationClick(response.actionIdentifier, request.identifier, request.content.userInfo);
+    } @finally {
+        completion();
+    }
 }
 @end
 
@@ -244,6 +368,9 @@ __attribute__((constructor)) static void monitorApplication(void) {
     @autoreleasepool {
         focusEpoch = 1;
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            if (n.object == mainWindow && !reviewWindow) ++focusEpoch;
+        }];
         [center addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
             ++focusEpoch;
             if (reviewWindow && NSApp.modalWindow == reviewWindow) [NSApp abortModal];

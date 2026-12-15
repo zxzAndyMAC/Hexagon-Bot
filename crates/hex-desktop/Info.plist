@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>在你开始语音输入时采集声音。 Capture audio when you start voice input.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>在你选择拍照时采集图像。 Capture an image when you choose to take a photo.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>按你的指令与访达交互。 Interact with Finder at your request.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>在你授权的电脑操作中读取屏幕。 Read the screen during computer tasks you authorize.</string>
+</dict>
+</plist>

@@ -1,17 +1,9 @@
 //! AppKit sees only fixed-size buffers. The secure field writes directly
 //! into the caller's zeroizing allocation, never a WebView or a Rust String.
 pub(crate) mod text;
-use crate::{Desktop, Result, busy, denied, unavailable, workspace};
-use hex_protocol::{
-    ErrorCode, ProtocolError, QueryResponse, ServerFrame, StreamDeltaEvent, StreamPayload,
-};
-use std::{
-    collections::VecDeque,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+pub use crate::notifications::Notifications;
+use crate::{Desktop, Result, denied, events::Hold, unavailable, workspace};
+use hex_protocol::{ErrorCode, ProtocolError};
 use tauri::{Manager, WebviewWindow};
 
 #[cfg(target_os = "macos")]
@@ -20,7 +12,7 @@ mod mac {
     extern_class!(
         // SAFETY: native.m declares exactly this NSObject subclass, no Rust ivars.
         #[unsafe(super(NSObject))]
-        pub(super) struct HexagonNative;
+        pub(crate) struct HexagonNative;
     );
     type Buffer = [u8; 4096];
     impl HexagonNative {
@@ -28,17 +20,21 @@ mod mac {
             // SAFETY: selectors match native.m; buffers are borrowed only during
             // synchronous calls and never read or written past sizeof(Buffer).
             #[unsafe(method(cli:home:pin:install:))]
-            pub(super) fn cli(source: &Buffer, home: &Buffer, pin: &Buffer, install: i32) -> i32;
+            pub(crate) fn cli(source: &Buffer, home: &Buffer, pin: &Buffer, install: i32) -> i32;
+            #[unsafe(method(shellExited:))]
+            pub(crate) fn shell_exited(pid: i32) -> i32;
+            #[unsafe(method(retireShellGroup:))]
+            pub(crate) fn retire_shell_group(pid: i32);
             #[unsafe(method(epoch))]
-            pub(super) fn epoch() -> u64;
+            pub(crate) fn epoch() -> u64;
             #[unsafe(method(bindMain:))]
-            pub(super) fn bind_main(identity: usize);
+            pub(crate) fn bind_main(identity: usize);
             #[unsafe(method(focus))]
-            pub(super) fn focus() -> u64;
+            pub(crate) fn focus() -> u64;
             #[unsafe(method(language:))]
-            pub(super) fn language(tag: &mut Buffer);
+            pub(crate) fn language(tag: &mut Buffer);
             #[unsafe(method(prompt:epoch:output:cancel:confirm:placeholder:))]
-            pub(super) fn prompt(
+            pub(crate) fn prompt(
                 body: &Buffer,
                 epoch: u64,
                 output: Option<&mut Buffer>,
@@ -47,12 +43,20 @@ mod mac {
                 placeholder: &Buffer,
             ) -> i32;
             #[unsafe(method(enable))]
-            pub(super) fn enable() -> i32;
-            #[unsafe(method(notify:))]
-            pub(super) fn notify(body: &Buffer);
+            pub(crate) fn enable() -> i32;
+            #[unsafe(method(notify:target:same:sound:))]
+            pub(crate) fn notify(body: &Buffer, target: &Buffer, same: i32, sound: i32);
+            #[unsafe(method(retireTargets))]
+            pub(crate) fn retire_targets();
+            #[unsafe(method(hasClick))]
+            pub(crate) fn has_click() -> i32;
+            #[unsafe(method(takeClick:))]
+            pub(crate) fn take_click(out: &mut Buffer);
+            #[unsafe(method(badge:))]
+            pub(crate) fn badge(count: usize);
         );
     }
-    pub(super) fn buffer(text: &str) -> Option<Buffer> {
+    pub(crate) fn buffer(text: &str) -> Option<Buffer> {
         let mut buf = [0; 4096];
         if text.len() >= buf.len() || text.contains('\0') {
             return None;
@@ -62,7 +66,7 @@ mod mac {
     }
 }
 #[cfg(target_os = "macos")]
-use mac::{HexagonNative as Native, buffer};
+pub(crate) use mac::{HexagonNative as Native, buffer};
 
 #[cfg(target_os = "macos")]
 pub fn bind_main(app: &tauri::AppHandle) {
@@ -102,9 +106,19 @@ pub async fn panel(
     body: String,
     secure: bool,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    panel_held(view, page, body, secure, None).await
+}
+
+async fn panel_held(
+    view: &WebviewWindow,
+    page: u64,
+    body: String,
+    secure: bool,
+    hold: Option<Hold>,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (view, page, body, secure);
+        let _ = (view, page, body, secure, hold);
         Err(unavailable())
     }
     #[cfg(target_os = "macos")]
@@ -112,6 +126,7 @@ pub async fn panel(
         let (tx, rx) = tokio::sync::oneshot::channel();
         let window = view.clone();
         view.run_on_main_thread(move || {
+            let _hold = hold;
             let ask = || {
                 let state = window.state::<Desktop>();
                 if !workspace::valid_document(&window, &state, page)
@@ -198,7 +213,20 @@ fn cli(
     check().unwrap_or(Status::Unavailable)
 }
 
-async fn inspect(view: &WebviewWindow, install: bool) -> Result<Cli> {
+#[cfg(target_os = "macos")]
+pub(crate) async fn cli_job<T: Send + 'static>(
+    hold: Hold,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _hold = hold;
+        work()
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+async fn inspect(view: &WebviewWindow, page: u64, install: bool, hold: Hold) -> Result<Cli> {
     #[cfg(target_os = "macos")]
     {
         let home = view
@@ -209,136 +237,56 @@ async fn inspect(view: &WebviewWindow, install: bool) -> Result<Cli> {
         let source = std::env::current_exe()
             .map_err(|_| unavailable())?
             .with_file_name("hex");
-        tauri::async_runtime::spawn_blocking(move || Cli {
-            status: cli(
-                &source,
-                &home,
-                option_env!("HEX_BUNDLED_CLI_SHA256"),
-                install,
-            ),
+        let window = view.clone();
+        cli_job(hold, move || {
+            if !workspace::valid_document(&window, &window.state::<Desktop>(), page) {
+                return Err(denied());
+            }
+            Ok(Cli {
+                status: cli(
+                    &source,
+                    &home,
+                    option_env!("HEX_BUNDLED_CLI_SHA256"),
+                    install,
+                ),
+            })
         })
         .await
-        .map_err(|_| unavailable())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (view, install);
+        let _ = (view, page, install, hold);
         Ok(Cli {
             status: Status::Unavailable,
         })
     }
 }
 
-pub async fn install(view: WebviewWindow, page: u64, write: bool) -> Result<Cli> {
+pub async fn install(view: WebviewWindow, page: u64, write: bool, hold: Hold) -> Result<Cli> {
     let state = view.state::<Desktop>();
-    let _slot = state.cli.try_acquire().map_err(|_| busy())?;
-    let status = inspect(&view, false).await?;
+    if state.page() != page {
+        return Err(denied());
+    }
+    let status = inspect(&view, page, false, hold.clone()).await?;
+    if state.page() != page {
+        return Err(denied());
+    }
     if !write || status.status != Status::Available {
         return Ok(status);
     }
-    let _prompt = state.selection.try_acquire().map_err(|_| busy())?;
-    confirm(
+    let prompt = crate::permissions::selection(&state)?;
+    panel_held(
         &view,
         page,
         text::current().install((&"~/.local/bin/hex",))?,
+        false,
+        Some(std::sync::Arc::new((hold.clone(), prompt.clone()))),
     )
     .await?;
     if !workspace::valid_document(&view, &state, page) {
         return Err(denied());
     }
-    inspect(&view, true).await
-}
-
-#[derive(Default)]
-pub struct Notifications {
-    enabled: AtomicBool,
-    seen: Mutex<VecDeque<String>>,
-}
-
-impl Notifications {
-    pub async fn enable(&self, view: WebviewWindow, page: u64) -> Result<bool> {
-        let state = view.state::<Desktop>();
-        let _slot = state.selection.try_acquire().map_err(|_| busy())?;
-        confirm(&view, page, text::current().notify().into()).await?;
-        #[cfg(target_os = "macos")]
-        let enabled = tauri::async_runtime::spawn_blocking(|| Native::enable() == 1)
-            .await
-            .map_err(|_| unavailable())?;
-        #[cfg(not(target_os = "macos"))]
-        let enabled = false;
-        if !workspace::valid_document(&view, &state, page) {
-            return Err(denied());
-        }
-        self.set_enabled(enabled);
-        Ok(enabled)
-    }
-
-    pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
-    }
-
-    fn fresh(&self, key: String) -> bool {
-        let Ok(mut seen) = self.seen.lock() else {
-            return false;
-        };
-        if seen.contains(&key) {
-            return false;
-        }
-        if seen.len() == 256 {
-            seen.pop_front();
-        }
-        seen.push_back(key);
-        true
-    }
-
-    pub fn observe(&self, frame: &ServerFrame) {
-        if let Some(needs) = self.classify(frame) {
-            #[cfg(target_os = "macos")]
-            {
-                let lang = text::current();
-                if let Some(body) = buffer(if needs { lang.needs() } else { lang.done() }) {
-                    Native::notify(&body);
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = needs;
-        }
-    }
-
-    pub(crate) fn classify(&self, frame: &ServerFrame) -> Option<bool> {
-        if !self.enabled.load(Ordering::Acquire) {
-            return None;
-        }
-        let needs = match frame {
-            ServerFrame::StreamEvent {
-                payload:
-                    StreamPayload::SessionDelta {
-                        delta:
-                            StreamDeltaEvent::TurnCompleted {
-                                session_id,
-                                turn_id,
-                                ..
-                            },
-                    },
-                ..
-            } if self.fresh(format!("turn:{session_id}:{turn_id}")) => false,
-            ServerFrame::QueryResult {
-                result: QueryResponse::NeedsYouList { entries },
-                ..
-            } => {
-                let mut any = false;
-                for e in entries {
-                    any |= self.fresh(format!("item:{}:{}", e.item_id, e.rev));
-                }
-                if !any {
-                    return None;
-                }
-                true
-            }
-            _ => return None,
-        };
-        Some(needs)
-    }
+    inspect(&view, page, true, std::sync::Arc::new((hold, prompt))).await
 }
 
 #[cfg(all(test, target_os = "macos"))]

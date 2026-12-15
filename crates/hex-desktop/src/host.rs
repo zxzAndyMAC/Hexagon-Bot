@@ -33,6 +33,7 @@ const COLD_START: Duration = Duration::from_secs(10);
 pub struct Host {
     driver: Driver,
     pub(crate) provider: Option<crate::composer::Provider>,
+    pub shell: crate::shell_env::Shell,
     home: PathBuf,
     binary: PathBuf,
     managed: Mutex<Option<Managed>>,
@@ -85,63 +86,9 @@ fn trusted_binary(binary: &Path) -> Result<&Path> {
     Ok(dir)
 }
 
-// Finder launches omit most user CLI directories. This is a deterministic
-// snapshot for the owned daemon only, never a login shell or a PATH lookup
-// for the daemon itself.
+#[cfg(test)]
 pub(crate) fn search_path(home: &Path) -> Result<std::ffi::OsString> {
-    if !home.is_absolute() {
-        return Err(denied());
-    }
-    let mut dirs = [
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-    ]
-    .map(PathBuf::from)
-    .to_vec();
-    dirs.extend(
-        [
-            ".local/bin",
-            ".cargo/bin",
-            ".opencode/bin",
-            ".volta/bin",
-            ".npm-global/bin",
-            ".antigravity/antigravity/bin",
-        ]
-        .map(|d| home.join(d)),
-    );
-    for (root, leaf) in [
-        (".nvm/versions/node", "bin"),
-        (".fnm/node-versions", "installation/bin"),
-        (".local/share/fnm/node-versions", "installation/bin"),
-        (
-            "Library/Application Support/fnm/node-versions",
-            "installation/bin",
-        ),
-    ] {
-        if let Ok(entries) = fs::read_dir(home.join(root)) {
-            let mut versions = entries
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name();
-                    let version = name.to_str()?.strip_prefix('v')?;
-                    if version.is_empty()
-                        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                    {
-                        return None;
-                    }
-                    let bin = e.path().join(leaf);
-                    bin.is_dir().then_some(bin)
-                })
-                .collect::<Vec<_>>();
-            versions.sort();
-            dirs.extend(versions.into_iter().take(64));
-        }
-    }
-    std::env::join_paths(dirs).map_err(|_| denied())
+    crate::shell_env::search_path(home, Instant::now() + wire::LIMIT)
 }
 
 fn prepare(home: &Path) -> Result<PathBuf> {
@@ -197,6 +144,7 @@ impl Host {
     pub fn with_driver(home: PathBuf, binary: PathBuf, driver: Driver) -> Self {
         Self {
             driver,
+            shell: Default::default(),
             provider: None,
             home,
             binary,
@@ -240,7 +188,7 @@ impl Host {
             .current_dir(dir)
             .env_clear()
             .env("HOME", &self.home)
-            .env("PATH", search_path(&self.home)?)
+            .env("PATH", self.shell.path(&self.home).await?)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

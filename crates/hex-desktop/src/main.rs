@@ -5,16 +5,25 @@ mod bridge;
 mod composer;
 mod enrollment;
 mod events;
+mod files;
 mod host;
+mod invoke;
 mod links;
+mod media;
 mod monitor;
 mod native;
+mod notifications;
 pub mod onboard;
 mod pair;
+mod permissions;
+mod rpc;
+mod settings;
+mod shell_env;
 mod shortcut;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod tray;
 mod trust;
 mod v3;
 mod wire;
@@ -35,12 +44,8 @@ use std::{
     },
     time::Instant,
 };
-use tauri::{
-    AppHandle, Manager, RunEvent, State,
-    tray::{TrayIconBuilder, TrayIconEvent},
-    webview::PageLoadEvent,
-};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tauri::{AppHandle, Manager, RunEvent, webview::PageLoadEvent};
+use tokio::sync::Semaphore;
 
 type Result<T> = std::result::Result<T, ProtocolError>;
 
@@ -66,15 +71,18 @@ struct Desktop {
     shortcut: Shortcut,
     loaded: AtomicBool,
     listeners: events::Listeners,
-    pending_listeners: Semaphore,
-    selection: Semaphore,
-    cli: Semaphore,
+    pending_listeners: Arc<Semaphore>,
+    batch_notice: events::Gate,
+    selection: Arc<Semaphore>,
+    permission_settings: permissions::Cooldown,
+    pending: invoke::Pending,
     notifications: native::Notifications,
-    cancellations: Semaphore,
-    execution: Semaphore,
-    queries: Semaphore,
-    commands: Semaphore,
-    emergencies: Semaphore,
+    tray: tray::Tray,
+    cancellations: Arc<Semaphore>,
+    execution: Arc<Semaphore>,
+    queries: Arc<Semaphore>,
+    commands: Arc<Semaphore>,
+    emergencies: Arc<Semaphore>,
 }
 
 fn busy() -> ProtocolError {
@@ -88,19 +96,22 @@ impl Desktop {
             shortcut,
             loaded: AtomicBool::new(false),
             listeners: Default::default(),
-            pending_listeners: Semaphore::new(events::MAX_LISTENERS),
-            selection: Semaphore::new(1),
-            cli: Semaphore::new(1),
+            pending_listeners: Arc::new(Semaphore::new(events::MAX_LISTENERS)),
+            batch_notice: Default::default(),
+            selection: Arc::new(Semaphore::new(1)),
+            permission_settings: Default::default(),
+            pending: Default::default(),
             notifications: Default::default(),
-            cancellations: Semaphore::new(1),
+            tray: Default::default(),
+            cancellations: Arc::new(Semaphore::new(1)),
             streams: Default::default(),
             // W1A accepts 32 connections. Leave space for 12 streams,
             // two urgent calls, the internal watch and shutdown.
             // Admit two full startup/recovery batches. Links limits sockets separately.
-            execution: Semaphore::new(3),
-            queries: Semaphore::new(24),
-            commands: Semaphore::new(8),
-            emergencies: Semaphore::new(1),
+            execution: Arc::new(Semaphore::new(3)),
+            queries: Arc::new(Semaphore::new(24)),
+            commands: Arc::new(Semaphore::new(8)),
+            emergencies: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -108,8 +119,8 @@ impl Desktop {
         self.streams.page()
     }
 
-    fn permit(&self, frame: &ClientFrame) -> Result<SemaphorePermit<'_>> {
-        match frame {
+    fn permit(&self, frame: &ClientFrame) -> Result<events::Hold> {
+        events::acquire(match frame {
             _ if bridge::execution(frame) => &self.execution,
             ClientFrame::Query { .. } => &self.queries,
             ClientFrame::Command {
@@ -123,18 +134,10 @@ impl Desktop {
             } => &self.cancellations,
             ClientFrame::Command { .. } => &self.commands,
             _ => return Err(invalid()),
-        }
-        .try_acquire()
-        .map_err(|_| busy())
+        })
     }
 
-    #[cfg(test)]
-    async fn request(&self, lane: Lane, frame: ClientFrame) -> Result<ServerFrame> {
-        self.request_on(Instant::now(), self.page(), lane, frame)
-            .await
-    }
-
-    async fn request_on(
+    async fn admitted_request(
         &self,
         started: Instant,
         page: u64,
@@ -147,7 +150,6 @@ impl Desktop {
         if let ClientFrame::Command { command, .. } = &frame {
             bridge::renderer_command(command)?;
         }
-        lane.validate(&frame)?;
         if matches!(
             &frame,
             ClientFrame::Command {
@@ -161,7 +163,6 @@ impl Desktop {
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(unavailable());
         }
-        let _permit = self.permit(&frame)?;
         if bridge::urgent(&frame) {
             let peer = self.host.current()?;
             return shortcut::dispatch(&peer, &frame, started).await;
@@ -184,7 +185,8 @@ impl Desktop {
             if item.requires_host_approval_receipt
                 || matches!(
                     item.detail,
-                    hex_protocol::NeedsYouDetail::HookApproval { .. }
+                    hex_protocol::NeedsYouDetail::ToolApproval { .. }
+                        | hex_protocol::NeedsYouDetail::HookApproval { .. }
                         | hex_protocol::NeedsYouDetail::RecoveryCheckpoint { .. }
                 )
                 || matches!(
@@ -226,7 +228,24 @@ impl Desktop {
                     .then_some(ack)
                     .ok_or_else(bridge::unconfirmed);
             }
-            let reply = lane.call_at(&peer, &frame, started, None).await?;
+            let expected = approval::review::ordinary(&peer, command).await?;
+            let deadline = peer.tokens.claim(page, command)?;
+            let reply = if deadline.is_some() || approval::review::handles(command) {
+                lane.authorized(&peer, &frame, &|| {
+                    self.page() == page && deadline.is_none_or(|t| Instant::now() < t)
+                })
+                .await?
+            } else {
+                lane.call_at(&peer, &frame, started, None).await?
+            };
+            approval::review::applied(
+                self,
+                &reply,
+                expected,
+                None,
+                self.page() == page && peer.live(),
+            )
+            .await?;
             if let ServerFrame::CommandAck { result, .. } = &reply {
                 match (command, result) {
                     (PrepareBackendUpdate { .. }, A::BackendUpdatePrepared { plan }) => {
@@ -273,30 +292,51 @@ struct QueryArgs {
 }
 
 async fn hex_query(
+    app: &AppHandle,
     state: &Desktop,
     started: Instant,
     page: u64,
     frame: ClientFrame,
 ) -> Result<ServerFrame> {
+    let sessions = matches!(
+        &frame,
+        ClientFrame::Query {
+            query: hex_protocol::QueryRequest::ListSessions {
+                search: None,
+                limit: None,
+                include_archived: false
+            },
+            ..
+        }
+    );
     let inbox = matches!(
         &frame,
         ClientFrame::Query {
             query: hex_protocol::QueryRequest::ListNeedsYou {
                 include_resolved: false,
-                ..
+                workspace_scope_id: None,
             },
             ..
         }
     );
-    let result = state.request_on(started, page, Lane::Query, frame).await?;
-    if inbox {
-        state.notifications.observe(&result);
+    let result = state
+        .admitted_request(started, page, Lane::Query, frame)
+        .await?;
+    if let ServerFrame::QueryResult {
+        result: hex_protocol::QueryResponse::AppSettings { settings },
+        ..
+    } = &result
+        && page == state.page()
+    {
+        settings::apply(state, settings);
+    }
+    if inbox && page == state.page() {
+        state.notifications.post(app, &result, page);
+    }
+    if (inbox || sessions) && page == state.page() {
+        state.tray.update(&result);
     }
     Ok(result)
-}
-
-fn emit(app: &AppHandle, frame: &ServerFrame) -> Result<()> {
-    submit(app, frame, None).map(|_| ())
 }
 
 fn submit(
@@ -325,7 +365,7 @@ fn submit(
     } else {
         state.listeners.emit(&window, page, &audience, frame)?;
         if stream_page == Some(page) {
-            state.notifications.observe(frame);
+            state.notifications.post(app, frame, page);
         }
         Ok(None)
     }
@@ -389,9 +429,7 @@ struct Status {
     error: Option<ProtocolError>,
 }
 
-#[tauri::command]
-async fn hex_connection_status(state: State<'_, Desktop>) -> Result<Status> {
-    let _permit = state.queries.try_acquire().map_err(|_| busy())?;
+async fn hex_connection_status(state: &Desktop) -> Result<Status> {
     let mut status = Status {
         state: "disconnected",
         daemon_pid: None,
@@ -438,85 +476,14 @@ fn reveal(app: &AppHandle, focus: bool) {
     }
 }
 
-fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
-    tauri::generate_handler![
-        protocol_version,
-        workspace::pick_and_bind_workspace,
-        hex_connection_status
-    ]
-}
 fn main() -> tauri::Result<()> {
-    let handler = commands();
     let app = tauri::Builder::default()
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("main-origin")
                 .on_navigation(trust::navigation)
                 .build(),
         )
-        .invoke_handler(move |invoke| {
-            let started = Instant::now();
-            let view = invoke.message.webview_ref();
-            let Some(page) = view.try_state::<Desktop>().map(|state| state.page()) else {
-                invoke.resolver.reject(unavailable());
-                return true;
-            };
-            if !trust::trusted(view) {
-                invoke.resolver.reject(denied());
-                return true;
-            }
-            match invoke.message.command() {
-                "hex_query" => invoke.resolver.respond_async(async move {
-                    let args: QueryArgs = invoke_args(invoke.message.payload())?;
-                    let state = invoke.message.webview_ref().state::<Desktop>();
-                    Ok(hex_query(&state, started, page, args.frame).await?)
-                }),
-                "hex_command" => invoke.resolver.respond_async(async move {
-                    let frame=approval::native_frame(invoke.message.payload())?;
-                    let state=invoke.message.webview_ref().state::<Desktop>();
-                    Ok(state.request_on(started,page,Lane::Command,frame).await?)
-                }),
-                "hex_native_command" | "hex_confirm_backend_update" => {
-                    let epoch=native::epoch();
-                    let peer=view.state::<Desktop>().host.current();
-                    invoke.resolver.respond_async(async move {
-                        let view=invoke.message.webview_ref().get_webview_window("main").ok_or_else(denied)?;
-                        let intent=approval::intent(invoke.message.command(),invoke.message.payload())?;
-                        Ok(approval::run(view,page,epoch,peer?,intent).await?)
-                    })
-                }
-                "hex_cli_status" | "hex_install_cli" | "hex_enable_notifications" => {
-                    if !matches!(invoke.message.payload(),tauri::ipc::InvokeBody::Json(v) if v.as_object().is_some_and(|a|a.is_empty())) {
-                        invoke.resolver.reject(denied());
-                        return true;
-                    }
-                    let Some(window)=view.get_webview_window("main") else {invoke.resolver.reject(denied());return true;};
-                    if invoke.message.command()=="hex_enable_notifications" {
-                        invoke.resolver.respond_async(async move {
-                            let state=window.state::<Desktop>();
-                            Ok(state.notifications.enable(window.clone(),page).await?)
-                        })
-                    } else {
-                        let write=invoke.message.command()=="hex_install_cli";
-                        invoke.resolver.respond_async(async move {Ok(native::install(window,page,write).await?)})
-                    }
-                }
-                "hex_stream_subscribe" => invoke.resolver.respond_async(async move {
-                    let args = invoke_args(invoke.message.payload())?;
-                    let app = invoke.message.webview_ref().app_handle().clone();
-                    Ok(hex_stream_subscribe(app, page, args).await?)
-                }),
-                "hex_stream_unsubscribe" => invoke.resolver.respond_async(async move {
-                    let args: UnsubscribeArgs = invoke_args(invoke.message.payload())?;
-                    let state = invoke.message.webview_ref().state::<Desktop>();
-                    Ok(state
-                        .streams
-                        .unsubscribe_on(page, args.subscription_id)
-                        .await?)
-                }),
-                _ => return handler(invoke),
-            }
-            true
-        })
+        .invoke_handler(invoke::handler())
         .setup(|app| {
             let binary = std::env::current_exe()?.with_file_name("hex-daemon");
             let host = Arc::new(Host::with_driver(
@@ -525,22 +492,13 @@ fn main() -> tauri::Result<()> {
                 shortcut::driver(app.handle().clone()),
             ));
             let shortcut = Shortcut::new();
-            let mut tray = TrayIconBuilder::with_id("main");
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.on_tray_icon_event(|tray, event| {
-                if matches!(event, TrayIconEvent::Click { .. }) {
-                    reveal(tray.app_handle(), true);
-                }
-            })
-            .build(app)?;
             let state = Desktop::new(host.clone(), shortcut);
             app.manage(state);
+            tray::install(app)?;
             shortcut::install(app.handle().clone(), host);
             Ok(())
         })
-        .on_window_event(workspace::native_event)
+        .on_window_event(tray::window)
         .on_page_load(|view, payload| {
             if let Some(state) = view.try_state::<Desktop>()
                 && view.label() == "main"
@@ -548,9 +506,13 @@ fn main() -> tauri::Result<()> {
                 let ready = payload.event() == PageLoadEvent::Finished
                     && trust::navigation(view, payload.url());
                 state.loaded.store(ready, Ordering::Release);
-                if !ready {
-                    state.navigate();
+                if !ready && state.navigate() {
+                    #[cfg(target_os = "macos")]
+                    native::Native::retire_targets();
                 }
+                // Also discard gestures captured mid-navigation before enabling the document.
+                #[cfg(target_os = "macos")]
+                media::picker::clear();
                 #[cfg(target_os = "macos")]
                 native::bind_main(view.app_handle());
                 if ready {
@@ -561,6 +523,11 @@ fn main() -> tauri::Result<()> {
         .build(tauri::generate_context!())?;
     events::install(&app)?;
     app.run(|app, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::MainEventsCleared = event {
+            notifications::deliver(app);
+            media::picker::drain(app);
+        }
         if let RunEvent::Exit = event {
             let state = app.state::<Desktop>();
             state.host.begin_close();

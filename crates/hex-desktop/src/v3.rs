@@ -26,7 +26,7 @@ pub fn reply(session: &SessionId, r: &ReplyReference) -> bool {
             .all(|s| crate::workspace::non_secret(s))
 }
 
-fn endpoint(url: &str, local: bool) -> bool {
+pub(crate) fn endpoint(url: &str, local: bool) -> bool {
     tauri::Url::parse(url).is_ok_and(|u| {
         u.username().is_empty()
             && u.password().is_none()

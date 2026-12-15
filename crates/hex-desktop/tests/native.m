@@ -4,6 +4,15 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 
+// Keep the synthetic interaction valid until the asynchronous reader lets go.
+@interface FixtureBoard : NSObject
+@property(strong) NSPasteboard *board;
+@end
+@implementation FixtureBoard
+- (id)forwardingTargetForSelector:(SEL)selector { return self.board; }
+- (void)dealloc { [_board releaseGlobally]; }
+@end
+
 @interface TestDrag : NSObject
 @property(nonatomic, strong) NSPasteboard *draggingPasteboard;
 @end
@@ -82,7 +91,9 @@ static void exercise(void) {
             else if ([@[@"leave", @"single", @"again"] containsObject:step]) urls = @[dir];
             else abort();
             TestDrag *drag = [TestDrag new];
-            drag.draggingPasteboard = NSPasteboard.pasteboardWithUniqueName;
+            FixtureBoard *owner = [FixtureBoard new];
+            owner.board = NSPasteboard.pasteboardWithUniqueName;
+            drag.draggingPasteboard = (id)owner;
             if (urls.count && ![drag.draggingPasteboard writeObjects:urls]) abort();
             NSArray *kinds = itemKinds(drag.draggingPasteboard);
             if (kinds.count != urls.count) abort();
@@ -91,7 +102,6 @@ static void exercise(void) {
             [destination draggingUpdated:(id)drag];
             if ([step isEqual:@"leave"]) [destination draggingExited:(id)drag];
             else if (![destination performDragOperation:(id)drag]) abort();
-            [drag.draggingPasteboard releaseGlobally];
             NSDictionary *report = @{@"step":step, @"token":token,
                 @"count":@(kinds.count), @"types":kinds,
                 @"action":[step isEqual:@"leave"] ? @"leave" : @"drop"};

@@ -4,7 +4,7 @@ use hex_protocol::{
     BackendId, BotId, BrowserInputAction, BrowserNavigationAction, CheckoutKind,
     CommandRequest as C, CommandResponse as A, CuaStopScope, FrameId, GuideAction as G,
     GuideResult as R, HookExecutionOutcome, QueryRequest as Q, QueryResponse as S,
-    SkillBindingSummary, SkillBindingTarget, SkillScope, TimelineEntryKind, WorkspaceScope,
+    SkillBindingSummary, SkillBindingTarget, SkillScope, WorkspaceScope,
 };
 
 pub fn local_snapshot(snapshot: &hex_protocol::CuaGlobalSnapshot) -> bool {
@@ -17,7 +17,7 @@ pub fn local_snapshot(snapshot: &hex_protocol::CuaGlobalSnapshot) -> bool {
 // B1b: the protocol carries padded standard Base64. Validate its alphabet,
 // terminal pad bits and raw byte count without allocating a second pixel buffer.
 // Rejecting a bad preview costs another read; accepting one can misplace input.
-fn chunk_len(data: &str) -> Option<u64> {
+pub(crate) fn chunk_len(data: &str) -> Option<u64> {
     let bytes = data.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
@@ -49,25 +49,10 @@ pub fn query(q: &Q, s: &S) -> bool {
                     .proposed_plans
                     .iter()
                     .all(|p| session_id == &p.session_id)
-                && snapshot.entries.iter().all(|entry| {
-                    session_id == &entry.session_id
-                        && match &entry.kind {
-                            TimelineEntryKind::UserMessage { reply_to, .. } => {
-                                reply_to.as_ref().is_none_or(|r| {
-                                    crate::v3::reply(session_id, r) && r.target_seq < entry.seq
-                                })
-                            }
-                            TimelineEntryKind::SwitchoverNotice { trace } => {
-                                session_id == &trace.session_id
-                            }
-                            TimelineEntryKind::WorkspaceChanged { previous, current } => {
-                                [previous, current]
-                                    .into_iter()
-                                    .all(|w| w.is_unbound() || bound(w))
-                            }
-                            _ => true,
-                        }
-                })
+                && snapshot
+                    .entries
+                    .iter()
+                    .all(|entry| session_id == &entry.session_id && crate::rpc::timeline(entry))
                 && snapshot
                     .active_cua
                     .as_ref()
@@ -203,7 +188,7 @@ pub fn query(q: &Q, s: &S) -> bool {
         (Q::GetCuaRun { session_id }, S::CuaRun { run }) => run
             .as_ref()
             .is_none_or(|r| r.host_id.is_local() && session_id == &r.session_id),
-        _ => crate::v3::query(q, s),
+        _ => crate::v3::query(q, s) || crate::rpc::query(q, s),
     }
 }
 
@@ -772,6 +757,6 @@ pub fn command(c: &C, a: &A) -> bool {
         }
         (C::ExportDebugBundle { .. }, A::DebugBundleExported { redacted: true, .. })
         | (C::ClearDebugLogs { .. }, A::DebugLogsCleared { .. }) => true,
-        _ => crate::v3::command(c, a),
+        _ => crate::v3::command(c, a) || crate::rpc::command(c, a),
     }
 }

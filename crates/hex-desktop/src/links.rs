@@ -61,6 +61,7 @@ pub struct Lease<'a> {
     // Drop the descriptor before unlocking its slot.
     pub io: UnixStream,
     guard: Guard<'a>,
+    between_frames: bool,
 }
 
 struct Guard<'a> {
@@ -186,12 +187,42 @@ impl Peer {
             isolated,
         };
         self.live()
-            .then_some(Lease { guard, io })
+            .then_some(Lease {
+                guard,
+                io,
+                between_frames: true,
+            })
             .ok_or_else(unavailable)
     }
 }
 
 impl Lease<'_> {
+    pub async fn private<T: serde::de::DeserializeOwned>(
+        &mut self,
+        value: &impl serde::Serialize,
+        valid: &(dyn Fn() -> bool + Sync),
+    ) -> Result<T> {
+        let peer = self.guard.peer;
+        let data = wire::encode(value)?;
+        // Abort is another frame. Never append it to an incomplete request or pending reply.
+        if !self.between_frames || data.len() > 52 * 1024 {
+            return Err(crate::invalid());
+        }
+        let mut started = false;
+        let sent = peer
+            .send_tracked(&self.io, &data, &mut started, valid)
+            .await;
+        self.between_frames = !started;
+        sent?;
+        let answer = peer.transport(
+            tokio::time::timeout(wire::LIMIT, wire::read_rpc(&mut self.io))
+                .await
+                .map_err(|_| unavailable())?,
+        )?;
+        self.between_frames = true;
+        serde_json::from_slice(&answer).map_err(|_| crate::invalid())
+    }
+
     // A local probe deadline or revoked prompt closes only its own socket.
     // Auth failure, wrong epoch and transport loss still retire the peer.
     pub fn isolate(&mut self) {

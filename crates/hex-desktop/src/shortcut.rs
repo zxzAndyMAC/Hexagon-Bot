@@ -2,6 +2,7 @@ use crate::{
     Result,
     bridge::{self, Lane},
     busy,
+    events::{self, Audience},
     host::Host,
     monitor::{self, Action, Driver, Lease},
     unavailable,
@@ -45,6 +46,9 @@ pub struct Shortcut {
     manager: Option<Box<dyn Native>>,
     owner: RwLock<Option<Arc<Lease>>>,
     pub failed: AtomicBool,
+    warning: crate::events::Gate,
+    driver_snapshot: events::Gate,
+    pub feedback: [crate::events::Gate; 2],
     // global-hotkey removes its Carbon handle before returning an unregister
     // error. A second "successful" no-op cannot establish release.
     release_failed: AtomicBool,
@@ -165,25 +169,101 @@ impl Shortcut {
 
     fn warn(&self, app: &AppHandle) {
         self.failed.store(true, Ordering::Release);
-        if let Some(tray) = app.tray_by_id("main") {
-            let _ = tray.set_title(Some("⚠ ⇧⌘."));
+        if let Ok(permit) = self.warning.enter() {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _permit = permit;
+                if let Some(tray) = handle.tray_by_id("main") {
+                    let _ = tray.set_title(Some("⚠ ⇧⌘."));
+                }
+            });
         }
     }
 
     pub fn release(&self, app: &AppHandle) {
+        let audience = capture(app);
         let lease = self.owner.write().ok().and_then(|mut o| o.take());
         if let Some(lease) = lease
             && let Some(frame) = self.unregister(lease)
         {
             self.warn(app);
-            let _ = crate::emit(app, &frame);
+            emit(app, audience, &frame);
         }
     }
 }
 
-pub fn driver(app: AppHandle) -> Driver {
-    Arc::new(move |action| {
-        let handle = app.clone();
+#[derive(Clone, Default)]
+pub(crate) struct Snapshot {
+    audience: Option<Audience>,
+    slot: Option<events::Hold>,
+}
+
+impl Snapshot {
+    pub(crate) fn delivery(
+        self,
+        key: &Shortcut,
+        frame: &ServerFrame,
+    ) -> Option<(Audience, events::Hold)> {
+        let audience = self.audience?;
+        let display = key.feedback[usize::from(stopped(frame))].enter().ok()?;
+        let hold: events::Hold = match self.slot {
+            Some(slot) => Arc::new((display, slot)),
+            None => display,
+        };
+        Some((audience, hold))
+    }
+}
+
+fn capture(app: &AppHandle) -> Snapshot {
+    let state = app.state::<crate::Desktop>();
+    Snapshot {
+        audience: state.listeners.stop_audience(state.page()),
+        slot: None,
+    }
+}
+
+fn emit(app: &AppHandle, snapshot: Snapshot, frame: &ServerFrame) {
+    if let Some((audience, hold)) =
+        snapshot.delivery(&app.state::<crate::Desktop>().shortcut, frame)
+    {
+        let _ = events::feedback(app, Some(audience), frame, hold);
+    }
+}
+
+pub(crate) struct Dispatch {
+    action: Action,
+    snapshot: Snapshot,
+}
+
+impl Dispatch {
+    pub(crate) fn run(self, key: &Shortcut, host: &Host, warn: impl FnOnce(Snapshot, ServerFrame)) {
+        if !key.suppress_stale_warning(&self.action, host)
+            && let Some(frame) = key.apply(self.action)
+        {
+            warn(self.snapshot, frame);
+        }
+    }
+}
+
+impl Shortcut {
+    pub(crate) fn schedule(
+        &self,
+        action: Action,
+        capture: impl FnOnce() -> Option<Audience>,
+        submit: impl FnOnce(Dispatch) -> bool,
+        fallback: impl FnOnce(Snapshot, ServerFrame),
+    ) {
+        // Bound only the optional snapshot. The action must still reach AppKit.
+        let snapshot = if let Ok(slot) = self.driver_snapshot.enter()
+            && let Some(audience) = capture()
+        {
+            Snapshot {
+                audience: Some(audience),
+                slot: Some(slot),
+            }
+        } else {
+            Snapshot::default()
+        };
         let warning = match &action {
             Action::Release(lease) => {
                 Some((lease.id.clone(), "Shortcut release could not be scheduled"))
@@ -191,27 +271,37 @@ pub fn driver(app: AppHandle) -> Driver {
             Action::Warning(lease, message) => Some((lease.id.clone(), *message)),
             Action::Register(..) => None, // Dropped sender causes a negative ACK.
         };
-        if app
-            .run_on_main_thread(move || {
-                let state = handle.state::<crate::Desktop>();
-                if state.shortcut.suppress_stale_warning(&action, &state.host) {
-                    return;
-                }
-                if let Some(frame) = state.shortcut.apply(action) {
-                    state.shortcut.warn(&handle);
-                    let _ = crate::emit(&handle, &frame);
-                }
-            })
-            .is_err()
-        {
-            app.state::<crate::Desktop>()
-                .shortcut
-                .failed
-                .store(true, Ordering::Release);
+        if !submit(Dispatch {
+            action,
+            snapshot: snapshot.clone(),
+        }) {
+            self.failed.store(true, Ordering::Release);
             if let Some((id, message)) = warning {
-                let _ = crate::emit(&app, &monitor::warning(id, message));
+                fallback(snapshot, monitor::warning(id, message));
             }
         }
+    }
+}
+
+pub fn driver(app: AppHandle) -> Driver {
+    Arc::new(move |action| {
+        let state = app.state::<crate::Desktop>();
+        state.shortcut.schedule(
+            action,
+            || state.listeners.stop_audience(state.page()),
+            |job| {
+                let handle = app.clone();
+                app.run_on_main_thread(move || {
+                    let state = handle.state::<crate::Desktop>();
+                    job.run(&state.shortcut, &state.host, |snapshot, frame| {
+                        state.shortcut.warn(&handle);
+                        emit(&handle, snapshot, &frame);
+                    });
+                })
+                .is_ok()
+            },
+            |snapshot, frame| emit(&app, snapshot, &frame),
+        );
     })
 }
 
@@ -224,6 +314,7 @@ pub fn install(app: AppHandle, host: Arc<Host>) {
     let slots = Arc::new(Semaphore::new(1));
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
         let started = Instant::now();
+        let audience = capture(&app);
         app.state::<crate::Desktop>()
             .shortcut
             .on_event(started, event, &slots, {
@@ -232,7 +323,7 @@ pub fn install(app: AppHandle, host: Arc<Host>) {
                     if !stopped(&frame) {
                         handle.state::<crate::Desktop>().shortcut.warn(&handle);
                     }
-                    let _ = crate::emit(&handle, &frame);
+                    emit(&handle, audience, &frame);
                 }
             });
     }));
@@ -254,10 +345,13 @@ pub fn on_key(
         return;
     }
     let frame = bridge::emergency();
-    let permit = slots.clone().try_acquire_owned();
+    let Ok(permit) = slots.clone().try_acquire_owned() else {
+        done(started, bridge::error_frame(&frame, busy()));
+        return;
+    };
     drop(tauri::async_runtime::spawn(async move {
         let result = async {
-            let _permit = permit.map_err(|_| busy())?;
+            let _permit = permit;
             let lease = lease.as_ref().ok_or_else(unavailable)?;
             Lane::Command
                 .call_at(&lease.peer, &frame, started, Some(&lease.cycle))

@@ -29,6 +29,7 @@ const wait = () => new Promise(resolve=>setTimeout(resolve,300));
   await send({state:status.state,code:status.error?.code,key:status.shortcut_registered});
   if (status.state === 'connected') {
     if (NATIVE) {
+      document.documentElement.dataset.hexDrop="workspace";
       let leaks=0, grants=0, grant, shape=false;
       for(const name of ['dragenter','dragover','drop']){
         window.addEventListener(name,e=>{if(e.isTrusted) leaks++},true);

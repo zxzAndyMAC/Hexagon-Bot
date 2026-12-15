@@ -1,0 +1,159 @@
+#import <AppKit/AppKit.h>
+#include <dirent.h>
+#include <stdatomic.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef unsigned char Buffer[4096];
+typedef unsigned char Snapshot[32768];
+@interface HexagonFiles : NSObject
+@end
+
+static BOOL safeName(NSString *name) {
+    NSString *s = name.lowercaseString;
+    return s.length && ![@[@".", @"..", @".git", @".hg", @".svn", @".hexagon", @".ssh",
+        @".gnupg", @".aws", @".kube", @".npmrc", @".netrc", @".ds_store",
+        @"node_modules", @"target", @"__pycache__"] containsObject:s] &&
+        ![s hasPrefix:@".env"] && ![s hasPrefix:@".hex-write-"] && ![s hasSuffix:@".pem"] &&
+        [s rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound &&
+        [s rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\u200b\u200c\u200d\u200e\u200f\ufeff"]].location == NSNotFound;
+}
+
+// fdopendir takes ownership. Open descendants relative to the held directory.
+static BOOL walk(int fd, NSString *prefix, unsigned depth, NSMutableArray *entries,
+                 unsigned *files, NSUInteger *remaining, unsigned *visited, BOOL *truncated) {
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return NO; }
+    BOOL ok = YES;
+    while (!*truncated) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { ok = !errno; break; }
+        if (++*visited > 4096) { *truncated = YES; break; }
+        NSString *name = [NSString stringWithUTF8String:entry->d_name];
+        if (!safeName(name)) continue;
+        struct stat st;
+        if (fstatat(fd,entry->d_name,&st,AT_SYMLINK_NOFOLLOW)) continue;
+        BOOL folder = S_ISDIR(st.st_mode);
+        if (!folder && (!S_ISREG(st.st_mode) || st.st_nlink != 1)) continue;
+        NSString *path = prefix.length ? [prefix stringByAppendingFormat:@"/%@",name] : name;
+        if ([path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 1024) continue;
+        NSDictionary *item = @{@"path":path,@"kind":folder ? @"directory" : @"file"};
+        NSUInteger size = [NSJSONSerialization dataWithJSONObject:item options:NSJSONWritingWithoutEscapingSlashes error:NULL].length + !!entries.count;
+        if (size > *remaining) {
+            *truncated = YES;
+            break;
+        }
+        *remaining -= size;
+        [entries addObject:item];
+        if (!folder) ++*files;
+        if (*files == 500 || entries.count == 512 || depth == 6 || *remaining <= 1) {
+            *truncated = YES;
+            break;
+        }
+        if (!folder) continue;
+        int sub = openat(fd,entry->d_name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (sub < 0 || !walk(sub,path,depth+1,entries,files,remaining,visited,truncated)) {
+            ok = NO;
+            break;
+        }
+    }
+    closedir(dir);
+    return ok;
+}
+
+@implementation HexagonFiles
++ (int)snapshot:(const Buffer *)root output:(Snapshot *)out {
+    @autoreleasepool {
+        if (strnlen((const char *)root,sizeof(Buffer)) == sizeof(Buffer)) return 0;
+        int fd = open((const char *)root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW_ANY|O_CLOEXEC);
+        if (fd < 0) return 0;
+        NSMutableArray *entries = [NSMutableArray array];
+        BOOL truncated = NO;
+        unsigned files = 0, visited = 0;
+        // true costs one byte less than false. At either exact boundary, stop immediately.
+        NSUInteger remaining = sizeof(Snapshot) - strlen("{\"entries\":[],\"folder_truncated\":true}");
+        if (!walk(fd,@"",1,entries,&files,&remaining,&visited,&truncated)) return 0;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"entries":entries,@"folder_truncated":@(truncated)}
+            options:NSJSONWritingWithoutEscapingSlashes error:NULL];
+        if (data.length > sizeof(Snapshot)) return 0;
+        [data getBytes:out length:data.length];
+        return (int)data.length;
+    }
+}
+
++ (int)prepare:(const Buffer *)path device:(uint64_t)device inode:(uint64_t)inode directory:(int)dir application:(const Buffer *)appID fileURL:(Buffer *)fileOut appURL:(Buffer *)appOut {
+    @autoreleasepool {
+    BOOL edit = appID != NULL;
+    if (NSThread.isMainThread || strnlen((const char *)path,sizeof(Buffer)) == sizeof(Buffer)) return 0;
+    int fd = open((const char *)path,O_RDONLY|O_NOFOLLOW_ANY|O_NONBLOCK|O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    char actual[PATH_MAX];
+    BOOL ok = !fstat(fd,&st) && (uint64_t)st.st_dev == device && st.st_ino == inode &&
+        (dir ? S_ISDIR(st.st_mode) : (S_ISREG(st.st_mode) && st.st_nlink == 1)) &&
+        (!edit || (!dir && !(st.st_mode & 0111))) && !fcntl(fd,F_GETPATH,actual) &&
+        !strcmp(actual,(const char *)path);
+    if (ok) {
+        NSURL *url = [NSURL fileURLWithFileSystemRepresentation:actual isDirectory:dir relativeToURL:nil].fileReferenceURL;
+        struct stat ref;
+        const char *resolved = url.filePathURL.fileSystemRepresentation;
+        ok = url.isFileReferenceURL && resolved && !strcmp(resolved,actual) &&
+            !lstat(resolved,&ref) && ref.st_dev == st.st_dev && ref.st_ino == st.st_ino &&
+            ref.st_mode == st.st_mode && ref.st_nlink == st.st_nlink &&
+            [url.absoluteString getCString:(char *)fileOut maxLength:sizeof(Buffer) encoding:NSUTF8StringEncoding];
+        if (ok && edit) {
+            NSString *identifier = [[NSString alloc] initWithBytes:appID
+                length:strnlen((const char *)appID,sizeof(Buffer)) encoding:NSUTF8StringEncoding];
+            NSDictionary *allowed = @{@"com.apple.TextEdit":@"/System/Applications/TextEdit.app",
+                @"com.todesktop.230313mzl4w4u92":@"/Applications/Cursor.app",
+                @"dev.zed.Zed":@"/Applications/Zed.app",
+                @"com.microsoft.VSCode":@"/Applications/Visual Studio Code.app"};
+            NSString *name = allowed[identifier];
+            NSURL *app = name ? [NSURL fileURLWithPath:name isDirectory:YES] : nil;
+            NSURL *reference = app.fileReferenceURL;
+            ok = reference.isFileReferenceURL && [reference.filePathURL.URLByResolvingSymlinksInPath.path isEqual:name] &&
+                [[NSBundle bundleWithURL:reference].bundleIdentifier isEqual:identifier] &&
+                [reference.absoluteString getCString:(char *)appOut maxLength:sizeof(Buffer) encoding:NSUTF8StringEncoding];
+        }
+    }
+    close(fd);
+    return ok;
+    }
+}
+
+static NSURL *referenceURL(const Buffer *buffer) {
+    NSString *text = [[NSString alloc] initWithBytes:buffer length:strnlen((const char *)buffer,sizeof(Buffer))
+        encoding:NSUTF8StringEncoding];
+    NSURL *url = text ? [NSURL URLWithString:text] : nil;
+    return url.isFileReferenceURL ? url : nil;
+}
+static BOOL openEditor(NSWorkspace *workspace, NSURL *file, NSURL *app) API_AVAILABLE(macos(10.15)) {
+    static atomic_bool opening;
+    if (!workspace || !file || !app || atomic_exchange(&opening, true)) return NO;
+    @try {
+        [workspace openURLs:@[file] withApplicationAtURL:app
+            configuration:NSWorkspaceOpenConfiguration.configuration
+            completionHandler:^(NSRunningApplication *application, NSError *error) {
+                atomic_store(&opening, false);
+            }];
+        return YES;
+    } @catch (NSException *exception) {
+        // No proof of non-submission. Only the completion can release this request.
+        return NO;
+    }
+}
+
++ (int)show:(const Buffer *)file application:(const Buffer *)application {
+    if (!NSThread.isMainThread) return 0;
+    NSURL *url = referenceURL(file);
+    if (!url) return 0;
+    if (!application) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
+    else if (@available(macOS 10.15,*)) {
+        NSURL *app = referenceURL(application);
+        return openEditor(NSWorkspace.sharedWorkspace, url, app);
+    } else return 0;
+    return 1;
+}
+@end
