@@ -10,6 +10,7 @@ mod blocking;
 mod d25;
 mod effort;
 mod media;
+mod native_stream;
 mod probe;
 pub(super) mod requests;
 const GREETING: &str = "Reply only Hi. Do not use tools, read files, or make changes.";
