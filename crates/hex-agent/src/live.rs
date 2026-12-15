@@ -193,6 +193,25 @@ impl<H: LiveHost> Drop for LiveTurn<'_, H> {
         }
     }
 }
+fn on_worker<T, E>(
+    future: impl Future<Output = std::result::Result<T, E>>,
+    nested: E,
+    unavailable: E,
+) -> std::result::Result<T, E> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(nested);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| unavailable)?;
+    let result = runtime.block_on(future);
+    // A system DNS lookup already running in Tokio's blocking pool cannot
+    // be interrupted. Never let runtime destruction wait indefinitely.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    result
+}
+
 impl<H: LiveHost> LiveTurn<'_, H> {
     fn check(&mut self) -> Result<()> {
         if self.cancel.is_cancelled() || !self.lane.port(self.host).current(self.session.dispatch())
@@ -223,18 +242,7 @@ impl<H: LiveHost> LiveTurn<'_, H> {
     /// and lane stay on this thread. Inside Tokio use [Self::run] instead.
     pub fn run_blocking(self, observed: &mut Observation) -> Result<Stop> {
         *observed = Observation::default();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            return Err(AgentError::Incompatible);
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| Unavailable)?;
-        let result = runtime.block_on(self.run(observed));
-        // A system DNS lookup already running in Tokio's blocking pool cannot
-        // be interrupted. Never let runtime destruction wait indefinitely.
-        runtime.shutdown_timeout(Duration::from_millis(100));
-        result
+        on_worker(self.run(observed), AgentError::Incompatible, Unavailable)
     }
 
     pub async fn run(mut self, observed: &mut Observation) -> Result<Stop> {

@@ -129,6 +129,26 @@ impl CatalogBinding {
         })
     }
 
+    /// Run [Self::test_service] on a dedicated synchronous worker. Nested Tokio
+    /// use returns Denied before submission. Runtime setup failure returns Transport.
+    pub fn test_service_blocking(
+        self,
+        model: Option<&str>,
+        cancel: &TurnCancel,
+        guard: &SecretRedactor,
+    ) -> Result<ServiceTest> {
+        super::on_worker(self.test_service(model, cancel, guard), Denied, Transport)
+    }
+
+    /// Synchronous [Self::fetch_models] with the same worker rules as [Self::test_service_blocking].
+    pub fn fetch_models_blocking(
+        self,
+        cancel: &TurnCancel,
+        guard: &SecretRedactor,
+    ) -> Result<Vec<CatalogModel>> {
+        super::on_worker(self.fetch_models(cancel, guard), Denied, Transport)
+    }
+
     /// TestService reports catalog access only, without guessing authentication state.
     pub async fn test_service(
         self,
