@@ -120,6 +120,34 @@ fn renderer_command(command: &CommandRequest) -> Result<()> {
         | C::ResizePtySession { .. }
         | C::TerminatePtySession { .. }
         | C::ResolveRecoveryCheckpoint { .. } => Ok(()),
+        // Wave 3 protocol contracts: fail-closed until host/daemon handlers land.
+        C::PrepareService { .. }
+        | C::BeginCredentialEnrollment { .. }
+        | C::CreateService { .. }
+        | C::UpdateService { .. }
+        | C::SetServiceEnabled { .. }
+        | C::DeleteService { .. }
+        | C::TestService { .. }
+        | C::SetBackgroundUtilityRoute { .. }
+        | C::SelectTurnModel { .. }
+        | C::SetKeepAwakeMode { .. }
+        | C::PrepareBackendUpdate { .. }
+        | C::ConfirmBackendUpdate { .. }
+        | C::AddProject { .. }
+        | C::UpdateProject { .. }
+        | C::RemoveProject { .. }
+        | C::PrepareConnectorAuth { .. }
+        | C::DisconnectConnector { .. }
+        | C::UpdateLookAroundConfig { .. }
+        | C::TriggerLookAround { .. }
+        | C::DispatchLookAroundSuggestion { .. }
+        | C::ResolveNeedsYou { .. }
+        | C::ReviewProposedPlan { .. }
+        | C::RevertTurnCheckpoint { .. }
+        | C::CompactSessionContext { .. } => Err(ProtocolError::new(
+            ErrorCode::Unsupported,
+            "Wave 3 command is not yet supported by this host build",
+        )),
     }
 }
 
@@ -174,6 +202,25 @@ impl Lane {
                 | Q::ListSkills { .. }
                 | Q::GetUpgradeStatus
                 | Q::ListRecoveryCheckpoints { .. } => (Self::Query, request_id),
+                // Wave 3 protocol contracts: fail-closed until host/daemon handlers land.
+                Q::ListProviderPresets
+                | Q::ListServices
+                | Q::GetService { .. }
+                | Q::FetchServiceModels { .. }
+                | Q::ListAgentOptions { .. }
+                | Q::GetQuotaWindows { .. }
+                | Q::GetKeepAwake
+                | Q::CheckBackendUpdate { .. }
+                | Q::ListProjects { .. }
+                | Q::ListConnectors
+                | Q::ListLookAroundSuggestions { .. }
+                | Q::ListNeedsYou { .. }
+                | Q::GetTurnDiff { .. } => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unsupported,
+                        "Wave 3 query is not yet supported by this host build",
+                    ));
+                }
             },
             _ => return Err(invalid()),
         };

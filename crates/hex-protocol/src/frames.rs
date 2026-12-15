@@ -4,14 +4,16 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::backend_telemetry::{
-    AgentBackendStatus, BackendKind, DebugLogStatus, GuideAction, GuideResult,
+    AgentBackendStatus, BackendKind, BackendUpdateInfo, BackendUpdatePlan,
+    BackendUpdateProgressEvent, BotAgentOptionsSnapshot, DebugLogStatus, GuideAction, GuideResult,
+    HandoffCapsule, KeepAwakeMode, KeepAwakeState, QuotaWindow, ResolvedModelSelection,
     UsageAttributionDimension, UsageExportFormat, UsageExportPayload, UsageMicroCardTick,
     UsageReport, UsageWindow,
 };
 use crate::bot_group::{
     Bot, ComposeDraftRequest, ComposeDraftStreamEvent, ConfirmDraftRequest, DeleteMemoryResult,
-    FallbackChain, FallbackSlot, Group, GroupPolicy, MemoryEntry, MemoryKind, MemoryScope, Soul,
-    SoulPolishMode, SoulPolishResult, ToolPermissionProfile,
+    FallbackChain, FallbackSlot, Group, GroupPolicy, LookAroundConfig, MemoryEntry, MemoryKind,
+    MemoryScope, Soul, SoulPolishMode, SoulPolishResult, ToolPermissionProfile,
 };
 use crate::cua_browser::{
     BrowserAnnotationDraft, BrowserDiagnosticsSnapshot, BrowserFrameSummary, BrowserInputAction,
@@ -22,10 +24,16 @@ use crate::harness_mcp::{
     McpServerControlAction, McpServerSummary, SecretRefDescriptor, SkillBindingSummary,
     SkillManifestSummary,
 };
+use crate::model_services::{
+    CredentialEnrollmentChallenge, PreparedServiceDraft, ProviderPresetView, ServiceChangedEvent,
+    ServiceDraftInput, ServiceModelPage, ServiceProbeResult, ServiceTestMode, ServiceView,
+};
 use crate::primitives::{
-    ActionId, BackendId, BotId, CommandId, CredentialHandleId, CuaRunId, DraftId, ExecutionHostId,
-    FallbackChainId, GroupId, HookPlanId, McpServerId, MemoryId, ProcessCleanupStatus,
-    ProtocolError, ProtocolVersionInfo, PtySessionId, RequestId, SafeU64, SessionId, Sha256Hex,
+    ActionId, ApprovalReceiptId, BackendId, BackendUpdatePlanId, BotId, CommandId, ConnectorId,
+    CredentialHandleId, CredentialReceiptId, CuaRunId, DraftId, ExecutionHostId, FallbackChainId,
+    GroupId, HookPlanId, LookAroundSuggestionId, McpServerId, MemoryId, NeedsYouEntryId,
+    ProcessCleanupStatus, ProjectId, ProposedPlanId, ProtocolError, ProtocolVersionInfo,
+    PtySessionId, RequestId, SafeU64, ServiceDraftId, ServiceId, SessionId, Sha256Hex,
     SubscriptionId, TurnId, WorkspaceScopeId, WorktreeId,
 };
 use crate::pty_terminal::{PtyDimensions, PtyInputLane, PtySessionSummary, PtyStreamEvent};
@@ -35,11 +43,16 @@ use crate::scm_github::{
     WorktreeReclaimOutcome, WorktreeReclaimStage, WorktreeSummary,
 };
 use crate::session::{
-    CanonicalSessionSnapshot, MessageAttachment, MidTurnSwitchPolicy, SessionSummary,
-    SessionTarget, StreamDeltaEvent, WorkspaceScope,
+    CanonicalSessionSnapshot, ContextUsage, MessageAttachment, MidTurnSwitchPolicy,
+    ProposedPlanCard, SessionSummary, SessionTarget, StreamDeltaEvent, TurnDiffSnapshot,
+    WorkspaceScope,
 };
 use crate::upgrade_recovery::{
     RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot, UpgradeStatusSnapshot,
+};
+use crate::workspace_ops::{
+    ConnectorAuthPlan, ConnectorKind, ConnectorView, LookAroundSuggestion, NeedsYouDecision,
+    NeedsYouEntry, NeedsYouResolutionReceipt, ProjectEntry,
 };
 
 /// Read-only `Query` channel requests across Views 1-4.
@@ -129,6 +142,56 @@ pub enum QueryRequest {
     GetUpgradeStatus,
     ListRecoveryCheckpoints {
         include_terminal: bool,
+    },
+
+    // Wave 3 Group 1: Direct Model Services (host-managed credentials, zero plaintext)
+    ListProviderPresets,
+    ListServices,
+    GetService {
+        service_id: ServiceId,
+    },
+    FetchServiceModels {
+        service_or_draft_id: String,
+        cursor: Option<String>,
+    },
+
+    // Wave 3 Group 2: Bot -> Agent -> Model -> Effort cascading options
+    ListAgentOptions {
+        session_id: Option<SessionId>,
+        bot_id: BotId,
+    },
+
+    // Wave 3 Group 3: Multi-window subscription quota (5h + 7d + 3-tier trust)
+    GetQuotaWindows {
+        backend_id: Option<BackendId>,
+    },
+
+    // Wave 3 Group 4: Host Keep Awake power lease
+    GetKeepAwake,
+
+    // Wave 3 Group 5: CLI / ACP update detection
+    CheckBackendUpdate {
+        backend_id: Option<BackendId>,
+    },
+
+    // Wave 3 Group 6: Registered workspaces, connectors, Look-Around & unified Needs You
+    ListProjects {
+        include_archived: bool,
+    },
+    ListConnectors,
+    ListLookAroundSuggestions {
+        bot_id: Option<BotId>,
+        include_resolved: bool,
+    },
+    ListNeedsYou {
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        include_resolved: bool,
+    },
+
+    // Wave 3 Group 7: Conversation working state (turn diff)
+    GetTurnDiff {
+        session_id: SessionId,
+        turn_id: Option<TurnId>,
     },
 }
 
@@ -222,6 +285,50 @@ pub enum QueryResponse {
     },
     RecoveryCheckpointList {
         queue: RecoveryQueueSnapshot,
+    },
+
+    // Wave 3 Query Responses
+    ProviderPresetList {
+        revision: SafeU64,
+        presets: Vec<ProviderPresetView>,
+    },
+    ServiceList {
+        services: Vec<ServiceView>,
+    },
+    ServiceDetail {
+        service: ServiceView,
+    },
+    ServiceModelPage {
+        page: ServiceModelPage,
+    },
+    AgentOptions {
+        options: BotAgentOptionsSnapshot,
+    },
+    QuotaWindows {
+        backend_id: Option<BackendId>,
+        windows: Vec<QuotaWindow>,
+        observed_at_ms: SafeU64,
+    },
+    KeepAwake {
+        state: KeepAwakeState,
+    },
+    BackendUpdateList {
+        updates: Vec<BackendUpdateInfo>,
+    },
+    ProjectList {
+        projects: Vec<ProjectEntry>,
+    },
+    ConnectorList {
+        connectors: Vec<ConnectorView>,
+    },
+    LookAroundSuggestionList {
+        suggestions: Vec<LookAroundSuggestion>,
+    },
+    NeedsYouList {
+        entries: Vec<NeedsYouEntry>,
+    },
+    TurnDiff {
+        diff: TurnDiffSnapshot,
     },
 }
 
@@ -500,6 +607,149 @@ pub enum CommandRequest {
         /// Fresh command identifier supplied when confirming a post-human-review resume.
         new_command_id: Option<CommandId>,
     },
+
+    // Wave 3 Group 1: Direct Model Services (host-managed credentials, zero plaintext)
+    PrepareService {
+        draft: ServiceDraftInput,
+        expected_rev: Option<SafeU64>,
+    },
+    /// Initiates host-side Keychain credential enrollment for a prepared draft.
+    ///
+    /// Security boundary: NEVER accepts or returns plaintext API keys; returns single-use
+    /// [`CredentialReceiptId`] binding metadata only.
+    BeginCredentialEnrollment {
+        draft_id: ServiceDraftId,
+    },
+    CreateService {
+        command_id: CommandId,
+        draft_id: ServiceDraftId,
+        credential_receipt_id: Option<CredentialReceiptId>,
+        enabled: bool,
+    },
+    UpdateService {
+        command_id: CommandId,
+        service_id: ServiceId,
+        expected_rev: SafeU64,
+        draft_id: ServiceDraftId,
+        credential_receipt_id: Option<CredentialReceiptId>,
+    },
+    SetServiceEnabled {
+        command_id: CommandId,
+        service_id: ServiceId,
+        expected_rev: SafeU64,
+        enabled: bool,
+    },
+    DeleteService {
+        command_id: CommandId,
+        service_id: ServiceId,
+        expected_rev: SafeU64,
+    },
+    TestService {
+        service_or_draft_id: String,
+        mode: ServiceTestMode,
+        model_id: Option<String>,
+    },
+    SetBackgroundUtilityRoute {
+        command_id: CommandId,
+        service_id: Option<ServiceId>,
+        model_id: Option<String>,
+    },
+
+    // Wave 3 Group 2: Bot -> Agent -> Model -> Effort turn selection & structured handoff
+    SelectTurnModel {
+        session_id: SessionId,
+        bot_id: BotId,
+        backend_id: BackendId,
+        model_id: String,
+        effort: Option<String>,
+        expected_rev: SafeU64,
+        policy: MidTurnSwitchPolicy,
+    },
+
+    // Wave 3 Group 4: Host Keep Awake power lease control
+    SetKeepAwakeMode {
+        mode: KeepAwakeMode,
+        ttl_ms: Option<SafeU64>,
+        reason: Option<String>,
+    },
+
+    // Wave 3 Group 5: CLI / ACP safe-channel update planning & confirmation
+    PrepareBackendUpdate {
+        backend_id: BackendId,
+    },
+    ConfirmBackendUpdate {
+        plan_id: BackendUpdatePlanId,
+        expected_pin: Sha256Hex,
+        approval_receipt_id: ApprovalReceiptId,
+    },
+
+    // Wave 3 Group 6: Registered workspaces (`ProjectEntry`), connectors, Look-Around & Needs You
+    AddProject {
+        workspace: WorkspaceScope,
+        display_name: Option<String>,
+        default_bot_id: Option<BotId>,
+        rules_markdown: Option<String>,
+        pinned: bool,
+    },
+    UpdateProject {
+        project_id: ProjectId,
+        expected_rev: SafeU64,
+        display_name: Option<String>,
+        default_bot_id: Option<BotId>,
+        rules_markdown: Option<String>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    },
+    RemoveProject {
+        project_id: ProjectId,
+        expected_rev: SafeU64,
+    },
+    PrepareConnectorAuth {
+        connector_id: Option<ConnectorId>,
+        kind: ConnectorKind,
+        requested_scopes: Vec<String>,
+        workspace_hint: Option<String>,
+    },
+    DisconnectConnector {
+        connector_id: ConnectorId,
+        expected_rev: SafeU64,
+    },
+    UpdateLookAroundConfig {
+        bot_id: BotId,
+        config: LookAroundConfig,
+    },
+    TriggerLookAround {
+        bot_id: BotId,
+        workspace_scope_id: Option<WorkspaceScopeId>,
+    },
+    DispatchLookAroundSuggestion {
+        suggestion_id: LookAroundSuggestionId,
+        target_session_id: Option<SessionId>,
+    },
+    ResolveNeedsYou {
+        item_id: NeedsYouEntryId,
+        decision: NeedsYouDecision,
+        note: Option<String>,
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+
+    // Wave 3 Group 7: Conversation working state (ProposedPlan, Turn Checkpoint, Context Compact)
+    ReviewProposedPlan {
+        session_id: SessionId,
+        plan_id: ProposedPlanId,
+        approved: bool,
+        revision_note: Option<String>,
+    },
+    /// Reverts ONLY the working-tree file modifications produced by this specific turn.
+    ///
+    /// Safety invariant: MUST NEVER rewrite, reset, or drop Git commits or alter Git history.
+    RevertTurnCheckpoint {
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+    CompactSessionContext {
+        session_id: SessionId,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -684,6 +934,89 @@ pub enum CommandResponse {
         entry: RecoveryCheckpointSummary,
         applied_decision: RecoveryHumanDecision,
     },
+
+    // Wave 3 Command Responses
+    ServicePrepared {
+        prepared: PreparedServiceDraft,
+    },
+    CredentialEnrollmentStarted {
+        challenge: CredentialEnrollmentChallenge,
+    },
+    ServiceSaved {
+        service: ServiceView,
+    },
+    ServiceDeleted {
+        service_id: ServiceId,
+    },
+    ServiceTested {
+        result: ServiceProbeResult,
+    },
+    BackgroundUtilityRouteUpdated {
+        service_id: Option<ServiceId>,
+        model_id: Option<String>,
+    },
+    TurnModelSelected {
+        resolution: Box<ResolvedModelSelection>,
+        handoff: Option<Box<HandoffCapsule>>,
+    },
+    KeepAwakeUpdated {
+        state: KeepAwakeState,
+    },
+    BackendUpdatePrepared {
+        plan: BackendUpdatePlan,
+    },
+    BackendUpdateConfirmed {
+        plan_id: BackendUpdatePlanId,
+        backend_id: BackendId,
+        started_at_ms: SafeU64,
+    },
+    ProjectAdded {
+        project: ProjectEntry,
+    },
+    ProjectUpdated {
+        project: ProjectEntry,
+    },
+    ProjectRemoved {
+        project_id: ProjectId,
+    },
+    ConnectorAuthPrepared {
+        plan: ConnectorAuthPlan,
+    },
+    ConnectorDisconnected {
+        connector_id: ConnectorId,
+    },
+    LookAroundConfigUpdated {
+        bot_id: BotId,
+        config: LookAroundConfig,
+    },
+    LookAroundTriggered {
+        bot_id: BotId,
+        run_ref_id: String,
+        started_at_ms: SafeU64,
+    },
+    LookAroundSuggestionDispatched {
+        suggestion_id: LookAroundSuggestionId,
+        session_id: SessionId,
+        turn_id: Option<TurnId>,
+    },
+    NeedsYouResolved {
+        receipt: NeedsYouResolutionReceipt,
+    },
+    ProposedPlanReviewed {
+        plan: ProposedPlanCard,
+    },
+    TurnCheckpointReverted {
+        session_id: SessionId,
+        turn_id: TurnId,
+        reverted_files: Vec<String>,
+        reverted_at_ms: SafeU64,
+    },
+    SessionContextCompacted {
+        session_id: SessionId,
+        before: ContextUsage,
+        after: ContextUsage,
+        compacted_at_ms: SafeU64,
+    },
 }
 
 /// Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.
@@ -713,6 +1046,11 @@ pub enum StreamTopic {
     CuaGlobalStatus,
     BrowserStatus { session_id: SessionId },
     PtyOutput { pty_session_id: PtySessionId },
+    ServiceEvents,
+    ModelSelection { session_id: SessionId },
+    QuotaWindows { backend_id: Option<BackendId> },
+    KeepAwake,
+    BackendUpdate { plan_id: BackendUpdatePlanId },
 }
 
 impl StreamTopic {
@@ -721,14 +1059,19 @@ impl StreamTopic {
     #[must_use]
     pub const fn delivery_mode(&self) -> StreamDeliveryMode {
         match self {
-            Self::SessionTimeline { .. } | Self::ComposeDraft { .. } | Self::PtyOutput { .. } => {
-                StreamDeliveryMode::AppendOnlyLog
-            }
+            Self::SessionTimeline { .. }
+            | Self::ComposeDraft { .. }
+            | Self::PtyOutput { .. }
+            | Self::BackendUpdate { .. } => StreamDeliveryMode::AppendOnlyLog,
             Self::BackendStatus
             | Self::UsageMicroCard
             | Self::CuaStatus { .. }
             | Self::CuaGlobalStatus
-            | Self::BrowserStatus { .. } => StreamDeliveryMode::Snapshot,
+            | Self::BrowserStatus { .. }
+            | Self::ServiceEvents
+            | Self::ModelSelection { .. }
+            | Self::QuotaWindows { .. }
+            | Self::KeepAwake => StreamDeliveryMode::Snapshot,
         }
     }
 }
@@ -737,14 +1080,48 @@ impl StreamTopic {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "channel", rename_all = "snake_case")]
 pub enum StreamPayload {
-    SessionDelta { delta: StreamDeltaEvent },
-    ComposeDraft { event: ComposeDraftStreamEvent },
-    BackendUpdated { backend: Box<AgentBackendStatus> },
-    UsageMicroCard { tick: UsageMicroCardTick },
-    CuaUpdated { snapshot: CuaRunSnapshot },
-    CuaGlobalStatus { snapshot: CuaGlobalSnapshot },
-    BrowserStatus { event: BrowserStatusEvent },
-    PtyOutput { event: PtyStreamEvent },
+    SessionDelta {
+        delta: StreamDeltaEvent,
+    },
+    ComposeDraft {
+        event: ComposeDraftStreamEvent,
+    },
+    BackendUpdated {
+        backend: Box<AgentBackendStatus>,
+    },
+    UsageMicroCard {
+        tick: UsageMicroCardTick,
+    },
+    CuaUpdated {
+        snapshot: CuaRunSnapshot,
+    },
+    CuaGlobalStatus {
+        snapshot: CuaGlobalSnapshot,
+    },
+    BrowserStatus {
+        event: BrowserStatusEvent,
+    },
+    PtyOutput {
+        event: PtyStreamEvent,
+    },
+    ServiceChanged {
+        event: ServiceChangedEvent,
+    },
+    ModelSelectionResolved {
+        selection: Box<ResolvedModelSelection>,
+        handoff: Option<Box<HandoffCapsule>>,
+    },
+    QuotaWindowsChanged {
+        backend_id: Option<BackendId>,
+        windows: Vec<QuotaWindow>,
+        observed_at_ms: SafeU64,
+    },
+    KeepAwakeChanged {
+        state: KeepAwakeState,
+    },
+    BackendUpdateProgress {
+        event: BackendUpdateProgressEvent,
+    },
 }
 
 /// Top-level client-to-server wire frame (`Ping` + `Query` / `Command` / `Stream`).

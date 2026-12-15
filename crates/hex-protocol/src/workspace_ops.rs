@@ -1,0 +1,197 @@
+//! Wave 3 Group 6: Registered workspace entries (`ProjectEntry`), external service connectors,
+//! read-only Look-Around suggestions, and the unified Needs You decision inbox.
+//!
+//! Security boundary:
+//! - Workspace paths remain encapsulated inside [`WorkspaceScope`]; no raw absolute paths leak.
+//! - Connectors expose only redacted account display labels and granted scopes, never OAuth
+//!   secrets or bearer material.
+//! - Sensitive approvals inside `ResolveNeedsYou` require a host-minted [`ApprovalReceiptId`].
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+use crate::primitives::{
+    ApprovalReceiptId, BotId, CommandId, ConnectorId, LookAroundSuggestionId, NeedsYouEntryId,
+    ProjectId, SafeU64, SessionId, TurnId, WorkspaceScopeId,
+};
+use crate::scm_github::HookApprovalRequestSummary;
+use crate::session::WorkspaceScope;
+use crate::upgrade_recovery::{RecoveryCheckpointSummary, RecoveryHumanDecision};
+
+/// Distinguishes a Git repository workspace from an ordinary local folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    GitRepo,
+    PlainFolder,
+}
+
+/// Registered workspace entry built atop [`WorkspaceScope`] with display metadata and rules.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ProjectEntry {
+    pub project_id: ProjectId,
+    pub workspace: WorkspaceScope,
+    pub kind: ProjectKind,
+    pub display_name: String,
+    pub default_bot_id: Option<BotId>,
+    pub rules_markdown: String,
+    pub pinned: bool,
+    pub archived: bool,
+    pub rev: SafeU64,
+    pub created_at_ms: SafeU64,
+    pub updated_at_ms: SafeU64,
+}
+
+/// Supported external SaaS and remote MCP connector families.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorKind {
+    #[serde(rename = "github")]
+    GitHub,
+    Slack,
+    Linear,
+    Google,
+    Notion,
+    Figma,
+    Lark,
+    Composio,
+    CustomMcp,
+}
+
+/// Connection lifecycle state for a configured external connector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorStatus {
+    Disconnected,
+    PendingAuth,
+    Connected,
+    Expired,
+    Error,
+}
+
+/// Non-authoritative read model for a configured external service connector.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ConnectorView {
+    pub id: ConnectorId,
+    pub kind: ConnectorKind,
+    pub display_name: String,
+    pub status: ConnectorStatus,
+    pub account_display: Option<String>,
+    pub scopes: Vec<String>,
+    pub brand_key: String,
+    pub rev: SafeU64,
+}
+
+/// Host-prepared authorization handoff plan returned by `PrepareConnectorAuth`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ConnectorAuthPlan {
+    pub connector_id: ConnectorId,
+    pub kind: ConnectorKind,
+    pub challenge_id: String,
+    pub requested_scopes: Vec<String>,
+    pub auth_url_hint: Option<String>,
+    pub uses_local_delegate: bool,
+    pub expires_at_ms: SafeU64,
+}
+
+/// Lifecycle state of a read-only Look-Around suggestion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum LookAroundSuggestionStatus {
+    Pending,
+    Dispatched,
+    Dismissed,
+}
+
+/// Read-only proactive suggestion surfaced by a Bot's Look-Around patrol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct LookAroundSuggestion {
+    pub suggestion_id: LookAroundSuggestionId,
+    pub bot_id: BotId,
+    pub workspace_scope_id: Option<WorkspaceScopeId>,
+    pub title: String,
+    pub evidence_summary: String,
+    pub status: LookAroundSuggestionStatus,
+    pub created_at_ms: SafeU64,
+}
+
+/// Visual priority level for an entry in the unified Needs You inbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum NeedsYouSeverity {
+    Info,
+    Medium,
+    High,
+}
+
+/// Structured selectable option presented on a Bot multi-choice question card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NeedsYouOption {
+    pub option_id: String,
+    pub label: String,
+    pub description: String,
+    pub recommended: bool,
+}
+
+/// Typed payload unifying Hook approvals, D21 recovery checkpoints, Look-Around suggestions,
+/// and Bot multi-choice questions inside the Needs You inbox.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NeedsYouDetail {
+    HookApproval {
+        summary: HookApprovalRequestSummary,
+    },
+    RecoveryCheckpoint {
+        entry: RecoveryCheckpointSummary,
+    },
+    LookAroundSuggestion {
+        suggestion: LookAroundSuggestion,
+    },
+    BotQuestion {
+        session_id: SessionId,
+        turn_id: Option<TurnId>,
+        bot_id: BotId,
+        question: String,
+        options: Vec<NeedsYouOption>,
+        allow_multiple: bool,
+    },
+}
+
+/// Single actionable entry in the global unified Needs You inbox.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NeedsYouEntry {
+    pub item_id: NeedsYouEntryId,
+    pub title: String,
+    pub summary: String,
+    pub severity: NeedsYouSeverity,
+    pub workspace_scope_id: Option<WorkspaceScopeId>,
+    pub bot_id: Option<BotId>,
+    pub detail: NeedsYouDetail,
+    pub requires_host_approval_receipt: bool,
+    pub rev: SafeU64,
+    pub created_at_ms: SafeU64,
+}
+
+/// Human decision submitted via `ResolveNeedsYou`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NeedsYouDecision {
+    Approve,
+    Deny,
+    Dismiss,
+    SelectOptions {
+        option_ids: Vec<String>,
+    },
+    ConfirmRecovery {
+        decision: RecoveryHumanDecision,
+        new_command_id: Option<CommandId>,
+    },
+}
+
+/// Result of resolving a unified Needs You entry (optionally carrying a host approval receipt).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NeedsYouResolutionReceipt {
+    pub item_id: NeedsYouEntryId,
+    pub host_approval_receipt_id: Option<ApprovalReceiptId>,
+    pub resolved_at_ms: SafeU64,
+}

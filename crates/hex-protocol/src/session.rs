@@ -6,8 +6,8 @@ use specta::Type;
 
 use crate::cua_browser::{CuaRunSnapshot, CuaRunState, ElementAnnotation};
 use crate::primitives::{
-    BackendId, BotId, ErrorCode, ExecutionHostId, GroupId, ProcessCleanupStatus, ProtocolError,
-    SafeU64, SessionId, Sha256Hex, TurnId, WorkspaceScopeId,
+    BackendId, BotId, ErrorCode, ExecutionHostId, GroupId, ProcessCleanupStatus, ProposedPlanId,
+    ProtocolError, SafeU64, SessionId, Sha256Hex, TurnId, WorkspaceScopeId,
 };
 
 /// Algebraic target of a [`SessionSummary`] (eliminates empty or dual-target invalid states).
@@ -206,6 +206,92 @@ pub struct TurnSummary {
     pub finished_at_ms: Option<SafeU64>,
 }
 
+/// Single step inside a [`ProposedPlanCard`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ProposedPlanStep {
+    pub step_id: String,
+    pub summary: String,
+    pub completed: bool,
+}
+
+/// Review lifecycle state of a [`ProposedPlanCard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposedPlanStatus {
+    Pending,
+    Approved,
+    RevisionRequested,
+}
+
+/// Structured execution plan card rendered in the conversation timeline for human review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ProposedPlanCard {
+    pub plan_id: ProposedPlanId,
+    pub session_id: SessionId,
+    pub turn_id: Option<TurnId>,
+    pub title: String,
+    pub steps: Vec<ProposedPlanStep>,
+    pub status: ProposedPlanStatus,
+    pub revision_note: Option<String>,
+    pub created_at_ms: SafeU64,
+    pub updated_at_ms: SafeU64,
+}
+
+/// Line classification inside a structured [`DiffHunk`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+/// Single line inside a [`DiffHunk`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+/// Single hunk inside a [`DiffFileEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DiffHunk {
+    pub hunk_id: String,
+    pub header: String,
+    pub lines: Vec<DiffLine>,
+}
+
+/// Single workspace file diff entry returned by `GetTurnDiff` (relative path only, no raw host root).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DiffFileEntry {
+    pub relative_path: String,
+    pub added_lines: u32,
+    pub removed_lines: u32,
+    pub binary: bool,
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// Turn-scoped working-tree diff snapshot returned by `GetTurnDiff`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct TurnDiffSnapshot {
+    pub session_id: SessionId,
+    pub turn_id: Option<TurnId>,
+    pub checkpoint_available: bool,
+    pub total_added_lines: u32,
+    pub total_removed_lines: u32,
+    pub files: Vec<DiffFileEntry>,
+    pub generated_at_ms: SafeU64,
+}
+
+/// Session context window occupancy telemetry (`used_tokens / window_tokens`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub struct ContextUsage {
+    pub used_tokens: SafeU64,
+    pub window_tokens: SafeU64,
+}
+
 /// Committed timeline entry variants within a `CanonicalSession`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -258,6 +344,10 @@ pub struct CanonicalSessionSnapshot {
     pub entries: Vec<TimelineEntry>,
     pub active_turns: Vec<TurnSummary>,
     pub active_cua: Option<CuaRunSnapshot>,
+    #[serde(default)]
+    pub context_usage: Option<ContextUsage>,
+    #[serde(default)]
+    pub proposed_plans: Vec<ProposedPlanCard>,
 }
 
 /// Reversible default policy for manual mid-turn backend switchover (D09).

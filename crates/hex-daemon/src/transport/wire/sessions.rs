@@ -163,6 +163,8 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
                     entries,
                     active_turns: turns::active(db, &session_id)?,
                     active_cua: None,
+                    context_usage: None,
+                    proposed_plans: Vec::new(),
                 }),
             })
         }

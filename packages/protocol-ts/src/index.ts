@@ -50,12 +50,17 @@ export function getStreamDeliveryMode(topic: StreamTopic): StreamDeliveryMode {
     case "session_timeline":
     case "compose_draft":
     case "pty_output":
+    case "backend_update":
       return "append_only_log";
     case "backend_status":
     case "usage_micro_card":
     case "cua_status":
     case "cua_global_status":
     case "browser_status":
+    case "service_events":
+    case "model_selection":
+    case "quota_windows":
+    case "keep_awake":
       return "snapshot";
   }
 }
@@ -215,6 +220,34 @@ export function encodeClientFrame(frame: ClientFrame): string {
         assertSafeU64(identity.device_id, "verified_identities.device_id");
         assertSafeU64(identity.inode, "verified_identities.inode");
       }
+    } else if (
+      frame.command.op === "prepare_service" &&
+      frame.command.expected_rev !== undefined &&
+      frame.command.expected_rev !== null
+    ) {
+      assertSafeU64(frame.command.expected_rev, "expected_rev");
+    } else if (
+      frame.command.op === "update_service" ||
+      frame.command.op === "set_service_enabled" ||
+      frame.command.op === "delete_service" ||
+      frame.command.op === "select_turn_model" ||
+      frame.command.op === "update_project" ||
+      frame.command.op === "remove_project" ||
+      frame.command.op === "disconnect_connector"
+    ) {
+      assertSafeU64(frame.command.expected_rev, "expected_rev");
+    } else if (
+      frame.command.op === "set_keep_awake_mode" &&
+      frame.command.ttl_ms !== undefined &&
+      frame.command.ttl_ms !== null
+    ) {
+      assertSafeU64(frame.command.ttl_ms, "ttl_ms");
+    } else if (
+      frame.command.op === "update_look_around_config" &&
+      frame.command.config.last_run_at_ms !== undefined &&
+      frame.command.config.last_run_at_ms !== null
+    ) {
+      assertSafeU64(frame.command.config.last_run_at_ms, "config.last_run_at_ms");
     }
   }
   return JSON.stringify(frame);

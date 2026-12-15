@@ -282,6 +282,46 @@ define_string_id!(
     /// Turn-scoped action identifier paired with [`CommandId`] in restart checkpoints (`UuidV7`).
     ActionId
 );
+define_string_id!(
+    /// Host-generated identifier for a configured direct model service instance (`UuidV7`).
+    ServiceId
+);
+define_string_id!(
+    /// Ephemeral draft identifier returned by `PrepareService` before persistence (`UuidV7`).
+    ServiceDraftId
+);
+define_string_id!(
+    /// Single-use host-issued credential enrollment receipt identifier (`UuidV7`); NEVER holds secret plaintext.
+    CredentialReceiptId
+);
+define_string_id!(
+    /// Single-use identifier for a staged CLI/ACP backend update plan (`UuidV7`).
+    BackendUpdatePlanId
+);
+define_string_id!(
+    /// Single-use host-minted human approval receipt identifier (`UuidV7`); NEVER carries raw OS handles.
+    ApprovalReceiptId
+);
+define_string_id!(
+    /// Stable identifier for a registered workspace entry in `ListProjects` (`UuidV7`).
+    ProjectId
+);
+define_string_id!(
+    /// Stable identifier for a configured external service connector (`UuidV7`).
+    ConnectorId
+);
+define_string_id!(
+    /// Identifier for a read-only Look-Around suggestion (`UuidV7`).
+    LookAroundSuggestionId
+);
+define_string_id!(
+    /// Identifier for a unified Needs You inbox entry (`UuidV7`).
+    NeedsYouEntryId
+);
+define_string_id!(
+    /// Identifier for a structured `ProposedPlanCard` (`UuidV7`).
+    ProposedPlanId
+);
 
 /// Logical execution host identity (Phase 2 seam; always `LocalHost` in Phase 1).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]

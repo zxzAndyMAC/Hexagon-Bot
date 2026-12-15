@@ -936,6 +936,32 @@ fn host_workspace_binding_and_cancel_composer_draft_roundtrip() -> TestResult {
 #[test]
 fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
     let ts = export_typescript()?;
+
+    // Wave 3 D28 explicitly approves `ProjectEntry` and its CRUD surface
+    // (`ListProjects`/`AddProject`/`UpdateProject`/`RemoveProject` plus typed ID/kind/responses).
+    // Strip ONLY these exact approved identifiers before checking `"Project"`, while continuing
+    // to reject every stray `Project*` symbol and every legacy blacklisted term verbatim.
+    let approved_w3_project_tokens = [
+        "RemoveProject",
+        "UpdateProject",
+        "ProjectRemoved",
+        "ProjectUpdated",
+        "ListProjects",
+        "ProjectAdded",
+        "ProjectEntry",
+        "ProjectList",
+        "ProjectKind",
+        "AddProject",
+        "ProjectId",
+    ];
+    let strip_approved_w3_project = |input: &str| -> String {
+        let mut out = input.to_owned();
+        for token in approved_w3_project_tokens {
+            out = out.replace(token, "");
+        }
+        out
+    };
+
     let blacklisted_terms = [
         "Project",
         "Wizard",
@@ -953,9 +979,10 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "Item",
     ];
 
+    let sanitized_ts = strip_approved_w3_project(&ts);
     for term in blacklisted_terms {
         assert!(
-            !ts.contains(term),
+            !sanitized_ts.contains(term),
             "generated TypeScript bindings must not contain blacklisted term `{term}`"
         );
     }
@@ -964,9 +991,19 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "api_key:",
         "access_token:",
         "refresh_token:",
+        "secret:",
         "secret_key:",
+        "client_secret:",
+        "private_key:",
         "bearer_token:",
+        "auth_token:",
+        "session_token:",
+        "oauth_token:",
         "password:",
+        "raw_key:",
+        "plaintext_key:",
+        "credential_value:",
+        "authorization:",
     ];
     for field in forbidden_secret_fields {
         assert!(
@@ -983,6 +1020,8 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "session.rs",
         "bot_group.rs",
         "backend_telemetry.rs",
+        "model_services.rs",
+        "workspace_ops.rs",
         "cua_browser.rs",
         "scm_github.rs",
         "harness_mcp.rs",
@@ -991,9 +1030,10 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "frames.rs",
     ] {
         let content = fs::read_to_string(src_dir.join(file_name))?;
+        let sanitized = strip_approved_w3_project(&content);
         for term in blacklisted_terms {
             assert!(
-                !content.contains(term),
+                !sanitized.contains(term),
                 "source file `{file_name}` must not contain blacklisted term `{term}`"
             );
         }
@@ -1011,9 +1051,10 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         !ts_index.contains("export interface ") && !ts_index.contains("export type ClientFrame"),
         "index.ts must not duplicate generated domain types"
     );
+    let sanitized_index = strip_approved_w3_project(&ts_index);
     for term in blacklisted_terms {
         assert!(
-            !ts_index.contains(term),
+            !sanitized_index.contains(term),
             "packages/protocol-ts/src/index.ts must not contain blacklisted term `{term}`"
         );
     }
@@ -2250,5 +2291,1384 @@ fn w2_pty_termination_and_osc7501_absent_exit_code_semantics() -> TestResult {
         },
     };
     assert_ne!(osc_absent, osc_zero);
+    Ok(())
+}
+
+#[test]
+fn w3_group1_model_services_roundtrip_and_zero_plaintext_secrets() -> TestResult {
+    let ts = SafeU64::new(1_765_800_000_000)?;
+    let service_id = ServiceId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e01");
+    let draft_id = ServiceDraftId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e02");
+    let receipt_id = CredentialReceiptId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e03");
+    let cmd_id = CommandId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e04");
+
+    let preset = ProviderPresetView {
+        id: "openai".to_owned(),
+        name: "OpenAI".to_owned(),
+        protocol: ModelServiceProtocol::OpenAiResponses,
+        default_base_url: "https://api.openai.com/v1".to_owned(),
+        brand_key: "openai".to_owned(),
+        category: ProviderPresetCategory::Cloud,
+        docs_url: Some("https://platform.openai.com/docs".to_owned()),
+        example_models: vec!["gpt-5.4".to_owned(), "o3".to_owned()],
+    };
+    let service = ServiceView {
+        id: service_id.clone(),
+        rev: SafeU64::from_u32(3),
+        preset_id: Some("openai".to_owned()),
+        brand_key: Some("openai".to_owned()),
+        name: "OpenAI Production".to_owned(),
+        protocol: ModelServiceProtocol::OpenAiResponses,
+        endpoint_display: "https://api.openai.com/v1".to_owned(),
+        enabled: true,
+        key_state: ServiceKeyState::Stored {
+            fingerprint_redacted: "sk-••••a9f2".to_owned(),
+        },
+        test_state: ServiceTestState::Reachable {
+            checked_at_ms: ts,
+            latency_ms: SafeU64::from_u32(142),
+            model_count: 18,
+        },
+        model_count: 18,
+        is_background_utility: false,
+    };
+
+    // Queries
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-presets"),
+        query: QueryRequest::ListProviderPresets,
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-presets"),
+        result: QueryResponse::ProviderPresetList {
+            revision: SafeU64::from_u32(1),
+            presets: vec![preset],
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-services"),
+        query: QueryRequest::ListServices,
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-services"),
+        result: QueryResponse::ServiceList {
+            services: vec![service.clone()],
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-service"),
+        query: QueryRequest::GetService {
+            service_id: service_id.clone(),
+        },
+    })?;
+    let service_detail_json = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-service"),
+        result: QueryResponse::ServiceDetail {
+            service: service.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-service-models"),
+        query: QueryRequest::FetchServiceModels {
+            service_or_draft_id: service_id.as_str().to_owned(),
+            cursor: Some("page-2".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-service-models"),
+        result: QueryResponse::ServiceModelPage {
+            page: ServiceModelPage {
+                revision: SafeU64::from_u32(2),
+                models: vec![ModelDescriptor {
+                    id: "gpt-5.4".to_owned(),
+                    display_name: Some("GPT-5.4".to_owned()),
+                    context_window: Some(200_000),
+                    max_output_tokens: Some(32_768),
+                    supports_tools: true,
+                    supports_vision: true,
+                    effort_spec: EffortSpec::Levels {
+                        values: vec![
+                            "low".to_owned(),
+                            "medium".to_owned(),
+                            "high".to_owned(),
+                            "xhigh".to_owned(),
+                        ],
+                        default_value: Some("medium".to_owned()),
+                    },
+                }],
+                next_cursor: None,
+            },
+        },
+    })?;
+
+    // Commands
+    let prepare_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-prep-svc"),
+        command: CommandRequest::PrepareService {
+            draft: ServiceDraftInput {
+                preset_id: Some("openai".to_owned()),
+                brand_key: Some("openai".to_owned()),
+                name: "OpenAI Production".to_owned(),
+                protocol: ModelServiceProtocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".to_owned(),
+                local_no_key: false,
+            },
+            expected_rev: None,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-prep-svc"),
+        result: CommandResponse::ServicePrepared {
+            prepared: PreparedServiceDraft {
+                draft_id: draft_id.clone(),
+                endpoint_preview: "https://api.openai.com/v1/responses".to_owned(),
+                protocol: ModelServiceProtocol::OpenAiResponses,
+                requires_credential_enrollment: true,
+                expires_at_ms: SafeU64::new(ts.get() + 300_000)?,
+            },
+        },
+    })?;
+    let enroll_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-enroll"),
+        command: CommandRequest::BeginCredentialEnrollment {
+            draft_id: draft_id.clone(),
+        },
+    })?;
+    let enroll_ack_json = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-enroll"),
+        result: CommandResponse::CredentialEnrollmentStarted {
+            challenge: CredentialEnrollmentChallenge {
+                credential_receipt_id: receipt_id.clone(),
+                draft_id: draft_id.clone(),
+                keychain_service: "ai.hexagon.model-service".to_owned(),
+                endpoint_preview: "https://api.openai.com/v1/responses".to_owned(),
+                protocol: ModelServiceProtocol::OpenAiResponses,
+                rev_binding: SafeU64::from_u32(1),
+                expires_at_ms: SafeU64::new(ts.get() + 120_000)?,
+            },
+        },
+    })?;
+    let create_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-create-svc"),
+        command: CommandRequest::CreateService {
+            command_id: cmd_id.clone(),
+            draft_id: draft_id.clone(),
+            credential_receipt_id: Some(receipt_id.clone()),
+            enabled: true,
+        },
+    })?;
+    let update_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-update-svc"),
+        command: CommandRequest::UpdateService {
+            command_id: cmd_id.clone(),
+            service_id: service_id.clone(),
+            expected_rev: SafeU64::from_u32(3),
+            draft_id,
+            credential_receipt_id: Some(receipt_id),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-create-svc"),
+        result: CommandResponse::ServiceSaved {
+            service: service.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-enable-svc"),
+        command: CommandRequest::SetServiceEnabled {
+            command_id: cmd_id.clone(),
+            service_id: service_id.clone(),
+            expected_rev: SafeU64::from_u32(3),
+            enabled: false,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-test-svc"),
+        command: CommandRequest::TestService {
+            service_or_draft_id: service_id.as_str().to_owned(),
+            mode: ServiceTestMode::Catalog,
+            model_id: Some("gpt-5.4".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-test-svc"),
+        result: CommandResponse::ServiceTested {
+            result: ServiceProbeResult {
+                service_or_draft_id: service_id.as_str().to_owned(),
+                reachable: true,
+                auth_ok: true,
+                model_listed: Some(true),
+                http_status: Some(200),
+                elapsed_ms: SafeU64::from_u32(118),
+                reason: None,
+            },
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-bg-util"),
+        command: CommandRequest::SetBackgroundUtilityRoute {
+            command_id: cmd_id.clone(),
+            service_id: Some(service_id.clone()),
+            model_id: Some("gpt-5-mini".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-bg-util"),
+        result: CommandResponse::BackgroundUtilityRouteUpdated {
+            service_id: Some(service_id.clone()),
+            model_id: Some("gpt-5-mini".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-del-svc"),
+        command: CommandRequest::DeleteService {
+            command_id: cmd_id,
+            service_id: service_id.clone(),
+            expected_rev: SafeU64::from_u32(4),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-del-svc"),
+        result: CommandResponse::ServiceDeleted {
+            service_id: service_id.clone(),
+        },
+    })?;
+
+    // All three ServiceKeyState variants including LocalNoKey & Missing
+    let _ = roundtrip(&ServiceKeyState::Missing)?;
+    let _ = roundtrip(&ServiceKeyState::LocalNoKey)?;
+    let _ = roundtrip(&ServiceTestState::Untested)?;
+    let _ = roundtrip(&ServiceTestState::Failed {
+        checked_at_ms: ts,
+        code: ErrorCode::AuthExpired,
+        summary: "401 Unauthorized".to_owned(),
+    })?;
+
+    // StreamTopic::ServiceEvents + ServiceChanged
+    assert_eq!(StreamTopic::ServiceEvents.delivery_mode(), StreamDeliveryMode::Snapshot);
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-services"),
+        topic: StreamTopic::ServiceEvents,
+        since_seq: None,
+    })?;
+    let _ = roundtrip(&ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-services"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
+        seq: SafeU64::from_u32(1),
+        payload: StreamPayload::ServiceChanged {
+            event: ServiceChangedEvent {
+                kind: ServiceChangeKind::Created,
+                service_id,
+                rev: SafeU64::from_u32(1),
+                service: Some(service),
+                timestamp_ms: ts,
+            },
+        },
+    })?;
+
+    // Zero-plaintext-secret regression guard on Model Services payloads & TS definitions
+    let forbidden_keys = [
+        "\"api_key\"",
+        "\"secret\"",
+        "\"secret_key\"",
+        "\"raw_key\"",
+        "\"plaintext_key\"",
+        "\"bearer_token\"",
+        "\"access_token\"",
+        "\"password\"",
+        "\"authorization\"",
+    ];
+    for payload_json in [
+        &service_detail_json,
+        &prepare_json,
+        &enroll_json,
+        &enroll_ack_json,
+        &create_json,
+        &update_json,
+    ] {
+        for forbidden in forbidden_keys {
+            assert!(
+                !payload_json.contains(forbidden),
+                "Model Services wire payload must never carry plaintext key field {forbidden}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn w3_group2_brand_icons_and_cascading_model_effort_roundtrip() -> TestResult {
+    let ts = SafeU64::new(1_765_800_100_000)?;
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e10");
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e11");
+    let from_backend = BackendId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e12");
+    let to_backend = BackendId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e13");
+
+    // All 4 EffortSpec variants
+    for spec in [
+        EffortSpec::Unknown,
+        EffortSpec::Unsupported,
+        EffortSpec::Levels {
+            values: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+            default_value: Some("medium".to_owned()),
+        },
+        EffortSpec::Budget {
+            min: 1_024,
+            max: 32_768,
+            step: 1_024,
+        },
+    ] {
+        let _ = roundtrip(&spec)?;
+    }
+
+    // Backward-compatibility: legacy AgentBackendStatus JSON without Wave 3 optional fields
+    let legacy_backend_json = r#"{
+        "backend_id":"01960c1a-7b2e-7a11-8f30-2a2b3c4d5e12",
+        "host_id":{"kind":"local_host"},
+        "display_name":"Claude Code",
+        "kind":"acp",
+        "capabilities":{"streaming":true,"native_tools":true,"mcp_injection":true,"session_resume":true,"multimodal_vision":true,"exact_usage_tokens":true,"quota_probe":true,"cua_compatible":false,"cancel_inflight":true},
+        "orthogonal":{"installation":{"kind":"available","resolved_path":"/usr/local/bin/claude","version":"2.1.0","binary_fingerprint":null},"auth":"authenticated","protocol":{"kind":"acp"},"profile_name":null,"driver_version":"1.0","privilege_boundary":"local_user_privilege","inspected_at_ms":1765800100000},
+        "ui_status":{"primary":"ready","sub_badges":[],"cooling_down_until_ms":null},
+        "available_models":["claude-sonnet-4-6"],
+        "quota":null,
+        "credential_handle_id":null
+    }"#;
+    let decoded_legacy: AgentBackendStatus = from_str(legacy_backend_json)?;
+    assert_eq!(decoded_legacy.brand_key, None);
+    assert_eq!(decoded_legacy.product_icon_key, None);
+    assert!(decoded_legacy.model_descriptors.is_empty());
+    assert_eq!(decoded_legacy.available_models, vec!["claude-sonnet-4-6"]);
+
+    let model_desc = ModelDescriptor {
+        id: "claude-opus-4-6".to_owned(),
+        display_name: Some("Claude Opus 4.6".to_owned()),
+        context_window: Some(200_000),
+        max_output_tokens: Some(32_000),
+        supports_tools: true,
+        supports_vision: true,
+        effort_spec: EffortSpec::Levels {
+            values: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+            default_value: Some("high".to_owned()),
+        },
+    };
+    let mut upgraded_backend = decoded_legacy;
+    upgraded_backend.brand_key = Some("anthropic".to_owned());
+    upgraded_backend.product_icon_key = Some("claude-code".to_owned());
+    upgraded_backend.model_descriptors = vec![model_desc.clone()];
+    let _ = roundtrip(&upgraded_backend)?;
+
+    let selection = ResolvedModelSelection {
+        session_id: session_id.clone(),
+        bot_id: bot_id.clone(),
+        rev: SafeU64::from_u32(2),
+        saved_backend_id: from_backend.clone(),
+        saved_model_id: "claude-sonnet-4-6".to_owned(),
+        saved_effort: Some("medium".to_owned()),
+        next_turn_backend_id: to_backend.clone(),
+        next_turn_model_id: "gpt-5.4".to_owned(),
+        next_turn_effort: Some("high".to_owned()),
+        active_backend_id: Some(to_backend.clone()),
+        active_model_id: Some("gpt-5.4".to_owned()),
+        active_effort: Some("high".to_owned()),
+        applied_policy: MidTurnSwitchPolicy::AbortAndHandoff,
+        resolved_at_ms: ts,
+    };
+    let handoff = HandoffCapsule {
+        from_backend_id: from_backend.clone(),
+        from_model_id: "claude-sonnet-4-6".to_owned(),
+        to_backend_id: to_backend.clone(),
+        to_model_id: "gpt-5.4".to_owned(),
+        to_effort: Some("high".to_owned()),
+        goal_summary: "Finish Wave 3 protocol extensions".to_owned(),
+        modified_files: vec!["crates/hex-protocol/src/frames.rs".to_owned()],
+        verified_checks: vec!["cargo test -p hex-protocol".to_owned()],
+        open_constraints: vec!["Keep standard Turn <= 4000 B".to_owned()],
+        synced_through_seq: SafeU64::from_u32(42),
+        created_at_ms: ts,
+    };
+
+    // Query ListAgentOptions
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-agent-opts"),
+        query: QueryRequest::ListAgentOptions {
+            session_id: Some(session_id.clone()),
+            bot_id: bot_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-agent-opts"),
+        result: QueryResponse::AgentOptions {
+            options: BotAgentOptionsSnapshot {
+                bot_id: bot_id.clone(),
+                session_id: Some(session_id.clone()),
+                chain_rev: SafeU64::from_u32(5),
+                options: vec![AgentOptionEntry {
+                    backend_id: from_backend,
+                    display_name: "Claude Code".to_owned(),
+                    brand_key: Some("anthropic".to_owned()),
+                    product_icon_key: Some("claude-code".to_owned()),
+                    kind: BackendKind::Acp,
+                    selectable: true,
+                    unavailable_reason: None,
+                    models: vec![model_desc],
+                    capability_rev: SafeU64::from_u32(1),
+                }],
+                active_selection: Some(selection.clone()),
+            },
+        },
+    })?;
+
+    // Command SelectTurnModel (both NextTurnOnly and AbortAndHandoff)
+    for policy in [
+        MidTurnSwitchPolicy::NextTurnOnly,
+        MidTurnSwitchPolicy::AbortAndHandoff,
+    ] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-select-model"),
+            command: CommandRequest::SelectTurnModel {
+                session_id: session_id.clone(),
+                bot_id: bot_id.clone(),
+                backend_id: to_backend.clone(),
+                model_id: "gpt-5.4".to_owned(),
+                effort: Some("high".to_owned()),
+                expected_rev: SafeU64::from_u32(1),
+                policy,
+            },
+        })?;
+    }
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-select-model"),
+        result: CommandResponse::TurnModelSelected {
+            resolution: Box::new(selection.clone()),
+            handoff: Some(Box::new(handoff.clone())),
+        },
+    })?;
+
+    // Stream ModelSelectionResolved
+    let topic = StreamTopic::ModelSelection { session_id };
+    assert_eq!(topic.delivery_mode(), StreamDeliveryMode::Snapshot);
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-model-sel"),
+        topic,
+        since_seq: None,
+    })?;
+    let _ = roundtrip(&ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-model-sel"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
+        seq: SafeU64::from_u32(1),
+        payload: StreamPayload::ModelSelectionResolved {
+            selection: Box::new(selection),
+            handoff: Some(Box::new(handoff)),
+        },
+    })?;
+    Ok(())
+}
+
+#[test]
+fn w3_group3_multi_window_quota_and_legacy_compat_roundtrip() -> TestResult {
+    let ts = SafeU64::new(1_765_800_200_000)?;
+    let backend_id = BackendId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e20");
+
+    let windows = vec![
+        QuotaWindow {
+            backend_id: Some(backend_id.clone()),
+            pool_ref: "anthropic:max-5x:default".to_owned(),
+            metric: "usage_pct".to_owned(),
+            window_id: "five_hour".to_owned(),
+            duration_s: Some(SafeU64::from_u32(18_000)),
+            remaining_bps: Some(6_800),
+            reset_at_ms: Some(SafeU64::new(ts.get() + 7_200_000)?),
+            observed_at_ms: ts,
+            valid_until_ms: Some(SafeU64::new(ts.get() + 60_000)?),
+            source: "claude_status_line".to_owned(),
+            trust_tier: QuotaTrustTier::Authoritative,
+            enforcement: QuotaEnforcement::SoftWarn,
+            burn_rate_eta_s: Some(SafeU64::from_u32(2_280)),
+        },
+        QuotaWindow {
+            backend_id: Some(backend_id.clone()),
+            pool_ref: "anthropic:max-5x:default".to_owned(),
+            metric: "usage_pct".to_owned(),
+            window_id: "seven_day".to_owned(),
+            duration_s: Some(SafeU64::from_u32(604_800)),
+            remaining_bps: Some(4_100),
+            reset_at_ms: Some(SafeU64::new(ts.get() + 250_000_000)?),
+            observed_at_ms: ts,
+            valid_until_ms: Some(SafeU64::new(ts.get() + 300_000)?),
+            source: "local_jsonl_ledger".to_owned(),
+            trust_tier: QuotaTrustTier::LocalLedger,
+            enforcement: QuotaEnforcement::Informational,
+            burn_rate_eta_s: None,
+        },
+        QuotaWindow {
+            backend_id: None,
+            pool_ref: "openai:pro:codex".to_owned(),
+            metric: "usage_pct".to_owned(),
+            window_id: "five_hour".to_owned(),
+            duration_s: Some(SafeU64::from_u32(18_000)),
+            remaining_bps: Some(1_200),
+            reset_at_ms: None,
+            observed_at_ms: ts,
+            valid_until_ms: None,
+            source: "sliding_estimate".to_owned(),
+            trust_tier: QuotaTrustTier::Estimated,
+            enforcement: QuotaEnforcement::HardStop,
+            burn_rate_eta_s: Some(SafeU64::from_u32(900)),
+        },
+    ];
+
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-quota-win"),
+        query: QueryRequest::GetQuotaWindows {
+            backend_id: Some(backend_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-quota-win"),
+        result: QueryResponse::QuotaWindows {
+            backend_id: Some(backend_id.clone()),
+            windows: windows.clone(),
+            observed_at_ms: ts,
+        },
+    })?;
+
+    let topic = StreamTopic::QuotaWindows {
+        backend_id: Some(backend_id.clone()),
+    };
+    assert_eq!(topic.delivery_mode(), StreamDeliveryMode::Snapshot);
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-quota-win"),
+        topic,
+        since_seq: None,
+    })?;
+    let _ = roundtrip(&ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-quota-win"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
+        seq: SafeU64::from_u32(1),
+        payload: StreamPayload::QuotaWindowsChanged {
+            backend_id: Some(backend_id),
+            windows,
+            observed_at_ms: ts,
+        },
+    })?;
+    Ok(())
+}
+
+#[test]
+fn w3_group4_keep_awake_roundtrip() -> TestResult {
+    let ts = SafeU64::new(1_765_800_300_000)?;
+    for mode in [
+        KeepAwakeMode::Off,
+        KeepAwakeMode::AutoWhileActive,
+        KeepAwakeMode::AlwaysOn,
+    ] {
+        let state = KeepAwakeState {
+            mode,
+            active_assertion: mode != KeepAwakeMode::Off,
+            active_task_count: if mode == KeepAwakeMode::Off { 0 } else { 2 },
+            expires_at_ms: Some(SafeU64::new(ts.get() + 3_600_000)?),
+            last_error: None,
+        };
+        let _ = roundtrip(&ClientFrame::Query {
+            request_id: RequestId::new("q-awake"),
+            query: QueryRequest::GetKeepAwake,
+        })?;
+        let _ = roundtrip(&ServerFrame::QueryResult {
+            request_id: RequestId::new("q-awake"),
+            result: QueryResponse::KeepAwake {
+                state: state.clone(),
+            },
+        })?;
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-awake"),
+            command: CommandRequest::SetKeepAwakeMode {
+                mode,
+                ttl_ms: Some(SafeU64::from_u32(3_600_000)),
+                reason: Some("Long-running cargo build".to_owned()),
+            },
+        })?;
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-awake"),
+            result: CommandResponse::KeepAwakeUpdated {
+                state: state.clone(),
+            },
+        })?;
+        assert_eq!(StreamTopic::KeepAwake.delivery_mode(), StreamDeliveryMode::Snapshot);
+        let _ = roundtrip(&ServerFrame::StreamEvent {
+            subscription_id: SubscriptionId::new("sub-awake"),
+            daemon_instance_epoch: SafeU64::from_u32(1),
+            seq: SafeU64::from_u32(1),
+            payload: StreamPayload::KeepAwakeChanged { state },
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn w3_group5_backend_update_detection_and_streaming_progress_roundtrip() -> TestResult {
+    let ts = SafeU64::new(1_765_800_400_000)?;
+    let backend_id = BackendId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e30");
+    let plan_id = BackendUpdatePlanId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e31");
+    let approval_receipt_id = ApprovalReceiptId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e32");
+    let pin = Sha256Hex::new("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+    for install_path_kind in [
+        BackendInstallPathKind::Homebrew,
+        BackendInstallPathKind::Npm,
+        BackendInstallPathKind::AppBundleReadOnly,
+        BackendInstallPathKind::NixOrMiseReadOnly,
+        BackendInstallPathKind::Managed,
+        BackendInstallPathKind::Unknown,
+    ] {
+        let _ = roundtrip(&install_path_kind)?;
+    }
+
+    let info = BackendUpdateInfo {
+        backend_id: backend_id.clone(),
+        installed_version: Some("0.125.0".to_owned()),
+        latest_version: Some("0.127.0".to_owned()),
+        channel: "github-releases".to_owned(),
+        install_path_kind: BackendInstallPathKind::Homebrew,
+        status: BackendUpdateStatus::UpdateAvailable,
+        release_summary_lines: vec![
+            "Added xhigh reasoning effort support".to_owned(),
+            "Fixed ACP reconnect timeout".to_owned(),
+        ],
+        checked_at_ms: ts,
+        reason: None,
+    };
+
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-upd"),
+        query: QueryRequest::CheckBackendUpdate {
+            backend_id: Some(backend_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-upd"),
+        result: QueryResponse::BackendUpdateList {
+            updates: vec![info],
+        },
+    })?;
+
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-prep-upd"),
+        command: CommandRequest::PrepareBackendUpdate {
+            backend_id: backend_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-prep-upd"),
+        result: CommandResponse::BackendUpdatePrepared {
+            plan: BackendUpdatePlan {
+                plan_id: plan_id.clone(),
+                backend_id: backend_id.clone(),
+                from_version: Some("0.125.0".to_owned()),
+                target_version: "0.127.0".to_owned(),
+                channel: "homebrew".to_owned(),
+                install_path_kind: BackendInstallPathKind::Homebrew,
+                expected_pin: pin.clone(),
+                display_command: "brew upgrade codex".to_owned(),
+                rollback_hint: "brew switch codex 0.125.0".to_owned(),
+                runnable: true,
+                expires_at_ms: SafeU64::new(ts.get() + 300_000)?,
+            },
+        },
+    })?;
+
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-confirm-upd"),
+        command: CommandRequest::ConfirmBackendUpdate {
+            plan_id: plan_id.clone(),
+            expected_pin: pin,
+            approval_receipt_id,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-confirm-upd"),
+        result: CommandResponse::BackendUpdateConfirmed {
+            plan_id: plan_id.clone(),
+            backend_id: backend_id.clone(),
+            started_at_ms: ts,
+        },
+    })?;
+
+    let topic = StreamTopic::BackendUpdate {
+        plan_id: plan_id.clone(),
+    };
+    assert_eq!(topic.delivery_mode(), StreamDeliveryMode::AppendOnlyLog);
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-upd"),
+        topic,
+        since_seq: Some(SafeU64::ZERO),
+    })?;
+    let _ = roundtrip(&ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-upd"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
+        seq: SafeU64::from_u32(1),
+        payload: StreamPayload::BackendUpdateProgress {
+            event: BackendUpdateProgressEvent {
+                plan_id,
+                backend_id,
+                seq: SafeU64::from_u32(1),
+                stage: BackendUpdateStage::Installing,
+                log_lines: vec!["==> Upgrading codex 0.125.0 -> 0.127.0".to_owned()],
+                done: false,
+                error: None,
+                timestamp_ms: ts,
+            },
+        },
+    })?;
+    Ok(())
+}
+
+#[test]
+fn w3_group6_projects_connectors_bot_overrides_look_around_and_needs_you_roundtrip() -> TestResult {
+    let ts = SafeU64::new(1_765_800_500_000)?;
+    let ws_scope_id = WorkspaceScopeId::new("git-1234567890abcdef");
+    let dir_scope_id = WorkspaceScopeId::new("dir-fedcba0987654321");
+    let digest = Sha256Hex::new("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+    let project_id = ProjectId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e40");
+    let connector_id = ConnectorId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e41");
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e42");
+    let chain_id = FallbackChainId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e43");
+    let server_id = McpServerId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e44");
+    let suggestion_id = LookAroundSuggestionId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e45");
+    let entry_id = NeedsYouEntryId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e46");
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e47");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e48");
+    let approval_receipt_id = ApprovalReceiptId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e49");
+
+    // Projects (GitRepo + PlainFolder)
+    let git_ws = WorkspaceScope::GitRepo {
+        scope_id: ws_scope_id.clone(),
+        common_dir_hash: digest.clone(),
+        display_name: "hexagon".to_owned(),
+        branch: Some("w3/proto".to_owned()),
+        dirty_count: 1,
+    };
+    let folder_ws = WorkspaceScope::Directory {
+        scope_id: dir_scope_id,
+        dir_hash: digest.clone(),
+        display_name: "notes".to_owned(),
+    };
+    let project_git = ProjectEntry {
+        project_id: project_id.clone(),
+        workspace: git_ws.clone(),
+        kind: ProjectKind::GitRepo,
+        display_name: "Hexagon".to_owned(),
+        default_bot_id: Some(bot_id.clone()),
+        rules_markdown: "Always run check-workspace-dag.py".to_owned(),
+        pinned: true,
+        archived: false,
+        rev: SafeU64::from_u32(1),
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    };
+    let project_folder = ProjectEntry {
+        project_id: ProjectId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e4a"),
+        workspace: folder_ws,
+        kind: ProjectKind::PlainFolder,
+        display_name: "Scratch Notes".to_owned(),
+        default_bot_id: None,
+        rules_markdown: String::new(),
+        pinned: false,
+        archived: false,
+        rev: SafeU64::from_u32(1),
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    };
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-proj"),
+        query: QueryRequest::ListProjects {
+            include_archived: false,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-proj"),
+        result: QueryResponse::ProjectList {
+            projects: vec![project_git.clone(), project_folder],
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-add-proj"),
+        command: CommandRequest::AddProject {
+            workspace: git_ws,
+            display_name: Some("Hexagon".to_owned()),
+            default_bot_id: Some(bot_id.clone()),
+            rules_markdown: Some("Run workspace checks".to_owned()),
+            pinned: true,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-add-proj"),
+        result: CommandResponse::ProjectAdded {
+            project: project_git.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-upd-proj"),
+        command: CommandRequest::UpdateProject {
+            project_id: project_id.clone(),
+            expected_rev: SafeU64::from_u32(1),
+            display_name: Some("Hexagon Core".to_owned()),
+            default_bot_id: Some(bot_id.clone()),
+            rules_markdown: None,
+            pinned: Some(true),
+            archived: Some(false),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-upd-proj"),
+        result: CommandResponse::ProjectUpdated {
+            project: project_git,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-rm-proj"),
+        command: CommandRequest::RemoveProject {
+            project_id: project_id.clone(),
+            expected_rev: SafeU64::from_u32(2),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-rm-proj"),
+        result: CommandResponse::ProjectRemoved { project_id },
+    })?;
+
+    // Connectors (all 9 ConnectorKind variants)
+    for kind in [
+        ConnectorKind::GitHub,
+        ConnectorKind::Slack,
+        ConnectorKind::Linear,
+        ConnectorKind::Google,
+        ConnectorKind::Notion,
+        ConnectorKind::Figma,
+        ConnectorKind::Lark,
+        ConnectorKind::Composio,
+        ConnectorKind::CustomMcp,
+    ] {
+        let _ = roundtrip(&kind)?;
+    }
+    let connector = ConnectorView {
+        id: connector_id.clone(),
+        kind: ConnectorKind::GitHub,
+        display_name: "GitHub".to_owned(),
+        status: ConnectorStatus::Connected,
+        account_display: Some("@andyzheng".to_owned()),
+        scopes: vec!["repo:read".to_owned(), "pull_requests:read".to_owned()],
+        brand_key: "github".to_owned(),
+        rev: SafeU64::from_u32(1),
+    };
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-conn"),
+        query: QueryRequest::ListConnectors,
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-conn"),
+        result: QueryResponse::ConnectorList {
+            connectors: vec![connector],
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-conn-auth"),
+        command: CommandRequest::PrepareConnectorAuth {
+            connector_id: Some(connector_id.clone()),
+            kind: ConnectorKind::Linear,
+            requested_scopes: vec!["read".to_owned()],
+            workspace_hint: Some("hexagon-team".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-conn-auth"),
+        result: CommandResponse::ConnectorAuthPrepared {
+            plan: ConnectorAuthPlan {
+                connector_id: connector_id.clone(),
+                kind: ConnectorKind::Linear,
+                challenge_id: "chg-linear-01".to_owned(),
+                requested_scopes: vec!["read".to_owned()],
+                auth_url_hint: Some("https://linear.app/oauth/authorize".to_owned()),
+                uses_local_delegate: false,
+                expires_at_ms: SafeU64::new(ts.get() + 300_000)?,
+            },
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-conn-disc"),
+        command: CommandRequest::DisconnectConnector {
+            connector_id: connector_id.clone(),
+            expected_rev: SafeU64::from_u32(1),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-conn-disc"),
+        result: CommandResponse::ConnectorDisconnected {
+            connector_id: connector_id.clone(),
+        },
+    })?;
+
+    // Bot backward compatibility (legacy JSON without Wave 3 default fields)
+    let legacy_bot_json = r#"{
+        "bot_id":"01960c1a-7b2e-7a11-8f30-2a2b3c4d5e42",
+        "display_name":"Reviewer",
+        "color_token":"accent",
+        "soul":{"markdown":"Review code","soul_rev":1,"estimated_tokens":12,"updated_at_ms":1765800500000},
+        "fallback_chain_id":"01960c1a-7b2e-7a11-8f30-2a2b3c4d5e43",
+        "tool_permissions":{"kind":"read_only"},
+        "created_at_ms":1765800500000,
+        "updated_at_ms":1765800500000
+    }"#;
+    let decoded_bot: Bot = from_str(legacy_bot_json)?;
+    assert_eq!(decoded_bot.default_workspace_id, None);
+    assert!(decoded_bot.capability_overrides.is_empty());
+    assert_eq!(decoded_bot.estimated_mcp_context_tokens, 0);
+    assert!(!decoded_bot.look_around.enabled);
+    assert_eq!(decoded_bot.look_around.cadence, LookAroundCadence::Manual);
+
+    // Bot with full Wave 3 capability overrides & Look-Around config
+    let look_around_cfg = LookAroundConfig {
+        enabled: true,
+        cadence: LookAroundCadence::Every2Hours,
+        focus_prompt: "Check failing CI checks and stale PRs".to_owned(),
+        quiet_hours_utc: Some("23:00-07:00".to_owned()),
+        max_suggestions_per_run: 3,
+        last_run_at_ms: Some(ts),
+    };
+    let extended_bot = Bot {
+        bot_id: bot_id.clone(),
+        display_name: "Reviewer".to_owned(),
+        color_token: "accent".to_owned(),
+        soul: Soul {
+            markdown: "Review code".to_owned(),
+            soul_rev: SafeU64::from_u32(1),
+            estimated_tokens: 12,
+            updated_at_ms: ts,
+        },
+        fallback_chain_id: chain_id,
+        tool_permissions: ToolPermissionProfile::StandardWorkspace,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+        default_workspace_id: Some(ws_scope_id.clone()),
+        capability_overrides: vec![
+            CapabilityOverride {
+                target: CapabilityOverrideTarget::Skill {
+                    skill_name: "review-diff".to_owned(),
+                },
+                mode: CapabilityOverrideMode::ForceEnable,
+            },
+            CapabilityOverride {
+                target: CapabilityOverrideTarget::Connector { connector_id },
+                mode: CapabilityOverrideMode::Inherit,
+            },
+            CapabilityOverride {
+                target: CapabilityOverrideTarget::McpServer {
+                    server_id: server_id.clone(),
+                },
+                mode: CapabilityOverrideMode::ForceDisable,
+            },
+            CapabilityOverride {
+                target: CapabilityOverrideTarget::McpTool {
+                    server_id,
+                    tool_name: "create_issue".to_owned(),
+                },
+                mode: CapabilityOverrideMode::ForceDisable,
+            },
+        ],
+        estimated_mcp_context_tokens: 1_450,
+        look_around: look_around_cfg.clone(),
+    };
+    let _ = roundtrip(&extended_bot)?;
+
+    // Look-Around queries & commands
+    let suggestion = LookAroundSuggestion {
+        suggestion_id: suggestion_id.clone(),
+        bot_id: bot_id.clone(),
+        workspace_scope_id: Some(ws_scope_id.clone()),
+        title: "CI check failing on w3/proto".to_owned(),
+        evidence_summary: "clippy warning in frames.rs".to_owned(),
+        status: LookAroundSuggestionStatus::Pending,
+        created_at_ms: ts,
+    };
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-la"),
+        query: QueryRequest::ListLookAroundSuggestions {
+            bot_id: Some(bot_id.clone()),
+            include_resolved: false,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-la"),
+        result: QueryResponse::LookAroundSuggestionList {
+            suggestions: vec![suggestion.clone()],
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-la-cfg"),
+        command: CommandRequest::UpdateLookAroundConfig {
+            bot_id: bot_id.clone(),
+            config: look_around_cfg.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-la-cfg"),
+        result: CommandResponse::LookAroundConfigUpdated {
+            bot_id: bot_id.clone(),
+            config: look_around_cfg,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-la-trig"),
+        command: CommandRequest::TriggerLookAround {
+            bot_id: bot_id.clone(),
+            workspace_scope_id: Some(ws_scope_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-la-trig"),
+        result: CommandResponse::LookAroundTriggered {
+            bot_id: bot_id.clone(),
+            run_ref_id: "la-run-01".to_owned(),
+            started_at_ms: ts,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-la-disp"),
+        command: CommandRequest::DispatchLookAroundSuggestion {
+            suggestion_id: suggestion_id.clone(),
+            target_session_id: Some(session_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-la-disp"),
+        result: CommandResponse::LookAroundSuggestionDispatched {
+            suggestion_id,
+            session_id: session_id.clone(),
+            turn_id: Some(turn_id.clone()),
+        },
+    })?;
+
+    // Unified Needs You inbox (all 4 detail kinds + ListNeedsYou + ResolveNeedsYou)
+    let needs_you_entries = vec![
+        NeedsYouEntry {
+            item_id: entry_id.clone(),
+            title: "Approve pre-push hook".to_owned(),
+            summary: "pre-push hook changed sha256".to_owned(),
+            severity: NeedsYouSeverity::High,
+            workspace_scope_id: Some(ws_scope_id.clone()),
+            bot_id: Some(bot_id.clone()),
+            detail: NeedsYouDetail::HookApproval {
+                summary: HookApprovalRequestSummary {
+                    plan_id: HookPlanId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e4b"),
+                    worktree_id: WorktreeId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e4c"),
+                    action: ScmHookActionKind::Push {
+                        remote: "origin".to_owned(),
+                    },
+                    combined_digest: digest,
+                    hooks: Vec::new(),
+                    hooks_enabled_by_user: true,
+                    expires_at_ms: Some(ts),
+                },
+            },
+            requires_host_approval_receipt: true,
+            rev: SafeU64::from_u32(1),
+            created_at_ms: ts,
+        },
+        NeedsYouEntry {
+            item_id: NeedsYouEntryId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e4d"),
+            title: "Confirm restart recovery".to_owned(),
+            summary: "OutcomeUnknown external write".to_owned(),
+            severity: NeedsYouSeverity::High,
+            workspace_scope_id: Some(ws_scope_id.clone()),
+            bot_id: None,
+            detail: NeedsYouDetail::RecoveryCheckpoint {
+                entry: RecoveryCheckpointSummary {
+                    command_id: CommandId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e4e"),
+                    action_id: ActionId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e4f"),
+                    session_id: session_id.clone(),
+                    turn_id: turn_id.clone(),
+                    attempt_count: 1,
+                    max_recovery_attempts: 3,
+                    status: RecoveryCheckpointStatus::Review,
+                    disposition: RecoveryDispositionKind::OutcomeUnknownReview {
+                        reasons: vec![RecoveryHumanReviewReason::UnknownExternalWrite],
+                    },
+                    has_unknown_external_write: true,
+                    has_pending_human_approval: false,
+                    idempotent_safe: false,
+                    summary: "Verify external side effect".to_owned(),
+                },
+            },
+            requires_host_approval_receipt: true,
+            rev: SafeU64::from_u32(1),
+            created_at_ms: ts,
+        },
+        NeedsYouEntry {
+            item_id: NeedsYouEntryId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e50"),
+            title: "Look-Around suggestion".to_owned(),
+            summary: "CI check failing".to_owned(),
+            severity: NeedsYouSeverity::Info,
+            workspace_scope_id: Some(ws_scope_id.clone()),
+            bot_id: Some(bot_id.clone()),
+            detail: NeedsYouDetail::LookAroundSuggestion { suggestion },
+            requires_host_approval_receipt: false,
+            rev: SafeU64::from_u32(1),
+            created_at_ms: ts,
+        },
+        NeedsYouEntry {
+            item_id: NeedsYouEntryId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e51"),
+            title: "Choose migration strategy".to_owned(),
+            summary: "Pick one option to proceed".to_owned(),
+            severity: NeedsYouSeverity::Medium,
+            workspace_scope_id: Some(ws_scope_id.clone()),
+            bot_id: Some(bot_id),
+            detail: NeedsYouDetail::BotQuestion {
+                session_id,
+                turn_id: Some(turn_id),
+                bot_id: BotId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e42"),
+                question: "How should we handle legacy records?".to_owned(),
+                options: vec![
+                    NeedsYouOption {
+                        option_id: "opt-1".to_owned(),
+                        label: "Lazy backfill".to_owned(),
+                        description: "Migrate on first read".to_owned(),
+                        recommended: true,
+                    },
+                    NeedsYouOption {
+                        option_id: "opt-2".to_owned(),
+                        label: "Eager batch".to_owned(),
+                        description: "Run one-shot migration".to_owned(),
+                        recommended: false,
+                    },
+                ],
+                allow_multiple: false,
+            },
+            requires_host_approval_receipt: false,
+            rev: SafeU64::from_u32(1),
+            created_at_ms: ts,
+        },
+    ];
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-ny"),
+        query: QueryRequest::ListNeedsYou {
+            workspace_scope_id: Some(ws_scope_id),
+            include_resolved: false,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-ny"),
+        result: QueryResponse::NeedsYouList {
+            entries: needs_you_entries,
+        },
+    })?;
+    for decision in [
+        NeedsYouDecision::Approve,
+        NeedsYouDecision::Deny,
+        NeedsYouDecision::Dismiss,
+        NeedsYouDecision::SelectOptions {
+            option_ids: vec!["opt-1".to_owned()],
+        },
+        NeedsYouDecision::ConfirmRecovery {
+            decision: RecoveryHumanDecision::ConfirmResume,
+            new_command_id: Some(CommandId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e52")),
+        },
+    ] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-ny-res"),
+            command: CommandRequest::ResolveNeedsYou {
+                item_id: entry_id.clone(),
+                decision,
+                note: Some("Reviewed and approved".to_owned()),
+                host_approval_receipt_id: Some(approval_receipt_id.clone()),
+            },
+        })?;
+    }
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-ny-res"),
+        result: CommandResponse::NeedsYouResolved {
+            receipt: NeedsYouResolutionReceipt {
+                item_id: entry_id,
+                host_approval_receipt_id: Some(approval_receipt_id),
+                resolved_at_ms: ts,
+            },
+        },
+    })?;
+    Ok(())
+}
+
+#[test]
+fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
+    let ts = SafeU64::new(1_765_800_600_000)?;
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e60");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e61");
+    let plan_id = ProposedPlanId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e62");
+
+    // ProposedPlanCard + TimelineEntryKind::ProposedPlan + ReviewProposedPlan
+    let plan_card = ProposedPlanCard {
+        plan_id: plan_id.clone(),
+        session_id: session_id.clone(),
+        turn_id: Some(turn_id.clone()),
+        title: "Implement Wave 3 protocol contracts".to_owned(),
+        steps: vec![
+            ProposedPlanStep {
+                step_id: "s1".to_owned(),
+                summary: "Add 7 protocol groups to hex-protocol".to_owned(),
+                completed: true,
+            },
+            ProposedPlanStep {
+                step_id: "s2".to_owned(),
+                summary: "Regenerate zero-drift TypeScript bindings".to_owned(),
+                completed: false,
+            },
+        ],
+        status: ProposedPlanStatus::Approved,
+        revision_note: None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    };
+    let _ = roundtrip(&plan_card)?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-review-plan"),
+        command: CommandRequest::ReviewProposedPlan {
+            session_id: session_id.clone(),
+            plan_id,
+            approved: true,
+            revision_note: Some("Looks crisp".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-review-plan"),
+        result: CommandResponse::ProposedPlanReviewed { plan: plan_card },
+    })?;
+
+    // GetTurnDiff + RevertTurnCheckpoint (working tree only)
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-diff"),
+        query: QueryRequest::GetTurnDiff {
+            session_id: session_id.clone(),
+            turn_id: Some(turn_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-diff"),
+        result: QueryResponse::TurnDiff {
+            diff: TurnDiffSnapshot {
+                session_id: session_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                checkpoint_available: true,
+                total_added_lines: 12,
+                total_removed_lines: 2,
+                files: vec![DiffFileEntry {
+                    relative_path: "crates/hex-protocol/src/frames.rs".to_owned(),
+                    added_lines: 12,
+                    removed_lines: 2,
+                    binary: false,
+                    hunks: vec![DiffHunk {
+                        hunk_id: "h1".to_owned(),
+                        header: "@@ -10,4 +10,14 @@".to_owned(),
+                        lines: vec![
+                            DiffLine {
+                                kind: DiffLineKind::Context,
+                                old_line: Some(10),
+                                new_line: Some(10),
+                                text: "pub enum QueryRequest {".to_owned(),
+                            },
+                            DiffLine {
+                                kind: DiffLineKind::Added,
+                                old_line: None,
+                                new_line: Some(11),
+                                text: "    GetKeepAwake,".to_owned(),
+                            },
+                            DiffLine {
+                                kind: DiffLineKind::Removed,
+                                old_line: Some(11),
+                                new_line: None,
+                                text: "    // old".to_owned(),
+                            },
+                        ],
+                    }],
+                }],
+                generated_at_ms: ts,
+            },
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-revert"),
+        command: CommandRequest::RevertTurnCheckpoint {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-revert"),
+        result: CommandResponse::TurnCheckpointReverted {
+            session_id: session_id.clone(),
+            turn_id,
+            reverted_files: vec!["crates/hex-protocol/src/frames.rs".to_owned()],
+            reverted_at_ms: ts,
+        },
+    })?;
+
+    // CompactSessionContext + ContextUsage + legacy CanonicalSessionSnapshot compat
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-compact"),
+        command: CommandRequest::CompactSessionContext {
+            session_id: session_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-compact"),
+        result: CommandResponse::SessionContextCompacted {
+            session_id,
+            before: ContextUsage {
+                used_tokens: SafeU64::from_u32(168_000),
+                window_tokens: SafeU64::from_u32(200_000),
+            },
+            after: ContextUsage {
+                used_tokens: SafeU64::from_u32(42_000),
+                window_tokens: SafeU64::from_u32(200_000),
+            },
+            compacted_at_ms: ts,
+        },
+    })?;
+    let legacy_snap_json = r#"{
+        "summary":{
+            "session_id":"01960c1a-7b2e-7a11-8f30-2a2b3c4d5e60",
+            "host_id":{"kind":"local_host"},
+            "title":"Legacy",
+            "target":{"kind":"direct_bot","bot_id":"01960c1a-7b2e-7a11-8f30-2a2b3c4d5e42"},
+            "workspace":{"kind":"unbound"},
+            "last_seq":0,
+            "is_running":false,
+            "active_cua_state":null,
+            "created_at_ms":1765800600000,
+            "updated_at_ms":1765800600000
+        },
+        "from_seq":0,
+        "head_seq":0,
+        "truncated":false,
+        "entries":[],
+        "active_turns":[],
+        "active_cua":null
+    }"#;
+    let mut decoded_snap: CanonicalSessionSnapshot = from_str(legacy_snap_json)?;
+    assert_eq!(decoded_snap.context_usage, None);
+    assert!(decoded_snap.proposed_plans.is_empty());
+    decoded_snap.context_usage = Some(ContextUsage {
+        used_tokens: SafeU64::from_u32(42_000),
+        window_tokens: SafeU64::from_u32(200_000),
+    });
+    decoded_snap.proposed_plans.push(ProposedPlanCard {
+        plan_id: ProposedPlanId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e63"),
+        session_id: decoded_snap.summary.session_id.clone(),
+        turn_id: None,
+        title: "Follow-up".to_owned(),
+        steps: Vec::new(),
+        status: ProposedPlanStatus::Pending,
+        revision_note: None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    });
+    let _ = roundtrip(&decoded_snap)?;
     Ok(())
 }

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::primitives::{
-    BackendId, BotId, DraftId, FallbackChainId, GroupId, MemoryId, ProtocolError, SafeU64,
-    WorkspaceScopeId,
+    BackendId, BotId, ConnectorId, DraftId, FallbackChainId, GroupId, McpServerId, MemoryId,
+    ProtocolError, SafeU64, WorkspaceScopeId,
 };
 
 /// Default memory undo toast window in milliseconds (`5s` per Z0-SPEC).
@@ -67,6 +67,63 @@ pub enum ToolPermissionProfile {
     },
 }
 
+/// Target capability mounted onto a single [`Bot`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CapabilityOverrideTarget {
+    Skill {
+        skill_name: String,
+    },
+    Connector {
+        connector_id: ConnectorId,
+    },
+    McpServer {
+        server_id: McpServerId,
+    },
+    McpTool {
+        server_id: McpServerId,
+        tool_name: String,
+    },
+}
+
+/// Tri-state Bot capability inheritance override (`Inherit | ForceEnable | ForceDisable`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityOverrideMode {
+    Inherit,
+    ForceEnable,
+    ForceDisable,
+}
+
+/// Per-Bot override entry controlling a single Skill, Connector, MCP Server, or MCP Tool.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub struct CapabilityOverride {
+    pub target: CapabilityOverrideTarget,
+    pub mode: CapabilityOverrideMode,
+}
+
+/// Cadence schedule for a Bot's read-only Look-Around patrol.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum LookAroundCadence {
+    #[default]
+    Manual,
+    Every30Minutes,
+    Every2Hours,
+    Daily,
+}
+
+/// Read-only Look-Around patrol configuration attached to a [`Bot`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct LookAroundConfig {
+    pub enabled: bool,
+    pub cadence: LookAroundCadence,
+    pub focus_prompt: String,
+    pub quiet_hours_utc: Option<String>,
+    pub max_suggestions_per_run: u16,
+    pub last_run_at_ms: Option<SafeU64>,
+}
+
 /// Collaborative agent entity with hot-editable [`Soul`] and ordered [`FallbackChain`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct Bot {
@@ -78,6 +135,14 @@ pub struct Bot {
     pub tool_permissions: ToolPermissionProfile,
     pub created_at_ms: SafeU64,
     pub updated_at_ms: SafeU64,
+    #[serde(default)]
+    pub default_workspace_id: Option<WorkspaceScopeId>,
+    #[serde(default)]
+    pub capability_overrides: Vec<CapabilityOverride>,
+    #[serde(default)]
+    pub estimated_mcp_context_tokens: u32,
+    #[serde(default)]
+    pub look_around: LookAroundConfig,
 }
 
 /// Group message routing mode aligned with View 2's three options.
