@@ -45,7 +45,7 @@ fn draft(c: &CredentialEnrollmentChallenge, update: bool) -> Binding {
 
 #[tokio::test]
 async fn enrollment_requires_private_deposit_before_public_ack_and_burns_on_failure() -> Test {
-    for mode in 0..7 {
+    for mode in 0..9 {
         let m = mock()?;
         let d = desktop(&m);
         let mut c = challenge()?;
@@ -93,8 +93,12 @@ async fn enrollment_requires_private_deposit_before_public_ack_and_burns_on_fail
             assert_eq!(read(&mut io).await?, request);
             send(&mut io, &reply).await?;
             m.held.lock().await.push(io);
-            if matches!(mode, 0 | 5 | 6) {
+            if matches!(mode, 0 | 5..=8) {
                 let mut private = m.accept(true).await?;
+                if mode == 7 {
+                    // Close after authentication but before the first deposit write.
+                    return Test::Ok(());
+                }
                 let header = wire::read(&mut private).await.map_err(|_| "header")?;
                 let cipher = wire::read(&mut private).await.map_err(|_| "binary")?;
                 assert_eq!(
@@ -103,6 +107,13 @@ async fn enrollment_requires_private_deposit_before_public_ack_and_burns_on_fail
                 );
                 assert_eq!(cipher.len(), secret.len() + 28);
                 assert!(!cipher.windows(secret.len()).any(|b| b == secret));
+                if mode == 8 {
+                    private
+                        .write_all(b"\0\0\0\x40synthetic-entry-marker")
+                        .await?;
+                    private.shutdown().await?;
+                    return Test::Ok(());
+                }
                 let ack = match mode {
                     5 => json!("Rejected"),
                     6 => {
@@ -156,6 +167,9 @@ async fn enrollment_requires_private_deposit_before_public_ack_and_burns_on_fail
             };
             assert!(!grant.confirms(&saved("ref-ffffffffffff")));
             assert!(grant.confirms(&saved("ref-0123456789ab")));
+        } else if mode >= 7 {
+            assert_eq!(actual, Err(unavailable()));
+            assert!(!m.peer.live());
         } else if mode == 4 {
             assert_eq!(actual, Err(native::cancelled()));
         } else {

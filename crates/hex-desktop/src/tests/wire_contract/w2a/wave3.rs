@@ -957,6 +957,15 @@ fn reply_is_anchored_to_session_and_unicode_excerpt_limit() {
 
 #[tokio::test]
 async fn all_29_authenticated_sockets_include_monitor_and_both_stops() -> Test {
+    full_pool(false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn standards_cancelled_handoff_never_opens_a_thirtieth_socket() -> Test {
+    full_pool(true).await
+}
+
+async fn full_pool(cancel_handoff: bool) -> Test {
     let m = mock()?;
     let d = desktop(&m);
     let mut monitor = watch(&m, 0, 1).await?;
@@ -1028,6 +1037,38 @@ async fn all_29_authenticated_sockets_include_monitor_and_both_stops() -> Test {
             d.request(Lane::Command, bridge::emergency()).await,
             Err(busy())
         );
+        if cancel_handoff {
+            use std::os::fd::AsFd;
+            let listener =
+                std::os::unix::net::UnixListener::from(m.listener.as_fd().try_clone_to_owned()?);
+            let (private, mut old) = sockets.pop().ok_or("private")?;
+            private.park();
+            // No runtime yield until both the cancellation and reborrow are observed.
+            tokio::select! {
+                biased;
+                _ = m.peer.private_link() => return Err("handoff did not suspend".into()),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(
+                matches!(old.try_read(&mut [0]), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+            );
+            let mut next = std::pin::pin!(m.peer.private_link());
+            let rejected = tokio::select! {
+                biased;
+                result = &mut next => matches!(result, Err(e) if e == busy()),
+                _ = std::future::ready(()) => false
+            };
+            assert!(
+                matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),
+                "opened socket 30"
+            );
+            assert!(rejected);
+            assert_eq!(timeout(wire::LIMIT, old.read(&mut [0])).await??, 0);
+            let (new, server) = tokio::join!(m.peer.private_link(), m.accept(true));
+            sockets.push((new.map_err(|_| "capacity leaked")?, server?));
+            assert_eq!(sockets.len() + streams.len() + 3, 29);
+            assert!(m.peer.live());
+        }
         for io in [&mut first, &mut second] {
             let ClientFrame::Command {
                 request_id,
@@ -1134,4 +1175,94 @@ async fn bot_default_workspace_none_preserves_only_on_update() -> Test {
         assert!(!pair::command(&cmd, &bot("b", Some("other".into()))));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ReceiptEnd {
+    Eof,
+    Deadline,
+    Cancel,
+    Rejected,
+}
+
+async fn private_receipt(bytes: &[u8], end: ReceiptEnd) -> Test {
+    use ReceiptEnd::*;
+    use std::os::fd::AsFd;
+    let m = mock()?;
+    let d = desktop(&m);
+    let p = plan("b");
+    m.peer.remember_plan(d.page(), &p).map_err(|_| "plan")?;
+    let intent = approval::intent(
+        "hex_confirm_backend_update",
+        &InvokeBody::Json(
+            json!({"requestId":"update","planId":p.plan_id,"expectedPin":p.expected_pin}),
+        ),
+    )
+    .map_err(|_| "intent")?;
+    let mut call = Box::pin(approval::dispatch(
+        &d,
+        &m.peer,
+        intent,
+        || true,
+        |_| async { Ok(()) },
+    ));
+    let mut io = tokio::select! {
+        _ = &mut call => return Err("no proof".into()),
+        server = async {
+            let mut io = m.accept(true).await?;
+            let header=wire::read(&mut io).await.map_err(|_|"proof")?;
+            assert!(serde_json::from_slice::<serde_json::Value>(&header)?["AttestHumanApproval"].is_object());
+            io.write_all(bytes).await?;
+            Test::Ok(io)
+        } => server?,
+    };
+    if matches!(end, Eof) {
+        io.shutdown().await?;
+    }
+    if matches!(end, Cancel) {
+        tokio::select! { biased;
+            _ = &mut call => return Err("incomplete receipt accepted".into()),
+            _ = std::future::ready(()) => {}
+        }
+        drop(call);
+    } else {
+        let result = call.await;
+        assert_eq!(
+            result,
+            Err(if matches!(end, Rejected) {
+                denied()
+            } else {
+                unavailable()
+            })
+        );
+    }
+    assert_eq!(m.peer.live(), !matches!(end, Eof));
+    assert_eq!(m.peer.claim(d.page(), &p), Err(denied()));
+    if !matches!(end, Rejected) {
+        assert_eq!(timeout(wire::LIMIT, io.read(&mut [0])).await??, 0);
+    }
+    let listener = std::os::unix::net::UnixListener::from(m.listener.as_fd().try_clone_to_owned()?);
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    if m.peer.live() {
+        independent_lanes(&m, &d).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn standards_private_eof_before_or_inside_header_ends_peer() -> Test {
+    private_receipt(&[], ReceiptEnd::Eof).await?;
+    private_receipt(&[0, 0], ReceiptEnd::Eof).await
+}
+
+#[tokio::test]
+async fn standards_private_body_eof_ends_peer() -> Test {
+    private_receipt(b"\0\0\0\x40synthetic-marker", ReceiptEnd::Eof).await
+}
+
+#[tokio::test]
+async fn standards_private_local_deadline_cancel_and_rejection_stay_local() -> Test {
+    private_receipt(b"\0\0\0\x0a\"Re", ReceiptEnd::Deadline).await?;
+    private_receipt(&[0, 0], ReceiptEnd::Cancel).await?;
+    private_receipt(b"\0\0\0\x0a\"Rejected\"", ReceiptEnd::Rejected).await
 }

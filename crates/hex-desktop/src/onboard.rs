@@ -72,7 +72,7 @@ pub(crate) fn unsupported() -> ProtocolError {
 // including when the user has already disambiguated a binary in the UI.
 async fn inspect(peer: &Peer, io: &mut UnixStream, id: &BackendId) -> Result<()> {
     let request_id: hex_protocol::RequestId = uuid::Uuid::now_v7().to_string().into();
-    peer.send(
+    peer.send_value(
         io,
         &ClientFrame::Query {
             request_id: request_id.clone(),

@@ -389,3 +389,46 @@ async fn loss_after_detach_cannot_retire_a_reused_id() -> Test {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn standards_broken_old_unsubscribe_cannot_end_same_id_on_new_page() -> Test {
+    let m = mock()?;
+    let d = desktop(&m);
+    let mut old = Pipe::open(&m, &d, browser(), "reuse", None).await?;
+    let receipt = old.hold(&sample(&browser(), "reuse", 1)).await?;
+    let done = d.streams.completion(&old.id).await.ok_or("old task")?;
+    // Close the server end while delivery is held. Navigation and admission
+    // run in this poll, before the old task can attempt its Unsubscribe.
+    drop(old.io);
+    d.navigate();
+    let (id, rx) = tokio::select! {
+        biased;
+        result = start(&d, browser(), Some(old.id.clone()), None) => result?,
+        _ = std::future::ready(()) => return Err("new admission yielded".into()),
+    };
+    assert_eq!(timeout(wire::LIMIT, done).await?, Ok(()));
+    assert!(receipt.try_send(true).is_err());
+    assert!(old.rx.recv().await.is_none());
+    assert!(m.peer.live());
+    let mut fresh = Pipe::accept(&m, id, rx, browser(), None).await?;
+    fresh.deliver(&sample(&browser(), "reuse", 1)).await?;
+    wave3::independent_lanes(&m, &d).await?;
+    fresh.cancel(&d).await
+}
+
+#[tokio::test]
+async fn standards_current_stream_eof_retires_the_generation() -> Test {
+    let m = mock()?;
+    let d = desktop(&m);
+    let mut pipe = Pipe::open(&m, &d, browser(), "active", None).await?;
+    pipe.io.shutdown().await?;
+    pipe.terminal(ServerFrame::Error {
+        request_id: None,
+        subscription_id: Some("active".into()),
+        error: unavailable(),
+    })
+    .await?;
+    assert!(!m.peer.live());
+    assert!(d.streams.retired(&pipe.id).await);
+    Ok(())
+}

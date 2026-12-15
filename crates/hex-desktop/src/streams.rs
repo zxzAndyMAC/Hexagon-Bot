@@ -375,7 +375,7 @@ impl Subscription {
         if !peer.live() || self.document.has_changed().unwrap_or(true) {
             return Err(unavailable());
         }
-        peer.send(
+        peer.send_stream(
             &io,
             &ClientFrame::Subscribe {
                 subscription_id: self.id.clone(),
@@ -388,6 +388,8 @@ impl Subscription {
     }
 
     fn transport<T>(&self, peer: &Peer, result: Result<T>) -> Result<T> {
+        // Serialize the decision with navigation, without holding a guard across I/O.
+        let _page = self.document.borrow();
         if self.document.has_changed().unwrap_or(true) {
             return Err(unavailable());
         }
@@ -418,7 +420,9 @@ impl Subscription {
                     biased;
                     _ = &mut cancel => {
                         let frame = ClientFrame::Unsubscribe{subscription_id:self.id.clone()};
-                        let _ = timeout(Duration::from_millis(150),peer.send(&io,&frame)).await;
+                        if let Ok(result) = timeout(Duration::from_millis(150),peer.send_stream(&io,&frame)).await {
+                            let _ = self.transport(peer, result);
+                        }
                         return Phase::Done;
                     }
                     _ = peer.ended() => Err(unavailable()),

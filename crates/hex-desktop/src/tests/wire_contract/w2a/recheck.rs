@@ -627,3 +627,37 @@ async fn first_turn_and_new_peer_preserve_unknown_without_implicit_probes() -> T
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn standards_execution_handoff_reserves_only_its_own_slot() -> Test {
+    let m = mock()?;
+    let [(_, probe), (_, test)] = probes();
+    let mut held = Vec::new();
+    for frame in [&probe, &test, &probe] {
+        let (lease, server) = tokio::join!(m.peer.lease(frame), m.accept(true));
+        held.push((lease.map_err(|_| "execution")?, server?));
+    }
+    let (first, mut old) = held.remove(0);
+    first.park();
+    tokio::select! {
+        biased;
+        _ = m.peer.lease(&test) => return Err("handoff did not suspend".into()),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(matches!(m.peer.lease(&probe).await, Err(e) if e==busy()));
+    // A different slot is free even while the first is still draining.
+    let (other, mut other_server) = held.pop().ok_or("held")?;
+    drop(other);
+    assert!(matches!(old.try_read(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    let (lease, server) = tokio::join!(m.peer.lease(&test), m.accept(true));
+    held.push((lease.map_err(|_| "free slot skipped")?, server?));
+    for io in [&mut old, &mut other_server] {
+        assert_eq!(timeout(wire::LIMIT, io.read(&mut [0])).await??, 0);
+    }
+    let (last, server) = tokio::join!(m.peer.lease(&probe), m.accept(true));
+    held.push((last.map_err(|_| "lost capacity")?, server?));
+    assert_eq!(held.len(), 3);
+    assert!(matches!(m.peer.lease(&test).await, Err(e) if e==busy()));
+    assert!(m.peer.live());
+    Ok(())
+}

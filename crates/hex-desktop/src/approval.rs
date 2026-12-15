@@ -282,9 +282,11 @@ pub async fn control(
         peer.send_tracked(&link.io, bytes, &mut started, valid)
             .await?;
     }
-    let answer = tokio::time::timeout(wire::LIMIT, wire::read(&mut link.io))
-        .await
-        .map_err(|_| unavailable())??;
+    let answer = peer.transport(
+        tokio::time::timeout(wire::LIMIT, wire::read_rpc(&mut link.io))
+            .await
+            .map_err(|_| unavailable())?,
+    )?;
     let reply: Reply = serde_json::from_slice(&answer).map_err(|_| invalid())?;
     link.park();
     Ok(reply)

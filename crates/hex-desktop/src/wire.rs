@@ -209,8 +209,15 @@ impl Peer {
         Some(write())
     }
 
-    pub async fn send(&self, io: &UnixStream, frame: &ClientFrame) -> Result<()> {
-        self.send_value(io, frame).await
+    // Only the subscription can determine whether this document is still current.
+    pub async fn send_stream(&self, io: &UnixStream, frame: &ClientFrame) -> Result<()> {
+        let mut started = false;
+        timeout(
+            LIMIT,
+            self.write_live(io, &encode(frame)?, &mut started, &|| true),
+        )
+        .await
+        .map_err(|_| unavailable())?
     }
 
     pub(crate) async fn send_value(&self, io: &UnixStream, value: &impl Serialize) -> Result<()> {
@@ -230,27 +237,40 @@ impl Peer {
         started: &mut bool,
         valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
-        timeout(LIMIT, async {
-            let mut remaining = data;
-            while !remaining.is_empty() {
-                self.transport(io.writable().await.map_err(|_| unavailable()))?;
-                if !valid() {
-                    return Err(denied());
-                }
-                match self.try_live_write(None, || io.try_write(remaining)) {
-                    Some(Ok(0)) | None => return self.transport(Err(unavailable())),
-                    Some(Ok(n)) => {
-                        *started = true;
-                        remaining = &remaining[n..];
-                    }
-                    Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Some(Err(_)) => return self.transport(Err(unavailable())),
-                }
+        let result = timeout(LIMIT, self.write_live(io, data, started, valid))
+            .await
+            .map_err(|_| unavailable())?;
+        // A local deadline or withdrawn consent is not evidence of a broken peer.
+        if matches!(&result, Err(e) if e.code == ErrorCode::BackendUnavailable) {
+            self.end(End::Lost);
+        }
+        result
+    }
+
+    async fn write_live(
+        &self,
+        io: &UnixStream,
+        data: &[u8],
+        started: &mut bool,
+        valid: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            io.writable().await.map_err(|_| unavailable())?;
+            if !valid() {
+                return Err(denied());
             }
-            Ok(())
-        })
-        .await
-        .map_err(|_| unavailable())?
+            match self.try_live_write(None, || io.try_write(remaining)) {
+                Some(Ok(0)) | None => return Err(unavailable()),
+                Some(Ok(n)) => {
+                    *started = true;
+                    remaining = &remaining[n..];
+                }
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Some(Err(_)) => return Err(unavailable()),
+            }
+        }
+        Ok(())
     }
 
     pub fn check_epoch(&self, epoch: SafeU64) -> Result<()> {
@@ -396,9 +416,13 @@ pub async fn receive(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Ser
 }
 
 // RPC callers time the entire frame. A local timer is not an I/O failure.
-pub async fn receive_rpc(io: &mut UnixStream) -> Result<ServerFrame> {
+pub async fn read_rpc(io: &mut UnixStream) -> Result<Vec<u8>> {
     let first = io.read_u8().await.map_err(|_| unavailable())?;
-    decode(&read_body(io, first).await?)
+    read_body(io, first).await
+}
+
+pub async fn receive_rpc(io: &mut UnixStream) -> Result<ServerFrame> {
+    decode(&read_rpc(io).await?)
 }
 
 fn decode(data: &[u8]) -> Result<ServerFrame> {

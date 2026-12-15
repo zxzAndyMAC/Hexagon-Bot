@@ -115,3 +115,45 @@ D08 统一 nice -n 15，独占外盘 `/Volumes/HexagonBuildCache/targets/w3-desk
 按测试全名和状态比对专用构建目录下 w3_tests.log、w3_real.log 与 fix_tests.log、fix_real.log。原 136 个常规用例及 8 个隔离实物入口均保留，新增 13 个常规用例，另有独立原生夹具。实物复用已核 SHA-256 的基点 daemon，摘要与上文相同。未重新构建 daemon，未使用真实外网、密钥、安装或高危操作。
 
 内盘 Mozilla.sccache 普通文件总字节前后均为 3038830，增量 0 B。自有临时副本、点击夹具二进制和一次性 HOME 已清理，未见本票子进程残留。保留外盘构建目录、日志与共享缓存。修改范围仅 crates/hex-desktop，无清单、锁文件或其他包的修改。未推送。时间预算基于单调时钟和异步取消，不能抢占阻塞中的系统调用。独立 Standards 与 Spec 复验由协调方安排。
+
+## #228 Standards 再复验
+
+本轮从 `3803c5e442cadb73bb450a0a0748a94cc68570d4` 追加。固定祖先为 `ab8342386042987157a49ca143457346574ba3c5`。下文行号相对 `crates/hex-desktop/src`。依据 W2A-DESKTOP.md 第 140 行及 README.md 第 35、56 行检查清理时序、实际连接数和旧代失联。
+
+### 先红后绿
+
+先只加受控回归，运行 `cargo test -p hex-desktop --locked standards_ -- --test-threads=6` 退出 101，4 失败、2 通过，3.01 s。修正后同一命令退出 0，6/6，3.03 s。高水位和旧页用例均使用单线程运行时，在指定轮询之间不让出执行权。没有用睡眠猜测任务是否完成。
+
+| 修前实际结果 | 修复位置及复验 |
+| --- | --- |
+| 旧页退订遇断管后 `m.peer.live()` 为假。活跃流 EOF 断代对照通过 | wire.rs:213、233、250 共用逐段写和每段代际复核。订阅写不在底层直接断代，streams.rs:378、390、423 在页面读锁内决定错误归属，不跨 I/O 持锁。原任务身份屏障保留。stream/navigation.rs:394、420 在旧投递悬挂时关闭旧对端，换页并同步接纳同 ID。旧清理退出后，新页正常收帧、读、取消、PTY、急停及退订。活跃 EOF 仍失联并退役该 ID。 |
+| 监控 1、UI 流 12、RPC 14、双急停 2 已在途。取消停放连接的交接后，非阻塞监听端实际接到了第 30 条连接 | links.rs:21、58、163、203 由槽锁保护建连及在用期。停放时把槽的第二个所有权引用与 socket 一同传送，取消接收后先关闭描述符再释放该引用。空槽只有独占引用时才可建连，仍在交接就跳过或返回限流。没有增加连接、等待队列或轮询重试。wave3.rs:964 在旧任务运行前立即复借，必须同步限流且监听队列没有新连接，旧端 EOF 后重新认证回到 29，双急停均收到回执。recheck.rs:632 另测执行池满额、跳过占用槽和全容量归还。 |
+| 审批私有回执在首字节前或正文内真实 EOF 后，Peer 仍存活。纯本地超时、取消和明确拒绝对照通过 | approval.rs:285 和 wire.rs:419 使用一次整帧期限，真实读错误交给当前 Peer，超时和拒绝分别处理。wave3.rs:1188–1268 覆盖首字节、半个头、部分正文、停在正文的本地截止、取消和 Rejected。检查无二次领取、无后续业务连接，错误仅返回固定诊断。enrollment.rs 测试夹具第 98、110 行另测认证后断开和密文登记后回执截断，核对合成标记不出现在明文帧或返回诊断，草稿不可复用。 |
+
+表中测试文件位于 `tests/wire_contract/w2a`。读写测试使用临时 UDS 对端和合成材料。未触碰真实 Keychain，未执行升级、Hook、真实模型请求或系统通知。高水位证据来自受控连接及真实监听队列，未测正式签名包的系统级流量。
+
+### 原生七语对账
+
+核对 ui/package.json 的 i18n 命令和 ui/scripts/check-i18n.mjs 的 I18N_LOCALES_DIR 入口。脚本接受目录下七个语言名的 JSON，以 en 为参照，检查缺键、多键、空文本和占位符多重集。实测资源为 `native/text.rs`，SHA-256 `c417bd3e4f59011c2e477b92c27b7838698fcceeb22d4847e029f242258ab99c`。
+
+- 在 D08 外盘新建临时目录。从 `messages!` 实际声明按顺序逐行读取键及参数，使用 Python `JSONDecoder.raw_decode` 消费完整字符串数组，要求分号、无剩余未解析行、键唯一、数量等于声明数且非零。按 Language 与资源声明顺序导出 zh-CN、zh-TW、en、ja、es、pt、fr 的 `{"native":{…}}`。逐项比对每种语言的占位符与 Rust 形参，未复制翻译或修改 UI。
+- `I18N_LOCALES_DIR="$dir/locales" npm --prefix ui run i18n` 退出 0。每语 24 键共 168 个非空文本，每语 9 个参数化键共 37 个参数，七语合计 259 个参数。install 1、push 1、setup 1、hook 5、review 6、recovery 7、update 8、service 5、connector 3。另有 15 个无参键。Rust 侧原有七语和字面量插值测试仍运行。
+- 只在临时 fr.json 把 native.install 的 path 换成 changed，再运行同一 Node 脚本退出 1，恰报 1 项参数不符。首次外围日志匹配误把摘要和键名当作同一行，校正匹配后重新导出复验，正例 0、反例 1、外围检查 0。临时资源和 npm 缓存已移除。此项证明原生资源键和参数一致性，不覆盖 UI 全量文案、人译质量或实际面板排版。
+
+### 本轮门禁与清理记录
+
+本轮均以 `nice -n 15` 启动，D08 既有配置及排除规则已核对，使用外盘专用目标目录、临时目录与共享 sccache。Cargo 离线，5 个构建任务，6 个测试线程，检查与测试串行运行。未重建 daemon。
+
+| 命令 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `cargo check --workspace --all-targets --locked` | 0 | 6.51 s |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | 5.79 s |
+| `python3 scripts/check-workspace-dag.py` | 0 | workspace policy OK、resolved graph OK |
+| `cargo test -p hex-desktop --locked -- --test-threads=6` | 101 → 0 | 首次 155 通过、1 失败、8 忽略，33.65 s。原代码复跑 156 通过、0 失败、8 忽略，33.87 s |
+| `cargo test -p hex-desktop --locked managed_default_launch_uses_only_run_and_private_bootstrap -- --test-threads=6` | 0 | 两轮全量之间单独运行既有失败用例，1 通过，3.65 s |
+| `cargo test -p hex-desktop --locked -- --ignored --test-threads=6` | 0 | 8 通过、0 失败，9.26 s。使用 0700 临时目录中已核摘要的独立 daemon 副本 |
+| `cargo fmt -p hex-desktop -- --check` 与 `git diff --check` | 0、0 | 无格式或空白错误 |
+
+首次全量的既有受管启动夹具报告 NotFound，未见预期的 checked 文件。未能从该错误判定失败发生在脚本启动、环境检查、等待还是文件写入。没有改变启动逻辑、测试时限或测试线程数，保留此间歇失败风险。原 149 项与 8 个实物入口按测试全名及状态逐项核对，均保留。新增 7 项，另扩充既有合成凭据登记用例。离线 daemon 的 SHA-256 为 `56966cfcc8b807811888c0cad0a627cade81e03c749c6bdafba0b88b9858dcf2`。
+
+内盘 `~/Library/Caches/Mozilla.sccache` 普通文件字节合计前后均为 3038830，增量 0 B。临时资源、daemon 副本和测试 HOME 均已清理，未见自有测试子进程残留。保留外盘缓存及专用目标目录中的 std_*.log 证据。两次基准差异均限桌面包，未修改 Cargo 清单或锁文件、协议、UI 或脚本。仅本地提交，待两轴独立复验。
