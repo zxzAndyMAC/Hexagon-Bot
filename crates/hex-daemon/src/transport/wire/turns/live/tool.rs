@@ -86,6 +86,7 @@ impl Lane {
             summary,
             digest: digest.map(Sha256Hex::new),
             affected_target: None,
+            payload: None,
         };
         self.receipt = Some(receipt.clone());
         let a = &self.active;

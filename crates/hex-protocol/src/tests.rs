@@ -90,6 +90,8 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
             override_backend_id: None,
             override_model_id: None,
             reply_to: None,
+            attachment_tokens: Vec::new(),
+            reply_target: None,
         },
     };
 
@@ -116,6 +118,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
                 model_id: "claude-sonnet-4-6".to_owned(),
                 seq: SafeU64::from_u32(11),
                 timestamp_ms: SafeU64::new(1_765_700_000_000)?,
+                routing_rationale: None,
             },
         },
     };
@@ -139,6 +142,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
                     summary: "Read Cargo.toml (38 lines)".to_owned(),
                     digest: Some(Sha256Hex::new("a1b2c3d4")),
                     affected_target: Some("Cargo.toml".to_owned()),
+                    payload: None,
                 },
             },
         },
@@ -446,6 +450,8 @@ fn three_channel_frames_and_phase2_seams_roundtrip() -> TestResult {
             override_backend_id: None,
             override_model_id: None,
             reply_to: None,
+            attachment_tokens: Vec::new(),
+            reply_target: None,
         },
     })?;
 
@@ -2333,6 +2339,7 @@ fn w3_group1_model_services_roundtrip_and_zero_plaintext_secrets() -> TestResult
         },
         model_count: 18,
         is_background_utility: false,
+        is_image_generation: false,
     };
 
     // Queries
@@ -2559,6 +2566,7 @@ fn w3_group1_model_services_roundtrip_and_zero_plaintext_secrets() -> TestResult
                 http_status: Some(200),
                 elapsed_ms: SafeU64::from_u32(118),
                 reason: None,
+                verified_until_ms: None,
             },
         },
     })?;
@@ -3364,6 +3372,7 @@ fn w3_group6_projects_connectors_bot_overrides_look_around_and_needs_you_roundtr
         ],
         estimated_mcp_context_tokens: 1_450,
         look_around: look_around_cfg.clone(),
+        avatar: None,
     };
     let _ = roundtrip(&extended_bot)?;
 
@@ -3701,6 +3710,7 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
         request_id: RequestId::new("c-compact"),
         command: CommandRequest::CompactSessionContext {
             session_id: session_id.clone(),
+            focus_hint: None,
         },
     })?;
     let _ = roundtrip(&ServerFrame::CommandAck {
@@ -3710,10 +3720,16 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
             before: ContextUsage {
                 used_tokens: SafeU64::from_u32(168_000),
                 window_tokens: SafeU64::from_u32(200_000),
+                breakdown: None,
+                auto_compact_threshold_pct: None,
+                working_budget_tokens: None,
             },
             after: ContextUsage {
                 used_tokens: SafeU64::from_u32(42_000),
                 window_tokens: SafeU64::from_u32(200_000),
+                breakdown: None,
+                auto_compact_threshold_pct: None,
+                working_budget_tokens: None,
             },
             compacted_at_ms: ts,
         },
@@ -3744,6 +3760,9 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
     decoded_snap.context_usage = Some(ContextUsage {
         used_tokens: SafeU64::from_u32(42_000),
         window_tokens: SafeU64::from_u32(200_000),
+        breakdown: None,
+        auto_compact_threshold_pct: None,
+        working_budget_tokens: None,
     });
     decoded_snap.proposed_plans.push(ProposedPlanCard {
         plan_id: ProposedPlanId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e63"),
@@ -3784,6 +3803,8 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
             override_backend_id: None,
             override_model_id: None,
             reply_to: None,
+            attachment_tokens: Vec::new(),
+            reply_target: None,
         },
     };
     let plain_json = roundtrip(&send_without_reply)?;
@@ -3803,6 +3824,8 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
             override_backend_id: None,
             override_model_id: None,
             reply_to: Some(reply.clone()),
+            attachment_tokens: Vec::new(),
+            reply_target: None,
         },
     };
     let reply_json = roundtrip(&send_with_reply)?;
@@ -3852,6 +3875,8 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
                 override_backend_id: None,
                 override_model_id: None,
                 reply_to: None,
+                attachment_tokens: Vec::new(),
+                reply_target: None,
             },
         }
     );
@@ -4176,6 +4201,985 @@ fn d29_8_workspace_ide_file_rpc_roundtrip() -> TestResult {
     assert!(ts.contains("complete_connector_auth"));
     assert!(ts.contains("connector_auth_completed"));
     assert!(ts.contains("target_service_id?: ServiceId | null"));
+
+    Ok(())
+}
+
+#[test]
+fn w32a_legacy_json_backward_compatibility() -> TestResult {
+    // 1. Legacy SessionSummary omitting all Wave 3.2A fields
+    let legacy_summary_json = r#"{
+        "session_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e01",
+        "host_id":{"kind":"local_host"},
+        "title":"Legacy Session",
+        "target":{"kind":"direct_bot","bot_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e02"},
+        "workspace":{"kind":"unbound"},
+        "last_seq":5,
+        "is_running":false,
+        "active_cua_state":null,
+        "created_at_ms":1765800000000,
+        "updated_at_ms":1765800001000
+    }"#;
+    let summary: SessionSummary = from_str(legacy_summary_json)?;
+    assert!(!summary.pinned);
+    assert!(!summary.archived);
+    assert!(!summary.is_instant);
+    assert!(!summary.has_needs_you);
+    assert_eq!(summary.permission_mode, SessionPermissionMode::ControlledApproval);
+    assert_eq!(summary.parent_session_id, None);
+    assert_eq!(summary.avatar_hash, None);
+
+    // 1b. Legacy CreateSession omitting `is_instant` and ListSessions omitting `include_archived`
+    let legacy_create_session_json = r#"{
+        "op":"create_session",
+        "target":{"kind":"direct_bot","bot_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e02"},
+        "workspace":{"kind":"unbound"},
+        "title":null
+    }"#;
+    let create_cmd: CommandRequest = from_str(legacy_create_session_json)?;
+    match create_cmd {
+        CommandRequest::CreateSession { is_instant, .. } => assert!(!is_instant),
+        other => return Err(format!("unexpected command variant: {other:?}").into()),
+    }
+
+    let legacy_list_sessions_json = r#"{
+        "op":"list_sessions",
+        "search":null,
+        "limit":20
+    }"#;
+    let list_q: QueryRequest = from_str(legacy_list_sessions_json)?;
+    match list_q {
+        QueryRequest::ListSessions {
+            include_archived, ..
+        } => assert!(!include_archived),
+        other => return Err(format!("unexpected query variant: {other:?}").into()),
+    }
+
+    // 2. Legacy ToolReceiptSummary omitting `payload`
+    let legacy_receipt_json = r#"{
+        "call_id":"call-legacy",
+        "tool_name":"read_file",
+        "tier":"read_chip",
+        "status":"committed",
+        "summary":"Read README.md",
+        "digest":null,
+        "affected_target":"README.md"
+    }"#;
+    let receipt: ToolReceiptSummary = from_str(legacy_receipt_json)?;
+    assert_eq!(receipt.payload, None);
+
+    // 3. Legacy ContextUsage omitting `breakdown`, `auto_compact_threshold_pct`, `working_budget_tokens`
+    let legacy_ctx_json = r#"{"used_tokens":12000,"window_tokens":128000}"#;
+    let ctx: ContextUsage = from_str(legacy_ctx_json)?;
+    assert_eq!(ctx.breakdown, None);
+    assert_eq!(ctx.auto_compact_threshold_pct, None);
+    assert_eq!(ctx.working_budget_tokens, None);
+
+    // 4. Legacy Bot omitting `avatar`
+    let legacy_bot_json = r##"{
+        "bot_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e02",
+        "display_name":"Legacy Bot",
+        "color_token":"accent",
+        "soul":{"markdown":"# Bot","soul_rev":1,"estimated_tokens":4,"updated_at_ms":1765800000000},
+        "fallback_chain_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e03",
+        "tool_permissions":{"kind":"read_only"},
+        "created_at_ms":1765800000000,
+        "updated_at_ms":1765800000000
+    }"##;
+    let bot: Bot = from_str(legacy_bot_json)?;
+    assert_eq!(bot.avatar, None);
+
+    // 5. Legacy Group omitting `avatar`
+    let legacy_group_json = r#"{
+        "group_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e04",
+        "display_name":"Legacy Group",
+        "color_token":"blue",
+        "member_bot_ids":["01960c1a-7b2e-7a11-8f30-4a2b3c4d5e02"],
+        "policy":{"routing_mode":{"kind":"smart_route","max_active_bots":2},"max_bot_hops":3},
+        "created_at_ms":1765800000000,
+        "updated_at_ms":1765800000000
+    }"#;
+    let group: Group = from_str(legacy_group_json)?;
+    assert_eq!(group.avatar, None);
+
+    // 6. Legacy SendMessage omitting `reply_to`, `attachment_tokens`, `reply_target`
+    let legacy_send_json = r#"{
+        "op":"send_message",
+        "session_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e01",
+        "text":"hello",
+        "attachments":[],
+        "mentions":[],
+        "override_backend_id":null,
+        "override_model_id":null
+    }"#;
+    let send_cmd: CommandRequest = from_str(legacy_send_json)?;
+    match send_cmd {
+        CommandRequest::SendMessage {
+            reply_to,
+            attachment_tokens,
+            reply_target,
+            ..
+        } => {
+            assert_eq!(reply_to, None);
+            assert!(attachment_tokens.is_empty());
+            assert_eq!(reply_target, None);
+        }
+        other => return Err(format!("unexpected command variant: {other:?}").into()),
+    }
+
+    // 7. Legacy CompactSessionContext omitting `focus_hint`
+    let legacy_compact_json = r#"{
+        "op":"compact_session_context",
+        "session_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e01"
+    }"#;
+    let compact_cmd: CommandRequest = from_str(legacy_compact_json)?;
+    assert_eq!(
+        compact_cmd,
+        CommandRequest::CompactSessionContext {
+            session_id: SessionId::new("01960c1a-7b2e-7a11-8f30-4a2b3c4d5e01"),
+            focus_hint: None,
+        }
+    );
+
+    // 8. Legacy TimelineEntryKind::AssistantMessage & StreamDeltaEvent::TurnStarted omitting `routing_rationale`
+    let legacy_assistant_json = r#"{
+        "kind":"assistant_message",
+        "bot_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e02",
+        "turn_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e05",
+        "attempt_epoch":1,
+        "backend_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e06",
+        "model_id":"claude-sonnet-4-6",
+        "text":"Legacy reply",
+        "reasoning_summary":null,
+        "tool_receipts":[]
+    }"#;
+    let entry_kind: TimelineEntryKind = from_str(legacy_assistant_json)?;
+    match entry_kind {
+        TimelineEntryKind::AssistantMessage {
+            routing_rationale, ..
+        } => assert_eq!(routing_rationale, None),
+        other => return Err(format!("unexpected timeline kind: {other:?}").into()),
+    }
+
+    let legacy_turn_started_json = r#"{
+        "kind":"turn_started",
+        "session_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e01",
+        "turn_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e05",
+        "bot_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e02",
+        "attempt_epoch":1,
+        "backend_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e06",
+        "model_id":"claude-sonnet-4-6",
+        "seq":2,
+        "timestamp_ms":1765800001000
+    }"#;
+    let delta: StreamDeltaEvent = from_str(legacy_turn_started_json)?;
+    match delta {
+        StreamDeltaEvent::TurnStarted {
+            routing_rationale, ..
+        } => assert_eq!(routing_rationale, None),
+        other => return Err(format!("unexpected delta: {other:?}").into()),
+    }
+
+    // 9. Legacy ServiceView & partial ModelDescriptor
+    let legacy_service_json = r#"{
+        "id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e07",
+        "rev":1,
+        "preset_id":"openai",
+        "brand_key":"openai",
+        "name":"OpenAI",
+        "protocol":"open_ai_responses",
+        "endpoint_display":"https://api.openai.com/v1",
+        "enabled":true,
+        "key_state":{"kind":"local_no_key"},
+        "test_state":{"kind":"untested"},
+        "model_count":4,
+        "is_background_utility":false
+    }"#;
+    let service: ServiceView = from_str(legacy_service_json)?;
+    assert!(!service.is_image_generation);
+
+    let legacy_model_json = r#"{"id":"gpt-5.4"}"#;
+    let model: ModelDescriptor = from_str(legacy_model_json)?;
+    assert_eq!(model.id, "gpt-5.4");
+    assert_eq!(model.context_window, None);
+    assert!(!model.supports_tools);
+    assert!(!model.supports_vision);
+    assert_eq!(model.effort_spec, EffortSpec::Unknown);
+
+    let legacy_probe_json = r#"{
+        "service_or_draft_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e07",
+        "reachable":true,
+        "auth_ok":true,
+        "model_listed":true,
+        "http_status":200,
+        "elapsed_ms":120,
+        "reason":null
+    }"#;
+    let probe: ServiceProbeResult = from_str(legacy_probe_json)?;
+    assert_eq!(probe.verified_until_ms, None);
+
+    Ok(())
+}
+
+#[test]
+fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_MEDIA_CHUNK_BYTES, 32_768);
+    assert_eq!(MAX_BROWSER_FRAME_CHUNK_BYTES, MAX_MEDIA_CHUNK_BYTES);
+    assert_eq!(MAX_AVATAR_TOTAL_BYTES, 2 * 1024 * 1024);
+
+    let ts = SafeU64::new(1_765_900_000_000)?;
+    let cmd_id = CommandId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e99");
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e01");
+    let parent_session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e00");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e02");
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e03");
+    let group_id = GroupId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e04");
+    let backend_id = BackendId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e05");
+    let service_id = ServiceId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e06");
+    let scope_id = WorkspaceScopeId::new("git-".to_owned() + &"a".repeat(64));
+    let preview_hash = Sha256Hex::new("b".repeat(64));
+    let avatar_hash = Sha256Hex::new("c".repeat(64));
+    let approval_id = ToolApprovalId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e07");
+    let receipt_id = ApprovalReceiptId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e08");
+    let attach_token = AttachmentToken::new("att_tok_01960c1a7b2e7a118f30");
+    let server_id = McpServerId::new("mcp-docs-01");
+
+    // Group 1: D38 StagedAsset + AttachmentPurpose + AttachmentToken + ReadAttachmentPreview
+    let _ = roundtrip(&AttachmentPurpose::ComposerAttachment)?;
+    let _ = roundtrip(&AttachmentPurpose::AvatarUpload)?;
+    let staged_img = MessageAttachment::StagedAsset {
+        attachment_id: "asset-img-1".to_owned(),
+        asset_kind: AttachmentKind::Image,
+        display_name: "mockup.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        byte_len: SafeU64::from_u32(184_320),
+        width: Some(1440),
+        height: Some(900),
+        preview_hash: Some(preview_hash.clone()),
+        folder_file_count: None,
+        folder_truncated: false,
+    };
+    let staged_img_json = roundtrip(&staged_img)?;
+    assert!(
+        staged_img_json.len() < 1024,
+        "StagedAsset wire reference must remain < 1 KiB (got {} B)",
+        staged_img_json.len()
+    );
+    let staged_doc = MessageAttachment::StagedAsset {
+        attachment_id: "asset-doc-1".to_owned(),
+        asset_kind: AttachmentKind::Document,
+        display_name: "spec.pdf".to_owned(),
+        mime_type: "application/pdf".to_owned(),
+        byte_len: SafeU64::from_u32(512_000),
+        width: None,
+        height: None,
+        preview_hash: None,
+        folder_file_count: None,
+        folder_truncated: false,
+    };
+    let _ = roundtrip(&staged_doc)?;
+    let staged_folder = MessageAttachment::StagedAsset {
+        attachment_id: "asset-dir-1".to_owned(),
+        asset_kind: AttachmentKind::Folder,
+        display_name: "design-kit".to_owned(),
+        mime_type: "inode/directory".to_owned(),
+        byte_len: SafeU64::from_u32(2_048_000),
+        width: None,
+        height: None,
+        preview_hash: None,
+        folder_file_count: Some(42),
+        folder_truncated: true,
+    };
+    let _ = roundtrip(&staged_folder)?;
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-att-preview"),
+        query: QueryRequest::ReadAttachmentPreview {
+            preview_hash: preview_hash.clone(),
+            offset: SafeU64::ZERO,
+            max_bytes: SafeU64::new(MAX_MEDIA_CHUNK_BYTES)?,
+        },
+    })?;
+
+    // Group 1b: StagedAsset is authoritatively projected into TimelineEntryKind::UserMessage
+    let _ = roundtrip(&TimelineEntryKind::UserMessage {
+        text: "Review the attached mockup, spec, and folder".to_owned(),
+        attachments: vec![staged_img, staged_doc, staged_folder],
+        mentions: vec![bot_id.clone()],
+        reply_to: None,
+    })?;
+
+    // Group 2: D35-4 ReplyTarget + routing_rationale
+    // Security & D40 contract: inbound SendMessage passes attachment_tokens only (no StagedAsset).
+    for target in [
+        ReplyTarget::Smart,
+        ReplyTarget::All,
+        ReplyTarget::SingleBot {
+            bot_id: bot_id.clone(),
+        },
+    ] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-send-w32a"),
+            command: CommandRequest::SendMessage {
+                session_id: session_id.clone(),
+                text: "Review the attached mockup".to_owned(),
+                attachments: Vec::new(),
+                mentions: vec![bot_id.clone()],
+                override_backend_id: None,
+                override_model_id: None,
+                reply_to: None,
+                attachment_tokens: vec![attach_token.clone()],
+                reply_target: Some(target),
+            },
+        })?;
+    }
+    let _ = roundtrip(&TimelineEntryKind::AssistantMessage {
+        bot_id: bot_id.clone(),
+        turn_id: turn_id.clone(),
+        attempt_epoch: SafeU64::from_u32(1),
+        backend_id: backend_id.clone(),
+        model_id: "claude-sonnet-4-6".to_owned(),
+        text: "Routed to design reviewer.".to_owned(),
+        reasoning_summary: None,
+        tool_receipts: Vec::new(),
+        routing_rationale: Some("Selected UI reviewer for visual mockup".to_owned()),
+    })?;
+
+    // Group 3: D35-5 SessionPermissionMode, D39-4 SessionSummary meta, D32 HandoffSession
+    assert_eq!(
+        SessionPermissionMode::default(),
+        SessionPermissionMode::ControlledApproval
+    );
+    for mode in [
+        SessionPermissionMode::ReadOnlyPlan,
+        SessionPermissionMode::ControlledApproval,
+        SessionPermissionMode::WorkspaceAuto,
+        SessionPermissionMode::FullAutonomy,
+    ] {
+        let needs_receipt = matches!(
+            mode,
+            SessionPermissionMode::WorkspaceAuto | SessionPermissionMode::FullAutonomy
+        );
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-perm"),
+            command: CommandRequest::SetSessionPermissionMode {
+                session_id: session_id.clone(),
+                mode,
+                host_approval_receipt_id: needs_receipt.then(|| receipt_id.clone()),
+            },
+        })?;
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-perm"),
+            result: CommandResponse::SessionPermissionModeUpdated {
+                session_id: session_id.clone(),
+                mode,
+            },
+        })?;
+    }
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-create-instant"),
+        command: CommandRequest::CreateSession {
+            target: SessionTarget::DirectBot {
+                bot_id: bot_id.clone(),
+            },
+            workspace: WorkspaceScope::Unbound,
+            title: Some("Quick Chat".to_owned()),
+            is_instant: true,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-list-archived"),
+        query: QueryRequest::ListSessions {
+            search: None,
+            limit: Some(50),
+            include_archived: true,
+        },
+    })?;
+    let rich_summary = SessionSummary {
+        session_id: session_id.clone(),
+        host_id: ExecutionHostId::local(),
+        title: "Pinned Audit".to_owned(),
+        target: SessionTarget::GroupChat {
+            group_id: group_id.clone(),
+        },
+        workspace: WorkspaceScope::Unbound,
+        last_seq: SafeU64::from_u32(12),
+        is_running: false,
+        active_cua_state: None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+        pinned: true,
+        archived: false,
+        is_instant: false,
+        has_needs_you: true,
+        permission_mode: SessionPermissionMode::WorkspaceAuto,
+        parent_session_id: Some(parent_session_id),
+        avatar_hash: Some(avatar_hash.clone()),
+    };
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-meta"),
+        command: CommandRequest::UpdateSessionMeta {
+            session_id: session_id.clone(),
+            title: Some("Pinned Audit".to_owned()),
+            pinned: Some(true),
+            archived: Some(false),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-meta"),
+        result: CommandResponse::SessionMetaUpdated {
+            summary: rich_summary.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-handoff"),
+        command: CommandRequest::HandoffSession {
+            command_id: cmd_id.clone(),
+            session_id: session_id.clone(),
+            focus_hint: Some("Carry over failing test diagnosis only".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-handoff"),
+        result: CommandResponse::SessionHandedOff {
+            summary: rich_summary,
+            capsule: Box::new(HandoffCapsule {
+                from_backend_id: backend_id.clone(),
+                from_model_id: "claude-sonnet-4-6".to_owned(),
+                to_backend_id: backend_id,
+                to_model_id: "claude-sonnet-4-6".to_owned(),
+                to_effort: Some("high".to_owned()),
+                goal_summary: "Continue focused test fix".to_owned(),
+                modified_files: vec!["crates/hex-protocol/src/session.rs".to_owned()],
+                verified_checks: vec!["cargo check".to_owned()],
+                open_constraints: vec!["PROTOCOL_VERSION = 1".to_owned()],
+                synced_through_seq: SafeU64::from_u32(12),
+                created_at_ms: ts,
+            }),
+        },
+    })?;
+
+    // Group 4: D36-3 Rich ToolReceiptPayload + ResolveToolApproval + NeedsYouDetail::ToolApproval
+    let payloads = [
+        ToolReceiptPayload::Explore {
+            op: "grep".to_owned(),
+            path: Some("crates/hex-protocol/src".to_owned()),
+            pattern: Some("SafeU64".to_owned()),
+            match_count: Some(14),
+            excerpt: Some("pub struct SafeU64".to_owned()),
+        },
+        ToolReceiptPayload::FileEdit {
+            path: "crates/hex-protocol/src/session.rs".to_owned(),
+            added: 24,
+            removed: 2,
+            diff_excerpt: Some("+pub enum ReplyTarget".to_owned()),
+        },
+        ToolReceiptPayload::Bash {
+            command: "cargo test -p hex-protocol".to_owned(),
+            cwd: Some("crates/hex-protocol".to_owned()),
+            exit_code: Some(0),
+            duration_ms: Some(SafeU64::from_u32(1_420)),
+            stdout_tail: Some("28 passed".to_owned()),
+            stderr_tail: None,
+        },
+        ToolReceiptPayload::Mcp {
+            server: "github".to_owned(),
+            tool: "list_pull_requests".to_owned(),
+            input_summary: Some("state=open".to_owned()),
+            output_summary: Some("3 PRs".to_owned()),
+        },
+        ToolReceiptPayload::Approval {
+            approval_id: approval_id.clone(),
+            tool_name: "bash".to_owned(),
+            target: "git push origin main".to_owned(),
+            tier: AutonomyTier::L2,
+            requires_host_approval_receipt: true,
+            resolution: Some(ToolApprovalResolution::ApprovedOnce),
+        },
+    ];
+    for (idx, payload) in payloads.into_iter().enumerate() {
+        let _ = roundtrip(&ToolReceiptSummary {
+            call_id: format!("call-rich-{idx}"),
+            tool_name: "tool".to_owned(),
+            tier: ToolExecutionTier::WriteOrCommandCard,
+            status: ToolExecutionStatus::Committed,
+            summary: "Structured receipt".to_owned(),
+            digest: None,
+            affected_target: None,
+            payload: Some(payload),
+        })?;
+    }
+    for resolution in [
+        ToolApprovalResolution::ApprovedOnce,
+        ToolApprovalResolution::ApprovedSession,
+        ToolApprovalResolution::Rejected,
+    ] {
+        let _ = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("c-resolve-tool"),
+            command: CommandRequest::ResolveToolApproval {
+                session_id: session_id.clone(),
+                approval_id: approval_id.clone(),
+                resolution,
+                note: Some("Verified command target".to_owned()),
+                host_approval_receipt_id: Some(receipt_id.clone()),
+            },
+        })?;
+        let _ = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("c-resolve-tool"),
+            result: CommandResponse::ToolApprovalResolved {
+                session_id: session_id.clone(),
+                approval_id: approval_id.clone(),
+                resolution,
+                resolved_at_ms: ts,
+            },
+        })?;
+    }
+    let _ = roundtrip(&NeedsYouDetail::ToolApproval {
+        session_id: session_id.clone(),
+        turn_id: Some(turn_id),
+        approval_id,
+        tool_name: "bash".to_owned(),
+        target: "rm -rf target".to_owned(),
+        tier: AutonomyTier::L2,
+        requires_host_approval_receipt: true,
+    })?;
+
+    // Group 5: D32 ContextBreakdown + SetContextPolicy + CompactSessionContext.focus_hint
+    let rich_ctx = ContextUsage {
+        used_tokens: SafeU64::from_u32(84_000),
+        window_tokens: SafeU64::from_u32(200_000),
+        breakdown: Some(ContextBreakdown {
+            system_rules: SafeU64::from_u32(6_000),
+            mcp_schemas: SafeU64::from_u32(12_000),
+            memory: SafeU64::from_u32(8_000),
+            conversation: SafeU64::from_u32(50_000),
+            output_reserve: SafeU64::from_u32(8_000),
+        }),
+        auto_compact_threshold_pct: Some(75),
+        working_budget_tokens: Some(SafeU64::from_u32(150_000)),
+    };
+    let _ = roundtrip(&rich_ctx)?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-compact-hint"),
+        command: CommandRequest::CompactSessionContext {
+            session_id: session_id.clone(),
+            focus_hint: Some("Preserve API contract decisions".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-ctx-policy"),
+        command: CommandRequest::SetContextPolicy {
+            session_id: session_id.clone(),
+            auto_compact_threshold_pct: Some(80),
+            working_budget_tokens: Some(SafeU64::from_u32(160_000)),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-ctx-policy"),
+        result: CommandResponse::ContextPolicyUpdated {
+            session_id,
+            auto_compact_threshold_pct: Some(80),
+            working_budget_tokens: Some(SafeU64::from_u32(160_000)),
+        },
+    })?;
+
+    // Group 6: D31+D39 Avatars + AI Image Gen Route
+    let avatar_spec = AvatarSpec {
+        hash: avatar_hash.clone(),
+        mime_type: "image/webp".to_owned(),
+        updated_at_ms: ts,
+    };
+    let image_route = ModelRoute {
+        service_id: service_id.clone(),
+        model_id: "gpt-image-1".to_owned(),
+    };
+    let bot_target = AvatarTarget::Bot {
+        bot_id: bot_id.clone(),
+    };
+    let group_target = AvatarTarget::Group {
+        group_id: group_id.clone(),
+    };
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-upload-avatar"),
+        command: CommandRequest::UploadAvatar {
+            target: bot_target.clone(),
+            attachment_token: attach_token,
+            crop: Some(AvatarCrop {
+                x: 0.1,
+                y: 0.1,
+                size: 0.8,
+            }),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-upload-avatar"),
+        result: CommandResponse::AvatarUpdated {
+            target: bot_target.clone(),
+            avatar: avatar_spec.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-del-avatar"),
+        command: CommandRequest::DeleteAvatar {
+            target: group_target.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-del-avatar"),
+        result: CommandResponse::AvatarDeleted {
+            target: group_target,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-read-avatar"),
+        query: QueryRequest::ReadAvatar {
+            avatar_hash: avatar_hash.clone(),
+            offset: SafeU64::ZERO,
+            max_bytes: SafeU64::new(MAX_MEDIA_CHUNK_BYTES)?,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-img-route"),
+        command: CommandRequest::SetImageGenerationRoute {
+            command_id: cmd_id.clone(),
+            route: Some(image_route.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-img-route"),
+        result: CommandResponse::ImageGenerationRouteUpdated {
+            route: Some(image_route.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-gen-avatar"),
+        command: CommandRequest::GenerateAvatar {
+            command_id: cmd_id,
+            target: bot_target.clone(),
+            prompt: Some("Minimalist geometric hexagon owl".to_owned()),
+        },
+    })?;
+    let _ = roundtrip(&Group {
+        group_id,
+        display_name: "Design Council".to_owned(),
+        color_token: "accent".to_owned(),
+        member_bot_ids: vec![bot_id.clone()],
+        policy: GroupPolicy {
+            routing_mode: GroupRoutingMode::SmartRoute { max_active_bots: 2 },
+            max_bot_hops: 3,
+        },
+        created_at_ms: ts,
+        updated_at_ms: ts,
+        avatar: Some(avatar_spec),
+    })?;
+
+    // Group 7: AppSettings + MCP/Skill/Memory CRUD
+    let defaults = AppSettings::default();
+    assert_eq!(defaults.default_autonomy_tier, AutonomyTier::L1);
+    assert!(!defaults.apfs_external_cache_enabled);
+    assert!(defaults.require_hook_sha256_verification);
+    assert!(defaults.anti_poisoning_guard_enabled);
+    assert_eq!(defaults.update_check_cadence, UpdateCheckCadence::Daily);
+    assert!(defaults.low_battery_guard_enabled);
+    assert!(defaults.completion_sound_enabled);
+    assert_eq!(defaults.default_auto_compact_threshold_pct, 80);
+    assert_eq!(defaults.image_generation_route, None);
+
+    let mut settings = defaults;
+    settings.image_generation_route = Some(image_route);
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-settings"),
+        query: QueryRequest::GetAppSettings,
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-settings"),
+        result: QueryResponse::AppSettings {
+            settings: settings.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-settings"),
+        command: CommandRequest::UpdateAppSettings {
+            patch: AppSettingsPatch {
+                default_autonomy_tier: Some(AutonomyTier::L2),
+                apfs_external_cache_enabled: Some(true),
+                require_hook_sha256_verification: Some(true),
+                anti_poisoning_guard_enabled: Some(true),
+                update_check_cadence: Some(UpdateCheckCadence::Weekly),
+                low_battery_guard_enabled: Some(false),
+                completion_sound_enabled: Some(true),
+                default_auto_compact_threshold_pct: Some(70),
+            },
+            host_approval_receipt_id: Some(receipt_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-settings"),
+        result: CommandResponse::AppSettingsUpdated { settings },
+    })?;
+
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-add-mcp-stdio"),
+        command: CommandRequest::AddMcpServer {
+            name: "docs-mcp".to_owned(),
+            transport: McpServerTransportSpec::Stdio {
+                command: "npx".to_owned(),
+                args: vec!["-y".to_owned(), "@modelcontextprotocol/server-docs".to_owned()],
+                env_keys: vec!["DOCS_LOCALE".to_owned()],
+            },
+            workspace_scope_id: Some(scope_id.clone()),
+            shared_across_sessions: true,
+            idle_timeout_ms: Some(SafeU64::from_u32(300_000)),
+            max_rss_bytes: Some(SafeU64::from_u32(256 * 1024 * 1024)),
+            secret_refs: vec![SecretRefDescriptor {
+                scheme: SecretRefScheme::Keychain,
+                redacted_label: "keychain:docs-mcp".to_owned(),
+                credential_handle_id: Some(CredentialHandleId::new("handle-1")),
+            }],
+            host_approval_receipt_id: Some(receipt_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-add-mcp-http"),
+        command: CommandRequest::AddMcpServer {
+            name: "remote-mcp".to_owned(),
+            transport: McpServerTransportSpec::StreamableHttp {
+                endpoint_url: "https://mcp.example.invalid/v1".to_owned(),
+            },
+            workspace_scope_id: None,
+            shared_across_sessions: false,
+            idle_timeout_ms: None,
+            max_rss_bytes: None,
+            secret_refs: Vec::new(),
+            host_approval_receipt_id: Some(receipt_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-add-mcp-stdio"),
+        result: CommandResponse::McpServerAdded {
+            server: McpServerSummary {
+                server_id: server_id.clone(),
+                name: "docs-mcp".to_owned(),
+                server_fingerprint: preview_hash.clone(),
+                workspace_scope_id: Some(scope_id.clone()),
+                enabled: true,
+                shared_across_sessions: true,
+                state: McpServerState::Dormant,
+                cached_tool_count: 0,
+                cached_tools: Vec::new(),
+                idle_timeout_ms: SafeU64::from_u32(300_000),
+                scale_to_zero_remaining_ms: None,
+                observed_rss_bytes: SafeU64::ZERO,
+                max_rss_bytes: SafeU64::from_u32(256 * 1024 * 1024),
+                spawn_count: SafeU64::ZERO,
+                secret_refs: Vec::new(),
+            },
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-rm-mcp"),
+        command: CommandRequest::RemoveMcpServer {
+            server_id: server_id.clone(),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-rm-mcp"),
+        result: CommandResponse::McpServerRemoved { server_id },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-create-skill"),
+        command: CommandRequest::CreateSkill {
+            name: "rust-audit".to_owned(),
+            trigger_description: "Audit Rust workspace invariants".to_owned(),
+            scope: SkillScope::Workspace {
+                workspace_scope_id: scope_id.clone(),
+            },
+            body_markdown: "# Rust Audit\nRun clippy and DAG checks.".to_owned(),
+            slash_command: Some(SlashCommandSummary {
+                command: "/rust-audit".to_owned(),
+                description: "Run workspace audit".to_owned(),
+                target: SlashCommandTarget::Skill {
+                    skill_name: "rust-audit".to_owned(),
+                },
+                min_autonomy: AutonomyTier::L1,
+            }),
+            lifecycle_hook: None,
+            host_approval_receipt_id: Some(receipt_id),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-create-skill"),
+        result: CommandResponse::SkillCreated {
+            skill: SkillManifestSummary {
+                name: "rust-audit".to_owned(),
+                trigger_description: "Audit Rust workspace invariants".to_owned(),
+                scope: SkillScope::Workspace {
+                    workspace_scope_id: scope_id.clone(),
+                },
+                content_digest: preview_hash,
+                revision: SafeU64::from_u32(1),
+                slash_command: None,
+                lifecycle_hook: None,
+            },
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-dedupe"),
+        command: CommandRequest::DedupeMemories {
+            workspace_scope_id: Some(scope_id),
+            bot_id: Some(bot_id),
+            dry_run: true,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-dedupe"),
+        result: CommandResponse::MemoriesDeduped {
+            removed_count: 3,
+            merged_count: 2,
+            dry_run: true,
+        },
+    })?;
+
+    // Group 8: D34 ModelDescriptor & ServiceView capability metadata
+    let _ = roundtrip(&ModelDescriptor {
+        id: "claude-opus-4-6".to_owned(),
+        display_name: Some("Claude Opus 4.6".to_owned()),
+        context_window: Some(200_000),
+        max_output_tokens: Some(32_000),
+        supports_tools: true,
+        supports_vision: true,
+        effort_spec: EffortSpec::Levels {
+            values: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+            default_value: Some("medium".to_owned()),
+        },
+    })?;
+    let verified_until = SafeU64::new(1_765_986_400_000)?;
+    let _ = roundtrip(&ServiceView {
+        id: service_id.clone(),
+        rev: SafeU64::from_u32(2),
+        preset_id: Some("openai".to_owned()),
+        brand_key: Some("openai".to_owned()),
+        name: "OpenAI Images".to_owned(),
+        protocol: ModelServiceProtocol::OpenAiResponses,
+        endpoint_display: "https://api.openai.com/v1".to_owned(),
+        enabled: true,
+        key_state: ServiceKeyState::Stored {
+            fingerprint_redacted: "sk-••••91ab".to_owned(),
+        },
+        test_state: ServiceTestState::Verified {
+            checked_at_ms: ts,
+            latency_ms: SafeU64::from_u32(185),
+            model_id: "gpt-5.4".to_owned(),
+            verified_until_ms: verified_until,
+        },
+        model_count: 2,
+        is_background_utility: false,
+        is_image_generation: true,
+    })?;
+    let _ = roundtrip(&ServiceProbeResult {
+        service_or_draft_id: service_id.as_str().to_owned(),
+        reachable: true,
+        auth_ok: true,
+        model_listed: Some(true),
+        http_status: Some(200),
+        elapsed_ms: SafeU64::from_u32(185),
+        reason: None,
+        verified_until_ms: Some(verified_until),
+    })?;
+    let _ = roundtrip(&ServiceChangedEvent {
+        kind: ServiceChangeKind::ImageGenerationChanged,
+        service_id,
+        rev: SafeU64::from_u32(3),
+        service: None,
+        timestamp_ms: ts,
+    })?;
+
+    let ts = export_typescript()?;
+    for symbol in [
+        "export type AttachmentToken = string;",
+        "export type AttachmentPurpose =",
+        "export type AttachmentKind =",
+        "export type ReplyTarget =",
+        "export type SessionPermissionMode =",
+        "export type ToolApprovalId = string;",
+        "export type ToolApprovalResolution =",
+        "export type ToolReceiptPayload =",
+        "export type ContextBreakdown =",
+        "export type AvatarTarget =",
+        "export type AvatarCrop =",
+        "export type AvatarSpec =",
+        "export type ModelRoute =",
+        "export type UpdateCheckCadence =",
+        "export type AppSettings =",
+        "export type AppSettingsPatch =",
+        "export type McpServerTransportSpec =",
+    ] {
+        assert!(
+            ts.contains(symbol),
+            "generated TypeScript bindings missing expected symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn w32a_media_chunks_32kib_wire_budget() -> TestResult {
+    assert_eq!(MAX_MEDIA_CHUNK_BYTES, 32_768);
+    let expected_b64_len = (MAX_MEDIA_CHUNK_BYTES as usize).div_ceil(3) * 4;
+    assert_eq!(expected_b64_len, 43_692);
+
+    let mut full_chunk_b64 = "A".repeat(expected_b64_len - 1);
+    full_chunk_b64.push('=');
+    assert_eq!(full_chunk_b64.len(), expected_b64_len);
+
+    let max_bytes = SafeU64::new(MAX_MEDIA_CHUNK_BYTES)?;
+    let total_bytes = SafeU64::new(196_608)?;
+    let digest = Sha256Hex::new("d".repeat(64));
+
+    // 1. 32 KiB AvatarChunk frame size <= 52 KiB < 65,536 B
+    let avatar_chunk_frame = ServerFrame::QueryResult {
+        request_id: RequestId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e91"),
+        result: QueryResponse::AvatarChunk {
+            avatar_hash: digest.clone(),
+            mime_type: "image/webp".to_owned(),
+            total_bytes,
+            offset: SafeU64::ZERO,
+            data_base64: full_chunk_b64.clone(),
+            next_offset: Some(max_bytes),
+            done: false,
+        },
+    };
+    let avatar_json = roundtrip(&avatar_chunk_frame)?;
+    let _ = writeln!(
+        std::io::stdout(),
+        "[hex-protocol] 32 KiB AvatarChunk ServerFrame JSON = {} B (budget <= 53248 B < 65536 B)",
+        avatar_json.len()
+    );
+    assert!(avatar_json.len() <= 52 * 1024);
+    assert!(avatar_json.len() < 65_536);
+
+    // 2. 32 KiB AttachmentPreviewChunk frame size <= 52 KiB < 65,536 B
+    let preview_chunk_frame = ServerFrame::QueryResult {
+        request_id: RequestId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e92"),
+        result: QueryResponse::AttachmentPreviewChunk {
+            preview_hash: digest,
+            mime_type: "image/png".to_owned(),
+            total_bytes,
+            offset: SafeU64::ZERO,
+            data_base64: full_chunk_b64,
+            next_offset: Some(max_bytes),
+            done: false,
+        },
+    };
+    let preview_json = roundtrip(&preview_chunk_frame)?;
+    let _ = writeln!(
+        std::io::stdout(),
+        "[hex-protocol] 32 KiB AttachmentPreviewChunk ServerFrame JSON = {} B (budget <= 53248 B < 65536 B)",
+        preview_json.len()
+    );
+    assert!(preview_json.len() <= 52 * 1024);
+    assert!(preview_json.len() < 65_536);
 
     Ok(())
 }

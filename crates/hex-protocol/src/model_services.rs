@@ -59,7 +59,7 @@ pub enum ServiceKeyState {
     LocalNoKey,
 }
 
-/// Last observed read-only probe outcome for a model service.
+/// Last observed read-only or minimal-generation probe outcome for a model service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServiceTestState {
@@ -69,11 +69,25 @@ pub enum ServiceTestState {
         latency_ms: SafeU64,
         model_count: u32,
     },
+    /// Confirmed via `ServiceTestMode::MinimalGeneration` (`W3-REMOTE-MINIMAL-VERIFY`).
+    Verified {
+        checked_at_ms: SafeU64,
+        latency_ms: SafeU64,
+        model_id: String,
+        verified_until_ms: SafeU64,
+    },
     Failed {
         checked_at_ms: SafeU64,
         code: ErrorCode,
         summary: String,
     },
+}
+
+/// Explicit `(service_id, model_id)` binding for a dedicated model slot (e.g. AI image generation).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub struct ModelRoute {
+    pub service_id: ServiceId,
+    pub model_id: String,
 }
 
 /// Non-authoritative read model for a configured direct model service instance.
@@ -93,6 +107,8 @@ pub struct ServiceView {
     pub test_state: ServiceTestState,
     pub model_count: u32,
     pub is_background_utility: bool,
+    #[serde(default)]
+    pub is_image_generation: bool,
 }
 
 /// Non-secret draft parameters submitted to `PrepareService` for endpoint normalization and preview.
@@ -147,6 +163,9 @@ pub struct ServiceProbeResult {
     pub http_status: Option<u16>,
     pub elapsed_ms: SafeU64,
     pub reason: Option<String>,
+    /// Verification freshness deadline populated when `ServiceTestMode::MinimalGeneration` succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_until_ms: Option<SafeU64>,
 }
 
 /// Paginated model catalog page returned by `FetchServiceModels`.
@@ -167,6 +186,7 @@ pub enum ServiceChangeKind {
     Deleted,
     Tested,
     BackgroundUtilityChanged,
+    ImageGenerationChanged,
 }
 
 /// Stream notification emitted whenever a configured model service mutates.

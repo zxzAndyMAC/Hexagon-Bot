@@ -214,6 +214,9 @@ pub(super) fn usage(db: &Connection, id: &SessionId) -> Result<ContextUsage> {
     Ok(ContextUsage {
         used_tokens: safe(chars.div_ceil(4))?,
         window_tokens: safe(128000)?,
+        breakdown: None,
+        auto_compact_threshold_pct: None,
+        working_budget_tokens: None,
     })
 }
 
@@ -252,7 +255,10 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
 pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     k.gate.local_generation(s)?;
     let result = match c {
-        C::CompactSessionContext { session_id } => k.store.db.write(move |db| {
+        C::CompactSessionContext {
+            session_id,
+            focus_hint: _,
+        } => k.store.db.write(move |db| {
             let session = idle(db, &session_id)?;
             let before = usage(db, &session_id)?;
             db.execute(

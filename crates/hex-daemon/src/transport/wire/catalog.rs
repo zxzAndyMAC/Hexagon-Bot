@@ -123,6 +123,7 @@ pub(super) fn save_bot(
                 .map_or_else(Vec::new, |b| b.capability_overrides.clone())
         }),
         estimated_mcp_context_tokens: old.as_ref().map_or(0, |b| b.estimated_mcp_context_tokens),
+        avatar: old.as_ref().and_then(|b| b.avatar.clone()),
         look_around: settings
             .look_around
             .unwrap_or_else(|| old.map_or_else(LookAroundConfig::default, |b| b.look_around)),
@@ -217,8 +218,9 @@ pub(super) fn save_group(
         color_token,
         member_bot_ids,
         policy,
-        created_at_ms: old.map_or(ts, |g| g.created_at_ms),
+        created_at_ms: old.as_ref().map_or(ts, |g| g.created_at_ms),
         updated_at_ms: ts,
+        avatar: old.and_then(|g| g.avatar),
     };
     group.save(db)?;
     Ok(group)

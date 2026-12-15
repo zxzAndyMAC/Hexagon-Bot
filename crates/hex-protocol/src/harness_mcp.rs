@@ -18,11 +18,12 @@ use crate::primitives::{
 
 /// D2 four-tier progressive autonomy level aligned with `hex_core::AutonomyLevel`.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Type,
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Type,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum AutonomyTier {
     L0,
+    #[default]
     L1,
     L2,
     L3,
@@ -211,4 +212,24 @@ pub struct SkillBindingSummary {
     pub content_digest: Sha256Hex,
     pub enabled: bool,
     pub credential_ref: Option<SecretRefDescriptor>,
+}
+
+/// Non-secret transport specification submitted when registering a new MCP server slot.
+///
+/// Security boundary: NEVER carries plaintext environment secret values or credentials;
+/// sensitive bindings MUST be declared via [`SecretRefDescriptor`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpServerTransportSpec {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        /// Non-secret environment variable keys forwarded or declared alongside `secret_refs`.
+        #[serde(default)]
+        env_keys: Vec<String>,
+    },
+    StreamableHttp {
+        endpoint_url: String,
+    },
 }

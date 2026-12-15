@@ -21,6 +21,7 @@ async fn logged_turn(s: &Sample, bot_id: &BotId, workspace: WorkspaceScope) -> T
             },
             workspace: workspace.clone(),
             title: None,
+            is_instant: false,
         })
         .await?
     else {

@@ -162,6 +162,7 @@ async fn enrollment_requires_private_deposit_before_public_ack_and_burns_on_fail
                         test_state: ServiceTestState::Untested,
                         model_count: 0,
                         is_background_utility: false,
+                        is_image_generation: false,
                     },
                 },
             };

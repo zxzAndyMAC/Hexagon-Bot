@@ -302,6 +302,7 @@ impl Peer {
             target,
             workspace: WorkspaceScope::Unbound,
             title: Some("Demo".into()),
+            is_instant: false,
         })?
         else {
             return Err("session".into());
@@ -392,7 +393,7 @@ fn logical_workspace_history_uses_common_dir_without_directory_authority() -> Te
     let b = c.bind(&project(&h)?)?;
     let id = c.direct()?;
     assert!(
-        matches!(c.query(Q::ListSessions{search:Some("demo".into()),limit:Some(1)})?,R::SessionList{sessions} if sessions[0].session_id==id)
+        matches!(c.query(Q::ListSessions{search:Some("demo".into()),limit:Some(1),include_archived:false})?,R::SessionList{sessions} if sessions[0].session_id==id)
     );
     let mut bad = a.clone();
     if let WorkspaceScope::GitRepo {
@@ -712,6 +713,8 @@ fn send_text(id: &SessionId, text: &str) -> C {
         override_backend_id: None,
         override_model_id: None,
         reply_to: None,
+        attachment_tokens: vec![],
+        reply_target: None,
     }
 }
 impl Peer {
@@ -951,6 +954,7 @@ fn scoped_diagnostics_hot_switch_export_and_free() -> Test {
     c.query(Q::ListSessions {
         search: Some("OAuth sk-DO-NOT-LOG".into()),
         limit: None,
+        include_archived: false,
     })?;
     let events = p.turn("trace", 1)?;
     let trace = events

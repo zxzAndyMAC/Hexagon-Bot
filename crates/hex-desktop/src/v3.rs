@@ -215,7 +215,7 @@ pub fn valid_command(c: &C) -> bool {
             session_id,
             turn_id,
         } => id(session_id.as_str()) && id(turn_id.as_str()),
-        C::CompactSessionContext { session_id } => id(session_id.as_str()),
+        C::CompactSessionContext { session_id, .. } => id(session_id.as_str()),
         _ => true,
     }
 }
@@ -341,7 +341,8 @@ pub fn query(q: &Q, s: &S) -> bool {
                         e.bot_id.as_ref().is_none_or(|b| b == &s.bot_id)
                             && e.workspace_scope_id == s.workspace_scope_id
                     }
-                    NeedsYouDetail::RecoveryCheckpoint { .. } => true,
+                    NeedsYouDetail::RecoveryCheckpoint { .. }
+                    | NeedsYouDetail::ToolApproval { .. } => true,
                 }
         }),
         (
@@ -650,7 +651,7 @@ pub fn command(c: &C, a: &A) -> bool {
             },
         ) => session_id == s && turn_id == t && reverted_files.iter().all(|f| relative(f)),
         (
-            C::CompactSessionContext { session_id },
+            C::CompactSessionContext { session_id, .. },
             A::SessionContextCompacted { session_id: s, .. },
         ) => session_id == s,
         (

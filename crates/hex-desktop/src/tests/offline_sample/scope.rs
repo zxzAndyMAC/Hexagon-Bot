@@ -200,6 +200,7 @@ async fn managed_extended_probe_and_session_switch() -> Test {
             title: None,
             target: SessionTarget::DirectBot { bot_id },
             workspace: a,
+            is_instant: false,
         })
         .await?
     else {
