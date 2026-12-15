@@ -194,7 +194,7 @@ pub(super) fn save_group(
     let n = member_bot_ids.len();
     valid(
         (1..=32).contains(&n)
-            && policy.max_bot_hops > 0
+            && (1..=3).contains(&policy.max_bot_hops)
             && member_bot_ids.iter().collect::<HashSet<_>>().len() == n,
     )?;
     match &policy.routing_mode {
@@ -206,12 +206,16 @@ pub(super) fn save_group(
         Bot::get(db, b)?;
     }
     let old = id.as_ref().map(|i| Group::get(db, i)).transpose()?;
-    if let Some(i) = &id {
-        require(!SessionSummary::all(db)?.iter().any(|s| {
-            s.is_running && matches!(&s.target,SessionTarget::GroupChat{group_id} if group_id==i)
-        }))?;
-    }
+    let sessions = match &old {
+        Some(previous) => idle_group_sessions(db, &previous.group_id)?,
+        None => Vec::new(),
+    };
     let ts = now()?;
+    if let Some(old) = &old
+        && old.display_name != display_name
+    {
+        sessions::rename_group(db, &old.group_id, &display_name)?;
+    }
     let group = Group {
         group_id: id.unwrap_or_else(|| GroupId::new(fresh())),
         display_name,
@@ -220,11 +224,32 @@ pub(super) fn save_group(
         policy,
         created_at_ms: old.as_ref().map_or(ts, |g| g.created_at_ms),
         updated_at_ms: ts,
-        avatar: old.and_then(|g| g.avatar),
+        avatar: old.as_ref().and_then(|g| g.avatar.clone()),
     };
     group.save(db)?;
+    if let Some(previous) = old {
+        let mut removed = previous.member_bot_ids;
+        removed.retain(|id| !group.member_bot_ids.contains(id));
+        if !removed.is_empty() && !sessions.is_empty() {
+            w3_bots::members_removed(db, &sessions, &removed)?;
+        }
+    }
     Ok(group)
 }
+
+fn idle_group_sessions(db: &Connection, id: &GroupId) -> Result<Vec<SessionId>> {
+    let mut ids = Vec::new();
+    for s in SessionSummary::all(db)? {
+        if let SessionTarget::GroupChat { group_id } = &s.target
+            && group_id == id
+        {
+            require(!s.is_running)?;
+            ids.push(s.session_id);
+        }
+    }
+    Ok(ids)
+}
+
 pub(super) fn command(db: &Connection, c: C) -> Result<A> {
     Ok(match c {
         C::UpsertBot {
@@ -314,6 +339,7 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
             require(bot.soul.soul_rev == expected_soul_rev)?;
             bot.soul = soul(markdown, Some(&bot.soul))?;
             bot.updated_at_ms = bot.soul.updated_at_ms;
+            turns::approval::bot_changed(db, &bot_id)?;
             bot.save(db)?;
             A::BotSoulUpdated {
                 bot_id,

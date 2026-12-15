@@ -136,3 +136,57 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
         _ => sessions::command(db, c),
     }
 }
+
+// QueryMemories already orders pinned entries first, then the newest. Keep that
+// representative and tombstone only exact duplicates within its original lane.
+pub(super) fn dedupe(
+    db: &Connection,
+    workspace: Option<WorkspaceScopeId>,
+    bot: Option<BotId>,
+    dry_run: bool,
+) -> Result<A> {
+    let mut scopes = Vec::new();
+    if let Some(scope_id) = workspace {
+        scopes.push(MemoryScope::Workspace { scope_id });
+    }
+    if let Some(bot_id) = bot {
+        scopes.push(MemoryScope::BotExperience { bot_id });
+    }
+    for scope in &scopes {
+        allowed(db, scope)?;
+    }
+    let R::MemoryList { entries } = query(
+        db,
+        Q::QueryMemories {
+            scope: None,
+            search: None,
+            include_tombstoned: false,
+        },
+    )?
+    else {
+        return Err(Error::Invalid);
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut removed_count = 0u32;
+    for entry in entries {
+        if !scopes.is_empty() && !scopes.contains(&entry.scope) {
+            continue;
+        }
+        if !seen.insert((entry.scope, entry.kind, entry.content)) {
+            if !dry_run {
+                command(
+                    db,
+                    C::DeleteMemory {
+                        memory_id: entry.memory_id,
+                    },
+                )?;
+            }
+            removed_count = removed_count.checked_add(1).ok_or(Error::Exhausted)?;
+        }
+    }
+    Ok(A::MemoriesDeduped {
+        removed_count,
+        merged_count: 0,
+        dry_run,
+    })
+}

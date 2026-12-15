@@ -336,7 +336,7 @@ impl Sub {
                 None,
                 k.store
                     .db
-                    .call(|db| ServiceChangedEvent::all(db))?
+                    .call(services::events)?
                     .into_iter()
                     .map(|event| StreamPayload::ServiceChanged { event })
                     .collect(),

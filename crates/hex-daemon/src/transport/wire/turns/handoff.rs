@@ -1,60 +1,6 @@
 use super::*;
-struct WaveId(core::UuidV7);
-impl core::IdGen for WaveId {
-    fn next_uuid_v7(&mut self) -> core::UuidV7 {
-        self.0
-    }
-}
-pub(in crate::transport::wire) fn route(
-    db: &Connection,
-    target: &SessionTarget,
-    mentions: &[BotId],
-) -> Result<Vec<BotId>> {
-    let group_id = match target {
-        SessionTarget::DirectBot { bot_id } => {
-            valid(mentions.iter().all(|m| m == bot_id))?;
-            return Ok(vec![bot_id.clone()]);
-        }
-        SessionTarget::GroupChat { group_id } => group_id,
-    };
-    let group = Group::get(db, group_id)?;
-    valid(mentions.iter().all(|m| group.member_bot_ids.contains(m)))?;
-    let (routing_mode, max) = match group.policy.routing_mode {
-        GroupRoutingMode::SmartRoute { max_active_bots } => {
-            (core::RoutingMode::SmartRoute, max_active_bots as usize)
-        }
-        GroupRoutingMode::LeadBot { lead_bot_id } => {
-            (core::RoutingMode::LeadBot(parse(lead_bot_id.as_str())?), 32)
-        }
-        GroupRoutingMode::MentionOnly => (core::RoutingMode::MentionOnly, 32),
-    };
-    let ids = |v: &[BotId]| {
-        v.iter()
-            .map(|id| parse::<core::BotId>(id.as_str()))
-            .collect::<Result<Vec<_>>>()
-    };
-    let g = core::Group::new(
-        parse(group_id.as_str())?,
-        group.display_name,
-        ids(&group.member_bot_ids)?,
-        core::GroupPolicy {
-            routing_mode,
-            max_bot_hops: group.policy.max_bot_hops,
-        },
-    );
-    let wave = core::UserWave::start(&g, &mut WaveId(parse(&fresh())?));
-    let core::RouteDecision::Dispatch { recipients, .. } =
-        wave.route_user_message(&g, &ids(mentions)?, g.members())
-    else {
-        return Err(Error::Invalid);
-    };
-    Ok(recipients
-        .into_iter()
-        .take(max)
-        .map(|b| BotId::new(b.to_string()))
-        .collect())
-}
-pub(super) fn workspace(w: &WorkspaceScope) -> Result<core::WorkspaceScope> {
+pub(in crate::transport::wire) use context::routing::members_for as route;
+pub(in crate::transport::wire) fn workspace(w: &WorkspaceScope) -> Result<core::WorkspaceScope> {
     let id = |h: &Sha256Hex| parse(h.as_str()).map(core::WorkspaceScopeId::from_digest);
     Ok(match w {
         WorkspaceScope::Unbound => core::WorkspaceScope::Unbound,
@@ -70,7 +16,7 @@ pub(super) fn workspace(w: &WorkspaceScope) -> Result<core::WorkspaceScope> {
         },
     })
 }
-pub(super) fn context(
+pub(in crate::transport::wire) fn context(
     db: &Connection,
     s: &SessionSummary,
     bot: &Bot,
@@ -100,6 +46,27 @@ pub(super) fn context(
         memory_snippets: selected.into_iter().take(16).map(|m| m.2).collect(),
     })
 }
+pub(in crate::transport::wire) fn instruction(
+    db: &Connection,
+    s: &SessionSummary,
+) -> Result<&'static str> {
+    Ok(match approval::effective(db, s)? {
+        AutonomyTier::L0 => "ReadOnlyPlan. Only read-only probes and planning are allowed.",
+        AutonomyTier::L1 => {
+            "ControlledApproval. Request approval for writes, commands and external effects."
+        }
+        AutonomyTier::L2 => {
+            "WorkspaceAuto. Host-authorized workspace writes only. \
+             Request approval for commands and external effects."
+        }
+        AutonomyTier::L3 => {
+            "FullAutonomy. Only host-authorized writes and commands. \
+             External effects require approval. Destructive actions, push and setup hooks \
+             require human approval."
+        }
+    })
+}
+
 // The core capsule deliberately has no wire serialization. Persist its
 // variable inputs under a versioned schema and seal the entire transfer,
 // including the target identity, separately from the import receipt.
@@ -120,7 +87,7 @@ struct Transfer {
     receipt: Option<ToolReceiptSummary>,
 }
 impl Transfer {
-    fn capsule(&self) -> Result<core::HandoffCapsule> {
+    fn capsule(&self, db: &Connection) -> Result<core::HandoffCapsule> {
         let t = &self.trace;
         let bot_id = parse(t.bot_id.as_str())?;
         let mut receipts = vec![];
@@ -132,56 +99,55 @@ impl Transfer {
                 result_digest: core::sha256(r.summary.as_bytes()),
             });
         }
-        let capsule = core::HandoffCapsule::build_sanitized_cross_engine(
-            core::StructuredHandoffRequest {
-                capsule_id: parse(&self.id)?,
-                session_id: parse(t.session_id.as_str())?,
-                group_id: self
-                    .group
-                    .as_ref()
-                    .map(|id| parse(id.as_str()))
-                    .transpose()?,
-                bot_id,
-                turn_id: parse(t.turn_id.as_str())?,
-                source_epoch: core::ExecutionEpoch::new(t.from_attempt_epoch.get()),
-                high_watermark: core::Seq::new(self.through.get()),
-                policy_revision: core::Revision::initial(),
-                summary: core::StructuredHandoffSummary {
-                    goal: self.goal.clone(),
-                    constraints: vec!["Read only".into()],
-                    open_questions: vec![],
-                    change_summary: vec![],
-                },
-                reply_slot: "assistant".into(),
-                workspace_snapshot: core::WorkspaceSnapshot {
-                    scope: workspace(&self.workspace)?,
-                    git_branch: None,
-                    git_head: None,
-                    dirty_files: vec![],
-                },
-                contains_unverified_reasoning: false,
-                max_budget_tokens: Some(128000),
-                completed_tool_receipts: receipts,
-                pending_effects: vec![],
-                timeline_digest: if self.history.is_empty() {
-                    format!("Through entry {}", self.through)
-                } else {
-                    self.history.clone()
-                },
-                identity_header: core::CapsuleIdentityHeader {
-                    bot_id,
-                    soul_rev: core::SoulRev::new(self.soul_rev),
-                    soul_markdown: self.soul.clone(),
-                    memory_snippets: self.memory.clone(),
-                },
-                payload_bytes: vec![],
+        context::seal(core::StructuredHandoffRequest {
+            capsule_id: parse(&self.id)?,
+            session_id: parse(t.session_id.as_str())?,
+            group_id: self
+                .group
+                .as_ref()
+                .map(|id| parse(id.as_str()))
+                .transpose()?,
+            bot_id,
+            turn_id: parse(t.turn_id.as_str())?,
+            source_epoch: core::ExecutionEpoch::new(t.from_attempt_epoch.get()),
+            high_watermark: core::Seq::new(self.through.get()),
+            policy_revision: core::Revision::initial(),
+            summary: core::StructuredHandoffSummary {
+                goal: self.goal.clone(),
+                constraints: vec![
+                    instruction(db, &SessionSummary::get(db, &t.session_id)?)?.into(),
+                ],
+                open_questions: vec![],
+                change_summary: vec![],
             },
-            &core::SecretRedactor::new(),
-        )
-        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
-        core::verify_capsule(Some(&capsule), &core::SecretRedactor::new())
-            .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
-        Ok(capsule)
+            reply_slot: "assistant".into(),
+            workspace_snapshot: core::WorkspaceSnapshot {
+                scope: workspace(&self.workspace)?,
+                git_branch: None,
+                git_head: None,
+                dirty_files: vec![],
+            },
+            contains_unverified_reasoning: false,
+            max_budget_tokens: Some(context::input_budget(
+                db,
+                t.to_backend_id.as_ref().ok_or(Error::Invalid)?,
+                t.to_model_id.as_deref().ok_or(Error::Invalid)?,
+            )?),
+            completed_tool_receipts: receipts,
+            pending_effects: vec![],
+            timeline_digest: if self.history.is_empty() {
+                format!("Through entry {}", self.through)
+            } else {
+                self.history.clone()
+            },
+            identity_header: core::CapsuleIdentityHeader {
+                bot_id,
+                soul_rev: core::SoulRev::new(self.soul_rev),
+                soul_markdown: self.soul.clone(),
+                memory_snippets: self.memory.clone(),
+            },
+            payload_bytes: vec![],
+        })
     }
 }
 #[derive(Clone)]
@@ -306,7 +272,7 @@ impl Lane {
         require(persisted.summary == self.active.summary && persisted.session_id == s.session_id)?;
         let target = self.state.chain().slot(*slot_index).ok_or(Error::Invalid)?;
         let history = if self.online {
-            history(db, self)?.1
+            context::history(db, &s, &self.active.summary.bot_id)?
         } else {
             String::new()
         };
@@ -348,7 +314,7 @@ impl Lane {
             memory: self.identity.memory_snippets.clone(),
             receipt: self.receipt.clone(),
         };
-        let sealed = transfer.capsule()?;
+        let sealed = transfer.capsule(db)?;
         let body = json(&transfer)?;
         let seal = core::sha256(body.as_bytes());
         db.execute(
@@ -436,7 +402,7 @@ impl Lane {
         )?;
         require(core::sha256(body.as_bytes()) == pending.seal)?;
         let transfer: Transfer = decode(body)?;
-        let capsule = transfer.capsule()?;
+        let capsule = transfer.capsule(db)?;
         let t = &self.active.summary;
         require(
             transfer.id == pending.id
@@ -496,50 +462,11 @@ impl Lane {
 
 // Each HTTP request is stateless. Rebuild only this bot's committed exchanges,
 // excluding raw reasoning, receipts and messages addressed to another member.
-pub(super) fn history(db: &Connection, lane: &Lane) -> Result<(u64, String)> {
-    let a = &lane.active;
-    visible_history(db, &a.session_id, &a.summary.bot_id)
-}
 pub(super) fn visible_history(
     db: &Connection,
     session: &SessionId,
     bot: &BotId,
 ) -> Result<(u64, String)> {
     let s = SessionSummary::get(db, session)?;
-    let mut q = db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC")?;
-    let mut lines = vec![];
-    let mut bytes = 0;
-    let mut own = false;
-    let through = w3_work::through(db, session)?;
-    for row in q.query_map([session.as_str()], |r| r.get(0))? {
-        let entry: TimelineEntry = decode(row?)?;
-        let text = match entry.kind {
-            TimelineEntryKind::AssistantMessage { bot_id, text, .. } if &bot_id == bot => {
-                own = true;
-                format!("assistant {text}")
-            }
-            TimelineEntryKind::UserMessage { text, mentions, .. }
-                if own && (mentions.is_empty() || mentions.contains(bot)) =>
-            {
-                own = false;
-                format!("user {text}")
-            }
-            TimelineEntryKind::WorkspaceChanged { .. } => break,
-            _ => continue,
-        };
-        let text = if entry.seq.get() <= through {
-            w3_work::summary(&text)
-        } else {
-            text
-        };
-        bytes += text.len() + 1;
-        // Do not acknowledge a prefix when any visible exchange would be
-        // missing. Reserve space for identity, goal and transport framing.
-        if bytes > 96 * 1024 {
-            return Err(Error::Exhausted);
-        }
-        lines.push(text);
-    }
-    lines.reverse();
-    Ok((s.last_seq.get(), lines.join("\n")))
+    Ok((s.last_seq.get(), context::history(db, &s, bot)?))
 }

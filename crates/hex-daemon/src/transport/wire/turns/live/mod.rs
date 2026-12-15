@@ -12,11 +12,17 @@ use hex_agent::{
 use hex_telemetry::{timing::Generation, usage::UsageProjector};
 use std::collections::VecDeque;
 use uuid::Uuid;
+mod background;
+use background::background_host;
+pub(in crate::transport::wire) use background::generate;
 mod grant;
 mod manual;
+mod observed;
 mod port;
 mod project;
 mod tool;
+#[path = "../../context/utility.rs"]
+pub(in crate::transport::wire) mod utility;
 
 #[derive(Clone)]
 pub(in crate::transport::wire) struct Runtime {
@@ -88,7 +94,7 @@ impl Workers {
         rt.changes.notify();
         ack.ok_or(Error::OutcomeUnknown)
     }
-    pub(super) fn start(&mut self, rt: Runtime, lane: Lane) {
+    pub(super) fn start(&mut self, rt: Runtime, lane: Lane, relay: Relay) {
         let id = lane.active.turn_id.clone();
         let token = Control::default();
         let stop = token.clone();
@@ -100,20 +106,38 @@ impl Workers {
             .name("live-turn".into())
             .spawn(move || {
                 let mut host = Host::new(worker.clone(), initial, stop);
-                if host.execute().is_err() {
-                    worker.fail(host.lane)
+                if let Err(error) = host.execute() {
+                    let code = match error {
+                        Error::Rpc(ErrorCode::ContextOverflow) => ErrorCode::ContextOverflow,
+                        _ => ErrorCode::BackendUnavailable,
+                    };
+                    worker.fail(host.lane, code)
+                } else if let Some(next) = host.lane.next.take() {
+                    if next.check_relay(&worker.store).is_ok()
+                        && let Some(sender) = relay.upgrade()
+                    {
+                        if let Err(
+                            mpsc::TrySendError::Full(Job::Relay(lane))
+                            | mpsc::TrySendError::Disconnected(Job::Relay(lane)),
+                        ) = sender.try_send(Job::Relay(next))
+                        {
+                            worker.fail(*lane, ErrorCode::BackendUnavailable);
+                        }
+                    } else {
+                        worker.fail(*next, ErrorCode::BackendUnavailable);
+                    }
                 }
             });
         match result {
             Ok(handle) => {
                 self.0.insert(id, (token, handle));
             }
-            Err(_) => rt.fail(lane),
+            Err(_) => rt.fail(lane, ErrorCode::BackendUnavailable),
         }
     }
 }
 impl Runtime {
-    fn fail(&self, mut lane: Lane) {
+    fn fail(&self, mut lane: Lane, code: ErrorCode) {
         let _ = self.store.db.write(move |db| {
             let saved = Active::get(db, &lane.active.turn_id)?;
             require(saved.summary.state != TurnState::PausedUnknownSideEffect)?;
@@ -127,10 +151,21 @@ impl Runtime {
             if lane.active.preserve_terminal(db)? {
                 return Ok(());
             }
-            lane.failed(db, ErrorCode::BackendUnavailable)
+            lane.failed(
+                db,
+                if lane.halted {
+                    ErrorCode::QuotaExhausted
+                } else {
+                    code
+                },
+            )
         });
         self.changes.notify();
     }
+}
+enum NativeDirectory {
+    Bound(input::CheckedRoot),
+    Private(tempfile::TempDir),
 }
 struct Host {
     rt: Runtime,
@@ -152,9 +187,12 @@ struct Host {
     reasoning: String,
     meter: Generation,
     projector: UsageProjector,
-    cwd: Option<tempfile::TempDir>,
+    cwd: Option<NativeDirectory>,
+    images: Option<port::StagedImages>,
     counts: core::TokenCounts,
     completed: bool,
+    price: Option<hex_telemetry::ModelPriceEntry>,
+    actual: Option<u64>,
     imported: Option<core::HandoffCapsule>,
 }
 struct Entropy([u8; 32]);
@@ -163,7 +201,7 @@ impl core::Entropy for Entropy {
         dest.copy_from_slice(&self.0)
     }
 }
-fn uid() -> core::UuidV7 {
+pub(super) fn uid() -> core::UuidV7 {
     core::UuidV7::try_from_bytes(*Uuid::now_v7().as_bytes()).unwrap_or_else(|_| unreachable!())
 }
 impl Host {
@@ -177,6 +215,7 @@ impl Host {
         let (issuer, verifier) = core::PlatformHandlePair::bootstrap(&mut seed);
         Self {
             cwd: None,
+            images: None,
             rt,
             lane,
             control,
@@ -198,6 +237,8 @@ impl Host {
             projector: Default::default(),
             counts: Default::default(),
             completed: false,
+            price: None,
+            actual: None,
             imported: None,
         }
     }
@@ -216,14 +257,17 @@ impl Host {
                 require(self.completed)?;
                 return self.complete();
             }
-            require(self.output.is_empty() && self.lane.receipt.is_none())?;
+            require(self.output.is_empty() && !self.lane.has_tool())?;
             self.token = self.control.renew()?;
             self.cwd = None;
+            self.images = None;
             self.bound = None;
             self.queue.clear();
             self.run = uid();
             self.request_id = core::RequestId::from_uuid(uid());
             self.dispatched = false;
+            self.price = None;
+            self.actual = None;
             self.secret = Default::default();
             self.reasoning.clear();
             self.counts = Default::default();
@@ -269,41 +313,29 @@ impl Host {
         }
     }
     fn prompt(&self, kind: Option<DraftKind>) -> Result<core::HandoffCapsule> {
-        let state = &self.lane.state;
-        let (through, timeline_digest) = if kind.is_none() {
-            let lane = self.lane.clone();
-            self.rt
-                .store
-                .db
-                .call(move |db| handoff::history(db, &lane))?
+        let (through, timeline_digest, instruction) = if let Some(kind) = kind {
+            (0, String::new(), kind.instruction())
+        } else if self.lane.utility.is_some() {
+            (0, String::new(), "No tools or file access.")
         } else {
-            (0, String::new())
+            let a = self.lane.active.clone();
+            self.rt.store.db.call(move |db| {
+                let s = SessionSummary::get(db, &a.session_id)?;
+                Ok((
+                    s.last_seq.get(),
+                    context::history(db, &s, &a.summary.bot_id)?,
+                    handoff::instruction(db, &s)?,
+                ))
+            })?
         };
-        Ok(core::HandoffCapsule::build(core::HandoffCapsuleInput {
-            capsule_id: core::CapsuleId::from_uuid(uid()),
-            session_id: state.session_id(),
-            bot_id: state.bot_id(),
-            turn_id: state.turn_id(),
-            source_epoch: state.epoch(),
-            group_id: None,
-            high_watermark: core::Seq::new(through),
-            policy_revision: core::Revision::initial(),
-            goal: self.lane.text.clone(),
-            constraints: vec![kind.map_or("Read only", DraftKind::instruction).into()],
-            reply_slot: "assistant".into(),
-            workspace_snapshot: core::WorkspaceSnapshot {
-                scope: core::WorkspaceScope::Unbound,
-                git_branch: None,
-                git_head: None,
-                dirty_files: vec![],
-            },
-            decisions: vec![],
-            completed_tool_receipts: vec![],
-            pending_effects: vec![],
-            timeline_digest,
-            identity_header: self.lane.identity.clone(),
-            payload_bytes: vec![],
-        }))
+        Ok(self.lane.prompt(through, timeline_digest, instruction))
+    }
+    fn max_tokens(&self) -> Result<u32> {
+        let t = self.lane.active.summary.clone();
+        self.rt
+            .store
+            .db
+            .call(move |db| context::reserve(db, &t.backend_id, &t.model_id))
     }
     fn prepare(
         &mut self,
@@ -316,6 +348,9 @@ impl Host {
             .providers
             .route(&self.lane.active.summary.backend_id)
             .ok_or(Error::Denied)?;
+        self.lane.resources.check(&self.rt.providers, &route.id)?;
+        let regular = self.lane.draft.is_none() && self.lane.utility.is_none();
+        let mut declarations = 0;
         let (driver, transport): (Box<dyn agent::AgentDriver>, _) = match route.native() {
             Some(crate::platform::Agent::Codex) => (
                 Box::new(agent::CliBackend(agent::CliVersion::CodexExecV1)),
@@ -329,29 +364,35 @@ impl Host {
                 core::BackendTransport::Acp,
             ),
             Some(_) => return Err(Error::Denied),
-            None => (
-                Box::new(agent::DirectLlmBackend {
-                    api: route.api,
-                    model: route.model.clone(),
-                    max_tokens: 2048,
-                    tools: if self.lane.draft.is_some() {
-                        vec![]
-                    } else {
-                        vec![
-                            agent::ToolDefinition {
-                                name: "count".into(),
-                                schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-                            },
-                            tool::question_tool(),
-                        ]
-                    },
-                }),
-                core::BackendTransport::DirectLlm,
-            ),
+            None => {
+                let driver = direct(&route, self.max_tokens()?, regular);
+                declarations = context::declarations(&driver)?;
+                (Box::new(driver), core::BackendTransport::DirectLlm)
+            }
         };
+        if regular {
+            let a = self.lane.active.clone();
+            let attached = !self.lane.resources.items.is_empty();
+            let bytes = self.lane.rendered_len(&prompt, &self.redactor)?;
+            self.rt.store.db.call(move |db| {
+                context::check_rendered(
+                    db,
+                    &a.session_id,
+                    &a.summary,
+                    bytes,
+                    attached,
+                    Some(declarations),
+                )
+            })?;
+        }
         let native = route.native().is_some();
         if native {
-            self.cwd = Some(tempfile::tempdir()?);
+            self.cwd = Some(if let Some(root) = &self.lane.resources.root {
+                NativeDirectory::Bound(root.prepare(&self.rt.store, &self.lane.active.session_id)?)
+            } else {
+                NativeDirectory::Private(tempfile::tempdir()?)
+            });
+            self.stage_images()?;
         }
         let host = core::ExecutionHostId::local_host();
         let fence = agent::TurnDispatch {
@@ -367,15 +408,19 @@ impl Host {
             attempt: parse(&self.lane.attempt)?,
             membership_revision: core::MemberVersion::initial(),
         };
+        let slot = state.chain().slot(fence.slot).ok_or(Error::Stale)?;
         let mut backend = agent::AgentBackend::new(
             fence.backend_id,
             host.clone(),
             "Approved provider",
             transport,
-            core::CapabilityMask::STREAMING,
+            slot.capabilities,
             driver.mode(),
-            128000,
+            slot.context_window_tokens,
         );
+        self.rt
+            .ledger
+            .refresh_subscription(route.pool.parse().map_err(|_| Error::Invalid)?)?;
         let (auth, mut ready, protocol) = route.readiness()?;
         if route.local_service() {
             // This stateless transport is authorized for this reservation only.
@@ -427,6 +472,17 @@ impl Host {
             native,
         })
     }
+    fn refund_unsent(&self, native: bool, observed: &Observation) -> Result<()> {
+        if self.dispatched && !native && !observed.submitted {
+            let request = self.request_id.to_string();
+            self.rt
+                .store
+                .db
+                .write(move |db| spend::settle(db, &request, Some(0)))?;
+            self.rt.changes.notify();
+        }
+        Ok(())
+    }
     fn request(
         &mut self,
         runtime: &mut agent::TurnRuntime,
@@ -450,6 +506,7 @@ impl Host {
             .map_err(|_| Error::Denied)?
             .run_blocking(&mut observed);
         self.lease.take();
+        self.refund_unsent(native, &observed)?;
         if route.local_service() && !matches!(&result, Ok(agent::Stop::Completed)) {
             route.observed(false);
             self.rt.changes.notify();
@@ -469,153 +526,33 @@ impl Host {
     }
 }
 
+pub(in crate::transport::wire) fn direct(
+    route: &providers::Route,
+    max_tokens: u32,
+    with_tools: bool,
+) -> agent::DirectLlmBackend {
+    agent::DirectLlmBackend {
+        api: route.api,
+        model: route.model.clone(),
+        max_tokens,
+        tools: if with_tools {
+            vec![
+                agent::ToolDefinition {
+                    name: "count".into(),
+                    schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+                },
+                tool::question_tool(),
+                tool::approval_tool(),
+            ]
+        } else {
+            vec![]
+        },
+    }
+}
+
 struct Prepared {
     spec: agent::OpenSpec,
     driver: Box<dyn agent::AgentDriver>,
     attr: agent::Attribution,
     native: bool,
-}
-pub(in crate::transport::wire) fn generate(
-    rt: Runtime,
-    id: DraftId,
-    slot: FallbackSlot,
-    attempt: Uuid,
-    token: TurnCancel,
-    goal: String,
-    kind: ComposeDraftKind,
-) -> Result<Box<GeneratedDraft>> {
-    let bot_id = parse(id.as_str())?;
-    let start = Instant::now();
-    let state = core::SwitchoverState::new(
-        parse(id.as_str())?,
-        bot_id,
-        parse(id.as_str())?,
-        core::ExecutionEpoch::initial(),
-        core::FallbackChain::new(
-            parse(id.as_str())?,
-            core::Revision::initial(),
-            vec![core::FallbackSlot {
-                backend_id: parse(slot.backend_id.as_str())?,
-                model_id: slot.model_id.clone(),
-                pool_id: core::PoolId::new(
-                    &rt.providers
-                        .route(&slot.backend_id)
-                        .ok_or(Error::Denied)?
-                        .pool,
-                ),
-                effort: None,
-                permission_profile: None,
-                context_window_tokens: 128000,
-                allowed_data_egress: core::DataEgressScope::Unrestricted,
-                capabilities: core::CapabilityMask::STREAMING,
-            }],
-            Default::default(),
-        ),
-        agent::Mode::HostMediated,
-    );
-    let turn_id = TurnId::new(id.as_str());
-    let active = Active {
-        sent_effort: None,
-        online: true,
-        turn_id: turn_id.clone(),
-        session_id: SessionId::new(id.as_str()),
-        summary: TurnSummary {
-            turn_id,
-            bot_id: BotId::new(id.as_str()),
-            attempt_epoch: safe(state.epoch().get())?,
-            backend_id: slot.backend_id,
-            model_id: slot.model_id,
-            state: TurnState::Streaming,
-            started_at_ms: now()?,
-            finished_at_ms: None,
-        },
-    };
-    let lane = Lane {
-        power: None,
-        manual_effort: None,
-        draft: Some(id),
-        online: true,
-        sent: None,
-        attempt: attempt.to_string(),
-        state,
-        active,
-        text: goal,
-        due: start,
-        start,
-        meter: core::SpeedMeter::new(LogicalTime::new(0)),
-        receipt: None,
-        identity: core::CapsuleIdentityHeader {
-            bot_id,
-            soul_rev: core::SoulRev::initial(),
-            soul_markdown: String::new(),
-            memory_snippets: vec![],
-        },
-        fault: false,
-        pending: None,
-    };
-    let mut host = Host::new(
-        rt,
-        lane,
-        Control(
-            std::sync::Arc::new(std::sync::Mutex::new(token)),
-            Default::default(),
-        ),
-    );
-    let mut runtime = agent::TurnRuntime::new(host.lane.state.clone());
-    runtime
-        .control(&mut host, Input::Start)
-        .map_err(|_| Error::Denied)?;
-    let kind = if kind == ComposeDraftKind::Bot {
-        DraftKind::Bot
-    } else {
-        DraftKind::Group
-    };
-    let prompt = host.prompt(Some(kind))?;
-    let Prepared { spec, attr, .. } = host.prepare(&runtime, prompt)?;
-    let r = host
-        .rt
-        .providers
-        .route(&host.lane.active.summary.backend_id)
-        .ok_or(Error::Denied)?;
-    require(r.composer)?;
-    let backend = DraftBackend::Direct {
-        api: r.api,
-        model: r.model.clone(),
-        max_tokens: 2048,
-    };
-    let expected = r.draft_source()?;
-    let fence = spec.fence.clone();
-    let token = host.token.clone();
-    let request = DraftRequest {
-        spec,
-        kind,
-        backend,
-        attribution: attr,
-    };
-    let result = compose_blocking(
-        runtime,
-        &mut host,
-        request,
-        token,
-        &mut Observation::default(),
-    );
-    let result = match result {
-        Ok(DraftOutcome::Ready(generated))
-            if generated.source == expected
-                && generated.kind == kind
-                && generated.request_id == fence.request
-                && generated.backend_id == fence.backend_id
-                && generated.requested_model.as_ref()
-                    == Some(&host.lane.active.summary.model_id) =>
-        {
-            Ok(generated)
-        }
-        Ok(DraftOutcome::Stopped(_)) => Err(Error::Stopped),
-        _ => Err(Error::Denied),
-    };
-    if r.local_service() {
-        r.observed(result.is_ok());
-        host.rt.changes.notify();
-    }
-    result
 }

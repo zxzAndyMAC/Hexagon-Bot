@@ -91,7 +91,7 @@ pub(super) fn tick(db: &Connection) -> Result<UsageMicroCardTick> {
 }
 pub(super) fn notify(store: &Store, ledger: &Telemetry) {
     let store = store.clone();
-    ledger.0.try_post(move |db| {
+    ledger.actor().try_post(move |db| {
         // Contention or shutdown leaves the outbox for the next wake/report.
         let _ = drain(&store, db);
     });
@@ -128,6 +128,7 @@ fn drain(store: &Store, db: &mut Connection) -> Result<()> {
 }
 #[derive(Default)]
 struct Sum {
+    micro_usd: u128,
     generated: u64,
     has_window: bool,
     input: u64,
@@ -141,7 +142,11 @@ struct Sum {
     observed: bool,
 }
 impl Sum {
-    fn add(&mut self, r: &Sample) -> Result<()> {
+    fn usd(&self) -> f64 {
+        self.micro_usd as f64 / 1_000_000.
+    }
+    fn add(&mut self, r: &Sample, amount: u64) -> Result<()> {
+        self.micro_usd += u128::from(amount);
         let add = |a: u64, v: SafeU64| {
             safe(a)?
                 .checked_add(v.get())
@@ -198,6 +203,36 @@ fn key(s: &Sample, d: UsageAttributionDimension) -> String {
         ),
     }
 }
+#[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+enum Charge {
+    Unknown,
+    Local,
+    Included,
+    Metered,
+}
+fn charges(db: &Connection, from: u64, until: u64) -> Result<BTreeMap<String, (Charge, u64)>> {
+    let mut q =
+        db.prepare("SELECT request,source,actual FROM turn_spend WHERE at BETWEEN ? AND ?")?;
+    let mut rows = q.query([from as i64, until as i64])?;
+    let mut out = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let item = match (r.get::<_, String>(1)?.as_str(), r.get::<_, Option<i64>>(2)?) {
+            ("local", _) => (Charge::Local, 0),
+            ("subscription", _) => (Charge::Included, 0),
+            ("api", Some(n)) if n >= 0 => (Charge::Metered, n as u64),
+            ("api", None) => (Charge::Unknown, 0),
+            _ => return Err(Error::Invalid),
+        };
+        out.insert(r.get(0)?, item);
+    }
+    Ok(out)
+}
+struct Report {
+    wire: UsageReport,
+    // The wire billing mode cannot distinguish local from a zero-rate API.
+    charges: Vec<Charge>,
+    unpriced: Vec<Unpriced>,
+}
 #[derive(Serialize)]
 struct Unpriced {
     row_key: String,
@@ -236,13 +271,9 @@ impl Kernel {
         window: UsageWindow,
         dimension: UsageAttributionDimension,
     ) -> Result<UsageReport> {
-        Ok(self.report(window, dimension)?.0)
+        Ok(self.report(window, dimension)?.wire)
     }
-    fn report(
-        &self,
-        window: UsageWindow,
-        dimension: UsageAttributionDimension,
-    ) -> Result<(UsageReport, Vec<Unpriced>)> {
+    fn report(&self, window: UsageWindow, dimension: UsageAttributionDimension) -> Result<Report> {
         let (current, primary_quota) = self.live_meter()?;
         let store = self.store.clone();
         let generated_at_ms = now()?;
@@ -258,11 +289,14 @@ impl Kernel {
             _ => 86_400_000,
         };
         let from = generated_at_ms.get().saturating_sub(hours * 3600000);
-        self.telemetry.0.call(move |db| {
+        self.telemetry.actor().call(move |db| {
             drain(&store, db)?;
+            let mut costs = store
+                .db
+                .call(move |main| charges(main, from, generated_at_ms.get()))?;
             let mut all = Sum::default();
             let mut time = BTreeMap::<u64, Sum>::new();
-            let mut rows = BTreeMap::<(String, bool), (Sample, Sum)>::new();
+            let mut rows = BTreeMap::<(String, Charge), (Sample, Sum)>::new();
             if db.table_exists(None, "wire_usage")? {
                 let mut stmt = db.prepare(
                     "SELECT body FROM wire_usage WHERE ts BETWEEN ? AND ? ORDER BY ts,rowid",
@@ -271,16 +305,26 @@ impl Kernel {
                     stmt.query_map([from as i64, generated_at_ms.get() as i64], |r| r.get(0))?
                 {
                     let sample: Sample = decode(row?)?;
-                    all.add(&sample)?;
+                    // wire_usage contains one cumulative record per request, including late revisions.
+                    let (billing, amount) =
+                        sample
+                            .point
+                            .as_ref()
+                            .map_or((Charge::Included, 0), |point| {
+                                costs
+                                    .remove(&point.request_id.to_string())
+                                    .unwrap_or((Charge::Unknown, 0))
+                            });
+                    all.add(&sample, amount)?;
                     time.entry(sample.at.get() / bucket * bucket)
                         .or_default()
-                        .add(&sample)?;
-                    let key = (key(&sample, dimension), sample.point.is_some());
+                        .add(&sample, amount)?;
+                    let key = (key(&sample, dimension), billing);
                     if let Some((_, sum)) = rows.get_mut(&key) {
-                        sum.add(&sample)?;
+                        sum.add(&sample, amount)?;
                     } else {
                         let mut sum = Sum::default();
-                        sum.add(&sample)?;
+                        sum.add(&sample, amount)?;
                         rows.insert(key, (sample, sum));
                     }
                 }
@@ -298,12 +342,32 @@ impl Kernel {
                     input_tokens: safe(sum.input)?,
                     output_tokens: safe(sum.output)?,
                     cache_read_tokens: safe(sum.read)?,
-                    estimated_cost_usd: 0.,
+                    estimated_cost_usd: sum.usd(),
                 });
             }
             let mut attribution = vec![];
+            let mut charges = vec![];
             let mut unpriced = vec![];
-            for ((row_key, unknown), (r, sum)) in rows {
+            // A transport may disconnect before a usage frame. There is no token sample to invent.
+            let missing = costs
+                .values()
+                .filter(|(kind, _)| *kind == Charge::Unknown)
+                .count();
+            if missing > 0 {
+                unpriced.push(Unpriced {
+                    row_key: format!("unreported/{missing}"),
+                    input_tokens: SafeU64::ZERO,
+                    output_tokens: SafeU64::ZERO,
+                    cache_read_tokens: SafeU64::ZERO,
+                    cache_write_tokens: SafeU64::ZERO,
+                    active_generation_ms: SafeU64::ZERO,
+                    avg_tok_per_sec: 0.,
+                    source: MeasurementSource::Estimated,
+                    billing: "unknown_pricing",
+                    usd: None,
+                });
+            }
+            for ((row_key, charge), (r, sum)) in rows {
                 let source = if sum.estimated {
                     MeasurementSource::Estimated
                 } else if sum.observed {
@@ -313,7 +377,7 @@ impl Kernel {
                 };
                 // BillingMode in the frozen wire schema lacks UnknownPricing.
                 // Include unpriced requests in totals and lossless exports.
-                if unknown {
+                if charge == Charge::Unknown {
                     unpriced.push(Unpriced {
                         row_key,
                         input_tokens: safe(sum.input)?,
@@ -330,9 +394,14 @@ impl Kernel {
                 }
                 let by_session = dimension == UsageAttributionDimension::SessionWorkspace;
                 let by_backend = dimension == UsageAttributionDimension::BackendModel;
+                charges.push(charge);
                 attribution.push(UsageAttributionRow {
                     dimension,
-                    label: row_key.clone(),
+                    label: if charge == Charge::Local {
+                        format!("Local · {row_key}")
+                    } else {
+                        row_key.clone()
+                    },
                     row_key,
                     session_id: by_session.then_some(r.session),
                     backend_id: by_backend.then_some(r.backend),
@@ -347,8 +416,12 @@ impl Kernel {
                     cache_hit_ratio: sum.hit_ratio(),
                     avg_tok_per_sec: sum.speed(),
                     active_generation_ms: safe(sum.active)?,
-                    billing: BillingMode::SubscriptionIncluded {
-                        estimated_usd: Some(0.),
+                    billing: if charge == Charge::Included {
+                        BillingMode::SubscriptionIncluded {
+                            estimated_usd: Some(0.),
+                        }
+                    } else {
+                        BillingMode::ApiMeteredUsd { usd: sum.usd() }
                     },
                     source,
                 });
@@ -361,14 +434,15 @@ impl Kernel {
                 total_active_generation_ms: safe(all.active)?,
                 total_cache_read_tokens: safe(all.read)?,
                 total_cache_write_tokens: safe(all.write)?,
-                estimated_cost_usd: 0.,
+                estimated_cost_usd: all.usd(),
                 cost_source: MeasurementSource::Estimated,
                 primary_quota,
                 cache_hit_ratio: all.hit_ratio(),
                 avg_ttft_ms: safe(all.ttft.checked_div(all.n).unwrap_or(0))?,
             };
-            Ok((
-                UsageReport {
+            Ok(Report {
+                charges,
+                wire: UsageReport {
                     window,
                     generated_at_ms,
                     kpi,
@@ -376,7 +450,7 @@ impl Kernel {
                     attribution,
                 },
                 unpriced,
-            ))
+            })
         })
     }
     pub(super) fn export_usage(
@@ -384,7 +458,11 @@ impl Kernel {
         window: UsageWindow,
         format: UsageExportFormat,
     ) -> Result<UsageExportPayload> {
-        let (report, unpriced) = self.report(window, UsageAttributionDimension::BackendModel)?;
+        let Report {
+            wire: report,
+            charges,
+            unpriced,
+        } = self.report(window, UsageAttributionDimension::BackendModel)?;
         let (ext, mime, content) = match format {
             UsageExportFormat::Json => {
                 let mut value = serde_json::to_value(&report).map_err(|_| Error::Invalid)?;
@@ -398,9 +476,20 @@ impl Kernel {
                 let mut text = String::from(
                     "backend_model,input_tokens,output_tokens,active_generation_ms,avg_tok_per_sec,source,billing,usd\r\n",
                 );
-                for r in &report.attribution {
+                for (r, charge) in report.attribution.iter().zip(charges) {
+                    let (billing, usd) = match r.billing {
+                        BillingMode::SubscriptionIncluded { .. } => ("included", 0.),
+                        BillingMode::ApiMeteredUsd { usd } => (
+                            if charge == Charge::Local {
+                                "local"
+                            } else {
+                                "api_metered_usd"
+                            },
+                            usd,
+                        ),
+                    };
                     text.push_str(&format!(
-                        "\"{}\",{},{},{},{},{},included,0\r\n",
+                        "\"{}\",{},{},{},{},{},{billing},{usd}\r\n",
                         r.row_key.replace('"', "\"\""),
                         r.input_tokens,
                         r.output_tokens,
@@ -472,7 +561,7 @@ pub(super) fn retire(store: &Store, ledger: &Telemetry, attempt: Option<String>)
         return Ok(());
     }
     let store = store.clone();
-    ledger.0.call(move|db| {
+    ledger.actor().call(move|db| {
         drain(&store,db)?;
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS retired_requests(request TEXT PRIMARY KEY,attempt TEXT NOT NULL,origin TEXT NOT NULL);
@@ -507,7 +596,7 @@ impl Telemetry {
                 && (!counts.cache_read_included_in_input
                     || counts.cache_read.unwrap_or(0) <= counts.input.unwrap_or(0)),
         )?;
-        self.0.write(move |db| {
+        self.actor().write(move |db| {
             let (attempt, body): (String, String) = db.query_row(
                 "SELECT attempt,origin FROM retired_requests WHERE request=?",
                 [request.to_string()],

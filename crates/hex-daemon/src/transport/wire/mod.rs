@@ -37,10 +37,12 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
         )?;
         catalog::init(db)?;
         services::init(db)?;
+        workspace::init(db)?;
         w3_bots::init(db)?;
         w3_work::init(db)?;
         sessions::init(db)?;
-        workspace::init(db)?;
+        context::init(db)?;
+        settings::init(db)?;
         streams::init(db)?;
         browser::init(db)?;
         turns::prepare(db)?;
@@ -62,6 +64,7 @@ pub(crate) fn activate(db: &rusqlite::Connection) -> Result<(SafeU64, bool)> {
     catalog::seed(db)?;
     backends::init(db)?;
     usage::init(db)?;
+    context::activate(db)?;
     turns::recover(db)?;
     compose::recover(db)?;
     turns::prune_choices(db, None)?;
@@ -143,6 +146,7 @@ impl Kernel {
                     | C::RevertTurnCheckpoint { .. }
                     | C::WriteWorkspaceFile { .. }
                     | C::ResolveNeedsYou { .. }
+                    | C::ResolveToolApproval { .. }
                     | C::CancelTurn { .. },
                 ..
             } => Op::Run,
@@ -313,7 +317,10 @@ impl Kernel {
     }
 }
 mod browser;
+pub(super) mod context;
+mod media;
 mod resources;
+mod settings;
 mod worktrees;
 pub use resources::{HostServices, HumanReview};
 mod recovery;
@@ -423,7 +430,7 @@ impl Kernel {
                 self.gate.application(s)?;
                 self.host.github.as_ref().ok_or(Error::Denied)?(q)
             }
-            Q::ListMcpServers { workspace_scope_id } => self.servers(s, workspace_scope_id),
+            Q::ListMcpServers { workspace_scope_id } => self.list_servers(s, workspace_scope_id),
             Q::ListSkills {
                 workspace_scope_id,
                 bot_id,
@@ -476,6 +483,9 @@ impl Kernel {
                 host: ExecutionHostId::local(),
             }),
             Q::ListSessions { .. } | Q::LoadSession { .. } => {
+                if let Q::LoadSession { session_id, .. } = &q {
+                    context::refresh_mcp(self, s, session_id)?;
+                }
                 let mut result = self.store.db.call(move |db| notes::query(db, q))?;
                 let runs = self.cua.global(self.epoch)?.1.active_runs;
                 let project = |s: &mut SessionSummary| {
@@ -497,27 +507,32 @@ impl Kernel {
                 Ok(result)
             }
             Q::ReadAttachmentPreview { .. } | Q::ReadAvatar { .. } | Q::GetAppSettings => {
-                Err(Error::Rpc(ErrorCode::Unsupported))
+                settings::query(self, s, q)
             }
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
     fn command(&self, s: &Session, c: C) -> Result<A> {
         match c {
+            C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
+                return turns::command(self, s, c);
+            }
+            C::SwitchTurnBackend { .. } | C::SelectTurnModel { .. } => {
+                return self.turns.command(c);
+            }
+            C::HandoffSession { .. } | C::SetContextPolicy { .. } => {
+                return context::command(self, s, c);
+            }
             C::UpdateSessionMeta { .. }
             | C::SetSessionPermissionMode { .. }
-            | C::HandoffSession { .. }
-            | C::ResolveToolApproval { .. }
-            | C::SetContextPolicy { .. }
             | C::UploadAvatar { .. }
             | C::DeleteAvatar { .. }
             | C::SetImageGenerationRoute { .. }
             | C::GenerateAvatar { .. }
             | C::UpdateAppSettings { .. }
             | C::AddMcpServer { .. }
-            | C::RemoveMcpServer { .. }
             | C::CreateSkill { .. }
-            | C::DedupeMemories { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
+            | C::DedupeMemories { .. } => return settings::command(self, s, c),
             C::PrepareService { .. }
             | C::BeginCredentialEnrollment { .. }
             | C::CreateService { .. }
@@ -543,6 +558,7 @@ impl Kernel {
             | C::TriggerLookAround { .. }
             | C::DispatchLookAroundSuggestion { .. }
             | C::ResolveNeedsYou { .. } => return w3_bots::command(self, s, c),
+            C::RemoveMcpServer { server_id } => return self.remove_server(s, server_id),
             C::ControlMcpServer { server_id, action } => {
                 return self.control_server(s, server_id, action);
             }
@@ -711,20 +727,6 @@ impl Kernel {
             }
             _ => {}
         }
-        if let C::SendMessage {
-            session_id,
-            mentions,
-            ..
-        } = &c
-        {
-            w3_bots::check_host(self, s, session_id, mentions)?;
-        }
-        if matches!(
-            c,
-            C::SendMessage { .. } | C::SwitchTurnBackend { .. } | C::SelectTurnModel { .. }
-        ) {
-            return self.turns.command(c);
-        }
         let providers = self.providers.clone();
         let mut result = self.store.db.write(move |db| {
             if let C::UpsertFallbackChain { slots, .. } = &c {
@@ -786,6 +788,11 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
         ClientFrame::Command {
             command:
                 C::SendMessage { session_id, .. }
+                | C::UpdateSessionMeta { session_id, .. }
+                | C::SetSessionPermissionMode { session_id, .. }
+                | C::SetContextPolicy { session_id, .. }
+                | C::HandoffSession { session_id, .. }
+                | C::ResolveToolApproval { session_id, .. }
                 | C::WriteWorkspaceFile { session_id, .. }
                 | C::SelectTurnModel { session_id, .. }
                 | C::ReviewProposedPlan { session_id, .. }

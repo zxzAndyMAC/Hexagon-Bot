@@ -1,6 +1,14 @@
 use super::*;
+mod target;
+use target::Target;
+mod generation;
+pub(super) mod images;
+mod minimal;
+mod warning;
 use ModelServiceProtocol as Protocol;
 use hex_agent::{Api, provider_loopback, provider_presets};
+pub(super) use minimal::{events, minimal_binding};
+pub(super) use warning::spend_warning;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS services(id TEXT PRIMARY KEY, body TEXT NOT NULL, key_ref TEXT);
@@ -56,13 +64,20 @@ pub(super) fn presets() -> Result<R> {
     })
 }
 fn get(db: &Connection, id: &ServiceId) -> Result<ServiceView> {
+    get_at(db, id, now()?)
+}
+fn get_at(db: &Connection, id: &ServiceId, at: SafeU64) -> Result<ServiceView> {
     use rusqlite::OptionalExtension;
-    decode(
-        db.query_row("SELECT body FROM services WHERE id=?", [id.as_str()], |r| {
-            r.get(0)
-        })
-        .optional()?
-        .ok_or(Error::Rpc(ErrorCode::NotFound))?,
+    minimal::project_at(
+        db,
+        decode(
+            db.query_row("SELECT body FROM services WHERE id=?", [id.as_str()], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(Error::Rpc(ErrorCode::NotFound))?,
+        )?,
+        at,
     )
 }
 pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
@@ -71,7 +86,7 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
             let mut stmt = db.prepare("SELECT body FROM services ORDER BY rowid")?;
             let services = stmt
                 .query_map([], |row| row.get(0))?
-                .map(|s| decode(s?))
+                .map(|s| minimal::project(db, decode(s?)?))
                 .collect::<Result<_>>()?;
             Ok(R::ServiceList { services })
         }
@@ -162,7 +177,9 @@ fn prepare(
         })?;
         if v.endpoint_display == urls.inference && v.protocol == input.protocol {
             existing = models;
-            test = v.test_state;
+            if !matches!(v.test_state, ServiceTestState::Verified { .. }) {
+                test = v.test_state;
+            }
             if !local && matches!(v.key_state, ServiceKeyState::Stored { .. }) {
                 retained = Some((key.ok_or(Error::Denied)?, v.key_state));
             }
@@ -244,18 +261,29 @@ fn key(db: &Connection, id: &ServiceId) -> Result<Option<Uuid>> {
     .map(|s| s.parse().map_err(|_| Error::Denied))
     .transpose()
 }
-pub(super) fn verify_local(
+pub(super) fn verify_service(
     db: &Connection,
     view: &ServiceView,
     id: &BackendId,
     model: &str,
     background: bool,
+    expected_key: Option<Uuid>,
+    at: SafeU64,
 ) -> Result<()> {
+    let mut current = get_at(db, &view.id, at)?;
+    let local = view.key_state == ServiceKeyState::LocalNoKey;
+    if local {
+        // Local, keyless inference never relies on a paid-generation proof.
+        current.test_state = view.test_state.clone();
+    } else if !matches!(&current.test_state,ServiceTestState::Verified{model_id,..} if model_id==model)
+    {
+        return Err(Error::Denied);
+    }
     require(
         view.enabled
-            && view.key_state == ServiceKeyState::LocalNoKey
-            && get(db, &view.id)? == *view
-            && key(db, &view.id)?.is_none(),
+            && current == *view
+            && local == expected_key.is_none()
+            && expected_key == key(db, &view.id)?,
     )?;
     require(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM route_bindings r JOIN service_models m USING(service,model)
@@ -272,6 +300,12 @@ fn models(db: &Connection, id: &ServiceId) -> Result<Vec<ModelDescriptor>> {
         .collect()
 }
 fn save_models(db: &Connection, v: &ServiceView, list: &[ModelDescriptor]) -> Result<()> {
+    if v.is_image_generation {
+        let route = settings::load(db)?
+            .image_generation_route
+            .ok_or(Error::Denied)?;
+        require(route.service_id == v.id && list.iter().any(|m| m.id == route.model_id))?;
+    }
     db.execute(
         "DELETE FROM service_models WHERE service=?",
         [v.id.as_str()],
@@ -334,6 +368,9 @@ record!(ServicePool, ServiceId, service);
 record!(ServiceChangedEvent, ServiceId, service_id);
 fn publish(db: &Connection, v: &ServiceView, kind: ServiceChangeKind) -> Result<()> {
     let deleted = kind == ServiceChangeKind::Deleted;
+    if deleted || !matches!(v.test_state, ServiceTestState::Verified { .. }) {
+        minimal::invalidate(db, &v.id)?;
+    }
     if !deleted {
         db.execute(
             "UPDATE services SET body=? WHERE id=?",
@@ -356,6 +393,9 @@ fn revision(db: &Connection, id: &ServiceId, rev: SafeU64) -> Result<ServiceView
     let mut v = get(db, id)?;
     require(v.rev == rev)?;
     turns::idle_service(db, id)?;
+    if matches!(v.test_state, ServiceTestState::Verified { .. }) {
+        v.test_state = ServiceTestState::Untested;
+    }
     v.rev = next(rev)?;
     Ok(v)
 }
@@ -394,136 +434,6 @@ fn descriptor(m: hex_agent::live::CatalogModel) -> ModelDescriptor {
         effort_spec: EffortSpec::Unknown,
     }
 }
-struct Target {
-    endpoint: String,
-    protocol: Protocol,
-    key: Option<Uuid>,
-    rev: SafeU64,
-    draft: Option<CredentialEnrollmentChallenge>,
-    saved: bool,
-}
-impl Target {
-    fn load(k: &Kernel, s: &Session, id: &str) -> Result<Self> {
-        let app = k.gate.application(s)?;
-        if let Some(d) = k.drafts.lock().map_err(|_| Error::Stopped)?.get(id) {
-            d.check(app)?;
-            if let Some(target) = d.target.clone() {
-                let rev = d.rev;
-                k.store
-                    .db
-                    .call(move |db| require(Some(get(db, &target)?.rev) == rev))?;
-            }
-            let key = if d.input.local_no_key {
-                None
-            } else if let Some((key, _)) = d.retained {
-                Some(key)
-            } else {
-                Some(
-                    k.service_key(s, d.challenge.as_ref().ok_or(Error::Denied)?, false)?
-                        .0,
-                )
-            };
-            return Ok(Self {
-                endpoint: d.prepared.endpoint_preview.clone(),
-                protocol: d.input.protocol,
-                key,
-                rev: d.rev.unwrap_or(SafeU64::from_u32(1)),
-                draft: d.challenge.clone(),
-                saved: false,
-            });
-        }
-        let id = ServiceId::new(id);
-        k.store.db.call(move |db| {
-            let v = get(db, &id)?;
-            let key = key(db, &id)?;
-            if v.key_state == ServiceKeyState::LocalNoKey && key.is_some() {
-                return Err(Error::Denied);
-            }
-            Ok(Self {
-                endpoint: v.endpoint_display,
-                protocol: v.protocol,
-                key,
-                rev: v.rev,
-                draft: None,
-                saved: true,
-            })
-        })
-    }
-    fn binding(
-        &self,
-        k: &Kernel,
-        s: &Session,
-    ) -> Result<(CatalogBinding, hex_core::SecretRedactor)> {
-        self.catalog(&k.providers, |key| {
-            k.vault
-                .read_at(&crate::platform::Host::new(&k.gate, s), key)
-        })
-    }
-    fn catalog(
-        &self,
-        providers: &Providers,
-        read: impl FnOnce(Uuid) -> Result<zeroize::Zeroizing<Vec<u8>>>,
-    ) -> Result<(CatalogBinding, hex_core::SecretRedactor)> {
-        if !providers.dynamic() {
-            return Err(Error::Denied);
-        }
-        let api = api(self.protocol)?;
-        let urls = provider_url::preview(api, &self.endpoint).map_err(|_| Error::Invalid)?;
-        let mut guard = hex_core::SecretRedactor::new();
-        let binding = if let Some(key) = self.key {
-            let raw = read(key)?;
-            let secret = std::str::from_utf8(&raw).map_err(|_| Error::Denied)?;
-            guard.register_canary(secret);
-            CatalogBinding::https(api, &self.endpoint, &urls.models, secret.to_owned())
-        } else {
-            CatalogBinding::loopback(api, &self.endpoint, &urls.models)
-        }
-        .map_err(|_| Error::Denied)?;
-        Ok((binding, guard))
-    }
-    fn checkpoint(
-        &self,
-        k: &Kernel,
-        s: &Session,
-        id: &str,
-        list: Option<&[ModelDescriptor]>,
-        test: Option<ServiceTestState>,
-    ) -> Result<SafeU64> {
-        let app = k.gate.application(s)?;
-        if !self.saved {
-            let mut drafts = k.drafts.lock().map_err(|_| Error::Stopped)?;
-            let d = drafts.get_mut(id).ok_or(Error::Denied)?;
-            d.check(app)?;
-            require(d.challenge == self.draft)?;
-            if let Some(list) = list {
-                d.models = list.to_vec();
-            }
-            if let Some(test) = test {
-                d.test = test;
-            }
-            return Ok(self.rev);
-        }
-        let list = list.map(<[_]>::to_vec);
-        let id = ServiceId::new(id);
-        let rev = self.rev;
-        write(k, move |db| {
-            let mut v = revision(db, &id, rev)?;
-            if let Some(list) = list {
-                save_models(db, &v, &list)?;
-                v.model_count = list.len() as u32;
-                v.test_state = ServiceTestState::Untested;
-            }
-            let kind = if let Some(test) = test {
-                v.test_state = test;
-                ServiceChangeKind::Tested
-            } else {
-                ServiceChangeKind::Updated
-            };
-            publish(db, &v, kind)?;
-            Ok(v.rev)
-        })
-    }
-}
 pub(super) fn fetch(k: &Kernel, s: &Session, id: String, cursor: Option<String>) -> Result<R> {
     let t = Target::load(k, s, &id)?;
     let (list, rev) = if cursor.is_some() {
@@ -557,9 +467,13 @@ pub(super) fn fetch(k: &Kernel, s: &Session, id: String, cursor: Option<String>)
         let rev = t.checkpoint(k, s, &id, Some(&list), None)?;
         (list, rev)
     };
-    Ok(R::ServiceModelPage {
-        page: page(rev, list, cursor)?,
-    })
+    let mut page = page(rev, list, cursor)?;
+    // Hints are display-only. Routing sees only the stored catalog and actual probe.
+    for m in &mut page.models {
+        let prior = hex_agent::model_prior(api(t.protocol)?, &t.endpoint, &m.id);
+        m.context_window = m.context_window.or(prior.context_window);
+    }
+    Ok(R::ServiceModelPage { page })
 }
 fn discovery_error(e: DiscoveryError) -> Error {
     match e {
@@ -755,7 +669,7 @@ fn save(
             )
         };
         let v = ServiceView {
-            id,
+            id: id.clone(),
             rev,
             preset_id: d.input.preset_id,
             brand_key: d.input.brand_key,
@@ -767,7 +681,9 @@ fn save(
             test_state: d.test,
             model_count: d.models.len() as u32,
             is_background_utility: background,
-            is_image_generation: false,
+            is_image_generation: settings::load(db)?
+                .image_generation_route
+                .is_some_and(|r| r.service_id == id),
         };
         db.execute("INSERT INTO services VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET key_ref=excluded.key_ref",params![v.id.as_str(),json(&v)?,key_ref.map(|k|k.to_string())])?;
         save_models(db, &v, &d.models)?;
@@ -828,7 +744,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             ..
         } => write(k, move |db| {
             let mut service = revision(db, &service_id, expected_rev)?;
-            require(enabled || !service.is_background_utility)?;
+            require(enabled || !(service.is_background_utility || service.is_image_generation))?;
             service.enabled = enabled;
             publish(db, &service, ServiceChangeKind::EnabledChanged)?;
             Ok(A::ServiceSaved { service })
@@ -857,8 +773,9 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
         }
         C::TestService {
             mode: ServiceTestMode::MinimalGeneration,
-            ..
-        } => Err(Error::Rpc(ErrorCode::Unsupported)),
+            service_or_draft_id,
+            model_id,
+        } => generation::run(k, s, service_or_draft_id, model_id),
         C::TestService {
             service_or_draft_id,
             mode: ServiceTestMode::Catalog,
@@ -886,6 +803,9 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 if active || v.is_background_utility {
                     turns::idle_service(db, &v.id)?;
                     v.is_background_utility = active;
+                    if matches!(v.test_state, ServiceTestState::Verified { .. }) {
+                        v.test_state = ServiceTestState::Untested;
+                    }
                     v.rev = next(v.rev)?;
                     publish(db, &v, ServiceChangeKind::BackgroundUtilityChanged)?;
                 }
@@ -898,11 +818,8 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
         _ => Err(Error::Denied),
     }
 }
-#[derive(Default)]
-pub(in crate::transport) struct Evidence {
-    pub(super) efforts: Vec<(ServiceId, SafeU64, hex_agent::ConfirmedEffort)>,
-    pub(super) pools: std::collections::HashMap<(ServiceId, SafeU64, String), Uuid>,
-}
+mod evidence;
+pub(in crate::transport) use evidence::Evidence;
 pub(super) fn routes(
     db: &Connection,
     evidence: &Evidence,
@@ -915,12 +832,15 @@ pub(super) fn routes(
         .map(|p| (p.service, p.models))
         .collect::<std::collections::HashMap<_, _>>();
     while let Some(row) = rows.next()? {
-        let v: ServiceView = decode(row.get(1)?)?;
+        let mut v = minimal::project(db, decode(row.get(1)?)?)?;
         if !v.enabled {
             continue;
         }
         let id = BackendId::new(row.get::<_, String>(0)?);
         let mut m: ModelDescriptor = decode(row.get(2)?)?;
+        if matches!(&v.test_state,ServiceTestState::Verified{model_id,..} if *model_id!=m.id) {
+            v.test_state = ServiceTestState::Untested;
+        }
         let family = api(v.protocol)?;
         m.effort_spec = evidence
             .efforts
@@ -931,6 +851,7 @@ pub(super) fn routes(
             .get::<_, Option<String>>(3)?
             .map(|s| s.parse().map_err(|_| Error::Denied))
             .transpose()?;
+        m.supports_vision = evidence.service_vision(&v, &m.id, key, now()?.get());
         let pool = evidence
             .pools
             .get(&(v.id.clone(), v.rev, m.id.clone()))
@@ -974,6 +895,10 @@ mod tests {
             rev: safe(1)?,
             draft: None,
             saved: true,
+            enabled: true,
+            state: ServiceKeyState::Stored {
+                fingerprint_redacted: "fixture".into(),
+            },
         };
         let mut reads = 0;
         assert!(

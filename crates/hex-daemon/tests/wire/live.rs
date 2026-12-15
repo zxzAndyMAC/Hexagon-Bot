@@ -376,21 +376,52 @@ fn native_child_entry() -> Test {
     } else {
         None
     };
-    hex_daemon::transport::serve_native_with_selection(
-        &home.join(".hexagon/v2/run"),
-        [42; 32],
-        &gate,
-        &s,
-        permit,
-        hex_daemon::transport::NativeProfile {
-            id,
-            agent,
+    let profile = hex_daemon::transport::NativeProfile {
+        id,
+        agent,
+        pin,
+        approved_version: "1.0.0".into(),
+        probe,
+    };
+    let root = home.join(".hexagon/v2/run");
+    if let Some(selection) = evidence.as_ref()
+        && home.join("observe-native").is_file()
+    {
+        let until = if home.join("expired-vision").is_file() {
+            1
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis() as u64
+                + 300_000
+        };
+        let host = hex_daemon::transport::HostServices::default().with_codex_vision(
+            BackendId::new(id.to_string()),
             pin,
-            approved_version: "1.0.0".into(),
-            probe,
-        },
-        evidence.as_ref(),
-    )?;
+            "1.0.0".into(),
+            "native".into(),
+            until,
+        )?;
+        hex_daemon::transport::serve_native_host(
+            &root,
+            [42; 32],
+            &gate,
+            &s,
+            permit,
+            (profile, Some(selection)),
+            host,
+        )?;
+    } else {
+        hex_daemon::transport::serve_native_with_selection(
+            &root,
+            [42; 32],
+            &gate,
+            &s,
+            permit,
+            profile,
+            evidence.as_ref(),
+        )?;
+    }
     Ok(())
 }
 pub(super) fn native(h: &Path, agent: hex_daemon::platform::Agent) -> Test<(Daemon, Value)> {
@@ -403,7 +434,11 @@ pub(super) fn native(h: &Path, agent: hex_daemon::platform::Agent) -> Test<(Daem
                 "15",
                 "rustc",
                 "--edition=2024",
-                "tests/fixture/live.rs",
+                if h.join("observe-native").exists() {
+                    "tests/wire/p2_c/native_fixture.rs"
+                } else {
+                    "tests/fixture/live.rs"
+                },
                 "-o"
             ])
             .arg(h.join(".local/bin").join(agent.binary()))

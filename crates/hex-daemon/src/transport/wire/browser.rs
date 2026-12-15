@@ -906,7 +906,11 @@ impl Kernel {
         let png = shot.host_png();
         let end = png.len().min(start + max.get() as usize);
         let done = end == png.len();
-        let data_base64 = base64(&png[start..end]);
+        let data_base64 = if start == end {
+            String::new()
+        } else {
+            crate::assets::chunks::base64(&png[start..end])?
+        };
         require(self.browser_owner(s, &id)? == owner)?;
         Ok(R::BrowserFrameChunk {
             session_id: id,
@@ -1143,26 +1147,6 @@ impl Active {
             _ => Err(Error::Invalid),
         }
     }
-}
-
-// RFC 4648 standard alphabet, with padding per independently decodable
-// chunk. Offsets and bounds always refer to the original compressed PNG.
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for part in bytes.chunks(3) {
-        let mut word = [0; 4];
-        word[1..=part.len()].copy_from_slice(part);
-        let n = u32::from_be_bytes(word);
-        for i in 0..4 {
-            out.push(if i <= part.len() {
-                TABLE[((n >> (18 - i * 6)) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -3,8 +3,18 @@ use crate::mcp::{Client, Server, Tool};
 use hex_core::harness_primitives as h;
 use std::sync::Mutex;
 
+pub(super) mod approved;
+use approved::Registration as Stored;
+
+struct Binding {
+    id: McpServerId,
+    fingerprint: Sha256Hex,
+    scope: Option<WorkspaceScopeId>,
+}
+
 pub(super) struct Registration {
-    name: String,
+    key: String,
+    approved: Option<Binding>,
     server: Server,
     tools: Vec<Tool>,
     schemas: Vec<hex_core::CachedMcpToolSchema>,
@@ -16,7 +26,7 @@ impl HostServices {
     /// Keep only metrics for the exact schema pinned by this registration.
     pub fn with_mcp_schema(
         mut self,
-        server_name: &str,
+        key: &str,
         tool_name: &str,
         schema_json: &str,
     ) -> Result<Self> {
@@ -24,7 +34,7 @@ impl HostServices {
         let r = self
             .servers
             .iter_mut()
-            .find(|r| r.name == server_name)
+            .find(|r| r.key == key)
             .ok_or(Error::Invalid)?;
         let t = r
             .tools
@@ -39,7 +49,7 @@ impl HostServices {
         )?;
         r.schemas
             .push(hex_core::CachedMcpToolSchema::from_cached_strings(
-                server_name,
+                key,
                 tool_name,
                 &t.description,
                 schema_json,
@@ -48,11 +58,45 @@ impl HostServices {
     }
 
     /// Only native configuration supplies a process and optional sealed secret.
-    pub fn with_mcp(mut self, name: &str, server: Server, tools: Vec<Tool>) -> Result<Self> {
+    pub fn with_mcp(self, name: &str, server: Server, tools: Vec<Tool>) -> Result<Self> {
         clean(name)?;
-        if self.servers.len() >= 32
-            || name.len() > 128
-            || self.servers.iter().any(|r| r.name == name)
+        self.register(name, server, tools, None)
+    }
+
+    /// Bind an approved declaration to a native launcher, never to its display name.
+    /// Use the server ID as the key when calling `with_mcp_schema`.
+    pub fn with_approved_mcp(
+        self,
+        server_id: McpServerId,
+        approved_spec_fingerprint: Sha256Hex,
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        server: Server,
+        tools: Vec<Tool>,
+    ) -> Result<Self> {
+        let id = uuid::Uuid::try_parse(server_id.as_str()).map_err(|_| Error::Invalid)?;
+        valid(id.get_version_num() == 7 && id.to_string() == server_id.as_str())?;
+        valid(
+            approved_spec_fingerprint
+                .as_str()
+                .parse::<hex_core::ContentDigest>()
+                .is_ok(),
+        )?;
+        let binding = Binding {
+            id: server_id,
+            fingerprint: approved_spec_fingerprint,
+            scope: workspace_scope_id,
+        };
+        self.register(&id.to_string(), server, tools, Some(binding))
+    }
+
+    fn register(
+        mut self,
+        key: &str,
+        server: Server,
+        tools: Vec<Tool>,
+        approved: Option<Binding>,
+    ) -> Result<Self> {
+        if self.servers.len() >= 32 || key.len() > 128 || self.servers.iter().any(|r| r.key == key)
         {
             return Err(Error::Invalid);
         }
@@ -85,7 +129,8 @@ impl HostServices {
             })
             .transpose()?;
         self.servers.push(Registration {
-            name: name.into(),
+            key: key.into(),
+            approved,
             server,
             tools,
             schemas: Vec::new(),
@@ -136,12 +181,85 @@ fn state(v: h::McpServerState) -> Result<McpServerState> {
     })
 }
 impl Registration {
+    fn attach<'a>(
+        &'a self,
+        k: &'a Kernel,
+        s: &Session,
+        row: &Stored,
+    ) -> Result<Option<Client<'a>>> {
+        let spec = &row.summary;
+        let Some(binding) = &self.approved else {
+            return Ok(None);
+        };
+        if binding.id != spec.server_id
+            || binding.fingerprint != spec.server_fingerprint
+            || binding.scope != spec.workspace_scope_id
+            || self.reference.as_slice() != spec.secret_refs.as_slice()
+            || self.server.rss_limit == 0
+            || self.server.rss_limit > spec.max_rss_bytes.get()
+            || spec.idle_timeout_ms == SafeU64::ZERO
+            || !row.verified()?
+        {
+            return Ok(None);
+        }
+        let c = match k.store.mcp(&k.gate, k.principal(s)?, &self.server) {
+            Ok(c) if self.scope(&c) == binding.scope => c,
+            Ok(_) | Err(Error::Denied | Error::Invalid) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        c.for_registration(
+            binding.id.as_str(),
+            row.generation.as_deref(),
+            spec.idle_timeout_ms.get(),
+        )
+        .map(Some)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.control.try_lock().map_err(|_| Error::Stale)
+    }
+
+    fn cache(&self, c: &Client<'_>) -> Result<()> {
+        if !self.tools.is_empty() && c.tools()?.is_empty() {
+            c.cache(self.tools.clone())?;
+        }
+        Ok(())
+    }
+
+    fn disable(&self, c: &Client<'_>) -> Result<()> {
+        c.reclaim()?;
+        *self.enabled.lock().map_err(|_| Error::Stopped)? = None;
+        Ok(())
+    }
+
+    fn apply(
+        &self,
+        c: &Client<'_>,
+        spec: Option<&McpServerSummary>,
+        action: McpServerControlAction,
+    ) -> Result<A> {
+        use McpServerControlAction::*;
+        let id = self.id(c);
+        match action {
+            Enable { secret_ref } if secret_ref == self.reference => {
+                *self.enabled.lock().map_err(|_| Error::Stopped)? = Some(id)
+            }
+            Disable => self.disable(c)?,
+            Wake if self.enabled(&id)? => c.wake()?,
+            Reclaim => c.reclaim()?,
+            _ => return Err(Error::Denied),
+        }
+        Ok(A::McpServerUpdated {
+            server: self.summary(c, spec)?,
+        })
+    }
+
     pub(super) fn schema(
         &self,
-        server: &McpServerSummary,
+        server_id: &McpServerId,
         tool: &McpToolSummary,
     ) -> Option<hex_core::CachedMcpToolSchema> {
-        if self.name != server.name
+        if self.approved.as_ref().is_some_and(|b| b.id != *server_id)
             || !self.tools.iter().any(|t| {
                 t.name == tool.name
                     && t.schema_sha256 == tool.schema_digest.as_str()
@@ -155,11 +273,14 @@ impl Registration {
             .iter()
             .find(|s| s.tool_name == tool.name)?
             .clone();
-        schema.server_name = server.server_id.to_string();
+        schema.server_name = server_id.to_string();
         Some(schema)
     }
     fn id(&self, c: &Client<'_>) -> McpServerId {
-        hex_core::sha256(format!("{}:{}", c.identity().0, self.name).as_bytes())
+        if let Some(binding) = &self.approved {
+            return binding.id.clone();
+        }
+        hex_core::sha256(format!("{}:{}", c.identity().0, self.key).as_bytes())
             .to_hex()
             .into()
     }
@@ -169,12 +290,12 @@ impl Registration {
     fn enabled(&self, id: &McpServerId) -> Result<bool> {
         Ok(self.enabled.lock().map_err(|_| Error::Stopped)?.as_ref() == Some(id))
     }
-    fn summary(&self, c: &Client<'_>) -> Result<McpServerSummary> {
+    fn summary(&self, c: &Client<'_>, spec: Option<&McpServerSummary>) -> Result<McpServerSummary> {
         let server_id = self.id(c);
         let enabled = self.enabled(&server_id)?;
         let (v, spawns, now) = c.snapshot()?;
         let state = state(v)?;
-        let timeout = h::DEFAULT_MCP_IDLE_TIMEOUT_MS;
+        let timeout = c.idle_timeout_ms();
         let remaining = match state {
             McpServerState::Warm {
                 last_active_at_ms,
@@ -207,28 +328,53 @@ impl Registration {
             .collect::<Vec<_>>();
         Ok(McpServerSummary {
             server_id,
-            name: self.name.clone(),
-            server_fingerprint: c.identity().1.into(),
+            name: spec.map_or(&self.key, |s| &s.name).clone(),
+            server_fingerprint: spec
+                .map(|s| s.server_fingerprint.clone())
+                .unwrap_or_else(|| c.identity().1.into()),
             workspace_scope_id: self.scope(c),
             enabled,
-            shared_across_sessions: false,
+            shared_across_sessions: spec.is_some_and(|s| s.shared_across_sessions),
             state,
             cached_tool_count: cached_tools.len() as u32,
             cached_tools,
             idle_timeout_ms: safe(timeout)?,
             scale_to_zero_remaining_ms: remaining,
             observed_rss_bytes: rss,
-            max_rss_bytes: safe(self.server.rss_limit)?,
+            max_rss_bytes: spec.map_or(safe(self.server.rss_limit)?, |s| s.max_rss_bytes),
             spawn_count: safe(spawns)?,
             secret_refs: self.reference.clone().into_iter().collect(),
         })
     }
 }
 impl Kernel {
-    pub(super) fn servers(&self, s: &Session, scope: Option<WorkspaceScopeId>) -> Result<R> {
+    fn mounted(&self, id: &McpServerId) -> Option<&Registration> {
+        self.host
+            .servers
+            .iter()
+            .find(|r| r.approved.as_ref().is_some_and(|b| b.id == *id))
+    }
+
+    pub(super) fn list_servers(&self, s: &Session, scope: Option<WorkspaceScopeId>) -> Result<R> {
+        let servers = self
+            .mcp_servers(s, scope)?
+            .into_iter()
+            .map(|(summary, _)| summary)
+            .collect::<Vec<_>>();
+        if json(&servers)?.len() > MAX_FRAME - 1024 {
+            return Err(Error::Rpc(ErrorCode::QuotaExhausted));
+        }
+        Ok(R::McpServerList { servers })
+    }
+
+    pub(super) fn mcp_servers(
+        &self,
+        s: &Session,
+        scope: Option<WorkspaceScopeId>,
+    ) -> Result<Vec<(McpServerSummary, Option<&Registration>)>> {
         self.owner(s, None, scope.clone())?;
         let mut servers = Vec::new();
-        for r in &self.host.servers {
+        for r in self.host.servers.iter().filter(|r| r.approved.is_none()) {
             if r.server.workspace.map(|w| w.digest().to_hex())
                 != scope
                     .as_ref()
@@ -240,47 +386,77 @@ impl Kernel {
             if r.scope(&c) != scope {
                 return Err(Error::Denied);
             }
-            if c.tools()?.is_empty() && !r.tools.is_empty() {
-                c.cache(r.tools.clone())?;
-            }
-            servers.push(r.summary(&c)?);
+            r.cache(&c)?;
+            servers.push((r.summary(&c, None)?, Some(r)));
         }
-        Ok(R::McpServerList { servers })
+        let rows = self
+            .store
+            .db
+            .call(move |db| approved::registered(db, &scope))?;
+        for row in rows {
+            if let Some(r) = self.mounted(&row.summary.server_id)
+                && let Some(c) = r.attach(self, s, &row)?
+            {
+                r.cache(&c)?;
+                servers.push((r.summary(&c, Some(&row.summary))?, Some(r)));
+            } else {
+                servers.push((row.dormant(), None));
+            }
+        }
+        Ok(servers)
     }
+
+    fn current_server(&self, id: McpServerId) -> Result<Stored> {
+        self.store.db.call(move |db| Stored::current(db, &id))
+    }
+
     pub(super) fn control_server(
         &self,
         s: &Session,
         id: McpServerId,
         action: McpServerControlAction,
     ) -> Result<A> {
-        use McpServerControlAction::*;
         let principal = self.principal(s)?;
-        for r in &self.host.servers {
+        if uuid::Uuid::try_parse(id.as_str()).is_ok() {
+            let host = self.mounted(&id);
+            let _guard = host.map(Registration::lock).transpose()?;
+            let row = self.current_server(id)?;
+            let unavailable = || Error::Rpc(ErrorCode::BackendUnavailable);
+            let r = host.ok_or_else(unavailable)?;
+            let c = r.attach(self, s, &row)?.ok_or_else(unavailable)?;
+            r.cache(&c)?;
+            return r.apply(&c, Some(&row.summary), action);
+        }
+        for r in self.host.servers.iter().filter(|r| r.approved.is_none()) {
             let c = match self.store.mcp(&self.gate, principal, &r.server) {
                 Ok(v) => v,
                 Err(Error::Denied) => continue,
                 Err(e) => return Err(e),
             };
-            if r.id(&c) != id {
-                continue;
+            if r.id(&c) == id {
+                let _guard = r.lock()?;
+                return r.apply(&c, None, action);
             }
-            let _guard = r.control.try_lock().map_err(|_| Error::Stale)?;
-            match action {
-                Enable { secret_ref } if secret_ref == r.reference => {
-                    *r.enabled.lock().map_err(|_| Error::Stopped)? = Some(id)
-                }
-                Disable => {
-                    c.reclaim()?;
-                    *r.enabled.lock().map_err(|_| Error::Stopped)? = None;
-                }
-                Wake if r.enabled(&id)? => c.wake()?,
-                Reclaim => c.reclaim()?,
-                _ => return Err(Error::Denied),
-            }
-            return Ok(A::McpServerUpdated {
-                server: r.summary(&c)?,
-            });
         }
         Err(Error::Denied)
+    }
+
+    pub(super) fn remove_server(&self, s: &Session, id: McpServerId) -> Result<A> {
+        self.principal(s)?;
+        // Serialize with Wake through the commit. Never hold a DB transaction while reaping.
+        let host = self.mounted(&id);
+        let _guard = host.map(Registration::lock).transpose()?;
+        let row = self.current_server(id)?;
+        if let Some(r) = host {
+            let c = r
+                .attach(self, s, &row)?
+                .ok_or(Error::Rpc(ErrorCode::BackendUnavailable))?;
+            r.disable(&c)?;
+        } else if !row.verified()? {
+            return Err(Error::Rpc(ErrorCode::BackendUnavailable));
+        }
+        let result = self.store.db.write(move |db| row.delete(db))?;
+        self.changes.notify();
+        Ok(result)
     }
 }

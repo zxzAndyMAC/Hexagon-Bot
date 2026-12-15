@@ -5,9 +5,16 @@ use NeedsYouDetail as Detail;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Question {
-    entry: NeedsYouEntry,
-    generation: Option<String>,
+    pub(super) entry: NeedsYouEntry,
+    pub(super) generation: Option<String>,
     answer: Option<Decision>,
+    #[serde(default)]
+    pub(super) soul_rev: Option<SafeU64>,
+    // Only host circuit breakers set this. Ordinary questions have no queue privilege.
+    #[serde(default)]
+    pub(super) queued: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) halt_group: Option<bool>,
 }
 impl Record for Question {
     type Key = NeedsYouEntryId;
@@ -30,6 +37,17 @@ pub(in crate::transport::wire) fn ask(
     turn: &TurnSummary,
     args: serde_json::Value,
 ) -> Result<()> {
+    question(db, session_id, turn, args)?.save(db)?;
+    refresh_pending(db, session_id)?;
+    check_inbox(db)
+}
+
+pub(super) fn question(
+    db: &Connection,
+    session_id: &SessionId,
+    turn: &TurnSummary,
+    args: serde_json::Value,
+) -> Result<Question> {
     let Asked {
         question,
         options,
@@ -82,14 +100,14 @@ pub(in crate::transport::wire) fn ask(
         rev: SafeU64::from_u32(1),
         created_at_ms: now()?,
     };
-    Question {
+    Ok(Question {
         entry,
         generation,
         answer: None,
-    }
-    .save(db)?;
-    frame(&entries(db, false)?)?;
-    Ok(())
+        soul_rev: Some(Bot::get(db, &turn.bot_id)?.soul.soul_rev),
+        queued: None,
+        halt_group: None,
+    })
 }
 impl Question {
     fn session(&self, db: &Connection) -> Result<SessionSummary> {
@@ -116,9 +134,15 @@ impl Question {
         }
         Ok(session)
     }
-    fn answer(mut self, db: &Connection, decision: Decision) -> Result<()> {
-        require(self.answer.is_none())?;
-        let mut session = self.session(db)?;
+    pub(super) fn visible(&self, db: &Connection) -> Result<bool> {
+        match self.session(db) {
+            Ok(_) => Ok(true),
+            Err(Error::Denied) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn selection(&self, decision: &Decision) -> Result<Option<String>> {
         let Detail::BotQuestion {
             options,
             allow_multiple,
@@ -127,7 +151,7 @@ impl Question {
         else {
             return Err(Error::Invalid);
         };
-        if let Decision::SelectOptions { option_ids } = &decision {
+        if let Decision::SelectOptions { option_ids } = decision {
             valid(!option_ids.is_empty() && (*allow_multiple || option_ids.len() == 1))?;
             let labels = options
                 .iter()
@@ -135,32 +159,95 @@ impl Question {
                 .map(|o| o.label.as_str())
                 .collect::<Vec<_>>();
             valid(labels.len() == option_ids.len())?;
+            return Ok(Some(format!(
+                "{} — {}",
+                self.entry.summary,
+                labels.join(", ")
+            )));
+        }
+        valid(*decision == Decision::Dismiss)?;
+        Ok(None)
+    }
+
+    fn answer(mut self, db: &Connection, decision: Decision) -> Result<()> {
+        require(self.answer.is_none())?;
+        let mut session = self.session(db)?;
+        if let Some(message) = self.selection(&decision)? {
             sessions::append(
                 db,
                 &mut session,
                 TimelineEntryKind::SystemNotice {
                     code: None,
-                    message: format!("{} — {}", self.entry.summary, labels.join(", ")),
+                    message,
                     severity: NoticeSeverity::Info,
                 },
             )?;
-        } else {
-            valid(decision == Decision::Dismiss)?;
         }
         self.answer = Some(decision);
         self.entry.rev = self.entry.rev.checked_add(1).ok_or(Error::Invalid)?;
-        self.save(db)
+        self.save(db)?;
+        refresh_pending(db, &session.session_id)
     }
 }
 
-fn entries(db: &Connection, resolved: bool) -> Result<Vec<NeedsYouEntry>> {
-    let mut items = Vec::new();
-    for q in Question::all(db)? {
-        if resolved || q.answer.is_none() {
-            match q.session(db) {
-                Ok(_) => items.push(q.entry),
-                Err(Error::Denied) => continue,
-                Err(e) => return Err(e),
+// Only validated selections can seed a private handoff. Notices are display text.
+pub(in crate::transport::wire) fn answered_questions(
+    db: &Connection,
+    id: &SessionId,
+    bot: &Bot,
+) -> Result<std::collections::HashMap<TurnId, Vec<String>>> {
+    let mut answers = std::collections::HashMap::new();
+    for q in overflow::answers(db, id, &bot.bot_id)? {
+        let Detail::BotQuestion {
+            session_id,
+            bot_id,
+            turn_id: Some(turn),
+            ..
+        } = &q.entry.detail
+        else {
+            continue;
+        };
+        if q.queued.is_none()
+            && session_id == id
+            && bot_id == &bot.bot_id
+            && q.entry.bot_id.as_ref() == Some(bot_id)
+            && let Some(decision) = &q.answer
+            && q.soul_rev.map_or_else(
+                || bot.soul.updated_at_ms <= q.entry.created_at_ms,
+                |rev| bot.soul.soul_rev == rev,
+            )
+            && q.visible(db)?
+            && let Some(message) = q.selection(decision)?
+        {
+            answers
+                .entry(turn.clone())
+                .or_insert_with(Vec::new)
+                .push(message);
+        }
+    }
+    Ok(answers)
+}
+
+pub(super) fn entries(db: &Connection, resolved: bool) -> Result<Vec<NeedsYouEntry>> {
+    let mut items = turns::approval::entries(db, resolved)?;
+    let sql = if resolved {
+        "SELECT body FROM wire_records WHERE kind='needs_you_entries'
+         AND json_type(body,'$.halt_group') IS NULL ORDER BY rowid"
+    } else {
+        "SELECT body FROM wire_records INDEXED BY question_front WHERE kind='needs_you_entries'
+         AND json_extract(body,'$.answer') IS NULL AND json_type(body,'$.halt_group') IS NULL ORDER BY rowid"
+    };
+    let mut stmt = db.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    let mut bytes = 1; // Second bracket is covered by the first separator.
+    while let Some(row) = rows.next()? {
+        let q: Question = decode(row.get(0)?)?;
+        if q.visible(db)? {
+            bytes += json(&q.entry)?.len() + 1;
+            items.push(q.entry);
+            // Include the first non-fitting entry so capacity checks fail closed.
+            if bytes > LIST_BYTES {
+                break;
             }
         }
     }
@@ -218,6 +305,7 @@ pub(super) fn list(
                 detail: Detail::HookApproval { summary },
             });
         }
+        overflow::project(db, &mut items, resolved)?;
         if scope.is_some() {
             items.retain(|i| i.workspace_scope_id == scope);
         }
@@ -276,6 +364,9 @@ pub(super) fn resolve(
     host_approval_receipt_id: Option<ApprovalReceiptId>,
 ) -> Result<A> {
     let entry = needs_entry(k, s, &item_id)?;
+    if matches!(entry.detail, Detail::ToolApproval { .. }) {
+        return Err(Error::Denied);
+    }
     let grant = host_approval_receipt_id
         .as_ref()
         .map(|receipt| k.approve_needs(s, receipt, &entry, &decision, &note))
@@ -354,4 +445,45 @@ pub(super) fn resolve(
             resolved_at_ms: now()?,
         },
     })
+}
+
+pub(in crate::transport::wire) fn members_removed(
+    db: &Connection,
+    sessions: &[SessionId],
+    bots: &[BotId],
+) -> Result<()> {
+    // Retire unanswered questions even in a currently hidden workspace generation.
+    // Resolved answers and the append-only timeline are historical records.
+    let mut affected = std::collections::BTreeSet::new();
+    let bots_json = json(&bots)?;
+    for session in sessions {
+        if db.execute(
+            "DELETE FROM wire_records INDEXED BY question_live WHERE kind='needs_you_entries'
+             AND json_extract(body,'$.entry.detail.session_id')=? AND json_extract(body,'$.answer') IS NULL
+             AND json_type(body,'$.halt_group') IS NOT 'null'
+             AND json_extract(body,'$.entry.detail.bot_id') IN (SELECT value FROM json_each(?))",
+            [session.as_str(), &bots_json],
+        )? != 0 {
+            affected.insert(session.clone());
+        }
+    }
+    turns::approval::expire(db, Some(sessions), Some(bots), affected)
+}
+
+pub(in crate::transport::wire) fn refresh_pending(db: &Connection, id: &SessionId) -> Result<()> {
+    let mut session = SessionSummary::get(db, id)?;
+    session.has_needs_you = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tool_approvals WHERE session=? AND resolution IS NULL)",
+        [id.as_str()],
+        |r| r.get::<_, bool>(0),
+    )? || overflow::pending(db, id)?;
+    session.save(db)
+}
+
+pub(in crate::transport::wire) fn check_inbox(db: &Connection) -> Result<()> {
+    let mut items = entries(db, false)?;
+    if !overflow::project(db, &mut items, false)? {
+        return Err(Error::Rpc(ErrorCode::QuotaExhausted));
+    }
+    Ok(())
 }

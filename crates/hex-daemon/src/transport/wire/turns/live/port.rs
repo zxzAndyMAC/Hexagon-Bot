@@ -1,5 +1,118 @@
 use super::*;
+
+pub(super) struct StagedImages {
+    dir: tempfile::TempDir,
+    digests: Vec<core::ContentDigest>,
+}
+
+impl Host {
+    // Called by the synchronous worker before entering the agent's async runtime.
+    pub(super) fn stage_images(&mut self) -> Result<()> {
+        use std::{
+            fs::{OpenOptions, Permissions},
+            io::Write,
+            os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        };
+        let mut images = self
+            .lane
+            .resources
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                agent::Attachment::Image { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .peekable();
+        if images.peek().is_none() {
+            return Ok(());
+        }
+        require(!self.token.is_cancelled())?;
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let mut digests = Vec::new();
+        for bytes in images {
+            let chunks = bytes.chunks(MAX_MEDIA_CHUNK_BYTES as usize);
+            let mut hash = core::Sha256::new();
+            for part in chunks.clone() {
+                require(!self.token.is_cancelled())?;
+                hash.update(part);
+            }
+            let digest = hash.finalize();
+            if !digests.contains(&digest) {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(nix::libc::O_NOFOLLOW)
+                    .mode(0o400)
+                    .open(dir.path().join(format!("{digest}.png")))?;
+                for part in chunks {
+                    require(!self.token.is_cancelled())?;
+                    file.write_all(part)?;
+                }
+            }
+            digests.push(digest);
+        }
+        self.images = Some(StagedImages { dir, digests });
+        Ok(())
+    }
+}
+
 impl agent::ResourcePort for Host {
+    fn attachments(
+        &mut self,
+        f: &agent::TurnDispatch,
+        model: &str,
+    ) -> agent::Result<agent::AuthorizedAttachments> {
+        use agent::Attachment;
+        let t = &self.lane.active.summary;
+        if self.bound.as_ref() != Some(f)
+            || !self.current(f)
+            || model != t.model_id
+            || self.dispatched
+        {
+            return Err(Denied);
+        }
+        let mut out = agent::AuthorizedAttachments::default();
+        let resources = &self.lane.resources;
+        resources
+            .check(&self.rt.providers, &t.backend_id)
+            .map_err(|_| agent::AgentError::UnsupportedAttachment)?;
+        let mut staged = self.images.as_ref().into_iter().flat_map(|images| {
+            images
+                .digests
+                .iter()
+                .map(move |digest| (images.dir.path(), *digest))
+        });
+        for item in &resources.items {
+            out.items.push(match item {
+                Attachment::Image { mime, bytes } => {
+                    out.vision_model = Some(model.into());
+                    if self.cwd.is_some() {
+                        let (dir, digest) = staged.next().ok_or(Denied)?;
+                        Attachment::StagedImage {
+                            directory: dir.into(),
+                            digest,
+                            mime: mime.clone(),
+                            byte_len: bytes.len(),
+                        }
+                    } else {
+                        Attachment::Image {
+                            mime: mime.clone(),
+                            bytes: bytes.clone(),
+                        }
+                    }
+                }
+                Attachment::Text(s) => Attachment::Text(s.clone()),
+                Attachment::Folder { entries, truncated } => Attachment::Folder {
+                    entries: entries.clone(),
+                    truncated: *truncated,
+                },
+                Attachment::StagedImage { .. } => return Err(Denied),
+            });
+        }
+        Ok(out)
+    }
     fn read(&mut self, _: &agent::TurnDispatch, _: agent::ScopedRead) -> agent::Result<String> {
         Err(Denied)
     }
@@ -15,16 +128,16 @@ impl AgentHostPort for Host {
         self.lane.clock()
     }
     fn workspace(&self, r: &agent::RunRef) -> agent::Result<String> {
-        if self.run != r.run_id() {
+        if self.run != r.run_id() || self.token.is_cancelled() {
             return Err(Denied);
         }
-        self.cwd
-            .as_ref()
-            .and_then(|p| p.path().to_str())
-            .map(String::from)
-            .ok_or(Denied)
+        match self.cwd.as_ref().ok_or(Denied)? {
+            NativeDirectory::Private(p) => p.path().to_str().map(String::from).ok_or(Denied),
+            NativeDirectory::Bound(root) => root.path().map(String::from).map_err(|_| Denied),
+        }
     }
     fn current(&self, f: &agent::TurnDispatch) -> bool {
+        let backend = &self.lane.active.summary.backend_id;
         !self.token.is_cancelled()
             && self.bound.as_ref().is_none_or(|x| x == f)
             && f.token.epoch == self.lane.state.epoch()
@@ -33,10 +146,11 @@ impl AgentHostPort for Host {
                 || (self.lease.as_ref().is_none_or(admission::Lease::admit)
                     && self.rt.providers.observe(LoopbackStage::Admitted).is_ok()
                     && !self.token.is_cancelled()
+                    && self.rt.providers.valid_now(backend).is_ok()
                     && self
-                        .rt
-                        .providers
-                        .valid_now(&self.lane.active.summary.backend_id)
+                        .lane
+                        .resources
+                        .check(&self.rt.providers, backend)
                         .is_ok()))
     }
     fn claim_start(&mut self, s: &agent::OpenSpec) -> agent::Result<()> {
@@ -60,7 +174,7 @@ impl AgentHostPort for Host {
             .write(move |db| {
                 grant.advance(db, &lane, "reserved", "claimed")?;
                 let lease = providers.register(db, &lane, grant.request.clone(), cancel)?;
-                if lane.draft.is_some() {
+                if lane.draft.is_some() || lane.utility.is_some() {
                     return Ok(lease);
                 }
                 require(
@@ -124,13 +238,12 @@ impl LiveHost for Host {
             .providers
             .route(&self.lane.active.summary.backend_id)
             .ok_or(Denied)?;
-        if self
+        let quota = self
             .rt
             .ledger
             .fresh_subscription(route.pool.parse().map_err(|_| Denied)?)
-            .map_err(|_| Denied)?
-            .is_some_and(|v| v.hard_skip)
-        {
+            .map_err(|_| Denied)?;
+        if quota.is_some_and(|v| v.hard_skip) {
             return Err(Denied);
         }
         self.rt
@@ -169,20 +282,75 @@ impl LiveHost for Host {
             } else {
                 "claimed"
             };
+            let ledger = self.rt.ledger.clone();
+            let pool = route.pool.parse().map_err(|_| Denied)?;
+            // Reject drift before charging and on each ACP follow-up. The agent
+            // checks workspace once more immediately before spawning.
+            if let Some(NativeDirectory::Bound(root)) = &self.cwd {
+                root.path().map_err(|_| Denied)?;
+            }
+            let providers = self.rt.providers.clone();
             // This is the last host call before submission. No network work
             // occurs on the SQLite writer, and no grant survives a lost CAS.
-            self.rt
+            let outcome = self
+                .rt
                 .store
                 .db
                 .write(move |db| {
                     require(!cancel.is_cancelled())?;
-                    grant.advance(db, &lane, phase, "dispatched")
+                    // Recompute expiry after any wait for the main writer.
+                    // This reads only memory and never calls the telemetry actor.
+                    let quota = ledger.fresh_subscription(pool)?;
+                    require(!quota.as_ref().is_some_and(|v| v.hard_skip))?;
+                    if phase == "dispatched" {
+                        grant.advance(db, &lane, phase, "dispatched")?;
+                        require(!cancel.is_cancelled())?;
+                        return Ok(Ok(None));
+                    }
+                    let t = &lane.active.summary;
+                    let (cost, price) = route.charge(
+                        &providers,
+                        route.native().is_some() && quota.is_some(),
+                        context::input_budget(db, &t.backend_id, &t.model_id)?,
+                        context::reserve(db, &t.backend_id, &t.model_id)?,
+                    )?;
+                    let visible = lane.utility.is_none() && lane.draft.is_none();
+                    match spend::reserve(db, &grant.request, cost) {
+                        Err(Error::Rpc(ErrorCode::QuotaExhausted)) => {
+                            if visible {
+                                spend::halt(
+                                    db,
+                                    &lane.active,
+                                    "The spend limit or an unknown price stopped this request.",
+                                )?;
+                            }
+                            return Ok(Err(()));
+                        }
+                        Err(e) => return Err(e),
+                        Ok(true) if visible => {
+                            spend::notice(db, &lane.active, "Approaching the daily spend limit.")?
+                        }
+                        _ => {}
+                    }
+                    grant.advance(db, &lane, phase, "dispatched")?;
+                    require(!cancel.is_cancelled())?;
+                    Ok(Ok(price))
                 })
                 .map_err(|_| Denied)?;
-            if !self.current(f) {
+            self.rt.changes.notify();
+            let price = outcome.map_err(|()| {
+                self.lane.halted = true;
+                Denied
+            })?;
+            if !self.dispatched {
+                self.price = price;
+            }
+            // Admission belongs to the transport after dequeue, so cancellation can still fence queued work.
+            let current = self.current(f);
+            self.dispatched = true;
+            if !current {
                 return Err(Denied);
             }
-            self.dispatched = true;
             self.rt
                 .providers
                 .observe(LoopbackStage::Dequeued)
@@ -192,6 +360,9 @@ impl LiveHost for Host {
     }
 }
 impl agent::RuntimeHost for Host {
+    fn accepts_rich_tools(&self) -> bool {
+        true
+    }
     fn timestamp(&self) -> core::TimestampMs {
         core::TimestampMs::new(now().map_or(0, |n| n.get()))
     }

@@ -446,6 +446,7 @@ impl Entry {
     }
 }
 pub struct Client<'a> {
+    idle_timeout_ms: u64,
     workspace: Option<WorkspaceGrant>,
     store: &'a Store,
     gate: &'a AuthGate,
@@ -586,6 +587,7 @@ impl Store {
         )
         .to_hex();
         Ok(Client {
+            idle_timeout_ms: DEFAULT_MCP_IDLE_TIMEOUT_MS,
             workspace,
             store: self,
             gate,
@@ -599,6 +601,25 @@ impl Store {
     }
 }
 impl Client<'_> {
+    // Two approvals for the same native launcher must never share a process or tool index.
+    pub(crate) fn for_registration(
+        mut self,
+        id: &str,
+        generation: Option<&str>,
+        idle_timeout_ms: u64,
+    ) -> Result<Self> {
+        if self.workspace.as_ref().map(|g| g.generation.as_str()) != generation
+            || idle_timeout_ms == 0
+        {
+            return Err(Error::Denied);
+        }
+        self.key = sha256(format!("approved:{}:{id}", self.key).as_bytes()).to_hex();
+        self.idle_timeout_ms = idle_timeout_ms;
+        Ok(self)
+    }
+    pub(crate) fn idle_timeout_ms(&self) -> u64 {
+        self.idle_timeout_ms
+    }
     fn check(&self) -> Result<()> {
         if let Some(g) = self.workspace.clone() {
             self.store.db.call(move |db| g.check(db))?;
@@ -820,6 +841,9 @@ impl Client<'_> {
         let metrics = self.metrics()?;
         let retired = {
             let mut slot = entry.slot()?;
+            if slot.stopping {
+                return Err(Error::Stale);
+            }
             match slot.fsm.state() {
                 McpServerState::Dormant | McpServerState::Tripped { .. } => return Ok(()),
                 McpServerState::Warm {
@@ -831,7 +855,7 @@ impl Client<'_> {
                     // Advance that transition locally, projecting the actual
                     // request time until the worker has been reaped.
                     slot.requested_drain = Some(LogicalTime::new(metrics.now_ms()));
-                    let deadline = last_active_at.saturating_add(DEFAULT_MCP_IDLE_TIMEOUT_MS);
+                    let deadline = last_active_at.saturating_add(self.idle_timeout_ms);
                     slot.fsm.step(McpEvent::Tick, deadline);
                 }
                 _ => return Err(Error::Stale),
@@ -858,7 +882,7 @@ impl Client<'_> {
         let spec = McpServerSpec {
             name: "stdio".into(),
             multiplex_key: self.mux,
-            idle_timeout_ms: DEFAULT_MCP_IDLE_TIMEOUT_MS,
+            idle_timeout_ms: self.idle_timeout_ms,
             max_rss_bytes: self.server.rss_limit,
             trip_cooldown_ms: 30000,
             cached_tool_index: tools.iter().map(Tool::summary).collect::<Result<_>>()?,

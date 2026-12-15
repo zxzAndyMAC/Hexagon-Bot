@@ -43,7 +43,7 @@ fn prepare(
     };
     Ok(prepared)
 }
-fn request(server: &TcpListener) -> Test<(TcpStream, String)> {
+pub(super) fn request(server: &TcpListener) -> Test<(TcpStream, String)> {
     let start = Instant::now();
     let mut io = loop {
         if let Ok((io, _)) = server.accept() {
@@ -66,7 +66,7 @@ fn request(server: &TcpListener) -> Test<(TcpStream, String)> {
     assert!(!headers.contains("authorization") && !headers.contains("x-api-key"));
     Ok((io, headers))
 }
-fn local_body(server: &TcpListener) -> Test<(TcpStream, String)> {
+pub(super) fn local_body(server: &TcpListener) -> Test<(TcpStream, String)> {
     let (mut io, headers) = request(server)?;
     assert!(headers.starts_with("post /v1/chat/completions "));
     let len = headers
@@ -106,7 +106,7 @@ fn catalog(server: &TcpListener) -> Test<std::thread::JoinHandle<Result<(), Stri
         write!(io,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).map_err(|e|e.to_string())
     }))
 }
-fn enroll(p: &mut Peer, server: &TcpListener) -> Test<ServiceView> {
+pub(super) fn enroll(p: &mut Peer, server: &TcpListener) -> Test<ServiceView> {
     let draft = local(server)?;
     let prepared = prepare(p, draft.clone(), None)?;
     assert_eq!(
@@ -1108,3 +1108,6 @@ fn seed_legacy(h: &TempDir, id: &ServiceId, remaining: u16) -> Test {
 }
 #[path = "w3_services/review.rs"]
 mod review;
+
+#[path = "w3_services/minimal.rs"]
+mod minimal;

@@ -8,7 +8,10 @@ use rusqlite::Connection;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
 pub(crate) fn fingerprint(path: &Path) -> Result<String> {
-    let meta = path.metadata()?;
+    directory_fingerprint(path, &path.metadata()?)
+}
+
+pub(crate) fn directory_fingerprint(path: &Path, meta: &std::fs::Metadata) -> Result<String> {
     if !meta.is_dir() {
         return Err(Error::Invalid);
     }
@@ -416,6 +419,23 @@ pub(crate) fn native_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_handle_preserves_the_stored_workspace_fingerprint() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().canonicalize()?;
+        let meta = std::fs::File::open(&path)?.metadata()?;
+        let legacy = format!(
+            "{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            crate::memory::path_digest(&path)?.to_hex()
+        );
+        assert_eq!(fingerprint(&path)?, legacy);
+        assert_eq!(directory_fingerprint(&path, &meta)?, legacy);
+        assert!(directory_fingerprint(&path, &tempfile::tempfile()?.metadata()?).is_err());
+        Ok(())
+    }
 
     #[test]
     fn slow_discovery_preserves_the_one_second_write_budget() -> Result<()> {

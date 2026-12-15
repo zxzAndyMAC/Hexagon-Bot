@@ -36,6 +36,9 @@ impl Lane {
             return self.uncertain(db);
         }
         if self.receipt.is_none() {
+            if !self.step_allowed(db)? {
+                return self.failed(db, ErrorCode::QuotaExhausted);
+            }
             self.analyze(db)?;
             self.meter.generation_started(self.clock());
             self.due = Instant::now()
@@ -130,9 +133,10 @@ impl Lane {
                 text: text.clone(),
                 reasoning_summary: None,
                 tool_receipts: vec![receipt],
-                routing_rationale: None,
+                routing_rationale: self.rationale.clone(),
             },
         )?;
+        context::completed(db, &s, t)?;
         active.emit(db, |seq| StreamDeltaEvent::TurnCompleted {
             session_id: active.session_id.clone(),
             turn_id: t.turn_id.clone(),
@@ -292,7 +296,13 @@ impl Lane {
             summary,
             digest: Some(Sha256Hex::new(digest.to_hex())),
             affected_target: None,
-            payload: None,
+            payload: Some(ToolReceiptPayload::Explore {
+                op: "count".into(),
+                path: None,
+                pattern: None,
+                match_count: None,
+                excerpt: Some(counts(&self.text)),
+            }),
         };
         self.receipt = Some(receipt.clone());
         let t = &self.active.summary;

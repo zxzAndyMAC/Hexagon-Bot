@@ -22,7 +22,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     ledger::init(db)
 }
 
-fn inspect(text: &str) -> Result<()> {
+pub(super) fn inspect(text: &str) -> Result<()> {
     hex_core::SecretRedactor::new()
         .inspect(text)
         .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))
@@ -61,36 +61,62 @@ pub(super) fn reply(
     Ok(Some(r))
 }
 
+pub(super) fn plan_body(text: &str) -> Option<&str> {
+    text.trim()
+        .strip_prefix("<proposed_plan>")?
+        .strip_suffix("</proposed_plan>")
+}
+
+pub(super) fn plan_title(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c == '#' || c.is_whitespace())
+}
+
+pub(super) fn plan_for_turn(db: &Connection, turn: &TurnId) -> Result<Option<ProposedPlanCard>> {
+    db.query_row(
+        "SELECT body FROM w3_plans WHERE turn=?",
+        [turn.as_str()],
+        |r| r.get(0),
+    )
+    .optional()?
+    .map(decode)
+    .transpose()
+}
+
 pub(super) fn observe(db: &Connection, s: &SessionSummary, entry: &TimelineEntry) -> Result<()> {
     let id = s.session_id.as_str();
+    context::writable(db, &s.session_id)?;
     match &entry.kind {
         TimelineEntryKind::WorkspaceChanged { .. } => {
             db.execute("DELETE FROM w3_plans WHERE session=?", [id])?;
             db.execute("DELETE FROM w3_edits WHERE session=?", [id])?;
             prune(db)?;
             db.execute("DELETE FROM w3_context WHERE session=?", [id])?;
+            db.execute("DELETE FROM context_summaries WHERE session=?", [id])?;
         }
         TimelineEntryKind::UserMessage { text, .. } => inspect(text)?,
         TimelineEntryKind::AssistantMessage {
             turn_id,
             text,
             attempt_epoch,
+            tool_receipts,
             ..
         } => {
-            let Some(body) = text
-                .trim()
-                .strip_prefix("<proposed_plan>")
-                .and_then(|t| t.strip_suffix("</proposed_plan>"))
-            else {
+            let Some(body) = plan_body(text) else {
                 return Ok(());
             };
             inspect(body)?;
+            // A textual echo must not bypass a ticket or create a second plan.
+            let explicit = tool_receipts.iter().any(|r| {
+                r.tool_name == "propose_plan" && r.status == ToolExecutionStatus::Committed
+            });
+            if !explicit
+                && (plan_for_turn(db, turn_id)?.is_some()
+                    || turns::approval::has_plan_request(db, &s.session_id, turn_id)?)
+            {
+                return Ok(());
+            }
             let mut lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
-            let title = lines
-                .next()
-                .unwrap_or_default()
-                .trim_start_matches('#')
-                .trim();
+            let title = plan_title(lines.next().unwrap_or_default());
             let steps: Vec<_> = lines
                 .enumerate()
                 .map(|(i, line)| {
@@ -177,56 +203,16 @@ pub(super) fn through(db: &Connection, id: &SessionId) -> Result<u64> {
     seq.try_into().map_err(|_| Error::Invalid)
 }
 
-// Keep speaker, opening intent and final outcome. The canonical ledger remains intact.
-pub(super) fn summary(text: &str) -> String {
-    if text.chars().count() <= 96 {
-        return text.into();
-    }
-    let end = text.char_indices().rev().nth(31).map_or(0, |(i, _)| i);
-    format!(
-        "{} … {}",
-        text.chars().take(60).collect::<String>(),
-        &text[end..]
-    )
-}
+pub(super) use context::usage;
 
-pub(super) fn usage(db: &Connection, id: &SessionId) -> Result<ContextUsage> {
-    let watermark = through(db, id)?;
-    let mut stmt =
-        db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC")?;
-    let mut chars = 0u64;
-    for row in stmt.query_map([id.as_str()], |r| r.get(0))? {
-        let entry: TimelineEntry = decode(row?)?;
-        let text = match entry.kind {
-            TimelineEntryKind::UserMessage { text, .. } => format!("user {text}"),
-            TimelineEntryKind::AssistantMessage { text, .. } => format!("assistant {text}"),
-            TimelineEntryKind::WorkspaceChanged { .. } => break,
-            _ => continue,
-        };
-        let text = if entry.seq.get() <= watermark {
-            summary(&text)
-        } else {
-            text
-        };
-        chars += text.chars().count() as u64 + 1;
-    }
-    // Match the daemon's character estimate and the window advertised by Lane::start.
-    Ok(ContextUsage {
-        used_tokens: safe(chars.div_ceil(4))?,
-        window_tokens: safe(128000)?,
-        breakdown: None,
-        auto_compact_threshold_pct: None,
-        working_budget_tokens: None,
-    })
-}
-
-fn idle(db: &Connection, id: &SessionId) -> Result<SessionSummary> {
+pub(super) fn idle(db: &Connection, id: &SessionId) -> Result<SessionSummary> {
     let s = SessionSummary::get(db, id)?;
     workspace::check(db, &s)?;
     if let Some(scope) = s.workspace.scope_id() {
         turns::admission::check_bind(db, scope)?;
     }
-    require(!s.is_running)?;
+    require(!s.is_running && !s.archived)?;
+    context::writable(db, id)?;
     Ok(s)
 }
 
@@ -257,23 +243,8 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     let result = match c {
         C::CompactSessionContext {
             session_id,
-            focus_hint: _,
-        } => k.store.db.write(move |db| {
-            let session = idle(db, &session_id)?;
-            let before = usage(db, &session_id)?;
-            db.execute(
-                "INSERT OR REPLACE INTO w3_context VALUES(?,?)",
-                params![session_id.as_str(), session.last_seq.get() as i64],
-            )?;
-            let after = usage(db, &session_id)?;
-            require(after.used_tokens < before.used_tokens)?;
-            Ok(A::SessionContextCompacted {
-                session_id,
-                before,
-                after,
-                compacted_at_ms: now()?,
-            })
-        }),
+            focus_hint,
+        } => context::compact(k, s, session_id, focus_hint),
         C::ReviewProposedPlan {
             session_id,
             plan_id,

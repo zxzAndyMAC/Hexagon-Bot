@@ -70,7 +70,6 @@ impl AssetStore {
         })
     }
 }
-// D40 temporary exception: the first P2 wire change must replace browser.rs:1150 with this codec.
 pub(crate) fn base64(bytes: &[u8]) -> Result<String> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_MEDIA_CHUNK_BYTES {
         return Err(Error::Invalid);

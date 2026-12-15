@@ -34,6 +34,9 @@ pub(super) fn update(db: &Connection, bot_id: BotId, mut config: LookAroundConfi
     let mut bot = Bot::get(db, &bot_id)?;
     validate(&config)?;
     config.last_run_at_ms = bot.look_around.last_run_at_ms;
+    if bot.look_around != config {
+        turns::approval::bot_changed(db, &bot_id)?;
+    }
     bot.look_around = config.clone();
     bot.updated_at_ms = now()?;
     bot.save(db)?;
@@ -60,7 +63,7 @@ fn check_status() -> Result<()> {
         Err(Error::Denied)
     }
 }
-pub(super) fn trigger(
+pub(in crate::transport::wire) fn trigger(
     db: &Connection,
     bot_id: BotId,
     scope: Option<WorkspaceScopeId>,

@@ -52,7 +52,7 @@ impl Workers {
             let state = &lane.state;
             require(
                 mailbox.request.is_none()
-                    && lane.receipt.is_none()
+                    && !lane.has_tool()
                     && *state.run_state() == core::RunState::Running,
             )?;
             let index = state
@@ -78,8 +78,10 @@ impl Workers {
             let select = matches!(cmd, C::SelectTurnModel { .. });
             let command = cmd.clone();
             let providers = rt.providers.clone();
+            checked.resources.check(&providers, target_backend_id)?;
             rt.store.db.call(move |db| {
                 checked.check(db)?;
+                context::writable(db, &checked.active.session_id)?;
                 if select {
                     selection::validate(db, &command, &providers)?;
                 }
@@ -122,7 +124,17 @@ impl Host {
         if reply.1 {
             self.lane.manual_effort = Some((target_slot_index, effort));
         }
-        require(!self.token.is_cancelled() && self.lane.receipt.is_none())?;
+        require(!self.token.is_cancelled() && !self.lane.has_tool())?;
+        let slot = self
+            .lane
+            .state
+            .chain()
+            .slot(target_slot_index)
+            .ok_or(Error::Invalid)?
+            .clone();
+        let target_input_budget = self.rt.store.db.call(move |db| {
+            context::input_budget(db, &slot.backend_id.to_string().into(), &slot.model_id)
+        })?;
         let capsule_required_tokens = self.lane.text.len() as u32;
         runtime
             .control(
@@ -131,7 +143,7 @@ impl Host {
                     target_slot_index,
                     expected_epoch: Some(attempt),
                     capsule_required_tokens,
-                    target_input_budget: 128000,
+                    target_input_budget,
                 },
             )
             .map_err(|_| Error::Stale)?;

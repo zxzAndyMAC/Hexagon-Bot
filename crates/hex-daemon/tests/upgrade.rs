@@ -750,3 +750,34 @@ fn wire_receipts_require_snapshot_and_restore_exact_pre_wire_store() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn missing_p2_table_requires_a_snapshot_before_repair() -> Test {
+    for table in [
+        "app_settings",
+        "session_context_policy",
+        "context_summaries",
+        "session_handoffs",
+        "tool_approvals",
+        "turn_spend",
+    ] {
+        let d = tempfile::tempdir()?;
+        let run = run_dir(&d)?;
+        drop(Store::open(&run)?);
+        let file = d.path().join("db/main.sqlite");
+        Connection::open(&file)?.execute_batch(&format!("DROP TABLE {table}"))?;
+        let original = fs::read(&file)?;
+        assert!(
+            matches!(
+                upgrade::open(&run, &Full),
+                Err(hex_daemon::Error::Exhausted)
+            ),
+            "{table}"
+        );
+        assert!(fs::read(&file)? == original);
+        drop(Store::open(&run)?);
+        assert!(Connection::open(&file)?.table_exists(None, table)?);
+        drop(upgrade::open(&run, &Full)?);
+    }
+    Ok(())
+}

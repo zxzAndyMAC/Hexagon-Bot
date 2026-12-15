@@ -149,6 +149,33 @@ impl Locked {
     }
 }
 
+impl Kernel {
+    pub(in crate::transport) fn resolve_workspace_target(
+        &self,
+        s: &Session,
+        session: SessionId,
+        scope: WorkspaceScopeId,
+        path: &str,
+    ) -> Result<crate::transport::Reply> {
+        let root = Root::load(self, s, session, scope)?;
+        let (parent, name) = root.parent(path)?;
+        let file = open(&parent, name, OFlag::O_RDONLY)?;
+        let meta = file.metadata()?;
+        if !meta.is_dir() && (!meta.is_file() || meta.nlink() != 1) {
+            return Err(Error::Denied);
+        }
+        // The host reopens this name and checks the pinned identity before dispatch.
+        let canonical_path = root.path.join(path);
+        self.store.db.call(move |db| root.check(db))?;
+        Ok(crate::transport::Reply::WorkspaceTargetResolved {
+            canonical_path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            is_dir: meta.is_dir(),
+        })
+    }
+}
+
 impl Root {
     pub fn load(
         k: &Kernel,
@@ -329,6 +356,7 @@ impl Root {
             .map_err(|_| Error::Denied)?;
         k.store.db.write(move |db| {
             self.check(db)?;
+            context::writable(db, &self.session)?;
             validate(&path, &text)?;
             let mut lock = expected
                 .as_ref()
