@@ -77,17 +77,14 @@ import {
 } from '@hexagon/protocol-ts'
 import {
   DEMO_PROVIDER_PRESETS,
-  demoSha256Hex,
   makeDemoBackendUpdates,
   makeDemoConnectors,
   makeDemoKeepAwake,
   makeDemoLookAroundSuggestions,
-  makeDemoModelDescriptors,
   makeDemoNeedsYou,
   makeDemoProjects,
   makeDemoQuotaWindows,
   makeDemoServices,
-  makeDemoTurnDiff,
   makeDemoWorkspaceFiles,
   type DemoWorkspaceFile,
 } from './demoW3Seed'
@@ -128,6 +125,11 @@ import {
   type WorkspaceBoundHandler,
 } from './client'
 import { DemoW3Controller } from './demoW3Handlers'
+import {
+  handleDemoW3ServiceCommand,
+  handleDemoW3ServiceQuery,
+  type DemoW3ServicesContext,
+} from './demoW3Services'
 import { assertCommandChannelAllowed, normalizeCommandForWire } from './nativeCommandRouting'
 
 interface DemoSubHandleState {
@@ -1283,6 +1285,37 @@ export class DemoTransport implements HexClient {
     })
   }
 
+  private w3ServicesCtx(): DemoW3ServicesContext {
+    return {
+      providerPresets: this.providerPresets,
+      services: this.services,
+      preparedServiceDrafts: this.preparedServiceDrafts,
+      backends: this.backends,
+      bots: this.bots,
+      sessions: this.sessions,
+      modelSelections: this.modelSelections,
+      quotaWindows: this.quotaWindows,
+      getKeepAwakeState: () => this.keepAwakeState,
+      setKeepAwakeState: (next) => {
+        this.keepAwakeState = next
+      },
+      backendUpdates: this.backendUpdates,
+      backendUpdatePlans: this.backendUpdatePlans,
+      projects: this.projects,
+      connectors: this.connectors,
+      connectorPlans: this.connectorPlans,
+      lookAroundSuggestions: this.lookAroundSuggestions,
+      needsYouEntries: this.needsYouEntries,
+      turnDiffs: this.turnDiffs,
+      workspaceFiles: this.workspaceFiles,
+      nextId: (prefix) => this.nextId(prefix),
+      nowMs,
+      requireSession: (id) => this.requireSession(id),
+      emit: (predicate, payload) => this.emit(predicate, payload),
+      executeConfirmBackendUpdate: (planId, expectedPin) => this.executeConfirmBackendUpdate(planId, expectedPin),
+    }
+  }
+
   nativeCommand(req: CommandRequest): Promise<CommandResponse> {
     try {
       assertCommandChannelAllowed('hex_native_command', req)
@@ -2142,193 +2175,9 @@ export class DemoTransport implements HexClient {
           queue: this.buildRecoveryQueue(req.include_terminal),
         }
 
-      case 'list_provider_presets':
-        return {
-          op: 'provider_preset_list',
-          revision: 1,
-          presets: this.providerPresets.map((p) => ({ ...p, example_models: [...p.example_models] })),
-        }
-
-      case 'list_services':
-        return {
-          op: 'service_list',
-          services: this.services.map((s) => ({ ...s })),
-        }
-
-      case 'get_service': {
-        const svc = this.services.find((s) => s.id === req.service_id)
-        if (!svc) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Service ${req.service_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        return { op: 'service_detail', service: { ...svc } }
-      }
-
-      case 'fetch_service_models': {
-        const svc = this.services.find((s) => s.id === req.service_or_draft_id)
-        const preset = this.providerPresets.find((p) => p.id === svc?.preset_id)
-        const modelIds = preset?.example_models ?? ['gpt-5', 'claude-sonnet-4-6']
-        return {
-          op: 'service_model_page',
-          page: {
-            revision: 1,
-            models: makeDemoModelDescriptors(modelIds, svc?.brand_key ?? req.service_or_draft_id),
-            next_cursor: null,
-          },
-        }
-      }
-
-      case 'list_agent_options': {
-        const key = `${req.session_id ?? 'global'}:${req.bot_id}`
-        const activeSelection = this.modelSelections.get(key) ?? null
-        const backendOptions = this.backends.map((b) => ({
-          backend_id: b.backend_id,
-          display_name: b.display_name,
-          brand_key: b.brand_key ?? b.backend_id,
-          product_icon_key: b.product_icon_key ?? null,
-          kind: b.kind,
-          selectable: b.ui_status.primary === 'ready',
-          unavailable_reason: b.ui_status.primary === 'ready' ? null : b.ui_status.primary,
-          models:
-            b.model_descriptors && b.model_descriptors.length > 0
-              ? b.model_descriptors
-              : makeDemoModelDescriptors(b.available_models, b.backend_id),
-          capability_rev: 1,
-        }))
-        return {
-          op: 'agent_options',
-          options: {
-            bot_id: req.bot_id,
-            session_id: req.session_id ?? null,
-            chain_rev: 1,
-            options: backendOptions,
-            active_selection: activeSelection,
-          },
-        }
-      }
-
-      case 'get_quota_windows':
-        return {
-          op: 'quota_windows',
-          backend_id: req.backend_id ?? null,
-          windows: this.quotaWindows
-            .filter((w) => !req.backend_id || w.backend_id === req.backend_id)
-            .map((w) => ({ ...w })),
-          observed_at_ms: nowMs(),
-        }
-
-      case 'get_keep_awake':
-        return {
-          op: 'keep_awake',
-          state: { ...this.keepAwakeState },
-        }
-
-      case 'check_backend_update':
-        return {
-          op: 'backend_update_list',
-          updates: this.backendUpdates
-            .filter((u) => !req.backend_id || u.backend_id === req.backend_id)
-            .map((u) => ({ ...u, release_summary_lines: [...u.release_summary_lines] })),
-        }
-
-      case 'list_projects':
-        return {
-          op: 'project_list',
-          projects: this.projects
-            .filter((p) => req.include_archived || !p.archived)
-            .map((p) => ({ ...p })),
-        }
-
-      case 'list_connectors':
-        return {
-          op: 'connector_list',
-          connectors: this.connectors.map((c) => ({ ...c, scopes: [...c.scopes] })),
-        }
-
-      case 'list_look_around_suggestions':
-        return {
-          op: 'look_around_suggestion_list',
-          suggestions: this.lookAroundSuggestions
-            .filter((s) => (!req.bot_id || s.bot_id === req.bot_id) && (req.include_resolved || s.status === 'pending'))
-            .map((s) => ({ ...s })),
-        }
-
-      case 'list_needs_you':
-        return {
-          op: 'needs_you_list',
-          entries: this.needsYouEntries
-            .filter((e) => !req.workspace_scope_id || e.workspace_scope_id === req.workspace_scope_id)
-            .map((e) => ({ ...e })),
-        }
-
-      case 'get_turn_diff': {
-        const diff = this.turnDiffs.get(req.session_id) ?? makeDemoTurnDiff(req.session_id, nowMs())
-        this.turnDiffs.set(req.session_id, diff)
-        return { op: 'turn_diff', diff: { ...diff } }
-      }
-
-      case 'list_workspace_files': {
-        const prefix = req.rel_dir ? `${req.rel_dir.replace(/\/+$/, '')}/` : ''
-        const seenDirs = new Set<string>()
-        const entries: { rel_path: string; name: string; is_dir: boolean; size_bytes: number | null; git_status: string | null }[] = []
-        for (const f of this.workspaceFiles) {
-          if (prefix && !f.rel_path.startsWith(prefix)) continue
-          const rest = prefix ? f.rel_path.slice(prefix.length) : f.rel_path
-          const slash = rest.indexOf('/')
-          if (slash >= 0) {
-            const dirName = rest.slice(0, slash)
-            const dirRel = prefix ? `${prefix}${dirName}` : dirName
-            if (!seenDirs.has(dirRel)) {
-              seenDirs.add(dirRel)
-              entries.push({ rel_path: dirRel, name: dirName, is_dir: true, size_bytes: null, git_status: null })
-            }
-          } else {
-            entries.push({
-              rel_path: f.rel_path,
-              name: rest,
-              is_dir: false,
-              size_bytes: f.content_utf8.length,
-              git_status: f.git_status ?? null,
-            })
-          }
-        }
-        return {
-          op: 'workspace_files',
-          scope_id: req.scope_id,
-          entries: req.max_entries ? entries.slice(0, req.max_entries) : entries,
-        }
-      }
-
-      case 'read_workspace_file': {
-        const found = this.workspaceFiles.find((f) => f.rel_path === req.rel_path)
-        if (!found) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Workspace file ${req.rel_path} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const limit = req.max_bytes ?? 48 * 1024
-        const truncated = found.content_utf8.length > limit
-        const content = truncated ? found.content_utf8.slice(0, limit) : found.content_utf8
-        return {
-          op: 'workspace_file_content',
-          file: {
-            rel_path: found.rel_path,
-            content_utf8: content,
-            sha256: found.sha256,
-            size_bytes: found.content_utf8.length,
-            truncated,
-          },
-        }
-      }
-
       default: {
+        const w3SvcRes = handleDemoW3ServiceQuery(this.w3ServicesCtx(), req)
+        if (w3SvcRes) return w3SvcRes
         const w3Res = this.w3.handleQuery(req)
         if (w3Res) return w3Res
         // Fail-closed: reject unsupported/unknown query ops rather than falling off the switch.
@@ -3998,514 +3847,9 @@ export class DemoTransport implements HexClient {
         }
       }
 
-      case 'prepare_service': {
-        const draftId = this.nextId('svc-draft')
-        const prepared: PreparedServiceDraft = {
-          draft_id: draftId,
-          endpoint_preview: req.draft.base_url.trim(),
-          protocol: req.draft.protocol,
-          requires_credential_enrollment: !req.draft.local_no_key,
-          expires_at_ms: ts + 300_000,
-        }
-        this.preparedServiceDrafts.set(draftId, { draft: req.draft, prepared })
-        return { op: 'service_prepared', prepared }
-      }
-
-      case 'begin_credential_enrollment': {
-        const entry = this.preparedServiceDrafts.get(req.draft_id)
-        if (!entry) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Prepared service draft ${req.draft_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        return {
-          op: 'credential_enrollment_started',
-          challenge: {
-            credential_receipt_id: this.nextId('cred-receipt'),
-            draft_id: req.draft_id,
-            keychain_service: 'com.hexagon.v2.service',
-            endpoint_preview: entry.prepared.endpoint_preview,
-            protocol: entry.prepared.protocol,
-            rev_binding: 1,
-            expires_at_ms: ts + 300_000,
-          },
-        }
-      }
-
-      case 'create_service': {
-        const entry = this.preparedServiceDrafts.get(req.draft_id)
-        if (!entry) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Prepared service draft ${req.draft_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const preset = this.providerPresets.find((p) => p.id === entry.draft.preset_id)
-        const svc: ServiceView = {
-          id: this.nextId('svc'),
-          rev: 1,
-          preset_id: entry.draft.preset_id ?? null,
-          brand_key: entry.draft.brand_key ?? preset?.brand_key ?? null,
-          name: entry.draft.name,
-          protocol: entry.draft.protocol,
-          endpoint_display: entry.prepared.endpoint_preview,
-          enabled: req.enabled,
-          key_state: entry.draft.local_no_key
-            ? { kind: 'local_no_key' }
-            : req.credential_receipt_id
-              ? { kind: 'stored', fingerprint_redacted: 'keychain-...demo' }
-              : { kind: 'missing' },
-          test_state: { kind: 'untested' },
-          model_count: preset?.example_models.length ?? 2,
-          is_background_utility: false,
-        }
-        this.services.push(svc)
-        this.preparedServiceDrafts.delete(req.draft_id)
-        this.emit((t) => t.kind === 'service_events', {
-          channel: 'service_changed',
-          event: { kind: 'created', service_id: svc.id, rev: svc.rev, service: svc, timestamp_ms: ts },
-        })
-        return { op: 'service_saved', service: { ...svc } }
-      }
-
-      case 'update_service': {
-        const idx = this.services.findIndex((s) => s.id === req.service_id)
-        const entry = this.preparedServiceDrafts.get(req.draft_id)
-        if (idx < 0 || !entry) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Service ${req.service_id} or draft ${req.draft_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const prev = this.services[idx]
-        const next: ServiceView = {
-          ...prev,
-          rev: prev.rev + 1,
-          name: entry.draft.name,
-          protocol: entry.draft.protocol,
-          endpoint_display: entry.prepared.endpoint_preview,
-          key_state: entry.draft.local_no_key
-            ? { kind: 'local_no_key' }
-            : req.credential_receipt_id
-              ? { kind: 'stored', fingerprint_redacted: 'keychain-...rot' }
-              : prev.key_state,
-        }
-        this.services[idx] = next
-        this.preparedServiceDrafts.delete(req.draft_id)
-        return { op: 'service_saved', service: { ...next } }
-      }
-
-      case 'set_service_enabled': {
-        const idx = this.services.findIndex((s) => s.id === req.service_id)
-        if (idx < 0) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Service ${req.service_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const next = { ...this.services[idx], rev: this.services[idx].rev + 1, enabled: req.enabled }
-        this.services[idx] = next
-        return { op: 'service_saved', service: { ...next } }
-      }
-
-      case 'delete_service': {
-        this.services = this.services.filter((s) => s.id !== req.service_id)
-        return { op: 'service_deleted', service_id: req.service_id }
-      }
-
-      case 'test_service': {
-        const svc = this.services.find((s) => s.id === req.service_or_draft_id)
-        const isMinimal = req.mode === 'minimal_generation'
-        if (isMinimal && !req.model_id?.trim()) {
-          throw new ProtocolErrorException({
-            code: 'validation_failed',
-            message: 'MinimalGeneration test requires a non-empty model_id',
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const verifiedUntil = isMinimal ? ts + 3_600_000 : null
-        if (svc) {
-          svc.test_state = isMinimal
-            ? {
-                kind: 'verified',
-                checked_at_ms: ts,
-                latency_ms: 142,
-                model_id: req.model_id!.trim(),
-                verified_until_ms: verifiedUntil!,
-              }
-            : { kind: 'reachable', checked_at_ms: ts, latency_ms: 118, model_count: svc.model_count }
-        }
-        return {
-          op: 'service_tested',
-          result: {
-            service_or_draft_id: req.service_or_draft_id,
-            reachable: true,
-            auth_ok: true,
-            model_listed: true,
-            http_status: 200,
-            elapsed_ms: isMinimal ? 142 : 118,
-            reason: null,
-            verified_until_ms: verifiedUntil,
-          },
-        }
-      }
-
-      case 'set_background_utility_route': {
-        for (const s of this.services) {
-          s.is_background_utility = Boolean(req.service_id && s.id === req.service_id)
-        }
-        return {
-          op: 'background_utility_route_updated',
-          service_id: req.service_id ?? null,
-          model_id: req.model_id ?? null,
-        }
-      }
-
-      case 'select_turn_model': {
-        const key = `${req.session_id}:${req.bot_id}`
-        const prev = this.modelSelections.get(key)
-        const nextRev = (prev?.rev ?? req.expected_rev) + 1
-        const resolution: ResolvedModelSelection = {
-          session_id: req.session_id,
-          bot_id: req.bot_id,
-          rev: nextRev,
-          saved_backend_id: req.backend_id,
-          saved_model_id: req.model_id,
-          saved_effort: req.effort ?? null,
-          next_turn_backend_id: req.backend_id,
-          next_turn_model_id: req.model_id,
-          next_turn_effort: req.effort ?? null,
-          active_backend_id: null,
-          active_model_id: null,
-          active_effort: null,
-          applied_policy: req.policy,
-          resolved_at_ms: ts,
-        }
-        this.modelSelections.set(key, resolution)
-        return { op: 'turn_model_selected', resolution, handoff: null }
-      }
-
-      case 'set_keep_awake_mode': {
-        this.keepAwakeState = {
-          ...this.keepAwakeState,
-          mode: req.mode,
-          active_assertion: req.mode === 'always_on',
-          expires_at_ms: req.ttl_ms ? ts + req.ttl_ms : null,
-        }
-        this.emit((t) => t.kind === 'keep_awake', {
-          channel: 'keep_awake_changed',
-          state: { ...this.keepAwakeState },
-        })
-        return { op: 'keep_awake_updated', state: { ...this.keepAwakeState } }
-      }
-
-      case 'prepare_backend_update': {
-        const info = this.backendUpdates.find((u) => u.backend_id === req.backend_id)
-        const planId = this.nextId('upd-plan')
-        const plan: BackendUpdatePlan = {
-          plan_id: planId,
-          backend_id: req.backend_id,
-          from_version: info?.installed_version ?? '0.18.2',
-          target_version: info?.latest_version ?? '0.19.0',
-          channel: info?.channel ?? 'stable',
-          install_path_kind: info?.install_path_kind ?? 'homebrew',
-          expected_pin: 'c3'.repeat(32),
-          display_command: `brew upgrade ${req.backend_id}`,
-          rollback_hint: `brew switch ${req.backend_id}`,
-          runnable: info?.status === 'update_available',
-          expires_at_ms: ts + 600_000,
-        }
-        this.backendUpdatePlans.set(planId, plan)
-        return { op: 'backend_update_prepared', plan }
-      }
-
-      case 'confirm_backend_update': {
-        return this.executeConfirmBackendUpdate(req.plan_id, req.expected_pin)
-      }
-
-      case 'add_project': {
-        if (req.workspace.kind === 'unbound') {
-          throw new ProtocolErrorException({
-            code: 'validation_failed',
-            message: 'Project workspace must be bound',
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const proj: ProjectEntry = {
-          project_id: this.nextId('proj'),
-          workspace: req.workspace,
-          kind: req.workspace.kind === 'git_repo' ? 'git_repo' : 'plain_folder',
-          display_name: req.display_name?.trim() || req.workspace.display_name,
-          default_bot_id: req.default_bot_id ?? null,
-          rules_markdown: req.rules_markdown ?? '',
-          pinned: req.pinned,
-          archived: false,
-          rev: 1,
-          created_at_ms: ts,
-          updated_at_ms: ts,
-        }
-        this.projects.unshift(proj)
-        return { op: 'project_added', project: { ...proj } }
-      }
-
-      case 'update_project': {
-        const idx = this.projects.findIndex((p) => p.project_id === req.project_id)
-        if (idx < 0) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Project ${req.project_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const prev = this.projects[idx]
-        const next: ProjectEntry = {
-          ...prev,
-          display_name: req.display_name !== undefined && req.display_name !== null ? req.display_name : prev.display_name,
-          default_bot_id: req.default_bot_id !== undefined ? req.default_bot_id : prev.default_bot_id,
-          rules_markdown: req.rules_markdown !== undefined && req.rules_markdown !== null ? req.rules_markdown : prev.rules_markdown,
-          pinned: req.pinned !== undefined && req.pinned !== null ? req.pinned : prev.pinned,
-          archived: req.archived !== undefined && req.archived !== null ? req.archived : prev.archived,
-          rev: prev.rev + 1,
-          updated_at_ms: ts,
-        }
-        this.projects[idx] = next
-        return { op: 'project_updated', project: { ...next } }
-      }
-
-      case 'remove_project': {
-        this.projects = this.projects.filter((p) => p.project_id !== req.project_id)
-        return { op: 'project_removed', project_id: req.project_id }
-      }
-
-      case 'prepare_connector_auth': {
-        const existing = req.connector_id
-          ? this.connectors.find((c) => c.id === req.connector_id)
-          : this.connectors.find((c) => c.kind === req.kind)
-        const connectorId = existing?.id ?? this.nextId('conn')
-        const challengeId = this.nextId('chal')
-        const plan: ConnectorAuthPlan = {
-          connector_id: connectorId,
-          kind: req.kind,
-          challenge_id: challengeId,
-          requested_scopes: req.requested_scopes,
-          auth_url_hint: `https://oauth.hexagon.local/${req.kind}`,
-          uses_local_delegate: req.kind === 'github',
-          expires_at_ms: ts + 300_000,
-        }
-        this.connectorPlans.set(challengeId, plan)
-        return { op: 'connector_auth_prepared', plan }
-      }
-
-      case 'complete_connector_auth': {
-        const plan = this.connectorPlans.get(req.challenge_id)
-        let conn = this.connectors.find((c) => c.id === req.connector_id)
-        if (!conn) {
-          conn = {
-            id: req.connector_id,
-            kind: plan?.kind ?? 'custom_mcp',
-            display_name: plan?.kind ?? 'Connector',
-            status: 'connected',
-            account_display: '@demo-user',
-            scopes: plan?.requested_scopes ?? [],
-            brand_key: plan?.kind ?? 'mcp',
-            rev: 1,
-          }
-          this.connectors.push(conn)
-        } else {
-          conn.status = 'connected'
-          conn.account_display = conn.account_display ?? '@demo-user'
-          conn.rev += 1
-        }
-        this.connectorPlans.delete(req.challenge_id)
-        return { op: 'connector_auth_completed', connector: { ...conn } }
-      }
-
-      case 'disconnect_connector': {
-        const conn = this.connectors.find((c) => c.id === req.connector_id)
-        if (conn) {
-          conn.status = 'disconnected'
-          conn.account_display = null
-          conn.rev += 1
-        }
-        return { op: 'connector_disconnected', connector_id: req.connector_id }
-      }
-
-      case 'update_look_around_config': {
-        const bot = this.bots.find((b) => b.bot_id === req.bot_id)
-        if (bot) {
-          bot.look_around = { ...req.config }
-        }
-        return { op: 'look_around_config_updated', bot_id: req.bot_id, config: { ...req.config } }
-      }
-
-      case 'trigger_look_around': {
-        const runRefId = this.nextId('patrol')
-        const bot = this.bots.find((b) => b.bot_id === req.bot_id)
-        if (bot?.look_around) {
-          bot.look_around = { ...bot.look_around, last_run_at_ms: ts }
-        }
-        return { op: 'look_around_triggered', bot_id: req.bot_id, run_ref_id: runRefId, started_at_ms: ts }
-      }
-
-      case 'dispatch_look_around_suggestion': {
-        const sugg = this.lookAroundSuggestions.find((s) => s.suggestion_id === req.suggestion_id)
-        if (sugg) sugg.status = 'dispatched'
-        const targetSessionId = req.target_session_id ?? this.sessions.keys().next().value ?? this.nextId('sess')
-        return {
-          op: 'look_around_suggestion_dispatched',
-          suggestion_id: req.suggestion_id,
-          session_id: targetSessionId,
-          turn_id: null,
-        }
-      }
-
-      case 'resolve_needs_you': {
-        const idx = this.needsYouEntries.findIndex((e) => e.item_id === req.item_id)
-        if (idx < 0) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `NeedsYou entry ${req.item_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        if (this.needsYouEntries[idx].detail.kind === 'tool_approval') {
-          throw new ProtocolErrorException({
-            code: 'validation_failed',
-            message: 'ToolApproval entries must be resolved via ResolveToolApproval, not ResolveNeedsYou',
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const [removed] = this.needsYouEntries.splice(idx, 1)
-        if (removed.detail.kind === 'look_around_suggestion') {
-          const targetSuggId = removed.detail.suggestion.suggestion_id
-          const sugg = this.lookAroundSuggestions.find((s) => s.suggestion_id === targetSuggId)
-          if (sugg) {
-            sugg.status = req.decision.kind === 'dismiss' || req.decision.kind === 'deny' ? 'dismissed' : 'dispatched'
-          }
-        }
-        return {
-          op: 'needs_you_resolved',
-          receipt: {
-            item_id: req.item_id,
-            host_approval_receipt_id: req.host_approval_receipt_id ?? null,
-            resolved_at_ms: ts,
-          },
-        }
-      }
-
-      case 'review_proposed_plan': {
-        const snap = this.requireSession(req.session_id)
-        const card = (snap.proposed_plans ?? []).find((p) => p.plan_id === req.plan_id) ?? {
-          plan_id: req.plan_id,
-          session_id: req.session_id,
-          turn_id: null,
-          title: 'Implementation Plan',
-          steps: [],
-          status: 'pending' as const,
-          revision_note: null,
-          created_at_ms: ts,
-          updated_at_ms: ts,
-        }
-        card.status = req.approved ? 'approved' : 'revision_requested'
-        card.revision_note = req.revision_note ?? null
-        card.updated_at_ms = ts
-        return { op: 'proposed_plan_reviewed', plan: { ...card } }
-      }
-
-      case 'revert_turn_checkpoint': {
-        this.turnDiffs.delete(req.session_id)
-        return {
-          op: 'turn_checkpoint_reverted',
-          session_id: req.session_id,
-          turn_id: req.turn_id,
-          reverted_files: ['src/transport/client.ts'],
-          reverted_at_ms: ts,
-        }
-      }
-
-      case 'compact_session_context': {
-        const snap = this.requireSession(req.session_id)
-        const before = snap.context_usage ?? {
-          used_tokens: 92_000,
-          window_tokens: 200_000,
-          auto_compact_threshold_pct: 80,
-          breakdown: {
-            system_rules: 8_000,
-            mcp_schemas: 12_000,
-            memory: 6_000,
-            conversation: 58_000,
-            output_reserve: 8_000,
-          },
-        }
-        const nextUsed = Math.max(8_000, Math.round(before.used_tokens * 0.35))
-        const after = {
-          ...before,
-          used_tokens: nextUsed,
-          breakdown: before.breakdown
-            ? {
-                ...before.breakdown,
-                conversation: Math.max(2_000, Math.round(before.breakdown.conversation * 0.25)),
-              }
-            : null,
-        }
-        snap.context_usage = after
-        return {
-          op: 'session_context_compacted',
-          session_id: req.session_id,
-          before,
-          after,
-          compacted_at_ms: ts,
-        }
-      }
-
-      case 'write_workspace_file': {
-        const existing = this.workspaceFiles.find((f) => f.rel_path === req.rel_path)
-        if (existing && req.expected_sha256 && existing.sha256 !== req.expected_sha256) {
-          throw new ProtocolErrorException({
-            code: 'conflict',
-            message: 'File was modified externally on disk (SHA-256 mismatch)',
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const nextSha = demoSha256Hex(req.content_utf8)
-        if (existing) {
-          existing.content_utf8 = req.content_utf8
-          existing.sha256 = nextSha
-          existing.git_status = 'M'
-        } else {
-          this.workspaceFiles.push({
-            rel_path: req.rel_path,
-            content_utf8: req.content_utf8,
-            sha256: nextSha,
-            git_status: 'A',
-          })
-        }
-        return {
-          op: 'workspace_file_written',
-          result: {
-            rel_path: req.rel_path,
-            sha256: nextSha,
-            bytes_written: req.content_utf8.length,
-          },
-        }
-      }
-
       default: {
+        const w3SvcRes = handleDemoW3ServiceCommand(this.w3ServicesCtx(), req, ts)
+        if (w3SvcRes) return w3SvcRes
         const w3Res = this.w3.handleCommand(req)
         if (w3Res) return w3Res
         // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.

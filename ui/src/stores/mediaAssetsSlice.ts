@@ -406,7 +406,7 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
         })
       }
       if (batch.items.length === 0) return
-      const targetSessionId = batch.session_id ?? get().activeSessionId
+      const targetSessionId = batch.session_id
       if (!targetSessionId) {
         get().pushToast({ tone: 'info', text: i18n.t('attachments.sessionRequired') })
         return

@@ -157,7 +157,11 @@ describe('W32A-UI-WIRE: SystemPermissionsTab & GeneralSettingsTab (Zero Proxy UI
         recovery_action: { kind: 'none' },
       }),
     )
-    const ok = await useAppStore.getState().updateAppSettings({ launch_at_login: false })
+    let ok: unknown
+    await act(async () => {
+      ok = await useAppStore.getState().updateAppSettings({ launch_at_login: false })
+    })
+    await flush()
     expect(ok).toBeNull()
     expect(nativeSpy).toHaveBeenCalledTimes(1)
     expect(querySpy.mock.calls.some(([q]) => q.op === 'get_app_settings')).toBe(true)
@@ -171,10 +175,190 @@ describe('W32A-UI-WIRE: SystemPermissionsTab & GeneralSettingsTab (Zero Proxy UI
         preferred_terminal: { op: 'clear' },
       })
     })
+    await flush()
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'update_app_settings')).toBe(true)
     expect(useAppStore.getState().appSettings?.send_shortcut_mode).toBe('cmd_enter')
     expect(useAppStore.getState().appSettings?.preferred_editor).toBe('zed')
     expect(useAppStore.getState().appSettings?.preferred_terminal).toBeNull()
+  })
+
+  it('fails closed (ZERO fallback to client.command) whenever client.nativeCommand is unavailable on privileged ops', async () => {
+    await mountApp()
+    const sid = useAppStore.getState().activeSessionId!
+    const origClient = useAppStore.getState().client
+    const cmdSpy = vi.fn(origClient.command.bind(origClient))
+    const clientWithoutNative = {
+      ...origClient,
+      query: origClient.query.bind(origClient),
+      command: cmdSpy,
+      subscribe: origClient.subscribe.bind(origClient),
+      dispose: origClient.dispose.bind(origClient),
+      setResyncHandler: origClient.setResyncHandler.bind(origClient),
+      setHostErrorHandler: origClient.setHostErrorHandler.bind(origClient),
+      setHostCommandAckHandler: origClient.setHostCommandAckHandler.bind(origClient),
+      setWorkspaceBoundHandler: origClient.setWorkspaceBoundHandler.bind(origClient),
+      pickAndBindWorkspace: origClient.pickAndBindWorkspace.bind(origClient),
+      nativeCommand: undefined,
+    }
+    await act(async () => {
+      useAppStore.setState({ client: clientWithoutNative })
+    })
+
+    let settingsRes: unknown
+    let mcpRes: unknown
+    let skillRes: unknown
+    let approvalRes: unknown
+    let permRes: unknown
+    await act(async () => {
+      settingsRes = await useAppStore.getState().updateAppSettings({ launch_at_login: true })
+      mcpRes = await useAppStore.getState().addMcpServer({
+        name: 'blocked-mcp',
+        transport: { kind: 'stdio', command: 'npx', args: [], env_keys: [] },
+      })
+      skillRes = await useAppStore.getState().createSkill({
+        name: 'blocked-skill',
+        trigger_description: 'desc',
+        scope: { kind: 'global' },
+        body_markdown: '# Body',
+      })
+      approvalRes = await useAppStore.getState().resolveToolApproval({
+        sessionId: sid,
+        approvalId: 'appr-block-1',
+        resolution: 'approved_session',
+        requiresHostReceipt: false,
+      })
+      permRes = await useAppStore.getState().setSessionPermissionMode(sid, 'workspace_auto')
+    })
+    await flush()
+
+    expect(settingsRes).toBeNull()
+    expect(mcpRes).toBeNull()
+    expect(skillRes).toBeNull()
+    expect(approvalRes).toBe('failed')
+    expect(permRes).toBe(false)
+    expect(cmdSpy).not.toHaveBeenCalled()
+  })
+
+  it('wires UpdateSessionMeta (pin/archive/rename), is_instant, chunked ReadAvatar + revocation, AddMcpServer, CreateSkill, and DedupeMemories', async () => {
+    await mountApp()
+    const nativeSpy = vi.spyOn(demo, 'nativeCommand')
+
+    let createdId = ''
+    await act(async () => {
+      const created = await useAppStore.getState().createNewSession(undefined, undefined, 'Quick check', { isInstant: true })
+      expect(created?.is_instant).toBe(true)
+      createdId = created!.session_id
+      await useAppStore.getState().updateSessionMeta(createdId, { title: 'Pinned Audit', pinned: true })
+    })
+    await flush()
+    expect(useAppStore.getState().sessions.find((s) => s.session_id === createdId)?.pinned).toBe(true)
+    expect(useAppStore.getState().sessions.find((s) => s.session_id === createdId)?.title).toBe('Pinned Audit')
+
+    await act(async () => {
+      await useAppStore.getState().updateSessionMeta(createdId, { archived: true })
+    })
+    expect(useAppStore.getState().sessions.some((s) => s.session_id === createdId)).toBe(false)
+    await act(async () => {
+      await useAppStore.getState().setIncludeArchivedSessions(true)
+    })
+    expect(useAppStore.getState().sessions.some((s) => s.session_id === createdId)).toBe(true)
+
+    // PickAvatarImage -> UploadAvatar -> chunked ReadAvatar Blob URL -> explicit revocation
+    const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:avatar-test-1')
+    const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    let blobUrl: string | null = null
+    await act(async () => {
+      const picked = await useAppStore.getState().pickAvatarImage()
+      expect(picked?.attachment_token).toBeTruthy()
+      const uploaded = await useAppStore
+        .getState()
+        .uploadAvatar({ kind: 'bot', bot_id: 'bot-architect' }, picked!.attachment_token)
+      expect(uploaded?.hash).toBeTruthy()
+      blobUrl = await useAppStore.getState().loadAvatarUrl(uploaded!.hash)
+      useAppStore.getState().revokeAllMediaUrls()
+    })
+    expect(blobUrl).toBe('blob:avatar-test-1')
+    expect(revokeUrlSpy).toHaveBeenCalledWith('blob:avatar-test-1')
+    createUrlSpy.mockRestore()
+    revokeUrlSpy.mockRestore()
+
+    // AddMcpServer & CreateSkill ALWAYS route via nativeCommand; rejects ':' in skill name; DedupeMemories works
+    let mcpName: string | undefined
+    let skillName: string | undefined
+    let badSkill: unknown
+    let dedupe: unknown
+    await act(async () => {
+      const mcp = await useAppStore.getState().addMcpServer({
+        name: 'sqlite-local',
+        transport: { kind: 'stdio', command: 'npx', args: ['-y', 'mcp-sqlite'], env_keys: ['SQLITE_PATH'] },
+      })
+      mcpName = mcp?.name
+      const skill = await useAppStore.getState().createSkill({
+        name: 'release-check',
+        trigger_description: 'Verify release checklist',
+        scope: { kind: 'global' },
+        body_markdown: '# Release Check\nRun gates.',
+      })
+      skillName = skill?.name
+      badSkill = await useAppStore.getState().createSkill({
+        name: 'bad:name',
+        trigger_description: 'Bad',
+        scope: { kind: 'global' },
+        body_markdown: 'Body',
+      })
+      dedupe = await useAppStore.getState().dedupeMemories({ dry_run: false })
+    })
+    await flush()
+    expect(mcpName).toBe('sqlite-local')
+    expect(nativeSpy.mock.calls.some(([c]) => c.op === 'add_mcp_server')).toBe(true)
+    expect(skillName).toBe('release-check')
+    expect(nativeSpy.mock.calls.some(([c]) => c.op === 'create_skill')).toBe(true)
+    expect(badSkill).toBeNull()
+    expect(dedupe).not.toBeNull()
+  })
+
+  it('§七 + Backend Alignment: TestService(minimal_generation) routes strictly to nativeCommand with ZERO silent downgrade to hex_command/catalog on error or cancel', async () => {
+    await mountApp()
+    const svcId = useAppStore.getState().services[0].id
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const nativeSpy = vi.spyOn(demo, 'nativeCommand')
+
+    await act(async () => {
+      await useAppStore.getState().testService(svcId, 'minimal_generation', 'gpt-5')
+    })
+    expect(
+      nativeSpy.mock.calls.some(
+        ([c]) => c.op === 'test_service' && c.mode === 'minimal_generation' && c.model_id === 'gpt-5',
+      ),
+    ).toBe(true)
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'test_service')).toBe(false)
+    expect(useAppStore.getState().services.find((s) => s.id === svcId)?.test_state.kind).toBe('verified')
+
+    cmdSpy.mockClear()
+    nativeSpy.mockReset()
+    nativeSpy.mockRejectedValueOnce(
+      new ProtocolErrorException({
+        code: 'user_cancelled',
+        message: 'User cancelled native verification',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      }),
+    )
+    let res: unknown
+    await act(async () => {
+      res = await useAppStore.getState().testService(svcId, 'minimal_generation', 'gpt-5')
+    })
+    await flush()
+    expect(res).toBeNull()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'test_service')).toBe(false)
+
+    nativeSpy.mockClear()
+    await act(async () => {
+      await useAppStore.getState().testService(svcId, 'catalog')
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'test_service' && c.mode === 'catalog')).toBe(true)
+    expect(nativeSpy.mock.calls.some(([c]) => c.op === 'test_service')).toBe(false)
   })
 })
 
@@ -303,5 +487,39 @@ describe('W32A-UI-WIRE: Composer Queue, Interrupt & Steer, Draft Persistence, Pr
     await flush()
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'cancel_turn')).toBe(true)
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'send_message' && c.text === 'Steer immediately')).toBe(true)
+
+    // 6. Send failure rollback re-persists draft to localStorage, and switchEmptySessionTarget migrates persisted draft
+    await act(async () => {
+      useAppStore.getState().setSessionDraft(sid, 'Unsent draft survives failure')
+    })
+    cmdSpy.mockRejectedValueOnce(
+      new ProtocolErrorException({
+        code: 'backend_unavailable',
+        message: 'Transient failure',
+        retryable: true,
+        recovery_action: { kind: 'none' },
+      }),
+    )
+    await act(async () => {
+      await useAppStore.getState().sendMessage(sid)
+    })
+    await flush()
+    expect(useAppStore.getState().draftsBySession[sid]).toBe('Unsent draft survives failure')
+    expect(readPersistedDrafts()[sid]).toBe('Unsent draft survives failure')
+
+    let emptySid = ''
+    let switchedSid = ''
+    await act(async () => {
+      const empty = await useAppStore.getState().createNewSession()
+      emptySid = empty!.session_id
+      useAppStore.getState().setSessionDraft(emptySid, 'Carried across target switch')
+      const switched = await useAppStore
+        .getState()
+        .switchEmptySessionTarget(emptySid, { kind: 'direct_bot', bot_id: 'bot-builder' })
+      switchedSid = switched!.session_id
+    })
+    await flush()
+    expect(readPersistedDrafts()[emptySid]).toBeUndefined()
+    expect(readPersistedDrafts()[switchedSid]).toBe('Carried across target switch')
   })
 })

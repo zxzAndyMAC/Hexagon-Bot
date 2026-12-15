@@ -134,10 +134,10 @@ export function shouldRouteAppSettingsNative(
     return true
   }
 
-  if (patch.require_hook_sha256_verification === false) {
+  if ((current?.require_hook_sha256_verification ?? true) && patch.require_hook_sha256_verification === false) {
     return true
   }
-  if (patch.anti_poisoning_guard_enabled === false) {
+  if ((current?.anti_poisoning_guard_enabled ?? true) && patch.anti_poisoning_guard_enabled === false) {
     return true
   }
 
@@ -163,7 +163,7 @@ export function shouldRouteAppSettingsNative(
       return true
     }
 
-    if (nextGuard.group_loop_breaker_enabled === false) {
+    if ((curGuard?.group_loop_breaker_enabled ?? true) && nextGuard.group_loop_breaker_enabled === false) {
       return true
     }
   }

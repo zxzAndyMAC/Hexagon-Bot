@@ -21,6 +21,7 @@ import type {
 import i18n from '@/i18n'
 import {
   normalizeProtocolError,
+  ProtocolErrorException,
   shouldRouteAppSettingsNative,
   type ShellPathStatus,
   type SystemPermissionKind,
@@ -104,12 +105,21 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
           patch,
           host_approval_receipt_id: null,
         }
-        // Strict single-channel dispatch: NEVER fallback/switch channel after failure!
-        const res = needsNative
-          ? client.nativeCommand
-            ? await client.nativeCommand(req)
-            : await client.command(req)
-          : await client.command(req)
+        // Strict single-channel fail-closed dispatch: NEVER fallback/switch channel when nativeCommand is missing or fails!
+        let res
+        if (needsNative) {
+          if (!client.nativeCommand) {
+            throw new ProtocolErrorException({
+              code: 'unauthorized',
+              message: 'Native command channel unavailable',
+              retryable: false,
+              recovery_action: { kind: 'none' },
+            })
+          }
+          res = await client.nativeCommand(req)
+        } else {
+          res = await client.command(req)
+        }
 
         set({ appSettingsSaving: false } as Partial<T>)
         if (res.op === 'app_settings_updated') {
@@ -267,8 +277,16 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
           secret_refs: input.secret_refs ?? [],
           host_approval_receipt_id: null,
         }
-        // ALWAYS route AddMcpServer to hex_native_command.
-        const res = client.nativeCommand ? await client.nativeCommand(req) : await client.command(req)
+        // ALWAYS route AddMcpServer to hex_native_command (fail-closed if unavailable).
+        if (!client.nativeCommand) {
+          throw new ProtocolErrorException({
+            code: 'unauthorized',
+            message: 'Native command channel unavailable',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const res = await client.nativeCommand(req)
         if (res.op === 'mcp_server_added') {
           await get().refreshMcpServers(null)
           get().pushToast({ tone: 'ok', text: i18n.t('mcp.addedToast', { name: res.server.name }) })
@@ -321,8 +339,16 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
           lifecycle_hook: input.lifecycle_hook ?? null,
           host_approval_receipt_id: null,
         }
-        // ALWAYS route CreateSkill to hex_native_command.
-        const res = client.nativeCommand ? await client.nativeCommand(req) : await client.command(req)
+        // ALWAYS route CreateSkill to hex_native_command (fail-closed if unavailable).
+        if (!client.nativeCommand) {
+          throw new ProtocolErrorException({
+            code: 'unauthorized',
+            message: 'Native command channel unavailable',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        const res = await client.nativeCommand(req)
         if (res.op === 'skill_created') {
           await get().refreshSkills()
           get().pushToast({ tone: 'ok', text: i18n.t('skills.createdToast', { name: res.skill.name }) })

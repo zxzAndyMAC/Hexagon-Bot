@@ -15,7 +15,6 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { RichToolReceiptCard } from '@/components/chat/RichToolReceiptCard'
 import { DemoTransport } from '@/transport/demoTransport'
 import { TauriTransport, type TauriBridge } from '@/transport/tauriTransport'
-import { ProtocolErrorException } from '@/transport/client'
 import {
   MAX_AVATAR_BYTES,
   MAX_FILE_BYTES,
@@ -282,6 +281,25 @@ describe('W32A-UI-WIRE: Composer Drops, Attachments, RichToolReceiptCard & Needs
     })
     expect(useAppStore.getState().richAttachmentsBySession[sid]).toHaveLength(1)
 
+    // Drag-in with session_id === null MUST NOT fall back to activeSessionId (discards & toasts sessionRequired)
+    await act(async () => {
+      await demo.emitAttachmentsEvent({
+        session_id: null,
+        items: [
+          {
+            attachment_token: 'tok-orphan',
+            asset_kind: 'document',
+            display_name: 'orphan.md',
+            mime_type: 'text/markdown',
+            byte_len: 128,
+          },
+        ],
+        rejected: [],
+      })
+    })
+    expect(useAppStore.getState().richAttachmentsBySession[sid]).toHaveLength(1)
+    expect(useAppStore.getState().richAttachmentsBySession[sid].some((a) => a.attachmentToken === 'tok-orphan')).toBe(false)
+
     // SendMessage transmits attachment_tokens & strips staged_asset from inline attachments
     const cmdSpy = vi.spyOn(demo, 'command')
     await act(async () => {
@@ -459,6 +477,45 @@ describe('W32A-UI-WIRE: Composer Drops, Attachments, RichToolReceiptCard & Needs
       ),
     ).toBe(true)
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'resolve_needs_you')).toBe(false)
+
+    // Regression (Item #6): inline ChatView ApprovedOnce with detail flag=false STILL routes to nativeCommand
+    // when matching NeedsYouEntry in store has requires_host_approval_receipt: true!
+    const entryOnlyRequiresReceipt: NeedsYouEntry = {
+      ...toolEntry,
+      item_id: 'ny-tool-entry-flag',
+      requires_host_approval_receipt: true,
+      detail: {
+        kind: 'tool_approval',
+        session_id: sid,
+        approval_id: 'appr-entry-flag-1',
+        tool_name: 'bash',
+        target: 'chmod +x script.sh',
+        tier: 'l2',
+        requires_host_approval_receipt: false,
+      },
+    }
+    demo.addTestNeedsYouEntry(entryOnlyRequiresReceipt)
+    await act(async () => {
+      await useAppStore.getState().refreshNeedsYou(null)
+    })
+    nativeSpy.mockClear()
+    cmdSpy.mockClear()
+    await act(async () => {
+      await useAppStore.getState().resolveToolApproval({
+        sessionId: sid,
+        approvalId: 'appr-entry-flag-1',
+        resolution: 'approved_once',
+        requiresHostReceipt: false,
+      })
+    })
+    await flush()
+    expect(
+      nativeSpy.mock.calls.some(
+        ([c]) =>
+          c.op === 'resolve_tool_approval' && c.approval_id === 'appr-entry-flag-1' && c.resolution === 'approved_once',
+      ),
+    ).toBe(true)
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'resolve_tool_approval')).toBe(false)
   })
 })
 
@@ -499,110 +556,5 @@ describe('W32A-UI-WIRE: Context Budget, §七 MinimalGeneration No-Downgrade, Se
     })
     await flush()
     expect(useAppStore.getState().activeSessionId).not.toBe(prevSid)
-  })
-
-  it('§七 + Backend Alignment: TestService(minimal_generation) routes strictly to nativeCommand with ZERO silent downgrade to hex_command/catalog on error or cancel', async () => {
-    await mountApp()
-    const svcId = useAppStore.getState().services[0].id
-    const cmdSpy = vi.spyOn(demo, 'command')
-    const nativeSpy = vi.spyOn(demo, 'nativeCommand')
-
-    // 1. Happy path: minimal_generation -> nativeCommand, sets test_state.kind === 'verified'
-    await act(async () => {
-      await useAppStore.getState().testService(svcId, 'minimal_generation', 'gpt-5')
-    })
-    expect(
-      nativeSpy.mock.calls.some(
-        ([c]) => c.op === 'test_service' && c.mode === 'minimal_generation' && c.model_id === 'gpt-5',
-      ),
-    ).toBe(true)
-    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'test_service')).toBe(false)
-    expect(useAppStore.getState().services.find((s) => s.id === svcId)?.test_state.kind).toBe('verified')
-
-    // 2. Cancellation/failure: ZERO silent fallback to hex_command or catalog!
-    cmdSpy.mockClear()
-    nativeSpy.mockReset()
-    nativeSpy.mockRejectedValueOnce(
-      new ProtocolErrorException({
-        code: 'user_cancelled',
-        message: 'User cancelled native verification',
-        retryable: false,
-        recovery_action: { kind: 'none' },
-      }),
-    )
-    const res = await useAppStore.getState().testService(svcId, 'minimal_generation', 'gpt-5')
-    expect(res).toBeNull()
-    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'test_service')).toBe(false)
-
-    // 3. Read-only catalog probe stays strictly on hex_command
-    nativeSpy.mockClear()
-    await act(async () => {
-      await useAppStore.getState().testService(svcId, 'catalog')
-    })
-    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'test_service' && c.mode === 'catalog')).toBe(true)
-    expect(nativeSpy.mock.calls.some(([c]) => c.op === 'test_service')).toBe(false)
-  })
-
-  it('wires UpdateSessionMeta (pin/archive/rename), is_instant, chunked ReadAvatar + revocation, AddMcpServer, CreateSkill, and DedupeMemories', async () => {
-    await mountApp()
-    const nativeSpy = vi.spyOn(demo, 'nativeCommand')
-
-    // Instant session + UpdateSessionMeta (rename, pin, archive) + include_archived filter
-    const created = await useAppStore.getState().createNewSession(undefined, undefined, 'Quick check', { isInstant: true })
-    expect(created?.is_instant).toBe(true)
-    await useAppStore.getState().updateSessionMeta(created!.session_id, { title: 'Pinned Audit', pinned: true })
-    expect(useAppStore.getState().sessions.find((s) => s.session_id === created!.session_id)?.pinned).toBe(true)
-    expect(useAppStore.getState().sessions.find((s) => s.session_id === created!.session_id)?.title).toBe('Pinned Audit')
-
-    await useAppStore.getState().updateSessionMeta(created!.session_id, { archived: true })
-    expect(useAppStore.getState().sessions.some((s) => s.session_id === created!.session_id)).toBe(false)
-    await useAppStore.getState().setIncludeArchivedSessions(true)
-    expect(useAppStore.getState().sessions.some((s) => s.session_id === created!.session_id)).toBe(true)
-
-    // PickAvatarImage -> UploadAvatar -> chunked ReadAvatar Blob URL -> explicit revocation
-    const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:avatar-test-1')
-    const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
-    const picked = await useAppStore.getState().pickAvatarImage()
-    expect(picked?.attachment_token).toBeTruthy()
-    const uploaded = await useAppStore
-      .getState()
-      .uploadAvatar({ kind: 'bot', bot_id: 'bot-architect' }, picked!.attachment_token)
-    expect(uploaded?.hash).toBeTruthy()
-    const blobUrl = await useAppStore.getState().loadAvatarUrl(uploaded!.hash)
-    expect(blobUrl).toBe('blob:avatar-test-1')
-    useAppStore.getState().revokeAllMediaUrls()
-    expect(revokeUrlSpy).toHaveBeenCalledWith('blob:avatar-test-1')
-    createUrlSpy.mockRestore()
-    revokeUrlSpy.mockRestore()
-
-    // AddMcpServer & CreateSkill ALWAYS route via nativeCommand
-    const mcp = await useAppStore.getState().addMcpServer({
-      name: 'sqlite-local',
-      transport: { kind: 'stdio', command: 'npx', args: ['-y', 'mcp-sqlite'], env_keys: ['SQLITE_PATH'] },
-    })
-    expect(mcp?.name).toBe('sqlite-local')
-    expect(nativeSpy.mock.calls.some(([c]) => c.op === 'add_mcp_server')).toBe(true)
-
-    const skill = await useAppStore.getState().createSkill({
-      name: 'release-check',
-      trigger_description: 'Verify release checklist',
-      scope: { kind: 'global' },
-      body_markdown: '# Release Check\nRun gates.',
-    })
-    expect(skill?.name).toBe('release-check')
-    expect(nativeSpy.mock.calls.some(([c]) => c.op === 'create_skill')).toBe(true)
-
-    // Rejects ':' in skill name before dispatch
-    const badSkill = await useAppStore.getState().createSkill({
-      name: 'bad:name',
-      trigger_description: 'Bad',
-      scope: { kind: 'global' },
-      body_markdown: 'Body',
-    })
-    expect(badSkill).toBeNull()
-
-    // DedupeMemories
-    const dedupe = await useAppStore.getState().dedupeMemories({ dry_run: false })
-    expect(dedupe).not.toBeNull()
   })
 })

@@ -4,6 +4,7 @@ import i18n from '@/i18n'
 import {
   normalizeOptionalNote,
   normalizeProtocolError,
+  ProtocolErrorException,
   shouldRouteToolApprovalNative,
   type HexClient,
 } from '@/transport'
@@ -168,17 +169,32 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
           note: normalizeOptionalNote(note),
           host_approval_receipt_id: null,
         }
+        const matchingEntry = get().needsYouEntries.find(
+          (e) => e.detail.kind === 'tool_approval' && e.detail.approval_id === approvalId,
+        )
         const needsNative = shouldRouteToolApprovalNative(
           resolution,
-          entryRequiresHostReceipt,
-          requiresHostReceipt,
+          Boolean(entryRequiresHostReceipt || matchingEntry?.requires_host_approval_receipt),
+          Boolean(
+            requiresHostReceipt ||
+              (matchingEntry?.detail.kind === 'tool_approval' && matchingEntry.detail.requires_host_approval_receipt),
+          ),
         )
-        // Strict single-channel dispatch: NEVER switch channels on error.
-        const res = needsNative
-          ? client.nativeCommand
-            ? await client.nativeCommand(req)
-            : await client.command(req)
-          : await client.command(req)
+        // Strict single-channel fail-closed dispatch: NEVER fall back to client.command when native routing is required.
+        let res
+        if (needsNative) {
+          if (!client.nativeCommand) {
+            throw new ProtocolErrorException({
+              code: 'unauthorized',
+              message: 'Native command channel unavailable',
+              retryable: false,
+              recovery_action: { kind: 'none' },
+            })
+          }
+          res = await client.nativeCommand(req)
+        } else {
+          res = await client.command(req)
+        }
         set({ resolvingToolApprovalId: null } as Partial<T>)
         if (res.op === 'tool_approval_resolved') {
           set((s) => ({

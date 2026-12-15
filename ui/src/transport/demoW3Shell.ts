@@ -207,4 +207,101 @@ export function demoRequestSystemPermission(
   return { ...row }
 }
 
+export interface DemoWorkspaceFileRecord {
+  rel_path: string
+  content_utf8: string
+  sha256: string
+  git_status?: string | null
+}
+
+export function demoListWorkspaceFiles(
+  files: DemoWorkspaceFileRecord[],
+  scopeId: string,
+  relDir?: string | null,
+  maxEntries?: number | null,
+) {
+  const prefix = relDir ? `${relDir.replace(/\/+$/, '')}/` : ''
+  const seenDirs = new Set<string>()
+  const entries: { rel_path: string; name: string; is_dir: boolean; size_bytes: number | null; git_status: string | null }[] = []
+  for (const f of files) {
+    if (prefix && !f.rel_path.startsWith(prefix)) continue
+    const rest = prefix ? f.rel_path.slice(prefix.length) : f.rel_path
+    const slash = rest.indexOf('/')
+    if (slash >= 0) {
+      const dirName = rest.slice(0, slash)
+      const dirRel = prefix ? `${prefix}${dirName}` : dirName
+      if (!seenDirs.has(dirRel)) {
+        seenDirs.add(dirRel)
+        entries.push({ rel_path: dirRel, name: dirName, is_dir: true, size_bytes: null, git_status: null })
+      }
+    } else {
+      entries.push({
+        rel_path: f.rel_path,
+        name: rest,
+        is_dir: false,
+        size_bytes: f.content_utf8.length,
+        git_status: f.git_status ?? null,
+      })
+    }
+  }
+  return {
+    op: 'workspace_files' as const,
+    scope_id: scopeId,
+    entries: maxEntries ? entries.slice(0, maxEntries) : entries,
+  }
+}
+
+export function demoReadWorkspaceFile(files: DemoWorkspaceFileRecord[], relPath: string, maxBytes?: number | null) {
+  const found = files.find((f) => f.rel_path === relPath)
+  if (!found) {
+    throw new ProtocolErrorException({
+      code: 'not_found',
+      message: `Workspace file ${relPath} not found`,
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+  }
+  const limit = maxBytes ?? 48 * 1024
+  const truncated = found.content_utf8.length > limit
+  return {
+    op: 'workspace_file_content' as const,
+    file: {
+      rel_path: found.rel_path,
+      content_utf8: truncated ? found.content_utf8.slice(0, limit) : found.content_utf8,
+      sha256: found.sha256,
+      size_bytes: found.content_utf8.length,
+      truncated,
+    },
+  }
+}
+
+export function demoWriteWorkspaceFile(
+  files: DemoWorkspaceFileRecord[],
+  relPath: string,
+  contentUtf8: string,
+  expectedSha256?: string | null,
+) {
+  const existing = files.find((f) => f.rel_path === relPath)
+  if (existing && expectedSha256 && existing.sha256 !== expectedSha256) {
+    throw new ProtocolErrorException({
+      code: 'conflict',
+      message: 'File was modified externally on disk (SHA-256 mismatch)',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+  }
+  const nextSha = demoSha256Hex(contentUtf8)
+  if (existing) {
+    existing.content_utf8 = contentUtf8
+    existing.sha256 = nextSha
+    existing.git_status = 'M'
+  } else {
+    files.push({ rel_path: relPath, content_utf8: contentUtf8, sha256: nextSha, git_status: 'A' })
+  }
+  return {
+    op: 'workspace_file_written' as const,
+    result: { rel_path: relPath, sha256: nextSha, bytes_written: contentUtf8.length },
+  }
+}
+
 export type { DesktopFileActionArgs, DesktopNotificationContext, ShellPathStatus }

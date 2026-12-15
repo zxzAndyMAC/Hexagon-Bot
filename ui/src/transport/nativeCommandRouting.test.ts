@@ -172,9 +172,11 @@ describe('nativeCommandRouting — Frozen R5 + §七 privileged routing rules', 
     expect(shouldRouteAppSettingsNative(cur, { default_autonomy_tier: 'l2' })).toBe(true)
     expect(shouldRouteAppSettingsNative(cur, { default_autonomy_tier: 'l3' })).toBe(true)
 
-    // Disabling safety switches routes to hex_native_command
+    // Disabling safety switches (true -> false, or when current is absent) routes to hex_native_command
     expect(shouldRouteAppSettingsNative(cur, { require_hook_sha256_verification: false })).toBe(true)
+    expect(shouldRouteAppSettingsNative(null, { require_hook_sha256_verification: false })).toBe(true)
     expect(shouldRouteAppSettingsNative(cur, { anti_poisoning_guard_enabled: false })).toBe(true)
+    expect(shouldRouteAppSettingsNative(null, { anti_poisoning_guard_enabled: false })).toBe(true)
     expect(
       shouldRouteAppSettingsNative(cur, {
         spend_guardrails: {
@@ -185,6 +187,31 @@ describe('nativeCommandRouting — Frozen R5 + §七 privileged routing rules', 
         },
       }),
     ).toBe(true)
+
+    // Tightening spend_guardrails caps when group_loop_breaker_enabled is ALREADY false (false -> false) stays on hex_command!
+    const alreadyDisabledSafety = baseSettings({
+      require_hook_sha256_verification: false,
+      anti_poisoning_guard_enabled: false,
+      spend_guardrails: {
+        daily_warn_micro_usd: 5_000_000,
+        daily_hard_cap_micro_usd: 10_000_000,
+        monthly_hard_cap_micro_usd: 100_000_000,
+        max_tool_steps_per_turn: 40,
+        group_loop_breaker_enabled: false,
+      },
+    })
+    expect(shouldRouteAppSettingsNative(alreadyDisabledSafety, { require_hook_sha256_verification: false })).toBe(false)
+    expect(shouldRouteAppSettingsNative(alreadyDisabledSafety, { anti_poisoning_guard_enabled: false })).toBe(false)
+    expect(
+      shouldRouteAppSettingsNative(alreadyDisabledSafety, {
+        spend_guardrails: {
+          daily_hard_cap_micro_usd: 5_000_000,
+          monthly_hard_cap_micro_usd: 50_000_000,
+          max_tool_steps_per_turn: 30,
+          group_loop_breaker_enabled: false,
+        },
+      }),
+    ).toBe(false)
 
     // Raising OR removing daily/monthly hard caps routes to hex_native_command
     expect(

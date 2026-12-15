@@ -127,6 +127,7 @@ import type { ToastTone } from './components/ui/sonner'
 import {
   createHexClient,
   normalizeProtocolError,
+  ProtocolErrorException,
   shouldRoutePermissionModeNative,
   type CuaStopTriggerSource,
   type HexClient,
@@ -3202,12 +3203,21 @@ export const useAppStore = create<AppState>((set, get) => {
       host_approval_receipt_id: null,
     }
     try {
-      // Strict single-channel dispatch: NEVER switch channels on error; update state ONLY from authoritative ack.
-      const res = needsNative
-        ? client.nativeCommand
-          ? await client.nativeCommand(req)
-          : await client.command(req)
-        : await client.command(req)
+      // Strict single-channel fail-closed dispatch: NEVER fall back to client.command when native routing is required; update state ONLY from authoritative ack.
+      let res
+      if (needsNative) {
+        if (!client.nativeCommand) {
+          throw new ProtocolErrorException({
+            code: 'unauthorized',
+            message: 'Native command channel unavailable',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        res = await client.nativeCommand(req)
+      } else {
+        res = await client.command(req)
+      }
       if (res.op === 'session_permission_mode_updated') {
         const applied = res.mode
         set((s) => {
@@ -3291,6 +3301,10 @@ export const useAppStore = create<AppState>((set, get) => {
           nextDrafts[nextSession.session_id] = prevDraft
           nextPastedSnippets[nextSession.session_id] = prevPastedSnippets
           nextAttachments[nextSession.session_id] = prevAttachments
+          writePersistedDraft(sessionId, '')
+          if (prevDraft) {
+            writePersistedDraft(nextSession.session_id, prevDraft)
+          }
           const nextSnapshots = { ...s.snapshots, [nextSession.session_id]: optimisticSnap }
           // Replace the empty placeholder session in place so the sidebar stays clean.
           const replaced = s.sessions.some((x) => x.session_id === sessionId)
@@ -3715,10 +3729,12 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       }
     } catch (err) {
-      // Restore draft & pasted snippets on send failure so user never loses text.
+      // Restore draft & pasted snippets on send failure (and re-persist to localStorage) so user never loses text.
       const error = normalizeProtocolError(err)
+      const restoredDraft = useComposerState ? rawDraft : text
+      writePersistedDraft(sessionId, restoredDraft)
       set((s) => ({
-        draftsBySession: { ...s.draftsBySession, [sessionId]: useComposerState ? rawDraft : text },
+        draftsBySession: { ...s.draftsBySession, [sessionId]: restoredDraft },
         pastedSnippetsBySession: useComposerState
           ? { ...s.pastedSnippetsBySession, [sessionId]: snippets }
           : s.pastedSnippetsBySession,
