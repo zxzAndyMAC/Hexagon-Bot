@@ -140,6 +140,7 @@ fn status(
             .into(),
         ),
         model_descriptors: Vec::new(),
+        steer_capability: SteerCapability::default(),
     }
 }
 impl DiscoveryCache {

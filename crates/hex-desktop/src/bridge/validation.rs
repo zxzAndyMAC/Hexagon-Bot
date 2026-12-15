@@ -69,6 +69,37 @@ fn valid_task_title(title: &str) -> bool {
         && !title.chars().any(char::is_control)
 }
 
+fn valid_safe_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= hex_protocol::MAX_DIFF_ANNOTATION_PATH_BYTES
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(crate::files::safe)
+}
+
+fn valid_diff_annotation(annotation: &hex_protocol::DiffAnnotationRef) -> bool {
+    valid_safe_rel_path(&annotation.rel_path)
+        && annotation
+            .hunk_id
+            .as_deref()
+            .is_none_or(|h| crate::v3::id(h) && h.len() <= 128)
+        && annotation.start_line >= 1
+        && annotation.end_line >= annotation.start_line
+        && !annotation.comment.trim().is_empty()
+        && annotation.comment.len() <= hex_protocol::MAX_DIFF_ANNOTATION_COMMENT_BYTES
+        && !annotation
+            .comment
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
+fn valid_diff_annotations(annotations: &[hex_protocol::DiffAnnotationRef]) -> bool {
+    annotations.len() <= hex_protocol::MAX_DIFF_ANNOTATIONS_PER_MESSAGE
+        && annotations.iter().all(valid_diff_annotation)
+}
+
 fn wire_command(command: &CommandRequest) -> Result<()> {
     use CommandRequest as C;
     match command {
@@ -95,7 +126,6 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         | C::BindWorkspace { .. }
         | C::SwitchWorkspace { .. }
         | C::DetachWorkspace { .. }
-        | C::SendMessage { .. }
         | C::CancelTurn { .. }
         | C::SwitchTurnBackend { .. }
         | C::UpsertBot { .. }
@@ -279,6 +309,38 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         C::DeleteSession { session_id } => crate::v3::id(session_id.as_str())
             .then_some(())
             .ok_or_else(invalid),
+        C::SendMessage {
+            diff_annotations, ..
+        } => valid_diff_annotations(diff_annotations)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::SteerTurn {
+            session_id,
+            turn_id,
+            text,
+            attachment_tokens,
+        } => (crate::approval::v7(session_id.as_str())
+            && crate::approval::v7(turn_id.as_str())
+            && !text.trim().is_empty()
+            && text.len() <= hex_protocol::MAX_STEER_TEXT_BYTES
+            && attachment_tokens.len() <= hex_protocol::MAX_STEER_ATTACHMENT_TOKENS
+            && attachment_tokens
+                .iter()
+                .all(|tok| crate::v3::id(tok.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::RevertTurnHunk {
+            session_id,
+            turn_id,
+            rel_path,
+            expected_sha256,
+            ..
+        } => (crate::approval::v7(session_id.as_str())
+            && crate::approval::v7(turn_id.as_str())
+            && valid_safe_rel_path(rel_path)
+            && crate::pair::sha256_hex(expected_sha256.as_str()))
+        .then_some(())
+        .ok_or_else(invalid),
     }
 }
 

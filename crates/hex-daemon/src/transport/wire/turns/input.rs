@@ -376,6 +376,7 @@ pub(super) fn dispatch(
         reply_to,
         attachment_tokens: _,
         reply_target,
+        diff_annotations: _,
     } = c
     else {
         return Err(Error::Invalid);

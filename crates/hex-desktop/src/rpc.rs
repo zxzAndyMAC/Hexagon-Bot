@@ -494,6 +494,41 @@ pub fn command(c: &C, a: &A) -> bool {
         | (C::DeleteSession { session_id }, A::SessionDeleted { session_id: sid }) => {
             session_id == sid
         }
+        (
+            C::SteerTurn {
+                session_id,
+                turn_id,
+                ..
+            },
+            A::TurnSteered {
+                session_id: sid,
+                turn_id: tid,
+                ..
+            },
+        ) => session_id == sid && turn_id == tid,
+        (
+            C::RevertTurnHunk {
+                session_id,
+                turn_id,
+                rel_path,
+                hunk_index,
+                ..
+            },
+            A::TurnHunkReverted {
+                session_id: sid,
+                turn_id: tid,
+                rel_path: path,
+                hunk_index: idx,
+                new_sha256,
+                ..
+            },
+        ) => {
+            session_id == sid
+                && turn_id == tid
+                && rel_path == path
+                && hunk_index == idx
+                && sha256_hex(new_sha256.as_str())
+        }
         _ => false,
     }
 }

@@ -92,6 +92,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
             reply_to: None,
             attachment_tokens: Vec::new(),
             reply_target: None,
+            diff_annotations: Vec::new(),
         },
     };
 
@@ -452,6 +453,7 @@ fn three_channel_frames_and_phase2_seams_roundtrip() -> TestResult {
             reply_to: None,
             attachment_tokens: Vec::new(),
             reply_target: None,
+            diff_annotations: Vec::new(),
         },
     })?;
 
@@ -2712,6 +2714,7 @@ fn w3_group2_brand_icons_and_cascading_model_effort_roundtrip() -> TestResult {
     assert_eq!(decoded_legacy.brand_key, None);
     assert_eq!(decoded_legacy.product_icon_key, None);
     assert!(decoded_legacy.model_descriptors.is_empty());
+    assert_eq!(decoded_legacy.steer_capability, SteerCapability::Unsupported);
     assert_eq!(decoded_legacy.available_models, vec!["claude-sonnet-4-6"]);
 
     let model_desc = ModelDescriptor {
@@ -3691,6 +3694,7 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
                             },
                         ],
                     }],
+                    current_sha256: None,
                 }],
                 generated_at_ms: ts,
             },
@@ -3825,6 +3829,7 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
             reply_to: None,
             attachment_tokens: Vec::new(),
             reply_target: None,
+            diff_annotations: Vec::new(),
         },
     };
     let plain_json = roundtrip(&send_without_reply)?;
@@ -3846,6 +3851,7 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
             reply_to: Some(reply.clone()),
             attachment_tokens: Vec::new(),
             reply_target: None,
+            diff_annotations: Vec::new(),
         },
     };
     let reply_json = roundtrip(&send_with_reply)?;
@@ -3897,6 +3903,7 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
                 reply_to: None,
                 attachment_tokens: Vec::new(),
                 reply_target: None,
+                diff_annotations: Vec::new(),
             },
         }
     );
@@ -4555,6 +4562,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
                 reply_to: None,
                 attachment_tokens: vec![attach_token.clone()],
                 reply_target: Some(target),
+                diff_annotations: Vec::new(),
             },
         })?;
     }
@@ -6072,6 +6080,283 @@ fn w32b2_context_usage_prompt_cache_fields_compat_and_roundtrip() -> TestResult 
         assert!(
             ts.contains(snippet),
             "generated TypeScript bindings missing ContextUsage field `{snippet}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn w33a_steer_and_diff_hunk_contracts_and_compat() -> TestResult {
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_STEER_TEXT_BYTES, 32 * 1024);
+    assert_eq!(MAX_STEER_ATTACHMENT_TOKENS, 8);
+    assert_eq!(MAX_DIFF_ANNOTATIONS_PER_MESSAGE, 16);
+    assert_eq!(MAX_DIFF_ANNOTATION_COMMENT_BYTES, 1_024);
+    assert_eq!(MAX_DIFF_ANNOTATION_PATH_BYTES, 512);
+    assert_eq!(SteerCapability::default(), SteerCapability::Unsupported);
+
+    let ts = SafeU64::new(1_766_000_000_000)?;
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-9a2b3c4d5e01");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-9a2b3c4d5e02");
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-9a2b3c4d5e03");
+    let digest_a = Sha256Hex::new("a".repeat(64));
+    let digest_b = Sha256Hex::new("b".repeat(64));
+
+    // 1. Legacy JSON backward-compatibility: omitting W33A fields deserializes cleanly to defaults.
+    let legacy_backend_json = r#"{
+        "backend_id":"01960c1a-7b2e-7a11-8f30-9a2b3c4d5e10",
+        "host_id":{"kind":"local_host"},
+        "display_name":"Direct LLM",
+        "kind":"direct_llm",
+        "capabilities":{"streaming":true,"native_tools":true,"mcp_injection":false,"session_resume":true,"multimodal_vision":true,"exact_usage_tokens":true,"quota_probe":false,"cua_compatible":false,"cancel_inflight":true},
+        "orthogonal":{"installation":{"kind":"available","resolved_path":null,"version":null,"binary_fingerprint":null},"auth":"authenticated","protocol":{"kind":"unknown"},"profile_name":null,"driver_version":"1.0","privilege_boundary":"local_user_privilege","inspected_at_ms":1766000000000},
+        "ui_status":{"primary":"ready","sub_badges":[],"cooling_down_until_ms":null},
+        "available_models":["claude-sonnet-4-6"],
+        "quota":null,
+        "credential_handle_id":null
+    }"#;
+    let decoded_backend: AgentBackendStatus = from_str(legacy_backend_json)?;
+    assert_eq!(decoded_backend.steer_capability, SteerCapability::Unsupported);
+
+    let legacy_diff_entry_json = r#"{
+        "relative_path":"crates/hex-protocol/src/frames.rs",
+        "added_lines":4,
+        "removed_lines":1,
+        "binary":false,
+        "hunks":[]
+    }"#;
+    let decoded_diff_entry: DiffFileEntry = from_str(legacy_diff_entry_json)?;
+    assert_eq!(decoded_diff_entry.current_sha256, None);
+    let diff_entry_none_wire = roundtrip(&decoded_diff_entry)?;
+    assert!(
+        !diff_entry_none_wire.contains("current_sha256"),
+        "DiffFileEntry with current_sha256=None must omit field on the wire"
+    );
+
+    let legacy_send_json = r#"{
+        "op":"send_message",
+        "session_id":"01960c1a-7b2e-7a11-8f30-9a2b3c4d5e01",
+        "text":"Legacy message payload",
+        "attachments":[],
+        "mentions":[],
+        "override_backend_id":null,
+        "override_model_id":null
+    }"#;
+    let decoded_send: CommandRequest = from_str(legacy_send_json)?;
+    match &decoded_send {
+        CommandRequest::SendMessage {
+            diff_annotations, ..
+        } => assert!(diff_annotations.is_empty()),
+        other => return Err(format!("unexpected command variant: {other:?}").into()),
+    }
+    let send_empty_wire = roundtrip(&decoded_send)?;
+    assert!(
+        !send_empty_wire.contains(r#""diff_annotations""#),
+        "SendMessage with empty diff_annotations must omit field on the wire"
+    );
+
+    // 2. All SteerCapability & SteerDisposition variants roundtrip with snake_case wire tags.
+    for (cap, expected) in [
+        (SteerCapability::ActiveToolBoundary, r#""active_tool_boundary""#),
+        (SteerCapability::OverlappingPrompt, r#""overlapping_prompt""#),
+        (SteerCapability::CancelAndRequeue, r#""cancel_and_requeue""#),
+        (SteerCapability::Unsupported, r#""unsupported""#),
+    ] {
+        assert_eq!(roundtrip(&cap)?, expected);
+    }
+    for (disp, expected) in [
+        (SteerDisposition::Injected, r#""injected""#),
+        (SteerDisposition::QueuedAfterActive, r#""queued_after_active""#),
+        (SteerDisposition::InterruptedForRequeue, r#""interrupted_for_requeue""#),
+        (SteerDisposition::Unknown, r#""unknown""#),
+    ] {
+        assert_eq!(roundtrip(&disp)?, expected);
+    }
+
+    // 3. SteerTurn command, TurnSteered ack, and StreamDeltaEvent::TurnSteered roundtrip (zero duplicate command_id).
+    let steer_plain = ClientFrame::Command {
+        request_id: RequestId::new("c-steer-plain"),
+        command: CommandRequest::SteerTurn {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            text: "Keep existing API signature intact.".to_owned(),
+            attachment_tokens: Vec::new(),
+        },
+    };
+    let steer_plain_wire = roundtrip(&steer_plain)?;
+    assert!(!steer_plain_wire.contains("command_id"));
+    assert!(!steer_plain_wire.contains("attachment_tokens"));
+
+    let steer_with_att = ClientFrame::Command {
+        request_id: RequestId::new("c-steer-att"),
+        command: CommandRequest::SteerTurn {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            text: "Use the attached spec instead.".to_owned(),
+            attachment_tokens: vec![AttachmentToken::new("tok_steer_01")],
+        },
+    };
+    let steer_att_wire = roundtrip(&steer_with_att)?;
+    assert!(steer_att_wire.contains(r#""op":"steer_turn""#));
+    assert!(steer_att_wire.contains(r#""attachment_tokens":["tok_steer_01"]"#));
+
+    let ack_min = ServerFrame::CommandAck {
+        request_id: RequestId::new("c-steer-plain"),
+        result: CommandResponse::TurnSteered {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            disposition: SteerDisposition::Injected,
+            steer_seq: None,
+            reason: None,
+        },
+    };
+    let ack_min_wire = roundtrip(&ack_min)?;
+    assert!(!ack_min_wire.contains("steer_seq"));
+    assert!(!ack_min_wire.contains("reason"));
+
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-steer-att"),
+        result: CommandResponse::TurnSteered {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            disposition: SteerDisposition::Unknown,
+            steer_seq: Some(SafeU64::from_u32(7)),
+            reason: Some("ACP 1500ms grace window expired".to_owned()),
+        },
+    })?;
+
+    let _ = roundtrip(&ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-timeline"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
+        seq: SafeU64::from_u32(21),
+        payload: StreamPayload::SessionDelta {
+            delta: StreamDeltaEvent::TurnSteered {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                bot_id,
+                attempt_epoch: SafeU64::from_u32(1),
+                seq: SafeU64::from_u32(21),
+                disposition: SteerDisposition::Injected,
+                preview: "Keep existing API signature intact.".to_owned(),
+                timestamp_ms: ts,
+            },
+        },
+    })?;
+
+    // 4. RevertTurnHunk, TurnHunkReverted, DiffFileEntry.current_sha256, and SendMessage.diff_annotations roundtrip.
+    let revert_hunk = ClientFrame::Command {
+        request_id: RequestId::new("c-revert-hunk"),
+        command: CommandRequest::RevertTurnHunk {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            rel_path: "crates/hex-protocol/src/session.rs".to_owned(),
+            hunk_index: 0,
+            expected_sha256: digest_a.clone(),
+        },
+    };
+    let revert_hunk_wire = roundtrip(&revert_hunk)?;
+    assert!(revert_hunk_wire.contains(r#""op":"revert_turn_hunk""#));
+    assert!(!revert_hunk_wire.contains("command_id"));
+
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-revert-hunk"),
+        result: CommandResponse::TurnHunkReverted {
+            session_id: session_id.clone(),
+            turn_id,
+            rel_path: "crates/hex-protocol/src/session.rs".to_owned(),
+            hunk_index: 0,
+            new_sha256: digest_b.clone(),
+            reverted_at_ms: ts,
+        },
+    })?;
+
+    let populated_diff_entry = DiffFileEntry {
+        relative_path: "crates/hex-protocol/src/session.rs".to_owned(),
+        added_lines: 10,
+        removed_lines: 2,
+        binary: false,
+        hunks: Vec::new(),
+        current_sha256: Some(digest_b),
+    };
+    let diff_entry_wire = roundtrip(&populated_diff_entry)?;
+    assert!(diff_entry_wire.contains("current_sha256"));
+
+    let ann_with_hunk = DiffAnnotationRef {
+        rel_path: "crates/hex-protocol/src/frames.rs".to_owned(),
+        hunk_id: Some("hunk-0".to_owned()),
+        side: DiffAnnotationSide::New,
+        start_line: 120,
+        end_line: 125,
+        comment: "Prefer SafeU64 for wire timestamps.".to_owned(),
+    };
+    let ann_without_hunk = DiffAnnotationRef {
+        rel_path: "crates/hex-desktop/src/bridge.rs".to_owned(),
+        hunk_id: None,
+        side: DiffAnnotationSide::Old,
+        start_line: 43,
+        end_line: 43,
+        comment: "Keep SteerTurn out of execution() slow bucket.".to_owned(),
+    };
+    let ann_no_hunk_wire = roundtrip(&ann_without_hunk)?;
+    assert!(!ann_no_hunk_wire.contains("hunk_id"));
+
+    let send_with_annotations = ClientFrame::Command {
+        request_id: RequestId::new("c-send-diff-ann"),
+        command: CommandRequest::SendMessage {
+            session_id,
+            text: "Please address the two inline diff comments.".to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: Vec::new(),
+            reply_target: None,
+            diff_annotations: vec![ann_with_hunk, ann_without_hunk],
+        },
+    };
+    let send_ann_wire = roundtrip(&send_with_annotations)?;
+    assert!(send_ann_wire.contains(r#""diff_annotations""#));
+    assert!(send_ann_wire.contains(r#""side":"new""#));
+    assert!(send_ann_wire.contains(r#""side":"old""#));
+
+    // 5. D15 SafeU64 overflow in new W33A fields fails closed.
+    let overflow_turn_steered = r#"{
+        "op":"turn_steered",
+        "session_id":"01960c1a-7b2e-7a11-8f30-9a2b3c4d5e01",
+        "turn_id":"01960c1a-7b2e-7a11-8f30-9a2b3c4d5e02",
+        "disposition":"injected",
+        "steer_seq":9007199254740992
+    }"#;
+    assert!(from_str::<CommandResponse>(overflow_turn_steered).is_err());
+
+    let overflow_hunk_reverted = format!(
+        r#"{{"op":"turn_hunk_reverted","session_id":"01960c1a-7b2e-7a11-8f30-9a2b3c4d5e01","turn_id":"01960c1a-7b2e-7a11-8f30-9a2b3c4d5e02","rel_path":"src/lib.rs","hunk_index":0,"new_sha256":"{}","reverted_at_ms":9007199254740992}}"#,
+        "c".repeat(64)
+    );
+    assert!(from_str::<CommandResponse>(&overflow_hunk_reverted).is_err());
+
+    // 6. Exported TypeScript bindings include all Wave 3.3A symbols.
+    let ts_bindings = export_typescript()?;
+    for symbol in [
+        "export type SteerCapability =",
+        "export type SteerDisposition =",
+        "export type DiffAnnotationSide =",
+        "export type DiffAnnotationRef =",
+        "steer_capability?: SteerCapability,",
+        "current_sha256?: Sha256Hex | null,",
+        "diff_annotations?: DiffAnnotationRef[]",
+        r#"op: "steer_turn""#,
+        r#"op: "turn_steered""#,
+        r#"op: "revert_turn_hunk""#,
+        r#"op: "turn_hunk_reverted""#,
+        r#"kind: "turn_steered""#,
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing W33A symbol `{symbol}`"
         );
     }
 

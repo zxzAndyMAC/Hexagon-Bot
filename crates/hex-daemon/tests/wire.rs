@@ -715,6 +715,7 @@ fn send_text(id: &SessionId, text: &str) -> C {
         reply_to: None,
         attachment_tokens: vec![],
         reply_target: None,
+        diff_annotations: vec![],
     }
 }
 impl Peer {

@@ -428,6 +428,54 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
+/// Maximum UTF-8 byte length permitted for `CommandRequest::SteerTurn.text` (`32 KiB`).
+pub const MAX_STEER_TEXT_BYTES: usize = 32 * 1024;
+/// Maximum staged attachment tokens permitted per `CommandRequest::SteerTurn` (`8`).
+pub const MAX_STEER_ATTACHMENT_TOKENS: usize = 8;
+/// Maximum inline diff review annotations attached to a single `SendMessage` (`16`).
+pub const MAX_DIFF_ANNOTATIONS_PER_MESSAGE: usize = 16;
+/// Maximum UTF-8 byte length permitted for [`DiffAnnotationRef::comment`] (`1_024` B).
+pub const MAX_DIFF_ANNOTATION_COMMENT_BYTES: usize = 1_024;
+/// Maximum UTF-8 byte length permitted for [`DiffAnnotationRef::rel_path`] (`512` B).
+pub const MAX_DIFF_ANNOTATION_PATH_BYTES: usize = 512;
+
+/// Authoritative disposition returned by `SteerTurn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerDisposition {
+    /// Delivered cleanly into the active turn without killing the process or tearing context.
+    Injected,
+    /// Turn was opening/preparing or completing; queued safely for immediate follow-up turn.
+    QueuedAfterActive,
+    /// Caller or policy selected explicit cancel-and-requeue fallback.
+    InterruptedForRequeue,
+    /// Transport disconnected or exceeded 1,500ms ACP grace window; outcome honestly unknown.
+    Unknown,
+}
+
+/// Side of a unified diff targeted by a [`DiffAnnotationRef`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffAnnotationSide {
+    Old,
+    New,
+}
+
+/// Structured line/hunk review comment attached by the user from DiffWorkbenchPane.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DiffAnnotationRef {
+    /// Relative workspace path (MUST NOT be absolute, contain `..`, `\`, NUL, or control chars).
+    pub rel_path: String,
+    /// Optional hunk identifier matching `DiffHunk::hunk_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunk_id: Option<String>,
+    pub side: DiffAnnotationSide,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// Bounded user review comment (`1..=1_024` UTF-8 bytes, non-blank).
+    pub comment: String,
+}
+
 /// Single workspace file diff entry returned by `GetTurnDiff` (relative path only, no raw host root).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct DiffFileEntry {
@@ -436,6 +484,10 @@ pub struct DiffFileEntry {
     pub removed_lines: u32,
     pub binary: bool,
     pub hunks: Vec<DiffHunk>,
+    /// Current working-tree SHA-256 of the file when the diff snapshot was captured,
+    /// enabling lock-free CAS on `RevertTurnHunk` without an extra file-read round-trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_sha256: Option<Sha256Hex>,
 }
 
 /// Turn-scoped working-tree diff snapshot returned by `GetTurnDiff`.
@@ -643,5 +695,16 @@ pub enum StreamDeltaEvent {
         attempt_epoch: SafeU64,
         seq: SafeU64,
         cleanup: ProcessCleanupStatus,
+    },
+    TurnSteered {
+        session_id: SessionId,
+        turn_id: TurnId,
+        bot_id: BotId,
+        attempt_epoch: SafeU64,
+        seq: SafeU64,
+        disposition: SteerDisposition,
+        /// Redacted, bounded preview (`<= 256` UTF-8 bytes) for low-noise timeline/UI badge.
+        preview: String,
+        timestamp_ms: SafeU64,
     },
 }

@@ -691,6 +691,11 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
                 session_id,
                 seq: inner,
                 ..
+            }
+            | TurnSteered {
+                session_id,
+                seq: inner,
+                ..
             } => *inner == seq && id == session_id,
             Switchover { trace, seq: inner } => *inner == seq && id == &trace.session_id,
         },

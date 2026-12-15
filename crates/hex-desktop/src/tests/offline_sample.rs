@@ -128,6 +128,7 @@ impl Sample {
                 reply_to: None,
                 attachment_tokens: vec![],
                 reply_target: None,
+                diff_annotations: vec![],
             })
             .await?
         else {

@@ -179,6 +179,7 @@ fn reply_must_precede_the_accepted_message() {
         }),
         attachment_tokens: vec![],
         reply_target: None,
+        diff_annotations: vec![],
     };
     for n in [4u32, 5, 6] {
         let ack = A::MessageAccepted {
@@ -495,6 +496,7 @@ fn direct_status(auth: AuthState) -> AgentBackendStatus {
         brand_key: None,
         product_icon_key: None,
         model_descriptors: vec![],
+        steer_capability: hex_protocol::SteerCapability::Unsupported,
     }
 }
 
@@ -580,6 +582,7 @@ async fn first_turn_and_new_peer_preserve_unknown_without_implicit_probes() -> T
                 reply_to: None,
                 attachment_tokens: vec![],
                 reply_target: None,
+                diff_annotations: vec![],
             },
         };
         let error = ProtocolError::new(ErrorCode::Unauthorized, "Unauthorized");

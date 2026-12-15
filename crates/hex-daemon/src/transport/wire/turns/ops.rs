@@ -93,6 +93,7 @@ fn submit_edit_inner(
         reply_to: None,
         attachment_tokens: Vec::new(),
         reply_target: reply_target.clone(),
+        diff_annotations: Vec::new(),
     };
     let advice = context::routing::prepare(k, &synthetic)?;
     let (scope, bots) = w3_bots::check_host(
