@@ -120,6 +120,10 @@ pub mod prompt_trigger;
 pub mod scm_worktree;
 pub mod spend_guard;
 pub mod upgrade_recovery;
+pub mod fts_query;
+pub mod group_tasks;
+pub mod markdown_export;
+pub mod privacy_shield;
 
 pub use auth::{
     AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
@@ -261,4 +265,31 @@ pub use look_around::{
     LookAroundConfigError, LookAroundDecision, LookAroundDenyReason, LookAroundPolicy,
     LookAroundRunDecision, LookAroundRunRequest, LookAroundScheduleGuard, LookAroundSkipReason,
     LookAroundToolKind, MINUTES_PER_DAY, QuietHours,
+};
+pub use fts_query::{
+    DEFAULT_SNIPPET_MAX_CHARS, FtsQueryError, MAX_FTS_QUERY_CHARS, MAX_FTS_QUERY_TOKENS,
+    SanitizedFtsQuery, TextHighlightRange, build_highlight_snippet, normalize_for_fts_index,
+    sanitize_fts5_query,
+};
+pub use group_tasks::{
+    GroupTaskCommentAuthorKind, GroupTaskCounts, GroupTaskError, GroupTaskErrorCategory,
+    GroupTaskPriority, GroupTaskStatus, MAX_ACTIVE_TASKS_PER_GROUP, MAX_COMMENTS_PER_TASK,
+    MAX_TASK_COMMENT_BYTES, MAX_TASK_DONE_MEANS_BYTES, MAX_TASK_LINKED_REL_PATH_BYTES,
+    MAX_TASK_LINKED_REL_PATHS, MAX_TASK_PAGE_BYTES, MAX_TASK_PAGE_LIMIT, MAX_TASK_TITLE_BYTES,
+    MAX_TOTAL_TASKS_PER_GROUP, TaskPageBudget, check_comment_quota, check_create_quota,
+    check_optimistic_rev, check_transition, validate_comment_body, validate_done_means,
+    validate_linked_rel_paths, validate_task_title,
+};
+pub use markdown_export::{
+    ExportAttachmentSummary, ExportMessage, ExportMessageSpeaker, ExportToolSummary,
+    MAX_EXPORT_CHUNK_BYTES, MAX_SUGGESTED_FILENAME_LEN, MIN_EXPORT_CHUNK_BYTES,
+    MarkdownChunkSlice, MarkdownExportError, MarkdownExportInput, RenderedMarkdown,
+    render_sanitized_markdown, slice_markdown_chunk, strip_host_home_prefixes,
+    suggested_export_filename,
+};
+pub use privacy_shield::{
+    HexignoreError, HexignoreState, MAX_GLOBSTAR_PER_RULE, MAX_HEXIGNORE_BYTES,
+    MAX_HEXIGNORE_LINE_BYTES, MAX_HEXIGNORE_RULES, MAX_PATH_SEGMENT_BYTES, MAX_REL_PATH_BYTES,
+    PrivacyBlockReason, PrivacyDecision, PrivacyShield, is_builtin_high_risk_segment,
+    is_index_noise_dir,
 };
