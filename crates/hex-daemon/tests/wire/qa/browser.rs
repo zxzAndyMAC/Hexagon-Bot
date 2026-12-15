@@ -302,6 +302,10 @@ fn qa_browser_open() -> Test {
     d.stop()
 }
 fn check_frame(d: &Daemon, frame: &BrowserFrameSummary) -> Test {
+    check_pixels(d, frame, None)?;
+    check_annotation(d, frame)
+}
+fn check_pixels(d: &Daemon, frame: &BrowserFrameSummary, background: Option<[u8; 3]>) -> Test {
     let id = &frame.frame_id.session_id;
     let seq = frame.frame_id.sequence;
     let total = frame.png_byte_len.get();
@@ -396,7 +400,7 @@ fn check_frame(d: &Daemon, frame: &BrowserFrameSummary) -> Test {
             "-c",
             r#"
 import base64,json,sys,struct,zlib
-w,h,parts,slices=json.load(sys.stdin)
+w,h,parts,slices,background=json.load(sys.stdin)
 raw=bytearray()
 for n,b64 in parts:
     data=base64.b64decode(b64,validate=True)
@@ -415,14 +419,18 @@ while p<len(raw):
     if raw[p+4:p+8]==b'IDAT':pixels.extend(raw[p+8:end])
     p=end+4
 assert p==len(raw) and raw[-8:-4]==b'IEND'
-assert len(zlib.decompress(pixels))==h*(1+w*{2:3,6:4}[raw[25]])
+scan=zlib.decompress(pixels)
+assert len(scan)==h*(1+w*{2:3,6:4}[raw[25]])
+# For the first pixel on row zero every PNG filter predicts zero.
+if background is not None:
+    assert scan[0]<=4 and list(scan[1:4])==background,(list(scan[:4]),background)
 "#,
         ])
         .stdin(Stdio::piped())
         .spawn()?;
     serde_json::to_writer(
         check.stdin.take().ok_or("checker")?,
-        &(width, height, pieces, slices),
+        &(width, height, pieces, slices, background),
     )?;
     assert!(check.wait()?.success());
     for (off, max) in [(0, 0), (0, 32769), (total + 1, 1)] {
@@ -438,6 +446,11 @@ assert len(zlib.decompress(pixels))==h*(1+w*{2:3,6:4}[raw[25]])
         chunk(&d.client()?.direct()?, seq, 0, 1)?,
         ErrorCode::NotFound,
     )?;
+    Ok(())
+}
+fn check_annotation(d: &Daemon, frame: &BrowserFrameSummary) -> Test {
+    let id = &frame.frame_id.session_id;
+    let v = frame.viewport;
     let A::BrowserElementAnnotated { draft } = d.client()?.cmd(C::AnnotateBrowserElement {
         session_id: id.clone(),
         frame_id: frame.frame_id.clone(),
@@ -843,3 +856,5 @@ fn qa_autonomous_navigation() -> Test {
     assert!(direct_reads.iter().all(|(_, ok)| *ok), "{direct_reads:?}");
     Ok(())
 }
+
+mod r2;
