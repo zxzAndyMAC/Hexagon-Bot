@@ -14,6 +14,7 @@ use std::{
 };
 
 const LIMIT: usize = 48 * 1024;
+pub(super) const HUNK_LIMIT: usize = 512 * 1024;
 pub(super) fn sha(text: &str) -> String {
     hex_core::sha256(text.as_bytes()).to_hex()
 }
@@ -30,17 +31,23 @@ fn check_shield(shield: &hex_core::PrivacyShield, path: &str, is_dir: bool) -> R
         hex_core::PrivacyDecision::Blocked(_) => Err(Error::Denied),
     }
 }
-fn content(text: &str) -> Result<()> {
+fn content_bounded(text: &str, limit: usize) -> Result<()> {
     valid(
-        text.len() <= LIMIT
+        text.len() <= limit
             && !text
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')),
     )?;
     inspect(text)
 }
+fn content(text: &str) -> Result<()> {
+    content_bounded(text, LIMIT)
+}
+pub(super) fn validate_rel_path(path: &str) -> Result<()> {
+    check_shield(&hex_core::PrivacyShield::absent(), path, false)
+}
 pub(super) fn validate(path: &str, text: &str) -> Result<()> {
-    check_shield(&hex_core::PrivacyShield::absent(), path, false)?;
+    validate_rel_path(path)?;
     content(text)
 }
 pub(super) fn check_write_path(
@@ -86,6 +93,7 @@ pub(super) struct Locked {
     meta: std::fs::Metadata,
     digest: String,
     staged: Option<Staged>,
+    limit: usize,
 }
 struct Staged {
     dir: File,
@@ -121,7 +129,7 @@ impl Locked {
         let meta = &self.meta;
         // flock is advisory. Re-read the pinned inode and check the live name last.
         self.file.rewind()?;
-        require(contents(&self.file).is_ok_and(|v| sha(&v) == self.digest))?;
+        require(contents_bounded(&self.file, self.limit).is_ok_and(|v| sha(&v) == self.digest))?;
         let checked = self.file.metadata()?;
         let live =
             fstatat(parent, target, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Stale)?;
@@ -280,9 +288,39 @@ impl Root {
             .map_or((None, path), |(dir, n)| (Some(dir), n));
         Ok((self.dir(dir)?, name))
     }
+    pub(super) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
     pub(super) fn shield(&self) -> Result<hex_core::PrivacyShield> {
         let root_fd = self.dir(None)?;
         Ok(workspace_policy::load_shield_at_dir(&root_fd))
+    }
+    pub(super) fn live_sha256(&self, path: &str) -> Option<Sha256Hex> {
+        let shield = self.shield().ok()?;
+        if !shield.evaluate(path, false).is_allowed() {
+            return None;
+        }
+        let (dir, name) = self.parent(path).ok()?;
+        let mut file = open(&dir, name, OFlag::O_RDONLY).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > crate::scm::MAX_SHADOW_FILE_BYTES {
+            return None;
+        }
+        let mut hasher = hex_core::Sha256::new();
+        let mut buf = [0_u8; 8192];
+        let mut total = 0_u64;
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > crate::scm::MAX_SHADOW_FILE_BYTES {
+                return None;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Some(Sha256Hex::new(hasher.finalize().to_hex()))
     }
     pub fn list(self, k: &Kernel, rel: Option<String>, max: Option<u32>) -> Result<R> {
         let max = max.unwrap_or(128).min(512) as usize;
@@ -354,9 +392,12 @@ impl Root {
             })
         })
     }
-    pub fn text(&self, path: &str) -> Result<String> {
+    pub(super) fn text_bounded(&self, path: &str, limit: usize) -> Result<String> {
         let (dir, name) = self.parent(path)?;
-        contents(&open(&dir, name, OFlag::O_RDONLY)?)
+        contents_bounded(&open(&dir, name, OFlag::O_RDONLY)?, limit)
+    }
+    pub fn text(&self, path: &str) -> Result<String> {
+        self.text_bounded(path, LIMIT)
     }
     pub fn read(self, k: &Kernel, path: String, max: Option<u32>) -> Result<R> {
         k.store.db.call(move |db| {
@@ -430,10 +471,42 @@ impl Root {
             meta,
             digest: digest.to_owned(),
             staged: None,
+            limit: LIMIT,
         })
     }
+    pub(super) fn lock_hunk_target(
+        &self,
+        path: &str,
+        expected_sha256: &str,
+    ) -> Result<(Locked, String)> {
+        let shield = self.shield()?;
+        if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
+            return Err(Error::Denied);
+        }
+        check_shield(&shield, path, false)?;
+        let (dir, target) = self.parent(path)?;
+        let file = open(&dir, target, OFlag::O_RDONLY)?;
+        file.try_lock().map_err(|_| Error::Stale)?;
+        let meta = file.metadata()?;
+        require(meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o222 != 0)?;
+        let text = contents_bounded(&file, HUNK_LIMIT)?;
+        let digest = sha(&text);
+        require(digest == expected_sha256)?;
+        Ok((
+            Locked {
+                file,
+                meta,
+                digest,
+                staged: None,
+                limit: HUNK_LIMIT,
+            },
+            text,
+        ))
+    }
     fn stage(&self, path: &str, text: &str, expected: Option<&Locked>) -> Result<Staged> {
-        validate(path, text)?;
+        let limit = expected.map_or(LIMIT, |old| old.limit);
+        validate_rel_path(path)?;
+        content_bounded(text, limit)?;
         let (dir, _) = self.parent(path)?;
         let temp = format!(".hex-write-{}", fresh());
         let file = open(&dir, &temp, OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL)?;
@@ -468,6 +541,7 @@ impl Root {
         lock.check(&parent, target)
     }
     pub fn replace(&self, path: &str, text: &str, mut expected: Option<&mut Locked>) -> Result<()> {
+        let limit = expected.as_ref().map_or(LIMIT, |old| old.limit);
         let mut pending = match expected.as_mut().and_then(|old| old.staged.take()) {
             Some(pending) => pending,
             None => self.stage(path, text, expected.as_deref())?,
@@ -483,7 +557,7 @@ impl Root {
             return Err(Error::Stale);
         }
         file.rewind()?;
-        require(contents(file)?.as_str() == text)?;
+        require(contents_bounded(file, limit)?.as_str() == text)?;
         let staged = file.metadata()?;
         let entry =
             fstatat(dir, temp.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Denied)?;
@@ -503,6 +577,7 @@ impl Root {
                 meta: replacement.metadata().map_err(|_| Error::OutcomeUnknown)?,
                 file: replacement,
                 digest: sha(text),
+                limit,
             };
         } else {
             linkat(dir, temp.as_str(), &parent, target, AtFlags::empty())
@@ -513,20 +588,23 @@ impl Root {
                 .map_err(|_| Error::OutcomeUnknown)?;
             temp.clear();
         }
-        if self.text(path).as_deref().ok() != Some(text) {
+        if self.text_bounded(path, limit).as_deref().ok() != Some(text) {
             return Err(Error::OutcomeUnknown);
         }
         Ok(())
     }
 }
-fn contents(mut file: &File) -> Result<String> {
+fn contents_bounded(mut file: &File, limit: usize) -> Result<String> {
     let meta = file.metadata()?;
-    valid(meta.is_file() && meta.nlink() == 1 && meta.len() <= LIMIT as u64)?;
+    valid(meta.is_file() && meta.nlink() == 1 && meta.len() <= limit as u64)?;
     let mut bytes = Vec::new();
-    (&mut file).take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
-    content(&text)?;
+    content_bounded(&text, limit)?;
     Ok(text)
+}
+fn contents(file: &File) -> Result<String> {
+    contents_bounded(file, LIMIT)
 }
 
 #[cfg(test)]

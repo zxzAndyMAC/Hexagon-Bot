@@ -4,6 +4,7 @@ use rusqlite::{OptionalExtension, params};
 
 mod files;
 mod ledger;
+mod shadow_facade;
 pub(super) use ledger::TurnEditHost;
 pub(super) fn prune(db: &Connection) -> Result<()> {
     db.execute("DELETE FROM wire_records WHERE kind='EditPublication' AND replace(id,'-','') NOT IN (SELECT lower(hex(action)) FROM w3_edits)",[])?;
@@ -258,6 +259,23 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             session_id,
             turn_id,
         } => ledger::revert(k, s, session_id, turn_id),
+        C::RevertTurnHunk {
+            session_id,
+            turn_id,
+            rel_path,
+            hunk_index,
+            expected_sha256,
+        } => shadow_facade::revert_hunk(
+            k,
+            s,
+            shadow_facade::HunkRevertRequest {
+                session_id,
+                turn_id,
+                rel_path,
+                hunk_index,
+                expected_sha256,
+            },
+        ),
         C::WriteWorkspaceFile {
             session_id,
             scope_id,

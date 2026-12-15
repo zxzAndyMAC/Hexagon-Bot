@@ -473,7 +473,11 @@ impl TurnCheckpointLedger {
         let files = self
             .edits
             .iter()
-            .map(Edit::diff)
+            .map(|edit| {
+                let mut entry = edit.diff()?;
+                entry.current_sha256 = self.root.live_sha256(&edit.path);
+                Ok(entry)
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(TurnDiffSnapshot {
             session_id: self.root.session.clone(),
@@ -602,6 +606,7 @@ fn root(k: &Kernel, s: &Session, id: SessionId) -> Result<Root> {
 
 pub(super) fn diff(k: &Kernel, s: &Session, id: SessionId, turn: Option<TurnId>) -> Result<R> {
     let root = root(k, s, id.clone())?;
+    let v2_root = crate::upgrade::data_root(&k.store.root).to_path_buf();
     k.store.db.write(move |db| {
         let mut stmt =
             db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC")?;
@@ -612,6 +617,10 @@ pub(super) fn diff(k: &Kernel, s: &Session, id: SessionId, turn: Option<TurnId>)
                 TimelineEntryKind::AssistantMessage { turn_id, .. }
                     if turn.as_ref().is_none_or(|t| *t == turn_id) =>
                 {
+                    if let Some(diff) = shadow_facade::shadow_diff(&v2_root, &root, &id, &turn_id)?
+                    {
+                        return Ok(R::TurnDiff { diff });
+                    }
                     let ledger = TurnCheckpointLedger::load(db, root, turn_id, true)?;
                     let available = !ledger.edits.is_empty()
                         && ledger.edits.iter().all(|e| {
@@ -642,6 +651,37 @@ pub(super) fn revert(k: &Kernel, s: &Session, id: SessionId, turn: TurnId) -> Re
         .try_read()
         .map_err(|_| Error::Denied)?;
     let root = root(k, s, id.clone())?;
+    let v2_root = crate::upgrade::data_root(&k.store.root).to_path_buf();
+    let sid = id.clone();
+    let tid = turn.clone();
+    let shadow_root = root.clone();
+    let shadow_ack = k.store.db.write(move |db| {
+        shadow_root.check(db)?;
+        if shadow_facade::has_active_turn(db, &sid)? {
+            return Err(Error::Stale);
+        }
+        idle(db, &sid)?;
+        if !shadow_facade::turn_belongs_to_session(db, &sid, &tid)? {
+            return Ok(None);
+        }
+        let Some(ack) = shadow_facade::shadow_revert_checkpoint(
+            &v2_root,
+            &shadow_root,
+            sid.clone(),
+            tid.clone(),
+        )?
+        else {
+            return Ok(None);
+        };
+        db.execute(
+            "UPDATE w3_edits SET state='reverted' WHERE session=? AND turn=? AND state='applied'",
+            params![sid.as_str(), tid.as_str()],
+        )?;
+        Ok(Some(ack))
+    })?;
+    if let Some(ack) = shadow_ack {
+        return Ok(ack);
+    }
     dispatch(k, true, move |db| {
         let ledger = TurnCheckpointLedger::load(db, root, turn.clone(), false)?;
         for e in &ledger.edits {
@@ -659,6 +699,93 @@ pub(super) fn revert(k: &Kernel, s: &Session, id: SessionId, turn: TurnId) -> Re
             reverted_at_ms: now()?,
         };
         Ok((ack, Some(ledger)))
+    })
+}
+
+pub(super) fn sync_w3_edit_row(
+    db: &Connection,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+    rel_path: &str,
+    reverted_text: &str,
+    version: files::Version,
+) -> Result<()> {
+    let row = db
+        .query_row(
+            "SELECT action, pre_sha FROM w3_edits WHERE session=? AND turn=? AND path=? AND state='applied'",
+            params![session_id.as_str(), turn_id.as_str(), rel_path],
+            |r| Ok((r.get::<_, Uuid>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((action, pre_sha)) = row else {
+        return Ok(());
+    };
+    let new_sha = sha(reverted_text);
+    if new_sha == pre_sha {
+        db.execute(
+            "UPDATE w3_edits SET state='reverted' WHERE action=? AND state='applied'",
+            [action],
+        )?;
+    } else {
+        let digest = hex_core::sha256(reverted_text.as_bytes());
+        db.execute(
+            "UPDATE w3_edits SET after_text=?, post_sha=? WHERE action=? AND state='applied'",
+            params![reverted_text, new_sha, action],
+        )?;
+        db.execute(
+            "UPDATE effects SET digest=? WHERE id=?",
+            params![digest.as_bytes(), action],
+        )?;
+        if let Some(prev) = EditPublication::find(db, &action)? {
+            EditPublication {
+                action,
+                before: prev.before,
+                after: version,
+            }
+            .save(db)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn revert_w3_edit_hunk(
+    db: &Connection,
+    root: &Root,
+    req: shadow_facade::HunkRevertRequest,
+    locked: &mut files::Locked,
+    live_text: &str,
+) -> Result<A> {
+    let ledger = TurnCheckpointLedger::load(db, root.clone(), req.turn_id.clone(), false)?;
+    let edit = ledger
+        .edits
+        .iter()
+        .find(|e| e.path == req.rel_path)
+        .ok_or(Error::Rpc(ErrorCode::NotFound))?;
+    let diff_entry = edit.diff()?;
+    let diff_hunk = diff_entry
+        .hunks
+        .get(req.hunk_index as usize)
+        .ok_or(Error::Rpc(ErrorCode::NotFound))?;
+    let patch_hunk = crate::scm::shadow_diff::patch_hunk_from_diff_hunk(diff_hunk);
+    let reverted_text = hex_core::patch_engine::revert_single_hunk(live_text, &patch_hunk)
+        .map_err(|_| Error::Stale)?;
+    root.replace(&req.rel_path, &reverted_text, Some(locked))?;
+    let new_sha = sha(&reverted_text);
+    sync_w3_edit_row(
+        db,
+        &req.session_id,
+        &req.turn_id,
+        &req.rel_path,
+        &reverted_text,
+        locked.version(),
+    )?;
+    Ok(A::TurnHunkReverted {
+        session_id: req.session_id,
+        turn_id: req.turn_id,
+        rel_path: req.rel_path,
+        hunk_index: req.hunk_index,
+        new_sha256: Sha256Hex::new(new_sha),
+        reverted_at_ms: now()?,
     })
 }
 
