@@ -75,12 +75,17 @@ pub const MAX_REPLY_EXCERPT_CHARS: usize = 240;
 
 /// Compact quoted-message reference attached when replying to a timeline message (D29-6).
 ///
+/// Wire identity contract:
+/// - Identifies the quoted timeline entry strictly via `(target_session_id, target_seq)`;
+///   string-concatenated message IDs are forbidden.
+///
 /// Security & size boundary:
 /// - `excerpt` MUST be truncated to at most [`MAX_REPLY_EXCERPT_CHARS`] (`240`) characters.
 /// - `excerpt` MUST NEVER contain sensitive credentials, API keys, or plaintext secrets.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 pub struct ReplyReference {
-    pub message_id: String,
+    pub target_session_id: SessionId,
+    pub target_seq: SafeU64,
     pub author_display: String,
     pub excerpt: String,
 }

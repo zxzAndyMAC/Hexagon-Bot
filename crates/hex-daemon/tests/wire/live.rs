@@ -728,6 +728,9 @@ fn pair(c: &mut Peer) -> Test<SessionId> {
         soul_markdown: "Plan checks".into(),
         fallback_chain_id: member.fallback_chain_id,
         tool_permissions: ToolPermissionProfile::ReadOnly,
+        default_workspace_id: None,
+        capability_overrides: None,
+        look_around: None,
     })?
     else {
         return Err("member".into());

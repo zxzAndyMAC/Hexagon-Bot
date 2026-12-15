@@ -369,7 +369,7 @@ async fn listen(api: Api) -> Result<(Case, TcpListener)> {
     let case = setup(Transport::Http(binding), http(api, "test"), false, false)?;
     Ok((case, listener))
 }
-async fn accept(listener: &TcpListener) -> std::io::Result<tokio::net::TcpStream> {
+async fn read_request(listener: &TcpListener) -> std::io::Result<(tokio::net::TcpStream, String)> {
     let (mut s, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
     let mut buf = [0; 8192];
     let mut len = 0;
@@ -385,6 +385,10 @@ async fn accept(listener: &TcpListener) -> std::io::Result<tokio::net::TcpStream
     }
     let text = String::from_utf8_lossy(&buf[..len]);
     assert!(text.starts_with("POST "));
+    Ok((s, text.into_owned()))
+}
+async fn accept(listener: &TcpListener) -> std::io::Result<tokio::net::TcpStream> {
+    let (s, text) = read_request(listener).await?;
     assert!(text.contains("fixture-only-canary"));
     Ok(s)
 }
@@ -392,6 +396,101 @@ const HEAD: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 const TEXT: &str =
     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"x\",\"delta\":\"hello\"}\n\n";
+#[test]
+fn local_inference_requires_exact_loopback_preview() -> Check {
+    let api = Api::OpenAiChat;
+    for base in [
+        "https://example.org",
+        "http://127.1",
+        "http://localhost.evil",
+        "https://127.0.0.1.example",
+        "http://user@localhost",
+        "http://[::ffff:127.0.0.1]",
+        "http://localhost:0",
+        "http://localhost/../route",
+    ] {
+        assert!(HttpBinding::local_no_key(api, &format!("{base}/v1/chat/completions")).is_err());
+    }
+    for path in [
+        "",
+        "/v1",
+        "/v1/models",
+        "/v1/messages",
+        "/v1/responses",
+        "/v1/chat/completions/",
+        "/v1/chat/completions?q=1",
+        "/v1/chat/completions#frag",
+    ] {
+        assert!(HttpBinding::local_no_key(api, &format!("http://localhost{path}")).is_err());
+    }
+    let url = "https://[::1]/v1/chat/completions";
+    HttpBinding::local_no_key(api, url)?;
+    assert!(HttpBinding::https(api, url, "synthetic".into()).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_inference_preserves_preview_without_credentials_or_redirects() -> Check {
+    let presets = provider_presets::presets()?;
+    for (id, host, prefix, status) in [
+        ("ollama", "localhost", "", 200),
+        ("lm-studio", "127.0.0.1", "/gateway", 200),
+        ("ollama", "localhost", "/proxy", 307),
+    ] {
+        let preset = presets.iter().find(|p| p.id == id).ok_or(Denied)?;
+        let api = preset.protocols[0];
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let authority = format!("{host}:{}", listener.local_addr()?.port());
+        let path = reqwest::Url::parse(&preset.base_url)?.path().to_owned();
+        let urls = provider_url::preview(api, &format!("http://{authority}{prefix}{path}"))?;
+        let binding = HttpBinding::local_no_key(api, &urls.inference)?;
+        let case = setup(Transport::Http(binding), http(api, "test"), false, false)?;
+        let server = async {
+            let (mut socket, request) = read_request(&listener).await?;
+            let headers = request
+                .split_once("\r\n\r\n")
+                .ok_or(Denied)?
+                .0
+                .to_ascii_lowercase();
+            assert!(
+                request.starts_with(&format!("POST {prefix}/v1/chat/completions HTTP/1.1\r\n"))
+            );
+            assert!(
+                headers
+                    .lines()
+                    .any(|line| line == format!("host: {authority}"))
+            );
+            assert!(!headers.contains("authorization:") && !headers.contains("api-key:"));
+            assert!(!request.contains("fixture-only-canary"));
+            if status == 307 {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 307 Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await?;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(80), listener.accept())
+                        .await
+                        .is_err()
+                );
+            } else {
+                socket.write_all(HEAD.as_bytes()).await?;
+                socket.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").await?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (outcome, served) = tokio::join!(case.run(), server);
+        served?;
+        let outcome = outcome?;
+        assert_eq!(outcome.observation.status, Some(status));
+        if status == 200 {
+            assert_eq!(outcome.result?, Stop::Completed);
+            assert!(matches!(&outcome.host.events[0], Payload::Delta(_, s) if s == "hello"));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn fragmented_chat_delivers_before_end_and_counts_once() -> Check {
     let (case, listener) = listen(Api::OpenAiChat).await?;

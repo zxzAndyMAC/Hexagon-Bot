@@ -230,6 +230,9 @@ fn editable_roster_and_order_survive_reopen() -> Test {
         soul_markdown: "Check  math".into(),
         fallback_chain_id: id.clone(),
         tool_permissions: ToolPermissionProfile::ReadOnly,
+        default_workspace_id: None,
+        capability_overrides: None,
+        look_around: None,
     })?
     else {
         return Err("bot".into());

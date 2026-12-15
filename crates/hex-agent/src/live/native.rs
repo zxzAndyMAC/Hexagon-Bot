@@ -1,13 +1,16 @@
 //! macOS/Unix private process group. Never signal a supplied or reaped PID.
 use super::*;
+use crate::cli_selection::{Evidence, Product, Target, selection_args};
 use nix::{
     errno::Errno,
     sys::signal::{Signal, killpg},
     unistd::{Pid, getpgid},
 };
 use std::{
+    fs::{File, Metadata},
+    io::Read,
     os::unix::{
-        fs::MetadataExt,
+        fs::{MetadataExt, OpenOptionsExt},
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -26,12 +29,17 @@ enum Engine {
     #[cfg(test)]
     Fixture(&'static str),
 }
+fn identity(meta: &Metadata) -> (u64, u64, i64, i64) {
+    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
+
 /// The host verifies the installation fingerprint/version before binding.
 /// Only fixed local user installations and fixed commands are supported.
 pub struct Installation {
     engine: Engine,
     path: PathBuf,
     identity: (u64, u64, i64, i64),
+    selection: Vec<String>,
 }
 impl Installation {
     pub(super) fn draft_source(&self) -> DraftSource {
@@ -53,7 +61,9 @@ impl Installation {
         Self::pin(Engine::Agy)
     }
     fn pin(engine: Engine) -> Result<Self> {
-        let home = std::env::home_dir().ok_or(Denied)?;
+        Self::pin_in(engine, &std::env::home_dir().ok_or(Denied)?)
+    }
+    fn pin_in(engine: Engine, home: &Path) -> Result<Self> {
         let name = match engine {
             Engine::Codex => "codex",
             Engine::Agy => "agy",
@@ -82,24 +92,92 @@ impl Installation {
         Ok(Self {
             engine,
             path,
-            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            identity: identity(&meta),
+            selection: Vec::new(),
         })
     }
-    fn command(&self, cwd: &Path) -> Result<Command> {
-        let now = Self::pin(self.engine)?;
+    /// The host attests the version and capabilities independently. `binary` is
+    /// SHA-256 of the executable bytes, distinct from the host's installation pin.
+    pub fn with_selection(
+        mut self,
+        target: Target<'_>,
+        requested: Option<EffortLevel>,
+        evidence: Option<&Evidence<'_>>,
+    ) -> Result<Self> {
+        if self.engine != Engine::Codex || target.product != Product::Codex {
+            return Err(Denied);
+        }
+        self.selection = selection_args(target, requested, evidence)?;
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&self.path)
+            .map_err(|_| Denied)?;
+        if identity(&file.metadata().map_err(|_| Denied)?) != self.identity {
+            return Err(Denied);
+        }
+        let mut hash = hex_core::Sha256::new();
+        let mut buf = [0; 32768];
+        loop {
+            let n = file.read(&mut buf).map_err(|_| Denied)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        if hash.finalize() != target.binary
+            || identity(&file.metadata().map_err(|_| Denied)?) != self.identity
+        {
+            return Err(Denied);
+        }
+        Ok(self)
+    }
+    fn command(&self, home: &Path, cwd: &Path, acp: bool) -> Result<Command> {
+        let now = Self::pin_in(self.engine, home)?;
         if self.path != now.path || self.identity != now.identity || !cwd.is_absolute() {
             return Err(Denied);
         }
         let mut cmd = Command::new(&self.path);
         cmd.current_dir(cwd)
             .env_clear()
-            .env("HOME", std::env::home_dir().ok_or(Denied)?)
+            .env("HOME", home)
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("TMPDIR", std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
+        match (self.engine, acp) {
+            (Engine::Codex, false) => {
+                cmd.args([
+                    "--no-daemon",
+                    "exec",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--sandbox",
+                    "read-only",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "--json",
+                ])
+                .args(&self.selection)
+                .arg("-");
+            }
+            (Engine::Agy, true) => {
+                cmd.args([
+                    "acp",
+                    "--sandbox",
+                    "--disable-telemetry",
+                    "--log-file",
+                    "/dev/null",
+                ]);
+            }
+            #[cfg(test)]
+            (Engine::Fixture(script), _) => {
+                cmd.args(["-c", script]);
+            }
+            _ => return Err(Denied),
+        }
         Ok(cmd)
     }
 }
@@ -210,40 +288,11 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         observed: &mut Observation,
     ) -> Result<()> {
         let cwd = self.host.workspace(&self.session.spec.run)?;
-        let mut cmd = profile.command(Path::new(&cwd))?;
+        let acp = self.session.awaiting_initialize();
+        let home = std::env::home_dir().ok_or(Denied)?;
+        let mut cmd = profile.command(&home, Path::new(&cwd), acp)?;
         if self.lane.draft.is_some() {
             check_draft_workspace(Path::new(&cwd))?;
-        }
-        let acp = self.session.awaiting_initialize();
-        match (profile.engine, acp) {
-            (Engine::Codex, false) => {
-                cmd.args([
-                    "--no-daemon",
-                    "exec",
-                    "--ignore-user-config",
-                    "--ignore-rules",
-                    "--sandbox",
-                    "read-only",
-                    "--skip-git-repo-check",
-                    "--ephemeral",
-                    "--json",
-                    "-",
-                ]);
-            }
-            (Engine::Agy, true) => {
-                cmd.args([
-                    "acp",
-                    "--sandbox",
-                    "--disable-telemetry",
-                    "--log-file",
-                    "/dev/null",
-                ]);
-            }
-            #[cfg(test)]
-            (Engine::Fixture(script), _) => {
-                cmd.args(["-c", script]);
-            }
-            _ => return Err(Denied),
         }
         self.check()?;
         let mut group = Group::start(&mut cmd, self.cancel.clone())?;
@@ -321,3 +370,6 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

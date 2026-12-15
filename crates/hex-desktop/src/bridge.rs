@@ -137,6 +137,7 @@ fn renderer_command(command: &CommandRequest) -> Result<()> {
         | C::UpdateProject { .. }
         | C::RemoveProject { .. }
         | C::PrepareConnectorAuth { .. }
+        | C::CompleteConnectorAuth { .. }
         | C::DisconnectConnector { .. }
         | C::UpdateLookAroundConfig { .. }
         | C::TriggerLookAround { .. }

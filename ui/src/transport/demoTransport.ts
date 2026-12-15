@@ -3511,6 +3511,7 @@ export class DemoTransport implements HexClient {
       case 'update_project':
       case 'remove_project':
       case 'prepare_connector_auth':
+      case 'complete_connector_auth':
       case 'disconnect_connector':
       case 'update_look_around_config':
       case 'trigger_look_around':

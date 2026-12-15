@@ -2416,8 +2416,64 @@ fn w3_group1_model_services_roundtrip_and_zero_plaintext_secrets() -> TestResult
                 local_no_key: false,
             },
             expected_rev: None,
+            target_service_id: None,
         },
     })?;
+    assert!(
+        !prepare_json.contains("target_service_id"),
+        "PrepareService with target_service_id=None must omit `target_service_id` from wire JSON"
+    );
+    let prepare_update_json = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-prep-svc-upd"),
+        command: CommandRequest::PrepareService {
+            draft: ServiceDraftInput {
+                preset_id: Some("openai".to_owned()),
+                brand_key: Some("openai".to_owned()),
+                name: "OpenAI Production".to_owned(),
+                protocol: ModelServiceProtocol::OpenAiResponses,
+                base_url: "https://api.openai.com/v1".to_owned(),
+                local_no_key: false,
+            },
+            expected_rev: Some(SafeU64::from_u32(2)),
+            target_service_id: Some(service_id.clone()),
+        },
+    })?;
+    assert!(prepare_update_json.contains("\"target_service_id\""));
+    let legacy_prepare_json = r#"{
+        "type":"command",
+        "request_id":"c-prep-legacy",
+        "command":{
+            "op":"prepare_service",
+            "draft":{
+                "preset_id":"openai",
+                "brand_key":"openai",
+                "name":"OpenAI Legacy",
+                "protocol":"open_ai_responses",
+                "base_url":"https://api.openai.com/v1",
+                "local_no_key":false
+            },
+            "expected_rev":null
+        }
+    }"#;
+    let decoded_legacy_prepare: ClientFrame = from_str(legacy_prepare_json)?;
+    assert_eq!(
+        decoded_legacy_prepare,
+        ClientFrame::Command {
+            request_id: RequestId::new("c-prep-legacy"),
+            command: CommandRequest::PrepareService {
+                draft: ServiceDraftInput {
+                    preset_id: Some("openai".to_owned()),
+                    brand_key: Some("openai".to_owned()),
+                    name: "OpenAI Legacy".to_owned(),
+                    protocol: ModelServiceProtocol::OpenAiResponses,
+                    base_url: "https://api.openai.com/v1".to_owned(),
+                    local_no_key: false,
+                },
+                expected_rev: None,
+                target_service_id: None,
+            },
+        }
+    );
     let _ = roundtrip(&ServerFrame::CommandAck {
         request_id: RequestId::new("c-prep-svc"),
         result: CommandResponse::ServicePrepared {
@@ -3170,7 +3226,7 @@ fn w3_group6_projects_connectors_bot_overrides_look_around_and_needs_you_roundtr
     let _ = roundtrip(&ServerFrame::QueryResult {
         request_id: RequestId::new("q-conn"),
         result: QueryResponse::ConnectorList {
-            connectors: vec![connector],
+            connectors: vec![connector.clone()],
         },
     })?;
     let _ = roundtrip(&ClientFrame::Command {
@@ -3195,6 +3251,35 @@ fn w3_group6_projects_connectors_bot_overrides_look_around_and_needs_you_roundtr
                 expires_at_ms: SafeU64::new(ts.get() + 300_000)?,
             },
         },
+    })?;
+    let complete_with_receipt = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-conn-complete"),
+        command: CommandRequest::CompleteConnectorAuth {
+            command_id: CommandId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e91"),
+            connector_id: connector_id.clone(),
+            challenge_id: "chg-linear-01".to_owned(),
+            credential_receipt_id: Some(CredentialReceiptId::new(
+                "01960c1a-7b2e-7a11-8f30-2a2b3c4d5e92",
+            )),
+        },
+    })?;
+    assert!(complete_with_receipt.contains("\"credential_receipt_id\""));
+    let complete_without_receipt = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-conn-complete-local"),
+        command: CommandRequest::CompleteConnectorAuth {
+            command_id: CommandId::new("01960c1a-7b2e-7a11-8f30-2a2b3c4d5e93"),
+            connector_id: connector_id.clone(),
+            challenge_id: "chg-linear-01".to_owned(),
+            credential_receipt_id: None,
+        },
+    })?;
+    assert!(
+        !complete_without_receipt.contains("credential_receipt_id"),
+        "CompleteConnectorAuth with credential_receipt_id=None must omit field from wire JSON"
+    );
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-conn-complete"),
+        result: CommandResponse::ConnectorAuthCompleted { connector },
     })?;
     let _ = roundtrip(&ClientFrame::Command {
         request_id: RequestId::new("c-conn-disc"),
@@ -3681,7 +3766,8 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
 
     let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e01");
     let reply = ReplyReference {
-        message_id: "01960c1a-7b2e-7a11-8f30-3a2b3c4d5e02".to_owned(),
+        target_session_id: session_id.clone(),
+        target_seq: SafeU64::from_u32(42),
         author_display: "Rust Reviewer".to_owned(),
         excerpt: "Please keep wire frames under 4,000 B.".to_owned(),
     };
@@ -3706,7 +3792,7 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
         "SendMessage with reply_to=None must omit `reply_to` from wire JSON"
     );
 
-    // 2. SendMessage with reply_to roundtrips cleanly.
+    // 2. SendMessage with strongly-typed ReplyReference roundtrips cleanly and never uses message_id.
     let send_with_reply = ClientFrame::Command {
         request_id: RequestId::new("c-send-reply"),
         command: CommandRequest::SendMessage {
@@ -3721,6 +3807,23 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
     };
     let reply_json = roundtrip(&send_with_reply)?;
     assert!(reply_json.contains("\"reply_to\""));
+    assert!(reply_json.contains("\"target_session_id\""));
+    assert!(reply_json.contains("\"target_seq\":42"));
+    assert!(
+        !reply_json.contains("message_id"),
+        "D29-6 ReplyReference must not serialize string-concatenated message_id"
+    );
+
+    // 2b. String-concatenated legacy ReplyReference (`message_id`) MUST be rejected at deserialization.
+    let rejected_string_reply_json = r#"{
+        "message_id":"01960c1a-7b2e-7a11-8f30-3a2b3c4d5e01:42",
+        "author_display":"Rust Reviewer",
+        "excerpt":"Legacy string id"
+    }"#;
+    assert!(
+        from_str::<ReplyReference>(rejected_string_reply_json).is_err(),
+        "ReplyReference must reject string-concatenated message_id payloads"
+    );
 
     // 3. Legacy SendMessage JSON omitting `reply_to` deserializes cleanly.
     let legacy_send_json = r#"{
@@ -3782,6 +3885,8 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
     };
     let user_reply_json = roundtrip(&user_entry_reply)?;
     assert!(user_reply_json.contains("\"reply_to\""));
+    assert!(user_reply_json.contains("\"target_session_id\""));
+    assert!(user_reply_json.contains("\"target_seq\":42"));
 
     let legacy_user_entry_json = r#"{
         "seq":3,
@@ -3814,7 +3919,103 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
 }
 
 #[test]
+fn w3_upsert_bot_optional_fields_roundtrip_and_legacy_compat() -> TestResult {
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e10");
+    let chain_id = FallbackChainId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e11");
+    let scope_id = WorkspaceScopeId::new(
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    let connector_id = ConnectorId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e12");
+    let ts = SafeU64::new(1_765_800_800_000)?;
+
+    // 1. Populated Wave 3 optional fields roundtrip cleanly.
+    let populated = ClientFrame::Command {
+        request_id: RequestId::new("c-upsert-bot-full"),
+        command: CommandRequest::UpsertBot {
+            bot_id: Some(bot_id.clone()),
+            display_name: "Architect".to_owned(),
+            color_token: "accent".to_owned(),
+            soul_markdown: "Keep protocol contracts tight.".to_owned(),
+            fallback_chain_id: chain_id.clone(),
+            tool_permissions: ToolPermissionProfile::StandardWorkspace,
+            default_workspace_id: Some(scope_id.clone()),
+            capability_overrides: Some(vec![CapabilityOverride {
+                target: CapabilityOverrideTarget::Connector { connector_id },
+                mode: CapabilityOverrideMode::ForceEnable,
+            }]),
+            look_around: Some(LookAroundConfig {
+                enabled: true,
+                cadence: LookAroundCadence::Every2Hours,
+                focus_prompt: "Watch open PRs and failing checks.".to_owned(),
+                quiet_hours_utc: Some("23:00-07:00".to_owned()),
+                max_suggestions_per_run: 3,
+                last_run_at_ms: Some(ts),
+            }),
+        },
+    };
+    let populated_json = roundtrip(&populated)?;
+    assert!(populated_json.contains("\"default_workspace_id\""));
+    assert!(populated_json.contains("\"capability_overrides\""));
+    assert!(populated_json.contains("\"look_around\""));
+
+    // 2. None values omit `capability_overrides` and `look_around` on the wire.
+    let minimal = ClientFrame::Command {
+        request_id: RequestId::new("c-upsert-bot-min"),
+        command: CommandRequest::UpsertBot {
+            bot_id: None,
+            display_name: "Minimal".to_owned(),
+            color_token: "neutral".to_owned(),
+            soul_markdown: "Be concise.".to_owned(),
+            fallback_chain_id: chain_id.clone(),
+            tool_permissions: ToolPermissionProfile::ReadOnly,
+            default_workspace_id: None,
+            capability_overrides: None,
+            look_around: None,
+        },
+    };
+    let minimal_json = roundtrip(&minimal)?;
+    assert!(!minimal_json.contains("capability_overrides"));
+    assert!(!minimal_json.contains("look_around"));
+
+    // 3. Legacy UpsertBot JSON omitting all 3 new fields deserializes cleanly.
+    let legacy_upsert_json = r#"{
+        "type":"command",
+        "request_id":"c-upsert-legacy",
+        "command":{
+            "op":"upsert_bot",
+            "bot_id":"01960c1a-7b2e-7a11-8f30-3a2b3c4d5e10",
+            "display_name":"Legacy Bot",
+            "color_token":"accent",
+            "soul_markdown":"Old payload",
+            "fallback_chain_id":"01960c1a-7b2e-7a11-8f30-3a2b3c4d5e11",
+            "tool_permissions":{"kind":"read_only"}
+        }
+    }"#;
+    let decoded: ClientFrame = from_str(legacy_upsert_json)?;
+    assert_eq!(
+        decoded,
+        ClientFrame::Command {
+            request_id: RequestId::new("c-upsert-legacy"),
+            command: CommandRequest::UpsertBot {
+                bot_id: Some(bot_id),
+                display_name: "Legacy Bot".to_owned(),
+                color_token: "accent".to_owned(),
+                soul_markdown: "Old payload".to_owned(),
+                fallback_chain_id: chain_id,
+                tool_permissions: ToolPermissionProfile::ReadOnly,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        }
+    );
+
+    Ok(())
+}
+
+#[test]
 fn d29_8_workspace_ide_file_rpc_roundtrip() -> TestResult {
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e20");
     let scope_id = WorkspaceScopeId::new(
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     );
@@ -3829,6 +4030,7 @@ fn d29_8_workspace_ide_file_rpc_roundtrip() -> TestResult {
     let _ = roundtrip(&ClientFrame::Query {
         request_id: RequestId::new("q-ws-files"),
         query: QueryRequest::ListWorkspaceFiles {
+            session_id: session_id.clone(),
             scope_id: scope_id.clone(),
             rel_dir: Some("crates/hex-protocol/src".to_owned()),
             max_entries: Some(200),
@@ -3861,9 +4063,10 @@ fn d29_8_workspace_ide_file_rpc_roundtrip() -> TestResult {
     let _ = roundtrip(&ClientFrame::Query {
         request_id: RequestId::new("q-ws-read"),
         query: QueryRequest::ReadWorkspaceFile {
+            session_id: session_id.clone(),
             scope_id: scope_id.clone(),
             rel_path: "crates/hex-protocol/src/session.rs".to_owned(),
-            max_bytes: Some(65_536),
+            max_bytes: Some(49_152),
         },
     })?;
     let _ = roundtrip(&ServerFrame::QueryResult {
@@ -3879,19 +4082,23 @@ fn d29_8_workspace_ide_file_rpc_roundtrip() -> TestResult {
         },
     })?;
 
-    // 3. WriteWorkspaceFile command & response (CAS + unconditional)
-    let _ = roundtrip(&ClientFrame::Command {
+    // 3. WriteWorkspaceFile command & response (CAS + unconditional, hard-isolated from TurnCheckpoint)
+    let write_cas_json = roundtrip(&ClientFrame::Command {
         request_id: RequestId::new("c-ws-write"),
         command: CommandRequest::WriteWorkspaceFile {
+            session_id: session_id.clone(),
             scope_id: scope_id.clone(),
             rel_path: "README.md".to_owned(),
             content_utf8: "# Hexagon\n".to_owned(),
             expected_sha256: Some(sha_before),
         },
     })?;
+    assert!(!write_cas_json.contains("turn_id"));
+    assert!(!write_cas_json.contains("checkpoint"));
     let _ = roundtrip(&ClientFrame::Command {
         request_id: RequestId::new("c-ws-write-new"),
         command: CommandRequest::WriteWorkspaceFile {
+            session_id,
             scope_id,
             rel_path: "NOTES.md".to_owned(),
             content_utf8: "hello\n".to_owned(),
@@ -3909,14 +4116,66 @@ fn d29_8_workspace_ide_file_rpc_roundtrip() -> TestResult {
         },
     })?;
 
+    // 4. Missing mandatory `session_id` MUST be rejected during deserialization for all 3 RPCs.
+    let missing_list_session = r#"{
+        "type":"query",
+        "request_id":"q-ws-missing-session",
+        "query":{
+            "op":"list_workspace_files",
+            "scope_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rel_dir":null,
+            "max_entries":50
+        }
+    }"#;
+    assert!(
+        from_str::<ClientFrame>(missing_list_session).is_err(),
+        "ListWorkspaceFiles without mandatory session_id must fail deserialization"
+    );
+
+    let missing_read_session = r#"{
+        "type":"query",
+        "request_id":"q-ws-read-missing-session",
+        "query":{
+            "op":"read_workspace_file",
+            "scope_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rel_path":"README.md",
+            "max_bytes":49152
+        }
+    }"#;
+    assert!(
+        from_str::<ClientFrame>(missing_read_session).is_err(),
+        "ReadWorkspaceFile without mandatory session_id must fail deserialization"
+    );
+
+    let missing_write_session = r#"{
+        "type":"command",
+        "request_id":"c-ws-write-missing-session",
+        "command":{
+            "op":"write_workspace_file",
+            "scope_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rel_path":"README.md",
+            "content_utf8":"blocked",
+            "expected_sha256":null
+        }
+    }"#;
+    assert!(
+        from_str::<ClientFrame>(missing_write_session).is_err(),
+        "WriteWorkspaceFile without mandatory session_id must fail deserialization"
+    );
+
     let ts = export_typescript()?;
     assert!(ts.contains("export type ReplyReference ="));
+    assert!(ts.contains("target_session_id: SessionId"));
+    assert!(ts.contains("target_seq: SafeU64"));
     assert!(ts.contains("export type WorkspaceFileEntry ="));
     assert!(ts.contains("export type WorkspaceFileContent ="));
     assert!(ts.contains("export type WorkspaceFileWriteResult ="));
     assert!(ts.contains("list_workspace_files"));
     assert!(ts.contains("read_workspace_file"));
     assert!(ts.contains("write_workspace_file"));
+    assert!(ts.contains("complete_connector_auth"));
+    assert!(ts.contains("connector_auth_completed"));
+    assert!(ts.contains("target_service_id?: ServiceId | null"));
 
     Ok(())
 }
