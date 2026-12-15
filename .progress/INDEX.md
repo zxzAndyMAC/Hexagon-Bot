@@ -2,11 +2,11 @@
 > Works in ANY agent: read ONLY this file + the single `.progress/tasks/<id>.md` you resume + its `./contracts/` pointer. Remove cleanly (`git rm -r .progress`) before merging `zero-base/v2` into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (HEAD anchor `d44bc2eafd7bf1fc280b83e33f0089b5511010fd` after `W2-R2-FIX-UI` merge + `.progress` refresh; base `main @ 00455b24` untouched; Step B `5b2ada02`)
-- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2A-BROWSER` + `W2B-CUA` (default-deny) + `W2-MACOS-RELEASE` + `W2-SEC-FIX` (2/2) + `W2-QA-FIX-PROTO`/`UI`/`DESKTOP`/`DAEMON` + `W2-BROWSER-VALIDATE-FRAME` + `W2-UI-SKILLS-REBIND-HINT` + `W2-UI-MARKDOWN-COMPOSER` + `W2-R2-FIX-UI` MERGED.
-  - **Latest merged**: **`W2-R2-FIX-UI` MERGED @ `d44bc2ea`** (`w2/r2-fix-ui @ b6392684` -> `d44bc2eafd7bf1fc280b83e33f0089b5511010fd`, `#16/#8/#13/#5/#4 & 211 Vitest`, 15 files in `ui/src/**`, 142/142 tokens, 7x660 i18n, 0 `.wasm`, 211/211 Vitest).
-  - **Baseline**: 全栈安全审计 P0-1/P1-1/P1-2/P2-1/P2-2a/P2-3 清零；8/8 crates implemented；cumulative **`770 Rust + 8 实进程 + 211 Vitest = 989` 项（`7 语种 × 660 键`）**。
-  - **Demo v2.1 / Next**: **Demo v2.1** untouched at `/Volumes/HexagonBuildCache/releases/demo-v2.1/`, awaiting `W2-R2-FIX-DAEMON` before Demo v2.2 packaging; `Demo v2` untouched at `/Volumes/HexagonBuildCache/releases/demo-v2/`.
+- branch: `zero-base/v2` (HEAD anchor `d361b273440a8df2c587d7b0eae5b2a14892463c` after `W2-R2-FIX-DAEMON` merge + `.progress` refresh; base `main @ 00455b24` untouched; Step B `5b2ada02`)
+- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2A-BROWSER` + `W2B-CUA` (default-deny) + `W2-MACOS-RELEASE` + `W2-SEC-FIX` (2/2) + `W2-QA-FIX-PROTO`/`UI`/`DESKTOP`/`DAEMON` + `W2-BROWSER-VALIDATE-FRAME` + `W2-UI-SKILLS-REBIND-HINT` + `W2-UI-MARKDOWN-COMPOSER` + `W2-R2-FIX-UI` + `W2-R2-FIX-DAEMON` MERGED.
+  - **Latest merged**: **`W2-R2-FIX-DAEMON` MERGED @ `d361b273`** (`w2/r2-fix-daemon @ 90056e93` -> `d361b273440a8df2c587d7b0eae5b2a14892463c`, `#13/#8/#16 & 339 hex-daemon`, 6 files in `crates/hex-daemon/`, `339/339` `hex-daemon`, `8/8` isolated `HEX_TEST_DAEMON`, `142/142` tokens, `7x660` i18n, `0` `.wasm`, `211/211` Vitest).
+  - **Baseline**: 全栈安全审计 P0-1/P1-1/P1-2/P2-1/P2-2a/P2-3 清零；8/8 crates implemented；cumulative **`775 Rust + 8 实进程 + 211 Vitest = 994` 项（`7 语种 × 660 键`）**。
+  - **Demo v2.2 / Releases**: **Demo v2.2** packaged at `/Volumes/HexagonBuildCache/releases/demo-v2.2/`; **Demo v2.1** untouched at `/Volumes/HexagonBuildCache/releases/demo-v2.1/`; **Demo v2** untouched at `/Volumes/HexagonBuildCache/releases/demo-v2/`.
   - **Open verifications**: D25 真机 `deepseek-flash` HTTP 200 & `agy` ACP exit 0 通过，Codex 宽限期退出待追加 1 次复验；真实 macOS `appRef -25204` 及 7 项独占校验未过，`W2B-CUA` 维持 default-deny。
 - build_env: `.cargo/config.toml` (`target-dir = "/Volumes/HexagonBuildCache/targets/zero-base-v2"`, `jobs = 5`, `SCCACHE_SERVER_UDS=/Volumes/HexagonBuildCache/tmp/hex-sccache.sock`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`
 - standard_gates: `cargo check --workspace --all-targets --locked` | `cargo clippy --workspace --all-targets --locked -- -D warnings` | `python3 scripts/check-workspace-dag.py` | `cargo test --workspace --locked -- --test-threads=6` | `node ui/scripts/check-tokens.mjs` | `node ui/scripts/check-i18n.mjs` | `npm --prefix ui run build` | `npm --prefix ui test -- --maxWorkers=4`
@@ -33,7 +33,8 @@
 | W2-QA-FIX-DESKTOP | `w2/qa-fix-desktop` | MERGED @ `1bc2fdc4` | `crates/hex-desktop/**` | src `cbabdf1a`; PNG slice validation, browser reply budget, workspace/SCM label hardening (`hex-desktop` 113/113 + 8/8 实进程) |
 | W2-QA-FIX-DAEMON | `w2/qa-fix-daemon` | MERGED @ `5ba0c3d7` | `crates/hex-daemon/**` | src `dbec051f`; scoped browser frames, SCM grant validation, workspace/skills/PTY fixes (`hex-daemon` 334/334 + `daemon` 24/24 + 8/8 实进程; cumulative **770 Rust + 8 实进程 + 195 Vitest = 973**) |
 | W2-UI-MARKDOWN-COMPOSER | `w2/ui-markdown-composer` | MERGED @ `5b4d9244` | `ui/src/**` | 方案 A, src `5cfced5e`; 14 `ui/src/` files, 142/142 tokens, 7x660 i18n, 206/206 Vitest; Demo v2.1 (`/Volumes/HexagonBuildCache/releases/demo-v2.1/`) ready for `W2-FULL-QA-R2` |
-| W2-R2-FIX-UI | `w2/r2-fix-ui` | MERGED @ `d44bc2ea` | `ui/src/**` | src `b6392684` -> `d44bc2ea`; `#16/#8/#13/#5/#4 & 211 Vitest`, 15 `ui/src/` files, 142/142 tokens, 7x660 i18n, 0 `.wasm`, 211/211 Vitest; Demo v2.1 untouched awaiting `W2-R2-FIX-DAEMON` before Demo v2.2 packaging |
+| W2-R2-FIX-UI | `w2/r2-fix-ui` | MERGED @ `d44bc2ea` | `ui/src/**` | src `b6392684` -> `d44bc2ea`; `#16/#8/#13/#5/#4 & 211 Vitest`, 15 `ui/src/` files, 142/142 tokens, 7x660 i18n, 0 `.wasm`, 211/211 Vitest |
+| W2-R2-FIX-DAEMON | `w2/r2-fix-daemon` | MERGED @ `d361b273` | `crates/hex-daemon/**` | src `90056e93` -> `d361b273`; `#13/#8/#16 & 339 hex-daemon`, 6 `crates/hex-daemon/` files; cumulative **775 Rust + 8 实进程 + 211 Vitest = 994**; **Demo v2.2** (`/Volumes/HexagonBuildCache/releases/demo-v2.2/`) |
 
 ## PORTABLE CONTRACTS (Read Only What Your Task Needs)
 - `./contracts/arch.md` — 8-Crate 4-layer DAG, perf gates, 10 guardrails, v1.2 6 seams
