@@ -297,7 +297,7 @@ fn prepare(case: &mut Case, kind: DraftKind) {
     prompt.constraints = vec![kind.instruction().into()];
     prompt.manifest.content_digest = prompt.compute_content_digest();
 }
-fn readonly(case: &Case) -> std::io::Result<()> {
+pub(super) fn readonly(case: &Case) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(case.host.dir.path(), std::fs::Permissions::from_mode(0o500))
 }

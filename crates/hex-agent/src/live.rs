@@ -345,7 +345,7 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         self.check()?;
         let binding = self.host.bind(&self.session.spec)?;
         if let Some(draft) = &mut self.lane.draft {
-            draft.bind(&binding);
+            draft.bind(&binding)?;
         }
         let slot = self.lane.current_slot(self.session.dispatch())?;
         let media = Media::resolve(
@@ -363,11 +363,9 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                 self.http(binding, req, media, observed).await
             }
             #[cfg(unix)]
-            (
-                Transport::Native(profile),
-                first,
-                Protocol::Acp(_) | Protocol::Cli(CliVersion::CodexExecV1),
-            ) => self.native(profile, first, media, observed).await,
+            (Transport::Native(profile), first, Protocol::Acp(_) | Protocol::Cli(_)) => {
+                self.native(profile, first, media, observed).await
+            }
             _ => Err(Denied),
         }
     }

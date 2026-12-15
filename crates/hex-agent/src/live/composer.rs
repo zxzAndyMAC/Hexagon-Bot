@@ -95,7 +95,7 @@ pub(crate) struct DraftBuffer {
 }
 
 impl DraftBuffer {
-    pub(super) fn bind(&mut self, transport: &Transport) {
+    pub(super) fn bind(&mut self, transport: &Transport) -> Result<()> {
         self.source = Some(match transport {
             Transport::Http(b) => {
                 let local = b.url.host_str().is_none_or(|name| {
@@ -112,8 +112,9 @@ impl DraftBuffer {
                 }
             }
             #[cfg(unix)]
-            Transport::Native(profile) => profile.draft_source(),
+            Transport::Native(profile) => profile.draft_source()?,
         });
+        Ok(())
     }
 
     pub(crate) fn append(&mut self, delta: &str) -> Result<()> {

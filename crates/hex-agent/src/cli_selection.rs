@@ -26,20 +26,23 @@ pub struct Evidence<'a> {
     pub levels: &'a [EffortLevel],
 }
 
+pub(crate) fn valid_version(version: &str) -> bool {
+    version != "0.0.0"
+        && version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|s| s.parse::<u32>().is_ok_and(|n| n.to_string() == s))
+}
+
 pub fn selection_args(
     target: Target<'_>,
     requested: Option<EffortLevel>,
     evidence: Option<&Evidence<'_>>,
 ) -> Result<Vec<String>> {
     let proof = evidence.ok_or(Denied)?;
-    let version = target.version;
     if proof.target != target
         || target.binary.as_bytes() == &[0; 32]
-        || version == "0.0.0"
-        || version.split('.').count() != 3
-        || !version
-            .split('.')
-            .all(|s| s.parse::<u32>().is_ok_and(|n| n.to_string() == s))
+        || !valid_version(target.version)
         || !valid_id(target.model)
         || SecretRedactor::new().inspect(target.model).is_err()
     {

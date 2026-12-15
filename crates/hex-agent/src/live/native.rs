@@ -1,6 +1,7 @@
 //! macOS/Unix private process group. Never signal a supplied or reaped PID.
 use super::*;
-use crate::cli_selection::{Evidence, Product, Target, selection_args};
+use crate::cli_selection::{Evidence, Product, Target, selection_args, valid_version};
+use CliVersion::{ClaudeStreamV1, CodexExecV1, GeminiStreamV1};
 use nix::{
     errno::Errno,
     sys::signal::{Signal, killpg},
@@ -21,16 +22,49 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout},
 };
+mod gemini;
+mod prepare;
+#[cfg(test)]
+pub(super) use prepare::reserve_all;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Engine {
     Codex,
+    Claude,
+    Gemini,
     Agy,
     #[cfg(test)]
     Fixture(&'static str),
 }
 fn identity(meta: &Metadata) -> (u64, u64, i64, i64) {
     (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
+
+fn open_executable(path: &Path) -> Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Denied)
+}
+
+// Reject env/node shims and implicit shell fallback. The host must attest the
+// entire executable, including the body of any fixed system-shell script.
+fn check_launcher(file: &mut File, mode: u32) -> Result<()> {
+    let mut header = [0; 10];
+    file.read_exact(&mut header).map_err(|_| Denied)?;
+    let native = if cfg!(target_os = "macos") {
+        matches!(
+            &header[..4],
+            b"\xcf\xfa\xed\xfe" | b"\xca\xfe\xba\xbe" | b"\xca\xfe\xba\xbf"
+        )
+    } else {
+        header.starts_with(b"\x7fELF")
+    };
+    if mode & 0o111 == 0 || (!native && header != *b"#!/bin/sh\n") {
+        return Err(Denied);
+    }
+    Ok(())
 }
 
 /// The host verifies the installation fingerprint/version before binding.
@@ -40,15 +74,18 @@ pub struct Installation {
     path: PathBuf,
     identity: (u64, u64, i64, i64),
     selection: Vec<String>,
+    #[cfg(test)]
+    pub(super) before_ready: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Installation {
-    pub(super) fn draft_source(&self) -> DraftSource {
-        match self.engine {
+    pub(super) fn draft_source(&self) -> Result<DraftSource> {
+        Ok(match self.engine {
             Engine::Codex => DraftSource::Codex,
             Engine::Agy => DraftSource::Agy,
+            Engine::Claude | Engine::Gemini => return Err(Denied),
             #[cfg(test)]
             Engine::Fixture(_) => DraftSource::Fixture,
-        }
+        })
     }
     #[cfg(test)]
     pub(super) fn fixture(script: &'static str) -> Result<Self> {
@@ -56,6 +93,14 @@ impl Installation {
     }
     pub fn codex() -> Result<Self> {
         Self::pin(Engine::Codex)
+    }
+    /// Requires a host-verified build supporting restricted print mode (2.1.248+).
+    pub fn claude() -> Result<Self> {
+        Self::pin(Engine::Claude)
+    }
+    /// Host must verify headless plan and deny-policy support, including local overrides.
+    pub fn gemini() -> Result<Self> {
+        Self::pin(Engine::Gemini)
     }
     pub fn agy() -> Result<Self> {
         Self::pin(Engine::Agy)
@@ -66,6 +111,8 @@ impl Installation {
     fn pin_in(engine: Engine, home: &Path) -> Result<Self> {
         let name = match engine {
             Engine::Codex => "codex",
+            Engine::Claude => "claude",
+            Engine::Gemini => "gemini",
             Engine::Agy => "agy",
             #[cfg(test)]
             Engine::Fixture(_) => "/bin/sh",
@@ -78,22 +125,40 @@ impl Installation {
             original
         };
         let path = original.canonicalize().map_err(|_| Unavailable)?;
-        if path != original
-            && !(engine == Engine::Codex
-                && path.starts_with(home.join(".codex/packages/standalone"))
-                && path.ends_with("bin/codex"))
-        {
-            return Err(Denied);
+        if path != original {
+            let allowed = match engine {
+                Engine::Codex => {
+                    path.starts_with(home.join(".codex/packages/standalone"))
+                        && path.ends_with("bin/codex")
+                }
+                Engine::Claude => {
+                    path.parent() == Some(&home.join(".local/share/claude/versions"))
+                        && path
+                            .file_name()
+                            .and_then(|v| v.to_str())
+                            .is_some_and(valid_version)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(Denied);
+            }
         }
-        let meta = path.metadata().map_err(|_| Denied)?;
+        let mut file = open_executable(&path)?;
+        let meta = file.metadata().map_err(|_| Denied)?;
         if !meta.is_file() || meta.mode() & 0o022 != 0 {
             return Err(Denied);
+        }
+        if matches!(engine, Engine::Claude | Engine::Gemini) {
+            check_launcher(&mut file, meta.mode())?;
         }
         Ok(Self {
             engine,
             path,
             identity: identity(&meta),
             selection: Vec::new(),
+            #[cfg(test)]
+            before_ready: None,
         })
     }
     /// The host attests the version and capabilities independently. `binary` is
@@ -104,15 +169,22 @@ impl Installation {
         requested: Option<EffortLevel>,
         evidence: Option<&Evidence<'_>>,
     ) -> Result<Self> {
-        if self.engine != Engine::Codex || target.product != Product::Codex {
+        if !matches!(
+            (self.engine, target.product),
+            (Engine::Codex, Product::Codex)
+                | (Engine::Claude, Product::Claude)
+                | (Engine::Gemini, Product::Gemini)
+        ) {
+            return Err(Denied);
+        }
+        if self.engine == Engine::Claude
+            && !self.path.ends_with("bin/claude")
+            && self.path.file_name() != Some(target.version.as_ref())
+        {
             return Err(Denied);
         }
         self.selection = selection_args(target, requested, evidence)?;
-        let mut file = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&self.path)
-            .map_err(|_| Denied)?;
+        let mut file = open_executable(&self.path)?;
         if identity(&file.metadata().map_err(|_| Denied)?) != self.identity {
             return Err(Denied);
         }
@@ -144,7 +216,12 @@ impl Installation {
         }
         Ok(())
     }
-    fn command(&self, home: &Path, cwd: &Path, acp: bool) -> Result<Command> {
+    fn command(
+        &self,
+        home: &Path,
+        cwd: &Path,
+        cli: Option<CliVersion>,
+    ) -> Result<(Command, Option<gemini::Policy>)> {
         let now = Self::pin_in(self.engine, home)?;
         if self.path != now.path || self.identity != now.identity || !cwd.is_absolute() {
             return Err(Denied);
@@ -159,8 +236,9 @@ impl Installation {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
-        match (self.engine, acp) {
-            (Engine::Codex, false) => {
+        let mut policy = None;
+        match (self.engine, cli) {
+            (Engine::Codex, Some(CodexExecV1)) => {
                 cmd.args([
                     "--no-daemon",
                     "exec",
@@ -175,7 +253,30 @@ impl Installation {
                 .args(&self.selection)
                 .arg("-");
             }
-            (Engine::Agy, true) => {
+            (Engine::Claude, Some(ClaudeStreamV1)) => {
+                cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                    .args(ClaudeStreamV1.args())
+                    .args([
+                        "--restricted",
+                        "--permission-mode",
+                        "plan",
+                        "--tools",
+                        "",
+                        "--strict-mcp-config",
+                        "--disallowedTools",
+                        "mcp__*",
+                        "--disable-slash-commands",
+                        "--no-session-persistence",
+                    ])
+                    .args(&self.selection);
+            }
+            (Engine::Gemini, Some(GeminiStreamV1)) => {
+                cmd.args(GeminiStreamV1.args())
+                    .args(["--approval-mode", "plan", "--extensions", "none"])
+                    .args(&self.selection);
+                policy = Some(gemini::Policy::attach(&mut cmd)?);
+            }
+            (Engine::Agy, None) => {
                 cmd.args([
                     "acp",
                     "--sandbox",
@@ -185,12 +286,12 @@ impl Installation {
                 ]);
             }
             #[cfg(test)]
-            (Engine::Fixture(script), _) => {
+            (Engine::Fixture(script), None | Some(CodexExecV1)) => {
                 cmd.args(["-c", script]);
             }
             _ => return Err(Denied),
         }
-        Ok(cmd)
+        Ok((cmd, policy))
     }
 }
 
@@ -279,44 +380,36 @@ impl Drop for Group {
     }
 }
 
-// Match the restricted probe's workspace contract. The host still owns
-// isolation of the CLI itself, including access outside this directory.
-fn check_draft_workspace(path: &Path) -> Result<()> {
-    let metadata = path.symlink_metadata().map_err(|_| Denied)?;
-    if !metadata.is_dir()
-        || metadata.mode() & 0o222 != 0
-        || path.read_dir().map_err(|_| Denied)?.next().is_some()
-    {
-        return Err(Denied);
-    }
-    Ok(())
-}
-
 impl<H: LiveHost> LiveTurn<'_, H> {
     pub(super) async fn native(
         &mut self,
-        profile: Installation,
+        mut installation: Installation,
         mut first: Outbound,
         media: Media,
         observed: &mut Observation,
     ) -> Result<()> {
-        let mut profile = profile;
-        if let Outbound::Cli { stdin, .. } = &mut first {
-            media.append_text(stdin)?;
-            if !media.paths.is_empty() {
-                let slot = self.lane.current_slot(self.session.dispatch())?;
-                profile.attach_images(&slot.model_id, media.paths)?;
+        let cli = match &mut first {
+            Outbound::Cli { profile, stdin } if matches!(self.session.protocol, Protocol::Cli(p) if p == *profile) =>
+            {
+                media.append_text(stdin)?;
+                if !media.paths.is_empty() {
+                    let slot = self.lane.current_slot(self.session.dispatch())?;
+                    installation.attach_images(&slot.model_id, media.paths)?;
+                }
+                Some(*profile)
             }
-        }
+            Outbound::Rpc(_) if self.session.awaiting_initialize() => None,
+            _ => return Err(Denied),
+        };
         let cwd = self.host.workspace(&self.session.spec.run)?;
-        let acp = self.session.awaiting_initialize();
-        let home = std::env::home_dir().ok_or(Denied)?;
-        let mut cmd = profile.command(&home, Path::new(&cwd), acp)?;
-        if self.lane.draft.is_some() {
-            check_draft_workspace(Path::new(&cwd))?;
+        let mut prepared =
+            prepare::command(installation, cwd, self.lane.draft.is_some(), cli).await?;
+        let current = self.host.workspace(&self.session.spec.run)?;
+        if prepared.command.get_current_dir() != Some(Path::new(&current)) {
+            return Err(Denied);
         }
         self.check()?;
-        let mut group = Group::start(&mut cmd, self.cancel.clone())?;
+        let mut group = Group::start(&mut prepared.command, self.cancel.clone())?;
         let mut stdin = Some(
             ChildStdin::from_std(group.child.stdin.take().ok_or(Unavailable)?)
                 .map_err(|_| Unavailable)?,
@@ -331,17 +424,17 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                 let input = stdin.as_mut().ok_or(Denied)?;
                 match io {
                     Outbound::Cli {
-                        profile: CliVersion::CodexExecV1,
+                        profile,
                         stdin: prompt,
-                    } if !acp => {
+                    } if cli == Some(profile) => {
                         input
                             .write_all(prompt.as_bytes())
                             .await
                             .map_err(|_| Unavailable)?;
                         observed.prompted = true;
-                        stdin.take(); // codex exec - reads until EOF
+                        stdin.take(); // One-shot CLI prompts end at EOF.
                     }
-                    Outbound::Rpc(line) if acp => {
+                    Outbound::Rpc(line) if cli.is_none() => {
                         let rpc: Value = serde_json::from_slice(&line).map_err(|_| Denied)?;
                         input.write_all(&line).await.map_err(|_| Unavailable)?;
                         if rpc["method"] == "session/prompt" {
@@ -385,10 +478,7 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         })
         .await;
         drop(group);
-        if self.lane.draft.is_some() {
-            check_draft_workspace(Path::new(&cwd))?;
-        }
-        Ok(())
+        prepared.finish().await
     }
 }
 
