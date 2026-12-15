@@ -1,4 +1,4 @@
-// Wave 3.2B-1 Cross-Session FTS5 History Search Store Slice (<= 220 lines, D40 anti-bloat).
+// Wave 3.2B-1 Cross-Session FTS5 History Search Store Slice (D40 anti-bloat).
 // Features 180ms debounced search, monotonic request-seq race guard, pagination, and jump-and-highlight.
 import {
   DEFAULT_HISTORY_SEARCH_LIMIT,
@@ -91,7 +91,9 @@ export function createHistorySearchSlice<T extends W3Slice & W3SliceHost>(
         set({ searchModalOpen: false, searchLoading: false } as Partial<T>)
         return
       }
-      set({ searchModalOpen: true } as Partial<T>)
+      const nextScope: HistorySearchScope =
+        get().searchScope === 'current_workspace' && !resolveCurrentWorkspaceScopeId() ? 'all' : get().searchScope
+      set({ searchModalOpen: true, searchScope: nextScope } as Partial<T>)
       if (get().searchQuery.trim().length > 0) {
         void get().executeHistorySearch({ append: false })
       }
@@ -120,7 +122,9 @@ export function createHistorySearchSlice<T extends W3Slice & W3SliceHost>(
 
     setSearchScope: (scope) => {
       clearDebounce()
-      set({ searchScope: scope } as Partial<T>)
+      const effectiveScope: HistorySearchScope =
+        scope === 'current_workspace' && !resolveCurrentWorkspaceScopeId() ? 'all' : scope
+      set({ searchScope: effectiveScope } as Partial<T>)
       if (get().searchQuery.trim().length > 0) {
         void get().executeHistorySearch({ append: false })
       }
@@ -155,9 +159,12 @@ export function createHistorySearchSlice<T extends W3Slice & W3SliceHost>(
       const offset = append ? state.searchOffset : 0
       const reqSeq = ++activeSearchReqSeq
       const client = state.client
-      const workspaceScopeId = state.searchScope === 'current_workspace' ? resolveCurrentWorkspaceScopeId() : null
+      const currentScopeId = resolveCurrentWorkspaceScopeId()
+      const effectiveScope: HistorySearchScope =
+        state.searchScope === 'current_workspace' && !currentScopeId ? 'all' : state.searchScope
+      const workspaceScopeId = effectiveScope === 'current_workspace' ? currentScopeId : null
 
-      set({ searchLoading: true, searchError: null } as Partial<T>)
+      set({ searchScope: effectiveScope, searchLoading: true, searchError: null } as Partial<T>)
 
       try {
         const res = await client.query({
@@ -206,12 +213,14 @@ export function createHistorySearchSlice<T extends W3Slice & W3SliceHost>(
     jumpToSearchHit: async (hit) => {
       clearDebounce()
       clearHighlightTimer()
+      const client = get().client
       set({ searchModalOpen: false } as Partial<T>)
       get().setActiveView('chat')
       const state = get()
       if (state.activeSessionId !== hit.session_id || !state.snapshots[hit.session_id]) {
         await state.selectSession(hit.session_id)
       }
+      if (get().client !== client || get().activeSessionId !== hit.session_id) return
       if (hit.seq > 0) {
         const target = { sessionId: hit.session_id, seq: hit.seq }
         set({ highlightedMessageSeq: target } as Partial<T>)

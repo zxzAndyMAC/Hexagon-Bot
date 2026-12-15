@@ -1,4 +1,4 @@
-// Wave 3.2B-1 Persistent 4-State Group Tasks Drawer (D31 + D37 neutral + D42-2 live projection, <= 360 lines).
+// Wave 3.2B-1 Persistent 4-State Group Tasks Drawer (D31 + D37 neutral + D42-2 live projection).
 // Single authoritative source via groupTasksSlice (ListGroupTasks / CreateGroupTask / StreamTopic::GroupTasks).
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -59,14 +59,12 @@ function StatusMicroDot({ status }: { status: GroupTaskStatus }) {
   return <span aria-hidden className="mt-1.5 size-1.5 shrink-0 rounded-full bg-ink-3" />
 }
 
-export function GroupTasksDrawer({
-  open,
+function GroupTasksDrawerContent({
   group,
   sessionId,
   memberBots,
   onClose,
 }: {
-  open: boolean
   group: Group
   sessionId: SessionId
   memberBots: Bot[]
@@ -91,22 +89,20 @@ export function GroupTasksDrawer({
   const [newStatus, setNewStatus] = useState<GroupTaskStatus>('planned')
   const [newOwner, setNewOwner] = useState<string>(memberBots[0]?.bot_id ?? UNASSIGNED)
   const [creatingBusy, setCreatingBusy] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
-    if (!open) return
     void listGroupTasks(group.group_id, { includeClosed })
+  }, [group.group_id, includeClosed, listGroupTasks])
+
+  useEffect(() => {
     void subscribeGroupTasks(group.group_id)
     return () => {
       void unsubscribeGroupTasks()
     }
-  }, [open, group.group_id, includeClosed, listGroupTasks, subscribeGroupTasks, unsubscribeGroupTasks])
+  }, [group.group_id, subscribeGroupTasks, unsubscribeGroupTasks])
 
   useEffect(() => {
-    if (!open) {
-      setSelectedTaskId(null)
-      setCreating(false)
-      return
-    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (selectedTaskId) {
@@ -130,12 +126,25 @@ export function GroupTasksDrawer({
       window.removeEventListener('keydown', onKeyDown)
       document.removeEventListener('pointerdown', onPointerDown)
     }
-  }, [open, selectedTaskId, onClose])
+  }, [selectedTaskId, onClose])
 
   const tasks = useMemo(() => {
     const ids = taskIds ?? []
     return ids.map((id) => groupTasksById[id]).filter((tk): tk is GroupTask => Boolean(tk))
   }, [taskIds, groupTasksById])
+
+  const hasActiveTimer = useMemo(
+    () => tasks.some((tk) => tk.status === 'in_progress' && tk.started_at_ms != null),
+    [tasks],
+  )
+
+  useEffect(() => {
+    if (!hasActiveTimer) return
+    const timerId = setInterval(() => {
+      setNowMs(Date.now())
+    }, 1000)
+    return () => clearInterval(timerId)
+  }, [hasActiveTimer])
 
   const grouped = useMemo(() => {
     const buckets: Record<VisualBucketKey, GroupTask[]> = {
@@ -151,9 +160,6 @@ export function GroupTasksDrawer({
   }, [tasks])
 
   const selectedTask = selectedTaskId ? groupTasksById[selectedTaskId] ?? null : null
-
-  if (!open) return null
-
   const totalCount = listMeta?.totalCount ?? tasks.length
   const hasMore = listMeta?.hasMore ?? false
   const loading = listMeta?.loading ?? false
@@ -195,6 +201,7 @@ export function GroupTasksDrawer({
     >
       {selectedTask ? (
         <GroupTaskDetailPane
+          key={selectedTask.task_id}
           task={selectedTask}
           memberBots={memberBots}
           onBack={() => setSelectedTaskId(null)}
@@ -397,7 +404,7 @@ export function GroupTasksDrawer({
                               </span>
                               {tk.started_at_ms != null && (
                                 <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
-                                  {formatElapsed(tk.started_at_ms)}
+                                  {formatElapsed(tk.started_at_ms, nowMs)}
                                 </span>
                               )}
                             </div>
@@ -439,5 +446,30 @@ export function GroupTasksDrawer({
         </>
       )}
     </div>
+  )
+}
+
+export function GroupTasksDrawer({
+  open,
+  group,
+  sessionId,
+  memberBots,
+  onClose,
+}: {
+  open: boolean
+  group: Group
+  sessionId: SessionId
+  memberBots: Bot[]
+  onClose: () => void
+}) {
+  if (!open) return null
+  return (
+    <GroupTasksDrawerContent
+      key={group.group_id}
+      group={group}
+      sessionId={sessionId}
+      memberBots={memberBots}
+      onClose={onClose}
+    />
   )
 }

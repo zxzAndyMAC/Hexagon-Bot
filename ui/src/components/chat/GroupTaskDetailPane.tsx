@@ -1,4 +1,4 @@
-// Wave 3.2B-1 Persistent Group Task Detail & Comments Pane (<= 350 lines, D37 neutral + D40).
+// Wave 3.2B-1 Persistent Group Task Detail & Comments Pane (D37 neutral + D40).
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowLeft, Check, FileCode2, MessageCircle, Pencil, Reply, Trash2, X } from 'lucide-react'
@@ -58,11 +58,6 @@ export function GroupTaskDetailPane({
   useEffect(() => {
     void getGroupTask(task.task_id)
   }, [task.task_id, getGroupTask])
-
-  useEffect(() => {
-    setTitleDraft(task.title)
-    setDoneMeansDraft(task.done_means ?? '')
-  }, [task.task_id, task.title, task.done_means])
 
   const comments = commentState?.comments ?? []
   const hasMoreComments = commentState?.hasMore ?? false

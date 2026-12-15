@@ -1,64 +1,16 @@
-// Wave 3.2B-1 Global Cross-Session FTS5 Search Modal (Cmd+Shift+F / Ctrl+Shift+F, <= 300 lines, D37 neutral).
-// Safe UTF-16 TextHighlightRange renderer using pure React nodes (zero raw HTML injection).
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
+// Wave 3.2B-1 Global Cross-Session FTS5 Search Modal (Cmd+Shift+F / Ctrl+Shift+F, D37 neutral).
+// Delegates UTF-16 TextHighlightRange slicing to pure renderHighlightedSnippet helper (zero raw HTML injection).
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { MessageSquare, Search } from 'lucide-react'
-import type { HistorySearchDocKind, TextHighlightRange } from '@hexagon/protocol-ts'
+import type { HistorySearchDocKind } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { renderHighlightedSnippet } from '@/lib/highlightSnippet'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Kbd } from '@/components/ui/kbd'
-
-/**
- * Safely slices `snippet` by half-open UTF-16 `TextHighlightRange` intervals into React nodes.
- * Clamps bounds, sorts, merges overlapping ranges, and NEVER uses raw HTML injection.
- */
-export function renderHighlightedSnippet(snippet: string, ranges: TextHighlightRange[]): ReactNode {
-  if (!snippet || !ranges || ranges.length === 0) return snippet
-  const clamped = ranges
-    .map((r) => ({
-      start: Math.max(0, Math.min(snippet.length, Math.trunc(r.start_utf16))),
-      end: Math.max(0, Math.min(snippet.length, Math.trunc(r.end_utf16))),
-    }))
-    .filter((r) => r.start < r.end)
-    .sort((a, b) => a.start - b.start || a.end - b.end)
-
-  if (clamped.length === 0) return snippet
-
-  const merged: { start: number; end: number }[] = []
-  for (const r of clamped) {
-    const prev = merged[merged.length - 1]
-    if (prev && r.start <= prev.end) {
-      prev.end = Math.max(prev.end, r.end)
-    } else {
-      merged.push({ ...r })
-    }
-  }
-
-  const nodes: ReactNode[] = []
-  let cursor = 0
-  for (let i = 0; i < merged.length; i += 1) {
-    const { start, end } = merged[i]
-    if (start > cursor) {
-      nodes.push(<Fragment key={`t-${i}`}>{snippet.slice(cursor, start)}</Fragment>)
-    }
-    nodes.push(
-      <mark
-        key={`m-${i}`}
-        className="rounded-[3px] bg-hover-2 px-0.5 font-semibold text-ink ring-1 ring-line-strong"
-      >
-        {snippet.slice(start, end)}
-      </mark>,
-    )
-    cursor = end
-  }
-  if (cursor < snippet.length) {
-    nodes.push(<Fragment key="t-end">{snippet.slice(cursor)}</Fragment>)
-  }
-  return nodes
-}
 
 function docKindLabelKey(kind: HistorySearchDocKind): string {
   if (kind === 'title') return 'search.docKindTitle'
@@ -76,6 +28,9 @@ function formatHitDate(tsMs: number): string {
 
 function GlobalSearchModalBody() {
   const { t } = useTranslation()
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const sessions = useAppStore((s) => s.sessions)
+  const snapshots = useAppStore((s) => s.snapshots)
   const searchQuery = useAppStore((s) => s.searchQuery)
   const setSearchQuery = useAppStore((s) => s.setSearchQuery)
   const searchScope = useAppStore((s) => s.searchScope)
@@ -99,13 +54,14 @@ function GlobalSearchModalBody() {
     inputRef.current?.focus()
   }, [])
 
-  useEffect(() => {
-    setActiveIndex((cur) => (searchHits.length === 0 ? 0 : Math.min(cur, searchHits.length - 1)))
-  }, [searchHits.length])
-
-  const activeHitId = searchHits[activeIndex]
-    ? `global-search-hit-${activeIndex}`
+  const activeWorkspace = activeSessionId
+    ? (snapshots[activeSessionId]?.summary.workspace ??
+      sessions.find((item) => item.session_id === activeSessionId)?.workspace)
     : undefined
+  const hasBoundWorkspace = Boolean(activeWorkspace && activeWorkspace.kind !== 'unbound')
+  const effectiveScope = !hasBoundWorkspace && searchScope === 'current_workspace' ? 'all' : searchScope
+  const safeActiveIndex = searchHits.length === 0 ? 0 : Math.min(activeIndex, searchHits.length - 1)
+  const activeHitId = searchHits[safeActiveIndex] ? `global-search-hit-${safeActiveIndex}` : undefined
 
   return (
     <div className="flex max-h-[min(78vh,620px)] flex-col overflow-hidden">
@@ -127,13 +83,15 @@ function GlobalSearchModalBody() {
           onKeyDown={(e) => {
             if (e.key === 'ArrowDown') {
               e.preventDefault()
-              if (searchHits.length > 0) setActiveIndex((i) => (i + 1) % searchHits.length)
+              if (searchHits.length > 0) setActiveIndex((i) => (Math.min(i, searchHits.length - 1) + 1) % searchHits.length)
             } else if (e.key === 'ArrowUp') {
               e.preventDefault()
-              if (searchHits.length > 0) setActiveIndex((i) => (i - 1 + searchHits.length) % searchHits.length)
+              if (searchHits.length > 0) {
+                setActiveIndex((i) => (Math.min(i, searchHits.length - 1) - 1 + searchHits.length) % searchHits.length)
+              }
             } else if (e.key === 'Enter') {
               e.preventDefault()
-              const hit = searchHits[activeIndex]
+              const hit = searchHits[safeActiveIndex]
               if (hit) {
                 void jumpToSearchHit(hit)
               } else {
@@ -156,7 +114,7 @@ function GlobalSearchModalBody() {
               onClick={() => setSearchScope('all')}
               className={[
                 'cursor-pointer rounded-[5px] px-2 py-0.5 text-[11px] transition-colors',
-                searchScope === 'all' ? 'bg-surface font-medium text-ink shadow-[var(--shadow-sm)]' : 'text-ink-3 hover:text-ink',
+                effectiveScope === 'all' ? 'bg-surface font-medium text-ink shadow-[var(--shadow-sm)]' : 'text-ink-3 hover:text-ink',
               ].join(' ')}
             >
               {t('search.scopeAll')}
@@ -164,12 +122,15 @@ function GlobalSearchModalBody() {
             <button
               type="button"
               data-search-scope="current_workspace"
-              onClick={() => setSearchScope('current_workspace')}
+              disabled={!hasBoundWorkspace}
+              onClick={() => {
+                if (hasBoundWorkspace) setSearchScope('current_workspace')
+              }}
               className={[
-                'cursor-pointer rounded-[5px] px-2 py-0.5 text-[11px] transition-colors',
-                searchScope === 'current_workspace'
-                  ? 'bg-surface font-medium text-ink shadow-[var(--shadow-sm)]'
-                  : 'text-ink-3 hover:text-ink',
+                'rounded-[5px] px-2 py-0.5 text-[11px] transition-colors disabled:cursor-default disabled:opacity-40',
+                effectiveScope === 'current_workspace'
+                  ? 'cursor-pointer bg-surface font-medium text-ink shadow-[var(--shadow-sm)]'
+                  : 'cursor-pointer text-ink-3 hover:text-ink',
               ].join(' ')}
             >
               {t('search.scopeCurrentWorkspace')}
@@ -218,7 +179,7 @@ function GlobalSearchModalBody() {
         ) : (
           <div className="flex flex-col gap-1">
             {searchHits.map((hit, idx) => {
-              const isActive = idx === activeIndex
+              const isActive = idx === safeActiveIndex
               return (
                 <button
                   key={`${hit.session_id}:${hit.seq}:${hit.doc_kind}:${idx}`}

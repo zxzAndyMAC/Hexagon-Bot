@@ -111,8 +111,10 @@ export function ChatMessageItem({
       if (!onEditAndRegenerate || !editDraft.trim()) return
       setSubmittingEdit(true)
       try {
-        await onEditAndRegenerate(entry.seq, editDraft.trim())
-        setEditing(false)
+        const result = await onEditAndRegenerate(entry.seq, editDraft.trim())
+        if (result) {
+          setEditing(false)
+        }
       } finally {
         setSubmittingEdit(false)
       }

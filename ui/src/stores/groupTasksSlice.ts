@@ -1,4 +1,4 @@
-// Wave 3.2B-1 Persistent Group Tasks Store Slice (<= 360 lines, D40 anti-bloat).
+// Wave 3.2B-1 Persistent Group Tasks Store Slice (D40 anti-bloat).
 // Single authoritative source via daemon RPCs + StreamTopic::GroupTasks (zero client dual-track).
 import {
   MAX_GROUP_TASK_PAGE_LIMIT,
@@ -42,13 +42,7 @@ export interface GroupTasksSlice {
 
   listGroupTasks: (
     groupId: GroupId,
-    opts?: {
-      sessionId?: SessionId | null
-      includeClosed?: boolean
-      limit?: number
-      offset?: number
-      append?: boolean
-    },
+    opts?: { sessionId?: SessionId | null; includeClosed?: boolean; limit?: number; offset?: number; append?: boolean },
   ) => Promise<GroupTask[]>
   getGroupTask: (
     taskId: GroupTaskId,
@@ -97,9 +91,7 @@ function mergeTaskIntoGroupList(
   includeClosed: boolean,
 ): GroupTaskId[] {
   const base = (ids ?? []).filter((id) => id !== task.task_id)
-  if (!includeClosed && CLOSED_STATUSES.has(task.status)) {
-    return base
-  }
+  if (!includeClosed && CLOSED_STATUSES.has(task.status)) return base
   const merged = [task.task_id, ...base]
   merged.sort((a, b) => (tasksById[b]?.updated_at_ms ?? 0) - (tasksById[a]?.updated_at_ms ?? 0))
   return merged
@@ -112,24 +104,51 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
   let activeSub: StreamSubscriptionHandle | null = null
   let subToken = 0
   let listReqSeq = 0
+  let getTaskEpoch = 0
+  const getTaskReqSeqByTask = new Map<GroupTaskId, number>()
 
   const pushErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
-    if (pe.code !== 'user_cancelled') {
-      get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
-    }
+    if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
     return pe
   }
 
+  const setListLoading = (groupId: GroupId, includeClosed: boolean, loading: boolean) => {
+    set((s) => ({
+      groupTaskMetaByGroup: {
+        ...s.groupTaskMetaByGroup,
+        [groupId]: {
+          totalCount: s.groupTaskMetaByGroup[groupId]?.totalCount ?? 0,
+          hasMore: s.groupTaskMetaByGroup[groupId]?.hasMore ?? false,
+          includeClosed,
+          loading,
+        },
+      },
+    }) as Partial<T>)
+  }
+
+  const setCommentsLoading = (taskId: GroupTaskId, loading: boolean) => {
+    set((s) => ({
+      groupTaskCommentsByTask: {
+        ...s.groupTaskCommentsByTask,
+        [taskId]: {
+          comments: s.groupTaskCommentsByTask[taskId]?.comments ?? [],
+          hasMore: s.groupTaskCommentsByTask[taskId]?.hasMore ?? false,
+          loading,
+        },
+      },
+    }) as Partial<T>)
+  }
+
   const refreshAfterConflict = async (taskId: GroupTaskId, groupId?: GroupId) => {
+    const client = get().client
     const targetGroupId = groupId ?? get().groupTasksById[taskId]?.group_id
-    const includeClosed = targetGroupId
-      ? (get().groupTaskMetaByGroup[targetGroupId]?.includeClosed ?? false)
-      : false
+    const includeClosed = targetGroupId ? (get().groupTaskMetaByGroup[targetGroupId]?.includeClosed ?? false) : false
     await Promise.all([
       targetGroupId ? get().listGroupTasks(targetGroupId, { includeClosed }) : Promise.resolve([]),
       get().getGroupTask(taskId).catch(() => null),
     ])
+    if (get().client !== client) return
     get().pushToast({ tone: 'info', text: i18n.t('group.taskConflictRefreshed'), code: 'conflict' })
   }
 
@@ -143,22 +162,10 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
     listGroupTasks: async (groupId, opts) => {
       const client = get().client
       const seq = ++listReqSeq
-      const prevMeta = get().groupTaskMetaByGroup[groupId]
-      const includeClosed = opts?.includeClosed ?? prevMeta?.includeClosed ?? false
+      const includeClosed = opts?.includeClosed ?? get().groupTaskMetaByGroup[groupId]?.includeClosed ?? false
       const limit = Math.min(Math.max(1, opts?.limit ?? MAX_GROUP_TASK_PAGE_LIMIT), MAX_GROUP_TASK_PAGE_LIMIT)
       const offset = Math.max(0, opts?.offset ?? 0)
-
-      set((s) => ({
-        groupTaskMetaByGroup: {
-          ...s.groupTaskMetaByGroup,
-          [groupId]: {
-            totalCount: s.groupTaskMetaByGroup[groupId]?.totalCount ?? 0,
-            hasMore: s.groupTaskMetaByGroup[groupId]?.hasMore ?? false,
-            includeClosed,
-            loading: true,
-          },
-        },
-      }) as Partial<T>)
+      setListLoading(groupId, includeClosed, true)
 
       try {
         const res = await client.query({
@@ -187,12 +194,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
               groupTaskIdsByGroup: { ...s.groupTaskIdsByGroup, [groupId]: combined },
               groupTaskMetaByGroup: {
                 ...s.groupTaskMetaByGroup,
-                [groupId]: {
-                  totalCount: res.total_count,
-                  hasMore: res.has_more,
-                  includeClosed,
-                  loading: false,
-                },
+                [groupId]: { totalCount: res.total_count, hasMore: res.has_more, includeClosed, loading: false },
               },
             } as Partial<T>
           })
@@ -200,16 +202,8 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         }
         return []
       } catch (err) {
-        if (get().client === client) {
-          set((s) => ({
-            groupTaskMetaByGroup: {
-              ...s.groupTaskMetaByGroup,
-              [groupId]: {
-                ...(s.groupTaskMetaByGroup[groupId] ?? { totalCount: 0, hasMore: false, includeClosed }),
-                loading: false,
-              },
-            },
-          }) as Partial<T>)
+        if (get().client === client && seq === listReqSeq) {
+          setListLoading(groupId, includeClosed, false)
           pushErr(err)
         }
         return []
@@ -218,18 +212,14 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
 
     getGroupTask: async (taskId, opts) => {
       const client = get().client
+      const epoch = getTaskEpoch
+      const reqSeq = (getTaskReqSeqByTask.get(taskId) ?? 0) + 1
+      getTaskReqSeqByTask.set(taskId, reqSeq)
+      const isLatest = () => epoch === getTaskEpoch && getTaskReqSeqByTask.get(taskId) === reqSeq && get().client === client
       const limit = Math.min(Math.max(1, opts?.commentLimit ?? MAX_GROUP_TASK_PAGE_LIMIT), MAX_GROUP_TASK_PAGE_LIMIT)
       const offset = Math.max(0, opts?.commentOffset ?? 0)
-      set((s) => ({
-        groupTaskCommentsByTask: {
-          ...s.groupTaskCommentsByTask,
-          [taskId]: {
-            comments: s.groupTaskCommentsByTask[taskId]?.comments ?? [],
-            hasMore: s.groupTaskCommentsByTask[taskId]?.hasMore ?? false,
-            loading: true,
-          },
-        },
-      }) as Partial<T>)
+      setCommentsLoading(taskId, true)
+
       try {
         const res = await client.query({
           op: 'get_group_task',
@@ -237,7 +227,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
           comment_limit: limit,
           comment_offset: offset,
         })
-        if (get().client !== client) return null
+        if (!isLatest()) return null
         if (res.op === 'group_task_detail') {
           set((s) => {
             const prevComments = opts?.append ? (s.groupTaskCommentsByTask[taskId]?.comments ?? []) : []
@@ -249,11 +239,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
               groupTasksById: { ...s.groupTasksById, [res.task.task_id]: res.task },
               groupTaskCommentsByTask: {
                 ...s.groupTaskCommentsByTask,
-                [taskId]: {
-                  comments: nextComments,
-                  hasMore: res.has_more_comments,
-                  loading: false,
-                },
+                [taskId]: { comments: nextComments, hasMore: res.has_more_comments, loading: false },
               },
             } as Partial<T>
           })
@@ -261,17 +247,8 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         }
         return null
       } catch (err) {
-        if (get().client === client) {
-          set((s) => ({
-            groupTaskCommentsByTask: {
-              ...s.groupTaskCommentsByTask,
-              [taskId]: {
-                comments: s.groupTaskCommentsByTask[taskId]?.comments ?? [],
-                hasMore: s.groupTaskCommentsByTask[taskId]?.hasMore ?? false,
-                loading: false,
-              },
-            },
-          }) as Partial<T>)
+        if (isLatest()) {
+          setCommentsLoading(taskId, false)
           pushErr(err)
         }
         return null
@@ -281,8 +258,9 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
     createGroupTask: async (args) => {
       const title = args.title.trim()
       if (!title) return null
+      const client = get().client
       try {
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'create_group_task',
           group_id: args.groupId,
           session_id: args.sessionId ?? null,
@@ -294,6 +272,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
           linked_turn_id: args.linkedTurnId ?? null,
           linked_rel_paths: args.linkedRelPaths ?? [],
         })
+        if (get().client !== client) return null
         if (res.op === 'group_task_saved') {
           const task = res.task
           get().applyGroupTaskChangedEvent({
@@ -309,14 +288,15 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         }
         return null
       } catch (err) {
-        pushErr(err)
+        if (get().client === client) pushErr(err)
         return null
       }
     },
 
     updateGroupTask: async (args) => {
+      const client = get().client
       try {
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'update_group_task',
           task_id: args.taskId,
           expected_rev: args.expectedRev,
@@ -328,6 +308,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
           linked_turn_id: args.linkedTurnId ?? null,
           linked_rel_paths: args.linkedRelPaths ?? null,
         })
+        if (get().client !== client) return null
         if (res.op === 'group_task_saved') {
           const task = res.task
           get().applyGroupTaskChangedEvent({
@@ -343,6 +324,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         }
         return null
       } catch (err) {
+        if (get().client !== client) return null
         const pe = normalizeProtocolError(err)
         if (pe.code === 'conflict') {
           await refreshAfterConflict(args.taskId)
@@ -356,22 +338,30 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
     addGroupTaskComment: async (taskId, body, replyToCommentId) => {
       const trimmed = body.trim()
       if (!trimmed) return null
+      const client = get().client
       try {
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'add_group_task_comment',
           task_id: taskId,
           body: trimmed,
           reply_to_comment_id: replyToCommentId ?? null,
         })
+        if (get().client !== client) return null
         if (res.op === 'group_task_comment_added') {
           const existing = get().groupTasksById[taskId]
+          const existingComments = get().groupTaskCommentsByTask[taskId]?.comments ?? []
+          const alreadyApplied =
+            existingComments.some((c) => c.comment_id === res.comment.comment_id) ||
+            (existing != null && existing.rev >= res.task_rev)
           const nextTask: GroupTask | null = existing
-            ? {
-                ...existing,
-                rev: Math.max(existing.rev, res.task_rev),
-                comment_count: (existing.comment_count ?? 0) + 1,
-                updated_at_ms: res.comment.created_at_ms,
-              }
+            ? alreadyApplied
+              ? existing
+              : {
+                  ...existing,
+                  rev: Math.max(existing.rev, res.task_rev),
+                  comment_count: (existing.comment_count ?? 0) + 1,
+                  updated_at_ms: res.comment.created_at_ms,
+                }
             : null
           get().applyGroupTaskChangedEvent({
             kind: 'comment_added',
@@ -386,19 +376,21 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         }
         return null
       } catch (err) {
-        pushErr(err)
+        if (get().client === client) pushErr(err)
         return null
       }
     },
 
     deleteGroupTask: async (taskId, expectedRev) => {
+      const client = get().client
       const groupId = get().groupTasksById[taskId]?.group_id
       try {
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'delete_group_task',
           task_id: taskId,
           expected_rev: expectedRev,
         })
+        if (get().client !== client) return false
         if (res.op === 'group_task_deleted') {
           get().applyGroupTaskChangedEvent({
             kind: 'deleted',
@@ -413,6 +405,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         }
         return false
       } catch (err) {
+        if (get().client !== client) return false
         const pe = normalizeProtocolError(err)
         if (pe.code === 'conflict') {
           await refreshAfterConflict(taskId, groupId)
@@ -436,9 +429,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
           { kind: 'group_tasks', group_id: groupId },
           {
             onEvent: (payload) => {
-              if (payload.channel === 'group_task_changed') {
-                get().applyGroupTaskChangedEvent(payload.event)
-              }
+              if (payload.channel === 'group_task_changed') get().applyGroupTaskChangedEvent(payload.event)
             },
           },
           { sinceSeq: null },
@@ -468,8 +459,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
       set((s) => {
         if (event.kind === 'deleted') {
           const nextById = { ...s.groupTasksById }
-          const prevTask = nextById[event.task_id]
-          const targetGroup = event.group_id || prevTask?.group_id || ''
+          const targetGroup = event.group_id || nextById[event.task_id]?.group_id || ''
           delete nextById[event.task_id]
           const nextComments = { ...s.groupTaskCommentsByTask }
           delete nextComments[event.task_id]
@@ -493,25 +483,27 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
           } as Partial<T>
         }
 
+        const nextComments = { ...s.groupTaskCommentsByTask }
+        let duplicateComment = false
+        if (event.comment) {
+          const cur = nextComments[event.task_id] ?? { comments: [], hasMore: false, loading: false }
+          duplicateComment = cur.comments.some((c) => c.comment_id === event.comment!.comment_id)
+          if (!duplicateComment) {
+            nextComments[event.task_id] = { ...cur, comments: [...cur.comments, event.comment] }
+          }
+        }
+
         const nextById = { ...s.groupTasksById }
         const existing = nextById[event.task_id]
         const incomingTask = event.task ?? null
         let effectiveTask = existing
         if (incomingTask && (!existing || incomingTask.rev >= existing.rev)) {
-          nextById[event.task_id] = incomingTask
-          effectiveTask = incomingTask
-        }
-
-        const nextComments = { ...s.groupTaskCommentsByTask }
-        if (event.comment) {
-          const cur = nextComments[event.task_id] ?? { comments: [], hasMore: false, loading: false }
-          const dup = cur.comments.some((c) => c.comment_id === event.comment!.comment_id)
-          if (!dup) {
-            nextComments[event.task_id] = {
-              ...cur,
-              comments: [...cur.comments, event.comment],
-            }
-          }
+          const mergedTask =
+            duplicateComment && existing && incomingTask.rev === existing.rev
+              ? { ...incomingTask, comment_count: Math.max(existing.comment_count ?? 0, incomingTask.comment_count ?? 0) }
+              : incomingTask
+          nextById[event.task_id] = mergedTask
+          effectiveTask = mergedTask
         }
 
         const targetGroup = event.group_id || effectiveTask?.group_id || ''
@@ -527,17 +519,13 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         const prevIds = s.groupTaskIdsByGroup[targetGroup] ?? []
         const wasPresent = prevIds.includes(event.task_id)
         const nextIds = mergeTaskIntoGroupList(prevIds, nextById, effectiveTask, meta.includeClosed)
-        const nowPresent = nextIds.includes(event.task_id)
-        const delta = (nowPresent ? 1 : 0) - (wasPresent ? 1 : 0)
+        const delta = (nextIds.includes(event.task_id) ? 1 : 0) - (wasPresent ? 1 : 0)
         return {
           groupTasksById: nextById,
           groupTaskIdsByGroup: { ...s.groupTaskIdsByGroup, [targetGroup]: nextIds },
           groupTaskMetaByGroup: {
             ...s.groupTaskMetaByGroup,
-            [targetGroup]: {
-              ...meta,
-              totalCount: Math.max(0, meta.totalCount + delta),
-            },
+            [targetGroup]: { ...meta, totalCount: Math.max(0, meta.totalCount + delta) },
           },
           groupTaskCommentsByTask: nextComments,
         } as Partial<T>
@@ -547,6 +535,8 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
     resetGroupTasksTransient: () => {
       subToken += 1
       listReqSeq += 1
+      getTaskEpoch += 1
+      getTaskReqSeqByTask.clear()
       if (activeSub) {
         const prev = activeSub
         activeSub = null

@@ -458,26 +458,22 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     actions={
                       <>
                         {renderRecoveryActions(inlineError.error)}
-                        {activeSessionId && !liveTurn && (
-                          <Button
-                            size="xs"
-                            variant="default"
-                            loading={sessionDeepOpPending === `retry:${activeSessionId}`}
-                            data-retry-last-turn-btn
-                            onClick={() => void retryLastTurn(activeSessionId)}
-                          >
-                            <Icon name="refresh" size={12} />
-                            {t('chat.retryLastTurn')}
-                          </Button>
-                        )}
+                        {activeSessionId &&
+                          !liveTurn &&
+                          inlineError.error.code !== 'unknown_side_effect_in_flight' && (
+                            <Button
+                              size="xs"
+                              variant="default"
+                              loading={sessionDeepOpPending === `retry:${activeSessionId}`}
+                              data-retry-last-turn-btn
+                              onClick={() => void retryLastTurn(activeSessionId)}
+                            >
+                              <Icon name="refresh" size={12} />
+                              {t('chat.retryLastTurn')}
+                            </Button>
+                          )}
                       </>
                     }
-                    onRetry={
-                      inlineError.error.retryable && activeSessionId
-                        ? () => void retryLastTurn(activeSessionId)
-                        : undefined
-                    }
-                    retryLabel={inlineError.error.retryable ? t('common.retry') : undefined}
                   />
                 </div>
               )}

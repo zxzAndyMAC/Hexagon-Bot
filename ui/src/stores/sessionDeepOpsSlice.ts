@@ -1,4 +1,4 @@
-// Wave 3.2B-1 Deep Session Management Store Slice (<= 300 lines, D40 anti-bloat).
+// Wave 3.2B-1 Deep Session Management Store Slice (D40 anti-bloat).
 // Wires ForkSession, EditAndRegenerate, RetryLastTurn, DeleteSession, and fail-closed chunked ExportSessionMarkdown.
 import {
   MAX_MEDIA_CHUNK_BYTES,
@@ -79,15 +79,17 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
     exportProgress: null,
 
     forkSession: async (sourceSessionId, upToSeq, title) => {
+      const client = get().client
       set({ sessionDeepOpPending: `fork:${sourceSessionId}` } as Partial<T>)
       try {
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'fork_session',
           command_id: makeCommandId('fork'),
           source_session_id: sourceSessionId,
           up_to_seq: upToSeq,
           title: title ?? null,
         })
+        if (get().client !== client) return null
         if (res.op === 'session_forked') {
           const forked = res.session
           set((s) => ({
@@ -95,6 +97,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
             activeView: 'chat',
           }) as unknown as Partial<T>)
           await get().selectSession(forked.session_id)
+          if (get().client !== client) return null
           get().pushToast({
             tone: 'ok',
             text: i18n.t('sessions.forkSuccess', { title: forked.title }),
@@ -103,19 +106,22 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
         }
         return null
       } catch (err) {
-        pushErr(err)
+        if (get().client === client) pushErr(err)
         return null
       } finally {
-        set({ sessionDeepOpPending: null } as Partial<T>)
+        if (get().client === client) {
+          set({ sessionDeepOpPending: null } as Partial<T>)
+        }
       }
     },
 
     editAndRegenerate: async ({ sessionId, targetUserSeq, newText, replyTarget, mentions, attachmentTokens }) => {
       const trimmed = newText.trim()
       if (!trimmed) return null
+      const client = get().client
       set({ sessionDeepOpPending: `edit:${sessionId}` } as Partial<T>)
       try {
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'edit_and_regenerate',
           command_id: makeCommandId('edit-regen'),
           session_id: sessionId,
@@ -125,6 +131,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
           mentions: mentions ?? [],
           attachment_tokens: attachmentTokens ?? [],
         })
+        if (get().client !== client) return null
         if (res.op === 'session_edited_and_regenerated') {
           const branch = res.branch_session
           set((s) => ({
@@ -132,25 +139,30 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
             activeView: 'chat',
           }) as unknown as Partial<T>)
           await get().selectSession(branch.session_id)
+          if (get().client !== client) return null
           return branch
         }
         return null
       } catch (err) {
-        pushErr(err)
+        if (get().client === client) pushErr(err)
         return null
       } finally {
-        set({ sessionDeepOpPending: null } as Partial<T>)
+        if (get().client === client) {
+          set({ sessionDeepOpPending: null } as Partial<T>)
+        }
       }
     },
 
     retryLastTurn: async (sessionId) => {
+      const client = get().client
       set({ sessionDeepOpPending: `retry:${sessionId}` } as Partial<T>)
       try {
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'retry_last_turn',
           command_id: makeCommandId('retry'),
           session_id: sessionId,
         })
+        if (get().client !== client) return false
         if (res.op === 'last_turn_retried') {
           set((s) => {
             const nextErrors = { ...(s as unknown as { sessionErrors: Record<string, unknown> }).sessionErrors }
@@ -165,24 +177,29 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
           } else {
             await get().selectSession(sessionId)
           }
+          if (get().client !== client) return false
           return true
         }
         return false
       } catch (err) {
-        pushErr(err)
+        if (get().client === client) pushErr(err)
         return false
       } finally {
-        set({ sessionDeepOpPending: null } as Partial<T>)
+        if (get().client === client) {
+          set({ sessionDeepOpPending: null } as Partial<T>)
+        }
       }
     },
 
     deleteSession: async (sessionId) => {
+      const client = get().client
       set({ sessionDeepOpPending: `delete:${sessionId}` } as Partial<T>)
       try {
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'delete_session',
           session_id: sessionId,
         })
+        if (get().client !== client) return false
         if (res.op === 'session_deleted') {
           let nextActiveId: SessionId | null = null
           let wasActive = false
@@ -217,6 +234,12 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
             delete stashedDraftBySession[sessionId]
             const workspacePolicyBySession = { ...s.workspacePolicyBySession }
             delete workspacePolicyBySession[sessionId]
+            const workspacePolicyLoadingBySession = { ...s.workspacePolicyLoadingBySession }
+            delete workspacePolicyLoadingBySession[sessionId]
+            const workspacePolicyErrorBySession = { ...s.workspacePolicyErrorBySession }
+            delete workspacePolicyErrorBySession[sessionId]
+            const highlightedMessageSeq =
+              s.highlightedMessageSeq?.sessionId === sessionId ? null : s.highlightedMessageSeq
             const splitPaneSessionIds = s.splitPaneSessionIds.filter((id) => id !== sessionId)
             writeW3Storage('splitPaneSessionIds', splitPaneSessionIds)
             const pinnedSessionIds = s.pinnedSessionIds.filter((id) => id !== sessionId)
@@ -237,22 +260,28 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
               queuedMessagesBySession,
               stashedDraftBySession,
               workspacePolicyBySession,
+              workspacePolicyLoadingBySession,
+              workspacePolicyErrorBySession,
+              highlightedMessageSeq,
               splitPaneSessionIds,
               pinnedSessionIds,
             } as unknown as Partial<T>
           })
           if (wasActive && nextActiveId) {
             await get().selectSession(nextActiveId)
+            if (get().client !== client) return false
           }
           get().pushToast({ tone: 'ok', text: i18n.t('sessions.deleteSuccess') })
           return true
         }
         return false
       } catch (err) {
-        pushErr(err)
+        if (get().client === client) pushErr(err)
         return false
       } finally {
-        set({ sessionDeepOpPending: null } as Partial<T>)
+        if (get().client === client) {
+          set({ sessionDeepOpPending: null } as Partial<T>)
+        }
       }
     },
 
@@ -274,6 +303,9 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
             offset: currentOffset,
             max_bytes: maxBytes,
           })
+          if (get().client !== client) {
+            throw new Error(i18n.t('sessions.exportStalledError'))
+          }
           if (res.op !== 'session_markdown_chunk') {
             throw new Error('Unexpected response for export_session_markdown')
           }
@@ -304,13 +336,17 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
         }
         throw new Error(i18n.t('sessions.exportTooLargeError'))
       } finally {
-        set({ exportProgress: null } as Partial<T>)
+        if (get().client === client) {
+          set({ exportProgress: null } as Partial<T>)
+        }
       }
     },
 
     downloadSessionMarkdown: async (sessionId, opts) => {
+      const client = get().client
       try {
         const exported = await get().exportSessionMarkdown(sessionId, opts)
+        if (get().client !== client) return null
         if (typeof document !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
           const blob = new Blob([exported.markdown], { type: 'text/markdown;charset=utf-8' })
           const url = URL.createObjectURL(blob)
@@ -332,7 +368,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
         })
         return exported
       } catch (err) {
-        pushErr(err)
+        if (get().client === client) pushErr(err)
         return null
       }
     },

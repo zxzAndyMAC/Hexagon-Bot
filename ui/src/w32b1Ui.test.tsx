@@ -10,7 +10,7 @@ import { useAppStore } from '@/store'
 import { DemoTransport } from '@/transport/demoTransport'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { GroupTasksDrawer } from '@/components/chat/GroupTasksDrawer'
-import { renderHighlightedSnippet } from '@/components/shell/GlobalSearchModal'
+import { renderHighlightedSnippet } from '@/lib/highlightSnippet'
 import { ContextRingTrigger } from '@/components/chat/ContextWindowPopover'
 
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
@@ -141,9 +141,12 @@ describe('W32B1-UI: Group Tasks Persistent Board & Slice', () => {
     expect(useAppStore.getState().groupTasksById[created!.task_id]?.title).toBe('Server updated title')
     expect(useAppStore.getState().toasts.some((t) => t.code === 'conflict')).toBe(true)
 
-    // 5. Add comment & delete with authoritative rev
+    // 5. Add comment while subscribed to StreamTopic::GroupTasks -> comment_count increments by EXACTLY +1 (not +2!)
+    const countBeforeComment = useAppStore.getState().groupTasksById[created!.task_id]?.comment_count ?? 0
     const cmt = await useAppStore.getState().addGroupTaskComment(created!.task_id, 'Looks good!')
+    await flush(20)
     expect(cmt?.author_kind).toBe('user')
+    expect(useAppStore.getState().groupTasksById[created!.task_id]?.comment_count).toBe(countBeforeComment + 1)
     const currentRev = useAppStore.getState().groupTasksById[created!.task_id]!.rev
     const deleted = await useAppStore.getState().deleteGroupTask(created!.task_id, currentRev)
     expect(deleted).toBe(true)
@@ -165,13 +168,15 @@ describe('W32B1-UI: GlobalSearchModal (Cmd+Shift+F) & Safe UTF-16 Highlights', (
 
     await mountApp(true)
 
-    // 1. Press Cmd+Shift+F -> opens GlobalSearchModal
+    // 1. Press Cmd+Shift+F -> opens GlobalSearchModal; unbound active session disables current_workspace scope button
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F', metaKey: true, shiftKey: true, bubbles: true }))
     })
     await flush(20)
     expect(useAppStore.getState().searchModalOpen).toBe(true)
     expect(document.querySelector('[data-slot="global-search-modal"]')).not.toBeNull()
+    const currentWsBtn = document.querySelector<HTMLButtonElement>('[data-search-scope="current_workspace"]')
+    expect(currentWsBtn?.disabled).toBe(true)
 
     // 2. Execute CJK search and check <mark> + escaped raw HTML text (pure React nodes)
     const input = document.querySelector<HTMLInputElement>('[data-global-search-input]')!
@@ -431,5 +436,89 @@ describe('W32B1-UI: ContextWindowPopover Policy & .hexignore Fail-Closed Shield 
     expect(st.exportProgress).toBeNull()
     expect(st.workspacePolicyBySession).toEqual({})
     expect(st.splitPaneSessionIds).toEqual([])
+  })
+})
+
+describe('W32B1-UI: Pre-Review Fix Regressions (InlineError single retry, unknown_side_effect guard, inline edit draft retention)', () => {
+  it('renders exactly 1 retry button on retryable InlineError, 0 on unknown_side_effect_in_flight, and preserves inline edit draft on failed editAndRegenerate', async () => {
+    await useAppStore.getState().selectSession('sess-demo-repo')
+    await flush(20)
+    await mountApp(true)
+
+    // 1. Retryable InlineError renders EXACTLY 1 retry button ([data-retry-last-turn-btn], zero duplicate onRetry button)
+    await act(async () => {
+      useAppStore.setState({
+        sessionErrors: {
+          'sess-demo-repo': {
+            session_id: 'sess-demo-repo',
+            error: {
+              code: 'rate_limited',
+              message: 'Rate limited',
+              retryable: true,
+              recovery_action: { kind: 'none' },
+            },
+          },
+        },
+      })
+    })
+    const errBox = document.querySelector('[data-slot="session-inline-error"]')!
+    expect(errBox).not.toBeNull()
+    expect(errBox.querySelectorAll('[data-retry-last-turn-btn]').length).toBe(1)
+    const retryButtons = Array.from(errBox.querySelectorAll('button')).filter((b) =>
+      /retry/i.test(b.textContent ?? ''),
+    )
+    expect(retryButtons.length).toBe(1)
+
+    // 2. unknown_side_effect_in_flight renders 0 retry buttons
+    await act(async () => {
+      useAppStore.setState({
+        sessionErrors: {
+          'sess-demo-repo': {
+            session_id: 'sess-demo-repo',
+            error: {
+              code: 'unknown_side_effect_in_flight',
+              message: 'Unknown side effect in flight',
+              retryable: false,
+              recovery_action: { kind: 'none' },
+            },
+          },
+        },
+      })
+    })
+    const errBoxUnknown = document.querySelector('[data-slot="session-inline-error"]')!
+    expect(errBoxUnknown.querySelectorAll('[data-retry-last-turn-btn]').length).toBe(0)
+    const retryButtonsUnknown = Array.from(errBoxUnknown.querySelectorAll('button')).filter((b) =>
+      /retry/i.test(b.textContent ?? ''),
+    )
+    expect(retryButtonsUnknown.length).toBe(0)
+
+    // 3. Inline edit preserves draft and stays open when editAndRegenerate fails (returns null)
+    const origCmd = demo.command.bind(demo)
+    const cmdSpy = vi.spyOn(demo, 'command').mockImplementation((req) => {
+      if (req.op === 'edit_and_regenerate') {
+        return Promise.reject(new Error('Simulated branch failure'))
+      }
+      return origCmd(req)
+    })
+    const editBtn = document.querySelector<HTMLButtonElement>('[data-entry-seq="1"] [data-msg-edit-regen]')!
+    expect(editBtn).not.toBeNull()
+    await act(async () => {
+      editBtn.click()
+    })
+    const textarea = document.querySelector<HTMLTextAreaElement>('[data-edit-regen-textarea]')!
+    expect(textarea).not.toBeNull()
+    await act(async () => {
+      setNativeInputValue(textarea, 'Preserved draft text on failure')
+    })
+    const submitBtn = document.querySelector<HTMLButtonElement>('[data-edit-regen-submit]')!
+    await act(async () => {
+      submitBtn.click()
+    })
+    await flush(20)
+    expect(cmdSpy.mock.calls.some(([r]) => r.op === 'edit_and_regenerate')).toBe(true)
+    expect(document.querySelector('[data-slot="inline-edit-regenerate"]')).not.toBeNull()
+    expect(document.querySelector<HTMLTextAreaElement>('[data-edit-regen-textarea]')?.value).toBe(
+      'Preserved draft text on failure',
+    )
   })
 })
