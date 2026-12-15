@@ -36,6 +36,9 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
                 id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL);",
         )?;
         catalog::init(db)?;
+        services::init(db)?;
+        w3_bots::init(db)?;
+        w3_work::init(db)?;
         sessions::init(db)?;
         workspace::init(db)?;
         streams::init(db)?;
@@ -94,7 +97,14 @@ impl Kernel {
             } => Op::Cua,
             ClientFrame::Command {
                 command:
-                    C::BindBackendCredential { .. }
+                    C::PrepareConnectorAuth { .. }
+                    | C::CompleteConnectorAuth { .. }
+                    | C::DisconnectConnector { .. }
+                    | C::BeginCredentialEnrollment { .. }
+                    | C::CreateService { .. }
+                    | C::UpdateService { .. }
+                    | C::DeleteService { .. }
+                    | C::BindBackendCredential { .. }
                     | C::GuideBackend {
                         action: GuideAction::OpenKeychainPrompt { .. },
                         ..
@@ -111,7 +121,9 @@ impl Kernel {
             } => Op::Login,
             ClientFrame::Command {
                 command:
-                    C::GuideBackend {
+                    C::PrepareBackendUpdate { .. }
+                    | C::ConfirmBackendUpdate { .. }
+                    | C::GuideBackend {
                         action: GuideAction::ConfirmInstall { .. } | GuideAction::RequestInstallPlan,
                         ..
                     },
@@ -127,6 +139,10 @@ impl Kernel {
                     | C::ExecuteApprovedScmHook { .. }
                     | C::SendMessage { .. }
                     | C::SwitchTurnBackend { .. }
+                    | C::SelectTurnModel { .. }
+                    | C::RevertTurnCheckpoint { .. }
+                    | C::WriteWorkspaceFile { .. }
+                    | C::ResolveNeedsYou { .. }
                     | C::CancelTurn { .. },
                 ..
             } => Op::Run,
@@ -231,14 +247,31 @@ impl Kernel {
                 command,
             } => answer(
                 request_id,
-                self.command(s, command),
+                {
+                    let receipt = match &command {
+                        C::ConfirmBackendUpdate {
+                            approval_receipt_id: id,
+                            ..
+                        }
+                        | C::ResolveNeedsYou {
+                            host_approval_receipt_id: Some(id),
+                            ..
+                        } => Some(id.clone()),
+                        _ => None,
+                    };
+                    let result = self.command(s, command);
+                    if let Some(id) = receipt {
+                        self.discard_approval(&id);
+                    }
+                    result
+                },
                 |request_id, result| ServerFrame::CommandAck { request_id, result },
             ),
             ClientFrame::Subscribe {
                 subscription_id,
                 topic,
                 since_seq,
-            } => match streams.subscribe(subscription_id.clone(), topic, since_seq) {
+            } => match streams.subscribe(self, s, subscription_id.clone(), topic, since_seq) {
                 Ok(()) => return Ok(()),
                 Err(e) => failure(None, Some(subscription_id), code(e)),
             },
@@ -299,6 +332,11 @@ fn tier(level: u8) -> AutonomyTier {
 }
 mod catalog;
 mod cua;
+pub(in crate::transport) mod receipts;
+pub(in crate::transport) mod services;
+mod w3_bots;
+pub(in crate::transport) mod w3_runtime;
+pub(in crate::transport) mod w3_work;
 pub use cua::CuaSupervisor;
 mod turns;
 pub(super) use streams::Changes;
@@ -345,6 +383,32 @@ fn code(e: Error) -> ErrorCode {
 impl Kernel {
     fn query(&self, s: &Session, q: Q, runtime: &super::Runtime<'_>) -> Result<R> {
         match q {
+            Q::GetQuotaWindows { .. } | Q::GetKeepAwake | Q::CheckBackendUpdate { .. } => {
+                w3_runtime::query(self, s, q)
+            }
+            Q::GetTurnDiff { .. } | Q::ListWorkspaceFiles { .. } | Q::ReadWorkspaceFile { .. } => {
+                w3_work::query(self, s, q)
+            }
+            Q::ListProjects { .. }
+            | Q::ListConnectors
+            | Q::ListNeedsYou { .. }
+            | Q::ListLookAroundSuggestions { .. } => w3_bots::query(self, s, q),
+            Q::ListBots | Q::GetBot { .. } => {
+                let mut result = self.store.db.call(move |db| catalog::query(db, q))?;
+                w3_bots::project_bots(self, s, &mut result)?;
+                Ok(result)
+            }
+            Q::FetchServiceModels {
+                service_or_draft_id,
+                cursor,
+            } => services::fetch(self, s, service_or_draft_id, cursor),
+            Q::ListAgentOptions { session_id, bot_id } => {
+                turns::selection::options(self, session_id, bot_id)
+            }
+            Q::ListProviderPresets => services::presets(),
+            Q::ListServices | Q::GetService { .. } => {
+                self.store.db.call(move |db| services::query(db, q))
+            }
             Q::ReadBrowserFrameChunk {
                 session_id,
                 sequence,
@@ -437,6 +501,31 @@ impl Kernel {
     }
     fn command(&self, s: &Session, c: C) -> Result<A> {
         match c {
+            C::PrepareService { .. }
+            | C::BeginCredentialEnrollment { .. }
+            | C::CreateService { .. }
+            | C::UpdateService { .. }
+            | C::SetServiceEnabled { .. }
+            | C::DeleteService { .. }
+            | C::TestService { .. }
+            | C::SetBackgroundUtilityRoute { .. } => return services::command(self, s, c),
+            C::SetKeepAwakeMode { .. }
+            | C::PrepareBackendUpdate { .. }
+            | C::ConfirmBackendUpdate { .. } => return w3_runtime::command(self, s, c),
+            C::ReviewProposedPlan { .. }
+            | C::RevertTurnCheckpoint { .. }
+            | C::CompactSessionContext { .. }
+            | C::WriteWorkspaceFile { .. } => return w3_work::command(self, s, c),
+            C::AddProject { .. }
+            | C::UpdateProject { .. }
+            | C::RemoveProject { .. }
+            | C::PrepareConnectorAuth { .. }
+            | C::CompleteConnectorAuth { .. }
+            | C::DisconnectConnector { .. }
+            | C::UpdateLookAroundConfig { .. }
+            | C::TriggerLookAround { .. }
+            | C::DispatchLookAroundSuggestion { .. }
+            | C::ResolveNeedsYou { .. } => return w3_bots::command(self, s, c),
             C::ControlMcpServer { server_id, action } => {
                 return self.control_server(s, server_id, action);
             }
@@ -507,6 +596,8 @@ impl Kernel {
                         )
                         .optional()?;
                     closing.commit(db, &workspace_scope_id)?;
+                    w3_work::prune(db)?;
+                    w3_bots::unbind(db, &workspace_scope_id)?;
                     let turns = turns::revoke(db, &workspace_scope_id)?;
                     let ids = compose::revoke(db, &workspace_scope_id)?;
                     Ok((
@@ -603,11 +694,33 @@ impl Kernel {
             }
             _ => {}
         }
-        if matches!(c, C::SendMessage { .. } | C::SwitchTurnBackend { .. }) {
+        if let C::SendMessage {
+            session_id,
+            mentions,
+            ..
+        } = &c
+        {
+            w3_bots::check_host(self, s, session_id, mentions)?;
+        }
+        if matches!(
+            c,
+            C::SendMessage { .. } | C::SwitchTurnBackend { .. } | C::SelectTurnModel { .. }
+        ) {
             return self.turns.command(c);
         }
         let providers = self.providers.clone();
-        self.store.db.write(move |db| {
+        let mut result = self.store.db.write(move |db| {
+            if let C::UpsertFallbackChain { slots, .. } = &c {
+                for slot in slots {
+                    if let Some(level) = slot.effort.as_deref() {
+                        let route = providers
+                            .route(&slot.backend_id)
+                            .filter(|r| r.model == slot.model_id)
+                            .ok_or(Error::Invalid)?;
+                        route.effort(Some(level))?;
+                    }
+                }
+            }
             let result = compose::command(db, c)?;
             if matches!(
                 result,
@@ -624,7 +737,11 @@ impl Kernel {
                 return Err(Error::Invalid);
             }
             Ok(result)
-        })
+        })?;
+        if let A::BotSaved { bot } = &mut result {
+            w3_bots::project_bot(self, s, bot)?;
+        }
+        Ok(result)
     }
 }
 
@@ -652,6 +769,11 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
         ClientFrame::Command {
             command:
                 C::SendMessage { session_id, .. }
+                | C::WriteWorkspaceFile { session_id, .. }
+                | C::SelectTurnModel { session_id, .. }
+                | C::ReviewProposedPlan { session_id, .. }
+                | C::RevertTurnCheckpoint { session_id, .. }
+                | C::CompactSessionContext { session_id, .. }
                 | C::BindWorkspace { session_id, .. }
                 | C::SwitchWorkspace { session_id, .. }
                 | C::DetachWorkspace { session_id }
@@ -661,12 +783,22 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
             ..
         }
         | ClientFrame::Query {
-            query: Q::LoadSession { session_id, .. } | Q::GetCuaRun { session_id },
+            query:
+                Q::LoadSession { session_id, .. }
+                | Q::ListWorkspaceFiles { session_id, .. }
+                | Q::ReadWorkspaceFile { session_id, .. }
+                | Q::GetCuaRun { session_id }
+                | Q::GetTurnDiff { session_id, .. }
+                | Q::ListAgentOptions {
+                    session_id: Some(session_id),
+                    ..
+                },
             ..
         }
         | ClientFrame::Subscribe {
             topic:
                 StreamTopic::SessionTimeline { session_id }
+                | StreamTopic::ModelSelection { session_id }
                 | StreamTopic::CuaStatus {
                     session_id: Some(session_id),
                 },

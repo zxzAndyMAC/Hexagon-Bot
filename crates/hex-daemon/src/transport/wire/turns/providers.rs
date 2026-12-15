@@ -1,5 +1,5 @@
-//! Only the trusted daemon bootstrap installs routes. No RPC accepts an
-//! endpoint, credential reference, binary path, or authorization decision.
+//! The launcher owns native installations. Service routes become visible
+//! only after the single writer commits their approved endpoint and key reference.
 use super::*;
 use crate::{
     auth::{AuthGate, Session},
@@ -51,7 +51,13 @@ struct Grant {
     composer: bool,
 }
 enum Binding {
-    Native(NativeProfile),
+    Service(
+        Box<ServiceView>,
+        ModelDescriptor,
+        Option<Uuid>,
+        std::sync::atomic::AtomicBool,
+    ),
+    Native(NativeProfile, Option<Box<NativeModel>>),
     Loopback(SocketAddr, Option<u64>),
     Https(String, Uuid, u64),
 }
@@ -76,12 +82,15 @@ pub struct LoopbackControls {
     pub clock: Arc<std::sync::atomic::AtomicU64>,
     pub hook: Arc<dyn Fn(LoopbackStage) -> Result<()> + Send + Sync>,
 }
+use services::Evidence;
 struct Policy {
+    evidence: Arc<Evidence>,
     registry: admission::Registry,
     controls: Option<LoopbackControls>,
     gate: AuthGate,
     session: Session,
-    routes: Vec<Route>,
+    routes: std::sync::RwLock<Vec<Arc<Route>>>,
+    vault: Option<Arc<crate::platform::Vault<crate::platform::LocalStore>>>,
 }
 #[derive(Clone, Default)]
 pub(in crate::transport) struct Providers(Option<Arc<Policy>>);
@@ -137,18 +146,33 @@ impl Providers {
             controls: None,
             gate,
             session,
-            routes,
+            routes: std::sync::RwLock::new(routes.into_iter().map(Arc::new).collect()),
+            vault: None,
+            evidence: Default::default(),
         }))))
     }
-    pub(in crate::transport) fn all(&self) -> &[Route] {
-        self.0.as_ref().map_or(&[], |p| p.routes.as_slice())
+    pub(in crate::transport) fn all(&self) -> Vec<Arc<Route>> {
+        self.0
+            .as_ref()
+            .and_then(|p| p.routes.read().ok().map(|r| r.clone()))
+            .unwrap_or_default()
     }
-    pub(in crate::transport) fn route(&self, id: &BackendId) -> Option<&Route> {
-        self.all().iter().find(|r| r.id == *id)
+    pub(in crate::transport) fn route(&self, id: &BackendId) -> Option<Arc<Route>> {
+        self.0
+            .as_ref()?
+            .routes
+            .read()
+            .ok()?
+            .iter()
+            .find(|r| r.id == *id)
+            .cloned()
     }
     pub(in crate::transport) fn install(&self, store: &Store) -> Result<()> {
         let providers = self.clone();
         store.db.write(move |db| {
+            if providers.dynamic() {
+                selection::revalidate_efforts(db, &providers.all())?;
+            }
             for r in providers.all() {
                 let name = format!("live/{}", r.id);
                 db.execute(
@@ -171,6 +195,7 @@ impl Providers {
         &self,
         id: &BackendId,
         guard: &mut zeroize::Zeroizing<Vec<u8>>,
+        effort: Option<&str>,
     ) -> Result<Transport> {
         let policy = self.0.as_ref().ok_or(Error::Denied)?;
         let scope = parse(id.as_str())?;
@@ -179,9 +204,35 @@ impl Providers {
         let permit = |op| gate.issue(session, scope, op, Duration::from_secs(15));
         let run = permit(Op::Run)?;
         let r = self.route(id).ok_or(Error::Denied)?;
+        r.service_access()?;
         let binding = match &r.binding {
-            Binding::Native(p) => {
-                let install = p.verify()?;
+            Binding::Service(v, _, Some(key), _) => {
+                *guard = policy
+                    .vault
+                    .as_ref()
+                    .ok_or(Error::Denied)?
+                    .read_at(&crate::platform::Host::new(gate, session), *key)?;
+                let value = std::str::from_utf8(guard).map_err(|_| Error::Denied)?;
+                HttpBinding::https(r.api, &v.endpoint_display, value.into())
+            }
+            Binding::Service(v, _, None, _) => {
+                HttpBinding::local_no_key(r.api, &v.endpoint_display)
+            }
+            Binding::Native(p, model) => {
+                let mut install = p.verify()?;
+                if let Some(model) = model {
+                    let requested = match r.effort(effort)? {
+                        Some(hex_agent::Effort::Level(l)) => Some(l),
+                        None => None,
+                        _ => return Err(Error::Invalid),
+                    };
+                    let proof = model.evidence(p, &r.model);
+                    install = install
+                        .with_selection(proof.target, requested, Some(&proof))
+                        .map_err(|_| Error::Denied)?;
+                } else if effort.is_some() {
+                    return Err(Error::Denied);
+                }
                 gate.consume(session, scope, Op::Run, run)?;
                 return Ok(Transport::Native(install));
             }
@@ -200,7 +251,13 @@ impl Providers {
         }
         .map_err(|_| Error::Denied)?;
         gate.consume(session, scope, Op::Run, run)?;
-        Ok(Transport::Http(binding))
+        let requested = r.effort(effort)?;
+        let confirmed = if requested.is_some() {
+            Some(selection::confirmation(r.api, &r.model, r.spec())?)
+        } else {
+            None
+        };
+        Ok(Transport::Http(binding.with_effort(requested, confirmed)))
     }
 }
 
@@ -214,6 +271,25 @@ pub struct NativeEvidence {
     pub auth: hex_agent::Auth,
     pub session_ready: hex_agent::Ready,
     pub protocol: core::ProtocolAxis,
+}
+use hex_agent::cli_selection::{Evidence as CliEvidence, Product, Target};
+struct NativeModel {
+    binary: core::ContentDigest,
+    levels: Vec<hex_agent::EffortLevel>,
+    spec: EffortSpec,
+}
+impl NativeModel {
+    fn evidence<'a>(&'a self, profile: &'a NativeProfile, model: &'a str) -> CliEvidence<'a> {
+        CliEvidence {
+            target: Target {
+                product: Product::Codex,
+                version: &profile.approved_version,
+                binary: self.binary,
+                model,
+            },
+            levels: &self.levels,
+        }
+    }
 }
 pub struct NativeProfile {
     pub approved_version: String,
@@ -269,8 +345,33 @@ impl NativeProfile {
     }
 }
 impl Providers {
-    pub(in crate::transport) fn native(key: [u8; 32], profile: NativeProfile) -> Result<Self> {
-        profile.verify()?;
+    pub(in crate::transport) fn native(
+        key: [u8; 32],
+        profile: NativeProfile,
+        proof: Option<&CliEvidence<'_>>,
+    ) -> Result<Self> {
+        let install = profile.verify()?;
+        let (model, selection) = if let Some(proof) = proof {
+            require(
+                profile.agent == Agent::Codex
+                    && proof.target.version == profile.approved_version
+                    && proof.target.product == Product::Codex,
+            )?;
+            install
+                .with_selection(proof.target, None, Some(proof))
+                .map_err(|_| Error::Denied)?;
+            let spec = selection::levels(proof.levels);
+            (
+                proof.target.model.to_owned(),
+                Some(Box::new(NativeModel {
+                    levels: proof.levels.to_vec(),
+                    binary: proof.target.binary,
+                    spec,
+                })),
+            )
+        } else {
+            ("native".to_owned(), None)
+        };
         let v = &profile.approved_version;
         require(
             v.len() <= 64
@@ -286,30 +387,84 @@ impl Providers {
             controls: None,
             gate,
             session,
-            routes: vec![Route {
+            vault: None,
+            evidence: Default::default(),
+            routes: std::sync::RwLock::new(vec![Arc::new(Route {
                 id: BackendId::new(profile.id.to_string()),
-                model: "native".into(),
+                model,
                 pool: profile.id.to_string(),
                 composer: false,
                 api: Api::OpenAiChat,
-                binding: Binding::Native(profile),
-            }],
+                binding: Binding::Native(profile, selection),
+            })]),
         }))))
     }
 }
 impl Route {
+    pub(super) fn local_service(&self) -> bool {
+        matches!(self.binding, Binding::Service(_, _, None, _))
+    }
+    pub(super) fn service_access(&self) -> Result<()> {
+        match &self.binding {
+            Binding::Service(v, _, None, _) => {
+                HttpBinding::local_no_key(self.api, &v.endpoint_display)
+                    .map_err(|_| Error::Denied)?;
+                Ok(())
+            }
+            Binding::Service(_, _, Some(_), _) => Err(Error::Denied),
+            _ => Ok(()),
+        }
+    }
+    pub(super) fn verify_service(
+        &self,
+        db: &Connection,
+        model: &str,
+        background: bool,
+    ) -> Result<()> {
+        if let Binding::Service(v, _, _, _) = &self.binding {
+            self.service_access()?;
+            require(self.model == model && (!background || self.composer))?;
+            services::verify_local(db, v, &self.id, model, background)?;
+        }
+        Ok(())
+    }
+    pub(super) fn observed(&self, completed: bool) {
+        if let Binding::Service(_, _, None, ok) = &self.binding {
+            ok.store(completed, std::sync::atomic::Ordering::Release);
+        }
+    }
     pub(super) fn readiness(
         &self,
     ) -> Result<(hex_agent::Auth, hex_agent::Ready, core::ProtocolAxis)> {
         use hex_agent::{Auth, Ready};
         match &self.binding {
-            Binding::Native(profile) => {
+            Binding::Native(profile, _) => {
                 let e = profile.evidence()?;
                 Ok((e.auth, e.session_ready, e.protocol))
             }
             Binding::Https(_, _, until) if now()?.get() < *until => Ok((
                 Auth::Authenticated,
                 Ready::Ready,
+                core::ProtocolAxis::Unknown,
+            )),
+            Binding::Service(v, _, Some(_), _) => {
+                let auth = match v.test_state {
+                    // A public catalog is not evidence of inference access.
+                    ServiceTestState::Failed {
+                        code: ErrorCode::Unauthorized,
+                        ..
+                    } => Auth::SignedOut,
+                    _ => Auth::Configured,
+                };
+                Ok((
+                    auth,
+                    hex_agent::readiness(auth, false),
+                    core::ProtocolAxis::Unknown,
+                ))
+            }
+            Binding::Service(_, _, None, _) => Ok((
+                Auth::NotRequired,
+                Ready::Unknown,
                 core::ProtocolAxis::Unknown,
             )),
             Binding::Loopback(..) => {
@@ -320,10 +475,26 @@ impl Route {
     }
     pub(in crate::transport) fn status(&self) -> (AuthState, Option<String>) {
         match &self.binding {
-            Binding::Native(p) => match p.evidence() {
+            Binding::Native(p, _) => match p.evidence() {
                 Ok(e) => (AuthState::Authenticated, Some(e.version)),
                 Err(_) => (AuthState::Unknown, None),
             },
+            Binding::Service(_, _, Some(_), _) => (
+                match self.readiness().map(|v| v.0) {
+                    Ok(hex_agent::Auth::Authenticated) => AuthState::Authenticated,
+                    Ok(hex_agent::Auth::SignedOut) => AuthState::SignedOut,
+                    _ => AuthState::Unknown,
+                },
+                None,
+            ),
+            Binding::Service(_, _, None, ok) => (
+                if ok.load(std::sync::atomic::Ordering::Acquire) {
+                    AuthState::NotRequired
+                } else {
+                    AuthState::Unknown
+                },
+                None,
+            ),
             Binding::Loopback(..) => (AuthState::NotRequired, None),
             Binding::Https(..) if self.readiness().is_ok() => (AuthState::Authenticated, None),
             _ => (AuthState::Unknown, None),
@@ -332,13 +503,15 @@ impl Route {
     pub(super) fn draft_source(&self) -> Result<hex_agent::live::DraftSource> {
         use hex_agent::live::DraftSource;
         match self.binding {
-            Binding::Loopback(..) => Ok(DraftSource::Fixture),
-            Binding::Https(..) => Ok(DraftSource::Https(self.api)),
-            Binding::Native(_) => Err(Error::Denied),
+            Binding::Service(_, _, None, _) | Binding::Loopback(..) => Ok(DraftSource::Fixture),
+            Binding::Service(_, _, Some(_), _) | Binding::Https(..) => {
+                Ok(DraftSource::Https(self.api))
+            }
+            Binding::Native(..) => Err(Error::Denied),
         }
     }
     pub(in crate::transport) fn native(&self) -> Option<Agent> {
-        if let Binding::Native(p) = &self.binding {
+        if let Binding::Native(p, _) = &self.binding {
             Some(p.agent)
         } else {
             None
@@ -384,16 +557,20 @@ impl Providers {
     pub(super) fn binding_stamp(&self, id: &BackendId) -> Result<String> {
         let r = self.route(id).ok_or(Error::Denied)?;
         let descriptor = match &r.binding {
+            Binding::Service(v, _, key, _) => {
+                json(&("service", &v.id, v.rev, &v.endpoint_display, key))?
+            }
             Binding::Https(url, key, until) => json(&("https", url, key, until))?,
             Binding::Loopback(addr, until) => json(&("fixture", addr, until))?,
-            Binding::Native(p) => json(&("native", p.pin, &p.approved_version))?,
+            Binding::Native(p, _) => json(&("native", p.pin, &p.approved_version))?,
         };
         let data = json(&(descriptor, &r.model, &r.pool, r.composer, r.api as u8))?;
         Ok(core::sha256(data.as_bytes()).to_hex())
     }
-    pub(super) fn valid_now(&self, id: &BackendId) -> Result<()> {
+    pub(in crate::transport::wire) fn valid_now(&self, id: &BackendId) -> Result<()> {
         let r = self.route(id).ok_or(Error::Denied)?;
         match &r.binding {
+            Binding::Service(..) => r.service_access(),
             Binding::Https(_, _, until) => require(now()?.get() < *until),
             Binding::Loopback(_, Some(until)) => {
                 let current = match self.0.as_ref().and_then(|p| p.controls.as_ref()) {
@@ -404,5 +581,178 @@ impl Providers {
             }
             _ => Ok(()),
         }
+    }
+}
+
+impl Providers {
+    pub(in crate::transport) fn stored(
+        key: [u8; 32],
+        store: &Store,
+        vault: Arc<crate::platform::Vault<crate::platform::LocalStore>>,
+        evidence: Evidence,
+    ) -> Result<Self> {
+        let gate = AuthGate::new(key);
+        let challenge = gate.challenge()?;
+        let proof = crate::auth::AppKey::new(key).prove(challenge.bytes());
+        let session = gate.accept(challenge, &proof)?;
+        let evidence = Arc::new(evidence);
+        let initial = evidence.clone();
+        let routes = store.db.call(move |db| services::routes(db, &initial))?;
+        Ok(Self(Some(Arc::new(Policy {
+            evidence,
+            registry: Default::default(),
+            controls: None,
+            gate,
+            session,
+            routes: std::sync::RwLock::new(routes),
+            vault: Some(vault),
+        }))))
+    }
+    pub(in crate::transport::wire) fn dynamic(&self) -> bool {
+        self.0.as_ref().is_some_and(|p| p.vault.is_some())
+    }
+    pub(in crate::transport::wire) fn commit(&self, tx: rusqlite::Transaction<'_>) -> Result<()> {
+        let policy = self
+            .0
+            .as_ref()
+            .filter(|p| p.vault.is_some())
+            .ok_or(Error::Denied)?;
+        let mut next = services::routes(&tx, &policy.evidence)?;
+        let mut routes = policy.routes.write().map_err(|_| Error::Denied)?;
+        for old in routes.iter() {
+            if let Some(new) = next
+                .iter_mut()
+                .find(|new| new.id == old.id && new.pool == old.pool && new.model == old.model)
+            {
+                // Unrelated service writes must not discard a concurrent terminal observation.
+                if let (Binding::Service(a, m, k, _), Binding::Service(b, n, j, _)) =
+                    (&old.binding, &new.binding)
+                    && a == b
+                    && m == n
+                    && k == j
+                    && old.composer == new.composer
+                {
+                    *new = old.clone();
+                } else if old.spec() != new.spec() {
+                    selection::revalidate_efforts(&tx, std::slice::from_ref(new))?;
+                }
+            } else {
+                selection::revoke(&tx, &old.id)?;
+            }
+        }
+        // No dispatcher can acquire the new binding until SQLite has committed it.
+        tx.commit()?;
+        *routes = next;
+        Ok(())
+    }
+}
+impl Route {
+    pub(in crate::transport::wire) fn service(
+        id: BackendId,
+        v: ServiceView,
+        m: ModelDescriptor,
+        key: Option<Uuid>,
+        composer: bool,
+    ) -> Result<Self> {
+        let api = services::api(v.protocol)?;
+        let urls = hex_agent::provider_url::preview(api, &v.endpoint_display)
+            .map_err(|_| Error::Invalid)?;
+        let local = hex_agent::provider_loopback::is_loopback(&v.endpoint_display);
+        if urls.inference != v.endpoint_display
+            || local != key.is_none()
+            || local != (v.key_state == ServiceKeyState::LocalNoKey)
+            || !v.enabled
+        {
+            return Err(Error::Denied);
+        }
+        Ok(Self {
+            pool: id.to_string(),
+            id,
+            model: m.id.clone(),
+            composer,
+            api,
+            binding: Binding::Service(Box::new(v), m, key, Default::default()),
+        })
+    }
+    fn spec(&self) -> &EffortSpec {
+        match &self.binding {
+            Binding::Service(_, m, _, _) => &m.effort_spec,
+            Binding::Native(_, Some(m)) => &m.spec,
+            _ => &EffortSpec::Unknown,
+        }
+    }
+    pub(in crate::transport::wire) fn effort(
+        &self,
+        raw: Option<&str>,
+    ) -> Result<Option<hex_agent::Effort>> {
+        selection::resolve(self.spec(), raw)
+    }
+    pub(in crate::transport::wire) fn describe(&self, b: &mut AgentBackendStatus) {
+        let mut descriptor = selection::descriptor(self.model.clone());
+        descriptor.effort_spec = self.spec().clone();
+        b.model_descriptors = vec![descriptor];
+        if let Binding::Native(profile, _) = &self.binding {
+            b.brand_key = Some(backends::brand(profile.agent.binary()).into());
+            b.product_icon_key = Some(profile.agent.binary().into());
+        }
+        if let Binding::Service(v, m, _, _) = &self.binding {
+            b.display_name = v.name.clone();
+            b.brand_key = v.brand_key.clone();
+            b.product_icon_key = v.brand_key.clone();
+            b.model_descriptors = vec![m.clone()];
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn untested_service_key_is_only_configured() -> Result<()> {
+        let mut v = ServiceView {
+            id: fresh().into(),
+            rev: safe(1)?,
+            preset_id: None,
+            brand_key: None,
+            name: "Synthetic".into(),
+            protocol: ModelServiceProtocol::OpenAiChat,
+            endpoint_display: "https://example.invalid/v1/chat/completions".into(),
+            enabled: true,
+            key_state: ServiceKeyState::Stored {
+                fingerprint_redacted: "ref-synthetic".into(),
+            },
+            test_state: ServiceTestState::Untested,
+            model_count: 1,
+            is_background_utility: false,
+        };
+        let key = Uuid::now_v7();
+        let route = |view| {
+            Route::service(
+                fresh().into(),
+                view,
+                selection::descriptor("sample".into()),
+                Some(key),
+                false,
+            )
+        };
+        let r = route(v.clone())?;
+        assert_eq!(
+            r.readiness()?,
+            (
+                hex_agent::Auth::Configured,
+                hex_agent::Ready::Unknown,
+                core::ProtocolAxis::Unknown
+            )
+        );
+        v.test_state = ServiceTestState::Reachable {
+            checked_at_ms: now()?,
+            latency_ms: safe(1)?,
+            model_count: 1,
+        };
+        let r = route(v)?;
+        // A public models endpoint does not verify inference credentials.
+        assert_eq!(r.status().0, AuthState::Unknown);
+        assert!(r.service_access().is_err());
+        assert_eq!(r.readiness()?.1, hex_agent::Ready::Unknown);
+        Ok(())
     }
 }

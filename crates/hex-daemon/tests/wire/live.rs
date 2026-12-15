@@ -33,7 +33,7 @@ fn offline_origin_survives_restart() -> Test {
 }
 use serde_json::{Value, json};
 use std::net::{TcpListener, TcpStream};
-fn boot(home: &Path, providers: Value) -> Test<Daemon> {
+pub(super) fn boot(home: &Path, providers: Value) -> Test<Daemon> {
     let root = home.join(".hexagon/v2/run");
     std::fs::create_dir_all(root.parent().ok_or("parent")?)?;
     let child = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
@@ -50,7 +50,7 @@ fn boot(home: &Path, providers: Value) -> Test<Daemon> {
     input.write_all(&serde_json::to_vec(&providers)?)?;
     Ok(d)
 }
-fn direct(server: &TcpListener) -> Test<Value> {
+pub(super) fn direct(server: &TcpListener) -> Test<Value> {
     Ok(
         json!({"id":uuid::Uuid::now_v7(),"model":"demo-chat","api":"chat","address":server.local_addr()?,"composer":true}),
     )
@@ -86,10 +86,10 @@ pub(super) fn configure(c: &mut Peer, list: &[Value]) -> Test<SessionId> {
     })?;
     c.direct()
 }
-fn accept(listener: &TcpListener) -> Test<TcpStream> {
+pub(super) fn accept(listener: &TcpListener) -> Test<TcpStream> {
     Ok(accept_body(listener)?.0)
 }
-fn accept_body(listener: &TcpListener) -> Test<(TcpStream, String)> {
+pub(super) fn accept_body(listener: &TcpListener) -> Test<(TcpStream, String)> {
     listener.set_nonblocking(true)?;
     let start = Instant::now();
     let mut io = loop {
@@ -120,13 +120,13 @@ fn accept_body(listener: &TcpListener) -> Test<(TcpStream, String)> {
     io.read_exact(&mut buf)?;
     Ok((io, String::from_utf8(buf)?))
 }
-fn headers(io: &mut TcpStream) -> Test {
+pub(super) fn headers(io: &mut TcpStream) -> Test {
     io.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
     )?;
     Ok(())
 }
-fn delta(io: &mut TcpStream, v: Value) -> Test {
+pub(super) fn delta(io: &mut TcpStream, v: Value) -> Test {
     write!(
         io,
         "data: {}\n\n",
@@ -134,7 +134,7 @@ fn delta(io: &mut TcpStream, v: Value) -> Test {
     )?;
     Ok(())
 }
-fn done(io: &mut TcpStream) -> Test {
+pub(super) fn done(io: &mut TcpStream) -> Test {
     io.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n")?;
     Ok(())
 }
@@ -362,7 +362,21 @@ fn native_child_entry() -> Test {
             },
         })
     });
-    hex_daemon::transport::serve_native(
+    use hex_agent::cli_selection::{Evidence, Product, Target};
+    let evidence = if home.join("with-selection").is_file() {
+        Some(Evidence {
+            target: Target {
+                product: Product::Codex,
+                version: "1.0.0",
+                binary: hex_core::sha256(&std::fs::read(home.join(".local/bin/codex"))?),
+                model: "native",
+            },
+            levels: &[hex_agent::EffortLevel::High],
+        })
+    } else {
+        None
+    };
+    hex_daemon::transport::serve_native_with_selection(
         &home.join(".hexagon/v2/run"),
         [42; 32],
         &gate,
@@ -375,6 +389,7 @@ fn native_child_entry() -> Test {
             approved_version: "1.0.0".into(),
             probe,
         },
+        evidence.as_ref(),
     )?;
     Ok(())
 }

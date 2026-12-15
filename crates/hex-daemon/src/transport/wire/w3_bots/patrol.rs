@@ -1,0 +1,195 @@
+use super::*;
+use LookAroundSuggestionStatus as Status;
+use hex_core::{LookAroundPolicy, LookAroundToolKind, QuietHours};
+
+fn quiet(config: &LookAroundConfig) -> Result<Option<QuietHours>> {
+    let Some(hours) = &config.quiet_hours_utc else {
+        return Ok(None);
+    };
+    let minute = |clock: &str| -> Result<u16> {
+        let (h, m) = clock.split_once(':').ok_or(Error::Invalid)?;
+        valid(
+            h.len() == 2 && m.len() == 2 && h.bytes().chain(m.bytes()).all(|v| v.is_ascii_digit()),
+        )?;
+        let h = h.parse::<u16>().map_err(|_| Error::Invalid)?;
+        let m = m.parse::<u16>().map_err(|_| Error::Invalid)?;
+        valid(h < 24 && m < 60)?;
+        Ok(h * 60 + m)
+    };
+    let (start, end) = hours.split_once('-').ok_or(Error::Invalid)?;
+    QuietHours::new(minute(start)?, minute(end)?)
+        .map(Some)
+        .map_err(|_| Error::Invalid)
+}
+pub(super) fn validate(config: &LookAroundConfig) -> Result<()> {
+    quiet(config)?;
+    valid(!config.enabled || config.max_suggestions_per_run > 0)?;
+    if !config.focus_prompt.is_empty() {
+        clean(&config.focus_prompt)?;
+    }
+    Ok(())
+}
+
+pub(super) fn update(db: &Connection, bot_id: BotId, mut config: LookAroundConfig) -> Result<A> {
+    let mut bot = Bot::get(db, &bot_id)?;
+    validate(&config)?;
+    config.last_run_at_ms = bot.look_around.last_run_at_ms;
+    bot.look_around = config.clone();
+    bot.updated_at_ms = now()?;
+    bot.save(db)?;
+    Ok(A::LookAroundConfigUpdated { bot_id, config })
+}
+
+pub(super) fn list(
+    db: &Connection,
+    bot: Option<&BotId>,
+    resolved: bool,
+) -> Result<Vec<LookAroundSuggestion>> {
+    let mut all = LookAroundSuggestion::all(db)?;
+    all.retain(|s| bot.is_none_or(|b| *b == s.bot_id) && (resolved || s.status == Status::Pending));
+    Ok(all)
+}
+
+fn check_status() -> Result<()> {
+    if LookAroundPolicy
+        .check_tool(LookAroundToolKind::CheckStatus)
+        .is_allowed()
+    {
+        Ok(())
+    } else {
+        Err(Error::Denied)
+    }
+}
+pub(super) fn trigger(
+    db: &Connection,
+    bot_id: BotId,
+    scope: Option<WorkspaceScopeId>,
+) -> Result<A> {
+    let mut bot = Bot::get(db, &bot_id)?;
+    let config = &mut bot.look_around;
+    validate(config)?;
+    let ts = now()?;
+    if !config.enabled
+        || quiet(config)?.is_some_and(|q| q.contains(((ts.get() / 60000) % 1440) as u16))
+    {
+        return Err(Error::Denied);
+    }
+    let interval = match config.cadence {
+        LookAroundCadence::Manual => 0,
+        LookAroundCadence::Every30Minutes => 1800000,
+        LookAroundCadence::Every2Hours => 7200000,
+        LookAroundCadence::Daily => 86400000,
+    };
+    require(
+        config
+            .last_run_at_ms
+            .is_none_or(|last| ts.get().saturating_sub(last.get()) >= interval),
+    )?;
+    let scope = scope.or(bot.default_workspace_id.clone());
+    if let Some(id) = &scope {
+        workspace::generation(db, id)?;
+        turns::admission::check_bind(db, id)?;
+    }
+    // Only local facts are inspected. The focus text never becomes an executable request.
+    check_status()?;
+    let mut findings = vec![];
+    if let Some(id) = &scope
+        && projects(db, false)?
+            .iter()
+            .any(|p| p.workspace.scope_id() == Some(id) && p.rules_markdown.trim().is_empty())
+    {
+        findings.push((
+            "Review project rules",
+            "The selected project has no saved rules.",
+        ));
+    }
+    if scope.is_none() && bot.default_workspace_id.is_none() {
+        findings.push((
+            "Review workspace selection",
+            "This bot has no default workspace.",
+        ));
+    }
+    let pending = list(db, Some(&bot_id), false)?;
+    for (title, evidence) in findings
+        .into_iter()
+        .take(usize::from(config.max_suggestions_per_run))
+    {
+        if pending
+            .iter()
+            .any(|s| s.workspace_scope_id == scope && s.title == title)
+        {
+            continue;
+        }
+        LookAroundSuggestion {
+            suggestion_id: fresh().into(),
+            bot_id: bot_id.clone(),
+            workspace_scope_id: scope.clone(),
+            title: title.into(),
+            evidence_summary: evidence.into(),
+            status: Status::Pending,
+            created_at_ms: ts,
+        }
+        .save(db)?;
+    }
+    frame(&list(db, None, false)?)?;
+    config.last_run_at_ms = Some(ts);
+    bot.updated_at_ms = ts;
+    bot.save(db)?;
+    Ok(A::LookAroundTriggered {
+        bot_id,
+        run_ref_id: fresh(),
+        started_at_ms: ts,
+    })
+}
+
+pub(super) fn dispatch(
+    db: &Connection,
+    suggestion_id: LookAroundSuggestionId,
+    target: Option<SessionId>,
+) -> Result<A> {
+    let mut item = LookAroundSuggestion::get(db, &suggestion_id)?;
+    require(item.status == Status::Pending)?;
+    check_status()?;
+    if !Bot::get(db, &item.bot_id)?.look_around.enabled {
+        return Err(Error::Denied);
+    }
+    let scope = match &item.workspace_scope_id {
+        Some(id) => {
+            turns::admission::check_bind(db, id)?;
+            workspace::current(db, id)?
+        }
+        None => WorkspaceScope::Unbound,
+    };
+    let bot = SessionTarget::DirectBot {
+        bot_id: item.bot_id.clone(),
+    };
+    let mut session = match target {
+        Some(id) => {
+            let s = SessionSummary::get(db, &id)?;
+            workspace::check(db, &s)?;
+            if s.workspace != scope || s.target != bot {
+                return Err(Error::Denied);
+            }
+            require(!s.is_running)?;
+            s
+        }
+        None => sessions::create(db, bot, scope, Some(item.title.clone()))?,
+    };
+    // A local handoff does not authorize a model invocation or a tool call.
+    sessions::append(
+        db,
+        &mut session,
+        TimelineEntryKind::SystemNotice {
+            code: None,
+            message: format!("{} — {}", item.title, item.evidence_summary),
+            severity: NoticeSeverity::Info,
+        },
+    )?;
+    item.status = Status::Dispatched;
+    item.save(db)?;
+    Ok(A::LookAroundSuggestionDispatched {
+        suggestion_id,
+        session_id: session.session_id,
+        turn_id: None,
+    })
+}

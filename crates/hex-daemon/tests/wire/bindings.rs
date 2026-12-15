@@ -309,7 +309,19 @@ fn v1_upgrade_and_rollback_do_not_turn_history_into_authority() -> Test {
     }
     let d = Daemon::launch(h.path(), true)?;
     let mut c = d.client()?;
-    assert_eq!(c.load(&id)?.summary, legacy);
+    // The legacy row remains untrusted. Only its on-wire label is projected.
+    let mut expected = legacy.clone();
+    match &mut expected.workspace {
+        WorkspaceScope::Directory { display_name, .. }
+        | WorkspaceScope::GitRepo { display_name, .. } => {
+            assert_eq!(display_name, "../../definitely-not-authority");
+            *display_name = "Workspace".into();
+        }
+        WorkspaceScope::Unbound => return Err("missing legacy workspace".into()),
+    }
+    let replay = c.load(&id)?;
+    assert!(!serde_json::to_string(&replay)?.contains("../../definitely-not-authority"));
+    assert_eq!(replay.summary, expected);
     assert!(c.bindings()?.is_empty());
     let mem = partition(&legacy.workspace)?;
     assert_eq!(
@@ -348,6 +360,14 @@ fn v1_upgrade_and_rollback_do_not_turn_history_into_authority() -> Test {
         assert_eq!(d.client()?.bindings()?, std::slice::from_ref(&w));
         db.execute_batch("DROP TRIGGER fail_delete;")?;
     }
+    let fresh_session = c.direct()?;
+    c.cmd(C::BindWorkspace {
+        session_id: fresh_session.clone(),
+        workspace: w.clone(),
+    })?;
+    assert!(
+        matches!(c.load(&fresh_session)?.summary.workspace,WorkspaceScope::Directory{display_name,..} if display_name=="work")
+    );
     c.cmd(note(mem, None, "rule valid"))?;
     c.unbind(&w)?;
     drop(d);

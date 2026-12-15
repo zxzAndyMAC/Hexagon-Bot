@@ -110,11 +110,21 @@ fn install_bundle(h: &TempDir, app: &std::ffi::OsStr) -> Test<PathBuf> {
     Ok(data)
 }
 
+// Admission precedes fixture setup. Within a case all original deadlines and races still apply.
+fn cold_browser_slot() -> Test<std::sync::MutexGuard<'static, ()>> {
+    use std::sync::Mutex;
+    static SLOTS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+    Ok(SLOTS[0]
+        .try_lock()
+        .or_else(|_| SLOTS[1].lock())
+        .map_err(|_| "browser admission")?)
+}
 #[test]
 fn qa_browser_open() -> Test {
     let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
         return Ok(());
     };
+    let _slot = cold_browser_slot()?;
     // Keep a real, independent, pre-installed bundle on the same
     // volume as the approved download. No link or service injection.
     let h = tempfile::tempdir()?;
@@ -558,6 +568,7 @@ fn qa_browser_lost_navigation_receipt() -> Test {
     let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
         return Ok(());
     };
+    let _slot = cold_browser_slot()?;
     let h = home()?;
     let root = h.path().join(".hexagon/v2");
     fs::create_dir_all(&root)?;
@@ -737,6 +748,7 @@ fn qa_autonomous_navigation() -> Test {
     let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
         return Ok(());
     };
+    let _slot = cold_browser_slot()?;
     let h = home()?;
     let root = h.path().join(".hexagon/v2");
     fs::create_dir_all(&root)?;

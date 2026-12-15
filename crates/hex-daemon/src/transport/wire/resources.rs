@@ -251,11 +251,38 @@ pub enum HumanReview {
 type Review = Box<dyn Fn(&HumanReview) -> bool + Send + Sync>;
 #[derive(Default)]
 pub struct HostServices {
+    pub(in crate::transport) evidence: services::Evidence,
+    pub(super) update_release: Option<super::w3_runtime::UpdateRelease>,
+    pub(super) turn_edit: Option<super::w3_work::TurnEditHost>,
     pub(super) github: Option<super::github::Fetch>,
     pub(super) servers: Vec<super::multiplexer::Registration>,
     pub(super) review: Option<Review>,
 }
 impl HostServices {
+    /// Only the trusted collector can attest that exact models share a billing identity.
+    pub fn with_service_pool(
+        mut self,
+        id: ServiceId,
+        rev: SafeU64,
+        model: String,
+        pool: Uuid,
+    ) -> Result<Self> {
+        valid(
+            !pool.is_nil()
+                && !model.is_empty()
+                && self.evidence.pools.insert((id, rev, model), pool).is_none(),
+        )?;
+        Ok(self)
+    }
+    pub fn with_service_effort(
+        mut self,
+        id: ServiceId,
+        rev: SafeU64,
+        proof: hex_agent::ConfirmedEffort,
+    ) -> Self {
+        self.evidence.efforts.push((id, rev, proof));
+        self
+    }
     pub fn with_review(mut self, f: impl Fn(&HumanReview) -> bool + Send + Sync + 'static) -> Self {
         self.review = Some(Box::new(f));
         self

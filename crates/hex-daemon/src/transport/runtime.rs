@@ -5,15 +5,57 @@ use super::*;
 use crate::platform::{self, AgentRef, Host, Inspection, RunRef, WorkspaceRef};
 use crate::platform::{Phase, Startup};
 use std::{collections::HashMap, sync::Mutex};
-type SharedRun = Arc<Mutex<RunRef>>;
-type Consumer = (String, std::sync::Weak<Mutex<RunRef>>);
+pub(super) struct ActiveRun {
+    run: RunRef,
+    power: Option<Arc<wire::w3_runtime::Lease>>,
+}
+impl ActiveRun {
+    pub(super) fn stop(&mut self) -> platform::StopReport {
+        let report = self.run.stop();
+        self.power.take();
+        report
+    }
+}
+impl std::ops::Deref for ActiveRun {
+    type Target = RunRef;
+    fn deref(&self) -> &RunRef {
+        &self.run
+    }
+}
+type SharedRun = Arc<Mutex<ActiveRun>>;
+type Consumer = (String, std::sync::Weak<Mutex<ActiveRun>>);
 #[derive(Default)]
 pub(super) struct NativeRuns {
     pub(super) barrier: std::sync::RwLock<()>,
     consumers: Mutex<Vec<Consumer>>,
 }
 impl NativeRuns {
-    fn track(&self, scope: String, run: RunRef) -> Result<SharedRun> {
+    pub(super) fn reap(&self) {
+        use nix::{
+            errno::Errno,
+            unistd::{Pid, getpgid},
+        };
+        // Darwin hides an exited leader from getpgid. Keep exclusive wait
+        // ownership until stop has finished signalling the verified group.
+        let mut refs = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
+        refs.retain(|(_, weak)| {
+            let Some(run) = weak.upgrade() else {
+                return false;
+            };
+            let Ok(mut run) = run.try_lock() else {
+                return true;
+            };
+            if run.stopped() {
+                return false;
+            }
+            if getpgid(Some(Pid::from_raw(run.owned_group()))) == Err(Errno::ESRCH) {
+                run.stop();
+                return false;
+            }
+            true
+        });
+    }
+    fn track(&self, scope: String, run: ActiveRun) -> Result<SharedRun> {
         let run = Arc::new(Mutex::new(run));
         let mut refs = self.consumers.lock().map_err(|_| Error::Stopped)?;
         refs.retain(|(_, r)| r.strong_count() > 0);
@@ -218,6 +260,10 @@ impl<'a> Runtime<'a> {
         // Denied credentials must not change another client's write fence.
         timing.mark(Phase::Import);
         let plan = self.kernel.store.prepare_import(f)?;
+        let power = self.kernel.runtime_state.turn(
+            f.turn.to_string().parse().map_err(|_| Error::Invalid)?,
+            self.kernel.changes.clone(),
+        );
         let mut run = if let Some(grant) = grant {
             host.start_with_credential(agent, &workspace, mode, permit, vault, grant)?
         } else {
@@ -250,7 +296,13 @@ impl<'a> Runtime<'a> {
         self.kernel.store.complete_import(f, native, plan.through)?;
         let scope =
             native_workspace::native(&self.kernel.store, f.session)?.ok_or(Error::Denied)?;
-        let run = self.kernel.native.track(scope, run)?;
+        let run = self.kernel.native.track(
+            scope,
+            ActiveRun {
+                run,
+                power: Some(power),
+            },
+        )?;
         self.active.insert(f.turn, (f, run));
         if credential {
             self.capabilities(f)
@@ -272,7 +324,11 @@ impl<'a> Runtime<'a> {
         Ok(Reply::Capabilities(caps))
     }
     pub fn running(&self, f: Fence) -> Result<Reply> {
-        if self.active.get(&f.turn).is_some_and(|(live, _)| *live == f) {
+        if self
+            .active
+            .get(&f.turn)
+            .is_some_and(|(live, run)| *live == f && run.lock().is_ok_and(|r| !r.stopped()))
+        {
             Ok(Reply::Ok)
         } else {
             Err(Error::Stale)

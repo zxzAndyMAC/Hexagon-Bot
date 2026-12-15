@@ -2,6 +2,9 @@ use std::io::{self, BufRead, Read, Write};
 fn main() -> io::Result<()> {
     if let Some(h) = std::env::home_dir() {
         std::fs::write(h.join("native-start"), [])?;
+        if h.join("with-selection").is_file(){
+            std::fs::write(h.join("selected-args"), std::env::args().skip(1).collect::<Vec<_>>().join("\n"))?;
+        }
     }
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();

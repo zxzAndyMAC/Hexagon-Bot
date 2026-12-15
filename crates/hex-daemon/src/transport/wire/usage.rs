@@ -217,12 +217,12 @@ impl Kernel {
         let mut current = self.store.db.call(|db| tick(db))?;
         let route = match &current.primary_backend_id {
             Some(id) => self.providers.route(id),
-            None => self.providers.all().first(),
+            None => self.providers.all().into_iter().next(),
         };
         let Some(route) = route else {
             return Ok((current, None));
         };
-        let quota = self.quota_for(route)?;
+        let quota = self.quota_for(&route)?;
         if let Some(q) = &quota {
             current.primary_backend_id = Some(route.id.clone());
             current.primary_backend_name = Some(route.model.clone());

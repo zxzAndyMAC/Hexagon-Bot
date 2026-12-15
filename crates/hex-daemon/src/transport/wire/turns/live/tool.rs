@@ -3,11 +3,20 @@
 use super::*;
 pub(super) enum Tool {
     Count,
+    Question(serde_json::Value),
     Unverified,
 }
 impl Host {
     pub(super) fn tool(&self, event: Option<&agent::Event>) -> Result<Option<Tool>> {
         match event.map(|e| &e.payload) {
+            Some(agent::Payload::Intent { name, args, .. }) if name == "ask_user" => {
+                require(self.lane.draft.is_none())?;
+                self.rt
+                    .providers
+                    .allow_count(&self.lane.active.summary.backend_id)?;
+                self.guard(&json(args)?)?;
+                Ok(Some(Tool::Question(args.clone())))
+            }
             Some(agent::Payload::Intent { name, args, .. }) => {
                 require(
                     self.lane.draft.is_none() && name == "count" && args == &serde_json::json!({}),
@@ -26,6 +35,9 @@ impl Host {
 }
 impl Lane {
     pub(super) fn observe_tool(&mut self, db: &Connection, tool: Tool) -> Result<()> {
+        if let Tool::Question(args) = tool {
+            return w3_bots::ask(db, &self.active.session_id, &self.active.summary, args);
+        }
         if self.receipt.is_some() && matches!(tool, Tool::Count) {
             return Ok(());
         }
@@ -97,5 +109,26 @@ impl Lane {
             self.active.pause_unknown(db)?;
         }
         Ok(())
+    }
+}
+
+pub(super) fn question_tool() -> agent::ToolDefinition {
+    agent::ToolDefinition {
+        name: "ask_user".into(),
+        schema: serde_json::json!({
+            "type":"object","additionalProperties":false,
+            "required":["question","options","allow_multiple"],
+            "properties":{
+                "question":{"type":"string"},"allow_multiple":{"type":"boolean"},
+                "options":{"type":"array","items":{
+                    "type":"object","additionalProperties":false,
+                    "required":["option_id","label","description","recommended"],
+                    "properties":{
+                        "option_id":{"type":"string"},"label":{"type":"string"},
+                        "description":{"type":"string"},"recommended":{"type":"boolean"}
+                    }
+                }}
+            }
+        }),
     }
 }

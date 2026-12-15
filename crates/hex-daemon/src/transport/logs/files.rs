@@ -251,10 +251,13 @@ impl Logs {
             }
         }
         let mut workspaces = vec![];
+        let mut labels = self.store.db.call(|db| workspace::labels(db))?;
         for (id, (len, file_count)) in by_scope {
+            let display_name = labels.remove(&id).ok_or(Error::Denied)?;
+            let scope = WorkspaceScopeId::new(id);
             workspaces.push(WorkspaceDebugLogUsage {
-                display_name: id[..12].to_string(),
-                workspace_scope_id: id.into(),
+                display_name,
+                workspace_scope_id: scope,
                 bytes: safe(len)?,
                 file_count,
             });

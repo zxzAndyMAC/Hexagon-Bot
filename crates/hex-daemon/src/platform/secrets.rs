@@ -104,6 +104,19 @@ impl<B: SecretStore> Vault<B> {
             active: Arc::new(Mutex::new(true)),
         }
     }
+    pub(crate) fn read_at(&self, host: &Host<'_>, key: Uuid) -> Result<Zeroizing<Vec<u8>>> {
+        let permit = host.gate.issue(
+            host.session,
+            key,
+            Op::Keychain,
+            std::time::Duration::from_secs(15),
+        )?;
+        let handle = self.handle(host, key, key);
+        let credential = self.grant(host, &handle, permit)?;
+        self.use_once(host, key, credential, |bytes| {
+            Zeroizing::new(bytes.to_vec())
+        })
+    }
     pub fn grant(
         &self,
         host: &Host<'_>,

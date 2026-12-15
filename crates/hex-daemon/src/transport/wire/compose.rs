@@ -204,11 +204,11 @@ fn confirm(db: &Connection, r: ConfirmDraftRequest) -> Result<A> {
         let bot = catalog::save_bot(
             db,
             None,
-            b.display_name.clone(),
-            b.color_token.clone(),
+            (b.display_name.clone(), b.color_token.clone()),
             b.soul_markdown.clone(),
             chain.chain_id,
             b.tool_permissions,
+            Default::default(),
         )?;
         ids.insert(b.temp_id.clone(), bot.bot_id.clone());
         created_bots.push(bot);

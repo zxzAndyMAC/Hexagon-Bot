@@ -41,7 +41,7 @@ impl Online {
         ledger: crate::telemetry_store::Telemetry,
         providers: Providers,
     ) -> Result<Option<Self>> {
-        if !providers.all().iter().any(|p| p.composer) {
+        if !providers.dynamic() && !providers.all().iter().any(|p| p.composer) {
             return Ok(None);
         }
         let (input, rx) = mpsc::sync_channel::<Work>(4);
@@ -89,7 +89,7 @@ impl Online {
         k: &Kernel,
         mut request: ComposeDraftRequest,
     ) -> Result<A> {
-        let Some(route) = k.providers.all().iter().find(|r| {
+        let Some(route) = k.providers.all().into_iter().find(|r| {
             r.composer
                 && request
                     .preferred_backend_id

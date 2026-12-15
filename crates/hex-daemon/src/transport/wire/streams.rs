@@ -50,10 +50,15 @@ impl Streams {
     }
     pub(super) fn subscribe(
         &mut self,
+        k: &Kernel,
+        s: &Session,
         id: SubscriptionId,
         topic: StreamTopic,
         since: Option<SafeU64>,
     ) -> Result<()> {
+        if let StreamTopic::BackendUpdate { plan_id } = &topic {
+            w3_runtime::update_plan(k, s, plan_id)?;
+        }
         valid(!id.as_str().is_empty() && id.as_str().len() <= 128 && self.0.len() < 32)?;
         require(!self.0.iter().any(|s| s.id == id))?;
         self.0.push_back(Sub {
@@ -135,7 +140,15 @@ impl Streams {
                 );
             }
         }
-        let data = if let StreamTopic::PtyOutput { pty_session_id } = &topic {
+        let data = if let StreamTopic::BackendUpdate { plan_id } = &topic {
+            w3_runtime::update_plan(k,s,plan_id).and_then(|plan|{
+                let page=k.store.db.call(move|db|read_log(db,topic,cursor))?;
+                if let Some((seq,payload))=&page.1 {
+                    require(matches!(payload,StreamPayload::BackendUpdateProgress{event} if event.seq==*seq && event.plan_id==plan.plan_id && event.backend_id==plan.backend_id))?;
+                }
+                Ok(page)
+            })
+        } else if let StreamTopic::PtyOutput { pty_session_id } = &topic {
             k.pty_page(s, pty_session_id, cursor)
         } else {
             match topic.delivery_mode() {
@@ -191,7 +204,7 @@ fn read_log(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<Page
                 SessionSummary::get(db, &session_id)?;
             }
             StreamTopic::ComposeDraft { draft_id } => compose::exists(db, &draft_id)?,
-            StreamTopic::BackendUpdate { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
+            StreamTopic::BackendUpdate { .. } => {}
             _ => return Err(Error::Rpc(ErrorCode::NotFound)),
         }
     }
@@ -258,7 +271,10 @@ impl Listener {
         let metered = |s: &Sub| {
             matches!(
                 s.topic,
-                StreamTopic::UsageMicroCard | StreamTopic::BackendStatus
+                StreamTopic::UsageMicroCard
+                    | StreamTopic::BackendStatus
+                    | StreamTopic::QuotaWindows { .. }
+                    | StreamTopic::KeepAwake
             )
         };
         let watching = subs.0.iter().any(metered);
@@ -307,6 +323,27 @@ impl Listener {
 impl Sub {
     fn snapshot(&mut self, k: &Kernel, s: &Session) -> Result<Page> {
         let (rev, items) = match &self.topic {
+            StreamTopic::ModelSelection { session_id } => {
+                let id = session_id.clone();
+                (
+                    None,
+                    k.store
+                        .db
+                        .call(move |db| turns::selection::snapshot(db, &id))?,
+                )
+            }
+            StreamTopic::ServiceEvents => (
+                None,
+                k.store
+                    .db
+                    .call(|db| ServiceChangedEvent::all(db))?
+                    .into_iter()
+                    .map(|event| StreamPayload::ServiceChanged { event })
+                    .collect(),
+            ),
+            StreamTopic::KeepAwake | StreamTopic::QuotaWindows { .. } => {
+                (None, vec![w3_runtime::snapshot(k, &self.topic)?])
+            }
             StreamTopic::BrowserStatus { session_id } => {
                 let (rev, event) = k.browser_status(s, session_id)?;
                 (Some(rev), vec![StreamPayload::BrowserStatus { event }])

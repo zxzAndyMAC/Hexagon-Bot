@@ -70,22 +70,33 @@ fn local() -> Result<(AuthGate, Session), Box<dyn std::error::Error>> {
     let s = gate.accept(c, &proof)?;
     Ok((gate, s))
 }
-fn fixture(root: &Path) -> Result<AgentRef, Box<dyn std::error::Error>> {
+// Keep two independent cold launches in flight. Admission precedes all permits and deadlines.
+type ColdSlot = std::sync::MutexGuard<'static, ()>;
+fn fixture(root: &Path) -> Result<(ColdSlot, AgentRef), Box<dyn std::error::Error>> {
+    use std::sync::Mutex;
+    static SLOTS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+    let slot = SLOTS[0]
+        .try_lock()
+        .or_else(|_| SLOTS[1].lock())
+        .map_err(|_| "fixture admission")?;
     common::compile_agent(root, "codex")?;
-    Ok(inspect(
-        Agent::Codex,
-        root,
-        std::ffi::OsStr::new(""),
-        hex_daemon::ids::BackendId::fresh(),
-        1,
-        None,
-    )?
-    .selected()?)
+    Ok((
+        slot,
+        inspect(
+            Agent::Codex,
+            root,
+            std::ffi::OsStr::new(""),
+            hex_daemon::ids::BackendId::fresh(),
+            1,
+            None,
+        )?
+        .selected()?,
+    ))
 }
 #[test]
 fn managed_group_has_bounded_acp_separate_from_pty_and_idempotent_stop() -> Test {
     let dir = tempfile::tempdir()?;
-    let agent = fixture(dir.path())?;
+    let (_slot, agent) = fixture(dir.path())?;
     let (gate, s) = local()?;
     let host = Host::new(&gate, &s);
     let workspace = WorkspaceRef::bind(dir.path())?;
@@ -118,7 +129,7 @@ fn managed_group_has_bounded_acp_separate_from_pty_and_idempotent_stop() -> Test
 #[test]
 fn explicit_guide_requires_matching_purpose_and_private_tty() -> Test {
     let dir = tempfile::tempdir()?;
-    let agent = fixture(dir.path())?;
+    let (_slot, agent) = fixture(dir.path())?;
     let (gate, s) = local()?;
     let host = Host::new(&gate, &s);
     let permit = |op| gate.issue(&s, agent.id(), op, Duration::from_secs(2));
@@ -195,7 +206,7 @@ fn synthetic_secret_ref_is_revocable_and_cannot_cross_sessions() -> Test {
 fn timeout_and_kill_escalation_are_scoped_to_the_owned_group() -> Test {
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir()?;
-    let agent = fixture(dir.path())?;
+    let (_slot, agent) = fixture(dir.path())?;
     let (gate, s) = local()?;
     let host = Host::new(&gate, &s);
     let workspace = WorkspaceRef::bind(dir.path())?;
@@ -236,7 +247,7 @@ fn timeout_and_kill_escalation_are_scoped_to_the_owned_group() -> Test {
 #[test]
 fn detached_descendant_is_not_killed_or_reported_as_fully_cleaned() -> Test {
     let tmp = tempfile::tempdir()?;
-    let agent = fixture(tmp.path())?;
+    let (_slot, agent) = fixture(tmp.path())?;
     let (gate, s) = local()?;
     let mut run = Host::new(&gate, &s).start(
         &agent,
@@ -276,7 +287,7 @@ fn credentialed_start_consumes_a_live_agent_bound_grant_over_a_private_pipe() ->
         }
     }
     let dir = tempfile::tempdir()?;
-    let agent = fixture(dir.path())?;
+    let (_slot, agent) = fixture(dir.path())?;
     let workspace = WorkspaceRef::bind(dir.path())?;
     let (gate, s) = local()?;
     let host = Host::new(&gate, &s);

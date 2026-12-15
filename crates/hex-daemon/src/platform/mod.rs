@@ -35,4 +35,5 @@ pub type Permit = Authorized<Uuid, Op>;
 mod guide;
 pub use guide::*;
 mod secrets;
+pub(crate) mod w3_power;
 pub use secrets::*;

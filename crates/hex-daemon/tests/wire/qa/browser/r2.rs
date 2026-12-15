@@ -46,6 +46,7 @@ fn r2_cancel_opening() -> Test {
     let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
         return Ok(());
     };
+    let _slot = cold_browser_slot()?;
     let h = tempfile::tempdir()?;
     let d = installed(&h, &app)?;
     let data = h.path().canonicalize()?.join(".hexagon/v2");
@@ -502,6 +503,7 @@ fn r2_navigation() -> Test {
     let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
         return Ok(());
     };
+    let _slot = cold_browser_slot()?;
     let h = tempfile::tempdir()?;
     desktop(h.path())?.stop()?;
     // Fault just the fourth automatic capture's high-water write on

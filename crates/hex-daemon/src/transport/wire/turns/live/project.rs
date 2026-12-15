@@ -29,7 +29,7 @@ impl Lane {
     }
 }
 impl Host {
-    fn guard(&self, text: &str) -> Result<()> {
+    pub(super) fn guard(&self, text: &str) -> Result<()> {
         require(text.len() <= 65536 && !text.contains(['\0', '\x1b']))?;
         self.redactor.inspect(text).map_err(|_| Error::Denied)?;
         if !self.secret.is_empty()
@@ -125,6 +125,17 @@ impl Host {
         let counts = self.counts;
         let mut lane = self.lane.clone();
         lane.state = state.clone();
+        let submitted =
+            if (delta.is_some() || thinking.is_some()) && lane.active.sent_effort.is_none() {
+                lane.active.sent_effort = lane
+                    .state
+                    .active_slot_index()
+                    .and_then(|i| lane.effort(i))
+                    .map(str::to_owned);
+                lane.active.sent_effort.is_some()
+            } else {
+                false
+            };
         let retiring = effects
             .iter()
             .any(|e| matches!(e, Effect::PersistStartIntent { .. }));
@@ -140,6 +151,16 @@ impl Host {
             None => SwitchoverReason::ManualSwitch,
             _ => SwitchoverReason::BackendUnavailable,
         };
+        let terminal = matches!(event.map(|e| &e.payload), Some(agent::Payload::Terminal(_)))
+            && !late
+            && self.lane.draft.is_none();
+        let observed = terminal
+            .then(|| {
+                self.rt
+                    .providers
+                    .route(&self.lane.active.summary.backend_id)
+            })
+            .flatten();
         let notify = sample.is_some();
         let run = self.run.to_string();
         let grant = self.grant()?;
@@ -253,6 +274,10 @@ impl Host {
                 }
                 return Ok((lane, imported));
             }
+            if submitted {
+                a.save(db)?;
+                selection::refresh(db, a)?;
+            }
             if let Some(tool) = tool {
                 lane.observe_tool(db, tool)?;
                 return Ok((lane, imported));
@@ -308,6 +333,9 @@ impl Host {
             self.imported = imported;
         }
         self.completed |= completed;
+        if let Some(route) = observed {
+            route.observed(completed);
+        }
         if self.lane.active.summary.state == TurnState::PausedUnknownSideEffect {
             self.token.cancel()
         }

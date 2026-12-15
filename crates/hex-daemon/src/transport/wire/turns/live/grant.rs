@@ -1,5 +1,5 @@
 //! Bind a single transport to its reservation. No URL, prompt or credential
-//! participates in the persisted record. Each policy is immutable per boot.
+//! participates in the persisted record. The grant binds the committed service revision.
 use super::*;
 use rusqlite::{OptionalExtension, params};
 
@@ -65,6 +65,10 @@ impl Grant {
         require(
             route.backend_id.to_string() == t.backend_id.as_str() && route.model_id == t.model_id,
         )?;
+        self.providers
+            .route(&t.backend_id)
+            .ok_or(Error::Denied)?
+            .verify_service(db, &t.model_id, lane.draft.is_some())?;
         let fingerprint = json(&(
             &self.request,
             &self.run,
@@ -77,7 +81,7 @@ impl Grant {
             slot,
             &t.backend_id,
             &t.model_id,
-            route.pool_id.as_str(),
+            (route.pool_id.as_str(), lane.effort(slot)),
             scope,
             generation,
             prior,
