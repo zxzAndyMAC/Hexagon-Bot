@@ -144,7 +144,8 @@ fn renderer_command(command: &CommandRequest) -> Result<()> {
         | C::ResolveNeedsYou { .. }
         | C::ReviewProposedPlan { .. }
         | C::RevertTurnCheckpoint { .. }
-        | C::CompactSessionContext { .. } => Err(ProtocolError::new(
+        | C::CompactSessionContext { .. }
+        | C::WriteWorkspaceFile { .. } => Err(ProtocolError::new(
             ErrorCode::Unsupported,
             "Wave 3 command is not yet supported by this host build",
         )),
@@ -215,7 +216,9 @@ impl Lane {
                 | Q::ListConnectors
                 | Q::ListLookAroundSuggestions { .. }
                 | Q::ListNeedsYou { .. }
-                | Q::GetTurnDiff { .. } => {
+                | Q::GetTurnDiff { .. }
+                | Q::ListWorkspaceFiles { .. }
+                | Q::ReadWorkspaceFile { .. } => {
                     return Err(ProtocolError::new(
                         ErrorCode::Unsupported,
                         "Wave 3 query is not yet supported by this host build",

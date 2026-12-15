@@ -412,6 +412,7 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
             mentions,
             override_backend_id,
             override_model_id,
+            reply_to: _,
         } => {
             valid(!text.trim().is_empty() && text.len() <= 16384)?;
             let mut s = SessionSummary::get(db, &session_id)?;
@@ -436,6 +437,7 @@ fn apply(db: &Connection, lanes: &mut Lanes, c: C, providers: &Providers) -> Res
                     text: text.clone(),
                     attachments,
                     mentions,
+                    reply_to: None,
                 },
             )?;
             let mut dispatched_turn_ids = vec![];

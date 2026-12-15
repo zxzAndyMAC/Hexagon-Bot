@@ -44,15 +44,16 @@ use crate::scm_github::{
 };
 use crate::session::{
     CanonicalSessionSnapshot, ContextUsage, MessageAttachment, MidTurnSwitchPolicy,
-    ProposedPlanCard, SessionSummary, SessionTarget, StreamDeltaEvent, TurnDiffSnapshot,
-    WorkspaceScope,
+    ProposedPlanCard, ReplyReference, SessionSummary, SessionTarget, StreamDeltaEvent,
+    TurnDiffSnapshot, WorkspaceScope,
 };
 use crate::upgrade_recovery::{
     RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot, UpgradeStatusSnapshot,
 };
 use crate::workspace_ops::{
     ConnectorAuthPlan, ConnectorKind, ConnectorView, LookAroundSuggestion, NeedsYouDecision,
-    NeedsYouEntry, NeedsYouResolutionReceipt, ProjectEntry,
+    NeedsYouEntry, NeedsYouResolutionReceipt, ProjectEntry, WorkspaceFileContent,
+    WorkspaceFileEntry, WorkspaceFileWriteResult,
 };
 
 /// Read-only `Query` channel requests across Views 1-4.
@@ -193,6 +194,28 @@ pub enum QueryRequest {
         session_id: SessionId,
         turn_id: Option<TurnId>,
     },
+
+    // Wave 3 D29-8: Built-in workspace IDE safe file read/list RPCs
+    /// Lists entries inside a bound workspace root.
+    ///
+    /// Security & containment contract: `rel_dir` MUST NOT be an absolute path, MUST NOT
+    /// contain `..` traversal segments, and MUST NOT escape the bound workspace root;
+    /// `hex-daemon` enforces `scope_id` validation and live symlink isolation.
+    ListWorkspaceFiles {
+        scope_id: WorkspaceScopeId,
+        rel_dir: Option<String>,
+        max_entries: Option<u32>,
+    },
+    /// Reads a bounded UTF-8 file inside a bound workspace root.
+    ///
+    /// Security & containment contract: `rel_path` MUST NOT be an absolute path, MUST NOT
+    /// contain `..` traversal segments, and MUST NOT escape the bound workspace root;
+    /// `hex-daemon` enforces `scope_id` validation and live symlink isolation.
+    ReadWorkspaceFile {
+        scope_id: WorkspaceScopeId,
+        rel_path: String,
+        max_bytes: Option<u32>,
+    },
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -330,6 +353,13 @@ pub enum QueryResponse {
     TurnDiff {
         diff: TurnDiffSnapshot,
     },
+    WorkspaceFiles {
+        scope_id: WorkspaceScopeId,
+        entries: Vec<WorkspaceFileEntry>,
+    },
+    WorkspaceFileContent {
+        file: WorkspaceFileContent,
+    },
 }
 
 /// State-mutating `Command` channel requests across Views 1-4.
@@ -376,6 +406,8 @@ pub enum CommandRequest {
         mentions: Vec<BotId>,
         override_backend_id: Option<BackendId>,
         override_model_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<ReplyReference>,
     },
     CancelTurn {
         session_id: SessionId,
@@ -750,6 +782,19 @@ pub enum CommandRequest {
     CompactSessionContext {
         session_id: SessionId,
     },
+
+    // Wave 3 D29-8: Built-in workspace IDE safe file write RPC
+    /// Writes UTF-8 content to a file inside a bound workspace root with optional SHA-256 CAS guard.
+    ///
+    /// Security & containment contract: `rel_path` MUST NOT be an absolute path, MUST NOT
+    /// contain `..` traversal segments, and MUST NOT escape the bound workspace root;
+    /// `hex-daemon` enforces `scope_id` validation and live symlink isolation.
+    WriteWorkspaceFile {
+        scope_id: WorkspaceScopeId,
+        rel_path: String,
+        content_utf8: String,
+        expected_sha256: Option<Sha256Hex>,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -1016,6 +1061,9 @@ pub enum CommandResponse {
         before: ContextUsage,
         after: ContextUsage,
         compacted_at_ms: SafeU64,
+    },
+    WorkspaceFileWritten {
+        result: WorkspaceFileWriteResult,
     },
 }
 

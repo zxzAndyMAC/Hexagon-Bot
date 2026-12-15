@@ -12,7 +12,7 @@ use specta::Type;
 
 use crate::primitives::{
     ApprovalReceiptId, BotId, CommandId, ConnectorId, LookAroundSuggestionId, NeedsYouEntryId,
-    ProjectId, SafeU64, SessionId, TurnId, WorkspaceScopeId,
+    ProjectId, SafeU64, SessionId, Sha256Hex, TurnId, WorkspaceScopeId,
 };
 use crate::scm_github::HookApprovalRequestSummary;
 use crate::session::WorkspaceScope;
@@ -194,4 +194,48 @@ pub struct NeedsYouResolutionReceipt {
     pub item_id: NeedsYouEntryId,
     pub host_approval_receipt_id: Option<ApprovalReceiptId>,
     pub resolved_at_ms: SafeU64,
+}
+
+/// Single directory entry returned by `QueryRequest::ListWorkspaceFiles` (D29-8).
+///
+/// Security & containment contract:
+/// - `rel_path` MUST be relative to the bound workspace root; absolute paths, `..` path
+///   traversal segments, and escapes outside the bound workspace root are strictly forbidden.
+/// - `hex-daemon` enforces `scope_id` authorization and live symlink isolation on every request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WorkspaceFileEntry {
+    pub rel_path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<SafeU64>,
+    pub git_status: Option<String>,
+}
+
+/// Bounded UTF-8 file payload returned by `QueryRequest::ReadWorkspaceFile` (D29-8).
+///
+/// Security & containment contract:
+/// - `rel_path` MUST be relative to the bound workspace root; absolute paths, `..` path
+///   traversal segments, and escapes outside the bound workspace root are strictly forbidden.
+/// - `hex-daemon` enforces `scope_id` authorization and live symlink isolation on every read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WorkspaceFileContent {
+    pub rel_path: String,
+    pub content_utf8: String,
+    pub sha256: Sha256Hex,
+    pub size_bytes: SafeU64,
+    pub truncated: bool,
+}
+
+/// Write receipt returned by `CommandRequest::WriteWorkspaceFile` (D29-8).
+///
+/// Security & containment contract:
+/// - `rel_path` MUST be relative to the bound workspace root; absolute paths, `..` path
+///   traversal segments, and escapes outside the bound workspace root are strictly forbidden.
+/// - `hex-daemon` enforces `scope_id` authorization, optimistic concurrency via
+///   `expected_sha256`, and live symlink isolation on every write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WorkspaceFileWriteResult {
+    pub rel_path: String,
+    pub sha256: Sha256Hex,
+    pub bytes_written: SafeU64,
 }

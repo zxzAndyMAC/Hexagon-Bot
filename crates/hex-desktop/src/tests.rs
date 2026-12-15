@@ -1539,6 +1539,7 @@ async fn load_session_checks_every_entry_and_nested_trace() -> Test {
                     text: String::new(),
                     attachments: vec![],
                     mentions: vec![],
+                    reply_to: None,
                 },
             },
             TimelineEntry {
