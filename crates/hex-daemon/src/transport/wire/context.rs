@@ -45,7 +45,9 @@ pub(super) fn activate(db: &Connection) -> Result<()> {
         CREATE TEMP TABLE IF NOT EXISTS context_tools(
         backend TEXT PRIMARY KEY, tokens INTEGER NOT NULL);
         CREATE TEMP TABLE IF NOT EXISTS context_mcp(
-        session TEXT NOT NULL,bot TEXT NOT NULL,tokens INTEGER NOT NULL,PRIMARY KEY(session,bot));",
+        session TEXT NOT NULL,bot TEXT NOT NULL,tokens INTEGER NOT NULL,PRIMARY KEY(session,bot));
+        CREATE TEMP TABLE IF NOT EXISTS context_instructions(
+        session TEXT PRIMARY KEY, tokens INTEGER NOT NULL);",
     )?;
     Ok(())
 }
@@ -211,6 +213,69 @@ enum Pressure {
     Overflow,
 }
 
+pub(super) fn copy_temp_meters(
+    db: &Connection,
+    source: &SessionId,
+    target: &SessionId,
+) -> Result<()> {
+    if db.table_exists(Some("temp"), "context_instructions")? {
+        db.execute(
+            "INSERT OR REPLACE INTO temp.context_instructions(session, tokens)
+             SELECT ?, tokens FROM temp.context_instructions WHERE session=?",
+            params![target.as_str(), source.as_str()],
+        )?;
+    }
+    if db.table_exists(Some("temp"), "context_mcp")? {
+        db.execute(
+            "INSERT OR REPLACE INTO temp.context_mcp(session, bot, tokens)
+             SELECT ?, bot, tokens FROM temp.context_mcp WHERE session=?",
+            params![target.as_str(), source.as_str()],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn refresh_instructions(
+    k: &Kernel,
+    peer: &Session,
+    id: &SessionId,
+) -> Result<Option<String>> {
+    let (tokens, prompt) = workspace_policy::load_session_instructions(k, peer, id)?;
+    let sid = id.clone();
+    k.store.db.write(move |db| {
+        if db.table_exists(Some("temp"), "context_instructions")? {
+            if tokens == 0 {
+                db.execute(
+                    "DELETE FROM temp.context_instructions WHERE session=?",
+                    [sid.as_str()],
+                )?;
+            } else {
+                db.execute(
+                    "INSERT OR REPLACE INTO temp.context_instructions VALUES(?,?)",
+                    params![sid.as_str(), tokens as i64],
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(prompt)
+}
+
+fn instruction_tokens(db: &Connection, id: &SessionId) -> Result<u64> {
+    if !db.table_exists(Some("temp"), "context_instructions")? {
+        return Ok(0);
+    }
+    Ok(db
+        .query_row(
+            "SELECT tokens FROM temp.context_instructions WHERE session=?",
+            [id.as_str()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0))
+}
+
 fn mcp_tokens(db: &Connection, id: &SessionId, bot: &BotId) -> Result<u64> {
     Ok(db
         .query_row(
@@ -239,9 +304,11 @@ fn meter(
     .map_err(|_| Error::Invalid)?;
     let identity = turns::handoff::context(db, s, b)?;
     let instruction = turns::handoff::instruction(db, s)?;
+    let ws_instruction_tokens = instruction_tokens(db, &s.session_id)?;
     let segments = ContextSegments {
         system_rules: u64::from(b.soul.estimated_tokens)
             + instruction.len().div_ceil(4) as u64
+            + ws_instruction_tokens
             + u64::from(l.tools),
         mcp_schemas: mcp_tokens(db, &s.session_id, &b.bot_id)?,
         memory: identity
@@ -373,18 +440,18 @@ pub(super) fn check_rendered(
     Ok(())
 }
 
-pub(super) fn admit(
+pub(super) fn admit_at(
     db: &Connection,
     s: &SessionSummary,
     b: &Bot,
     slot: &FallbackSlot,
     goal: &str,
-    turn: &TurnId,
+    (turn, user_seq): (&TurnId, SafeU64),
     items: &[hex_agent::Attachment],
 ) -> Result<String> {
     writable(db, &s.session_id)?;
     require(!s.archived)?;
-    routing::admit(db, s, &b.bot_id)?;
+    routing::admit_at(db, s, &b.bot_id, user_seq)?;
     let l = limits(db, &slot.backend_id, &slot.model_id)?;
     let media = attachment_tokens(items);
     if media != 0 {
@@ -400,7 +467,7 @@ pub(super) fn admit(
     }
     // The current goal is sent verbatim and already occupies the final row
     // (a user message or a relay). Only its committed prefix can shrink.
-    let through = s.last_seq.get().saturating_sub(1);
+    let through = user_seq.get().saturating_sub(1);
     let mut t = compact::read(db, s, &b.bot_id, through, false)?;
     let pressure = |t: &compact::Transcript| {
         meter(db, s, b, &l, t.conversation(Some(goal)), media).map(|(_, status)| status)

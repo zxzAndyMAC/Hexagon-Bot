@@ -13,7 +13,8 @@ use std::{
 pub(in crate::transport::wire) mod admission;
 pub(super) mod approval;
 mod driver;
-mod input;
+pub(in crate::transport::wire) mod input;
+pub(in crate::transport::wire) mod ops;
 mod relay;
 pub(super) mod spend;
 mod start;
@@ -108,7 +109,12 @@ impl Engine {
                             let cmd = *cmd;
                             // Acquire outside the SQLite actor. A checkout mutation
                             // may itself be waiting on a read from that actor.
-                            let _admission = if matches!(cmd, C::SendMessage { .. }) {
+                            let _admission = if matches!(
+                                cmd,
+                                C::SendMessage { .. }
+                                    | C::EditAndRegenerate { .. }
+                                    | C::RetryLastTurn { .. }
+                            ) {
                                 let Ok(guard) = store.scm.admission.try_read() else {
                                     let _ = response.send(Err(Error::Denied));
                                     continue;
@@ -297,6 +303,12 @@ pub(super) fn active(db: &Connection, id: &SessionId) -> Result<Vec<TurnSummary>
         .into_iter()
         .filter(|a| &a.session_id == id)
         .map(|a| a.summary)
+        .collect())
+}
+pub(super) fn active_all(db: &Connection) -> Result<Vec<(SessionId, TurnSummary)>> {
+    Ok(Active::all(db)?
+        .into_iter()
+        .map(|a| (a.session_id, a.summary))
         .collect())
 }
 // Only a paused native observation may close a live turn this way.
@@ -534,6 +546,12 @@ fn apply(
     match c {
         C::SendMessage { .. } => {
             input::dispatch(db, lanes, c, providers, *data.ok_or(Error::Denied)?)
+        }
+        C::EditAndRegenerate { .. } => {
+            ops::dispatch_edit_and_regenerate(db, lanes, c, providers, *data.ok_or(Error::Denied)?)
+        }
+        C::RetryLastTurn { .. } => {
+            ops::dispatch_retry_last_turn(db, lanes, c, providers, *data.ok_or(Error::Denied)?)
         }
         C::CancelTurn {
             session_id,

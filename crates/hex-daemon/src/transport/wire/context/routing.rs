@@ -40,9 +40,14 @@ pub(super) struct GroupDelivery {
 }
 record!(GroupDelivery, String, id);
 
-pub(super) fn admit(db: &Connection, s: &SessionSummary, bot: &BotId) -> Result<()> {
+pub(super) fn admit_at(
+    db: &Connection,
+    s: &SessionSummary,
+    bot: &BotId,
+    seq: SafeU64,
+) -> Result<()> {
     if matches!(&s.target, SessionTarget::GroupChat { .. }) {
-        let id = format!("{}/{}", s.session_id, s.last_seq.get());
+        let id = format!("{}/{}", s.session_id, seq.get());
         match GroupDelivery::find(db, &id)? {
             Some(d) => require(d.bots.contains(bot))?,
             // A relay starts at the committed assistant entry inside the dispatch savepoint.
@@ -54,6 +59,29 @@ pub(super) fn admit(db: &Connection, s: &SessionSummary, bot: &BotId) -> Result<
         }
     }
     Ok(())
+}
+
+pub(in crate::transport::wire) fn copy_delivery(
+    db: &Connection,
+    from: &SessionId,
+    to: &SessionId,
+    seq: SafeU64,
+) -> Result<()> {
+    let key = format!("{from}/{}", seq.get());
+    if let Some(mut d) = GroupDelivery::find(db, &key)? {
+        d.id = format!("{to}/{}", seq.get());
+        d.save(db)?;
+    }
+    Ok(())
+}
+
+pub(in crate::transport::wire) fn delivered_bots(
+    db: &Connection,
+    session_id: &SessionId,
+    seq: SafeU64,
+) -> Result<Option<Vec<BotId>>> {
+    let key = format!("{session_id}/{}", seq.get());
+    Ok(GroupDelivery::find(db, &key)?.map(|d| d.bots))
 }
 
 fn ids(bots: &[BotId]) -> Result<Vec<core::BotId>> {
@@ -258,17 +286,28 @@ pub(in crate::transport::wire) fn route(
     reply: Option<&ReplyTarget>,
     advice: Option<&Advice>,
 ) -> Result<Route> {
-    require(!s.archived && advice.is_none_or(|a| a.session == *s))?;
-    let (route, group) = decide(db, &s.target, mentions, reply, advice)?;
+    route_with_source(db, s, s, mentions, reply, advice)
+}
+
+pub(in crate::transport::wire) fn route_with_source(
+    db: &Connection,
+    source: &SessionSummary,
+    target: &SessionSummary,
+    mentions: &[BotId],
+    reply: Option<&ReplyTarget>,
+    advice: Option<&Advice>,
+) -> Result<Route> {
+    require(!source.archived && !target.archived && advice.is_none_or(|a| a.session == *source))?;
+    let (route, group) = decide(db, &target.target, mentions, reply, advice)?;
     if let Some((group, wave)) = group {
-        let seq = s.last_seq.checked_add(1).ok_or(Error::Invalid)?;
+        let seq = target.last_seq.checked_add(1).ok_or(Error::Invalid)?;
         GroupDelivery {
-            id: format!("{}/{}", s.session_id, seq.get()),
+            id: format!("{}/{}", target.session_id, seq.get()),
             bots: route.bots.clone(),
         }
         .save(db)?;
         RoutingWave {
-            session: s.session_id.clone(),
+            session: target.session_id.clone(),
             group,
             wave: wave.to_string(),
             hops: 0,

@@ -3514,3 +3514,11 @@ mod p2_b;
 mod p2_c;
 #[path = "wire/p2_d.rs"]
 mod p2_d;
+#[path = "wire/w32b1_group_tasks.rs"]
+mod w32b1_group_tasks;
+#[path = "wire/w32b1_r2_regressions.rs"]
+mod w32b1_r2_regressions;
+#[path = "wire/w32b1_search_ops.rs"]
+mod w32b1_search_ops;
+#[path = "wire/w32b1_workspace_policy.rs"]
+mod w32b1_workspace_policy;

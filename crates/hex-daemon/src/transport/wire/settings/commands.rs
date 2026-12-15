@@ -143,6 +143,7 @@ fn metadata(
 ) -> Result<A> {
     context::writable(db, &id)?;
     let mut summary = SessionSummary::get(db, &id)?;
+    let title_changed = title.is_some();
     if let Some(title) = title {
         valid(
             title.len() <= 256 && !title.trim().is_empty() && !title.chars().any(char::is_control),
@@ -161,6 +162,9 @@ fn metadata(
         summary.archived = archived;
     }
     sessions::persist(db, &mut summary)?;
+    if title_changed {
+        history_search::upsert_title(db, &summary)?;
+    }
     sessions::project_labels(db, std::slice::from_mut(&mut summary))?;
     Ok(A::SessionMetaUpdated { summary })
 }

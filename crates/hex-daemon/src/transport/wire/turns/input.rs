@@ -10,11 +10,13 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct InputData {
-    admission: Option<String>,
-    pub advice: Option<context::routing::Advice>,
-    pub bots: Vec<Bot>,
-    pub scope: Option<WorkspaceScopeId>,
-    pub resources: Arc<Resources>,
+    pub(super) admission: Option<String>,
+    pub(super) advice: Option<context::routing::Advice>,
+    pub(super) bots: Vec<Bot>,
+    pub(super) scope: Option<WorkspaceScopeId>,
+    pub(super) resources: Arc<Resources>,
+    pub(super) redeemed_attachments: Vec<MessageAttachment>,
+    pub(super) digest: Option<String>,
 }
 
 #[derive(Default)]
@@ -22,6 +24,7 @@ pub(super) struct Resources {
     pub host: Option<Arc<context::TurnHost>>,
     pub root: Option<Root>,
     pub items: Vec<Attachment>,
+    pub workspace_instructions: Option<String>,
     images: usize,
 }
 
@@ -33,7 +36,12 @@ pub(super) struct Root {
 }
 
 impl Root {
-    fn load(k: &Kernel, s: &Session, id: &SessionId, scope: &WorkspaceScopeId) -> Result<Self> {
+    pub(super) fn load(
+        k: &Kernel,
+        s: &Session,
+        id: &SessionId,
+        scope: &WorkspaceScopeId,
+    ) -> Result<Self> {
         let owner = k.owner(s, Some(id.clone()), Some(scope.clone()))?;
         let mut paths = k.skill_paths(&owner)?;
         require(paths.len() == 1)?;
@@ -164,6 +172,7 @@ fn submit(k: &Kernel, s: &Session, mut c: C, admission: Option<String>) -> Resul
         std::mem::take(attachment_tokens),
     )?;
     context::refresh_mcp(k, s, session_id)?;
+    resources.workspace_instructions = context::refresh_instructions(k, s, session_id)?;
     let advice = context::routing::prepare(k, &c)?;
     let C::SendMessage {
         session_id,
@@ -195,6 +204,8 @@ fn submit(k: &Kernel, s: &Session, mut c: C, admission: Option<String>) -> Resul
             bots,
             scope,
             resources: Arc::new(resources),
+            redeemed_attachments: Vec::new(),
+            digest: None,
         })),
     )
 }
@@ -206,7 +217,78 @@ struct Manifest {
 }
 
 impl Resources {
-    fn redeem(
+    pub(super) fn push_staged_asset(
+        &mut self,
+        asset: &MessageAttachment,
+        bytes: Vec<u8>,
+        ws_shield: &hex_core::PrivacyShield,
+        (total, text): (&mut u64, &mut usize),
+    ) -> Result<()> {
+        let MessageAttachment::StagedAsset {
+            asset_kind,
+            display_name,
+            byte_len,
+            ..
+        } = asset
+        else {
+            return Err(Error::Invalid);
+        };
+        valid(json(asset)?.len() < 1024)?;
+        *total += byte_len.get().max(bytes.len() as u64);
+        valid(*total <= 20 * 1024 * 1024)?;
+        if *asset_kind != AttachmentKind::Image {
+            if matches!(ws_shield.state(), hex_core::HexignoreState::Error { .. }) {
+                return Err(Error::Denied);
+            }
+            *text += bytes.len();
+            valid(*text <= 32768)?;
+        }
+        self.items.push(match asset_kind {
+            AttachmentKind::Image => {
+                self.images += 1;
+                valid(self.images <= 10)?;
+                Attachment::Image {
+                    mime: "image/png".into(),
+                    bytes,
+                }
+            }
+            AttachmentKind::Document => {
+                if !ws_shield.evaluate(display_name, false).is_allowed() {
+                    return Err(Error::Denied);
+                }
+                let doc =
+                    String::from_utf8(bytes).map_err(|_| Error::Rpc(ErrorCode::Unsupported))?;
+                valid(
+                    !doc.trim().is_empty()
+                        && !doc
+                            .chars()
+                            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
+                )?;
+                core::SecretRedactor::new()
+                    .inspect(&doc)
+                    .map_err(|_| Error::Denied)?;
+                Attachment::Text(doc)
+            }
+            AttachmentKind::Folder => {
+                let m: Manifest = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+                let mut entries = Vec::with_capacity(m.tree.len());
+                for raw in m.tree {
+                    let is_dir = raw.ends_with('/');
+                    let trimmed = raw.trim_end_matches('/');
+                    if ws_shield.evaluate(trimmed, is_dir).is_allowed() {
+                        entries.push(trimmed.to_owned());
+                    }
+                }
+                Attachment::Folder {
+                    entries,
+                    truncated: m.folder_truncated,
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) fn redeem(
         &mut self,
         k: &Kernel,
         s: &Session,
@@ -222,61 +304,17 @@ impl Resources {
                     .len()
                     == tokens.len(),
         )?;
+        let ws_shield = if tokens.is_empty() {
+            hex_core::PrivacyShield::absent()
+        } else {
+            workspace_policy::shield_for_session(k, s, id)?
+        };
         let owner = k.media_owner(s)?;
         let mut total = 0;
         let mut text = 0;
         for token in tokens {
             let (asset, bytes) = k.assets.consume_for_delivery(owner, id, &token)?;
-            let MessageAttachment::StagedAsset {
-                asset_kind,
-                byte_len,
-                ..
-            } = &asset
-            else {
-                return Err(Error::Invalid);
-            };
-            valid(json(&asset)?.len() < 1024)?;
-            total += byte_len.get().max(bytes.len() as u64);
-            valid(total <= 20 * 1024 * 1024)?;
-            if *asset_kind != AttachmentKind::Image {
-                text += bytes.len();
-                valid(text <= 32768)?;
-            }
-            self.items.push(match asset_kind {
-                AttachmentKind::Image => {
-                    self.images += 1;
-                    valid(self.images <= 10)?;
-                    Attachment::Image {
-                        mime: "image/png".into(),
-                        bytes,
-                    }
-                }
-                AttachmentKind::Document => {
-                    let doc =
-                        String::from_utf8(bytes).map_err(|_| Error::Rpc(ErrorCode::Unsupported))?;
-                    valid(
-                        !doc.trim().is_empty()
-                            && !doc
-                                .chars()
-                                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
-                    )?;
-                    core::SecretRedactor::new()
-                        .inspect(&doc)
-                        .map_err(|_| Error::Denied)?;
-                    Attachment::Text(doc)
-                }
-                AttachmentKind::Folder => {
-                    let m: Manifest = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-                    Attachment::Folder {
-                        entries: m
-                            .tree
-                            .into_iter()
-                            .map(|p| p.trim_end_matches('/').into())
-                            .collect(),
-                        truncated: m.folder_truncated,
-                    }
-                }
-            });
+            self.push_staged_asset(&asset, bytes, &ws_shield, (&mut total, &mut text))?;
             refs.push(asset);
         }
         Ok(())

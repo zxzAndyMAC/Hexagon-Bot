@@ -397,6 +397,13 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "wire_imports_v1",
         "live_starts",
         "live_grants",
+        "group_tasks",
+        "group_task_comments",
+        "session_history_docs",
+        "session_history_fts",
+        "history_search_meta",
+        "session_forks",
+        "session_turn_retries",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);

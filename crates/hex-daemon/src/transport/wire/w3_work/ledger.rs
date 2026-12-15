@@ -248,9 +248,13 @@ impl TurnCheckpointLedger {
             edits: vec![],
             locks: vec![],
         };
+        let shield = batch.root.shield()?;
+        if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
+            return Err(Error::Denied);
+        }
         let mut names = std::collections::HashSet::new();
         for e in edits {
-            files::validate(&e.path, &e.after)?;
+            files::check_write_path(&shield, &e.path, &e.after)?;
             valid(
                 names.insert(e.path.to_lowercase()) && sha(&e.after) == e.post && e.pre != e.post,
             )?;

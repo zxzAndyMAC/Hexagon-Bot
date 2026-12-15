@@ -45,6 +45,9 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
         settings::init(db)?;
         streams::init(db)?;
         browser::init(db)?;
+        group_tasks::init(db)?;
+        history_search::init(db)?;
+        session_ops::init(db)?;
         turns::prepare(db)?;
         compose::validate(db)?;
         // Compile the actual upsert (including uniqueness and trigger
@@ -320,9 +323,13 @@ impl Kernel {
 }
 mod browser;
 pub(super) mod context;
+mod group_tasks;
+mod history_search;
 mod media;
 mod resources;
+mod session_ops;
 mod settings;
+mod workspace_policy;
 mod worktrees;
 pub use resources::{HostServices, HumanReview};
 mod recovery;
@@ -487,6 +494,7 @@ impl Kernel {
             Q::ListSessions { .. } | Q::LoadSession { .. } => {
                 if let Q::LoadSession { session_id, .. } = &q {
                     context::refresh_mcp(self, s, session_id)?;
+                    context::refresh_instructions(self, s, session_id)?;
                 }
                 let mut result = self.store.db.call(move |db| notes::query(db, q))?;
                 let runs = self.cua.global(self.epoch)?.1.active_runs;
@@ -511,11 +519,10 @@ impl Kernel {
             Q::ReadAttachmentPreview { .. } | Q::ReadAvatar { .. } | Q::GetAppSettings => {
                 settings::query(self, s, q)
             }
-            Q::ListGroupTasks { .. }
-            | Q::GetGroupTask { .. }
-            | Q::SearchHistory { .. }
-            | Q::ExportSessionMarkdown { .. }
-            | Q::GetWorkspaceContextPolicy { .. } => Err(Error::Rpc(ErrorCode::Unsupported)),
+            Q::ListGroupTasks { .. } | Q::GetGroupTask { .. } => group_tasks::query(self, s, q),
+            Q::SearchHistory { .. } => history_search::query(self, s, q),
+            Q::ExportSessionMarkdown { .. } => session_ops::query(self, s, q),
+            Q::GetWorkspaceContextPolicy { .. } => workspace_policy::query(self, s, q),
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
@@ -524,11 +531,11 @@ impl Kernel {
             C::CreateGroupTask { .. }
             | C::UpdateGroupTask { .. }
             | C::AddGroupTaskComment { .. }
-            | C::DeleteGroupTask { .. }
-            | C::ForkSession { .. }
+            | C::DeleteGroupTask { .. } => return group_tasks::command(self, s, c),
+            C::ForkSession { .. }
             | C::EditAndRegenerate { .. }
             | C::RetryLastTurn { .. }
-            | C::DeleteSession { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
+            | C::DeleteSession { .. } => return session_ops::command(self, s, c),
             C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }

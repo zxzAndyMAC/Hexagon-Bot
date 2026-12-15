@@ -56,9 +56,6 @@ impl Streams {
         topic: StreamTopic,
         since: Option<SafeU64>,
     ) -> Result<()> {
-        if matches!(topic, StreamTopic::GroupTasks { .. }) {
-            return Err(Error::Rpc(ErrorCode::Unsupported));
-        }
         if let StreamTopic::BackendUpdate { plan_id } = &topic {
             w3_runtime::update_plan(k, s, plan_id)?;
         }
@@ -208,7 +205,11 @@ fn read_log(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<Page
             }
             StreamTopic::ComposeDraft { draft_id } => compose::exists(db, &draft_id)?,
             StreamTopic::BackendUpdate { .. } => {}
-            StreamTopic::GroupTasks { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
+            StreamTopic::GroupTasks { group_id } => {
+                if let Some(gid) = group_id {
+                    Group::get(db, &gid)?;
+                }
+            }
             _ => return Err(Error::Rpc(ErrorCode::NotFound)),
         }
     }
