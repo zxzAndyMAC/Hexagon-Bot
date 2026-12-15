@@ -40,7 +40,8 @@ impl Workers {
             } => (session_id, None, bot_id, backend_id, model_id),
             _ => return Ok(false),
         };
-        for (id, (control, _)) in &self.0 {
+        for (id, entry) in &self.entries {
+            let control = &entry.control;
             if turn_id.is_some_and(|v| v != id) {
                 continue;
             }

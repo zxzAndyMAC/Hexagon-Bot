@@ -15,10 +15,18 @@ impl Host {
         let count = safe(self.counts.output.unwrap_or(0))?;
         let active = safe(self.meter.metrics().active_generation_ms)?;
         let rate = self.meter.metrics().live_tok_s.unwrap_or(0.);
+        let counts = self.counts;
+        let cache_meta = self
+            .has_exact_usage
+            .then(|| self.cache_meta.clone())
+            .flatten();
         let actual = self.actual;
         self.lane = self.rt.store.db.write(move |db| {
             grant.advance(db, &lane, "draining", "completed")?;
             spend::settle(db, &grant.request, actual)?;
+            if let Some(meta) = cache_meta {
+                context::cache::record_cache_telemetry(db, &lane.active.session_id, &meta, counts)?;
+            }
             finish(
                 db,
                 &mut lane,

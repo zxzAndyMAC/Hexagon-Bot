@@ -15,7 +15,7 @@ pub(super) fn tool_tokens(body: &Value) -> Test<u32> {
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(names, ["count", "ask_user", "request_approval"]);
+    assert_eq!(names, ["ask_user", "count", "request_approval"]);
     Ok((body.to_string().len() - bare.to_string().len()).div_ceil(4) as u32)
 }
 
@@ -65,14 +65,9 @@ fn system_segment_includes_the_actual_chat_declarations_once() -> Test {
     let id = live::configure(&mut c, &[route])?;
     let usage = c.load(&id)?.context_usage.ok_or("usage")?;
     let body = measured(&mut c, &d, &server)?;
-    let prompt: Value =
-        serde_json::from_str(body["messages"][0]["content"].as_str().ok_or("prompt")?)?;
-    let rules = prompt["soul"].as_str().ok_or("soul")?.len().div_ceil(4)
-        + prompt["constraints"][0]
-            .as_str()
-            .ok_or("permission")?
-            .len()
-            .div_ceil(4);
+    let system_text = body["messages"][0]["content"].as_str().ok_or("prompt")?;
+    let (permission, soul) = system_text.split_once("\n\n").ok_or("system")?;
+    let rules = soul.len().div_ceil(4) + permission.len().div_ceil(4);
     let system = rules as u64 + u64::from(tool_tokens(&body)?);
     let parts = usage.breakdown.ok_or("segments")?;
     assert_eq!(parts.system_rules.get(), system);
@@ -212,8 +207,21 @@ fn first_answered_question_seeds_a_clean_child_after_restart() -> Test {
 
 pub(super) fn chat_limit(body: &Value) -> Test<u32> {
     assert_eq!(body["max_tokens"], 2048);
-    let prompt = body["messages"][0]["content"].as_str().ok_or("prompt")?;
-    Ok(2048 + prompt.len().div_ceil(4) as u32 + tool_tokens(body)?)
+    let messages = body["messages"].as_array().ok_or("messages")?;
+    let mut prompt_tokens = 0u32;
+    for (idx, msg) in messages.iter().enumerate() {
+        let content = msg["content"].as_str().ok_or("prompt")?;
+        if idx == 0 && messages.len() > 1 {
+            if let Some((a, b)) = content.split_once("\n\n") {
+                prompt_tokens += (a.len().div_ceil(4) + b.len().div_ceil(4)) as u32;
+            } else {
+                prompt_tokens += content.len().div_ceil(4) as u32;
+            }
+        } else {
+            prompt_tokens += (content.len() + 6).div_ceil(4) as u32;
+        }
+    }
+    Ok(2048 + prompt_tokens + tool_tokens(body)?)
 }
 
 #[test]

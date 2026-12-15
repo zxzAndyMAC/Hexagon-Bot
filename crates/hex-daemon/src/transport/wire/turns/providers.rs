@@ -405,6 +405,13 @@ impl Route {
             None
         }
     }
+    pub(in crate::transport::wire) fn cache_key_endpoint(&self) -> Option<&str> {
+        match &self.binding {
+            Binding::Service(v, _, Some(_), _) => Some(v.endpoint_display.as_str()),
+            Binding::Https(url, _, _) => Some(url.as_str()),
+            Binding::Service(_, _, None, _) | Binding::Loopback(..) | Binding::Native(..) => None,
+        }
+    }
 }
 impl Providers {
     pub(super) fn allow_count(&self, backend: &BackendId) -> Result<()> {

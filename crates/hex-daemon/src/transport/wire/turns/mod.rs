@@ -28,6 +28,13 @@ pub(in crate::transport::wire) mod handoff;
 // The speed meter resolves milliseconds. Separate dispatch, the committed
 // tool result and visible generation by one real clock tick each.
 const TICK: Duration = Duration::from_millis(1);
+pub(super) type WorkerHandle = thread::JoinHandle<()>;
+pub(super) fn spawn_worker(
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+) -> std::io::Result<WorkerHandle> {
+    thread::Builder::new().name(name.into()).spawn(f)
+}
 type Lanes = HashMap<TurnId, Lane>;
 type Relay = std::sync::Weak<mpsc::SyncSender<Job>>;
 enum Job {
@@ -41,6 +48,7 @@ enum Job {
 }
 pub(in crate::transport) struct Engine {
     decisions: std::sync::Mutex<()>,
+    cancel_table: live::CancelTable,
     queue: Option<std::sync::Arc<mpsc::SyncSender<Job>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -60,12 +68,15 @@ impl Engine {
         ledger: crate::telemetry_store::Telemetry,
         providers: Providers,
         runtime_state: w3_runtime::State,
+        spool: Option<std::sync::Arc<crate::spool::SpoolStore>>,
     ) -> Result<Self> {
         usage::retire(&store, &ledger, None)?;
         let available = providers.clone();
         store
             .db
             .write(move |db| prune_choices(db, Some(&available)))?;
+        let cancel_table = live::CancelTable::default();
+        let worker_cancels = cancel_table.clone();
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
         let tx = std::sync::Arc::new(tx);
         let relay = std::sync::Arc::downgrade(&tx);
@@ -73,12 +84,13 @@ impl Engine {
             .name("offline-driver".into())
             .spawn(move || {
                 let mut lanes = Lanes::new();
-                let mut running = live::Workers::default();
+                let mut running = live::Workers::new(worker_cancels);
                 let runtime = live::Runtime {
                     store: store.clone(),
                     changes: changes.clone(),
                     ledger: ledger.clone(),
                     providers,
+                    spool,
                 };
                 loop {
                     let deadline = lanes.values().map(|l| l.due).min();
@@ -249,9 +261,16 @@ impl Engine {
             })?;
         Ok(Self {
             decisions: Default::default(),
+            cancel_table,
             queue: Some(tx),
             worker: Some(worker),
         })
+    }
+    pub(super) fn signal_cancel(&self, session: &SessionId, turn: &TurnId) {
+        self.cancel_table.signal_cancel(session, turn);
+    }
+    pub(in crate::transport) fn has_active_turns(&self) -> bool {
+        self.cancel_table.has_active()
     }
     pub(super) fn interrupt(&self, ids: Vec<TurnId>) -> Result<()> {
         self.queue

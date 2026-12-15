@@ -81,11 +81,26 @@ pub(super) fn delete_session(k: &Kernel, session_id: SessionId) -> Result<A> {
                 [id_str],
             )?;
         }
+        if db.table_exists(Some("temp"), "context_cache")? {
+            db.execute("DELETE FROM temp.context_cache WHERE session=?", [id_str])?;
+        }
+        if db.table_exists(Some("temp"), "wire_log_cum")? {
+            db.execute(
+                "DELETE FROM temp.wire_log_cum WHERE topic IN (?, ?)",
+                params![timeline_topic, selection_topic],
+            )?;
+        }
         history_search::delete_session(db, &sid)?;
         group_tasks::unlink_session(db, &sid)?;
 
         Ok(A::SessionDeleted { session_id: sid })
     })?;
+    if let Ok(key) = json(&StreamTopic::SessionTimeline {
+        session_id: session_id.clone(),
+    }) {
+        k.changes.byte_index().remove(&key);
+    }
+    k.store.db.mark_reclaim_pending();
     k.changes.notify();
     Ok(ack)
 }

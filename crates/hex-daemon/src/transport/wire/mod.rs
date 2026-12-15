@@ -67,6 +67,7 @@ pub(crate) fn activate(db: &rusqlite::Connection) -> Result<(SafeU64, bool)> {
     catalog::seed(db)?;
     backends::init(db)?;
     usage::init(db)?;
+    streams::activate(db)?;
     context::activate(db)?;
     turns::recover(db)?;
     compose::recover(db)?;
@@ -359,7 +360,7 @@ pub(super) use streams::Changes;
 pub(super) use turns::{Engine, providers::Providers};
 mod compose;
 pub(super) use compose::{Generator, online::Online};
-mod streams;
+pub(super) mod streams;
 pub(super) use streams::Streams;
 mod backends;
 pub(super) use backends::{DiscoveryCache, Plans};
@@ -605,6 +606,9 @@ impl Kernel {
                 ref session_id,
                 ref turn_id,
             } => {
+                // Step 1 (< 1ms, 0 DB lock): immediately abort HTTP socket / child PGID
+                // before any SQLite writer queue wait.
+                self.turns.signal_cancel(session_id, turn_id);
                 self.providers
                     .stop_turn(&self.store, session_id.clone(), turn_id.clone())?;
                 return self.turns.command(c);
@@ -743,7 +747,11 @@ impl Kernel {
             C::ControlCuaRun { cua_run_id, action } => return self.cua.control(cua_run_id, action),
             C::EmergencyStopCua { session_id } => return self.cua.stop(session_id),
             C::SetDebugLogging { enabled } => return self.logs.toggle(&self.store, enabled),
-            C::ClearDebugLogs { workspace_scope_id } => return self.logs.clear(workspace_scope_id),
+            C::ClearDebugLogs { workspace_scope_id } => {
+                let ack = self.logs.clear(workspace_scope_id)?;
+                self.store.db.mark_reclaim_pending();
+                return Ok(ack);
+            }
             C::ExportDebugBundle { workspace_scope_id } => {
                 return self.logs.export(workspace_scope_id);
             }

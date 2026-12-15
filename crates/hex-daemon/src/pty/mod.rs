@@ -104,6 +104,11 @@ fn history(store: &Store) -> Result<rusqlite::Connection> {
     if (m.dev(), m.ino()) != (opened.dev(), opened.ino()) {
         return Err(Error::Denied);
     }
+    if db.query_row("SELECT count(*) = 0 FROM sqlite_master", [], |r| {
+        r.get::<_, bool>(0)
+    })? {
+        db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    }
     db.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
     )?;
@@ -303,7 +308,7 @@ impl Terminal {
             .try_clone()?;
         // Reserve room for up to three carried UTF-8 bytes.
         let mut buf = [0; 65533];
-        let n = match crate::platform::ready(
+        let mut n = match crate::platform::ready(
             &fd,
             nix::poll::PollFlags::POLLIN,
             Instant::now().checked_add(wait).ok_or(Error::Invalid)?,
@@ -317,6 +322,21 @@ impl Terminal {
         if n == 0 {
             self.stop()?;
             return Ok(None);
+        }
+        // Coalesce burst writes within a 10ms / 65,533 B micro-window without holding `master`.
+        let burst_deadline = Instant::now() + Duration::from_millis(10);
+        while n < buf.len() && Instant::now() < burst_deadline {
+            match crate::platform::ready(&fd, nix::poll::PollFlags::POLLIN, burst_deadline) {
+                Ok(()) => match fd.read(&mut buf[n..]) {
+                    Ok(0) => break,
+                    Ok(read) => n += read,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                },
+                Err(Error::Timeout | Error::Eof) => break,
+                Err(_) => break,
+            }
         }
         let mut frame = self.decoder.parse(
             &buf[..n],

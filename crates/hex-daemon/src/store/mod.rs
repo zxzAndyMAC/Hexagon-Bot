@@ -5,6 +5,7 @@ pub fn is_authoritative(snapshot: &QuotaSnapshot) -> bool {
     snapshot.authoritative
 }
 pub(crate) mod actor;
+pub mod maintenance;
 use crate::ids::*;
 use crate::{Error, Result};
 use actor::Actor;
@@ -91,6 +92,9 @@ pub(crate) fn emit(db: &Connection, f: Fence, kind: &str, body: &str) -> Result<
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         crate::upgrade::open(root, &crate::upgrade::System)
+    }
+    pub fn actor(&self) -> &actor::Actor {
+        &self.db
     }
     pub(crate) fn start(
         root: &Path,

@@ -339,6 +339,7 @@ mod onboarding;
 mod runtime;
 pub(crate) mod wire;
 pub use wire::CuaSupervisor;
+pub use wire::streams::lag::{LAG_RESYNC_REASON, MAX_SUBSCRIBER_LAG_BYTES, TopicByteIndex};
 mod logs;
 use crate::auth::workspace::{self as native_workspace, NativeGrant};
 use crate::platform::Preview;
@@ -753,9 +754,9 @@ fn serve_configured(
         enabled,
         telemetry,
     } = crate::upgrade::locked(root, lock, &crate::upgrade::System)?;
-    let assets = Arc::new(crate::assets::AssetStore::open(
-        &crate::upgrade::data_root(root).canonicalize()?,
-    )?);
+    let data_root = crate::upgrade::data_root(root).canonicalize()?;
+    let assets = Arc::new(crate::assets::AssetStore::open(&data_root)?);
+    let spool = Arc::new(crate::spool::SpoolStore::open(&data_root)?);
     let logs = logs::Logs::new(root, enabled, main.clone())?;
     let changes = wire::Changes::default();
     cua.attach(changes.clone())?;
@@ -813,6 +814,7 @@ fn serve_configured(
             telemetry.clone(),
             providers.clone(),
             runtime_state.clone(),
+            Some(spool),
         )?,
         runtime_state,
         online: wire::Online::new(
@@ -841,6 +843,7 @@ fn serve_configured(
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
     let (stop, wake) = UnixStream::pair()?;
     let mut last_sweep = Instant::now();
+    let mut maintenance = crate::store::maintenance::MaintenanceState::default();
     let mut workers: Vec<(UnixStream, thread::JoinHandle<()>)> = vec![];
     loop {
         let mut fds = [
@@ -853,6 +856,12 @@ fn serve_configured(
         kernel.native.reap();
         kernel.runtime_state.tick(&kernel.changes);
         kernel.expire_deposits(false)?;
+        let _ = crate::store::maintenance::tick(
+            &mut maintenance,
+            kernel.store.actor(),
+            kernel.turns.has_active_turns(),
+            Instant::now(),
+        );
         if last_sweep.elapsed() >= Duration::from_secs(30) {
             kernel.assets.sweep_expired(Instant::now())?;
             last_sweep = Instant::now();

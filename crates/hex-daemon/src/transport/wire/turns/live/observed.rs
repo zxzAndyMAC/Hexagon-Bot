@@ -9,10 +9,24 @@ struct ToolBlob {
 }
 record!(ToolBlob, String, id);
 
-fn bounded(db: &Connection, value: Option<String>) -> Result<Option<String>> {
+fn bounded(
+    db: &Connection,
+    spool: Option<&crate::spool::SpoolStore>,
+    redactor: &core::SecretRedactor,
+    value: Option<String>,
+) -> Result<Option<String>> {
     let Some(data) = value else { return Ok(None) };
     if data.len() <= 512 {
         return Ok(Some(data));
+    }
+    if data.len() > core::condenser::SPOOL_THRESHOLD_BYTES
+        && let Some(store) = spool
+    {
+        return Ok(Some(match store.ingest(&data, redactor)? {
+            crate::spool::SpoolOutcome::Spooled { summary, .. } => summary.text,
+            crate::spool::SpoolOutcome::RedactedOmitted(msg) => msg,
+            crate::spool::SpoolOutcome::Inline(clean) => clean,
+        }));
     }
     let id = core::sha256(data.as_bytes()).to_hex();
     ToolBlob {
@@ -23,7 +37,12 @@ fn bounded(db: &Connection, value: Option<String>) -> Result<Option<String>> {
     Ok(Some(format!("blob:sha256:{id}")))
 }
 
-fn project(db: &Connection, detail: ToolDetail) -> Result<ToolReceiptPayload> {
+fn detail_payload(
+    db: &Connection,
+    spool: Option<&crate::spool::SpoolStore>,
+    redactor: &core::SecretRedactor,
+    detail: ToolDetail,
+) -> Result<ToolReceiptPayload> {
     use ToolReceiptPayload as P;
     Ok(match detail {
         ToolDetail::Explore {
@@ -37,13 +56,13 @@ fn project(db: &Connection, detail: ToolDetail) -> Result<ToolReceiptPayload> {
             path,
             pattern,
             match_count,
-            excerpt: bounded(db, excerpt)?,
+            excerpt: bounded(db, spool, redactor, excerpt)?,
         },
         ToolDetail::FileEdit { path, diff } => P::FileEdit {
             path,
             added: diff.as_ref().map_or(0, |d| d.added),
             removed: diff.as_ref().map_or(0, |d| d.removed),
-            diff_excerpt: bounded(db, diff.map(|d| d.excerpt))?,
+            diff_excerpt: bounded(db, spool, redactor, diff.map(|d| d.excerpt))?,
         },
         ToolDetail::Bash {
             command,
@@ -57,8 +76,8 @@ fn project(db: &Connection, detail: ToolDetail) -> Result<ToolReceiptPayload> {
             cwd,
             exit_code,
             duration_ms: duration_ms.and_then(|v| safe(v).ok()),
-            stdout_tail: bounded(db, stdout_tail)?,
-            stderr_tail: bounded(db, stderr_tail)?,
+            stdout_tail: bounded(db, spool, redactor, stdout_tail)?,
+            stderr_tail: bounded(db, spool, redactor, stderr_tail)?,
         },
         ToolDetail::Mcp {
             server,
@@ -68,7 +87,7 @@ fn project(db: &Connection, detail: ToolDetail) -> Result<ToolReceiptPayload> {
             server,
             tool,
             input_summary: None,
-            output_summary: bounded(db, output_summary)?,
+            output_summary: bounded(db, spool, redactor, output_summary)?,
         },
     })
 }
@@ -77,6 +96,8 @@ impl Lane {
     pub(super) fn observed(
         &mut self,
         db: &Connection,
+        spool: Option<&crate::spool::SpoolStore>,
+        redactor: &core::SecretRedactor,
         original: String,
         event: Option<ToolRichEvent>,
     ) -> Result<()> {
@@ -116,7 +137,7 @@ impl Lane {
                 ToolDetail::Bash { .. } => "bash".into(),
                 ToolDetail::Mcp { .. } => "mcp".into(),
             };
-            card.payload = Some(project(db, e.detail)?);
+            card.payload = Some(detail_payload(db, spool, redactor, e.detail)?);
             card.summary = format!(
                 "Native observation: {:?}. No verified effect receipt.",
                 e.phase

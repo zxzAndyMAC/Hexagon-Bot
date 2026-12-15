@@ -661,16 +661,30 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
             // parent aliases (e.g. macOS /tmp) before appending the fresh
             // basename. The run/db leaves still reject symbolic links.
             let file = tmp.path().canonicalize()?.join("probe.sqlite");
-            store.db.call(move |live| {
+            let switched = store.db.call(move |live| {
                 live.execute("VACUUM INTO ?", [file.to_str().ok_or(Error::Invalid)?])?;
-                let mut probe = Connection::open(file)?;
+                let mut probe = Connection::open(&file)?;
                 probe.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF")?;
+                // VACUUM INTO inherits auto_vacuum = 0 from legacy DBs; switch staging
+                // copy to INCREMENTAL + VACUUM so upgraded DBs reach auto_vacuum == 2.
+                if probe.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))? != 2 {
+                    probe.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+                }
                 let tx =
                     probe.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 crate::transport::wire::activate(&tx)?;
                 tx.commit()?;
-                Ok(())
+                if trial && live.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))? == 0 {
+                    live.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+                    return Ok(
+                        live.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))? == 2,
+                    );
+                }
+                Ok(false)
             })?;
+            if switched {
+                store.db.set_incremental_vacuum_enabled(true);
+            }
         }
         let telemetry = crate::telemetry_store::Telemetry::open_database(db)?;
         observer.reached(Window::Validated)?;

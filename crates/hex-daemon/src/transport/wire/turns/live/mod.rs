@@ -15,6 +15,7 @@ use uuid::Uuid;
 mod background;
 use background::background_host;
 pub(in crate::transport::wire) use background::generate;
+mod coalesce;
 mod grant;
 mod manual;
 mod native;
@@ -32,6 +33,7 @@ pub(in crate::transport::wire) struct Runtime {
     pub changes: Changes,
     pub ledger: crate::telemetry_store::Telemetry,
     pub providers: Providers,
+    pub spool: Option<std::sync::Arc<crate::spool::SpoolStore>>,
 }
 #[derive(Clone, Default)]
 struct Control(
@@ -49,28 +51,99 @@ impl Control {
         Ok(token.clone())
     }
 }
+#[derive(Clone)]
+struct CancelSlot {
+    control: Control,
+    session_id: SessionId,
+    unknown_side_effect: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+#[derive(Clone, Default)]
+pub(super) struct CancelTable(std::sync::Arc<std::sync::Mutex<HashMap<TurnId, CancelSlot>>>);
+impl CancelTable {
+    fn insert(&self, id: TurnId, slot: CancelSlot) {
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(id, slot);
+        }
+    }
+    fn remove(&self, id: &TurnId) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(id);
+        }
+    }
+    pub(super) fn has_active(&self) -> bool {
+        self.0.lock().is_ok_and(|m| !m.is_empty())
+    }
+    pub(super) fn signal_cancel(&self, session: &SessionId, id: &TurnId) {
+        let control = {
+            let Ok(map) = self.0.lock() else { return };
+            let Some(slot) = map.get(id) else { return };
+            if slot.session_id != *session
+                || slot
+                    .unknown_side_effect
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return;
+            }
+            slot.control.clone()
+        };
+        control.cancel();
+    }
+}
+struct WorkerEntry {
+    control: Control,
+    session_id: SessionId,
+    unknown_side_effect: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: WorkerHandle,
+}
 #[derive(Default)]
-pub(super) struct Workers(HashMap<TurnId, (Control, thread::JoinHandle<()>)>);
+pub(super) struct Workers {
+    entries: HashMap<TurnId, WorkerEntry>,
+    cancels: CancelTable,
+}
 impl Drop for Workers {
     fn drop(&mut self) {
-        for (token, _) in self.0.values() {
-            token.cancel()
+        for entry in self.entries.values() {
+            entry.control.cancel();
         }
-        for (_, (_, h)) in self.0.drain() {
-            let _ = h.join();
+        for (id, entry) in self.entries.drain() {
+            self.cancels.remove(&id);
+            let _ = entry.handle.join();
         }
     }
 }
 impl Workers {
+    pub(super) fn new(cancels: CancelTable) -> Self {
+        Self {
+            entries: HashMap::new(),
+            cancels,
+        }
+    }
     pub(super) fn interrupt(&self, id: &TurnId) {
-        if let Some((token, _)) = self.0.get(id) {
-            token.cancel()
+        if let Some(entry) = self.entries.get(id) {
+            entry.control.cancel();
         }
     }
     pub(super) fn collect(&mut self) {
-        self.0.retain(|_, (_, worker)| !worker.is_finished())
+        let cancels = &self.cancels;
+        self.entries.retain(|id, entry| {
+            let alive = !entry.handle.is_finished();
+            if !alive {
+                cancels.remove(id);
+            }
+            alive
+        });
     }
     pub(super) fn cancel(&mut self, rt: &Runtime, session: &SessionId, id: &TurnId) -> Result<A> {
+        // Step 1 (< 1ms, 0 DB lock): verify session & non-PausedUnknownSideEffect, then abort immediately.
+        if let Some(entry) = self.entries.get(id)
+            && entry.session_id == *session
+            && !entry
+                .unknown_side_effect
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            entry.control.cancel();
+        }
+        // Step 2: authoritative DB commit preserving terminal state and UnknownSideEffect fencing.
         let session_id = session.clone();
         let turn_id = id.clone();
         let ack = rt.store.db.write(move |db| {
@@ -90,51 +163,69 @@ impl Workers {
                 cleanup: ProcessCleanupStatus::Unknown,
             }))
         })?;
-        if let Some((token, _)) = self.0.get(id) {
-            token.cancel()
-        }
         rt.changes.notify();
         ack.ok_or(Error::OutcomeUnknown)
     }
     pub(super) fn start(&mut self, rt: Runtime, lane: Lane, relay: Relay) {
         let id = lane.active.turn_id.clone();
+        let session_id = lane.active.session_id.clone();
         let token = Control::default();
+        let unknown_side_effect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = token.clone();
+        let unknown_flag = unknown_side_effect.clone();
         let worker = rt.clone();
         let initial = lane.clone();
+        let cancels = self.cancels.clone();
+        let done_id = id.clone();
         // Registration and cancellation are serialized on the scheduler. The
         // response cannot become visible before this token is installed.
-        let result = thread::Builder::new()
-            .name("live-turn".into())
-            .spawn(move || {
-                let mut host = Host::new(worker.clone(), initial, stop);
-                if let Err(error) = host.execute() {
-                    let code = match error {
-                        Error::Rpc(ErrorCode::ContextOverflow) => ErrorCode::ContextOverflow,
-                        _ => ErrorCode::BackendUnavailable,
-                    };
-                    worker.fail(host.lane, code)
-                } else if let Some(next) = host.lane.next.take() {
-                    if next.check_relay(&worker.store).is_ok()
-                        && let Some(sender) = relay.upgrade()
+        let slot = CancelSlot {
+            control: token.clone(),
+            session_id: session_id.clone(),
+            unknown_side_effect: unknown_side_effect.clone(),
+        };
+        cancels.insert(id.clone(), slot);
+        let result = spawn_worker("live-turn", move || {
+            let mut host = Host::new(worker.clone(), initial, stop, unknown_flag);
+            if let Err(error) = host.execute() {
+                let code = match error {
+                    Error::Rpc(ErrorCode::ContextOverflow) => ErrorCode::ContextOverflow,
+                    _ => ErrorCode::BackendUnavailable,
+                };
+                worker.fail(host.lane, code)
+            } else if let Some(next) = host.lane.next.take() {
+                if next.check_relay(&worker.store).is_ok()
+                    && let Some(sender) = relay.upgrade()
+                {
+                    if let Err(
+                        mpsc::TrySendError::Full(Job::Relay(lane))
+                        | mpsc::TrySendError::Disconnected(Job::Relay(lane)),
+                    ) = sender.try_send(Job::Relay(next))
                     {
-                        if let Err(
-                            mpsc::TrySendError::Full(Job::Relay(lane))
-                            | mpsc::TrySendError::Disconnected(Job::Relay(lane)),
-                        ) = sender.try_send(Job::Relay(next))
-                        {
-                            worker.fail(*lane, ErrorCode::BackendUnavailable);
-                        }
-                    } else {
-                        worker.fail(*next, ErrorCode::BackendUnavailable);
+                        worker.fail(*lane, ErrorCode::BackendUnavailable);
                     }
+                } else {
+                    worker.fail(*next, ErrorCode::BackendUnavailable);
                 }
-            });
+            }
+            cancels.remove(&done_id);
+        });
         match result {
             Ok(handle) => {
-                self.0.insert(id, (token, handle));
+                self.entries.insert(
+                    id,
+                    WorkerEntry {
+                        control: token,
+                        session_id,
+                        unknown_side_effect,
+                        handle,
+                    },
+                );
             }
-            Err(_) => rt.fail(lane, ErrorCode::BackendUnavailable),
+            Err(_) => {
+                self.cancels.remove(&id);
+                rt.fail(lane, ErrorCode::BackendUnavailable);
+            }
         }
     }
 }
@@ -170,6 +261,10 @@ struct Host {
     lane: Lane,
     control: Control,
     token: TurnCancel,
+    unknown_side_effect: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    coalescer: coalesce::DeltaCoalescer,
+    cache_meta: Option<context::cache::CacheMeta>,
+    has_exact_usage: bool,
     queue: VecDeque<agent::Outbound>,
     bound: Option<agent::TurnDispatch>,
     run: core::UuidV7,
@@ -203,7 +298,12 @@ pub(super) fn uid() -> core::UuidV7 {
     core::UuidV7::try_from_bytes(*Uuid::now_v7().as_bytes()).unwrap_or_else(|_| unreachable!())
 }
 impl Host {
-    fn new(rt: Runtime, lane: Lane, control: Control) -> Self {
+    fn new(
+        rt: Runtime,
+        lane: Lane,
+        control: Control,
+        unknown_side_effect: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let token = control.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
         use ring::rand::SecureRandom;
         let mut seed = Entropy([0; 32]);
@@ -218,6 +318,10 @@ impl Host {
             lane,
             control,
             token,
+            unknown_side_effect,
+            coalescer: coalesce::DeltaCoalescer::default(),
+            cache_meta: None,
+            has_exact_usage: false,
             queue: Default::default(),
             bound: None,
             run: uid(),
@@ -269,6 +373,9 @@ impl Host {
             self.secret = Default::default();
             self.reasoning.clear();
             self.counts = Default::default();
+            self.coalescer.reset();
+            self.cache_meta = None;
+            self.has_exact_usage = false;
             if let core::RunState::Cooling(deadline) = runtime.state().run_state() {
                 // Only the reducer can schedule a retry. The same attempt
                 // retains its epoch and receives a fresh transport request.
@@ -335,6 +442,81 @@ impl Host {
             .db
             .call(move |db| context::reserve(db, &t.backend_id, &t.model_id))
     }
+    fn assemble_structured(
+        &self,
+        route: &providers::Route,
+        tools: &[agent::ToolDefinition],
+        capsule: &core::HandoffCapsule,
+    ) -> Result<context::assemble::AssembledPrompt> {
+        let a = self.lane.active.clone();
+        let api = route.api;
+        let endpoint = route.cache_key_endpoint().map(str::to_owned);
+        let tools_owned: Vec<agent::ToolDefinition> = tools
+            .iter()
+            .map(|t| agent::ToolDefinition {
+                name: t.name.clone(),
+                schema: t.schema.clone(),
+            })
+            .collect();
+        let ws_instr = self.lane.resources.workspace_instructions.clone();
+        let goal = self.lane.text.clone();
+        let through = capsule.manifest.high_watermark.get();
+        let observed_at_ms = now().map_or(0, |n| n.get());
+        let mut assembled = self.rt.store.db.write(move |db| {
+            let s = SessionSummary::get(db, &a.session_id)?;
+            let b = Bot::get(db, &a.summary.bot_id)?;
+            let media = db
+                .query_row(
+                    "SELECT tokens FROM context_media WHERE session=? AND bot=? AND turn=?",
+                    rusqlite::params![
+                        a.session_id.as_str(),
+                        a.summary.bot_id.as_str(),
+                        a.turn_id.as_str()
+                    ],
+                    |r| r.get::<_, u32>(0),
+                )
+                .ok()
+                .map_or(0, u64::from);
+            let out = context::assemble::assemble(
+                db,
+                context::assemble::AssembleInput {
+                    session: &s,
+                    bot: &b,
+                    backend_id: &a.summary.backend_id,
+                    model_id: &a.summary.model_id,
+                    api,
+                    endpoint: endpoint.as_deref(),
+                    tools: &tools_owned,
+                    workspace_instructions: ws_instr.as_deref(),
+                    current_user_input: &goal,
+                    through_seq: through,
+                    observed_at_ms,
+                    git_dirty_summary: None,
+                    quota_warning: None,
+                    citations: Vec::new(),
+                    media_tokens: media,
+                },
+            )?;
+            if out.masked_through_seq.is_some() {
+                context::cache::save_masked_through_seq(db, &a.session_id, out.masked_through_seq)?;
+            }
+            Ok(out)
+        })?;
+        if self.lane.state.epoch() != core::ExecutionEpoch::initial() {
+            if !capsule.completed_tool_receipts.is_empty() || !capsule.decisions.is_empty() {
+                let mut from_cap = agent::StructuredPrompt::from_capsule(capsule, &self.redactor)
+                    .map_err(|_| Error::Denied)?;
+                from_cap.prompt_cache_key = assembled.structured.prompt_cache_key;
+                assembled.structured = from_cap;
+            } else if assembled.structured.l2_compaction_summary.is_none()
+                && assembled.structured.l2_turns.is_empty()
+                && !capsule.timeline_digest.is_empty()
+            {
+                assembled.structured.l2_compaction_summary = Some(capsule.timeline_digest.clone());
+            }
+        }
+        Ok(assembled)
+    }
     fn prepare(
         &mut self,
         runtime: &agent::TurnRuntime,
@@ -350,18 +532,62 @@ impl Host {
         let regular = self.lane.draft.is_none() && self.lane.utility.is_none();
         let mut declarations = 0;
         let native_agent = route.native();
+        self.cache_meta = None;
+        self.has_exact_usage = false;
+        let mut structured_bytes = None;
         let (driver, transport): (Box<dyn agent::AgentDriver>, _) = match native_agent {
-            Some(agent) => native::driver_for(agent)?,
+            Some(agent) => {
+                if regular {
+                    let assembled = self.assemble_structured(&route, &[], &prompt)?;
+                    self.cache_meta = Some(assembled.meta);
+                }
+                native::driver_for(agent)?
+            }
             None => {
                 let driver = direct(&route, self.max_tokens()?, regular);
                 declarations = context::declarations(&driver)?;
-                (Box::new(driver), core::BackendTransport::DirectLlm)
+                if regular {
+                    let assembled = self.assemble_structured(&route, &driver.tools, &prompt)?;
+                    assembled
+                        .structured
+                        .validate(&self.redactor)
+                        .map_err(|e| match e {
+                            hex_agent::AgentError::Budget | hex_agent::AgentError::TooLarge => {
+                                Error::Rpc(ErrorCode::ContextOverflow)
+                            }
+                            _ => Error::Denied,
+                        })?;
+                    structured_bytes = Some(context::assemble::structured_rendered_len(
+                        &assembled.structured,
+                    ));
+                    self.cache_meta = Some(assembled.meta);
+                    (
+                        Box::new(agent::StructuredDirectLlm {
+                            backend: driver,
+                            prompt: assembled.structured,
+                        }),
+                        core::BackendTransport::DirectLlm,
+                    )
+                } else {
+                    (Box::new(driver), core::BackendTransport::DirectLlm)
+                }
             }
         };
         if regular {
             let a = self.lane.active.clone();
             let attached = !self.lane.resources.items.is_empty();
-            let bytes = self.lane.rendered_len(&prompt, &self.redactor)?;
+            let bytes = match structured_bytes {
+                Some(n) => {
+                    self.lane
+                        .resources
+                        .host
+                        .as_ref()
+                        .ok_or(Error::Denied)?
+                        .running()?;
+                    n
+                }
+                None => self.lane.rendered_len(&prompt, &self.redactor)?,
+            };
             self.rt.store.db.call(move |db| {
                 context::check_rendered(
                     db,
@@ -494,6 +720,7 @@ impl Host {
             .open_live(self, driver.as_ref(), spec, attr, token)
             .map_err(|_| Error::Denied)?
             .run_blocking(&mut observed);
+        self.coalescer.close();
         self.lease.take();
         self.refund_unsent(native, &observed)?;
         if route.local_service() && !matches!(&result, Ok(agent::Stop::Completed)) {

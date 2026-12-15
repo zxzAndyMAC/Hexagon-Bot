@@ -378,6 +378,7 @@ pub(super) fn save(
         "INSERT OR REPLACE INTO context_summaries VALUES(?,?,?,?)",
         params![s.session_id.as_str(), b.as_str(), through as i64, body],
     )?;
+    cache::save_masked_through_seq(db, &s.session_id, None)?;
     Ok(())
 }
 
@@ -453,7 +454,7 @@ pub(in crate::transport::wire) fn compact(
         }
     }
     let host = k.turn_host.clone();
-    k.store.db.write(move |db| {
+    let ack = k.store.db.write(move |db| {
         host.running()?;
         let session_id = s.session_id.clone();
         require(w3_work::idle(db, &session_id)? == s)?;
@@ -473,5 +474,7 @@ pub(in crate::transport::wire) fn compact(
             after,
             compacted_at_ms: now()?,
         })
-    })
+    })?;
+    k.store.db.mark_reclaim_pending();
+    Ok(ack)
 }
