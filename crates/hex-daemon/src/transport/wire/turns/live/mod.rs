@@ -17,10 +17,12 @@ use background::background_host;
 pub(in crate::transport::wire) use background::generate;
 mod grant;
 mod manual;
+mod native;
 mod observed;
 mod port;
 mod project;
 mod tool;
+use native::NativeDirectory;
 #[path = "../../context/utility.rs"]
 pub(in crate::transport::wire) mod utility;
 
@@ -162,10 +164,6 @@ impl Runtime {
         });
         self.changes.notify();
     }
-}
-enum NativeDirectory {
-    Bound(input::CheckedRoot),
-    Private(tempfile::TempDir),
 }
 struct Host {
     rt: Runtime,
@@ -351,19 +349,9 @@ impl Host {
         self.lane.resources.check(&self.rt.providers, &route.id)?;
         let regular = self.lane.draft.is_none() && self.lane.utility.is_none();
         let mut declarations = 0;
-        let (driver, transport): (Box<dyn agent::AgentDriver>, _) = match route.native() {
-            Some(crate::platform::Agent::Codex) => (
-                Box::new(agent::CliBackend(agent::CliVersion::CodexExecV1)),
-                core::BackendTransport::Cli,
-            ),
-            Some(crate::platform::Agent::Agy) => (
-                Box::new(agent::AcpBackend {
-                    initialize_id: 1,
-                    load_session: None,
-                }),
-                core::BackendTransport::Acp,
-            ),
-            Some(_) => return Err(Error::Denied),
+        let native_agent = route.native();
+        let (driver, transport): (Box<dyn agent::AgentDriver>, _) = match native_agent {
+            Some(agent) => native::driver_for(agent)?,
             None => {
                 let driver = direct(&route, self.max_tokens()?, regular);
                 declarations = context::declarations(&driver)?;
@@ -385,13 +373,14 @@ impl Host {
                 )
             })?;
         }
-        let native = route.native().is_some();
-        if native {
-            self.cwd = Some(if let Some(root) = &self.lane.resources.root {
-                NativeDirectory::Bound(root.prepare(&self.rt.store, &self.lane.active.session_id)?)
-            } else {
-                NativeDirectory::Private(tempfile::tempdir()?)
-            });
+        let native = native_agent.is_some();
+        if let Some(agent) = native_agent {
+            self.cwd = Some(NativeDirectory::prepare(
+                agent,
+                self.lane.resources.root.as_ref(),
+                &self.rt.store,
+                &self.lane.active.session_id,
+            )?);
             self.stage_images()?;
         }
         let host = core::ExecutionHostId::local_host();

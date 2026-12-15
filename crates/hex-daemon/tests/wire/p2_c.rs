@@ -393,6 +393,8 @@ fn simultaneous_requests_reserve_then_settle_or_keep_unknown() -> Test {
 mod media;
 #[path = "p2_c/native.rs"]
 mod native;
+#[path = "p2_c/native_streams.rs"]
+mod native_streams;
 #[path = "p2_c/profiles.rs"]
 mod profiles;
 
