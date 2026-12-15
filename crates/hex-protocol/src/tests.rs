@@ -89,6 +89,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
             mentions: Vec::new(),
             override_backend_id: None,
             override_model_id: None,
+            reply_to: None,
         },
     };
 
@@ -444,6 +445,7 @@ fn three_channel_frames_and_phase2_seams_roundtrip() -> TestResult {
             mentions: vec![bot_id.clone()],
             override_backend_id: None,
             override_model_id: None,
+            reply_to: None,
         },
     })?;
 
@@ -3670,5 +3672,251 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
         updated_at_ms: ts,
     });
     let _ = roundtrip(&decoded_snap)?;
+    Ok(())
+}
+
+#[test]
+fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
+    assert_eq!(MAX_REPLY_EXCERPT_CHARS, 240);
+
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e01");
+    let reply = ReplyReference {
+        message_id: "01960c1a-7b2e-7a11-8f30-3a2b3c4d5e02".to_owned(),
+        author_display: "Rust Reviewer".to_owned(),
+        excerpt: "Please keep wire frames under 4,000 B.".to_owned(),
+    };
+    assert!(reply.excerpt.chars().count() <= MAX_REPLY_EXCERPT_CHARS);
+
+    // 1. SendMessage without reply_to omits the field on the wire.
+    let send_without_reply = ClientFrame::Command {
+        request_id: RequestId::new("c-send-plain"),
+        command: CommandRequest::SendMessage {
+            session_id: session_id.clone(),
+            text: "Plain message".to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+        },
+    };
+    let plain_json = roundtrip(&send_without_reply)?;
+    assert!(
+        !plain_json.contains("reply_to"),
+        "SendMessage with reply_to=None must omit `reply_to` from wire JSON"
+    );
+
+    // 2. SendMessage with reply_to roundtrips cleanly.
+    let send_with_reply = ClientFrame::Command {
+        request_id: RequestId::new("c-send-reply"),
+        command: CommandRequest::SendMessage {
+            session_id: session_id.clone(),
+            text: "Confirmed, keeping standard Turn well below 4,000 B.".to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: Some(reply.clone()),
+        },
+    };
+    let reply_json = roundtrip(&send_with_reply)?;
+    assert!(reply_json.contains("\"reply_to\""));
+
+    // 3. Legacy SendMessage JSON omitting `reply_to` deserializes cleanly.
+    let legacy_send_json = r#"{
+        "type":"command",
+        "request_id":"c-legacy-send",
+        "command":{
+            "op":"send_message",
+            "session_id":"01960c1a-7b2e-7a11-8f30-3a2b3c4d5e01",
+            "text":"Legacy client payload",
+            "attachments":[],
+            "mentions":[],
+            "override_backend_id":null,
+            "override_model_id":null
+        }
+    }"#;
+    let decoded_send: ClientFrame = from_str(legacy_send_json)?;
+    assert_eq!(
+        decoded_send,
+        ClientFrame::Command {
+            request_id: RequestId::new("c-legacy-send"),
+            command: CommandRequest::SendMessage {
+                session_id: session_id.clone(),
+                text: "Legacy client payload".to_owned(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                override_backend_id: None,
+                override_model_id: None,
+                reply_to: None,
+            },
+        }
+    );
+
+    // 4. TimelineEntryKind::UserMessage omits reply_to when None, roundtrips when Some,
+    //    and deserializes legacy JSON without `reply_to`.
+    let user_entry_none = TimelineEntry {
+        seq: SafeU64::from_u32(1),
+        session_id: session_id.clone(),
+        timestamp_ms: SafeU64::new(1_765_800_700_000)?,
+        kind: TimelineEntryKind::UserMessage {
+            text: "No quote".to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            reply_to: None,
+        },
+    };
+    let user_none_json = roundtrip(&user_entry_none)?;
+    assert!(!user_none_json.contains("reply_to"));
+
+    let user_entry_reply = TimelineEntry {
+        seq: SafeU64::from_u32(2),
+        session_id: session_id.clone(),
+        timestamp_ms: SafeU64::new(1_765_800_701_000)?,
+        kind: TimelineEntryKind::UserMessage {
+            text: "Quoted reply".to_owned(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            reply_to: Some(reply),
+        },
+    };
+    let user_reply_json = roundtrip(&user_entry_reply)?;
+    assert!(user_reply_json.contains("\"reply_to\""));
+
+    let legacy_user_entry_json = r#"{
+        "seq":3,
+        "session_id":"01960c1a-7b2e-7a11-8f30-3a2b3c4d5e01",
+        "timestamp_ms":1765800702000,
+        "kind":{
+            "kind":"user_message",
+            "text":"Legacy timeline entry",
+            "attachments":[],
+            "mentions":[]
+        }
+    }"#;
+    let decoded_entry: TimelineEntry = from_str(legacy_user_entry_json)?;
+    assert_eq!(
+        decoded_entry,
+        TimelineEntry {
+            seq: SafeU64::from_u32(3),
+            session_id,
+            timestamp_ms: SafeU64::new(1_765_800_702_000)?,
+            kind: TimelineEntryKind::UserMessage {
+                text: "Legacy timeline entry".to_owned(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                reply_to: None,
+            },
+        }
+    );
+
+    Ok(())
+}
+
+#[test]
+fn d29_8_workspace_ide_file_rpc_roundtrip() -> TestResult {
+    let scope_id = WorkspaceScopeId::new(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let sha_before = Sha256Hex::new(
+        "1111111111111111111111111111111111111111111111111111111111111111",
+    );
+    let sha_after = Sha256Hex::new(
+        "2222222222222222222222222222222222222222222222222222222222222222",
+    );
+
+    // 1. ListWorkspaceFiles query & response
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-ws-files"),
+        query: QueryRequest::ListWorkspaceFiles {
+            scope_id: scope_id.clone(),
+            rel_dir: Some("crates/hex-protocol/src".to_owned()),
+            max_entries: Some(200),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-ws-files"),
+        result: QueryResponse::WorkspaceFiles {
+            scope_id: scope_id.clone(),
+            entries: vec![
+                WorkspaceFileEntry {
+                    rel_path: "crates/hex-protocol/src".to_owned(),
+                    name: "src".to_owned(),
+                    is_dir: true,
+                    size_bytes: None,
+                    git_status: None,
+                },
+                WorkspaceFileEntry {
+                    rel_path: "crates/hex-protocol/src/session.rs".to_owned(),
+                    name: "session.rs".to_owned(),
+                    is_dir: false,
+                    size_bytes: Some(SafeU64::from_u32(13_820)),
+                    git_status: Some("M".to_owned()),
+                },
+            ],
+        },
+    })?;
+
+    // 2. ReadWorkspaceFile query & response
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-ws-read"),
+        query: QueryRequest::ReadWorkspaceFile {
+            scope_id: scope_id.clone(),
+            rel_path: "crates/hex-protocol/src/session.rs".to_owned(),
+            max_bytes: Some(65_536),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-ws-read"),
+        result: QueryResponse::WorkspaceFileContent {
+            file: WorkspaceFileContent {
+                rel_path: "crates/hex-protocol/src/session.rs".to_owned(),
+                content_utf8: "pub const MAX_REPLY_EXCERPT_CHARS: usize = 240;\n".to_owned(),
+                sha256: sha_before.clone(),
+                size_bytes: SafeU64::from_u32(48),
+                truncated: false,
+            },
+        },
+    })?;
+
+    // 3. WriteWorkspaceFile command & response (CAS + unconditional)
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-ws-write"),
+        command: CommandRequest::WriteWorkspaceFile {
+            scope_id: scope_id.clone(),
+            rel_path: "README.md".to_owned(),
+            content_utf8: "# Hexagon\n".to_owned(),
+            expected_sha256: Some(sha_before),
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-ws-write-new"),
+        command: CommandRequest::WriteWorkspaceFile {
+            scope_id,
+            rel_path: "NOTES.md".to_owned(),
+            content_utf8: "hello\n".to_owned(),
+            expected_sha256: None,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-ws-write"),
+        result: CommandResponse::WorkspaceFileWritten {
+            result: WorkspaceFileWriteResult {
+                rel_path: "README.md".to_owned(),
+                sha256: sha_after,
+                bytes_written: SafeU64::from_u32(10),
+            },
+        },
+    })?;
+
+    let ts = export_typescript()?;
+    assert!(ts.contains("export type ReplyReference ="));
+    assert!(ts.contains("export type WorkspaceFileEntry ="));
+    assert!(ts.contains("export type WorkspaceFileContent ="));
+    assert!(ts.contains("export type WorkspaceFileWriteResult ="));
+    assert!(ts.contains("list_workspace_files"));
+    assert!(ts.contains("read_workspace_file"));
+    assert!(ts.contains("write_workspace_file"));
+
     Ok(())
 }

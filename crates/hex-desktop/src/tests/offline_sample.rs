@@ -125,6 +125,7 @@ impl Sample {
                 mentions: vec![],
                 override_backend_id: None,
                 override_model_id: None,
+                reply_to: None,
             })
             .await?
         else {

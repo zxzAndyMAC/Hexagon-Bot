@@ -27,6 +27,9 @@ export const MEMORY_UNDO_WINDOW_MS = 5_000 as const;
 /** Maximum raw pixel payload bytes transferred per `BrowserFrameChunk` response (`32 KiB`). */
 export const MAX_BROWSER_FRAME_CHUNK_BYTES = 32_768 as const;
 
+/** Maximum UTF-8 character count permitted in `ReplyReference.excerpt` (`240` chars, D29-6). */
+export const MAX_REPLY_EXCERPT_CHARS = 240 as const;
+
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
   "query",

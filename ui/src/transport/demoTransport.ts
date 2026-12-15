@@ -3519,6 +3519,7 @@ export class DemoTransport implements HexClient {
       case 'review_proposed_plan':
       case 'revert_turn_checkpoint':
       case 'compact_session_context':
+      case 'write_workspace_file':
         throw new ProtocolErrorException({
           code: 'unsupported',
           message: `Unsupported Wave 3 command op in DemoTransport: ${req.op}`,

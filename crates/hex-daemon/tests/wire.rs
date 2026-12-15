@@ -708,6 +708,7 @@ fn send_text(id: &SessionId, text: &str) -> C {
         mentions: vec![],
         override_backend_id: None,
         override_model_id: None,
+        reply_to: None,
     }
 }
 impl Peer {

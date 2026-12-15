@@ -67,6 +67,24 @@ pub struct SessionSummary {
     pub updated_at_ms: SafeU64,
 }
 
+/// Maximum UTF-8 character length permitted for [`ReplyReference::excerpt`].
+///
+/// Contract invariant: `excerpt` MUST be truncated to `<= 240` characters and MUST NEVER
+/// contain sensitive credentials, API keys, or plaintext secrets.
+pub const MAX_REPLY_EXCERPT_CHARS: usize = 240;
+
+/// Compact quoted-message reference attached when replying to a timeline message (D29-6).
+///
+/// Security & size boundary:
+/// - `excerpt` MUST be truncated to at most [`MAX_REPLY_EXCERPT_CHARS`] (`240`) characters.
+/// - `excerpt` MUST NEVER contain sensitive credentials, API keys, or plaintext secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub struct ReplyReference {
+    pub message_id: String,
+    pub author_display: String,
+    pub excerpt: String,
+}
+
 /// Reference-only user message attachment (never carries plaintext credentials).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -300,6 +318,8 @@ pub enum TimelineEntryKind {
         text: String,
         attachments: Vec<MessageAttachment>,
         mentions: Vec<BotId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<ReplyReference>,
     },
     AssistantMessage {
         bot_id: BotId,
