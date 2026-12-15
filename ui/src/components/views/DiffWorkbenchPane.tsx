@@ -67,7 +67,7 @@ export function DiffWorkbenchPane() {
               size="xs"
               variant="ghost"
               className="text-red-ink"
-              disabled={isLiveTurnRunning}
+              disabled={isLiveTurnRunning || revertingHunkKey !== null}
               onClick={() => void revertTurnCheckpoint(activeSessionId, diff.turn_id!)}
             >
               <RotateCcw className="size-3" />

@@ -175,7 +175,7 @@ export interface W3SliceHost {
     mentions?: BotId[],
     opts?: { isolateComposer?: boolean },
   ) => Promise<boolean>
-  cancelActiveTurn: (sessionId: SessionId) => Promise<void>
+  cancelActiveTurn: (sessionId: SessionId) => Promise<boolean>
   refreshWorktrees: (workspaceScopeId: WorkspaceScopeId) => Promise<WorktreeSummary[]>
   refreshMcpServers: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<void>
   refreshSkills: (workspaceScopeId?: WorkspaceScopeId | null, botId?: BotId | null) => Promise<void>
@@ -434,6 +434,9 @@ export interface ComposerQueueSlice {
   steeringInFlightBySession: Record<SessionId, boolean>
 
   isQueueDispatchInFlight: (sessionId: SessionId) => boolean
+  markTurnCompletedWhileSteering: (sessionId: SessionId, turnId: TurnId) => void
+  consumeCompletedWhileSteering: (sessionId: SessionId, turnId: TurnId) => boolean
+  clearCompletedWhileSteering: (sessionId: SessionId) => void
   clearQueueDispatchGuards: () => void
   resetComposerQueueTransient: () => void
   enqueueComposerMessage: (sessionId: SessionId, text: string, mentions?: BotId[]) => QueuedComposerMessage | null

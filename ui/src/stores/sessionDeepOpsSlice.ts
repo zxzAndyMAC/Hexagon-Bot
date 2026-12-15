@@ -205,6 +205,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
           let nextActiveId: SessionId | null = null
           let wasActive = false
           writePersistedDraft(sessionId, '')
+          get().clearCompletedWhileSteering(sessionId)
           set((s) => {
             const remaining = s.sessions.filter((x) => x.session_id !== sessionId)
             wasActive = s.activeSessionId === sessionId

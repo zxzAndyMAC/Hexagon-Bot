@@ -48,6 +48,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
 ): ComposerQueueSlice {
   let qSeq = 0
   const inFlightQueueDispatch = new Set<SessionId>()
+  const completedTurnWhileSteeringBySession = new Map<SessionId, TurnId>()
   const nextQueueId = () => {
     qSeq += 1
     return `qmsg_${Date.now()}_${qSeq}`
@@ -64,12 +65,30 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     isQueueDispatchInFlight: (sessionId: SessionId) =>
       inFlightQueueDispatch.has(sessionId) || Boolean(get().steeringInFlightBySession[sessionId]),
 
+    markTurnCompletedWhileSteering: (sessionId: SessionId, turnId: TurnId) => {
+      if (get().steeringInFlightBySession[sessionId]) {
+        completedTurnWhileSteeringBySession.set(sessionId, turnId)
+      }
+    },
+
+    consumeCompletedWhileSteering: (sessionId: SessionId, turnId: TurnId) => {
+      const recorded = completedTurnWhileSteeringBySession.get(sessionId)
+      completedTurnWhileSteeringBySession.delete(sessionId)
+      return recorded === turnId
+    },
+
+    clearCompletedWhileSteering: (sessionId: SessionId) => {
+      completedTurnWhileSteeringBySession.delete(sessionId)
+    },
+
     clearQueueDispatchGuards: () => {
       inFlightQueueDispatch.clear()
+      completedTurnWhileSteeringBySession.clear()
     },
 
     resetComposerQueueTransient: () => {
       inFlightQueueDispatch.clear()
+      completedTurnWhileSteeringBySession.clear()
       set({
         lastSteerOutcomeBySession: {},
         steeringInFlightBySession: {},
@@ -182,6 +201,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
 
       const client = get().client
       inFlightQueueDispatch.add(sessionId)
+      completedTurnWhileSteeringBySession.delete(sessionId)
       let resolvedDisposition: SteerDisposition | null = null
       set((s) => ({
         steeringInFlightBySession: { ...s.steeringInFlightBySession, [sessionId]: true },
@@ -247,10 +267,12 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         }
       }
 
-      // If the active turn completed while `steer_turn` was in flight, drain remaining queue once
-      // ONLY for safe dispositions (`queued_after_active` or `injected`); NEVER for `unknown` / error.
+      // Always consume the turn-completion marker recorded while steering was in flight,
+      // and drain ONLY when this exact turn completed cleanly and disposition is safe (`queued_after_active`/`injected`).
+      const turnCompletedWhileSteering = get().consumeCompletedWhileSteering(sessionId, turnId)
       if (
         get().client === client &&
+        turnCompletedWhileSteering &&
         !get().liveTurns[sessionId] &&
         (get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0 &&
         (resolvedDisposition === 'queued_after_active' || resolvedDisposition === 'injected') &&
@@ -269,16 +291,27 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       if (!target) return false
       const client = get().client
       inFlightQueueDispatch.add(sessionId)
-      // Remove chosen item from queue first so turn completion won't double-send it.
+      completedTurnWhileSteeringBySession.delete(sessionId)
+      // Remove chosen item from queue and lock controls first so turn completion won't double-send it.
       set((s) => ({
+        steeringInFlightBySession: { ...s.steeringInFlightBySession, [sessionId]: true },
         queuedMessagesBySession: {
           ...s.queuedMessagesBySession,
           [sessionId]: (s.queuedMessagesBySession[sessionId] ?? []).filter((m) => m.id !== id),
         },
       }) as Partial<T>)
       try {
-        await get().cancelActiveTurn(sessionId)
+        const cancelled = await get().cancelActiveTurn(sessionId)
         if (get().client !== client) return false
+        if (!cancelled) {
+          set((s) => ({
+            queuedMessagesBySession: {
+              ...s.queuedMessagesBySession,
+              [sessionId]: [target, ...(s.queuedMessagesBySession[sessionId] ?? [])],
+            },
+          }) as Partial<T>)
+          return false
+        }
         const ok = await get().sendMessage(sessionId, target.text, target.mentions, { isolateComposer: true })
         if (get().client !== client) return false
         if (!ok) {
@@ -294,6 +327,12 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         return true
       } finally {
         inFlightQueueDispatch.delete(sessionId)
+        completedTurnWhileSteeringBySession.delete(sessionId)
+        if (get().client === client) {
+          set((s) => ({
+            steeringInFlightBySession: { ...s.steeringInFlightBySession, [sessionId]: false },
+          }) as Partial<T>)
+        }
       }
     },
 

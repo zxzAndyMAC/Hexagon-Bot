@@ -529,7 +529,7 @@ export interface AppState extends ThemeSlice, W3Slice {
     mentions?: BotId[],
     opts?: { isolateComposer?: boolean },
   ) => Promise<boolean>
-  cancelActiveTurn: (sessionId: SessionId) => Promise<void>
+  cancelActiveTurn: (sessionId: SessionId) => Promise<boolean>
   switchTurnBackend: (
     sessionId: SessionId,
     botId: BotId,
@@ -3410,12 +3410,14 @@ export const useAppStore = create<AppState>((set, get) => {
 
   cancelActiveTurn: async (sessionId) => {
     const live = get().liveTurns[sessionId]
-    if (!live) return
+    if (!live) return true
     try {
       await get().client.command({ op: 'cancel_turn', session_id: sessionId, turn_id: live.turn_id })
+      return true
     } catch (err) {
       const error = normalizeProtocolError(err)
       pushErrorToast(error)
+      return false
     }
   },
 
@@ -3533,6 +3535,7 @@ export const useAppStore = create<AppState>((set, get) => {
           sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: true } : x)),
         }))
         get().dismissSteerOutcome(sessionId)
+        get().clearCompletedWhileSteering(sessionId)
         break
       }
 
@@ -3604,6 +3607,10 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'turn_completed': {
+        const blockedByInFlightDispatch = get().isQueueDispatchInFlight(sessionId)
+        if (blockedByInFlightDispatch) {
+          get().markTurnCompletedWhileSteering(sessionId, delta.turn_id)
+        }
         set((s) => {
           const nextLive = { ...s.liveTurns }
           delete nextLive[sessionId]
@@ -3617,6 +3624,7 @@ export const useAppStore = create<AppState>((set, get) => {
           .finally(() => {
             // D42-1 / B1: Auto-relay next queued message once active turn completes, guarded against concurrent steer/relay.
             if (
+              !blockedByInFlightDispatch &&
               (get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0 &&
               !get().liveTurns[sessionId] &&
               !get().isQueueDispatchInFlight(sessionId)
@@ -3628,6 +3636,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'turn_failed': {
+        get().clearCompletedWhileSteering(sessionId)
         set((s) => {
           const nextLive = { ...s.liveTurns }
           delete nextLive[sessionId]
@@ -3644,6 +3653,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'turn_cancelled': {
+        get().clearCompletedWhileSteering(sessionId)
         set((s) => {
           const nextLive = { ...s.liveTurns }
           delete nextLive[sessionId]

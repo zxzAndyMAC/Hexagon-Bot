@@ -250,6 +250,7 @@ export function ChatComposer(props: ChatComposerProps) {
     setSelectedMentions((prev) => (prev.includes(botId) ? prev : [...prev, botId]))
     recordMentionUse(botId)
     setMentionQuery(null)
+    setPopoverIndexState({ key: '', index: 0 })
     textareaRef.current?.focus()
   }
 
@@ -259,6 +260,7 @@ export function ChatComposer(props: ChatComposerProps) {
     updateDraft(replaced === draft ? `${draft}#${path} ` : replaced)
     addAttachment(sessionId, { kind: 'file_ref', display_path: path, mime_type: null, byte_len: 0 })
     setPathQuery(null)
+    setPopoverIndexState({ key: '', index: 0 })
     textareaRef.current?.focus()
   }
 
@@ -275,6 +277,7 @@ export function ChatComposer(props: ChatComposerProps) {
     setSelectedMentions([])
     setMentionQuery(null)
     setPathQuery(null)
+    setPopoverIndexState({ key: '', index: 0 })
     setExpandedPasteIds(() => ({}))
     await onSend(undefined, mentions)
   }

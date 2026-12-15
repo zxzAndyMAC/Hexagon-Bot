@@ -1,4 +1,4 @@
-// W33A-UI Full-Flow Vitest Regression Suite (<= 450L, 0 React act() warnings):
+// W33A-UI Full-Flow Vitest Regression Suite (<= 600L, 0 React act() warnings):
 // 1. Honest 4-state steer_capability UI & real SteerTurn vs CancelAndRequeue vs Unsupported + Interrupt
 // 2. SteerDisposition authoritative routing (injected / queued_after_active / unknown with 0 auto-resend)
 // 3. Single-hunk CAS revert (success refresh + SHA-256 mismatch Conflict toast & auto GetTurnDiff refresh)
@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MAX_DIFF_ANNOTATION_COMMENT_BYTES, MAX_DIFF_ANNOTATIONS_PER_MESSAGE, type CommandResponse } from '@hexagon/protocol-ts'
+import { MAX_DIFF_ANNOTATION_COMMENT_BYTES, MAX_DIFF_ANNOTATIONS_PER_MESSAGE, type CommandResponse, type QueryResponse } from '@hexagon/protocol-ts'
 import { ChatComposer } from '@/components/chat/ChatComposer'
 import { DiffWorkbenchPane } from '@/components/views/DiffWorkbenchPane'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -24,9 +24,7 @@ let host: HTMLElement | null = null
 let demo: DemoTransport
 
 async function flush() {
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 20))
-  })
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
 }
 
 function setTextValue(el: HTMLTextAreaElement, value: string) {
@@ -51,26 +49,12 @@ function ComposerHarness({ sessionId }: { sessionId: string }) {
   return (
     <TooltipProvider delayDuration={0}>
       <ChatComposer
-        sessionId={sessionId}
-        mac={false}
-        isTauriMode={false}
-        liveTurnActive={Boolean(liveTurn)}
-        workspace={{ kind: 'unbound' }}
-        observedWorkspacePaths={[]}
-        activeGroup={null}
-        activeGroupMembers={[]}
-        activeBackend={activeBackend}
-        activeModel="claude-sonnet-4-5"
-        backendPopoverOpen={false}
-        onBackendPopoverOpenChange={() => {}}
-        onPopoverCloseAutoFocus={() => {}}
-        textareaRef={{ current: null }}
-        onOpenFilePicker={() => {}}
-        onSend={async (txt, mentions) => {
-          await sendMessage(sessionId, txt, mentions)
-        }}
-        onBackendSelect={() => {}}
-        onIngestCandidates={async () => {}}
+        sessionId={sessionId} mac={false} isTauriMode={false} liveTurnActive={Boolean(liveTurn)}
+        workspace={{ kind: 'unbound' }} observedWorkspacePaths={[]} activeGroup={null} activeGroupMembers={[]}
+        activeBackend={activeBackend} activeModel="claude-sonnet-4-5" backendPopoverOpen={false}
+        onBackendPopoverOpenChange={() => {}} onPopoverCloseAutoFocus={() => {}} textareaRef={{ current: null }}
+        onOpenFilePicker={() => {}} onSend={async (txt, mentions) => { await sendMessage(sessionId, txt, mentions) }}
+        onBackendSelect={() => {}} onIngestCandidates={async () => {}}
       />
     </TooltipProvider>
   )
@@ -78,15 +62,15 @@ function ComposerHarness({ sessionId }: { sessionId: string }) {
 
 function startLiveTurn(sessionId: string, turnId: string, backendId: string, seq: number) {
   useAppStore.getState().applyStreamDelta({
-    kind: 'turn_started',
-    session_id: sessionId,
-    turn_id: turnId,
-    bot_id: 'bot-architect',
-    attempt_epoch: 1,
-    backend_id: backendId,
-    model_id: 'test-model',
-    seq,
-    timestamp_ms: Date.now(),
+    kind: 'turn_started', session_id: sessionId, turn_id: turnId, bot_id: 'bot-architect',
+    attempt_epoch: 1, backend_id: backendId, model_id: 'test-model', seq, timestamp_ms: Date.now(),
+  })
+}
+
+function completeLiveTurn(sessionId: string, turnId: string, seq: number) {
+  useAppStore.getState().applyStreamDelta({
+    kind: 'turn_completed', session_id: sessionId, turn_id: turnId, bot_id: 'bot-architect',
+    attempt_epoch: 1, committed_seq: seq, active_generation_ms: 100, output_tokens: 10, live_tok_per_sec: 10, seq,
   })
 }
 
@@ -94,23 +78,13 @@ async function renderNode(node: React.ReactNode) {
   host = document.createElement('div')
   document.body.appendChild(host)
   root = createRoot(host)
-  await act(async () => {
-    root!.render(node)
-  })
+  await act(async () => { root!.render(node) })
   return host
 }
 
-beforeEach(() => {
-  localStorage.clear()
-})
-
+beforeEach(() => { localStorage.clear() })
 afterEach(async () => {
-  if (root) {
-    await act(async () => {
-      root!.unmount()
-    })
-    root = null
-  }
+  if (root) { await act(async () => { root!.unmount() }); root = null }
   host?.remove()
   host = null
   await useAppStore.getState().disposeTransport()
@@ -227,20 +201,7 @@ describe('W33A-UI: Honest 4-State Live Steer & Dispositions', () => {
     expect(unknownBar?.getAttribute('role')).toBe('status')
 
     cmdSpy.mockClear()
-    await act(async () => {
-      useAppStore.getState().applyStreamDelta({
-        kind: 'turn_completed',
-        session_id: sid,
-        turn_id: 'turn-disp-1',
-        bot_id: 'bot-architect',
-        attempt_epoch: 1,
-        committed_seq: 201,
-        active_generation_ms: 200,
-        output_tokens: 40,
-        live_tok_per_sec: 40,
-        seq: 201,
-      })
-    })
+    await act(async () => { completeLiveTurn(sid, 'turn-disp-1', 201) })
     await flush()
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'send_message')).toBe(false)
     expect(el.querySelector('[data-steer-outcome="unknown"]')).not.toBeNull()
@@ -277,12 +238,7 @@ describe('W33A-UI: Honest 4-State Live Steer & Dispositions', () => {
     })
     expect(el.querySelector<HTMLButtonElement>(`[data-queued-edit="${qA[0].id}"]`)!.disabled).toBe(true)
     expect(el.querySelector<HTMLButtonElement>(`[data-queued-delete="${qA[0].id}"]`)!.disabled).toBe(true)
-    await act(async () => {
-      useAppStore.getState().applyStreamDelta({
-        kind: 'turn_completed', session_id: sid, turn_id: 'turn-race-1', bot_id: 'bot-architect',
-        attempt_epoch: 1, committed_seq: 211, active_generation_ms: 100, output_tokens: 10, live_tok_per_sec: 10, seq: 211,
-      })
-    })
+    await act(async () => { completeLiveTurn(sid, 'turn-race-1', 211) })
     await flush()
     expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'send_message')).toHaveLength(0)
 
@@ -303,15 +259,8 @@ describe('W33A-UI: Honest 4-State Live Steer & Dispositions', () => {
     })
     await flush()
     const qB = useAppStore.getState().queuedMessagesBySession[sid]
-    await act(async () => {
-      steerPromise = useAppStore.getState().steerActiveTurn(sid, 'turn-race-2', qB[0].text, { queueItemId: qB[0].id })
-    })
-    await act(async () => {
-      useAppStore.getState().applyStreamDelta({
-        kind: 'turn_completed', session_id: sid, turn_id: 'turn-race-2', bot_id: 'bot-architect',
-        attempt_epoch: 1, committed_seq: 221, active_generation_ms: 100, output_tokens: 10, live_tok_per_sec: 10, seq: 221,
-      })
-    })
+    await act(async () => { steerPromise = useAppStore.getState().steerActiveTurn(sid, 'turn-race-2', qB[0].text, { queueItemId: qB[0].id }) })
+    await act(async () => { completeLiveTurn(sid, 'turn-race-2', 221) })
     await flush()
     expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'send_message')).toHaveLength(0)
 
@@ -322,6 +271,100 @@ describe('W33A-UI: Honest 4-State Live Steer & Dispositions', () => {
     await flush()
     const sent = cmdSpy.mock.calls.filter(([c]) => c.op === 'send_message' && c.text === 'Race queued item')
     expect(sent).toHaveLength(1)
+  })
+
+  it('blocks drain on turn_cancelled/turn_failed, slow refreshSessionSnapshot after steer error, and cancel_turn failure in interruptAndRequeueQueued', async () => {
+    const sid = await setupDemo()
+    const el = await renderNode(<ComposerHarness sessionId={sid} />)
+    const origCmd = demo.command.bind(demo)
+    const origQuery = demo.query.bind(demo)
+    let resolveSteer!: (res: CommandResponse) => void
+    let rejectSteer!: (err: unknown) => void
+    let rejectCancel!: (err: unknown) => void
+    let releaseSlowLoad: (() => void) | null = null
+    let holdLoadSession = false
+    let holdCancel = false
+    const cmdSpy = vi.spyOn(demo, 'command').mockImplementation((req) => {
+      if (req.op === 'steer_turn') return new Promise<CommandResponse>((res, rej) => { resolveSteer = res; rejectSteer = rej })
+      if (req.op === 'cancel_turn' && holdCancel) return new Promise<CommandResponse>((_, rej) => { rejectCancel = rej })
+      return origCmd(req)
+    })
+    vi.spyOn(demo, 'query').mockImplementation((req) => {
+      if (req.op === 'load_session' && holdLoadSession) {
+        return new Promise<QueryResponse>((resolve) => { releaseSlowLoad = () => resolve(origQuery(req)) })
+      }
+      return origQuery(req)
+    })
+
+    // B1a: turn_cancelled -> steer resolves queued_after_active (0 send_message); turn_failed -> steer resolves injected with remaining queue (0 send_message)
+    await act(async () => {
+      startLiveTurn(sid, 'turn-b1a-1', 'anthropic-api', 230)
+      useAppStore.getState().enqueueComposerMessage(sid, 'Cancel-race item')
+      useAppStore.getState().enqueueComposerMessage(sid, 'Trailing queued item')
+    })
+    const q1 = useAppStore.getState().queuedMessagesBySession[sid]
+    let p!: Promise<unknown>
+    await act(async () => { p = useAppStore.getState().steerActiveTurn(sid, 'turn-b1a-1', q1[0].text, { queueItemId: q1[0].id }) })
+    await act(async () => {
+      useAppStore.getState().applyStreamDelta({ kind: 'turn_cancelled', session_id: sid, turn_id: 'turn-b1a-1', bot_id: 'bot-architect', attempt_epoch: 1, seq: 231, cleanup: 'confirmed' })
+      resolveSteer({ op: 'turn_steered', session_id: sid, turn_id: 'turn-b1a-1', disposition: 'queued_after_active', steer_seq: 232, reason: null })
+      await p
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'send_message')).toHaveLength(0)
+
+    await act(async () => { startLiveTurn(sid, 'turn-b1a-2', 'anthropic-api', 240) })
+    await act(async () => { p = useAppStore.getState().steerActiveTurn(sid, 'turn-b1a-2', q1[0].text, { queueItemId: q1[0].id }) })
+    await act(async () => {
+      useAppStore.getState().applyStreamDelta({
+        kind: 'turn_failed', session_id: sid, turn_id: 'turn-b1a-2', bot_id: 'bot-architect', attempt_epoch: 1, seq: 241,
+        failure: 'chain_exhausted', error: { code: 'backend_unavailable', message: 'boom', retryable: true, recovery_action: { kind: 'none' } }, per_slot_reasons: [],
+      })
+      resolveSteer({ op: 'turn_steered', session_id: sid, turn_id: 'turn-b1a-2', disposition: 'injected', steer_seq: 242, reason: null })
+      await p
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'send_message')).toHaveLength(0)
+
+    // B1b: turn_completed + slow load_session; steer_turn rejects -> slow load_session resolves -> strictly 0 send_message
+    holdLoadSession = true
+    await act(async () => { startLiveTurn(sid, 'turn-b1b-1', 'anthropic-api', 250) })
+    const qRem = useAppStore.getState().queuedMessagesBySession[sid]
+    await act(async () => { p = useAppStore.getState().steerActiveTurn(sid, 'turn-b1b-1', qRem[0].text, { queueItemId: qRem[0].id }) })
+    await act(async () => { completeLiveTurn(sid, 'turn-b1b-1', 251) })
+    await act(async () => {
+      rejectSteer(new ProtocolErrorException({ code: 'backend_unavailable', message: 'steer failed', retryable: true, recovery_action: { kind: 'none' } }))
+      await p
+    })
+    holdLoadSession = false
+    await act(async () => { releaseSlowLoad?.() })
+    await flush()
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'send_message')).toHaveLength(0)
+
+    // B2: cancel_turn rejects on claude-code -> buttons locked while in flight, returns false, 0 send_message, item restored, lock cleared
+    holdCancel = true
+    cmdSpy.mockClear()
+    await act(async () => {
+      startLiveTurn(sid, 'turn-b2-1', 'claude-code', 260)
+      useAppStore.getState().enqueueComposerMessage(sid, 'Second row stays locked during cancel')
+    })
+    await flush()
+    const qB2 = useAppStore.getState().queuedMessagesBySession[sid]
+    let requeuePromise!: Promise<boolean>
+    await act(async () => { requeuePromise = useAppStore.getState().interruptAndRequeueQueued(sid, qB2[0].id) })
+    expect(useAppStore.getState().steeringInFlightBySession[sid]).toBe(true)
+    expect(el.querySelector<HTMLButtonElement>(`[data-queued-edit="${qB2[1].id}"]`)!.disabled).toBe(true)
+    expect(el.querySelector<HTMLButtonElement>(`[data-queued-delete="${qB2[1].id}"]`)!.disabled).toBe(true)
+    expect(el.querySelector<HTMLButtonElement>(`[data-queued-steer="${qB2[1].id}"]`)!.getAttribute('aria-disabled')).toBe('true')
+    await act(async () => {
+      rejectCancel(new ProtocolErrorException({ code: 'unknown_side_effect_in_flight', message: 'cancel refused', retryable: false, recovery_action: { kind: 'none' } }))
+      expect(await requeuePromise).toBe(false)
+    })
+    await flush()
+    expect(cmdSpy.mock.calls.filter(([c]) => c.op === 'send_message')).toHaveLength(0)
+    expect(useAppStore.getState().queuedMessagesBySession[sid][0].id).toBe(qB2[0].id)
+    expect(useAppStore.getState().steeringInFlightBySession[sid]).toBe(false)
+    expect(el.querySelector<HTMLButtonElement>(`[data-queued-edit="${qB2[0].id}"]`)!.disabled).toBe(false)
   })
 })
 
