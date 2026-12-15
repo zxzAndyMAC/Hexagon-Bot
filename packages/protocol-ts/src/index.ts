@@ -36,6 +36,15 @@ export const MAX_AVATAR_TOTAL_BYTES = 2_097_152 as const;
 /** Maximum UTF-8 character count permitted in `ReplyReference.excerpt` (`240` chars, D29-6). */
 export const MAX_REPLY_EXCERPT_CHARS = 240 as const;
 
+/** Minimum permitted `SpendGuardrails.max_tool_steps_per_turn` bound (`1`). */
+export const MIN_TOOL_STEPS_PER_TURN = 1 as const;
+
+/** Default `SpendGuardrails.max_tool_steps_per_turn` limit (`32`, contract `1..=200`). */
+export const DEFAULT_MAX_TOOL_STEPS_PER_TURN = 32 as const;
+
+/** Maximum permitted `SpendGuardrails.max_tool_steps_per_turn` bound (`200`). */
+export const MAX_TOOL_STEPS_PER_TURN = 200 as const;
+
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
   "query",
@@ -312,6 +321,39 @@ export function encodeClientFrame(frame: ClientFrame): string {
       frame.command.lifecycle_hook !== null
     ) {
       assertSafeU64(frame.command.lifecycle_hook.timeout_ms, "lifecycle_hook.timeout_ms");
+    } else if (
+      frame.command.op === "update_app_settings" &&
+      frame.command.patch.spend_guardrails !== undefined &&
+      frame.command.patch.spend_guardrails !== null
+    ) {
+      const guardrails = frame.command.patch.spend_guardrails;
+      if (
+        guardrails.daily_warn_micro_usd !== undefined &&
+        guardrails.daily_warn_micro_usd !== null
+      ) {
+        assertSafeU64(
+          guardrails.daily_warn_micro_usd,
+          "patch.spend_guardrails.daily_warn_micro_usd",
+        );
+      }
+      if (
+        guardrails.daily_hard_cap_micro_usd !== undefined &&
+        guardrails.daily_hard_cap_micro_usd !== null
+      ) {
+        assertSafeU64(
+          guardrails.daily_hard_cap_micro_usd,
+          "patch.spend_guardrails.daily_hard_cap_micro_usd",
+        );
+      }
+      if (
+        guardrails.monthly_hard_cap_micro_usd !== undefined &&
+        guardrails.monthly_hard_cap_micro_usd !== null
+      ) {
+        assertSafeU64(
+          guardrails.monthly_hard_cap_micro_usd,
+          "patch.spend_guardrails.monthly_hard_cap_micro_usd",
+        );
+      }
     }
   }
   return JSON.stringify(frame);
