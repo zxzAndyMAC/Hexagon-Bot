@@ -542,9 +542,13 @@ impl Kernel {
             C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }
-            // W33A-PROTO-DESKTOP compile stub: implemented in W33A-DAEMON-LIVE.
-            C::SteerTurn { .. } => {
-                return Err(Error::Rpc(ErrorCode::Unsupported));
+            C::SteerTurn {
+                session_id,
+                turn_id,
+                text,
+                attachment_tokens,
+            } => {
+                return turns::steer(self, s, session_id, turn_id, text, attachment_tokens);
             }
             C::SwitchTurnBackend { .. } | C::SelectTurnModel { .. } => {
                 return self.turns.command(c);

@@ -22,7 +22,12 @@ mod native;
 mod observed;
 mod port;
 mod project;
+pub(in crate::transport::wire) mod steer;
+mod steer_mailbox;
+#[cfg(test)]
+mod steer_tests;
 mod tool;
+pub(in crate::transport::wire) mod tools;
 use native::NativeDirectory;
 #[path = "../../context/utility.rs"]
 pub(in crate::transport::wire) mod utility;
@@ -36,13 +41,34 @@ pub(in crate::transport::wire) struct Runtime {
     pub spool: Option<std::sync::Arc<crate::spool::SpoolStore>>,
 }
 #[derive(Clone, Default)]
+pub(in crate::transport::wire::turns) struct LiveServices {
+    pub approvals: tools::LiveApprovalBroker,
+    pub acp_capabilities: steer::AcpCapabilityRegistry,
+    pub diagnostics: tools::diagnostics::DiagnosticsCoordinator,
+}
+#[derive(Clone, Default)]
 struct Control(
     std::sync::Arc<std::sync::Mutex<TurnCancel>>,
     manual::Mailbox,
 );
 impl Control {
+    fn with_steer(steer: steer::SteerMailbox) -> Self {
+        let mailbox: manual::Mailbox = Default::default();
+        if let Ok(mut pending) = mailbox.lock() {
+            pending.steer = steer;
+        }
+        Self(Default::default(), mailbox)
+    }
+    fn steer(&self) -> steer::SteerMailbox {
+        self.1.lock().map(|p| p.steer.clone()).unwrap_or_default()
+    }
     fn cancel(&self) {
+        // Preemption iron law: CancelTurn always drains SteerMailbox first.
+        self.steer().drain_preempted();
         self.0.lock().unwrap_or_else(|e| e.into_inner()).cancel()
+    }
+    fn manual_pending(&self) -> bool {
+        self.1.lock().is_ok_and(|m| m.request.is_some())
     }
     fn renew(&self) -> Result<TurnCancel> {
         let mut token = self.0.lock().map_err(|_| Error::Stopped)?;
@@ -50,6 +76,10 @@ impl Control {
         *token = TurnCancel::default();
         Ok(token.clone())
     }
+}
+#[derive(Clone)]
+pub(in crate::transport::wire::turns) struct SteerSlot {
+    pub steer: steer::SteerMailbox,
 }
 #[derive(Clone)]
 struct CancelSlot {
@@ -72,6 +102,26 @@ impl CancelTable {
     }
     pub(super) fn has_active(&self) -> bool {
         self.0.lock().is_ok_and(|m| !m.is_empty())
+    }
+    pub(super) fn is_unknown_side_effect(&self, session: &SessionId, id: &TurnId) -> bool {
+        self.0.lock().is_ok_and(|map| {
+            map.get(id).is_some_and(|slot| {
+                slot.session_id == *session
+                    && slot
+                        .unknown_side_effect
+                        .load(std::sync::atomic::Ordering::Acquire)
+            })
+        })
+    }
+    pub(super) fn lookup_steer_slot(&self, session: &SessionId, id: &TurnId) -> Option<SteerSlot> {
+        let map = self.0.lock().ok()?;
+        let slot = map.get(id)?;
+        if slot.session_id != *session {
+            return None;
+        }
+        Some(SteerSlot {
+            steer: slot.control.steer(),
+        })
     }
     pub(super) fn signal_cancel(&self, session: &SessionId, id: &TurnId) {
         let control = {
@@ -99,6 +149,7 @@ struct WorkerEntry {
 pub(super) struct Workers {
     entries: HashMap<TurnId, WorkerEntry>,
     cancels: CancelTable,
+    services: LiveServices,
 }
 impl Drop for Workers {
     fn drop(&mut self) {
@@ -112,10 +163,11 @@ impl Drop for Workers {
     }
 }
 impl Workers {
-    pub(super) fn new(cancels: CancelTable) -> Self {
+    pub(super) fn new(cancels: CancelTable, services: LiveServices) -> Self {
         Self {
             entries: HashMap::new(),
             cancels,
+            services,
         }
     }
     pub(super) fn interrupt(&self, id: &TurnId) {
@@ -169,13 +221,25 @@ impl Workers {
     pub(super) fn start(&mut self, rt: Runtime, lane: Lane, relay: Relay) {
         let id = lane.active.turn_id.clone();
         let session_id = lane.active.session_id.clone();
-        let token = Control::default();
+        let init_cap = rt.providers.route(&lane.active.summary.backend_id).map_or(
+            core::SteerCapability::Unsupported,
+            |r| {
+                if r.native().is_none() {
+                    core::SteerCapability::ActiveToolBoundary
+                } else {
+                    core::SteerCapability::CancelAndRequeue
+                }
+            },
+        );
+        let is_maint = lane.draft.is_some() || lane.utility.is_some();
+        let token = Control::with_steer(steer::SteerMailbox::new(init_cap, is_maint));
         let unknown_side_effect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = token.clone();
         let unknown_flag = unknown_side_effect.clone();
         let worker = rt.clone();
         let initial = lane.clone();
         let cancels = self.cancels.clone();
+        let services = self.services.clone();
         let done_id = id.clone();
         // Registration and cancellation are serialized on the scheduler. The
         // response cannot become visible before this token is installed.
@@ -186,8 +250,17 @@ impl Workers {
         };
         cancels.insert(id.clone(), slot);
         let result = spawn_worker("live-turn", move || {
-            let mut host = Host::new(worker.clone(), initial, stop, unknown_flag);
-            if let Err(error) = host.execute() {
+            let mut host = Host::new_with_services(
+                worker.clone(),
+                initial,
+                stop,
+                unknown_flag,
+                services.clone(),
+            );
+            let run_result = host.execute();
+            services.approvals.cancel_turn(&done_id);
+            host.control.steer().drain_preempted();
+            if let Err(error) = run_result {
                 let code = match error {
                     Error::Rpc(ErrorCode::ContextOverflow) => ErrorCode::ContextOverflow,
                     _ => ErrorCode::BackendUnavailable,
@@ -258,6 +331,7 @@ impl Runtime {
 }
 struct Host {
     rt: Runtime,
+    services: LiveServices,
     lane: Lane,
     control: Control,
     token: TurnCancel,
@@ -281,6 +355,9 @@ struct Host {
     meter: Generation,
     projector: UsageProjector,
     cwd: Option<NativeDirectory>,
+    work_root: Option<w3_work::files::Root>,
+    shadow: tools::patch_tool::TurnShadowTracker,
+    round_index: u32,
     images: Option<port::StagedImages>,
     counts: core::TokenCounts,
     completed: bool,
@@ -304,6 +381,21 @@ impl Host {
         control: Control,
         unknown_side_effect: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
+        Self::new_with_services(
+            rt,
+            lane,
+            control,
+            unknown_side_effect,
+            LiveServices::default(),
+        )
+    }
+    fn new_with_services(
+        rt: Runtime,
+        lane: Lane,
+        control: Control,
+        unknown_side_effect: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        services: LiveServices,
+    ) -> Self {
         let token = control.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
         use ring::rand::SecureRandom;
         let mut seed = Entropy([0; 32]);
@@ -313,8 +405,12 @@ impl Host {
         let (issuer, verifier) = core::PlatformHandlePair::bootstrap(&mut seed);
         Self {
             cwd: None,
+            work_root: None,
+            shadow: Default::default(),
+            round_index: 0,
             images: None,
             rt,
+            services,
             lane,
             control,
             token,
@@ -361,7 +457,10 @@ impl Host {
             }
             require(self.output.is_empty() && !self.lane.has_tool())?;
             self.token = self.control.renew()?;
+            self.control.steer().reset_for_new_attempt();
             self.cwd = None;
+            self.work_root = None;
+            self.round_index = 0;
             self.images = None;
             self.bound = None;
             self.queue.clear();
@@ -459,6 +558,7 @@ impl Host {
             })
             .collect();
         let ws_instr = self.lane.resources.workspace_instructions.clone();
+        let diff_tail = self.lane.resources.diff_annotations_l3.clone();
         let goal = self.lane.text.clone();
         let through = capsule.manifest.high_watermark.get();
         let observed_at_ms = now().map_or(0, |n| n.get());
@@ -495,6 +595,7 @@ impl Host {
                     quota_warning: None,
                     citations: Vec::new(),
                     media_tokens: media,
+                    diff_annotations_tail: diff_tail.as_deref(),
                 },
             )?;
             if out.masked_through_seq.is_some() {
@@ -531,6 +632,7 @@ impl Host {
         self.lane.resources.check(&self.rt.providers, &route.id)?;
         let regular = self.lane.draft.is_none() && self.lane.utility.is_none();
         let mut declarations = 0;
+        let mut extra_tool_bytes = 0usize;
         let native_agent = route.native();
         self.cache_meta = None;
         self.has_exact_usage = false;
@@ -544,8 +646,30 @@ impl Host {
                 native::driver_for(agent)?
             }
             None => {
-                let driver = direct(&route, self.max_tokens()?, regular);
-                declarations = context::declarations(&driver)?;
+                self.work_root = if regular {
+                    self.lane
+                        .resources
+                        .root
+                        .as_ref()
+                        .map(|r| r.to_work_root(self.lane.active.session_id.clone()))
+                        .transpose()?
+                } else {
+                    None
+                };
+                let driver = direct_for_turn(
+                    &route,
+                    self.max_tokens()?,
+                    regular,
+                    self.work_root.is_some(),
+                );
+                let full_decl = context::declarations(&driver)?;
+                declarations = if self.work_root.is_some() {
+                    let base = context::declarations(&direct(&route, self.max_tokens()?, regular))?;
+                    extra_tool_bytes = full_decl.saturating_sub(base) as usize * 4;
+                    base
+                } else {
+                    full_decl
+                };
                 if regular {
                     let assembled = self.assemble_structured(&route, &driver.tools, &prompt)?;
                     assembled
@@ -593,7 +717,7 @@ impl Host {
                     db,
                     &a.session_id,
                     &a.summary,
-                    bytes,
+                    bytes.saturating_add(extra_tool_bytes),
                     attached,
                     Some(declarations),
                 )
@@ -747,22 +871,35 @@ pub(in crate::transport::wire) fn direct(
     max_tokens: u32,
     with_tools: bool,
 ) -> agent::DirectLlmBackend {
+    direct_for_turn(route, max_tokens, with_tools, false)
+}
+
+pub(in crate::transport::wire) fn direct_for_turn(
+    route: &providers::Route,
+    max_tokens: u32,
+    with_tools: bool,
+    with_workspace_coding_tools: bool,
+) -> agent::DirectLlmBackend {
+    let mut all_tools = if with_tools {
+        vec![
+            agent::ToolDefinition {
+                name: "count".into(),
+                schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            },
+            tool::question_tool(),
+            tool::approval_tool(),
+        ]
+    } else {
+        vec![]
+    };
+    if with_tools && with_workspace_coding_tools {
+        all_tools.extend(tools::coding_tools());
+    }
     agent::DirectLlmBackend {
         api: route.api,
         model: route.model.clone(),
         max_tokens,
-        tools: if with_tools {
-            vec![
-                agent::ToolDefinition {
-                    name: "count".into(),
-                    schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-                },
-                tool::question_tool(),
-                tool::approval_tool(),
-            ]
-        } else {
-            vec![]
-        },
+        tools: all_tools,
     }
 }
 

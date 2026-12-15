@@ -184,6 +184,16 @@ impl Kernel {
         ));
         platform::inspect(a, &self.home()?, &path, profile, 1, pin)
     }
+    fn project_steer_capability(&self, route: &turns::providers::Route) -> SteerCapability {
+        match route.native() {
+            None => SteerCapability::ActiveToolBoundary,
+            Some(Agent::Agy) => self
+                .turns
+                .acp_steer_capability(&route.id)
+                .unwrap_or(SteerCapability::CancelAndRequeue),
+            Some(_) => SteerCapability::CancelAndRequeue,
+        }
+    }
     pub(super) fn quota_for(
         &self,
         route: &turns::providers::Route,
@@ -230,6 +240,7 @@ impl Kernel {
                         backend.ui_status =
                             derive_backend_ui_status(&backend.orthogonal, None, false, None);
                         backend.quota = self.quota_for(&route)?;
+                        backend.steer_capability = self.project_steer_capability(&route);
                     }
                 }
                 return Ok(list);
@@ -298,6 +309,7 @@ impl Kernel {
                     b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
                     b.capabilities.streaming = true;
                     b.capabilities.cancel_inflight = true;
+                    b.steer_capability = self.project_steer_capability(&route);
                     b.available_models = vec![route.model.clone()];
                     route.describe(&mut b);
                     list.push(b);

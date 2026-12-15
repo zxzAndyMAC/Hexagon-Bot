@@ -25,11 +25,13 @@ pub(super) struct Resources {
     pub root: Option<Root>,
     pub items: Vec<Attachment>,
     pub workspace_instructions: Option<String>,
+    pub diff_annotations_l3: Option<String>,
     images: usize,
 }
 
 #[derive(Clone)]
 pub(super) struct Root {
+    scope: WorkspaceScopeId,
     path: PathBuf,
     generation: String,
     fingerprint: String,
@@ -48,10 +50,20 @@ impl Root {
         let path = paths.pop().ok_or(Error::Denied)?;
         let fingerprint = workspace::fingerprint(&path)?;
         Ok(Self {
+            scope: scope.clone(),
             path,
             generation: owner.generation.ok_or(Error::Denied)?,
             fingerprint,
         })
+    }
+    pub(super) fn to_work_root(&self, session: SessionId) -> Result<w3_work::files::Root> {
+        w3_work::files::Root::from_verified(
+            session,
+            self.scope.clone(),
+            self.generation.clone(),
+            self.fingerprint.clone(),
+            self.path.clone(),
+        )
     }
     pub fn check(&self, db: &Connection, scope: &WorkspaceScopeId) -> Result<()> {
         require(workspace::selected(
@@ -106,9 +118,13 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         text,
         mentions,
         reply_target,
+        diff_annotations,
         ..
     } = &c
     else {
+        if let Some(ack) = k.turns.resolve_live_tool_approval(k, s, &c)? {
+            return Ok(ack);
+        }
         return super::approval::resolve(k, s, c);
     };
     valid(
@@ -118,6 +134,7 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
                 .iter()
                 .any(|a| matches!(a, MessageAttachment::StagedAsset { .. })),
     )?;
+    let _ = validate_and_format_diff_annotations(diff_annotations)?;
     k.principal(s)?;
     let admission = if start::demo_command(text) {
         None
@@ -155,13 +172,16 @@ fn submit(k: &Kernel, s: &Session, mut c: C, admission: Option<String>) -> Resul
         session_id,
         attachments,
         attachment_tokens,
+        diff_annotations,
         ..
     } = &mut c
     else {
         return Err(Error::Invalid);
     };
+    let diff_annotations_l3 = validate_and_format_diff_annotations(diff_annotations)?;
     let mut resources = Resources {
         host: Some(k.turn_host.clone()),
+        diff_annotations_l3,
         ..Default::default()
     };
     resources.redeem(
@@ -191,10 +211,13 @@ fn submit(k: &Kernel, s: &Session, mut c: C, admission: Option<String>) -> Resul
         reply_target.clone(),
         advice.clone(),
     )?;
-    if let Some(scope) = &scope
-        && k.providers.all().iter().any(|r| r.native().is_some())
-    {
-        resources.root = Some(Root::load(k, s, session_id, scope)?);
+    if let Some(scope) = &scope {
+        if k.providers.all().iter().any(|r| r.native().is_some()) {
+            resources.root = Some(Root::load(k, s, session_id, scope)?);
+        } else if !k.providers.all().is_empty() {
+            // After daemon restart before workspace re-selection, degrade fail-closed to 0 coding tools.
+            resources.root = Root::load(k, s, session_id, scope).ok();
+        }
     }
     k.turns.submit(
         c,
@@ -445,4 +468,64 @@ pub(super) fn dispatch(
         user_entry_seq,
         dispatched_turn_ids,
     })
+}
+
+/// Validates, redacts, and formats `SendMessage.diff_annotations` for L3 tail injection ONLY.
+pub(crate) fn validate_and_format_diff_annotations(
+    annotations: &[DiffAnnotationRef],
+) -> Result<Option<String>> {
+    if annotations.is_empty() {
+        return Ok(None);
+    }
+    valid(annotations.len() <= MAX_DIFF_ANNOTATIONS_PER_MESSAGE)?;
+    let redactor = core::SecretRedactor::new();
+    let mut out = String::from("<diff_review_annotations>");
+    for ann in annotations {
+        valid(
+            !ann.rel_path.is_empty()
+                && ann.rel_path.len() <= MAX_DIFF_ANNOTATION_PATH_BYTES
+                && ann.start_line >= 1
+                && ann.end_line >= ann.start_line
+                && !ann.comment.trim().is_empty()
+                && ann.comment.len() <= MAX_DIFF_ANNOTATION_COMMENT_BYTES
+                && !ann
+                    .comment
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
+        )?;
+        w3_work::files::validate_rel_path(&ann.rel_path)?;
+        if let Some(hunk) = &ann.hunk_id {
+            valid(
+                !hunk.trim().is_empty()
+                    && hunk.len() <= 128
+                    && !hunk.chars().any(|c| c.is_control()),
+            )?;
+        }
+        let side = match ann.side {
+            DiffAnnotationSide::Old => "old",
+            DiffAnnotationSide::New => "new",
+        };
+        let stripped = core::markdown_export::strip_host_home_prefixes(&ann.comment);
+        let safe_comment = if redactor.inspect(&stripped).is_ok() {
+            stripped
+        } else {
+            let redacted = redactor.redact_for_diagnostic(&stripped);
+            if redactor.inspect(&redacted).is_ok() {
+                redacted
+            } else {
+                "[redacted]".to_owned()
+            }
+        };
+        out.push_str(&format!(
+            "\n- path: {} [side: {}, lines: {}-{}",
+            ann.rel_path, side, ann.start_line, ann.end_line
+        ));
+        if let Some(hunk) = &ann.hunk_id {
+            out.push_str(&format!(", hunk: {hunk}"));
+        }
+        out.push_str("]\n  comment: ");
+        out.push_str(safe_comment.trim());
+    }
+    out.push_str("\n</diff_review_annotations>");
+    Ok(Some(out))
 }
