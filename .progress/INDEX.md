@@ -2,13 +2,14 @@
 > Works in ANY agent: read ONLY this file + the single `.progress/tasks/<id>.md` you resume + its `./contracts/` pointer. Remove cleanly (`git rm -r .progress`) before merging `zero-base/v2` into `main`.
 
 ## HOT HEAD
-- branch: `zero-base/v2` (`MERGE_SHA` `27a515b9` after `INT-W3-DESKTOP` atop `ab834238`; prior `INT-W3-GAP-SEAM` `1036ac18`; Stage 3.0 base `f43b1d17`; Wave 2 anchor `093d5a49`; `main @ 00455b24` untouched)
-- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2` (Demo v2.2 @ `093d5a49`) + Wave 3 Stage 3.0 + `INT-W3-GAP-SEAM` + **Stage 3.1 `INT-W3-DESKTOP` MERGED (`W3-DAEMON-V3` + `W3-UI-V3` remaining)**.
-  - **Latest merged (`INT-W3-DESKTOP`)**:
-    - **`W3-DESKTOP-V3` MERGED @ `27a515b9`** (`w3/desktop-v3 @ 28982813765de434e87a01f92200bf52e1e50c06`, 30 files strictly under `crates/hex-desktop/**`, `+6062/-213`: Wave 3 desktop shell, enrollment/approval/native/v3 wire contracts; `hex-desktop` `159/159` offline + `8/8` `HEX_TEST_DAEMON` real-process).
+- branch: `zero-base/v2` (`MERGE_SHA` `4109254c` after `INT-W3-DAEMON` atop `116cda8e`; prior `INT-W3-DESKTOP` `27a515b9`; `INT-W3-GAP-SEAM` `1036ac18`; Stage 3.0 `f43b1d17`; Wave 2 `093d5a49`; `main @ 00455b24` untouched)
+- status: `W1` (6/6) + `W1-WIRE` (5/5) + `W1W-SCOPE` (4/4) + `W1.5` (9/9) + `W2` (Demo v2.2 @ `093d5a49`) + Stage 3.0 + `INT-W3-GAP-SEAM` + **Stage 3.1 `W3-DESKTOP-V3` + `W3-DAEMON-V3` COMPLETE (`W3-UI-V3` remaining)**.
+  - **Latest merged (`INT-W3-DAEMON`)**:
+    - **`W3-DAEMON-V3` MERGED @ `4109254c`** (`w3/daemon-v3 @ 114c84a3ade7369eea05e9c1af67993c06280c45`, 61 files strictly under `crates/hex-daemon/**`, `+14083/-335`: Wave 3 daemon engine, receipts/services/bots/runtime/work ledger; `hex-daemon` `430/430` (+91 vs 339) + first Wave 3 `hex-daemon` x Wave 3 `hex-desktop` isolated `HEX_TEST_DAEMON` `8/8` real-process pass).
+    - Prior Stage 3.1: `W3-DESKTOP-V3` `27a515b9` (`28982813`, 30 `crates/hex-desktop/**` files, `159/159` + `8/8`), progress `116cda8e`.
     - Prior `INT-W3-GAP-SEAM`: `W3-PROTO-AUTH-GAP` `5c4b4709` (`ef2e23df`), `W3-AGENT-LIVE-SEAM` `4c441552` (`4d14755b`), `ring 0.17` `1036ac18`, progress `ab834238`.
     - Prior Stage 3.0: `W3-PROTO` `cf8942da` (`b5c76825`), `W3-CORE-TELEMETRY` `c28efe5e` (`1e747097`), `W3-AGENT-CATALOG` `c5ebb794` (`691da3de`), `W3-PROTO-D29` `f43b1d17` (`978c7130`).
-  - **Baseline**: Wave 2 `093d5a49` (`994`) + Stage 3.0 (`+67`) + `INT-W3-GAP-SEAM` (`+5` -> `1,066`) + `INT-W3-DESKTOP` (`+46`: `hex-desktop` `113->159`) = **`1,112` cumulative** (`893 Rust + 8 实进程 + 211 Vitest`; `hex-desktop` `159/159` offline + `8/8` real-process).
+  - **Baseline**: Wave 2 `093d5a49` (`994`) + Stage 3.0 (`+67`) + `INT-W3-GAP-SEAM` (`+5`) + `INT-W3-DESKTOP` (`+46`) + `INT-W3-DAEMON` (`+91`: `hex-daemon` `339->430`) = **`1,203` cumulative** (`984 Rust + 8 实进程 + 211 Vitest`; `hex-daemon` `430/430`, `hex-desktop` `159/159` + Wave 3 `daemon x desktop` `8/8`).
   - **Demo v2.2 / Releases**: Demo `v2.2` / `v2.1` / `v2` untouched under `/Volumes/HexagonBuildCache/releases/`.
   - **Open verifications**: D25 真机 `deepseek-flash` HTTP 200 & `agy` ACP exit 0 通过，Codex 宽限期退出待复验；真实 macOS `appRef -25204` 及 7 项独占校验未过，`W2B-CUA` 维持 default-deny。
 - build_env: `.cargo/config.toml` (`target-dir = "/Volumes/HexagonBuildCache/targets/zero-base-v2"`, `jobs = 5`, `SCCACHE_SERVER_UDS=/Volumes/HexagonBuildCache/tmp/hex-sccache.sock`), `TMPDIR=/Volumes/HexagonBuildCache/tmp`, `RUST_TEST_THREADS=6`, `nice -n 15`
@@ -26,7 +27,7 @@
 | W3-AGENT-LIVE-SEAM | `w3/agent-live-seam` | MERGED @ `4c441552` | `crates/hex-agent/src/live*` | src `4d14755b`; 4 files, `local_no_key` + `with_selection` (`hex-agent` `132` + 2 ign) |
 | W3-DESKTOP-RING | `zero-base/v2` | COMMITTED @ `1036ac18` | `crates/hex-desktop/Cargo.toml`, `Cargo.lock` | +1 line `ring = "0.17"` + offline lock refresh for `DepositCredential` AEAD |
 | W3-DESKTOP-V3 | `w3/desktop-v3` | MERGED @ `27a515b9` | `crates/hex-desktop/**` | src `28982813`; 30 files, Wave 3 desktop shell (`hex-desktop` `159/159` + `8/8` real-process) |
-| W3-DAEMON-V3 | — | UNBLOCKED | `crates/hex-daemon/**` | Unblocked by `INT-W3-GAP-SEAM` (`1036ac18`) |
+| W3-DAEMON-V3 | `w3/daemon-v3` | MERGED @ `4109254c` | `crates/hex-daemon/**` | src `114c84a3`; 61 files, Wave 3 daemon engine (`hex-daemon` `430/430` + W3 `daemon x desktop` `8/8`) |
 | W3-UI-V3 | — | UNBLOCKED | `ui/src/**` | Unblocked by `INT-W3-GAP-SEAM` (`1036ac18`) |
 
 ## ARCHIVED WAVES (W0 / W1 / W1.5 / W2 Compacted)
