@@ -18,12 +18,14 @@ use zeroize::Zeroizing;
 #[derive(Default)]
 pub struct Grants(Mutex<VecDeque<Grant>>);
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Grant {
     page: u64,
     started: Instant,
     pub binding: Binding,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub enum Binding {
     Draft {
         prepared: PreparedServiceDraft,
@@ -136,6 +138,21 @@ impl Grants {
         Ok(())
     }
 
+    // Probing must leave the original grant available for a later save.
+    pub(crate) fn inspect<T>(
+        &self,
+        page: u64,
+        id: &str,
+        read: impl FnOnce(Option<&Grant>) -> T,
+    ) -> Result<T> {
+        let entries = self.0.lock().map_err(|_| denied())?;
+        let grant = entries.iter().find(|g| g.id() == id);
+        if grant.is_some_and(|g| !g.valid(page) || !matches!(g.binding, Binding::Draft { .. })) {
+            return Err(denied());
+        }
+        Ok(read(grant))
+    }
+
     pub fn take(&self, page: u64, id: &str) -> Result<Grant> {
         let mut entries = self.0.lock().map_err(|_| denied())?;
         let pos = entries
@@ -155,7 +172,7 @@ fn current(expiry: SafeU64) -> bool {
         })
 }
 
-fn verify(
+pub(crate) fn verify(
     prepared: &PreparedServiceDraft,
     revision: Option<SafeU64>,
     c: &CredentialEnrollmentChallenge,
@@ -205,7 +222,7 @@ pub async fn begin<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     let valid = || live() && grant.valid(state.page());
     let ack = {
         let _permit = state.permit(frame)?;
-        Lane::Command.authorized(peer, frame, &valid).await?
+        Lane::Command.authorized(peer, frame, None, &valid).await?
     };
     let ServerFrame::CommandAck {
         result: CommandResponse::CredentialEnrollmentStarted { challenge: c },
@@ -243,6 +260,14 @@ pub async fn begin<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     Ok(ack)
 }
 
+pub(crate) fn fingerprint(value: &str) -> bool {
+    value.strip_prefix("ref-").is_some_and(|s| {
+        s.len() == 12
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
 async fn deposit(
     peer: &Peer,
     id: &str,
@@ -263,15 +288,7 @@ async fn deposit(
     match approval::control(peer, &proof, Some(&binary), valid).await? {
         Reply::CredentialDeposited {
             fingerprint_redacted,
-        } if valid()
-            && fingerprint_redacted.strip_prefix("ref-").is_some_and(|s| {
-                s.len() == 12
-                    && s.bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            }) =>
-        {
-            Ok(fingerprint_redacted)
-        }
+        } if valid() && fingerprint(&fingerprint_redacted) => Ok(fingerprint_redacted),
         _ => Err(denied()),
     }
 }
@@ -385,7 +402,7 @@ pub async fn complete<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
         *credential_receipt_id = Some(challenge_id.clone().into());
     }
     let _permit = state.permit(&frame)?;
-    let reply = Lane::Command.authorized(peer, &frame, &valid).await?;
+    let reply = Lane::Command.authorized(peer, &frame, None, &valid).await?;
     if !matches!(&reply,ServerFrame::CommandAck{result:CommandResponse::ConnectorAuthCompleted{connector},..} if connector.kind==plan.kind)
     {
         return Err(crate::bridge::unconfirmed());

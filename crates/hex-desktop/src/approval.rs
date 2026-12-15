@@ -31,12 +31,20 @@ pub enum Intent {
 }
 
 mod fields;
+pub(crate) mod probe;
 
 pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
     if name == "hex_confirm_backend_update" {
         return invoke_args(body).map(Intent::Update);
     }
     native_frame(body).and_then(|frame| match &frame {
+        ClientFrame::Command {
+            command: C::TestService { .. },
+            ..
+        } if name == "hex_native_command" => {
+            probe::parameters(&frame)?;
+            Ok(Intent::Command(Box::new(frame)))
+        }
         ClientFrame::Command {
             command:
                 C::ResolveToolApproval {
@@ -93,6 +101,7 @@ pub fn native_frame(body: &InvokeBody) -> Result<ClientFrame> {
 
 #[derive(Serialize, PartialEq, Eq, Clone, Copy)]
 pub enum Kind {
+    TestServiceMinimalGeneration,
     SetSessionPermissionMode,
     ResolveToolApproval,
     UpdateAppSettings,
@@ -315,6 +324,7 @@ pub async fn run(
     epoch: u64,
     peer: Arc<Peer>,
     intent: Intent,
+    started: Instant,
 ) -> Result<ServerFrame> {
     let state = view.state::<Desktop>();
     let live = || state.page() == page && native::epoch() == epoch && peer.live();
@@ -326,6 +336,12 @@ pub async fn run(
         && let ClientFrame::Command { command, .. } = f.as_ref()
     {
         match command {
+            C::TestService { .. } => {
+                return probe::run(&state, &peer, started, f, live, |body| {
+                    native::confirm(&view, page, body)
+                })
+                .await;
+            }
             C::BeginCredentialEnrollment { .. } => {
                 return crate::enrollment::begin(&state, &peer, page, f, live, prompt).await;
             }
@@ -467,7 +483,7 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
     if !valid() {
         return Err(denied());
     }
-    let reply = Lane::Command.authorized(peer, &frame, &valid).await?;
+    let reply = Lane::Command.authorized(peer, &frame, None, &valid).await?;
     review::applied(state, &reply, settings, login, valid()).await?;
     Ok(reply)
 }

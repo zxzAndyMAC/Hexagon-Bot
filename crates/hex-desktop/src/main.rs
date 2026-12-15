@@ -147,9 +147,6 @@ impl Desktop {
         if page != self.page() {
             return Err(denied());
         }
-        if let ClientFrame::Command { command, .. } = &frame {
-            bridge::renderer_command(command)?;
-        }
         if matches!(
             &frame,
             ClientFrame::Command {
@@ -221,7 +218,7 @@ impl Desktop {
                     return Err(denied());
                 }
                 let ack = lane
-                    .authorized(&peer, &frame, &|| grant.valid(self.page()))
+                    .authorized(&peer, &frame, None, &|| grant.valid(self.page()))
                     .await?;
                 return grant
                     .confirms(&ack)
@@ -231,7 +228,7 @@ impl Desktop {
             let expected = approval::review::ordinary(&peer, command).await?;
             let deadline = peer.tokens.claim(page, command)?;
             let reply = if deadline.is_some() || approval::review::handles(command) {
-                lane.authorized(&peer, &frame, &|| {
+                lane.authorized(&peer, &frame, None, &|| {
                     self.page() == page && deadline.is_none_or(|t| Instant::now() < t)
                 })
                 .await?

@@ -17,7 +17,7 @@ fn command(command: C) -> ClientFrame {
     }
 }
 
-fn challenge() -> Test<CredentialEnrollmentChallenge> {
+pub(super) fn challenge() -> Test<CredentialEnrollmentChallenge> {
     let line = include_str!("../../attestation-vectors.txt")
         .lines()
         .next()
@@ -28,7 +28,7 @@ fn challenge() -> Test<CredentialEnrollmentChallenge> {
     Ok(c)
 }
 
-fn draft(c: &CredentialEnrollmentChallenge, update: bool) -> Binding {
+pub(super) fn draft(c: &CredentialEnrollmentChallenge, update: bool) -> Binding {
     Binding::Draft {
         prepared: PreparedServiceDraft {
             draft_id: c.draft_id.clone(),

@@ -135,7 +135,7 @@ impl Lane {
         cycle: Option<&Cycle>,
     ) -> Result<ServerFrame> {
         let id = self.validate(frame)?;
-        self.dispatch(peer, frame, id, started, cycle, &|| true)
+        self.dispatch(peer, frame, id, (started, cycle), None, &|| true)
             .await
     }
 
@@ -143,10 +143,11 @@ impl Lane {
         self,
         peer: &Peer,
         frame: &ClientFrame,
+        deadline: Option<Instant>,
         valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<ServerFrame> {
         let id = self.validate(frame)?;
-        self.dispatch(peer, frame, id, Instant::now(), None, valid)
+        self.dispatch(peer, frame, id, (Instant::now(), None), deadline, valid)
             .await
     }
 
@@ -157,11 +158,11 @@ impl Lane {
         peer: &Peer,
         frame: &ClientFrame,
         id: &RequestId,
-        started: Instant,
-        cycle: Option<&Cycle>,
+        (started, cycle): (Instant, Option<&Cycle>),
+        deadline: Option<Instant>,
         valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<ServerFrame> {
-        let deadline = probe_deadline(frame, started);
+        let deadline = deadline.or_else(|| probe_deadline(frame, started));
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(unavailable());
         }
@@ -175,7 +176,7 @@ impl Lane {
                 if let Some(cycle) = cycle { cycle.retired().await; }
                 else { std::future::pending::<()>().await; }
             } => return Err(unconfirmed()),
-            result = self.exchange(peer, frame, id, (started, cycle), &mut written,valid) => result,
+            result = self.exchange(peer, frame, id, (started, cycle, deadline), &mut written, valid) => result,
         };
         if (!peer.live() || cycle.is_some_and(|c| !c.active())) && result.is_ok() {
             return Err(self.stale(written));
@@ -196,7 +197,7 @@ impl Lane {
         peer: &Peer,
         frame: &ClientFrame,
         id: &RequestId,
-        (started, cycle): (Instant, Option<&Cycle>),
+        (started, cycle, deadline): (Instant, Option<&Cycle>, Option<Instant>),
         written: &mut bool,
         valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<ServerFrame> {
@@ -250,6 +251,10 @@ impl Lane {
             &mut stop
         } else {
             let mut link = peer.lease(frame).await?;
+            if deadline.is_some() {
+                // A local probe timeout also isolates its GetService reads.
+                link.isolate();
+            }
             if matches!(
                 frame,
                 ClientFrame::Command {
@@ -273,7 +278,6 @@ impl Lane {
                     return Err(e);
                 }
             };
-            let deadline = probe_deadline(frame, started);
             let in_time = || deadline.is_none_or(|end| Instant::now() < end);
             if let Err(e) = peer
                 .send_tracked(&link.io, &data, written, &|| in_time() && valid())
@@ -294,8 +298,10 @@ impl Lane {
             lease = Some(link);
             &mut lease.as_mut().ok_or_else(unavailable)?.io
         };
-        let deadline =
-            probe_deadline(frame, started).unwrap_or_else(|| Instant::now() + reply_budget(frame));
+        let deadline = match deadline {
+            Some(end) if probe(frame) => end,
+            _ => Instant::now() + reply_budget(frame),
+        };
         let result = match timeout_at(deadline.into(), wire::receive_rpc(io)).await {
             Ok(reply) => peer.transport(reply),
             Err(_) => {
@@ -384,7 +390,7 @@ pub(crate) async fn open_guide(peer: &Peer, backend_id: hex_protocol::BackendId)
         },
     };
     Lane::Command
-        .dispatch(peer, &frame, &id, Instant::now(), None, &|| true)
+        .dispatch(peer, &frame, &id, (Instant::now(), None), None, &|| true)
         .await?;
     Ok(())
 }
@@ -406,7 +412,7 @@ pub async fn bind(
         },
     };
     let reply = Lane::Command
-        .dispatch(peer, &frame, &id, Instant::now(), None, valid)
+        .dispatch(peer, &frame, &id, (Instant::now(), None), None, valid)
         .await?;
     let ServerFrame::CommandAck {
         result: CommandResponse::WorkspaceBound { scope },
