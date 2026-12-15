@@ -344,6 +344,130 @@ pub struct HttpRequest {
     pub headers: Vec<(&'static str, &'static str)>,
     pub body: Value,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffortLevel {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+impl EffortLevel {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Level(EffortLevel),
+    Budget(u32),
+}
+
+/// Supplied by the trusted host for this exact service revision, never by discovery.
+pub struct ConfirmedEffort {
+    pub api: Api,
+    pub model: String,
+    pub support: EffortSupport,
+}
+pub enum EffortSupport {
+    Levels(Vec<EffortLevel>),
+    Thinking {
+        min_budget: u32,
+        max_budget: u32,
+        max_output: u32,
+    },
+}
+
+/// Fields in the body at submission. Delivery and provider behavior remain unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffortAudit {
+    pub api: Api,
+    pub requested: Option<Effort>,
+    pub encoded: Option<Effort>,
+}
+
+impl Api {
+    fn headers(self) -> Vec<(&'static str, &'static str)> {
+        let mut headers = vec![
+            ("content-type", "application/json"),
+            ("accept", "text/event-stream"),
+        ];
+        if self == Api::AnthropicMessages {
+            headers.push(("anthropic-version", "2023-06-01"));
+        }
+        headers
+    }
+}
+
+impl HttpRequest {
+    pub(crate) fn finalize(
+        &mut self,
+        api: Api,
+        requested: Option<Effort>,
+        confirmed: Option<&ConfirmedEffort>,
+    ) -> Result<EffortAudit> {
+        if self.method != "POST"
+            || self.headers != api.headers()
+            || ["reasoning", "reasoning_effort", "thinking", "budget_tokens"]
+                .iter()
+                .any(|k| self.body.get(*k).is_some())
+        {
+            return Err(AgentError::Denied);
+        }
+        let mut audit = EffortAudit {
+            api,
+            requested,
+            encoded: None,
+        };
+        let (Some(choice), Some(proof)) = (requested, confirmed) else {
+            return Ok(audit);
+        };
+        if proof.api != api || self.body["model"].as_str() != Some(proof.model.as_str()) {
+            return Ok(audit);
+        }
+        match (api, choice, &proof.support) {
+            (
+                Api::OpenAiChat | Api::OpenAiResponses,
+                Effort::Level(level),
+                EffortSupport::Levels(levels),
+            ) if levels.contains(&level) => {
+                if api == Api::OpenAiResponses {
+                    self.body["reasoning"] = json!({"effort":level.name()});
+                } else {
+                    self.body["reasoning_effort"] = json!(level.name());
+                }
+            }
+            (
+                Api::AnthropicMessages,
+                Effort::Budget(n),
+                EffortSupport::Thinking {
+                    min_budget,
+                    max_budget,
+                    max_output,
+                },
+            ) if n > 0
+                && (*min_budget..=*max_budget).contains(&n)
+                && self.body["max_tokens"].as_u64().is_some_and(|limit| {
+                    u64::from(n) < limit && limit <= u64::from(*max_output)
+                }) =>
+            {
+                self.body["thinking"] = json!({"type":"enabled","budget_tokens":n});
+            }
+            _ => return Ok(audit),
+        }
+        audit.encoded = Some(choice);
+        Ok(audit)
+    }
+}
 /// Tool schemas come only from the host's allowlisted catalog. The host
 /// validates each intent against the same schema before issuing a permit.
 pub struct ToolDefinition {
@@ -361,10 +485,6 @@ impl DirectLlmBackend {
         if self.max_tokens == 0 || self.model.is_empty() {
             return Err(InvalidFrame);
         }
-        let mut headers = vec![
-            ("content-type", "application/json"),
-            ("accept", "text/event-stream"),
-        ];
         let (endpoint, mut body) = match self.api {
             Api::OpenAiResponses => (
                 "https://api.openai.com/v1/responses",
@@ -375,13 +495,10 @@ impl DirectLlmBackend {
                 json!({"model":self.model,"stream":true,"stream_options":{"include_usage":true},
                     "messages":[{"role":"user","content":prompt}],"max_tokens":self.max_tokens}),
             ),
-            Api::AnthropicMessages => {
-                headers.push(("anthropic-version", "2023-06-01"));
-                (
-                    "https://api.anthropic.com/v1/messages",
-                    json!({"model":self.model,"stream":true,"messages":[{"role":"user","content":prompt}],"max_tokens":self.max_tokens}),
-                )
-            }
+            Api::AnthropicMessages => (
+                "https://api.anthropic.com/v1/messages",
+                json!({"model":self.model,"stream":true,"messages":[{"role":"user","content":prompt}],"max_tokens":self.max_tokens}),
+            ),
         };
         if !self.tools.is_empty() {
             let mut names = std::collections::HashSet::new();
@@ -408,7 +525,7 @@ impl DirectLlmBackend {
         Ok(HttpRequest {
             method: "POST",
             endpoint,
-            headers,
+            headers: self.api.headers(),
             body,
         })
     }
