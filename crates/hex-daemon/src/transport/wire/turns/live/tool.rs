@@ -26,6 +26,15 @@ impl Host {
                 self.guard(&json(args)?)?;
                 Ok(Some(Tool::Question(args.clone())))
             }
+            Some(agent::Payload::Intent { name, args, .. }) if tools::is_coding_tool(name) => {
+                require(
+                    self.lane.draft.is_none()
+                        && self.lane.utility.is_none()
+                        && self.work_root.is_some(),
+                )?;
+                self.guard(&json(args)?)?;
+                Ok(None)
+            }
             Some(agent::Payload::Intent { name, args, .. }) => {
                 require(
                     self.lane.draft.is_none() && name == "count" && args == &serde_json::json!({}),

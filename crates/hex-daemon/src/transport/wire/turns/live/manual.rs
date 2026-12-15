@@ -7,6 +7,7 @@ pub(super) type Mailbox = Arc<Mutex<Pending>>;
 pub(super) struct Pending {
     pub lane: Option<Lane>,
     pub request: Option<(usize, Reply, Option<String>)>,
+    pub steer: steer::SteerMailbox,
 }
 impl Workers {
     pub(in crate::transport::wire::turns) fn manual(
@@ -96,6 +97,8 @@ impl Workers {
                 None
             };
             mailbox.request = Some((index, (reply.clone(), select), effort));
+            // Preemption iron law: ManualSwitch (AbortAndHandoff) always preempts & drains SteerMailbox.
+            mailbox.steer.drain_preempted();
             // Cancel only this transport. The fresh token is already reachable
             // by an immediately following workspace revoke or CancelTurn.
             std::mem::take(&mut *token).cancel();

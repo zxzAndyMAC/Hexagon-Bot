@@ -20,6 +20,7 @@ pub(super) mod spend;
 mod start;
 pub(super) use approval::clear_permissions;
 pub(super) use input::command;
+pub(super) use live::steer::handle_steer_turn as steer;
 pub(in crate::transport::wire) mod live;
 pub(in crate::transport) mod providers;
 pub(in crate::transport::wire) mod selection;
@@ -49,6 +50,8 @@ enum Job {
 pub(in crate::transport) struct Engine {
     decisions: std::sync::Mutex<()>,
     cancel_table: live::CancelTable,
+    approvals: live::tools::LiveApprovalBroker,
+    acp_capabilities: live::steer::AcpCapabilityRegistry,
     queue: Option<std::sync::Arc<mpsc::SyncSender<Job>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -77,6 +80,13 @@ impl Engine {
             .write(move |db| prune_choices(db, Some(&available)))?;
         let cancel_table = live::CancelTable::default();
         let worker_cancels = cancel_table.clone();
+        let approvals = live::tools::LiveApprovalBroker::default();
+        let acp_capabilities = live::steer::AcpCapabilityRegistry::default();
+        let services = live::LiveServices {
+            approvals: approvals.clone(),
+            acp_capabilities: acp_capabilities.clone(),
+            diagnostics: live::tools::diagnostics::DiagnosticsCoordinator::default(),
+        };
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
         let tx = std::sync::Arc::new(tx);
         let relay = std::sync::Arc::downgrade(&tx);
@@ -84,7 +94,7 @@ impl Engine {
             .name("offline-driver".into())
             .spawn(move || {
                 let mut lanes = Lanes::new();
-                let mut running = live::Workers::new(worker_cancels);
+                let mut running = live::Workers::new(worker_cancels, services);
                 let runtime = live::Runtime {
                     store: store.clone(),
                     changes: changes.clone(),
@@ -262,12 +272,38 @@ impl Engine {
         Ok(Self {
             decisions: Default::default(),
             cancel_table,
+            approvals,
+            acp_capabilities,
             queue: Some(tx),
             worker: Some(worker),
         })
     }
     pub(super) fn signal_cancel(&self, session: &SessionId, turn: &TurnId) {
         self.cancel_table.signal_cancel(session, turn);
+    }
+    pub(super) fn is_unknown_side_effect_fast(&self, session: &SessionId, turn: &TurnId) -> bool {
+        self.cancel_table.is_unknown_side_effect(session, turn)
+    }
+    pub(in crate::transport::wire::turns) fn lookup_steer_slot(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+    ) -> Option<live::SteerSlot> {
+        self.cancel_table.lookup_steer_slot(session, turn)
+    }
+    pub(super) fn has_pending_approval(&self, turn: &TurnId) -> bool {
+        self.approvals.has_pending_for_turn(turn)
+    }
+    pub(super) fn resolve_live_tool_approval(
+        &self,
+        k: &Kernel,
+        s: &Session,
+        c: &C,
+    ) -> Result<Option<A>> {
+        self.approvals.resolve(k, s, c)
+    }
+    pub(super) fn acp_steer_capability(&self, backend: &BackendId) -> Option<SteerCapability> {
+        self.acp_capabilities.get(backend)
     }
     pub(in crate::transport) fn has_active_turns(&self) -> bool {
         self.cancel_table.has_active()

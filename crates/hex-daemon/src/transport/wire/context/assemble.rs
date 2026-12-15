@@ -35,6 +35,7 @@ pub(in crate::transport::wire) struct AssembleInput<'a> {
     pub quota_warning: Option<String>,
     pub citations: Vec<ComposerCitation>,
     pub media_tokens: u64,
+    pub diff_annotations_tail: Option<&'a str>,
 }
 
 /// Strictly matches official `https://api.openai.com[:port][/...]`. Never matches
@@ -151,6 +152,7 @@ pub(in crate::transport::wire) fn assemble(
     let used_tokens = prefix_tokens
         .saturating_add(l2_raw)
         .saturating_add(estimate_tokens(inp.current_user_input))
+        .saturating_add(inp.diff_annotations_tail.map_or(0, estimate_tokens))
         .saturating_add(inp.media_tokens.min(u64::from(u32::MAX)) as u32)
         .saturating_add(l.reserve);
     let prior_wm = read_masked_through_seq(db, &inp.session.session_id)?;
@@ -188,6 +190,10 @@ pub(in crate::transport::wire) fn assemble(
     }
 
     let mut l3_user = inp.current_user_input.to_owned();
+    if let Some(diff_tail) = inp.diff_annotations_tail.filter(|s| !s.is_empty()) {
+        l3_user.push_str("\n\n");
+        l3_user.push_str(diff_tail);
+    }
     if let Some(dirty) = inp.git_dirty_summary.as_deref().filter(|s| !s.is_empty()) {
         l3_user.push_str("\n[git] ");
         l3_user.push_str(dirty);

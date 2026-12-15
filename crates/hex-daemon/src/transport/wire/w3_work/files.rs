@@ -14,12 +14,16 @@ use std::{
 };
 
 const LIMIT: usize = 48 * 1024;
-pub(super) const HUNK_LIMIT: usize = 512 * 1024;
-pub(super) fn sha(text: &str) -> String {
+pub(in crate::transport::wire) const HUNK_LIMIT: usize = 512 * 1024;
+pub(in crate::transport::wire) fn sha(text: &str) -> String {
     hex_core::sha256(text.as_bytes()).to_hex()
 }
 
-fn check_shield(shield: &hex_core::PrivacyShield, path: &str, is_dir: bool) -> Result<()> {
+pub(in crate::transport::wire) fn check_shield(
+    shield: &hex_core::PrivacyShield,
+    path: &str,
+    is_dir: bool,
+) -> Result<()> {
     match shield.evaluate(path, is_dir) {
         hex_core::PrivacyDecision::Allowed => Ok(()),
         hex_core::PrivacyDecision::Blocked(hex_core::PrivacyBlockReason::InvalidPath) => {
@@ -43,7 +47,7 @@ fn content_bounded(text: &str, limit: usize) -> Result<()> {
 fn content(text: &str) -> Result<()> {
     content_bounded(text, LIMIT)
 }
-pub(super) fn validate_rel_path(path: &str) -> Result<()> {
+pub(in crate::transport::wire) fn validate_rel_path(path: &str) -> Result<()> {
     check_shield(&hex_core::PrivacyShield::absent(), path, false)
 }
 pub(super) fn validate(path: &str, text: &str) -> Result<()> {
@@ -80,7 +84,7 @@ fn open(parent: &File, name: &str, flags: OFlag) -> Result<File> {
 }
 
 #[derive(Clone)]
-pub(super) struct Root {
+pub(in crate::transport::wire) struct Root {
     pub session: SessionId,
     pub scope: WorkspaceScopeId,
     pub generation: String,
@@ -88,7 +92,7 @@ pub(super) struct Root {
     path: PathBuf,
 }
 
-pub(super) struct Locked {
+pub(in crate::transport::wire) struct Locked {
     file: File,
     meta: std::fs::Metadata,
     digest: String,
@@ -114,7 +118,7 @@ impl Drop for Staged {
     }
 }
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub(super) struct Version(u64, u64, i64, i64, Option<std::time::SystemTime>);
+pub(in crate::transport::wire) struct Version(u64, u64, i64, i64, Option<std::time::SystemTime>);
 pub(super) fn version(meta: &std::fs::Metadata) -> Version {
     Version(
         meta.dev(),
@@ -207,6 +211,31 @@ impl Kernel {
 }
 
 impl Root {
+    pub(in crate::transport::wire) fn from_verified(
+        session: SessionId,
+        scope: WorkspaceScopeId,
+        generation: String,
+        directory: String,
+        path: PathBuf,
+    ) -> Result<Self> {
+        if path.iter().any(|part| part.eq_ignore_ascii_case(".git"))
+            || path.canonicalize()? != path
+            || !workspace::allowed(&path)?
+            || crate::memory::WorkspaceScope::resolve(Some(&path))?
+                .id()
+                .as_deref()
+                != Some(scope.as_str())
+        {
+            return Err(Error::Denied);
+        }
+        Ok(Self {
+            session,
+            scope,
+            generation,
+            directory,
+            path,
+        })
+    }
     pub fn load(
         k: &Kernel,
         s: &Session,
@@ -248,7 +277,7 @@ impl Root {
         Ok(())
     }
     // The open descriptor, not the name checked during selection, pins every ancestor.
-    fn dir(&self, rel: Option<&str>) -> Result<File> {
+    pub(in crate::transport::wire) fn dir(&self, rel: Option<&str>) -> Result<File> {
         let mut dir = File::open("/")?;
         for part in self
             .path
@@ -281,17 +310,17 @@ impl Root {
         }
         Ok(dir)
     }
-    fn parent<'a>(&self, path: &'a str) -> Result<(File, &'a str)> {
+    pub(in crate::transport::wire) fn parent<'a>(&self, path: &'a str) -> Result<(File, &'a str)> {
         validate(path, "")?;
         let (dir, name) = path
             .rsplit_once('/')
             .map_or((None, path), |(dir, n)| (Some(dir), n));
         Ok((self.dir(dir)?, name))
     }
-    pub(super) fn path(&self) -> &std::path::Path {
+    pub(in crate::transport::wire) fn path(&self) -> &std::path::Path {
         &self.path
     }
-    pub(super) fn shield(&self) -> Result<hex_core::PrivacyShield> {
+    pub(in crate::transport::wire) fn shield(&self) -> Result<hex_core::PrivacyShield> {
         let root_fd = self.dir(None)?;
         Ok(workspace_policy::load_shield_at_dir(&root_fd))
     }
@@ -474,11 +503,20 @@ impl Root {
             limit: LIMIT,
         })
     }
+    pub(in crate::transport::wire) fn lock_patch_target(
+        &self,
+        path: &str,
+    ) -> Result<(Locked, String)> {
+        self.lock_target(path, None)
+    }
     pub(super) fn lock_hunk_target(
         &self,
         path: &str,
         expected_sha256: &str,
     ) -> Result<(Locked, String)> {
+        self.lock_target(path, Some(expected_sha256))
+    }
+    fn lock_target(&self, path: &str, expected_sha256: Option<&str>) -> Result<(Locked, String)> {
         let shield = self.shield()?;
         if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
             return Err(Error::Denied);
@@ -491,7 +529,9 @@ impl Root {
         require(meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o222 != 0)?;
         let text = contents_bounded(&file, HUNK_LIMIT)?;
         let digest = sha(&text);
-        require(digest == expected_sha256)?;
+        if let Some(expected) = expected_sha256 {
+            require(digest == expected)?;
+        }
         Ok((
             Locked {
                 file,

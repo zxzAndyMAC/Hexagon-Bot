@@ -356,12 +356,234 @@ impl LiveHost for Host {
             if !current {
                 return Err(Denied);
             }
+            if self.cwd.is_none() {
+                self.control
+                    .steer()
+                    .set_phase(core::TurnSteerPhase::StreamingOrToolLoop);
+            }
             self.rt
                 .providers
                 .observe(LoopbackStage::Dequeued)
                 .map_err(|_| Denied)?;
         }
         Ok(self.queue.pop_front())
+    }
+    fn max_tool_steps(&self) -> u16 {
+        self.rt
+            .store
+            .db
+            .call(|db| Ok(settings::load(db)?.spend_guardrails.max_tool_steps_per_turn))
+            .unwrap_or(32)
+            .clamp(1, 200)
+    }
+    fn next_tool_round_request(
+        &mut self,
+        f: &agent::TurnDispatch,
+    ) -> agent::Result<core::RequestId> {
+        if self.bound.as_ref() != Some(f) || !self.current(f) || self.cwd.is_some() {
+            return Err(Denied);
+        }
+        let route = self
+            .rt
+            .providers
+            .route(&self.lane.active.summary.backend_id)
+            .ok_or(Denied)?;
+        route.readiness().map_err(|_| Denied)?;
+        let prev_grant = self.grant().map_err(|_| Denied)?;
+        let prev_actual = self.actual;
+        let prev_request = self.request_id;
+        let prev_run = self.run;
+        let next_request = core::RequestId::from_uuid(uid());
+        let next_run = uid();
+        self.request_id = next_request;
+        self.run = next_run;
+        let next_grant = match self.grant() {
+            Ok(g) => g,
+            Err(_) => {
+                self.request_id = prev_request;
+                self.run = prev_run;
+                return Err(Denied);
+            }
+        };
+        let lane = self.lane.clone();
+        let cancel = self.token.clone();
+        let providers = self.rt.providers.clone();
+        let ledger = self.rt.ledger.clone();
+        let pool = route.pool.parse().map_err(|_| Denied)?;
+        let db_res = self.rt.store.db.write(move |db| {
+            require(!cancel.is_cancelled())?;
+            let quota = ledger.fresh_subscription(pool)?;
+            require(!quota.as_ref().is_some_and(|v| v.hard_skip))?;
+            // Settle previous round's grant & spend cleanly.
+            prev_grant.advance(db, &lane, "dispatched", "completed")?;
+            spend::settle(db, &prev_grant.request, prev_actual)?;
+            // Reserve next round's distinct live_grants row & spend entry.
+            let t = &lane.active.summary;
+            let (cost, price) = route.charge(
+                &providers,
+                false,
+                context::input_budget(db, &t.backend_id, &t.model_id)?,
+                context::reserve(db, &t.backend_id, &t.model_id)?,
+            )?;
+            let visible = lane.utility.is_none() && lane.draft.is_none();
+            match spend::reserve(db, &next_grant.request, cost) {
+                Err(Error::Rpc(ErrorCode::QuotaExhausted)) => {
+                    if visible {
+                        spend::halt(
+                            db,
+                            &lane.active,
+                            "The spend limit or an unknown price stopped this request.",
+                        )?;
+                    }
+                    return Ok(Err(()));
+                }
+                Err(e) => return Err(e),
+                Ok(true) if visible => {
+                    spend::notice(db, &lane.active, "Approaching the daily spend limit.")?
+                }
+                _ => {}
+            }
+            next_grant.reserve(db, &lane)?;
+            next_grant.advance(db, &lane, "reserved", "dispatched")?;
+            require(!cancel.is_cancelled())?;
+            Ok(Ok(price))
+        });
+        let outcome = match db_res {
+            Ok(o) => o,
+            Err(_) => {
+                self.request_id = prev_request;
+                self.run = prev_run;
+                return Err(Denied);
+            }
+        };
+        self.rt.changes.notify();
+        let price = match outcome {
+            Ok(p) => p,
+            Err(()) => {
+                self.request_id = prev_request;
+                self.run = prev_run;
+                self.lane.halted = true;
+                return Err(Denied);
+            }
+        };
+        self.price = price;
+        self.actual = None;
+        self.round_index = self.round_index.saturating_add(1);
+        self.bound = Some(agent::TurnDispatch {
+            request: next_request,
+            ..f.clone()
+        });
+        Ok(next_request)
+    }
+    fn execute_tool(
+        &mut self,
+        f: &agent::TurnDispatch,
+        call: agent::live::ToolCallIntent,
+    ) -> agent::Result<agent::live::ToolCallExecution> {
+        if self.bound.as_ref() != Some(f) || !self.current(f) {
+            return Err(Denied);
+        }
+        if !tools::is_coding_tool(&call.name) {
+            // Preserve legacy single-round behavior for `ask_user`, `request_approval`, and `count`.
+            return Err(agent::AgentError::Incompatible);
+        }
+        if self.lane.draft.is_some() || self.lane.utility.is_some() {
+            return Err(Denied);
+        }
+        let Some(work_root) = self.work_root.as_ref() else {
+            return Err(Denied);
+        };
+        let mut lane = self.lane.clone();
+        let allowed = self
+            .rt
+            .store
+            .db
+            .write(move |db| {
+                let ok = lane.step_allowed(db)?;
+                Ok((ok, lane))
+            })
+            .map_err(|_| Denied)?;
+        self.lane = allowed.1;
+        if !allowed.0 {
+            self.token.cancel();
+            return Err(Denied);
+        }
+        let ctx = tools::ToolExecCtx {
+            rt: &self.rt,
+            active: &self.lane.active,
+            root: work_root,
+            secret: &self.secret,
+            cancel: &self.token,
+            shadow: &self.shadow,
+            diagnostics: &self.services.diagnostics,
+        };
+        tools::dispatch_coding_tool(ctx, &self.services.approvals, call).map_err(|e| match e {
+            Error::Stale => agent::AgentError::Stale,
+            _ => Denied,
+        })
+    }
+    fn poll_steer(
+        &mut self,
+        f: &agent::TurnDispatch,
+    ) -> agent::Result<Option<agent::live::SteerPayload>> {
+        if self.bound.as_ref() != Some(f)
+            || !self.current(f)
+            || self.control.manual_pending()
+            || self.lane.active.summary.state == TurnState::PausedUnknownSideEffect
+        {
+            return Ok(None);
+        }
+        Ok(self.control.steer().pop_next())
+    }
+    fn confirm_steer_injected(
+        &mut self,
+        f: &agent::TurnDispatch,
+        steer_id: &str,
+    ) -> agent::Result<()> {
+        self.resolve_steer(f, steer_id, agent::live::SteerDisposition::Injected)
+    }
+    fn report_steer_capability(
+        &mut self,
+        f: &agent::TurnDispatch,
+        capability: core::SteerCapability,
+    ) -> agent::Result<()> {
+        if self.bound.as_ref() != Some(f) {
+            return Err(Denied);
+        }
+        let steer = self.control.steer();
+        steer.set_capability(capability);
+        steer.set_phase(core::TurnSteerPhase::StreamingOrToolLoop);
+        self.services
+            .acp_capabilities
+            .record(&self.lane.active.summary.backend_id, capability);
+        self.rt.changes.notify();
+        Ok(())
+    }
+    fn resolve_steer(
+        &mut self,
+        f: &agent::TurnDispatch,
+        steer_id: &str,
+        disposition: agent::live::SteerDisposition,
+    ) -> agent::Result<()> {
+        if self.bound.as_ref() != Some(f) && !self.token.is_cancelled() {
+            return Ok(());
+        }
+        let wire_disp = steer::to_wire_disposition(disposition);
+        let preview = self
+            .control
+            .steer()
+            .settle(steer_id, wire_disp)
+            .map(|p| steer::format_steer_preview(&p, &self.secret))
+            .unwrap_or_default();
+        steer::emit_steer_event(
+            &self.rt.store,
+            &self.rt.changes,
+            &self.lane.active.session_id,
+            &self.lane.active.turn_id,
+            wire_disp,
+            preview,
+        );
+        Ok(())
     }
 }
 impl agent::RuntimeHost for Host {

@@ -2,7 +2,7 @@
 use super::*;
 use rusqlite::{OptionalExtension, params};
 
-mod files;
+pub(in crate::transport::wire) mod files;
 mod ledger;
 mod shadow_facade;
 pub(super) use ledger::TurnEditHost;

@@ -318,6 +318,24 @@ impl AssetStore {
             .filter(|t| t.owner == owner)
             .ok_or(Error::Denied)
     }
+    pub(crate) fn peek_attachment_kind(
+        &self,
+        owner: Owner,
+        session: &SessionId,
+        token: &AttachmentToken,
+    ) -> Result<AttachmentKind> {
+        let book = self.book()?;
+        let t = book
+            .tickets
+            .get(token)
+            .filter(|t| {
+                t.owner == owner
+                    && t.source.purpose == AttachmentPurpose::ComposerAttachment
+                    && t.source.session_id.as_ref() == Some(session)
+            })
+            .ok_or(Error::Denied)?;
+        Ok(t.source.asset_kind)
+    }
     pub fn cancel(&self, owner: Owner, token: &AttachmentToken) -> Result<()> {
         self.take(owner, token)?.part.unlink()
     }

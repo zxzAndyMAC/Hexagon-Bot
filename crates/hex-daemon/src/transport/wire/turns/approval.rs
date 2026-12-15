@@ -117,6 +117,36 @@ pub(in crate::transport::wire) fn pending_tool(
     ))
 }
 
+pub(super) fn verify_pending_live_ticket(
+    db: &Connection,
+    id: &ToolApprovalId,
+) -> Result<(SessionId, bool)> {
+    let t = get(db, id)?;
+    let NeedsYouDetail::ToolApproval {
+        session_id,
+        requires_host_approval_receipt,
+        ..
+    } = t.entry.detail
+    else {
+        return Err(Error::Invalid);
+    };
+    Ok((
+        session_id,
+        requires_host_approval_receipt || t.entry.requires_host_approval_receipt,
+    ))
+}
+
+pub(super) fn live_tool_digests(
+    db: &Connection,
+    session_id: &SessionId,
+    bot_id: &BotId,
+    tool_name: &str,
+    target: &str,
+    tier: AutonomyTier,
+) -> Result<([u8; 32], [u8; 32])> {
+    Proposal::live_digests(db, session_id, bot_id, tool_name, target, tier)
+}
+
 pub(super) fn resolve(k: &Kernel, s: &Session, c: C) -> Result<A> {
     let C::ResolveToolApproval {
         host_approval_receipt_id,

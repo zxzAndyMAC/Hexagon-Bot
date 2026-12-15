@@ -8,6 +8,21 @@ pub(super) struct Proposal {
 }
 
 impl Proposal {
+    fn subject_digest(s: &SessionSummary, bot: &Bot) -> Result<[u8; 32]> {
+        let mut config = bot.look_around.clone();
+        config.last_run_at_ms = None;
+        receipts::digest(&(
+            &s.session_id,
+            &s.target,
+            &s.workspace,
+            &bot.bot_id,
+            bot.soul.soul_rev,
+            bot.tool_permissions,
+            &bot.capability_overrides,
+            config,
+        ))
+    }
+
     pub(super) fn check(&self, s: &SessionSummary, bot: &Bot) -> Result<(Risk, [u8; 32])> {
         use ToolPermissionProfile::*;
         let risk = match self.operation.as_str() {
@@ -46,19 +61,71 @@ impl Proposal {
             }
             _ => return Err(Error::Invalid),
         };
-        let mut config = bot.look_around.clone();
-        config.last_run_at_ms = None;
-        let subject = receipts::digest(&(
-            &s.session_id,
-            &s.target,
-            &s.workspace,
-            &bot.bot_id,
-            bot.soul.soul_rev,
-            bot.tool_permissions,
-            &bot.capability_overrides,
-            config,
-        ))?;
-        Ok((risk, subject))
+        Ok((risk, Self::subject_digest(s, bot)?))
+    }
+
+    /// Validates live DirectLlm coding tool tickets (`apply_patch`, `run_shell`) for
+    /// `AttestHumanApproval` and `ResolveToolApproval`. Not reachable via legacy `request_approval`.
+    pub(super) fn check_live_tool(
+        &self,
+        s: &SessionSummary,
+        bot: &Bot,
+        tier: AutonomyTier,
+    ) -> Result<(Risk, [u8; 32])> {
+        use ToolPermissionProfile::*;
+        require(s.workspace.scope_id().is_some())?;
+        valid(!self.target.is_empty() && self.target.len() <= 512)?;
+        let risk = match self.operation.as_str() {
+            "apply_patch" => {
+                require(matches!(
+                    bot.tool_permissions,
+                    StandardWorkspace
+                        | Custom {
+                            allow_write: true,
+                            ..
+                        }
+                ))?;
+                Risk::WorkspaceWrite
+            }
+            "run_shell" => {
+                require(matches!(
+                    bot.tool_permissions,
+                    StandardWorkspace
+                        | Custom {
+                            allow_shell: true,
+                            ..
+                        }
+                ))?;
+                if live::tools::bash_tool::classify_shell_risk(&self.target)
+                    == Risk::DestructiveMutation
+                    || tier == AutonomyTier::L3
+                {
+                    Risk::DestructiveMutation
+                } else {
+                    Risk::CommandExec
+                }
+            }
+            _ => return Err(Error::Invalid),
+        };
+        Ok((risk, Self::subject_digest(s, bot)?))
+    }
+
+    pub(in crate::transport::wire::turns) fn live_digests(
+        db: &Connection,
+        session_id: &SessionId,
+        bot_id: &BotId,
+        tool_name: &str,
+        target: &str,
+        tier: AutonomyTier,
+    ) -> Result<([u8; 32], [u8; 32])> {
+        let session = SessionSummary::get(db, session_id)?;
+        let bot = Bot::get(db, bot_id)?;
+        let proposal = Self {
+            operation: tool_name.to_owned(),
+            target: target.to_owned(),
+        };
+        let (_, subject) = proposal.check_live_tool(&session, &bot, tier)?;
+        Ok((receipts::digest(&proposal)?, subject))
     }
 
     pub(super) fn execute(
@@ -93,6 +160,7 @@ impl Ticket {
             target,
             tier,
             session_id,
+            requires_host_approval_receipt,
             ..
         } = &self.entry.detail
         else {
@@ -119,15 +187,23 @@ impl Ticket {
             operation: tool_name.clone(),
             target: target.clone(),
         };
-        let (risk, subject) = proposal.check(s, &Bot::get(db, id)?)?;
+        let bot = Bot::get(db, id)?;
+        let (risk, subject) = match tool_name.as_str() {
+            "apply_patch" | "run_shell" => proposal.check_live_tool(s, &bot, *tier)?,
+            _ => proposal.check(s, &bot)?,
+        };
         let (current, verdict) = decision(
             settings::load(db)?.default_autonomy_tier,
             s.permission_mode,
             risk,
         );
+        let expected_human = verdict == Verdict::RequireHumanApproval
+            || (verdict == Verdict::RequireScopedApproval && risk == Risk::CommandExec);
         require(
             verdict != Verdict::DenyReadOnlyPlan
                 && *tier == current
+                && *requires_host_approval_receipt == expected_human
+                && self.entry.requires_host_approval_receipt == expected_human
                 && subject == self.subject
                 && receipts::digest(&proposal)? == self.args,
         )?;

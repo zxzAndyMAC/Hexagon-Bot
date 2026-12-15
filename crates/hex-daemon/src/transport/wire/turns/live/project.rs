@@ -340,6 +340,7 @@ impl Host {
         let self_is_dispatched = self.dispatched;
         let providers = self.rt.providers.clone();
         let spool = self.rt.spool.clone();
+        let tool_redactor = tools::redactor_with_canary(&self.secret);
         let unknown_flag = self.unknown_side_effect.clone();
         let cache_meta = (completed && direct && self.has_exact_usage)
             .then(|| self.cache_meta.clone())
@@ -479,8 +480,7 @@ impl Host {
                 if !flush.is_empty() {
                     coalesce::emit_pending_flush(db, a, flush)?;
                 }
-                let redactor = core::SecretRedactor::new();
-                lane.observe_tool(db, spool.as_deref(), &redactor, tool)?;
+                lane.observe_tool(db, spool.as_deref(), &tool_redactor, tool)?;
                 if lane.active.summary.state == TurnState::PausedUnknownSideEffect {
                     unknown_flag.store(true, std::sync::atomic::Ordering::Release);
                 }

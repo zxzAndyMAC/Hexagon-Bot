@@ -321,6 +321,7 @@ impl Lane {
                     quota_warning: None,
                     citations: Vec::new(),
                     media_tokens: 0,
+                    diff_annotations_tail: self.resources.diff_annotations_l3.as_deref(),
                 },
             )?;
             assembled
