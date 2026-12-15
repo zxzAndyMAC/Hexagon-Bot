@@ -1,6 +1,7 @@
 // Client-side UI preferences, avatars, voice config, D2 autonomy & local group tasks Slice (<= 150 lines).
 import type { AutonomyTier } from '@hexagon/protocol-ts'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
+import { sanitizeCustomAvatarMap, sanitizeCustomAvatarMeta } from '@/lib/customAvatars'
 import { readW3Storage, writeW3Storage } from './storage'
 import type {
   EnginesSubTab,
@@ -24,7 +25,7 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
     enginesFilter: 'all',
     enginesViewMode: readW3Storage<EnginesViewMode>('enginesViewMode', 'grid'),
     settingsActiveTab: 'general',
-    customAvatars: readW3Storage<Record<string, CustomAvatarMeta>>('customAvatars', {}),
+    customAvatars: sanitizeCustomAvatarMap(readW3Storage<Record<string, CustomAvatarMeta>>('customAvatars', {})),
     autonomyLevel: readW3Storage<AutonomyTier>('autonomyLevel', 'l1'),
     permissionModeBySession: {},
     reasoningEffortBySession: {},
@@ -74,7 +75,8 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
     setCustomAvatar: (entityId, meta) => {
       set((s) => {
         const next = { ...s.customAvatars }
-        if (meta && meta.dataUrl) next[entityId] = meta
+        const sanitized = sanitizeCustomAvatarMeta(meta)
+        if (sanitized) next[entityId] = sanitized
         else delete next[entityId]
         writeW3Storage('customAvatars', next)
         return { customAvatars: next } as Partial<T>

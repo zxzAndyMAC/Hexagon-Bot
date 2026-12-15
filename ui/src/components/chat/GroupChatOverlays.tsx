@@ -2,12 +2,12 @@
 // 1. GroupMembersPopover: compact member roster with 6-state avatars + inline Group Name edit.
 // 2. GroupTasksDrawer: Orca-style task board combining authoritative daemon NeedsYou + active sessions
 //    with clearly source-labeled local lightweight tasks & comments.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, CheckSquare, Pencil, Plus, Users, X } from 'lucide-react'
 import type { Group, SessionId } from '@hexagon/protocol-ts'
 import { useAppStore, type LocalGroupTask } from '@/store'
-import { getCustomAvatar } from '@/lib/customAvatars'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -16,7 +16,8 @@ import { Badge } from '@/components/ui/badge'
 export function GroupChatHeaderControls({ group, sessionId }: { group: Group; sessionId: SessionId }) {
   const { t } = useTranslation()
   const bots = useAppStore((s) => s.bots)
-  const customAvatars = useAppStore((s) => s.customAvatars)
+  const avatarHashes = useMemo(() => bots.map((b) => b.avatar?.hash), [bots])
+  const resolveAvatar = useAvatarResolver(avatarHashes)
   const needsYouEntries = useAppStore((s) => s.needsYouEntries)
   const localGroupTasks = useAppStore((s) => s.localGroupTasks)
   const renameGroup = useAppStore((s) => s.renameGroup)
@@ -174,7 +175,7 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
                   id={bot.bot_id}
                   name={bot.display_name}
                   colorToken={bot.color_token}
-                  customAvatar={getCustomAvatar(customAvatars, 'bot', bot.bot_id)}
+                  customAvatar={resolveAvatar('bot', bot.bot_id, bot.avatar?.hash)}
                   variant="list"
                   cutoutBg="inset"
                 />

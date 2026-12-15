@@ -1,0 +1,416 @@
+// D36-3 Rich Harness Tool Receipt Cards (Explore, FileEdit diff -> IDE line jump, Bash with honest null exit,
+// MCP call summary, and inline Approval buttons routed via nativeCommandRouting with ZERO context menus).
+import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import type { SessionId, ToolApprovalResolution, ToolReceiptPayload, ToolReceiptSummary } from '@hexagon/protocol-ts'
+import { Icon } from '@/components/Icon'
+import { FileTypeIcon } from '@/components/FileTypeIcon'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+
+function extractFirstDiffLine(diffExcerpt?: string | null): number | undefined {
+  if (!diffExcerpt) return undefined
+  const m = /@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/.exec(diffExcerpt)
+  if (!m) return undefined
+  const n = Number(m[1])
+  return Number.isFinite(n) && n > 0 ? n : undefined
+}
+
+export interface RichToolReceiptCardProps {
+  receipt: ToolReceiptSummary
+  turnId: string
+  sessionId: SessionId | null
+  forcedExpanded?: boolean
+  highlighted?: boolean
+  resolvingApprovalId?: string | null
+  onOpenFile?: (relPath: string, line?: number) => void
+  onResolveApproval?: (args: {
+    sessionId: SessionId
+    approvalId: string
+    resolution: ToolApprovalResolution
+    requiresHostReceipt: boolean
+  }) => Promise<unknown>
+}
+
+export function RichToolReceiptCard({
+  receipt,
+  turnId,
+  sessionId,
+  forcedExpanded = false,
+  highlighted = false,
+  resolvingApprovalId = null,
+  onOpenFile,
+  onResolveApproval,
+}: RichToolReceiptCardProps) {
+  const { t } = useTranslation()
+  const payload = receipt.payload ?? null
+  const isPendingApproval = payload?.kind === 'approval' && payload.resolution == null
+  const [expanded, setExpanded] = useState(Boolean(forcedExpanded || isPendingApproval))
+  const isOpen = forcedExpanded || isPendingApproval || expanded
+
+  const statusVariant =
+    receipt.status === 'committed'
+      ? 'ok'
+      : receipt.status === 'failed'
+        ? 'err'
+        : receipt.status === 'outcome_unknown'
+          ? 'warn'
+          : 'neutral'
+  const statusText =
+    receipt.status === 'committed'
+      ? t('chat.toolStatusCommitted')
+      : receipt.status === 'failed'
+        ? t('chat.toolStatusFailed')
+        : receipt.status === 'outcome_unknown'
+          ? t('chat.toolStatusUnknown')
+          : t('chat.toolStatusRunning')
+
+  const headerIcon =
+    payload?.kind === 'explore'
+      ? 'search'
+      : payload?.kind === 'file_edit'
+        ? 'edit'
+        : payload?.kind === 'mcp'
+          ? 'plug'
+          : payload?.kind === 'approval'
+            ? 'shield'
+            : 'terminal'
+
+  return (
+    <div
+      data-tier="write_or_command_card"
+      data-tool-status={receipt.status}
+      data-tool-call-id={receipt.call_id}
+      data-tool-turn-id={turnId}
+      data-tool-payload-kind={payload?.kind ?? 'generic'}
+      data-tool-expanded={isOpen ? 'true' : 'false'}
+      data-tool-highlighted={highlighted ? 'true' : undefined}
+      className={[
+        'rounded-[var(--r-card)] bg-surface shadow-[var(--shadow-card)] transition-shadow duration-150',
+        highlighted ? 'ring-2 ring-orange shadow-[var(--focus-ring)]' : '',
+      ].join(' ')}
+    >
+      <button
+        type="button"
+        aria-expanded={isOpen}
+        onClick={() => setExpanded((v) => !v)}
+        className="hx-focus flex w-full cursor-pointer items-center gap-2 rounded-[var(--r-card)] px-3 py-2 text-left text-[12.5px]"
+      >
+        <Icon name={headerIcon} size={13} className="shrink-0 text-ink-2" />
+        <span className="font-mono text-[12px] font-medium text-ink">{receipt.tool_name}</span>
+        <span className="min-w-0 flex-1 truncate text-ink-2">{receipt.summary}</span>
+        {payload?.kind === 'file_edit' && (
+          <span className="shrink-0 font-mono text-[11px] tabular-nums">
+            <span className="text-green-ink">+{payload.added}</span>{' '}
+            <span className="text-red-ink">-{payload.removed}</span>
+          </span>
+        )}
+        <Badge variant={statusVariant} loading={receipt.status === 'running'}>
+          {statusText}
+        </Badge>
+        <Icon name={isOpen ? 'chevron-up' : 'chevron-down'} size={13} className="shrink-0 text-ink-3" />
+      </button>
+
+      {isOpen && (
+        <div
+          data-tool-details={receipt.call_id}
+          className="border-t border-line-soft bg-inset px-3 py-2 text-[12px] text-ink-2"
+        >
+          {payload ? (
+            <PayloadBody
+              payload={payload}
+              sessionId={sessionId}
+              resolvingApprovalId={resolvingApprovalId}
+              onOpenFile={onOpenFile}
+              onResolveApproval={onResolveApproval}
+            />
+          ) : (
+            <>
+              {receipt.affected_target && (
+                <div className="mb-1 flex items-center gap-1.5 font-mono text-[11.5px]">
+                  <FileTypeIcon name={receipt.affected_target} kind="file" size={13} />
+                  {onOpenFile ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenFile(receipt.affected_target!)}
+                      className="hx-focus cursor-pointer text-left underline decoration-line hover:text-ink"
+                    >
+                      {receipt.affected_target}
+                    </button>
+                  ) : (
+                    <span>{receipt.affected_target}</span>
+                  )}
+                </div>
+              )}
+              <div className="font-mono text-[11.5px]">{receipt.summary}</div>
+            </>
+          )}
+
+          {receipt.status === 'outcome_unknown' && (
+            <div
+              role="alert"
+              className="mt-2 flex items-start gap-2 rounded-[var(--r-sm)] bg-orange-tint px-2.5 py-2 text-[12px] text-orange-ink"
+            >
+              <Icon name="warn" size={14} className="mt-0.5 shrink-0 text-orange" />
+              <span>{t('chat.toolOutcomeUnknownHint')}</span>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function PayloadBody({
+  payload,
+  sessionId,
+  resolvingApprovalId,
+  onOpenFile,
+  onResolveApproval,
+}: {
+  payload: ToolReceiptPayload
+  sessionId: SessionId | null
+  resolvingApprovalId: string | null
+  onOpenFile?: (relPath: string, line?: number) => void
+  onResolveApproval?: RichToolReceiptCardProps['onResolveApproval']
+}) {
+  const { t } = useTranslation()
+
+  if (payload.kind === 'explore') {
+    return (
+      <div className="flex flex-col gap-1.5" data-tool-payload="explore">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[11.5px]">
+          <Badge variant="neutral">{payload.op}</Badge>
+          {payload.path &&
+            (onOpenFile ? (
+              <button
+                type="button"
+                data-tool-open-file={payload.path}
+                onClick={() => onOpenFile(payload.path!)}
+                className="hx-focus inline-flex cursor-pointer items-center gap-1 text-ink underline decoration-line hover:text-accent-ink"
+              >
+                <FileTypeIcon name={payload.path} kind="file" size={12} />
+                <span>{payload.path}</span>
+              </button>
+            ) : (
+              <span className="text-ink">{payload.path}</span>
+            ))}
+          {payload.pattern && <span className="text-ink-3">/{payload.pattern}/</span>}
+          {payload.match_count != null && (
+            <span className="text-ink-3 tabular-nums">
+              {t('toolCard.matchesCount', { count: payload.match_count })}
+            </span>
+          )}
+        </div>
+        {payload.excerpt && (
+          <pre className="m-0 max-h-36 overflow-auto rounded-[var(--r-xs)] bg-page p-2 font-mono text-[11px] leading-[1.5] text-ink">
+            {payload.excerpt}
+          </pre>
+        )}
+      </div>
+    )
+  }
+
+  if (payload.kind === 'file_edit') {
+    const firstLine = extractFirstDiffLine(payload.diff_excerpt)
+    const diffLines = payload.diff_excerpt ? payload.diff_excerpt.split('\n') : []
+    return (
+      <div className="flex flex-col gap-1.5" data-tool-payload="file_edit">
+        <div className="flex items-center justify-between gap-2 font-mono text-[11.5px]">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <FileTypeIcon name={payload.path} kind="file" size={13} />
+            {onOpenFile ? (
+              <button
+                type="button"
+                data-tool-open-file={payload.path}
+                data-tool-open-line={firstLine ?? ''}
+                onClick={() => onOpenFile(payload.path, firstLine)}
+                className="hx-focus truncate cursor-pointer text-left text-ink underline decoration-line hover:text-accent-ink"
+              >
+                {firstLine ? `${payload.path}:${firstLine}` : payload.path}
+              </button>
+            ) : (
+              <span className="truncate text-ink">{payload.path}</span>
+            )}
+          </div>
+          <span className="shrink-0 tabular-nums">
+            <span className="text-green-ink">+{payload.added}</span>{' '}
+            <span className="text-red-ink">-{payload.removed}</span>
+          </span>
+        </div>
+        {diffLines.length > 0 && (
+          <div
+            data-tool-diff-excerpt
+            className="max-h-48 overflow-auto rounded-[var(--r-xs)] bg-page font-mono text-[11px] leading-[1.45] ring-1 ring-line-soft"
+          >
+            {diffLines.map((line, idx) => {
+              const isAdd = line.startsWith('+') && !line.startsWith('+++')
+              const isDel = line.startsWith('-') && !line.startsWith('---')
+              const isHunk = line.startsWith('@@')
+              return (
+                <div
+                  key={idx}
+                  className={[
+                    'whitespace-pre px-2 py-0.5',
+                    isAdd
+                      ? 'bg-green-tint/70 text-green-ink'
+                      : isDel
+                        ? 'bg-red-tint/70 text-red-ink'
+                        : isHunk
+                          ? 'bg-inset text-ink-3'
+                          : 'text-ink-2',
+                  ].join(' ')}
+                >
+                  {line}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  if (payload.kind === 'bash') {
+    // Strictly never coerce null/undefined exit_code to 0!
+    const hasExit = payload.exit_code !== null && payload.exit_code !== undefined
+    const exitLabel = hasExit
+      ? t('toolCard.exitCode', { code: payload.exit_code })
+      : t('toolCard.exitUnknown')
+    const exitVariant = !hasExit ? 'warn' : payload.exit_code === 0 ? 'ok' : 'err'
+
+    return (
+      <div className="flex flex-col gap-1.5" data-tool-payload="bash">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <code className="min-w-0 flex-1 truncate rounded-[var(--r-xs)] bg-page px-2 py-1 font-mono text-[11.5px] text-ink">
+            $ {payload.command}
+          </code>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Badge variant={exitVariant} data-bash-exit-badge={hasExit ? String(payload.exit_code) : 'unknown'}>
+              {exitLabel}
+            </Badge>
+            {payload.duration_ms != null && (
+              <span className="font-mono text-[10.5px] text-ink-3 tabular-nums">{payload.duration_ms}ms</span>
+            )}
+          </div>
+        </div>
+        {payload.cwd && <div className="font-mono text-[10.5px] text-ink-3">cwd: {payload.cwd}</div>}
+        {payload.stdout_tail && (
+          <pre className="m-0 max-h-36 overflow-auto rounded-[var(--r-xs)] bg-page p-2 font-mono text-[11px] leading-[1.45] text-ink">
+            {payload.stdout_tail}
+          </pre>
+        )}
+        {payload.stderr_tail && (
+          <pre className="m-0 max-h-28 overflow-auto rounded-[var(--r-xs)] bg-red-tint/60 p-2 font-mono text-[11px] leading-[1.45] text-red-ink">
+            {payload.stderr_tail}
+          </pre>
+        )}
+      </div>
+    )
+  }
+
+  if (payload.kind === 'mcp') {
+    return (
+      <div className="flex flex-col gap-1.5" data-tool-payload="mcp">
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11.5px]">
+          <Badge variant="neutral">{payload.server}</Badge>
+          <span className="font-medium text-ink">{payload.tool}</span>
+        </div>
+        {payload.input_summary && (
+          <div className="rounded-[var(--r-xs)] bg-page px-2 py-1 font-mono text-[11px] text-ink-2">
+            <span className="text-ink-3">{t('toolCard.mcpInput')}: </span>
+            {payload.input_summary}
+          </div>
+        )}
+        {payload.output_summary && (
+          <div className="rounded-[var(--r-xs)] bg-page px-2 py-1 font-mono text-[11px] text-ink">
+            <span className="text-ink-3">{t('toolCard.mcpOutput')}: </span>
+            {payload.output_summary}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  // Inline Harness Tool Approval Card (STRICTLY ZERO context menus on approval buttons!)
+  const busy = resolvingApprovalId === payload.approval_id
+  const settled = payload.resolution != null
+
+  const triggerApproval = (resolution: ToolApprovalResolution) => {
+    if (!sessionId || !onResolveApproval || settled || busy) return
+    void onResolveApproval({
+      sessionId,
+      approvalId: payload.approval_id,
+      resolution,
+      requiresHostReceipt: payload.requires_host_approval_receipt,
+    })
+  }
+
+  return (
+    <div
+      className="flex flex-col gap-2"
+      data-tool-payload="approval"
+      data-approval-id={payload.approval_id}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <div className="flex flex-wrap items-center gap-2 text-[12px]">
+        <span className="font-mono font-medium text-ink">{payload.tool_name}</span>
+        <span className="truncate font-mono text-[11px] text-ink-3">{payload.target}</span>
+        <Badge variant="line">{payload.tier.toUpperCase()}</Badge>
+        {payload.requires_host_approval_receipt && (
+          <Badge variant="line" data-approval-native-required>
+            <Icon name="shield" size={11} />
+            {t('needsYou.nativeAttestedBadge')}
+          </Badge>
+        )}
+      </div>
+
+      {settled ? (
+        <Badge variant={payload.resolution === 'rejected' ? 'err' : 'ok'} data-approval-resolution={payload.resolution}>
+          {payload.resolution === 'approved_once'
+            ? t('toolCard.approvedOnce')
+            : payload.resolution === 'approved_session'
+              ? t('toolCard.approvedSession')
+              : t('toolCard.rejected')}
+        </Badge>
+      ) : (
+        <div
+          className="flex flex-wrap items-center justify-end gap-1.5"
+          data-slot="inline-tool-approval-actions"
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={busy || !sessionId}
+            data-tool-approve-reject={payload.approval_id}
+            onClick={() => triggerApproval('rejected')}
+          >
+            {t('toolCard.rejectBtn')}
+          </Button>
+          <Button
+            size="xs"
+            variant="default"
+            loading={busy}
+            disabled={busy || !sessionId}
+            data-tool-approve-once={payload.approval_id}
+            onClick={() => triggerApproval('approved_once')}
+          >
+            {t('toolCard.approveOnceBtn')}
+          </Button>
+          <Button
+            size="xs"
+            variant="primary"
+            loading={busy}
+            disabled={busy || !sessionId}
+            data-tool-approve-session={payload.approval_id}
+            onClick={() => triggerApproval('approved_session')}
+          >
+            <Icon name="shield" size={11} />
+            {t('toolCard.approveSessionBtn')}
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}

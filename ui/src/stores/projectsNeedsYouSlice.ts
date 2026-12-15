@@ -1,7 +1,14 @@
 // Projects, Authoritative NeedsYou, Look-Around & Bot Settings Slice (<= 240 lines).
 import type { NeedsYouDecision } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { normalizeProtocolError, type HexClient } from '@/transport'
+import {
+  normalizeOptionalNote,
+  normalizeProtocolError,
+  ProtocolErrorException,
+  requireNativeCommand,
+  shouldRouteToolApprovalNative,
+  type HexClient,
+} from '@/transport'
 import type { ProjectsNeedsYouSlice, W3Slice, W3SliceHost } from './w3Types'
 
 export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
@@ -20,6 +27,7 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
     needsYouEntries: [],
     lookAroundSuggestions: [],
     resolvingNeedsYouId: null,
+    resolvingToolApprovalId: null,
 
     refreshProjects: async () => {
       try {
@@ -112,6 +120,16 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
       const client = get().client
       set({ resolvingNeedsYouId: entry.item_id } as Partial<T>)
       try {
+        // B4 fail-closed: ToolApproval entries MUST go exclusively via ResolveToolApproval, NEVER ResolveNeedsYou.
+        const liveEntry = get().needsYouEntries.find((e) => e.item_id === entry.item_id) ?? entry
+        if (entry.detail.kind === 'tool_approval' || liveEntry.detail.kind === 'tool_approval') {
+          throw new ProtocolErrorException({
+            code: 'unauthorized',
+            message: 'ToolApproval entries must be resolved via ResolveToolApproval, not ResolveNeedsYou',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
         // 233 e2644: empty/whitespace note -> null; non-empty preserved verbatim;
         // ConfirmRecovery.new_command_id MUST be null; host_approval_receipt_id MUST be null.
         const normalizedNote = note !== null && note.trim().length > 0 ? note : null
@@ -124,10 +142,9 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
           note: normalizedNote,
           host_approval_receipt_id: null,
         }
-        const res = entry.requires_host_approval_receipt
-          ? client.nativeCommand
-            ? await client.nativeCommand(req)
-            : await client.command(req)
+        const needsNative = Boolean(entry.requires_host_approval_receipt || liveEntry.requires_host_approval_receipt)
+        const res = needsNative
+          ? await requireNativeCommand(client, 'resolve_needs_you')(req)
           : await client.command(req)
         set({ resolvingNeedsYouId: null } as Partial<T>)
         if (res.op === 'needs_you_resolved') {
@@ -138,6 +155,59 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
         return 'failed'
       } catch (err) {
         set({ resolvingNeedsYouId: null } as Partial<T>)
+        const pe = notifyErr(err)
+        return pe.code === 'user_cancelled' ? 'cancelled' : 'failed'
+      }
+    },
+
+    resolveToolApproval: async ({
+      sessionId,
+      approvalId,
+      resolution,
+      requiresHostReceipt,
+      entryRequiresHostReceipt = false,
+      note = null,
+    }) => {
+      const client = get().client
+      set({ resolvingToolApprovalId: approvalId } as Partial<T>)
+      try {
+        const req = {
+          op: 'resolve_tool_approval' as const,
+          session_id: sessionId,
+          approval_id: approvalId,
+          resolution,
+          note: normalizeOptionalNote(note),
+          host_approval_receipt_id: null,
+        }
+        const matchingEntry = get().needsYouEntries.find(
+          (e) => e.detail.kind === 'tool_approval' && e.detail.approval_id === approvalId,
+        )
+        const needsNative = shouldRouteToolApprovalNative(
+          resolution,
+          Boolean(entryRequiresHostReceipt || matchingEntry?.requires_host_approval_receipt),
+          Boolean(
+            requiresHostReceipt ||
+              (matchingEntry?.detail.kind === 'tool_approval' && matchingEntry.detail.requires_host_approval_receipt),
+          ),
+        )
+        // Strict single-channel fail-closed dispatch: NEVER fall back to client.command when native routing is required.
+        const res = needsNative
+          ? await requireNativeCommand(client, 'resolve_tool_approval')(req)
+          : await client.command(req)
+        set({ resolvingToolApprovalId: null } as Partial<T>)
+        if (res.op === 'tool_approval_resolved') {
+          set((s) => ({
+            needsYouEntries: s.needsYouEntries.filter(
+              (e) => !(e.detail.kind === 'tool_approval' && e.detail.approval_id === approvalId),
+            ),
+          }) as Partial<T>)
+          void get().refreshSessionSnapshot(sessionId)
+          get().pushToast({ tone: 'ok', text: i18n.t('needsYou.resolvedToast') })
+          return 'resolved'
+        }
+        return 'failed'
+      } catch (err) {
+        set({ resolvingToolApprovalId: null } as Partial<T>)
         const pe = notifyErr(err)
         return pe.code === 'user_cancelled' ? 'cancelled' : 'failed'
       }

@@ -231,7 +231,8 @@
     "pasteRemove": "移除粘贴片段",
     "compactedToast": "上下文已压缩（{{before}} → {{after}} tokens）",
     "quickReply": "引用回复",
-    "replyingTo": "回复 {{author}}"
+    "replyingTo": "回复 {{author}}",
+    "queuedRelayFailed": "排队消息发送失败，已放回队列头部。"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -351,7 +352,9 @@
     "newBotAndAdd": "新建 Bot 并加入",
     "newBotDefaultName": "成员 {{index}}",
     "removeMemberAria": "移除 {{name}}",
-    "searchAddMemberPlaceholder": "搜索已有 Bot 加入…"
+    "searchAddMemberPlaceholder": "搜索已有 Bot 加入…",
+    "memoryDedupeButton": "去重记忆",
+    "memoryDedupedToast": "已清理 {{count}} 条重复记忆"
   },
   "engines": {
     "sectionBackends": "统一引擎探活与引导",
@@ -577,7 +580,34 @@
     "mcpTitle": "MCP 服务器（{{count}}）",
     "mcpEmpty": "暂未注册 MCP 服务器。",
     "skillsTitle": "技能目录（{{count}}）",
-    "skillsEmpty": "暂未发现已安装的 Skill 清单。"
+    "skillsEmpty": "暂未发现已安装的 Skill 清单。",
+    "antiPoisoningGuard": "工作区防投毒护栏",
+    "closeToTray": "关闭窗口时最小化到菜单栏",
+    "dailyHardCapUsd": "每日硬上限（USD）",
+    "dailyWarnUsd": "每日提醒阈值（USD）",
+    "desktopBehaviorTitle": "桌面行为与外部工具",
+    "externalAuto": "系统默认",
+    "groupLoopBreaker": "群聊防死循环熔断",
+    "guardrailsDesc": "采用精确微美元整数计费上限与单轮步数限制；放宽上限需原生宿主确认。",
+    "guardrailsInvalidSteps": "单轮最大工具步数必须为 1 到 200 的整数",
+    "guardrailsInvalidUsd": "请输入有效的非负美元金额（最多 6 位小数），留空表示不限制",
+    "guardrailsTitle": "消费与循环护栏",
+    "hookSha256Verify": "强制校验 Git Hook SHA-256 指纹",
+    "launchAtLogin": "开机自动启动",
+    "maxToolSteps": "单轮最大工具步数（1–200）",
+    "monthlyHardCapUsd": "每月硬上限（USD）",
+    "preferredEditor": "外部代码编辑器",
+    "preferredTerminal": "外部终端",
+    "saveGuardrailsBtn": "保存护栏设置",
+    "savedToast": "设置已保存",
+    "sendKeyCmdEnter": "⌘Enter / Ctrl+Enter 发送",
+    "sendKeyCmdEnterDesc": "Enter 换行，Mod+Enter 发送",
+    "sendKeyEnter": "Enter 发送",
+    "sendKeyEnterDesc": "Enter 发送，Shift+Enter 换行",
+    "sendKeyTitle": "输入框发送快捷键",
+    "shortcutsTitle": "快捷键一览",
+    "tabPermissions": "系统权限与隐私",
+    "unlimitedPlaceholder": "不限制"
   },
   "debugLogs": {
     "title": "调试日志（Debug Mode）",
@@ -682,7 +712,16 @@
     "actionReclaim": "回收",
     "actionDoneToast": "已更新 MCP 服务 {{name}}",
     "empty": "尚未配置任何 MCP 服务",
-    "cachedToolsOne": "{{count}} 个已缓存工具"
+    "cachedToolsOne": "{{count}} 个已缓存工具",
+    "addServerBtn": "添加 MCP 服务",
+    "addedToast": "已添加 MCP 服务 {{name}}",
+    "argsPlaceholder": "参数（空格分隔）",
+    "commandPlaceholder": "启动命令（如 npx）",
+    "endpointPlaceholder": "https://mcp.example.com/sse",
+    "envKeysPlaceholder": "环境变量键名（逗号分隔）",
+    "namePlaceholder": "服务名称",
+    "removedToast": "已移除 MCP 服务",
+    "transportLabel": "传输方式"
   },
   "skills": {
     "sectionTitle": "已注册 Skills 能力索引",
@@ -695,7 +734,13 @@
     "boundToast": "已为 Bot 挂载 Skill：{{name}}",
     "unboundToast": "已解绑 Skill：{{name}}",
     "empty": "暂未发现可用的 Skills",
-    "workspaceReselectHint": "找不到工作区技能时，请重新选择工作目录后刷新"
+    "workspaceReselectHint": "找不到工作区技能时，请重新选择工作目录后刷新",
+    "bodyPlaceholder": "使用 Markdown 编写技能说明…",
+    "createBtn": "创建技能",
+    "createInvalid": "技能名称不可包含 ':'，且正文不能为空",
+    "createdToast": "已创建技能 {{name}}",
+    "namePlaceholder": "技能名称（不可含 ':'）",
+    "triggerPlaceholder": "触发条件说明"
   },
   "pty": {
     "title": "受管终端",
@@ -799,7 +844,11 @@
     "skippedNotice": "已跳过 {{count}} 项（重复、空文件或超过大小限制）",
     "truncatedLabel": "已截断至 500 项",
     "uploadFiles": "上传文件…",
-    "uploadFolder": "上传文件夹…"
+    "uploadFolder": "上传文件夹…",
+    "directPickTooltip": "添加附件（文档 ≤10 MiB，图片 ≤20 MiB；Shift+点击选择文件夹）",
+    "rejectedSingle": "已跳过附件（{{code}}）",
+    "sessionRequired": "请先选择或创建会话后再添加附件",
+    "stagingInProgress": "正在暂存附件…"
   },
   "autonomy": {
     "title": "自治等级",
@@ -827,7 +876,14 @@
     "zoomLabel": "缩放",
     "resetDefault": "恢复默认",
     "resetMosaic": "恢复 2×2 拼贴",
-    "saved": "头像已更新"
+    "saved": "头像已更新",
+    "aiGenerateBtn": "生成",
+    "aiGenerateTitle": "AI 头像生成",
+    "aiPromptPlaceholder": "描述想要的头像风格…",
+    "aiRouteUnconfiguredHint": "尚未配置专用的图像生成路由。",
+    "configureImageRouteBtn": "前往模型服务配置",
+    "deletedToast": "已移除头像",
+    "generatedToast": "AI 头像已生成"
   },
   "connectors": {
     "title": "外部连接器",
@@ -842,7 +898,16 @@
     "title": "上下文窗口",
     "awaitingSample": "引擎上报实时采样后将显示上下文占用。",
     "compactAction": "压缩上下文 (/compact)",
-    "compactTooltip": "一键压缩当前会话上下文"
+    "compactTooltip": "一键压缩当前会话上下文",
+    "autoCompactThreshold": "自动压缩阈值",
+    "focusHintPlaceholder": "可选：压缩或交接时重点保留的内容…",
+    "handoffAction": "一键交接到新会话",
+    "handoffToast": "已交接到新会话：{{title}}",
+    "segConversation": "对话历史",
+    "segMcpSchemas": "MCP Schema",
+    "segMemory": "记忆注入",
+    "segOutputReserve": "输出预留",
+    "segSystemRules": "系统与规则"
   },
   "ctx": {
     "openInIde": "在右侧 IDE 打开",
@@ -897,7 +962,12 @@
     "selectFileHint": "从左侧文件树选择文件，或点击对话中的文件芯片打开。",
     "unboundHint": "绑定工作区目录后即可在此浏览与编辑项目文件。",
     "hideTree": "隐藏文件树",
-    "showTree": "显示文件树"
+    "showTree": "显示文件树",
+    "desktopOnlyAction": "仅桌面端可用",
+    "openWith": "外部编辑器打开",
+    "openWithDemoToast": "演示模式：将使用配置的外部编辑器打开 {{path}}",
+    "revealDemoToast": "演示模式：将在访达中定位 {{path}}",
+    "revealInFinder": "在访达中显示"
   },
   "keepAwake": {
     "title": "防休眠守护",
@@ -993,12 +1063,23 @@
     "cat_china": "国内模型",
     "cat_aggregator": "聚合网关",
     "cat_cloud": "云平台",
-    "cat_local": "本地推理"
+    "cat_local": "本地推理",
+    "imageRouteActive": "已设为图像路由",
+    "imageRouteUpdated": "图像生成路由已更新",
+    "setImageRouteBtn": "设为图像路由",
+    "statusVerified": "已验证推理 · {{ms}}ms（有效至 {{until}}）",
+    "verifyMinimalBtn": "验证推理（1-token）"
   },
   "quota": {
     "noAuthoritativeSamples": "暂无实时配额窗口上报。",
     "noSamplesYet": "等待实时配额遥测",
     "viewDashboard": "查看用量与配额",
+    "localSpendWarnTitle": "每日消费护栏预警",
+    "localSpendWarnDesc": "本地轮次消费已触及每日软预警阈值。",
+    "localSpendReserved": "进行中预占",
+    "localSpendSettled": "当日已结算",
+    "localSpendUnknown": "每日消费提醒",
+    "localSpendResetAt": "重置时间 {{time}}",
     "trust": {
       "authoritative": "实时",
       "local_ledger": "本地账本",
@@ -1030,7 +1111,14 @@
     "statusIdle": "已就绪",
     "unboundProject": "未绑定工作区",
     "pin": "置顶会话",
-    "unpin": "取消置顶"
+    "unpin": "取消置顶",
+    "archive": "归档会话",
+    "includeArchived": "显示已归档会话",
+    "instantBadge": "瞬时",
+    "instantTitle": "瞬时会话",
+    "newInstant": "新建瞬时会话",
+    "rename": "重命名会话",
+    "unarchive": "取消归档"
   },
   "voice": {
     "honestStatusTitle": "语音转文字偏好设置",
@@ -1082,5 +1170,64 @@
     "descTerminal": "打开底部交互式 PTY 终端抽屉。",
     "gitRequiresRepo": "请先绑定一个 Git 仓库工作区以查看分支与 Worktree。",
     "terminalDockHint": "交互式 PTY 终端位于底部宽屏抽屉中，点击下方按钮立即展开。"
+  },
+  "composerQueue": {
+    "editItem": "编辑排队消息",
+    "heading": "排队消息（{{count}}）",
+    "interruptSteer": "打断并转向",
+    "restoreDraft": "恢复暂存草稿",
+    "stashDraft": "暂存草稿",
+    "swapStashDraft": "切换暂存草稿"
+  },
+  "permissions": {
+    "kind": {
+      "accessibility": "辅助功能",
+      "automation": "自动化",
+      "camera": "相机",
+      "microphone": "麦克风",
+      "notifications": "通知",
+      "screen_recording": "屏幕录制"
+    },
+    "notifMuteActiveSession": "静音当前会话「{{title}}」通知",
+    "notifNeedsYou": "需要我审批时发送通知",
+    "notifPrefsSubtitle": "按事件类型管理桌面提醒，或临时静音当前会话。",
+    "notifPrefsTitle": "桌面通知偏好",
+    "notifTurnCompleted": "轮次完成时发送通知",
+    "openSettingsBtn": "打开系统设置",
+    "requestBtn": "请求权限",
+    "shellDirCountLabel": "已发现的 PATH 目录数",
+    "shellPathDesc": "仅展示登录 Shell 解析的目录数量摘要，绝不泄露原始环境变量值。",
+    "shellPathTitle": "登录 Shell PATH 诊断",
+    "shellStatus": {
+      "busy": "探测忙碌",
+      "invalid_output": "输出异常",
+      "loaded": "已加载",
+      "pending": "探测中",
+      "probe_failed": "探测失败",
+      "timeout": "探测超时",
+      "unsupported_shell": "不支持的 Shell"
+    },
+    "status": {
+      "denied": "已拒绝",
+      "granted": "已授权",
+      "needs_restart": "需重启生效",
+      "not_determined": "未申请",
+      "unavailable": "不可用"
+    },
+    "subtitle": "查看 macOS 系统隐私权限并按需发起授权。",
+    "title": "系统权限与隐私"
+  },
+  "toolCard": {
+    "approveOnceBtn": "仅批准本次",
+    "approveSessionBtn": "本会话均批准",
+    "approvedOnce": "已单次批准",
+    "approvedSession": "已会话级批准",
+    "exitCode": "退出码 {{code}}",
+    "exitUnknown": "退出状态未知",
+    "matchesCount": "{{count}} 处匹配",
+    "mcpInput": "输入",
+    "mcpOutput": "输出",
+    "rejectBtn": "拒绝",
+    "rejected": "已拒绝"
   }
 }

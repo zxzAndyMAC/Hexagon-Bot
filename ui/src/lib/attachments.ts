@@ -1,7 +1,7 @@
 // D38 Direct Native/Browser Multi-File & Folder Attachment Utilities + Safe ObjectURL Lifecycle.
-// Supports images (<=20MB, max 10), documents/code (<=50MB, 200KB text preview), folders (recursive
-// readEntries() with noise directory exclusion & 500-file truncation), max 20 total, dedup & non-silent skips.
-import type { MessageAttachment } from '@hexagon/protocol-ts'
+// Unified contract limits: images (<=20 MiB, max 10), documents/code (<=10 MiB, 200 KiB text preview),
+// folders (<=500 files / <=512 entries / <=32 KiB snapshot), avatar (<=2 MiB), max 20 total, dedup & non-silent skips.
+import type { AttachmentToken, MessageAttachment, Sha256Hex } from '@hexagon/protocol-ts'
 import { formatBytes } from './formatBytes'
 import {
   createTrackedObjectUrl,
@@ -16,11 +16,14 @@ export {
   revokeTrackedObjectUrl,
 }
 
-export const MAX_IMAGE_BYTES = 20 * 1024 * 1024 // 20 MB
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024 // 20 MiB
 export const MAX_IMAGES_PER_MESSAGE = 10
-export const MAX_FILE_BYTES = 50 * 1024 * 1024 // 50 MB
-export const MAX_TEXT_PREVIEW_BYTES = 200 * 1024 // 200 KB
+export const MAX_FILE_BYTES = 10 * 1024 * 1024 // 10 MiB (unified contract document cap)
+export const MAX_AVATAR_BYTES = 2 * 1024 * 1024 // 2 MiB
+export const MAX_TEXT_PREVIEW_BYTES = 200 * 1024 // 200 KiB
 export const MAX_FOLDER_FILES = 500
+export const MAX_FOLDER_ENTRIES = 512
+export const MAX_FOLDER_SNAPSHOT_BYTES = 32 * 1024 // 32 KiB
 export const MAX_TOTAL_ATTACHMENTS = 20
 export const MAX_FOLDER_SAMPLE_PATHS = 12
 
@@ -33,6 +36,10 @@ export interface RichComposerAttachment {
   content: string
   mimeType: string
   sizeBytes: number
+  /** Host-minted single-use staging token (sent via `SendMessage.attachment_tokens`, NEVER as inline `staged_asset`). */
+  attachmentToken?: AttachmentToken
+  /** Content-addressed preview thumbnail hash fetched lazily via `ReadAttachmentPreview`. */
+  previewHash?: Sha256Hex | null
   previewDataUrl?: string
   isTextPreviewable?: boolean
   contentTruncated?: boolean

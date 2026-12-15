@@ -1,0 +1,403 @@
+// Wave 3.2A / B5 Session Control, Workspace Binding & Desktop Event Bridge Slice (<= 380 lines).
+import type {
+  CanonicalSessionSnapshot,
+  SessionId,
+  SessionPermissionMode,
+  SessionSummary,
+  SessionTarget,
+  WorkspaceScope,
+} from '@hexagon/protocol-ts'
+import i18n from '@/i18n'
+import { dedupeBoundWorkspaces, isTrustedDaemonWorkspace } from '@/lib/workspaceScope'
+import {
+  normalizeProtocolError,
+  requireNativeCommand,
+  shouldRoutePermissionModeNative,
+  type HexClient,
+} from '@/transport'
+import { writePersistedDraft } from './composerQueueSlice'
+import type { SessionControlSlice, W3Slice, W3SliceHost } from './w3Types'
+
+/** Binds frozen R5 desktop push events (`hex://navigate`, `hex://attachments`, `hex://media-batch-started`). */
+export function bindDesktopClientEventHandlers<T extends W3Slice & W3SliceHost>(
+  client: HexClient,
+  get: () => T,
+): void {
+  let lastNavigateKey = ''
+  let lastNavigateAt = 0
+  client.setNavigateHandler?.(async (ev) => {
+    if (get().client !== client) return
+    const navKey = `${ev.target_kind}:${ev.target_id}`
+    const now = Date.now()
+    if (navKey === lastNavigateKey && now - lastNavigateAt < 250) return
+    lastNavigateKey = navKey
+    lastNavigateAt = now
+    if (ev.target_kind === 'session') {
+      const exists = get().sessions.some((s) => s.session_id === ev.target_id)
+      if (!exists) return
+      get().setActiveView('chat')
+      await get().selectSession(ev.target_id)
+    } else if (ev.target_kind === 'needs_you') {
+      get().setActiveView('needs-you')
+      await get().refreshNeedsYou(null)
+    }
+  })
+
+  // Frozen R5 no-duplication contract: hex://attachments is strictly for native drag-in drops.
+  client.setAttachmentsHandler?.((batch) => {
+    if (get().client !== client) return
+    get().stageDesktopAttachmentBatch(batch)
+  })
+
+  client.setMediaBatchStartedHandler?.((ev) => {
+    if (get().client !== client) return
+    get().setActiveMediaBatchId(ev.batch_id)
+  })
+}
+
+export function unbindDesktopClientEventHandlers(client: HexClient): void {
+  client.setNavigateHandler?.(null)
+  client.setAttachmentsHandler?.(null)
+  client.setMediaBatchStartedHandler?.(null)
+}
+
+export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
+  set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
+  get: () => T,
+): SessionControlSlice {
+  const inFlightSnapshotRefreshes = new Map<SessionId, Promise<CanonicalSessionSnapshot | null>>()
+
+  const pushErr = (err: unknown) => {
+    const pe = normalizeProtocolError(err)
+    if (pe.code !== 'user_cancelled') {
+      get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    }
+    return pe
+  }
+
+  return {
+    includeArchivedSessions: false,
+
+    clearInFlightSessionRefreshes: () => {
+      inFlightSnapshotRefreshes.clear()
+    },
+
+    bindDesktopClientEvents: (client: HexClient) => bindDesktopClientEventHandlers(client, get),
+
+    unbindDesktopClientEvents: (client: HexClient) => unbindDesktopClientEventHandlers(client),
+
+    setIncludeArchivedSessions: async (include: boolean) => {
+      set({ includeArchivedSessions: include } as Partial<T>)
+      try {
+        const res = await get().client.query({
+          op: 'list_sessions',
+          search: null,
+          limit: 100,
+          include_archived: include,
+        })
+        if (res.op === 'session_list') {
+          set({ sessions: res.sessions } as Partial<T>)
+        }
+      } catch (err) {
+        pushErr(err)
+      }
+    },
+
+    refreshSessionSnapshot: async (sessionId: SessionId) => {
+      const existing = inFlightSnapshotRefreshes.get(sessionId)
+      if (existing) return existing
+      const client = get().client
+      let jobRef: Promise<CanonicalSessionSnapshot | null> | null = null
+      const job = (async (): Promise<CanonicalSessionSnapshot | null> => {
+        try {
+          const res = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
+          if (get().client !== client) return null
+          if (res.op === 'session_loaded') {
+            set((s) => ({
+              snapshots: { ...s.snapshots, [sessionId]: res.snapshot },
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? res.snapshot.summary : x)),
+              permissionModeBySession: res.snapshot.summary.permission_mode
+                ? { ...s.permissionModeBySession, [sessionId]: res.snapshot.summary.permission_mode }
+                : s.permissionModeBySession,
+            }) as Partial<T>)
+            return res.snapshot
+          }
+          return null
+        } catch {
+          return null
+        } finally {
+          if (jobRef && inFlightSnapshotRefreshes.get(sessionId) === jobRef) {
+            inFlightSnapshotRefreshes.delete(sessionId)
+          }
+        }
+      })()
+      jobRef = job
+      inFlightSnapshotRefreshes.set(sessionId, job)
+      return job
+    },
+
+    createNewSession: async (target?: SessionTarget, workspace: WorkspaceScope = { kind: 'unbound' }, title?: string, opts?: { isInstant?: boolean }) => {
+      const { client, bots, sessions, snapshots, boundWorkspaces, boundWorkspacesLoaded } = get()
+      const trusted = boundWorkspacesLoaded
+        ? isTrustedDaemonWorkspace(workspace, [], {}, boundWorkspaces)
+        : isTrustedDaemonWorkspace(workspace, sessions, snapshots, boundWorkspaces)
+      if (client.mode === 'tauri' && !trusted) {
+        get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
+        return null
+      }
+      const resolvedTarget: SessionTarget = target ?? {
+        kind: 'direct_bot',
+        bot_id: bots[0]?.bot_id ?? 'bot-architect',
+      }
+      try {
+        const res = await client.command({
+          op: 'create_session',
+          target: resolvedTarget,
+          workspace,
+          title: title ?? null,
+          ...(opts?.isInstant ? { is_instant: true } : {}),
+        })
+        if (res.op === 'session_created') {
+          const session = res.session
+          set((s) => ({
+            sessions: [session, ...s.sessions.filter((x) => x.session_id !== session.session_id)],
+            activeView: 'chat',
+            composerFocusSeq: s.composerFocusSeq + 1,
+          }) as unknown as Partial<T>)
+          await get().selectSession(session.session_id)
+          return session
+        }
+        return null
+      } catch (err) {
+        pushErr(err)
+        return null
+      }
+    },
+
+    updateSessionMeta: async (
+      sessionId: SessionId,
+      patch: { title?: string | null; pinned?: boolean | null; archived?: boolean | null },
+    ): Promise<SessionSummary | null> => {
+      try {
+        const res = await get().client.command({
+          op: 'update_session_meta',
+          session_id: sessionId,
+          title: patch.title ?? null,
+          pinned: patch.pinned ?? null,
+          archived: patch.archived ?? null,
+        })
+        if (res.op === 'session_meta_updated') {
+          const updated = res.summary
+          set((s) => {
+            const nextSessions =
+              updated.archived && !s.includeArchivedSessions
+                ? s.sessions.filter((x) => x.session_id !== sessionId)
+                : s.sessions.map((x) => (x.session_id === sessionId ? updated : x))
+            const prevSnap = s.snapshots[sessionId]
+            return {
+              sessions: nextSessions,
+              snapshots: prevSnap
+                ? { ...s.snapshots, [sessionId]: { ...prevSnap, summary: updated } }
+                : s.snapshots,
+              pinnedSessionIds: updated.pinned
+                ? s.pinnedSessionIds.includes(sessionId)
+                  ? s.pinnedSessionIds
+                  : [sessionId, ...s.pinnedSessionIds]
+                : s.pinnedSessionIds.filter((id) => id !== sessionId),
+            } as Partial<T>
+          })
+          return updated
+        }
+        return null
+      } catch (err) {
+        pushErr(err)
+        return null
+      }
+    },
+
+    setSessionPermissionMode: async (sessionId: SessionId, mode: SessionPermissionMode) => {
+      const state = get()
+      const client = state.client
+      const currentMode: SessionPermissionMode =
+        state.snapshots[sessionId]?.summary.permission_mode ??
+        state.sessions.find((x) => x.session_id === sessionId)?.permission_mode ??
+        state.permissionModeBySession[sessionId] ??
+        'controlled_approval'
+      const needsNative = shouldRoutePermissionModeNative(currentMode, mode)
+      const req = {
+        op: 'set_session_permission_mode' as const,
+        session_id: sessionId,
+        mode,
+        host_approval_receipt_id: null,
+      }
+      try {
+        // Strict single-channel fail-closed dispatch: NEVER fall back to client.command when native routing is required.
+        const res = needsNative
+          ? await requireNativeCommand(client, 'set_session_permission_mode')(req)
+          : await client.command(req)
+        if (res.op === 'session_permission_mode_updated') {
+          const applied = res.mode
+          set((s) => {
+            const prevSnap = s.snapshots[sessionId]
+            return {
+              permissionModeBySession: { ...s.permissionModeBySession, [sessionId]: applied },
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, permission_mode: applied } : x)),
+              snapshots: prevSnap
+                ? {
+                    ...s.snapshots,
+                    [sessionId]: { ...prevSnap, summary: { ...prevSnap.summary, permission_mode: applied } },
+                  }
+                : s.snapshots,
+            } as Partial<T>
+          })
+          return true
+        }
+        return false
+      } catch (err) {
+        pushErr(err)
+        return false
+      }
+    },
+
+    switchEmptySessionTarget: async (sessionId: SessionId, target: SessionTarget, title?: string) => {
+      const state = get()
+      const snap = state.snapshots[sessionId]
+      const hasEntries = (snap?.entries.length ?? 0) > 0 || Boolean(state.liveTurns[sessionId])
+      if (hasEntries) {
+        return get().createNewSession(target, snap?.summary.workspace ?? { kind: 'unbound' }, title)
+      }
+      const curTarget = snap?.summary.target ?? state.sessions.find((s) => s.session_id === sessionId)?.target
+      if (
+        curTarget &&
+        curTarget.kind === target.kind &&
+        ((curTarget.kind === 'direct_bot' && target.kind === 'direct_bot' && curTarget.bot_id === target.bot_id) ||
+          (curTarget.kind === 'group_chat' && target.kind === 'group_chat' && curTarget.group_id === target.group_id))
+      ) {
+        return snap?.summary ?? state.sessions.find((s) => s.session_id === sessionId) ?? null
+      }
+      const workspace = snap?.summary.workspace ?? { kind: 'unbound' as const }
+      const prevDraft = state.draftsBySession[sessionId] ?? ''
+      const prevPastedSnippets = state.pastedSnippetsBySession[sessionId] ?? []
+      const prevAttachments = state.attachmentsBySession[sessionId] ?? []
+      const trusted = state.boundWorkspacesLoaded
+        ? isTrustedDaemonWorkspace(workspace, [], {}, state.boundWorkspaces)
+        : isTrustedDaemonWorkspace(workspace, state.sessions, state.snapshots, state.boundWorkspaces)
+      if (state.client.mode === 'tauri' && !trusted) {
+        get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
+        return null
+      }
+      try {
+        const res = await state.client.command({
+          op: 'create_session',
+          target,
+          workspace,
+          title: title ?? null,
+        })
+        if (res.op === 'session_created') {
+          const nextSession = res.session
+          const optimisticSnap: CanonicalSessionSnapshot = {
+            summary: nextSession,
+            from_seq: 0,
+            head_seq: 0,
+            truncated: false,
+            entries: [],
+            active_turns: [],
+            active_cua: null,
+          }
+          set((s) => {
+            const nextDrafts = { ...s.draftsBySession }
+            const nextPastedSnippets = { ...s.pastedSnippetsBySession }
+            const nextAttachments = { ...s.attachmentsBySession }
+            delete nextDrafts[sessionId]
+            delete nextPastedSnippets[sessionId]
+            delete nextAttachments[sessionId]
+            nextDrafts[nextSession.session_id] = prevDraft
+            nextPastedSnippets[nextSession.session_id] = prevPastedSnippets
+            nextAttachments[nextSession.session_id] = prevAttachments
+            writePersistedDraft(sessionId, '')
+            if (prevDraft) {
+              writePersistedDraft(nextSession.session_id, prevDraft)
+            }
+            const nextSnapshots = { ...s.snapshots, [nextSession.session_id]: optimisticSnap }
+            const replaced = s.sessions.some((x) => x.session_id === sessionId)
+              ? s.sessions.map((x) => (x.session_id === sessionId ? nextSession : x))
+              : [nextSession, ...s.sessions]
+            return {
+              sessions: replaced,
+              snapshots: nextSnapshots,
+              draftsBySession: nextDrafts,
+              pastedSnippetsBySession: nextPastedSnippets,
+              attachmentsBySession: nextAttachments,
+              activeSessionId: nextSession.session_id,
+              activeView: 'chat',
+              composerFocusSeq: s.composerFocusSeq + 1,
+            } as unknown as Partial<T>
+          })
+          await get().selectSession(nextSession.session_id)
+          return nextSession
+        }
+        return null
+      } catch (err) {
+        pushErr(err)
+        return null
+      }
+    },
+
+    bindWorkspace: async (sessionId: SessionId, workspace: WorkspaceScope) => {
+      const { client, sessions, snapshots, boundWorkspaces, boundWorkspacesLoaded } = get()
+      const trusted = boundWorkspacesLoaded
+        ? isTrustedDaemonWorkspace(workspace, [], {}, boundWorkspaces)
+        : isTrustedDaemonWorkspace(workspace, sessions, snapshots, boundWorkspaces)
+      if (client.mode === 'tauri' && !trusted) {
+        get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
+        return
+      }
+      const current = snapshots[sessionId]?.summary.workspace
+      const op = current && current.kind !== 'unbound' ? 'switch_workspace' : 'bind_workspace'
+      try {
+        const res = await client.command({ op, session_id: sessionId, workspace })
+        if (res.op === 'workspace_updated') {
+          const loadRes = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
+          if (loadRes.op === 'session_loaded') {
+            const nextScopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
+            set((s) => ({
+              boundWorkspaces:
+                workspace.kind !== 'unbound'
+                  ? dedupeBoundWorkspaces([workspace, ...s.boundWorkspaces])
+                  : s.boundWorkspaces,
+              snapshots: { ...s.snapshots, [sessionId]: loadRes.snapshot },
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
+              worktreeReclaimNotice:
+                s.worktreeReclaimNotice && s.worktreeReclaimNotice.workspaceScopeId === nextScopeId
+                  ? s.worktreeReclaimNotice
+                  : null,
+            }) as Partial<T>)
+          }
+          if (workspace.kind === 'git_repo') {
+            await get().refreshWorktrees(workspace.scope_id)
+          }
+        }
+      } catch (err) {
+        pushErr(err)
+      }
+    },
+
+    detachWorkspace: async (sessionId: SessionId) => {
+      const { client } = get()
+      try {
+        const res = await client.command({ op: 'detach_workspace', session_id: sessionId })
+        if (res.op === 'workspace_updated') {
+          const loadRes = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
+          if (loadRes.op === 'session_loaded') {
+            set((s) => ({
+              snapshots: { ...s.snapshots, [sessionId]: loadRes.snapshot },
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
+            }) as Partial<T>)
+          }
+        }
+      } catch (err) {
+        pushErr(err)
+      }
+    },
+  }
+}

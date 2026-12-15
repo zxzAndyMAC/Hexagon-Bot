@@ -1,18 +1,24 @@
-// Transport-agnostic HexClient interface consuming @hexagon/protocol-ts zero-drift bindings.
+// Transport-agnostic HexClient interface consuming @hexagon/protocol-ts zero-drift bindings
+// and frozen Wave 3.2A desktop R5 IPC contracts.
 import type {
+  AttachmentKind,
+  AttachmentToken,
   BackendUpdatePlanId,
   CommandRequest,
   CommandResponse,
+  NeedsYouEntryId,
   ProtocolError,
   QueryRequest,
   QueryResponse,
   RequestId,
   SafeU64,
+  SessionId,
   Sha256Hex,
   StreamPayload,
   StreamTopic,
   SubscriptionId,
   WorkspaceScope,
+  WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import { isMac } from '@/keymap'
 
@@ -122,6 +128,94 @@ export interface ConfirmBackendUpdateArgs {
   expectedPin: Sha256Hex
 }
 
+/** Frozen R5 Desktop media staging item (snake_case DTO). */
+export interface DesktopPickedAttachment {
+  attachment_token: AttachmentToken
+  asset_kind: AttachmentKind
+  display_name: string
+  mime_type: string
+  byte_len: SafeU64
+}
+
+export type DesktopAttachmentRejectionCode =
+  | 'unsupported'
+  | 'too_large'
+  | 'too_many'
+  | 'duplicate'
+  | 'session_required'
+  | 'stage_failed'
+
+export interface DesktopAttachmentRejection {
+  index: number
+  code: DesktopAttachmentRejectionCode
+  message: string
+}
+
+export interface DesktopAttachmentBatch {
+  session_id: SessionId | null
+  items: DesktopPickedAttachment[]
+  rejected: DesktopAttachmentRejection[]
+}
+
+export interface DesktopMediaBatchStartedEvent {
+  batch_id: string
+}
+
+export type DesktopNavigateEvent =
+  | { target_kind: 'session'; target_id: SessionId }
+  | { target_kind: 'needs_you'; target_id: NeedsYouEntryId }
+
+export interface DesktopNotificationContext {
+  sessionId: SessionId | null
+  muteTurn?: boolean
+  muteNeedsYou?: boolean
+}
+
+export interface DesktopFileActionArgs {
+  sessionId: SessionId
+  scopeId: WorkspaceScopeId
+  relPath: string
+}
+
+export type SystemPermissionKind =
+  | 'accessibility'
+  | 'screen_recording'
+  | 'microphone'
+  | 'notifications'
+  | 'automation'
+  | 'camera'
+
+export type SystemPermissionStatus =
+  | 'granted'
+  | 'denied'
+  | 'not_determined'
+  | 'needs_restart'
+  | 'unavailable'
+
+export interface SystemPermissionRow {
+  kind: SystemPermissionKind
+  purpose: string
+  status: SystemPermissionStatus
+}
+
+export type ShellPathProbeStatus =
+  | 'pending'
+  | 'loaded'
+  | 'timeout'
+  | 'busy'
+  | 'unsupported_shell'
+  | 'invalid_output'
+  | 'probe_failed'
+
+export interface ShellPathStatus {
+  status: ShellPathProbeStatus
+  directory_count: number
+}
+
+export type DesktopNavigateHandler = (event: DesktopNavigateEvent) => Promise<void> | void
+export type DesktopAttachmentsHandler = (batch: DesktopAttachmentBatch) => Promise<void> | void
+export type DesktopMediaBatchStartedHandler = (event: DesktopMediaBatchStartedEvent) => void
+
 export interface HexClient {
   readonly mode: 'tauri' | 'demo'
   query(req: QueryRequest): Promise<QueryResponse>
@@ -136,6 +230,18 @@ export interface HexClient {
   installCli?(): Promise<CliStatusResult>
   /** Zero-arg native notification opt-in (`hex_enable_notifications({})`). */
   enableNotifications?(): Promise<boolean>
+  /** Wave 3.2A desktop shell media staging & native file/permission invokes. */
+  pickComposerAttachments?(sessionId: SessionId): Promise<DesktopAttachmentBatch>
+  pasteComposerImage?(sessionId: SessionId): Promise<DesktopAttachmentBatch>
+  pickAvatarImage?(): Promise<DesktopPickedAttachment>
+  cancelMediaBatch?(batchId: string): Promise<void>
+  revealInFinder?(args: DesktopFileActionArgs): Promise<void>
+  openWith?(args: DesktopFileActionArgs): Promise<void>
+  setNotificationContext?(ctx: DesktopNotificationContext): Promise<void>
+  getSystemPermissionsStatus?(): Promise<SystemPermissionRow[]>
+  requestSystemPermission?(kind: SystemPermissionKind): Promise<SystemPermissionRow>
+  openSystemPermissionSettings?(kind: SystemPermissionKind): Promise<void>
+  getShellPathStatus?(): Promise<ShellPathStatus>
   pickAndBindWorkspace(): Promise<PickWorkspaceResult>
   subscribe(
     topic: StreamTopic,
@@ -148,6 +254,9 @@ export interface HexClient {
   setHostErrorHandler(handler: HostErrorHandler | null): void
   setHostCommandAckHandler(handler: HostCommandAckHandler | null): void
   setWorkspaceBoundHandler(handler: WorkspaceBoundHandler | null): void
+  setNavigateHandler?(handler: DesktopNavigateHandler | null): void
+  setAttachmentsHandler?(handler: DesktopAttachmentsHandler | null): void
+  setMediaBatchStartedHandler?(handler: DesktopMediaBatchStartedHandler | null): void
   getDaemonInstanceEpoch(): SafeU64 | null
   dispose(): Promise<void>
 }

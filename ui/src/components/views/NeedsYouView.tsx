@@ -4,7 +4,7 @@
 // with `host_approval_receipt_id: null`, `ConfirmRecovery.new_command_id: null`, and exact note preservation.
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { NeedsYouDecision, NeedsYouEntry } from '@hexagon/protocol-ts'
+import type { NeedsYouDecision, NeedsYouEntry, ToolApprovalResolution } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -18,7 +18,9 @@ export function NeedsYouView() {
   const { t } = useTranslation()
   const entries = useAppStore((s) => s.needsYouEntries)
   const resolvingId = useAppStore((s) => s.resolvingNeedsYouId)
+  const resolvingToolApprovalId = useAppStore((s) => s.resolvingToolApprovalId)
   const resolveNeedsYou = useAppStore((s) => s.resolveNeedsYou)
+  const resolveToolApproval = useAppStore((s) => s.resolveToolApproval)
   const refreshNeedsYou = useAppStore((s) => s.refreshNeedsYou)
   const bots = useAppStore((s) => s.bots)
 
@@ -49,6 +51,26 @@ export function NeedsYouView() {
     // On 'cancelled' (`user_cancelled`), draft note and selection remain intact with zero red error banner.
   }
 
+  const handleResolveToolApproval = async (entry: NeedsYouEntry, resolution: ToolApprovalResolution) => {
+    if (entry.detail.kind !== 'tool_approval') return
+    const rawNote = notesById[entry.item_id] ?? ''
+    const result = await resolveToolApproval({
+      sessionId: entry.detail.session_id,
+      approvalId: entry.detail.approval_id,
+      resolution,
+      requiresHostReceipt: entry.detail.requires_host_approval_receipt,
+      entryRequiresHostReceipt: entry.requires_host_approval_receipt,
+      note: rawNote,
+    })
+    if (result === 'resolved') {
+      setNotesById((prev) => {
+        const next = { ...prev }
+        delete next[entry.item_id]
+        return next
+      })
+    }
+  }
+
   return (
     <section
       data-slot="needs-you-view"
@@ -76,7 +98,9 @@ export function NeedsYouView() {
         ) : (
           <div className="flex flex-col gap-3">
             {entries.map((entry) => {
-              const busy = resolvingId === entry.item_id
+              const busy =
+                resolvingId === entry.item_id ||
+                (entry.detail.kind === 'tool_approval' && resolvingToolApprovalId === entry.detail.approval_id)
               const botName = entry.bot_id
                 ? bots.find((b) => b.bot_id === entry.bot_id)?.display_name
                 : undefined
@@ -180,6 +204,21 @@ export function NeedsYouView() {
                             selectedBadge={opt.recommended ? t('needsYou.recommended') : undefined}
                           />
                         ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {entry.detail.kind === 'tool_approval' && (
+                    <div
+                      data-needs-you-tool-approval={entry.detail.approval_id}
+                      className="rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11.5px]">
+                        <span className="font-semibold text-ink">{entry.detail.tool_name}</span>
+                        <Badge variant="line">{entry.detail.tier.toUpperCase()}</Badge>
+                      </div>
+                      <div className="mt-1 truncate font-mono text-[11px] text-ink-3" title={entry.detail.target}>
+                        {entry.detail.target}
                       </div>
                     </div>
                   )}
@@ -296,6 +335,42 @@ export function NeedsYouView() {
                           {t('needsYou.submitChoice')}
                         </Button>
                       </>
+                    )}
+
+                    {entry.detail.kind === 'tool_approval' && (
+                      <div
+                        className="flex flex-wrap items-center gap-2"
+                        onContextMenu={(e) => e.preventDefault()}
+                      >
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy}
+                          data-needs-you-tool-reject={entry.detail.approval_id}
+                          onClick={() => void handleResolveToolApproval(entry, 'rejected')}
+                        >
+                          {t('toolCard.rejectBtn')}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="default"
+                          loading={busy}
+                          data-needs-you-tool-approve-once={entry.detail.approval_id}
+                          onClick={() => void handleResolveToolApproval(entry, 'approved_once')}
+                        >
+                          {t('toolCard.approveOnceBtn')}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          loading={busy}
+                          data-needs-you-tool-approve-session={entry.detail.approval_id}
+                          onClick={() => void handleResolveToolApproval(entry, 'approved_session')}
+                        >
+                          <Icon name="shield" size={12} />
+                          {t('toolCard.approveSessionBtn')}
+                        </Button>
+                      </div>
                     )}
                   </div>
                 </Card>

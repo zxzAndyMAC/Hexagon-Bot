@@ -231,7 +231,8 @@
     "pasteRemove": "Remover trecho colado",
     "compactedToast": "Contexto compactado ({{before}} → {{after}} tokens)",
     "quickReply": "Responder citando",
-    "replyingTo": "Respondendo a {{author}}"
+    "replyingTo": "Respondendo a {{author}}",
+    "queuedRelayFailed": "A mensagem na fila não pôde ser enviada e voltou para o início da fila."
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -351,7 +352,9 @@
     "newBotAndAdd": "Novo Bot e adicionar",
     "newBotDefaultName": "Agente {{index}}",
     "removeMemberAria": "Remover {{name}}",
-    "searchAddMemberPlaceholder": "Buscar Bots para adicionar…"
+    "searchAddMemberPlaceholder": "Buscar Bots para adicionar…",
+    "memoryDedupeButton": "Remover duplicatas",
+    "memoryDedupedToast": "{{count}} entradas de memória duplicadas removidas"
   },
   "engines": {
     "sectionBackends": "Detecção e integração de motores",
@@ -577,7 +580,34 @@
     "mcpTitle": "Servidores MCP ({{count}})",
     "mcpEmpty": "Nenhum servidor MCP registrado.",
     "skillsTitle": "Catálogo de Skills ({{count}})",
-    "skillsEmpty": "Nenhuma Skill encontrada ainda."
+    "skillsEmpty": "Nenhuma Skill encontrada ainda.",
+    "antiPoisoningGuard": "Proteção anti-envenenamento",
+    "closeToTray": "Manter na barra de menu ao fechar",
+    "dailyHardCapUsd": "Limite diário rígido (USD)",
+    "dailyWarnUsd": "Alerta diário suave (USD)",
+    "desktopBehaviorTitle": "Comportamento desktop e ferramentas externas",
+    "externalAuto": "Padrão do sistema",
+    "groupLoopBreaker": "Disjuntor de loop em grupo",
+    "guardrailsDesc": "Limites exatos em micro-USD e passos por turno. Relaxar limites exige confirmação nativa.",
+    "guardrailsInvalidSteps": "O máximo de passos por turno deve ser um inteiro entre 1 e 200",
+    "guardrailsInvalidUsd": "Digite um valor USD não negativo válido (até 6 casas decimais) ou deixe em branco",
+    "guardrailsTitle": "Limites de gasto e loops",
+    "hookSha256Verify": "Exigir verificação SHA-256 em hooks Git",
+    "launchAtLogin": "Iniciar ao fazer login",
+    "maxToolSteps": "Máx. passos de ferramenta / turno (1–200)",
+    "monthlyHardCapUsd": "Limite mensal rígido (USD)",
+    "preferredEditor": "Editor externo",
+    "preferredTerminal": "Terminal externo",
+    "saveGuardrailsBtn": "Salvar limites",
+    "savedToast": "Configurações salvas",
+    "sendKeyCmdEnter": "⌘Enter / Ctrl+Enter para enviar",
+    "sendKeyCmdEnterDesc": "Enter insere nova linha; Mod+Enter envia",
+    "sendKeyEnter": "Enter para enviar",
+    "sendKeyEnterDesc": "Enter envia; Shift+Enter insere nova linha",
+    "sendKeyTitle": "Atalho de envio",
+    "shortcutsTitle": "Atalhos de teclado",
+    "tabPermissions": "Permissões e privacidade",
+    "unlimitedPlaceholder": "Ilimitado"
   },
   "debugLogs": {
     "title": "Logs de depuração",
@@ -682,7 +712,16 @@
     "actionReclaim": "Liberar",
     "actionDoneToast": "Servidor MCP atualizado: {{name}}",
     "empty": "Nenhum servidor MCP configurado",
-    "cachedToolsOne": "{{count}} ferramenta em cache"
+    "cachedToolsOne": "{{count}} ferramenta em cache",
+    "addServerBtn": "Adicionar servidor MCP",
+    "addedToast": "Servidor MCP {{name}} adicionado",
+    "argsPlaceholder": "Argumentos (separados por espaço)",
+    "commandPlaceholder": "Comando (ex. npx)",
+    "endpointPlaceholder": "https://mcp.example.com/sse",
+    "envKeysPlaceholder": "Nomes de chaves env (vírgula)",
+    "namePlaceholder": "Nome do servidor",
+    "removedToast": "Servidor MCP removido",
+    "transportLabel": "Transporte"
   },
   "skills": {
     "sectionTitle": "Skills registradas",
@@ -695,7 +734,13 @@
     "boundToast": "Skill anexada: {{name}}",
     "unboundToast": "Skill removida: {{name}}",
     "empty": "Nenhuma Skill descoberta ainda",
-    "workspaceReselectHint": "Se as habilidades do espaço de trabalho não aparecerem, selecione novamente a pasta de trabalho e atualize"
+    "workspaceReselectHint": "Se as habilidades do espaço de trabalho não aparecerem, selecione novamente a pasta de trabalho e atualize",
+    "bodyPlaceholder": "Instruções da skill em Markdown…",
+    "createBtn": "Criar Skill",
+    "createInvalid": "O nome não pode conter ':' e o conteúdo não pode ficar em branco",
+    "createdToast": "Skill {{name}} criada",
+    "namePlaceholder": "nome-skill (sem ':')",
+    "triggerPlaceholder": "Quando esta skill deve ser acionada?"
   },
   "pty": {
     "title": "Terminal gerenciado",
@@ -799,7 +844,11 @@
     "skippedNotice": "{{count}} item(ns) ignorado(s) (duplicado, vazio ou limite excedido)",
     "truncatedLabel": "truncado em 500",
     "uploadFiles": "Enviar arquivos…",
-    "uploadFolder": "Enviar pasta…"
+    "uploadFolder": "Enviar pasta…",
+    "directPickTooltip": "Anexar arquivos (≤10 MiB docs, ≤20 MiB imagens; Shift+clique para pasta)",
+    "rejectedSingle": "Anexo ignorado ({{code}})",
+    "sessionRequired": "Selecione ou crie uma sessão antes de anexar arquivos",
+    "stagingInProgress": "Preparando anexos…"
   },
   "autonomy": {
     "title": "Nível de autonomia",
@@ -827,7 +876,14 @@
     "zoomLabel": "Zoom",
     "resetDefault": "Restaurar padrão",
     "resetMosaic": "Restaurar mosaico 2×2",
-    "saved": "Avatar atualizado"
+    "saved": "Avatar atualizado",
+    "aiGenerateBtn": "Gerar",
+    "aiGenerateTitle": "Geração de avatar por IA",
+    "aiPromptPlaceholder": "Descreva o estilo do avatar…",
+    "aiRouteUnconfiguredHint": "Nenhuma rota dedicada de geração de imagem foi configurada.",
+    "configureImageRouteBtn": "Configurar em Provedores",
+    "deletedToast": "Avatar removido",
+    "generatedToast": "Avatar de IA gerado"
   },
   "connectors": {
     "title": "Conectores",
@@ -842,7 +898,16 @@
     "title": "Janela de contexto",
     "awaitingSample": "A ocupação aparecerá assim que o motor relatar uma amostra real.",
     "compactAction": "Compactar contexto (/compact)",
-    "compactTooltip": "Compactar contexto da conversa"
+    "compactTooltip": "Compactar contexto da conversa",
+    "autoCompactThreshold": "Limite de compactação automática",
+    "focusHintPlaceholder": "Opcional: dica de foco para compactar ou transferir…",
+    "handoffAction": "Transferir para nova sessão",
+    "handoffToast": "Transferido para {{title}}",
+    "segConversation": "Conversa",
+    "segMcpSchemas": "Esquemas MCP",
+    "segMemory": "Memória",
+    "segOutputReserve": "Reserva de saída",
+    "segSystemRules": "Sistema e regras"
   },
   "ctx": {
     "openInIde": "Abrir no IDE à direita",
@@ -897,7 +962,12 @@
     "selectFileHint": "Selecione um arquivo na árvore ou clique em um chip de arquivo.",
     "unboundHint": "Vincule uma pasta de workspace para editar arquivos aqui.",
     "hideTree": "Ocultar árvore",
-    "showTree": "Mostrar árvore"
+    "showTree": "Mostrar árvore",
+    "desktopOnlyAction": "Disponível no aplicativo desktop",
+    "openWith": "Abrir com",
+    "openWithDemoToast": "Modo demo: abriria {{path}} no editor externo configurado",
+    "revealDemoToast": "Modo demo: revelaria {{path}} no Finder",
+    "revealInFinder": "Mostrar no Finder"
   },
   "keepAwake": {
     "title": "Manter ativo",
@@ -993,12 +1063,23 @@
     "cat_china": "China",
     "cat_aggregator": "Gateways",
     "cat_cloud": "Nuvem",
-    "cat_local": "Local"
+    "cat_local": "Local",
+    "imageRouteActive": "Rota de imagem ativa",
+    "imageRouteUpdated": "Rota de geração de imagens atualizada",
+    "setImageRouteBtn": "Definir para imagens",
+    "statusVerified": "Verificado · {{ms}}ms (até {{until}})",
+    "verifyMinimalBtn": "Verificar inferência (1-token)"
   },
   "quota": {
     "noAuthoritativeSamples": "Nenhuma janela de cota relatada ainda.",
     "noSamplesYet": "Aguardando telemetria de cota",
     "viewDashboard": "Ver uso e cotas",
+    "localSpendWarnTitle": "Aviso de limite diário de gastos",
+    "localSpendWarnDesc": "O gasto local de turnos atingiu o limite diário de aviso.",
+    "localSpendReserved": "Reserva em andamento",
+    "localSpendSettled": "Gasto diário consolidado",
+    "localSpendUnknown": "Alerta de gasto diário",
+    "localSpendResetAt": "Reinicia em {{time}}",
     "trust": {
       "authoritative": "Real",
       "local_ledger": "Registro local",
@@ -1030,7 +1111,14 @@
     "statusIdle": "Ocioso",
     "unboundProject": "Sem workspace",
     "pin": "Fixar sessão",
-    "unpin": "Desafixar sessão"
+    "unpin": "Desafixar sessão",
+    "archive": "Arquivar sessão",
+    "includeArchived": "Incluir arquivadas",
+    "instantBadge": "Instantânea",
+    "instantTitle": "Sessão instantânea",
+    "newInstant": "Nova sessão instantânea",
+    "rename": "Renomear sessão",
+    "unarchive": "Restaurar sessão"
   },
   "voice": {
     "honestStatusTitle": "Preferências de voz",
@@ -1082,5 +1170,64 @@
     "descTerminal": "Abra a gaveta de terminal PTY interativo.",
     "gitRequiresRepo": "Vincule um repositório Git para ver branches e worktrees.",
     "terminalDockHint": "As sessões PTY abrem na gaveta inferior de largura total."
+  },
+  "composerQueue": {
+    "editItem": "Editar mensagem na fila",
+    "heading": "Na fila ({{count}})",
+    "interruptSteer": "Interromper e direcionar",
+    "restoreDraft": "Restaurar rascunho",
+    "stashDraft": "Guardar rascunho",
+    "swapStashDraft": "Alternar rascunho guardado"
+  },
+  "permissions": {
+    "kind": {
+      "accessibility": "Acessibilidade",
+      "automation": "Automação",
+      "camera": "Câmera",
+      "microphone": "Microfone",
+      "notifications": "Notificações",
+      "screen_recording": "Gravação de tela"
+    },
+    "notifMuteActiveSession": "Silenciar notificações de \"{{title}}\"",
+    "notifNeedsYou": "Notificar aprovações pendentes",
+    "notifPrefsSubtitle": "Controle alertas de área de trabalho por evento ou silencie a sessão atual.",
+    "notifPrefsTitle": "Notificações de desktop",
+    "notifTurnCompleted": "Notificar ao concluir um turno",
+    "openSettingsBtn": "Abrir Ajustes",
+    "requestBtn": "Solicitar",
+    "shellDirCountLabel": "Diretórios PATH detectados",
+    "shellPathDesc": "Resumo de diretórios resolvidos do shell de login (nunca expõe variáveis brutas).",
+    "shellPathTitle": "PATH do Shell de login",
+    "shellStatus": {
+      "busy": "Sonda ocupada",
+      "invalid_output": "Saída inválida",
+      "loaded": "Carregado",
+      "pending": "Pendente",
+      "probe_failed": "Falha na sonda",
+      "timeout": "Tempo esgotado",
+      "unsupported_shell": "Shell não suportado"
+    },
+    "status": {
+      "denied": "Negado",
+      "granted": "Concedido",
+      "needs_restart": "Requer reinício",
+      "not_determined": "Não solicitado",
+      "unavailable": "Indisponível"
+    },
+    "subtitle": "Inspecione permissões de privacidade do macOS e solicite acesso sob demanda.",
+    "title": "Permissões do sistema e privacidade"
+  },
+  "toolCard": {
+    "approveOnceBtn": "Aprovar uma vez",
+    "approveSessionBtn": "Aprovar na sessão",
+    "approvedOnce": "Aprovado uma vez",
+    "approvedSession": "Aprovado para a sessão",
+    "exitCode": "saída {{code}}",
+    "exitUnknown": "saída desconhecida",
+    "matchesCount": "{{count}} correspondências",
+    "mcpInput": "Entrada",
+    "mcpOutput": "Saída",
+    "rejectBtn": "Rejeitar",
+    "rejected": "Rejeitado"
   }
 }

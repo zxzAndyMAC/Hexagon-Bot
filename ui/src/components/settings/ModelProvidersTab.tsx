@@ -3,7 +3,7 @@
 // and strict #233 honest status projection: LocalNoKey+Untested !== Ready!).
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Plus, RefreshCw, Search, Trash2, Zap } from 'lucide-react'
+import { CheckCircle2, Image, Plus, RefreshCw, Search, Trash2, Zap } from 'lucide-react'
 import type { ModelServiceProtocol, ProviderPresetView, ServiceView } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { ProviderIcon } from '@/components/ProviderIcon'
@@ -16,6 +16,20 @@ function honestServiceStatus(
   svc: ServiceView,
   t: (k: string, opts?: Record<string, unknown>) => string,
 ): { code: string; label: string; variant: 'ok' | 'err' | 'warn' | 'neutral' } {
+  if (svc.test_state.kind === 'verified') {
+    const until = new Date(svc.test_state.verified_until_ms).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+    return {
+      code: 'verified',
+      label: t('providers.statusVerified', {
+        ms: svc.test_state.latency_ms,
+        until,
+      }),
+      variant: 'ok',
+    }
+  }
   if (svc.test_state.kind === 'reachable') {
     return {
       code: 'ready',
@@ -69,6 +83,8 @@ export function ModelProvidersTab() {
   const deleteService = useAppStore((s) => s.deleteService)
   const testService = useAppStore((s) => s.testService)
   const fetchServiceModels = useAppStore((s) => s.fetchServiceModels)
+  const appSettings = useAppStore((s) => s.appSettings)
+  const setImageGenerationRoute = useAppStore((s) => s.setImageGenerationRoute)
 
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState<string>('all')
@@ -78,6 +94,7 @@ export function ModelProvidersTab() {
   const [draftProtocol, setDraftProtocol] = useState<ModelServiceProtocol>('open_ai_chat')
   const [draftLocalNoKey, setDraftLocalNoKey] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
+  const [verifyingId, setVerifyingId] = useState<string | null>(null)
   const [fetchingId, setFetchingId] = useState<string | null>(null)
 
   useEffect(() => {
@@ -205,6 +222,51 @@ export function ModelProvidersTab() {
                     >
                       <Zap className="size-3" />
                       {t('providers.testConnection')}
+                    </Button>
+                    {svc.key_state.kind === 'stored' && (
+                      <Button
+                        size="xs"
+                        variant="default"
+                        loading={verifyingId === svc.id}
+                        data-service-verify-minimal-btn={svc.id}
+                        onClick={async () => {
+                          setVerifyingId(svc.id)
+                          try {
+                            const presetMatch = presets.find((p) => p.id === svc.preset_id)
+                            const targetModel =
+                              fetchedModels[0]?.id ?? presetMatch?.example_models[0] ?? 'gpt-4o-mini'
+                            await testService(svc.id, 'minimal_generation', targetModel)
+                          } finally {
+                            setVerifyingId(null)
+                          }
+                        }}
+                      >
+                        <CheckCircle2 className="size-3" />
+                        {t('providers.verifyMinimalBtn')}
+                      </Button>
+                    )}
+                    <Button
+                      size="xs"
+                      variant={
+                        appSettings.image_generation_route?.service_id === svc.id ? 'primary' : 'ghost'
+                      }
+                      data-service-image-route-btn={svc.id}
+                      onClick={() => {
+                        const isCurrent = appSettings.image_generation_route?.service_id === svc.id
+                        if (isCurrent) {
+                          void setImageGenerationRoute(null)
+                        } else {
+                          const presetMatch = presets.find((p) => p.id === svc.preset_id)
+                          const modelId =
+                            fetchedModels[0]?.id ?? presetMatch?.example_models[0] ?? 'gpt-image-1'
+                          void setImageGenerationRoute({ service_id: svc.id, model_id: modelId })
+                        }
+                      }}
+                    >
+                      <Image className="size-3" />
+                      {appSettings.image_generation_route?.service_id === svc.id
+                        ? t('providers.imageRouteActive')
+                        : t('providers.setImageRouteBtn')}
                     </Button>
                     <Button
                       size="xs"

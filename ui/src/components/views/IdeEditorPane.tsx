@@ -5,7 +5,7 @@
 // Real selectable textarea (`user-select: text`, `var(--accent)` 34% selection) + Quote Selection to Chat.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Folder, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw, Save, X } from 'lucide-react'
+import { ExternalLink, Folder, FolderOpen, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw, Save, X } from 'lucide-react'
 import { useAppStore } from '@/store'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
 import { Button } from '@/components/ui/button'
@@ -33,6 +33,8 @@ export default function IdeEditorPane() {
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
   const updateIdeDraft = useAppStore((s) => s.updateIdeDraft)
   const saveWorkspaceFile = useAppStore((s) => s.saveWorkspaceFile)
+  const revealWorkspaceFile = useAppStore((s) => s.revealWorkspaceFile)
+  const openWorkspaceFileWith = useAppStore((s) => s.openWorkspaceFileWith)
   const closeIdeTab = useAppStore((s) => s.closeIdeTab)
   const setIdeActivePath = useAppStore((s) => s.setIdeActivePath)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
@@ -235,6 +237,28 @@ export default function IdeEditorPane() {
               <MessageSquareQuote className="size-3" />
               {t('ide.quoteSelection')}
             </Button>
+          )}
+          {ideActivePath && !isVirtual && activeSessionId && scopeId && (
+            <>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-ide-reveal-finder-btn
+                onClick={() => void revealWorkspaceFile(activeSessionId, scopeId, ideActivePath)}
+              >
+                <FolderOpen className="size-3" />
+                {t('ide.revealInFinder')}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-ide-open-with-btn
+                onClick={() => void openWorkspaceFileWith(activeSessionId, scopeId, ideActivePath)}
+              >
+                <ExternalLink className="size-3" />
+                {t('ide.openWith')}
+              </Button>
+            </>
           )}
           {ideActivePath && !isVirtual && (
             <Button

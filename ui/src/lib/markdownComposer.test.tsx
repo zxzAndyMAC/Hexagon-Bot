@@ -304,25 +304,16 @@ describe('Feature 1: Safe user-bubble Markdown rendering + preserved single line
   })
 })
 
-describe('Feature 2: Restrained Write / Preview toggle', () => {
-  it('shows empty hint when empty, renders Markdown + pasted capsules in Preview, and restores draft & selection on Write', async () => {
+describe('Feature 2: Streamlined single-mode composer (W32A-UI-WIRE removes Write/Preview toggle)', () => {
+  it('omits Write/Preview toggle, keeps textarea live with lossless pasted capsules & selection, and preserves drafts across sessions', async () => {
     const el = await mountApp(false)
-    const toggle = () => el.querySelector<HTMLButtonElement>('[data-composer-mode-toggle]')!
 
-    // Empty preview state
-    expect(toggle().getAttribute('aria-pressed')).toBe('false')
-    await act(async () => {
-      toggle().click()
-    })
-    expect(toggle().getAttribute('aria-pressed')).toBe('true')
-    expect(el.querySelector('[data-composer-input]')).toBeNull()
-    expect(el.querySelector('[data-slot="composer-preview-empty"]')).not.toBeNull()
+    // Write/Preview toggle is intentionally removed in Wave 3.2A; composer stays single-mode
+    expect(el.querySelector('[data-composer-mode-toggle]')).toBeNull()
+    expect(el.querySelector('[data-slot="composer-preview"]')).toBeNull()
 
-    // Switch back to Write, type Markdown, set explicit selection, and paste a 16-line block
-    await act(async () => {
-      toggle().click()
-    })
     const textarea = el.querySelector<HTMLTextAreaElement>('[data-composer-input]')!
+    expect(textarea).not.toBeNull()
     const draftText = 'Line A\n**Bold item**'
     await act(async () => {
       setTextareaValue(textarea, draftText)
@@ -337,37 +328,18 @@ describe('Feature 2: Restrained Write / Preview toggle', () => {
       dispatchPaste(textarea, longPaste)
     })
     expect(el.querySelectorAll('[data-paste-capsule]').length).toBe(1)
+    expect(textarea.value).toBe(draftText)
+    expect(textarea.selectionStart).toBe(7)
+    expect(textarea.selectionEnd).toBe(19)
 
-    // Toggle to Preview: renders draft Markdown + pasted snippet losslessly
-    await act(async () => {
-      toggle().click()
-    })
-    const preview = el.querySelector('[data-slot="composer-preview"]')
-    expect(preview).not.toBeNull()
-    expect(preview?.querySelector('strong')?.textContent).toBe('Bold item')
-    expect(preview?.querySelector('br')).not.toBeNull()
-    expect(preview?.textContent).toContain('const v15 = 15;')
-
-    // Toggle back to Write: exact draft, paste capsule, and selection range restored
-    await act(async () => {
-      toggle().click()
-    })
-    const restoredTextarea = el.querySelector<HTMLTextAreaElement>('[data-composer-input]')!
-    expect(restoredTextarea.value).toBe(draftText)
-    expect(restoredTextarea.selectionStart).toBe(7)
-    expect(restoredTextarea.selectionEnd).toBe(19)
-    expect(el.querySelectorAll('[data-paste-capsule]').length).toBe(1)
-
-    // Switching activeSessionId resets composerMode from preview back to write
-    await act(async () => {
-      toggle().click()
-    })
-    expect(toggle().getAttribute('aria-pressed')).toBe('true')
+    // Creating a new session switches to a clean empty composer without leaking prior draft/capsules
     await act(async () => {
       await useAppStore.getState().createNewSession()
     })
-    expect(toggle().getAttribute('aria-pressed')).toBe('false')
-    expect(el.querySelector('[data-composer-input]')).not.toBeNull()
+    const nextTextarea = el.querySelector<HTMLTextAreaElement>('[data-composer-input]')!
+    expect(nextTextarea).not.toBeNull()
+    expect(nextTextarea.value).toBe('')
+    expect(el.querySelectorAll('[data-paste-capsule]').length).toBe(0)
   })
 })
 

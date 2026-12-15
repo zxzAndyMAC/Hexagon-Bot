@@ -1,24 +1,38 @@
-// Shared Wave 3 state, preference, and host slice types (strictly typed against `@hexagon/protocol-ts`).
+// Shared Wave 3 / 3.2A / D41 / D42 state, preference, and host slice types (strictly typed against `@hexagon/protocol-ts`).
 import type {
+  AppSettings,
+  AppSettingsPatch,
+  AttachmentToken,
   AutonomyTier,
+  AvatarCrop,
+  AvatarSpec,
+  AvatarTarget,
   BackendId,
   BackendUpdateInfo,
   BackendUpdatePlan,
   Bot,
   BotAgentOptionsSnapshot,
   BotId,
+  CanonicalSessionSnapshot,
   CapabilityOverride,
   ConnectorId,
   ConnectorKind,
   ConnectorView,
   CredentialEnrollmentChallenge,
+  Group,
   KeepAwakeMode,
   KeepAwakeState,
+  LifecycleHookSpecSummary,
   LookAroundConfig,
   LookAroundSuggestion,
   LookAroundSuggestionId,
+  McpServerId,
+  McpServerSummary,
+  McpServerTransportSpec,
+  MessageAttachment,
   MidTurnSwitchPolicy,
   ModelDescriptor,
+  ModelRoute,
   NeedsYouDecision,
   NeedsYouEntry,
   NeedsYouEntryId,
@@ -31,6 +45,7 @@ import type {
   ReplyReference,
   ResolvedModelSelection,
   SafeU64,
+  SecretRefDescriptor,
   ServiceDraftId,
   ServiceDraftInput,
   ServiceId,
@@ -38,15 +53,37 @@ import type {
   ServiceTestMode,
   ServiceView,
   SessionId,
+  SessionPermissionMode,
+  SessionSummary,
+  SessionTarget,
+  Sha256Hex,
+  SkillManifestSummary,
+  SkillScope,
+  SlashCommandSummary,
+  ToolApprovalId,
+  ToolApprovalResolution,
   TurnDiffSnapshot,
   TurnId,
   WorkspaceFileEntry,
   WorkspaceScope,
   WorkspaceScopeId,
+  WorktreeId,
+  WorktreeReclaimOutcome,
+  WorktreeSummary,
 } from '@hexagon/protocol-ts'
-import type { CliInstallStatus, HexClient } from '@/transport'
+import type {
+  CliInstallStatus,
+  DesktopAttachmentBatch,
+  DesktopPickedAttachment,
+  HexClient,
+  ShellPathStatus,
+  SystemPermissionKind,
+  SystemPermissionRow,
+} from '@/transport'
 import type { ToastTone } from '@/components/ui/sonner'
 import type { RichComposerAttachment } from '@/lib/attachments'
+import type { PastedSnippet } from '@/lib/markdownComposer'
+import type { BoundWorkspaceScope } from '@/lib/workspaceScope'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 
 export type SessionSortMode = 'recent' | 'category' | 'project' | 'status'
@@ -54,8 +91,8 @@ export type EnginesSubTab = 'all' | 'usage' | 'engines'
 export type EnginesFilterKey = 'all' | 'ready' | 'action_needed' | 'acp' | 'cli' | 'direct'
 export type EnginesViewMode = 'grid' | 'list'
 export type WorkbenchTabKind = 'launcher' | 'ide' | 'diff' | 'browser' | 'worktree' | 'terminal'
-export type SettingsTab = 'providers' | 'voice' | 'connectors' | 'mcp' | 'skills' | 'general' | 'diagnostics'
-export type PermissionMode = 'read_only_plan' | 'controlled_approval' | 'workspace_auto' | 'full_autonomy'
+export type SettingsTab = 'providers' | 'voice' | 'connectors' | 'mcp' | 'skills' | 'permissions' | 'general' | 'diagnostics'
+export type PermissionMode = SessionPermissionMode
 export type GroupReplyTarget = { mode: 'smart' } | { mode: 'all' } | { mode: 'bot'; botId: BotId }
 
 export interface WorkbenchTab {
@@ -69,6 +106,20 @@ export interface VoiceConfig {
   languageHint: 'auto' | 'zh-en' | 'zh-CN' | 'en' | 'ja'
   hotwords: string
   aiPolishEnabled: boolean
+}
+
+export interface NotificationPrefs {
+  muteTurn: boolean
+  muteNeedsYou: boolean
+  mutedSessions: Record<string, boolean>
+}
+
+export interface QueuedComposerMessage {
+  id: string
+  sessionId: SessionId
+  text: string
+  mentions: BotId[]
+  createdAtMs: number
 }
 
 export interface LocalGroupTask {
@@ -85,10 +136,39 @@ export interface LocalGroupTask {
 export interface W3SliceHost {
   client: HexClient
   bots: Bot[]
+  groups: Group[]
+  sessions: SessionSummary[]
+  snapshots: Record<SessionId, CanonicalSessionSnapshot>
+  liveTurns: Record<SessionId, unknown>
+  boundWorkspaces: BoundWorkspaceScope[]
+  boundWorkspacesLoaded: boolean
+  worktreeReclaimNotice: {
+    workspaceScopeId: WorkspaceScopeId
+    worktreeId: WorktreeId
+    outcome: WorktreeReclaimOutcome
+  } | null
+  composerFocusSeq: number
+  draftsBySession: Record<SessionId, string>
+  pastedSnippetsBySession: Record<SessionId, PastedSnippet[]>
+  attachmentsBySession: Record<SessionId, MessageAttachment[]>
   activeSessionId: SessionId | null
   sidecarOpen: boolean
+  setActiveView: (view: 'chat' | 'bots' | 'usage' | 'needs-you' | 'projects') => void
   setSidecarOpen: (open: boolean) => void
   setSettingsOpen: (open: boolean) => void
+  setSessionDraft: (sessionId: SessionId, text: string) => void
+  selectSession: (sessionId: SessionId) => Promise<void>
+  sendMessage: (
+    sessionId: SessionId,
+    text?: string,
+    mentions?: BotId[],
+    opts?: { isolateComposer?: boolean },
+  ) => Promise<boolean>
+  cancelActiveTurn: (sessionId: SessionId) => Promise<void>
+  refreshWorktrees: (workspaceScopeId: WorkspaceScopeId) => Promise<WorktreeSummary[]>
+  refreshMcpServers: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<void>
+  refreshSkills: (workspaceScopeId?: WorkspaceScopeId | null, botId?: BotId | null) => Promise<void>
+  refreshMemories: () => Promise<void>
   pushToast: (toast: { tone: ToastTone; text: string; code?: string }) => number
 }
 
@@ -141,6 +221,7 @@ export interface ProjectsNeedsYouSlice {
   needsYouEntries: NeedsYouEntry[]
   lookAroundSuggestions: LookAroundSuggestion[]
   resolvingNeedsYouId: NeedsYouEntryId | null
+  resolvingToolApprovalId: ToolApprovalId | null
 
   refreshProjects: () => Promise<void>
   addProject: (workspace: WorkspaceScope, opts?: { display_name?: string | null; default_bot_id?: BotId | null; rules_markdown?: string | null; pinned?: boolean }) => Promise<ProjectEntry | null>
@@ -148,6 +229,14 @@ export interface ProjectsNeedsYouSlice {
   removeProject: (projectId: ProjectId, expectedRev: SafeU64) => Promise<boolean>
   refreshNeedsYou: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<void>
   resolveNeedsYou: (entry: NeedsYouEntry, decision: NeedsYouDecision, note?: string | null) => Promise<'resolved' | 'cancelled' | 'failed'>
+  resolveToolApproval: (args: {
+    sessionId: SessionId
+    approvalId: ToolApprovalId
+    resolution: ToolApprovalResolution
+    requiresHostReceipt: boolean
+    entryRequiresHostReceipt?: boolean
+    note?: string | null
+  }) => Promise<'resolved' | 'cancelled' | 'failed'>
   refreshLookAroundSuggestions: (botId?: BotId | null) => Promise<void>
   updateLookAroundConfig: (botId: BotId, config: LookAroundConfig) => Promise<boolean>
   triggerLookAround: (botId: BotId, workspaceScopeId?: WorkspaceScopeId | null) => Promise<boolean>
@@ -192,11 +281,15 @@ export interface WorkbenchSlice {
   openVirtualPreviewFile: (virtualPath: string, content: string) => void
   updateIdeDraft: (relPath: string, content: string) => void
   saveWorkspaceFile: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string) => Promise<'saved' | 'conflict' | 'failed'>
+  revealWorkspaceFile: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string) => Promise<boolean>
+  openWorkspaceFileWith: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string) => Promise<boolean>
   closeIdeTab: (relPath: string) => void
   setIdeActivePath: (relPath: string | null) => void
   loadTurnDiff: (sessionId: SessionId, turnId?: TurnId | null) => Promise<TurnDiffSnapshot | null>
   revertTurnCheckpoint: (sessionId: SessionId, turnId: TurnId) => Promise<boolean>
-  compactSessionContext: (sessionId: SessionId) => Promise<boolean>
+  compactSessionContext: (sessionId: SessionId, focusHint?: string | null) => Promise<boolean>
+  setContextPolicy: (sessionId: SessionId, autoCompactThresholdPct?: number | null, workingBudgetTokens?: SafeU64 | null) => Promise<boolean>
+  handoffSession: (sessionId: SessionId, focusHint?: string | null) => Promise<SessionSummary | null>
   reviewProposedPlan: (sessionId: SessionId, planId: ProposedPlanId, approved: boolean, revisionNote?: string | null) => Promise<boolean>
   openWorkbenchTab: (kind: WorkbenchTabKind, title?: string) => void
   activateWorkbenchTab: (id: string) => void
@@ -239,9 +332,120 @@ export interface UiPrefsSlice {
   recordMentionUse: (id: string) => void
 }
 
+export interface AppSettingsSlice {
+  appSettings: AppSettings
+  appSettingsLoaded: boolean
+  appSettingsSaving: boolean
+  systemPermissions: SystemPermissionRow[]
+  systemPermissionsLoading: boolean
+  shellPathStatus: ShellPathStatus | null
+  notificationPrefs: NotificationPrefs
+
+  refreshAppSettings: () => Promise<void>
+  updateAppSettings: (patch: AppSettingsPatch) => Promise<AppSettings | null>
+  setImageGenerationRoute: (route: ModelRoute | null) => Promise<boolean>
+  refreshSystemPermissions: () => Promise<SystemPermissionRow[]>
+  requestSystemPermission: (kind: SystemPermissionKind) => Promise<SystemPermissionRow | null>
+  openSystemPermissionSettings: (kind: SystemPermissionKind) => Promise<void>
+  refreshShellPathStatus: () => Promise<ShellPathStatus | null>
+  updateNotificationPrefs: (patch: Partial<NotificationPrefs>) => Promise<void>
+  toggleSessionNotificationMute: (sessionId: SessionId) => Promise<void>
+  syncNotificationContext: (sessionId: SessionId | null) => Promise<void>
+  addMcpServer: (input: {
+    name: string
+    transport: McpServerTransportSpec
+    workspace_scope_id?: WorkspaceScopeId | null
+    shared_across_sessions?: boolean
+    idle_timeout_ms?: SafeU64 | null
+    max_rss_bytes?: SafeU64 | null
+    secret_refs?: SecretRefDescriptor[]
+  }) => Promise<McpServerSummary | null>
+  removeMcpServer: (serverId: McpServerId) => Promise<boolean>
+  createSkill: (input: {
+    name: string
+    trigger_description: string
+    scope: SkillScope
+    body_markdown: string
+    slash_command?: SlashCommandSummary | null
+    lifecycle_hook?: LifecycleHookSpecSummary | null
+  }) => Promise<SkillManifestSummary | null>
+  dedupeMemories: (opts?: {
+    workspace_scope_id?: WorkspaceScopeId | null
+    bot_id?: BotId | null
+    dry_run?: boolean
+  }) => Promise<{ removed: number; merged: number } | null>
+}
+
+export interface MediaAssetsSlice {
+  avatarBlobUrlsByHash: Record<Sha256Hex, string>
+  previewBlobUrlsByHash: Record<Sha256Hex, string>
+  activeMediaBatchId: string | null
+  avatarBusy: boolean
+
+  setActiveMediaBatchId: (batchId: string | null) => void
+  cancelActiveMediaBatch: () => Promise<void>
+  loadAvatarUrl: (avatarHash: Sha256Hex) => Promise<string | null>
+  loadAttachmentPreviewUrl: (previewHash: Sha256Hex) => Promise<string | null>
+  revokeCachedAvatarUrl: (avatarHash: Sha256Hex) => void
+  revokeAllMediaUrls: () => void
+  pickAvatarImage: () => Promise<DesktopPickedAttachment | null>
+  uploadAvatar: (target: AvatarTarget, attachmentToken: AttachmentToken, crop?: AvatarCrop | null) => Promise<AvatarSpec | null>
+  deleteAvatar: (target: AvatarTarget) => Promise<boolean>
+  generateAvatar: (target: AvatarTarget, prompt?: string | null) => Promise<AvatarSpec | null>
+  stageDesktopAttachmentBatch: (batch: DesktopAttachmentBatch) => void
+  pickNativeComposerAttachments: (sessionId: SessionId) => Promise<boolean>
+  pasteNativeComposerImage: (sessionId: SessionId) => Promise<boolean>
+}
+
+export interface ComposerQueueSlice {
+  queuedMessagesBySession: Record<SessionId, QueuedComposerMessage[]>
+  promptHistoryBySession: Record<SessionId, string[]>
+  promptHistoryCursorBySession: Record<SessionId, number>
+  stashedDraftBySession: Record<SessionId, string | null>
+
+  isQueueDispatchInFlight: (sessionId: SessionId) => boolean
+  clearQueueDispatchGuards: () => void
+  enqueueComposerMessage: (sessionId: SessionId, text: string, mentions?: BotId[]) => QueuedComposerMessage | null
+  removeQueuedMessage: (sessionId: SessionId, id: string) => void
+  editQueuedMessage: (sessionId: SessionId, id: string) => string | null
+  relayNextQueuedMessage: (sessionId: SessionId) => Promise<boolean>
+  interruptAndSteerQueued: (sessionId: SessionId, id: string) => Promise<boolean>
+  recordSentPrompt: (sessionId: SessionId, text: string) => void
+  navigatePromptHistory: (sessionId: SessionId, direction: 'up' | 'down') => string | null
+  resetPromptHistoryCursor: (sessionId: SessionId) => void
+  toggleStashDraft: (sessionId: SessionId) => 'stashed' | 'restored' | 'noop'
+}
+
+export interface SessionControlSlice {
+  includeArchivedSessions: boolean
+  clearInFlightSessionRefreshes: () => void
+  bindDesktopClientEvents: (client: HexClient) => void
+  unbindDesktopClientEvents: (client: HexClient) => void
+  setIncludeArchivedSessions: (include: boolean) => Promise<void>
+  refreshSessionSnapshot: (sessionId: SessionId) => Promise<CanonicalSessionSnapshot | null>
+  createNewSession: (
+    target?: SessionTarget,
+    workspace?: WorkspaceScope,
+    title?: string,
+    opts?: { isInstant?: boolean },
+  ) => Promise<SessionSummary | null>
+  updateSessionMeta: (
+    sessionId: SessionId,
+    patch: { title?: string | null; pinned?: boolean | null; archived?: boolean | null },
+  ) => Promise<SessionSummary | null>
+  setSessionPermissionMode: (sessionId: SessionId, mode: SessionPermissionMode) => Promise<boolean>
+  switchEmptySessionTarget: (sessionId: SessionId, target: SessionTarget, title?: string) => Promise<SessionSummary | null>
+  bindWorkspace: (sessionId: SessionId, workspace: WorkspaceScope) => Promise<void>
+  detachWorkspace: (sessionId: SessionId) => Promise<void>
+}
+
 export type W3Slice = ServicesSlice &
   ProjectsNeedsYouSlice &
   WorkbenchSlice &
-  UiPrefsSlice & {
+  UiPrefsSlice &
+  AppSettingsSlice &
+  MediaAssetsSlice &
+  ComposerQueueSlice &
+  SessionControlSlice & {
     refreshW3Core: () => Promise<void>
   }

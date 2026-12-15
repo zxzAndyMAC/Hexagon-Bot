@@ -58,7 +58,7 @@ import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { CodeChip } from '@/components/ui/code-chip'
 import { Avatar } from '@/components/ui/avatar'
-import { getCustomAvatar } from '@/lib/customAvatars'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { HexagonLogo } from '@/components/ui/HexagonLogo'
@@ -69,7 +69,9 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { MessageContextMenu } from '@/components/chat/ChatContextMenus'
 import { ComposerAttachmentTray } from '@/components/chat/ComposerAttachmentTray'
+import { ComposerQueueBar } from '@/components/chat/ComposerQueueBar'
 import { ContextRingTrigger } from '@/components/chat/ContextWindowPopover'
+import { RichToolReceiptCard } from '@/components/chat/RichToolReceiptCard'
 import { UnifiedModelPickerPopover } from '@/components/chat/UnifiedModelPickerPopover'
 import { GroupChatHeaderControls } from '@/components/chat/GroupChatOverlays'
 import {
@@ -129,7 +131,7 @@ function switchoverReasonKey(reason: SwitchoverReason, handoffUsed: boolean): st
 const COMPOSER_MIN_HEIGHT = 44 // ~2 lines at 14px / 1.55
 const COMPOSER_MAX_HEIGHT = 176 // ~8 lines before internal scroll
 
-type ComposerPopover = 'target' | 'workspace' | 'backend' | 'attach' | null
+type ComposerPopover = 'target' | 'workspace' | 'backend' | null
 
 function ReasoningBlock({
   summary,
@@ -176,22 +178,32 @@ function ReasoningBlock({
 function ToolReceiptList({
   receipts,
   turnId,
+  sessionId,
   forcedExpandedCalls,
   highlightedCallId,
+  resolvingApprovalId,
   onOpenFile,
+  onResolveApproval,
 }: {
   receipts: ToolReceiptSummary[]
   turnId: string
+  sessionId: string | null
   forcedExpandedCalls: Record<string, boolean>
   highlightedCallId: string | null
-  onOpenFile?: (path: string) => void
+  resolvingApprovalId: string | null
+  onOpenFile?: (path: string, line?: number) => void
+  onResolveApproval?: (args: {
+    sessionId: string
+    approvalId: string
+    resolution: 'approved_once' | 'approved_session' | 'rejected'
+    requiresHostReceipt: boolean
+  }) => Promise<unknown>
 }) {
   const { t } = useTranslation()
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   if (receipts.length === 0) return null
 
-  const readChips = receipts.filter((r) => r.tier === 'read_chip')
-  const writeCards = receipts.filter((r) => r.tier === 'write_or_command_card')
+  const readChips = receipts.filter((r) => r.tier === 'read_chip' && !r.payload)
+  const richCards = receipts.filter((r) => r.tier === 'write_or_command_card' || Boolean(r.payload))
 
   return (
     <div className="my-2 flex flex-col gap-1.5" data-slot="tool-receipts">
@@ -216,91 +228,19 @@ function ToolReceiptList({
         </div>
       )}
 
-      {writeCards.map((r) => {
-        const isForced = Boolean(forcedExpandedCalls[r.call_id])
-        const isOpen = isForced || (expanded[r.call_id] ?? false)
-        const isHighlighted = highlightedCallId === r.call_id
-        const statusVariant =
-          r.status === 'committed'
-            ? 'ok'
-            : r.status === 'failed'
-              ? 'err'
-              : r.status === 'outcome_unknown'
-                ? 'warn'
-                : 'neutral'
-        const statusText =
-          r.status === 'committed'
-            ? t('chat.toolStatusCommitted')
-            : r.status === 'failed'
-              ? t('chat.toolStatusFailed')
-              : r.status === 'outcome_unknown'
-                ? t('chat.toolStatusUnknown')
-                : t('chat.toolStatusRunning')
-
-        return (
-          <div
-            key={r.call_id}
-            data-tier="write_or_command_card"
-            data-tool-status={r.status}
-            data-tool-call-id={r.call_id}
-            data-tool-turn-id={turnId}
-            data-tool-expanded={isOpen ? 'true' : 'false'}
-            data-tool-highlighted={isHighlighted ? 'true' : undefined}
-            className={[
-              'rounded-[var(--r-card)] bg-surface shadow-[var(--shadow-card)] transition-shadow duration-150',
-              isHighlighted ? 'ring-2 ring-orange shadow-[var(--focus-ring)]' : '',
-            ].join(' ')}
-          >
-            <button
-              type="button"
-              aria-expanded={isOpen}
-              onClick={() => setExpanded((prev) => ({ ...prev, [r.call_id]: !isOpen }))}
-              className="hx-focus flex w-full cursor-pointer items-center gap-2 rounded-[var(--r-card)] px-3 py-2 text-left text-[12.5px]"
-            >
-              <Icon name="terminal" size={13} className="text-ink-2" />
-              <span className="font-mono text-[12px] font-medium text-ink">{r.tool_name}</span>
-              <span className="min-w-0 flex-1 truncate text-ink-2">{r.summary}</span>
-              <Badge variant={statusVariant} loading={r.status === 'running'}>
-                {statusText}
-              </Badge>
-              <Icon name={isOpen ? 'chevron-up' : 'chevron-down'} size={13} className="text-ink-3" />
-            </button>
-            {isOpen && (
-              <div
-                data-tool-details={r.call_id}
-                className="border-t border-line-soft bg-inset px-3 py-2 text-[12px] text-ink-2"
-              >
-                {r.affected_target && (
-                  <div className="mb-1 flex items-center gap-1.5 font-mono text-[11.5px]">
-                    <FileTypeIcon name={r.affected_target} kind="file" size={13} />
-                    {onOpenFile ? (
-                      <button
-                        type="button"
-                        onClick={() => onOpenFile(r.affected_target!)}
-                        className="hx-focus cursor-pointer text-left underline decoration-line hover:text-ink"
-                      >
-                        {r.affected_target}
-                      </button>
-                    ) : (
-                      <span>{r.affected_target}</span>
-                    )}
-                  </div>
-                )}
-                <div className="font-mono text-[11.5px]">{r.summary}</div>
-                {r.status === 'outcome_unknown' && (
-                  <div
-                    role="alert"
-                    className="mt-2 flex items-start gap-2 rounded-[var(--r-sm)] bg-orange-tint px-2.5 py-2 text-[12px] text-orange-ink"
-                  >
-                    <Icon name="warn" size={14} className="mt-0.5 shrink-0 text-orange" />
-                    <span>{t('chat.toolOutcomeUnknownHint')}</span>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )
-      })}
+      {richCards.map((r) => (
+        <RichToolReceiptCard
+          key={r.call_id}
+          receipt={r}
+          turnId={turnId}
+          sessionId={sessionId}
+          forcedExpanded={Boolean(forcedExpandedCalls[r.call_id])}
+          highlighted={highlightedCallId === r.call_id}
+          resolvingApprovalId={resolvingApprovalId}
+          onOpenFile={onOpenFile}
+          onResolveApproval={onResolveApproval}
+        />
+      ))}
     </div>
   )
 }
@@ -373,50 +313,7 @@ export function AttachmentCard({
     )
   }
   if (attachment.kind === 'staged_asset') {
-    const detailParts: string[] = []
-    if (attachment.asset_kind === 'folder' && attachment.folder_file_count != null) {
-      detailParts.push(
-        `${attachment.folder_file_count}${attachment.folder_truncated ? '+' : ''} ${t('attachments.filesUnit')}`,
-      )
-    } else if (attachment.asset_kind === 'image' && attachment.width != null && attachment.height != null) {
-      detailParts.push(`${attachment.width}×${attachment.height}`)
-    }
-    detailParts.push(formatBytes(attachment.byte_len))
-    if (attachment.asset_kind === 'folder' && attachment.folder_truncated) {
-      detailParts.push(t('attachments.truncatedLabel'))
-    }
-    return (
-      <span
-        data-slot="staged-asset-card"
-        data-asset-kind={attachment.asset_kind}
-        data-attachment-id={attachment.attachment_id}
-        className="inline-flex items-center gap-1.5 rounded-[var(--r-sm)] bg-inset px-2 py-1 text-[12px] text-ink shadow-[inset_0_0_0_1px_var(--line)]"
-      >
-        {attachment.asset_kind === 'folder' ? (
-          <Icon name="folder" size={13} className="shrink-0 text-ink-3" />
-        ) : attachment.asset_kind === 'image' ? (
-          <Icon name="image" size={13} className="shrink-0 text-ink-3" />
-        ) : (
-          <FileTypeIcon name={attachment.display_name} kind="file" size={13} />
-        )}
-        <span className="max-w-[220px] truncate font-mono text-[11.5px]">
-          {attachment.asset_kind === 'folder' ? `${attachment.display_name}/` : attachment.display_name}
-        </span>
-        <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
-          {detailParts.join(' · ')}
-        </span>
-        {onRemove && (
-          <button
-            type="button"
-            aria-label={t('chat.removeAttachment')}
-            onClick={onRemove}
-            className="hx-focus cursor-pointer rounded-[var(--r-xs)] text-ink-3 hover:text-ink"
-          >
-            <Icon name="close" size={12} />
-          </button>
-        )}
-      </span>
-    )
+    return <StagedAssetCard attachment={attachment} onRemove={onRemove} />
   }
   const ann = attachment.annotation
   return (
@@ -516,6 +413,77 @@ function MessageActionBar({
   )
 }
 
+function StagedAssetCard({
+  attachment,
+  onRemove,
+}: {
+  attachment: Extract<MessageAttachment, { kind: 'staged_asset' }>
+  onRemove?: () => void
+}) {
+  const { t } = useTranslation()
+  const previewHash = attachment.preview_hash ?? null
+  const previewUrl = useAppStore((s) => (previewHash ? s.previewBlobUrlsByHash[previewHash] : undefined))
+  const loadAttachmentPreviewUrl = useAppStore((s) => s.loadAttachmentPreviewUrl)
+
+  useEffect(() => {
+    if (attachment.asset_kind === 'image' && previewHash && !previewUrl) {
+      void loadAttachmentPreviewUrl(previewHash)
+    }
+  }, [attachment.asset_kind, previewHash, previewUrl, loadAttachmentPreviewUrl])
+
+  const detailParts: string[] = []
+  if (attachment.asset_kind === 'folder' && attachment.folder_file_count != null) {
+    detailParts.push(
+      `${attachment.folder_file_count}${attachment.folder_truncated ? '+' : ''} ${t('attachments.filesUnit')}`,
+    )
+  } else if (attachment.asset_kind === 'image' && attachment.width != null && attachment.height != null) {
+    detailParts.push(`${attachment.width}×${attachment.height}`)
+  }
+  detailParts.push(formatBytes(attachment.byte_len))
+  if (attachment.asset_kind === 'folder' && attachment.folder_truncated) {
+    detailParts.push(t('attachments.truncatedLabel'))
+  }
+
+  return (
+    <span
+      data-slot="staged-asset-card"
+      data-asset-kind={attachment.asset_kind}
+      data-attachment-id={attachment.attachment_id}
+      className="inline-flex items-center gap-1.5 rounded-[var(--r-sm)] bg-inset px-2 py-1 text-[12px] text-ink shadow-[inset_0_0_0_1px_var(--line)]"
+    >
+      {attachment.asset_kind === 'image' && previewUrl ? (
+        <img
+          src={previewUrl}
+          alt={attachment.display_name}
+          className="size-7 shrink-0 rounded-[4px] object-cover ring-1 ring-line-soft"
+        />
+      ) : attachment.asset_kind === 'folder' ? (
+        <Icon name="folder" size={13} className="shrink-0 text-ink-3" />
+      ) : attachment.asset_kind === 'image' ? (
+        <Icon name="image" size={13} className="shrink-0 text-ink-3" />
+      ) : (
+        <FileTypeIcon name={attachment.display_name} kind="file" size={13} />
+      )}
+      <span className="max-w-[220px] truncate font-mono text-[11.5px]">
+        {attachment.asset_kind === 'folder' ? `${attachment.display_name}/` : attachment.display_name}
+      </span>
+      <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
+        {detailParts.join(' · ')}
+      </span>
+      {onRemove && (
+        <button
+          type="button"
+          aria-label={t('chat.removeAttachment')}
+          onClick={onRemove}
+          className="hx-focus cursor-pointer rounded-[var(--r-xs)] text-ink-3 hover:text-ink"
+        >
+          <Icon name="close" size={12} />
+        </button>
+      )}
+    </span>
+  )
+}
+
 export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const { t } = useTranslation()
   const mac = macOverride ?? isMac
@@ -543,6 +511,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const setSessionDraft = useAppStore((s) => s.setSessionDraft)
   const addPastedSnippet = useAppStore((s) => s.addPastedSnippet)
   const removePastedSnippet = useAppStore((s) => s.removePastedSnippet)
+  const clearPastedSnippets = useAppStore((s) => s.clearPastedSnippets)
   const addAttachment = useAppStore((s) => s.addAttachment)
   const removeAttachment = useAppStore((s) => s.removeAttachment)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
@@ -558,9 +527,12 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const setActiveView = useAppStore((s) => s.setActiveView)
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
   const setSidecarTab = useAppStore((s) => s.setSidecarTab)
-  const setBrowserAnnotateMode = useAppStore((s) => s.setBrowserAnnotateMode)
   const workspacePopoverRequestSeq = useAppStore((s) => s.workspacePopoverRequestSeq)
-  const customAvatars = useAppStore((s) => s.customAvatars)
+  const avatarHashes = useMemo(
+    () => [...bots.map((b) => b.avatar?.hash), ...groups.map((g) => g.avatar?.hash)],
+    [bots, groups],
+  )
+  const resolveAvatar = useAvatarResolver(avatarHashes)
   const replyToBySession = useAppStore((s) => s.replyToBySession)
   const setReplyTo = useAppStore((s) => s.setReplyTo)
   const richAttachmentsBySession = useAppStore((s) => s.richAttachmentsBySession)
@@ -569,10 +541,28 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const recentMentionIds = useAppStore((s) => s.recentMentionIds)
   const recordMentionUse = useAppStore((s) => s.recordMentionUse)
   const permissionModeBySession = useAppStore((s) => s.permissionModeBySession)
-  const setPermissionMode = useAppStore((s) => s.setPermissionMode)
+  const setSessionPermissionMode = useAppStore((s) => s.setSessionPermissionMode)
   const groupReplyTargetBySession = useAppStore((s) => s.groupReplyTargetBySession)
   const setGroupReplyTarget = useAppStore((s) => s.setGroupReplyTarget)
   const compactSessionContext = useAppStore((s) => s.compactSessionContext)
+  const setContextPolicy = useAppStore((s) => s.setContextPolicy)
+  const handoffSession = useAppStore((s) => s.handoffSession)
+  const resolveToolApproval = useAppStore((s) => s.resolveToolApproval)
+  const resolvingToolApprovalId = useAppStore((s) => s.resolvingToolApprovalId)
+  const appSettings = useAppStore((s) => s.appSettings)
+  const activeMediaBatchId = useAppStore((s) => s.activeMediaBatchId)
+  const cancelActiveMediaBatch = useAppStore((s) => s.cancelActiveMediaBatch)
+  const pickNativeComposerAttachments = useAppStore((s) => s.pickNativeComposerAttachments)
+  const pasteNativeComposerImage = useAppStore((s) => s.pasteNativeComposerImage)
+  const queuedMessagesBySession = useAppStore((s) => s.queuedMessagesBySession)
+  const stashedDraftBySession = useAppStore((s) => s.stashedDraftBySession)
+  const enqueueComposerMessage = useAppStore((s) => s.enqueueComposerMessage)
+  const editQueuedMessage = useAppStore((s) => s.editQueuedMessage)
+  const removeQueuedMessage = useAppStore((s) => s.removeQueuedMessage)
+  const interruptAndSteerQueued = useAppStore((s) => s.interruptAndSteerQueued)
+  const navigatePromptHistory = useAppStore((s) => s.navigatePromptHistory)
+  const resetPromptHistoryCursor = useAppStore((s) => s.resetPromptHistoryCursor)
+  const toggleStashDraft = useAppStore((s) => s.toggleStashDraft)
   const voiceConfig = useAppStore((s) => s.voiceConfig)
   const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
@@ -593,10 +583,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const [forcedExpandedCalls, setForcedExpandedCalls] = useState<Record<string, boolean>>({})
   const [highlightedCallId, setHighlightedCallId] = useState<string | null>(null)
   const [sendSeq, setSendSeq] = useState(0)
-  const [composerModeState, setComposerModeState] = useState<{
-    sessionId: string | null
-    mode: 'write' | 'preview'
-  }>({ sessionId: null, mode: 'write' })
   const [expandedPastePreviewState, setExpandedPastePreviewState] = useState<{
     sessionId: string | null
     ids: Record<string, boolean>
@@ -637,8 +623,11 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   )
   const activeReplyTo = activeSessionId ? replyToBySession[activeSessionId] ?? null : null
   const permissionMode = activeSessionId
-    ? permissionModeBySession[activeSessionId] ?? 'controlled_approval'
+    ? snapshot?.summary.permission_mode ?? permissionModeBySession[activeSessionId] ?? 'controlled_approval'
     : 'controlled_approval'
+  const queuedMessages = activeSessionId ? queuedMessagesBySession[activeSessionId] ?? [] : []
+  const stashedDraft = activeSessionId ? stashedDraftBySession[activeSessionId] ?? null : null
+  const sendShortcutMode = appSettings.send_shortcut_mode ?? 'enter'
   const groupReplyTarget = activeSessionId
     ? groupReplyTargetBySession[activeSessionId] ?? { mode: 'smart' as const }
     : { mode: 'smart' as const }
@@ -674,14 +663,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       liveTurn?.tool_receipts.length ?? 0,
     ])
 
-  const composerMode: 'write' | 'preview' =
-    composerModeState.sessionId === activeSessionId ? composerModeState.mode : 'write'
-  const setComposerMode = useCallback(
-    (mode: 'write' | 'preview') => {
-      setComposerModeState({ sessionId: activeSessionId, mode })
-    },
-    [activeSessionId],
-  )
   const expandedPastePreviewIds =
     expandedPastePreviewState.sessionId === activeSessionId ? expandedPastePreviewState.ids : {}
   const setExpandedPastePreviewIds = useCallback(
@@ -695,7 +676,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     [activeSessionId],
   )
 
-  // Reset transient selection refs when switching sessions (mode & preview state auto-reset via session key).
+  // Reset transient selection refs when switching sessions.
   useEffect(() => {
     savedSelectionRef.current = null
     pendingSelectionRef.current = null
@@ -711,10 +692,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     textareaRef.current?.focus()
   }, [activeSessionId, composerFocusSeq])
 
-  // Restore exact textarea focus and cursor selection after Write/Preview toggles,
-  // Markdown keyboard shortcuts, or expanding a collapsed paste capsule.
+  // Restore exact textarea focus and cursor selection after Markdown keyboard shortcuts
+  // or expanding a collapsed paste capsule.
   useLayoutEffect(() => {
-    if (composerMode !== 'write') return
     const el = textareaRef.current
     if (!el) return
     if (restoreFocusRef.current) {
@@ -728,7 +708,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       const clampedEnd = Math.max(clampedStart, Math.min(end, el.value.length))
       el.setSelectionRange(clampedStart, clampedEnd)
     }
-  }, [composerMode, draft, selectionSeq])
+  }, [draft, selectionSeq])
 
   // P0-1: Auto-grow composer textarea cleanly between 2 lines and 8 lines.
   useLayoutEffect(() => {
@@ -739,7 +719,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     const clamped = Math.max(COMPOSER_MIN_HEIGHT, Math.min(COMPOSER_MAX_HEIGHT, measured || COMPOSER_MIN_HEIGHT))
     el.style.height = `${clamped}px`
     el.style.overflowY = measured > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden'
-  }, [draft, activeSessionId, composerMode])
+  }, [draft, activeSessionId])
 
   // Open Workspace / Worktree popover when triggered from Cmd+K palette.
   useEffect(() => {
@@ -863,6 +843,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
   const handleDraftChange = (val: string) => {
     if (!activeSessionId) return
+    resetPromptHistoryCursor(activeSessionId)
     setSessionDraft(activeSessionId, val)
     const atMatch = /(?:^|\s)@([^\s]*)$/.exec(val)
     const hashMatch = /(?:^|\s)#([^\s]*)$/.exec(val)
@@ -903,9 +884,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       richAttachments.length > 0)
 
   const handleOpenFileInIde = useCallback(
-    (relPath: string) => {
+    (relPath: string, line?: number) => {
       if (!activeSessionId || workspace.kind === 'unbound') return
-      void openWorkspaceFile(activeSessionId, workspace.scope_id, relPath)
+      void openWorkspaceFile(activeSessionId, workspace.scope_id, relPath, line)
     },
     [activeSessionId, workspace, openWorkspaceFile],
   )
@@ -937,11 +918,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     await ingestCandidates(candidates)
   }
 
-  const previewText = useMemo(
-    () => composeOutgoingMessage(draft, pastedSnippets),
-    [draft, pastedSnippets],
-  )
-
   const applyComposerEdit = (edit: TextEditResult, focusTextarea = false) => {
     if (!activeSessionId) return
     if (focusTextarea) {
@@ -951,26 +927,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     savedSelectionRef.current = { start: edit.selectionStart, end: edit.selectionEnd }
     handleDraftChange(edit.value)
     setSelectionSeq((n) => n + 1)
-  }
-
-  const handleToggleComposerMode = () => {
-    if (composerMode === 'write') {
-      const el = textareaRef.current
-      if (el) {
-        savedSelectionRef.current = {
-          start: el.selectionStart ?? draft.length,
-          end: el.selectionEnd ?? draft.length,
-        }
-      }
-      setMentionQuery(null)
-      setPathQuery(null)
-      setComposerMode('preview')
-    } else {
-      restoreFocusRef.current = true
-      pendingSelectionRef.current = savedSelectionRef.current
-      setComposerMode('write')
-      setSelectionSeq((n) => n + 1)
-    }
   }
 
   const handleExpandPastedSnippet = (snippet: PastedSnippet) => {
@@ -987,7 +943,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       delete next[snippet.id]
       return next
     })
-    setComposerMode('write')
     applyComposerEdit(edit, true)
   }
 
@@ -995,10 +950,28 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (!activeSessionId) return
     if (explicitText === undefined && !canSend) return
     const mentions = [...selectedMentions]
+    // D42-1 / B1: While a turn is actively streaming, pressing Send queues draft/pastedSnippets cleanly instead of clobbering stream.
+    if (
+      explicitText === undefined &&
+      liveTurn &&
+      (draft.trim().length > 0 || pastedSnippets.length > 0) &&
+      attachments.length === 0 &&
+      richAttachments.length === 0
+    ) {
+      const composed = pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
+      const queued = enqueueComposerMessage(activeSessionId, composed, mentions)
+      if (queued) {
+        clearPastedSnippets(activeSessionId)
+      }
+      setSelectedMentions([])
+      setMentionQuery(null)
+      setPathQuery(null)
+      setExpandedPastePreviewIds({})
+      return
+    }
     setSelectedMentions([])
     setMentionQuery(null)
     setPathQuery(null)
-    setComposerMode('write')
     setExpandedPastePreviewIds({})
     // P1-4: Force-pin timeline to bottom across long-message height/reflow jumps so the
     // "Scroll to bottom" pill never spuriously appears right after sending a message.
@@ -1012,9 +985,15 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     e.preventDefault()
     dragCounterRef.current = 0
     setDragOver(false)
+    // B3 / D04 trust boundary: in real Tauri desktop mode, OS drops run exclusively through native
+    // `hex://attachments` & `hex://workspace-bound` events. Short-circuit BEFORE DOM DataTransfer inspection
+    // so renderer never injects duplicate legacy `file_ref` items or derives local workspace hashes.
+    if (isTauriMode) {
+      return
+    }
     if (!activeSessionId) return
 
-    // D38: First inspect dropped files / folders via synchronous DataTransfer snapshot.
+    // D38 (Web/Demo fallback): inspect dropped files / folders via synchronous DataTransfer snapshot.
     const snap = snapshotDataTransfer(e.dataTransfer)
     if (snap.entries.length > 0 || snap.fallbackFiles.length > 0) {
       const candidates = await collectFromDataTransferSnapshot(snap)
@@ -1024,12 +1003,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       }
     }
 
-    // Trust boundary (D04 / W1-02): in real Tauri desktop mode, OS folder drops are handled
-    // exclusively by the desktop host (`hex://workspace-bound`). Renderer DOM drop MUST NEVER
-    // derive local path hashes or dispatch bind_workspace / bind_workspace_path.
-    if (isTauriMode) {
-      return
-    }
     const droppedText =
       e.dataTransfer.getData('text/uri-list') ||
       e.dataTransfer.getData('text/plain') ||
@@ -1173,6 +1146,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   return (
     <div
       data-slot="chat-view"
+      data-hex-drop="workspace"
       onDragEnter={(e) => {
         e.preventDefault()
         dragCounterRef.current += 1
@@ -1221,9 +1195,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                 id: m.bot_id,
                 name: m.display_name,
                 colorToken: m.color_token,
-                customAvatar: getCustomAvatar(customAvatars, 'bot', m.bot_id),
+                customAvatar: resolveAvatar('bot', m.bot_id, m.avatar?.hash),
               }))}
-              customAvatar={getCustomAvatar(customAvatars, 'group', activeGroup.group_id)}
+              customAvatar={resolveAvatar('group', activeGroup.group_id, activeGroup.avatar?.hash)}
               variant="header"
               isStreaming={Boolean(liveTurn)}
             />
@@ -1430,7 +1404,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                       <BotAvatarWithPresence
                         id={k.bot_id}
                         name={botName(k.bot_id)}
-                        customAvatar={getCustomAvatar(customAvatars, 'bot', k.bot_id)}
+                        customAvatar={resolveAvatar('bot', k.bot_id, bots.find((b) => b.bot_id === k.bot_id)?.avatar?.hash)}
                         status="idle"
                         variant="message"
                       />
@@ -1443,6 +1417,11 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                           <span className="hx-role-pill max-w-[160px] truncate">
                             {botObj.soul.markdown.split('\n')[0].replace(/^#\s+/, '')}
                           </span>
+                        )}
+                        {k.routing_rationale && (
+                          <Badge variant="neutral" data-routing-rationale>
+                            {k.routing_rationale}
+                          </Badge>
                         )}
                         {switched ? (
                           <Badge variant="info" data-switchover-badge>
@@ -1479,9 +1458,12 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                       <ToolReceiptList
                         receipts={k.tool_receipts}
                         turnId={k.turn_id}
+                        sessionId={activeSessionId}
                         forcedExpandedCalls={forcedExpandedCalls}
                         highlightedCallId={highlightedCallId}
+                        resolvingApprovalId={resolvingToolApprovalId}
                         onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
+                        onResolveApproval={resolveToolApproval}
                       />
                       <MessageContextMenu
                         messageKey={`asst-${entry.seq}`}
@@ -1508,7 +1490,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     <BotAvatarWithPresence
                       id={liveTurn.bot_id}
                       name={botName(liveTurn.bot_id)}
-                      customAvatar={getCustomAvatar(customAvatars, 'bot', liveTurn.bot_id)}
+                      customAvatar={resolveAvatar('bot', liveTurn.bot_id, bots.find((b) => b.bot_id === liveTurn.bot_id)?.avatar?.hash)}
                       status="working"
                       variant="message"
                     />
@@ -1542,9 +1524,12 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     <ToolReceiptList
                       receipts={liveTurn.tool_receipts}
                       turnId={liveTurn.turn_id}
+                      sessionId={activeSessionId}
                       forcedExpandedCalls={forcedExpandedCalls}
                       highlightedCallId={highlightedCallId}
+                      resolvingApprovalId={resolvingToolApprovalId}
                       onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
+                      onResolveApproval={resolveToolApproval}
                     />
                     {liveTurn.text ? (
                       <div className="msg-body live max-w-none border-0 bg-transparent p-0 text-[14px] leading-[1.6] text-ink">
@@ -1617,11 +1602,53 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
           </AnimatePresence>
         )}
 
+        {activeSessionId && (
+          <ComposerQueueBar
+            items={queuedMessages}
+            isStreaming={Boolean(liveTurn)}
+            hasDraft={draft.trim().length > 0}
+            hasStashedDraft={Boolean(stashedDraft)}
+            onEdit={(id) => {
+              editQueuedMessage(activeSessionId, id)
+              textareaRef.current?.focus()
+            }}
+            onRemove={(id) => removeQueuedMessage(activeSessionId, id)}
+            onInterruptAndSteer={(id) => void interruptAndSteerQueued(activeSessionId, id)}
+            onToggleStash={() => {
+              toggleStashDraft(activeSessionId)
+              textareaRef.current?.focus()
+            }}
+          />
+        )}
+
         <div
           data-composer
+          data-hex-drop="composer"
+          data-hex-session-id={activeSessionId ?? ''}
           className="composer-box relative mx-auto flex w-full flex-col gap-2 rounded-[18px] bg-surface p-3 shadow-[var(--shadow-raised)]"
           style={{ maxWidth: 'var(--col-w)' }}
         >
+          {/* Active Desktop Media Batch Staging Bar with Cancel (`hex_cancel_media_batch`) */}
+          {activeMediaBatchId && (
+            <div
+              data-slot="media-batch-bar"
+              data-media-batch-id={activeMediaBatchId}
+              className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-2.5 py-1.5 text-[12px] text-ink-2 ring-1 ring-line-soft"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <PixelGrid />
+                <span>{t('attachments.stagingInProgress')}</span>
+              </span>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-media-batch-cancel
+                onClick={() => void cancelActiveMediaBatch()}
+              >
+                {t('common.cancel')}
+              </Button>
+            </div>
+          )}
           {/* @ mention popover (keyboard navigable: ↑/↓/Enter/Tab/Esc) */}
           {mentionQuery !== null && (
             <div
@@ -2186,326 +2213,231 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
             </div>
           )}
 
-          {/* Auto-growing Textarea (Write mode) or Rendered Markdown Preview */}
-          {composerMode === 'preview' ? (
-            <div
-              role="region"
-              aria-label={t('chat.composerPreviewAria')}
-              data-slot="composer-preview"
-              className="min-h-[44px] max-h-[220px] overflow-y-auto rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[14px] leading-[1.6] text-ink"
-            >
-              {previewText.trim().length === 0 ? (
-                <p className="m-0 text-[13px] text-ink-3" data-slot="composer-preview-empty">
-                  {t('chat.composerPreviewEmpty')}
-                </p>
-              ) : (
-                <div className="hx-md-user">
-                  <MarkdownBody preserveLineBreaks>{previewText}</MarkdownBody>
-                </div>
-              )}
-            </div>
-          ) : (
-            <textarea
-              ref={textareaRef}
-              data-composer-input
-              rows={2}
-              value={draft}
-              aria-activedescendant={activeDescendantId}
-              onChange={(e) => handleDraftChange(e.target.value)}
-              onSelect={(e) => {
-                const targetEl = e.currentTarget
-                savedSelectionRef.current = {
-                  start: targetEl.selectionStart ?? 0,
-                  end: targetEl.selectionEnd ?? 0,
-                }
-              }}
-              onPaste={(e) => {
-                if (!activeSessionId) return
-                // D38: Clipboard image paste (⌘V) takes priority when clipboard carries image binaries.
-                const pastedImages = extractClipboardImages(e.clipboardData)
-                if (pastedImages.length > 0) {
-                  e.preventDefault()
-                  void ingestCandidates(collectFromFileList(pastedImages))
-                  return
-                }
-                const pasted = e.clipboardData?.getData('text/plain') ?? ''
-                if (!pasted || !shouldCollapsePaste(pasted)) {
-                  // Short paste (< 15 lines AND < 1500 chars) passes through natively without preventDefault().
-                  return
-                }
+          {/* Auto-growing Textarea (D35-2: single streamlined composer surface, no Write/Preview toggle) */}
+          <textarea
+            ref={textareaRef}
+            data-composer-input
+            rows={2}
+            value={draft}
+            aria-activedescendant={activeDescendantId}
+            onChange={(e) => handleDraftChange(e.target.value)}
+            onSelect={(e) => {
+              const targetEl = e.currentTarget
+              savedSelectionRef.current = {
+                start: targetEl.selectionStart ?? 0,
+                end: targetEl.selectionEnd ?? 0,
+              }
+            }}
+            onPaste={(e) => {
+              if (!activeSessionId) return
+              // D38: Clipboard image paste (⌘V) takes priority when clipboard carries image binaries.
+              const pastedImages = extractClipboardImages(e.clipboardData)
+              if (pastedImages.length > 0) {
                 e.preventDefault()
-                const { normalized, lineCount, charCount } = getPasteMetrics(pasted)
-                addPastedSnippet(activeSessionId, {
-                  id: `paste-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-                  text: normalized,
-                  lineCount,
-                  charCount,
-                  isCode: isLikelyCodeSnippet(normalized),
-                  createdAt: Date.now(),
-                })
-              }}
-              onKeyDown={(e) => {
-                if (isComposingEvent(e)) return
+                if (isTauriMode) {
+                  void pasteNativeComposerImage(activeSessionId)
+                } else {
+                  void ingestCandidates(collectFromFileList(pastedImages))
+                }
+                return
+              }
+              const pasted = e.clipboardData?.getData('text/plain') ?? ''
+              if (!pasted || !shouldCollapsePaste(pasted)) {
+                // Short paste (< 15 lines AND < 1500 chars) passes through natively without preventDefault().
+                return
+              }
+              e.preventDefault()
+              const { normalized, lineCount, charCount } = getPasteMetrics(pasted)
+              addPastedSnippet(activeSessionId, {
+                id: `paste-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                text: normalized,
+                lineCount,
+                charCount,
+                isCode: isLikelyCodeSnippet(normalized),
+                createdAt: Date.now(),
+              })
+            }}
+            onKeyDown={(e) => {
+              if (isComposingEvent(e)) return
 
-                // P0-3: Full keyboard navigation inside @ mention popover.
-                if (mentionQuery !== null) {
-                  if (e.key === 'Escape') {
-                    e.preventDefault()
-                    e.stopPropagation()
+              // P0-3: Full keyboard navigation inside @ mention popover.
+              if (mentionQuery !== null) {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setMentionQuery(null)
+                  return
+                }
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  if (filteredMentions.length > 0) {
+                    setPopoverActiveIndex((i) => (i + 1) % filteredMentions.length)
+                  }
+                  return
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  if (filteredMentions.length > 0) {
+                    setPopoverActiveIndex((i) => (i - 1 + filteredMentions.length) % filteredMentions.length)
+                  }
+                  return
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault()
+                  const picked = activeMentionIdx >= 0 ? filteredMentions[activeMentionIdx] : null
+                  if (picked) {
+                    insertMention(picked.bot_id, picked.display_name)
+                  } else {
                     setMentionQuery(null)
-                    return
                   }
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault()
-                    if (filteredMentions.length > 0) {
-                      setPopoverActiveIndex((i) => (i + 1) % filteredMentions.length)
-                    }
-                    return
-                  }
-                  if (e.key === 'ArrowUp') {
-                    e.preventDefault()
-                    if (filteredMentions.length > 0) {
-                      setPopoverActiveIndex((i) => (i - 1 + filteredMentions.length) % filteredMentions.length)
-                    }
-                    return
-                  }
-                  if (e.key === 'Enter' || e.key === 'Tab') {
-                    e.preventDefault()
-                    const picked = activeMentionIdx >= 0 ? filteredMentions[activeMentionIdx] : null
-                    if (picked) {
-                      insertMention(picked.bot_id, picked.display_name)
-                    } else {
-                      setMentionQuery(null)
-                    }
-                    return
-                  }
+                  return
                 }
+              }
 
-                // P0-3: Full keyboard navigation inside # path popover.
-                if (pathQuery !== null) {
-                  if (e.key === 'Escape') {
-                    e.preventDefault()
-                    e.stopPropagation()
+              // P0-3: Full keyboard navigation inside # path popover.
+              if (pathQuery !== null) {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setPathQuery(null)
+                  return
+                }
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  if (pathOptions.length > 0) {
+                    setPopoverActiveIndex((i) => (i + 1) % pathOptions.length)
+                  }
+                  return
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault()
+                  if (pathOptions.length > 0) {
+                    setPopoverActiveIndex((i) => (i - 1 + pathOptions.length) % pathOptions.length)
+                  }
+                  return
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault()
+                  const picked = activePathIdx >= 0 ? pathOptions[activePathIdx] : null
+                  if (picked?.kind === 'bind_workspace') {
+                    void triggerBindFromPathPopover()
+                  } else if (picked?.kind === 'path') {
+                    insertPathRef(picked.path)
+                  } else {
                     setPathQuery(null)
-                    return
                   }
-                  if (e.key === 'ArrowDown') {
+                  return
+                }
+              }
+
+              // D42-1: ArrowUp / ArrowDown prompt history navigation when textarea is empty or browsing history.
+              if (
+                activeSessionId &&
+                (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+                !e.metaKey &&
+                !e.ctrlKey &&
+                !e.altKey &&
+                !e.shiftKey
+              ) {
+                const cursorActive = (useAppStore.getState().promptHistoryCursorBySession[activeSessionId] ?? -1) >= 0
+                if (draft.length === 0 || cursorActive) {
+                  const nextText = navigatePromptHistory(activeSessionId, e.key === 'ArrowUp' ? 'up' : 'down')
+                  if (nextText !== null) {
                     e.preventDefault()
-                    if (pathOptions.length > 0) {
-                      setPopoverActiveIndex((i) => (i + 1) % pathOptions.length)
-                    }
-                    return
-                  }
-                  if (e.key === 'ArrowUp') {
-                    e.preventDefault()
-                    if (pathOptions.length > 0) {
-                      setPopoverActiveIndex((i) => (i - 1 + pathOptions.length) % pathOptions.length)
-                    }
-                    return
-                  }
-                  if (e.key === 'Enter' || e.key === 'Tab') {
-                    e.preventDefault()
-                    const picked = activePathIdx >= 0 ? pathOptions[activePathIdx] : null
-                    if (picked?.kind === 'bind_workspace') {
-                      void triggerBindFromPathPopover()
-                    } else if (picked?.kind === 'path') {
-                      insertPathRef(picked.path)
-                    } else {
-                      setPathQuery(null)
-                    }
                     return
                   }
                 }
+              }
 
-                const selStart = e.currentTarget.selectionStart ?? draft.length
-                const selEnd = e.currentTarget.selectionEnd ?? draft.length
+              const selStart = e.currentTarget.selectionStart ?? draft.length
+              const selEnd = e.currentTarget.selectionEnd ?? draft.length
 
-                // W2-UI-MARKDOWN-COMPOSER (Feature 3): Restrained Markdown formatting shortcuts
-                // scoped strictly to focused composer textarea (mod+B bold, mod+I italic, mod+E code).
-                const hasMod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
-                if (hasMod && !e.altKey && !e.shiftKey) {
-                  const keyLower = e.key.toLowerCase()
-                  if (keyLower === 'b') {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    applyComposerEdit(toggleWrapSelection(draft, selStart, selEnd, '**'))
-                    return
-                  }
-                  if (keyLower === 'i') {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    applyComposerEdit(toggleWrapSelection(draft, selStart, selEnd, '*'))
-                    return
-                  }
-                  if (keyLower === 'e') {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    applyComposerEdit(toggleCodeFormatting(draft, selStart, selEnd))
-                    return
-                  }
+              // W2-UI-MARKDOWN-COMPOSER (Feature 3): Restrained Markdown formatting shortcuts
+              // scoped strictly to focused composer textarea (mod+B bold, mod+I italic, mod+E code).
+              const hasMod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
+              if (hasMod && !e.altKey && !e.shiftKey) {
+                const keyLower = e.key.toLowerCase()
+                if (keyLower === 'b') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  applyComposerEdit(toggleWrapSelection(draft, selStart, selEnd, '**'))
+                  return
                 }
-
-                // Auto-complete opening fenced code blocks on Enter / Shift+Enter when caret sits
-                // at the end of a line-start ``` or ```lang line.
-                if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-                  const fenceEdit = tryAutoCompleteCodeFenceOnEnter(draft, selStart, selEnd)
-                  if (fenceEdit) {
-                    e.preventDefault()
-                    applyComposerEdit(fenceEdit)
-                    return
-                  }
+                if (keyLower === 'i') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  applyComposerEdit(toggleWrapSelection(draft, selStart, selEnd, '*'))
+                  return
                 }
+                if (keyLower === 'e') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  applyComposerEdit(toggleCodeFormatting(draft, selStart, selEnd))
+                  return
+                }
+              }
 
-                // Respect IME composition state strictly (never prematurely send during CJK composition).
-                if (e.key === 'Enter' && !e.shiftKey) {
+              // Auto-complete opening fenced code blocks on Enter / Shift+Enter when caret sits
+              // at the end of a line-start ``` or ```lang line.
+              if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                const fenceEdit = tryAutoCompleteCodeFenceOnEnter(draft, selStart, selEnd)
+                if (fenceEdit) {
+                  e.preventDefault()
+                  applyComposerEdit(fenceEdit)
+                  return
+                }
+              }
+
+              // Governed by AppSettings.send_shortcut_mode ('enter' vs 'cmd_enter').
+              if (e.key === 'Enter') {
+                const shouldSubmit =
+                  sendShortcutMode === 'cmd_enter'
+                    ? Boolean(hasMod && !e.altKey && !e.shiftKey)
+                    : !e.shiftKey && !e.altKey
+                if (shouldSubmit) {
                   e.preventDefault()
                   void handleSend()
                 }
-              }}
-              placeholder={t('chat.composerPlaceholder')}
-              aria-label={t('chat.composerPlaceholder')}
-              className="w-full resize-none border-0 bg-transparent text-[14px] leading-[1.55] text-ink outline-none placeholder:text-ink-3"
-            />
-          )}
-
-          {/* Bottom Composer Controls (clean: single + menu, zero duplicate icons, zero fake context %) */}
-          <div className="flex items-center gap-1.5" data-slot="composer-bottom-bar">
-            <Popover
-              open={openComposerPopover === 'attach'}
-              onOpenChange={(open) =>
-                setComposerPopover(open ? 'attach' : openComposerPopoverRef.current === 'attach' ? null : openComposerPopoverRef.current)
               }
-            >
-              <PopoverTrigger asChild>
-                <IconButton
-                  label={t('chat.attachMenu')}
-                  size="sm"
-                  data-composer-attach-btn
-                  onClick={(e) => {
-                    if (e.shiftKey) {
-                      e.preventDefault()
-                      setComposerPopover(null)
-                      folderInputRef.current?.click()
-                    }
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    folderInputRef.current?.click()
-                  }}
-                >
-                  <Icon name="plus" size={15} />
-                </IconButton>
-              </PopoverTrigger>
-              <PopoverContent
-                align="start"
-                className="w-56 p-1.5"
-                data-slot="attach-popover"
-                onCloseAutoFocus={handleComposerPopoverCloseAutoFocus}
-              >
-                <button
-                  type="button"
-                  data-attach-upload-files
-                  onClick={() => {
-                    setComposerPopover(null)
-                    fileInputRef.current?.click()
-                  }}
-                  className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
-                >
-                  <Icon name="clip" size={14} className="text-ink-2" />
-                  <span>{t('attachments.uploadFiles')}</span>
-                </button>
-                <button
-                  type="button"
-                  data-attach-upload-folder
-                  onClick={() => {
-                    setComposerPopover(null)
-                    folderInputRef.current?.click()
-                  }}
-                  className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
-                >
-                  <Icon name="folder" size={14} className="text-ink-2" />
-                  <span>{t('attachments.uploadFolder')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    suppressCloseAutoFocusRef.current = true
-                    setComposerPopover(null)
-                    setPathQuery('')
-                    textareaRef.current?.focus()
-                  }}
-                  className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
-                >
-                  <Icon name="file" size={14} className="text-ink-2" />
-                  <span>{t('chat.attachPath')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    suppressCloseAutoFocusRef.current = true
-                    setComposerPopover(null)
-                    setMentionQuery('')
-                    textareaRef.current?.focus()
-                  }}
-                  className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
-                >
-                  <Icon name="bot" size={14} className="text-ink-2" />
-                  <span>{t('chat.attachMention')}</span>
-                </button>
-                <button
-                  type="button"
-                  data-attach-bind-dir
-                  onClick={() => {
-                    setComposerPopover('workspace')
-                  }}
-                  className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
-                >
-                  <Icon name="folder" size={14} className="text-ink-2" />
-                  <span>{t('chat.attachBindDir')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setComposerPopover(null)
-                    setSidecarOpen(true)
-                    setBrowserAnnotateMode(true)
-                  }}
-                  className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 text-[12.5px] hover:bg-hover"
-                >
-                  <Icon name="crosshair" size={14} className="text-ink-2" />
-                  <span>{t('chat.attachOpenBrowser')}</span>
-                </button>
-              </PopoverContent>
-            </Popover>
+            }}
+            placeholder={t('chat.composerPlaceholder')}
+            aria-label={t('chat.composerPlaceholder')}
+            className="w-full resize-none border-0 bg-transparent text-[14px] leading-[1.55] text-ink outline-none placeholder:text-ink-3"
+          />
 
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant={composerMode === 'preview' ? 'default' : 'quiet'}
-                  data-composer-mode-toggle
-                  aria-pressed={composerMode === 'preview'}
-                  aria-label={
-                    composerMode === 'preview'
-                      ? t('chat.composerWriteTooltip')
-                      : t('chat.composerPreviewTooltip')
-                  }
-                  onClick={handleToggleComposerMode}
-                >
-                  <Icon name={composerMode === 'preview' ? 'edit' : 'vision'} size={13} />
-                  <span>{composerMode === 'preview' ? t('chat.composerWrite') : t('chat.composerPreview')}</span>
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {composerMode === 'preview' ? t('chat.composerWriteTooltip') : t('chat.composerPreviewTooltip')}
-              </TooltipContent>
-            </Tooltip>
+          {/* Bottom Composer Controls (D38 direct + picker, zero Write/Preview toggle, zero fake context %) */}
+          <div className="flex items-center gap-1.5" data-slot="composer-bottom-bar">
+            <IconButton
+              label={t('attachments.directPickTooltip')}
+              size="sm"
+              data-composer-attach-btn
+              onClick={(e) => {
+                if (isTauriMode && activeSessionId) {
+                  void pickNativeComposerAttachments(activeSessionId)
+                  return
+                }
+                if (e.shiftKey) {
+                  folderInputRef.current?.click()
+                } else {
+                  fileInputRef.current?.click()
+                }
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                if (isTauriMode && activeSessionId) {
+                  void pickNativeComposerAttachments(activeSessionId)
+                } else {
+                  folderInputRef.current?.click()
+                }
+              }}
+            >
+              <Icon name="plus" size={15} />
+            </IconButton>
 
             {activeSessionId && (
               <PermissionShieldControl
                 mode={permissionMode}
-                onChange={(mode) => setPermissionMode(activeSessionId, mode)}
+                onChange={(mode) => void setSessionPermissionMode(activeSessionId, mode)}
               />
             )}
 
@@ -2513,7 +2445,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               {activeSessionId && (
                 <ContextRingTrigger
                   usage={snapshot?.context_usage}
-                  onCompact={() => compactSessionContext(activeSessionId)}
+                  onCompact={(hint) => compactSessionContext(activeSessionId, hint)}
+                  onSetPolicy={(thresholdPct) => setContextPolicy(activeSessionId, thresholdPct)}
+                  onHandoff={(hint) => handoffSession(activeSessionId, hint)}
                 />
               )}
               <VoiceMicButton

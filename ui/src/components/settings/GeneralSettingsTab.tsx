@@ -1,15 +1,23 @@
-// General Settings Tab: Appearance (D39-2 SelectableOptionCard), 7-Language Picker,
-// D2 Autonomy Level (l0..l3), real `hex_cli_status({})` / `hex_install_cli({})` & `hex_enable_notifications({})`.
+// D41-P0 General Settings Tab (backed by authoritative AppSettings + GetAppSettings / UpdateAppSettings).
+// Includes: Appearance, 7-Language Picker, D2 Autonomy Tier (>= L2 native-routed), Send Shortcut Mode,
+// Spend & Loop Guardrails (lossless integer micro-USD, 1..=200 max tool steps, group_loop_breaker),
+// Desktop Behavior & Whitelisted External Editor/Terminal, Keyboard Shortcut Cheat Sheet, CLI & Notifications.
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Bell, Monitor, Moon, Sun, Terminal } from 'lucide-react'
-import type { AutonomyTier } from '@hexagon/protocol-ts'
+import { Bell, Keyboard, Monitor, Moon, Shield, Sun, Terminal } from 'lucide-react'
+import type { AutonomyTier, SendShortcutMode } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { ACTIONS, bindingFor, formatBinding } from '@/keymap'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
+import { formatMicroUsdToUsdInput, parseMaxToolSteps, parseUsdToMicroUsd } from '@/transport'
 import { SelectableOptionCard } from '@/components/ui/SelectableOptionCard'
 import { NativeSelect } from '@/components/ui/native-select'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
+import { Kbd } from '@/components/ui/kbd'
+import { toastError, toastOk } from '@/toast'
 
 const AUTONOMY_TIERS: { id: AutonomyTier; titleKey: string; descKey: string }[] = [
   { id: 'l0', titleKey: 'autonomy.l0Title', descKey: 'autonomy.l0Desc' },
@@ -18,12 +26,28 @@ const AUTONOMY_TIERS: { id: AutonomyTier; titleKey: string; descKey: string }[] 
   { id: 'l3', titleKey: 'autonomy.l3Title', descKey: 'autonomy.l3Desc' },
 ]
 
+const EXTERNAL_EDITORS = [
+  { value: '', labelKey: 'settings.externalAuto' },
+  { value: 'cursor', label: 'Cursor' },
+  { value: 'zed', label: 'Zed' },
+  { value: 'vscode', label: 'VS Code' },
+] as const
+
+const EXTERNAL_TERMINALS = [
+  { value: '', labelKey: 'settings.externalAuto' },
+  { value: 'ghostty', label: 'Ghostty' },
+  { value: 'iterm2', label: 'iTerm2' },
+  { value: 'terminal', label: 'Terminal' },
+] as const
+
 export function GeneralSettingsTab() {
   const { t, i18n } = useTranslation()
   const themePref = useAppStore((s) => s.themePref)
   const setThemePref = useAppStore((s) => s.setThemePref)
-  const autonomyLevel = useAppStore((s) => s.autonomyLevel)
-  const setAutonomyLevel = useAppStore((s) => s.setAutonomyLevel)
+  const appSettings = useAppStore((s) => s.appSettings)
+  const appSettingsSaving = useAppStore((s) => s.appSettingsSaving)
+  const refreshAppSettings = useAppStore((s) => s.refreshAppSettings)
+  const updateAppSettings = useAppStore((s) => s.updateAppSettings)
   const cliStatus = useAppStore((s) => s.cliStatus)
   const refreshCliStatus = useAppStore((s) => s.refreshCliStatus)
   const installCli = useAppStore((s) => s.installCli)
@@ -32,40 +56,66 @@ export function GeneralSettingsTab() {
 
   const [installingCli, setInstallingCli] = useState(false)
   const [enablingNotif, setEnablingNotif] = useState(false)
+  const [dailyWarnStr, setDailyWarnStr] = useState('')
+  const [dailyCapStr, setDailyCapStr] = useState('')
+  const [monthlyCapStr, setMonthlyCapStr] = useState('')
+  const [maxStepsStr, setMaxStepsStr] = useState('32')
+  const [loopBreaker, setLoopBreaker] = useState(true)
 
   useEffect(() => {
     void refreshCliStatus()
-  }, [refreshCliStatus])
+    void refreshAppSettings()
+  }, [refreshCliStatus, refreshAppSettings])
+
+  useEffect(() => {
+    const g = appSettings.spend_guardrails
+    setDailyWarnStr(formatMicroUsdToUsdInput(g?.daily_warn_micro_usd))
+    setDailyCapStr(formatMicroUsdToUsdInput(g?.daily_hard_cap_micro_usd))
+    setMonthlyCapStr(formatMicroUsdToUsdInput(g?.monthly_hard_cap_micro_usd))
+    setMaxStepsStr(String(g?.max_tool_steps_per_turn ?? 32))
+    setLoopBreaker(g?.group_loop_breaker_enabled ?? true)
+  }, [appSettings])
 
   const normalizedTheme = themePref === 'night' ? 'dark' : themePref
+  const autonomyLevel: AutonomyTier = appSettings.default_autonomy_tier ?? 'l1'
+  const sendMode: SendShortcutMode = appSettings.send_shortcut_mode ?? 'enter'
 
-  const handleInstallCli = async () => {
-    setInstallingCli(true)
-    try {
-      await installCli()
-    } finally {
-      setInstallingCli(false)
+  const handleSaveGuardrails = async () => {
+    const dailyWarn = parseUsdToMicroUsd(dailyWarnStr)
+    const dailyCap = parseUsdToMicroUsd(dailyCapStr)
+    const monthlyCap = parseUsdToMicroUsd(monthlyCapStr)
+    const maxSteps = parseMaxToolSteps(maxStepsStr)
+    if (dailyWarn === undefined || dailyCap === undefined || monthlyCap === undefined) {
+      toastError(t('settings.guardrailsInvalidUsd'))
+      return
     }
-  }
-
-  const handleEnableNotifications = async () => {
-    setEnablingNotif(true)
-    try {
-      await enableNotifications()
-    } finally {
-      setEnablingNotif(false)
+    if (maxSteps === undefined) {
+      toastError(t('settings.guardrailsInvalidSteps'))
+      return
+    }
+    const updated = await updateAppSettings({
+      spend_guardrails: {
+        daily_warn_micro_usd: dailyWarn,
+        daily_hard_cap_micro_usd: dailyCap,
+        monthly_hard_cap_micro_usd: monthlyCap,
+        max_tool_steps_per_turn: maxSteps,
+        group_loop_breaker_enabled: loopBreaker,
+      },
+    })
+    if (updated) {
+      toastOk(t('settings.savedToast'))
     }
   }
 
   return (
     <div className="flex min-w-0 flex-col gap-4" data-slot="general-settings-tab">
-      {/* Appearance (D39-2 unified SelectableOptionCard) */}
+      {/* Appearance & Language */}
       <section className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-[13px] font-semibold text-ink">{t('theme.label')}</h3>
           <div className="flex items-center gap-2">
             <span className="text-[12px] text-ink-2">{t('lang.label')}</span>
-            <div className="w-[128px]">
+            <div className="w-[132px]">
               <NativeSelect
                 aria-label={t('lang.label')}
                 value={(i18n.language as Locale) || 'en'}
@@ -106,7 +156,7 @@ export function GeneralSettingsTab() {
         </div>
       </section>
 
-      {/* D2 Autonomy Tier (l0..l3 via SelectableOptionCard) */}
+      {/* D2 Default Autonomy Tier (l0..l3 -> UpdateAppSettings; >= L2 via hex_native_command) */}
       <section
         data-slot="autonomy-tier-section"
         className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
@@ -120,7 +170,7 @@ export function GeneralSettingsTab() {
             <SelectableOptionCard
               key={tier.id}
               selected={autonomyLevel === tier.id}
-              onClick={() => setAutonomyLevel(tier.id)}
+              onClick={() => void updateAppSettings({ default_autonomy_tier: tier.id })}
               title={t(tier.titleKey)}
               description={t(tier.descKey)}
               compact
@@ -129,11 +179,228 @@ export function GeneralSettingsTab() {
         </div>
       </section>
 
-      {/* Desktop CLI & System Notifications (Strict honest status — never fabricates CLI install) */}
+      {/* Composer Send Shortcut Mode (Enter vs Mod+Enter) */}
       <section
-        data-slot="desktop-integrations-section"
-        className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
+        data-slot="send-shortcut-section"
+        className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
       >
+        <h3 className="text-[13px] font-semibold text-ink">{t('settings.sendKeyTitle')}</h3>
+        <div className="grid grid-cols-2 gap-2">
+          <SelectableOptionCard
+            compact
+            selected={sendMode === 'enter'}
+            onClick={() => void updateAppSettings({ send_shortcut_mode: 'enter' })}
+            title={t('settings.sendKeyEnter')}
+            description={t('settings.sendKeyEnterDesc')}
+            data-send-mode-option="enter"
+          />
+          <SelectableOptionCard
+            compact
+            selected={sendMode === 'cmd_enter'}
+            onClick={() => void updateAppSettings({ send_shortcut_mode: 'cmd_enter' })}
+            title={t('settings.sendKeyCmdEnter')}
+            description={t('settings.sendKeyCmdEnterDesc')}
+            data-send-mode-option="cmd_enter"
+          />
+        </div>
+      </section>
+
+      {/* Spend & Execution Loop Guardrails (Exact integer micro-USD, 1..=200 steps, safety toggles) */}
+      <section
+        data-slot="spend-guardrails-section"
+        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+      >
+        <div className="flex items-center gap-2">
+          <Shield className="size-4 text-ink-2" />
+          <div>
+            <h3 className="text-[13px] font-semibold text-ink">{t('settings.guardrailsTitle')}</h3>
+            <p className="text-[11.5px] text-ink-2">{t('settings.guardrailsDesc')}</p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <label className="flex flex-col gap-1 text-[11.5px] text-ink-2">
+            <span>{t('settings.dailyWarnUsd')}</span>
+            <Input
+              value={dailyWarnStr}
+              onChange={(e) => setDailyWarnStr(e.target.value)}
+              placeholder={t('settings.unlimitedPlaceholder')}
+              aria-label={t('settings.dailyWarnUsd')}
+              data-guardrail-daily-warn
+              className="h-8 font-mono text-[12px]"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-[11.5px] text-ink-2">
+            <span>{t('settings.dailyHardCapUsd')}</span>
+            <Input
+              value={dailyCapStr}
+              onChange={(e) => setDailyCapStr(e.target.value)}
+              placeholder={t('settings.unlimitedPlaceholder')}
+              aria-label={t('settings.dailyHardCapUsd')}
+              data-guardrail-daily-cap
+              className="h-8 font-mono text-[12px]"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-[11.5px] text-ink-2">
+            <span>{t('settings.monthlyHardCapUsd')}</span>
+            <Input
+              value={monthlyCapStr}
+              onChange={(e) => setMonthlyCapStr(e.target.value)}
+              placeholder={t('settings.unlimitedPlaceholder')}
+              aria-label={t('settings.monthlyHardCapUsd')}
+              data-guardrail-monthly-cap
+              className="h-8 font-mono text-[12px]"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-[11.5px] text-ink-2">
+            <span>{t('settings.maxToolSteps')}</span>
+            <Input
+              value={maxStepsStr}
+              onChange={(e) => setMaxStepsStr(e.target.value)}
+              aria-label={t('settings.maxToolSteps')}
+              data-guardrail-max-steps
+              className="h-8 font-mono text-[12px]"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <label className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink">
+            <span>{t('settings.groupLoopBreaker')}</span>
+            <Switch
+              checked={loopBreaker}
+              aria-label={t('settings.groupLoopBreaker')}
+              data-guardrail-loop-breaker
+              onCheckedChange={setLoopBreaker}
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink">
+            <span>{t('settings.hookSha256Verify')}</span>
+            <Switch
+              checked={appSettings.require_hook_sha256_verification ?? true}
+              aria-label={t('settings.hookSha256Verify')}
+              data-safety-hook-verify
+              onCheckedChange={(v) => void updateAppSettings({ require_hook_sha256_verification: v })}
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink">
+            <span>{t('settings.antiPoisoningGuard')}</span>
+            <Switch
+              checked={appSettings.anti_poisoning_guard_enabled ?? true}
+              aria-label={t('settings.antiPoisoningGuard')}
+              data-safety-anti-poison
+              onCheckedChange={(v) => void updateAppSettings({ anti_poisoning_guard_enabled: v })}
+            />
+          </label>
+        </div>
+
+        <div className="flex justify-end">
+          <Button
+            size="xs"
+            variant="primary"
+            loading={appSettingsSaving}
+            data-guardrails-save-btn
+            onClick={() => void handleSaveGuardrails()}
+          >
+            {t('settings.saveGuardrailsBtn')}
+          </Button>
+        </div>
+      </section>
+
+      {/* Desktop Behavior & External Tools (NativeSelect dropdowns only) */}
+      <section
+        data-slot="desktop-behavior-section"
+        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+      >
+        <h3 className="text-[13px] font-semibold text-ink">{t('settings.desktopBehaviorTitle')}</h3>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <label className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink">
+            <span>{t('settings.closeToTray')}</span>
+            <Switch
+              checked={appSettings.close_to_tray ?? true}
+              aria-label={t('settings.closeToTray')}
+              data-setting-close-to-tray
+              onCheckedChange={(v) => void updateAppSettings({ close_to_tray: v })}
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink">
+            <span>{t('settings.launchAtLogin')}</span>
+            <Switch
+              checked={appSettings.launch_at_login ?? false}
+              aria-label={t('settings.launchAtLogin')}
+              data-setting-launch-at-login
+              onCheckedChange={(v) => void updateAppSettings({ launch_at_login: v })}
+            />
+          </label>
+          <div className="flex flex-col gap-1">
+            <span className="text-[11.5px] text-ink-2">{t('settings.preferredEditor')}</span>
+            <NativeSelect
+              aria-label={t('settings.preferredEditor')}
+              data-setting-preferred-editor
+              value={appSettings.preferred_editor ?? ''}
+              onChange={(e) => {
+                const v = e.target.value
+                void updateAppSettings({
+                  preferred_editor: v ? { op: 'set', value: v } : { op: 'clear' },
+                })
+              }}
+              className="h-8 text-[12px]"
+            >
+              {EXTERNAL_EDITORS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {'labelKey' in opt ? t(opt.labelKey) : opt.label}
+                </option>
+              ))}
+            </NativeSelect>
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-[11.5px] text-ink-2">{t('settings.preferredTerminal')}</span>
+            <NativeSelect
+              aria-label={t('settings.preferredTerminal')}
+              data-setting-preferred-terminal
+              value={appSettings.preferred_terminal ?? ''}
+              onChange={(e) => {
+                const v = e.target.value
+                void updateAppSettings({
+                  preferred_terminal: v ? { op: 'set', value: v } : { op: 'clear' },
+                })
+              }}
+              className="h-8 text-[12px]"
+            >
+              {EXTERNAL_TERMINALS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {'labelKey' in opt ? t(opt.labelKey) : opt.label}
+                </option>
+              ))}
+            </NativeSelect>
+          </div>
+        </div>
+      </section>
+
+      {/* Keyboard Shortcut Cheat Sheet */}
+      <section
+        data-slot="shortcuts-cheatsheet-section"
+        className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
+      >
+        <div className="flex items-center gap-2">
+          <Keyboard className="size-4 text-ink-2" />
+          <h3 className="text-[13px] font-semibold text-ink">{t('settings.shortcutsTitle')}</h3>
+        </div>
+        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          {ACTIONS.map((a) => (
+            <div
+              key={a.id}
+              className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-1.5 text-[11.5px]"
+            >
+              <span className="truncate text-ink-2">{t(a.labelKey)}</span>
+              <Kbd>{formatBinding(bindingFor(a.id))}</Kbd>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Desktop CLI & System Notifications */}
+      <section data-slot="desktop-integrations-section" className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <div className="flex flex-col justify-between gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -169,7 +436,14 @@ export function GeneralSettingsTab() {
               loading={installingCli}
               disabled={cliStatus === 'unavailable' || cliStatus === 'blocked'}
               data-install-cli-btn
-              onClick={() => void handleInstallCli()}
+              onClick={async () => {
+                setInstallingCli(true)
+                try {
+                  await installCli()
+                } finally {
+                  setInstallingCli(false)
+                }
+              }}
             >
               {cliStatus === 'installed' ? t('settings.cliReinstall') : t('settings.cliInstallBtn')}
             </Button>
@@ -197,7 +471,14 @@ export function GeneralSettingsTab() {
               loading={enablingNotif}
               disabled={notificationsEnabled}
               data-enable-notifications-btn
-              onClick={() => void handleEnableNotifications()}
+              onClick={async () => {
+                setEnablingNotif(true)
+                try {
+                  await enableNotifications()
+                } finally {
+                  setEnablingNotif(false)
+                }
+              }}
             >
               {notificationsEnabled ? t('settings.notificationsEnabledBtn') : t('settings.notificationsEnableBtn')}
             </Button>
