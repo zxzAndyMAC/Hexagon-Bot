@@ -23,12 +23,62 @@ pub fn urgent(frame: &ClientFrame) -> bool {
 // W2 B1b (msg_4ab0f2d74c26): the old 3s timer lost even explicit
 // rejections during cold launch. Bound the whole reply including the first
 // byte and partial bodies. Authentication and dispatch keep their own limits.
+pub fn probe(frame: &ClientFrame) -> bool {
+    matches!(
+        frame,
+        ClientFrame::Query {
+            query: QueryRequest::FetchServiceModels { .. },
+            ..
+        } | ClientFrame::Command {
+            command: CommandRequest::TestService { .. },
+            ..
+        }
+    )
+}
+
+pub fn execution(frame: &ClientFrame) -> bool {
+    use CommandRequest::*;
+    probe(frame)
+        || matches!(
+            frame,
+            ClientFrame::Query {
+                query: QueryRequest::CheckBackendUpdate { .. },
+                ..
+            } | ClientFrame::Command {
+                command: ConfirmBackendUpdate { .. }
+                    | CompactSessionContext { .. }
+                    | TriggerLookAround { .. }
+                    | DispatchLookAroundSuggestion { .. }
+                    | SendMessage { .. }
+                    | OpenBrowserSession { .. }
+                    | NavigateBrowser { .. }
+                    | CaptureBrowserFrame { .. }
+                    | PrepareBackendUpdate { .. },
+                ..
+            }
+        )
+}
+
 fn reply_budget(frame: &ClientFrame) -> Duration {
+    if probe(frame) {
+        return Duration::from_secs(20);
+    }
     let ClientFrame::Command { command, .. } = frame else {
-        return wire::LIMIT;
+        return if execution(frame) {
+            Duration::from_secs(30)
+        } else {
+            wire::LIMIT
+        };
     };
     match command {
-        CommandRequest::OpenBrowserSession { .. } => Duration::from_secs(30),
+        _ if execution(frame)
+            && !matches!(
+                command,
+                CommandRequest::NavigateBrowser { .. } | CommandRequest::CaptureBrowserFrame { .. }
+            ) =>
+        {
+            Duration::from_secs(30)
+        }
         CommandRequest::NavigateBrowser { .. } => Duration::from_secs(10),
         CommandRequest::CaptureBrowserFrame { .. } => Duration::from_secs(15),
         _ => wire::LIMIT,
@@ -120,7 +170,6 @@ fn renderer_command(command: &CommandRequest) -> Result<()> {
         | C::ResizePtySession { .. }
         | C::TerminatePtySession { .. }
         | C::ResolveRecoveryCheckpoint { .. } => Ok(()),
-        // Wave 3 protocol contracts: fail-closed until host/daemon handlers land.
         C::PrepareService { .. }
         | C::BeginCredentialEnrollment { .. }
         | C::CreateService { .. }
@@ -146,10 +195,7 @@ fn renderer_command(command: &CommandRequest) -> Result<()> {
         | C::ReviewProposedPlan { .. }
         | C::RevertTurnCheckpoint { .. }
         | C::CompactSessionContext { .. }
-        | C::WriteWorkspaceFile { .. } => Err(ProtocolError::new(
-            ErrorCode::Unsupported,
-            "Wave 3 command is not yet supported by this host build",
-        )),
+        | C::WriteWorkspaceFile { .. } => Ok(()),
     }
 }
 
@@ -204,7 +250,6 @@ impl Lane {
                 | Q::ListSkills { .. }
                 | Q::GetUpgradeStatus
                 | Q::ListRecoveryCheckpoints { .. } => (Self::Query, request_id),
-                // Wave 3 protocol contracts: fail-closed until host/daemon handlers land.
                 Q::ListProviderPresets
                 | Q::ListServices
                 | Q::GetService { .. }
@@ -219,16 +264,16 @@ impl Lane {
                 | Q::ListNeedsYou { .. }
                 | Q::GetTurnDiff { .. }
                 | Q::ListWorkspaceFiles { .. }
-                | Q::ReadWorkspaceFile { .. } => {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Unsupported,
-                        "Wave 3 query is not yet supported by this host build",
-                    ));
-                }
+                | Q::ReadWorkspaceFile { .. } => (Self::Query, request_id),
             },
             _ => return Err(invalid()),
         };
-        (lane == self && !id.as_str().is_empty())
+        let valid = match frame {
+            ClientFrame::Command { command, .. } => crate::v3::valid_command(command),
+            ClientFrame::Query { query, .. } => crate::v3::valid_query(query),
+            _ => false,
+        };
+        (lane == self && !id.as_str().trim().is_empty() && valid)
             .then_some(id)
             .ok_or_else(invalid)
     }
@@ -263,6 +308,7 @@ impl Lane {
         let result = tokio::select! {
             biased;
             _ = peer.ended() => return Err(self.stale(written)),
+            _ = tokio::time::sleep_until((started + Duration::from_secs(20)).into()), if probe(frame) => return Err(self.stale(written)),
             // An old native shortcut cycle may never confirm a fresh stop.
             _ = async {
                 if let Some(cycle) = cycle { cycle.retired().await; }
@@ -409,6 +455,22 @@ impl Lane {
                     ClientFrame::Command { command, .. },
                 ) if request_id == id && crate::pair::command(command, result) => {
                     park();
+                    match result {
+                        CommandResponse::BackendUpdatePrepared { plan } => {
+                            peer.remember_plan(plan)?
+                        }
+                        CommandResponse::BackendUpdateConfirmed {
+                            plan_id,
+                            backend_id,
+                            ..
+                        } if !peer
+                            .plan(plan_id)
+                            .is_some_and(|p| p.backend_id == *backend_id) =>
+                        {
+                            return Err(unconfirmed());
+                        }
+                        _ => {}
+                    }
                     crate::workspace::redact_details(result);
                     Ok(reply)
                 }

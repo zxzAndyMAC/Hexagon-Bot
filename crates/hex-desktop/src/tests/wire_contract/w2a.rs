@@ -5,6 +5,7 @@ mod chunks;
 mod review;
 mod rpc;
 mod stream;
+mod wave3;
 
 use super::*;
 use hex_protocol::{

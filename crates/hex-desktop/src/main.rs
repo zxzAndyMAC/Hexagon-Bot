@@ -13,6 +13,7 @@ mod streams;
 #[cfg(test)]
 mod tests;
 mod trust;
+mod v3;
 mod wire;
 mod workspace;
 
@@ -65,6 +66,7 @@ struct Desktop {
     pending_listeners: Semaphore,
     selection: Semaphore,
     cancellations: Semaphore,
+    execution: Semaphore,
     queries: Semaphore,
     commands: Semaphore,
     emergencies: Semaphore,
@@ -88,6 +90,7 @@ impl Desktop {
             // W1A accepts 32 connections. Leave space for 12 streams,
             // two urgent calls, the internal watch and shutdown.
             // Admit two full startup/recovery batches. Links limits sockets separately.
+            execution: Semaphore::new(3),
             queries: Semaphore::new(24),
             commands: Semaphore::new(8),
             emergencies: Semaphore::new(1),
@@ -100,13 +103,15 @@ impl Desktop {
 
     fn permit(&self, frame: &ClientFrame) -> Result<SemaphorePermit<'_>> {
         match frame {
+            _ if bridge::execution(frame) => &self.execution,
             ClientFrame::Query { .. } => &self.queries,
             ClientFrame::Command {
                 command: CommandRequest::EmergencyStopCua { .. },
                 ..
             } => &self.emergencies,
             ClientFrame::Command {
-                command: CommandRequest::CancelComposerDraft { .. },
+                command:
+                    CommandRequest::CancelComposerDraft { .. } | CommandRequest::CancelTurn { .. },
                 ..
             } => &self.cancellations,
             ClientFrame::Command { .. } => &self.commands,
@@ -130,6 +135,7 @@ impl Desktop {
         if let ClientFrame::Command {
             command:
                 CommandRequest::CreateSession { workspace, .. }
+                | CommandRequest::AddProject { workspace, .. }
                 | CommandRequest::BindWorkspace { workspace, .. }
                 | CommandRequest::SwitchWorkspace { workspace, .. },
             ..
@@ -138,7 +144,7 @@ impl Desktop {
         {
             *workspace = bridge::verify_grant(&peer, workspace).await?;
         }
-        lane.call(&peer, &frame).await
+        lane.call_at(&peer, &frame, started, None).await
     }
 }
 

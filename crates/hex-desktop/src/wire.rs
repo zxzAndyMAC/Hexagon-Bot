@@ -1,6 +1,9 @@
 //! P1 mutual authentication and framing. No frame leaves the host before server proof.
 use crate::{Result, denied, invalid, unavailable};
-use hex_protocol::{ClientFrame, ErrorCode, ProtocolError, SafeU64, ServerFrame};
+use hex_protocol::{
+    BackendUpdatePlan, BackendUpdatePlanId, ClientFrame, ErrorCode, ProtocolError, SafeU64,
+    ServerFrame,
+};
 use hmac::{Hmac, KeyInit, Mac};
 use nix::unistd::geteuid;
 use serde::{Deserialize, Serialize};
@@ -93,6 +96,7 @@ pub struct Peer {
     pub epoch: SafeU64,
     pub(crate) ended: tokio::sync::watch::Sender<Option<End>>,
     pub links: crate::links::Links,
+    plans: std::sync::Mutex<std::collections::VecDeque<BackendUpdatePlan>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,8 +123,32 @@ impl Peer {
             key,
             epoch: SafeU64::ZERO,
             links: Default::default(),
+            plans: Default::default(),
             ended: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    pub fn remember_plan(&self, plan: &BackendUpdatePlan) -> Result<()> {
+        let mut plans = self.plans.lock().map_err(|_| unavailable())?;
+        if let Some(prior) = plans.iter().find(|p| p.plan_id == plan.plan_id) {
+            return (prior == plan)
+                .then_some(())
+                .ok_or_else(crate::bridge::unconfirmed);
+        }
+        if plans.len() == 16 {
+            plans.pop_front();
+        }
+        plans.push_back(plan.clone());
+        Ok(())
+    }
+
+    pub fn plan(&self, id: &BackendUpdatePlanId) -> Option<BackendUpdatePlan> {
+        self.plans
+            .lock()
+            .ok()?
+            .iter()
+            .find(|p| &p.plan_id == id)
+            .cloned()
     }
 
     // Each authenticated generation owns a one-way cancellation signal. A late

@@ -80,15 +80,19 @@ pub fn bundled(path: &Path, pin: Option<&str>) -> Result<Identity> {
         }
         hash.update(&buf[..n]);
     }
-    if !pin.is_ascii()
-        || hash
-            .finalize()
-            .iter()
-            .enumerate()
-            .any(|(i, b)| u8::from_str_radix(&pin[2 * i..2 * i + 2], 16) != Ok(*b))
-    {
+    if !matches_hash(pin, &hash.finalize()) {
         return Err(denied());
     }
     id.check(path)?;
     Ok(id)
+}
+
+pub fn matches_hash(pin: &str, hash: &[u8]) -> bool {
+    hash.len() == 32
+        && pin.len() == 64
+        && pin.is_ascii()
+        && hash
+            .iter()
+            .enumerate()
+            .all(|(i, b)| u8::from_str_radix(&pin[2 * i..2 * i + 2], 16) == Ok(*b))
 }

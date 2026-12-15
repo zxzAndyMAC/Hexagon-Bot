@@ -65,6 +65,8 @@ impl Peer {
         let links = &self.links;
         let mut reader = None;
         let slot = match frame {
+            // Leave two sockets for PTY and control even during a full execution burst.
+            _ if crate::bridge::execution(frame) => free_slot(&links.writes[2..])?,
             ClientFrame::Query {
                 query: Q::ListBackends { .. },
                 ..
@@ -79,7 +81,7 @@ impl Peer {
                 free_slot(&links.reads)?
             }
             ClientFrame::Command {
-                command: C::CancelComposerDraft { .. },
+                command: C::CancelComposerDraft { .. } | C::CancelTurn { .. },
                 ..
             } => links.cancel.try_lock().map_err(|_| busy())?,
             ClientFrame::Command {

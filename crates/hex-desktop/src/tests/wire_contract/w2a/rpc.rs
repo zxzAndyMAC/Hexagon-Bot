@@ -114,7 +114,7 @@ pub(super) async fn query_pair(query: Q, result: S, bad: impl IntoIterator<Item 
     .await
 }
 
-async fn command_pair(command: C, result: A, bad: impl IntoIterator<Item = A>) -> Test {
+pub(super) async fn command_pair(command: C, result: A, bad: impl IntoIterator<Item = A>) -> Test {
     let reply = |result| ServerFrame::CommandAck {
         request_id: "rpc".into(),
         result,

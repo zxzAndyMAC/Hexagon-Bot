@@ -173,7 +173,17 @@ impl Streams {
         let topic = topic.unwrap_or(StreamTopic::UsageMicroCard);
         let anonymous = id.is_none();
         let id = id.unwrap_or_else(|| SubscriptionId::new(uuid::Uuid::now_v7().to_string()));
-        if id.as_str().is_empty() {
+        if !crate::v3::id(id.as_str())
+            || id.as_str().len() > 128
+            || !match &topic {
+                StreamTopic::BackendUpdate { plan_id } => crate::v3::id(plan_id.as_str()),
+                StreamTopic::ModelSelection { session_id } => crate::v3::id(session_id.as_str()),
+                StreamTopic::QuotaWindows { backend_id } => backend_id
+                    .as_ref()
+                    .is_none_or(|b| crate::v3::id(b.as_str())),
+                _ => true,
+            }
+        {
             return Err(invalid());
         }
         // Capture once, before any ID barrier. Never migrate a waiting caller.
@@ -443,6 +453,8 @@ impl Subscription {
     }
 
     async fn pump(&mut self, io: &mut UnixStream, peer: &Peer) -> Result<ServerFrame> {
+        let mut backend = None;
+        let mut done = false;
         loop {
             // A buffered old tail can run before select! polls cancellation
             // again. It must not revoke the shared peer on EOF or wrong epoch.
@@ -464,6 +476,19 @@ impl Subscription {
                     }
                     if self.cursor.is_some_and(|last| *seq <= last) {
                         continue;
+                    }
+                    if let StreamPayload::BackendUpdateProgress { event } = payload {
+                        if done
+                            || backend.as_ref().is_some_and(|b| b != &event.backend_id)
+                            || peer
+                                .plan(&event.plan_id)
+                                .is_some_and(|p| p.backend_id != event.backend_id)
+                            || self.cursor.unwrap_or(SafeU64::ZERO).checked_add(1) != Some(*seq)
+                        {
+                            return Err(invalid());
+                        }
+                        backend = Some(event.backend_id.clone());
+                        done = event.done;
                     }
                     // W15-W2A: snapshots may skip revisions. A gap in a PTY
                     // log would silently lose output. Only the daemon can
@@ -502,6 +527,38 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
     use ComposeDraftStreamEvent::*;
     use StreamDeltaEvent::*;
     match (topic, payload) {
+        (StreamTopic::ServiceEvents, StreamPayload::ServiceChanged { event: e }) => {
+            crate::v3::id(e.service_id.as_str())
+                && e.service
+                    .as_ref()
+                    .is_none_or(|s| s.id == e.service_id && s.rev == e.rev && crate::v3::service(s))
+        }
+        (
+            StreamTopic::ModelSelection { session_id },
+            StreamPayload::ModelSelectionResolved {
+                selection: s,
+                handoff,
+            },
+        ) => session_id == &s.session_id && crate::v3::selection(s, handoff.as_deref()),
+        (
+            StreamTopic::QuotaWindows { backend_id },
+            StreamPayload::QuotaWindowsChanged {
+                backend_id: b,
+                windows,
+                ..
+            },
+        ) => backend_id == b && crate::v3::quotas(b, windows),
+        (StreamTopic::KeepAwake, StreamPayload::KeepAwakeChanged { .. }) => true,
+        (
+            StreamTopic::BackendUpdate { plan_id },
+            StreamPayload::BackendUpdateProgress { event },
+        ) => {
+            use hex_protocol::BackendUpdateStage::*;
+            plan_id == &event.plan_id
+                && crate::v3::id(event.backend_id.as_str())
+                && seq == event.seq
+                && event.done == matches!(event.stage, Completed | RolledBack | Failed)
+        }
         (StreamTopic::UsageMicroCard, StreamPayload::UsageMicroCard { .. })
         | (StreamTopic::BackendStatus, StreamPayload::BackendUpdated { .. }) => true,
         (StreamTopic::BrowserStatus { session_id }, StreamPayload::BrowserStatus { event }) => {
