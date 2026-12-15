@@ -1,4 +1,5 @@
 //! Cherry Studio provider-registry snapshot. Provenance and hashes in data/provider-catalog.
+pub(crate) mod prior;
 use crate::{
     AgentError::InvalidFrame,
     Api::{self, *},

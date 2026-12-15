@@ -320,8 +320,8 @@ async fn deadline_covers_a_silent_peer() -> Check {
     Ok(())
 }
 
-#[test]
-fn approved_pair_and_authentication_are_inseparable() -> Check {
+#[tokio::test]
+async fn approved_pair_and_authentication_are_inseparable() -> Check {
     let key = "opaque-fixture-key";
     let google = "https://generativelanguage.googleapis.com/v1beta/models";
     let proxy = "https://proxy.example.org/v1beta/openai/chat/completions";
@@ -349,7 +349,7 @@ fn approved_pair_and_authentication_are_inseparable() -> Check {
     let local = CatalogBinding::loopback(OpenAiChat, endpoint, "http://localhost:8000/v3/models")?;
     assert_eq!(local.url.as_str(), "http://127.0.0.1:8000/v3/models");
     assert!(local.key.is_none());
-    let client = http_client()?;
+    let client = http_client(&local.url).await?;
     for (binding, name) in [
         (bind(provider_url::GOOGLE_CHAT, google)?, "x-goog-api-key"),
         (

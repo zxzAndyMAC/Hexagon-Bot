@@ -132,6 +132,18 @@ impl Installation {
         }
         Ok(self)
     }
+    fn attach_images(&mut self, model: &str, paths: Vec<PathBuf>) -> Result<()> {
+        if self.engine != Engine::Codex || self.selection.get(1).map(String::as_str) != Some(model)
+        {
+            return Err(AgentError::UnsupportedAttachment);
+        }
+        for path in paths {
+            self.selection.push("--image".into());
+            self.selection
+                .push(path.into_os_string().into_string().map_err(|_| Denied)?);
+        }
+        Ok(())
+    }
     fn command(&self, home: &Path, cwd: &Path, acp: bool) -> Result<Command> {
         let now = Self::pin_in(self.engine, home)?;
         if self.path != now.path || self.identity != now.identity || !cwd.is_absolute() {
@@ -284,9 +296,18 @@ impl<H: LiveHost> LiveTurn<'_, H> {
     pub(super) async fn native(
         &mut self,
         profile: Installation,
-        first: Outbound,
+        mut first: Outbound,
+        media: Media,
         observed: &mut Observation,
     ) -> Result<()> {
+        let mut profile = profile;
+        if let Outbound::Cli { stdin, .. } = &mut first {
+            media.append_text(stdin)?;
+            if !media.paths.is_empty() {
+                let slot = self.lane.current_slot(self.session.dispatch())?;
+                profile.attach_images(&slot.model_id, media.paths)?;
+            }
+        }
         let cwd = self.host.workspace(&self.session.spec.run)?;
         let acp = self.session.awaiting_initialize();
         let home = std::env::home_dir().ok_or(Denied)?;

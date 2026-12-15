@@ -305,3 +305,6 @@ fn adapters(g: &Value, events: &[&str]) -> Check<Value> {
         _ => return Err("unknown".into()),
     })
 }
+
+#[path = "support/harness.rs"]
+mod harness;

@@ -46,7 +46,7 @@ impl<T: Send + 'static> Worker<T> {
     }
 }
 
-fn run(mut case: Case) -> Result<Outcome> {
+pub(super) fn run(mut case: Case) -> Result<Outcome> {
     let mut observation = Observation::default();
     let result = case
         .lane
