@@ -1,5 +1,5 @@
 // Wave 3.2B-1 Persistent Group Task Detail & Comments Pane (D37 neutral + D40).
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowLeft, Check, FileCode2, MessageCircle, Pencil, Reply, Trash2, X } from 'lucide-react'
 import type {
@@ -47,6 +47,7 @@ export function GroupTaskDetailPane({
 
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(task.title)
+  const cancellingTitleRef = useRef(false)
   const [editingDoneMeans, setEditingDoneMeans] = useState(false)
   const [doneMeansDraft, setDoneMeansDraft] = useState(task.done_means ?? '')
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -83,6 +84,11 @@ export function GroupTaskDetailPane({
   ]
 
   const commitTitle = async () => {
+    if (cancellingTitleRef.current) {
+      cancellingTitleRef.current = false
+      setEditingTitle(false)
+      return
+    }
     const trimmed = titleDraft.trim()
     setEditingTitle(false)
     if (trimmed && trimmed !== task.title) {
@@ -188,10 +194,20 @@ export function GroupTaskDetailPane({
                 autoFocus
                 data-task-title-input
                 value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
+                onChange={(e) => {
+                  cancellingTitleRef.current = false
+                  setTitleDraft(e.target.value)
+                }}
                 onBlur={() => void commitTitle()}
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape') setEditingTitle(false)
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    e.nativeEvent.stopPropagation?.()
+                    cancellingTitleRef.current = true
+                    setTitleDraft(task.title)
+                    setEditingTitle(false)
+                  }
                 }}
                 className="h-8 text-[13.5px] font-semibold"
               />
@@ -204,6 +220,7 @@ export function GroupTaskDetailPane({
                 data-task-edit-title-btn
                 aria-label={t('group.taskEditTitle')}
                 onClick={() => {
+                  cancellingTitleRef.current = false
                   setTitleDraft(task.title)
                   setEditingTitle(true)
                 }}
@@ -274,6 +291,15 @@ export function GroupTaskDetailPane({
                 data-task-done-means-input
                 value={doneMeansDraft}
                 onChange={(e) => setDoneMeansDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    e.nativeEvent.stopPropagation?.()
+                    setDoneMeansDraft(task.done_means ?? '')
+                    setEditingDoneMeans(false)
+                  }
+                }}
                 className="w-full rounded-[var(--r-xs)] bg-surface p-2 text-[12px] text-ink ring-1 ring-line outline-none focus:ring-[var(--accent)]"
               />
               <div className="flex justify-end gap-1.5">

@@ -177,7 +177,11 @@ export function createHistorySearchSlice<T extends W3Slice & W3SliceHost>(
           offset,
         })
         // Monotonic request-seq race guard: drop stale or superseded responses cleanly.
-        if (reqSeq !== activeSearchReqSeq || get().client !== client || get().searchQuery.trim().length === 0) {
+        if (
+          reqSeq !== activeSearchReqSeq ||
+          get().client !== client ||
+          (!opts?.queryOverride && get().searchQuery.trim().length === 0)
+        ) {
           return []
         }
         if (res.op === 'history_search_results') {

@@ -154,6 +154,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   )
   const isTauriMode = clientMode === 'tauri'
   const isColdStart = entries.length === 0 && !liveTurn
+  const activeSummary = activeSessionId
+    ? (snapshots[activeSessionId]?.summary ?? sessions.find((s) => s.session_id === activeSessionId))
+    : undefined
+  const isSessionArchived = Boolean(activeSummary?.archived)
   const hasUnansweredLastUser = useMemo(() => {
     let lastUserIdx = -1
     for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -165,8 +169,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (lastUserIdx < 0) return false
     return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
   }, [entries])
+  const isTurnFailureError = Boolean(inlineError && (Boolean(inlineError.turn_id) || hasUnansweredLastUser))
   const canRetryLastTurn =
-    Boolean(activeSessionId) && !liveTurn && (Boolean(inlineError) || hasUnansweredLastUser)
+    Boolean(activeSessionId) && !liveTurn && !isSessionArchived && hasUnansweredLastUser
   const highlightedSeq =
     highlightedMessageSeq && highlightedMessageSeq.sessionId === activeSessionId
       ? highlightedMessageSeq.seq
@@ -458,8 +463,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     actions={
                       <>
                         {renderRecoveryActions(inlineError.error)}
-                        {activeSessionId &&
+                        {isTurnFailureError &&
+                          activeSessionId &&
                           !liveTurn &&
+                          !isSessionArchived &&
                           inlineError.error.code !== 'unknown_side_effect_in_flight' && (
                             <Button
                               size="xs"
@@ -473,6 +480,16 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                             </Button>
                           )}
                       </>
+                    }
+                    onRetry={
+                      !isTurnFailureError && inlineError.error.retryable && !liveTurn && !isSessionArchived
+                        ? () => void handleSend()
+                        : undefined
+                    }
+                    retryLabel={
+                      !isTurnFailureError && inlineError.error.retryable && !liveTurn && !isSessionArchived
+                        ? t('common.retry')
+                        : undefined
                     }
                   />
                 </div>

@@ -11,6 +11,7 @@ import {
   type Sha256Hex,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { revokeAttachmentObjectUrls } from '@/lib/attachments'
 import { normalizeProtocolError } from '@/transport'
 import { writePersistedDraft } from './composerQueueSlice'
 import { writeW3Storage } from './storage'
@@ -223,6 +224,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
             const attachmentsBySession = { ...s.attachmentsBySession }
             delete attachmentsBySession[sessionId]
             const richAttachmentsBySession = { ...s.richAttachmentsBySession }
+            revokeAttachmentObjectUrls(richAttachmentsBySession[sessionId])
             delete richAttachmentsBySession[sessionId]
             const replyToBySession = { ...s.replyToBySession }
             delete replyToBySession[sessionId]
