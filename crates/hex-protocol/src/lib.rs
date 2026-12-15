@@ -20,6 +20,7 @@ pub mod primitives;
 pub mod pty_terminal;
 pub mod scm_github;
 pub mod session;
+pub mod settings;
 pub mod upgrade_recovery;
 pub mod workspace_ops;
 
@@ -33,6 +34,7 @@ pub use primitives::*;
 pub use pty_terminal::*;
 pub use scm_github::*;
 pub use session::*;
+pub use settings::*;
 pub use upgrade_recovery::*;
 pub use workspace_ops::*;
 

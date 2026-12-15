@@ -152,6 +152,7 @@ fn race(index: usize, undo: bool, both: bool) -> Test {
         },
         workspace: scope,
         title: None,
+        is_instant: false,
     }))?
     else {
         return Err("session".into());

@@ -541,6 +541,7 @@ mod races {
             },
             workspace: scope,
             title: None,
+            is_instant: false,
         }))?
         else {
             return Err("session".into());

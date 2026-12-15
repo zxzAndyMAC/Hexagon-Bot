@@ -31,6 +31,7 @@ pub(super) fn create(
         created_at_ms: ts,
         updated_at_ms: ts,
         pinned: false,
+        archived: false,
         is_instant: false,
         has_needs_you: false,
         permission_mode: SessionPermissionMode::default(),
@@ -96,6 +97,7 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
             target,
             workspace,
             title,
+            is_instant: _,
         } => Ok(A::SessionCreated {
             session: create(db, target, workspace, title)?,
         }),
@@ -168,7 +170,11 @@ fn project_history(scope: &mut WorkspaceScope, active: Option<&WorkspaceScope>) 
 }
 pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
     match q {
-        Q::ListSessions { search, limit } => {
+        Q::ListSessions {
+            search,
+            limit,
+            include_archived: _,
+        } => {
             let mut sessions = SessionSummary::all(db)?;
             project_labels(db, &mut sessions)?;
             sessions.retain(|s| matches_search(&s.title, &search));

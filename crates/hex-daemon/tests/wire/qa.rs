@@ -64,6 +64,7 @@ fn session(d: &Daemon, workspace: WorkspaceScope) -> Test<SessionId> {
         target: SessionTarget::DirectBot { bot_id },
         workspace,
         title: None,
+        is_instant: false,
     })?
     else {
         return Err("session".into());

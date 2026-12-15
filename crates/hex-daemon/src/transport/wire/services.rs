@@ -595,6 +595,7 @@ fn probe(k: &Kernel, s: &Session, id: String, model: Option<String>) -> Result<A
         http_status: None,
         elapsed_ms,
         reason: None,
+        verified_until_ms: None,
     };
     let state = match outcome {
         Ok(ok) => {

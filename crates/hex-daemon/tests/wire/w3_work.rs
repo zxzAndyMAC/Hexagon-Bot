@@ -126,6 +126,7 @@ fn debug_partition_uses_selected_leaf() -> Test {
             },
             workspace: workspace.clone(),
             title: None,
+            is_instant: false,
         })?
         else {
             return Err("session".into());
@@ -1122,6 +1123,7 @@ fn legacy_duplicate_labels_and_session_hashes_are_safe_after_reopen() -> Test {
             },
             workspace: workspace.clone(),
             title: Some("Keep my title".into()),
+            is_instant: false,
         })?
         else {
             return Err("create".into());
@@ -1163,6 +1165,7 @@ fn legacy_duplicate_labels_and_session_hashes_are_safe_after_reopen() -> Test {
         let R::SessionList { sessions } = c.query(Q::ListSessions {
             search: None,
             limit: None,
+            include_archived: false,
         })?
         else {
             return Err("list".into());
@@ -1245,6 +1248,7 @@ fn unsafe_workspace_names_never_escape_full_or_incremental_replay() -> Test {
         Q::ListSessions {
             search: None,
             limit: None,
+            include_archived: false,
         },
         Q::LoadSession {
             session_id: id.clone(),

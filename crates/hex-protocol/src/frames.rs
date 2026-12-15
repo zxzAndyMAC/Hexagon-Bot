@@ -22,9 +22,9 @@ use crate::cua_browser::{
     CuaControlAction, CuaEmergencyStopAck, CuaGlobalSnapshot, CuaRunSnapshot, FrameId, ImagePoint,
 };
 use crate::harness_mcp::{
-    AppSettings, AppSettingsPatch, LifecycleHookSpecSummary, McpServerControlAction,
-    McpServerSummary, McpServerTransportSpec, SecretRefDescriptor, SkillBindingSummary,
-    SkillManifestSummary, SkillScope, SlashCommandSummary,
+    LifecycleHookSpecSummary, McpServerControlAction, McpServerSummary, McpServerTransportSpec,
+    SecretRefDescriptor, SkillBindingSummary, SkillManifestSummary, SkillScope,
+    SlashCommandSummary,
 };
 use crate::model_services::{
     CredentialEnrollmentChallenge, ModelRoute, PreparedServiceDraft, ProviderPresetView,
@@ -50,6 +50,7 @@ use crate::session::{
     ProposedPlanCard, ReplyReference, ReplyTarget, SessionPermissionMode, SessionSummary,
     SessionTarget, StreamDeltaEvent, ToolApprovalResolution, TurnDiffSnapshot, WorkspaceScope,
 };
+use crate::settings::{AppSettings, AppSettingsPatch};
 use crate::upgrade_recovery::{
     RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot, UpgradeStatusSnapshot,
 };
@@ -68,6 +69,8 @@ pub enum QueryRequest {
     ListSessions {
         search: Option<String>,
         limit: Option<u32>,
+        #[serde(default)]
+        include_archived: bool,
     },
     LoadSession {
         session_id: SessionId,
@@ -437,10 +440,17 @@ pub enum CommandRequest {
     UnbindWorkspace {
         workspace_scope_id: WorkspaceScopeId,
     },
+    /// Creates a new canonical session.
+    ///
+    /// Security boundary: NEVER accepts `permission_mode`; new sessions start at the safe
+    /// default (`ControlledApproval`) and any privilege escalation MUST go through
+    /// `CommandRequest::SetSessionPermissionMode` with host approval enforcement.
     CreateSession {
         target: SessionTarget,
         workspace: WorkspaceScope,
         title: Option<String>,
+        #[serde(default)]
+        is_instant: bool,
     },
     BindWorkspace {
         session_id: SessionId,
@@ -456,12 +466,21 @@ pub enum CommandRequest {
     SendMessage {
         session_id: SessionId,
         text: String,
+        /// Legacy/inline attachment references (`FileRef` / `ElementAnnotation` only).
+        ///
+        /// Security & D40 single-source-of-truth contract: inbound `SendMessage.attachments`
+        /// MUST NOT carry `MessageAttachment::StagedAsset`; staged files, images, and folders
+        /// MUST be submitted exclusively via `attachment_tokens`, which `hex-daemon` consumes,
+        /// verifies, and authoritatively projects into `TimelineEntryKind::UserMessage`.
         attachments: Vec<MessageAttachment>,
         mentions: Vec<BotId>,
         override_backend_id: Option<BackendId>,
         override_model_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<ReplyReference>,
+        /// Single-use host-minted tokens (`AttachmentPurpose::ComposerAttachment`) consumed and
+        /// verified by `hex-daemon` to authoritatively mint `MessageAttachment::StagedAsset`
+        /// entries on the committed `TimelineEntryKind::UserMessage`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachment_tokens: Vec<AttachmentToken>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -896,11 +915,19 @@ pub enum CommandRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         archived: Option<bool>,
     },
+    /// Updates a session's progressive autonomy tier.
+    ///
+    /// Security boundary (fail-closed): escalating to `SessionPermissionMode::WorkspaceAuto`
+    /// or `SessionPermissionMode::FullAutonomy` REQUIRES a host-minted `host_approval_receipt_id`.
+    /// De-escalating to `ReadOnlyPlan` or `ControlledApproval` may omit `host_approval_receipt_id`.
     SetSessionPermissionMode {
         session_id: SessionId,
         mode: SessionPermissionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
     },
     HandoffSession {
+        command_id: CommandId,
         session_id: SessionId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focus_hint: Option<String>,
@@ -947,18 +974,30 @@ pub enum CommandRequest {
     /// Security & correctness boundary: image generation MUST NOT fall back to general chat
     /// models; when unset (`None`), `GenerateAvatar` MUST fail closed.
     SetImageGenerationRoute {
+        command_id: CommandId,
         route: Option<ModelRoute>,
     },
     /// Generates a new avatar via the dedicated `image_generation_route` (fail-closed if unset).
     GenerateAvatar {
+        command_id: CommandId,
         target: AvatarTarget,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
     },
+    /// Applies an incremental patch to global daemon-persisted [`AppSettings`].
+    ///
+    /// Security boundary (fail-closed): any patch that raises `default_autonomy_tier >= L2` or
+    /// disables `require_hook_sha256_verification` or `anti_poisoning_guard_enabled` REQUIRES a
+    /// host-minted `host_approval_receipt_id`. Ordinary non-security preferences may omit it.
     UpdateAppSettings {
         patch: AppSettingsPatch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
     },
     /// Registers a centrally multiplexed MCP server slot (zero plaintext secrets; bind via `secret_refs`).
+    ///
+    /// Security boundary (fail-closed): registering a new MCP server ALWAYS requires a host-minted
+    /// `host_approval_receipt_id`.
     AddMcpServer {
         name: String,
         transport: McpServerTransportSpec,
@@ -972,10 +1011,16 @@ pub enum CommandRequest {
         max_rss_bytes: Option<SafeU64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         secret_refs: Vec<SecretRefDescriptor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
     },
     RemoveMcpServer {
         server_id: McpServerId,
     },
+    /// Creates a new declarative skill manifest.
+    ///
+    /// Security boundary (fail-closed): creating a skill ALWAYS requires a host-minted
+    /// `host_approval_receipt_id`.
     CreateSkill {
         name: String,
         trigger_description: String,
@@ -985,6 +1030,8 @@ pub enum CommandRequest {
         slash_command: Option<SlashCommandSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lifecycle_hook: Option<LifecycleHookSpecSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
     },
     DedupeMemories {
         #[serde(default, skip_serializing_if = "Option::is_none")]

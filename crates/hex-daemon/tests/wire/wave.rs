@@ -1604,6 +1604,7 @@ fn wave_scope_rollback_then_targeted_browser_and_pty_cleanup() -> Test {
         target: SessionTarget::DirectBot { bot_id },
         workspace: scope,
         title: None,
+        is_instant: false,
     })?
     else {
         return Err("session".into());

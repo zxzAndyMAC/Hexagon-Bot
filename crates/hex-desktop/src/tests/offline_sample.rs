@@ -192,6 +192,7 @@ async fn chat_replay_live_and_resync() -> Test {
             target: SessionTarget::DirectBot { bot_id },
             workspace: WorkspaceScope::Unbound,
             title: None,
+            is_instant: false,
         })
         .await?
     else {

@@ -112,6 +112,22 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
         | ResolveToolApproval {
             host_approval_receipt_id: Some(_),
             ..
+        }
+        | AddMcpServer {
+            host_approval_receipt_id: Some(_),
+            ..
+        }
+        | CreateSkill {
+            host_approval_receipt_id: Some(_),
+            ..
+        }
+        | UpdateAppSettings {
+            host_approval_receipt_id: Some(_),
+            ..
+        }
+        | SetSessionPermissionMode {
+            host_approval_receipt_id: Some(_),
+            ..
         } => Err(crate::denied()),
         _ => wire_command(command),
     }
@@ -659,4 +675,63 @@ fn record_gesture(raw: &str) -> Result<()> {
         .open(Path::new(&home).join("binds"))
         .and_then(|mut f| f.write_all(format!("{marker}\n").as_bytes()))
         .map_err(|_| unavailable())
+}
+
+#[cfg(test)]
+mod w32a_tests {
+    use super::renderer_command;
+    use hex_protocol::{
+        AppSettingsPatch, ApprovalReceiptId, CommandRequest, ErrorCode, McpServerTransportSpec,
+        SessionId, SessionPermissionMode, SkillScope, ToolApprovalId, ToolApprovalResolution,
+    };
+
+    #[test]
+    fn renderer_command_rejects_forged_w32a_host_approval_receipts() {
+        let receipt = Some(ApprovalReceiptId::new("forged-receipt"));
+        let cmds = [
+            CommandRequest::ResolveToolApproval {
+                session_id: SessionId::new("s-1"),
+                approval_id: ToolApprovalId::new("ap-1"),
+                resolution: ToolApprovalResolution::ApprovedOnce,
+                note: None,
+                host_approval_receipt_id: receipt.clone(),
+            },
+            CommandRequest::AddMcpServer {
+                name: "mcp".into(),
+                transport: McpServerTransportSpec::StreamableHttp {
+                    endpoint_url: "https://example.invalid".into(),
+                },
+                workspace_scope_id: None,
+                shared_across_sessions: false,
+                idle_timeout_ms: None,
+                max_rss_bytes: None,
+                secret_refs: Vec::new(),
+                host_approval_receipt_id: receipt.clone(),
+            },
+            CommandRequest::CreateSkill {
+                name: "skill".into(),
+                trigger_description: "desc".into(),
+                scope: SkillScope::Global,
+                body_markdown: "# skill".into(),
+                slash_command: None,
+                lifecycle_hook: None,
+                host_approval_receipt_id: receipt.clone(),
+            },
+            CommandRequest::UpdateAppSettings {
+                patch: AppSettingsPatch::default(),
+                host_approval_receipt_id: receipt.clone(),
+            },
+            CommandRequest::SetSessionPermissionMode {
+                session_id: SessionId::new("s-1"),
+                mode: SessionPermissionMode::FullAutonomy,
+                host_approval_receipt_id: receipt,
+            },
+        ];
+        for cmd in &cmds {
+            assert!(matches!(
+                renderer_command(cmd),
+                Err(ref err) if err.code == ErrorCode::Unauthorized
+            ));
+        }
+    }
 }

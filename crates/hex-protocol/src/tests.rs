@@ -2566,6 +2566,7 @@ fn w3_group1_model_services_roundtrip_and_zero_plaintext_secrets() -> TestResult
                 http_status: Some(200),
                 elapsed_ms: SafeU64::from_u32(118),
                 reason: None,
+                verified_until_ms: None,
             },
         },
     })?;
@@ -4221,11 +4222,38 @@ fn w32a_legacy_json_backward_compatibility() -> TestResult {
     }"#;
     let summary: SessionSummary = from_str(legacy_summary_json)?;
     assert!(!summary.pinned);
+    assert!(!summary.archived);
     assert!(!summary.is_instant);
     assert!(!summary.has_needs_you);
     assert_eq!(summary.permission_mode, SessionPermissionMode::ControlledApproval);
     assert_eq!(summary.parent_session_id, None);
     assert_eq!(summary.avatar_hash, None);
+
+    // 1b. Legacy CreateSession omitting `is_instant` and ListSessions omitting `include_archived`
+    let legacy_create_session_json = r#"{
+        "op":"create_session",
+        "target":{"kind":"direct_bot","bot_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e02"},
+        "workspace":{"kind":"unbound"},
+        "title":null
+    }"#;
+    let create_cmd: CommandRequest = from_str(legacy_create_session_json)?;
+    match create_cmd {
+        CommandRequest::CreateSession { is_instant, .. } => assert!(!is_instant),
+        other => return Err(format!("unexpected command variant: {other:?}").into()),
+    }
+
+    let legacy_list_sessions_json = r#"{
+        "op":"list_sessions",
+        "search":null,
+        "limit":20
+    }"#;
+    let list_q: QueryRequest = from_str(legacy_list_sessions_json)?;
+    match list_q {
+        QueryRequest::ListSessions {
+            include_archived, ..
+        } => assert!(!include_archived),
+        other => return Err(format!("unexpected query variant: {other:?}").into()),
+    }
 
     // 2. Legacy ToolReceiptSummary omitting `payload`
     let legacy_receipt_json = r#"{
@@ -4378,6 +4406,18 @@ fn w32a_legacy_json_backward_compatibility() -> TestResult {
     assert!(!model.supports_vision);
     assert_eq!(model.effort_spec, EffortSpec::Unknown);
 
+    let legacy_probe_json = r#"{
+        "service_or_draft_id":"01960c1a-7b2e-7a11-8f30-4a2b3c4d5e07",
+        "reachable":true,
+        "auth_ok":true,
+        "model_listed":true,
+        "http_status":200,
+        "elapsed_ms":120,
+        "reason":null
+    }"#;
+    let probe: ServiceProbeResult = from_str(legacy_probe_json)?;
+    assert_eq!(probe.verified_until_ms, None);
+
     Ok(())
 }
 
@@ -4385,9 +4425,11 @@ fn w32a_legacy_json_backward_compatibility() -> TestResult {
 fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(MAX_MEDIA_CHUNK_BYTES, 32_768);
+    assert_eq!(MAX_BROWSER_FRAME_CHUNK_BYTES, MAX_MEDIA_CHUNK_BYTES);
     assert_eq!(MAX_AVATAR_TOTAL_BYTES, 2 * 1024 * 1024);
 
     let ts = SafeU64::new(1_765_900_000_000)?;
+    let cmd_id = CommandId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e99");
     let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e01");
     let parent_session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e00");
     let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-5a2b3c4d5e02");
@@ -4459,7 +4501,16 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         },
     })?;
 
+    // Group 1b: StagedAsset is authoritatively projected into TimelineEntryKind::UserMessage
+    let _ = roundtrip(&TimelineEntryKind::UserMessage {
+        text: "Review the attached mockup, spec, and folder".to_owned(),
+        attachments: vec![staged_img, staged_doc, staged_folder],
+        mentions: vec![bot_id.clone()],
+        reply_to: None,
+    })?;
+
     // Group 2: D35-4 ReplyTarget + routing_rationale
+    // Security & D40 contract: inbound SendMessage passes attachment_tokens only (no StagedAsset).
     for target in [
         ReplyTarget::Smart,
         ReplyTarget::All,
@@ -4472,7 +4523,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
             command: CommandRequest::SendMessage {
                 session_id: session_id.clone(),
                 text: "Review the attached mockup".to_owned(),
-                attachments: vec![staged_img.clone()],
+                attachments: Vec::new(),
                 mentions: vec![bot_id.clone()],
                 override_backend_id: None,
                 override_model_id: None,
@@ -4505,11 +4556,16 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         SessionPermissionMode::WorkspaceAuto,
         SessionPermissionMode::FullAutonomy,
     ] {
+        let needs_receipt = matches!(
+            mode,
+            SessionPermissionMode::WorkspaceAuto | SessionPermissionMode::FullAutonomy
+        );
         let _ = roundtrip(&ClientFrame::Command {
             request_id: RequestId::new("c-perm"),
             command: CommandRequest::SetSessionPermissionMode {
                 session_id: session_id.clone(),
                 mode,
+                host_approval_receipt_id: needs_receipt.then(|| receipt_id.clone()),
             },
         })?;
         let _ = roundtrip(&ServerFrame::CommandAck {
@@ -4520,6 +4576,25 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
             },
         })?;
     }
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-create-instant"),
+        command: CommandRequest::CreateSession {
+            target: SessionTarget::DirectBot {
+                bot_id: bot_id.clone(),
+            },
+            workspace: WorkspaceScope::Unbound,
+            title: Some("Quick Chat".to_owned()),
+            is_instant: true,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-list-archived"),
+        query: QueryRequest::ListSessions {
+            search: None,
+            limit: Some(50),
+            include_archived: true,
+        },
+    })?;
     let rich_summary = SessionSummary {
         session_id: session_id.clone(),
         host_id: ExecutionHostId::local(),
@@ -4534,6 +4609,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         created_at_ms: ts,
         updated_at_ms: ts,
         pinned: true,
+        archived: false,
         is_instant: false,
         has_needs_you: true,
         permission_mode: SessionPermissionMode::WorkspaceAuto,
@@ -4558,6 +4634,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
     let _ = roundtrip(&ClientFrame::Command {
         request_id: RequestId::new("c-handoff"),
         command: CommandRequest::HandoffSession {
+            command_id: cmd_id.clone(),
             session_id: session_id.clone(),
             focus_hint: Some("Carry over failing test diagnosis only".to_owned()),
         },
@@ -4764,6 +4841,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
     let _ = roundtrip(&ClientFrame::Command {
         request_id: RequestId::new("c-img-route"),
         command: CommandRequest::SetImageGenerationRoute {
+            command_id: cmd_id.clone(),
             route: Some(image_route.clone()),
         },
     })?;
@@ -4776,6 +4854,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
     let _ = roundtrip(&ClientFrame::Command {
         request_id: RequestId::new("c-gen-avatar"),
         command: CommandRequest::GenerateAvatar {
+            command_id: cmd_id,
             target: bot_target.clone(),
             prompt: Some("Minimalist geometric hexagon owl".to_owned()),
         },
@@ -4831,6 +4910,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
                 completion_sound_enabled: Some(true),
                 default_auto_compact_threshold_pct: Some(70),
             },
+            host_approval_receipt_id: Some(receipt_id.clone()),
         },
     })?;
     let _ = roundtrip(&ServerFrame::CommandAck {
@@ -4856,6 +4936,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
                 redacted_label: "keychain:docs-mcp".to_owned(),
                 credential_handle_id: Some(CredentialHandleId::new("handle-1")),
             }],
+            host_approval_receipt_id: Some(receipt_id.clone()),
         },
     })?;
     let _ = roundtrip(&ClientFrame::Command {
@@ -4870,6 +4951,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
             idle_timeout_ms: None,
             max_rss_bytes: None,
             secret_refs: Vec::new(),
+            host_approval_receipt_id: Some(receipt_id.clone()),
         },
     })?;
     let _ = roundtrip(&ServerFrame::CommandAck {
@@ -4922,6 +5004,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
                 min_autonomy: AutonomyTier::L1,
             }),
             lifecycle_hook: None,
+            host_approval_receipt_id: Some(receipt_id),
         },
     })?;
     let _ = roundtrip(&ServerFrame::CommandAck {
@@ -4970,8 +5053,9 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
             default_value: Some("medium".to_owned()),
         },
     })?;
+    let verified_until = SafeU64::new(1_765_986_400_000)?;
     let _ = roundtrip(&ServiceView {
-        id: service_id,
+        id: service_id.clone(),
         rev: SafeU64::from_u32(2),
         preset_id: Some("openai".to_owned()),
         brand_key: Some("openai".to_owned()),
@@ -4982,10 +5066,32 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         key_state: ServiceKeyState::Stored {
             fingerprint_redacted: "sk-••••91ab".to_owned(),
         },
-        test_state: ServiceTestState::Untested,
+        test_state: ServiceTestState::Verified {
+            checked_at_ms: ts,
+            latency_ms: SafeU64::from_u32(185),
+            model_id: "gpt-5.4".to_owned(),
+            verified_until_ms: verified_until,
+        },
         model_count: 2,
         is_background_utility: false,
         is_image_generation: true,
+    })?;
+    let _ = roundtrip(&ServiceProbeResult {
+        service_or_draft_id: service_id.as_str().to_owned(),
+        reachable: true,
+        auth_ok: true,
+        model_listed: Some(true),
+        http_status: Some(200),
+        elapsed_ms: SafeU64::from_u32(185),
+        reason: None,
+        verified_until_ms: Some(verified_until),
+    })?;
+    let _ = roundtrip(&ServiceChangedEvent {
+        kind: ServiceChangeKind::ImageGenerationChanged,
+        service_id,
+        rev: SafeU64::from_u32(3),
+        service: None,
+        timestamp_ms: ts,
     })?;
 
     let ts = export_typescript()?;

@@ -24,11 +24,11 @@ export const MAX_SAFE_JS_INTEGER = 9_007_199_254_740_991 as const;
 /** Default memory tombstone undo window in milliseconds (`5s`). */
 export const MEMORY_UNDO_WINDOW_MS = 5_000 as const;
 
-/** Maximum raw pixel payload bytes transferred per `BrowserFrameChunk` response (`32 KiB`). */
-export const MAX_BROWSER_FRAME_CHUNK_BYTES = 32_768 as const;
-
 /** Maximum raw media payload bytes transferred per chunked media query response (`32 KiB`). */
 export const MAX_MEDIA_CHUNK_BYTES = 32_768 as const;
+
+/** Maximum raw pixel payload bytes transferred per `BrowserFrameChunk` response (`32 KiB`). */
+export const MAX_BROWSER_FRAME_CHUNK_BYTES = MAX_MEDIA_CHUNK_BYTES;
 
 /** Maximum raw avatar image payload size accepted by host staging and `UploadAvatar` (`2 MiB`). */
 export const MAX_AVATAR_TOTAL_BYTES = 2_097_152 as const;
@@ -227,7 +227,12 @@ export function encodeClientFrame(frame: ClientFrame): string {
         assertSafeU64(frame.command.reply_to.target_seq, "reply_to.target_seq");
       }
       for (const att of frame.command.attachments) {
-        if (att.kind === "file_ref" || att.kind === "staged_asset") {
+        if (att.kind === "staged_asset") {
+          throw new Error(
+            "Inbound send_message.attachments must not contain staged_asset; pass host-minted attachment_tokens instead",
+          );
+        }
+        if (att.kind === "file_ref") {
           assertSafeU64(att.byte_len, "attachments.byte_len");
         }
       }

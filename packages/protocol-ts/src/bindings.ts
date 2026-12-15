@@ -452,7 +452,30 @@ export type CommandRequest =
  */
 { op: "bind_workspace_path"; raw_path: string } | 
 /**  Releases/cancels a host-bound workspace authorization by its derived scope identifier. */
-{ op: "unbind_workspace"; workspace_scope_id: WorkspaceScopeId } | { op: "create_session"; target: SessionTarget; workspace: WorkspaceScope; title?: string | null } | { op: "bind_workspace"; session_id: SessionId; workspace: WorkspaceScope } | { op: "switch_workspace"; session_id: SessionId; workspace: WorkspaceScope } | { op: "detach_workspace"; session_id: SessionId } | { op: "send_message"; session_id: SessionId; text: string; attachments: MessageAttachment[]; mentions: BotId[]; override_backend_id?: BackendId | null; override_model_id?: string | null; reply_to?: ReplyReference | null; attachment_tokens?: AttachmentToken[]; reply_target?: ReplyTarget | null } | { op: "cancel_turn"; session_id: SessionId; turn_id: TurnId } | { op: "switch_turn_backend"; session_id: SessionId; turn_id?: TurnId | null; bot_id: BotId; target_backend_id: BackendId; target_model_id: string; policy: MidTurnSwitchPolicy } | { op: "upsert_bot"; bot_id?: BotId | null; display_name: string; color_token: string; soul_markdown: string; fallback_chain_id: FallbackChainId; tool_permissions: ToolPermissionProfile; default_workspace_id?: WorkspaceScopeId | null; capability_overrides?: CapabilityOverride[] | null; look_around?: LookAroundConfig | null } | { op: "delete_bot"; bot_id: BotId } | { op: "update_bot_soul"; bot_id: BotId; expected_soul_rev: SafeU64; markdown: string } | { op: "polish_bot_soul"; bot_id: BotId; mode: SoulPolishMode } | { op: "upsert_group"; group_id?: GroupId | null; display_name: string; color_token: string; member_bot_ids: BotId[]; policy: GroupPolicy } | { op: "delete_group"; group_id: GroupId } | { op: "upsert_fallback_chain"; chain_id?: FallbackChainId | null; name: string; shared: boolean; slots: FallbackSlot[] } | { op: "delete_fallback_chain"; chain_id: FallbackChainId } | { op: "start_compose_draft"; request: ComposeDraftRequest } | { op: "confirm_compose_draft"; request: ConfirmDraftRequest } | 
+{ op: "unbind_workspace"; workspace_scope_id: WorkspaceScopeId } | 
+/**
+ *  Creates a new canonical session.
+ * 
+ *  Security boundary: NEVER accepts `permission_mode`; new sessions start at the safe
+ *  default (`ControlledApproval`) and any privilege escalation MUST go through
+ *  `CommandRequest::SetSessionPermissionMode` with host approval enforcement.
+ */
+{ op: "create_session"; target: SessionTarget; workspace: WorkspaceScope; title?: string | null; is_instant?: boolean } | { op: "bind_workspace"; session_id: SessionId; workspace: WorkspaceScope } | { op: "switch_workspace"; session_id: SessionId; workspace: WorkspaceScope } | { op: "detach_workspace"; session_id: SessionId } | { op: "send_message"; session_id: SessionId; text: string; 
+/**
+ *  Legacy/inline attachment references (`FileRef` / `ElementAnnotation` only).
+ * 
+ *  Security & D40 single-source-of-truth contract: inbound `SendMessage.attachments`
+ *  MUST NOT carry `MessageAttachment::StagedAsset`; staged files, images, and folders
+ *  MUST be submitted exclusively via `attachment_tokens`, which `hex-daemon` consumes,
+ *  verifies, and authoritatively projects into `TimelineEntryKind::UserMessage`.
+ */
+attachments: MessageAttachment[]; mentions: BotId[]; override_backend_id?: BackendId | null; override_model_id?: string | null; reply_to?: ReplyReference | null; 
+/**
+ *  Single-use host-minted tokens (`AttachmentPurpose::ComposerAttachment`) consumed and
+ *  verified by `hex-daemon` to authoritatively mint `MessageAttachment::StagedAsset`
+ *  entries on the committed `TimelineEntryKind::UserMessage`.
+ */
+attachment_tokens?: AttachmentToken[]; reply_target?: ReplyTarget | null } | { op: "cancel_turn"; session_id: SessionId; turn_id: TurnId } | { op: "switch_turn_backend"; session_id: SessionId; turn_id?: TurnId | null; bot_id: BotId; target_backend_id: BackendId; target_model_id: string; policy: MidTurnSwitchPolicy } | { op: "upsert_bot"; bot_id?: BotId | null; display_name: string; color_token: string; soul_markdown: string; fallback_chain_id: FallbackChainId; tool_permissions: ToolPermissionProfile; default_workspace_id?: WorkspaceScopeId | null; capability_overrides?: CapabilityOverride[] | null; look_around?: LookAroundConfig | null } | { op: "delete_bot"; bot_id: BotId } | { op: "update_bot_soul"; bot_id: BotId; expected_soul_rev: SafeU64; markdown: string } | { op: "polish_bot_soul"; bot_id: BotId; mode: SoulPolishMode } | { op: "upsert_group"; group_id?: GroupId | null; display_name: string; color_token: string; member_bot_ids: BotId[]; policy: GroupPolicy } | { op: "delete_group"; group_id: GroupId } | { op: "upsert_fallback_chain"; chain_id?: FallbackChainId | null; name: string; shared: boolean; slots: FallbackSlot[] } | { op: "delete_fallback_chain"; chain_id: FallbackChainId } | { op: "start_compose_draft"; request: ComposeDraftRequest } | { op: "confirm_compose_draft"; request: ConfirmDraftRequest } | 
 /**  Idempotently cancels an in-flight or awaiting-confirmation compose draft. */
 { op: "cancel_composer_draft"; draft_id: DraftId } | { op: "upsert_memory"; memory_id?: MemoryId | null; scope: MemoryScope; kind: MemoryKind; content: string; pinned: boolean } | { op: "set_memory_pinned"; memory_id: MemoryId; pinned: boolean } | { op: "delete_memory"; memory_id: MemoryId } | { op: "undo_delete_memory"; memory_id: MemoryId } | { op: "probe_all_backends"; include_login_shell_path: boolean } | { op: "guide_backend"; backend_id: BackendId; action: GuideAction } | { op: "bind_backend_credential"; backend_id: BackendId; credential_handle_id: CredentialHandleId; redacted_fingerprint: string } | { op: "emergency_stop_cua"; session_id?: SessionId | null } | { op: "control_cua_run"; cua_run_id: CuaRunId; action: CuaControlAction } | { op: "ack_cua_shortcut_ready"; instance_epoch: SafeU64; request_id: string; registered: boolean } | { op: "set_debug_logging"; enabled: boolean } | { op: "export_debug_bundle"; workspace_scope_id?: WorkspaceScopeId | null } | { op: "clear_debug_logs"; workspace_scope_id?: WorkspaceScopeId | null } | { op: "open_browser_session"; session_id: SessionId; viewport?: BrowserViewport | null } | { op: "close_browser_session"; session_id: SessionId } | { op: "navigate_browser"; session_id: SessionId; action: BrowserNavigationAction } | { op: "capture_browser_frame"; session_id: SessionId } | { op: "annotate_browser_element"; session_id: SessionId; frame_id: FrameId; point: ImagePoint; user_note: string } | { op: "dispatch_browser_input"; session_id: SessionId; action: BrowserInputAction } | { op: "create_managed_worktree"; workspace_scope_id: WorkspaceScopeId; branch_name: string; base_ref?: string | null; account_scope?: ScmAccountScope | null } | { op: "switch_worktree_branch"; worktree_id: WorktreeId; branch_name: string } | 
 /**
@@ -511,7 +534,15 @@ new_command_id?: CommandId | null } | { op: "prepare_service"; draft: ServiceDra
  *    `scope_id` validation, 48 KiB UTF-8 body cap, and `O_NOFOLLOW` live symlink isolation.
  *  - Hard-isolated from `TurnCheckpoint`: NEVER carries checkpoint or turn attribution fields.
  */
-{ op: "write_workspace_file"; session_id: SessionId; scope_id: WorkspaceScopeId; rel_path: string; content_utf8: string; expected_sha256?: Sha256Hex | null } | { op: "update_session_meta"; session_id: SessionId; title?: string | null; pinned?: boolean | null; archived?: boolean | null } | { op: "set_session_permission_mode"; session_id: SessionId; mode: SessionPermissionMode } | { op: "handoff_session"; session_id: SessionId; focus_hint?: string | null } | 
+{ op: "write_workspace_file"; session_id: SessionId; scope_id: WorkspaceScopeId; rel_path: string; content_utf8: string; expected_sha256?: Sha256Hex | null } | { op: "update_session_meta"; session_id: SessionId; title?: string | null; pinned?: boolean | null; archived?: boolean | null } | 
+/**
+ *  Updates a session's progressive autonomy tier.
+ * 
+ *  Security boundary (fail-closed): escalating to `SessionPermissionMode::WorkspaceAuto`
+ *  or `SessionPermissionMode::FullAutonomy` REQUIRES a host-minted `host_approval_receipt_id`.
+ *  De-escalating to `ReadOnlyPlan` or `ControlledApproval` may omit `host_approval_receipt_id`.
+ */
+{ op: "set_session_permission_mode"; session_id: SessionId; mode: SessionPermissionMode; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "handoff_session"; command_id: CommandId; session_id: SessionId; focus_hint?: string | null } | 
 /**
  *  Sole settlement command for interactive harness tool approvals (D36-3).
  * 
@@ -537,11 +568,31 @@ new_command_id?: CommandId | null } | { op: "prepare_service"; draft: ServiceDra
  *  Security & correctness boundary: image generation MUST NOT fall back to general chat
  *  models; when unset (`None`), `GenerateAvatar` MUST fail closed.
  */
-{ op: "set_image_generation_route"; route?: ModelRoute | null } | 
+{ op: "set_image_generation_route"; command_id: CommandId; route?: ModelRoute | null } | 
 /**  Generates a new avatar via the dedicated `image_generation_route` (fail-closed if unset). */
-{ op: "generate_avatar"; target: AvatarTarget; prompt?: string | null } | { op: "update_app_settings"; patch: AppSettingsPatch } | 
-/**  Registers a centrally multiplexed MCP server slot (zero plaintext secrets; bind via `secret_refs`). */
-{ op: "add_mcp_server"; name: string; transport: McpServerTransportSpec; workspace_scope_id?: WorkspaceScopeId | null; shared_across_sessions?: boolean; idle_timeout_ms?: SafeU64 | null; max_rss_bytes?: SafeU64 | null; secret_refs?: SecretRefDescriptor[] } | { op: "remove_mcp_server"; server_id: McpServerId } | { op: "create_skill"; name: string; trigger_description: string; scope: SkillScope; body_markdown: string; slash_command?: SlashCommandSummary | null; lifecycle_hook?: LifecycleHookSpecSummary | null } | { op: "dedupe_memories"; workspace_scope_id?: WorkspaceScopeId | null; bot_id?: BotId | null; dry_run?: boolean };
+{ op: "generate_avatar"; command_id: CommandId; target: AvatarTarget; prompt?: string | null } | 
+/**
+ *  Applies an incremental patch to global daemon-persisted [`AppSettings`].
+ * 
+ *  Security boundary (fail-closed): any patch that raises `default_autonomy_tier >= L2` or
+ *  disables `require_hook_sha256_verification` or `anti_poisoning_guard_enabled` REQUIRES a
+ *  host-minted `host_approval_receipt_id`. Ordinary non-security preferences may omit it.
+ */
+{ op: "update_app_settings"; patch: AppSettingsPatch; host_approval_receipt_id?: ApprovalReceiptId | null } | 
+/**
+ *  Registers a centrally multiplexed MCP server slot (zero plaintext secrets; bind via `secret_refs`).
+ * 
+ *  Security boundary (fail-closed): registering a new MCP server ALWAYS requires a host-minted
+ *  `host_approval_receipt_id`.
+ */
+{ op: "add_mcp_server"; name: string; transport: McpServerTransportSpec; workspace_scope_id?: WorkspaceScopeId | null; shared_across_sessions?: boolean; idle_timeout_ms?: SafeU64 | null; max_rss_bytes?: SafeU64 | null; secret_refs?: SecretRefDescriptor[]; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "remove_mcp_server"; server_id: McpServerId } | 
+/**
+ *  Creates a new declarative skill manifest.
+ * 
+ *  Security boundary (fail-closed): creating a skill ALWAYS requires a host-minted
+ *  `host_approval_receipt_id`.
+ */
+{ op: "create_skill"; name: string; trigger_description: string; scope: SkillScope; body_markdown: string; slash_command?: SlashCommandSummary | null; lifecycle_hook?: LifecycleHookSpecSummary | null; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "dedupe_memories"; workspace_scope_id?: WorkspaceScopeId | null; bot_id?: BotId | null; dry_run?: boolean };
 
 /**  Acknowledgements returned on the `Command` channel. */
 export type CommandResponse = { op: "workspace_bound"; scope: WorkspaceScope } | { op: "workspace_unbound"; workspace_scope_id: WorkspaceScopeId } | { op: "session_created"; session: SessionSummary } | { op: "workspace_updated"; session_id: SessionId; workspace: WorkspaceScope; seq: SafeU64 } | { op: "message_accepted"; session_id: SessionId; user_entry_seq: SafeU64; dispatched_turn_ids: TurnId[] } | { op: "turn_cancel_ack"; session_id: SessionId; turn_id: TurnId; cleanup: ProcessCleanupStatus } | { op: "turn_backend_switched"; session_id: SessionId; bot_id: BotId; new_attempt_epoch?: SafeU64 | null; applied_policy: MidTurnSwitchPolicy } | { op: "bot_saved"; bot: Bot } | { op: "bot_deleted"; bot_id: BotId } | { op: "bot_soul_updated"; bot_id: BotId; soul: Soul } | { op: "bot_soul_polished"; result: SoulPolishResult } | { op: "group_saved"; group: Group } | { op: "group_deleted"; group_id: GroupId } | { op: "fallback_chain_saved"; chain: FallbackChain } | { op: "fallback_chain_deleted"; chain_id: FallbackChainId } | { op: "compose_draft_started"; draft_id: DraftId } | { op: "compose_draft_confirmed"; created_bots: Bot[]; created_group?: Group | null; started_session?: SessionSummary | null } | { op: "composer_draft_cancelled"; draft_id: DraftId } | { op: "memory_saved"; entry: MemoryEntry } | { op: "memory_deleted"; result: DeleteMemoryResult } | { op: "memory_restored"; entry: MemoryEntry } | { op: "backends_probed"; backends: AgentBackendStatus[]; probed_at_ms: SafeU64 } | { op: "backend_guide_result"; result: GuideResult } | { op: "backend_credential_bound"; backend_id: BackendId; credential_handle_id: CredentialHandleId } | { op: "cua_emergency_stopped"; ack: CuaEmergencyStopAck } | { op: "cua_control_ack"; snapshot: CuaRunSnapshot } | { op: "cua_shortcut_acked"; instance_epoch: SafeU64; request_id: string; registered: boolean } | { op: "debug_logging_updated"; enabled: boolean } | { op: "debug_bundle_exported"; archive_path: string; bytes: SafeU64; redacted: boolean } | { op: "debug_logs_cleared"; freed_bytes: SafeU64 } | { op: "browser_session_opened"; session_id: SessionId; state: BrowserSessionLifecycleState; viewport: BrowserViewport } | { op: "browser_session_closed"; session_id: SessionId; state: BrowserSessionLifecycleState; cleanup: ProcessCleanupStatus } | { op: "browser_navigated"; session_id: SessionId; viewport: BrowserViewport; outcome_unknown: boolean } | { op: "browser_frame_captured"; frame: BrowserFrameSummary } | { op: "browser_element_annotated"; draft: BrowserAnnotationDraft } | { op: "browser_input_dispatched"; session_id: SessionId; frame_id: FrameId; dispatched: boolean; outcome_unknown: boolean } | { op: "worktree_created"; worktree: WorktreeSummary } | { op: "worktree_switched"; worktree: WorktreeSummary } | { op: "worktree_reclaimed"; worktree_id: WorktreeId; outcome: WorktreeReclaimOutcome } | { op: "scm_hook_plan_prepared"; plan: HookApprovalRequestSummary; requires_human_approval: boolean } | { op: "scm_hook_executed"; outcome: HookExecutionOutcome } | { op: "mcp_server_updated"; server: McpServerSummary } | { op: "bot_skill_binding_updated"; binding: SkillBindingSummary } | { op: "pty_session_started"; pty: PtySessionSummary } | { op: "pty_input_accepted"; pty_session_id: PtySessionId; accepted_bytes: SafeU64; lane: PtyInputLane } | { op: "pty_session_resized"; pty_session_id: PtySessionId; dimensions: PtyDimensions } | { op: "pty_session_terminated"; pty_session_id: PtySessionId; cleanup: ProcessCleanupStatus } | { op: "recovery_checkpoint_resolved"; entry: RecoveryCheckpointSummary; applied_decision: RecoveryHumanDecision } | { op: "service_prepared"; prepared: PreparedServiceDraft } | { op: "credential_enrollment_started"; challenge: CredentialEnrollmentChallenge } | { op: "service_saved"; service: ServiceView } | { op: "service_deleted"; service_id: ServiceId } | { op: "service_tested"; result: ServiceProbeResult } | { op: "background_utility_route_updated"; service_id?: ServiceId | null; model_id?: string | null } | { op: "turn_model_selected"; resolution: ResolvedModelSelection; handoff?: HandoffCapsule | null } | { op: "keep_awake_updated"; state: KeepAwakeState } | { op: "backend_update_prepared"; plan: BackendUpdatePlan } | { op: "backend_update_confirmed"; plan_id: BackendUpdatePlanId; backend_id: BackendId; started_at_ms: SafeU64 } | { op: "project_added"; project: ProjectEntry } | { op: "project_updated"; project: ProjectEntry } | { op: "project_removed"; project_id: ProjectId } | { op: "connector_auth_prepared"; plan: ConnectorAuthPlan } | { op: "connector_auth_completed"; connector: ConnectorView } | { op: "connector_disconnected"; connector_id: ConnectorId } | { op: "look_around_config_updated"; bot_id: BotId; config: LookAroundConfig } | { op: "look_around_triggered"; bot_id: BotId; run_ref_id: string; started_at_ms: SafeU64 } | { op: "look_around_suggestion_dispatched"; suggestion_id: LookAroundSuggestionId; session_id: SessionId; turn_id?: TurnId | null } | { op: "needs_you_resolved"; receipt: NeedsYouResolutionReceipt } | { op: "proposed_plan_reviewed"; plan: ProposedPlanCard } | { op: "turn_checkpoint_reverted"; session_id: SessionId; turn_id: TurnId; reverted_files: string[]; reverted_at_ms: SafeU64 } | { op: "session_context_compacted"; session_id: SessionId; before: ContextUsage; after: ContextUsage; compacted_at_ms: SafeU64 } | { op: "workspace_file_written"; result: WorkspaceFileWriteResult } | { op: "session_meta_updated"; summary: SessionSummary } | { op: "session_permission_mode_updated"; session_id: SessionId; mode: SessionPermissionMode } | { op: "session_handed_off"; summary: SessionSummary; capsule: HandoffCapsule } | { op: "tool_approval_resolved"; session_id: SessionId; approval_id: ToolApprovalId; resolution: ToolApprovalResolution; resolved_at_ms: SafeU64 } | { op: "context_policy_updated"; session_id: SessionId; auto_compact_threshold_pct?: number | null; working_budget_tokens?: SafeU64 | null } | { op: "avatar_updated"; target: AvatarTarget; avatar: AvatarSpec } | { op: "avatar_deleted"; target: AvatarTarget } | { op: "image_generation_route_updated"; route?: ModelRoute | null } | { op: "app_settings_updated"; settings: AppSettings } | { op: "mcp_server_added"; server: McpServerSummary } | { op: "mcp_server_removed"; server_id: McpServerId } | { op: "skill_created"; skill: SkillManifestSummary } | { op: "memories_deduped"; removed_count: number; merged_count: number; dry_run: boolean };
@@ -1126,7 +1177,15 @@ export type MemorySource = "manual" | "auto_distilled";
 export type MessageAttachment = { kind: "file_ref"; display_path: string; mime_type?: string | null; byte_len: SafeU64 } | { kind: "element_annotation"; annotation: ElementAnnotation } | 
 /**
  *  Lightweight content-addressed reference (`< 1 KiB`) to a host-staged image, document, or folder.
- *  Binary bytes remain on disk and are fetched on demand via `QueryRequest::ReadAttachmentPreview`.
+ * 
+ *  Security & single-source-of-truth contract (D40):
+ *  - `MessageAttachment::StagedAsset` is ONLY authoritatively generated by `hex-daemon` after
+ *    consuming and verifying `CommandRequest::SendMessage.attachment_tokens`, then persisted
+ *    into `TimelineEntryKind::UserMessage`.
+ *  - Inbound `CommandRequest::SendMessage.attachments` MUST NOT carry `StagedAsset` (it accepts
+ *    only legacy `FileRef` / `ElementAnnotation`; `hex-daemon` MUST reject any inbound
+ *    `StagedAsset` fail-closed).
+ *  - Binary bytes remain on disk and are fetched on demand via `QueryRequest::ReadAttachmentPreview`.
  */
 { kind: "staged_asset"; attachment_id: string; asset_kind: AttachmentKind; display_name: string; mime_type: string; byte_len: SafeU64; width?: number | null; height?: number | null; preview_hash?: Sha256Hex | null; folder_file_count?: number | null; folder_truncated?: boolean };
 
@@ -1392,7 +1451,7 @@ export type PtyStreamEvent = { kind: "output_chunk"; pty_session_id: PtySessionI
 { kind: "exited"; pty_session_id: PtySessionId; seq: SafeU64; exit_code?: number | null; cleanup: ProcessCleanupStatus; timestamp_ms: SafeU64 };
 
 /**  Read-only `Query` channel requests across Views 1-4. */
-export type QueryRequest = { op: "protocol_info" } | { op: "list_bound_workspaces" } | { op: "list_sessions"; search?: string | null; limit?: number | null } | { op: "load_session"; session_id: SessionId; since_seq?: SafeU64 | null; limit?: number | null } | { op: "list_bots" } | { op: "get_bot"; bot_id: BotId } | { op: "list_groups" } | { op: "get_group"; group_id: GroupId } | { op: "list_fallback_chains" } | { op: "query_memories"; scope?: MemoryScope | null; search?: string | null; include_tombstoned: boolean } | { op: "list_backends"; kind_filter?: BackendKind | null } | { op: "get_usage_report"; window: UsageWindow; dimension: UsageAttributionDimension } | { op: "export_usage_report"; window: UsageWindow; format: UsageExportFormat } | { op: "get_cua_run"; session_id: SessionId } | { op: "cua_global_snapshot" } | { op: "debug_log_status" } | { op: "get_browser_frame_summary"; session_id: SessionId } | 
+export type QueryRequest = { op: "protocol_info" } | { op: "list_bound_workspaces" } | { op: "list_sessions"; search?: string | null; limit?: number | null; include_archived?: boolean } | { op: "load_session"; session_id: SessionId; since_seq?: SafeU64 | null; limit?: number | null } | { op: "list_bots" } | { op: "get_bot"; bot_id: BotId } | { op: "list_groups" } | { op: "get_group"; group_id: GroupId } | { op: "list_fallback_chains" } | { op: "query_memories"; scope?: MemoryScope | null; search?: string | null; include_tombstoned: boolean } | { op: "list_backends"; kind_filter?: BackendKind | null } | { op: "get_usage_report"; window: UsageWindow; dimension: UsageAttributionDimension } | { op: "export_usage_report"; window: UsageWindow; format: UsageExportFormat } | { op: "get_cua_run"; session_id: SessionId } | { op: "cua_global_snapshot" } | { op: "debug_log_status" } | { op: "get_browser_frame_summary"; session_id: SessionId } | 
 /**
  *  Reads a bounded raw-byte slice (`max_bytes <= MAX_BROWSER_FRAME_CHUNK_BYTES`) of a
  *  captured in-memory browser frame for authorized host preview rendering.
@@ -1615,7 +1674,7 @@ export type SecretRefScheme = "keychain" | "one_password" | "env_var";
 export type ServerFrame = { type: "pong"; seq: number; protocol_version: number; host: ExecutionHostId; daemon_instance_epoch: SafeU64 } | { type: "query_result"; request_id: RequestId; result: QueryResponse } | { type: "command_ack"; request_id: RequestId; result: CommandResponse } | { type: "stream_event"; subscription_id: SubscriptionId; daemon_instance_epoch: SafeU64; seq: SafeU64; payload: StreamPayload } | { type: "resync_required"; subscription_id: SubscriptionId; reason: string; current_head_seq: SafeU64 } | { type: "error"; request_id?: RequestId | null; subscription_id?: SubscriptionId | null; error: ProtocolError };
 
 /**  Kind of state transition emitted on [`ServiceChangedEvent`]. */
-export type ServiceChangeKind = "created" | "updated" | "enabled_changed" | "deleted" | "tested" | "background_utility_changed";
+export type ServiceChangeKind = "created" | "updated" | "enabled_changed" | "deleted" | "tested" | "background_utility_changed" | "image_generation_changed";
 
 /**  Stream notification emitted whenever a configured model service mutates. */
 export type ServiceChangedEvent = {
@@ -1665,13 +1724,17 @@ export type ServiceProbeResult = {
 	http_status?: number | null,
 	elapsed_ms: SafeU64,
 	reason?: string | null,
+	/**  Verification freshness deadline populated when `ServiceTestMode::MinimalGeneration` succeeds. */
+	verified_until_ms?: SafeU64 | null,
 };
 
 /**  Explicit probe mode for `TestService` (`Catalog` is read-only; `MinimalGeneration` is opt-in). */
 export type ServiceTestMode = "catalog" | "minimal_generation";
 
-/**  Last observed read-only probe outcome for a model service. */
-export type ServiceTestState = { kind: "untested" } | { kind: "reachable"; checked_at_ms: SafeU64; latency_ms: SafeU64; model_count: number } | { kind: "failed"; checked_at_ms: SafeU64; code: ErrorCode; summary: string };
+/**  Last observed read-only or minimal-generation probe outcome for a model service. */
+export type ServiceTestState = { kind: "untested" } | { kind: "reachable"; checked_at_ms: SafeU64; latency_ms: SafeU64; model_count: number } | 
+/**  Confirmed via `ServiceTestMode::MinimalGeneration` (`W3-REMOTE-MINIMAL-VERIFY`). */
+{ kind: "verified"; checked_at_ms: SafeU64; latency_ms: SafeU64; model_id: string; verified_until_ms: SafeU64 } | { kind: "failed"; checked_at_ms: SafeU64; code: ErrorCode; summary: string };
 
 /**
  *  Non-authoritative read model for a configured direct model service instance.
@@ -1713,6 +1776,7 @@ export type SessionSummary = {
 	created_at_ms: SafeU64,
 	updated_at_ms: SafeU64,
 	pinned?: boolean,
+	archived?: boolean,
 	is_instant?: boolean,
 	has_needs_you?: boolean,
 	permission_mode?: SessionPermissionMode,
