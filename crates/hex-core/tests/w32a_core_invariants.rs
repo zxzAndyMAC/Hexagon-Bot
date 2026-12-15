@@ -18,18 +18,18 @@ use hex_core::{
     CachedMcpToolSchema, CapabilityOverride, CapabilityProvenance, CapabilityProvenanceSource,
     CapabilityResolver, CapabilityTarget, CircuitBreakerVerdict, CircuitHaltReason,
     CircuitWarnReason, CompactionStatus, ContextBudgetCalculator, ContextBudgetError,
-    ContextSegments, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, DEFAULT_MAX_GROUP_HOPS,
-    DEFAULT_MAX_PING_PONG_CYCLES, DEFAULT_MAX_TOOL_STEPS_PER_TURN, DeterministicIdGen,
-    EffortCapability, ExecutionCircuitBreaker, GlobalCapabilityEntry, Group, GroupId,
-    GroupLoopGuard, GroupPolicy, LoopBreakReason, LoopGuardDecision,
-    MAX_AUTO_COMPACT_THRESHOLD_PCT, MICRO_USD_PER_USD, MIN_AUTO_COMPACT_THRESHOLD_PCT,
-    MemberVersion, ModelDescriptor, ReplyRouteDecision, ReplyRouteSource, ReplyTarget,
-    ReplyUnroutedReason, Revision, RoutingMode, SessionPermissionMode, SessionPermissionPolicy,
-    SpendGuardDecision, SpendGuardError, SpendGuardScope, SpendLedgerSnapshot, SpendLimitBand,
-    SpendPolicy, TimestampMs, ToolPermissionVerdict, ToolRiskClass, ToolStepDecision,
-    ToolStepGuard, UserWave, estimate_mcp_token_budget, evaluate_tool_risk, resolve_effective_mode,
-    resolve_model_context_window, validate_ai_route_decision,
+    ContextSegments, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, DEFAULT_MAX_BOT_HOPS,
+    DEFAULT_MAX_GROUP_HOPS, DEFAULT_MAX_PING_PONG_CYCLES, DeterministicIdGen, EffortCapability,
+    ExecutionCircuitBreaker, GlobalCapabilityEntry, Group, GroupId, GroupLoopGuard, GroupPolicy,
+    LoopBreakReason, LoopGuardDecision, MAX_AUTO_COMPACT_THRESHOLD_PCT, MICRO_USD_PER_USD,
+    MIN_AUTO_COMPACT_THRESHOLD_PCT, MemberVersion, ModelDescriptor, ReplyRouteDecision,
+    ReplyRouteSource, ReplyTarget, ReplyUnroutedReason, Revision, RoutingMode,
+    SessionPermissionMode, SessionPermissionPolicy, SpendGuardDecision, SpendGuardError,
+    SpendGuardScope, SpendLedgerSnapshot, SpendLimitBand, SpendPolicy, TimestampMs,
+    ToolPermissionVerdict, ToolRiskClass, ToolStepDecision, ToolStepGuard, UserWave,
+    estimate_mcp_token_budget, resolve_model_context_window, validate_ai_route_decision,
 };
+use hex_core::spend_guard::SpendLimitScope;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed};
 
@@ -284,25 +284,118 @@ fn d35_4_smart_routing_priority_and_deterministic_fallback() -> Result<(), Box<d
         }
     );
 
-    // 5. Stale AI after membership change -> graceful deterministic fallback (never dropped!).
+    // 5. Departed LeadBot with stale AI fails closed with LeadBotNotMember (matches route_user_message).
     let _ = group.remove_member(bots[2])?;
     let wave_v2 = UserWave::start(&group, &mut id_gen);
-    let fallback = wave_v2.route_with_reply_target(&group, ReplyTarget::Smart, &[], Some(&ai_good), 2);
     assert_eq!(
-        fallback,
+        wave_v2.route_with_reply_target(&group, ReplyTarget::Smart, &[], Some(&ai_good), 2),
+        ReplyRouteDecision::Unrouted(ReplyUnroutedReason::LeadBotNotMember)
+    );
+
+    // 6. SmartRoute with stale AI gracefully falls back to primary active member (never dropped!).
+    let mut smart_group = Group::new(
+        GroupId::generate(&mut id_gen),
+        "SmartRoute Squad",
+        bots.clone(),
+        GroupPolicy::default(),
+    );
+    let stale_ai = AiRouteDecisionInput {
+        member_version: smart_group.member_version,
+        selected_bot_ids: vec![bots[1]],
+        rationale: "stale".to_owned(),
+        handoff_order: vec![bots[1]],
+    };
+    let _ = smart_group.remove_member(bots[2])?;
+    let smart_wave = UserWave::start(&smart_group, &mut id_gen);
+    assert_eq!(
+        smart_wave.route_with_reply_target(&smart_group, ReplyTarget::Smart, &[], Some(&stale_ai), 2),
         ReplyRouteDecision::Dispatch {
             recipients: vec![bots[0]],
-            member_version: group.member_version,
+            member_version: smart_group.member_version,
             source: ReplyRouteSource::DeterministicFallback,
             rationale: None,
             handoff_order: Vec::new(),
             ai_fallback_reason: Some(AiRouteValidationError::MemberVersionMismatch {
-                expected: group.member_version,
-                claimed: ai_good.member_version,
+                expected: smart_group.member_version,
+                claimed: stale_ai.member_version,
             }),
         }
     );
     Ok(())
+}
+
+#[test]
+fn d35_4_mention_only_enforced_under_smart_while_all_and_single_bot_override() {
+    let (mut id_gen, bots) = make_bots(44, 3);
+    let outsider = BotId::generate(&mut id_gen);
+    let group = Group::new(
+        GroupId::generate(&mut id_gen),
+        "MentionOnly Squad",
+        bots.clone(),
+        GroupPolicy {
+            routing_mode: RoutingMode::MentionOnly,
+            max_bot_hops: 3,
+        },
+    );
+    let wave = UserWave::start(&group, &mut id_gen);
+    let valid_ai = AiRouteDecisionInput {
+        member_version: group.member_version,
+        selected_bot_ids: vec![bots[0], bots[1]],
+        rationale: "AI suggests two bots".to_owned(),
+        handoff_order: vec![bots[0], bots[1]],
+    };
+
+    // MentionOnly + ReplyTarget::Smart + empty mentions => Unrouted(NoMention) BOTH with & without AI.
+    assert_eq!(
+        wave.route_with_reply_target(&group, ReplyTarget::Smart, &[], Some(&valid_ai), 2),
+        ReplyRouteDecision::Unrouted(ReplyUnroutedReason::NoMention)
+    );
+    assert_eq!(
+        wave.route_with_reply_target(&group, ReplyTarget::Smart, &[], None, 2),
+        ReplyRouteDecision::Unrouted(ReplyUnroutedReason::NoMention)
+    );
+
+    // Explicit @mention under MentionOnly + Smart still dispatches.
+    assert_eq!(
+        wave.route_with_reply_target(&group, ReplyTarget::Smart, &[bots[1]], None, 2),
+        ReplyRouteDecision::Dispatch {
+            recipients: vec![bots[1]],
+            member_version: group.member_version,
+            source: ReplyRouteSource::ExplicitMention,
+            rationale: None,
+            handoff_order: Vec::new(),
+            ai_fallback_reason: None,
+        }
+    );
+
+    // Explicit user overrides: ReplyTarget::All and ReplyTarget::SingleBot(active_id) override MentionOnly.
+    assert_eq!(
+        wave.route_with_reply_target(&group, ReplyTarget::All, &[], None, 2),
+        ReplyRouteDecision::Dispatch {
+            recipients: bots.clone(),
+            member_version: group.member_version,
+            source: ReplyRouteSource::BroadcastAll,
+            rationale: None,
+            handoff_order: Vec::new(),
+            ai_fallback_reason: None,
+        }
+    );
+    assert_eq!(
+        wave.route_with_reply_target(&group, ReplyTarget::SingleBot(bots[2]), &[], None, 2),
+        ReplyRouteDecision::Dispatch {
+            recipients: vec![bots[2]],
+            member_version: group.member_version,
+            source: ReplyRouteSource::SingleTarget,
+            rationale: None,
+            handoff_order: Vec::new(),
+            ai_fallback_reason: None,
+        }
+    );
+    // SingleBot(outsider) still fails closed.
+    assert_eq!(
+        wave.route_with_reply_target(&group, ReplyTarget::SingleBot(outsider), &[], None, 2),
+        ReplyRouteDecision::Unrouted(ReplyUnroutedReason::TargetBotNotMember(outsider))
+    );
 }
 
 proptest! {
@@ -421,14 +514,18 @@ fn d35_5_bijection_and_complete_4x5_permission_matrix_plus_hook_override() {
         (SessionPermissionMode::FullAutonomy, ToolRiskClass::DestructiveMutation, ToolPermissionVerdict::RequireHumanApproval),
     ];
 
+    let unrestricted_policy = SessionPermissionPolicy::new(AutonomyLevel::L3, None);
     for (mode, risk, expected) in expected_matrix {
-        assert_eq!(SessionPermissionPolicy::evaluate_tool_risk(mode, risk, false), expected);
         assert_eq!(mode.evaluate_tool_risk(risk, false), expected);
-        assert_eq!(evaluate_tool_risk(mode, risk, false), expected);
+        assert_eq!(unrestricted_policy.evaluate(mode, risk, false), expected);
 
         // Push/Setup hook ALWAYS requires human approval, even under FullAutonomy!
         assert_eq!(
-            SessionPermissionPolicy::evaluate_tool_risk(mode, risk, true),
+            mode.evaluate_tool_risk(risk, true),
+            ToolPermissionVerdict::RequireHumanApproval
+        );
+        assert_eq!(
+            unrestricted_policy.evaluate(mode, risk, true),
             ToolPermissionVerdict::RequireHumanApproval
         );
     }
@@ -460,23 +557,20 @@ proptest! {
         global_ceiling in autonomy_level_strategy(),
         chain in prop::collection::vec(permission_mode_strategy(), 1..=12),
     ) {
+        let mut policy = SessionPermissionPolicy::new(global_ceiling, None);
         let mut parent: Option<AutonomyLevel> = None;
         for requested in chain {
-            let effective = resolve_effective_mode(requested, global_ceiling, parent);
+            let effective = requested.resolve_effective(global_ceiling, parent);
             let effective_level = effective.to_autonomy_level();
-            prop_assert_eq!(
-                effective,
-                SessionPermissionPolicy::resolve_effective_mode(requested, global_ceiling, parent)
-            );
-            prop_assert_eq!(
-                effective,
-                requested.resolve_effective(global_ceiling, parent)
-            );
+            prop_assert_eq!(effective, policy.effective_mode(requested));
             prop_assert!(effective_level <= requested.to_autonomy_level());
             prop_assert!(effective_level <= global_ceiling);
             if let Some(parent_level) = parent {
                 prop_assert!(effective_level <= parent_level);
             }
+            policy = policy.child_policy(requested);
+            prop_assert_eq!(policy.global_d2_ceiling(), global_ceiling);
+            prop_assert_eq!(policy.parent_effective(), Some(effective_level));
             parent = Some(effective_level);
         }
     }
@@ -756,6 +850,47 @@ fn d41_spend_policy_exact_boundaries_and_overflow_fail_closed()
             next_monthly_micro_usd: 11,
         }
     );
+
+    // Monthly-only SoftWarn asserts exact scopes == [SpendLimitScope::Monthly].
+    assert_eq!(
+        policy.evaluate(SpendLedgerSnapshot {
+            daily_spent_micro_usd: 2 * MICRO_USD_PER_USD,
+            monthly_spent_micro_usd: 80 * MICRO_USD_PER_USD,
+            pending_estimated_micro_usd: MICRO_USD_PER_USD,
+        }),
+        SpendGuardDecision::SoftWarn {
+            scopes: vec![SpendLimitScope::Monthly],
+            daily_ratio_bps: Some(3_000),
+            monthly_ratio_bps: Some(8_100),
+        }
+    );
+
+    // Unlimited-daily + monthly-only HardStopNeedsHuman (both cap breach and u64::MAX overflow).
+    let monthly_only_policy = SpendPolicy::unlimited().with_monthly(monthly);
+    assert_eq!(
+        monthly_only_policy.evaluate(SpendLedgerSnapshot {
+            daily_spent_micro_usd: 500 * MICRO_USD_PER_USD,
+            monthly_spent_micro_usd: 100 * MICRO_USD_PER_USD,
+            pending_estimated_micro_usd: 0,
+        }),
+        SpendGuardDecision::HardStopNeedsHuman {
+            scopes: vec![SpendLimitScope::Monthly],
+            next_daily_micro_usd: 500 * MICRO_USD_PER_USD,
+            next_monthly_micro_usd: 100 * MICRO_USD_PER_USD,
+        }
+    );
+    assert_eq!(
+        monthly_only_policy.evaluate(SpendLedgerSnapshot {
+            daily_spent_micro_usd: 50,
+            monthly_spent_micro_usd: u64::MAX,
+            pending_estimated_micro_usd: 1,
+        }),
+        SpendGuardDecision::HardStopNeedsHuman {
+            scopes: vec![SpendLimitScope::Monthly],
+            next_daily_micro_usd: 51,
+            next_monthly_micro_usd: u64::MAX,
+        }
+    );
     Ok(())
 }
 
@@ -779,9 +914,9 @@ fn d41_tool_step_guard_enforces_32_step_ceiling_without_overincrement()
     );
 
     let mut guard = ToolStepGuard::default();
-    assert_eq!(guard.max_steps(), DEFAULT_MAX_TOOL_STEPS_PER_TURN);
+    assert_eq!(guard.max_steps(), 32);
     let mut saw_soft_warn = false;
-    for step in 1..=DEFAULT_MAX_TOOL_STEPS_PER_TURN {
+    for step in 1..=32u32 {
         match guard.try_advance_step() {
             ToolStepDecision::Allow { steps_executed, .. } => {
                 assert_eq!(steps_executed, step);
@@ -796,23 +931,24 @@ fn d41_tool_step_guard_enforces_32_step_ceiling_without_overincrement()
         }
     }
     assert!(saw_soft_warn);
-    assert_eq!(guard.steps_executed(), DEFAULT_MAX_TOOL_STEPS_PER_TURN);
+    assert_eq!(guard.steps_executed(), 32);
 
     // 33rd step hard-stops and does NOT increment steps_executed further.
     assert_eq!(
         guard.try_advance_step(),
         ToolStepDecision::HardStopNeedsHuman {
-            steps_executed: DEFAULT_MAX_TOOL_STEPS_PER_TURN,
-            max_steps: DEFAULT_MAX_TOOL_STEPS_PER_TURN,
+            steps_executed: 32,
+            max_steps: 32,
         }
     );
-    assert_eq!(guard.steps_executed(), DEFAULT_MAX_TOOL_STEPS_PER_TURN);
+    assert_eq!(guard.steps_executed(), 32);
     Ok(())
 }
 
 #[test]
-fn d41_group_loop_guard_detects_self_trigger_ping_pong_and_hop_limit()
+fn d41_group_loop_guard_detects_self_trigger_consecutive_ping_pong_and_hop_limit()
 -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(DEFAULT_MAX_GROUP_HOPS, DEFAULT_MAX_BOT_HOPS);
     assert_eq!(
         GroupLoopGuard::new(0, 1),
         Err(SpendGuardError::ZeroMaxGroupHops)
@@ -826,38 +962,55 @@ fn d41_group_loop_guard_detects_self_trigger_ping_pong_and_hop_limit()
     let (a, b, c, d, e) = (bots[0], bots[1], bots[2], bots[3], bots[4]);
 
     // Default: max_hops = 3, max_ping_pong_cycles = 1.
-    let mut ping_pong_guard = GroupLoopGuard::default();
-    assert_eq!(ping_pong_guard.max_hops(), DEFAULT_MAX_GROUP_HOPS);
+    let mut default_guard = GroupLoopGuard::default();
+    assert_eq!(default_guard.max_hops(), 3);
     assert_eq!(
-        ping_pong_guard.max_ping_pong_cycles(),
+        default_guard.max_ping_pong_cycles(),
         DEFAULT_MAX_PING_PONG_CYCLES
     );
 
     // Self-trigger breaks immediately without mutating hops_used.
     assert_eq!(
-        ping_pong_guard.record_handoff(a, a),
+        default_guard.record_handoff(a, a),
         LoopGuardDecision::BreakToNeedsYou(LoopBreakReason::SelfTrigger { bot_id: a })
     );
-    assert_eq!(ping_pong_guard.hops_used(), 0);
+    assert_eq!(default_guard.hops_used(), 0);
 
-    // A -> B succeeds, B -> A breaks with PingPongDetected.
+    // Non-consecutive A -> B -> C -> D -> B -> A MUST be allowed under GroupLoopGuard::new(5, 1)!
+    let mut non_consec = GroupLoopGuard::new(5, 1)?;
+    let non_consec_edges = [(a, b), (b, c), (c, d), (d, b), (b, a)];
+    for (idx, (src, dst)) in non_consec_edges.into_iter().enumerate() {
+        let expected_used = u8::try_from(idx + 1)?;
+        assert_eq!(
+            non_consec.record_handoff(src, dst),
+            LoopGuardDecision::Allow {
+                hops_used: expected_used,
+                hops_remaining: 5 - expected_used,
+            }
+        );
+    }
+    assert_eq!(non_consec.hops_used(), 5);
+
+    // Consecutive A -> B -> A under GroupLoopGuard::new(5, 1) breaks with PingPongDetected
+    // and leaves hops_used at 1 (rejected hop does NOT increment counter).
+    let mut ping_pong_guard = GroupLoopGuard::new(5, 1)?;
     assert_eq!(
         ping_pong_guard.record_handoff(a, b),
         LoopGuardDecision::Allow {
             hops_used: 1,
-            hops_remaining: 2,
+            hops_remaining: 4,
         }
     );
-    let (canon_a, canon_b) = if a <= b { (a, b) } else { (b, a) };
     assert_eq!(
         ping_pong_guard.record_handoff(b, a),
         LoopGuardDecision::BreakToNeedsYou(LoopBreakReason::PingPongDetected {
-            bot_a: canon_a,
-            bot_b: canon_b,
+            bot_a: b,
+            bot_b: a,
             cycles: 1,
         })
     );
     assert_eq!(ping_pong_guard.hops_used(), 1);
+    assert_eq!(ping_pong_guard.recent_edges(), &[(a, b)]);
 
     // Acyclic chain hits HopLimitExceeded on the 4th hop.
     let mut chain_guard = GroupLoopGuard::default();
@@ -890,19 +1043,39 @@ fn d41_group_loop_guard_detects_self_trigger_ping_pong_and_hop_limit()
         })
     );
 
-    // Configurable max_ping_pong_cycles = 2 tolerates 1 cycle and halts on the 2nd.
+    // GroupLoopGuard::new(6, 2) allows A -> B -> A -> B (3 hops) and breaks on the 2nd full
+    // back-and-forth (A -> B -> A -> B -> A) without incrementing hops_used.
     let mut two_cycle_guard = GroupLoopGuard::new(6, 2)?;
-    assert!(matches!(two_cycle_guard.record_handoff(a, b), LoopGuardDecision::Allow { hops_used: 1, .. }));
-    assert!(matches!(two_cycle_guard.record_handoff(b, a), LoopGuardDecision::Allow { hops_used: 2, .. }));
-    assert!(matches!(two_cycle_guard.record_handoff(a, b), LoopGuardDecision::Allow { hops_used: 3, .. }));
+    assert_eq!(
+        two_cycle_guard.record_handoff(a, b),
+        LoopGuardDecision::Allow {
+            hops_used: 1,
+            hops_remaining: 5,
+        }
+    );
+    assert_eq!(
+        two_cycle_guard.record_handoff(b, a),
+        LoopGuardDecision::Allow {
+            hops_used: 2,
+            hops_remaining: 4,
+        }
+    );
+    assert_eq!(
+        two_cycle_guard.record_handoff(a, b),
+        LoopGuardDecision::Allow {
+            hops_used: 3,
+            hops_remaining: 3,
+        }
+    );
     assert_eq!(
         two_cycle_guard.record_handoff(b, a),
         LoopGuardDecision::BreakToNeedsYou(LoopBreakReason::PingPongDetected {
-            bot_a: canon_a,
-            bot_b: canon_b,
+            bot_a: b,
+            bot_b: a,
             cycles: 2,
         })
     );
+    assert_eq!(two_cycle_guard.hops_used(), 3);
     Ok(())
 }
 
@@ -997,18 +1170,76 @@ fn d41_execution_circuit_breaker_facade_is_atomic_on_halt_and_aggregates_soft_wa
     Ok(())
 }
 
+fn spend_decision_rank(decision: &SpendGuardDecision) -> u8 {
+    match decision {
+        SpendGuardDecision::Allow => 0,
+        SpendGuardDecision::SoftWarn { .. } => 1,
+        SpendGuardDecision::HardStopNeedsHuman { .. } => 2,
+    }
+}
+
+fn spend_regime_strategy() -> impl Strategy<Value = (u64, u64, u64, u64, u64, u64, u64)> {
+    // Stratify across all 4 regimes: Allow, SoftWarn, HardStopNeedsHuman, and u64::MAX overflow.
+    prop_oneof![
+        // Regime 0: Allow (strictly below soft_warn in both scopes)
+        (
+            100u64..=5_000_000,
+            100u64..=5_000_000,
+            100u64..=50_000_000,
+            100u64..=50_000_000,
+            0u64..=40,
+            0u64..=40,
+            0u64..=40,
+        )
+            .prop_map(|(ds, de, ms, me, d_sp, m_sp, pend)| (ds, de, ms, me, d_sp, m_sp, pend)),
+        // Regime 1: SoftWarn (at or above soft_warn, strictly below hard_stop)
+        (
+            100u64..=5_000_000,
+            100u64..=5_000_000,
+            100u64..=50_000_000,
+            100u64..=50_000_000,
+            0u64..=50,
+            0u64..=40,
+        )
+            .prop_map(|(ds, de, ms, me, d_off, pend)| {
+                let daily_spent = ds.saturating_add(d_off % de.saturating_sub(1).max(1));
+                let capped_pend = pend.min(ds.saturating_add(de).saturating_sub(1).saturating_sub(daily_spent));
+                (ds, de, ms, me, daily_spent, ms / 2, capped_pend)
+            }),
+        // Regime 2: HardStopNeedsHuman (at or above hard_stop without u64 overflow)
+        (
+            100u64..=5_000_000,
+            1u64..=5_000_000,
+            100u64..=50_000_000,
+            1u64..=50_000_000,
+            0u64..=5_000_000,
+            0u64..=5_000_000,
+        )
+            .prop_map(|(ds, de, ms, me, over, pend)| {
+                (ds, de, ms, me, ds.saturating_add(de).saturating_add(over), ms, pend)
+            }),
+        // Regime 3: u64::MAX overflow boundary
+        (
+            100u64..=5_000_000,
+            1u64..=5_000_000,
+            100u64..=50_000_000,
+            1u64..=50_000_000,
+            0u64..=100,
+            1u64..=200,
+        )
+            .prop_map(|(ds, de, ms, me, slack, pend)| {
+                (ds, de, ms, me, u64::MAX - slack, u64::MAX - slack / 2, pend.saturating_add(slack))
+            }),
+    ]
+}
+
 proptest! {
     #![proptest_config(fixed_config(4))]
 
     #[test]
     fn prop_d41_spend_policy_monotonic_hard_stop_and_overflow_safety(
-        daily_soft in 0u64..=5_000_000,
-        daily_extra in 1u64..=5_000_000,
-        monthly_soft in 0u64..=50_000_000,
-        monthly_extra in 1u64..=50_000_000,
-        daily_spent in any::<u64>(),
-        monthly_spent in any::<u64>(),
-        pending in any::<u64>(),
+        (daily_soft, daily_extra, monthly_soft, monthly_extra, daily_spent, monthly_spent, pending)
+            in spend_regime_strategy(),
     ) {
         let daily_hard = daily_soft.saturating_add(daily_extra);
         let monthly_hard = monthly_soft.saturating_add(monthly_extra);
@@ -1016,14 +1247,24 @@ proptest! {
             Some(SpendLimitBand::new(daily_soft, daily_hard).map_err(|e| TestCaseError::fail(e.to_string()))?),
             Some(SpendLimitBand::new(monthly_soft, monthly_hard).map_err(|e| TestCaseError::fail(e.to_string()))?),
         );
+        let base_snapshot = SpendLedgerSnapshot {
+            daily_spent_micro_usd: daily_spent,
+            monthly_spent_micro_usd: monthly_spent,
+            pending_estimated_micro_usd: 0,
+        };
         let snapshot = SpendLedgerSnapshot {
             daily_spent_micro_usd: daily_spent,
             monthly_spent_micro_usd: monthly_spent,
             pending_estimated_micro_usd: pending,
         };
+        let base_decision = policy.evaluate(base_snapshot);
+        let decision = policy.evaluate(snapshot);
+
+        // Monotonicity: adding pending cost never weakens the verdict.
+        prop_assert!(spend_decision_rank(&base_decision) <= spend_decision_rank(&decision));
+
         let next_daily = u128::from(daily_spent) + u128::from(pending);
         let next_monthly = u128::from(monthly_spent) + u128::from(pending);
-        let decision = policy.evaluate(snapshot);
 
         let must_hard_stop = next_daily > u128::from(u64::MAX)
             || next_monthly > u128::from(u64::MAX)
@@ -1042,34 +1283,75 @@ proptest! {
     }
 
     #[test]
-    fn prop_d41_group_loop_guard_never_exceeds_max_hops_or_allows_self_trigger(
+    fn prop_d41_group_loop_guard_matches_consecutive_alternating_oracle(
         max_hops in 1u8..=8,
         max_cycles in 1u8..=3,
-        edges in prop::collection::vec((0usize..5, 0usize..5), 1..=20),
+        edges in prop::collection::vec((0usize..5, 0usize..5), 1..=24),
     ) {
         let (_, bots) = make_bots(202, 5);
         let mut guard = GroupLoopGuard::new(max_hops, max_cycles)
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let mut oracle_edges: Vec<(BotId, BotId)> = Vec::new();
+        let mut oracle_hops: u8 = 0;
 
         for (from_idx, to_idx) in edges {
             let from_bot = bots[from_idx];
             let to_bot = bots[to_idx];
-            let prev_hops = guard.hops_used();
             let decision = guard.record_handoff(from_bot, to_bot);
-            match decision {
-                LoopGuardDecision::Allow { hops_used, hops_remaining } => {
-                    prop_assert_ne!(from_bot, to_bot);
-                    prop_assert_eq!(hops_used, prev_hops + 1);
-                    prop_assert!(hops_used <= max_hops);
-                    prop_assert_eq!(hops_remaining, max_hops - hops_used);
-                }
-                LoopGuardDecision::BreakToNeedsYou(reason) => {
-                    prop_assert_eq!(guard.hops_used(), prev_hops);
-                    if from_bot == to_bot {
-                        prop_assert_eq!(reason, LoopBreakReason::SelfTrigger { bot_id: from_bot });
+
+            if from_bot == to_bot {
+                prop_assert_eq!(
+                    decision,
+                    LoopGuardDecision::BreakToNeedsYou(LoopBreakReason::SelfTrigger {
+                        bot_id: from_bot,
+                    })
+                );
+            } else if oracle_hops >= max_hops {
+                prop_assert_eq!(
+                    decision,
+                    LoopGuardDecision::BreakToNeedsYou(LoopBreakReason::HopLimitExceeded {
+                        hops_used: oracle_hops,
+                        max_hops,
+                    })
+                );
+            } else {
+                let mut matched_tail = 0usize;
+                for (step, &(src, dst)) in oracle_edges.iter().rev().enumerate() {
+                    let expected = if step % 2 == 0 {
+                        (to_bot, from_bot)
+                    } else {
+                        (from_bot, to_bot)
+                    };
+                    if (src, dst) == expected {
+                        matched_tail += 1;
+                    } else {
+                        break;
                     }
                 }
+                let cycles = u8::try_from(matched_tail.div_ceil(2)).unwrap_or(u8::MAX);
+                if cycles >= max_cycles {
+                    prop_assert_eq!(
+                        decision,
+                        LoopGuardDecision::BreakToNeedsYou(LoopBreakReason::PingPongDetected {
+                            bot_a: from_bot,
+                            bot_b: to_bot,
+                            cycles,
+                        })
+                    );
+                } else {
+                    oracle_edges.push((from_bot, to_bot));
+                    oracle_hops += 1;
+                    prop_assert_eq!(
+                        decision,
+                        LoopGuardDecision::Allow {
+                            hops_used: oracle_hops,
+                            hops_remaining: max_hops - oracle_hops,
+                        }
+                    );
+                }
             }
+            prop_assert_eq!(guard.hops_used(), oracle_hops);
+            prop_assert_eq!(guard.recent_edges(), oracle_edges.as_slice());
         }
     }
 }

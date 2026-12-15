@@ -18,9 +18,9 @@ use crate::id::BotId;
 pub const MICRO_USD_PER_USD: u64 = 1_000_000;
 /// Default maximum tool invocations allowed within a single agent turn.
 pub const DEFAULT_MAX_TOOL_STEPS_PER_TURN: u32 = 32;
-/// Default maximum inter-bot handoff hops allowed per user wave.
-pub const DEFAULT_MAX_GROUP_HOPS: u8 = 3;
-/// Default maximum completed back-and-forth ping-pong cycles (`A -> B -> A`) before halting.
+/// Default maximum inter-bot handoff hops allowed per user wave (single source of truth in `group`).
+pub const DEFAULT_MAX_GROUP_HOPS: u8 = crate::group::DEFAULT_MAX_BOT_HOPS;
+/// Default maximum completed consecutive back-and-forth ping-pong cycles (`A -> B -> A`) before halting.
 pub const DEFAULT_MAX_PING_PONG_CYCLES: u8 = 1;
 
 /// Configuration validation errors for D41-P0 circuit breakers.
@@ -346,21 +346,25 @@ impl GroupLoopGuard {
             });
         }
 
-        let (mut same_dir, mut opposite_dir) = (1usize, 0usize);
-        for &(src, dst) in &self.recent_edges {
-            if src == from_bot && dst == to_bot {
-                same_dir += 1;
-            } else if src == to_bot && dst == from_bot {
-                opposite_dir += 1;
+        let mut matched_tail: usize = 0;
+        for (step, &(src, dst)) in self.recent_edges.iter().rev().enumerate() {
+            let expected = if step % 2 == 0 {
+                (to_bot, from_bot)
+            } else {
+                (from_bot, to_bot)
+            };
+            if (src, dst) == expected {
+                matched_tail += 1;
+            } else {
+                break;
             }
         }
-        let cycles = u8::try_from(same_dir.min(opposite_dir)).unwrap_or(u8::MAX);
+        let consecutive_edges = matched_tail + 1;
+        let cycles = u8::try_from(consecutive_edges / 2).unwrap_or(u8::MAX);
         if cycles >= self.max_ping_pong_cycles {
-            let (bot_a, bot_b) =
-                if from_bot <= to_bot { (from_bot, to_bot) } else { (to_bot, from_bot) };
             return LoopGuardDecision::BreakToNeedsYou(LoopBreakReason::PingPongDetected {
-                bot_a,
-                bot_b,
+                bot_a: from_bot,
+                bot_b: to_bot,
                 cycles,
             });
         }

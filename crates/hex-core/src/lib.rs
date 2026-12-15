@@ -190,7 +190,7 @@ pub use autonomy_hooks::{
     HumanApprovalPair, HumanApprovalRequest, HumanApprovalVerifier, HumanApprovalVerifyCtx,
     HumanOnlyPrincipal, HumanPrincipal, McpPrincipal, PushHookApproval, PushHookGate,
     SessionPermissionMode, SessionPermissionPolicy, ToolPermissionVerdict, ToolRiskClass,
-    TrustSuggestion, evaluate_tool_risk, resolve_effective_mode,
+    TrustSuggestion,
 };
 pub use context_budget::{
     AutoCompactThresholdPct, CompactionStatus, ContextBudgetCalculator, ContextBudgetError,

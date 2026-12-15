@@ -345,7 +345,9 @@ pub enum ReplyUnroutedReason {
     GroupMismatch,
     EmptyGroup,
     TargetBotNotMember(BotId),
+    NoMention,
     MentionedBotsNotMembers,
+    LeadBotNotMember,
 }
 
 /// Provenance of recipients chosen by [`UserWave::route_with_reply_target`].
@@ -534,8 +536,19 @@ impl UserWave {
         }
     }
 
-    /// Pure [`ReplyTarget`]-aware router supporting `All`, strict `SingleBot`, and AI-validated
-    /// `Smart` routing with deterministic fallback (D35-4; additive alongside [`Self::route_user_message`]).
+    /// Pure [`ReplyTarget`]-aware router (D35-4; additive alongside [`Self::route_user_message`]).
+    ///
+    /// Override vs policy semantics:
+    /// - [`ReplyTarget::All`] and [`ReplyTarget::SingleBot`] are explicit user overrides (still
+    ///   strictly gated by `group.id`, `group.member_version`, and active membership).
+    /// - [`ReplyTarget::Smart`] honors `group.policy.routing_mode`:
+    ///   - Explicit `@BotId` mentions take priority (all-invalid mentions fail closed per `P06`).
+    ///   - With no explicit mentions, [`RoutingMode::MentionOnly`] ALWAYS returns
+    ///     `Unrouted(ReplyUnroutedReason::NoMention)` (even when an AI decision is supplied).
+    ///   - [`RoutingMode::LeadBot`] uses a validated AI decision when supplied, else falls back
+    ///     to the active lead bot (or fails closed with `LeadBotNotMember` if departed).
+    ///   - [`RoutingMode::SmartRoute`] uses a validated AI decision when supplied, else falls back
+    ///     deterministically to the primary active member.
     #[must_use]
     pub fn route_with_reply_target(
         &self,
@@ -594,18 +607,27 @@ impl UserWave {
                     };
                 }
 
+                if matches!(group.policy.routing_mode, RoutingMode::MentionOnly) {
+                    return ReplyRouteDecision::Unrouted(ReplyUnroutedReason::NoMention);
+                }
+
                 let mut ai_fallback_reason = None;
                 if let Some(ai) = ai_decision {
                     match group.validate_ai_route_decision(ai, max_active_bots) {
-                        Ok(validated) => {
-                            let rationale = (!validated.rationale().is_empty())
-                                .then(|| validated.rationale().to_owned());
+                        Ok(ValidatedAiRouteDecision {
+                            member_version,
+                            selected_bot_ids,
+                            rationale,
+                            handoff_order,
+                            ..
+                        }) => {
+                            let rationale = (!rationale.is_empty()).then_some(rationale);
                             return ReplyRouteDecision::Dispatch {
-                                recipients: validated.selected_bot_ids().to_vec(),
-                                member_version: validated.member_version(),
+                                recipients: selected_bot_ids,
+                                member_version,
                                 source: ReplyRouteSource::AiSmartRoute,
                                 rationale,
-                                handoff_order: validated.handoff_order().to_vec(),
+                                handoff_order,
                                 ai_fallback_reason: None,
                             };
                         }
@@ -615,24 +637,42 @@ impl UserWave {
                     }
                 }
 
-                let fallback_bot = match group.policy.routing_mode {
-                    RoutingMode::LeadBot(lead_id) if group.is_member(lead_id) => Some(lead_id),
-                    _ => group
-                        .default_primary_bot
-                        .filter(|&id| group.is_member(id))
-                        .or_else(|| group.members().first().copied()),
-                };
-
-                match fallback_bot {
-                    Some(bot_id) => ReplyRouteDecision::Dispatch {
-                        recipients: vec![bot_id],
-                        member_version: group.member_version,
-                        source: ReplyRouteSource::DeterministicFallback,
-                        rationale: None,
-                        handoff_order: Vec::new(),
-                        ai_fallback_reason,
-                    },
-                    None => ReplyRouteDecision::Unrouted(ReplyUnroutedReason::EmptyGroup),
+                match group.policy.routing_mode {
+                    RoutingMode::MentionOnly => {
+                        ReplyRouteDecision::Unrouted(ReplyUnroutedReason::NoMention)
+                    }
+                    RoutingMode::LeadBot(lead_id) => {
+                        if !group.is_member(lead_id) {
+                            return ReplyRouteDecision::Unrouted(
+                                ReplyUnroutedReason::LeadBotNotMember,
+                            );
+                        }
+                        ReplyRouteDecision::Dispatch {
+                            recipients: vec![lead_id],
+                            member_version: group.member_version,
+                            source: ReplyRouteSource::DeterministicFallback,
+                            rationale: None,
+                            handoff_order: Vec::new(),
+                            ai_fallback_reason,
+                        }
+                    }
+                    RoutingMode::SmartRoute => {
+                        let fallback_bot = group
+                            .default_primary_bot
+                            .filter(|&id| group.is_member(id))
+                            .or_else(|| group.members().first().copied());
+                        match fallback_bot {
+                            Some(bot_id) => ReplyRouteDecision::Dispatch {
+                                recipients: vec![bot_id],
+                                member_version: group.member_version,
+                                source: ReplyRouteSource::DeterministicFallback,
+                                rationale: None,
+                                handoff_order: Vec::new(),
+                                ai_fallback_reason,
+                            },
+                            None => ReplyRouteDecision::Unrouted(ReplyUnroutedReason::EmptyGroup),
+                        }
+                    }
                 }
             }
         }
