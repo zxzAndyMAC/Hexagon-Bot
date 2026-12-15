@@ -32,21 +32,21 @@ export function CuaStopAckStrip({
     switch (ack.outcome) {
       case 'draining':
         return (
-          <Badge variant="warn" loading data-cua-stop-outcome="draining">
+          <Badge variant="neutral" loading data-cua-stop-outcome="draining">
             {t('cua.outcomeDraining')}
           </Badge>
         )
       case 'stopped':
         return (
-          <Badge variant="ok" data-cua-stop-outcome="stopped">
+          <Badge variant="neutral" data-cua-stop-outcome="stopped">
             <Dot tone="on" />
             {t('cua.outcomeStopped')}
           </Badge>
         )
       case 'quarantined':
         return (
-          <Badge variant="flag" data-cua-stop-outcome="quarantined">
-            <Icon name="shield" size={12} />
+          <Badge variant="neutral" data-cua-stop-outcome="quarantined">
+            <Dot tone="warn" />
             {t('cua.outcomeQuarantined')}
           </Badge>
         )
@@ -61,13 +61,11 @@ export function CuaStopAckStrip({
   })()
 
   const containerTone =
-    ack.outcome === 'quarantined'
-      ? 'bg-orange-tint text-orange-ink'
+    ack.outcome === 'quarantined' || ack.outcome === 'draining'
+      ? 'border-l-2 border-l-[var(--orange)] bg-inset text-ink-2 ring-1 ring-line-soft'
       : ack.outcome === 'rejected'
         ? 'bg-red-tint text-red-ink'
-        : ack.outcome === 'draining'
-          ? 'bg-orange-tint text-orange-ink'
-          : 'bg-inset text-ink-2'
+        : 'bg-inset text-ink-2'
 
   return (
     <div

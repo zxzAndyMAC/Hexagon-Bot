@@ -138,7 +138,7 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
             {phase?.kind === 'staged_verified' && (
               <Button
                 size="xs"
-                variant="primary"
+                variant="ink"
                 data-upgrade-apply-btn
                 onClick={() => void refreshUpgradeStatus()}
               >

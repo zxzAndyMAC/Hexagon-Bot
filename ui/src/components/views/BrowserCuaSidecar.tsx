@@ -88,18 +88,18 @@ const DEMO_PREVIEW_ELEMENTS: DemoPreviewElement[] = [
 function lifecycleBadgeMeta(
   state: BrowserSessionLifecycleState,
   t: (k: string) => string,
-): { variant: 'ok' | 'info' | 'warn' | 'err' | 'neutral'; label: string } {
+): { dot: 'on' | 'info' | 'warn' | 'err' | 'off'; label: string } {
   switch (state) {
     case 'ready':
-      return { variant: 'ok', label: t('browser.stateReady') }
+      return { dot: 'on', label: t('browser.stateReady') }
     case 'opening':
-      return { variant: 'info', label: t('browser.stateOpening') }
+      return { dot: 'info', label: t('browser.stateOpening') }
     case 'closing':
-      return { variant: 'warn', label: t('browser.stateClosing') }
+      return { dot: 'warn', label: t('browser.stateClosing') }
     case 'quarantined_cleanup_unconfirmed':
-      return { variant: 'err', label: t('browser.stateQuarantined') }
+      return { dot: 'err', label: t('browser.stateQuarantined') }
     case 'closed':
-      return { variant: 'neutral', label: t('browser.stateClosed') }
+      return { dot: 'off', label: t('browser.stateClosed') }
   }
 }
 
@@ -564,21 +564,19 @@ export function BrowserCuaSidecar() {
                 size={13}
                 className="text-ink-2"
               />
-              <Badge
-                variant={
-                  cuaSnapshot.state === 'running_background'
-                    ? 'info'
-                    : cuaSnapshot.state === 'paused_for_decision'
-                      ? 'warn'
-                      : cuaSnapshot.state === 'human_takeover'
-                        ? 'flag'
+              <Badge variant="neutral" data-sidecar-cua-state={cuaSnapshot.state}>
+                <Dot
+                  tone={
+                    cuaSnapshot.state === 'running_background' || cuaSnapshot.state === 'human_takeover'
+                      ? 'info'
+                      : cuaSnapshot.state === 'paused_for_decision'
+                        ? 'warn'
                         : cuaSnapshot.state === 'aborted'
                           ? 'err'
-                          : 'ok'
-                }
-                data-sidecar-cua-state={cuaSnapshot.state}
-              >
-                {cuaSnapshot.state === 'running_background' && <Dot tone="info" pulse />}
+                          : 'on'
+                  }
+                  pulse={cuaSnapshot.state === 'running_background' || cuaSnapshot.state === 'human_takeover'}
+                />
                 {cuaSnapshot.state === 'running_background'
                   ? t('cua.stateRunning')
                   : cuaSnapshot.state === 'paused_for_decision'
@@ -703,7 +701,8 @@ export function BrowserCuaSidecar() {
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2">
               <span className="flex items-center gap-1.5">
                 <Icon name="web" size={14} className="text-ink-3" />
-                <Badge variant={lifecycleMeta.variant} data-browser-lifecycle={browserLifecycle}>
+                <Badge variant="neutral" data-browser-lifecycle={browserLifecycle}>
+                  <Dot tone={lifecycleMeta.dot} />
                   {lifecycleMeta.label}
                 </Badge>
                 {browserFrame && isReady && (
@@ -717,7 +716,12 @@ export function BrowserCuaSidecar() {
                 )}
               </span>
               <div className="flex items-center gap-1.5">
-                {annotateMode && isReady && <Badge variant="info">{t('browser.annotateActive')}</Badge>}
+                {annotateMode && isReady && (
+                  <Badge variant="neutral">
+                    <Dot tone="info" />
+                    {t('browser.annotateActive')}
+                  </Badge>
+                )}
                 {isReady ? (
                   <Button
                     size="xs"
@@ -993,7 +997,10 @@ export function BrowserCuaSidecar() {
                       className="mt-2 flex flex-col gap-2.5 rounded-[var(--r-card)] border border-line-strong bg-surface p-3 shadow-[var(--shadow-overlay)]"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <Badge variant="warn">{t('chat.untrustedBadge')}</Badge>
+                        <Badge variant="neutral">
+                          <Dot tone="warn" />
+                          {t('chat.untrustedBadge')}
+                        </Badge>
                         <span className="truncate font-mono text-[11.5px] text-ink-2">
                           {pendingDraft?.annotation.css_selector ?? selectedEl?.cssSelector}
                         </span>
@@ -1124,7 +1131,8 @@ export function BrowserCuaSidecar() {
                           className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
                         >
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <Badge variant={(req.status ?? 0) >= 400 || req.failed_error ? 'err' : 'ok'}>
+                            <Badge variant="neutral">
+                              <Dot tone={(req.status ?? 0) >= 400 || req.failed_error ? 'err' : 'on'} />
                               {req.status ?? 'ERR'}
                             </Badge>
                             <span className="text-ink">{req.method}</span>

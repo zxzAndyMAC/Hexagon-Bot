@@ -56,10 +56,7 @@ export function PtyDrawer() {
           <Icon name="terminal" size={14} className="shrink-0 text-ink-2" />
           <span className="text-[12.5px] font-semibold text-ink">{t('pty.title')}</span>
           {ptySession && (
-            <Badge
-              variant={isRunning ? 'ok' : ptySession.state === 'terminated' ? 'neutral' : 'warn'}
-              data-pty-state={ptySession.state}
-            >
+            <Badge variant="neutral" data-pty-state={ptySession.state}>
               <Dot tone={isRunning ? 'on' : 'off'} pulse={isRunning} />
               {isRunning
                 ? t('pty.running')
@@ -80,9 +77,10 @@ export function PtyDrawer() {
           {!isTerminated && latestOsc && latestOsc.phase === 'command_completed' && (
             latestOsc.exit_code != null ? (
               <Badge
-                variant={latestOsc.exit_code === 0 ? 'ok' : 'err'}
+                variant={latestOsc.exit_code === 0 ? 'neutral' : 'err'}
                 data-pty-exit-badge={latestOsc.exit_code}
               >
+                {latestOsc.exit_code === 0 && <Dot tone="on" />}
                 {latestOsc.exit_code === 0
                   ? t('pty.oscExitOk', { code: latestOsc.exit_code })
                   : t('pty.oscExitErr', { code: latestOsc.exit_code })}

@@ -14,6 +14,7 @@ import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
 import {
   Dialog,
@@ -49,18 +50,18 @@ function formatReclaimNotice(outcome: WorktreeReclaimOutcome, t: (k: string, opt
 function checkStatusMeta(
   status: CheckRunStatus,
   t: (k: string) => string,
-): { variant: 'ok' | 'info' | 'warn' | 'neutral'; label: string } {
+): { dot: 'on' | 'info' | 'warn' | 'off'; label: string } {
   switch (status) {
     case 'completed':
-      return { variant: 'ok', label: t('git.githubCheckCompleted') }
+      return { dot: 'on', label: t('git.githubCheckCompleted') }
     case 'in_progress':
-      return { variant: 'info', label: t('git.githubCheckInProgress') }
+      return { dot: 'info', label: t('git.githubCheckInProgress') }
     case 'queued':
-      return { variant: 'warn', label: t('git.githubCheckQueued') }
+      return { dot: 'warn', label: t('git.githubCheckQueued') }
     case 'cancelled':
-      return { variant: 'neutral', label: t('git.githubCheckCancelled') }
+      return { dot: 'off', label: t('git.githubCheckCancelled') }
     case 'superseded':
-      return { variant: 'neutral', label: t('git.githubCheckSuperseded') }
+      return { dot: 'off', label: t('git.githubCheckSuperseded') }
   }
 }
 
@@ -321,7 +322,8 @@ export function WorktreeGitHubPanel({
                       <span className="truncate font-mono text-[12px] font-medium text-ink">
                         {wt.branch_name}
                       </span>
-                      <Badge variant={isPrimary ? 'neutral' : 'info'}>
+                      <Badge variant="neutral">
+                        <Dot tone={isPrimary ? 'off' : 'info'} />
                         {isPrimary ? t('git.worktreePrimary') : t('git.worktreeManaged')}
                       </Badge>
                     </div>
@@ -440,7 +442,8 @@ export function WorktreeGitHubPanel({
                     </div>
                   )}
                 </div>
-                <Badge variant={pr.draft ? 'neutral' : 'ok'}>
+                <Badge variant="neutral">
+                  <Dot tone={pr.draft ? 'off' : 'on'} />
                   {pr.draft ? t('git.githubPrDraft') : t('git.githubPrOpen')}
                 </Badge>
               </div>
@@ -451,7 +454,8 @@ export function WorktreeGitHubPanel({
                 {githubSummary.check_runs.map((chk) => {
                   const meta = checkStatusMeta(chk.status, t)
                   return (
-                    <Badge key={chk.run_id} variant={meta.variant} data-github-check={chk.check_name}>
+                    <Badge key={chk.run_id} variant="neutral" data-github-check={chk.check_name}>
+                      <Dot tone={meta.dot} />
                       {chk.check_name} · {meta.label}
                     </Badge>
                   )
