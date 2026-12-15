@@ -1074,6 +1074,12 @@
     "noAuthoritativeSamples": "暂无实时配额窗口上报。",
     "noSamplesYet": "等待实时配额遥测",
     "viewDashboard": "查看用量与配额",
+    "localSpendWarnTitle": "每日消费护栏预警",
+    "localSpendWarnDesc": "本地轮次消费已触及每日软预警阈值。",
+    "localSpendReserved": "进行中预占",
+    "localSpendSettled": "当日已结算",
+    "localSpendUnknown": "每日消费提醒",
+    "localSpendResetAt": "重置时间 {{time}}",
     "trust": {
       "authoritative": "实时",
       "local_ledger": "本地账本",

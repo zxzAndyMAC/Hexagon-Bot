@@ -1074,6 +1074,12 @@
     "noAuthoritativeSamples": "Aucune fenêtre de quota reçue.",
     "noSamplesYet": "En attente de télémétrie",
     "viewDashboard": "Voir usage et quotas",
+    "localSpendWarnTitle": "Avertissement de plafond quotidien",
+    "localSpendWarnDesc": "Les dépenses locales de tours ont atteint votre seuil quotidien d'alerte.",
+    "localSpendReserved": "Réservation en cours",
+    "localSpendSettled": "Dépenses quotidiennes réglées",
+    "localSpendUnknown": "Alerte de dépense quotidienne",
+    "localSpendResetAt": "Réinitialisation {{time}}",
     "trust": {
       "authoritative": "Réel",
       "local_ledger": "Journal local",

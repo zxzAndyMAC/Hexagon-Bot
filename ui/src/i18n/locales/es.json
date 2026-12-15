@@ -1074,6 +1074,12 @@
     "noAuthoritativeSamples": "Sin ventanas de cuota reportadas aún.",
     "noSamplesYet": "Esperando telemetría de cuota",
     "viewDashboard": "Ver uso y cuotas",
+    "localSpendWarnTitle": "Aviso de límite de gasto diario",
+    "localSpendWarnDesc": "El gasto local de turnos alcanzó el umbral diario de aviso.",
+    "localSpendReserved": "Reserva en curso",
+    "localSpendSettled": "Gasto diario liquidado",
+    "localSpendUnknown": "Alerta de gasto diario",
+    "localSpendResetAt": "Se restablece {{time}}",
     "trust": {
       "authoritative": "Real",
       "local_ledger": "Registro local",

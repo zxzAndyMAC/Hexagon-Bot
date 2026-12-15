@@ -1074,6 +1074,12 @@
     "noAuthoritativeSamples": "尚無即時配額視窗回報。",
     "noSamplesYet": "等待即時配額遙測",
     "viewDashboard": "檢視用量與配額",
+    "localSpendWarnTitle": "每日消費護欄預警",
+    "localSpendWarnDesc": "本機輪次消費已觸及每日軟預警閾值。",
+    "localSpendReserved": "進行中預佔",
+    "localSpendSettled": "當日已結算",
+    "localSpendUnknown": "每日消費提醒",
+    "localSpendResetAt": "重設時間 {{time}}",
     "trust": {
       "authoritative": "即時",
       "local_ledger": "本機帳本",

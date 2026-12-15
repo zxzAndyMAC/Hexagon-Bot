@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import { Check, Coffee, Globe, Languages, MoreHorizontal } from 'lucide-react'
+import { Check, Coffee, Globe, Languages, MoreHorizontal, ShieldAlert } from 'lucide-react'
 import type { KeepAwakeMode } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { bindingFor } from '@/keymap'
@@ -12,8 +12,15 @@ import { iconKeyForBackend } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { IconButton } from '@/components/ui/icon-button'
+import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { ShortcutKbd } from '@/components/ui/kbd'
+import {
+  classifyLocalSpendStage,
+  formatQuotaResetUtc,
+  localSpendStageLabelKey,
+  partitionQuotaWindows,
+} from '@/lib/quotaWindows'
 import { computeUpwardPopoverStyle } from './popoverPosition'
 
 type FooterMenuKind = 'quota' | 'awake' | 'quick' | null
@@ -95,6 +102,10 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const awakeMode: KeepAwakeMode = keepAwakeState?.mode ?? 'auto_while_active'
   const awakeActive = Boolean(keepAwakeState?.active_assertion || awakeMode === 'always_on')
   const quotaBarTone = (pct: number) => (pct <= 10 ? 'bg-red' : pct <= 20 ? 'bg-orange' : 'bg-ink/70')
+  const { vendorWindows, globalSpendWarn } = partitionQuotaWindows(quotaWindows)
+  const globalSpendStage = globalSpendWarn ? classifyLocalSpendStage(globalSpendWarn.window_id) : null
+  const globalSpendReset =
+    globalSpendWarn?.reset_at_ms != null ? formatQuotaResetUtc(globalSpendWarn.reset_at_ms) : ''
 
   const cycleTheme = () => {
     const order = ['light', 'dark', 'system'] as const
@@ -139,7 +150,10 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
             className="hx-focus flex h-7 min-w-0 flex-1 cursor-pointer items-center justify-between gap-1.5 rounded-[var(--r-sm)] bg-inset px-2 text-left text-[11px] ring-1 ring-line-soft transition-colors hover:bg-hover"
           >
             <span className="truncate font-mono font-medium text-ink tabular-nums">{tokPerSec}</span>
-            <span className="size-1.5 shrink-0 rounded-full bg-ink-3" />
+            <span
+              data-slot="usage-micro-card-dot"
+              className={`size-1.5 shrink-0 rounded-full ${globalSpendWarn ? 'bg-orange' : 'bg-ink-3'}`}
+            />
           </button>
         )}
 
@@ -223,7 +237,33 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
                 {t('quota.viewDashboard')} →
               </button>
             </div>
-            {quotaWindows.length === 0 ? (
+            {globalSpendWarn && globalSpendStage && (
+              <div
+                data-slot="global-spend-soft-warn"
+                data-spend-stage={globalSpendStage}
+                className="mb-2 rounded-[var(--r-sm)] bg-orange-tint p-2.5 text-orange-ink ring-1 ring-line-soft"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-semibold">
+                    <ShieldAlert className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{t('quota.localSpendWarnTitle')}</span>
+                  </span>
+                  <Badge variant="warn" className="shrink-0">
+                    {t(localSpendStageLabelKey(globalSpendStage))}
+                  </Badge>
+                </div>
+                <p className="mt-1 text-[11px] leading-snug text-ink-2">{t('quota.localSpendWarnDesc')}</p>
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-ink-2">
+                  <span>{t('quota.trust.local_ledger')}</span>
+                  {globalSpendReset && (
+                    <span className="font-mono tabular-nums">
+                      {t('quota.localSpendResetAt', { time: globalSpendReset })}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+            {vendorWindows.length === 0 ? (
               <div
                 data-quota-empty-honest
                 className="rounded-[var(--r-sm)] bg-inset px-3 py-3 text-[11.5px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
@@ -232,7 +272,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
               </div>
             ) : (
               <div className="flex flex-col gap-2">
-                {quotaWindows.map((w) => {
+                {vendorWindows.map((w) => {
                   const pct = w.remaining_bps != null ? Math.round(w.remaining_bps / 100) : null
                   const backend = backends.find((b) => b.backend_id === w.backend_id)
                   return (

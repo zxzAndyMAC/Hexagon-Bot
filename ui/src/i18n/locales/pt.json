@@ -1074,6 +1074,12 @@
     "noAuthoritativeSamples": "Nenhuma janela de cota relatada ainda.",
     "noSamplesYet": "Aguardando telemetria de cota",
     "viewDashboard": "Ver uso e cotas",
+    "localSpendWarnTitle": "Aviso de limite diário de gastos",
+    "localSpendWarnDesc": "O gasto local de turnos atingiu o limite diário de aviso.",
+    "localSpendReserved": "Reserva em andamento",
+    "localSpendSettled": "Gasto diário consolidado",
+    "localSpendUnknown": "Alerta de gasto diário",
+    "localSpendResetAt": "Reinicia em {{time}}",
     "trust": {
       "authoritative": "Real",
       "local_ledger": "Registro local",

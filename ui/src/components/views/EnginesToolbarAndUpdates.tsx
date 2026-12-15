@@ -3,7 +3,7 @@
 // Honors `plan.runnable === false` by displaying manual instructions instead of an unrunnable Confirm button.
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowUpCircle, Copy, LayoutGrid, List, RefreshCw, Search, Terminal } from 'lucide-react'
+import { ArrowUpCircle, Copy, LayoutGrid, List, RefreshCw, Search, ShieldAlert, Terminal } from 'lucide-react'
 import type { AgentBackendStatus, BackendId } from '@hexagon/protocol-ts'
 import { useAppStore, type EnginesFilterKey, type EnginesSubTab, type EnginesViewMode } from '@/store'
 import { toastOk } from '@/toast'
@@ -12,6 +12,12 @@ import { iconKeyForBackend } from '@/providerIcons'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
+import {
+  classifyLocalSpendStage,
+  formatQuotaResetUtc,
+  localSpendStageLabelKey,
+  partitionQuotaWindows,
+} from '@/lib/quotaWindows'
 
 export function EnginesToolbarAndUpdates({
   backends,
@@ -43,6 +49,10 @@ export function EnginesToolbarAndUpdates({
   const readyCount = backends.filter((b) => b.ui_status.primary === 'ready').length
   const actionNeededCount = backends.filter((b) => b.ui_status.primary !== 'ready').length
   const availableUpdates = backendUpdates.filter((u) => u.status === 'update_available')
+  const { vendorWindows, globalSpendWarn } = partitionQuotaWindows(quotaWindows)
+  const globalSpendStage = globalSpendWarn ? classifyLocalSpendStage(globalSpendWarn.window_id) : null
+  const globalSpendReset =
+    globalSpendWarn?.reset_at_ms != null ? formatQuotaResetUtc(globalSpendWarn.reset_at_ms) : ''
 
   const handleCheckUpdates = async () => {
     setCheckingUpdates(true)
@@ -104,7 +114,7 @@ export function EnginesToolbarAndUpdates({
         >
           <span className="text-[11px] text-ink-3">{t('engines.kpiQuotaWindows')}</span>
           <span className="font-mono text-[18px] font-semibold text-ink tabular-nums">
-            {quotaWindows.length}
+            {vendorWindows.length}
           </span>
         </button>
 
@@ -120,6 +130,34 @@ export function EnginesToolbarAndUpdates({
           </span>
         </button>
       </div>
+
+      {globalSpendWarn && globalSpendStage && (
+        <div
+          role="status"
+          data-slot="engines-global-spend-soft-warn"
+          data-spend-stage={globalSpendStage}
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-card)] bg-orange-tint px-3 py-2 text-[12px] text-orange-ink ring-1 ring-line-soft"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <ShieldAlert className="size-4 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold">{t('quota.localSpendWarnTitle')}</span>
+                <Badge variant="warn">{t(localSpendStageLabelKey(globalSpendStage))}</Badge>
+              </div>
+              <p className="text-[11.5px] text-ink-2">{t('quota.localSpendWarnDesc')}</p>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2 text-[11px] text-ink-2">
+            <span>{t('quota.trust.local_ledger')}</span>
+            {globalSpendReset && (
+              <span className="font-mono tabular-nums">
+                {t('quota.localSpendResetAt', { time: globalSpendReset })}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Sub-tab Switcher + Search + Filter Pills + Grid/List Density Toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2">

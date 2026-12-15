@@ -1074,6 +1074,12 @@
     "noAuthoritativeSamples": "No live quota windows reported yet.",
     "noSamplesYet": "Awaiting live quota telemetry",
     "viewDashboard": "Open Usage & Quotas",
+    "localSpendWarnTitle": "Daily spend guardrail warning",
+    "localSpendWarnDesc": "Local turn spend has reached your daily soft warning threshold.",
+    "localSpendReserved": "In-flight reservation",
+    "localSpendSettled": "Settled daily spend",
+    "localSpendUnknown": "Daily spend alert",
+    "localSpendResetAt": "Resets {{time}}",
     "trust": {
       "authoritative": "Live",
       "local_ledger": "Local Ledger",

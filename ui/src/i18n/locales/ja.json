@@ -1074,6 +1074,12 @@
     "noAuthoritativeSamples": "クォータ窓のサンプルはまだありません。",
     "noSamplesYet": "クォータ計測待機中",
     "viewDashboard": "使用量・クォータを開く",
+    "localSpendWarnTitle": "日次支出ガードレール警告",
+    "localSpendWarnDesc": "ローカルのターン支出が1日の警告しきい値に達しました。",
+    "localSpendReserved": "実行中予約",
+    "localSpendSettled": "確定済み日次支出",
+    "localSpendUnknown": "日次支出アラート",
+    "localSpendResetAt": "リセット {{time}}",
     "trust": {
       "authoritative": "実測",
       "local_ledger": "ローカル記録",
