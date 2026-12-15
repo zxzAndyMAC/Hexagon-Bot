@@ -1,4 +1,5 @@
 // P0-6 ChatMessageItem & LiveTurnMessageItem (D33 two-column 32px avatar rail + group surface card + D30-5 bottom-right actions).
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type {
   Bot,
@@ -16,6 +17,7 @@ import { MarkdownBody } from '@/components/MarkdownBody'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { PixelGrid, Shimmer } from '@/components/ui/spinner'
 import { MessageContextMenu } from './ChatContextMenus'
@@ -47,9 +49,12 @@ export interface ChatMessageItemProps {
   backendDisplayName: (backendId: string) => string
   forcedExpandedCalls: Record<string, boolean>
   highlightedCallId: string | null
+  isHighlighted?: boolean
   resolvingToolApprovalId: string | null
   onReply: (seq: number, author: string, selectedText?: string | null, fallbackText?: string) => void
   onRetry?: (prompt: string) => void
+  onEditAndRegenerate?: (seq: number, newText: string) => Promise<unknown>
+  onForkFromHere?: (seq: number) => Promise<unknown>
   onOpenFile?: (path: string, line?: number) => void
   onResolveApproval?: (args: {
     sessionId: SessionId
@@ -74,46 +79,114 @@ export function ChatMessageItem({
   backendDisplayName,
   forcedExpandedCalls,
   highlightedCallId,
+  isHighlighted = false,
   resolvingToolApprovalId,
   onReply,
   onRetry,
+  onEditAndRegenerate,
+  onForkFromHere,
   onOpenFile,
   onResolveApproval,
 }: ChatMessageItemProps) {
   const { t } = useTranslation()
+  const [editing, setEditing] = useState(false)
+  const [editDraft, setEditDraft] = useState('')
+  const [submittingEdit, setSubmittingEdit] = useState(false)
   const k = entry.kind
   const botName = (id: BotId) => bots.find((b) => b.bot_id === id)?.display_name ?? id
   const timestamp = formatMessageTime(entry.timestamp_ms)
+  const highlightRing = isHighlighted
+    ? 'rounded-[var(--r-card)] bg-hover/60 ring-1 ring-line-strong transition-colors'
+    : ''
 
   if (k.kind === 'user_message') {
     const triggerReply = (selectedText?: string | null) =>
       onReply(entry.seq, t('common.you'), selectedText, k.text)
+    const openInlineEdit = () => {
+      if (liveTurnActive || !onEditAndRegenerate) return
+      setEditDraft(k.text)
+      setEditing(true)
+    }
+    const submitInlineEdit = async () => {
+      if (!onEditAndRegenerate || !editDraft.trim()) return
+      setSubmittingEdit(true)
+      try {
+        await onEditAndRegenerate(entry.seq, editDraft.trim())
+        setEditing(false)
+      } finally {
+        setSubmittingEdit(false)
+      }
+    }
     return (
       <div
+        data-entry-seq={entry.seq}
         data-entry-kind="user_message"
+        data-search-highlighted={isHighlighted ? 'true' : undefined}
         data-turn-spacing={spacingKind}
-        className={`hx-enter-subtle group/msg relative flex flex-col items-end gap-1 ${spacingClass}`}
+        className={`hx-enter-subtle group/msg relative flex flex-col items-end gap-1 ${spacingClass} ${highlightRing}`}
       >
         <div className="flex max-w-[82%] flex-col items-end gap-1.5">
-          <MessageContextMenu
-            messageKey={`user-${entry.seq}`}
-            body={k.text}
-            onQuickReply={triggerReply}
-            className="min-w-0 rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink"
-          >
-            {k.reply_to && (
-              <div
-                data-slot="quoted-reply"
-                className="mb-1.5 rounded-[var(--r-xs)] border-l-2 border-l-[var(--accent)] bg-inset/70 px-2 py-1 text-[11.5px] text-ink-2"
-              >
-                <div className="font-medium text-ink">{k.reply_to.author_display}</div>
-                <div className="truncate text-ink-3">{k.reply_to.excerpt}</div>
+          {editing ? (
+            <div
+              data-slot="inline-edit-regenerate"
+              className="flex w-full min-w-[280px] flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3 ring-1 ring-line-strong"
+            >
+              <textarea
+                autoFocus
+                rows={3}
+                data-edit-regen-textarea
+                value={editDraft}
+                onChange={(e) => setEditDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setEditing(false)
+                }}
+                aria-label={t('chat.editAndRegenerate')}
+                className="w-full resize-y rounded-[var(--r-xs)] bg-inset p-2 text-[13.5px] leading-relaxed text-ink ring-1 ring-line outline-none focus:ring-[var(--accent)]"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-ink-3">{t('chat.editBranchHint')}</span>
+                <div className="flex items-center gap-1.5">
+                  <Button size="xs" variant="ghost" onClick={() => setEditing(false)}>
+                    {t('common.cancel')}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ink"
+                    loading={submittingEdit}
+                    disabled={!editDraft.trim()}
+                    data-edit-regen-submit
+                    onClick={() => void submitInlineEdit()}
+                  >
+                    {t('chat.editAndRegenerateSubmit')}
+                  </Button>
+                </div>
               </div>
-            )}
-            <div className="hx-md-user">
-              <MarkdownBody preserveLineBreaks>{k.text}</MarkdownBody>
             </div>
-          </MessageContextMenu>
+          ) : (
+            <MessageContextMenu
+              messageKey={`user-${entry.seq}`}
+              body={k.text}
+              onQuickReply={triggerReply}
+              onEditAndRegenerate={onEditAndRegenerate ? openInlineEdit : undefined}
+              editDisabled={liveTurnActive}
+              onForkFromHere={onForkFromHere ? () => void onForkFromHere(entry.seq) : undefined}
+              forkDisabled={liveTurnActive}
+              className="min-w-0 rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink"
+            >
+              {k.reply_to && (
+                <div
+                  data-slot="quoted-reply"
+                  className="mb-1.5 rounded-[var(--r-xs)] border-l-2 border-l-[var(--accent)] bg-inset/70 px-2 py-1 text-[11.5px] text-ink-2"
+                >
+                  <div className="font-medium text-ink">{k.reply_to.author_display}</div>
+                  <div className="truncate text-ink-3">{k.reply_to.excerpt}</div>
+                </div>
+              )}
+              <div className="hx-md-user">
+                <MarkdownBody preserveLineBreaks>{k.text}</MarkdownBody>
+              </div>
+            </MessageContextMenu>
+          )}
 
           {k.attachments.length > 0 && (
             <div className="flex flex-col items-end gap-1.5">
@@ -123,13 +196,19 @@ export function ChatMessageItem({
             </div>
           )}
 
-          <MessageActionBar
-            text={k.text}
-            timestampLabel={timestamp}
-            onReply={() => triggerReply()}
-            onRetry={onRetry ? () => onRetry(k.text) : undefined}
-            retryDisabled={liveTurnActive}
-          />
+          {!editing && (
+            <MessageActionBar
+              text={k.text}
+              timestampLabel={timestamp}
+              onReply={() => triggerReply()}
+              onEdit={onEditAndRegenerate ? openInlineEdit : undefined}
+              editDisabled={liveTurnActive}
+              onFork={onForkFromHere ? () => void onForkFromHere(entry.seq) : undefined}
+              forkDisabled={liveTurnActive}
+              onRetry={onRetry ? () => onRetry(k.text) : undefined}
+              retryDisabled={liveTurnActive}
+            />
+          )}
         </div>
       </div>
     )
@@ -138,7 +217,7 @@ export function ChatMessageItem({
   if (k.kind === 'switchover_notice') {
     const targetBackendId = k.trace.to_backend_id ?? k.trace.from_backend_id
     return (
-      <div className={spacingClass} data-turn-spacing={spacingKind}>
+      <div className={`${spacingClass} ${highlightRing}`} data-entry-seq={entry.seq} data-turn-spacing={spacingKind}>
         <SwitchoverBanner
           trace={k.trace}
           botLabel={botName(k.trace.bot_id)}
@@ -154,7 +233,11 @@ export function ChatMessageItem({
         ? t('chat.workspaceDetach')
         : `${t('chat.workspaceBindApply')}: ${readableWorkspaceName(k.current, t('chat.workspaceBoundLabel'))}`
     return (
-      <div className={`sysrow justify-center text-[11.5px] text-ink-3 ${spacingClass}`} data-turn-spacing={spacingKind}>
+      <div
+        data-entry-seq={entry.seq}
+        className={`sysrow justify-center text-[11.5px] text-ink-3 ${spacingClass} ${highlightRing}`}
+        data-turn-spacing={spacingKind}
+      >
         <Icon name="folder" size={12} />
         <span>{label}</span>
       </div>
@@ -165,8 +248,9 @@ export function ChatMessageItem({
     return (
       <div
         role={k.severity === 'alert' ? 'alert' : 'status'}
+        data-entry-seq={entry.seq}
         data-turn-spacing={spacingKind}
-        className={`rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12.5px] text-ink-2 ${spacingClass}`}
+        className={`rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12.5px] text-ink-2 ${spacingClass} ${highlightRing}`}
       >
         {k.message}
       </div>
@@ -183,10 +267,12 @@ export function ChatMessageItem({
 
   return (
     <article
+      data-entry-seq={entry.seq}
       data-entry-kind="assistant_message"
+      data-search-highlighted={isHighlighted ? 'true' : undefined}
       data-turn-spacing={spacingKind}
       data-group-chat={isGroupChat ? 'true' : 'false'}
-      className={`hx-enter-subtle group/msg relative grid grid-cols-[32px_minmax(0,1fr)] gap-x-3 ${spacingClass}`}
+      className={`hx-enter-subtle group/msg relative grid grid-cols-[32px_minmax(0,1fr)] gap-x-3 ${spacingClass} ${highlightRing}`}
     >
       <div className="flex flex-col items-center">
         {!isGroupedContinuation ? (
@@ -264,6 +350,8 @@ export function ChatMessageItem({
             messageKey={`asst-${entry.seq}`}
             body={k.text}
             onQuickReply={triggerAssistantReply}
+            onForkFromHere={onForkFromHere ? () => void onForkFromHere(entry.seq) : undefined}
+            forkDisabled={liveTurnActive}
             className="msg-body max-w-none border-0 bg-transparent p-0"
           >
             <MarkdownBody>{k.text}</MarkdownBody>
@@ -274,6 +362,8 @@ export function ChatMessageItem({
           text={k.text}
           timestampLabel={timestamp}
           onReply={() => triggerAssistantReply()}
+          onFork={onForkFromHere ? () => void onForkFromHere(entry.seq) : undefined}
+          forkDisabled={liveTurnActive}
           onRetry={retryPrompt && onRetry ? () => onRetry(retryPrompt) : undefined}
           retryDisabled={liveTurnActive}
         />

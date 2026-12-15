@@ -6,6 +6,8 @@ import {
   Check,
   Columns2,
   Columns3,
+  Download,
+  GitBranch,
   LayoutGrid,
   PanelRightClose,
   PanelRightOpen,
@@ -75,6 +77,9 @@ export function ChatHeader({
 }: ChatHeaderProps) {
   const { t } = useTranslation()
   const updateSessionMeta = useAppStore((s) => s.updateSessionMeta)
+  const sessions = useAppStore((s) => s.sessions)
+  const selectSession = useAppStore((s) => s.selectSession)
+  const downloadSessionMarkdown = useAppStore((s) => s.downloadSessionMarkdown)
   const sidecarOpen = useAppStore((s) => s.sidecarOpen)
   const toggleBrowserSidecar = useAppStore((s) => s.toggleBrowserSidecar)
   const splitLayout = useAppStore((s) => s.splitLayout)
@@ -128,6 +133,10 @@ export function ChatHeader({
     }
   }
 
+  const activeSummary = sessionId ? sessions.find((s) => s.session_id === sessionId) : undefined
+  const parentSessionId = activeSummary?.parent_session_id ?? null
+  const parentSession = parentSessionId ? sessions.find((s) => s.session_id === parentSessionId) ?? null : null
+  const forkedFromSeq = activeSummary?.forked_from_seq ?? null
   const paneCount = paneCountForLayout(splitLayout)
   const isSplitActive = paneCount > 1
   const SplitIcon = splitLayout === '1x3' ? Columns3 : splitLayout === '2x2' ? LayoutGrid : Columns2
@@ -223,10 +232,56 @@ export function ChatHeader({
           }
           onCloseAutoFocus={onPopoverCloseAutoFocus}
         />
+
+        {parentSessionId && (
+          parentSession ? (
+            <button
+              type="button"
+              data-branch-lineage-pill
+              data-parent-session-id={parentSessionId}
+              title={t('sessions.branchJumpParent', { title: parentSession.title })}
+              onClick={() => void selectSession(parentSessionId)}
+              className="hx-focus inline-flex h-6 max-w-[180px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
+            >
+              <GitBranch className="size-3 shrink-0 text-ink-3" />
+              <span className="truncate">
+                {forkedFromSeq != null
+                  ? t('sessions.branchFromSeq', { seq: forkedFromSeq })
+                  : t('sessions.branchParentLabel')}
+              </span>
+            </button>
+          ) : (
+            <span
+              data-branch-lineage-pill
+              data-parent-session-id={parentSessionId}
+              className="inline-flex h-6 max-w-[180px] shrink-0 items-center gap-1 rounded-full bg-inset px-2 text-[11px] text-ink-3 ring-1 ring-line-soft"
+            >
+              <GitBranch className="size-3 shrink-0" />
+              <span className="truncate">
+                {forkedFromSeq != null
+                  ? t('sessions.branchFromSeq', { seq: forkedFromSeq })
+                  : t('sessions.branchParentLabel')}
+              </span>
+            </span>
+          )
+        )}
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
         {activeGroup && sessionId && <GroupChatHeaderControls group={activeGroup} sessionId={sessionId} />}
+
+        {sessionId && !isColdStart && (
+          <button
+            type="button"
+            data-chat-export-markdown-btn
+            aria-label={t('sessions.exportMarkdown')}
+            title={t('sessions.exportMarkdown')}
+            onClick={() => void downloadSessionMarkdown(sessionId)}
+            className="hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+          >
+            <Download className="size-3.5" />
+          </button>
+        )}
 
         <button
           ref={splitTriggerRef}

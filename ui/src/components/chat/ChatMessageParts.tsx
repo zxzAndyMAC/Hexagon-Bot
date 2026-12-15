@@ -1,6 +1,7 @@
 // Extracted Chat Message Sub-Parts: AttachmentCard, StagedAssetCard, SwitchoverBanner, ToolReceiptList, MessageActionBar (D40).
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { GitBranch, Pencil } from 'lucide-react'
 import type {
   MessageAttachment,
   SessionId,
@@ -281,13 +282,21 @@ export function MessageActionBar({
   timestampLabel,
   onRetry,
   onReply,
+  onEdit,
+  onFork,
   retryDisabled,
+  editDisabled,
+  forkDisabled,
 }: {
   text: string
   timestampLabel?: string
   onRetry?: () => void
   onReply?: () => void
+  onEdit?: () => void
+  onFork?: () => void
   retryDisabled?: boolean
+  editDisabled?: boolean
+  forkDisabled?: boolean
 }) {
   const { t } = useTranslation()
   const [copied, setCopied] = useState(false)
@@ -319,6 +328,28 @@ export function MessageActionBar({
         <IconButton label={copied ? t('common.copied') : t('chat.copyMessage')} size="sm" data-msg-copy onClick={handleCopy}>
           <Icon name={copied ? 'check' : 'copy'} size={12} />
         </IconButton>
+        {onEdit && (
+          <IconButton
+            label={t('chat.editAndRegenerate')}
+            size="sm"
+            disabled={editDisabled}
+            data-msg-edit-regen
+            onClick={onEdit}
+          >
+            <Pencil className="size-3" />
+          </IconButton>
+        )}
+        {onFork && (
+          <IconButton
+            label={t('chat.forkFromHere')}
+            size="sm"
+            disabled={forkDisabled}
+            data-msg-fork
+            onClick={onFork}
+          >
+            <GitBranch className="size-3" />
+          </IconButton>
+        )}
         {onRetry && (
           <IconButton label={t('chat.retryMessage')} size="sm" disabled={retryDisabled} data-msg-retry onClick={onRetry}>
             <Icon name="refresh" size={12} />

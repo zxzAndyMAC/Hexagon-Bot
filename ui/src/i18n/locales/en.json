@@ -49,7 +49,8 @@
     "pauseCua": "Emergency stop CUA",
     "commandPalette": "Command palette",
     "openSettings": "Global settings",
-    "focusToasts": "Focus notifications"
+    "focusToasts": "Focus notifications",
+    "searchHistory": "Search conversation history"
   },
   "layout": {
     "sidebarWidth": "Sidebar width",
@@ -118,7 +119,9 @@
     "cmdManageMcpSkills": "Manage MCP Servers & Skills",
     "cmdOpenPty": "Open Managed Terminal PTY",
     "cmdCheckUpdatesRecovery": "Check Updates & Recovery Tasks",
-    "gitRequiredHint": "Bind a Git repository first to manage worktrees and GitHub checks."
+    "gitRequiredHint": "Bind a Git repository first to manage worktrees and GitHub checks.",
+    "cmdSearchHistory": "Search Across All Sessions",
+    "cmdExportMarkdown": "Export Active Session as Markdown"
   },
   "chat": {
     "greetingTitle": "Ready to work. Where shall we start?",
@@ -242,7 +245,13 @@
     "renameSession": "Rename session",
     "splitFocusPrimary": "Focus as main",
     "splitLayout": "Split layout",
-    "splitSelectSession": "Select session"
+    "splitSelectSession": "Select session",
+    "editAndRegenerate": "Edit & regenerate",
+    "editAndRegenerateSubmit": "Branch & regenerate",
+    "editBranchHint": "Creates a new branch; original history stays intact.",
+    "forkFromHere": "Fork from here",
+    "retryLastTurn": "Retry last turn",
+    "retryLastTurnHint": "The last turn did not finish. Retry from your last message?"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -925,7 +934,24 @@
     "segMcpSchemas": "MCP schemas",
     "segMemory": "Memory",
     "segOutputReserve": "Output reserve",
-    "segSystemRules": "System & rules"
+    "segSystemRules": "System & rules",
+    "policyLoading": "Loading workspace policy…",
+    "instructionsTitle": "Project Instructions",
+    "instructionsEmpty": "No AGENTS.md, CLAUDE.md, or .cursorrules files discovered.",
+    "instrStatusLoaded": "Loaded",
+    "instrStatusTruncated": "Truncated",
+    "instrStatusDeduplicated": "Deduplicated",
+    "instrStatusIgnored": "Ignored",
+    "instrStatusBlockedSecret": "Blocked (secret)",
+    "instrStatusBlockedUnsafe": "Blocked (unsafe)",
+    "instrStatusBudgetSkipped": "Budget skipped",
+    "privacyShieldTitle": ".hexignore Privacy Shield",
+    "shieldedCount": "{{count}} shielded",
+    "builtinShieldBadge": "Built-in shield",
+    "hexignoreActive": ".hexignore active ({{count}} rules)",
+    "hexignoreAbsent": "No .hexignore file (built-in shield active)",
+    "hexignoreErrorTitle": ".hexignore fail-closed error",
+    "hexignoreErrorHint": "Workspace file reads and instruction injection are blocked until .hexignore is fixed."
   },
   "ctx": {
     "openInIde": "Open in Right IDE",
@@ -962,10 +988,50 @@
       "in_progress": "In Progress",
       "waiting": "Waiting",
       "planned": "Planned",
-      "closed": "Closed"
+      "closed": "Closed",
+      "needs_you": "Needs You",
+      "done": "Done",
+      "cancelled": "Cancelled"
     },
     "targetSmart": "Smart Route",
-    "targetAll": "All Members"
+    "targetAll": "All Members",
+    "taskNewButton": "New Task",
+    "taskIncludeClosed": "Show closed",
+    "taskTitlePlaceholder": "Task title…",
+    "taskDoneMeansPlaceholder": "Definition of done (optional)…",
+    "taskStatusLabel": "Status",
+    "taskPriorityLabel": "Priority",
+    "taskOwnerLabel": "Owner",
+    "taskUnassigned": "Unassigned",
+    "taskCreateSubmit": "Create task",
+    "tasksEmpty": "No group tasks yet.",
+    "taskBackToList": "Back to tasks",
+    "taskEditTitle": "Edit task title",
+    "taskDoneMeans": "Definition of done",
+    "taskDoneMeansEmpty": "No acceptance criteria specified yet.",
+    "taskLinkedFiles": "Linked files",
+    "taskCommentsTitle": "Comments",
+    "taskCommentsEmpty": "No comments yet.",
+    "taskLoadMore": "Load more tasks",
+    "taskLoadMoreComments": "Load more comments",
+    "taskDeleteAction": "Delete task",
+    "taskDeleteConfirm": "Delete this task permanently?",
+    "taskReplyingTo": "Replying to {{author}}",
+    "taskConflictRefreshed": "Task was updated elsewhere; refreshed latest state.",
+    "commentAuthorUser": "User",
+    "commentAuthorBot": "Bot",
+    "commentAuthorSystem": "System",
+    "taskBucket": {
+      "in_progress": "In Progress",
+      "needs_you": "Needs You",
+      "planned": "Planned",
+      "closed": "Closed"
+    },
+    "taskPriority": {
+      "high": "High",
+      "medium": "Medium",
+      "low": "Low"
+    }
   },
   "ide": {
     "conflictNotice": "File changed on disk since you opened it. Your local edits are preserved — reload or save again to overwrite.",
@@ -1141,7 +1207,21 @@
     "instantTitle": "Instant Session",
     "newInstant": "New instant session",
     "rename": "Rename session",
-    "unarchive": "Restore session"
+    "unarchive": "Restore session",
+    "branchFromSeq": "Branched at #{{seq}}",
+    "branchParentLabel": "Branched session",
+    "branchJumpParent": "Jump to parent session: {{title}}",
+    "exportMarkdown": "Export Markdown",
+    "exportSuccess": "Exported {{filename}}",
+    "exportIntegrityError": "Markdown export integrity check failed (checksum mismatch).",
+    "exportStalledError": "Markdown export stalled before completion.",
+    "exportTooLargeError": "Markdown export exceeded maximum chunk budget.",
+    "forkSuccess": "Forked into {{title}}",
+    "deletePermanently": "Delete permanently",
+    "deleteDialogTitle": "Delete session permanently?",
+    "deleteDialogDesc": "Permanently delete \"{{title}}\"? This action cannot be undone. Conversation history and search index entries will be deleted immediately.",
+    "deleteDialogLedgerNote": "Spend and usage ledger records remain preserved for guardrail accounting.",
+    "deleteSuccess": "Session permanently deleted"
   },
   "voice": {
     "honestStatusTitle": "Speech-to-Text Preferences",
@@ -1259,5 +1339,22 @@
     "restoredSessionsNotice": "Reconnected · Restored {{count}} sessions",
     "retryNow": "Retry now",
     "waitingSystemConfirm": "Waiting for confirmation…"
+  },
+  "search": {
+    "title": "Search Conversation History",
+    "placeholder": "Search messages and session titles…",
+    "scopeLabel": "Search scope",
+    "scopeAll": "All Workspaces",
+    "scopeCurrentWorkspace": "Current Workspace",
+    "includeArchived": "Include archived",
+    "searching": "Searching…",
+    "hitCount": "{{count}} hits",
+    "resultsLabel": "Search results",
+    "emptyPrompt": "Type keywords, CJK terms, or identifiers to search across sessions.",
+    "noResults": "No matching messages found.",
+    "loadMore": "Load more results",
+    "docKindTitle": "Title",
+    "docKindUser": "User",
+    "docKindAssistant": "Assistant"
   }
 }

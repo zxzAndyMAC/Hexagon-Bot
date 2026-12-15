@@ -1,6 +1,6 @@
 // P0-6 ChatMessageList with D33 cross-speaker (24px / mt-6) vs same-speaker (6px / mt-1.5) turn spacing.
 // Reused cleanly by both the primary ChatView timeline and secondary SplitChatPane views.
-import { useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import type {
   Bot,
   BotId,
@@ -41,9 +41,12 @@ export function ChatMessageList({
   backendDisplayName,
   forcedExpandedCalls,
   highlightedCallId,
+  highlightedSeq = null,
   resolvingToolApprovalId,
   onReply,
   onRetry,
+  onEditAndRegenerate,
+  onForkFromHere,
   onOpenFile,
   onResolveApproval,
 }: {
@@ -56,9 +59,12 @@ export function ChatMessageList({
   backendDisplayName: (backendId: string) => string
   forcedExpandedCalls: Record<string, boolean>
   highlightedCallId: string | null
+  highlightedSeq?: number | null
   resolvingToolApprovalId: string | null
   onReply: (seq: number, author: string, selectedText?: string | null, fallbackText?: string) => void
   onRetry?: (prompt: string) => void
+  onEditAndRegenerate?: (seq: number, newText: string) => Promise<unknown>
+  onForkFromHere?: (seq: number) => Promise<unknown>
   onOpenFile?: (path: string, line?: number) => void
   onResolveApproval?: (args: {
     sessionId: SessionId
@@ -67,6 +73,13 @@ export function ChatMessageList({
     requiresHostReceipt: boolean
   }) => Promise<unknown>
 }) {
+  const listRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (highlightedSeq == null || !listRef.current) return
+    const target = listRef.current.querySelector<HTMLElement>(`[data-entry-seq="${highlightedSeq}"]`)
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  }, [highlightedSeq, entries.length])
   const switchoverTurnIds = useMemo(() => {
     const ids = new Set<string>()
     for (const entry of entries) {
@@ -78,7 +91,7 @@ export function ChatMessageList({
   }, [entries])
 
   return (
-    <div className="flex w-full flex-col" data-slot="chat-message-list">
+    <div ref={listRef} className="flex w-full flex-col" data-slot="chat-message-list">
       {entries.map((entry, idx) => {
         const prevEntry = idx > 0 ? entries[idx - 1] : null
         const curSpeaker = speakerKeyForEntry(entry)
@@ -134,9 +147,12 @@ export function ChatMessageList({
             backendDisplayName={backendDisplayName}
             forcedExpandedCalls={forcedExpandedCalls}
             highlightedCallId={highlightedCallId}
+            isHighlighted={highlightedSeq === entry.seq}
             resolvingToolApprovalId={resolvingToolApprovalId}
             onReply={onReply}
             onRetry={onRetry}
+            onEditAndRegenerate={onEditAndRegenerate}
+            onForkFromHere={onForkFromHere}
             onOpenFile={onOpenFile}
             onResolveApproval={onResolveApproval}
           />

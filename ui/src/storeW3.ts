@@ -8,9 +8,17 @@ import { createSessionControlSlice } from './stores/sessionControlSlice'
 import { createUiPrefsSlice } from './stores/uiPrefsSlice'
 import { createWorkbenchSlice } from './stores/workbenchSlice'
 import { createSplitPaneSlice } from './stores/splitPaneSlice'
+import { createGroupTasksSlice } from './stores/groupTasksSlice'
+import { createHistorySearchSlice } from './stores/historySearchSlice'
+import { createSessionDeepOpsSlice } from './stores/sessionDeepOpsSlice'
+import { createWorkspacePolicySlice } from './stores/workspacePolicySlice'
 import type { W3Slice, W3SliceHost } from './stores/w3Types'
 
 export type { SplitLayoutMode, SplitPaneSlice } from './stores/splitPaneSlice'
+export type { GroupTaskCommentsState, GroupTaskListMeta, GroupTasksSlice } from './stores/groupTasksSlice'
+export type { HistorySearchScope, HistorySearchSlice } from './stores/historySearchSlice'
+export type { ExportedMarkdownResult, SessionDeepOpsSlice } from './stores/sessionDeepOpsSlice'
+export type { WorkspacePolicySlice } from './stores/workspacePolicySlice'
 export type {
   AppSettingsSlice,
   ComposerQueueSlice,
@@ -18,7 +26,6 @@ export type {
   EnginesSubTab,
   EnginesViewMode,
   GroupReplyTarget,
-  LocalGroupTask,
   MediaAssetsSlice,
   NotificationPrefs,
   PermissionMode,
@@ -48,6 +55,10 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
     ...createComposerQueueSlice(set, get),
     ...createSessionControlSlice(set, get),
     ...createSplitPaneSlice(set, get),
+    ...createGroupTasksSlice(set, get),
+    ...createHistorySearchSlice(set, get),
+    ...createSessionDeepOpsSlice(set, get),
+    ...createWorkspacePolicySlice(set, get),
 
     refreshW3Core: async () => {
       const client = get().client

@@ -125,6 +125,7 @@ import {
   type WorkspaceBoundHandler,
 } from './client'
 import { DemoW3Controller } from './demoW3Handlers'
+import { DemoW32bController } from './demoW32bHandlers'
 import {
   handleDemoW3ServiceCommand,
   handleDemoW3ServiceQuery,
@@ -400,6 +401,7 @@ export class DemoTransport implements HexClient {
   public demoCliStatus: CliStatusResult = { status: 'unavailable' }
   public demoNotificationsEnabled = false
   public readonly w3: DemoW3Controller
+  public readonly w32b: DemoW32bController
   private navigateHandler: DesktopNavigateHandler | null = null
   private attachmentsHandler: DesktopAttachmentsHandler | null = null
   private mediaBatchHandler: DesktopMediaBatchStartedHandler | null = null
@@ -1283,6 +1285,30 @@ export class DemoTransport implements HexClient {
       bytesToBase64,
       demoPngBytes: DEMO_FRAME_PNG_BYTES,
     })
+    this.w32b = new DemoW32bController(
+      {
+        sessions: this.sessions,
+        bots: this.bots,
+        groups: this.groups,
+        nextId: (prefix) => this.nextId(prefix),
+        nowMs,
+        requireSession: (id) => this.requireSession(id),
+        emit: (predicate, payload) => this.emit(predicate, payload),
+        dispatchSimulatedTurn: (snap, userText, mentions) => {
+          const botId =
+            mentions[0] ??
+            (snap.summary.target.kind === 'direct_bot'
+              ? snap.summary.target.bot_id
+              : this.groups.find(
+                  (g) => g.group_id === (snap.summary.target.kind === 'group_chat' ? snap.summary.target.group_id : ''),
+                )?.member_bot_ids[0] ?? 'bot-architect')
+          const turnId = this.nextId('turn')
+          this.streamDemoReply(snap, botId, turnId, 'claude-code', 'claude-sonnet-4-5', userText, null)
+          return [turnId]
+        },
+      },
+      baseTs,
+    )
   }
 
   private w3ServicesCtx(): DemoW3ServicesContext {
@@ -2180,6 +2206,8 @@ export class DemoTransport implements HexClient {
         if (w3SvcRes) return w3SvcRes
         const w3Res = this.w3.handleQuery(req)
         if (w3Res) return w3Res
+        const w32bRes = this.w32b.handleQuery(req)
+        if (w32bRes) return w32bRes
         // Fail-closed: reject unsupported/unknown query ops rather than falling off the switch.
         // Uses a narrow cast so TypeScript compiles cleanly both when all QueryRequest variants
         // are handled above (`never`) and when newer protocol unions add additional query ops.
@@ -2372,6 +2400,7 @@ export class DemoTransport implements HexClient {
       case 'cancel_turn': {
         const snap = this.requireSession(req.session_id)
         snap.summary.is_running = false
+        this.w32b.markSessionFailed(req.session_id, false)
         this.emit((t) => t.kind === 'session_timeline' && t.session_id === req.session_id, {
           channel: 'session_delta',
           delta: {
@@ -2573,6 +2602,7 @@ export class DemoTransport implements HexClient {
 
       case 'delete_group': {
         this.groups = this.groups.filter((g) => g.group_id !== req.group_id)
+        this.w32b.onGroupDeleted(req.group_id)
         return { op: 'group_deleted', group_id: req.group_id }
       }
 
@@ -3859,6 +3889,8 @@ export class DemoTransport implements HexClient {
         if (w3SvcRes) return w3SvcRes
         const w3Res = this.w3.handleCommand(req)
         if (w3Res) return w3Res
+        const w32bRes = this.w32b.handleCommand(req, ts)
+        if (w32bRes) return w32bRes
         // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.
         throw new ProtocolErrorException({
           code: 'unauthorized',
@@ -4082,6 +4114,7 @@ export class DemoTransport implements HexClient {
 
           if (triggerError) {
             snap.summary.is_running = false
+            this.w32b.markSessionFailed(sessionId, false)
             emitDelta({
               kind: 'turn_failed',
               session_id: sessionId,

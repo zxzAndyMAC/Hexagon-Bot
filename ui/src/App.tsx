@@ -53,6 +53,13 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
         return
       }
 
+      if (matches(e, bindingFor('searchHistory'), mac)) {
+        e.preventDefault()
+        const cur = useAppStore.getState().searchModalOpen
+        useAppStore.getState().setSearchModalOpen(!cur)
+        return
+      }
+
       if (matches(e, bindingFor('openSettings'), mac)) {
         e.preventDefault()
         const cur = useAppStore.getState().settingsOpen

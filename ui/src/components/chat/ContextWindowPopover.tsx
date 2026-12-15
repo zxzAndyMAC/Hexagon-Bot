@@ -5,10 +5,12 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { ArrowRightCircle, Minimize2, X } from 'lucide-react'
-import type { ContextUsage } from '@hexagon/protocol-ts'
+import type { ContextUsage, SessionId } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
 import { computeUpwardPopoverStyle } from '@/components/shell/popoverPosition'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { WorkspacePolicySection } from './WorkspacePolicySection'
 
 const SEGMENTS = [
   { key: 'system_rules', labelKey: 'contextWindow.segSystemRules', color: 'var(--ink-2)' },
@@ -19,17 +21,29 @@ const SEGMENTS = [
 ] as const
 
 export function ContextRingTrigger({
+  sessionId,
+  workspaceKey,
   usage,
   onCompact,
   onSetPolicy,
   onHandoff,
 }: {
+  sessionId?: SessionId | null
+  workspaceKey?: string | null
   usage?: ContextUsage | null
   onCompact: (focusHint?: string | null) => Promise<boolean>
   onSetPolicy?: (thresholdPct: number) => Promise<boolean>
   onHandoff?: (focusHint?: string | null) => Promise<unknown>
 }) {
   const { t } = useTranslation()
+  const fetchWorkspaceContextPolicy = useAppStore((s) => s.fetchWorkspaceContextPolicy)
+  const workspacePolicy = useAppStore((s) => (sessionId ? s.workspacePolicyBySession[sessionId] ?? null : null))
+  const workspacePolicyLoading = useAppStore((s) =>
+    sessionId ? Boolean(s.workspacePolicyLoadingBySession[sessionId]) : false,
+  )
+  const workspacePolicyError = useAppStore((s) =>
+    sessionId ? s.workspacePolicyErrorBySession[sessionId] ?? null : null,
+  )
   const [open, setOpen] = useState(false)
   const [pinned, setPinned] = useState(false)
   const [pos, setPos] = useState<CSSProperties | null>(null)
@@ -86,6 +100,11 @@ export function ContextRingTrigger({
     window.addEventListener('resize', update)
     return () => window.removeEventListener('resize', update)
   }, [open])
+
+  useEffect(() => {
+    if (!open || !sessionId) return
+    void fetchWorkspaceContextPolicy(sessionId)
+  }, [open, sessionId, workspaceKey, fetchWorkspaceContextPolicy])
 
   useEffect(() => {
     if (usage?.auto_compact_threshold_pct != null) {
@@ -374,6 +393,13 @@ export function ContextRingTrigger({
               </Button>
             </div>
             </div>
+            {sessionId && (
+              <WorkspacePolicySection
+                policy={workspacePolicy}
+                loading={workspacePolicyLoading}
+                error={workspacePolicyError}
+              />
+            )}
           </div>,
           document.body,
         )}
