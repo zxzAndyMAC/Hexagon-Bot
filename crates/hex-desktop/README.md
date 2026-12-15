@@ -2,9 +2,9 @@
 
 在可信应用目录中将 `hex-desktop` 与可执行的 `hex-daemon` 并置。壳不搜索 PATH，不从 UI 接收路径或启动参数。开发时先在可信的 `http://localhost:1420` 启动 UI，再运行 `cargo run -p hex-desktop`。生产构建须先提供 `ui/dist`，从可信发布清单导出构建变量 `HEX_BUNDLED_DAEMON_SHA256`（最终签名后的 sidecar 字节摘要），再用 `cargo build -p hex-desktop --release --features custom-protocol --locked` 内嵌产物。不可将连接开发服务器的构建分发给用户。打包和签名由集成阶段负责。嵌入模式要求 `.app/Contents/MacOS/hex-daemon`，校验构建时固定的 SHA-256，在启动前与写入密钥前复查文件身份。缺少摘要、替换文件或位置不符均拒绝。运行时同名环境变量无效。开发模式仅限非嵌入 debug 构建。
 
-主窗使用 WKWebView，页面加载完成才显示。最小宽度 1080 来自交互规范的 240 + 480 + 360，最小高度取 640。菜单栏图标可恢复主窗。`⚠ ⇧⌘.` 提示本次运行出现过热键注册、释放、就绪回执异常或原生急停未获确认。使用 Carbon 单键组合注册，无全局按键监听。Tauri 能力限定本地主 WebView 的七个自定义调用及事件监听、移除监听与拖动。导航、invoke、事件目标均校验主窗、主 WebView 和来源，嵌入模式只接受 `tauri://localhost`。
+主窗使用 WKWebView，页面加载完成才显示。最小宽度 1080 来自交互规范的 240 + 480 + 360，最小高度取 640。菜单栏图标可恢复主窗。`⚠ ⇧⌘.` 提示本次运行出现过热键注册、释放、就绪回执异常或原生急停未获确认。使用 Carbon 单键组合注册，无全局按键监听。Tauri 能力限定本地主 WebView 的十二个自定义调用及事件监听、移除监听与拖动。导航、invoke、事件目标均校验主窗、主 WebView 和来源，嵌入模式只接受 `tauri://localhost`。
 
-W15 新三通道契约、帧预算、急停压力和验证边界见 [W2A 桌面验收](W2A-DESKTOP.md)。W1W 验收与独立构建步骤见 [桌面定向复验](W1W-SCOPE-RECHECK.md)。[首轮交接](W1W-SCOPE.md) 保留为历史记录。
+Wave 3 的权限边界、接入契约及实测范围见 [桌面验收](W3-DESKTOP-V3.md)。W15 新三通道契约、帧预算、急停压力和验证边界见 [W2A 桌面验收](W2A-DESKTOP.md)。W1W 验收与独立构建步骤见 [桌面定向复验](W1W-SCOPE-RECHECK.md)。[首轮交接](W1W-SCOPE.md) 保留为历史记录。
 
 ## 调用约定
 
@@ -15,6 +15,10 @@ W15 新三通道契约、帧预算、急停压力和验证边界见 [W2A 桌面�
 | `pick_and_bind_workspace()` | 只接受空参数。原生选择器取消返回 `{"status":"cancelled"}`，成功返回 `{"status":"bound","scope":WorkspaceScope}` |
 | `hex_query({ frame })` | 完整的 Query ClientFrame → 同 request_id 的 QueryResult |
 | `hex_command({ frame })` | 完整的 Command ClientFrame → 同 request_id 的 CommandAck |
+| `hex_native_command({ frame })` | 仅原生录入、非本机委托的连接器完成和受保护 Needs You 意图。拒绝 JS 回执。返回原 ID 的 ServerFrame |
+| `hex_confirm_backend_update({ requestId, planId, expectedPin })` | 仅本页已准备的可执行计划。原生确认后返回原 ID 的 ServerFrame |
+| `hex_cli_status()`、`hex_install_cli()` | 无参，返回 `{ status: installed ⎮ available ⎮ blocked ⎮ unavailable }`。实际安装须原生确认 |
+| `hex_enable_notifications()` | 无参，本次运行启用任务完成和 Needs You 通知，返回布尔值 |
 | `hex_stream_subscribe({ topic?, sinceSeq?, subscriptionId? })` | 返回协议 ID 字符串，表示本地已安排订阅。后端事件与拒绝均异步投递 |
 | `hex_stream_unsubscribe({ subscriptionId? })` | 返回 void。幂等，等待本地收发任务结束。在线时尽力发 Unsubscribe，未规定远端 ACK |
 | `hex_connection_status()` | 按需 Ping，返回 `{ state, daemon_pid, daemon_instance_epoch, rtt_ms, shortcut_registered, shortcut_warning, error }`。connected 时 PID 经核验，disconnected 时 PID、代际与 RTT 为 null 并带 ProtocolError |
@@ -28,7 +32,7 @@ W15 新三通道契约、帧预算、急停压力和验证边界见 [W2A 桌面�
 - 主窗换页自动撤销旧文档的全部 UI 订阅和监听，静默流无需等下一帧。新页立即可申请 12 个槽，旧连接异步退出期间同时打开的 UI 流连接仍限制为 12 条。宿主私有 CUA 观察持续运行。新页先 await 监听注册，再订阅。监听注册需读取当前文档标记，超时 3 秒会失败。脚本执行时核对标记，拦截跨文档复用回调编号的旧事件。
 - 新主题 `browser_status { session_id }` 和 `pty_output { pty_session_id }` 须先挂监听。每条流只允许一个在途页面脚本，等待执行回调最多 3 秒。页面导航后请换新 ID。浏览器快照可跳号，PTY 日志内外序号一致，已有游标时只收连续新帧。PTY 截断、丢弃字节数和合并数量按服务端通知展示。两条流均无急停注册权。
 - 数值游标（含 0）只收更大 seq，上限 2^53−1。初始 `sinceSeq: null` 不做本地过滤。时间线、草稿由后端全量回放接实时，全局 CUA 先推当前快照。时间线的流序号与 LoadSession 的条目序号分开，不能用后者充当流游标。每个 ID 独立推进游标。BrowserStatus 和 PtyOutput 在脚本执行回调成功后推进，其余流在 Tauri 成功提交事件后推进。
-- 每代最多 5 条普通读、5 条普通写，另留后端引导、目录授权、主动取消、按需健康检查各一条。每条只允许一个在途请求。另有最多 12 条 UI 订阅、宿主观察、两条急停和退出连接，合计 30，低于 daemon 的 32。宿主接纳至多 24 个并发查询，普通读在本代的 5 条连接上有界排队，`ListBackends` 只等本代引导连接。等候上限 3 秒，连接代失效立即退出，队列满或等候超时拒绝 `rate_limited`。空闲连接监听 EOF，不发心跳。
+- 每代最多 5 条普通读和 5 条写，慢操作最多占用写池中的 3 条，另留后端引导、目录授权、主动取消、按需健康检查各一条。每条只允许一个在途请求。另有最多 12 条 UI 订阅、宿主观察和两条急停，运行上限 29，留出退出连接。宿主接纳至多 24 个并发查询，普通读在本代的 5 条连接上有界排队，`ListBackends` 只等本代引导连接。等候上限 3 秒，连接代失效立即退出，队列满或等候超时拒绝 `rate_limited`。空闲连接监听 EOF，不发心跳。
 - `hex_query` 的 `list_bound_workspaces` 对应 `bound_workspaces`。通用 `hex_command` 拒绝 `bind_workspace_path` 与宿主专属 `ack_cua_shortcut_ready`。解绑用 `unbind_workspace { workspace_scope_id }`，只接受同 ID 的 `workspace_unbound`。主动取消用 `cancel_composer_draft { draft_id }`，只接受同 ID 的 `composer_draft_cancelled`。`Unsubscribe` 只退出订阅。
 
 ## 目录授权
@@ -73,4 +77,4 @@ W15 新三通道契约、帧预算、急停压力和验证边界见 [W2A 桌面�
 
 - `ProbeAllBackends.include_login_shell_path` 原样传递。true 可使用受管 PATH，来源为系统目录、Homebrew、已核验 HOME 下的常见 CLI 安装目录和 nvm、fnm 版本目录。拒绝相对路径与含 PATH 分隔符的 HOME，不加载 shell、用户脚本或继承进程 PATH。探测成功只代表发现候选。
 - `ListBackends`、原生 `StartPtyLogin`、`OpenKeychainPrompt`、`BindBackendCredential` 复用专属连接。生产页面没有受信 PTY 消费者，通用命令在发送前对 `StartPtyLogin` 返回 `unsupported`。Rust 调用 `onboard::login` 须提供原生消费者，显式登录前重新查询，私有 `Inspect/Bind` 只采用匹配原 profile、CLI 类型、签名指纹的唯一候选。原生 `Guide` 仅在原连接收发 1–4096 字节的临时内容与关闭请求，不开放 JS 命令。轮询待续、EOF、描述符错误 `internal` 和拒绝 `unauthorized` 分开处理。消费结束、调用方取消或 5 分钟超时后由宿主发送 `CloseGuide`。半帧中断或关闭未确认时废弃整代连接，断代后的在途写入按未知结果处理。若总超时时写帧已开始发送且未获有效回执，仍返回 `unknown_side_effect_in_flight`。daemon 的私有 WriteGuide 对短写与拒绝均回 Rejected，不能据此推断零字节已写入，宿主不自动重发。PTY 引用只表示已打开。没有交互终端界面、系统凭据登记、OAuth 实现或预置安装包。仅核对已有私有 Enrollment 引用和指纹，转交 daemon 裁决。登录、安装、登记均不根据退出码或探测状态推断成功。
-- 生产构造器的 `provider` 为 `None`，不带 `--local-composer-v1`，daemon 选择离线模板。无模型配置 UI、环境变量或自动外部执行。获授权提供方和计量接口尚缺。受控测试仅在 Rust 侧注入异步提供方，双工通道不开放到页面。启动时 stdin 继承 socketpair 子端，先发送 32 字节密钥再发四字节大端长度和 JSON `{"type":"ready","version":1,"offline_fallback":true}`。Job 为 `{draft_id,kind,prompt}`，提案只含成员 name/soul、rationale、可选 title。每帧上限 64 KiB，每任务最多 128 帧，生成等候每次 12 秒，传输写限 3 秒。取消命令经独立 UDS，收到匹配的私有 cancel 即释放生成任务并回 cancelled。已终止任务不重复回。失步关闭适配端，在途失败，后续可由 daemon 降级。只有显式 `ConfirmComposeDraft` 才可提交，不从 rationale、后端数量或 ready 推断模型来源。
+- 生产壳沿用普通受管 run 握手，默认服务路由由 daemon 恢复。独立 composer 的 `provider` 为 `None`，不带 `--local-composer-v1`。受控测试仅在 Rust 侧注入异步提供方，双工通道不开放到页面。启动时 stdin 继承 socketpair 子端，先发送 32 字节密钥再发四字节大端长度和 JSON `{"type":"ready","version":1,"offline_fallback":true}`。Job 为 `{draft_id,kind,prompt}`，提案只含成员 name/soul、rationale、可选 title。每帧上限 64 KiB，每任务最多 128 帧，生成等候每次 12 秒，传输写限 3 秒。取消命令经独立 UDS，收到匹配的私有 cancel 即释放生成任务并回 cancelled。已终止任务不重复回。失步关闭适配端，在途失败，后续可由 daemon 降级。只有显式 `ConfirmComposeDraft` 才可提交，不从 rationale、后端数量或 ready 推断模型来源。

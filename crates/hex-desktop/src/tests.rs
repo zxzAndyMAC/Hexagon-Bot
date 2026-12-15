@@ -31,6 +31,19 @@ async fn real_sidecar() -> Test {
             host.phases().await.ok_or("missing phases")?
         ));
         assert!(Arc::ptr_eq(&peer, &second.map_err(|_| "second")?));
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("HEX_TIMINGS").is_some() {
+            let rss = std::process::Command::new("/bin/ps")
+                .env_clear()
+                .args(["-p", &peer.pid.to_string(), "-o", "rss="])
+                .output()?;
+            if rss.status.success() {
+                report.push(format!(
+                    "idle daemon RSS KiB {}",
+                    std::str::from_utf8(&rss.stdout)?.trim().parse::<u64>()?
+                ));
+            }
+        }
 
         let foreign = Host::new(root, binary.clone());
         assert!(matches!(

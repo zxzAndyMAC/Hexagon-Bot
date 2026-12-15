@@ -188,6 +188,7 @@ static __weak NSWindow *reviewWindow;
         && [response.notification.request.identifier hasPrefix:@"dev.hexagon."]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (@available(macOS 14.0, *)) [NSApp activate];
+            else [NSApp activateIgnoringOtherApps:YES];
             [mainWindow deminiaturize:nil];
             [mainWindow makeKeyAndOrderFront:nil];
         });

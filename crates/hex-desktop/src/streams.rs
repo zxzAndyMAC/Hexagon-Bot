@@ -177,11 +177,22 @@ impl Streams {
             || id.as_str().len() > 128
             || !match &topic {
                 StreamTopic::BackendUpdate { plan_id } => crate::v3::id(plan_id.as_str()),
-                StreamTopic::ModelSelection { session_id } => crate::v3::id(session_id.as_str()),
+                StreamTopic::SessionTimeline { session_id }
+                | StreamTopic::BrowserStatus { session_id }
+                | StreamTopic::ModelSelection { session_id } => crate::v3::id(session_id.as_str()),
+                StreamTopic::ComposeDraft { draft_id } => crate::v3::id(draft_id.as_str()),
+                StreamTopic::PtyOutput { pty_session_id } => crate::v3::id(pty_session_id.as_str()),
+                StreamTopic::CuaStatus { session_id } => session_id
+                    .as_ref()
+                    .is_none_or(|s| crate::v3::id(s.as_str())),
                 StreamTopic::QuotaWindows { backend_id } => backend_id
                     .as_ref()
                     .is_none_or(|b| crate::v3::id(b.as_str())),
-                _ => true,
+                StreamTopic::UsageMicroCard
+                | StreamTopic::BackendStatus
+                | StreamTopic::CuaGlobalStatus
+                | StreamTopic::KeepAwake
+                | StreamTopic::ServiceEvents => true,
             }
         {
             return Err(invalid());
