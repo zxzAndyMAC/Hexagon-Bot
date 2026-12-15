@@ -1,6 +1,9 @@
 //! P1 mutual authentication and framing. No frame leaves the host before server proof.
 use crate::{Result, denied, invalid, unavailable};
-use hex_protocol::{ClientFrame, ErrorCode, ProtocolError, SafeU64, ServerFrame};
+use hex_protocol::{
+    BackendUpdatePlan, BackendUpdatePlanId, ClientFrame, ErrorCode, ProtocolError, SafeU64,
+    ServerFrame,
+};
 use hmac::{Hmac, KeyInit, Mac};
 use nix::unistd::geteuid;
 use serde::{Deserialize, Serialize};
@@ -86,6 +89,11 @@ impl Cycle {
     }
 }
 
+struct PlannedUpdate {
+    plan: BackendUpdatePlan,
+    pending_page: Option<u64>,
+}
+
 pub struct Peer {
     pub run: std::path::PathBuf,
     pub pid: u32,
@@ -93,6 +101,8 @@ pub struct Peer {
     pub epoch: SafeU64,
     pub(crate) ended: tokio::sync::watch::Sender<Option<End>>,
     pub links: crate::links::Links,
+    pub grants: crate::enrollment::Grants,
+    plans: std::sync::Mutex<std::collections::VecDeque<PlannedUpdate>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,8 +129,46 @@ impl Peer {
             key,
             epoch: SafeU64::ZERO,
             links: Default::default(),
+            grants: Default::default(),
+            plans: Default::default(),
             ended: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    pub fn remember_plan(&self, page: u64, plan: &BackendUpdatePlan) -> Result<()> {
+        let mut plans = self.plans.lock().map_err(|_| unavailable())?;
+        if let Some(prior) = plans.iter().find(|p| p.plan.plan_id == plan.plan_id) {
+            return (&prior.plan == plan && prior.pending_page == Some(page))
+                .then_some(())
+                .ok_or_else(crate::bridge::unconfirmed);
+        }
+        if plans.len() == 16 {
+            plans.pop_front();
+        }
+        plans.push_back(PlannedUpdate {
+            plan: plan.clone(),
+            pending_page: Some(page),
+        });
+        Ok(())
+    }
+
+    pub fn plan(&self, id: &BackendUpdatePlanId) -> Option<BackendUpdatePlan> {
+        self.plans
+            .lock()
+            .ok()?
+            .iter()
+            .find(|p| &p.plan.plan_id == id)
+            .map(|p| p.plan.clone())
+    }
+
+    pub fn claim(&self, page: u64, plan: &BackendUpdatePlan) -> Result<()> {
+        let mut plans = self.plans.lock().map_err(|_| unavailable())?;
+        let pending = plans
+            .iter_mut()
+            .find(|p| &p.plan == plan && p.pending_page == Some(page))
+            .ok_or_else(denied)?;
+        pending.pending_page = None;
+        Ok(())
     }
 
     // Each authenticated generation owns a one-way cancellation signal. A late
@@ -161,8 +209,15 @@ impl Peer {
         Some(write())
     }
 
-    pub async fn send(&self, io: &UnixStream, frame: &ClientFrame) -> Result<()> {
-        self.send_value(io, frame).await
+    // Only the subscription can determine whether this document is still current.
+    pub async fn send_stream(&self, io: &UnixStream, frame: &ClientFrame) -> Result<()> {
+        let mut started = false;
+        timeout(
+            LIMIT,
+            self.write_live(io, &encode(frame)?, &mut started, &|| true),
+        )
+        .await
+        .map_err(|_| unavailable())?
     }
 
     pub(crate) async fn send_value(&self, io: &UnixStream, value: &impl Serialize) -> Result<()> {
@@ -170,7 +225,7 @@ impl Peer {
     }
     pub(crate) async fn send_bytes(&self, io: &UnixStream, data: &[u8]) -> Result<()> {
         let mut started = false;
-        self.send_tracked(io, data, &mut started).await
+        self.send_tracked(io, data, &mut started, &|| true).await
     }
 
     // Record progress in the owner's state before yielding. Dropping the
@@ -180,25 +235,42 @@ impl Peer {
         io: &UnixStream,
         data: &[u8],
         started: &mut bool,
+        valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
-        timeout(LIMIT, async {
-            let mut remaining = data;
-            while !remaining.is_empty() {
-                io.writable().await.map_err(|_| unavailable())?;
-                match self.try_live_write(None, || io.try_write(remaining)) {
-                    Some(Ok(0)) | None => return Err(unavailable()),
-                    Some(Ok(n)) => {
-                        *started = true;
-                        remaining = &remaining[n..];
-                    }
-                    Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Some(Err(_)) => return Err(unavailable()),
-                }
+        let result = timeout(LIMIT, self.write_live(io, data, started, valid))
+            .await
+            .map_err(|_| unavailable())?;
+        // A local deadline or withdrawn consent is not evidence of a broken peer.
+        if matches!(&result, Err(e) if e.code == ErrorCode::BackendUnavailable) {
+            self.end(End::Lost);
+        }
+        result
+    }
+
+    async fn write_live(
+        &self,
+        io: &UnixStream,
+        data: &[u8],
+        started: &mut bool,
+        valid: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            io.writable().await.map_err(|_| unavailable())?;
+            if !valid() {
+                return Err(denied());
             }
-            Ok(())
-        })
-        .await
-        .map_err(|_| unavailable())?
+            match self.try_live_write(None, || io.try_write(remaining)) {
+                Some(Ok(0)) | None => return Err(unavailable()),
+                Some(Ok(n)) => {
+                    *started = true;
+                    remaining = &remaining[n..];
+                }
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Some(Err(_)) => return Err(unavailable()),
+            }
+        }
+        Ok(())
     }
 
     pub fn check_epoch(&self, epoch: SafeU64) -> Result<()> {
@@ -218,6 +290,12 @@ impl Peer {
     }
 
     pub async fn connect(&self) -> Result<UnixStream> {
+        self.connect_bounded().await.map_err(|_| unavailable())?
+    }
+
+    pub(crate) async fn connect_bounded(
+        &self,
+    ) -> std::result::Result<Result<UnixStream>, tokio::time::error::Elapsed> {
         timeout(LIMIT, async {
             let id = endpoint(&self.run)?.ok_or_else(unavailable)?;
             let mut io = UnixStream::connect(self.run.join("daemon.sock"))
@@ -233,7 +311,6 @@ impl Peer {
             Ok(io)
         })
         .await
-        .map_err(|_| unavailable())?
     }
 
     async fn authenticate(&self, io: &mut UnixStream) -> Result<()> {
@@ -313,48 +390,49 @@ pub async fn send(io: &mut UnixStream, frame: &ClientFrame) -> Result<()> {
 }
 
 pub(crate) async fn read(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
-    read_with_limit(io, LIMIT).await
-}
-
-async fn read_with_limit(
-    io: &mut (impl tokio::io::AsyncRead + Unpin),
-    limit: Duration,
-) -> Result<Vec<u8>> {
     // An idle subscription may be silent. Bound time from the first byte onward.
     let first = io.read_u8().await.map_err(|_| unavailable())?;
-    timeout(limit, async {
-        let mut prefix = [first; 4];
-        io.read_exact(&mut prefix[1..])
-            .await
-            .map_err(|_| unavailable())?;
-        let len = u32::from_be_bytes(prefix) as usize;
-        if !(1..=MAX).contains(&len) {
-            return Err(invalid());
-        }
-        let mut bytes = vec![0; len];
-        io.read_exact(&mut bytes).await.map_err(|_| unavailable())?;
-        Ok(bytes)
-    })
-    .await
-    .map_err(|_| unavailable())?
+    timeout(LIMIT, read_body(io, first))
+        .await
+        .map_err(|_| unavailable())?
+}
+
+async fn read_body(io: &mut (impl tokio::io::AsyncRead + Unpin), first: u8) -> Result<Vec<u8>> {
+    let mut prefix = [first; 4];
+    io.read_exact(&mut prefix[1..])
+        .await
+        .map_err(|_| unavailable())?;
+    let len = u32::from_be_bytes(prefix) as usize;
+    if !(1..=MAX).contains(&len) {
+        return Err(invalid());
+    }
+    let mut bytes = vec![0; len];
+    io.read_exact(&mut bytes).await.map_err(|_| unavailable())?;
+    Ok(bytes)
 }
 
 pub async fn receive(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<ServerFrame> {
-    receive_with_limit(io, LIMIT).await
+    decode(&read(io).await?)
 }
 
-pub async fn receive_with_limit(
-    io: &mut (impl tokio::io::AsyncRead + Unpin),
-    limit: Duration,
-) -> Result<ServerFrame> {
-    let data = read_with_limit(io, limit).await?;
-    if let Ok(ControlReply::Rejected) = serde_json::from_slice(&data) {
+// RPC callers time the entire frame. A local timer is not an I/O failure.
+pub async fn read_rpc(io: &mut UnixStream) -> Result<Vec<u8>> {
+    let first = io.read_u8().await.map_err(|_| unavailable())?;
+    read_body(io, first).await
+}
+
+pub async fn receive_rpc(io: &mut UnixStream) -> Result<ServerFrame> {
+    decode(&read_rpc(io).await?)
+}
+
+fn decode(data: &[u8]) -> Result<ServerFrame> {
+    if let Ok(ControlReply::Rejected) = serde_json::from_slice(data) {
         return Err(ProtocolError::new(
             ErrorCode::Unsupported,
             "Daemon rejected frame",
         ));
     }
-    let frame = serde_json::from_slice(&data).map_err(|_| invalid())?;
+    let frame = serde_json::from_slice(data).map_err(|_| invalid())?;
     // B1b: even a 32 KiB slice can exceed the smaller PNG envelope budget
     // with long escaped IDs. Count actual received bytes, including whitespace.
     if data.len() > 52 * 1024

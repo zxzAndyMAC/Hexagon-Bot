@@ -45,9 +45,18 @@ pub fn query(q: &Q, s: &S) -> bool {
             snapshot.summary.host_id.is_local()
                 && (snapshot.summary.workspace.is_unbound() || bound(&snapshot.summary.workspace))
                 && session_id == &snapshot.summary.session_id
+                && snapshot
+                    .proposed_plans
+                    .iter()
+                    .all(|p| session_id == &p.session_id)
                 && snapshot.entries.iter().all(|entry| {
                     session_id == &entry.session_id
                         && match &entry.kind {
+                            TimelineEntryKind::UserMessage { reply_to, .. } => {
+                                reply_to.as_ref().is_none_or(|r| {
+                                    crate::v3::reply(session_id, r) && r.target_seq < entry.seq
+                                })
+                            }
                             TimelineEntryKind::SwitchoverNotice { trace } => {
                                 session_id == &trace.session_id
                             }
@@ -194,7 +203,7 @@ pub fn query(q: &Q, s: &S) -> bool {
         (Q::GetCuaRun { session_id }, S::CuaRun { run }) => run
             .as_ref()
             .is_none_or(|r| r.host_id.is_local() && session_id == &r.session_id),
-        _ => false,
+        _ => crate::v3::query(q, s),
     }
 }
 
@@ -250,7 +259,7 @@ fn public_tree(tree: &hex_protocol::WorktreeSummary) -> bool {
             .is_none_or(|a| public_text(&a.host) && crate::workspace::scm_account_id(&a.account_id))
 }
 
-fn sha256_hex(text: &str) -> bool {
+pub(crate) fn sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -299,7 +308,7 @@ fn hook_label(kind: hex_protocol::ScmHookKind, label: &str) -> bool {
     }
 }
 
-fn public_plan(plan: &hex_protocol::HookApprovalRequestSummary) -> bool {
+pub(crate) fn public_plan(plan: &hex_protocol::HookApprovalRequestSummary) -> bool {
     use hex_protocol::ScmHookActionKind;
     let action_ok = match &plan.action {
         ScmHookActionKind::Push { remote } => {
@@ -415,8 +424,22 @@ pub fn command(c: &C, a: &A) -> bool {
                 ..
             },
         ) => session_id == s && workspace.is_unbound(),
-        (C::SendMessage { session_id, .. }, A::MessageAccepted { session_id: s, .. }) => {
+        (
+            C::SendMessage {
+                session_id,
+                reply_to,
+                ..
+            },
+            A::MessageAccepted {
+                session_id: s,
+                user_entry_seq,
+                ..
+            },
+        ) => {
             session_id == s
+                && reply_to.as_ref().is_none_or(|r| {
+                    crate::v3::reply(session_id, r) && r.target_seq < *user_entry_seq
+                })
         }
         (
             C::CancelTurn {
@@ -443,12 +466,24 @@ pub fn command(c: &C, a: &A) -> bool {
             C::UpsertBot {
                 bot_id,
                 fallback_chain_id,
+                default_workspace_id,
+                capability_overrides,
+                look_around,
                 ..
             },
             A::BotSaved { bot },
         ) => {
             bot_id.as_ref().is_none_or(|id| id == &bot.bot_id)
                 && fallback_chain_id == &bot.fallback_chain_id
+                // None preserves a prior default only on update (#232 e2697).
+                && ((bot_id.is_some() && default_workspace_id.is_none())
+                    || default_workspace_id == &bot.default_workspace_id)
+                && capability_overrides
+                    .as_ref()
+                    .is_none_or(|v| v == &bot.capability_overrides)
+                && look_around
+                    .as_ref()
+                    .is_none_or(|v| crate::v3::look_around(v, &bot.look_around))
         }
         (C::DeleteBot { bot_id }, A::BotDeleted { bot_id: id })
         | (C::UpdateBotSoul { bot_id, .. }, A::BotSoulUpdated { bot_id: id, .. }) => bot_id == id,
@@ -737,6 +772,6 @@ pub fn command(c: &C, a: &A) -> bool {
         }
         (C::ExportDebugBundle { .. }, A::DebugBundleExported { redacted: true, .. })
         | (C::ClearDebugLogs { .. }, A::DebugLogsCleared { .. }) => true,
-        _ => false,
+        _ => crate::v3::command(c, a),
     }
 }

@@ -10,7 +10,22 @@ pub(super) async fn leg(
 ) -> Test {
     let m = mock()?;
     let state = desktop(&m);
-    let (actual, wire) = tokio::join!(state.request(lane, request.clone()), async {
+    // Direct W2 callbacks remain wire fixtures only. The renderer must refuse them.
+    let call = || async {
+        if matches!(
+            request,
+            ClientFrame::Command {
+                command: C::ExecuteApprovedScmHook { .. } | C::ResolveRecoveryCheckpoint { .. },
+                ..
+            }
+        ) {
+            assert_eq!(state.request(lane, request.clone()).await, Err(denied()));
+            lane.call(&m.peer, request).await
+        } else {
+            state.request(lane, request.clone()).await
+        }
+    };
+    let (actual, wire) = tokio::join!(call(), async {
         let mut io = m.accept(true).await?;
         assert_eq!(&read(&mut io).await?, request);
         if let Some(reply) = reply {
@@ -35,10 +50,7 @@ pub(super) async fn leg(
     }
     if reply.is_none() {
         assert!(!m.peer.live());
-        assert_eq!(
-            state.request(lane, request.clone()).await,
-            Err(unavailable())
-        );
+        assert_eq!(call().await, Err(unavailable()));
         assert!(
             timeout(Duration::from_millis(10), m.listener.accept())
                 .await
@@ -114,7 +126,7 @@ pub(super) async fn query_pair(query: Q, result: S, bad: impl IntoIterator<Item 
     .await
 }
 
-async fn command_pair(command: C, result: A, bad: impl IntoIterator<Item = A>) -> Test {
+pub(super) async fn command_pair(command: C, result: A, bad: impl IntoIterator<Item = A>) -> Test {
     let reply = |result| ServerFrame::CommandAck {
         request_id: "rpc".into(),
         result,

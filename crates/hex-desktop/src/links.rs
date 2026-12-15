@@ -5,14 +5,29 @@ use crate::{
     wire::{self, End, Peer},
 };
 use hex_protocol::{ClientFrame, CommandRequest as C, GuideAction as G, QueryRequest as Q};
+use std::sync::Arc;
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
     sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit, oneshot},
 };
 
-type Idle = oneshot::Sender<oneshot::Sender<UnixStream>>;
-type Slot = Mutex<Option<Idle>>;
+// A parked socket can outlive a cancelled checkout. The second owner stays
+// with the descriptor (including in the oneshot) until the descriptor drops.
+type Idle = oneshot::Sender<oneshot::Sender<(UnixStream, Arc<()>)>>;
+type Slot = Mutex<Entry>;
+
+#[derive(Default)]
+struct Entry {
+    idle: Option<Idle>,
+    owner: Arc<()>,
+}
+
+impl Entry {
+    fn available(&mut self) -> bool {
+        self.idle.is_some() || Arc::get_mut(&mut self.owner).is_some()
+    }
+}
 
 const READ_SOCKETS: usize = 5;
 
@@ -43,19 +58,26 @@ impl Default for Links {
 }
 
 pub struct Lease<'a> {
-    guard: Guard<'a>,
+    // Drop the descriptor before unlocking its slot.
     pub io: UnixStream,
+    guard: Guard<'a>,
 }
 
 struct Guard<'a> {
-    slot: MutexGuard<'a, Option<Idle>>,
+    slot: MutexGuard<'a, Entry>,
     // Drop the mutex first so a woken waiter always has a free slot.
     _reader: Option<SemaphorePermit<'a>>,
     peer: &'a Peer,
+    isolated: bool,
 }
 
-fn free_slot(pool: &[Slot]) -> Result<MutexGuard<'_, Option<Idle>>> {
-    pool.iter().find_map(|s| s.try_lock().ok()).ok_or_else(busy)
+fn free_slot(pool: &[Slot]) -> Result<MutexGuard<'_, Entry>> {
+    pool.iter()
+        .find_map(|s| {
+            let mut slot = s.try_lock().ok()?;
+            slot.available().then_some(slot)
+        })
+        .ok_or_else(busy)
 }
 
 impl Peer {
@@ -65,6 +87,8 @@ impl Peer {
         let links = &self.links;
         let mut reader = None;
         let slot = match frame {
+            // Leave two sockets for PTY and control even during a full execution burst.
+            _ if crate::bridge::execution(frame) => free_slot(&links.writes[2..])?,
             ClientFrame::Query {
                 query: Q::ListBackends { .. },
                 ..
@@ -79,7 +103,7 @@ impl Peer {
                 free_slot(&links.reads)?
             }
             ClientFrame::Command {
-                command: C::CancelComposerDraft { .. },
+                command: C::CancelComposerDraft { .. } | C::CancelTurn { .. },
                 ..
             } => links.cancel.try_lock().map_err(|_| busy())?,
             ClientFrame::Command {
@@ -98,10 +122,19 @@ impl Peer {
             ClientFrame::Ping { .. } => links.status.try_lock().map_err(|_| busy())?,
             _ => free_slot(&links.writes)?,
         };
-        self.checkout(slot, reader).await
+        // A caller can disappear while the parked socket is changing hands or authenticating.
+        let isolated = crate::bridge::probe(frame)
+            || matches!(
+                frame,
+                ClientFrame::Command {
+                    command: C::ConfirmBackendUpdate { .. },
+                    ..
+                }
+            );
+        self.checkout(slot, reader, isolated).await
     }
 
-    async fn onboarding_slot(&self) -> Result<MutexGuard<'_, Option<Idle>>> {
+    async fn onboarding_slot(&self) -> Result<MutexGuard<'_, Entry>> {
         tokio::select! {
             biased;
             _ = self.ended() => Err(unavailable()),
@@ -110,33 +143,47 @@ impl Peer {
         }
     }
 
+    pub(crate) async fn private_link(&self) -> Result<Lease<'_>> {
+        self.checkout(
+            self.links.onboarding.try_lock().map_err(|_| busy())?,
+            None,
+            true,
+        )
+        .await
+    }
+
     pub(crate) async fn guide_link(&self) -> Result<Lease<'_>> {
         let slot = self.onboarding_slot().await?;
-        if slot.is_none() {
+        if slot.idle.is_none() {
             return Err(unavailable());
         }
-        self.checkout(slot, None).await
+        self.checkout(slot, None, false).await
     }
 
     async fn checkout<'a>(
         &'a self,
-        slot: MutexGuard<'a, Option<Idle>>,
+        mut slot: MutexGuard<'a, Entry>,
         reader: Option<SemaphorePermit<'a>>,
+        isolated: bool,
     ) -> Result<Lease<'a>> {
         if !self.live() {
             return Err(unavailable());
         }
-        let mut guard = Guard {
+        if !slot.available() {
+            return Err(busy());
+        }
+        let io = if let Some(take) = slot.idle.take() {
+            let (tx, rx) = oneshot::channel();
+            take.send(tx).map_err(|_| unavailable())?;
+            rx.await.map_err(|_| unavailable())?.0
+        } else {
+            self.transport(self.connect_bounded().await.map_err(|_| unavailable())?)?
+        };
+        let guard = Guard {
             slot,
             _reader: reader,
             peer: self,
-        };
-        let io = if let Some(take) = guard.slot.take() {
-            let (tx, rx) = oneshot::channel();
-            take.send(tx).map_err(|_| unavailable())?;
-            rx.await.map_err(|_| unavailable())?
-        } else {
-            self.transport(self.connect().await)?
+            isolated,
         };
         self.live()
             .then_some(Lease { guard, io })
@@ -145,22 +192,28 @@ impl Peer {
 }
 
 impl Lease<'_> {
+    // A local probe deadline or revoked prompt closes only its own socket.
+    // Auth failure, wrong epoch and transport loss still retire the peer.
+    pub fn isolate(&mut self) {
+        self.guard.isolated = true;
+    }
+
     // While parked, EOF or unsolicited bytes revoke the generation even
     // without another invocation. No idle Ping or reconnect in this task.
     pub fn park(mut self) {
-        let (tx, rx) = oneshot::channel::<oneshot::Sender<UnixStream>>();
-        *self.guard.slot = Some(tx);
+        let (tx, rx) = oneshot::channel();
+        self.guard.slot.idle = Some(tx);
         let ended = self.guard.peer.ended.clone();
         let mut stop = ended.subscribe();
-        let mut io = self.io;
+        let mut socket = (self.io, self.guard.slot.owner.clone());
         drop(tokio::spawn(async move {
             tokio::select! {
                 biased;
                 _=stop.wait_for(Option::is_some)=>return,
-                _=io.read_u8()=>(),
+                _=socket.0.read_u8()=>(),
                 take=rx=>match take {
                     Err(_)=>return,
-                    Ok(destination)=>if destination.send(io).is_ok(){return;},
+                    Ok(destination)=>{let _ = destination.send(socket); return;},
                 }
             }
             wire::end_once(&ended, End::Lost);
@@ -170,7 +223,7 @@ impl Lease<'_> {
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        if self.slot.is_none() {
+        if self.slot.idle.is_none() && !self.isolated {
             self.peer.end(End::Lost);
         }
     }

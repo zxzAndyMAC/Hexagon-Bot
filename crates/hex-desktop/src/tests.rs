@@ -1,3 +1,4 @@
+mod attestation;
 mod offline_sample;
 mod scope;
 mod wire_contract;
@@ -30,6 +31,19 @@ async fn real_sidecar() -> Test {
             host.phases().await.ok_or("missing phases")?
         ));
         assert!(Arc::ptr_eq(&peer, &second.map_err(|_| "second")?));
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("HEX_TIMINGS").is_some() {
+            let rss = std::process::Command::new("/bin/ps")
+                .env_clear()
+                .args(["-p", &peer.pid.to_string(), "-o", "rss="])
+                .output()?;
+            if rss.status.success() {
+                report.push(format!(
+                    "idle daemon RSS KiB {}",
+                    std::str::from_utf8(&rss.stdout)?.trim().parse::<u64>()?
+                ));
+            }
+        }
 
         let foreign = Host::new(root, binary.clone());
         assert!(matches!(
@@ -619,8 +633,8 @@ async fn independent_cancellation_and_deduplication() -> Test {
     send(&mut first, &tick(&a, 7)).await?;
     assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&a, 7)));
     send(&mut second, &draft(&b, 0)).await?;
-    send(&mut second, &draft(&b, 12)).await?;
-    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(draft(&b, 12)));
+    send(&mut second, &draft(&b, 1)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(draft(&b, 1)));
     send(&mut first, &tick(&a, 7)).await?;
     send(&mut first, &tick(&a, 8)).await?;
     assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(tick(&a, 8)));
@@ -630,8 +644,8 @@ async fn independent_cancellation_and_deduplication() -> Test {
         ClientFrame::Unsubscribe { subscription_id: a }
     );
     assert_eq!(streams.unsubscribe(None).await, Ok(()));
-    send(&mut second, &draft(&b, 13)).await?;
-    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(draft(&b, 13)));
+    send(&mut second, &draft(&b, 2)).await?;
+    assert_eq!(timeout(wire::LIMIT, rx.recv()).await?, Some(draft(&b, 2)));
     assert_eq!(streams.unsubscribe(Some(b.clone())).await, Ok(()));
     assert_eq!(
         read(&mut second).await?,

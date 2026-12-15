@@ -7,7 +7,7 @@ use hex_protocol::{
     QueryResponse, RequestId, ServerFrame, WorkspaceScope,
 };
 use std::time::{Duration, Instant};
-use tokio::time::{timeout, timeout_at};
+use tokio::time::timeout_at;
 pub const BUDGET: Duration = Duration::from_millis(200);
 
 pub fn urgent(frame: &ClientFrame) -> bool {
@@ -20,17 +20,60 @@ pub fn urgent(frame: &ClientFrame) -> bool {
     )
 }
 
-// W2 B1b (msg_4ab0f2d74c26): the old 3s timer lost even explicit
-// rejections during cold launch. Bound the whole reply including the first
-// byte and partial bodies. Authentication and dispatch keep their own limits.
+// One monotonic budget, including invoke scheduling and joining a cold launch.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(20);
+
+pub fn probe_deadline(frame: &ClientFrame, started: Instant) -> Option<Instant> {
+    probe(frame).then(|| started + PROBE_LIMIT)
+}
+
+pub fn probe(frame: &ClientFrame) -> bool {
+    matches!(
+        frame,
+        ClientFrame::Query {
+            query: QueryRequest::FetchServiceModels { .. },
+            ..
+        } | ClientFrame::Command {
+            command: CommandRequest::TestService { .. },
+            ..
+        }
+    )
+}
+
+pub fn execution(frame: &ClientFrame) -> bool {
+    use CommandRequest::*;
+    probe(frame)
+        || matches!(
+            frame,
+            ClientFrame::Query {
+                query: QueryRequest::CheckBackendUpdate { .. },
+                ..
+            } | ClientFrame::Command {
+                command: ConfirmBackendUpdate { .. }
+                    | CompactSessionContext { .. }
+                    | TriggerLookAround { .. }
+                    | DispatchLookAroundSuggestion { .. }
+                    | SendMessage { .. }
+                    | OpenBrowserSession { .. }
+                    | NavigateBrowser { .. }
+                    | CaptureBrowserFrame { .. }
+                    | PrepareBackendUpdate { .. },
+                ..
+            }
+        )
+}
+
 fn reply_budget(frame: &ClientFrame) -> Duration {
-    let ClientFrame::Command { command, .. } = frame else {
-        return wire::LIMIT;
-    };
-    match command {
-        CommandRequest::OpenBrowserSession { .. } => Duration::from_secs(30),
-        CommandRequest::NavigateBrowser { .. } => Duration::from_secs(10),
-        CommandRequest::CaptureBrowserFrame { .. } => Duration::from_secs(15),
+    match frame {
+        ClientFrame::Command {
+            command: CommandRequest::NavigateBrowser { .. },
+            ..
+        } => Duration::from_secs(10),
+        ClientFrame::Command {
+            command: CommandRequest::CaptureBrowserFrame { .. },
+            ..
+        } => Duration::from_secs(15),
+        _ if execution(frame) => Duration::from_secs(30),
         _ => wire::LIMIT,
     }
 }
@@ -51,7 +94,26 @@ pub enum Lane {
 // W15-W2A: checking the reply alone used to allow an unreviewed write
 // onto the socket and only then return "unconfirmed". Exhaust the request
 // enums here: a missing route costs a review, a false positive a side effect.
-fn renderer_command(command: &CommandRequest) -> Result<()> {
+pub fn renderer_command(command: &CommandRequest) -> Result<()> {
+    use CommandRequest::*;
+    match command {
+        BeginCredentialEnrollment { .. }
+        | CompleteConnectorAuth {
+            credential_receipt_id: Some(_),
+            ..
+        }
+        | ConfirmBackendUpdate { .. }
+        | ExecuteApprovedScmHook { .. }
+        | ResolveRecoveryCheckpoint { .. }
+        | ResolveNeedsYou {
+            host_approval_receipt_id: Some(_),
+            ..
+        } => Err(crate::denied()),
+        _ => wire_command(command),
+    }
+}
+
+fn wire_command(command: &CommandRequest) -> Result<()> {
     use CommandRequest as C;
     match command {
         C::AckCuaShortcutReady { .. } | C::BindWorkspacePath { .. } => Err(crate::denied()),
@@ -120,7 +182,6 @@ fn renderer_command(command: &CommandRequest) -> Result<()> {
         | C::ResizePtySession { .. }
         | C::TerminatePtySession { .. }
         | C::ResolveRecoveryCheckpoint { .. } => Ok(()),
-        // Wave 3 protocol contracts: fail-closed until host/daemon handlers land.
         C::PrepareService { .. }
         | C::BeginCredentialEnrollment { .. }
         | C::CreateService { .. }
@@ -146,10 +207,7 @@ fn renderer_command(command: &CommandRequest) -> Result<()> {
         | C::ReviewProposedPlan { .. }
         | C::RevertTurnCheckpoint { .. }
         | C::CompactSessionContext { .. }
-        | C::WriteWorkspaceFile { .. } => Err(ProtocolError::new(
-            ErrorCode::Unsupported,
-            "Wave 3 command is not yet supported by this host build",
-        )),
+        | C::WriteWorkspaceFile { .. } => Ok(()),
     }
 }
 
@@ -161,7 +219,7 @@ impl Lane {
                 command,
                 request_id,
             } => {
-                renderer_command(command)?;
+                wire_command(command)?;
                 (Self::Command, request_id)
             }
             ClientFrame::Query { query, request_id } => match query {
@@ -204,7 +262,6 @@ impl Lane {
                 | Q::ListSkills { .. }
                 | Q::GetUpgradeStatus
                 | Q::ListRecoveryCheckpoints { .. } => (Self::Query, request_id),
-                // Wave 3 protocol contracts: fail-closed until host/daemon handlers land.
                 Q::ListProviderPresets
                 | Q::ListServices
                 | Q::GetService { .. }
@@ -219,16 +276,16 @@ impl Lane {
                 | Q::ListNeedsYou { .. }
                 | Q::GetTurnDiff { .. }
                 | Q::ListWorkspaceFiles { .. }
-                | Q::ReadWorkspaceFile { .. } => {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Unsupported,
-                        "Wave 3 query is not yet supported by this host build",
-                    ));
-                }
+                | Q::ReadWorkspaceFile { .. } => (Self::Query, request_id),
             },
             _ => return Err(invalid()),
         };
-        (lane == self && !id.as_str().is_empty())
+        let valid = match frame {
+            ClientFrame::Command { command, .. } => crate::v3::valid_command(command),
+            ClientFrame::Query { query, .. } => crate::v3::valid_query(query),
+            _ => false,
+        };
+        (lane == self && !id.as_str().trim().is_empty() && valid)
             .then_some(id)
             .ok_or_else(invalid)
     }
@@ -246,7 +303,19 @@ impl Lane {
         cycle: Option<&Cycle>,
     ) -> Result<ServerFrame> {
         let id = self.validate(frame)?;
-        self.dispatch(peer, frame, id, started, cycle).await
+        self.dispatch(peer, frame, id, started, cycle, &|| true)
+            .await
+    }
+
+    pub async fn authorized(
+        self,
+        peer: &Peer,
+        frame: &ClientFrame,
+        valid: &(dyn Fn() -> bool + Sync),
+    ) -> Result<ServerFrame> {
+        let id = self.validate(frame)?;
+        self.dispatch(peer, frame, id, Instant::now(), None, valid)
+            .await
     }
 
     // The owner of the cancellation race must also own the write marker.
@@ -258,17 +327,23 @@ impl Lane {
         id: &RequestId,
         started: Instant,
         cycle: Option<&Cycle>,
+        valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<ServerFrame> {
+        let deadline = probe_deadline(frame, started);
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(unavailable());
+        }
         let mut written = false;
         let result = tokio::select! {
             biased;
             _ = peer.ended() => return Err(self.stale(written)),
+            _ = tokio::time::sleep_until(deadline.unwrap_or(started).into()), if deadline.is_some() => return Err(self.stale(written)),
             // An old native shortcut cycle may never confirm a fresh stop.
             _ = async {
                 if let Some(cycle) = cycle { cycle.retired().await; }
                 else { std::future::pending::<()>().await; }
             } => return Err(unconfirmed()),
-            result = self.exchange(peer, frame, id, started, cycle, &mut written) => result,
+            result = self.exchange(peer, frame, id, (started, cycle), &mut written,valid) => result,
         };
         if (!peer.live() || cycle.is_some_and(|c| !c.active())) && result.is_ok() {
             return Err(self.stale(written));
@@ -289,9 +364,9 @@ impl Lane {
         peer: &Peer,
         frame: &ClientFrame,
         id: &RequestId,
-        started: Instant,
-        cycle: Option<&Cycle>,
+        (started, cycle): (Instant, Option<&Cycle>),
         written: &mut bool,
+        valid: &(dyn Fn() -> bool + Sync),
     ) -> Result<ServerFrame> {
         let mut lease;
         let mut stop;
@@ -366,7 +441,18 @@ impl Lane {
                     return Err(e);
                 }
             };
-            if let Err(e) = peer.transport(peer.send_tracked(&link.io, &data, written).await) {
+            let deadline = probe_deadline(frame, started);
+            let in_time = || deadline.is_none_or(|end| Instant::now() < end);
+            if let Err(e) = peer
+                .send_tracked(&link.io, &data, written, &|| in_time() && valid())
+                .await
+            {
+                if e.code == ErrorCode::Unauthorized {
+                    link.isolate();
+                }
+                if !in_time() {
+                    return Err(self.stale(*written));
+                }
                 return Err(if *written && self == Self::Command {
                     unconfirmed()
                 } else {
@@ -376,8 +462,9 @@ impl Lane {
             lease = Some(link);
             &mut lease.as_mut().ok_or_else(unavailable)?.io
         };
-        let budget = reply_budget(frame);
-        let result = timeout(budget, wire::receive_with_limit(io, budget))
+        let deadline =
+            probe_deadline(frame, started).unwrap_or_else(|| Instant::now() + reply_budget(frame));
+        let result = timeout_at(deadline.into(), wire::receive_rpc(io))
             .await
             .map_err(|_| unavailable())
             .and_then(|r| peer.transport(r));
@@ -409,6 +496,17 @@ impl Lane {
                     ClientFrame::Command { command, .. },
                 ) if request_id == id && crate::pair::command(command, result) => {
                     park();
+                    if let CommandResponse::BackendUpdateConfirmed {
+                        plan_id,
+                        backend_id,
+                        ..
+                    } = result
+                        && !peer
+                            .plan(plan_id)
+                            .is_some_and(|p| p.backend_id == *backend_id)
+                    {
+                        return Err(unconfirmed());
+                    }
                     crate::workspace::redact_details(result);
                     Ok(reply)
                 }
@@ -447,7 +545,7 @@ pub(crate) async fn open_guide(peer: &Peer, backend_id: hex_protocol::BackendId)
         },
     };
     Lane::Command
-        .dispatch(peer, &frame, &id, Instant::now(), None)
+        .dispatch(peer, &frame, &id, Instant::now(), None, &|| true)
         .await?;
     Ok(())
 }
@@ -465,7 +563,7 @@ pub async fn bind(peer: &Peer, raw: &str) -> Result<WorkspaceScope> {
         },
     };
     let reply = Lane::Command
-        .dispatch(peer, &frame, &id, Instant::now(), None)
+        .dispatch(peer, &frame, &id, Instant::now(), None, &|| true)
         .await?;
     let ServerFrame::CommandAck {
         result: CommandResponse::WorkspaceBound { scope },

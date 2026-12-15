@@ -173,7 +173,28 @@ impl Streams {
         let topic = topic.unwrap_or(StreamTopic::UsageMicroCard);
         let anonymous = id.is_none();
         let id = id.unwrap_or_else(|| SubscriptionId::new(uuid::Uuid::now_v7().to_string()));
-        if id.as_str().is_empty() {
+        if !crate::v3::id(id.as_str())
+            || id.as_str().len() > 128
+            || !match &topic {
+                StreamTopic::BackendUpdate { plan_id } => crate::v3::id(plan_id.as_str()),
+                StreamTopic::SessionTimeline { session_id }
+                | StreamTopic::BrowserStatus { session_id }
+                | StreamTopic::ModelSelection { session_id } => crate::v3::id(session_id.as_str()),
+                StreamTopic::ComposeDraft { draft_id } => crate::v3::id(draft_id.as_str()),
+                StreamTopic::PtyOutput { pty_session_id } => crate::v3::id(pty_session_id.as_str()),
+                StreamTopic::CuaStatus { session_id } => session_id
+                    .as_ref()
+                    .is_none_or(|s| crate::v3::id(s.as_str())),
+                StreamTopic::QuotaWindows { backend_id } => backend_id
+                    .as_ref()
+                    .is_none_or(|b| crate::v3::id(b.as_str())),
+                StreamTopic::UsageMicroCard
+                | StreamTopic::BackendStatus
+                | StreamTopic::CuaGlobalStatus
+                | StreamTopic::KeepAwake
+                | StreamTopic::ServiceEvents => true,
+            }
+        {
             return Err(invalid());
         }
         // Capture once, before any ID barrier. Never migrate a waiting caller.
@@ -340,6 +361,11 @@ fn conflict() -> ProtocolError {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_EPOCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 struct Subscription {
     id: SubscriptionId,
     topic: StreamTopic,
@@ -354,7 +380,7 @@ impl Subscription {
         if !peer.live() || self.document.has_changed().unwrap_or(true) {
             return Err(unavailable());
         }
-        peer.send(
+        peer.send_stream(
             &io,
             &ClientFrame::Subscribe {
                 subscription_id: self.id.clone(),
@@ -366,10 +392,17 @@ impl Subscription {
         Ok(io)
     }
 
-    fn transport<T>(&self, peer: &Peer, result: Result<T>) -> Result<T> {
+    // Keep navigation out of decisions that can end the shared peer.
+    fn current_page(&self) -> Result<watch::Ref<'_, u64>> {
+        let page = self.document.borrow();
         if self.document.has_changed().unwrap_or(true) {
             return Err(unavailable());
         }
+        Ok(page)
+    }
+
+    fn transport<T>(&self, peer: &Peer, result: Result<T>) -> Result<T> {
+        let _page = self.current_page()?;
         peer.transport(result)
     }
 
@@ -397,7 +430,9 @@ impl Subscription {
                     biased;
                     _ = &mut cancel => {
                         let frame = ClientFrame::Unsubscribe{subscription_id:self.id.clone()};
-                        let _ = timeout(Duration::from_millis(150),peer.send(&io,&frame)).await;
+                        if let Ok(result) = timeout(Duration::from_millis(150),peer.send_stream(&io,&frame)).await {
+                            let _ = self.transport(peer, result);
+                        }
                         return Phase::Done;
                     }
                     _ = peer.ended() => Err(unavailable()),
@@ -443,6 +478,8 @@ impl Subscription {
     }
 
     async fn pump(&mut self, io: &mut UnixStream, peer: &Peer) -> Result<ServerFrame> {
+        let mut backend = None;
+        let mut done = false;
         loop {
             // A buffered old tail can run before select! polls cancellation
             // again. It must not revoke the shared peer on EOF or wrong epoch.
@@ -455,9 +492,16 @@ impl Subscription {
                     seq,
                     payload,
                 } => {
-                    peer.check_epoch(*daemon_instance_epoch)?;
-                    if let StreamPayload::CuaGlobalStatus { snapshot } = payload {
-                        peer.check_epoch(snapshot.instance_epoch)?;
+                    #[cfg(test)]
+                    if let Some(pause) = BEFORE_EPOCH.take() {
+                        pause();
+                    }
+                    {
+                        let _page = self.current_page()?;
+                        peer.check_epoch(*daemon_instance_epoch)?;
+                        if let StreamPayload::CuaGlobalStatus { snapshot } = payload {
+                            peer.check_epoch(snapshot.instance_epoch)?;
+                        }
                     }
                     if subscription_id != &self.id || !matches_topic(&self.topic, payload, *seq) {
                         return Err(invalid());
@@ -465,15 +509,26 @@ impl Subscription {
                     if self.cursor.is_some_and(|last| *seq <= last) {
                         continue;
                     }
-                    // W15-W2A: snapshots may skip revisions. A gap in a PTY
-                    // log would silently lose output. Only the daemon can
-                    // provide a ResyncRequired head, never infer one here.
-                    if matches!(payload, StreamPayload::PtyOutput { .. })
-                        && self
-                            .cursor
-                            .is_some_and(|last| last.checked_add(1) != Some(*seq))
+                    // PTY without a cursor starts at the available tail. Other logs
+                    // start at 1. Only the daemon can supply a resync head.
+                    if self.topic.delivery_mode() == hex_protocol::StreamDeliveryMode::AppendOnlyLog
+                        && (self.cursor.is_some()
+                            || !matches!(self.topic, StreamTopic::PtyOutput { .. }))
+                        && self.cursor.unwrap_or(SafeU64::ZERO).checked_add(1) != Some(*seq)
                     {
                         return Err(invalid());
+                    }
+                    if let StreamPayload::BackendUpdateProgress { event } = payload {
+                        if done
+                            || backend.as_ref().is_some_and(|b| b != &event.backend_id)
+                            || peer
+                                .plan(&event.plan_id)
+                                .is_some_and(|p| p.backend_id != event.backend_id)
+                        {
+                            return Err(invalid());
+                        }
+                        backend = Some(event.backend_id.clone());
+                        done = event.done;
                     }
                     // One outstanding evaluation per paced stream. Await off
                     // AppKit, inside the cancellation and generation barriers.
@@ -502,6 +557,38 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
     use ComposeDraftStreamEvent::*;
     use StreamDeltaEvent::*;
     match (topic, payload) {
+        (StreamTopic::ServiceEvents, StreamPayload::ServiceChanged { event: e }) => {
+            crate::v3::id(e.service_id.as_str())
+                && e.service
+                    .as_ref()
+                    .is_none_or(|s| s.id == e.service_id && s.rev == e.rev && crate::v3::service(s))
+        }
+        (
+            StreamTopic::ModelSelection { session_id },
+            StreamPayload::ModelSelectionResolved {
+                selection: s,
+                handoff,
+            },
+        ) => session_id == &s.session_id && crate::v3::selection(s, handoff.as_deref()),
+        (
+            StreamTopic::QuotaWindows { backend_id },
+            StreamPayload::QuotaWindowsChanged {
+                backend_id: b,
+                windows,
+                ..
+            },
+        ) => backend_id == b && crate::v3::quotas(b, windows),
+        (StreamTopic::KeepAwake, StreamPayload::KeepAwakeChanged { .. }) => true,
+        (
+            StreamTopic::BackendUpdate { plan_id },
+            StreamPayload::BackendUpdateProgress { event },
+        ) => {
+            use hex_protocol::BackendUpdateStage::*;
+            plan_id == &event.plan_id
+                && crate::v3::id(event.backend_id.as_str())
+                && seq == event.seq
+                && event.done == matches!(event.stage, Completed | RolledBack | Failed)
+        }
         (StreamTopic::UsageMicroCard, StreamPayload::UsageMicroCard { .. })
         | (StreamTopic::BackendStatus, StreamPayload::BackendUpdated { .. }) => true,
         (StreamTopic::BrowserStatus { session_id }, StreamPayload::BrowserStatus { event }) => {
@@ -541,26 +628,60 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
                 DraftDelta {
                     draft_id,
                     partial: draft,
-                    ..
+                    seq: inner,
                 }
                 | DraftReady {
-                    draft_id, draft, ..
-                } => id == draft_id && id == &draft.draft_id,
-                DraftFailed { draft_id, .. } => id == draft_id,
+                    draft_id,
+                    draft,
+                    seq: inner,
+                } => *inner == seq && id == draft_id && id == &draft.draft_id,
+                DraftFailed {
+                    draft_id,
+                    seq: inner,
+                    ..
+                } => *inner == seq && id == draft_id,
             }
         }
         (
             StreamTopic::SessionTimeline { session_id: id },
             StreamPayload::SessionDelta { delta },
         ) => match delta {
-            TurnStarted { session_id, .. }
-            | TextDelta { session_id, .. }
-            | ReasoningDelta { session_id, .. }
-            | ToolEvent { session_id, .. }
-            | TurnCompleted { session_id, .. }
-            | TurnFailed { session_id, .. }
-            | TurnCancelled { session_id, .. } => id == session_id,
-            Switchover { trace, .. } => id == &trace.session_id,
+            TurnStarted {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | TextDelta {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | ReasoningDelta {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | ToolEvent {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | TurnCompleted {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | TurnFailed {
+                session_id,
+                seq: inner,
+                ..
+            }
+            | TurnCancelled {
+                session_id,
+                seq: inner,
+                ..
+            } => *inner == seq && id == session_id,
+            Switchover { trace, seq: inner } => *inner == seq && id == &trace.session_id,
         },
         _ => false,
     }

@@ -72,7 +72,7 @@ pub(crate) fn unsupported() -> ProtocolError {
 // including when the user has already disambiguated a binary in the UI.
 async fn inspect(peer: &Peer, io: &mut UnixStream, id: &BackendId) -> Result<()> {
     let request_id: hex_protocol::RequestId = uuid::Uuid::now_v7().to_string().into();
-    peer.send(
+    peer.send_value(
         io,
         &ClientFrame::Query {
             request_id: request_id.clone(),
@@ -307,7 +307,7 @@ impl Guide<'_> {
             if let Some(input) = bytes {
                 let header = wire::encode(&Request::WriteGuide)?;
                 self.peer
-                    .send_tracked(&link.io, &header, &mut self.write_pending)
+                    .send_tracked(&link.io, &header, &mut self.write_pending, &|| true)
                     .await?;
                 let mut data = Zeroizing::new((input.len() as u32).to_be_bytes().to_vec());
                 data.extend_from_slice(input);

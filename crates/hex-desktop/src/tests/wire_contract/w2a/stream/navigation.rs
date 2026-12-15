@@ -389,3 +389,126 @@ async fn loss_after_detach_cannot_retire_a_reused_id() -> Test {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn standards_broken_old_unsubscribe_cannot_end_same_id_on_new_page() -> Test {
+    let m = mock()?;
+    let d = desktop(&m);
+    let mut old = Pipe::open(&m, &d, browser(), "reuse", None).await?;
+    let receipt = old.hold(&sample(&browser(), "reuse", 1)).await?;
+    let done = d.streams.completion(&old.id).await.ok_or("old task")?;
+    // Close the server end while delivery is held. Navigation and admission
+    // run in this poll, before the old task can attempt its Unsubscribe.
+    drop(old.io);
+    d.navigate();
+    let (id, rx) = tokio::select! {
+        biased;
+        result = start(&d, browser(), Some(old.id.clone()), None) => result?,
+        _ = std::future::ready(()) => return Err("new admission yielded".into()),
+    };
+    assert_eq!(timeout(wire::LIMIT, done).await?, Ok(()));
+    assert!(receipt.try_send(true).is_err());
+    assert!(old.rx.recv().await.is_none());
+    assert!(m.peer.live());
+    let mut fresh = Pipe::accept(&m, id, rx, browser(), None).await?;
+    fresh.deliver(&sample(&browser(), "reuse", 1)).await?;
+    wave3::independent_lanes(&m, &d).await?;
+    fresh.cancel(&d).await
+}
+
+#[tokio::test]
+async fn standards_current_stream_eof_retires_the_generation() -> Test {
+    let m = mock()?;
+    let d = desktop(&m);
+    let mut pipe = Pipe::open(&m, &d, browser(), "active", None).await?;
+    pipe.io.shutdown().await?;
+    pipe.terminal(ServerFrame::Error {
+        request_id: None,
+        subscription_id: Some("active".into()),
+        error: unavailable(),
+    })
+    .await?;
+    assert!(!m.peer.live());
+    assert!(d.streams.retired(&pipe.id).await);
+    Ok(())
+}
+
+fn wrong_epoch(id: &SubscriptionId, nested: bool) -> ServerFrame {
+    let mut frame = global(id, 0, 1, 0);
+    if let ServerFrame::StreamEvent {
+        daemon_instance_epoch,
+        payload: StreamPayload::CuaGlobalStatus { snapshot },
+        ..
+    } = &mut frame
+    {
+        if nested {
+            snapshot.instance_epoch = 77.into();
+        } else {
+            *daemon_instance_epoch = 77.into();
+        }
+    }
+    frame
+}
+
+async fn navigate_before_epoch(nested: bool) -> Test {
+    let m = mock()?;
+    let d = Arc::new(desktop(&m));
+    let topic = StreamTopic::CuaGlobalStatus;
+    let mut old = Pipe::open(&m, &d, topic.clone(), "reuse", None).await?;
+    let done = d.streams.completion(&old.id).await.ok_or("old task")?;
+    // Suspend this poll after the old read, without yielding to cancellation.
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    streams::BEFORE_EPOCH.set(Some(Box::new(move || {
+        assert!(entered.send(()).is_ok());
+        assert!(resume.recv_timeout(wire::LIMIT).is_ok());
+    })));
+    let next = d.clone();
+    let replacement = tokio::task::spawn_blocking(move || {
+        wait.recv_timeout(wire::LIMIT)?;
+        next.navigate();
+        let admitted = tokio::runtime::Handle::current().block_on(start(
+            &next,
+            StreamTopic::CuaGlobalStatus,
+            Some("reuse".into()),
+            None,
+        ))?;
+        release.send(())?;
+        Test::Ok(admitted)
+    });
+    send(&mut old.io, &wrong_epoch(&old.id, nested)).await?;
+    let (id, rx) = timeout(wire::LIMIT, replacement).await???;
+    assert_eq!(id, old.id);
+    assert_eq!(timeout(wire::LIMIT, done).await?, Ok(()));
+    assert!(old.rx.recv().await.is_none());
+    assert!(m.peer.live());
+    let mut fresh = Pipe::accept(&m, id, rx, topic, None).await?;
+    fresh.deliver(&global(&old.id, 0, 1, 0)).await?;
+    wave3::independent_lanes(&m, &d).await?;
+    fresh.cancel(&d).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn page_epoch_reuse_before_outer_check() -> Test {
+    navigate_before_epoch(false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn page_epoch_reuse_before_cua_check() -> Test {
+    navigate_before_epoch(true).await
+}
+
+#[tokio::test]
+async fn page_epoch_active_outer_and_cua_mismatch_retire_peer() -> Test {
+    for nested in [false, true] {
+        let m = mock()?;
+        let d = desktop(&m);
+        let mut pipe = Pipe::open(&m, &d, StreamTopic::CuaGlobalStatus, "active", None).await?;
+        send(&mut pipe.io, &wrong_epoch(&pipe.id, nested)).await?;
+        pipe.terminal(error("active", unavailable())).await?;
+        assert!(!m.peer.live());
+        d.navigate();
+        assert!(d.streams.retired(&pipe.id).await);
+    }
+    Ok(())
+}

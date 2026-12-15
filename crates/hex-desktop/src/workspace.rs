@@ -36,7 +36,27 @@ pub(crate) fn diagnostic(
         } => true,
         F::Command {
             command:
-                C::SwitchWorktreeBranch { .. }
+                C::PrepareService { .. }
+                | C::BeginCredentialEnrollment { .. }
+                | C::CreateService { .. }
+                | C::UpdateService { .. }
+                | C::DeleteService { .. }
+                | C::SetServiceEnabled { .. }
+                | C::TestService { .. }
+                | C::SetBackgroundUtilityRoute { .. }
+                | C::PrepareConnectorAuth { .. }
+                | C::CompleteConnectorAuth { .. }
+                | C::DisconnectConnector { .. }
+                | C::AddProject { .. }
+                | C::UpdateProject { .. }
+                | C::RemoveProject { .. }
+                | C::WriteWorkspaceFile { .. }
+                | C::ConfirmBackendUpdate { .. }
+                | C::PrepareBackendUpdate { .. }
+                | C::ExecuteApprovedScmHook { .. }
+                | C::ResolveRecoveryCheckpoint { .. }
+                | C::ResolveNeedsYou { .. }
+                | C::SwitchWorktreeBranch { .. }
                 | C::ReclaimManagedWorktree { .. }
                 | C::PrepareScmHookPlan { .. }
                 | C::CreateManagedWorktree { .. }
@@ -47,7 +67,20 @@ pub(crate) fn diagnostic(
             ..
         }
         | F::Query {
-            query: Q::ListWorktrees { .. } | Q::ListBoundWorkspaces,
+            query:
+                Q::ListWorktrees { .. }
+                | Q::ListBoundWorkspaces
+                | Q::ListWorkspaceFiles { .. }
+                | Q::ReadWorkspaceFile { .. }
+                | Q::GetTurnDiff { .. }
+                | Q::ListProjects { .. }
+                | Q::ListConnectors
+                | Q::ListServices
+                | Q::ListProviderPresets
+                | Q::GetService { .. }
+                | Q::FetchServiceModels { .. }
+                | Q::ListNeedsYou { .. }
+                | Q::CheckBackendUpdate { .. },
             ..
         } => false,
         _ => return error,
@@ -106,10 +139,22 @@ fn credential_prefix(word: &str) -> bool {
         .any(|p| word.starts_with(p))
 }
 
+pub(crate) fn non_secret(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !["api_key", "api-key", "api key", "apikey"]
+        .iter()
+        .any(|s| lower.contains(s))
+        && no_credentials(&lower)
+}
+
 fn safe_component(lower: &str) -> bool {
     if lower.contains(['/', '\\']) || lower.chars().any(char::is_control) {
         return false;
     }
+    no_credentials(lower)
+}
+
+fn no_credentials(lower: &str) -> bool {
     if lower
         .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
         .any(credential_prefix)
@@ -224,7 +269,7 @@ pub(crate) fn redact_details(response: &mut hex_protocol::CommandResponse) {
     }
 }
 
-fn valid_document(view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
+pub(crate) fn valid_document(view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
     state.loaded.load(Ordering::Acquire) && state.page() == page && trust::trusted(view.as_ref())
 }
 
