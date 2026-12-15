@@ -125,6 +125,8 @@ pub mod group_tasks;
 pub mod markdown_export;
 pub mod privacy_shield;
 pub mod condenser;
+pub mod patch_engine;
+pub mod steer_policy;
 
 pub use auth::{
     AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
@@ -300,4 +302,12 @@ pub use condenser::{
     SPOOL_SUMMARY_MAX_BYTES, SPOOL_TAIL_LINES, SPOOL_THRESHOLD_BYTES, STAGE1_MASK_THRESHOLD_PCT,
     SpoolDecision, SpoolSummary, compute_cache_hit_rate_bps, evaluate_cache_regression, mask_batch,
     summarize_for_spool,
+};
+pub use patch_engine::{
+    AppliedHunk, MatchLevel, PatchApplyResult, PatchError, PatchHunk, apply_hunks,
+    format_hashline, line_hash4, normalize_unicode_ascii, revert_single_hunk, seek_sequence,
+};
+pub use steer_policy::{
+    ACP_STEER_GRACE_MS, MAX_AUTO_STEER_DEPTH, SteerAction, SteerCapability, SteerEvalInput,
+    SteerRejectReason, TurnSteerPhase, UnattendedGuardInput, evaluate_steer,
 };
