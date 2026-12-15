@@ -361,6 +361,11 @@ fn conflict() -> ProtocolError {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_EPOCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 struct Subscription {
     id: SubscriptionId,
     topic: StreamTopic,
@@ -387,12 +392,17 @@ impl Subscription {
         Ok(io)
     }
 
-    fn transport<T>(&self, peer: &Peer, result: Result<T>) -> Result<T> {
-        // Serialize the decision with navigation, without holding a guard across I/O.
-        let _page = self.document.borrow();
+    // Keep navigation out of decisions that can end the shared peer.
+    fn current_page(&self) -> Result<watch::Ref<'_, u64>> {
+        let page = self.document.borrow();
         if self.document.has_changed().unwrap_or(true) {
             return Err(unavailable());
         }
+        Ok(page)
+    }
+
+    fn transport<T>(&self, peer: &Peer, result: Result<T>) -> Result<T> {
+        let _page = self.current_page()?;
         peer.transport(result)
     }
 
@@ -482,9 +492,16 @@ impl Subscription {
                     seq,
                     payload,
                 } => {
-                    peer.check_epoch(*daemon_instance_epoch)?;
-                    if let StreamPayload::CuaGlobalStatus { snapshot } = payload {
-                        peer.check_epoch(snapshot.instance_epoch)?;
+                    #[cfg(test)]
+                    if let Some(pause) = BEFORE_EPOCH.take() {
+                        pause();
+                    }
+                    {
+                        let _page = self.current_page()?;
+                        peer.check_epoch(*daemon_instance_epoch)?;
+                        if let StreamPayload::CuaGlobalStatus { snapshot } = payload {
+                            peer.check_epoch(snapshot.instance_epoch)?;
+                        }
                     }
                     if subscription_id != &self.id || !matches_topic(&self.topic, payload, *seq) {
                         return Err(invalid());

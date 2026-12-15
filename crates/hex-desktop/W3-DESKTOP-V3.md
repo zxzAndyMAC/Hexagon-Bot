@@ -157,3 +157,27 @@ D08 统一 nice -n 15，独占外盘 `/Volumes/HexagonBuildCache/targets/w3-desk
 首次全量的既有受管启动夹具报告 NotFound，未见预期的 checked 文件。未能从该错误判定失败发生在脚本启动、环境检查、等待还是文件写入。没有改变启动逻辑、测试时限或测试线程数，保留此间歇失败风险。原 149 项与 8 个实物入口按测试全名及状态逐项核对，均保留。新增 7 项，另扩充既有合成凭据登记用例。离线 daemon 的 SHA-256 为 `56966cfcc8b807811888c0cad0a627cade81e03c749c6bdafba0b88b9858dcf2`。
 
 内盘 `~/Library/Caches/Mozilla.sccache` 普通文件字节合计前后均为 3038830，增量 0 B。临时资源、daemon 副本和测试 HOME 均已清理，未见自有测试子进程残留。保留外盘缓存及专用目标目录中的 std_*.log 证据。两次基准差异均限桌面包，未修改 Cargo 清单或锁文件、协议、UI 或脚本。仅本地提交，待两轴独立复验。
+
+## #228 Spec 复验 · 换页与流错代
+
+从 `51ea0b539d1c8a0df7a7ddda99d16af1dfb05962` 追加，累计基点 `ab8342386042987157a49ca143457346574ba3c5`。按 W2A-DESKTOP.md 第 140 行复查，旧版在接收成功后释放页读锁，随后调用能终止共享 Peer 的 `check_epoch`。此时换页已可完成且同 ID 可重新入表。清理时比较任务 ID 只能防止误删。
+
+- 在 `src/tests/wire_contract/w2a/stream/navigation.rs:436–514` 使用受控 UDS 和仅测试启用的单次屏障。旧任务读完事件、通过第一次页检查后停在同一次 poll 内，另一线程换页并完成同 Peer 同 ID 新订阅登记，再释放旧任务。两个通道限定先后次序，无 sleep。超时只用于识别阻塞。
+- 修前 `cargo test -p hex-desktop --locked page_epoch_ -- --test-threads=6` 退出 101。仅外层错误的 `page_epoch_reuse_before_outer_check`、仅 CUA 内层错误的 `page_epoch_reuse_before_cua_check` 均在第 484 行 `m.peer.live()` 失败，当前页先处理的对照通过。
+- `src/streams.rs:396–406、500–505` 在原 watch 页读锁下复核文档并完成外层和 CUA 内层检查。换页写锁先完成则丢弃旧帧，检查先获锁则错代仍终止对应 Peer。锁序为页读锁到 Peer 结束信号，结束信号临界区不反向取页锁。未持页锁等待 I/O、投递、回调或获取订阅表。建连、退订和读取失败在第 428、434、487 行经相同保护处理，迟到删表仍核任务 ID。宿主私有 CUA 观察、Ping、RPC 和停放连接按各自连接代运行，未改其失联判定。
+- 修后同命令退出 0，3 项通过。旧任务完成且旧投递通道无帧，新流收到有效快照，查询、取消、PTY 输入、急停逐一核对回执，正常退订。对照 `page_epoch_active_outer_and_cua_mismatch_retire_peer` 对两类错代均核实 BackendUnavailable、Peer 终止和 ID 退役。直接串行运行同一测试二进制 50 轮，每轮 `page_epoch_ --test-threads=6`，150 项次通过，未见挂起。
+
+### 本轮串行验收
+
+沿用 D08 排除与强制外盘配置，`nice -n 15`、Cargo 离线、构建 5 任务、测试 6 线程。逐项对比上一轮 std_tests.log 和 std_real.log 的测试全名及状态，保留原 156 项和 8 个实物入口。
+
+| 命令 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `cargo check --workspace --all-targets --locked` | 0 | 2.46 s |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | 3.54 s |
+| `python3 scripts/check-workspace-dag.py` | 0 | workspace policy OK、resolved graph OK |
+| `cargo test -p hex-desktop --locked -- --test-threads=6` | 0 | 159 通过，0 失败，8 忽略，34.14 s |
+| `cargo test -p hex-desktop --locked -- --ignored --test-threads=6` | 0 | 8 通过，0 失败，7.69 s。外盘临时副本 SHA-256 与上轮一致，未重建 daemon |
+| `cargo fmt -p hex-desktop -- --check`、`git diff --check` | 0、0 | 无格式或空白错误 |
+
+本轮受管启动夹具通过，保留上轮 NotFound 间歇失败记录，未调整任何时限。并发反例在受控 UDS 中固定调度，未在正式签名应用的 WebView 中重现换页竞态。未发起真实模型请求或操作用户钥匙串。清理核对首次遍历共享临时目录时其他短时文件消失，find 退出 1，改为仅匹配本次临时目录前缀后核对通过。无自有临时副本或测试子进程残留。内盘 Mozilla.sccache 普通文件字节数前后均为 3038830，增量 0 B。保留外盘共享缓存和专用目标目录下的 epoch_*.log。累计 30 文件、本轮 3 文件均限桌面包，未改清单或锁文件。
